@@ -20,6 +20,12 @@ const AGENT_OPTIONS = [
   { value: 'acp:openclaw', label: 'OpenClaw (ACP)' },
   { value: 'opencode', label: 'OpenCode' },
   { value: 'qoder', label: 'Qoder' },
+  { value: 'dsh', label: 'DSH (DeepSeek Harness)' },
+  { value: 'reasonix', label: 'Reasonix' },
+  { value: 'kimi', label: 'Kimi CLI' },
+  { value: 'iflow', label: 'iFlow' },
+  { value: 'pi', label: 'Pi' },
+  { value: 'tmux', label: 'tmux' },
 ];
 
 export default function ProjectList() {
