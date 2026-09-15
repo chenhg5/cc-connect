@@ -14,12 +14,13 @@ import "strings"
 const narrationProgress = "progress"
 
 // narrationInProgress reports whether narration goes into the progress card.
-// It applies to the default legacy card path only: card_mode = "rich" and
+// It applies to the default legacy card path only: the rich card modes and
 // display.mode = "quiet" keep their own paths (rich card, one quiet card with
 // its streaming preview and separators), as if narration were "message".
 func (e *Engine) narrationInProgress() bool {
 	return e.display.Narration == narrationProgress &&
 		e.display.CardMode != "rich" &&
+		e.display.CardMode != "rich-anonymous" &&
 		e.display.Mode != "quiet"
 }
 
