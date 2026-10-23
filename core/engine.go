@@ -7310,6 +7310,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 	events := agentSession.Events()
 
+	// Questions are answered while the reader keeps reading; see
+	// unsolicitedQuestions.
+	questions := e.newUnsolicitedQuestions(state, agentSession)
+	defer questions.withdraw()
+
 	var turnActive bool // true after first event, cleared on EventResult
 	// completionDelivered tracks a background failure notice already sent for
 	// this turn. EventError can follow partial EventText; without this, the
@@ -7390,6 +7395,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			flushPartial("cancelled")
 			return
 
+		case <-questions.answered():
+			questions.next(ctx)
+
 		case event, ok := <-events:
 			if !ok {
 				// Channel closed — agent process exited. Log any buffered
@@ -7463,7 +7471,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// A question is for the user to answer, not a permission to deny
 			// on their behalf; ask it as a foreground turn would.
 			if isAskQuestionRequest(event) {
-				e.askUnsolicitedQuestion(ctx, state, agentSession, p, replyCtx, event)
+				questions.ask(event)
 				continue
 			}
 
