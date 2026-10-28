@@ -210,6 +210,7 @@ const (
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
 	MsgMessageQueued             MsgKey = "message_queued"
+	MsgMessageInjected           MsgKey = "message_injected"
 	MsgAgentIdleTimeout          MsgKey = "agent_idle_timeout"
 	MsgQueuedMessageTimedOut     MsgKey = "queued_message_timed_out"
 	MsgNoToolsAllowed            MsgKey = "no_tools_allowed"
@@ -821,6 +822,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📬 訊息已收到，將在目前任務完成後處理。",
 		LangJapanese:           "📬 メッセージを受信しました。現在のタスク完了後に処理します。",
 		LangSpanish:            "📬 Mensaje recibido — se procesará después de que termine la tarea actual.",
+	},
+	MsgMessageInjected: {
+		LangEnglish:            "📎 Added to the current task.",
+		LangChinese:            "📎 已补充到当前任务。",
+		LangTraditionalChinese: "📎 已補充到目前任務。",
+		LangJapanese:           "📎 現在のタスクに追加しました。",
+		LangSpanish:            "📎 Añadido a la tarea en curso.",
 	},
 	MsgAgentIdleTimeout: {
 		LangEnglish:            "⏳ This run timed out after %s without new activity. Conversation history was preserved; send another message to continue.",
