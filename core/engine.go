@@ -582,7 +582,9 @@ type queuedMessage struct {
 
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
-	agentSession AgentSession
+	goalMu           sync.Mutex // serializes explicit native-goal commands
+	goalSessionStore *SessionManager
+	agentSession     AgentSession
 	// harnessIDs records the agent session IDs the engine saved for this
 	// state's harness (see noteAgentSessionID).
 	harnessIDs harnessIDs
@@ -2683,6 +2685,7 @@ func (e *Engine) onPlatformReady(p Platform) {
 	}
 	slog.Info("platform ready", "project", e.name, "platform", p.Name())
 	e.initPlatformCapabilities(p)
+	go e.restoreNativeGoals(p)
 }
 
 func (e *Engine) markPlatformReady(p Platform) bool {
@@ -5039,6 +5042,11 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // sessionOwnerKey is the SessionManager active bucket that supplied session;
 // it can differ from both sessionKey and ccSessionKey in multi-workspace mode.
 func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string) *interactiveState {
+	return e.getOrCreateInteractiveStateWithResumePolicy(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, true)
+}
+
+// Native goal operations must preserve the saved thread when resuming fails.
+func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string, allowFresh bool) *interactiveState {
 	// /stop removes the state from the map immediately but tears the process
 	// down in the background. Wait that teardown out *before* taking the lock:
 	// spawning now would start a second process on the same agent session ID
@@ -5165,7 +5173,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// cc-connect project that happens to share a Session row), the agent
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
-	if startSessionID != "" {
+	if startSessionID != "" && allowFresh {
 		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID, session.GetAgentCwd()) {
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
@@ -5178,7 +5186,19 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// (close reported a kill failure, timed out, or we gave up waiting for it).
 	// Starting fresh loses this conversation's history, but resuming would put
 	// two live agents on one transcript — both replying, both calling tools.
-	if startSessionID != "" && (!closeSettled || e.consumeUnsafeResume(sessionKey, startSessionID)) {
+	unsafe := !closeSettled
+	if !unsafe && startSessionID != "" {
+		if allowFresh {
+			unsafe = e.consumeUnsafeResume(sessionKey, startSessionID)
+		} else {
+			unsafe = e.hasUnsafeResume(sessionKey, startSessionID)
+		}
+	}
+	if startSessionID != "" && unsafe {
+		if !allowFresh {
+			e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
+			return &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, busySession: session}
+		}
 		slog.Warn("previous agent process not confirmed dead, starting a fresh session instead of resuming",
 			"session_key", sessionKey, "abandoned_session_id", startSessionID)
 		session.SetAgentSessionID("", agent.Name())
@@ -5198,7 +5218,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" {
+		if startSessionID != "" && allowFresh {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -5489,6 +5509,7 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 	if state.stopped ||
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
+		activeSessionGoal(state.agentSession) ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
@@ -5526,6 +5547,7 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 	if state.agentSessionIdleToken != token ||
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
+		activeSessionGoal(state.agentSession) ||
 		state.stopped ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
@@ -5742,6 +5764,19 @@ func (e *Engine) consumeUnsafeResume(sessionKey, agentSessionID string) bool {
 		delete(e.unsafeResume, sessionKey)
 	}
 	return true
+}
+
+// hasUnsafeResume reports whether agentSessionID for sessionKey is marked
+// unsafe to resume without clearing the mark. Callers that refuse to clear
+// the saved ID on fallback must leave the mark intact for the next resume.
+func (e *Engine) hasUnsafeResume(sessionKey, agentSessionID string) bool {
+	if sessionKey == "" || agentSessionID == "" {
+		return false
+	}
+	e.closingMu.Lock()
+	defer e.closingMu.Unlock()
+	_, ok := e.unsafeResume[sessionKey][agentSessionID]
+	return ok
 }
 
 func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSession, ids *harnessIDs, platform Platform, replyCtx any) {
@@ -6191,6 +6226,10 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			default:
 			}
 
+			if event.Type == EventGoal {
+				e.relayGoalEvent(state, session, sessions, event)
+				continue
+			}
 			// Mark workspace active on first event.
 			if !turnActive {
 				turnActive = true
@@ -6735,6 +6774,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = true
 			state.mu.Unlock()
 			return
+		}
+
+		if event.Type == EventGoal {
+			e.relayGoalEvent(state, session, sessions, event)
+			continue
 		}
 
 		// Reset idle timer after receiving an event
@@ -8584,6 +8628,7 @@ var builtinCommands = []struct {
 	{[]string{"timer", "at", "remind"}, "timer"},
 	{[]string{"heartbeat", "hb"}, "heartbeat"},
 	{[]string{"compress", "compact"}, "compress"},
+	{[]string{"goal"}, "goal"},
 	{[]string{"stop"}, "stop"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
@@ -8843,6 +8888,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	}
 
 	switch cmdID {
+	case "goal":
+		go e.cmdGoal(p, msg, args)
 	case "new":
 		e.cmdNew(p, msg, args)
 	case "list":
@@ -11866,6 +11913,7 @@ func helpCardGroups() []helpCardGroup {
 				{command: "/alias", action: "nav:/alias"},
 				{command: "/skills", action: "nav:/skills"},
 				{command: "/compress", action: "cmd:/compress"},
+				{command: "/goal", action: "cmd:/goal"},
 				{command: "/stop", action: "act:/stop"},
 				{command: "/ps", action: "cmd:/ps"},
 			},
@@ -12791,9 +12839,20 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		state.turnCancelled = true
 		state.mu.Unlock()
 
-		if cancelErr := canceller.CancelTurn(); cancelErr != nil {
+		cancelErr := canceller.CancelTurn()
+		state.mu.Lock()
+		goalStore, goalSession := state.goalSessionStore, state.busySession
+		state.mu.Unlock()
+		if goalStore != nil && goalSession != nil {
+			goalSession.SetResumeGoal(false)
+			goalStore.Save()
+		}
+		if cancelErr != nil {
 			slog.Warn("agent session CancelTurn failed, falling back to Close",
 				"session_key", sessionKey, "error", cancelErr)
+			if goalStore != nil && goalSession != nil {
+				e.send(closePlatform, closeReplyCtx, e.i18n.Tf(MsgGoalError, cancelErr))
+			}
 			// Re-acquire the lock that normalCleanup releases.
 			e.interactiveMu.Lock()
 			goto normalCleanup
