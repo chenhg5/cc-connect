@@ -4950,12 +4950,19 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 	// Uuid, so a transient retry (or a caller re-send that reuses the same
 	// logical send) does not post a duplicate when an earlier attempt already
 	// delivered despite returning code=2200 "internal error".
-	replyUUID := uuid.NewString()
+	_, err := p.replyMessageID(ctx, rc, msgType, content, uuid.NewString())
+	return err
+}
+
+// replyMessageID is replyMessage that also returns the new message's id; a
+// non-empty idempotencyKey is Feishu's deduplication key for the send.
+func (p *Platform) replyMessageID(ctx context.Context, rc replyContext, msgType, content, idempotencyKey string) (string, error) {
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
-		Body(p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, replyUUID)).
+		Body(p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, idempotencyKey)).
 		Build()
-	return p.withTransientRetry(ctx, "reply", func() error {
+	var messageID string
+	err := p.withTransientRetry(ctx, "reply", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "reply", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 			resp, err := client.Im.Message.Reply(ctx, req, options...)
 			if err != nil {
@@ -4970,9 +4977,13 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 				}
 				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
 			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				messageID = *resp.Data.MessageId
+			}
 			return nil
 		})
 	})
+	return messageID, err
 }
 
 // createMessageReceiveIDType maps the reply context's receive ID type onto the
@@ -4990,15 +5001,30 @@ func createMessageReceiveIDType(receiveIDType string) string {
 }
 
 func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msgType, content, op string) error {
+	_, err := p.createMessageIDWithReceiveID(ctx, chatID, receiveIDType, msgType, content, op, "")
+	return err
+}
+
+// createMessageID is createMessage that also returns the new message's id;
+// a non-empty uuid is Feishu's deduplication key for the send.
+func (p *Platform) createMessageID(ctx context.Context, chatID, msgType, content, op, uuid string) (string, error) {
+	return p.createMessageIDWithReceiveID(ctx, chatID, "", msgType, content, op, uuid)
+}
+
+func (p *Platform) createMessageIDWithReceiveID(ctx context.Context, chatID, receiveIDType, msgType, content, op, uuid string) (string, error) {
+	body := larkim.NewCreateMessageReqBodyBuilder().
+		ReceiveId(chatID).
+		MsgType(msgType).
+		Content(content)
+	if uuid != "" {
+		body.Uuid(uuid)
+	}
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
-		Body(larkim.NewCreateMessageReqBodyBuilder().
-			ReceiveId(chatID).
-			MsgType(msgType).
-			Content(content).
-			Build()).
+		Body(body.Build()).
 		Build()
-	return p.withTransientRetry(ctx, op, func() error {
+	var messageID string
+	err := p.withTransientRetry(ctx, op, func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 			resp, err := client.Im.Message.Create(ctx, req, options...)
 			if err != nil {
@@ -5007,9 +5033,13 @@ func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msg
 			if !resp.Success() {
 				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
 			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				messageID = *resp.Data.MessageId
+			}
 			return nil
 		})
 	})
+	return messageID, err
 }
 
 func (p *Platform) withFreshTenantAccessTokenRetry(ctx context.Context, operation string, fn feishuRequestFunc) error {
