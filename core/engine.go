@@ -1261,9 +1261,12 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
+	// Final mode's display invariants live here, so a DisplayCfg built
+	// anywhere (not only by config.EffectiveDisplay) honours them.
 	if cfg.Mode == displayModeFinal {
 		cfg.ThinkingMessages = false
 		cfg.ToolMessages = false
+		cfg.HideAgentFooter = true
 	}
 	e.display = cfg
 }
@@ -6267,7 +6270,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		session.SetAgentSessionID("", agent.Name())
 		sessions.Save()
 		startSessionID = ""
-		e.notice(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
+		e.warnNotice(p, replyCtx, sessionKey, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
 	sessionCtx := e.ctx
@@ -7630,7 +7633,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					if state.backgroundState() {
 						notice = fmt.Sprintf("#%d · %s", state.laneIDSnapshot(), notice)
 					}
-					e.notice(p, replyCtx, notice)
+					e.warnNotice(p, replyCtx, sessionKey, notice)
 				}
 
 			case EventError:
@@ -7862,10 +7865,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardAnswerText strings.Builder // accumulated answer text
 
 	// Final output mode draws nothing while the turn runs: no streaming card,
-	// preview or progress card. finalSegmentStart marks where the text after
-	// the last tool call or thinking block begins.
+	// preview or progress card. finalSegmentStarts records where in
+	// textParts each tool call or thinking block started a new segment.
 	finalMode := e.finalOutput()
-	finalSegmentStart := 0
+	var finalSegmentStarts []int
 	if scp, ok := state.platform.(StreamingCardPlatform); ok && !state.backgroundState() && !finalMode {
 		if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
 			slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
@@ -8206,7 +8209,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentBoundary = 0
 			lastNarration = ""
-			finalSegmentStart = 0
+			finalSegmentStarts = nil
 			silentHold = false
 			commentaryFlushActive = false
 			commentaryTextSurfaced = false
@@ -8221,7 +8224,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				break
 			}
 			if finalMode {
-				finalSegmentStart = len(textParts)
+				finalSegmentStarts = append(finalSegmentStarts, len(textParts))
 				silentHold = false
 				break
 			}
@@ -8314,7 +8317,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case EventToolUse:
 			toolCount++
 			if finalMode {
-				finalSegmentStart = len(textParts)
+				finalSegmentStarts = append(finalSegmentStarts, len(textParts))
 				silentHold = false
 				break
 			}
@@ -9003,7 +9006,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
 			if finalMode {
-				fullResponse = finalTurnText(fullResponse, textParts, finalSegmentStart)
+				fullResponse = finalTurnText(fullResponse, textParts, finalSegmentStarts)
 			} else if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
@@ -9755,7 +9758,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				sp, cp = newTurnPreview(queued.platform, queued.replyCtx, queuedRenderer)
 				sp.setSuppressed(&state.background)
 				cp.setSuppressed(&state.background)
-				finalSegmentStart = 0
+				finalSegmentStarts = nil
 
 				// Reset streaming card state for the next turn
 				streamCard = nil
