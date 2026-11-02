@@ -5591,6 +5591,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 	var textParts []string
 	var toolsUsed []string
+	// finalSegmentStarts records where in textParts each tool call or
+	// thinking block started a new segment: in final output mode the last
+	// segment with text is the answer, as on the foreground path (see
+	// unsolicitedReplyText).
+	var finalSegmentStarts []int
 
 	// flushPartial relays text already accumulated for an unsolicited turn
 	// that will not reach its EventResult through this reader (a new
@@ -5602,8 +5607,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 		if len(textParts) == 0 {
 			return
 		}
-		partial := strings.Join(textParts, "")
+		partial := e.unsolicitedReplyText("", textParts, finalSegmentStarts)
 		textParts = nil
+		finalSegmentStarts = nil
 		if strings.TrimSpace(partial) == "" {
 			return
 		}
@@ -5700,11 +5706,17 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 			switch event.Type {
 			case EventText:
-				if event.Content != "" {
-					textParts = append(textParts, event.Content)
+				if content := e.agentText(event.Content); content != "" {
+					textParts = append(textParts, content)
+				}
+
+			case EventThinking:
+				if !isEllipsisOnly(event.Content) {
+					finalSegmentStarts = append(finalSegmentStarts, len(textParts))
 				}
 
 			case EventToolUse:
+				finalSegmentStarts = append(finalSegmentStarts, len(textParts))
 				// Record tool name so we can log or surface context if the
 				// channel closes before a clean EventResult. Output is
 				// delivered via EventResult; we intentionally do not relay
@@ -5726,29 +5738,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 			case EventResult:
 				// Prefer the full accumulated text over event.Content, which only
-				// contains the last assistant segment. Unlike the foreground reader
-				// this path never streams mid-turn text, so preferring textParts
-				// cannot double-deliver. Without this, text the agent wrote earlier
-				// in the turn is silently dropped on unsolicited turns whenever the
-				// turn ends with any final text (e.g. a NO_REPLY marker), because
-				// event.Content is just that last segment.
-				//
-				// Drop segments that are exactly the bare NO_REPLY marker before
-				// joining: a marker-only final segment would otherwise fuse with
-				// the preceding text (Join adds no separator) and defeat
-				// silentReplyTrailingRe's boundary match, relaying the literal
-				// marker to the platform.
-				deliverParts := make([]string, 0, len(textParts))
-				for _, part := range textParts {
-					if isSilentReply(part) {
-						continue
-					}
-					deliverParts = append(deliverParts, part)
-				}
-				fullResponse := event.Content
-				if len(deliverParts) > 0 {
-					fullResponse = strings.Join(deliverParts, "")
-				}
+				// contains the last assistant segment (in final mode: only the
+				// answer); see unsolicitedReplyText.
+				fullResponse := e.unsolicitedReplyText(event.Content, textParts, finalSegmentStarts)
 
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
@@ -5780,6 +5772,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 				// Reset for potential subsequent unsolicited turn.
 				textParts = nil
+				finalSegmentStarts = nil
 				toolsUsed = nil
 				turnActive = false
 				if workspaceDir != "" && e.workspacePool != nil {
@@ -6537,10 +6530,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventText:
-			content := event.Content
-			if e.display.HideAgentFooter {
-				content = stripAgentFooterLines(content)
-			}
+			content := e.agentText(event.Content)
 			if pendingSilentSegment != "" {
 				// A following text chunk proves the marker was part of
 				// ordinary content, so restore it before rendering.
@@ -6849,19 +6839,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = false
 			state.mu.Unlock()
 
-			fullResponse := event.Content
-			if e.display.HideAgentFooter {
-				fullResponse = stripAgentFooterLines(fullResponse)
-			}
+			fullResponse := e.agentText(event.Content)
 			// Rich cards stream every text segment into one body. Some agents put
 			// only the final segment in EventResult after a tool call; finalizing
 			// from that result would erase text already visible in the card and
 			// store an incomplete assistant turn in history.
 			if hasRichCard && partialText != "" {
-				streamedText := partialText
-				if e.display.HideAgentFooter {
-					streamedText = stripAgentFooterLines(streamedText)
-				}
+				streamedText := e.agentText(partialText)
 				if !isSilentReply(fullResponse) && len(streamedText) > len(fullResponse) &&
 					strings.HasSuffix(strings.TrimSpace(streamedText), strings.TrimSpace(fullResponse)) {
 					fullResponse = streamedText
@@ -6871,7 +6855,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
 			if finalMode {
-				fullResponse = finalTurnText(fullResponse, textParts, finalSegmentStarts)
+				fullResponse = e.finalAnswer(fullResponse, textParts, finalSegmentStarts)
 			} else if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {

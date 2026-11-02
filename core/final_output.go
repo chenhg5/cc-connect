@@ -75,3 +75,92 @@ func finalTurnText(resultContent string, textParts []string, segmentStarts []int
 	}
 	return ""
 }
+
+// agentText applies the display's filters to text the agent emitted -- an
+// EventText chunk or a result body: with hide_agent_footer (forced on by
+// final mode) its model/token status footer lines go. The foreground turn
+// and the background reader both run agent text through it before
+// buffering it, picking the answer or judging NO_REPLY, so a footer can
+// neither leak on one path nor turn a silent NO_REPLY turn into a message.
+func (e *Engine) agentText(text string) string {
+	if e.display.HideAgentFooter {
+		return stripAgentFooterLines(text)
+	}
+	return text
+}
+
+// finalAnswer is a final-mode turn's answer, foreground or background:
+// finalTurnText over the filtered result body and text, filtered once more
+// because a footer can arrive split across text chunks.
+func (e *Engine) finalAnswer(resultContent string, textParts []string, segmentStarts []int) string {
+	return e.agentText(finalTurnText(e.agentText(resultContent), textParts, segmentStarts))
+}
+
+// unsolicitedReplyText is the text a background turn delivers (before
+// NO_REPLY handling). The result and partial-flush paths of the background
+// reader share it so they cannot drift apart.
+//
+// In final mode it is the final-mode answer. Otherwise it is the full
+// accumulated text, else the result body: event.Content only holds the last
+// assistant segment, and unlike the foreground reader this path never
+// streams mid-turn text, so preferring textParts cannot double-deliver.
+// Parts that are exactly the bare NO_REPLY marker are dropped before
+// joining: a marker-only final part would otherwise fuse with the text
+// before it (Join adds no separator) and defeat silentReplyTrailingRe's
+// boundary match, relaying the literal marker to the platform.
+func (e *Engine) unsolicitedReplyText(resultContent string, textParts []string, segmentStarts []int) string {
+	if e.finalOutput() {
+		parts, starts := dropSilentParts(textParts, segmentStarts, true)
+		return e.finalAnswer(resultContent, parts, starts)
+	}
+	parts, _ := dropSilentParts(textParts, nil, false)
+	if len(parts) > 0 {
+		return e.agentText(strings.Join(parts, ""))
+	}
+	return e.agentText(resultContent)
+}
+
+// dropSilentParts removes the parts of textParts that are exactly the bare
+// NO_REPLY marker and shifts segmentStarts (indexes into textParts at which
+// a tool call or thinking block started a new segment) to match. With
+// keepSoleMarker, a marker that is the only text of its segment is kept: in
+// final mode such a segment is the answer, and dropping the marker would
+// make the narration before the last tool call the answer instead of a
+// silent reply.
+func dropSilentParts(textParts []string, segmentStarts []int, keepSoleMarker bool) ([]string, []int) {
+	soleText := func(i int) bool {
+		start, end := 0, len(textParts)
+		for _, s := range segmentStarts {
+			if s <= i && s > start {
+				start = s
+			}
+			if s > i && s < end {
+				end = s
+			}
+		}
+		for j := start; j < end; j++ {
+			if j != i && !isSilentReply(textParts[j]) && strings.TrimSpace(textParts[j]) != "" {
+				return false
+			}
+		}
+		return true
+	}
+	parts := make([]string, 0, len(textParts))
+	newIndex := make([]int, len(textParts)+1)
+	for i, part := range textParts {
+		newIndex[i] = len(parts)
+		if isSilentReply(part) && (!keepSoleMarker || !soleText(i)) {
+			continue
+		}
+		parts = append(parts, part)
+	}
+	newIndex[len(textParts)] = len(parts)
+	starts := make([]int, 0, len(segmentStarts))
+	for _, s := range segmentStarts {
+		if s >= 0 && s <= len(textParts) {
+			s = newIndex[s]
+		}
+		starts = append(starts, s)
+	}
+	return parts, starts
+}
