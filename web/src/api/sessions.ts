@@ -20,6 +20,8 @@ export interface Session {
   last_message: LastMessage | null;
   user_name?: string;
   chat_name?: string;
+  chat_type?: 'group' | 'direct' | '';
+  chat_scope?: 'group' | 'user' | '';
 }
 
 export interface SessionDetail extends Session {

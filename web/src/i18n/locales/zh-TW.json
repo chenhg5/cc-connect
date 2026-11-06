@@ -100,7 +100,9 @@
     "bridgeConnected": "已連線",
     "bridgeConnecting": "連線中...",
     "bridgeDisconnected": "未連線",
-    "bridgeNotAvailable": "Bridge 未啟用。請在 config.toml 中啟用 [bridge] 以支援網頁聊天。"
+    "bridgeNotAvailable": "Bridge 未啟用。請在 config.toml 中啟用 [bridge] 以支援網頁聊天。",
+    "group": "群聊",
+    "direct": "私聊"
   },
   "providers": {
     "title": "模型供應商",

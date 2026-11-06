@@ -100,7 +100,9 @@
     "bridgeConnected": "接続済み",
     "bridgeConnecting": "接続中...",
     "bridgeDisconnected": "未接続",
-    "bridgeNotAvailable": "ブリッジが利用できません。config.toml で [bridge] を有効にしてください。"
+    "bridgeNotAvailable": "ブリッジが利用できません。config.toml で [bridge] を有効にしてください。",
+    "group": "グループ",
+    "direct": "ダイレクト"
   },
   "providers": {
     "title": "プロバイダー",

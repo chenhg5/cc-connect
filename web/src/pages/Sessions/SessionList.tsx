@@ -1,10 +1,11 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { MessageSquare, Circle, Filter, User, Bot } from 'lucide-react';
+import { MessageSquare, Circle, Filter, User, Users, Bot } from 'lucide-react';
 import { Badge, EmptyState } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
+import { sessionTitle } from '@/lib/session';
 import { cn } from '@/lib/utils';
 
 interface FlatSession extends Session {
@@ -108,7 +109,7 @@ export default function SessionList() {
                   <div className="flex items-center gap-1.5 min-w-0">
                     <MessageSquare size={14} className={s.live ? 'text-accent shrink-0' : 'text-gray-400 shrink-0'} />
                     <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                      {s.name || s.user_name || s.id.slice(0, 8)}
+                      {sessionTitle(s)}
                     </span>
                     {s.live && <Circle size={5} className="fill-emerald-500 text-emerald-500 shrink-0" />}
                   </div>
@@ -136,6 +137,16 @@ export default function SessionList() {
                 {/* Bottom: badges + count */}
                 <div className="flex items-center gap-1.5 flex-wrap">
                   <Badge>{s._project}</Badge>
+                  {s.chat_type === 'group' && (
+                    <Badge variant="success" className="gap-1">
+                      <Users size={10} /> {t('sessions.group')}
+                    </Badge>
+                  )}
+                  {s.chat_type === 'direct' && (
+                    <Badge className="gap-1">
+                      <User size={10} /> {t('sessions.direct')}
+                    </Badge>
+                  )}
                   {s.platform && <Badge variant="info">{s.platform}</Badge>}
                   <span className="text-[10px] text-gray-400 ml-auto">{s.history_count} msgs</span>
                 </div>

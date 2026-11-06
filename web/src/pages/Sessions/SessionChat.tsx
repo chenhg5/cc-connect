@@ -2,11 +2,12 @@ import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link } from 'react-router-dom';
 import {
-  ArrowLeft, Send, User, Bot, RotateCw, Circle, WifiOff,
+  ArrowLeft, Send, User, Users, Bot, RotateCw, Circle, WifiOff,
   Copy, Check, FileText, Image as ImageIcon, Loader2,
 } from 'lucide-react';
 import { Badge, Button } from '@/components/ui';
 import { getSession, type SessionDetail } from '@/api/sessions';
+import { sessionTitle } from '@/lib/session';
 import { useBridgeSocket, fetchBridgeConfig, type BridgeConfig, type BridgeIncoming, type BridgeStatus } from '@/hooks/useBridgeSocket';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -452,11 +453,23 @@ export default function SessionChat() {
           </Link>
           <div>
             <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{session?.name || id}</h2>
+              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">
+                {session ? sessionTitle(session) : id}
+              </h2>
               <StatusBadge status={bridgeStatus} />
             </div>
             <div className="flex items-center gap-2 mt-0.5">
               <Badge>{project}</Badge>
+              {session?.chat_type === 'group' && (
+                <Badge variant="success" className="gap-1">
+                  <Users size={10} /> {t('sessions.group')}
+                </Badge>
+              )}
+              {session?.chat_type === 'direct' && (
+                <Badge className="gap-1">
+                  <User size={10} /> {t('sessions.direct')}
+                </Badge>
+              )}
               {session?.platform && <Badge variant="info">{session.platform}</Badge>}
               <span className="text-xs text-gray-500">{session?.session_key}</span>
             </div>

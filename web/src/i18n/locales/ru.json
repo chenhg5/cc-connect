@@ -100,7 +100,9 @@
     "bridgeConnected": "подключено",
     "bridgeConnecting": "подключение…",
     "bridgeDisconnected": "отключено",
-    "bridgeNotAvailable": "Мост недоступен. Включите [bridge] в config.toml, чтобы общаться из веба."
+    "bridgeNotAvailable": "Мост недоступен. Включите [bridge] в config.toml, чтобы общаться из веба.",
+    "group": "Группа",
+    "direct": "Личный"
   },
   "providers": {
     "title": "Провайдеры",

@@ -2,12 +2,13 @@ import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link } from 'react-router-dom';
 import {
-  ArrowLeft, Send, User, Bot, Circle, WifiOff,
+  ArrowLeft, Send, User, Users, Bot, Circle, WifiOff,
   Copy, Check, FileText, Image as ImageIcon, Loader2,
   Slash, ChevronDown,
 } from 'lucide-react';
 import { Badge, Button } from '@/components/ui';
 import { listSessions, getSession, type Session, type SessionDetail } from '@/api/sessions';
+import { sessionTitle } from '@/lib/session';
 import {
   useBridgeSocket, fetchBridgeConfig,
   type BridgeConfig, type BridgeIncoming, type BridgeStatus,
@@ -590,8 +591,18 @@ export default function ChatView() {
               className="flex items-center gap-1 text-xs text-gray-500 hover:text-accent transition-colors mt-0.5"
             >
               <span>{userPickedSession && currentSession
-                ? (currentSession.name || currentSession.id.slice(0, 8))
+                ? sessionTitle(currentSession)
                 : t('chat.defaultSession')}</span>
+              {userPickedSession && currentSession?.chat_type === 'group' && (
+                <Badge variant="success" className="text-[9px] px-1 py-0 gap-1">
+                  <Users size={9} /> {t('sessions.group')}
+                </Badge>
+              )}
+              {userPickedSession && currentSession?.chat_type === 'direct' && (
+                <Badge className="text-[9px] px-1 py-0 gap-1">
+                  <User size={9} /> {t('sessions.direct')}
+                </Badge>
+              )}
               <ChevronDown size={12} />
             </button>
           </div>

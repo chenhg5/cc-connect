@@ -1,9 +1,10 @@
 import { useTranslation } from 'react-i18next';
 import {
-  X, MessageSquare, Circle, User, Bot, Plus,
+  X, MessageSquare, Circle, User, Users, Bot, Plus,
 } from 'lucide-react';
 import { Badge } from '@/components/ui';
 import type { Session } from '@/api/sessions';
+import { sessionTitle } from '@/lib/session';
 import { cn } from '@/lib/utils';
 
 function timeAgo(iso: string): string {
@@ -95,7 +96,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                         className={cn(s.live ? 'text-accent' : 'text-gray-400', 'shrink-0')}
                       />
                       <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                        {s.name || s.user_name || s.id.slice(0, 8)}
+                        {sessionTitle(s)}
                       </span>
                       {s.live && <Circle size={4} className="fill-emerald-500 text-emerald-500 shrink-0" />}
                     </div>
@@ -116,6 +117,16 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                   )}
 
                   <div className="flex items-center gap-1.5 pl-5">
+                    {s.chat_type === 'group' && (
+                      <Badge variant="success" className="text-[9px] px-1 py-0 gap-1">
+                        <Users size={9} /> {t('sessions.group')}
+                      </Badge>
+                    )}
+                    {s.chat_type === 'direct' && (
+                      <Badge className="text-[9px] px-1 py-0 gap-1">
+                        <User size={9} /> {t('sessions.direct')}
+                      </Badge>
+                    )}
                     {s.platform && <Badge variant="info" className="text-[9px] px-1 py-0">{s.platform}</Badge>}
                     <span className="text-[10px] text-gray-400 ml-auto">{s.history_count} msgs</span>
                   </div>
