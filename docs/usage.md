@@ -1469,6 +1469,16 @@ cc-connect daemon uninstall
 
 The managed log (`daemon logs`, or any run with `CC_LOG_FILE` set or with stderr not attached to a terminal) is structural by design: each line keeps the time, level, source `function:line`, a fixed `startup_cause` classification, a per-process hashed `request_id` and numeric counters, while message text and every other field are written as `[redacted]`. To see the full error text, run `cc-connect` in the foreground in a terminal.
 
+### Process DNS override
+
+If the daemon inherits a broken system resolver, set `CC_CONNECT_DNS_SERVER` to a numeric DNS server address and port before starting cc-connect. This changes DNS resolution only inside the cc-connect process; it does not change host DNS, proxy, or routing settings. Unset preserves the default resolver.
+
+```bash
+CC_CONNECT_DNS_SERVER=1.1.1.1:53 cc-connect --config ~/.cc-connect/config.toml
+```
+
+For a daemon installation, export the variable in the shell that runs `cc-connect daemon install` so it is captured in the service environment. It is retained with `--no-capture-secrets`. An invalid or non-numeric address or port fails at startup.
+
 ---
 
 ## Multi-Workspace Mode

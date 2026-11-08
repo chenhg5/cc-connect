@@ -1263,6 +1263,16 @@ cc-connect daemon uninstall
 
 托管日志（`daemon logs`，以及设置了 `CC_LOG_FILE` 或 stderr 不是终端的运行）按设计只保留结构信息：每行保留时间、级别、源码 `函数:行号`、固定取值的 `startup_cause` 分类、按进程哈希的 `request_id` 和数值计数，消息正文和其余字段一律写为 `[redacted]`。需要查看完整错误信息时，请在终端前台运行 `cc-connect`。
 
+### 进程级 DNS 覆盖
+
+如果守护进程继承的系统 DNS 不可用，可在启动 cc-connect 前设置 `CC_CONNECT_DNS_SERVER`，值为 DNS 服务器的数字 IP 地址和端口。此设置只改变 cc-connect 进程内的域名解析，不修改系统 DNS、代理或路由配置；未设置时沿用系统默认解析器。
+
+```bash
+CC_CONNECT_DNS_SERVER=1.1.1.1:53 cc-connect --config ~/.cc-connect/config.toml
+```
+
+安装守护进程时，应在运行 `cc-connect daemon install` 的 shell 中导出此变量，使其写入服务环境；使用 `--no-capture-secrets` 时仍会保留。地址、端口无效或主机名不是数字 IP 时，进程会在启动阶段报错。
+
 ---
 
 ## 多工作区模式
