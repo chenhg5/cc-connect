@@ -1336,7 +1336,8 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// assistant messages after the compaction step. Treating these as
 	// Done=true would make the engine's processInteractiveEvents return
 	// early and drop the rest of the turn (issue #481).
-	isCompaction := isCompactionResult(raw)
+	status := sdkResultStatus(raw)
+	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	} else {
@@ -1428,20 +1429,26 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		Content:                  content,
 		SessionID:                cs.CurrentSessionID(),
 		Done:                     !isCompaction,
+		ResultStatus:             status,
 		InputTokens:              inputTokens,
 		OutputTokens:             outputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     cacheReadTokens,
 	}
+	if status == core.ResultStatusError {
+		evt.Type = core.EventError
+		evt.Error = sdkResultError(raw)
+	}
 	if !isCompaction {
 		// Claude Code sets the typed api_error kind "usage_limit_reached" on
 		// the turn's result when the account's usage limit refused the request
 		// (checked against CLI 2.1.308); api_error_status is the HTTP status.
-		// Result text and a bare HTTP 429 are deliberately not enough.
+		// Result text and a bare HTTP 429 are deliberately not enough. This
+		// more specific classification overrides the generic SDK failure.
 		isError, _ := raw["is_error"].(bool)
 		code, _ := raw["api_error"].(string)
-		status, hasStatus := raw["api_error_status"].(float64)
-		if isError && code == "usage_limit_reached" && (!hasStatus || status == 429 || status == 402) {
+		httpStatus, hasStatus := raw["api_error_status"].(float64)
+		if isError && code == "usage_limit_reached" && (!hasStatus || httpStatus == 429 || httpStatus == 402) {
 			evt.Type = core.EventError
 			evt.Content = ""
 			evt.Error = fmt.Errorf("quota exhausted")
