@@ -1438,6 +1438,8 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	if status == core.ResultStatusError {
 		evt.Type = core.EventError
 		evt.Error = sdkResultError(raw)
+		// Keep provider payloads out of user-visible terminal replies.
+		evt.Content = evt.Error.Error()
 	}
 	if !isCompaction {
 		// Claude Code sets the typed api_error kind "usage_limit_reached" on
