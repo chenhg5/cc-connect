@@ -28,6 +28,7 @@ var agyKillGrace = 2 * time.Second
 type antigravitySession struct {
 	cmd              string
 	extraArgs        []string // extra args from cmd, prepended before agy args
+	sessionArgs      []string // per-session flags (e.g. --settings), after extraArgs
 	workDir          string
 	model            string
 	effort           string
@@ -258,7 +259,7 @@ func (as *antigravitySession) supportedModelAndEffort() (model, effort string) {
 func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool, mode, agyConfigDir, model, effort, fullPrompt string) []string {
 	// Prepend extra args from cmd so wrappers like "timeout 3600 agy" work.
 	// Keep "-p <prompt>" at the very end because agy consumes the immediate next arg.
-	args := append([]string{}, as.extraArgs...)
+	args := append(append([]string{}, as.extraArgs...), as.sessionArgs...)
 	if agyConfigDir != "" {
 		// Antigravity currently names this compatibility flag --gemini_dir.
 		args = append(args, "--gemini_dir="+agyConfigDir, "--print-timeout=24h")

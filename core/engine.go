@@ -424,6 +424,7 @@ type Engine struct {
 	providerRefsSaveFunc    func(refs []string) error
 	listGlobalProvidersFunc func(agentType string) ([]ProviderConfig, error)
 	modelSaveFunc           func(model string) error
+	reasoningSaveFunc       func(effort string) error
 
 	ttsSaveFunc func(mode string) error
 
@@ -1486,6 +1487,8 @@ func (e *Engine) SetProviderRefsSaveFunc(fn func(refs []string) error) {
 func (e *Engine) SetListGlobalProvidersFunc(fn func(agentType string) ([]ProviderConfig, error)) {
 	e.listGlobalProvidersFunc = fn
 }
+
+func (e *Engine) SetReasoningSaveFunc(fn func(string) error) { e.reasoningSaveFunc = fn }
 
 func (e *Engine) SetModelSaveFunc(fn func(model string) error) {
 	e.modelSaveFunc = fn
@@ -15304,6 +15307,13 @@ func (e *Engine) SetRuntimeModelAndEffort(model *string, effort *string) (string
 // When persistConfig is true, config-backed model/provider changes are saved so
 // reloads keep the new default. Workspace-scoped runtime switches pass false.
 func (e *Engine) switchModelOnAgent(agent Agent, target string, persistConfig bool) (string, error) {
+	if validator, ok := agent.(ModelValidator); ok {
+		ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+		defer cancel()
+		if err := validator.ValidateModel(ctx, target); err != nil {
+			return "", err
+		}
+	}
 	if e.isPrimaryAgent(agent) {
 		e.modelMu.Lock()
 		defer e.modelMu.Unlock()
@@ -15405,8 +15415,8 @@ func (e *Engine) sessionReasoningSnapshot(agent Agent, sessions *SessionManager,
 	return efforts, current, ok
 }
 
-// resolveReasoningTarget maps rawTarget (a name or a 1-based index) to one of
-// efforts; ok is false when it matches none.
+// resolveReasoningTarget maps rawTarget (a name, a 1-based index, or
+// off/default/clear) to an effort; ok is false when it matches none.
 func resolveReasoningTarget(efforts []string, rawTarget string) (string, bool) {
 	target := strings.ToLower(strings.TrimSpace(rawTarget))
 	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
@@ -15416,6 +15426,10 @@ func resolveReasoningTarget(efforts []string, rawTarget string) (string, bool) {
 		if effort == target {
 			return target, true
 		}
+	}
+	switch target {
+	case "off", "default", "clear":
+		return "", true
 	}
 	return "", false
 }
@@ -15431,7 +15445,7 @@ func (e *Engine) pinSessionReasoning(agent Agent, sessions *SessionManager, sess
 		return "", nil, false, false
 	}
 	target, ok := resolveReasoningTarget(efforts, rawTarget)
-	if !ok {
+	if !ok || target == "" {
 		return "", efforts, false, false
 	}
 	session := sessions.GetOrCreateActive(sessionKey)
@@ -15456,29 +15470,31 @@ func (e *Engine) reasoningSnapshot(agent Agent) ([]string, string, bool) {
 	return switcher.AvailableReasoningEfforts(), switcher.GetReasoningEffort(), true
 }
 
-func (e *Engine) switchReasoningOnAgent(agent Agent, rawTarget string) (string, []string, bool) {
+func (e *Engine) switchReasoningOnAgent(agent Agent, rawTarget string) (string, []string, bool, error) {
 	switcher, ok := agent.(ReasoningEffortSwitcher)
 	if !ok {
-		return "", nil, false
+		return "", nil, false, nil
 	}
 	if e.isPrimaryAgent(agent) {
 		e.modelMu.Lock()
 		defer e.modelMu.Unlock()
 	}
 	efforts := switcher.AvailableReasoningEfforts()
-	if len(efforts) == 0 {
-		return "", nil, false
-	}
 	target, valid := resolveReasoningTarget(efforts, rawTarget)
 	if !valid {
-		return "", efforts, false
+		return "", efforts, false, nil
+	}
+	if e.isPrimaryAgent(agent) && e.reasoningSaveFunc != nil {
+		if err := e.reasoningSaveFunc(target); err != nil {
+			return "", efforts, true, err
+		}
 	}
 	switcher.SetReasoningEffort(target)
 	if e.isPrimaryAgent(agent) {
 		e.runtimeConfigGen.Add(1)
 		e.markBusySessionsRestartAfterTurnLocked()
 	}
-	return target, efforts, true
+	return target, efforts, true, nil
 }
 
 func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
@@ -15554,7 +15570,11 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	target, efforts, ok := e.switchReasoningOnAgent(agent, args[0])
+	target, efforts, ok, saveErr := e.switchReasoningOnAgent(agent, args[0])
+	if saveErr != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, saveErr))
+		return
+	}
 	if !ok {
 		if len(efforts) == 0 {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
@@ -15565,12 +15585,11 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 	}
 
 	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
-
-	s := sessions.GetOrCreateActive(laneKey)
-	s.SetAgentSessionID("", "")
-	s.ClearHistory()
 	sessions.Save()
-
+	if target == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningDefault))
+		return
+	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningChanged, target))
 }
 
@@ -18660,11 +18679,12 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			e.pinSessionReasoning(agent, sessions, sessionKey, interactiveKey, args)
 			return
 		}
-		if _, _, ok := e.switchReasoningOnAgent(agent, args); ok {
+		if _, _, ok, err := e.switchReasoningOnAgent(agent, args); ok {
+			if err != nil {
+				slog.Error("failed to save reasoning effort", "error", err)
+				return
+			}
 			e.cleanupInteractiveState(interactiveKey)
-			s := sessions.GetOrCreateActive(sessionKey)
-			s.SetAgentSessionID("", "")
-			s.ClearHistory()
 			sessions.Save()
 			return
 		}

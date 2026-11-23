@@ -34,6 +34,8 @@ type Agent struct {
 	workDir        string
 	model          string
 	effort         string // passed as agy --effort
+	planner        string // Orchestrator planner model, passed via --settings
+	executor       string // Orchestrator executor model, passed via --settings
 	mode           string
 	stepProgress   bool     // opt-in: surface update_steps checklist progress as text
 	cmd            string   // CLI binary name, default "agy"
@@ -66,6 +68,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	model, _ := opts["model"].(string)
 	effort, _ := opts["reasoning_effort"].(string)
+	planner, _ := opts["orchestrator_planner"].(string)
+	executor, _ := opts["orchestrator_executor"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	stepProgress, _ := opts["step_progress"].(bool)
@@ -107,6 +111,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir:        workDir,
 		model:          model,
 		effort:         normalizeEffort(effort),
+		planner:        planner,
+		executor:       executor,
 		mode:           mode,
 		stepProgress:   stepProgress,
 		cmd:            cmd,
@@ -223,6 +229,9 @@ func (a *Agent) SetModel(model string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.model = model
+	if !supportsEffort(model) {
+		a.effort = ""
+	}
 	slog.Info("antigravity: model changed", "model", model)
 }
 
@@ -287,6 +296,9 @@ func (a *Agent) GetReasoningEffort() string {
 // AvailableReasoningEfforts lists the values the installed agy accepts for
 // --effort. It is empty when agy has no --effort flag.
 func (a *Agent) AvailableReasoningEfforts() []string {
+	if !supportsEffort(a.GetModel()) {
+		return nil
+	}
 	return a.capabilities().supportedEfforts()
 }
 
@@ -347,6 +359,20 @@ func (a *Agent) storeModels(key string, models []core.ModelOption) {
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	if models := a.catalogModels(ctx); len(models) > 0 {
+		return models
+	}
+	return []core.ModelOption{
+		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
+		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
+		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
+		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
+	}
+}
+
+// catalogModels lists the models the provider, agy or the API actually
+// report, without the hardcoded fallback that only serves the model card.
+func (a *Agent) catalogModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
@@ -366,12 +392,37 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if len(stale) > 0 {
 		return stale
 	}
-	return []core.ModelOption{
-		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
-		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
-		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
-		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
+	return nil
+}
+
+// agyModelEffortSuffixes are the effort suffixes agy appends to model IDs
+// (e.g. "gemini-4-neon-high"); the effort itself is chosen with /reasoning.
+var agyModelEffortSuffixes = []string{"low", "medium", "high", "xhigh", "max"}
+
+// ValidateModel runs before the engine persists or applies a model change.
+func (a *Agent) ValidateModel(ctx context.Context, model string) error {
+	models := a.catalogModels(ctx)
+	if len(models) == 0 {
+		return fmt.Errorf("antigravity: cannot validate model: agy models returned no models")
 	}
+	for _, option := range models {
+		if strings.EqualFold(model, option.Name) || strings.EqualFold(model, option.Desc) {
+			return nil
+		}
+		for _, effort := range agyModelEffortSuffixes {
+			if strings.TrimSuffix(option.Name, "-"+effort) == model {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("antigravity: unknown model %q", model)
+}
+
+// supportsEffort reports whether a reasoning effort applies to model.
+// Orchestrator models pick the effort of their planner and executor.
+func supportsEffort(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return !strings.HasPrefix(model, "gemini-pro-orchestrator-") && !strings.HasPrefix(model, "orchestrator (")
 }
 
 // fetchModelsFromCLI asks agy for the models available to the signed-in
@@ -477,6 +528,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	standby := a.standby
 	model := a.model
 	effort := a.effort
+	planner, executor := a.planner, a.executor
 	mode := a.mode
 	stepProgress := a.stepProgress
 	cmd := a.cmd
@@ -490,16 +542,46 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
+	if !supportsEffort(model) {
+		effort = ""
+	}
+	settingsArgs, err := orchestratorSettingsArgs(planner, executor)
+	if err != nil {
+		return nil, err
+	}
 
+	// Probe with the base wrapper arguments, not flags for a specific session.
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
+		return newAgyACPSessionWithStandby(ctx, cmd, append(extraArgs, settingsArgs...), workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
 	}
 	as, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
 	if err != nil {
 		return nil, err
 	}
 	as.stepProgress = stepProgress
+	// Kept apart from extraArgs so the capability probe sees the base command.
+	as.sessionArgs = settingsArgs
 	return as, nil
+}
+
+// orchestratorSettingsArgs returns the --settings flag that selects the
+// Orchestrator planner and executor models, or nil when neither is set.
+func orchestratorSettingsArgs(planner, executor string) ([]string, error) {
+	if planner == "" && executor == "" {
+		return nil, nil
+	}
+	orchestrator := map[string]string{}
+	if planner != "" {
+		orchestrator["planner"] = planner
+	}
+	if executor != "" {
+		orchestrator["executor"] = executor
+	}
+	settings, err := json.Marshal(map[string]any{"orchestrator": orchestrator})
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--settings", string(settings)}, nil
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
