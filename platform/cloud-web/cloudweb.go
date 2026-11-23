@@ -25,6 +25,8 @@ type Platform struct {
 	attachmentDir         string
 	inlineAttachmentLimit int64
 	maxHandleFileBytes    int64
+	inputReceiptFile      string
+	inputReceipts         *inputReceipts
 
 	transportKind  string
 	allowFrom      string
@@ -157,6 +159,9 @@ func New(opts map[string]any) (core.Platform, error) {
 			setter.setAttachmentHandles(true)
 		}
 	}
+	if dataDir != "" {
+		p.inputReceiptFile = inputReceiptPath(dataDir, project, name)
+	}
 	return p, nil
 }
 
@@ -227,6 +232,13 @@ func (p *Platform) Start(handler core.MessageHandler) (retErr error) {
 		p.degradedReason = retErr.Error()
 		p.mu.Unlock()
 	}()
+	if p.inputReceiptFile != "" {
+		q, err := openInputReceipts(p.inputReceiptFile)
+		if err != nil {
+			return err
+		}
+		p.inputReceipts = q
+	}
 
 	if ws, ok := p.tp.(*wsTransport); ok {
 		ws.onConnected = p.notifyReady
@@ -235,7 +247,19 @@ func (p *Platform) Start(handler core.MessageHandler) (retErr error) {
 
 	if err := p.tp.Start(ctx, p.handleWire); err != nil {
 		cancel()
+		if p.inputReceipts != nil {
+			p.inputReceipts.db.Close()
+			p.inputReceipts = nil
+		}
 		return err
+	}
+	if p.hasCap("input_receipts_v1") && p.inputReceipts == nil {
+		cancel()
+		_ = p.tp.Stop()
+		return fmt.Errorf("cloud_web: input receipts require cc_data_dir")
+	}
+	if p.inputReceipts != nil {
+		go p.runInputReceipts(ctx)
 	}
 
 	// WebSocket connects asynchronously; readiness is signaled after register_ack.
@@ -247,6 +271,10 @@ func (p *Platform) Start(handler core.MessageHandler) (retErr error) {
 }
 
 func (p *Platform) notifyReady() {
+	if p.hasCap("input_receipts_v1") && p.inputReceipts == nil {
+		p.notifyUnavailable(fmt.Errorf("cloud_web: input receipts require cc_data_dir"))
+		return
+	}
 	p.mu.Lock()
 	p.degraded = false
 	p.degradedReason = ""
@@ -318,7 +346,12 @@ func (p *Platform) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
-	return p.tp.Stop()
+	err := p.tp.Stop()
+	if p.inputReceipts != nil {
+		<-p.inputReceipts.done
+		_ = p.inputReceipts.db.Close()
+	}
+	return err
 }
 
 func (p *Platform) caps() map[string]bool {

@@ -189,7 +189,7 @@ func buildRegisterPayload(name, project, transport string) wireRegister {
 func buildRegisterPayloadWithOptions(name, project, transport string, attachmentHandles bool) wireRegister {
 	metadata := map[string]any{
 		"protocol_version":  protocolVersion,
-		"input_injected_v1": true,
+		"input_receipts_v1": true,
 	}
 	if attachmentHandles {
 		metadata[capAttachmentHandles] = true
