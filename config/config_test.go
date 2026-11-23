@@ -3714,3 +3714,16 @@ exec = "git status"
 		t.Fatalf("commands = %+v", cfg.Commands)
 	}
 }
+
+func TestSaveAgentReasoningEffortCanBeCleared(t *testing.T) {
+	writeTestConfig(t, providerConfigTOML)
+	for _, effort := range []string{"high", ""} {
+		if err := SaveAgentReasoningEffort("demo", effort); err != nil {
+			t.Fatal(err)
+		}
+		cfg := readTestConfig(t)
+		if cfg.Projects[0].Agent.Options["reasoning_effort"] != effort {
+			t.Fatal("effort not persisted")
+		}
+	}
+}
