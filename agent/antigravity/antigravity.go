@@ -256,7 +256,9 @@ func (a *Agent) ValidateModel(ctx context.Context, model string) error {
 // Orchestrator models pick the effort of their planner and executor.
 func supportsEffort(model string) bool {
 	model = strings.ToLower(strings.TrimSpace(model))
-	return !strings.HasPrefix(model, "gemini-pro-orchestrator-") && !strings.HasPrefix(model, "orchestrator (")
+	return model != "gemini-pro-orchestrator" &&
+		!strings.HasPrefix(model, "gemini-pro-orchestrator-") &&
+		!strings.HasPrefix(model, "orchestrator (")
 }
 
 // fetchModelsFromCLI asks agy for the models available to the signed-in
