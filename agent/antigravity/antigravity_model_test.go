@@ -184,7 +184,11 @@ func TestOrchestratorSettingsAndStaleEffortReachTheSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { _ = session.Close() })
+	t.Cleanup(func() {
+		if err := session.Close(); err != nil {
+			t.Errorf("close test session: %v", err)
+		}
+	})
 	s := session.(*antigravitySession)
 	model, effort := s.supportedModelAndEffort()
 	args := s.buildAntigravityArgs("long-native-session", true, "yolo", "", model, effort, "continue")
