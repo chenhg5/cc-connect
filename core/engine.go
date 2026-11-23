@@ -3873,8 +3873,10 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 		if hasAttachments {
 			return false
 		}
+		reportQueuedInput(e.ctx, p, msg.ReplyCtx)
 		delivered, err = steerer.SteerUserInput(prompt)
 	} else if sender, ok := agentSession.(MidTurnInputSender); ok {
+		reportQueuedInput(e.ctx, p, msg.ReplyCtx)
 		err = sender.SendMidTurn(prompt, msg.MessageID, msg.Images, msg.Files)
 		delivered = err == nil
 	}
@@ -3944,6 +3946,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 	if msg.committedVoiceReceipt == nil && msg.committedInboundReceipt == nil && e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
+		reportDroppedInput(e.ctx, p, msg.ReplyCtx, "stale")
 		return true
 	}
 	reserved := len(state.committedVoiceSlots)
@@ -3959,12 +3962,14 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 	}
 	if len(state.pendingMessages)+reserved >= e.maxQueuedMessages {
 		depth := len(state.pendingMessages)
+		reportDroppedInput(e.ctx, p, msg.ReplyCtx, "rejected")
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
 		return true // handled: queue-full reply sent
 	}
 	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
 		return true // an already accepted delivery must not enter the queue twice
 	}
+	reportQueuedInput(e.ctx, p, msg.ReplyCtx)
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
 		messageID:               msg.MessageID,
 		platform:                p,
@@ -4908,7 +4913,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	sendDone := make(chan error, 1)
 	go func() {
 		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
-			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
+			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID, msg.ReplyCtx, true)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
@@ -8178,7 +8183,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				nextSend := make(chan error, 1)
 				go func() {
 					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
-						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID, queued.replyCtx, true)
 				}()
 				pendingSend = nextSend
 
@@ -8493,6 +8498,7 @@ func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, te
 			e.admissions.abandonInbound(q.committedInboundReceipt)
 		}
 		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
+		reportDroppedInput(e.ctx, q.platform, q.replyCtx, "failed")
 		e.send(q.platform, q.replyCtx, text)
 	}
 }
@@ -8643,7 +8649,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		session.AddHistory("user", queued.content)
 		go func() {
 			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
-				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID, queued.replyCtx, true)
 		}()
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
@@ -12886,9 +12892,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		} else if notifyQueued {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("session cancelled"))
 		} else {
-			state.mu.Lock()
-			state.pendingMessages = nil
-			state.mu.Unlock()
+			e.discardQueuedInputs(state, "cancelled")
 		}
 
 		// Mark eventsNeedResync so the next turn drains stale events from
@@ -12948,9 +12952,7 @@ normalCleanup:
 	} else if notifyQueued {
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 	} else {
-		state.mu.Lock()
-		state.pendingMessages = nil
-		state.mu.Unlock()
+		e.discardQueuedInputs(state, "cancelled")
 	}
 	e.closeAgentSessionAsync(sessionKey, agentSession, &state.harnessIDs, closePlatform, closeReplyCtx)
 
