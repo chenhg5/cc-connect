@@ -291,6 +291,8 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cmdName, args...)
 	cmd.Env = env
+	// Bound stdout draining even if a descendant survives the CLI and keeps the pipe open.
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		slog.Debug("antigravity: agy models failed", "error", err)
