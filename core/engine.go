@@ -15572,7 +15572,7 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 
 	target, efforts, ok, saveErr := e.switchReasoningOnAgent(agent, args[0])
 	if saveErr != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, saveErr))
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningSaveFailed, saveErr))
 		return
 	}
 	if !ok {
@@ -16930,7 +16930,7 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 	raw = strings.TrimSpace(raw)
 
 	if strings.HasPrefix(raw, "{") {
-		// JSON format: /provider add {"name":"relay","api_key":"sk-xxx",...}
+		// JSON format: /provider add {"name":"relay","api_key":"<your API key>",...}
 		var jp struct {
 			Name    string            `json:"name"`
 			APIKey  string            `json:"api_key"`
