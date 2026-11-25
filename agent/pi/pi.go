@@ -355,10 +355,11 @@ func (a *Agent) AvailableReasoningEfforts() []string {
 // CompressCommand lets the engine's /compress flow reach pi. pi's RPC
 // prompt channel only resolves "/"-prefixed text for *extension*
 // commands, so the engine's compress string would reach the model as
-// literal text: piSession.sendRPC special-cases it and issues the native
-// RPC {"type":"compact"} command instead; the compaction_end handler in
-// handleEvent closes the turn for the engine. One-shot JSON mode has no
-// live session to compact, so report unsupported there.
+// literal text: piSession.sendRPC translates it into the native RPC
+// {"type":"compact"} command instead, which is registered as its own
+// settled request and completes on Pi's correlated compact response.
+// One-shot JSON mode has no live session to compact, so report
+// unsupported there.
 func (a *Agent) CompressCommand() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()

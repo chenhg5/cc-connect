@@ -98,14 +98,17 @@ func TestCompactCommand(t *testing.T) {
 }
 
 // TestSendRPC_CompactClosesTurnAfterPreviousTurn is the regression test for
-// the turn-state reset on the compact path. pi's compact command runs
+// the turn bookkeeping on the compact path. pi's compact command runs
 // out-of-band (no agent_start/agent_end — verified against pi's
 // AgentSession.compact(), which aborts the loop and never continues the
-// interrupted turn), so after a session has served one normal turn,
-// compaction_end must still produce an EventResult. Without opening a fresh
-// turn in sendRPC, the previous turn is already settled and compaction_end
-// has nothing to close — the caller then hangs until the idle timeout instead
-// of getting the /compress completion.
+// interrupted turn), so a compaction that follows an already-settled turn must
+// still produce an EventResult. Without registering its own turn, the previous
+// turn is already settled and nothing closes the compaction — the caller then
+// hangs until the idle timeout instead of getting the /compress completion.
+//
+// The terminal comes from the correlated `compact` response, not from
+// compaction_end: a compaction event must never end a turn on its own, and a
+// compact acknowledged while a run is still streaming cannot end that run.
 func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
 	t.Run("after a completed turn", func(t *testing.T) {
 		s := newTestSession(true)
@@ -120,27 +123,58 @@ func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
 			t.Fatalf("first turn events = %#v; want exactly one completion", events)
 		}
 
-		// 2. Compact goes out through the native channel.
+		// 2. Compact goes out through the native channel and opens its own turn.
 		if err := s.sendRPC("/compact focus on the parser", nil, nil); err != nil {
 			t.Fatalf("sendRPC(/compact) error = %v", err)
 		}
 		if !bytes.Contains(stream.buf.Bytes(), []byte(`"type":"compact"`)) {
 			t.Fatalf("expected compact command on stdin, got %s", stream.buf.String())
 		}
-
-		// 3. pi finishes compacting: no agent_start/agent_settled precede this
-		//    event (compaction is out-of-band), so the completion must come
-		//    from the turn sendRPC opened.
-		s.handleEvent(map[string]any{"type": "compaction_start", "reason": "manual"})
-		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual", "willRetry": false})
-
-		// 4. The turn must close exactly once.
-		events := drainEvents(s)
-		if len(events) != 1 || events[0].Type != core.EventResult {
-			t.Fatalf("compaction_end after a served turn emitted %#v; want one EventResult", events)
+		var compactCmd map[string]any
+		select {
+		case compactCmd = <-stream.cmds:
+		case <-time.After(5 * time.Second):
+			t.Fatal("compact command was not written")
+		}
+		if compactCmd["id"] == nil {
+			t.Fatal("compact command has no request id; its response could not be correlated")
 		}
 
-		// 5. The late compact acknowledgement is not a second terminal.
+		// 3. pi compacts: no agent_start/agent_settled precede these events
+		//    (compaction is out-of-band), and the events alone must not end the
+		//    turn — otherwise a compaction inside a streaming run would too.
+		s.handleEvent(map[string]any{"type": "compaction_start", "reason": "manual"})
+		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual", "willRetry": false})
+		if events := drainEvents(s); len(events) != 0 {
+			t.Fatalf("compaction events alone emitted %#v; want no terminal before the response", events)
+		}
+
+		// 4. The correlated response closes the turn exactly once.
+		s.handleEvent(map[string]any{
+			"type": "response", "id": compactCmd["id"], "command": "compact", "success": true,
+		})
+		events := drainEvents(s)
+		if len(events) != 1 || events[0].Type != core.EventResult {
+			t.Fatalf("compact response after a served turn emitted %#v; want one EventResult", events)
+		}
+
+		// 5. A duplicate compaction_end cannot re-close the settled turn.
+		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual"})
+		if events := drainEvents(s); len(events) != 0 {
+			t.Fatalf("duplicate compaction_end emitted %#v; want no further event", events)
+		}
+	})
+
+	// Control: the fresh-session path that already worked before the fix.
+	t.Run("fresh session control", func(t *testing.T) {
+		s := newTestSession(true)
+		defer s.cancel()
+		stream := &ackingWriteCloser{cmds: make(chan map[string]any, 8)}
+		s.rpcStdin = stream
+
+		if err := s.sendRPC("/compact", nil, nil); err != nil {
+			t.Fatalf("sendRPC(/compact) error = %v", err)
+		}
 		var compactCmd map[string]any
 		select {
 		case compactCmd = <-stream.cmds:
@@ -150,24 +184,36 @@ func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
 		s.handleEvent(map[string]any{
 			"type": "response", "id": compactCmd["id"], "command": "compact", "success": true,
 		})
-		if events := drainEvents(s); len(events) != 0 {
-			t.Fatalf("compact acknowledgement emitted %#v; want no further event", events)
+		events := drainEvents(s)
+		if len(events) != 1 || events[0].Type != core.EventResult {
+			t.Fatalf("compact response on a fresh session emitted %#v; want one EventResult", events)
 		}
 	})
 
-	// Control: the fresh-session path that already worked before the fix.
-	t.Run("fresh session control", func(t *testing.T) {
+	// A failed compaction surfaces its own error instead of a silent success.
+	t.Run("failed compaction reports the error", func(t *testing.T) {
 		s := newTestSession(true)
 		defer s.cancel()
-		s.rpcStdin = &captureWriteCloser{}
+		stream := &ackingWriteCloser{cmds: make(chan map[string]any, 8)}
+		s.rpcStdin = stream
 
 		if err := s.sendRPC("/compact", nil, nil); err != nil {
 			t.Fatalf("sendRPC(/compact) error = %v", err)
 		}
-		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual"})
+		var compactCmd map[string]any
+		select {
+		case compactCmd = <-stream.cmds:
+		case <-time.After(5 * time.Second):
+			t.Fatal("compact command was not written")
+		}
+		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual", "errorMessage": "Compaction failed: nothing to compact"})
+		s.handleEvent(map[string]any{
+			"type": "response", "id": compactCmd["id"], "command": "compact", "success": false,
+			"error": "Compaction failed: nothing to compact",
+		})
 		events := drainEvents(s)
-		if len(events) != 1 || events[0].Type != core.EventResult {
-			t.Fatalf("compaction_end on a fresh session emitted %#v; want one EventResult", events)
+		if len(events) != 1 || events[0].Type != core.EventError {
+			t.Fatalf("failed compaction emitted %#v; want exactly one EventError", events)
 		}
 	})
 }

@@ -104,7 +104,8 @@ type piSession struct {
 	rpcGeneration     uint64
 	rpcTurnPending    bool
 	rpcRunStarted     bool
-	rpcCompactTurn    bool        // the pending turn is an explicit /compact, settled by compaction_end
+	rpcCompactID      string      // in-flight native compact; its turn ends on the correlated response
+	rpcSettlingGen    uint64      // generation the preceding agent_end belongs to
 	rpcUnsolicitedRun bool        // extension-initiated run tracked outside prompted-turn ownership
 	rpcStaleTimer     *time.Timer // log-only watch for a turn with no settled event
 	rpcRetryPending   bool        // a retry start belongs to the existing token-usage turn
@@ -438,6 +439,17 @@ func (s *piSession) Send(msg string, messageID string, images []core.ImageAttach
 		return fmt.Errorf("session is closed")
 	}
 
+	if s.rpc {
+		cmd, err := s.prepareModernRPCPrompt(msg, images, files, false)
+		if err != nil {
+			return err
+		}
+		if compact := compactRPCCommand(msg, len(images), len(files)); compact != nil {
+			cmd = compact
+		}
+		return s.sendSettledRPC(cmd)
+	}
+
 	attachDir := s.attachDir
 	if safeMessageID := sanitizePiAttachmentName(messageID); safeMessageID != "" {
 		attachDir = filepath.Join(attachDir, safeMessageID)
@@ -469,9 +481,6 @@ func (s *piSession) Send(msg string, messageID string, images []core.ImageAttach
 		filePaths = append(filePaths, saveFilesToDisk(attachDir, files)...)
 	}
 
-	if s.rpc {
-		return s.sendRPC(msg, imageAtFiles, filePaths)
-	}
 	return s.sendJSON(msg, imageAtFiles, filePaths)
 }
 
@@ -570,38 +579,61 @@ var errRPCStdinClosed = fmt.Errorf("piSession: rpc stdin closed")
 // single place that touches s.rpcStdin so that the closed state is handled
 // uniformly: callers get errRPCStdinClosed instead of a nil-pointer panic.
 func (s *piSession) writeRPCStdin(b []byte) error {
+	_, err := s.writeRPCStdinCount(b)
+	return err
+}
+
+// writeRPCStdinCount is writeRPCStdin that also reports how many bytes reached
+// the peer, so writeRPCCommand can tell a rejected input (nothing written) from
+// a short write (bytes did arrive and must not be replayed).
+func (s *piSession) writeRPCStdinCount(b []byte) (int, error) {
 	s.rpcStdinMu.Lock()
 	defer s.rpcStdinMu.Unlock()
 	if s.rpcStdin == nil {
-		return errRPCStdinClosed
+		return 0, errRPCStdinClosed
 	}
-	_, err := s.rpcStdin.Write(b)
-	return err
+	return s.rpcStdin.Write(b)
 }
 
 // writeRPCCommand marshals cmd as a single JSONL line and writes it to the
 // RPC process's stdin under rpcStdinMu. Used by both sendRPC (for "prompt"
 // commands during a turn) and startRPC (for the startup "get_state" probe
 // that fetches the session id before callers are released).
+//
+// A write that transfers no bytes at all reports SteerNotAcceptedError so the
+// steering dispatcher can fall back to the ordinary queue exactly once: the
+// peer cannot have accepted an input it never saw. A short write is wrapped as
+// an ordinary error instead — bytes did reach the peer, so replaying the input
+// could duplicate it.
 func (s *piSession) writeRPCCommand(cmd map[string]any) error {
 	b, err := json.Marshal(cmd)
 	if err != nil {
-		return fmt.Errorf("piSession: marshal command: %w", err)
+		return &core.SteerNotAcceptedError{Err: fmt.Errorf("piSession: marshal command: %w", err)}
 	}
 	b = append(b, '\n')
 
-	if err := s.writeRPCStdin(b); err != nil {
-		return fmt.Errorf("piSession: write stdin: %w", err)
+	n, err := s.writeRPCStdinCount(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
+	if err != nil {
+		wrapped := fmt.Errorf("piSession: write stdin: %w", err)
+		if n == 0 {
+			return &core.SteerNotAcceptedError{Err: wrapped}
+		}
+		return wrapped
 	}
 	return nil
 }
 
 // sendRPC writes a JSON "prompt" command to the persistent RPC process stdin.
-// Events are read asynchronously by readLoopRPC, including agent_end which
-// triggers EventResult.
+// Events are read asynchronously by readLoopRPC; agent_settled owns the
+// ordinary-run terminal while agent_end only updates run metadata.
 // streamingBehavior lets Pi steer an active run or start a prompt if it has
 // already finished, even while the engine is still delivering the last reply.
 //
+// This helper accepts already-saved image paths for existing callers/tests;
+// public Send and SendBusySteer use prepareModernRPCPrompt's native images.
 // Issue #1723: image paths are embedded into the message text as
 // @<path> references (pi's standard mechanism, parsed the same way as in
 // json mode). The rpc stdin pipe doesn't crash on NUL bytes, but the
@@ -615,25 +647,36 @@ func (s *piSession) writeRPCCommand(cmd map[string]any) error {
 // locally, please read them: …" trailer instead so pi's own file
 // tools load only what the model actually needs.
 func (s *piSession) sendRPC(prompt string, imageAtFiles []string, filePaths []string) error {
-	// pi's RPC prompt channel only resolves "/"-prefixed text for
-	// *extension* commands — built-in slash commands like /compact would
-	// reach the model as literal text. Translate the engine's compress
-	// string to pi's native RPC compact command ("/compact focus on X"
-	// maps to customInstructions). The turn is opened and closed through
-	// the same settled-turn contract as a prompt: compaction_end is the
-	// terminal for an out-of-band compaction, which pi runs without any
-	// agent_start/agent_end around it.
-	if cmd, ok := compactCommand(prompt); ok {
-		slog.Debug("piSession: sending RPC compact command")
-		return s.sendCompactRPC(cmd)
-	}
 	cmd := map[string]any{
 		"type":              "prompt",
 		"message":           composeRPCPrompt(promptWithFileRefs(prompt, filePaths), imageAtFiles),
 		"streamingBehavior": "steer",
 	}
 	slog.Debug("piSession: sending RPC prompt", "bytes", len(prompt))
+	if compact := compactRPCCommand(prompt, len(imageAtFiles), len(filePaths)); compact != nil {
+		cmd = compact
+	}
 	return s.sendSettledRPC(cmd)
+}
+
+// compactRPCCommand returns pi's native {"type":"compact"} command when the
+// input is the engine's compress string, and nil otherwise. pi's RPC prompt
+// channel only resolves "/"-prefixed text for *extension* commands, so a
+// built-in slash command like /compact would otherwise reach the model as
+// literal text ("focus on X" maps to customInstructions).
+//
+// Attachments make the input an ordinary prompt: only a bare /compact (with
+// its optional instructions) compacts, and the caller must pass the attachment
+// counts so that rule is enforced in one place.
+func compactRPCCommand(prompt string, imageCount, fileCount int) map[string]any {
+	if imageCount > 0 || fileCount > 0 {
+		return nil
+	}
+	cmd, ok := compactCommand(strings.TrimSpace(prompt))
+	if !ok {
+		return nil
+	}
+	return cmd
 }
 
 // compactCommand converts "/compact [instructions]" into pi's native RPC
