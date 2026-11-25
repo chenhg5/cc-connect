@@ -89,17 +89,25 @@ type piSession struct {
 	pendingErr string
 
 	// RPC-only fields (nil/zero when rpc=false)
-	rpcCmd           *exec.Cmd
-	rpcStdin         io.WriteCloser
-	rpcStdinMu       sync.Mutex
-	stderrBuf        cappedStderrWriter
-	rpcWaitOnce      sync.Once
-	rpcReady         chan struct{} // closed once after handleEvent stores sessionId from the get_state probe written by startRPC
-	rpcExited        chan struct{} // closed by killRPC after the child has been reaped; lets Close() observe a natural exit during the grace window
-	rpcResultSent    atomic.Bool
-	rpcPromptPending atomic.Bool
-	rpcAgentActive   bool // readLoopRPC alone owns this flag
-	rpcRetryPending  bool // a retry start belongs to the existing token-usage turn
+	rpcCmd            *exec.Cmd
+	rpcStdin          io.WriteCloser
+	rpcStdinMu        sync.Mutex
+	rpcWaitOnce       sync.Once
+	stderrBuf         cappedStderrWriter
+	rpcReady          chan struct{} // closed once after handleEvent stores sessionId from the get_state probe written by startRPC
+	rpcExited         chan struct{} // closed by killRPC after the child has been reaped; lets Close() observe a natural exit during the grace window
+	rpcLifecycleMu    sync.Mutex    // Send and the stdout reader share request ownership
+	rpcSendMu         sync.Mutex    // preserve request registration order on the wire
+	rpcDone           chan struct{} // closed only by readLoopRPC
+	rpcRequests       map[string]*rpcRequest
+	rpcNextRequest    uint64
+	rpcGeneration     uint64
+	rpcTurnPending    bool
+	rpcRunStarted     bool
+	rpcCompactTurn    bool        // the pending turn is an explicit /compact, settled by compaction_end
+	rpcUnsolicitedRun bool        // extension-initiated run tracked outside prompted-turn ownership
+	rpcStaleTimer     *time.Timer // log-only watch for a turn with no settled event
+	rpcRetryPending   bool        // a retry start belongs to the existing token-usage turn
 
 	// Extension UI: maps Pi's extension_ui_request id -> cc-connect RequestID
 	extPendingMu  sync.Mutex
@@ -214,6 +222,7 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 	if rpc {
 		s.rpcReady = make(chan struct{})
 		s.rpcExited = make(chan struct{})
+		s.rpcDone = make(chan struct{})
 		s.extPending = make(map[string]string)
 		s.extPendingRev = make(map[string]string)
 		s.extMethod = make(map[string]string)
@@ -361,6 +370,11 @@ func (s *piSession) waitRPCExit(d time.Duration) bool {
 func (s *piSession) readLoopRPC(stdout io.ReadCloser) {
 	defer s.wg.Done()
 	defer func() { _ = stdout.Close() }()
+	defer func() {
+		if s.rpcDone != nil {
+			close(s.rpcDone)
+		}
+	}()
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
@@ -398,30 +412,17 @@ func (s *piSession) readLoopRPC(stdout io.ReadCloser) {
 	// Process exited — reap the child and signal the engine.
 	// killRPC (now with Wait()) ensures the zombie is collected.
 	s.killRPC()
-
-	if err := scanner.Err(); err != nil {
-		slog.Error("piSession: scanner error", "error", err)
-		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-		}
-	}
-
-	// Signal process death to the engine (unless Close() already did).
-	// Following the claudecode finishReadLoop pattern: always set alive=false,
-	// and emit EventError with the captured stderr when present.
-	// All writes to s.events happen before the deferred wg.Done(), so
-	// Close()'s wg.Wait() → close(s.events) is correctly ordered.
-	stderrMsg := strings.TrimSpace(s.stderrBuf.String())
-	if stderrMsg != "" {
-		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("pi: %s", stderrMsg)}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-		}
-	}
 	s.alive.Store(false)
+	err := fmt.Errorf("pi: RPC process exited before completion")
+	if scanErr := scanner.Err(); scanErr != nil {
+		err = fmt.Errorf("pi: read stdout: %w", scanErr)
+	} else if stderr := strings.TrimSpace(s.stderrBuf.String()); stderr != "" {
+		err = fmt.Errorf("pi: %s", stderr)
+	}
+	if s.ctx.Err() == nil {
+		slog.Error("piSession: RPC process exited", "error", err)
+	}
+	s.failSettledRPCRequests(err)
 }
 
 // ── Send ─────────────────────────────────────────────────────
@@ -618,40 +619,21 @@ func (s *piSession) sendRPC(prompt string, imageAtFiles []string, filePaths []st
 	// *extension* commands — built-in slash commands like /compact would
 	// reach the model as literal text. Translate the engine's compress
 	// string to pi's native RPC compact command ("/compact focus on X"
-	// maps to customInstructions). The turn is closed by the
-	// compaction_end handler in handleEvent.
+	// maps to customInstructions). The turn is opened and closed through
+	// the same settled-turn contract as a prompt: compaction_end is the
+	// terminal for an out-of-band compaction, which pi runs without any
+	// agent_start/agent_end around it.
 	if cmd, ok := compactCommand(prompt); ok {
 		slog.Debug("piSession: sending RPC compact command")
-		// Reset the per-turn RPC state exactly like the prompt path below.
-		// pi runs compaction out-of-band: AgentSession.compact() aborts the
-		// agent loop first and never emits agent_start/agent_end around it,
-		// so nothing else resets rpcResultSent before compaction_end lands.
-		// Without the reset, a session that already served one normal turn
-		// still has rpcResultSent = true, emitRPCCompletion returns early,
-		// no EventResult is emitted and the caller waits until the idle
-		// timeout. rpcPromptPending keeps the extension_ui_request notify
-		// path forwarding compaction feedback while it runs.
-		s.rpcResultSent.Store(false)
-		s.rpcPromptPending.Store(true)
-		if err := s.writeRPCCommand(cmd); err != nil {
-			s.rpcPromptPending.Store(false)
-			return err
-		}
-		return nil
+		return s.sendCompactRPC(cmd)
 	}
-	s.rpcResultSent.Store(false)
-	s.rpcPromptPending.Store(true)
 	cmd := map[string]any{
 		"type":              "prompt",
 		"message":           composeRPCPrompt(promptWithFileRefs(prompt, filePaths), imageAtFiles),
 		"streamingBehavior": "steer",
 	}
 	slog.Debug("piSession: sending RPC prompt", "bytes", len(prompt))
-	if err := s.writeRPCCommand(cmd); err != nil {
-		s.rpcPromptPending.Store(false)
-		return err
-	}
-	return nil
+	return s.sendSettledRPC(cmd)
 }
 
 // compactCommand converts "/compact [instructions]" into pi's native RPC
@@ -721,6 +703,9 @@ func composeRPCPrompt(prompt string, atFiles []string) string {
 // ── Event Handling (shared by both modes) ───────────────────
 
 func (s *piSession) handleEvent(raw map[string]any) {
+	if s.rpc && s.handleSettledRPCEvent(raw) {
+		return
+	}
 	eventType, _ := raw["type"].(string)
 
 	switch eventType {
@@ -760,29 +745,6 @@ func (s *piSession) handleEvent(raw map[string]any) {
 			slog.Debug("piSession: state probe stored sessionId", "sessionId", sid)
 			break
 		}
-		if !s.rpc || raw["command"] != "prompt" {
-			break
-		}
-		if success, _ := raw["success"].(bool); !success {
-			errMsg, _ := raw["error"].(string)
-			if errMsg == "" {
-				errMsg = "prompt rejected"
-			}
-			select {
-			case s.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("pi: %s", errMsg)}:
-			case <-s.ctx.Done():
-			}
-			if !s.rpcAgentActive {
-				s.emitRPCCompletion()
-			}
-			break
-		}
-		data, _ := raw["data"].(map[string]any)
-		if data["disposition"] == "handled" && !s.rpcAgentActive {
-			// An extension or input handler consumed the prompt, so Pi will
-			// not emit agent_end for this command. Keep the session available.
-			s.emitRPCCompletion()
-		}
 
 	case "message_update":
 		s.handleMessageUpdate(raw)
@@ -802,8 +764,6 @@ func (s *piSession) handleEvent(raw map[string]any) {
 			s.rpcRetryPending = s.rpc
 			break
 		}
-		s.rpcAgentActive = false
-		s.rpcRetryPending = false
 		if s.pendingErr != "" {
 			// Turn is really over and the last assistant message failed:
 			// surface the deferred error before closing the turn.
@@ -814,59 +774,20 @@ func (s *piSession) handleEvent(raw map[string]any) {
 			case <-s.ctx.Done():
 			}
 		}
-		if s.rpc {
-			// RPC mode: agent_end marks turn completion; json mode relies
-			// on process exit to emit EventResult.
-			s.emitRPCCompletion()
-		}
 
 	case "compaction_start":
-		// Pi fires this when ctx.compact() begins (slash command or
-		// turn_end threshold). The active extension typically notifies the
-		// user directly, so we don't surface a platform-visible event here
-		// — just stop logging it as "unrecognized event type" in DEBUG.
 		slog.Debug("piSession: compaction started")
 
 	case "compaction_end":
-		// Pi fires this when ctx.compact() finishes. ctx.compact() is
-		// fire-and-forget: it never sends agent_end, because compaction
-		// runs out-of-band with the agent loop. Extensions that drive
-		// ctx.compact() (e.g. cc-connect-compact.ts, trigger-compact.ts)
-		// handle their own user feedback via stdout synth events and the
-		// normal slash-command path returns immediately.
-		//
-		// Two things happen here:
-		//
-		// 1. If pi reports an errorMessage, emit EventError. This covers
-		//    compaction paths that have no extension to surface the error
-		//    to the user (e.g. trigger-compact.ts only calls ctx.ui.notify,
-		//    which cc-connect drops in RPC mode). pi's errorMessage is
-		//    usually self-describing ("Compaction failed: Nothing to compact
-		//    (session too small)"), so we pass it through verbatim — no
-		//    additional prefix — to avoid "Error: compaction failed:
-		//    Compaction failed: ..." in the platform message.
-		//
-		// 2. Always emit EventResult. Without it, two scenarios hang
-		//    forever in processInteractiveEvents:
-		//      (a) trigger-compact: handler returns without await, so no
-		//          synthetic agent_end ever lands on stdout.
-		//      (b) cc-connect-compact: an extension that crashes, races a
-		//          kill, or simply omits the finally-synthesized agent_end
-		//          leaves the turn open.
-		//    JSON mode (json one-shot) is unaffected — process exit is the
-		//    turn-end marker there, and compaction_end has no special meaning.
-		//
-		// If agent_end already closed this turn, emitRPCCompletion suppresses
-		// the duplicate completion.
+		// JSON mode retains process-exit completion. RPC compactions are
+		// handled above: an automatic one never completes an ordinary prompt,
+		// while an explicit /compact (out-of-band, with no agent_settled) is
+		// settled there by the turn it opened.
 		if errMsg, _ := raw["errorMessage"].(string); errMsg != "" {
-			evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
 			select {
-			case s.events <- evt:
+			case s.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}:
 			case <-s.ctx.Done():
 			}
-		}
-		if s.rpc {
-			s.emitRPCCompletion()
 		}
 
 	case "extension_ui_request":
@@ -875,32 +796,9 @@ func (s *piSession) handleEvent(raw map[string]any) {
 		}
 
 	// Informational — no events produced
-	case "agent_start":
-		if s.rpc && !s.rpcRetryPending {
-			// A new run sometimes starts after an aborted turn with no
-			// terminal event. Its usage must not inherit that turn's counts.
-			s.resetTurnUsage()
-		}
-		s.rpcRetryPending = false
-		s.rpcAgentActive = true
-		s.rpcResultSent.Store(false)
-	case "turn_start", "turn_end", "message_start", "extension_error":
+	case "agent_start", "turn_start", "turn_end", "message_start", "extension_error":
 	default:
 		slog.Debug("piSession: unrecognized event type", "type", eventType, "raw_fields", len(raw))
-	}
-}
-
-func (s *piSession) emitRPCCompletion() {
-	if s.rpcResultSent.Swap(true) {
-		return
-	}
-	// The first terminal event accounts for this turn; duplicate markers
-	// must not drain the counter or emit another result.
-	s.rpcPromptPending.Store(false)
-	evt := s.resultEvent()
-	select {
-	case s.events <- evt:
-	case <-s.ctx.Done():
 	}
 }
 
@@ -917,7 +815,10 @@ func (s *piSession) handleExtensionUIRequest(raw map[string]any) {
 		// Extension slash commands often report their result via ctx.ui.notify
 		// without starting an agent turn. Forward that text before the
 		// handled prompt response closes the turn.
-		if message, _ := raw["message"].(string); message != "" && s.rpcPromptPending.Load() {
+		s.rpcLifecycleMu.Lock()
+		pending := s.rpcTurnPending
+		s.rpcLifecycleMu.Unlock()
+		if message, _ := raw["message"].(string); message != "" && pending {
 			select {
 			case s.events <- core.Event{Type: core.EventText, Content: message}:
 			case <-s.ctx.Done():
