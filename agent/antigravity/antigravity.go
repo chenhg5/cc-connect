@@ -150,11 +150,15 @@ func (a *Agent) GetModel() string {
 // normalizeEffort only canonicalizes the spelling. Whether agy accepts the
 // value is decided against the CLI's own help text (see capabilities.go).
 func normalizeEffort(raw string) string {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	if !agyEffortToken.MatchString(raw) {
+	effort := strings.ToLower(strings.TrimSpace(raw))
+	if !agyEffortToken.MatchString(effort) {
+		if effort != "" {
+			// The value comes straight from user input; do not echo it.
+			slog.Warn("antigravity: ignoring unknown reasoning effort", "input_len", len(raw))
+		}
 		return ""
 	}
-	return raw
+	return effort
 }
 
 // capabilities reports what the configured agy CLI accepts (probed once per
@@ -175,7 +179,7 @@ func (a *Agent) SetReasoningEffort(effort string) {
 		// and let the per-turn gate decide whether it can be passed.
 		if caps := a.capabilities(); caps.probed && !caps.supportsEffort(normalized) {
 			slog.Warn("antigravity: reasoning effort not supported by this agy, ignoring",
-				"effort", normalized, "supported", caps.supportedEfforts())
+				"input_len", len(effort), "supported", caps.supportedEfforts())
 			normalized = ""
 		}
 	}
