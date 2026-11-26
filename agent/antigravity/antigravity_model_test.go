@@ -1,11 +1,14 @@
 package antigravity
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -393,5 +396,40 @@ func awaitCatalogFixtureFile(t *testing.T, dir, name string) {
 			t.Fatalf("fixture did not create %s", name)
 		}
 		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// An unknown reasoning effort comes straight from user input (/reasoning or
+// config); the warning must report that it was ignored without echoing it.
+func TestNormalizeEffortWarningDoesNotLogRawInput(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	// Malformed input is dropped by normalizeEffort itself.
+	const malformed = "test effort input must not leak"
+	if got := normalizeEffort("  " + malformed + "  "); got != "" {
+		t.Fatalf("normalizeEffort(malformed) = %q, want empty", got)
+	}
+	// A well-formed value the installed agy does not list is dropped by
+	// SetReasoningEffort after the capability check.
+	const unlisted = "test-effort-input-must-not-leak"
+	a := &Agent{cmd: writeFakeAgy(t, fakeAgyHelpNew, ""), activeIdx: -1}
+	a.SetReasoningEffort(unlisted)
+	if got := a.GetReasoningEffort(); got != "" {
+		t.Fatalf("SetReasoningEffort(unlisted) kept %q, want empty", got)
+	}
+
+	out := buf.String()
+	for _, want := range []string{"ignoring unknown reasoning effort", "reasoning effort not supported by this agy"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected warning %q, got log:\n%s", want, out)
+		}
+	}
+	for _, secret := range []string{malformed, unlisted} {
+		if strings.Contains(strings.ToLower(out), secret) {
+			t.Fatalf("raw reasoning effort input %q leaked into log output:\n%s", secret, out)
+		}
 	}
 }
