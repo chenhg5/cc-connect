@@ -643,6 +643,8 @@ alias = "spark"
 
 When `models` is configured, `/model` shows exactly that list without making an API round-trip. When omitted, models are fetched from the provider API or fall back to a built-in list.
 
+For the Antigravity CLI (`type = "antigravity"`), the `model`, `reasoning_effort`, `orchestrator_planner`, and `orchestrator_executor` options are described in [docs/antigravity.md](antigravity.md).
+
 ### Model scope (`model_scope`)
 
 By default `/model switch` is **global**: it changes the project's agent model, so the current session and every future session use the new model (and it is saved back to the config).
