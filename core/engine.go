@@ -6270,7 +6270,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		session.SetAgentSessionID("", agent.Name())
 		sessions.Save()
 		startSessionID = ""
-		e.warnNotice(p, replyCtx, sessionKey, e.i18n.T(MsgSessionResumeUnsafe))
+		e.warnNotice(p, replyCtx, sessionKey, MsgSessionResumeUnsafe, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
 	sessionCtx := e.ctx
@@ -7626,7 +7626,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					if state.backgroundState() {
 						notice = fmt.Sprintf("#%d · %s", state.laneIDSnapshot(), notice)
 					}
-					e.warnNotice(p, replyCtx, sessionKey, notice)
+					e.warnNotice(p, replyCtx, sessionKey, MsgBackgroundAutoDenied, notice, "tool", toolName)
 				}
 
 			case EventError:
