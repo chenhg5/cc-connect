@@ -6615,7 +6615,7 @@ const (
 type toolDescriptor struct {
 	Aliases         []string
 	IconToken       string
-	Title           string
+	Title           core.MsgKey
 	Sanitizer       toolSanitizer
 	ParamKeys       []string
 	DetailKeys      []string
@@ -6640,7 +6640,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"skill"},
 		IconToken:       "app-default_outlined",
-		Title:           "Load skill",
+		Title:           core.MsgRichCardToolLoadSkill,
 		Sanitizer:       toolSanitizerSkill,
 		ParamKeys:       []string{"skill", "name"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:load|use)\s+skill\s+(.+)$`)},
@@ -6648,7 +6648,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"read", "open"},
 		IconToken:       "file-link-text_outlined",
-		Title:           "Read",
+		Title:           core.MsgRichCardToolRead,
 		Sanitizer:       toolSanitizerPath,
 		ParamKeys:       []string{"filePath", "file_path", "path", "file"},
 		DetailKeys:      []string{"filePath", "file_path", "path", "file", "offset", "limit"},
@@ -6657,7 +6657,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"write", "edit", "patch", "apply_patch", "file_change", "filechange"},
 		IconToken:       "edit_outlined",
-		Title:           "Edit",
+		Title:           core.MsgRichCardToolEdit,
 		Sanitizer:       toolSanitizerPath,
 		ParamKeys:       []string{"file_path", "path", "file"},
 		DetailKeys:      []string{"filePath", "file_path", "path", "file", "patchText", "patch_text"},
@@ -6666,14 +6666,14 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:   []string{"tool_search", "tool_search_tool", "find_tools", "search_tools"},
 		IconToken: "search_outlined",
-		Title:     "Search tools",
+		Title:     core.MsgRichCardToolSearchTools,
 		Sanitizer: toolSanitizerSearch,
 		ParamKeys: []string{"query", "q"},
 	},
 	{
 		Aliases:         []string{"web_search", "websearch", "web-search", "web.run", "web_run", "search"},
 		IconToken:       "search_outlined",
-		Title:           "Search web",
+		Title:           core.MsgRichCardToolSearchWeb,
 		Sanitizer:       toolSanitizerSearch,
 		ParamKeys:       []string{"query", "q"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:search\s+(?:web\s+)?(?:for|about)|query)\s+(.+)$`)},
@@ -6681,7 +6681,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"web_fetch", "webfetch", "web-fetch", "fetch"},
 		IconToken:       "language_outlined",
-		Title:           "Fetch web page",
+		Title:           core.MsgRichCardToolFetchWeb,
 		Sanitizer:       toolSanitizerURL,
 		ParamKeys:       []string{"url"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:fetch|open)\s+(?:web\s+page\s+)?(?:from\s+)?(.+)$`)},
@@ -6689,7 +6689,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"grep"},
 		IconToken:       "doc-search_outlined",
-		Title:           "Search text",
+		Title:           core.MsgRichCardToolSearchText,
 		Sanitizer:       toolSanitizerGeneric,
 		ParamKeys:       []string{"pattern"},
 		DetailKeys:      []string{"pattern", "include", "path", "file_path", "glob"},
@@ -6698,7 +6698,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"glob", "file_search", "filesearch"},
 		IconToken:       "folder_outlined",
-		Title:           "Search files",
+		Title:           core.MsgRichCardToolSearchFiles,
 		Sanitizer:       toolSanitizerGeneric,
 		ParamKeys:       []string{"pattern", "query"},
 		DetailKeys:      []string{"pattern", "include", "path"},
@@ -6707,14 +6707,14 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:   []string{"write_stdin", "stdin", "command_input"},
 		IconToken: "keyboard_outlined",
-		Title:     "Command I/O",
+		Title:     core.MsgRichCardToolCommandIO,
 		Sanitizer: toolSanitizerCommand,
 		ParamKeys: []string{"chars"},
 	},
 	{
 		Aliases:         []string{"exec", "exec_command", "bash", "shell", "run_shell_command", "command", "run"},
 		IconToken:       "command_outlined",
-		Title:           "Run command",
+		Title:           core.MsgRichCardToolRunCommand,
 		Sanitizer:       toolSanitizerCommand,
 		ParamKeys:       []string{"cmd", "command", "script", "description"},
 		DetailKeys:      []string{"cmd", "command", "script", "description", "cwd", "timeout"},
@@ -6723,7 +6723,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"browser", "playwright", "navigate"},
 		IconToken:       "browser-mac_outlined",
-		Title:           "Browser",
+		Title:           core.MsgRichCardToolBrowser,
 		Sanitizer:       toolSanitizerURL,
 		ParamKeys:       []string{"url"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:open|browse|visit|navigate\s+to)\s+(.+)$`)},
@@ -6731,7 +6731,7 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:         []string{"agent", "task", "spawn", "spawn_agent", "wait_agent", "close_agent", "send_input", "resume_agent"},
 		IconToken:       "robot_outlined",
-		Title:           "Run sub-agent",
+		Title:           core.MsgRichCardToolRunSubAgent,
 		Sanitizer:       toolSanitizerGeneric,
 		ParamKeys:       []string{"task", "description", "prompt"},
 		SummaryPatterns: []*regexp.Regexp{regexp.MustCompile(`(?i)^(?:run\s+sub-?agent|spawn\s+agent)\s+(.+)$`)},
@@ -6739,60 +6739,60 @@ var toolDescriptors = []toolDescriptor{
 	{
 		Aliases:   []string{"multi_tool_use", "multi_tool_use.parallel", "parallel"},
 		IconToken: "list-check_outlined",
-		Title:     "Run tools",
+		Title:     core.MsgRichCardToolRunTools,
 		Sanitizer: toolSanitizerGeneric,
 		ParamKeys: []string{"description", "prompt"},
 	},
 	{
 		Aliases:   []string{"update_plan", "plan_update"},
 		IconToken: "list-check_outlined",
-		Title:     "Update plan",
+		Title:     core.MsgRichCardToolUpdatePlan,
 		Sanitizer: toolSanitizerGeneric,
 		ParamKeys: []string{"target", "subject", "description"},
 	},
 	{
 		Aliases:   []string{"check", "determine", "verify", "todowrite", "todo_write"},
 		IconToken: "list-check_outlined",
-		Title:     "Check",
+		Title:     core.MsgRichCardToolCheck,
 		Sanitizer: toolSanitizerGeneric,
 		ParamKeys: []string{"target", "subject", "description"},
 	},
 	{
 		Aliases:   []string{"summarize", "analyze", "prepare"},
 		IconToken: "report_outlined",
-		Title:     "Analyze",
+		Title:     core.MsgRichCardToolAnalyze,
 		Sanitizer: toolSanitizerGeneric,
 		ParamKeys: []string{"target", "subject", "description"},
 	},
 	{
 		Aliases:   []string{"mcp", "mcp_tool", "mcptool"},
 		IconToken: "code_outlined",
-		Title:     "MCP tool",
+		Title:     core.MsgRichCardToolMCPTool,
 		Sanitizer: toolSanitizerGeneric,
 		ParamKeys: []string{"tool", "name", "server"},
 	},
 	{
 		Aliases:   []string{"permissions", "permission"},
 		IconToken: "safe-settings_outlined",
-		Title:     "Permissions",
+		Title:     core.MsgRichCardToolPermissions,
 		Sanitizer: toolSanitizerGeneric,
 	},
 	{
 		Aliases:   []string{"computer_use", "computeruse"},
 		IconToken: "robot_outlined",
-		Title:     "Computer use",
+		Title:     core.MsgRichCardToolComputerUse,
 		Sanitizer: toolSanitizerGeneric,
 	},
 	{
 		Aliases:   []string{"code_interpreter", "codeinterpreter"},
 		IconToken: "code_outlined",
-		Title:     "Code interpreter",
+		Title:     core.MsgRichCardToolCodeInterpreter,
 		Sanitizer: toolSanitizerGeneric,
 	},
 	{
 		Aliases:   []string{"ask_user_question", "askuserquestion", "request_user_input"},
 		IconToken: "robot_outlined",
-		Title:     "Ask user",
+		Title:     core.MsgRichCardToolAskUser,
 		Sanitizer: toolSanitizerGeneric,
 	},
 	{
@@ -6874,15 +6874,15 @@ func resolveToolDescriptor(toolName string) *toolDescriptor {
 	return nil
 }
 
-func humanizeToolName(toolName string) string {
+func humanizeToolName(toolName string, i18n *core.I18n) string {
 	name := strings.TrimSpace(toolName)
 	if name == "" {
-		return "Tool"
+		return i18n.T(core.MsgRichCardTool)
 	}
 	name = strings.NewReplacer("_", " ", "-", " ").Replace(name)
 	words := strings.Fields(name)
 	if len(words) == 0 {
-		return "Tool"
+		return i18n.T(core.MsgRichCardTool)
 	}
 	for i, word := range words {
 		if word == strings.ToUpper(word) {
@@ -6894,13 +6894,20 @@ func humanizeToolName(toolName string) string {
 	return strings.Join(words, " ")
 }
 
+var englishToolLabels = core.NewI18n(core.LangEnglish)
+
+// The legacy progress renderer keeps its existing English tool labels.
 func buildToolDisplay(toolName, detail string) toolDisplay {
+	return buildToolDisplayWithI18n(toolName, detail, englishToolLabels)
+}
+
+func buildToolDisplayWithI18n(toolName, detail string, i18n *core.I18n) toolDisplay {
 	desc := resolveToolDescriptor(toolName)
-	title := humanizeToolName(toolName)
+	title := humanizeToolName(toolName, i18n)
 	icon := defaultToolIcon
 	sanitizer := toolSanitizerGeneric
 	if desc != nil {
-		title = desc.Title
+		title = i18n.T(desc.Title)
 		icon = desc.IconToken
 		sanitizer = desc.Sanitizer
 	}
@@ -6908,7 +6915,7 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 	rawDetail := strings.TrimSpace(detail)
 	structured := false
 	if desc != nil {
-		if extracted := extractToolDetailFromJSON(rawDetail, *desc); extracted != "" {
+		if extracted := extractToolDetailFromJSON(rawDetail, *desc, i18n); extracted != "" {
 			// Long fields are already capped one by one, keeping short ones
 			// such as cwd/timeout/filePath visible.
 			rawDetail = extracted
@@ -6919,13 +6926,13 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 	}
 	cleanDetail := sanitizeToolDetail(sanitizer, rawDetail)
 	if !structured {
-		cleanDetail = truncateToolDetail(cleanDetail)
+		cleanDetail = truncateToolDetail(cleanDetail, i18n)
 	}
-	if desc != nil && desc.Title == "Read" && isSkillPathValue(cleanDetail) {
-		title = "Skill Read"
+	if desc != nil && desc.Title == core.MsgRichCardToolRead && isSkillPathValue(cleanDetail) {
+		title = i18n.T(core.MsgRichCardToolSkillRead)
 	}
-	if desc != nil && desc.Title == "Run command" {
-		if commandTitle, commandIcon, ok := classifyCommandToolDetail(cleanDetail); ok {
+	if desc != nil && desc.Title == core.MsgRichCardToolRunCommand {
+		if commandTitle, commandIcon, ok := classifyCommandToolDetail(cleanDetail, i18n); ok {
 			title = commandTitle
 			icon = commandIcon
 		}
@@ -6933,7 +6940,7 @@ func buildToolDisplay(toolName, detail string) toolDisplay {
 	return toolDisplay{Title: title, IconToken: icon, Detail: cleanDetail}
 }
 
-func classifyCommandToolDetail(detail string) (title, icon string, ok bool) {
+func classifyCommandToolDetail(detail string, i18n *core.I18n) (title, icon string, ok bool) {
 	command := strings.ToLower(strings.TrimSpace(stripToolDisplayQuotes(detail)))
 	if newline := strings.IndexByte(command, '\n'); newline >= 0 {
 		command = command[:newline]
@@ -6952,28 +6959,28 @@ func classifyCommandToolDetail(detail string) (title, icon string, ok bool) {
 		return "cc-connect", "robot_outlined", true
 	}
 	if commandHasAnyPrefix(command, "go test", "npm test", "npm run test", "pnpm test", "yarn test", "pytest", "cargo test", "swift test", "xcodebuild test") {
-		return "Run tests", "list-check_outlined", true
+		return i18n.T(core.MsgRichCardToolRunTests), "list-check_outlined", true
 	}
 	if commandHasAnyPrefix(command, "make test", "go build", "make build", "npm run build", "pnpm build", "yarn build", "cargo build", "swift build", "xcodebuild build") {
-		return "Build", "codeblock_outlined", true
+		return i18n.T(core.MsgRichCardToolBuild), "codeblock_outlined", true
 	}
 	if commandHasAnyPrefix(command, "ps ", "kill ", "pkill ", "launchctl ", "lsof ") {
-		return "Inspect process", "computer_outlined", true
+		return i18n.T(core.MsgRichCardToolInspectProcess), "computer_outlined", true
 	}
 	if commandHasAnyPrefix(command, "rg ", "grep ", "ag ", "ack ") || strings.Contains(command, " | grep ") || strings.Contains(command, " | rg ") {
-		return "Search text", "doc-search_outlined", true
+		return i18n.T(core.MsgRichCardToolSearchText), "doc-search_outlined", true
 	}
 	if commandHasAnyPrefix(command, "ls ", "ls\n", "ls\t", "ls;", "ls &&", "stat ", "pwd", "cat ", "sed ", "awk ", "head ", "tail ", "wc ", "strings ", "find ") {
-		return "Inspect files", "file-link-text_outlined", true
+		return i18n.T(core.MsgRichCardToolInspectFiles), "file-link-text_outlined", true
 	}
 	if commandHasAnyPrefix(command, "curl ", "wget ", "ssh ", "scp ", "rsync ") {
-		return "Network", "cloud_outlined", true
+		return i18n.T(core.MsgRichCardToolNetwork), "cloud_outlined", true
 	}
 	if commandHasAnyPrefix(command, "cp ", "mv ", "rm ", "mkdir ", "rmdir ", "chmod ", "chown ", "touch ") {
-		return "File operation", "folder_outlined", true
+		return i18n.T(core.MsgRichCardToolFileOperation), "folder_outlined", true
 	}
 	if commandHasAnyPrefix(command, "sleep ", "osascript -e 'delay ", "osascript -e \"delay ") {
-		return "Wait", "alarm-clock_outlined", true
+		return i18n.T(core.MsgRichCardToolWait), "alarm-clock_outlined", true
 	}
 	return "", "", false
 }
@@ -6987,7 +6994,7 @@ func commandHasAnyPrefix(command string, prefixes ...string) bool {
 	return false
 }
 
-func extractToolDetailFromJSON(text string, desc toolDescriptor) string {
+func extractToolDetailFromJSON(text string, desc toolDescriptor, i18n *core.I18n) string {
 	text = strings.TrimSpace(text)
 	if text == "" || len(desc.ParamKeys) == 0 {
 		return ""
@@ -6999,27 +7006,13 @@ func extractToolDetailFromJSON(text string, desc toolDescriptor) string {
 				if value := extractScalarText(params[key]); value != "" {
 					value = sanitizeToolDetail(desc.Sanitizer, value)
 					if isLongToolDetailKey(key) {
-						value = truncateToolDetail(value)
+						value = truncateToolDetail(value, i18n)
 					}
 					details = append(details, key+": "+value)
 				}
 			}
 			if len(details) > 0 {
 				return strings.Join(details, "\n")
-			}
-		}
-		if desc.Title == "Search text" {
-			if pattern := extractScalarText(params["pattern"]); pattern != "" {
-				if target := extractScalarText(params["glob"]); target != "" {
-					return pattern + " in " + target
-				}
-				if target := extractScalarText(params["path"]); target != "" {
-					return pattern + " in " + target
-				}
-				if target := extractScalarText(params["file_path"]); target != "" {
-					return pattern + " in " + target
-				}
-				return pattern
 			}
 		}
 		for _, key := range desc.ParamKeys {
@@ -7065,19 +7058,19 @@ func isLongToolDetailKey(key string) bool {
 
 // truncateToolDetail keeps the first maxToolDetailLines lines (and at most
 // maxToolDetailRunes runes) of a tool detail and notes how much was dropped.
-func truncateToolDetail(value string) string {
+func truncateToolDetail(value string, i18n *core.I18n) string {
 	value = strings.ReplaceAll(value, "\r\n", "\n")
 	lines := strings.Split(value, "\n")
 	note := ""
 	if len(lines) > maxToolDetailLines {
-		note = fmt.Sprintf("(+%d more lines)", len(lines)-maxToolDetailLines)
+		note = i18n.Tf(core.MsgRichCardMoreLines, len(lines)-maxToolDetailLines)
 		lines = lines[:maxToolDetailLines]
 	}
 	kept := strings.Join(lines, "\n")
 	if runes := []rune(kept); len(runes) > maxToolDetailRunes {
 		kept = string(runes[:maxToolDetailRunes])
 		if note == "" {
-			note = "(truncated)"
+			note = i18n.T(core.MsgRichCardTruncated)
 		}
 	}
 	if note == "" {
@@ -7779,16 +7772,12 @@ func sanitizeCardMarkdownForCard(text string) string {
 	return sanitizeCardMarkdownSegmentsForCard([]string{text})[0]
 }
 
-func richStepDisplayName(step core.ToolStep) string {
+func richStepRowContent(step core.ToolStep, display toolDisplay, i18n *core.I18n) string {
+	name := display.Title
 	if step.Kind == core.ToolStepKindThinking {
-		return "Thinking"
+		name = i18n.T(core.MsgRichCardThinking)
 	}
-	return buildToolDisplay(step.Name, step.Summary).Title
-}
-
-func richStepBody(step core.ToolStep) string {
-	name := richStepDisplayName(step)
-	summary := buildToolDisplay(step.Name, step.Summary).Detail
+	summary := display.Detail
 	if summary == "" {
 		summary = name
 	}
@@ -7799,17 +7788,17 @@ func richStepBody(step core.ToolStep) string {
 	lines := []string{summary}
 	var statusParts []string
 	status := strings.TrimSpace(step.Status)
-	if status != "" {
-		statusParts = append(statusParts, "status: "+status)
-	} else if step.Success != nil {
+	if status == "" && step.Success != nil {
+		status = "failed"
 		if *step.Success {
-			statusParts = append(statusParts, "status: ok")
-		} else {
-			statusParts = append(statusParts, "status: failed")
+			status = "ok"
 		}
 	}
+	if status != "" {
+		statusParts = append(statusParts, i18n.Tf(core.MsgRichCardToolStatus, richToolStatus(status, i18n)))
+	}
 	if step.ExitCode != nil {
-		statusParts = append(statusParts, fmt.Sprintf("exit: %d", *step.ExitCode))
+		statusParts = append(statusParts, i18n.Tf(core.MsgRichCardToolExit, *step.ExitCode))
 	}
 	if len(statusParts) > 0 {
 		lines = append(lines, strings.Join(statusParts, " | "))
@@ -7817,7 +7806,28 @@ func richStepBody(step core.ToolStep) string {
 	if result := strings.TrimSpace(step.Result); result != "" {
 		lines = append(lines, result)
 	}
-	return strings.Join(lines, "\n")
+	body := strings.Join(lines, "\n")
+	if step.Kind == core.ToolStepKindThinking || body == name || strings.HasPrefix(body, name+"\n") {
+		return body
+	}
+	return name + "\n" + body
+}
+
+func richToolStatus(status string, i18n *core.I18n) string {
+	switch status {
+	case "ok":
+		return i18n.T(core.MsgRichCardToolOK)
+	case "completed":
+		return i18n.T(core.MsgRichCardToolCompleted)
+	case "failed":
+		return i18n.T(core.MsgRichCardToolFailed)
+	case "pending":
+		return i18n.T(core.MsgRichCardToolPending)
+	case "in_progress":
+		return i18n.T(core.MsgRichCardToolInProgress)
+	default:
+		return status
+	}
 }
 
 // isCardJSON returns true if content looks like a complete Feishu card JSON
@@ -7882,22 +7892,11 @@ func richLaneTitle(label string, count int) string {
 	return label
 }
 
-func richStepRowContent(step core.ToolStep) string {
-	body := richStepBody(step)
-	if step.Kind == core.ToolStepKindThinking {
-		return body
-	}
-	name := richStepDisplayName(step)
-	if body == name || strings.HasPrefix(body, name+"\n") {
-		return body
-	}
-	return name + "\n" + body
-}
-
-func richStepElement(step core.ToolStep) map[string]any {
+func richStepElement(step core.ToolStep, i18n *core.I18n) map[string]any {
+	display := buildToolDisplayWithI18n(step.Name, step.Summary, i18n)
 	text := map[string]any{
 		"tag":       "plain_text",
-		"content":   richStepRowContent(step),
+		"content":   richStepRowContent(step, display, i18n),
 		"text_size": "notation",
 	}
 	elem := map[string]any{
@@ -7909,7 +7908,7 @@ func richStepElement(step core.ToolStep) map[string]any {
 		elem["icon"] = map[string]any{"tag": "standard_icon", "token": reasoningToolIcon}
 		return elem
 	}
-	elem["icon"] = map[string]any{"tag": "standard_icon", "token": buildToolDisplay(step.Name, step.Summary).IconToken}
+	elem["icon"] = map[string]any{"tag": "standard_icon", "token": display.IconToken}
 	return elem
 }
 
@@ -7925,10 +7924,7 @@ func richPlaceholderElement(text string) map[string]any {
 	}
 }
 
-func richPanelElements(steps []core.ToolStep, emptyText string) []map[string]any {
-	if len(steps) == 0 {
-		return []map[string]any{richPlaceholderElement(emptyText)}
-	}
+func richPanelElements(steps []core.ToolStep, i18n *core.I18n) []map[string]any {
 	const maxPanelSteps = 10
 	visible := steps
 	hidden := 0
@@ -7938,10 +7934,10 @@ func richPanelElements(steps []core.ToolStep, emptyText string) []map[string]any
 	}
 	elements := make([]map[string]any, 0, len(visible)+1)
 	if hidden > 0 {
-		elements = append(elements, richPlaceholderElement(fmt.Sprintf("... %d earlier steps hidden", hidden)))
+		elements = append(elements, richPlaceholderElement(i18n.Tf(core.MsgRichCardHiddenSteps, hidden)))
 	}
 	for _, step := range visible {
-		elements = append(elements, richStepElement(step))
+		elements = append(elements, richStepElement(step, i18n))
 	}
 	return elements
 }
@@ -7966,13 +7962,19 @@ const maxRichCardJSONBytes = 28000
 
 type richCardOptions struct {
 	streamingConfig map[string]any
+	lang            core.Language
 }
 
 // buildRichCard renders a Card 2.0 "single-card" turn with collapsible
 // reasoning/tool panels, streaming markdown body, status-colored header, and a
 // pre-composed multi-line statusFooter (engine-owned, includes elapsed).
 func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) string {
-	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, options...)
+	var opts richCardOptions
+	if len(options) > 0 {
+		opts = options[0]
+	}
+	i18n := core.NewI18n(core.NormalizeLanguageString(string(opts.lang)))
+	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, opts.streamingConfig, i18n)
 	if err != nil {
 		slog.Debug("feishu: build rich card marshal failed, fallback to basic card", "error", err)
 		return buildCardJSONWithStatus(markdown, status)
@@ -7994,7 +7996,7 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 		{perLane: 3, textLen: 80},
 	} {
 		compactSteps := compactRichStepsForCardSize(steps, limit.perLane, limit.textLen)
-		compact, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, options...)
+		compact, err := buildRichCardJSONBytes(status, compactSteps, markdown, streaming, statusFooter, opts.streamingConfig, i18n)
 		if err == nil && len(compact) <= maxRichCardJSONBytes {
 			slog.Debug("feishu: rich card exceeded size limit, compacted panels",
 				"original_size", len(b),
@@ -8008,29 +8010,32 @@ func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, mark
 
 	fallbackMarkdown := markdown
 	if strings.TrimSpace(fallbackMarkdown) == "" {
-		fallbackMarkdown = compactRichFallbackMarkdown(steps)
+		fallbackMarkdown = compactRichFallbackMarkdown(steps, i18n)
 	}
 	slog.Debug("feishu: rich card exceeds size limit, fallback to compact markdown card", "size", len(b))
 	return buildCardJSONWithStatus(fallbackMarkdown, status)
 }
 
-func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) ([]byte, error) {
+func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, streamingConfig map[string]any, i18n *core.I18n) ([]byte, error) {
 	reasoningSteps, toolSteps := splitRichStepsByLane(steps)
 	panelMaps := make([]map[string]any, 0, 2)
 	if len(reasoningSteps) > 0 {
 		panelMaps = append(panelMaps, buildRichPanel(
-			richLaneTitle("Reasoning", len(reasoningSteps)),
-			richPanelElements(reasoningSteps, "Thinking..."),
+			richLaneTitle(i18n.T(core.MsgRichCardReasoning), len(reasoningSteps)),
+			richPanelElements(reasoningSteps, i18n),
 		))
 	}
 	if len(toolSteps) > 0 {
 		panelMaps = append(panelMaps, buildRichPanel(
-			richLaneTitle("Tools", len(toolSteps)),
-			richPanelElements(toolSteps, "No tool steps"),
+			richLaneTitle(i18n.T(core.MsgRichCardTools), len(toolSteps)),
+			richPanelElements(toolSteps, i18n),
 		))
 	}
 	if len(panelMaps) == 0 && streaming {
-		panelMaps = append(panelMaps, buildRichPanel("Reasoning", richPanelElements(nil, "Thinking...")))
+		panelMaps = append(panelMaps, buildRichPanel(
+			i18n.T(core.MsgRichCardReasoning),
+			[]map[string]any{richPlaceholderElement(i18n.T(core.MsgRichCardThinkingPlaceholder))},
+		))
 	}
 
 	markdownMap := map[string]any{
@@ -8073,17 +8078,19 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 
 	// Header template color follows status.
 	headerTemplate := "blue"
-	headerTitle := pickThinkingVerb()
+	var headerTitle string
 	switch status {
 	case core.CardStatusDone:
 		headerTemplate = "green"
-		headerTitle = "Done"
+		headerTitle = i18n.T(core.MsgRichCardDone)
 	case core.CardStatusError:
 		headerTemplate = "red"
-		headerTitle = "Error"
-	case core.CardStatusThinking, core.CardStatusWorking:
-		headerTemplate = "blue"
-		headerTitle = pickThinkingVerb()
+		headerTitle = i18n.T(core.MsgRichCardError)
+	default:
+		headerTitle = i18n.T(core.MsgRichCardWorking)
+		if headerTitle == "" {
+			headerTitle = pickThinkingVerb()
+		}
 	}
 
 	card := map[string]any{
@@ -8100,8 +8107,8 @@ func buildRichCardJSONBytes(status core.CardStatus, steps []core.ToolStep, markd
 		"body": map[string]any{"elements": elements},
 	}
 
-	if streaming && len(options) > 0 && len(options[0].streamingConfig) > 0 {
-		card["config"].(map[string]any)["streaming_config"] = options[0].streamingConfig
+	if streaming && len(streamingConfig) > 0 {
+		card["config"].(map[string]any)["streaming_config"] = streamingConfig
 	}
 	return json.Marshal(card)
 }
@@ -8151,14 +8158,15 @@ func compactRichText(s string, maxRunes int) string {
 	return string(rs[:maxRunes]) + "..."
 }
 
-func compactRichFallbackMarkdown(steps []core.ToolStep) string {
+func compactRichFallbackMarkdown(steps []core.ToolStep, i18n *core.I18n) string {
 	compactSteps := compactRichStepsForCardSize(steps, 3, 120)
 	if len(compactSteps) == 0 {
 		return ""
 	}
-	lines := []string{"Card content is large; showing recent activity:"}
+	lines := []string{i18n.T(core.MsgRichCardRecentActivity)}
 	for _, step := range compactSteps {
-		line := strings.TrimSpace(richStepRowContent(step))
+		display := buildToolDisplayWithI18n(step.Name, step.Summary, i18n)
+		line := strings.TrimSpace(richStepRowContent(step, display, i18n))
 		if line == "" {
 			continue
 		}
@@ -8191,7 +8199,12 @@ func splitMarkdownByTables(md string, maxTables int) []string {
 // statusFooter (multi-line, '\n'-separated) and passes it through; the renderer
 // splits it back into one dim notation block per line.
 func (p *Platform) BuildRichCard(status core.CardStatus, title string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string) string {
-	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{streamingConfig: p.streamingConfig})
+	return p.BuildRichCardWithLang(status, title, steps, markdown, streaming, statusFooter, core.LangEnglish)
+}
+
+// BuildRichCardWithLang implements core.LocalizedRichCardSupporter.
+func (p *Platform) BuildRichCardWithLang(status core.CardStatus, title string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, lang core.Language) string {
+	return buildRichCard(status, title, steps, markdown, streaming, statusFooter, richCardOptions{streamingConfig: p.streamingConfig, lang: lang})
 }
 
 // SplitMarkdownByTables implements core.MarkdownTableSplitter.
