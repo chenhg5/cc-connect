@@ -47,6 +47,7 @@ func TestConfiguredModels_BoundaryConditions(t *testing.T) {
 
 func TestGetModel_PrefersActiveProviderModel(t *testing.T) {
 	a := &Agent{
+		cmd:   writeFakeAgy(t, fakeAgyHelpNew, ""),
 		model: "gemini-2.5-flash",
 		providers: []core.ProviderConfig{
 			{Name: "google", Model: "gemini-2.5-pro"},
@@ -56,6 +57,34 @@ func TestGetModel_PrefersActiveProviderModel(t *testing.T) {
 
 	if got := a.GetModel(); got != "gemini-2.5-pro" {
 		t.Fatalf("GetModel() = %q, want gemini-2.5-pro", got)
+	}
+}
+
+func TestGetModel_EmptyWhenAgyCannotTakeModel(t *testing.T) {
+	// Turns drop --model on this agy, so the configured model must not be
+	// reported as the one in use.
+	old := &Agent{cmd: writeFakeAgy(t, fakeAgyHelpOld, ""), model: "gemini-3.8-flash", activeIdx: -1}
+	if got := old.GetModel(); got != "" {
+		t.Fatalf("GetModel() on an agy without --model = %q, want empty", got)
+	}
+	failed := &Agent{cmd: writeFakeAgy(t, "", ""), model: "gemini-3.8-flash", activeIdx: -1}
+	if got := failed.GetModel(); got != "" {
+		t.Fatalf("GetModel() when the probe fails = %q, want empty", got)
+	}
+	supported := &Agent{cmd: writeFakeAgy(t, fakeAgyHelpNew, ""), model: "gemini-3.8-flash", activeIdx: -1}
+	if got := supported.GetModel(); got != "gemini-3.8-flash" {
+		t.Fatalf("GetModel() on an agy with --model = %q, want gemini-3.8-flash", got)
+	}
+}
+
+func TestGetModel_NoProbeWithoutModel(t *testing.T) {
+	script := writeFakeAgy(t, fakeAgyHelpNew, "")
+	a := &Agent{cmd: script, activeIdx: -1}
+	if got := a.GetModel(); got != "" {
+		t.Fatalf("GetModel() = %q, want empty", got)
+	}
+	if probes := readLines(t, script+".probes"); len(probes) != 0 {
+		t.Fatalf("agy --help ran %d times, want 0 when no model is configured", len(probes))
 	}
 }
 
@@ -86,6 +115,21 @@ func TestAvailableModels_UsesAgyModels(t *testing.T) {
 	got := a.AvailableModels(context.Background())
 	if len(got) != 1 || got[0].Name != "model-a" {
 		t.Fatalf("AvailableModels = %+v, want model-a from agy", got)
+	}
+}
+
+func TestAvailableModels_UsesAgyModelsThroughCmdPrefix(t *testing.T) {
+	// cmd = ["env", "<agy>"]: the binary is "env" and agy lives in the extra
+	// args, so the listing must run "env <agy> models", not "env models".
+	script := filepath.Join(t.TempDir(), "agy")
+	body := "#!/bin/sh\n[ \"$1\" = models ] || exit 1\nprintf 'model-a\\tModel A\\n'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a := &Agent{cmd: "env", cliExtraArgs: []string{script}, activeIdx: -1}
+	got := a.AvailableModels(context.Background())
+	if len(got) != 1 || got[0].Name != "model-a" {
+		t.Fatalf("AvailableModels = %+v, want model-a from agy through the prefix", got)
 	}
 }
 

@@ -123,10 +123,18 @@ func (a *Agent) SetModel(model string) {
 	slog.Info("antigravity: model changed", "model", model)
 }
 
+// GetModel reports the model turns actually run on. When the installed agy
+// cannot take --model (or could not be probed), turns drop the configured
+// model and agy uses its own default (see supportedModelAndEffort), so the
+// configured value is not reported either.
 func (a *Agent) GetModel() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	a.mu.RLock()
+	model := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	a.mu.RUnlock()
+	if strings.TrimSpace(model) != "" && !a.capabilities().model {
+		return ""
+	}
+	return model
 }
 
 // normalizeEffort only canonicalizes the spelling. Whether agy accepts the
@@ -208,12 +216,15 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 	a.mu.RLock()
 	cmdName := a.cmd
+	// Same command line as the capability probe and the turns, so wrappers
+	// such as "timeout 3600 agy" list models through the wrapper.
+	args := append(append([]string(nil), a.cliExtraArgs...), "models")
 	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
 	a.mu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cmdName, "models")
+	cmd := exec.CommandContext(ctx, cmdName, args...)
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
