@@ -845,6 +845,30 @@ func TestOpencodeSessionRetriesPermissionPreparationOnce(t *testing.T) {
 	}
 }
 
+func TestHeadlessPreparationDelayIsBounded(t *testing.T) {
+	// One attempt runs in front of the user's message; keep its ceiling small
+	// so a failed preparation cannot hold the message back for long.
+	if maxHeadlessPrepareDelay > 15*time.Second {
+		t.Fatalf("one headless preparation attempt can delay the turn by %s, want at most 15s", maxHeadlessPrepareDelay)
+	}
+}
+
+func TestWaitForOpenCodeServerGivesUpAtTimeout(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	start := time.Now()
+	err := waitForOpenCodeServer(context.Background(), server.URL, nil, 300*time.Millisecond)
+	if err == nil {
+		t.Fatal("waitForOpenCodeServer succeeded against a server that never became healthy")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("waitForOpenCodeServer took %s with a 300ms budget", elapsed)
+	}
+}
+
 func TestOpencodeSessionPermissionShapes(t *testing.T) {
 	const denyRuleUpdate = `{"permission":[{"action":"deny","pattern":"*","permission":"question"}]}`
 	tests := []struct {

@@ -159,6 +159,16 @@ func opencodeRunEnv(workDir string, extraEnv []string) []string {
 // given up for good instead of delaying every following message.
 const maxHeadlessPrepareAttempts = 2
 
+// The preparation runs in front of the turn it prepares, so its worst case is
+// a delay the user sees on the first message of a resumed session. A loopback
+// server that was just started is healthy in well under a second, so these
+// stay small; together they bound one attempt to maxHeadlessPrepareDelay.
+const (
+	openCodeServerStartTimeout       = 8 * time.Second
+	headlessPermissionRequestTimeout = 7 * time.Second
+	maxHeadlessPrepareDelay          = openCodeServerStartTimeout + headlessPermissionRequestTimeout
+)
+
 var (
 	// errOpenCodeServerStart marks a preparation failure where the temporary
 	// `opencode serve` could not be started at all.
@@ -249,7 +259,7 @@ func (s *opencodeSession) denyHeadlessSessionQuestion(sessionID string) error {
 	query.Set("directory", s.workDir)
 	endpoint.RawQuery = query.Encode()
 
-	requestCtx, cancelRequest := context.WithTimeout(s.ctx, 30*time.Second)
+	requestCtx, cancelRequest := context.WithTimeout(s.ctx, headlessPermissionRequestTimeout)
 	defer cancelRequest()
 	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
 	if err != nil {
@@ -401,7 +411,7 @@ var startOpenCodeServer = func(ctx context.Context, executable string, extraArgs
 	}
 
 	baseURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
-	if err := waitForOpenCodeServer(ctx, baseURL, env, 30*time.Second); err != nil {
+	if err := waitForOpenCodeServer(ctx, baseURL, env, openCodeServerStartTimeout); err != nil {
 		stop()
 		if msg := strings.TrimSpace(stderr.String()); msg != "" {
 			return "", nil, fmt.Errorf("opencode: server unavailable: %w: %s", err, truncate(msg, 300))
