@@ -38,8 +38,10 @@ func NewCommandRegistry() *CommandRegistry {
 	}
 }
 
-// Add registers a custom command.
-func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source string) {
+// Add registers a custom command. An optional quiet flag marks an exec command
+// quiet before the command pointer is published in the registry.
+func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source string, quiet ...bool) {
+	isQuiet := len(quiet) > 0 && quiet[0]
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.commands[strings.ToLower(name)] = &CustomCommand{
@@ -49,19 +51,8 @@ func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source s
 		Exec:        exec,
 		WorkDir:     workDir,
 		Source:      source,
+		Quiet:       isQuiet,
 	}
-}
-
-// MarkQuiet marks a registered command quiet (see CustomCommand.Quiet).
-// It reports whether the command exists.
-func (r *CommandRegistry) MarkQuiet(name string) bool {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	cmd, ok := r.commands[strings.ToLower(name)]
-	if ok {
-		cmd.Quiet = true
-	}
-	return ok
 }
 
 // ClearSource removes all commands from a given source (e.g. "config").
