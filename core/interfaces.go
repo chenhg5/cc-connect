@@ -534,6 +534,8 @@ type UsageReport struct {
 	Plan      string
 	Buckets   []UsageBucket
 	Credits   *UsageCredits
+
+	ShowAllBuckets bool // Show independent quota groups in the full usage report.
 }
 
 // UsageBucket groups one logical quota, such as standard requests or code review.

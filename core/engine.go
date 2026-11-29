@@ -10301,6 +10301,25 @@ func formatUsageReport(report *UsageReport, lang Language) string {
 }
 
 func formatUsageBlocks(report *UsageReport, lang Language) string {
+	if report.ShowAllBuckets {
+		var sections []string
+		for _, bucket := range report.Buckets {
+			if len(bucket.Windows) == 0 {
+				continue
+			}
+			if bucket.Name != "" {
+				sections = append(sections, bucket.Name)
+			}
+			for i := range bucket.Windows {
+				sections = append(sections, formatUsageBlock(lang, &bucket.Windows[i]))
+			}
+		}
+		if len(sections) > 0 {
+			return "\n\n" + strings.Join(sections, "\n\n")
+		}
+		return ""
+	}
+
 	primary, secondary := selectUsageWindows(report)
 	var sections []string
 	if primary != nil {
@@ -10374,7 +10393,11 @@ func formatUsageBlock(lang Language, window *UsageWindow) string {
 		remaining = 0
 	}
 	var sb strings.Builder
-	sb.WriteString(usageWindowLabel(lang, window.WindowSeconds))
+	label := usageWindowLabel(lang, window.WindowSeconds)
+	if window.WindowSeconds <= 0 && window.Name != "" {
+		label = window.Name
+	}
+	sb.WriteString(label)
 	sb.WriteString("\n")
 	sb.WriteString(usageRemainingLabel(lang))
 	sb.WriteString(usageColon(lang))
