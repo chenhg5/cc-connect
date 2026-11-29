@@ -9032,6 +9032,9 @@ func (e *Engine) replyFooterUsageText(session AgentSession, agent Agent) string 
 		}
 	}
 
+	if optOut, ok := agent.(ReplyFooterUsageOptOut); ok && optOut.SkipReplyFooterUsage() {
+		return ""
+	}
 	reporter, ok := agent.(UsageReporter)
 	if !ok {
 		return ""

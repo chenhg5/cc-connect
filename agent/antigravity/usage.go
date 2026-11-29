@@ -30,6 +30,9 @@ type agyUsageResponse struct {
 	} `json:"command"`
 }
 
+// SkipReplyFooterUsage keeps this separate CLI invocation out of the reply path.
+func (a *Agent) SkipReplyFooterUsage() bool { return true }
+
 func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 	a.mu.RLock()
 	args := append([]string(nil), a.cliExtraArgs...)
@@ -49,13 +52,13 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 		return nil, fmt.Errorf("decode Antigravity /usage response")
 	}
 	if response.Status != "SUCCESS" || response.Command.Name != "usage" {
-		return nil, fmt.Errorf("Antigravity CLI did not return a /usage report")
+		return nil, fmt.Errorf("antigravity CLI did not return a /usage report")
 	}
 
 	now := time.Now()
 	report := &core.UsageReport{Provider: "antigravity", ShowAllBuckets: true}
 	for _, group := range response.Command.Data.Groups {
-		bucket := core.UsageBucket{Name: group.Name, Allowed: true}
+		bucket := core.UsageBucket{Name: group.Name}
 		for _, quota := range group.Buckets {
 			if quota.Remaining == nil || *quota.Remaining < 0 || *quota.Remaining > 1 {
 				continue
@@ -71,10 +74,6 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 				window.ResetAtUnix = quota.ResetAt.Unix()
 				window.ResetAfterSeconds = int(quota.ResetAt.Sub(now).Seconds())
 			}
-			if *quota.Remaining == 0 {
-				bucket.Allowed = false
-				bucket.LimitReached = true
-			}
 			bucket.Windows = append(bucket.Windows, window)
 		}
 		if len(bucket.Windows) > 0 {
@@ -82,7 +81,7 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 		}
 	}
 	if len(report.Buckets) == 0 {
-		return nil, fmt.Errorf("Antigravity CLI reported no quota windows")
+		return nil, fmt.Errorf("antigravity CLI reported no quota windows")
 	}
 	return report, nil
 }

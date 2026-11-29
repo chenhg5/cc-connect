@@ -49,13 +49,13 @@ func TestGetUsageReadsNativeQuotaGroups(t *testing.T) {
 		t.Fatalf("expected two quota groups, got %+v", report)
 	}
 	gemini, others := report.Buckets[0], report.Buckets[1]
-	if gemini.Name != "Gemini Models" || gemini.Allowed || !gemini.LimitReached || len(gemini.Windows) != 2 ||
+	if gemini.Name != "Gemini Models" || len(gemini.Windows) != 2 ||
 		gemini.Windows[0].WindowSeconds != 604800 || gemini.Windows[0].UsedPercent != 20 ||
 		gemini.Windows[0].ResetAtUnix == 0 || gemini.Windows[0].ResetAfterSeconds < 3500 ||
 		gemini.Windows[1].WindowSeconds != 18000 || gemini.Windows[1].UsedPercent != 100 {
 		t.Fatalf("unexpected Gemini quota: %+v", gemini)
 	}
-	if others.Name != "Claude and GPT models" || !others.Allowed || len(others.Windows) != 1 ||
+	if others.Name != "Claude and GPT models" || len(others.Windows) != 1 ||
 		others.Windows[0].UsedPercent != 0 || others.Windows[0].ResetAtUnix != 0 {
 		t.Fatalf("unexpected Claude and GPT quota: %+v", others)
 	}

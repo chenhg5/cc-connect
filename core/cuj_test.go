@@ -2343,7 +2343,7 @@ func TestCUJ_I6_UsageCardKeepsAllGroupsAfterLanguageSwitch(t *testing.T) {
 				{UsedPercent: 42, WindowSeconds: 604800, ResetAfterSeconds: 86400},
 			}},
 			{Name: "Group B", Windows: []UsageWindow{
-				{UsedPercent: 71, WindowSeconds: 18000, ResetAfterSeconds: 7200},
+				{UsedPercent: 100, WindowSeconds: 18000, ResetAfterSeconds: 7200},
 				{Name: "Monthly limit", UsedPercent: 10},
 			}},
 		},
@@ -2367,10 +2367,10 @@ func TestCUJ_I6_UsageCardKeepsAllGroupsAfterLanguageSwitch(t *testing.T) {
 		}
 	}
 	send("/usage")
-	checkCard(1, "Remaining: 77%", "Remaining: 58%", "Remaining: 29%", "Resets: 2h", "Remaining: 90%")
+	checkCard(1, "Remaining: 77%", "Remaining: 58%", "Remaining: 0%", "Resets: 2h", "Remaining: 90%")
 	send("/lang zh")
 	send("/usage")
-	checkCard(2, "剩余：77%", "剩余：58%", "剩余：29%", "重置：2小时", "剩余：90%")
+	checkCard(2, "剩余：77%", "剩余：58%", "剩余：0%", "重置：2小时", "剩余：90%")
 }
 
 type referenceRenderCUJAgent struct{ *cujAgent }
