@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func TestAsyncAnswer_RecognizedBeforeUnknownCommandFallback(t *testing.T) {
@@ -180,5 +181,86 @@ func TestAsyncAnswer_ResumeFailureNeverFallsBackToBlankThread(t *testing.T) {
 				t.Fatal("unsafe or invalid resume attempted")
 			}
 		})
+	}
+}
+
+func TestAsyncAnswer_QueueRecoveryPreservesDeliveryAndOriginalThread(t *testing.T) {
+	const key = "test:queued-answer"
+	p := &stubPlatformEngine{n: "test"}
+	dead := newQueuingSession("async-thread")
+	dead.alive = false
+	fresh := &asyncInputSession{events: make(chan Event, 8)}
+	resumeIDs := make(chan string, 2)
+	a := &controllableAgent{startSessionFn: func(_ context.Context, id string) (AgentSession, error) {
+		resumeIDs <- id
+		return fresh, nil
+	}}
+	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	session := e.sessions.GetOrCreateActive(key)
+	session.AsyncQuestion = savedTestQuestion()
+	session.SetAgentSessionID("async-thread", a.Name())
+	gen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("failed to lock old session")
+	}
+	state := &interactiveState{agentSession: dead, platform: p, busySession: session}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), Content: "askq:cTE:0:2", ReplyCtx: "ctx"})
+	if got := session.asyncQuestion().Status; got != "sending" {
+		t.Fatalf("queued answer status = %q, want sending", got)
+	}
+	drained := make(chan bool, 1)
+	go func() {
+		drained <- e.drainPendingMessages(state, session, e.sessions, key, gen)
+	}()
+	waitAsyncInput(t, func() bool {
+		fresh.mu.Lock()
+		defer fresh.mu.Unlock()
+		return len(fresh.sent) > 0
+	})
+	fresh.events <- Event{Type: EventResult, Content: "Answer applied", Done: true}
+	select {
+	case unlocked := <-drained:
+		if !unlocked {
+			t.Fatal("recovery did not release the busy lock")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("recovery did not finish")
+	}
+	if got := session.asyncQuestion().Status; got != "submitted" {
+		t.Fatalf("recovered answer status = %q, want submitted", got)
+	}
+	if len(resumeIDs) != 1 || <-resumeIDs != "async-thread" {
+		t.Fatal("recovery did not resume the original thread exactly once")
+	}
+	fresh.mu.Lock()
+	defer fresh.mu.Unlock()
+	if len(fresh.sent) != 1 || !strings.Contains(fresh.sent[0], savedTestQuestion().Questions[0].Options[1].Label) {
+		t.Fatalf("recovered prompts = %v, want exactly one answer", fresh.sent)
+	}
+}
+
+func TestAsyncAnswer_CustomOptionKeepsQuestionOpen(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubStartSessionAgent{}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:custom-async"
+	session := e.sessions.GetOrCreateActive(key)
+	session.AsyncQuestion = &AsyncQuestion{ID: "cTE", Questions: customAnswerQuestion(), Answers: make([]string, 1), Status: "open"}
+
+	for _, content := range []string{"askq:cTE:0:3", "/answer 3", "/answer Other"} {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), Content: content, ReplyCtx: "ctx"})
+		if q := session.asyncQuestion(); q.Status != "open" || q.Answers[0] != "" {
+			t.Fatalf("%q was submitted in place of a typed answer: %+v", content, q)
+		}
+	}
+	for _, note := range []MsgKey{MsgAskQuestionCustomInput, MsgAsyncQuestionNote} {
+		if !strings.Contains(strings.Join(p.getSent(), "\n"), e.i18n.T(note)) {
+			t.Fatalf("missing instruction %q in %v", note, p.getSent())
+		}
 	}
 }

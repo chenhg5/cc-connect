@@ -201,7 +201,14 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		e.answerFeedback(p, msg, q, MsgPsSendFailed)
 		return content, true
 	}
-	q.Answers[q.Current] = e.resolveAskQuestionAnswer(q.Questions[q.Current], content)
+	question := q.Questions[q.Current]
+	if option, ok := selectedAskQuestionOption(question, content); ok && isCustomAnswerOption(option) {
+		session.mu.Unlock()
+		// Keep the question open and leave buttons on the original card.
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgAskQuestionCustomInput)+" "+e.i18n.T(MsgAsyncQuestionNote))
+		return content, true
+	}
+	q.Answers[q.Current] = e.resolveAskQuestionAnswer(question, content)
 	if q.Current+1 < len(q.Questions) {
 		display := cloneAsyncQuestion(q)
 		q.Current++
