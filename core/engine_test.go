@@ -15529,6 +15529,55 @@ func TestUnsolicitedReader_StripsTrailingNoReplyDeliversText(t *testing.T) {
 	}
 }
 
+// TestUnsolicitedReader_BareMarkerSegmentStrippedBeforeJoin verifies the
+// fused-marker scenario: the final assistant segment is exactly NO_REPLY and
+// arrives as its own EventText while the preceding report does not end with a
+// newline. Joining textParts with no separator would fuse the two
+// ("reportNO_REPLY"), defeating silentReplyTrailingRe's boundary match and
+// relaying the literal marker to the platform. The bare-marker segment must
+// be dropped before joining.
+func TestUnsolicitedReader_BareMarkerSegmentStrippedBeforeJoin(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newControllableSession("unsol-marker-seg")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive("test:ch1:u1")
+
+	state := &interactiveState{
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
+		eventsNeedResync: false,
+	}
+	iKey := "test:ch1:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+
+	e.startUnsolicitedReader(state, session, sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	// The report segment does NOT end with a newline, and the NO_REPLY marker
+	// arrives as its own text event — the two would fuse on join.
+	sess.events <- Event{Type: EventText, Content: "Merge scan finished: 3 proposals ready for review"}
+	sess.events <- Event{Type: EventText, Content: "NO_REPLY"}
+	sess.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+
+	sent := waitForPlatformSend(p, 1, 5*time.Second)
+	if len(sent) == 0 {
+		t.Fatal("expected pre-NO_REPLY text to be delivered, got nothing")
+	}
+	joined := strings.Join(sent, "\n")
+	if !strings.Contains(joined, "Merge scan finished") {
+		t.Errorf("expected delivered content to contain pre-NO_REPLY text, got %v", sent)
+	}
+	if strings.Contains(joined, "NO_REPLY") {
+		t.Errorf("expected bare NO_REPLY segment to be dropped from delivery, got %v", sent)
+	}
+}
+
 // TestUnsolicitedReader_BareNoReplyStaysSilent verifies that a bare NO_REPLY
 // marker on an unsolicited turn stays fully silent — the marker must never be
 // relayed verbatim to the platform.

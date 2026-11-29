@@ -5678,9 +5678,22 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// in the turn is silently dropped on unsolicited turns whenever the
 				// turn ends with any final text (e.g. a NO_REPLY marker), because
 				// event.Content is just that last segment.
+				//
+				// Drop segments that are exactly the bare NO_REPLY marker before
+				// joining: a marker-only final segment would otherwise fuse with
+				// the preceding text (Join adds no separator) and defeat
+				// silentReplyTrailingRe's boundary match, relaying the literal
+				// marker to the platform.
+				deliverParts := make([]string, 0, len(textParts))
+				for _, part := range textParts {
+					if isSilentReply(part) {
+						continue
+					}
+					deliverParts = append(deliverParts, part)
+				}
 				fullResponse := event.Content
-				if len(textParts) > 0 {
-					fullResponse = strings.Join(textParts, "")
+				if len(deliverParts) > 0 {
+					fullResponse = strings.Join(deliverParts, "")
 				}
 
 				// Background turns must honor NO_REPLY too: a bare marker
