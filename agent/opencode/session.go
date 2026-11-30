@@ -4,10 +4,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -26,6 +30,8 @@ import (
 type opencodeSession struct {
 	cmd               string
 	extraArgs         []string // extra args from cmd, prepended before opencode args
+	serverURL         string
+	serverPassword    string
 	workDir           string
 	model             string
 	mode              string
@@ -45,16 +51,18 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	s := &opencodeSession{
-		cmd:       cmd,
-		extraArgs: extraArgs,
-		workDir:   workDir,
-		model:     model,
-		mode:      mode,
-		agentName: agentName,
-		extraEnv:  extraEnv,
-		events:    make(chan core.Event, 64),
-		ctx:       sessionCtx,
-		cancel:    cancel,
+		cmd:            cmd,
+		extraArgs:      extraArgs,
+		serverURL:      strings.TrimRight(os.Getenv("HARNESS_OPENCODE_SERVER_URL"), "/"),
+		serverPassword: os.Getenv("HARNESS_OPENCODE_SERVER_PASSWORD"),
+		workDir:        workDir,
+		model:          model,
+		mode:           mode,
+		agentName:      agentName,
+		extraEnv:       extraEnv,
+		events:         make(chan core.Event, 64),
+		ctx:            sessionCtx,
+		cancel:         cancel,
 	}
 	s.alive.Store(true)
 
@@ -63,6 +71,112 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 	}
 
 	return s, nil
+}
+
+type opencodePromptFile struct {
+	URI  string `json:"uri"`
+	Name string `json:"name,omitempty"`
+}
+
+type opencodePromptRequest struct {
+	ID       string               `json:"id"`
+	Text     string               `json:"text"`
+	Files    []opencodePromptFile `json:"files,omitempty"`
+	Delivery string               `json:"delivery"`
+	Resume   bool                 `json:"resume"`
+}
+
+// SteerMessage admits a Discord message to the OpenCode v2 session inbox.
+// Its stable message ID makes retries idempotent if the HTTP response is lost.
+func (s *opencodeSession) SteerMessage(messageID, prompt string, images []core.ImageAttachment, files []core.FileAttachment) (bool, error) {
+	if !s.alive.Load() {
+		return false, fmt.Errorf("session is closed")
+	}
+	if s.serverURL == "" {
+		return false, fmt.Errorf("OpenCode v2 server URL is not configured")
+	}
+	sessionID := s.CurrentSessionID()
+	if sessionID == "" {
+		return false, nil
+	}
+
+	requestBody := opencodePromptRequest{
+		ID:       openCodeMessageID(messageID),
+		Text:     prompt,
+		Delivery: "steer",
+		Resume:   true,
+	}
+	for _, image := range images {
+		requestBody.Files = append(requestBody.Files, opencodePromptFile{
+			URI:  inlineDataURL(image.MimeType, image.Data),
+			Name: image.FileName,
+		})
+	}
+	for _, file := range files {
+		requestBody.Files = append(requestBody.Files, opencodePromptFile{
+			URI:  inlineDataURL(file.MimeType, file.Data),
+			Name: file.FileName,
+		})
+	}
+	payload, err := json.Marshal(requestBody)
+	if err != nil {
+		return false, fmt.Errorf("encode OpenCode prompt: %w", err)
+	}
+
+	query := url.Values{}
+	query.Set("location[directory]", s.workDir)
+	endpoint := fmt.Sprintf("%s/api/session/%s/prompt?%s", s.serverURL, url.PathEscape(sessionID), query.Encode())
+	request, err := http.NewRequestWithContext(s.ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return false, fmt.Errorf("create OpenCode prompt request: %w", err)
+	}
+	request.Header.Set("Content-Type", "application/json")
+	request.SetBasicAuth("opencode", s.serverPassword)
+	response, err := (&http.Client{Timeout: 15 * time.Second}).Do(request)
+	if err != nil {
+		return false, fmt.Errorf("submit OpenCode prompt: %w", err)
+	}
+	defer response.Body.Close()
+	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
+		return false, fmt.Errorf("OpenCode prompt returned HTTP %d", response.StatusCode)
+	}
+	return true, nil
+}
+
+func (s *opencodeSession) SteerUserInput(prompt string) (bool, error) {
+	return s.SteerMessage("", prompt, nil, nil)
+}
+
+func (s *opencodeSession) SteerUserMessage(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (bool, error) {
+	return s.SteerMessage(messageID, prompt, images, files)
+}
+
+func openCodeMessageID(messageID string) string {
+	if messageID == "" {
+		messageID = fmt.Sprintf("generated-%d", time.Now().UnixNano())
+	}
+	digest := sha256.Sum256([]byte(messageID))
+	return fmt.Sprintf("msg_%x", digest[:16])
+}
+
+func inlineDataURL(mimeType string, data []byte) string {
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+	return "data:" + mimeType + ";base64," + base64.StdEncoding.EncodeToString(data)
+}
+
+func openCodeChildEnvironment(parent, extra []string) []string {
+	merged := core.MergeEnv(parent, extra)
+	filtered := make([]string, 0, len(merged))
+	for _, entry := range merged {
+		name, _, _ := strings.Cut(entry, "=")
+		if name == "DISCORD_BOT_TOKEN" || name == "DISCORD_OWNER_ID" {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	return filtered
 }
 
 func (s *opencodeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
@@ -97,11 +211,7 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	// that readLoop waits for the process before delivering the result.
 	// Same setting as the gemini/kimi/antigravity adapters.
 	cmd.WaitDelay = 1 * time.Second
-	env := os.Environ()
-	if len(s.extraEnv) > 0 {
-		env = core.MergeEnv(env, s.extraEnv)
-	}
-	cmd.Env = env
+	cmd.Env = openCodeChildEnvironment(os.Environ(), s.extraEnv)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -165,6 +275,9 @@ func opencodeImageExt(mimeType string) string {
 
 func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatID string) []string {
 	args := append(append([]string{}, s.extraArgs...), "run", "--format", "json")
+	if s.serverURL != "" {
+		args = append(args[:len(s.extraArgs)], append([]string{"--server", s.serverURL}, args[len(s.extraArgs):]...)...)
+	}
 
 	if chatID != "" {
 		args = append(args, "--session", chatID)
@@ -182,10 +295,10 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	// Enable thinking blocks.
 	args = append(args, "--thinking")
 
-	// In yolo/auto mode, skip permission prompts entirely so headless
-	// runs don't get stuck with auto-rejected external-directory ops.
+	// OpenCode v2's --auto flag approves tools unless they are explicitly
+	// denied. It replaces the removed v1 --dangerously-skip-permissions flag.
 	if s.mode == "yolo" {
-		args = append(args, "--dangerously-skip-permissions")
+		args = append(args, "--auto")
 	}
 
 	for _, imagePath := range imagePaths {

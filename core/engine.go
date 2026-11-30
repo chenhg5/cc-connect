@@ -578,8 +578,10 @@ type interactiveState struct {
 	deleteMode               *deleteModeState
 	modelSwitch              *modelSwitchState
 	pendingProviderAdd       *pendingProviderAddState
-	lastAutoCompressAt       time.Time
-	lastAutoCompressTokens   int
+	// steeringMu serializes concurrently admitted user input for this session.
+	steeringMu             sync.Mutex
+	lastAutoCompressAt     time.Time
+	lastAutoCompressTokens int
 
 	// Unsolicited event reader: a background goroutine that consumes agent
 	// events between user-initiated turns (e.g. background task completions).
@@ -3253,6 +3255,21 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			}
 		}
 		// ── end self-heal; queueing path below is unchanged ────────────────
+		// Sessions that can add a complete message to their current turn get
+		// first refusal. A decline or error is put in the ordinary FIFO queue
+		// before releasing the per-session steering admission lock.
+		steered, queued := e.steerMessageForBusySession(p, msg, interactiveKey, session, sessions)
+		if steered {
+			return
+		}
+		if queued {
+			// The declined steering request was queued while holding the same
+			// per-session admission lock, so a later request cannot overtake it.
+			if g, ok := session.TryLock(); ok {
+				go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, resolvedWorkspace, g)
+			}
+			return
+		}
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
 		if e.queueMessageForBusySession(p, msg, interactiveKey) {
@@ -3302,6 +3319,64 @@ sessionLocked:
 	)
 
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, lockGen)
+}
+
+// steerMessageForBusySession attempts to deliver a complete ordinary message
+// to an active turn. A supported session can decline when it can no longer
+// accept input; errors and refusals leave the existing queue fallback intact.
+func (e *Engine) steerMessageForBusySession(p Platform, msg *Message, interactiveKey string, session *Session, sessions *SessionManager) (steered bool, queued bool) {
+	e.interactiveMu.Lock()
+	state, hasState := e.interactiveStates[interactiveKey]
+	if !hasState || state == nil {
+		e.interactiveMu.Unlock()
+		return false, false
+	}
+	state.mu.Lock()
+	e.interactiveMu.Unlock()
+
+	if state.agentSession == nil || !state.agentSession.Alive() {
+		state.mu.Unlock()
+		return false, false
+	}
+	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
+		snap := userMessageWatermarkSnapshotLocked(state)
+		state.mu.Unlock()
+		e.logStaleUserMessageDropped("reject_before_steer", msg, interactiveKey, snap)
+		return true, false
+	}
+	sender, ok := state.agentSession.(UserMessageSteerer)
+	state.mu.Unlock()
+	if !ok {
+		return false, false
+	}
+
+	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+	state.steeringMu.Lock()
+	steered, err := sender.SteerUserMessage(prompt, msg.MessageID, msg.Images, msg.Files)
+	if err != nil {
+		slog.Warn("active turn rejected message steering with an error; falling back to queue",
+			"session", msg.SessionKey, "interactive_key", interactiveKey, "error", err)
+	}
+	if err != nil || !steered {
+		queued := e.queueMessageForBusySession(p, msg, interactiveKey)
+		state.steeringMu.Unlock()
+		return false, queued
+	}
+
+	if session != nil {
+		session.TouchUserActivity()
+		session.AddHistory("user", msg.Content)
+	}
+	if sessions != nil {
+		sessions.Save()
+	}
+	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
+	runMessageAccepted(msg)
+	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageSteered))
+	slog.Info("message steered to active turn",
+		"session", msg.SessionKey, "user", msg.UserName, "msg_id", msg.MessageID)
+	state.steeringMu.Unlock()
+	return true, false
 }
 
 func runMessageAccepted(msg *Message) {
@@ -7117,15 +7192,27 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		return
 	}
 	// /ps is only meaningful as a supplement to a turn already in flight.
-	// When the session is idle, injecting via agentSession.Send bypasses the
-	// session lock and races with concurrent normal messages on the CLI's
-	// stdin, so reject instead.
+	// When the session is idle, injecting via the agent session bypasses the
+	// session lock and can race with a new normal turn, so reject instead.
 	_, sessions := e.sessionContextForKey(msg.SessionKey)
 	if session := sessions.GetOrCreateActive(msg.SessionKey); !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
 	}
-	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
+	if steerer, ok := state.agentSession.(UserInputSteerer); ok {
+		state.steeringMu.Lock()
+		steered, err := steerer.SteerUserInput(text)
+		state.steeringMu.Unlock()
+		if err != nil {
+			slog.Error("ps: steer failed", "error", err)
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
+			return
+		}
+		if !steered {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+			return
+		}
+	} else if err := state.agentSession.Send(text, "", nil, nil); err != nil {
 		slog.Error("ps: send failed", "error", err)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
 		return

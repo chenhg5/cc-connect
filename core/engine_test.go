@@ -8865,6 +8865,251 @@ func (s *queuingAgentSession) Send(prompt string, _ string, _ []ImageAttachment,
 	return nil
 }
 
+type busyMessageSteerSession struct {
+	*queuingAgentSession
+	steeredPrompt string
+	steeredID     string
+	steeredImages []ImageAttachment
+	steeredFiles  []FileAttachment
+	steerAccepted bool
+	steerErr      error
+}
+
+func (s *busyMessageSteerSession) SteerUserMessage(prompt, messageID string, images []ImageAttachment, files []FileAttachment) (bool, error) {
+	s.steeredPrompt = prompt
+	s.steeredID = messageID
+	s.steeredImages = images
+	s.steeredFiles = files
+	return s.steerAccepted, s.steerErr
+}
+
+func TestBusyUserMessageSteerer_AcceptsFullMessageWithoutQueue(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	baseSession := newQueuingSession("busy-steer")
+	sess := &busyMessageSteerSession{
+		queuingAgentSession: baseSession,
+		steerAccepted:       true,
+	}
+	e := NewEngine("test", &controllableAgent{nextSession: sess}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	e.SetInjectSender(true)
+	key := "test:user-busy-steer"
+	session := e.sessions.GetOrCreateActive(key)
+	if _, ok := session.TryLock(); !ok {
+		t.Fatal("expected session to be busy")
+	}
+	state := &interactiveState{agentSession: sess, busySession: session, platform: p, replyCtx: "ctx-old"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	image := ImageAttachment{MimeType: "image/png", Data: []byte("image")}
+	file := FileAttachment{FileName: "notes.txt", Data: []byte("file")}
+	accepted := false
+	e.ReceiveMessage(p, &Message{
+		SessionKey: key, Platform: "test", UserID: "u", UserName: "Maya", MessageID: "msg-steer",
+		Content: "look at these", Images: []ImageAttachment{image}, Files: []FileAttachment{file},
+		ReplyCtx: "ctx-new", UserMessageTimeMs: 1234, OnAccepted: func() { accepted = true },
+	})
+
+	if sess.steeredPrompt != "[cc-connect sender_id=u sender_name=\"Maya\" platform=test chat_id=user-busy-steer]\nlook at these" || sess.steeredID != "msg-steer" {
+		t.Fatalf("steered message = (%q, %q), want prompt and message ID preserved", sess.steeredPrompt, sess.steeredID)
+	}
+	if len(sess.steeredImages) != 1 || string(sess.steeredImages[0].Data) != "image" || len(sess.steeredFiles) != 1 || string(sess.steeredFiles[0].Data) != "file" {
+		t.Fatalf("attachments were not forwarded intact: images=%v files=%v", sess.steeredImages, sess.steeredFiles)
+	}
+	if !accepted {
+		t.Fatal("accepted callback was not run")
+	}
+	if got := session.GetHistory(0); len(got) != 1 || got[0].Role != "user" || got[0].Content != "look at these" {
+		t.Fatalf("history = %#v, want the steered user message", got)
+	}
+	state.mu.Lock()
+	queued := len(state.pendingMessages)
+	watermark := state.currentTurnUserMessageTimeMs
+	state.mu.Unlock()
+	if queued != 0 || watermark != 1234 {
+		t.Fatalf("queued=%d watermark=%d, want no queued message and accepted timestamp", queued, watermark)
+	}
+	if session.GetLastUserActivity().IsZero() {
+		t.Fatal("accepted steer did not record user activity")
+	}
+	sent := p.getSent()
+	if len(sent) != 1 || strings.Contains(sent[0], "after the current task finishes") {
+		t.Fatalf("acknowledgement = %v, want an accurate current-turn steering acknowledgement", sent)
+	}
+	if len(sess.sendCalls) != 0 {
+		t.Fatalf("accepted steer started another turn: Send calls = %v", sess.sendCalls)
+	}
+}
+
+func TestBusyUserMessageSteerer_DeclineOrErrorFallsBackToQueue(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ok   bool
+		err  error
+	}{
+		{name: "declined"},
+		{name: "error", err: errors.New("cannot inject during turn")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			baseSession := newQueuingSession("busy-steer-fallback")
+			sess := &busyMessageSteerSession{queuingAgentSession: baseSession, steerAccepted: tc.ok, steerErr: tc.err}
+			e := NewEngine("test", &controllableAgent{nextSession: sess}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+			key := "test:user-busy-steer-fallback"
+			session := e.sessions.GetOrCreateActive(key)
+			if _, ok := session.TryLock(); !ok {
+				t.Fatal("expected session to be busy")
+			}
+			state := &interactiveState{agentSession: sess, busySession: session, platform: p, replyCtx: "ctx-old"}
+			e.interactiveMu.Lock()
+			e.interactiveStates[key] = state
+			e.interactiveMu.Unlock()
+
+			e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", MessageID: "msg-fallback", Content: "follow up", ReplyCtx: "ctx-new"})
+			state.mu.Lock()
+			defer state.mu.Unlock()
+			if len(state.pendingMessages) != 1 || state.pendingMessages[0].content != "follow up" {
+				t.Fatalf("pending messages = %#v, want the refused message in FIFO queue", state.pendingMessages)
+			}
+			if got := p.getSent(); len(got) != 1 || got[0] != e.i18n.T(MsgMessageQueued) {
+				t.Fatalf("acknowledgement = %v, want queue acknowledgement", got)
+			}
+		})
+	}
+}
+
+type orderedBusyMessageSteerSession struct {
+	*queuingAgentSession
+	entered chan string
+	release chan struct{}
+}
+
+func (s *orderedBusyMessageSteerSession) SteerUserMessage(_ string, messageID string, _ []ImageAttachment, _ []FileAttachment) (bool, error) {
+	s.entered <- messageID
+	<-s.release
+	return true, nil
+}
+
+func TestBusyUserMessageSteerer_SerializesSteeringRequests(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := &orderedBusyMessageSteerSession{
+		queuingAgentSession: newQueuingSession("busy-steer-order"),
+		entered:             make(chan string, 2),
+		release:             make(chan struct{}),
+	}
+	e := NewEngine("test", &controllableAgent{nextSession: sess}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	key := "test:user-busy-steer-order"
+	session := e.sessions.GetOrCreateActive(key)
+	if _, ok := session.TryLock(); !ok {
+		t.Fatal("expected session to be busy")
+	}
+	state := &interactiveState{agentSession: sess, busySession: session, platform: p}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", MessageID: "first", Content: "first"})
+	}()
+	if got := <-sess.entered; got != "first" {
+		t.Fatalf("first admitted message = %q", got)
+	}
+
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", MessageID: "second", Content: "second"})
+	}()
+	select {
+	case got := <-sess.entered:
+		t.Fatalf("second request overtook first: entered %q while first admission was pending", got)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(sess.release)
+	select {
+	case got := <-sess.entered:
+		if got != "second" {
+			t.Fatalf("second admitted message = %q, want second", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second steering request did not proceed after first admission completed")
+	}
+	<-firstDone
+	<-secondDone
+}
+
+type fallbackOrderSteerSession struct {
+	*queuingAgentSession
+	firstEntered  chan struct{}
+	releaseFirst  chan struct{}
+	secondEntered chan int
+	state         *interactiveState
+}
+
+func (s *fallbackOrderSteerSession) SteerUserMessage(_ string, messageID string, _ []ImageAttachment, _ []FileAttachment) (bool, error) {
+	if messageID == "first" {
+		close(s.firstEntered)
+		<-s.releaseFirst
+		runtime.Gosched()
+		return false, nil
+	}
+	s.state.mu.Lock()
+	queued := len(s.state.pendingMessages)
+	s.state.mu.Unlock()
+	s.secondEntered <- queued
+	return true, nil
+}
+
+func TestBusyUserMessageSteerer_QueuesDeclinedMessageBeforeNextSteer(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := &fallbackOrderSteerSession{
+		queuingAgentSession: newQueuingSession("busy-steer-fallback-order"),
+		firstEntered:        make(chan struct{}),
+		releaseFirst:        make(chan struct{}),
+		secondEntered:       make(chan int, 1),
+	}
+	e := NewEngine("test", &controllableAgent{nextSession: sess}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	key := "test:user-busy-steer-fallback-order"
+	session := e.sessions.GetOrCreateActive(key)
+	if _, ok := session.TryLock(); !ok {
+		t.Fatal("expected session to be busy")
+	}
+	state := &interactiveState{agentSession: sess, busySession: session, platform: p}
+	sess.state = state
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	firstDone := make(chan struct{})
+	go func() {
+		defer close(firstDone)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", MessageID: "first", Content: "first"})
+	}()
+	<-sess.firstEntered
+	secondDone := make(chan struct{})
+	go func() {
+		defer close(secondDone)
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", MessageID: "second", Content: "second"})
+	}()
+	runtime.Gosched()
+	close(sess.releaseFirst)
+
+	select {
+	case queued := <-sess.secondEntered:
+		if queued != 1 {
+			t.Fatalf("second steering started while the declined first message was not queued; queue depth=%d", queued)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("second steering request did not proceed")
+	}
+	<-firstDone
+	<-secondDone
+}
+
 // blockingSendAgentSession blocks in Send until unblock is closed, mimicking agents
 // whose Send does not return until the prompt turn completes (e.g. ACP session/prompt).
 type blockingSendAgentSession struct {
@@ -10772,6 +11017,42 @@ func TestCmdPs_IdleSession_RepliesNoSession(t *testing.T) {
 	sess.sendMu.Unlock()
 	if n != 0 {
 		t.Fatalf("expected no Send on idle session, got %d call(s)", n)
+	}
+}
+
+type psSteeringSession struct {
+	*queuingAgentSession
+	steered []string
+}
+
+func (s *psSteeringSession) SteerUserInput(prompt string) (bool, error) {
+	s.steered = append(s.steered, prompt)
+	return true, nil
+}
+
+func TestCmdPs_UsesNativeSteererWhenAvailable(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := &psSteeringSession{queuingAgentSession: newQueuingSession("ps-steer")}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "test:user-ps-steer"
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{agentSession: sess, platform: p}
+	e.interactiveMu.Unlock()
+	session := e.sessions.GetOrCreateActive(key)
+	if _, lockedNow := session.TryLock(); !lockedNow {
+		t.Fatal("expected TryLock to succeed")
+	}
+	defer session.Unlock(0)
+
+	e.cmdPs(p, &Message{SessionKey: key, Content: "/ps refine", ReplyCtx: "ctx"}, []string{"refine"})
+	if len(sess.steered) != 1 || sess.steered[0] != "refine" {
+		t.Fatalf("SteerUserInput calls = %v, want [refine]", sess.steered)
+	}
+	sess.sendMu.Lock()
+	calls := append([]string(nil), sess.sendCalls...)
+	sess.sendMu.Unlock()
+	if len(calls) != 0 {
+		t.Fatalf("native steering started another Send call: %v", calls)
 	}
 }
 

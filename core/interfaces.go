@@ -403,6 +403,15 @@ type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
 }
 
+// UserMessageSteerer delivers a complete ordinary user message to the active
+// turn without starting another turn. Implementations should return false when
+// no turn is currently able to accept the message; callers can then queue it
+// for normal processing. Images and files are the original platform
+// attachments, matching AgentSession.Send.
+type UserMessageSteerer interface {
+	SteerUserMessage(prompt string, messageID string, images []ImageAttachment, files []FileAttachment) (bool, error)
+}
+
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
 type ToolAuthorizer interface {
 	AddAllowedTools(tools ...string) error

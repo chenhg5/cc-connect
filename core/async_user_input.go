@@ -87,7 +87,9 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	var err error
 	session := sessions.GetOrCreateActive(msg.SessionKey)
 	if sender, ok := agentSession.(UserInputSteerer); ok {
+		state.steeringMu.Lock()
 		steered, err = sender.SteerUserInput(prompt)
+		state.steeringMu.Unlock()
 	}
 	state.mu.Lock()
 	if err != nil {
