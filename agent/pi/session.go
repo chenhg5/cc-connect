@@ -546,6 +546,16 @@ func (s *piSession) writeRPCCommand(cmd map[string]any) error {
 // locally, please read them: …" trailer instead so pi's own file
 // tools load only what the model actually needs.
 func (s *piSession) sendRPC(prompt string, imageAtFiles []string, filePaths []string) error {
+	// pi's RPC prompt channel only resolves "/"-prefixed text for
+	// *extension* commands — built-in slash commands like /compact would
+	// reach the model as literal text. Translate the engine's compress
+	// string to pi's native RPC compact command ("/compact focus on X"
+	// maps to customInstructions). The turn is closed by the
+	// compaction_end handler in handleEvent.
+	if cmd, ok := compactCommand(prompt); ok {
+		slog.Debug("piSession: sending RPC compact command")
+		return s.writeRPCCommand(cmd)
+	}
 	s.rpcResultSent.Store(false)
 	s.rpcPromptPending.Store(true)
 	cmd := map[string]any{
@@ -559,6 +569,19 @@ func (s *piSession) sendRPC(prompt string, imageAtFiles []string, filePaths []st
 		return err
 	}
 	return nil
+}
+
+// compactCommand converts "/compact [instructions]" into pi's native RPC
+// compact command. Returns ok=false when prompt is not a compact request.
+func compactCommand(prompt string) (map[string]any, bool) {
+	if prompt != "/compact" && !strings.HasPrefix(prompt, "/compact ") {
+		return nil, false
+	}
+	cmd := map[string]any{"type": "compact"}
+	if rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/compact")); rest != "" {
+		cmd["customInstructions"] = rest
+	}
+	return cmd, true
 }
 
 // promptWithFileRefs appends a plain-text trailer that tells the model
