@@ -6373,15 +6373,23 @@ func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format
 		format = "opus"
 	}
 
+	// Feishu renders the voice bubble's total length only when the upload
+	// carries the duration field (milliseconds). Parse it from the Ogg/Opus
+	// granule position (48 kHz sample count) so the bubble shows its length.
+	durationMs := core.OpusDurationMs(audio)
+
 	var uploadResp *larkim.CreateFileResp
 	if err := p.withTransientRetry(ctx, "upload audio", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "upload audio", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
+			body := larkim.NewCreateFileReqBodyBuilder().
+				FileType(larkim.CreateFileFileTypeOpus).
+				FileName("tts_audio.opus").
+				File(bytes.NewReader(audio))
+			if durationMs > 0 {
+				body.Duration(durationMs)
+			}
 			req := larkim.NewCreateFileReqBuilder().
-				Body(larkim.NewCreateFileReqBodyBuilder().
-					FileType(larkim.CreateFileFileTypeOpus).
-					FileName("tts_audio.opus").
-					File(bytes.NewReader(audio)).
-					Build()).
+				Body(body.Build()).
 				Build()
 			var err error
 			uploadResp, err = client.Im.File.Create(ctx, req, options...)
@@ -6401,7 +6409,7 @@ func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format
 	}
 	fileKey := *uploadResp.Data.FileKey
 
-	slog.Debug(p.tag()+": audio uploaded", "file_key", fileKey, "format", format, "size", len(audio))
+	slog.Debug(p.tag()+": audio uploaded", "file_key", fileKey, "format", format, "size", len(audio), "duration_ms", durationMs)
 
 	audioMsg := larkim.MessageAudio{FileKey: fileKey}
 	audioContent, err := audioMsg.String()
