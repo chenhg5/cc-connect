@@ -205,10 +205,13 @@ const (
 	MsgSessionCloseFailed        MsgKey = "session_close_failed"
 	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled          MsgKey = "session_cancelled"
+	MsgThreadWriterConflict      MsgKey = "thread_writer_conflict"
 	MsgNoExecution               MsgKey = "no_execution"
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
 	MsgMessageQueued             MsgKey = "message_queued"
+	MsgAgentIdleTimeout          MsgKey = "agent_idle_timeout"
+	MsgQueuedMessageTimedOut     MsgKey = "queued_message_timed_out"
 	MsgNoToolsAllowed            MsgKey = "no_tools_allowed"
 	MsgCurrentTools              MsgKey = "current_tools"
 	MsgCurrentSession            MsgKey = "current_session"
@@ -457,13 +460,14 @@ const (
 	MsgPermCardBody    MsgKey = "perm_card_body"
 	MsgPermCardNote    MsgKey = "perm_card_note"
 
-	MsgAskQuestionTitle     MsgKey = "ask_question_title"
-	MsgAskQuestionNote      MsgKey = "ask_question_note"
-	MsgAskQuestionNoteMulti MsgKey = "ask_question_note_multi"
-	MsgAskQuestionMulti     MsgKey = "ask_question_multi"
-	MsgAskQuestionPrompt    MsgKey = "ask_question_prompt"
-	MsgAskQuestionAnswered  MsgKey = "ask_question_answered"
-	MsgAskQuestionStale     MsgKey = "ask_question_stale"
+	MsgAskQuestionTitle       MsgKey = "ask_question_title"
+	MsgAskQuestionNote        MsgKey = "ask_question_note"
+	MsgAskQuestionNoteMulti   MsgKey = "ask_question_note_multi"
+	MsgAskQuestionMulti       MsgKey = "ask_question_multi"
+	MsgAskQuestionPrompt      MsgKey = "ask_question_prompt"
+	MsgAskQuestionAnswered    MsgKey = "ask_question_answered"
+	MsgAskQuestionStale       MsgKey = "ask_question_stale"
+	MsgAskQuestionCustomInput MsgKey = "ask_question_custom_input"
 
 	MsgCommandsTitle        MsgKey = "commands_title"
 	MsgCommandsEmpty        MsgKey = "commands_empty"
@@ -522,10 +526,13 @@ const (
 	MsgAliasNotFound   MsgKey = "alias_not_found"
 	MsgAliasUsage      MsgKey = "alias_usage"
 
-	MsgNewSessionCreated      MsgKey = "new_session_created"
-	MsgNewSessionCreatedName  MsgKey = "new_session_created_name"
-	MsgSessionAutoResetIdle   MsgKey = "session_auto_reset_idle"
-	MsgSessionClosingGraceful MsgKey = "session_closing_graceful"
+	MsgNewSessionCreated       MsgKey = "new_session_created"
+	MsgNewSessionCreatedName   MsgKey = "new_session_created_name"
+	MsgPreviousTaskStopped     MsgKey = "previous_task_stopped"
+	MsgPreviousTaskUnconfirmed MsgKey = "previous_task_unconfirmed"
+	MsgQueuedMessagesDropped   MsgKey = "queued_messages_dropped"
+	MsgSessionAutoResetIdle    MsgKey = "session_auto_reset_idle"
+	MsgSessionClosingGraceful  MsgKey = "session_closing_graceful"
 
 	MsgDeleteUsage              MsgKey = "delete_usage"
 	MsgDeleteSuccess            MsgKey = "delete_success"
@@ -555,6 +562,7 @@ const (
 	MsgBannedWordBlocked MsgKey = "banned_word_blocked"
 	MsgCommandDisabled   MsgKey = "command_disabled"
 	MsgAdminRequired     MsgKey = "admin_required"
+	MsgCardActorRequired MsgKey = "card_actor_required"
 	MsgRateLimited       MsgKey = "rate_limited"
 	MsgPsSent            MsgKey = "ps_sent"
 	MsgPsSendFailed      MsgKey = "ps_send_failed"
@@ -813,6 +821,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "📬 メッセージを受信しました。現在のタスク完了後に処理します。",
 		LangSpanish:            "📬 Mensaje recibido — se procesará después de que termine la tarea actual.",
 	},
+	MsgAgentIdleTimeout: {
+		LangEnglish:            "⏳ This run timed out after %s without new activity. Conversation history was preserved; send another message to continue.",
+		LangChinese:            "⏳ 本轮运行连续 %s 没有新活动，已超时终止。会话历史仍然保留，发送下一条消息即可继续。",
+		LangTraditionalChinese: "⏳ 本輪執行連續 %s 沒有新活動，已逾時終止。對話歷史仍然保留，傳送下一則訊息即可繼續。",
+		LangJapanese:           "⏳ この実行は %s の間新しい動きがなかったためタイムアウトしました。会話履歴は保持されています。次のメッセージを送信すると続行できます。",
+		LangSpanish:            "⏳ Esta ejecución agotó el tiempo tras %s sin actividad nueva. El historial de la conversación se conservó; envía otro mensaje para continuar.",
+	},
+	MsgQueuedMessageTimedOut: {
+		LangEnglish:            "⚠️ This queued message was not processed because the previous run timed out. Conversation history was preserved; please send this message again.",
+		LangChinese:            "⚠️ 上一轮运行超时，这条排队消息未被处理。会话历史仍然保留，请重新发送这条消息。",
+		LangTraditionalChinese: "⚠️ 上一輪執行逾時，這則排隊訊息未被處理。對話歷史仍然保留，請重新傳送這則訊息。",
+		LangJapanese:           "⚠️ 前の実行がタイムアウトしたため、この待機中のメッセージは処理されませんでした。会話履歴は保持されています。このメッセージをもう一度送信してください。",
+		LangSpanish:            "⚠️ Este mensaje en cola no se procesó porque la ejecución anterior agotó el tiempo. El historial de la conversación se conservó; vuelve a enviar este mensaje.",
+	},
 	MsgQueueFull: {
 		LangEnglish:            "📬 Message queue is full (%d pending). Please wait for current tasks to complete.",
 		LangChinese:            "📬 消息队列已满（%d 条待处理）。请等待当前任务完成。",
@@ -896,6 +918,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 會話已過期，請發送 /new 開始新會話",
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
+	},
+	MsgThreadWriterConflict: {
+		LangEnglish:            "This conversation is open in another client. Close it there and retry, or start a new session.",
+		LangChinese:            "此会话正在另一个客户端中打开。请先在那里关闭后重试，或新建会话。",
+		LangTraditionalChinese: "此對話正在另一個用戶端開啟。請先在那裡關閉後重試，或建立新對話。",
+		LangJapanese:           "この会話は別のクライアントで開いています。そちらで閉じて再試行するか、新しいセッションを作成してください。",
+		LangSpanish:            "Esta conversación está abierta en otro cliente. Ciérrala allí y vuelve a intentarlo, o inicia una sesión nueva.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",
@@ -2845,6 +2874,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "カンマ区切りの番号（例: 1,3）で返信するか、直接回答を入力してください",
 		LangSpanish:            "Responda con los números de opción separados por comas (ej. 1,3) o escriba su respuesta",
 	},
+	MsgAskQuestionCustomInput: {
+		LangEnglish:            "Type your custom answer in chat; choosing this option does not submit it.",
+		LangChinese:            "请在聊天中输入自定义回答；选择此项不会直接提交。",
+		LangTraditionalChinese: "請在聊天中輸入自訂回答；選擇此項不會直接提交。",
+		LangJapanese:           "カスタム回答をチャットに入力してください。この選択肢だけでは送信されません。",
+		LangSpanish:            "Escriba su respuesta personalizada en el chat; elegir esta opción no la envía.",
+	},
 	MsgAskQuestionMulti: {
 		LangEnglish:            " (multiple selections allowed, separate with commas)",
 		LangChinese:            "（可多选，用逗号分隔）",
@@ -3274,6 +3310,27 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "✅ 新しいセッションを作成しました：**%s**",
 		LangSpanish:            "✅ Nueva sesión creada: **%s**",
 	},
+	MsgPreviousTaskStopped: {
+		LangEnglish:            "Previous task stopped during session reset.",
+		LangChinese:            "重置会话时已停止上一项任务。",
+		LangTraditionalChinese: "重設對話時已停止上一項任務。",
+		LangJapanese:           "セッションのリセット時に前のタスクを停止しました。",
+		LangSpanish:            "La tarea anterior se detuvo al reiniciar la sesión.",
+	},
+	MsgPreviousTaskUnconfirmed: {
+		LangEnglish:            "The previous task's process could not be confirmed stopped; check the separate close warning.",
+		LangChinese:            "无法确认上一项任务的进程已停止；请查看单独的关闭警告。",
+		LangTraditionalChinese: "無法確認上一項任務的程序已停止；請查看另行顯示的關閉警告。",
+		LangJapanese:           "前のタスクのプロセスが停止したことを確認できません。別途表示された終了警告を確認してください。",
+		LangSpanish:            "No se pudo confirmar que el proceso anterior se detuviera; revisa el aviso de cierre por separado.",
+	},
+	MsgQueuedMessagesDropped: {
+		LangEnglish:            "%d queued message(s) dropped during session reset.",
+		LangChinese:            "重置会话时丢弃了 %d 条排队消息。",
+		LangTraditionalChinese: "重設對話時捨棄了 %d 則佇列訊息。",
+		LangJapanese:           "セッションのリセット時にキュー内のメッセージ %d 件を破棄しました。",
+		LangSpanish:            "Se descartaron %d mensajes en cola al reiniciar la sesión.",
+	},
 	MsgSessionAutoResetIdle: {
 		LangEnglish:            "⏰ Session auto-reset after %d minute(s) of inactivity.",
 		LangChinese:            "⏰ 因空闲超过 %d 分钟，已自动切换到新会话。",
@@ -3455,6 +3512,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "🚫 命令 `%s` 在當前專案中已被停用。",
 		LangJapanese:           "🚫 コマンド `%s` はこのプロジェクトで無効化されています。",
 		LangSpanish:            "🚫 El comando `%s` está deshabilitado para este proyecto.",
+	},
+	MsgCardActorRequired: {
+		LangEnglish:            "🔒 Cannot verify who clicked this card. Please use the text command instead.",
+		LangChinese:            "🔒 无法确认此卡片的点击者身份，请改用文本命令。",
+		LangTraditionalChinese: "🔒 無法確認此卡片的點擊者身分，請改用文字命令。",
+		LangJapanese:           "🔒 このカードをクリックしたユーザーを確認できません。テキストコマンドを使用してください。",
+		LangSpanish:            "🔒 No se puede verificar quién pulsó esta tarjeta. Usa el comando de texto.",
 	},
 	MsgAdminRequired: {
 		LangEnglish:            "🔒 Command `%s` requires admin privilege. Set `admin_from` in config to authorize users.",
