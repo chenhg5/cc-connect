@@ -1345,6 +1345,23 @@ func (s *piSession) Close() error {
 	s.cancel()
 
 	if s.rpc {
+		// Close pi's stdin first so its RPC loop observes EOF and runs its
+		// graceful shutdown (process.stdin "end" -> shutdown() ->
+		// runtimeHost.dispose() -> process.exit()). Without this,
+		// readLoopRPC blocks indefinitely on stdout: killRPC's hard
+		// TerminateProcess does not reliably terminate the node process on
+		// Windows, and any grandchild holding the inherited stdout write
+		// handle keeps the pipe open even after the parent dies — so the
+		// wg.Wait() below is stuck until the engine's 130s close ceiling,
+		// making every session teardown (e.g. /new) take ~2 minutes and
+		// leaking zombie pi processes. Closing stdin lets pi exit on its
+		// own in ~100ms; killRPC stays as the fallback for wedged children.
+		s.rpcStdinMu.Lock()
+		if s.rpcStdin != nil {
+			_ = s.rpcStdin.Close()
+			s.rpcStdin = nil
+		}
+		s.rpcStdinMu.Unlock()
 		s.killRPC()
 	}
 
