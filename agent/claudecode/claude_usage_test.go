@@ -2,10 +2,13 @@ package claudecode
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -28,8 +31,8 @@ func TestPromptActionForScreen_Claude2336FolderTrust(t *testing.T) {
 		{"yes selected", prompt + "  No, exit\n❯ Yes, I trust this folder\n" + footer, "\r"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := promptActionForScreen(tc.screen); got != tc.want {
-				t.Fatalf("promptActionForScreen() = %q, want %q", got, tc.want)
+			if got := nextClaudeUsageProbeAction(tc.screen, &claudeUsageProbeState{}, time.Now()); got != tc.want {
+				t.Fatalf("nextClaudeUsageProbeAction() = %q, want %q", got, tc.want)
 			}
 		})
 	}
@@ -313,16 +316,18 @@ func TestAgentGetUsageSmoke(t *testing.T) {
 	}
 
 	a := &Agent{workDir: ".", mode: "plan"}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	report, err := a.GetUsage(ctx)
 	if err != nil {
 		t.Fatalf("GetUsage returned error: %v", err)
 	}
-	if report == nil || len(report.Buckets) == 0 {
-		t.Fatalf("unexpected empty report: %+v", report)
+	if report == nil || len(report.Buckets) != 1 || len(report.Buckets[0].Windows) != 2 {
+		t.Fatal("expected session and weekly usage windows")
 	}
+	windows := report.Buckets[0].Windows
+	t.Logf("current session: %d%%; current week: %d%%", windows[0].UsedPercent, windows[1].UsedPercent)
 }
 
 func mustLoadLocation(t *testing.T, name string) *time.Location {
@@ -332,6 +337,203 @@ func mustLoadLocation(t *testing.T, name string) *time.Location {
 		t.Fatalf("LoadLocation(%q): %v", name, err)
 	}
 	return loc
+}
+
+func TestClaudeUsageProbeWaitsForPromptAndSelectsTrust(t *testing.T) {
+	const trustPrompt = "Quick safety check: Is this a project you created or one you trust?\n"
+	for _, tc := range []struct{ name, screen, want string }{
+		{"no startup output", "", ""},
+		{"partial trust dialog", trustPrompt + "❯ No, exit", ""},
+		{"no selected", trustPrompt + "❯ No, exit\nYes, I trust this folder", "\x1b[B\r"},
+		{"yes selected", trustPrompt + "No, exit\n❯ Yes, I trust this folder", "\r"},
+		{"interactive prompt", "❯", "/usage"},
+		{"another selection", "❯ Continue", ""},
+		{"unquoted Try item", "❯ Try again", ""},
+		{"quoted Try item with trailing label", `❯ Try "fix this" (recommended)`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := nextClaudeUsageProbeAction(tc.screen, &claudeUsageProbeState{}, time.Now()); got != tc.want {
+				t.Fatalf("action = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestClaudeUsageProbeSubmitsOnlyAfterCommandAppears(t *testing.T) {
+	var state claudeUsageProbeState
+	now := time.Now()
+	for _, tc := range []struct {
+		after        time.Duration
+		screen, want string
+	}{
+		{0, `❯ Try "fix a failing test"`, "/usage"},
+		{time.Second, `❯ Try "fix a failing test"`, ""},
+		{2 * time.Second, "❯ /usag", ""},
+		{3 * time.Second, "❯ /usage Show session cost", ""},
+		{4 * time.Second, "❯ /usage\n❯ /usage Show session cost", "\r"},
+		{5 * time.Second, "❯ /usage", ""},
+		{6 * time.Second, "❯", ""},
+	} {
+		if got := nextClaudeUsageProbeAction(normalizeClaudeUsageText(tc.screen), &state, now.Add(tc.after)); got != tc.want {
+			t.Fatalf("action for %q = %q, want %q", tc.screen, got, tc.want)
+		}
+	}
+}
+
+func TestClaudeUsageAbsoluteCursorColumns(t *testing.T) {
+	trust := "\x1b]0;window title\x1b\\Quick\x1b[8Gsafety\x1b[15Gcheck:\r\n" +
+		"\x1b[2G❯\x1b[4GNo,\x1b[8Gexit\r\n\x1b[4GYes,\x1b[9GI\x1b[11Gtrust\x1b[17Gthis\x1b[22Gfolder\r\n"
+	usage := "\x1b[2GCurrent\x1b[10Gsession\r\n\x1b[2G0%\x1b[5Gused\r\n" +
+		"\x1b[2GCurrent\x1b[10Gweek\x1b[15G(all\x1b[20Gmodels)\r\n\x1b[2G23%\x1b[6Gused\r\n"
+	for _, size := range []int{1, 2, 3, 4096} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			render := func(raw string) string {
+				terminal := newClaudeUsageTerminal()
+				for i := 0; i < len(raw); i += size {
+					terminal.Write([]byte(raw[i:min(i+size, len(raw))]))
+				}
+				return terminal.String()
+			}
+			screen := normalizeClaudeUsageText(render(trust))
+			if strings.Contains(screen, "window title") {
+				t.Fatalf("OSC payload leaked into screen: %q", screen)
+			}
+			if got := nextClaudeUsageProbeAction(screen, &claudeUsageProbeState{}, time.Now()); got != "\x1b[B\r" {
+				t.Fatalf("unexpected action %q for screen %q", got, screen)
+			}
+			report, err := parseClaudeUsageReport(render(usage), time.Now())
+			if err != nil {
+				t.Fatal(err)
+			}
+			windows := report.Buckets[0].Windows
+			if windows[0].UsedPercent != 0 || windows[1].UsedPercent != 23 {
+				t.Fatalf("unexpected windows: %+v", windows)
+			}
+		})
+	}
+}
+
+func TestClaudeUsageReadyRequiresBothWindowsButNotResetTimers(t *testing.T) {
+	for _, tc := range []struct {
+		name, screen string
+		ready        bool
+	}{
+		{"legacy", "Current session\n25% used\nResets 2pm\nCurrent week (all models)\n50% used\nResets Apr 2, 4pm", true},
+		{"no resets", "Current session\n0% used\nCurrent week (all models)\n0% used", true},
+		{"partial redraw", "Current session\n25% used\nResets 2pm\nCurrent week (all models)", false},
+		{"model-only week", "Current session\n25% used\nResets 2pm\nCurrent week (Sonnet only)\n50% used", false},
+		{"out of range", "Current session\n125% used\nResets 2pm\nCurrent week\n50% used", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := usageReady(tc.screen); got != tc.ready {
+				t.Fatalf("usageReady = %v, want %v", got, tc.ready)
+			}
+			_, err := parseClaudeUsageReport(tc.screen, time.Now())
+			if (err == nil) != tc.ready {
+				t.Fatalf("parseClaudeUsageReport disagrees with readiness: %v", err)
+			}
+		})
+	}
+}
+
+func TestRunClaudeUsageProbeReadsFinalPanelBeforePTYCloses(t *testing.T) {
+	setClaudeUsageProbeScript(t, "printf 'Current session\\n0%% used\\nCurrent week (all models)\\n23%% used\\n'\n")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	report, err := (&Agent{}).GetUsage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	windows := report.Buckets[0].Windows
+	if windows[0].UsedPercent != 0 || windows[1].UsedPercent != 23 {
+		t.Fatalf("unexpected windows: %+v", windows)
+	}
+}
+
+func TestRunClaudeUsageProbeReportsStderrInsteadOfEIO(t *testing.T) {
+	setClaudeUsageProbeScript(t, `printf "Claude Code didn't start because this folder isn't trusted.\n" >&2
+exit 1
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := (&Agent{}).GetUsage(ctx)
+	if err == nil || !strings.Contains(err.Error(), "folder isn't trusted") || errors.Is(err, syscall.EIO) {
+		t.Fatalf("expected trust error without raw PTY EIO, got %v", err)
+	}
+}
+
+func TestClaudeUsageRateLimitMessage(t *testing.T) {
+	for _, text := range []string{
+		"Error: Usage endpoint is rate limited until 7:25am.",
+		"✘ The usage page is rate limited until 7:25am.",
+	} {
+		_, err := parseClaudeUsageReport(text, time.Now())
+		if err == nil || !strings.Contains(err.Error(), "try again later") {
+			t.Fatalf("rate limit message %q returned %v", text, err)
+		}
+	}
+}
+
+func TestRunClaudeUsageProbeWaitsForDelayedPTYOutput(t *testing.T) {
+	setClaudeUsageProbeScript(t, `sleep 0.2
+printf 'Current session\n0%% used\n'
+sleep 0.2
+printf 'Current week (all models)\n23%% used\n'
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	report, err := (&Agent{}).GetUsage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := report.Buckets[0].Windows[1].UsedPercent; got != 23 {
+		t.Fatalf("weekly usage = %v, want 23", got)
+	}
+}
+
+func TestRunClaudeUsageProbeTimeoutReapsChild(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script as a fake claude binary")
+	}
+	pidFile := filepath.Join(t.TempDir(), "pid")
+	t.Setenv("CC_CONNECT_PROBE_TEST_PID_FILE", pidFile)
+	setClaudeUsageProbeScript(t, `printf '%s' "$$" > "$CC_CONNECT_PROBE_TEST_PID_FILE"
+exec sleep 30
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	_, err := (&Agent{}).GetUsage(ctx)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected deadline exceeded, got %v", err)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pid, err := strconv.Atoi(string(raw))
+	if err != nil {
+		t.Fatal(err)
+	}
+	process, err := os.FindProcess(pid)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer process.Release()
+	if err := process.Signal(syscall.Signal(0)); !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("probe process was not reaped: %v", err)
+	}
+}
+
+func setClaudeUsageProbeScript(t *testing.T, body string) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a POSIX shell script as a fake claude binary")
+	}
+	binDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(binDir, "claude"), []byte("#!/bin/sh\n"+body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 }
 
 // A probe whose PTY reader finishes before the process exits must still return.

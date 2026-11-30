@@ -13,11 +13,11 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
-	"github.com/creack/pty"
 )
 
 const (
@@ -26,24 +26,24 @@ const (
 	claudeUsagePollInterval         = 100 * time.Millisecond
 	claudeUsageStableFor            = 450 * time.Millisecond
 	claudeUsageActionGap            = 250 * time.Millisecond
+	claudeUsageStderrDrain          = 500 * time.Millisecond
 )
 
 var (
 	claudeUsagePercentRe    = regexp.MustCompile(`(?i)\b(\d{1,3})\s*%\s*used\b`)
 	claudeUsageResetLineRe  = regexp.MustCompile(`(?i)^resets\s+(.+?)\s*$`)
 	claudeUsageParenTZRe    = regexp.MustCompile(`^(.*?)\s*\(([^()]+)\)\s*$`)
-	claudeUsageWhitespaceRe = regexp.MustCompile(`[ \t]+`)
+	claudeUsageWhitespaceRe = regexp.MustCompile(`[\p{Zs}\t]+`)
 	claudeUsageRuleLineRe   = regexp.MustCompile(`^[\p{Zs}\-─━_=]{4,}$`)
+	claudeUsageSuggestionRe = regexp.MustCompile(`^❯ Try ".+"$`)
 )
 
 type claudeUsageProbeState struct {
 	promptResponses int
-	sentWake        bool
-	sentUsage       bool
-	sentEnterRetry  bool
-	sentUsageRetry  bool
+	trustConfirmed  bool
+	usageTyped      bool
+	usageSubmitted  bool
 	lastActionAt    time.Time
-	usageSentAt     time.Time
 }
 
 // lockedBuffer is a bytes.Buffer that can be written by os/exec's stderr copier goroutine
@@ -78,6 +78,13 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 	return parseClaudeUsageReport(screen, time.Now())
 }
 
+type claudeUsagePTY interface {
+	read(context.Context, []byte) (int, error)
+	write(context.Context, []byte) error
+	wait(context.Context) error
+	Close() error
+}
+
 func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 	probeCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -93,8 +100,13 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 		"--permission-mode", "plan",
 		"--no-chrome",
 	}
-	cmd := exec.CommandContext(probeCtx, "claude", args...)
+	if err := probeCtx.Err(); err != nil {
+		return "", fmt.Errorf("claudecode: start Claude Code /usage: %w", err)
+	}
+	cmd := exec.Command("claude", args...)
 	cmd.Dir = workDir
+	// Do not let an inherited stderr pipe keep Wait blocked after Claude exits.
+	cmd.WaitDelay = claudeUsageStderrDrain
 
 	env := filterEnv(os.Environ(), "CLAUDECODE")
 	env = append(env, "DISABLE_TELEMETRY=true")
@@ -107,15 +119,15 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 	var stderr lockedBuffer
 	cmd.Stderr = &stderr
 
-	ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: 40, Cols: 120})
+	ptmx, err := startClaudeUsagePTY(cmd)
 	if err != nil {
-		return "", fmt.Errorf("claudecode: start claude usage probe: %w", err)
+		return "", fmt.Errorf("claudecode: start Claude Code /usage in a pseudo-terminal: %w", err)
 	}
 
 	var waitErr error
 	processDone := make(chan struct{})
 	go func() {
-		waitErr = cmd.Wait()
+		waitErr = ptmx.wait(probeCtx)
 		close(processDone)
 	}()
 
@@ -129,38 +141,24 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 		defer close(readerExited)
 		buf := make([]byte, 4096)
 		for {
-			n, err := ptmx.Read(buf)
+			n, err := ptmx.read(probeCtx, buf)
 			if n > 0 {
 				terminal.Write(buf[:n])
 			}
 			if err != nil {
-				if errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed) {
-					readDone <- nil
-				} else {
-					readDone <- err
-				}
+				readDone <- err
 				return
 			}
 		}
 	}()
 
 	defer func() {
-		if err := ptmx.Close(); err != nil {
-			slog.Warn("claudeSession: close ptmx", "error", err)
-		}
 		cancel()
-		// Wait for reader goroutine to finish so it is never leaked.
-		<-readerExited
-		select {
-		case <-processDone:
-		case <-time.After(2 * time.Second):
-			if cmd.Process != nil {
-				if err := cmd.Process.Kill(); err != nil {
-					slog.Warn("claudeSession: kill process", "error", err)
-				}
-			}
-			<-processDone
+		if err := ptmx.Close(); err != nil {
+			slog.Warn("claudecode: close usage probe pseudo-terminal", "error", err)
 		}
+		<-processDone
+		<-readerExited
 	}()
 
 	ticker := time.NewTicker(claudeUsagePollInterval)
@@ -173,31 +171,64 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 		usageScreen string
 	)
 
-	for {
+	finish := func(readErr error) (string, error) {
+		// The CLI can draw its final panel or error and exit between ticks.
+		screen := normalizeClaudeUsageText(terminal.String())
+		if usageReady(screen) {
+			return screen, nil
+		}
+		if usageScreen != "" {
+			return usageScreen, nil
+		}
+		if screenErr := detectClaudeUsageOutputError(screen, stderr.String()); screenErr != nil {
+			return "", screenErr
+		}
+		if err := probeCtx.Err(); err != nil {
+			if errors.Is(err, context.DeadlineExceeded) {
+				return "", fmt.Errorf("claudecode: timed out waiting for Claude Code /usage panel: %w", err)
+			}
+			return "", fmt.Errorf("claudecode: Claude Code /usage probe canceled: %w", err)
+		}
+		if !isClaudeUsagePTYClosed(readErr) {
+			return "", fmt.Errorf("claudecode: read Claude Code /usage output: %w", readErr)
+		}
 		select {
-		case <-probeCtx.Done():
-			if usageScreen != "" {
-				return usageScreen, nil
-			}
-			if screenErr := detectClaudeUsageOutputError(lastScreen, stderr.String()); screenErr != nil {
-				return "", screenErr
-			}
-			return "", fmt.Errorf("claudecode: timed out waiting for Claude Code /usage panel: %w", probeCtx.Err())
-		case err := <-readDone:
-			if err != nil {
-				return "", fmt.Errorf("claudecode: read Claude Code /usage output: %w", err)
-			}
 		case <-processDone:
-			if usageScreen != "" {
-				return usageScreen, nil
-			}
-			if screenErr := detectClaudeUsageOutputError(lastScreen, stderr.String()); screenErr != nil {
-				return "", screenErr
-			}
 			if waitErr != nil {
 				return "", fmt.Errorf("claudecode: Claude Code exited before /usage rendered: %w", waitErr)
 			}
 			return "", fmt.Errorf("claudecode: Claude Code exited before /usage rendered")
+		default:
+			return "", fmt.Errorf("claudecode: Claude Code closed its terminal before /usage rendered")
+		}
+	}
+
+	for {
+		select {
+		case <-probeCtx.Done():
+			return finish(nil)
+		case err := <-readDone:
+			if isClaudeUsagePTYClosed(err) {
+				// Wait briefly for the exit status and stderr copier. A process
+				// can close its terminal without exiting, so do not wait forever.
+				select {
+				case <-processDone:
+				case <-probeCtx.Done():
+				case <-time.After(claudeUsageStderrDrain):
+				}
+			}
+			return finish(err)
+		case <-processDone:
+			// Wait for the PTY reader to collect the final frame, but do not
+			// wait indefinitely if another process inherited the slave.
+			select {
+			case err := <-readDone:
+				return finish(err)
+			case <-probeCtx.Done():
+				return finish(nil)
+			case <-time.After(claudeUsageStderrDrain):
+				return finish(io.EOF)
+			}
 		case <-ticker.C:
 			screen := normalizeClaudeUsageText(terminal.String())
 			if screen != lastScreen {
@@ -205,9 +236,7 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 				lastChange = time.Now()
 			}
 			if usageReady(lastScreen) {
-				if usageScreen == "" {
-					usageScreen = lastScreen
-				}
+				usageScreen = lastScreen
 			}
 			if screenErr := detectClaudeUsageOutputError(lastScreen, stderr.String()); screenErr != nil {
 				return "", screenErr
@@ -215,13 +244,25 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 			if usageScreen != "" && time.Since(lastChange) >= claudeUsageStableFor {
 				return usageScreen, nil
 			}
+			// The first frame can be visible before Claude starts accepting input.
+			if time.Since(lastChange) < claudeUsageActionGap {
+				continue
+			}
 			if action := nextClaudeUsageProbeAction(lastScreen, &state, time.Now()); action != "" {
-				if _, err := io.WriteString(ptmx, action); err != nil {
+				if err := ptmx.write(probeCtx, []byte(action)); err != nil && !isClaudeUsagePTYClosed(err) {
+					if probeCtx.Err() != nil {
+						return finish(nil)
+					}
 					return "", fmt.Errorf("claudecode: write Claude Code /usage probe input: %w", err)
 				}
 			}
 		}
 	}
+}
+
+func isClaudeUsagePTYClosed(err error) bool {
+	// On Linux a PTY master reports EIO after the last slave closes.
+	return errors.Is(err, syscall.EIO) || errors.Is(err, io.EOF) || errors.Is(err, os.ErrClosed)
 }
 
 func (a *Agent) usageProbeEnv() []string {
@@ -235,57 +276,56 @@ func nextClaudeUsageProbeAction(screen string, state *claudeUsageProbeState, now
 		return ""
 	}
 
-	if action := promptActionForScreen(screen); action != "" && state.promptResponses < 6 {
+	lower := strings.ToLower(screen)
+	if isClaudeUsageTrustPrompt(lower) {
+		// Trust only the empty temporary directory created by the probe.
+		// Act only once: a repeated Enter can land in the next input prompt.
+		if state.trustConfirmed || !strings.Contains(lower, "yes, i trust this folder") {
+			return ""
+		}
+		for _, line := range strings.Split(lower, "\n") {
+			switch strings.TrimSpace(line) {
+			case "❯ no, exit":
+				state.trustConfirmed = true
+				state.lastActionAt = now
+				return "\x1b[B\r"
+			case "❯ yes, i trust this folder":
+				state.trustConfirmed = true
+				state.lastActionAt = now
+				return "\r"
+			}
+		}
+		return ""
+	}
+
+	if action := promptActionForScreen(lower); action != "" && state.promptResponses < 6 {
 		state.promptResponses++
 		state.lastActionAt = now
 		return action
 	}
 
-	if usageReady(screen) {
+	if state.usageSubmitted || usageReady(screen) {
 		return ""
 	}
-
-	if !state.sentWake {
-		state.sentWake = true
-		state.lastActionAt = now
-		return "\r"
+	for _, line := range strings.Split(screen, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case !state.usageTyped && (line == "❯" || claudeUsageSuggestionRe.MatchString(line)):
+			// The empty composer may show a quoted Try placeholder.
+			state.usageTyped = true
+			state.lastActionAt = now
+			return "/usage"
+		case state.usageTyped && line == "❯ /usage":
+			// Wait for the command to be rendered before pressing Enter.
+			// Pasting both together can dispatch /usage as a model prompt.
+			state.usageSubmitted = true
+			return "\r"
+		}
 	}
-
-	if !state.sentUsage {
-		state.sentUsage = true
-		state.usageSentAt = now
-		state.lastActionAt = now
-		return "/usage\r"
-	}
-
-	if !state.sentEnterRetry && now.Sub(state.usageSentAt) >= 900*time.Millisecond {
-		state.sentEnterRetry = true
-		state.lastActionAt = now
-		return "\r"
-	}
-
-	if !state.sentUsageRetry && now.Sub(state.usageSentAt) >= 1500*time.Millisecond {
-		state.sentUsageRetry = true
-		state.lastActionAt = now
-		return "/usage\r"
-	}
-
 	return ""
 }
 
-func promptActionForScreen(screen string) string {
-	lower := strings.ToLower(screen)
-	if lower == "" {
-		return ""
-	}
-	if strings.Contains(lower, "quick safety check") || strings.Contains(lower, "yes, i trust this folder") {
-		for _, line := range strings.Split(lower, "\n") {
-			if strings.Contains(line, "❯") && strings.Contains(line, "no, exit") {
-				return "\x1b[B\r"
-			}
-		}
-		return "\r"
-	}
+func promptActionForScreen(lower string) string {
 	if (strings.Contains(lower, "telemetry") || strings.Contains(lower, "help improve") || strings.Contains(lower, "usage data")) &&
 		(strings.Contains(lower, "2. no") || strings.Contains(lower, "2. disable") || strings.Contains(lower, "2. don't")) {
 		return "\x1b[B\r"
@@ -296,12 +336,19 @@ func promptActionForScreen(screen string) string {
 	return ""
 }
 
+func isClaudeUsageTrustPrompt(lower string) bool {
+	return strings.Contains(lower, "quick safety check") || strings.Contains(lower, "yes, i trust this folder")
+}
+
 func usageReady(screen string) bool {
-	lower := strings.ToLower(screen)
-	return strings.Contains(lower, "current session") &&
-		strings.Contains(lower, "current week") &&
-		strings.Contains(lower, "resets") &&
-		claudeUsagePercentRe.MatchString(screen)
+	if !claudeUsagePercentRe.MatchString(screen) {
+		return false
+	}
+	lines := strings.Split(screen, "\n")
+	now := time.Now()
+	_, sessionErr := parseClaudeUsageWindow(lines, "Current session", claudeUsageSessionWindowSeconds, now)
+	_, weekErr := parseClaudeUsageWindow(lines, "Current week", claudeUsageWeekWindowSeconds, now)
+	return sessionErr == nil && weekErr == nil
 }
 
 func normalizeClaudeUsageText(raw string) string {
@@ -365,7 +412,7 @@ func parseClaudeUsageWindow(lines []string, header string, windowSeconds int, no
 	headerLower := strings.ToLower(header)
 	for i, line := range lines {
 		lower := strings.ToLower(strings.TrimSpace(line))
-		if strings.HasPrefix(lower, headerLower) {
+		if lower == headerLower || (headerLower == "current week" && lower == "current week (all models)") {
 			start = i
 			break
 		}
@@ -384,12 +431,15 @@ func parseClaudeUsageWindow(lines []string, header string, windowSeconds int, no
 			continue
 		}
 		lower := strings.ToLower(line)
-		if i > start+1 && (strings.HasPrefix(lower, "current ") || strings.HasPrefix(lower, "extra usage")) {
+		if strings.HasPrefix(lower, "current ") || strings.HasPrefix(lower, "extra usage") {
 			break
 		}
 		if usedPercent == nil {
 			if m := claudeUsagePercentRe.FindStringSubmatch(line); len(m) == 2 {
 				v, _ := strconv.Atoi(m[1])
+				if v > 100 {
+					return core.UsageWindow{}, fmt.Errorf("claudecode: invalid usage percentage in %s block", header)
+				}
 				usedPercent = &v
 				continue
 			}
@@ -474,8 +524,12 @@ func detectClaudeUsageOutputError(screen, stderr string) error {
 		return nil
 	case strings.Contains(joined, "unknown command") && strings.Contains(joined, "/usage"):
 		return fmt.Errorf("claudecode: this Claude Code version does not support /usage; please upgrade Claude Code")
-	case strings.Contains(joined, "auth login") || strings.Contains(joined, "not logged in") || strings.Contains(joined, "sign in"):
+	case strings.Contains(joined, "auth login") || strings.Contains(joined, "not logged in") || strings.Contains(joined, "sign in") || strings.Contains(joined, "select login method"):
 		return fmt.Errorf("claudecode: Claude Code is not logged in for /usage; run `claude auth login`")
+	case strings.Contains(joined, "this folder isn't trusted"):
+		return fmt.Errorf("claudecode: Claude Code didn't start because the probe folder isn't trusted")
+	case strings.Contains(joined, "usage page is rate limited"), strings.Contains(joined, "usage endpoint is rate limited"):
+		return fmt.Errorf("claudecode: Claude Code /usage is rate limited; try again later")
 	case strings.Contains(joined, "/usage") && (strings.Contains(joined, "not available") || strings.Contains(joined, "not supported") || strings.Contains(joined, "subscription")):
 		return fmt.Errorf("claudecode: current Claude account does not support /usage")
 	case strings.Contains(joined, "failed to load usage data") && !claudeUsagePercentRe.MatchString(joined):
@@ -487,11 +541,27 @@ func detectClaudeUsageOutputError(screen, stderr string) error {
 	}
 }
 
+type claudeUsageEscape uint8
+
+const (
+	claudeUsageText claudeUsageEscape = iota
+	claudeUsageEscapeLead
+	claudeUsageCSI
+	claudeUsageOSC
+	claudeUsageOSCEscape
+)
+
 type claudeUsageTerminal struct {
 	mu    sync.RWMutex
 	lines [][]rune
 	row   int
 	col   int
+
+	escape      claudeUsageEscape
+	csi         [128]byte
+	csiLen      int
+	utf8Tail    [utf8.UTFMax]byte
+	utf8TailLen int
 }
 
 func newClaudeUsageTerminal() *claudeUsageTerminal {
@@ -504,15 +574,20 @@ func (t *claudeUsageTerminal) Write(p []byte) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if t.utf8TailLen > 0 {
+		p = append(t.utf8Tail[:t.utf8TailLen:t.utf8TailLen], p...)
+		t.utf8TailLen = 0
+	}
 	for i := 0; i < len(p); {
+		if t.escape != claudeUsageText {
+			t.consumeEscapeByte(p[i])
+			i++
+			continue
+		}
 		switch p[i] {
 		case 0x1b:
-			next := t.consumeEscape(p[i:])
-			if next <= 0 {
-				i++
-			} else {
-				i += next
-			}
+			t.escape = claudeUsageEscapeLead
+			i++
 		case '\r':
 			t.col = 0
 			i++
@@ -536,6 +611,10 @@ func (t *claudeUsageTerminal) Write(p []byte) {
 				i++
 				continue
 			}
+			if !utf8.FullRune(p[i:]) {
+				t.utf8TailLen = copy(t.utf8Tail[:], p[i:])
+				return
+			}
 			r, size := utf8.DecodeRune(p[i:])
 			if r == utf8.RuneError && size == 1 {
 				i++
@@ -558,31 +637,48 @@ func (t *claudeUsageTerminal) String() string {
 	return strings.Join(lines, "\n")
 }
 
-func (t *claudeUsageTerminal) consumeEscape(p []byte) int {
-	if len(p) < 2 {
-		return len(p)
-	}
-	switch p[1] {
-	case '[':
-		for i := 2; i < len(p); i++ {
-			if p[i] >= '@' && p[i] <= '~' {
-				t.applyCSI(string(p[2:i]), p[i])
-				return i + 1
-			}
+// A PTY read can split ESC, its arguments, or the OSC terminator. Store only
+// bounded CSI parameters; OSC contents never become visible screen text.
+func (t *claudeUsageTerminal) consumeEscapeByte(b byte) {
+	switch t.escape {
+	case claudeUsageEscapeLead:
+		switch b {
+		case '[':
+			t.escape, t.csiLen = claudeUsageCSI, 0
+		case ']':
+			t.escape = claudeUsageOSC
+		case 0x1b:
+		default:
+			t.escape = claudeUsageText
 		}
-		return len(p)
-	case ']':
-		for i := 2; i < len(p); i++ {
-			if p[i] == '\a' {
-				return i + 1
+	case claudeUsageCSI:
+		switch {
+		case b >= '@' && b <= '~':
+			if t.csiLen < len(t.csi) {
+				t.applyCSI(string(t.csi[:t.csiLen]), b)
 			}
-			if p[i] == 0x1b && i+1 < len(p) && p[i+1] == '\\' {
-				return i + 2
-			}
+			t.escape = claudeUsageText
+		case b == 0x1b:
+			t.escape = claudeUsageEscapeLead
+		case t.csiLen < len(t.csi):
+			t.csi[t.csiLen] = b
+			t.csiLen++
 		}
-		return len(p)
-	default:
-		return 2
+	case claudeUsageOSC:
+		switch b {
+		case '\a':
+			t.escape = claudeUsageText
+		case 0x1b:
+			t.escape = claudeUsageOSCEscape
+		}
+	case claudeUsageOSCEscape:
+		switch b {
+		case '\\', '\a':
+			t.escape = claudeUsageText
+		case 0x1b:
+		default:
+			t.escape = claudeUsageOSC
+		}
 	}
 }
 
@@ -607,6 +703,10 @@ func (t *claudeUsageTerminal) applyCSI(params string, final byte) {
 				t.col = 0
 			}
 		}
+	case 'G':
+		// Claude's renderer uses horizontal absolute positioning instead of
+		// emitting spaces between words, including in the trust and usage panels.
+		t.col = parseCSIInt(params, 1) - 1
 	case 'H', 'f':
 		row, col := parseCSICursor(params)
 		if row < 0 {
