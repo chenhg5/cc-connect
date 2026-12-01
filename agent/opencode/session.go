@@ -344,6 +344,9 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 			}
 			_ = cmd.Wait()
 			waited = true
+			// Publish completion only after this command has been reaped. The
+			// engine may start a queued turn as soon as it receives EventResult.
+			s.sendEventResult()
 			return
 		}
 	}
@@ -605,6 +608,11 @@ func extractErrorMessage(raw map[string]any) string {
 }
 
 func (s *opencodeSession) handleStepStart(raw map[string]any) {
+	// A step start after compaction_continue begins the continuation turn. Its
+	// terminal stop is a real turn boundary and should close this run process.
+	if s.expectingContinue.Swap(false) {
+		slog.Debug("opencodeSession: compaction continuation started", "session_id", s.CurrentSessionID())
+	}
 	sessionID, _ := raw["sessionID"].(string)
 	if sessionID == "" {
 		part, _ := raw["part"].(map[string]any)
@@ -630,7 +638,6 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) bool {
 		if s.expectingContinue.Load() {
 			return false
 		}
-		s.sendEventResult()
 		return true
 	}
 	return false

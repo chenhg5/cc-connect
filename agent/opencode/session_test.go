@@ -214,7 +214,9 @@ wait:
 
 func TestOpencodeSessionSendStopsProcessAfterTerminalStep(t *testing.T) {
 	if os.Getenv("GO_WANT_OPENCODE_TERMINAL_HELPER") == "1" {
+		_, _ = os.Stdout.WriteString(`{"type":"text","part":{"text":"final reply"}}` + "\n")
 		_, _ = os.Stdout.WriteString(`{"type":"step_finish","part":{"reason":"stop"}}` + "\n")
+		_, _ = os.Stdout.WriteString(`{"type":"text","part":{"text":"stray follow-up"}}` + "\n")
 		time.Sleep(30 * time.Second)
 		return
 	}
@@ -240,8 +242,16 @@ func TestOpencodeSessionSendStopsProcessAfterTerminalStep(t *testing.T) {
 	}
 	select {
 	case event := <-s.Events():
+		if event.Type != core.EventText || event.Content != "final reply" {
+			t.Fatalf("first event = %#v, want final text before turn completion", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("final reply was not emitted")
+	}
+	select {
+	case event := <-s.Events():
 		if event.Type != core.EventResult {
-			t.Fatalf("event type = %q, want %q", event.Type, core.EventResult)
+			t.Fatalf("terminal event = %q, want %q", event.Type, core.EventResult)
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("terminal step did not complete the turn")
@@ -256,6 +266,9 @@ func TestOpencodeSessionSendStopsProcessAfterTerminalStep(t *testing.T) {
 	case <-readLoopDone:
 	case <-time.After(2 * time.Second):
 		t.Fatal("opencode run process stayed attached after its terminal step")
+	}
+	if len(s.Events()) != 0 {
+		t.Fatalf("events after terminal step = %d, want none", len(s.Events()))
 	}
 }
 
@@ -296,9 +309,9 @@ func TestHandleStepStart_SessionIDFromPart(t *testing.T) {
 	}
 }
 
-// TestHandleStepStopSendsEventResult verifies that handleStepFinish sends
-// an EventResult when reason="stop", signaling turn completion to the engine.
-func TestHandleStepStopSendsEventResult(t *testing.T) {
+// TestHandleStepStopRecognizesTerminal verifies that a stop reason is returned
+// to readLoop for process cleanup and terminal event publication.
+func TestHandleStepStopRecognizesTerminal(t *testing.T) {
 	jsonData := `{"type":"step_finish","part":{"reason":"stop"}}`
 
 	var raw map[string]any
@@ -306,21 +319,9 @@ func TestHandleStepStopSendsEventResult(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &opencodeSession{events: make(chan core.Event, 1), ctx: ctx}
-	s.handleStepFinish(raw)
-
-	select {
-	case evt := <-s.events:
-		if evt.Type != core.EventResult {
-			t.Errorf("event type = %q, want EventResult", evt.Type)
-		}
-		if !evt.Done {
-			t.Errorf("event.Done = false, want true")
-		}
-	default:
-		t.Error("expected EventResult to be sent when reason=stop")
+	s := &opencodeSession{}
+	if !s.handleStepFinish(raw) {
+		t.Fatal("reason=stop should mark the run process terminal")
 	}
 }
 
@@ -335,15 +336,38 @@ func TestHandleStepToolCallsNoEventResult(t *testing.T) {
 		t.Fatalf("unmarshal: %v", err)
 	}
 
+	s := &opencodeSession{}
+	if s.handleStepFinish(raw) {
+		t.Fatal("reason=tool-calls must not mark the run process terminal")
+	}
+}
+
+func TestCompactionContinuationFinishesAtItsTerminalStep(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	s := &opencodeSession{events: make(chan core.Event, 1), ctx: ctx}
-	s.handleStepFinish(raw)
+	s := &opencodeSession{events: make(chan core.Event, 4), ctx: ctx}
 
-	select {
-	case evt := <-s.events:
-		t.Errorf("unexpected event sent when reason=tool-calls: %v", evt)
-	default:
+	var compaction map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"text","part":{"type":"text","text":"continue","synthetic":true,"metadata":{"compaction_continue":true}}}`), &compaction); err != nil {
+		t.Fatal(err)
+	}
+	s.handleEvent(compaction)
+	if !s.expectingContinue.Load() {
+		t.Fatal("compaction continuation signal was not recorded")
+	}
+
+	var start map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"step_start","sessionID":"ses_compacted"}`), &start); err != nil {
+		t.Fatal(err)
+	}
+	s.handleEvent(start)
+
+	var finish map[string]any
+	if err := json.Unmarshal([]byte(`{"type":"step_finish","part":{"reason":"stop"}}`), &finish); err != nil {
+		t.Fatal(err)
+	}
+	if !s.handleEvent(finish) {
+		t.Fatal("terminal step after compaction continuation was not recognized")
 	}
 }
 
@@ -366,8 +390,8 @@ func TestHandleStepDuplicateEventResultPrevented(t *testing.T) {
 		resultSent: atomic.Bool{},
 	}
 
-	s.handleStepFinish(raw)
-	s.handleStepFinish(raw)
+	s.sendEventResult()
+	s.sendEventResult()
 
 	count := 0
 	for len(s.events) > 0 {
