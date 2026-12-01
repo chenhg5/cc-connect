@@ -5883,8 +5883,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 	var textParts []string
-	var segmentStart int // index into textParts: text before this has been sent/displayed
-	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
+	var segmentStart int            // index into textParts: text before this has been sent/displayed
+	var pendingSilentSegment string // hold a possible final marker until the next event
+	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
 	waitStart := time.Now()
 	firstEventLogged := false
@@ -6436,6 +6437,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if e.display.HideAgentFooter {
 				content = stripAgentFooterLines(content)
 			}
+			if pendingSilentSegment != "" {
+				// A following text chunk proves the marker was part of
+				// ordinary content, so restore it before rendering.
+				content = pendingSilentSegment + content
+				pendingSilentSegment = ""
+			}
+			// Some agents emit a final, standalone NO_REPLY text segment after
+			// visible narration. Do not append it directly to the previous
+			// segment or render it in a preview; the concatenation would turn
+			// "narration" + "NO_REPLY" into a visible literal marker.
+			if isSilentReply(content) && strings.TrimSpace(strings.Join(textParts, "")) != "" {
+				pendingSilentSegment = content
+				continue
+			}
 			if content != "" && !isEllipsisOnly(content) {
 				// Pre-compute silentHold transition including this chunk so the
 				// rich-card path doesn't leak a preview that gets recalled at
@@ -6698,6 +6713,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			standaloneSilentSegment := pendingSilentSegment != "" &&
+				(event.Content == "" || isSilentReply(event.Content))
+			if pendingSilentSegment != "" && !standaloneSilentSegment {
+				textParts = append(textParts, pendingSilentSegment)
+			}
+			pendingSilentSegment = ""
 			cp.Finalize(ProgressCardStateCompleted)
 			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
@@ -6747,6 +6768,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
+				fullResponse = strings.Join(textParts, "")
+			}
+			if standaloneSilentSegment && isSilentReply(fullResponse) {
 				fullResponse = strings.Join(textParts, "")
 			}
 			if fullResponse == "" {
