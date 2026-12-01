@@ -371,14 +371,17 @@ func TestCompactSummaryFromContent(t *testing.T) {
 	}
 }
 
-func TestHandleUser_SurfacesCompactSummaryAndTokens(t *testing.T) {
+func TestHandleUser_SurfacesOnlyDisplaySummary(t *testing.T) {
 	s := testSessionWithEvents(t)
 	s.lastUsage = &core.ContextUsage{UsedTokens: 400000, OutputTokens: 1000}
-	s.handleLine(`{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"<cb_summary>the summary</cb_summary>"}]},"providerData":{"contextTokens":95536,"isCompactInternal":true}}`)
+	s.compactBeforeTokens.Store(400000)
+	payload := "<cb_summary><previous_tool_call>noise</previous_tool_call><summary>&lt;p&gt;the summary&lt;/p&gt;</summary></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":95536,"isCompactInternal":true}}`
+	s.handleLine(line)
 
 	ev := <-s.events
-	if ev.Type != core.EventText || ev.Content != "the summary" {
-		t.Fatalf("summary event = %+v, want EventText with summary body", ev)
+	if ev.Type != core.EventText || ev.Content != "<p>the summary</p>" {
+		t.Fatalf("summary event = %+v, want only the <summary> section", ev)
 	}
 	if !s.compactSummarySent.Load() {
 		t.Error("compactSummarySent not set")
@@ -388,13 +391,48 @@ func TestHandleUser_SurfacesCompactSummaryAndTokens(t *testing.T) {
 	}
 }
 
+func TestHandleUser_ErrorSummaryReportsFailure(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	payload := "<cb_summary><summary>Background command &quot;git clone&quot; failed with exit code 2</summary></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":102000}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "上下文已压缩，但摘要生成失败" {
+		t.Fatalf("event = %+v, want summary failure message", ev)
+	}
+	if s.lastUsage.UsedTokens != 102000 {
+		t.Errorf("UsedTokens = %d, want 102000", s.lastUsage.UsedTokens)
+	}
+}
+
+func TestHandleUser_NoTokenDropReportsCompactFailure(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	payload := "<cb_summary><summary>good summary</summary></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":400000}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "上下文压缩失败" {
+		t.Fatalf("event = %+v, want compact failure message", ev)
+	}
+	if s.lastUsage.UsedTokens != 400000 {
+		t.Errorf("UsedTokens = %d, want unchanged 400000", s.lastUsage.UsedTokens)
+	}
+}
+
 func TestHandleResult_ExplicitCompactRecoversSummaryFromTranscript(t *testing.T) {
 	s := testSessionWithEvents(t)
 	s.compactPending.Store(true)
+	s.compactBeforeTokens.Store(400000)
 	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
 
 	path := filepath.Join(t.TempDir(), "t.jsonl")
-	line := `{"type":"user","content":[{"type":"input_text","text":"<cb_summary>recovered summary</cb_summary>"}],"providerData":{"contextTokens":120000}}`
+	line := `{"type":"user","content":[{"type":"input_text","text":"<cb_summary><summary>recovered summary</summary></cb_summary>"}],"providerData":{"contextTokens":120000}}`
 	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
