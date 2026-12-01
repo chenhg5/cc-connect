@@ -69,6 +69,13 @@ type session struct {
 
 	activeModel atomic.Value // stores string
 
+	// Manual /compact on newer CodeBuddy CLI versions writes the summary as a
+	// synthetic <cb_summary> user message with skipRun, instead of streaming
+	// it as assistant text. Track the command so the result can still be
+	// surfaced as a compaction summary.
+	compactPending     atomic.Bool
+	compactSummarySent atomic.Bool
+
 	usageMu   sync.Mutex
 	lastUsage *core.ContextUsage
 	// usageSource: "event" | "transcript" | "transcript-recovered" | ""
@@ -463,6 +470,74 @@ func (s *session) handleAssistant(raw map[string]any) {
 	}
 }
 
+// isExplicitCompactCommand matches the slash command cc-connect sends for a
+// user-initiated /compact (see Agent.CompressCommand).
+func isExplicitCompactCommand(prompt string) bool {
+	p := strings.TrimSpace(prompt)
+	return p == "/compact" || strings.HasPrefix(p, "/compact ")
+}
+
+// compactSummaryFromContent extracts the summary body from a CodeBuddy
+// compaction message. Newer CLI versions wrap it in <cb_summary>; older ones
+// use <conversation_history_summary>.
+func compactSummaryFromContent(text string) string {
+	lower := strings.ToLower(text)
+	for _, tag := range []string{"cb_summary", "conversation_history_summary"} {
+		open := "<" + tag
+		idx := strings.Index(lower, open)
+		if idx < 0 {
+			continue
+		}
+		gt := strings.Index(text[idx:], ">")
+		if gt < 0 {
+			continue
+		}
+		start := idx + gt + 1
+		end := strings.Index(strings.ToLower(text[start:]), "</"+tag)
+		if end < 0 {
+			continue
+		}
+		if summary := strings.TrimSpace(text[start : start+end]); summary != "" {
+			return summary
+		}
+	}
+	return ""
+}
+
+func (s *session) emitCompactSummary(summary string) {
+	if summary == "" || s.compactSummarySent.Swap(true) {
+		return
+	}
+	evt := core.Event{Type: core.EventText, Content: summary}
+	select {
+	case s.events <- evt:
+	case <-s.ctx.Done():
+	}
+}
+
+// applyCompactContextTokens records the post-compaction context size reported
+// by CodeBuddy in the compaction message metadata. The result event that
+// follows carries no fresh usage, so without this the engine shows the same
+// token count before and after /compact.
+func (s *session) applyCompactContextTokens(raw map[string]any) {
+	provider, _ := raw["providerData"].(map[string]any)
+	if provider == nil {
+		if msg, ok := raw["message"].(map[string]any); ok {
+			provider, _ = msg["providerData"].(map[string]any)
+		}
+	}
+	tokens, ok := provider["contextTokens"].(float64)
+	if !ok || tokens <= 0 {
+		return
+	}
+	s.usageMu.Lock()
+	if s.lastUsage != nil {
+		s.lastUsage.UsedTokens = int(tokens)
+		s.lastUsage.TotalTokens = int(tokens) + s.lastUsage.OutputTokens
+	}
+	s.usageMu.Unlock()
+}
+
 func (s *session) handleUser(raw map[string]any) {
 	msg, ok := raw["message"].(map[string]any)
 	if !ok {
@@ -471,6 +546,22 @@ func (s *session) handleUser(raw map[string]any) {
 	contentArr, ok := msg["content"].([]any)
 	if !ok {
 		return
+	}
+	for _, contentItem := range contentArr {
+		item, ok := contentItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		// A synthetic compaction message carries only input_text; surface it
+		// as the summary body instead of dropping it.
+		if text, _ := item["text"].(string); text != "" {
+			if summary := compactSummaryFromContent(text); summary != "" {
+				s.applyCompactContextTokens(raw)
+				s.emitCompactSummary(summary)
+				slog.Info("codebuddy: compaction summary surfaced", "bytes", len(summary))
+				return
+			}
+		}
 	}
 	for _, contentItem := range contentArr {
 		item, ok := contentItem.(map[string]any)
@@ -528,9 +619,25 @@ func (s *session) handleResult(raw map[string]any) {
 		return
 	}
 
-	isCompaction := isCompactionResult(raw)
+	explicitCompact := s.compactPending.Load()
+	isCompaction := isCompactionResult(raw) || explicitCompact
 	if isCompaction {
-		slog.Info("codebuddy: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
+		s.compactPending.Store(false)
+		// Only the explicit /compact path falls back to the transcript. An
+		// old CLI already streamed the summary as assistant text, and a new
+		// CLI emits the <cb_summary> user message handled above; replaying an
+		// older summary here would duplicate it.
+		if explicitCompact && !s.compactSummarySent.Load() {
+			if summary, tokens := compactSummaryFromTranscript(s.transcriptPath()); summary != "" {
+				if tokens > 0 {
+					s.applyCompactContextTokens(map[string]any{
+						"providerData": map[string]any{"contextTokens": float64(tokens)},
+					})
+				}
+				s.emitCompactSummary(summary)
+			}
+		}
+		slog.Info("codebuddy: compaction event; continuing turn", "subtype", resultSubtype(raw))
 	}
 
 	var inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens int
@@ -733,6 +840,11 @@ func isEditTool(toolName string) bool {
 func (s *session) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if !s.alive.Load() {
 		return fmt.Errorf("session process is not running")
+	}
+
+	if isExplicitCompactCommand(prompt) {
+		s.compactPending.Store(true)
+		s.compactSummarySent.Store(false)
 	}
 
 	// e2e debugging aid: every user turn that leaves cc-connect must be

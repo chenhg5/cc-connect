@@ -369,3 +369,56 @@ func usageFromTranscriptLine(line []byte, override int) *core.ContextUsage {
 		ContextWindow:            defaultContextWindow(""),
 	}
 }
+
+// compactSummaryFromTranscript recovers the latest compaction summary and its
+// post-compaction context size from a CodeBuddy transcript. Newer CLI versions
+// emit the summary as a synthetic user message (<cb_summary>) with no model
+// turn, so no assistant usage event is available when the result arrives.
+func compactSummaryFromTranscript(path string) (string, int) {
+	if path == "" {
+		return "", 0
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0
+	}
+	defer f.Close()
+
+	st, err := f.Stat()
+	if err != nil {
+		return "", 0
+	}
+	if st.Size() > transcriptRecoveryWindow {
+		if _, err := f.Seek(st.Size()-transcriptRecoveryWindow, io.SeekStart); err != nil {
+			return "", 0
+		}
+	}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	var summary string
+	var tokens int
+	for sc.Scan() {
+		line := sc.Bytes()
+		if !bytes.Contains(line, []byte("cb_summary")) && !bytes.Contains(line, []byte("conversation_history_summary")) {
+			continue
+		}
+		var raw struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+			ProviderData struct {
+				ContextTokens float64 `json:"contextTokens"`
+			} `json:"providerData"`
+		}
+		if json.Unmarshal(line, &raw) != nil {
+			continue
+		}
+		for _, item := range raw.Content {
+			if text := compactSummaryFromContent(item.Text); text != "" {
+				summary = text
+				tokens = int(raw.ProviderData.ContextTokens)
+			}
+		}
+	}
+	return summary, tokens
+}

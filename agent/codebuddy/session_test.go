@@ -338,3 +338,81 @@ func TestModelUsageContextWindow(t *testing.T) {
 		t.Errorf("empty modelUsage should give 0, got %d", w)
 	}
 }
+
+func TestIsExplicitCompactCommand(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"/compact", true},
+		{"  /compact  ", true},
+		{"/compact 80", true},
+		{"/compactfoo", false},
+		{"/model", false},
+	} {
+		if got := isExplicitCompactCommand(tc.in); got != tc.want {
+			t.Errorf("isExplicitCompactCommand(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCompactSummaryFromContent(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"<cb_summary>\n hello \n</cb_summary>", "hello"},
+		{"<CB_SUMMARY>body</CB_SUMMARY>", "body"},
+		{"plain text", ""},
+	} {
+		if got := compactSummaryFromContent(tc.in); got != tc.want {
+			t.Errorf("compactSummaryFromContent(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHandleUser_SurfacesCompactSummaryAndTokens(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000, OutputTokens: 1000}
+	s.handleLine(`{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"<cb_summary>the summary</cb_summary>"}]},"providerData":{"contextTokens":95536,"isCompactInternal":true}}`)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "the summary" {
+		t.Fatalf("summary event = %+v, want EventText with summary body", ev)
+	}
+	if !s.compactSummarySent.Load() {
+		t.Error("compactSummarySent not set")
+	}
+	if s.lastUsage.UsedTokens != 95536 {
+		t.Errorf("UsedTokens = %d, want 95536", s.lastUsage.UsedTokens)
+	}
+}
+
+func TestHandleResult_ExplicitCompactRecoversSummaryFromTranscript(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.compactPending.Store(true)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	line := `{"type":"user","content":[{"type":"input_text","text":"<cb_summary>recovered summary</cb_summary>"}],"providerData":{"contextTokens":120000}}`
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.transcriptOverride = path
+	s.handleLine(`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-1","usage":{"input_tokens":100,"output_tokens":0}}`)
+
+	summary := <-s.events
+	if summary.Type != core.EventText || summary.Content != "recovered summary" {
+		t.Fatalf("summary event = %+v, want EventText with recovered summary", summary)
+	}
+	if s.lastUsage.UsedTokens != 120000 {
+		t.Errorf("UsedTokens = %d, want 120000", s.lastUsage.UsedTokens)
+	}
+	result := <-s.events
+	if result.Type != core.EventResult {
+		t.Errorf("second event = %+v, want EventResult", result)
+	}
+	if s.compactPending.Load() {
+		t.Error("compactPending not cleared")
+	}
+}
