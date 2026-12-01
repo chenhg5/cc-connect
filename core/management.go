@@ -1644,6 +1644,17 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		mgmtError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// switchModel only updates the in-memory selection and the persisted
+	// config; a live agent process keeps the --model it was spawned with, so
+	// without a teardown this switch silently does not apply until some
+	// unrelated restart. The /model chat command tears down its own session
+	// for exactly this reason; the management API has no session context, so
+	// reset every active session of the project — the next message respawns
+	// with the new model (session resume keeps the conversation context).
+	if n := e.ResetActiveSessionsForModelSwitch(); n > 0 {
+		slog.Info("model switch: reset active sessions so the new model takes effect",
+			"model", model, "sessions", n)
+	}
 	mgmtJSON(w, http.StatusOK, map[string]any{
 		"model":   model,
 		"message": "model updated",
