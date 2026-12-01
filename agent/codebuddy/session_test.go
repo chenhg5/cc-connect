@@ -464,8 +464,8 @@ func TestHandleUser_MissingSummaryReportsFailure(t *testing.T) {
 	s.handleLine(line)
 
 	ev := <-s.events
-	if ev.Type != core.EventText || ev.Content != "上下文已压缩，但摘要生成失败" {
-		t.Fatalf("event = %+v, want missing-summary failure message", ev)
+	if ev.Type != core.EventText || ev.Content != "上下文已压缩，本次未生成摘要" {
+		t.Fatalf("event = %+v, want friendly no-summary message", ev)
 	}
 	if s.lastUsage.UsedTokens != 93115 {
 		t.Errorf("UsedTokens = %d, want 93115", s.lastUsage.UsedTokens)

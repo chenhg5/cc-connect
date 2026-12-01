@@ -598,13 +598,13 @@ func (s *session) surfaceCompactResult(payload string, tokens int) {
 	case !compressed:
 		msg = "上下文压缩失败"
 	case display == "":
-		// No <summary> section at all: CodeBuddy replayed the history without
-		// producing a human-readable summary. For an explicit /compact that
-		// is a summary failure; for auto-compact stay silent.
+		// No <summary> section at all: CodeBuddy compressed the context but
+		// skipped prose summary generation. That is a normal outcome, not an
+		// error — keep the wording friendly. Auto-compact stays silent.
 		if before <= 0 {
 			return
 		}
-		msg = "上下文已压缩，但摘要生成失败"
+		msg = "上下文已压缩，本次未生成摘要"
 	case looksLikeCompactFailure(display):
 		msg = "上下文已压缩，但摘要生成失败"
 	default:
