@@ -598,12 +598,13 @@ func (s *session) surfaceCompactResult(payload string, tokens int) {
 	case !compressed:
 		msg = "上下文压缩失败"
 	case display == "":
-		// No human-readable summary: give a short confirmation so the card
-		// is never an empty "expand for summary" shell.
+		// No <summary> section at all: CodeBuddy replayed the history without
+		// producing a human-readable summary. For an explicit /compact that
+		// is a summary failure; for auto-compact stay silent.
 		if before <= 0 {
 			return
 		}
-		msg = "上下文已压缩"
+		msg = "上下文已压缩，但摘要生成失败"
 	case looksLikeCompactFailure(display):
 		msg = "上下文已压缩，但摘要生成失败"
 	default:

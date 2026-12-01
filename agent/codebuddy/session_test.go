@@ -454,3 +454,20 @@ func TestHandleResult_ExplicitCompactRecoversSummaryFromTranscript(t *testing.T)
 		t.Error("compactPending not cleared")
 	}
 }
+
+func TestHandleUser_MissingSummaryReportsFailure(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 300000}
+	s.compactBeforeTokens.Store(300000)
+	payload := "<cb_summary><previous_assistant_message>history only</previous_assistant_message></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":93115}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "上下文已压缩，但摘要生成失败" {
+		t.Fatalf("event = %+v, want missing-summary failure message", ev)
+	}
+	if s.lastUsage.UsedTokens != 93115 {
+		t.Errorf("UsedTokens = %d, want 93115", s.lastUsage.UsedTokens)
+	}
+}
