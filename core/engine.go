@@ -83,6 +83,13 @@ const (
 // exits sooner — this is the ceiling, not the typical duration.
 const closeTimeout = 150 * time.Second
 
+// modelSwitchSessionCloseWait bounds how long an API-driven model switch
+// waits for the active sessions to be torn down. The teardown itself keeps
+// running in the background when this budget is exceeded; a message arriving
+// meanwhile either finds no live state and spawns a fresh process with the
+// new model, or is serialized behind the session being closed.
+const modelSwitchSessionCloseWait = 10 * time.Second
+
 const (
 	replyFooterUsageTimeout  = 1500 * time.Millisecond
 	replyFooterUsageCacheTTL = 30 * time.Second
@@ -1591,6 +1598,50 @@ func (e *Engine) ActiveSessionKeys() []string {
 		}
 	}
 	return keys
+}
+
+// ResetActiveSessionsForModelSwitch tears down every active interactive agent
+// session after the project's model selection changed.
+//
+// StartSession is the only place that passes --model to the agent CLI, and a
+// live process keeps the model it was spawned with. A model switch therefore
+// has no observable effect until that process is replaced. The /model chat
+// command tears down its own session for this reason; API-driven switches
+// (management panel, scripts, quota hooks) have no session context and must
+// reset all of them. The next message then respawns with the new model while
+// the conversation context survives via the agent's session resume.
+//
+// Teardowns run concurrently and the call waits up to
+// modelSwitchSessionCloseWait for them; if the budget is exceeded the close
+// continues in the background while new spawns queue behind it.
+func (e *Engine) ResetActiveSessionsForModelSwitch() int {
+	keys := e.ActiveSessionKeys()
+	if len(keys) == 0 {
+		return 0
+	}
+
+	var wg sync.WaitGroup
+	for _, key := range keys {
+		wg.Add(1)
+		go func(k string) {
+			defer wg.Done()
+			e.cleanupInteractiveState(k)
+		}(key)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(modelSwitchSessionCloseWait):
+		slog.Warn("model switch: active session teardown still running; continuing in background",
+			"sessions", len(keys))
+	}
+	return len(keys)
 }
 
 // ExecuteCronJob runs a cron job by injecting a synthetic message into the engine.
