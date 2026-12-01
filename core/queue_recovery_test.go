@@ -157,7 +157,7 @@ func TestDeadForegroundDrainsQueuedMessageAfterError(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		e.processInteractiveMessageWith(p, &Message{SessionKey: key, Platform: "test", Content: "first", MessageID: "first"},
-			session, agent, e.sessions, key, "", key, gen)
+			session, agent, e.sessions, key, "", key, key, gen)
 		close(done)
 	}()
 	deadline := time.After(5 * time.Second)
@@ -237,7 +237,7 @@ func TestQueuedTurnOwnsEventsUntilDrainCompletes(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		e.processInteractiveMessageWith(p, &Message{SessionKey: key, Platform: "test", Content: "first", MessageID: "first"},
-			session, agent, e.sessions, key, "", key, gen)
+			session, agent, e.sessions, key, "", key, key, gen)
 		close(done)
 	}()
 	waitSends := func(want int) {
@@ -355,7 +355,7 @@ func TestExplicitCleanupDropsQueuedMessages(t *testing.T) {
 
 // A startup holding interactiveMu installs its process before /new can
 // switch sessions. The reset must close that process.
-func TestCmdNewNilSnapshotCleansConcurrentState(t *testing.T) {
+func TestCmdNewClosesStateInstalledBeforeReset(t *testing.T) {
 	e := newTestEngine()
 	defer e.cancel()
 	p := &stubPlatformEngine{n: "test"}
