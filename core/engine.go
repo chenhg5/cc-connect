@@ -504,9 +504,10 @@ type Engine struct {
 	// maps below, a message arriving in that window spawns a second process
 	// that resumes the *same* agent session ID — two live agents then share
 	// one conversation lineage, each acting on it independently.
-	closingMu       sync.Mutex
-	closingSessions map[string]chan struct{} // sessionKey → closed when teardown finishes
-	unsafeResume    map[string]bool          // sessionKey → next spawn must start fresh, not resume
+	closingMu          sync.Mutex
+	closingSessions    map[string]chan struct{} // sessionKey → closed when teardown finishes
+	closingSessionRefs map[string]int           // overlapping and nested teardowns for each key
+	unsafeResume       map[string]bool          // sessionKey → next spawn must start fresh, not resume
 
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
@@ -820,6 +821,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		aliases:                    make(map[string]string),
 		interactiveStates:          make(map[string]*interactiveState),
 		closingSessions:            make(map[string]chan struct{}),
+		closingSessionRefs:         make(map[string]int),
 		unsafeResume:               make(map[string]bool),
 		sendWorkDirs:               make(map[string]string),
 		platformReady:              make(map[Platform]bool),
@@ -1774,7 +1776,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 			iKey = workspaceDir + ":" + iKey
 		}
 		prevHistLen := session.HistoryLen()
-		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, lockGen)
+		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
 		// This one-off run is finished. Retain its transcript for audit and
 		// provider recovery, but remove it from the normal session picker.
@@ -1804,7 +1806,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		iKey = workspaceDir + ":" + sessionKey
 	}
 	prevHistLen := session.HistoryLen()
-	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, lockGen)
+	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, sessionKey, lockGen)
 	// Same empty-response detection as the useNewSession path above.
 	if !job.Mute && session.HistoryLen() < prevHistLen+2 {
 		return fmt.Errorf("cron job %q %w", job.ID, ErrCronEmptyResponse)
@@ -1984,7 +1986,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		if workspaceDir != "" {
 			iKey = workspaceDir + ":" + iKey
 		}
-		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, lockGen)
+		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
 		return nil
 	}
@@ -1999,7 +2001,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	if workspaceDir != "" {
 		iKey = workspaceDir + ":" + sessionKey
 	}
-	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, lockGen)
+	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, sessionKey, lockGen)
 	return nil
 }
 
@@ -3445,7 +3447,7 @@ sessionLocked:
 		"session", session.ID,
 	)
 
-	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, lockGen)
+	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
 // scheduleDeadQueueRecovery covers a dead foreground turn that never releases
@@ -3748,7 +3750,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
 			UserMessageTimeMs: first.userMessageTimeMs}
-		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, lockGen)
+		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
 		return
 	}
@@ -4317,7 +4319,7 @@ func isDenyResponse(s string) bool {
 // ──────────────────────────────────────────────────────────────
 
 func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Session, lockGen uint64) {
-	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, msg.SessionKey, "", "", lockGen)
+	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, msg.SessionKey, "", "", msg.SessionKey, lockGen)
 }
 
 // processInteractiveMessageWith is the core interactive processing loop.
@@ -4326,7 +4328,7 @@ func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Se
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY in the agent env; otherwise interactiveKey is used.
 // lockGen is the generation returned by the TryLock that acquired this turn's
 // busy lock; it must be passed to every session.Unlock of this turn (custom 2026-09-12).
-func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string, lockGen uint64) {
+func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string, sessionOwnerKey string, lockGen uint64) {
 	// session.Unlock() is NOT deferred here — it is called explicitly in
 	// the drain loop below while holding state.mu to close the race window
 	// between "queue is empty" and "session unlocked". A deferred fallback
@@ -4345,21 +4347,21 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	turnStart := time.Now()
 
 	e.i18n.DetectAndSet(msg.Content)
-	session.AddHistory("user", msg.Content)
-	// Persist user message immediately so crashes between user input and
-	// assistant reply don't lose it (the assistant-side Save below depends
-	// on the turn completing without a process crash).
-	sessions.Save()
 
 	// Use the agent override when available (multi-workspace mode)
 	var agentOverride Agent
 	if agent != e.agent {
 		agentOverride = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey)
+	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey)
 	if state == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
 		return // /new or /cancel retired this turn before its process could start.
 	}
+	// Persist only accepted messages. A turn retired during startup must not
+	// leave an unanswered user entry in the old transcript.
+	session.AddHistory("user", msg.Content)
+	sessions.Save()
 
 	// Set workspaceDir on the state for idle reaper identification
 	if workspaceDir != "" {
@@ -4671,7 +4673,9 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 
 // When agentOverride is non-nil it is used instead of e.agent to start the session.
 // ccSessionKey, when non-empty, is used for CC_SESSION_KEY env injection; otherwise sessionKey is used.
-func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string) *interactiveState {
+// sessionOwnerKey is the SessionManager active bucket that supplied session;
+// it can differ from both sessionKey and ccSessionKey in multi-workspace mode.
+func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string) *interactiveState {
 	// /stop removes the state from the map immediately but tears the process
 	// down in the background. Wait that teardown out *before* taking the lock:
 	// spawning now would start a second process on the same agent session ID
@@ -4683,22 +4687,13 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// A reset can replace the Session while this turn waits for the old
 	// process to close or for interactiveMu. The check must share the reset's
 	// lock, otherwise an old turn can install a process after /new or /cancel.
-	ccKey := ccSessionKey
-	if ccKey == "" {
-		ccKey = sessionKey
-	}
 	// One-off cron/timer sessions are side sessions, not the active chat.
 	isSideRun := strings.HasSuffix(sessionKey, "#cron:"+session.ID) ||
 		strings.HasSuffix(sessionKey, "#timer:"+session.ID)
 	if !isSideRun {
-		activeID := sessions.ActiveSessionID(ccKey)
-		if activeID == "" && sessionKey != ccKey {
-			// Workspace skill invocations currently store their active Session
-			// under the workspace-prefixed interactive key.
-			activeID = sessions.ActiveSessionID(sessionKey)
-		}
+		activeID := sessions.ActiveSessionID(sessionOwnerKey)
 		if activeID != "" && activeID != session.ID {
-			slog.Info("discarding message for retired session", "session_key", ccKey, "retired_session", session.ID)
+			slog.Info("discarding message for retired session", "session_key", sessionOwnerKey, "retired_session", session.ID)
 			return nil
 		}
 	}
@@ -4742,6 +4737,10 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	agent := e.agent
 	if agentOverride != nil {
 		agent = agentOverride
+	}
+	ccKey := ccSessionKey
+	if ccKey == "" {
+		ccKey = sessionKey
 	}
 
 	// Inject per-session env vars so the agent subprocess can call `cc-connect cron add` etc.
@@ -5147,40 +5146,42 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 // same key wait on this registration (awaitSessionClose), so a new agent
 // process is never started while the previous one may still be alive.
 func (e *Engine) beginSessionClose(sessionKey string) func() {
-	return e.registerSessionClose(sessionKey, false)
+	return e.registerSessionClose(sessionKey)
 }
 
 // beginSessionReset blocks new agent spawns before a /new publishes its
-// replacement session. Keep an existing teardown barrier if one is active.
+// replacement session. Its registration shares the barrier with any close
+// nested inside the reset, so the barrier lasts until both have finished.
 func (e *Engine) beginSessionReset(sessionKey string) func() {
-	return e.registerSessionClose(sessionKey, true)
+	return e.registerSessionClose(sessionKey)
 }
 
-func (e *Engine) registerSessionClose(sessionKey string, preserveExisting bool) func() {
+func (e *Engine) registerSessionClose(sessionKey string) func() {
 	if sessionKey == "" {
 		return func() {}
 	}
 	e.closingMu.Lock()
-	if preserveExisting && e.closingSessions[sessionKey] != nil {
-		e.closingMu.Unlock()
-		return func() {}
-	}
-	done := make(chan struct{})
 	if e.closingSessions == nil {
 		e.closingSessions = make(map[string]chan struct{})
 	}
-	e.closingSessions[sessionKey] = done
+	if e.closingSessionRefs == nil {
+		e.closingSessionRefs = make(map[string]int)
+	}
+	if e.closingSessions[sessionKey] == nil {
+		e.closingSessions[sessionKey] = make(chan struct{})
+	}
+	e.closingSessionRefs[sessionKey]++
 	e.closingMu.Unlock()
 
 	return func() {
 		e.closingMu.Lock()
-		// Only clear the registry if it still points at *this* teardown; an
-		// overlapping close may have replaced it and is still running.
-		if cur, ok := e.closingSessions[sessionKey]; ok && cur == done {
+		e.closingSessionRefs[sessionKey]--
+		if e.closingSessionRefs[sessionKey] == 0 {
+			delete(e.closingSessionRefs, sessionKey)
+			close(e.closingSessions[sessionKey])
 			delete(e.closingSessions, sessionKey)
 		}
 		e.closingMu.Unlock()
-		close(done)
 	}
 }
 
@@ -11764,7 +11765,6 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 	e.interactiveMu.Lock()
 	finishReset := e.beginSessionReset(interactiveKey)
 	e.interactiveMu.Unlock()
-	defer finishReset()
 
 	// Stop the current execution (like /stop)
 	stopped := e.stopInteractiveSession(interactiveKey, p, msg.ReplyCtx)
@@ -11787,7 +11787,10 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 	// Create a new session (like /new)
 	sessions.NewSession(msg.SessionKey, "")
 	e.interactiveMu.Unlock()
-	e.cleanupInteractiveStateForNew(interactiveKey, expected)
+	go func() {
+		defer finishReset()
+		e.cleanupInteractiveStateForNew(interactiveKey, expected)
+	}()
 
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionCancelled))
 }
@@ -16434,7 +16437,7 @@ func (e *Engine) executeCustomCommand(p Platform, msg *Message, cmd *CustomComma
 	)
 
 	msg.Content = prompt
-	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, lockGen)
+	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, interactiveKey, lockGen)
 }
 
 // executeShellCommand runs a shell command and sends the output to the user.
@@ -16663,7 +16666,7 @@ func (e *Engine) executeSkill(p Platform, msg *Message, skill *Skill, args []str
 	)
 
 	msg.Content = prompt
-	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, lockGen)
+	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, interactiveKey, lockGen)
 }
 
 func (e *Engine) cmdSkills(p Platform, msg *Message) {

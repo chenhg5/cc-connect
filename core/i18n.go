@@ -526,13 +526,14 @@ const (
 	MsgAliasNotFound   MsgKey = "alias_not_found"
 	MsgAliasUsage      MsgKey = "alias_usage"
 
-	MsgNewSessionCreated       MsgKey = "new_session_created"
-	MsgNewSessionCreatedName   MsgKey = "new_session_created_name"
-	MsgPreviousTaskStopped     MsgKey = "previous_task_stopped"
-	MsgPreviousTaskUnconfirmed MsgKey = "previous_task_unconfirmed"
-	MsgQueuedMessagesDropped   MsgKey = "queued_messages_dropped"
-	MsgSessionAutoResetIdle    MsgKey = "session_auto_reset_idle"
-	MsgSessionClosingGraceful  MsgKey = "session_closing_graceful"
+	MsgNewSessionCreated              MsgKey = "new_session_created"
+	MsgNewSessionCreatedName          MsgKey = "new_session_created_name"
+	MsgPreviousTaskStopped            MsgKey = "previous_task_stopped"
+	MsgPreviousTaskUnconfirmed        MsgKey = "previous_task_unconfirmed"
+	MsgQueuedMessagesDropped          MsgKey = "queued_messages_dropped"
+	MsgMessageDiscardedBySessionReset MsgKey = "message_discarded_by_session_reset"
+	MsgSessionAutoResetIdle           MsgKey = "session_auto_reset_idle"
+	MsgSessionClosingGraceful         MsgKey = "session_closing_graceful"
 
 	MsgDeleteUsage              MsgKey = "delete_usage"
 	MsgDeleteSuccess            MsgKey = "delete_success"
@@ -3330,6 +3331,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "重設對話時捨棄了 %d 則佇列訊息。",
 		LangJapanese:           "セッションのリセット時にキュー内のメッセージ %d 件を破棄しました。",
 		LangSpanish:            "Se descartaron %d mensajes en cola al reiniciar la sesión.",
+	},
+	MsgMessageDiscardedBySessionReset: {
+		LangEnglish:            "This message was discarded because the session was reset. Please send it again in the new session.",
+		LangChinese:            "会话已重置，这条消息未执行。请在新会话中重新发送。",
+		LangTraditionalChinese: "對話已重設，這則訊息未執行。請在新對話中重新傳送。",
+		LangJapanese:           "セッションがリセットされたため、このメッセージは実行されませんでした。新しいセッションでもう一度送信してください。",
+		LangSpanish:            "Este mensaje se descartó porque se reinició la sesión. Envíalo de nuevo en la sesión nueva.",
 	},
 	MsgSessionAutoResetIdle: {
 		LangEnglish:            "⏰ Session auto-reset after %d minute(s) of inactivity.",

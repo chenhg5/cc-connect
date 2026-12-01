@@ -157,7 +157,7 @@ func TestDeadForegroundDrainsQueuedMessageAfterError(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		e.processInteractiveMessageWith(p, &Message{SessionKey: key, Platform: "test", Content: "first", MessageID: "first"},
-			session, agent, e.sessions, key, "", key, gen)
+			session, agent, e.sessions, key, "", key, key, gen)
 		close(done)
 	}()
 	deadline := time.After(5 * time.Second)
@@ -237,7 +237,7 @@ func TestQueuedTurnOwnsEventsUntilDrainCompletes(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		e.processInteractiveMessageWith(p, &Message{SessionKey: key, Platform: "test", Content: "first", MessageID: "first"},
-			session, agent, e.sessions, key, "", key, gen)
+			session, agent, e.sessions, key, "", key, key, gen)
 		close(done)
 	}()
 	waitSends := func(want int) {

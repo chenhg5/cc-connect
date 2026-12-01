@@ -32,7 +32,14 @@ func TestRetiredSessionDispatchDoesNotStartAgent(t *testing.T) {
 			if !locked {
 				t.Fatal("old session unexpectedly busy")
 			}
-			e.processInteractiveMessageWith(p, msg, old, agent, e.sessions, key, "", key, lockGen)
+			beforeReplies := len(p.getSent())
+			e.processInteractiveMessageWith(p, msg, old, agent, e.sessions, key, "", key, key, lockGen)
+			if old.HistoryLen() != 0 {
+				t.Fatal("discarded turn left an unanswered user entry in old history")
+			}
+			if sent := p.getSent()[beforeReplies:]; len(sent) != 1 || sent[0] != e.i18n.T(MsgMessageDiscardedBySessionReset) {
+				t.Fatalf("discarded turn replies = %v, want one reset notice", sent)
+			}
 			if starts != 0 {
 				t.Fatalf("retired session started %d agent process(es)", starts)
 			}
