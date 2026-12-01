@@ -355,7 +355,7 @@ func TestExplicitCleanupDropsQueuedMessages(t *testing.T) {
 
 // A startup holding interactiveMu installs its process before /new can
 // switch sessions. The reset must close that process.
-func TestCmdNewNilSnapshotCleansConcurrentState(t *testing.T) {
+func TestCmdNewClosesStateInstalledBeforeReset(t *testing.T) {
 	e := newTestEngine()
 	defer e.cancel()
 	p := &stubPlatformEngine{n: "test"}

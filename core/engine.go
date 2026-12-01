@@ -4357,6 +4357,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		agentOverride = agent
 	}
 	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey)
+	if state == nil {
+		return // /new or /cancel retired this turn before its process could start.
+	}
 
 	// Set workspaceDir on the state for idle reaper identification
 	if workspaceDir != "" {
@@ -4677,6 +4680,28 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
+	// A reset can replace the Session while this turn waits for the old
+	// process to close or for interactiveMu. The check must share the reset's
+	// lock, otherwise an old turn can install a process after /new or /cancel.
+	ccKey := ccSessionKey
+	if ccKey == "" {
+		ccKey = sessionKey
+	}
+	// One-off cron/timer sessions are side sessions, not the active chat.
+	isSideRun := strings.HasSuffix(sessionKey, "#cron:"+session.ID) ||
+		strings.HasSuffix(sessionKey, "#timer:"+session.ID)
+	if !isSideRun {
+		activeID := sessions.ActiveSessionID(ccKey)
+		if activeID == "" && sessionKey != ccKey {
+			// Workspace skill invocations currently store their active Session
+			// under the workspace-prefixed interactive key.
+			activeID = sessions.ActiveSessionID(sessionKey)
+		}
+		if activeID != "" && activeID != session.ID {
+			slog.Info("discarding message for retired session", "session_key", ccKey, "retired_session", session.ID)
+			return nil
+		}
+	}
 
 	state, ok := e.interactiveStates[sessionKey]
 	if ok && state.agentSession != nil && state.agentSession.Alive() {
@@ -4717,11 +4742,6 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	agent := e.agent
 	if agentOverride != nil {
 		agent = agentOverride
-	}
-
-	ccKey := sessionKey
-	if ccSessionKey != "" {
-		ccKey = ccSessionKey
 	}
 
 	// Inject per-session env vars so the agent subprocess can call `cc-connect cron add` etc.
@@ -11738,15 +11758,13 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 	}
 
 	slog.Info("cmdCancel: stopping execution and creating new session", "session_key", msg.SessionKey)
-
-	// Capture the live agent session BEFORE stopInteractiveSession so we can
-	// force-close it regardless of which path stopInteractiveSession takes.
-	// When the agent implements AgentSessionCanceller (claudecode after
-	// PR-style fix, ACP, etc.) the canceller branch keeps the subprocess
-	// alive — without this follow-up close, cmdCancel would leak the
-	// subprocess. closeAgentSessionAsync is idempotent with the
-	// normalCleanup path, so the double-close is harmless.
-	savedAgent := e.interactiveStateForCancel(interactiveKey)
+	// Keep new spawns behind the reset while /cancel stops the old turn.
+	// A turn that already passed awaitSessionClose is caught by the locked
+	// active-session check in getOrCreateInteractiveStateWith below.
+	e.interactiveMu.Lock()
+	finishReset := e.beginSessionReset(interactiveKey)
+	e.interactiveMu.Unlock()
+	defer finishReset()
 
 	// Stop the current execution (like /stop)
 	stopped := e.stopInteractiveSession(interactiveKey, p, msg.ReplyCtx)
@@ -11755,12 +11773,11 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 		slog.Debug("cmdCancel: no execution to stop, proceeding with new session", "session_key", msg.SessionKey)
 	}
 
-	// Force-close the captured subprocess in case the canceller path kept
-	// it alive. Idempotent with normalCleanup, which already invoked Close.
-	if savedAgent != nil {
-		e.closeAgentSessionAsync(interactiveKey, savedAgent, p, msg.ReplyCtx)
-	}
-
+	// Publish the replacement under the same lock used by agent startup.
+	// Capture any process that started after stopInteractiveSession returned;
+	// it also belongs to the retired Session and must be closed.
+	e.interactiveMu.Lock()
+	expected := e.interactiveStates[interactiveKey]
 	// Clear old session's agent session ID so it cannot be resumed
 	old := sessions.GetOrCreateActive(msg.SessionKey)
 	old.SetAgentSessionID("", "")
@@ -11769,6 +11786,8 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 
 	// Create a new session (like /new)
 	sessions.NewSession(msg.SessionKey, "")
+	e.interactiveMu.Unlock()
+	e.cleanupInteractiveStateForNew(interactiveKey, expected)
 
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionCancelled))
 }
@@ -18410,23 +18429,6 @@ func findInteractiveKeyInStatesLocked(states map[string]*interactiveState, sessi
 		}
 	}
 	return ""
-}
-
-// interactiveStateForCancel returns the agentSession currently bound to the
-// given interactive key, or nil if none. Used by cmdCancel BEFORE it calls
-// stopInteractiveSession, so it can force-close the subprocess even when
-// the canceller branch (AgentSessionCanceller) keeps the subprocess alive
-// for the next user message. Capturing the pointer up front avoids a
-// lookup-after race where another message arrives between the stop and the
-// close and races against the impending teardown.
-func (e *Engine) interactiveStateForCancel(key string) AgentSession {
-	e.interactiveMu.Lock()
-	defer e.interactiveMu.Unlock()
-	state, ok := e.interactiveStates[key]
-	if !ok || state == nil {
-		return nil
-	}
-	return state.agentSession
 }
 
 // lookupEffectiveWorkspaceBinding returns the effective binding for a channel
