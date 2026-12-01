@@ -376,6 +376,13 @@ func (s *piSession) readLoopRPC(stdout io.ReadCloser) {
 
 // ── Send ─────────────────────────────────────────────────────
 
+// SupportsSteer reports whether this session can accept mid-turn steering
+// messages. Only RPC mode supports steering: sendRPC always attaches
+// streamingBehavior="steer", which pi delivers after the current tool batch
+// and before the next LLM call while streaming (ignored when idle). The
+// one-shot json mode has no persistent process to steer into.
+func (s *piSession) SupportsSteer() bool { return s.rpc }
+
 // Send writes a prompt to the Pi agent.
 // In json mode (default): spawns a one-shot `pi --mode json` process.
 // In rpc mode: writes a "prompt" command to the persistent RPC process stdin.

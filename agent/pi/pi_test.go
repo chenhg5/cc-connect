@@ -3569,3 +3569,19 @@ func TestSetModelThinkingSuffix(t *testing.T) {
 		t.Fatalf("after SetModel(acme/deep): model/thinking = %q/%q, want acme/deep/high", a.GetModel(), a.GetReasoningEffort())
 	}
 }
+
+// SupportsSteer must report true only for RPC mode sessions: sendRPC attaches
+// streamingBehavior="steer" (delivered mid-turn while pi streams), while the
+// one-shot json mode has no persistent process to steer into.
+func TestPiSession_SupportsSteer_RPCOnly(t *testing.T) {
+	rpcSess := newFakeRPCSession(t, "rpc-steer", "", t.TempDir())
+	defer func() { _ = rpcSess.Close() }()
+	if !rpcSess.SupportsSteer() {
+		t.Fatal("SupportsSteer() = false for rpc session, want true")
+	}
+
+	jsonSess := &piSession{}
+	if jsonSess.SupportsSteer() {
+		t.Fatal("SupportsSteer() = true for non-rpc (json) session, want false")
+	}
+}
