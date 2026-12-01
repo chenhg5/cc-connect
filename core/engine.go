@@ -766,6 +766,12 @@ type pendingPermission struct {
 	CurrentQuestion int            // index of the question currently being asked
 	Resolved        chan struct{}  // closed when user responds
 	resolveOnce     sync.Once
+	// expireTimer fires when the agent-side dialog's own timeout elapses (pi
+	// sends the timeout in the extension_ui_request). pi resolves the dialog
+	// locally at that moment without notifying us, so the timer is what
+	// retires the stale question. Stopped by resolve().
+	expireTimer *time.Timer
+	expireOnce  sync.Once
 }
 
 func (s *interactiveState) stopSignal() <-chan struct{} {
@@ -801,7 +807,25 @@ func (s *interactiveState) markStopped() {
 
 // resolve safely closes the Resolved channel exactly once.
 func (pp *pendingPermission) resolve() {
+	pp.stopExpireTimer()
 	pp.resolveOnce.Do(func() { close(pp.Resolved) })
+}
+
+// stopExpireTimer cancels the agent-side timeout watcher (no-op if unarmed
+// or already fired).
+func (pp *pendingPermission) stopExpireTimer() {
+	if pp.expireTimer != nil {
+		pp.expireTimer.Stop()
+	}
+}
+
+// armExpireTimer schedules f to run when the agent-side dialog timeout
+// elapses. Only armed for pending questions whose agent reported a timeout
+// (pi extension dialogs); f runs once, in its own goroutine.
+func (pp *pendingPermission) armExpireTimer(d time.Duration, f func()) {
+	pp.expireOnce.Do(func() {
+		pp.expireTimer = time.AfterFunc(d, f)
+	})
 }
 
 func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath string, lang Language) *Engine {
@@ -4068,6 +4092,34 @@ func (e *Engine) dropStaleAskQuestionCallback(p Platform, msg *Message, content 
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgAskQuestionStale))
 }
 
+// expireAbandonedAskQuestion retires a pending AskUserQuestion whose agent
+// side is already gone. The agent session blocks its turn on the question
+// tool; pi resolves its ask-user dialogs locally when the tool's timeout
+// elapses and emits no cancellation notice, so the engine arms a timer with
+// the timeout pi reported (see armExpireTimer) and this is its callback.
+// Tell the user the question died (the prompt card cannot be patched —
+// static cards have no update handle), clear the pending state, and release
+// the Resolved channel so the turn's event loop unblocks. Subsequent clicks
+// fall into dropStaleAskQuestionCallback and get the stale notice instead of
+// being silently swallowed.
+func (e *Engine) expireAbandonedAskQuestion(p Platform, replyCtx any, state *interactiveState, target *pendingPermission) {
+	state.mu.Lock()
+	pending := state.pending
+	if pending == nil || pending != target || len(pending.Questions) == 0 {
+		// Already answered/expired, or a newer question owns the slot — the
+		// stale timer must not clobber it (its own resolve() stopped us).
+		state.mu.Unlock()
+		return
+	}
+	state.pending = nil
+	state.mu.Unlock()
+
+	slog.Info("ask-question expired: agent moved on without an answer",
+		"request_id", pending.RequestID)
+	e.reply(p, replyCtx, e.i18n.T(MsgAskQuestionExpiredNote))
+	pending.resolve()
+}
+
 func selectedAskQuestionOption(q UserQuestion, input string) (UserQuestionOption, bool) {
 	input = strings.TrimSpace(input)
 	if strings.HasPrefix(input, "askq:") {
@@ -6727,6 +6779,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if isAskQuestion {
 				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				if ms, ok := event.ToolInputRaw["timeout_ms"].(float64); ok && ms > 0 {
+					// pi (and any future agent that reports a dialog timeout)
+					// abandons the question at its own deadline without
+					// telling us — retire it at the same moment. Without
+					// this the event loop stays blocked on <-pending.Resolved
+					// while the agent keeps running, and a late button click
+					// is answered into a request the agent already dropped.
+					pending.armExpireTimer(time.Duration(ms)*time.Millisecond, func() {
+						e.expireAbandonedAskQuestion(p, replyCtx, state, pending)
+					})
+				}
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {

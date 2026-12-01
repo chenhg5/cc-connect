@@ -467,6 +467,7 @@ const (
 	MsgAskQuestionPrompt      MsgKey = "ask_question_prompt"
 	MsgAskQuestionAnswered    MsgKey = "ask_question_answered"
 	MsgAskQuestionStale       MsgKey = "ask_question_stale"
+	MsgAskQuestionExpiredNote MsgKey = "ask_question_expired_note"
 	MsgAskQuestionCustomInput MsgKey = "ask_question_custom_input"
 
 	MsgCommandsTitle        MsgKey = "commands_title"
@@ -2909,6 +2910,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 這個問題已經回答過了或已失效，這次的回答沒有發給 agent。",
 		LangJapanese:           "⚠️ この質問は回答済みか無効になっているため、この回答はエージェントに送信されませんでした。",
 		LangSpanish:            "⚠️ Esa pregunta ya se respondió o ya no está activa, así que esta respuesta no se envió al agente.",
+	},
+	MsgAskQuestionExpiredNote: {
+		LangEnglish:            "⏰ Question expired — the agent stopped waiting for an answer (timeout), so no option was selected. Ask again in chat if you still want to answer.",
+		LangChinese:            "⏰ 问题已过期 —— agent 端等待超时已放弃此问题，未选择任何选项。如仍需回答，请直接在聊天里说。",
+		LangTraditionalChinese: "⏰ 問題已過期 —— agent 端等待超時已放棄此問題，未選擇任何選項。如仍需回答，請直接在聊天裡說。",
+		LangJapanese:           "⏰ 質問は期限切れです —— エージェントはタイムアウトでこの質問を放棄しました。選択はされていません。回答が必要な場合はチャットで直接伝えてください。",
+		LangSpanish:            "⏰ Pregunta caducada: el agente dejó de esperar por tiempo agotado y no se seleccionó ninguna opción. Si aún quieres responder, dilo directamente en el chat.",
 	},
 	MsgCommandsTitle: {
 		LangEnglish:            "🔧 **Custom Commands** (%d)\n\n",

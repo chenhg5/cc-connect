@@ -846,9 +846,10 @@ func (s *piSession) forwardConfirm(id string, raw map[string]any) {
 		ToolName:  "extension_confirm",
 		ToolInput: fmt.Sprintf("%s: %s", title, truncStr(message, 200)),
 		ToolInputRaw: map[string]any{
-			"title":   title,
-			"message": message,
-			"method":  "confirm",
+			"title":      title,
+			"message":    message,
+			"method":     "confirm",
+			"timeout_ms": raw["timeout"],
 		},
 		// extension_confirm is treated as a regular permission request by
 		// the engine (Allow/Deny card), NOT an AskUserQuestion button card.
@@ -885,6 +886,7 @@ func (s *piSession) forwardInput(id string, raw map[string]any) {
 			"title":       title,
 			"placeholder": placeholder,
 			"method":      "input",
+			"timeout_ms":  raw["timeout"],
 		},
 	}
 	select {
@@ -970,9 +972,10 @@ func (s *piSession) forwardSelect(id string, raw map[string]any) {
 		ToolName:  "extension_select",
 		ToolInput: fmt.Sprintf("%s [%s]", title, strings.Join(labelSummary, ", ")),
 		ToolInputRaw: map[string]any{
-			"title":   title,
-			"options": labelSummary,
-			"method":  "select",
+			"title":      title,
+			"options":    labelSummary,
+			"method":     "select",
+			"timeout_ms": raw["timeout"],
 		},
 		Questions: []core.UserQuestion{{
 			Question:    questionText,
