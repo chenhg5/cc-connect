@@ -3677,12 +3677,20 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, replyCtx any) {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
-	if _, ok := e.interactiveStates[key]; !ok {
-		e.interactiveStates[key] = &interactiveState{
-			platform:         p,
-			replyCtx:         replyCtx,
-			eventsNeedResync: true,
+	if state := e.interactiveStates[key]; state != nil {
+		state.mu.Lock()
+		// A dead-process restart keeps its queue. An explicit reset drops
+		// it, so messages for the new session need a separate placeholder.
+		acceptsQueued := !state.stopped || state.restartQueuedOnExit
+		state.mu.Unlock()
+		if acceptsQueued {
+			return
 		}
+	}
+	e.interactiveStates[key] = &interactiveState{
+		platform:         p,
+		replyCtx:         replyCtx,
+		eventsNeedResync: true,
 	}
 }
 
@@ -3690,7 +3698,7 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 // has already exited. It processes all pending messages in the state, similar
 // to the drain loop in processInteractiveMessageWith but as a standalone
 // goroutine.
-func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string, lockGen uint64) {
+func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string, lockGen uint64, expected ...*interactiveState) {
 	unlocked := false
 	defer func() {
 		if !unlocked {
@@ -3699,10 +3707,10 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	}()
 
 	e.interactiveMu.Lock()
-	state, hasState := e.interactiveStates[interactiveKey]
+	state := e.interactiveStates[interactiveKey]
 	e.interactiveMu.Unlock()
 
-	if !hasState || state == nil {
+	if state == nil || (len(expected) > 0 && state != expected[0]) {
 		return
 	}
 	state.mu.Lock()
@@ -3727,7 +3735,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		// fresh process for the first queued message; the new state adopts
 		// the rest of the queue and drains it in order.
 		state.mu.Lock()
-		if len(state.pendingMessages) == 0 {
+		if len(state.pendingMessages) == 0 || (hasAgentSession && state.busySession != session) {
 			state.mu.Unlock()
 			return
 		}
@@ -4464,17 +4472,17 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
-	// An agent can die while later messages are queued. Its cleanup leaves a
-	// placeholder with those messages; restart under this same session lock.
+	// A dead agent's replacement inherits the session whose lock owns its
+	// queue. A /new replacement has a separate turn and drains its own queue.
 	e.interactiveMu.Lock()
 	replacement := e.interactiveStates[interactiveKey]
 	e.interactiveMu.Unlock()
 	if replacement != nil && replacement != state {
 		replacement.mu.Lock()
-		queued := len(replacement.pendingMessages) > 0
+		queued := replacement.busySession == session && len(replacement.pendingMessages) > 0
 		replacement.mu.Unlock()
 		if queued {
-			e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, lockGen)
+			e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, lockGen, replacement)
 			unlocked = true
 			return
 		}
@@ -4904,14 +4912,9 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 	e.cleanupInteractiveStateWithPolicy(sessionKey, false, expected...)
 }
 
-// cleanupInteractiveStateForNew preserves the observed-state guard when /new
-// saw a state, while still cleaning up a state created just after an empty
-// snapshot. A nil snapshot is not an assertion that the map must stay empty.
+// A nil observed state is an explicit absent-state snapshot. A replacement
+// installed after that snapshot belongs to a newer turn and must survive.
 func (e *Engine) cleanupInteractiveStateForNew(sessionKey string, observed *interactiveState) {
-	if observed == nil {
-		e.cleanupInteractiveState(sessionKey)
-		return
-	}
 	e.cleanupInteractiveState(sessionKey, observed)
 }
 
@@ -5124,11 +5127,25 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 // same key wait on this registration (awaitSessionClose), so a new agent
 // process is never started while the previous one may still be alive.
 func (e *Engine) beginSessionClose(sessionKey string) func() {
+	return e.registerSessionClose(sessionKey, false)
+}
+
+// beginSessionReset blocks new agent spawns before a /new publishes its
+// replacement session. Keep an existing teardown barrier if one is active.
+func (e *Engine) beginSessionReset(sessionKey string) func() {
+	return e.registerSessionClose(sessionKey, true)
+}
+
+func (e *Engine) registerSessionClose(sessionKey string, preserveExisting bool) func() {
 	if sessionKey == "" {
 		return func() {}
 	}
-	done := make(chan struct{})
 	e.closingMu.Lock()
+	if preserveExisting && e.closingSessions[sessionKey] != nil {
+		e.closingMu.Unlock()
+		return func() {}
+	}
+	done := make(chan struct{})
 	if e.closingSessions == nil {
 		e.closingSessions = make(map[string]chan struct{})
 	}
@@ -8295,10 +8312,12 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	slog.Info("cmdNew: cleaning up old session", "session_key", msg.SessionKey)
+	name := strings.Join(args, " ")
+	// Capture the state and publish the replacement while agent installation
+	// is locked. A later /new must never be overwritten when this reset's
+	// old process eventually finishes closing.
 	e.interactiveMu.Lock()
 	expected := e.interactiveStates[interactiveKey]
-	e.interactiveMu.Unlock()
 	var previousBusy bool
 	var queuedDropped int
 	if expected != nil {
@@ -8308,23 +8327,24 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 		expected.mu.Unlock()
 		previousBusy = busySession != nil && busySession.Busy()
 	}
-	e.cleanupInteractiveStateForNew(interactiveKey, expected)
-	e.closingMu.Lock()
-	closeUnconfirmed := e.unsafeResume[interactiveKey]
-	e.closingMu.Unlock()
-	slog.Info("cmdNew: cleanup done, creating new session", "session_key", msg.SessionKey)
+	// Register the close barrier before making the new session visible; the
+	// cleanup path may block before it reaches the actual agent Close call.
+	finishReset := e.beginSessionReset(interactiveKey)
 
 	// Clear old session's agent session ID so it cannot be resumed
 	old := sessions.GetOrCreateActive(msg.SessionKey)
 	old.SetAgentSessionID("", "")
 	old.ClearHistory()
-	sessions.Save()
-
-	name := ""
-	if len(args) > 0 {
-		name = strings.Join(args, " ")
-	}
 	sessions.NewSession(msg.SessionKey, name)
+	e.interactiveMu.Unlock()
+
+	slog.Info("cmdNew: cleaning up old session", "session_key", msg.SessionKey)
+	e.cleanupInteractiveStateForNew(interactiveKey, expected)
+	finishReset()
+	e.closingMu.Lock()
+	closeUnconfirmed := e.unsafeResume[interactiveKey]
+	e.closingMu.Unlock()
+	slog.Info("cmdNew: cleanup done", "session_key", msg.SessionKey)
 	reply := e.i18n.T(MsgNewSessionCreated)
 	if name != "" {
 		reply = e.i18n.Tf(MsgNewSessionCreatedName, name)
