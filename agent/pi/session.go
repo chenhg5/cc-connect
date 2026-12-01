@@ -554,7 +554,22 @@ func (s *piSession) sendRPC(prompt string, imageAtFiles []string, filePaths []st
 	// compaction_end handler in handleEvent.
 	if cmd, ok := compactCommand(prompt); ok {
 		slog.Debug("piSession: sending RPC compact command")
-		return s.writeRPCCommand(cmd)
+		// Reset the per-turn RPC state exactly like the prompt path below.
+		// pi runs compaction out-of-band: AgentSession.compact() aborts the
+		// agent loop first and never emits agent_start/agent_end around it,
+		// so nothing else resets rpcResultSent before compaction_end lands.
+		// Without the reset, a session that already served one normal turn
+		// still has rpcResultSent = true, emitRPCCompletion returns early,
+		// no EventResult is emitted and the caller waits until the idle
+		// timeout. rpcPromptPending keeps the extension_ui_request notify
+		// path forwarding compaction feedback while it runs.
+		s.rpcResultSent.Store(false)
+		s.rpcPromptPending.Store(true)
+		if err := s.writeRPCCommand(cmd); err != nil {
+			s.rpcPromptPending.Store(false)
+			return err
+		}
+		return nil
 	}
 	s.rpcResultSent.Store(false)
 	s.rpcPromptPending.Store(true)

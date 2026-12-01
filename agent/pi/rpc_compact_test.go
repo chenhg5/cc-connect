@@ -3,6 +3,8 @@ package pi
 import (
 	"bytes"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // captureWriteCloser records everything written to pi's RPC stdin so
@@ -45,6 +47,66 @@ func TestCompactCommand(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestSendRPC_CompactClosesTurnAfterPreviousTurn is the regression test for
+// the turn-state reset on the compact path. pi's compact command runs
+// out-of-band (no agent_start/agent_end — verified against pi's
+// AgentSession.compact()), so after a session has served one normal turn,
+// compaction_end must still produce an EventResult. Without the state reset
+// in sendRPC, rpcResultSent is still true from the previous turn and
+// emitRPCCompletion returns early — the caller then hangs until the idle
+// timeout instead of getting the /compress completion.
+func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
+	t.Run("after a completed turn", func(t *testing.T) {
+		s := newTestSession(true)
+		defer s.cancel()
+		cap := &captureWriteCloser{}
+		s.rpcStdin = cap
+
+		// 1. A normal turn runs to completion: agent_start opens it,
+		//    agent_end closes it (rpcResultSent = true afterwards).
+		s.handleEvent(map[string]any{"type": "agent_start"})
+		s.handleEvent(map[string]any{"type": "agent_end"})
+		if events := drainEvents(s); len(events) != 1 || events[0].Type != core.EventResult {
+			t.Fatalf("first turn events = %#v; want exactly one completion", events)
+		}
+
+		// 2. Compact goes out through the native channel.
+		if err := s.sendRPC("/compact focus on the parser", nil, nil); err != nil {
+			t.Fatalf("sendRPC(/compact) error = %v", err)
+		}
+		if !bytes.Contains(cap.buf.Bytes(), []byte(`"type":"compact"`)) {
+			t.Fatalf("expected compact command on stdin, got %s", cap.buf.String())
+		}
+
+		// 3. pi finishes compacting: no agent_start/agent_end precede this
+		//    event (compaction is out-of-band), so the completion must come
+		//    from the state reset in sendRPC.
+		s.handleEvent(map[string]any{"type": "compaction_end"})
+
+		// 4. The turn must close.
+		events := drainEvents(s)
+		if len(events) != 1 || events[0].Type != core.EventResult {
+			t.Fatalf("compaction_end after a served turn emitted %#v; want one EventResult", events)
+		}
+	})
+
+	// Control: the fresh-session path that already worked before the fix.
+	t.Run("fresh session control", func(t *testing.T) {
+		s := newTestSession(true)
+		defer s.cancel()
+		s.rpcStdin = &captureWriteCloser{}
+
+		if err := s.sendRPC("/compact", nil, nil); err != nil {
+			t.Fatalf("sendRPC(/compact) error = %v", err)
+		}
+		s.handleEvent(map[string]any{"type": "compaction_end"})
+		events := drainEvents(s)
+		if len(events) != 1 || events[0].Type != core.EventResult {
+			t.Fatalf("compaction_end on a fresh session emitted %#v; want one EventResult", events)
+		}
+	})
 }
 
 // TestPiAgent_CompressCommand_RPCOnly: only RPC mode has a live session to
