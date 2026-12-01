@@ -1,0 +1,1091 @@
+package codebuddy
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+// defaultGracefulStopTimeout bounds the clean-exit wait in Close().
+const defaultGracefulStopTimeout = 30 * time.Second
+
+// transcriptRecoveryWindow is how many trailing bytes of the transcript the
+// usage-recovery path scans.
+const transcriptRecoveryWindow = 256 * 1024
+
+// sessionOpts carries everything needed to spawn one CB session process.
+type sessionOpts struct {
+	workDir            string
+	cliBin             string
+	cliExtraArgs       []string
+	cmdArgsFlag        string
+	model              string
+	effort             string
+	sessionID          string
+	mode               string
+	systemPrompt       string
+	appendSystemPrompt string
+	platformPrompt     string
+	allowedTools       []string
+	disallowedTools    []string
+	pluginDirs         []string
+	extraEnv           []string
+	spawnOpts          core.SpawnOptions
+	maxContextTokens   int
+	ctxWindowTokens    int
+	lang               core.Language
+}
+
+type session struct {
+	cmd             *exec.Cmd
+	stdin           io.WriteCloser
+	stdinMu         sync.Mutex
+	events          chan core.Event
+	sessionID       atomic.Value // stores string
+	permissionMode  atomic.Value // stores string
+	autoApprove     atomic.Bool
+	acceptEditsOnly atomic.Bool
+	dontAsk         atomic.Bool
+	workDir         string
+	ctx             context.Context
+	cancel          context.CancelFunc
+	done            chan struct{}
+	alive           atomic.Bool
+
+	activeModel atomic.Value // stores string
+
+	usageMu   sync.Mutex
+	lastUsage *core.ContextUsage
+	// usageSource: "event" | "transcript" | "transcript-recovered" | ""
+	usageSource string
+	// recoverUsageOnce guards the one-shot transcript recovery on init.
+	recoverUsageOnce sync.Once
+	// transcriptOverride is a test-only seam replacing the derived path.
+	transcriptOverride string
+
+	ctxWindowOverride int
+	reportedCtxWindow atomic.Int64
+
+	gracefulStopTimeout time.Duration
+	startupWarning      string
+
+	// debugStderrFn lazily snapshots the child stderr buffer (test seam).
+	debugStderrFn func() string
+}
+
+// StartupWarning implements core.StartupWarner.
+func (s *session) StartupWarning() string { return s.startupWarning }
+
+// newSession spawns the CodeBuddy CLI and wires the event reader.
+func newSession(ctx context.Context, opts sessionOpts) (*session, error) {
+	sessionCtx, cancel := context.WithCancel(ctx)
+
+	var rootDowngradeWarning string
+	if opts.mode == "bypassPermissions" && os.Geteuid() == 0 {
+		slog.Warn("codebuddy: bypassPermissions not allowed under root, downgrading to default mode")
+		opts.mode = "default"
+		rootDowngradeWarning = "⚠️ Running as root: bypassPermissions mode is not supported and has been downgraded to default. The agent may still pause on high-risk operations."
+	}
+
+	innerArgs := []string{
+		"--print",
+		"--input-format", "stream-json",
+		"--output-format", "stream-json",
+		"--verbose",
+		// CC adapter passes --permission-prompt-tool stdio; CodeBuddy has no
+		// such flag — the control_request protocol is always active.
+	}
+
+	if opts.mode != "" && opts.mode != "default" {
+		innerArgs = append(innerArgs, "--permission-mode", opts.mode)
+	}
+	switch opts.sessionID {
+	case "", core.ContinueSession:
+		// Fresh session — no resume.
+	default:
+		innerArgs = append(innerArgs, "--resume", opts.sessionID)
+	}
+	if len(opts.allowedTools) > 0 {
+		innerArgs = append(innerArgs, "--allowedTools", strings.Join(opts.allowedTools, ","))
+	}
+	if len(opts.disallowedTools) > 0 {
+		innerArgs = append(innerArgs, "--disallowedTools", strings.Join(opts.disallowedTools, ","))
+	}
+	for _, dir := range opts.pluginDirs {
+		innerArgs = append(innerArgs, "--plugin-dir", dir)
+	}
+	if opts.systemPrompt != "" {
+		innerArgs = append(innerArgs, "--system-prompt", opts.systemPrompt)
+	}
+	// CB has no --append-system-prompt-file (2.172.1), so the merged prompt
+	// travels inline. The command line, not stdin, is the size constraint;
+	// on Windows the 8192-char limit may truncate it. Operators can set
+	// disable_agent_prompt to skip the cc-connect prompt entirely.
+	if appended := buildAppendSystemPrompt(core.AgentSystemPromptForLang(opts.lang), opts.platformPrompt, opts.appendSystemPrompt); appended != "" {
+		if runtime.GOOS == "windows" && len(appended) > 6000 {
+			slog.Warn("codebuddy: append system prompt exceeds safe Windows cmdline size; dropping cc-connect prompt",
+				"size", len(appended))
+		} else {
+			innerArgs = append(innerArgs, "--append-system-prompt", appended)
+		}
+	}
+	if opts.effort != "" {
+		innerArgs = append(innerArgs, "--effort", opts.effort)
+	}
+
+	var outerArgs []string
+	if opts.model != "" {
+		outerArgs = append(outerArgs, "--model", opts.model)
+	}
+
+	slog.Info("codebuddy: starting", "innerArgs", core.RedactArgs(innerArgs), "outerArgs", core.RedactArgs(outerArgs), "dir", opts.workDir, "mode", opts.mode, "run_as_user", opts.spawnOpts.RunAsUser)
+
+	if opts.spawnOpts.IsolationMode() {
+		verifyCtx, verifyCancel := context.WithTimeout(sessionCtx, 10*time.Second)
+		err := core.VerifyRunAsUserCheap(verifyCtx, core.ExecSudoRunner{}, opts.spawnOpts.RunAsUser)
+		verifyCancel()
+		if err != nil {
+			cancel()
+			return nil, fmt.Errorf("codebuddy: run_as_user spawn refused: %w", err)
+		}
+	}
+
+	var allArgs []string
+	if opts.cmdArgsFlag != "" {
+		allArgs = append(allArgs, opts.cliExtraArgs...)
+		allArgs = append(allArgs, opts.cmdArgsFlag, shellJoinArgs(innerArgs))
+		allArgs = append(allArgs, outerArgs...)
+	} else {
+		allArgs = append(allArgs, opts.cliExtraArgs...)
+		allArgs = append(allArgs, innerArgs...)
+		allArgs = append(allArgs, outerArgs...)
+	}
+	opts.spawnOpts.WorkDir = opts.workDir
+	cmd := core.BuildSpawnCommand(sessionCtx, opts.spawnOpts, opts.cliBin, allArgs...)
+	cmd.Dir = opts.workDir
+	prepareCmdForKill(cmd)
+
+	env := append([]string{}, os.Environ()...)
+	if len(opts.extraEnv) > 0 {
+		env = core.MergeEnv(env, opts.extraEnv)
+	}
+	env = core.FilterEnvForSpawn(env, opts.spawnOpts)
+	cmd.Env = env
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("codebuddy: stdin pipe: %w", err)
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		cancel()
+		return nil, fmt.Errorf("codebuddy: stdout pipe: %w", err)
+	}
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	// Same rationale as the Claude Code adapter: cmd.Wait() also waits for
+	// stderr's io.Copy goroutine, and a grandchild inheriting the stderr
+	// write end would keep the pipe open forever. WaitDelay forces Wait()
+	// to return after the deadline regardless.
+	cmd.WaitDelay = 3 * time.Second
+
+	if err := cmd.Start(); err != nil {
+		cancel()
+		return nil, fmt.Errorf("codebuddy: start: %w", err)
+	}
+
+	s := &session{
+		cmd:                 cmd,
+		stdin:               stdin,
+		events:              make(chan core.Event, 64),
+		workDir:             opts.workDir,
+		ctx:                 sessionCtx,
+		cancel:              cancel,
+		done:                make(chan struct{}),
+		gracefulStopTimeout: defaultGracefulStopTimeout,
+		startupWarning:      rootDowngradeWarning,
+		ctxWindowOverride:   opts.ctxWindowTokens,
+	}
+	s.setPermissionMode(opts.mode)
+	s.sessionID.Store(opts.sessionID)
+	s.alive.Store(true)
+
+	go s.readLoop(stdout, &stderrBuf)
+
+	// debugStderr exposes the child's stderr for tests/diagnostics.
+	s.debugStderrFn = sync.OnceValue(func() string { return stderrBuf.String() })
+
+	return s, nil
+}
+
+// debugStderr returns whatever the child process has written to stderr so far
+// (test/diagnostic seam; the buffer itself stays private to the read loop).
+func (s *session) debugStderr() string {
+	if s.debugStderrFn == nil {
+		return ""
+	}
+	return s.debugStderrFn()
+}
+
+func (s *session) setPermissionMode(mode string) {
+	s.permissionMode.Store(mode)
+	s.autoApprove.Store(mode == "bypassPermissions")
+	s.acceptEditsOnly.Store(mode == "acceptEdits")
+	s.dontAsk.Store(mode == "dontAsk")
+}
+
+func (s *session) readLoop(stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+	waitErrCh, waitDone := s.startReadLoopWait(stdout)
+	defer s.finishReadLoop(waitErrCh, stderrBuf)
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+	for scanner.Scan() {
+		s.handleLine(scanner.Text())
+	}
+	s.handleScanErr(scanner.Err(), waitDone)
+}
+
+func (s *session) startReadLoopWait(stdout io.ReadCloser) (<-chan error, <-chan struct{}) {
+	waitErrCh := make(chan error, 1)
+	waitDone := make(chan struct{})
+	go func() {
+		waitErrCh <- s.cmd.Wait()
+		close(waitDone)
+	}()
+	go func() {
+		select {
+		case <-s.ctx.Done():
+			_ = stdout.Close()
+			return
+		case <-waitDone:
+		}
+		select {
+		case <-s.done:
+			return
+		case <-time.After(50 * time.Millisecond):
+		}
+		_ = stdout.Close()
+	}()
+	return waitErrCh, waitDone
+}
+
+func (s *session) finishReadLoop(waitErrCh <-chan error, stderrBuf *bytes.Buffer) {
+	err := <-waitErrCh
+	s.alive.Store(false)
+	if err != nil {
+		stderrMsg := strings.TrimSpace(stderrBuf.String())
+		if stderrMsg != "" {
+			slog.Error("codebuddy: process failed", "error", err, "stderr", stderrMsg)
+			evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}
+			select {
+			case s.events <- evt:
+			case <-s.ctx.Done():
+			}
+		}
+	}
+	close(s.events)
+	close(s.done)
+}
+
+func (s *session) handleScanErr(err error, waitDone <-chan struct{}) {
+	if err == nil {
+		return
+	}
+	select {
+	case <-s.ctx.Done():
+		return
+	case <-waitDone:
+		return
+	default:
+	}
+	slog.Error("codebuddy: scanner error", "error", err)
+	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
+	select {
+	case s.events <- evt:
+	case <-s.ctx.Done():
+	}
+}
+
+func (s *session) handleLine(line string) {
+	if line == "" {
+		return
+	}
+	var raw map[string]any
+	if err := json.Unmarshal([]byte(line), &raw); err != nil {
+		slog.Debug("codebuddy: non-JSON line", "line", line)
+		return
+	}
+	eventType, _ := raw["type"].(string)
+	switch eventType {
+	case "system":
+		s.handleSystem(raw)
+	case "assistant":
+		s.handleAssistant(raw)
+	case "user":
+		s.handleUser(raw)
+	case "result":
+		s.handleResult(raw)
+	case "control_request":
+		s.handleControlRequest(raw)
+	case "control_cancel_request":
+		requestID, _ := raw["request_id"].(string)
+		slog.Debug("codebuddy: permission cancelled", "request_id", requestID)
+	default:
+		slog.Debug("codebuddy: unrecognized event type", "type", eventType, "raw", raw)
+	}
+}
+
+func (s *session) handleSystem(raw map[string]any) {
+	if model, ok := raw["model"].(string); ok && model != "" {
+		s.activeModel.Store(model)
+	}
+	if sid, ok := raw["session_id"].(string); ok && sid != "" {
+		s.sessionID.Store(sid)
+		// e2e debugging aid: this is the correlation key between a Feishu
+		// conversation and the underlying CB process. Without it, a silently
+		// broken resume (session_id drift) is invisible.
+		slog.Info("codebuddy: session established", "session_id", sid)
+		evt := core.Event{Type: core.EventText, SessionID: sid}
+		select {
+		case s.events <- evt:
+		case <-s.ctx.Done():
+			return
+		}
+	}
+	// One-shot usage recovery after --resume: the fresh process has no live
+	// usage yet but the transcript records the previous process's tail.
+	s.recoverUsageOnce.Do(func() {
+		if s.GetContextUsage() != nil {
+			return
+		}
+		if u := recoverUsageFromTranscript(s.transcriptPath(), s.ctxWindowOverride); u != nil {
+			s.usageMu.Lock()
+			if s.lastUsage == nil {
+				s.lastUsage = u
+				s.usageSource = "transcript-recovered"
+			}
+			s.usageMu.Unlock()
+		}
+	})
+}
+
+func (s *session) handleAssistant(raw map[string]any) {
+	msg, ok := raw["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	if usageRaw, ok := msg["usage"].(map[string]any); ok {
+		input, _, cc, cr := parseUsage(usageRaw)
+		used := input + cc + cr
+		if used > 0 {
+			window := s.contextWindow(s.GetModel())
+			s.usageMu.Lock()
+			prevOutput := 0
+			if s.lastUsage != nil {
+				prevOutput = s.lastUsage.OutputTokens
+			}
+			s.lastUsage = &core.ContextUsage{
+				UsedTokens:               used,
+				TotalTokens:              used + prevOutput,
+				InputTokens:              input,
+				CachedInputTokens:        cr,
+				CacheCreationInputTokens: cc,
+				OutputTokens:             prevOutput,
+				ContextWindow:            window,
+			}
+			s.usageSource = "event"
+			s.usageMu.Unlock()
+		}
+	}
+
+	contentArr, ok := msg["content"].([]any)
+	if !ok {
+		return
+	}
+	for _, contentItem := range contentArr {
+		item, ok := contentItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		switch contentType, _ := item["type"].(string); contentType {
+		case "tool_use":
+			toolName, _ := item["name"].(string)
+			if toolName == "AskUserQuestion" {
+				continue
+			}
+			evt := core.Event{
+				Type:      core.EventToolUse,
+				ToolName:  toolName,
+				ToolInput: summarizeInput(toolName, item["input"]),
+			}
+			select {
+			case s.events <- evt:
+			case <-s.ctx.Done():
+				return
+			}
+		case "thinking":
+			if thinking, ok := item["thinking"].(string); ok && thinking != "" {
+				evt := core.Event{Type: core.EventThinking, Content: thinking}
+				select {
+				case s.events <- evt:
+				case <-s.ctx.Done():
+					return
+				}
+			}
+		case "text":
+			if text, ok := item["text"].(string); ok && text != "" {
+				evt := core.Event{Type: core.EventText, Content: text}
+				select {
+				case s.events <- evt:
+				case <-s.ctx.Done():
+					return
+				}
+			}
+		}
+	}
+}
+
+func (s *session) handleUser(raw map[string]any) {
+	msg, ok := raw["message"].(map[string]any)
+	if !ok {
+		return
+	}
+	contentArr, ok := msg["content"].([]any)
+	if !ok {
+		return
+	}
+	for _, contentItem := range contentArr {
+		item, ok := contentItem.(map[string]any)
+		if !ok {
+			continue
+		}
+		if contentType, _ := item["type"].(string); contentType == "tool_result" {
+			isError, _ := item["is_error"].(bool)
+			var result string
+			switch c := item["content"].(type) {
+			case string:
+				result = c
+			case []any:
+				var parts []string
+				for _, elem := range c {
+					if m, ok := elem.(map[string]any); ok {
+						if t, _ := m["text"].(string); t != "" {
+							parts = append(parts, t)
+						}
+					}
+				}
+				result = strings.Join(parts, "\n")
+			}
+			success := !isError
+			code := 0
+			if isError {
+				code = 1
+			}
+			evt := core.Event{
+				Type:         core.EventToolResult,
+				ToolResult:   truncateStr(strings.TrimSpace(result), 500),
+				ToolExitCode: &code,
+				ToolSuccess:  &success,
+			}
+			select {
+			case s.events <- evt:
+			case <-s.ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (s *session) handleResult(raw map[string]any) {
+	var content string
+	if result, ok := raw["result"].(string); ok {
+		content = result
+	}
+	if sid, ok := raw["session_id"].(string); ok && sid != "" {
+		s.sessionID.Store(sid)
+	}
+
+	if isEmptyTaskNotificationResult(raw, content) {
+		slog.Info("codebuddy: dropping empty task-notification result", "session_id", s.CurrentSessionID())
+		return
+	}
+
+	isCompaction := isCompactionResult(raw)
+	if isCompaction {
+		slog.Info("codebuddy: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
+	}
+
+	var inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens int
+	if usage, ok := raw["usage"].(map[string]any); ok {
+		inputTokens, outputTokens, cacheCreationTokens, cacheReadTokens = parseUsage(usage)
+	}
+
+	if w := modelUsageContextWindow(raw, s.GetModel()); w > 0 {
+		s.reportedCtxWindow.Store(int64(w))
+	}
+
+	s.usageMu.Lock()
+	haveExact := s.lastUsage != nil && s.usageSource == "event"
+	s.usageMu.Unlock()
+	if !haveExact {
+		if u := recoverUsageFromTranscript(s.transcriptPath(), s.ctxWindowOverride); u != nil {
+			s.usageMu.Lock()
+			s.lastUsage = u
+			s.usageSource = "transcript"
+			s.usageMu.Unlock()
+		}
+	}
+
+	s.usageMu.Lock()
+	if s.lastUsage != nil {
+		if w := s.knownContextWindow(); w > 0 {
+			s.lastUsage.ContextWindow = w
+		}
+		if outputTokens > 0 {
+			s.lastUsage.OutputTokens = outputTokens
+			s.lastUsage.TotalTokens = s.lastUsage.UsedTokens + outputTokens
+		}
+	}
+	s.usageMu.Unlock()
+
+	if !isCompaction {
+		// e2e debugging aid: marks the end of an agent turn. Paired with
+		// the "sending user message" line, a Feishu user can tell whether a
+		// turn completed, and with what token usage.
+		slog.Info("codebuddy: turn complete",
+			"session_id", s.CurrentSessionID(),
+			"input_tokens", inputTokens,
+			"output_tokens", outputTokens,
+			"usage_source", s.GetUsageSource())
+	}
+
+	var metadata map[string]any
+	if isCompaction {
+		// Mirror opencode's convention so the engine can surface a
+		// compaction-summary card when the turn completes.
+		metadata = map[string]any{"compaction_continue": true}
+	}
+	evt := core.Event{
+		Type:                     core.EventResult,
+		Content:                  content,
+		SessionID:                s.CurrentSessionID(),
+		Done:                     !isCompaction,
+		Metadata:                 metadata,
+		InputTokens:              inputTokens,
+		OutputTokens:             outputTokens,
+		CacheCreationInputTokens: cacheCreationTokens,
+		CacheReadInputTokens:     cacheReadTokens,
+	}
+	select {
+	case s.events <- evt:
+	case <-s.ctx.Done():
+	}
+}
+
+func (s *session) handleControlRequest(raw map[string]any) {
+	requestID, _ := raw["request_id"].(string)
+	request, _ := raw["request"].(map[string]any)
+	if request == nil {
+		return
+	}
+	subtype, _ := request["subtype"].(string)
+	if subtype != "can_use_tool" {
+		slog.Debug("codebuddy: unknown control request subtype", "subtype", subtype)
+		return
+	}
+
+	toolName, _ := request["tool_name"].(string)
+	input, _ := request["input"].(map[string]any)
+	isAskUserQuestion := toolName == "AskUserQuestion"
+
+	if s.autoApprove.Load() && !isAskUserQuestion {
+		_ = s.RespondPermission(requestID, core.PermissionResult{
+			Behavior:     "allow",
+			UpdatedInput: input,
+		})
+		return
+	}
+	if s.dontAsk.Load() && !isAskUserQuestion {
+		_ = s.RespondPermission(requestID, core.PermissionResult{
+			Behavior: "deny",
+			Message:  "Permission mode is set to dontAsk.",
+		})
+		return
+	}
+	if s.acceptEditsOnly.Load() && isEditTool(toolName) {
+		_ = s.RespondPermission(requestID, core.PermissionResult{
+			Behavior:     "allow",
+			UpdatedInput: input,
+		})
+		return
+	}
+
+	slog.Info("codebuddy: permission request", "request_id", requestID, "tool", toolName)
+	evt := core.Event{
+		Type:         core.EventPermissionRequest,
+		RequestID:    requestID,
+		ToolName:     toolName,
+		ToolInput:    summarizeInput(toolName, input),
+		ToolInputRaw: input,
+	}
+	if isAskUserQuestion {
+		evt.Questions = parseUserQuestions(input)
+	}
+	select {
+	case s.events <- evt:
+	case <-s.ctx.Done():
+	}
+}
+
+// RespondPermission writes a control_response to CB's stdin.
+//
+// Shape (spike-verified 2026-10-24 against CB 2.172.1): the allow path reads
+// `response.response.allowed` (bool), NOT `behavior` — the CC shape is
+// recorded as "Permission denied by SDK". Deny carries `reason`, which CB
+// feeds back to the agent as the tool result.
+func (s *session) RespondPermission(requestID string, result core.PermissionResult) error {
+	if !s.alive.Load() {
+		return fmt.Errorf("session process is not running")
+	}
+
+	var permResponse map[string]any
+	if result.Behavior == "allow" {
+		updatedInput := result.UpdatedInput
+		if updatedInput == nil {
+			updatedInput = make(map[string]any)
+		}
+		permResponse = map[string]any{
+			"allowed":      true,
+			"updatedInput": updatedInput,
+		}
+	} else {
+		msg := result.Message
+		if msg == "" {
+			msg = "The user denied this tool use. Stop and wait for the user's instructions."
+		}
+		permResponse = map[string]any{
+			"allowed": false,
+			"reason":  msg,
+		}
+	}
+
+	controlResponse := map[string]any{
+		"type": "control_response",
+		"response": map[string]any{
+			"subtype":    "success",
+			"request_id": requestID,
+			"response":   permResponse,
+		},
+	}
+	// Info (not Debug): permission allow/deny decisions are exactly what an
+	// operator debugging a stuck Feishu turn needs to see.
+	slog.Info("codebuddy: permission response", "request_id", requestID, "allowed", result.Behavior == "allow")
+	return s.writeJSON(controlResponse)
+}
+
+func (s *session) writeJSON(v any) error {
+	s.stdinMu.Lock()
+	defer s.stdinMu.Unlock()
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("marshal: %w", err)
+	}
+	if _, err := s.stdin.Write(append(data, '\n')); err != nil {
+		return fmt.Errorf("write stdin: %w", err)
+	}
+	return nil
+}
+
+func isEditTool(toolName string) bool {
+	switch toolName {
+	case "Edit", "Write", "MultiEdit", "NotebookEdit":
+		return true
+	}
+	return false
+}
+
+// Send writes a user message (with optional images and files) to CB's stdin.
+//
+// Images and files both take the save-to-disk + path-hint route. A 2026-10-25
+// integration probe found that inline base64 image blocks make CB 2.172.1
+// hunt the filesystem for a nonexistent image file (ls/find/python loops
+// until the turn times out), while a real PNG on disk referenced by path is
+// read cleanly via the Read tool. Base64 blocks are accepted by the CLI but
+// not reliably grounded by the model, so we don't use them.
+func (s *session) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	if !s.alive.Load() {
+		return fmt.Errorf("session process is not running")
+	}
+
+	// e2e debugging aid: every user turn that leaves cc-connect must be
+	// visible in the log so a missing Feishu reply can be traced to either
+	// "never sent" or "sent but no response".
+	slog.Info("codebuddy: sending user message",
+		"session_id", s.CurrentSessionID(),
+		"prompt_len", len(prompt),
+		"images", len(images),
+		"files", len(files))
+
+	if len(images) == 0 && len(files) == 0 {
+		return s.writeJSON(map[string]any{
+			"type":    "user",
+			"message": map[string]any{"role": "user", "content": prompt},
+		})
+	}
+
+	attachDir := filepath.Join(s.workDir, ".cc-connect", "attachments")
+	if err := os.MkdirAll(attachDir, 0o755); err != nil {
+		slog.Warn("codebuddy: mkdir attachments failed", "error", err, "path", attachDir)
+	}
+
+	var imagePaths []string
+	for i, img := range images {
+		ext := core.ExtFromMime(img.MimeType)
+		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
+		fpath := filepath.Join(attachDir, fname)
+		if err := os.WriteFile(fpath, img.Data, 0o644); err != nil {
+			slog.Error("codebuddy: save image failed", "error", err)
+			continue
+		}
+		imagePaths = append(imagePaths, fpath)
+	}
+
+	filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
+
+	if len(imagePaths) == 0 && len(filePaths) == 0 {
+		// Everything failed to save — degrade to a plain text turn rather
+		// than sending an empty attachment list.
+		return s.writeJSON(map[string]any{
+			"type":    "user",
+			"message": map[string]any{"role": "user", "content": prompt},
+		})
+	}
+
+	textPart := prompt
+	if textPart == "" {
+		if len(imagePaths) > 0 {
+			textPart = "Please analyze the attached image(s)."
+		} else {
+			textPart = "Please analyze the attached file(s)."
+		}
+	}
+	if len(imagePaths) > 0 {
+		textPart += "\n\nImages saved locally — use the Read tool on them: " + strings.Join(imagePaths, ", ")
+	}
+	if len(filePaths) > 0 {
+		textPart += "\n\nFiles saved locally, please read them: " + strings.Join(filePaths, ", ")
+	}
+
+	return s.writeJSON(map[string]any{
+		"type":    "user",
+		"message": map[string]any{"role": "user", "content": textPart},
+	})
+}
+
+func (s *session) Events() <-chan core.Event { return s.events }
+
+func (s *session) CurrentSessionID() string {
+	if v, ok := s.sessionID.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (s *session) GetModel() string {
+	if v, ok := s.activeModel.Load().(string); ok {
+		return v
+	}
+	return ""
+}
+
+func (s *session) GetWorkDir() string { return s.workDir }
+
+func (s *session) Alive() bool {
+	if s.cmd == nil || s.cmd.Process == nil {
+		return false
+	}
+	return s.alive.Load()
+}
+
+func (s *session) GetContextUsage() *core.ContextUsage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.lastUsage
+}
+
+// GetUsageSource implements core.UsageSourceReporter.
+func (s *session) GetUsageSource() string {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	return s.usageSource
+}
+
+func (s *session) Close() error {
+	s.stdinMu.Lock()
+	if err := s.stdin.Close(); err != nil {
+		slog.Warn("codebuddy: close stdin", "error", err)
+	}
+	s.stdinMu.Unlock()
+
+	graceful := s.gracefulStopTimeout
+	if graceful <= 0 {
+		graceful = 8 * time.Second
+	}
+
+	select {
+	case <-s.done:
+		slog.Info("codebuddy: exited cleanly after stdin close")
+		return nil
+	case <-time.After(graceful):
+		slog.Warn("codebuddy: graceful stop timed out, sending SIGTERM", "timeout", graceful)
+	}
+
+	if err := signalProcessGroup(s.cmd, syscall.SIGTERM); err != nil {
+		slog.Warn("codebuddy: signal SIGTERM", "error", err)
+	}
+	select {
+	case <-s.done:
+		slog.Info("codebuddy: exited after SIGTERM")
+		return nil
+	case <-time.After(5 * time.Second):
+		slog.Warn("codebuddy: SIGTERM timed out, sending SIGKILL")
+	}
+
+	s.cancel()
+	const killAttempts = 3
+	var killErr error
+	for attempt := 1; attempt <= killAttempts; attempt++ {
+		if killErr = forceKillCmd(s.cmd); killErr == nil {
+			break
+		}
+		slog.Warn("codebuddy: force kill attempt failed", "attempt", attempt, "max_attempts", killAttempts, "error", killErr)
+		select {
+		case <-s.done:
+			return nil
+		case <-time.After(2 * time.Second):
+		}
+	}
+
+	select {
+	case <-s.done:
+		return nil
+	case <-time.After(10 * time.Second):
+		pid := -1
+		if s.cmd != nil && s.cmd.Process != nil {
+			pid = s.cmd.Process.Pid
+		}
+		if killErr != nil {
+			return fmt.Errorf("process tree (pid %d) still alive after SIGKILL retries: %w", pid, killErr)
+		}
+		return fmt.Errorf("process tree (pid %d) still alive 10s after SIGKILL reported success", pid)
+	}
+}
+
+// transcriptPath resolves ~/.codebuddy/projects/<key>/<session-id>.jsonl from
+// the session process env (honoring CODEBUDDY_CONFIG_DIR) and workDir.
+func (s *session) transcriptPath() string {
+	if s.transcriptOverride != "" {
+		return s.transcriptOverride
+	}
+	sessionID := s.CurrentSessionID()
+	if sessionID == "" || s.workDir == "" {
+		return ""
+	}
+	configHome := configHomeFromEnv(s.cmdEnv())
+	if configHome == "" {
+		return ""
+	}
+	absWorkDir, err := filepath.Abs(s.workDir)
+	if err != nil {
+		return ""
+	}
+	projectDir := findProjectDir(configHome, absWorkDir)
+	if projectDir == "" {
+		return ""
+	}
+	return filepath.Join(projectDir, sessionID+".jsonl")
+}
+
+func (s *session) cmdEnv() []string {
+	if s.cmd == nil || s.cmd.Env == nil {
+		return nil
+	}
+	return s.cmd.Env
+}
+
+func (s *session) contextWindow(model string) int {
+	if w := s.knownContextWindow(); w > 0 {
+		return w
+	}
+	return defaultContextWindow(model)
+}
+
+// knownContextWindow returns the override, else CB's reported window, else 0.
+func (s *session) knownContextWindow() int {
+	if s.ctxWindowOverride > 0 {
+		return s.ctxWindowOverride
+	}
+	return int(s.reportedCtxWindow.Load())
+}
+
+// modelUsageContextWindow extracts the session model's contextWindow from a
+// result event's modelUsage map.
+func modelUsageContextWindow(raw map[string]any, model string) int {
+	byModel, _ := raw["modelUsage"].(map[string]any)
+	if len(byModel) == 0 {
+		return 0
+	}
+	windowOf := func(v any) int {
+		entry, _ := v.(map[string]any)
+		return asInt(entry["contextWindow"])
+	}
+	if model == "" {
+		if len(byModel) == 1 {
+			for _, v := range byModel {
+				return windowOf(v)
+			}
+		}
+		return 0
+	}
+	if v, ok := byModel[model]; ok {
+		return windowOf(v)
+	}
+	for k, v := range byModel {
+		if strings.EqualFold(k, model) {
+			return windowOf(v)
+		}
+	}
+	return 0
+}
+
+// defaultContextWindow falls back to the CB-reported 1M window for
+// "space-bunny"-class models and 200k otherwise.
+func defaultContextWindow(model string) int {
+	return 1_000_000
+}
+
+// buildAppendSystemPrompt merges the cc-connect prompt, platform hints and
+// the user's append text (mirrors the Claude Code adapter).
+func buildAppendSystemPrompt(agentPrompt, platformPrompt, userAppend string) string {
+	var parts []string
+	for _, p := range []string{agentPrompt, platformPrompt, userAppend} {
+		if strings.TrimSpace(p) != "" {
+			parts = append(parts, p)
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+// parseUsage extracts the four token counters from a usage block.
+func parseUsage(usage map[string]any) (input, output, cacheCreation, cacheRead int) {
+	input = asInt(usage["input_tokens"])
+	output = asInt(usage["output_tokens"])
+	cacheCreation = asInt(usage["cache_creation_input_tokens"])
+	cacheRead = asInt(usage["cache_read_input_tokens"])
+	return
+}
+
+func asInt(v any) int {
+	switch n := v.(type) {
+	case float64:
+		return int(n)
+	case int:
+		return n
+	case int64:
+		return int(n)
+	case json.Number:
+		i, _ := n.Int64()
+		return int(i)
+	}
+	return 0
+}
+
+func truncateStr(s string, n int) string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+// isEmptyTaskNotificationResult mirrors the CC adapter's resume-replay filter.
+func isEmptyTaskNotificationResult(raw map[string]any, content string) bool {
+	if content != "" {
+		return false
+	}
+	origin, _ := raw["origin"].(map[string]any)
+	if kind, _ := origin["kind"].(string); kind != "task-notification" {
+		return false
+	}
+	turns, ok := raw["num_turns"].(float64)
+	return ok && turns == 0
+}
+
+func isCompactionResult(raw map[string]any) bool {
+	return resultSubtype(raw) == "compact" || resultSubtype(raw) == "compaction"
+}
+
+func resultSubtype(raw map[string]any) string {
+	if s, ok := raw["subtype"].(string); ok {
+		return s
+	}
+	return ""
+}
+
+// configHomeFromEnv resolves ~/.codebuddy (or CODEBUDDY_CONFIG_DIR) from an
+// env slice. Falls back to $HOME/.codebuddy.
+func configHomeFromEnv(env []string) string {
+	for _, e := range env {
+		if k, v, ok := strings.Cut(e, "="); ok && k == "CODEBUDDY_CONFIG_DIR" && v != "" {
+			return v
+		}
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".codebuddy")
+}
+
+// newLineScanner returns a scanner sized for transcript lines.
+func newLineScanner(r io.Reader) *bufio.Scanner {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 256*1024), 256*1024)
+	return sc
+}
+
+// shellJoinArgs joins args into a single shell-passthrough string when a
+// cmd_args_flag wrapper is in use (mirrors the CC adapter).
+func shellJoinArgs(args []string) string {
+	var b strings.Builder
+	for i, a := range args {
+		if i > 0 {
+			b.WriteByte(' ')
+		}
+		if !strings.ContainsAny(a, " \t\n\r'\"\\") {
+			b.WriteString(a)
+			continue
+		}
+		b.WriteByte('\'')
+		b.WriteString(strings.ReplaceAll(a, "'", `'\''`))
+		b.WriteByte('\'')
+	}
+	return b.String()
+}

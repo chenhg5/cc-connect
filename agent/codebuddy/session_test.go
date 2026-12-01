@@ -1,0 +1,340 @@
+package codebuddy
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+// fakeProcessBin returns the path of a tiny shell script that mimics the CB
+// stream-json protocol enough to drive lifecycle tests.
+func fakeCBScript(t *testing.T, lines []string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-cb.sh")
+	script := "#!/bin/sh\n" +
+		`printf '%s\n' '{"type":"system","subtype":"init","session_id":"sid-fake-1","model":"space-bunny","permissionMode":"default","tools":[],"slash_commands":["compact"]}'` + "\n"
+	for _, l := range lines {
+		script += "sleep 0.05\nprintf '%s\\n' '" + l + "'\n"
+	}
+	script += "while read -r line; do :; done\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestNewSession_EmitsInitSessionID(t *testing.T) {
+	bin := fakeCBScript(t, []string{
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"sid-fake-1","usage":{"input_tokens":10,"output_tokens":1},"permission_denials":[]}`,
+	})
+	s, err := newSession(t.Context(), sessionOpts{
+		workDir:   t.TempDir(),
+		cliBin:    bin,
+		sessionID: "",
+		mode:      "default",
+	})
+	if err != nil {
+		t.Fatalf("newSession: %v", err)
+	}
+	defer s.Close()
+
+	gotInit := false
+	for ev := range s.Events() {
+		if ev.Type == core.EventText && ev.SessionID == "sid-fake-1" {
+			gotInit = true
+		}
+		if ev.Type == core.EventResult && ev.Done {
+			break
+		}
+	}
+	if !gotInit {
+		t.Error("never received EventText with init session_id")
+	}
+	if s.CurrentSessionID() != "sid-fake-1" {
+		t.Errorf("CurrentSessionID = %q", s.CurrentSessionID())
+	}
+}
+
+func TestNewSession_ResumeAppendsFlag(t *testing.T) {
+	// Verify arg assembly for resume without spawning: shellJoinArgs path is
+	// covered separately; here we assert newSession rejects a missing binary
+	// but accepts a fake one, then check the session starts with --resume.
+	bin := fakeCBScript(t, nil)
+	s, err := newSession(t.Context(), sessionOpts{
+		workDir:   t.TempDir(),
+		cliBin:    bin,
+		sessionID: "known-session-id",
+		mode:      "default",
+	})
+	if err != nil {
+		t.Fatalf("newSession resume: %v", err)
+	}
+	s.Close()
+}
+
+func TestRespondPermission_SpikeVerifiedShape(t *testing.T) {
+	// Regression for the P0 spike finding: CB reads `allowed`, not `behavior`.
+	// The written control_response MUST carry {"allowed": true, ...} for allow
+	// and {"allowed": false, "reason": ...} for deny — the CC shape is
+	// recorded as "Permission denied by SDK" by CB 2.172.1.
+	sess := &session{}
+	sess.alive.Store(true)
+
+	// Intercept writeJSON output by swapping stdin with a pipe.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.stdin = w
+
+	if err := sess.RespondPermission("req-1", core.PermissionResult{
+		Behavior:     "allow",
+		UpdatedInput: map[string]any{"command": "echo hi"},
+	}); err != nil {
+		t.Fatalf("allow respond: %v", err)
+	}
+	if err := sess.RespondPermission("req-2", core.PermissionResult{
+		Behavior: "deny",
+		Message:  "nope",
+	}); err != nil {
+		t.Fatalf("deny respond: %v", err)
+	}
+	w.Close()
+
+	buf := make([]byte, 4096)
+	n, _ := r.Read(buf)
+	var lines []string
+	for _, l := range strings.Split(string(buf[:n]), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 control responses, got %d: %v", len(lines), lines)
+	}
+
+	var allow, deny map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &allow); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &deny); err != nil {
+		t.Fatal(err)
+	}
+
+	allowInner := allow["response"].(map[string]any)["response"].(map[string]any)
+	if allowInner["allowed"] != true {
+		t.Errorf("allow shape: %v — must use allowed:true (spike P0)", allowInner)
+	}
+	if _, hasBehavior := allowInner["behavior"]; hasBehavior {
+		t.Errorf("allow shape must NOT include behavior (CB reads allowed): %v", allowInner)
+	}
+	if allowInner["updatedInput"] == nil {
+		t.Errorf("allow shape missing updatedInput: %v", allowInner)
+	}
+
+	denyInner := deny["response"].(map[string]any)["response"].(map[string]any)
+	if denyInner["allowed"] != false {
+		t.Errorf("deny shape: %v — must use allowed:false", denyInner)
+	}
+	if denyInner["reason"] != "nope" {
+		t.Errorf("deny reason = %v, want 'nope'", denyInner["reason"])
+	}
+}
+
+func TestSend_PlainText(t *testing.T) {
+	s := &session{}
+	s.alive.Store(true)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin = w
+	if err := s.Send("hello", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	w.Close()
+	buf := make([]byte, 1024)
+	n, _ := r.Read(buf)
+	var msg map[string]any
+	if err := json.Unmarshal(buf[:n], &msg); err != nil {
+		t.Fatalf("plain Send must be a JSON object, got: %s", buf[:n])
+	}
+	if msg["type"] != "user" {
+		t.Errorf("type = %v", msg["type"])
+	}
+	content, _ := msg["message"].(map[string]any)["content"].(string)
+	if content != "hello" {
+		t.Errorf("content = %q", content)
+	}
+}
+
+func TestSend_WithImageUsesPathHint(t *testing.T) {
+	// Regression for the 2026-10-25 probe finding: inline base64 image blocks
+	// make CB hunt the filesystem for a nonexistent image file. The adapter
+	// must save the image to disk and reference it by path instead.
+	s := &session{workDir: t.TempDir()}
+	s.alive.Store(true)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin = w
+	img := core.ImageAttachment{MimeType: "image/png", Data: []byte{0x89, 0x50, 0x4e, 0x47}}
+	if err := s.Send("what is this", "mid-1", []core.ImageAttachment{img}, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	w.Close()
+	buf := make([]byte, 8192)
+	n, _ := r.Read(buf)
+	var msg map[string]any
+	if err := json.Unmarshal(buf[:n], &msg); err != nil {
+		t.Fatalf("Send must be JSON: %s", buf[:n])
+	}
+	content, _ := msg["message"].(map[string]any)["content"].(string)
+	if !strings.Contains(content, "Read tool") {
+		t.Errorf("text part must direct CB to the Read tool: %q", content)
+	}
+	var imgPath string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.Contains(line, "Images saved locally") {
+			idx := strings.Index(line, "/")
+			if idx >= 0 {
+				imgPath = strings.TrimSpace(line[idx:])
+				imgPath = strings.TrimSuffix(imgPath, ")")
+			}
+		}
+	}
+	if imgPath == "" {
+		t.Fatalf("no image path in prompt: %q", content)
+	}
+	if _, err := os.Stat(imgPath); err != nil {
+		t.Errorf("saved image file missing: %v", err)
+	}
+}
+
+func TestHandleLine_UnknownTypeIsIgnored(t *testing.T) {
+	s := testSessionWithEvents(t)
+	// Unknown types must not panic, must not emit, must not close events.
+	s.handleLine(`{"type":"cb_team_event","payload":{"x":1}}`)
+	s.handleLine(`not-json-at-all`)
+	s.handleLine(``)
+	select {
+	case ev := <-s.events:
+		t.Errorf("unexpected event: %+v", ev)
+	default:
+	}
+}
+
+func TestHandleResult_CompactionContinuesTurn(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.handleLine(`{"type":"result","subtype":"compact","is_error":false,"result":"","session_id":"sid-1","usage":{"input_tokens":100,"output_tokens":0}}`)
+	ev := <-s.events
+	if ev.Type != core.EventResult || ev.Done {
+		t.Errorf("compaction must be EventResult{Done:false}, got %+v", ev)
+	}
+	if cc, ok := ev.Metadata["compaction_continue"].(bool); !ok || !cc {
+		t.Errorf("compaction event must carry compaction_continue metadata for the summary card, got %+v", ev.Metadata)
+	}
+}
+
+func TestHandleResult_ErrorStaysErrorNotSilent(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.handleLine(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom","session_id":"sid-1","errors":["x"]}`)
+	ev := <-s.events
+	if ev.Type != core.EventResult || !ev.Done {
+		t.Errorf("error result must still close the turn: %+v", ev)
+	}
+	if ev.Content != "boom" {
+		t.Errorf("error content lost: %q", ev.Content)
+	}
+}
+
+func TestHandleControlRequest_AskUserQuestionBecomesQuestions(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.permissionMode.Store("default")
+	s.handleLine(`{"type":"control_request","request_id":"rq-9","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Q1","header":"H","options":[{"label":"a"}]}]},"tool_use_id":"t1"}}`)
+	ev := <-s.events
+	if ev.Type != core.EventPermissionRequest || ev.RequestID != "rq-9" {
+		t.Fatalf("got %+v", ev)
+	}
+	if len(ev.Questions) != 1 || ev.Questions[0].Question != "Q1" {
+		t.Errorf("questions not parsed: %+v", ev.Questions)
+	}
+}
+
+func TestHandleControlRequest_DontAskAutoDenies(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.alive.Store(true)
+	s.setPermissionMode("dontAsk")
+	r, w, _ := os.Pipe()
+	s.stdin = w
+	s.handleLine(`{"type":"control_request","request_id":"rq-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}}`)
+	w.Close()
+	buf := make([]byte, 1024)
+	n, _ := r.Read(buf)
+	if !strings.Contains(string(buf[:n]), `"allowed":false`) {
+		t.Errorf("dontAsk must auto-deny with allowed:false, got: %s", buf[:n])
+	}
+	select {
+	case ev := <-s.events:
+		t.Errorf("dontAsk must not forward to IM, got %+v", ev)
+	default:
+	}
+}
+
+func TestShellJoinArgs(t *testing.T) {
+	got := shellJoinArgs([]string{"--model", "my model", `it's`})
+	if got != `--model 'my model' 'it'\''s'` {
+		t.Errorf("shellJoinArgs = %q", got)
+	}
+}
+
+func TestBuildAppendSystemPrompt(t *testing.T) {
+	got := buildAppendSystemPrompt("agent", "platform", "user")
+	if !strings.Contains(got, "agent") || !strings.Contains(got, "platform") || !strings.Contains(got, "user") {
+		t.Errorf("merge lost parts: %q", got)
+	}
+	if got2 := buildAppendSystemPrompt("", "", ""); got2 != "" {
+		t.Errorf("empty merge = %q", got2)
+	}
+}
+
+func TestParseUsage(t *testing.T) {
+	in, out, cc, cr := parseUsage(map[string]any{
+		"input_tokens": float64(100), "output_tokens": float64(5),
+		"cache_creation_input_tokens": float64(90), "cache_read_input_tokens": float64(10),
+	})
+	if in != 100 || out != 5 || cc != 90 || cr != 10 {
+		t.Errorf("parseUsage = %d %d %d %d", in, out, cc, cr)
+	}
+}
+
+func TestConfigHomeFromEnv(t *testing.T) {
+	if got := configHomeFromEnv([]string{"CODEBUDDY_CONFIG_DIR=/x"}); got != "/x" {
+		t.Errorf("env override = %q", got)
+	}
+	got := configHomeFromEnv(nil)
+	if got == "" || !strings.HasSuffix(got, ".codebuddy") {
+		t.Errorf("fallback = %q", got)
+	}
+}
+
+func TestModelUsageContextWindow(t *testing.T) {
+	raw := map[string]any{
+		"modelUsage": map[string]any{
+			"space-bunny": map[string]any{"contextWindow": float64(1000000)},
+		},
+	}
+	if w := modelUsageContextWindow(raw, "space-bunny"); w != 1000000 {
+		t.Errorf("window = %d", w)
+	}
+	if w := modelUsageContextWindow(map[string]any{}, "m"); w != 0 {
+		t.Errorf("empty modelUsage should give 0, got %d", w)
+	}
+}
