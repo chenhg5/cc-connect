@@ -335,7 +335,17 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 			continue
 		}
 
-		s.handleEvent(raw)
+		if s.handleEvent(raw) {
+			// `opencode run --server` can keep its server event subscription open
+			// after the turn's terminal step. Leaving that process alive lets its
+			// later session events leak into the next turn's unsolicited reader.
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+			_ = cmd.Wait()
+			waited = true
+			return
+		}
 	}
 
 	if err := scanner.Err(); err != nil {
@@ -386,7 +396,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 //
 //	{ "type": "text|tool_use|reasoning|step_start|step_finish",
 //	  "part": { "type": "text|tool|reasoning|step-start|step-finish", ... } }
-func (s *opencodeSession) handleEvent(raw map[string]any) {
+func (s *opencodeSession) handleEvent(raw map[string]any) bool {
 	eventType, _ := raw["type"].(string)
 
 	switch eventType {
@@ -399,13 +409,14 @@ func (s *opencodeSession) handleEvent(raw map[string]any) {
 	case "step_start":
 		s.handleStepStart(raw)
 	case "step_finish":
-		s.handleStepFinish(raw)
+		return s.handleStepFinish(raw)
 	case "error":
 		s.handleError(raw)
 	default:
 		b, _ := json.Marshal(raw)
 		slog.Debug("opencodeSession: unhandled event", "type", eventType, "raw", string(b))
 	}
+	return false
 }
 
 func (s *opencodeSession) handleText(raw map[string]any) {
@@ -607,7 +618,7 @@ func (s *opencodeSession) handleStepStart(raw map[string]any) {
 	}
 }
 
-func (s *opencodeSession) handleStepFinish(raw map[string]any) {
+func (s *opencodeSession) handleStepFinish(raw map[string]any) bool {
 	part, _ := raw["part"].(map[string]any)
 	reason := ""
 	if part != nil {
@@ -616,8 +627,13 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
 
 	if reason == "stop" {
+		if s.expectingContinue.Load() {
+			return false
+		}
 		s.sendEventResult()
+		return true
 	}
+	return false
 }
 
 func (s *opencodeSession) sendEventResult() {

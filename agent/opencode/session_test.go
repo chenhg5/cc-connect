@@ -212,6 +212,53 @@ wait:
 	}
 }
 
+func TestOpencodeSessionSendStopsProcessAfterTerminalStep(t *testing.T) {
+	if os.Getenv("GO_WANT_OPENCODE_TERMINAL_HELPER") == "1" {
+		_, _ = os.Stdout.WriteString(`{"type":"step_finish","part":{"reason":"stop"}}` + "\n")
+		time.Sleep(30 * time.Second)
+		return
+	}
+
+	s, err := newOpencodeSession(
+		context.Background(),
+		os.Args[0],
+		[]string{"-test.run=TestOpencodeSessionSendStopsProcessAfterTerminalStep", "--"},
+		t.TempDir(),
+		"",
+		"default",
+		"",
+		"",
+		[]string{"GO_WANT_OPENCODE_TERMINAL_HELPER=1"},
+	)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send("hello", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	select {
+	case event := <-s.Events():
+		if event.Type != core.EventResult {
+			t.Fatalf("event type = %q, want %q", event.Type, core.EventResult)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("terminal step did not complete the turn")
+	}
+
+	readLoopDone := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(readLoopDone)
+	}()
+	select {
+	case <-readLoopDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("opencode run process stayed attached after its terminal step")
+	}
+}
+
 // TestHandleStepStart_SessionIDFromTopLevel verifies that handleStepStart
 // prefers the sessionID from the top-level JSON field when both top-level
 // and part-level sessionID are present. This matches OpenCode's stdout format.
