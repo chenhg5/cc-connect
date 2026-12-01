@@ -248,6 +248,20 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"tag":      "note",
 				"elements": []map[string]any{plainText(e.Text)},
 			})
+		case core.CardCollapsible:
+			inner := make([]map[string]any, 0, len(e.Elements))
+			for _, el := range e.Elements {
+				if md, ok := el.(core.CardMarkdown); ok {
+					inner = append(inner, map[string]any{
+						"tag":     "markdown",
+						"content": md.Content,
+					})
+				}
+			}
+			if len(inner) == 0 {
+				inner = append(inner, map[string]any{"tag": "markdown", "content": " "})
+			}
+			elements = append(elements, buildRichPanel(e.Title, inner))
 		}
 	}
 
@@ -455,10 +469,43 @@ func parseDeleteModeListItemAction(action string) (id string, selectable bool, o
 
 // renderCard converts a core.Card into the Feishu Interactive Card JSON string.
 func renderCard(card *core.Card, sessionKey string) string {
-	b, err := json.Marshal(renderCardMap(card, sessionKey))
+	m := renderCardMap(card, sessionKey)
+	if cardHasCollapsible(card) {
+		// collapsible_panel is a Card 2.0 element: legacy-schema cards
+		// carrying it are rejected by Feishu (code 230099, ErrMsg invalid
+		// padding). Rewrap the rendered elements into a schema-2.0 card.
+		body := map[string]any{"elements": m["elements"]}
+		s2 := map[string]any{
+			"schema": "2.0",
+			"config": map[string]any{
+				"update_multi":               true,
+				"enable_forward_interaction": false,
+			},
+			"body": body,
+		}
+		if h, ok := m["header"]; ok {
+			s2["header"] = h
+		}
+		m = s2
+	}
+	b, err := json.Marshal(m)
 	if err != nil {
 		slog.Error("feishu: renderCard marshal failed", "error", err)
 		return `{"config":{"wide_screen_mode":true},"elements":[]}`
 	}
 	return string(b)
+}
+
+// cardHasCollapsible reports whether any top-level element is a collapsible
+// panel (nested collapsibles are not produced anywhere today).
+func cardHasCollapsible(card *core.Card) bool {
+	if card == nil {
+		return false
+	}
+	for _, elem := range card.Elements {
+		if _, ok := elem.(core.CardCollapsible); ok {
+			return true
+		}
+	}
+	return false
 }

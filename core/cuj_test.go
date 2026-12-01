@@ -166,6 +166,10 @@ type cujAgent struct {
 	failStartCount int
 	failStartErr   error
 
+	// compressCmd enables the ContextCompressor capability (see
+	// CompressCommand below). Empty means the stub is not a compressor.
+	compressCmd string
+
 	// nextSessionEvents, when non-nil, is consumed by the next StartSession
 	// call: the new session's event sequence is initialized to this slice.
 	// Used by tests that need to drive a multi-event turn (text chunks +
@@ -176,6 +180,11 @@ type cujAgent struct {
 }
 
 func (a *cujAgent) Name() string { return "cuj" }
+
+// compressCmd, when non-empty, makes the stub agent a ContextCompressor so
+// CUJs can drive the /compress flow. Set alongside nextSessionEvents to
+// script the compress turn's event sequence.
+func (a *cujAgent) CompressCommand() string { return a.compressCmd }
 
 func (a *cujAgent) StartSession(_ context.Context, _ string) (AgentSession, error) {
 	a.mu.Lock()
@@ -2818,6 +2827,97 @@ func TestCUJ_H5_WorkspaceSkillDiscoveryAndInvocation(t *testing.T) {
 	e.ReceiveMessage(p, skillMessage(p.Name(), "a", "/skills"))
 	sent := p.getSent()
 	assertWorkspaceSkills(t, sent[len(sent)-1], "b", "a")
+}
+
+// ===========================================================================
+// CUJ-C8 · /compact on a card platform shows a collapsible summary card, not
+// a flooded chat (design: docs/plans/2026-11-04-codebuddy-compact-card).
+// User journey: chat two turns → /compact → first glance is one collapsible
+// line with the summary tucked inside; chat continues afterwards.
+// ===========================================================================
+
+func TestCUJ_C8_CompressShowsCollapsibleSummaryCard(t *testing.T) {
+	dir := t.TempDir()
+	plat := &stubCardPlatform{}
+	agent := &cujAgent{compressCmd: "/compact"}
+	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	env := &cujEnv{t: t, engine: e, plat: &plat.stubPlatformEngine, agent: agent, tempDir: dir}
+	// Drive messages through the CARD platform itself: env.userSends goes
+	// through the embedded plain stub, which does not implement CardSender.
+	send := func(content string) {
+		e.ReceiveMessage(plat, &Message{
+			SessionKey: "test:alice", Platform: "test",
+			MessageID: "msg-" + content[:min(8, len(content))],
+			UserID:    "alice", UserName: "alice",
+			Content: content, ReplyCtx: "ctx-alice",
+		})
+	}
+
+	// 1-2. Two normal chat turns establish a live interactive session.
+	send("hello one")
+	env.waitFor("first reply", 2*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 1
+	})
+	send("hello two")
+	env.waitFor("second reply", 2*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 2
+	})
+
+	// 3. Script the compress turn: streamed summary text + result usage,
+	// mirroring what CodeBuddy emits for /compact.
+	sess := agent.sessions[len(agent.sessions)-1]
+	sess.mu.Lock()
+	sess.pendingEvents = []Event{
+		{Type: EventText, Content: "COMPACT-SUMMARY-MARKER", Done: false},
+		{Type: EventResult, Content: "", Done: true, InputTokens: 45000},
+	}
+	sess.mu.Unlock()
+
+	send("/compact")
+
+	// 4. The user sees a collapsible card, not the raw summary text.
+	env.waitFor("compaction summary card", 3*time.Second, func() bool {
+		return len(plat.sentCards) > 0
+	})
+	plat.mu.Lock()
+	card := plat.sentCards[len(plat.sentCards)-1]
+	plat.mu.Unlock()
+
+	var panel *CardCollapsible
+	for _, elem := range card.Elements {
+		if c, ok := elem.(CardCollapsible); ok {
+			panel = &c
+		}
+	}
+	if panel == nil {
+		t.Fatalf("expected a CardCollapsible element, got %+v", card.Elements)
+	}
+	if !strings.Contains(panel.Title, "Context compressed") {
+		t.Errorf("panel title = %q, want compaction title", panel.Title)
+	}
+	body := ""
+	for _, el := range panel.Elements {
+		if md, ok := el.(CardMarkdown); ok {
+			body += md.Content
+		}
+	}
+	if !strings.Contains(body, "COMPACT-SUMMARY-MARKER") {
+		t.Errorf("panel body missing summary: %q", body)
+	}
+
+	// 5. The raw summary must not leak into plain messages.
+	for _, s := range env.plat.getSent() {
+		if strings.Contains(s, "COMPACT-SUMMARY-MARKER") {
+			t.Errorf("summary leaked as plain text: %v", env.plat.getSent())
+		}
+	}
+
+	// 6. The session stays usable after compression: another chat turn works.
+	send("after compact")
+	env.waitFor("post-compact reply", 2*time.Second, func() bool {
+		sent := env.plat.getSent()
+		return len(sent) > 0 && strings.Contains(sent[len(sent)-1], "ok")
+	})
 }
 
 // Opening, changing, and reopening reasoning controls must stay in the

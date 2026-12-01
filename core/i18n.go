@@ -357,6 +357,8 @@ const (
 	MsgCompressing          MsgKey = "compressing"
 	MsgCompressNoSession    MsgKey = "compress_no_session"
 	MsgCompressDone         MsgKey = "compress_done"
+	MsgCompactionCardTitle  MsgKey = "compaction_card_title"
+	MsgCompactionCardHint   MsgKey = "compaction_card_hint"
 
 	MsgMemoryNotSupported MsgKey = "memory_not_supported"
 	MsgMemoryShowProject  MsgKey = "memory_show_project"
@@ -2521,6 +2523,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 上下文壓縮完成。",
 		LangJapanese:           "✅ コンテキスト圧縮完了。",
 		LangSpanish:            "✅ Contexto comprimido.",
+	},
+	MsgCompactionCardTitle: {
+		LangEnglish:            "✅ Context compressed",
+		LangChinese:            "✅ 上下文已压缩",
+		LangTraditionalChinese: "✅ 上下文已壓縮",
+		LangJapanese:           "✅ コンテキスト圧縮済み",
+		LangSpanish:            "✅ Contexto comprimido",
+	},
+	MsgCompactionCardHint: {
+		LangEnglish:            "Expand to view the summary.",
+		LangChinese:            "展开查看摘要。",
+		LangTraditionalChinese: "展開查看摘要。",
+		LangJapanese:           "展開して概要を表示。",
+		LangSpanish:            "Expandir para ver el resumen.",
 	},
 
 	// Inline strings for engine.go commands

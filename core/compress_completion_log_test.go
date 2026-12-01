@@ -82,7 +82,7 @@ func TestProcessCompressEvents_LogsCompletionOnEveryExit(t *testing.T) {
 					e.cancel()
 				}
 				unlocked := false
-				e.processCompressEvents(state, session, e.sessions, "test:user", p, nil, &unlocked, auto, lockGen)
+				e.processCompressEvents(state, session, e.sessions, "test:user", p, nil, &unlocked, auto, lockGen, 0)
 				var completions []map[string]any
 				for _, record := range compressLogRecords(t, logs) {
 					if record["msg"] == "turn complete" && record["compress"] == true {
@@ -126,7 +126,7 @@ func TestProcessCompressEvents_LogsCompletionBeforeQueuedTurn(t *testing.T) {
 			defer session.Unlock(lockGen)
 			agentSession.events <- Event{Type: eventType, Done: true, Error: errors.New("failed")}
 			unlocked := false
-			e.processCompressEvents(state, session, e.sessions, "test:user", p, nil, &unlocked, false, lockGen)
+			e.processCompressEvents(state, session, e.sessions, "test:user", p, nil, &unlocked, false, lockGen, 0)
 			completionIndex, queueIndex := -1, -1
 			for i, r := range compressLogRecords(t, logs) {
 				if r["msg"] == "turn complete" && r["compress"] == true {

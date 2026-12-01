@@ -601,6 +601,14 @@ type interactiveState struct {
 	pendingProviderAdd       *pendingProviderAddState
 	lastAutoCompressAt       time.Time
 	lastAutoCompressTokens   int
+	// sawCompaction records that the agent emitted a mid-turn compaction
+	// event (metadata compaction_continue) during the current turn, so the
+	// terminal handler can surface a compaction-summary card. Reset both at
+	// turn start AND at terminal EventResult: abnormal turn exits (stop,
+	// error, timeout, EOF) skip the terminal handler and would otherwise
+	// leak the marker into the next turn's compaction card.
+	sawCompaction          bool
+	compactionBeforeTokens int
 
 	// Unsolicited event reader: a background goroutine that consumes agent
 	// events between user-initiated turns (e.g. background task completions).
@@ -5882,6 +5890,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.mu.Unlock()
 	}
 
+	// Clear any compaction marker left over by a previous turn that ended
+	// abnormally (stop/error/timeout skip the terminal reset).
+	state.mu.Lock()
+	state.sawCompaction = false
+	state.compactionBeforeTokens = 0
+	state.mu.Unlock()
+
 	var textParts []string
 	var segmentStart int // index into textParts: text before this has been sent/displayed
 	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
@@ -6696,6 +6711,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"output_tokens", event.OutputTokens,
 					"metadata", event.Metadata,
 				)
+				// Mid-turn compaction marker (adapters set metadata
+				// compaction_continue, mirroring opencode). Remember it so the
+				// terminal handler can surface a compaction-summary card. The
+				// pre-compaction size comes from the agent's live usage: the
+				// compaction event's own usage is a turn aggregate.
+				if cc, ok := event.Metadata["compaction_continue"].(bool); ok && cc {
+					state.mu.Lock()
+					state.sawCompaction = true
+					if size := liveContextSize(state, event); size > 0 {
+						state.compactionBeforeTokens = size
+					}
+					state.mu.Unlock()
+				}
 				continue
 			}
 			cp.Finalize(ProgressCardStateCompleted)
@@ -7155,6 +7183,28 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			} else {
 				slog.Debug("tts: not enabled", "tts_nil", e.tts == nil, "enabled", e.tts != nil && e.tts.Enabled, "tts_obj_nil", e.tts == nil || e.tts.TTS == nil)
+			}
+
+			// Surface a compaction-summary card when the agent compacted
+			// mid-turn (CLI-side auto-compact). Title carries the
+			// before→after context delta; the body is omitted because the
+			// summary text in this path is not distinguishable from the turn
+			// reply (design: docs/plans/2026-11-04-codebuddy-compact-card).
+			state.mu.Lock()
+			sawCompaction := state.sawCompaction
+			compactionBefore := state.compactionBeforeTokens
+			state.sawCompaction = false
+			state.compactionBeforeTokens = 0
+			state.mu.Unlock()
+			if sawCompaction && supportsCards(p) {
+				// Card platforms only: plain platforms keep the historical
+				// behavior (no compaction notice) — decision #3.
+				for _, card := range e.buildCompactionCards(compactionBefore, liveContextSize(state, event), "") {
+					if !e.trySendCard(p, replyCtx, card) {
+						e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
+						break
+					}
+				}
 			}
 
 			// Auto-compress after finishing a turn, before sending any queued messages.
@@ -8815,6 +8865,182 @@ func buildClaudeStatusLineFooter(model, effort string, usage *ContextUsage) stri
 //	< 1_000_000 -> "40.8k"
 //	else        -> "1.2M"
 //
+// compactionTitle renders the collapsible-card title, appending the
+// before→after context token sizes when both are known.
+func compactionTitle(i18n *I18n, before, after int) string {
+	title := i18n.T(MsgCompactionCardTitle)
+	if before > 0 && after > 0 {
+		title += fmt.Sprintf(" · %s → %s", formatStatusTokenCount(before), formatStatusTokenCount(after))
+	}
+	return title
+}
+
+// promptSize returns the full context prompt size carried by a result event:
+// input + cache_creation + cache_read are disjoint subsets that sum to the
+// full prompt (same semantics the auto-compress trigger relies on). Using
+// InputTokens alone understates the context by the cached portion and makes
+// the before→after delta misleading.
+func promptSize(event Event) int {
+	return event.InputTokens + event.CacheCreationInputTokens + event.CacheReadInputTokens
+}
+
+// liveContextSize reads the agent's exact current context prompt size from
+// ContextUsageReporter (the per-sub-call figure adapters maintain). Do NOT
+// read usage off result events: that object is a turn-wide aggregate summed
+// across every sub-call — production showed "480.2k → 108.6M" on a compress
+// turn with dozens of tool calls. Falls back to promptSize(event) only when
+// the agent reports no usage at all.
+func liveContextSize(state *interactiveState, event Event) int {
+	if cu, ok := state.agentSession.(ContextUsageReporter); ok {
+		if u := cu.GetContextUsage(); u != nil && u.UsedTokens > 0 {
+			return u.UsedTokens
+		}
+	}
+	return promptSize(event)
+}
+
+// compactionBodyJSONBudget caps the JSON-escaped size of each summary card
+// body. Platform card payload limits are byte-based (~28KB on Feishu) and
+// JSON escaping can inflate multi-byte/special-heavy text well past a rune
+// count cap — production hit Feishu 230099 with a rune-capped body.
+const compactionBodyJSONBudget = 20000
+
+// fitsCompactionBody reports whether content's JSON-escaped form stays
+// within compactionBodyJSONBudget.
+func fitsCompactionBody(content string) bool {
+	b, err := json.Marshal(CardMarkdown{Content: content})
+	return err == nil && len(b) <= compactionBodyJSONBudget
+}
+
+// splitCompactionBody splits body into the fewest chunks whose JSON-escaped
+// forms each fit compactionBodyJSONBudget (largest-fit first, binary
+// searched). Nothing is truncated: the concatenation of all chunks equals
+// body, so summaries larger than one card flow across sequential cards.
+func splitCompactionBody(body string) []string {
+	if fitsCompactionBody(body) {
+		return []string{body}
+	}
+	var chunks []string
+	runes := []rune(body)
+	for len(runes) > 0 {
+		lo, hi := 0, len(runes)
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if fitsCompactionBody(string(runes[:mid])) {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		if lo == 0 {
+			// Cannot happen (a single rune always fits), but guarantee progress.
+			lo = 1
+		}
+		chunks = append(chunks, string(runes[:lo]))
+		runes = runes[lo:]
+	}
+	return chunks
+}
+
+// buildCompactionCards renders the compaction summary as sequential
+// collapsible cards — one per body chunk, so oversized summaries are never
+// truncated. Card 1 carries the token delta; with multiple cards every
+// title is numbered (i/n) so the user sees the sequence.
+func (e *Engine) buildCompactionCards(before, after int, body string) []*Card {
+	return e.buildCardsFromChunks(before, after, splitCompactionBody(body))
+}
+
+// buildCardsFromChunks wraps pre-split chunks into sequential collapsible
+// cards. An all-empty chunk list (empty summary) renders as a single hint
+// card. Cards and chunks share indices, so a failed card i maps directly to
+// the unsent remainder chunks[i:].
+func (e *Engine) buildCardsFromChunks(before, after int, chunks []string) []*Card {
+	title := compactionTitle(e.i18n, before, after)
+	if len(chunks) == 1 && chunks[0] == "" {
+		return []*Card{collapseCard(title, e.i18n.T(MsgCompactionCardHint))}
+	}
+	cards := make([]*Card, 0, len(chunks))
+	for i, chunk := range chunks {
+		t := title
+		if len(chunks) > 1 {
+			t = fmt.Sprintf("%s (%d/%d)", title, i+1, len(chunks))
+		}
+		cards = append(cards, collapseCard(t, chunk))
+	}
+	return cards
+}
+
+func collapseCard(title, content string) *Card {
+	return &Card{
+		Elements: []CardElement{
+			CardCollapsible{Title: title, Elements: []CardElement{CardMarkdown{Content: content}}},
+		},
+	}
+}
+
+// trySendCard sends a card via CardSender. It returns false when the
+// platform cannot send cards OR the send fails, so callers can degrade to
+// text instead of dropping the content (production: Feishu 230099 swallowed
+// a compaction summary with no fallback).
+func (e *Engine) trySendCard(p Platform, replyCtx any, card *Card) bool {
+	cs, ok := p.(CardSender)
+	if !ok {
+		return false
+	}
+	// Respect the outgoing rate limiter so sequential cards keep their order.
+	if err := e.waitOutgoing(p); err != nil {
+		slog.Warn("outgoing rate limit: context cancelled", "platform", p.Name(), "error", err)
+		return false
+	}
+	rendered := e.renderCardForPlatform(p, card)
+	if err := cs.SendCard(e.ctx, replyCtx, rendered); err != nil {
+		slog.Warn("card send failed; caller should degrade to text",
+			"platform", p.Name(), "error", err)
+		return false
+	}
+	return true
+}
+
+// deliverCompressResult sends the outcome of a compress turn to the user.
+// Card-capable platforms get sequential collapsible summary cards (with the
+// summary body, also for engine-internal auto compress — review decision:
+// keep compaction visible); if any card send fails, the UNSENT remainder
+// degrades to plain text so nothing is lost or duplicated. Plain platforms
+// keep the historical raw-text behavior, and auto stays silent there.
+func (e *Engine) deliverCompressResult(p Platform, replyCtx any, result string, beforeTokens, afterTokens int, auto bool) {
+	hasTokens := beforeTokens > 0 && afterTokens > 0
+	if supportsCards(p) && (result != "" || hasTokens) {
+		chunks := splitCompactionBody(result)
+		cards := e.buildCardsFromChunks(beforeTokens, afterTokens, chunks)
+		for i, card := range cards {
+			if e.trySendCard(p, replyCtx, card) {
+				continue
+			}
+			// Card send failed: degrade the unsent remainder to plain text
+			// (raw summaries were delivered as text historically). Chunks
+			// and cards share indices, so chunks[i:] is exactly what the
+			// failed-and-later cards would have delivered — no loss, no
+			// duplication.
+			if !auto {
+				remainder := strings.Join(chunks[i:], "")
+				if remainder != "" {
+					e.send(p, replyCtx, remainder)
+				} else {
+					e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
+				}
+			}
+			return
+		}
+		return
+	}
+	switch {
+	case !auto && result != "":
+		e.send(p, replyCtx, result)
+	case !auto:
+		e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
+	}
+}
+
 // Negative inputs clamp to zero (defensive against bad token deltas).
 func formatStatusTokenCount(n int) string {
 	if n < 0 {
@@ -11942,6 +12168,17 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 	}
 
 	cmd := compressor.CompressCommand()
+
+	// Snapshot the context size BEFORE the compress turn's own usage events
+	// overwrite the session's last usage — the adapter updates it as soon as
+	// it processes the result, so capturing after Send races the agent.
+	beforeTokens := 0
+	if cu, ok := state.agentSession.(ContextUsageReporter); ok {
+		if u := cu.GetContextUsage(); u != nil {
+			beforeTokens = u.UsedTokens
+		}
+	}
+
 	if err := state.agentSession.Send(cmd, "", nil, nil); err != nil {
 		if !auto {
 			e.reply(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
@@ -11952,13 +12189,13 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 		return
 	}
 
-	e.processCompressEvents(state, session, sessions, iKey, p, replyCtx, &compressUnlocked, auto, lockGen)
+	e.processCompressEvents(state, session, sessions, iKey, p, replyCtx, &compressUnlocked, auto, lockGen, beforeTokens)
 }
 
 // processCompressEvents drains agent events after a compress command.
 // Unlike processInteractiveEvents it does NOT record history and treats
 // an empty result as success rather than "(empty response)".
-func (e *Engine) processCompressEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, p Platform, replyCtx any, unlocked *bool, auto bool, lockGen uint64) {
+func (e *Engine) processCompressEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, p Platform, replyCtx any, unlocked *bool, auto bool, lockGen uint64, beforeTokens int) {
 	started := time.Now()
 	logCompletion := func(outcome string) {
 		slog.Info("turn complete",
@@ -11991,17 +12228,14 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		case <-stopCh:
 			logCompletion("stopped")
 			return
-		case event, ok = <-events:
-			if !ok {
-				logCompletion("eof")
-				e.cleanupInteractiveState(sessionKey, state)
-				if !auto {
-					if len(textParts) > 0 {
-						e.send(p, replyCtx, strings.Join(textParts, ""))
-					} else {
-						e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
+			case event, ok = <-events:
+				if !ok {
+					logCompletion("eof")
+					e.cleanupInteractiveState(sessionKey, state)
+					if !auto {
+						result := strings.Join(textParts, "")
+						e.deliverCompressResult(p, replyCtx, result, beforeTokens, 0, false)
 					}
-				}
 				e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited during compress"))
 				return
 			}
@@ -12035,7 +12269,9 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 
 		switch event.Type {
 		case EventText:
-			if !auto && event.Content != "" {
+			// Collected for both explicit and auto-triggered compress turns:
+			// auto uses the text as the collapsible summary-card body.
+			if event.Content != "" {
 				textParts = append(textParts, event.Content)
 			}
 		case EventToolResult:
@@ -12060,13 +12296,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			if result == "" && len(textParts) > 0 {
 				result = strings.Join(textParts, "")
 			}
-			if !auto {
-				if result != "" {
-					e.send(p, replyCtx, result)
-				} else {
-					e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
-				}
-			}
+			e.deliverCompressResult(p, replyCtx, result, beforeTokens, liveContextSize(state, event), auto)
 
 			// After compress succeeds, process any queued messages instead of dropping them.
 			e.drainQueuedMessagesAfterCompress(state, session, sessions, sessionKey, unlocked, lockGen)
