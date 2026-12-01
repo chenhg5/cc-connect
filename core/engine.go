@@ -1776,6 +1776,12 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		prevHistLen := session.HistoryLen()
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
+		// This one-off run is finished. Retain its transcript for audit and
+		// provider recovery, but remove it from the normal session picker.
+		session.mu.Lock()
+		session.HiddenFromList = true
+		session.mu.Unlock()
+		sessions.Save()
 		// Empty-response detection via session history delta: processInteractiveMessageWith
 		// always adds a "user" entry (prevHistLen+1), then an "assistant" entry on success
 		// (prevHistLen+2). This approach correctly detects empty responses across all
@@ -8408,13 +8414,22 @@ func (e *Engine) listCommandSessions(agent Agent, sessions *SessionManager, sess
 		return nil, err
 	}
 	agentSessions = e.applySessionFilter(agentSessions, sessions, sessionKey)
+	hidden := sessions.HiddenAgentSessionIDs()
+	visible := agentSessions[:0]
+	for _, s := range agentSessions {
+		if _, ok := hidden[s.ID]; !ok {
+			visible = append(visible, s)
+		}
+	}
+	agentSessions = visible
 	for _, local := range sessions.ListSessions(sessionKey) {
 		local.mu.Lock()
 		id, name, agentID := local.ID, local.Name, local.AgentSessionID
+		hide := local.HiddenFromList
 		hadTranscript := len(local.PastAgentSessionIDs) > 0
 		count, modified := len(local.History), local.UpdatedAt
 		local.mu.Unlock()
-		if agentID != "" || hadTranscript || (name == "default" && count == 0) {
+		if hide || agentID != "" || hadTranscript || (name == "default" && count == 0) {
 			continue
 		}
 		agentSessions = append(agentSessions, AgentSessionInfo{
