@@ -483,3 +483,58 @@ func TestSubagentCards_RenderLocalReferencesLikeTheMainCard(t *testing.T) {
 		t.Fatalf("subagent card step = %q, main card step = %q; want the same rendering", subText, mainText)
 	}
 }
+
+// TestSubagentCards_DisplayChangesWhileSubagentRuns toggles the display
+// options (/quiet, /config, a config reload) while the card worker applies a
+// subagent's steps. Run with -race: the worker must read the options under
+// their lock.
+func TestSubagentCards_DisplayChangesWhileSubagentRuns(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	state := &interactiveState{platform: p, replyCtx: "ctx"}
+
+	var items []configItem
+	for _, item := range e.configItems() {
+		if item.key == "mode" || item.key == "tool_messages" || item.key == "tool_max_len" {
+			items = append(items, item)
+		}
+	}
+	done := make(chan struct{})
+	toggled := make(chan struct{})
+	go func() {
+		defer close(toggled)
+		values := map[string][]string{"mode": {"quiet", "full"}, "tool_messages": {"false", "true"}, "tool_max_len": {"5", "0"}}
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			for _, item := range items {
+				if err := item.setFunc(values[item.key][i%2]); err != nil {
+					t.Errorf("set %s: %v", item.key, err)
+					return
+				}
+			}
+			e.cmdQuiet(p, &Message{ReplyCtx: "ctx"}, nil)
+			e.SetDisplayConfig(DisplayCfg{Mode: "full", ThinkingMessages: true, ToolMessages: true})
+			time.Sleep(time.Millisecond)
+		}
+	}()
+
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose"}))
+	for i := 0; i < 50; i++ {
+		e.handleSubagentEvent(state, subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStep, Step: ProgressCardEntry{Kind: ProgressEntryToolUse, Tool: "Bash", Text: fmt.Sprintf("step %d", i)}}))
+		time.Sleep(time.Millisecond)
+	}
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{ID: "a", Phase: SubagentFinished, Status: "completed"}))
+	cards := waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool {
+		return c[cardA] != nil && c[cardA].State == ProgressCardStateCompleted
+	})
+	close(done)
+	<-toggled
+	if cards[cardA] == nil || cards[cardA].State != ProgressCardStateCompleted {
+		t.Fatalf("subagent card did not complete: %+v", cards[cardA])
+	}
+}
