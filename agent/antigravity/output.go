@@ -15,6 +15,7 @@ type agyOutputParser struct {
 	sessionID         string
 	hasText           bool
 	toolSteps         map[int]bool
+	result            *agyStreamResult
 }
 
 type agyOutputEnvelope struct {
@@ -25,13 +26,22 @@ type agyOutputEnvelope struct {
 }
 
 type agyStepUpdate struct {
-	ConversationID string       `json:"conversation_id"`
-	StepIndex      int          `json:"step_index"`
-	State          string       `json:"state"`
-	StepType       string       `json:"step_type"`
-	ToolName       string       `json:"tool_name"`
-	TextDelta      string       `json:"text_delta"`
-	ToolInfo       *agyToolInfo `json:"tool_info"`
+	ConversationID string           `json:"conversation_id"`
+	StepIndex      int              `json:"step_index"`
+	State          string           `json:"state"`
+	StepType       string           `json:"step_type"`
+	ToolName       string           `json:"tool_name"`
+	TextDelta      string           `json:"text_delta"`
+	ToolInfo       *agyToolInfo     `json:"tool_info"`
+	SubagentInfo   *agySubagentInfo `json:"subagent_info"`
+	Usage          *agyUsage        `json:"usage"`
+}
+
+type agySubagentInfo struct {
+	Subagents []struct {
+		ConversationID string `json:"conversation_id"`
+		LogURI         string `json:"log_uri"`
+	} `json:"subagents"`
 }
 
 type agyToolInfo struct {
@@ -47,14 +57,20 @@ type agyToolError struct {
 }
 
 type agyStreamResult struct {
-	ConversationID string `json:"conversation_id"`
-	Status         string `json:"status"`
-	Response       string `json:"response"`
-	Error          string `json:"error"`
+	ConversationID string   `json:"conversation_id"`
+	Status         string   `json:"status"`
+	Response       string   `json:"response"`
+	Error          string   `json:"error"`
+	Usage          agyUsage `json:"usage"`
 }
 
 func newAgyOutputParser() *agyOutputParser {
 	return &agyOutputParser{toolSteps: make(map[int]bool)}
+}
+
+// Result returns the result envelope captured from stream-json, if any.
+func (p *agyOutputParser) Result() *agyStreamResult {
+	return p.result
 }
 
 // parseLine returns recognized=false for ordinary text output so older CLI
@@ -92,6 +108,14 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 	switch envelope.Event {
 	case "step_update":
 		step := envelope.StepUpdate
+		if step.Usage != nil && strings.EqualFold(step.State, "DONE") {
+			encoded, _ := json.Marshal(step)
+			events = append(events, core.Event{Type: core.EventThinking, Metadata: map[string]any{"agy_step_usage": string(encoded)}})
+		}
+		if step.SubagentInfo != nil {
+			encoded, _ := json.Marshal(step.SubagentInfo)
+			events = append(events, core.Event{Type: core.EventThinking, Metadata: map[string]any{"agy_subagents": string(encoded)}})
+		}
 		switch step.StepType {
 		case "agent_response":
 			if step.TextDelta != "" {
@@ -151,6 +175,7 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 			break
 		}
 		p.resultReceived = true
+		p.result = result
 		if strings.TrimSpace(result.Response) != "" {
 			p.resultHasResponse = true
 			if !p.hasText {

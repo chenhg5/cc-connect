@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -1121,5 +1122,42 @@ func TestOpencodeSessionSpawnsProcessPerTurn(t *testing.T) {
 	perTurn, ok := session.(core.PerTurnProcessSession)
 	if !ok || !perTurn.SpawnsProcessPerTurn() {
 		t.Fatal("opencode run session must report one process per turn")
+	}
+}
+
+func TestErrorPreservesConsumedUsageWithoutRebillingTheFallback(t *testing.T) {
+	s := &opencodeSession{ctx: context.Background(), events: make(chan core.Event, 8)}
+	s.alive.Store(true)
+	s.turnUsage = core.TokenUsage{InputTokens: 100, OutputTokens: 10, CacheReadInputTokens: 200}
+	cmd := exec.Command(os.Args[0], "-test.run=^$")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.turnMu.Lock()
+	s.wg.Add(1)
+	s.readLoop(cmd, io.NopCloser(strings.NewReader("{\"type\":\"error\",\"error\":\"provider unavailable\"}\n")), &bytes.Buffer{})
+	errEvent := <-s.events
+	if errEvent.Type != core.EventError || errEvent.InputTokens != 100 || errEvent.OutputTokens != 10 || errEvent.CacheReadInputTokens != 200 {
+		t.Fatalf("failed turn lost consumed usage: %+v", errEvent)
+	}
+	s.sendEventResult()
+	fallback := <-s.events
+	if fallback.InputTokens != 0 || fallback.OutputTokens != 0 || fallback.CacheReadInputTokens != 0 {
+		t.Fatalf("fallback rebilled failed usage: %+v", fallback)
+	}
+}
+
+func TestScannerFailurePreservesConsumedUsage(t *testing.T) {
+	s := &opencodeSession{ctx: context.Background(), events: make(chan core.Event, 4), turnUsage: core.TokenUsage{InputTokens: 10, OutputTokens: 20}}
+	s.alive.Store(true)
+	s.turnMu.Lock()
+	s.wg.Add(1)
+	s.readLoop(exec.Command("true"), io.NopCloser(strings.NewReader(strings.Repeat("x", 11*1024*1024))), &bytes.Buffer{})
+	if len(s.events) != 1 {
+		t.Fatalf("got %d events, want one scanner error", len(s.events))
+	}
+	result := <-s.events
+	if result.Type != core.EventError || result.InputTokens != 10 || result.OutputTokens != 20 || len(s.events) != 0 {
+		t.Fatalf("scanner error lost consumed usage: %+v", result)
 	}
 }
