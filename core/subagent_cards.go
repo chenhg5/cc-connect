@@ -270,6 +270,12 @@ func (c *subagentCards) apply(op subagentOp) {
 	w := card.writer
 	switch ev.Phase {
 	case SubagentStarted:
+		// A start for a known subagent may carry a name that arrived after
+		// its card was opened (e.g. a Codex child registered under its
+		// thread ID before its nickname): the card takes the newer title.
+		if strings.TrimSpace(ev.Title) != "" {
+			w.relabel(subagentCardLabel(ev))
+		}
 		if card.finished {
 			// Woken again (e.g. by a task notification): the same card
 			// carries on.
@@ -331,16 +337,23 @@ func (c *subagentCards) apply(op subagentOp) {
 	}
 }
 
-func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
+// subagentCardLabel is the title of a subagent's card: the marker, its kind
+// and its title.
+func subagentCardLabel(ev SubagentEvent) string {
 	label := subagentMarker
-	if kind := strings.TrimSpace(op.event.Kind); kind != "" {
+	if kind := strings.TrimSpace(ev.Kind); kind != "" {
 		label += kind + ": "
 	}
-	if title := strings.TrimSpace(op.event.Title); title != "" {
+	if title := strings.TrimSpace(ev.Title); title != "" {
 		label += title
 	} else {
 		label += "subagent"
 	}
+	return label
+}
+
+func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
+	label := subagentCardLabel(op.event)
 	// Render local references the way the main progress card does, so a
 	// step reads the same on both cards.
 	p, workspaceDir := op.platform, op.workspaceDir
@@ -360,6 +373,21 @@ func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
 // subagentMarker prefixes a subagent card's title so it reads apart from the
 // main agent's own progress card.
 const subagentMarker = "↳ "
+
+// relabel changes the card's title. A card already on screen is rebuilt
+// with the new title; the edit goes out with the next flush, under the same
+// update interval as any other edit.
+func (w *compactProgressWriter) relabel(label string) {
+	if label == w.agentName {
+		return
+	}
+	w.agentName = label
+	if w.usePayload && w.content != "" {
+		if content := BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state); content != "" {
+			w.content = content
+		}
+	}
+}
 
 // due reports whether the card may be edited again: never edited yet, or
 // its update interval since the last edit has passed.

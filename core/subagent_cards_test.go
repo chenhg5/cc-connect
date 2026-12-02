@@ -538,3 +538,60 @@ func TestSubagentCards_DisplayChangesWhileSubagentRuns(t *testing.T) {
 		t.Fatalf("subagent card did not complete: %+v", cards[cardA])
 	}
 }
+
+// TestSubagentCards_LaterTitleRelabelsTheCard covers a subagent whose name
+// arrives after its card was opened (a Codex child is registered under its
+// thread ID before its nickname or agent path). A later SubagentStarted with
+// a new title must retitle the same card, while it runs and when it is woken
+// after finishing; a start without a title keeps the current one.
+func TestSubagentCards_LaterTitleRelabelsTheCard(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	c := &subagentCards{e: e, cards: make(map[string]*subagentCard)}
+	apply := func(ev SubagentEvent) {
+		ev.ID = "child-1"
+		c.apply(subagentOp{event: ev, platform: p, replyCtx: "ctx"})
+	}
+	// flush drives the worker synchronously instead of sleeping for the
+	// platform edit interval.
+	flush := func() {
+		card := c.cards["child-1"]
+		card.writer.lastUpdateAt = time.Time{}
+		c.flush(card)
+	}
+	only := func(want string) *ProgressCardPayload {
+		t.Helper()
+		cards := p.cards(t)
+		if len(cards) != 1 || cards[want] == nil {
+			titles := make([]string, 0, len(cards))
+			for title := range cards {
+				titles = append(titles, title)
+			}
+			t.Fatalf("cards = %q, want one card titled %q", titles, want)
+		}
+		return cards[want]
+	}
+
+	apply(SubagentEvent{Phase: SubagentStarted, Title: "child-1", Prompt: "P: explore the repo"})
+	only(subagentMarker + "child-1")
+
+	apply(SubagentEvent{Phase: SubagentStarted, Title: "explorer", Kind: "explorer"})
+	flush()
+	if got := strings.Join(cardTexts(only(subagentMarker+"explorer: explorer")), "\n"); got != "info|P: explore the repo" {
+		t.Fatalf("relabelled card lost its steps: %q", got)
+	}
+
+	apply(SubagentEvent{Phase: SubagentStarted, Title: "src/explorer", Kind: "explorer"})
+	apply(SubagentEvent{Phase: SubagentStarted}) // no title: keep the current one
+	flush()
+	only(subagentMarker + "explorer: src/explorer")
+
+	apply(SubagentEvent{Phase: SubagentFinished, Status: "completed"})
+	flush()
+	apply(SubagentEvent{Phase: SubagentStarted, Title: "worker", Kind: "explorer", Prompt: "more"})
+	flush()
+	if payload := only(subagentMarker + "explorer: worker"); payload.State != ProgressCardStateRunning {
+		t.Fatalf("woken card state = %s, want running", payload.State)
+	}
+}
