@@ -39,6 +39,10 @@ func operationalLogRequestID(v slog.Value) string {
 // OperationalLogAttr is the field policy for persisted diagnostics at every
 // log level. SDKs can interpolate complete payloads into msg, so source function
 // and line identify events instead of retaining arbitrary message text.
+//
+// The policy is deny-by-default: new attributes are opt-in. Any key not listed
+// below is written as "[redacted]", so adding a field to a log call does not
+// expose it in persisted logs until it is deliberately allowlisted here.
 func OperationalLogAttr(groups []string, attr slog.Attr) slog.Attr {
 	if len(groups) == 0 {
 		switch attr.Key {
