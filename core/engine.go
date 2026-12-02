@@ -12798,7 +12798,7 @@ func sanitizeTelegramMenuCommand(cmd string) string {
 // modelPickerSelection maps a saved variant to its displayed family.
 func modelPickerSelection(current string, models []ModelOption) string {
 	for _, model := range models {
-		if slices.Contains(model.VariantIDs, current) {
+		if model.CurrentVariantID != "" && model.CurrentVariantID == current {
 			return model.Name
 		}
 	}
