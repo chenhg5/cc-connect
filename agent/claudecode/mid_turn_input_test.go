@@ -325,3 +325,62 @@ func TestClaudeSession_FailedWriteDoesNotRemoveAnotherReservation(t *testing.T) 
 		t.Fatalf("got %#v, want one merged result", got)
 	}
 }
+
+// terminals returns the turn-ending events: results and errors.
+func terminals(events []core.Event) []core.Event {
+	var out []core.Event
+	for _, e := range events {
+		if e.Type == core.EventResult || e.Type == core.EventError {
+			out = append(out, e)
+		}
+	}
+	return out
+}
+
+// A confirmed quota refusal turns the result into an EventError. It must go
+// through the same hold/merge path as a result: the engine reads exactly one
+// terminal event per turn, so a refused follow-up must not arrive as a second
+// one that the next turn would consume.
+func TestClaudeSession_QuotaRefusalKeepsOneTerminalEventPerTurn(t *testing.T) {
+	const refused = `{"type":"result","subtype":"success","is_error":true,"api_error":"usage_limit_reached","api_error_status":429,"result":"limit","session_id":"test-session"}`
+	for _, tc := range []struct {
+		name  string
+		first string
+	}{
+		{"running turn completed", resultA},
+		{"running turn refused", refused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cs := newMidTurnTestSession(t, time.Hour)
+			if err := cs.SendMidTurn("continue", "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			cs.handleReadLoopLine(tc.first)
+			if got := terminals(drain(cs, time.Millisecond)); len(got) != 0 {
+				t.Fatalf("terminal event released before the follow-up: %#v", got)
+			}
+			cs.handleReadLoopLine(initLine)
+			cs.handleReadLoopLine(refused)
+
+			got := terminals(drain(cs, 20*time.Millisecond))
+			if len(got) != 1 {
+				t.Fatalf("got %d terminal events, want 1: %#v", len(got), got)
+			}
+			if got[0].Type != core.EventError || got[0].Metadata["quota_exhausted"] != true {
+				t.Fatalf("terminal event = %+v, want the quota refusal", got[0])
+			}
+		})
+	}
+
+	t.Run("no follow-up inside the window", func(t *testing.T) {
+		cs := newMidTurnTestSession(t, 10*time.Millisecond)
+		if err := cs.SendMidTurn("continue", "", nil, nil); err != nil {
+			t.Fatal(err)
+		}
+		cs.handleReadLoopLine(refused)
+		got := terminals(drain(cs, 100*time.Millisecond))
+		if len(got) != 1 || got[0].Type != core.EventError || got[0].Metadata["quota_exhausted"] != true {
+			t.Fatalf("got %#v, want the quota refusal released once after the window", got)
+		}
+	})
+}
