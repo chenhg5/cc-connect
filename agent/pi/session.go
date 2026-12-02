@@ -95,6 +95,7 @@ type piSession struct {
 	stderrBuf        cappedStderrWriter
 	rpcWaitOnce      sync.Once
 	rpcReady         chan struct{} // closed once after handleEvent stores sessionId from the get_state probe written by startRPC
+	rpcExited        chan struct{} // closed by killRPC after the child has been reaped; lets Close() observe a natural exit during the grace window
 	rpcResultSent    atomic.Bool
 	rpcPromptPending atomic.Bool
 	rpcAgentActive   bool // readLoopRPC alone owns this flag
@@ -173,6 +174,22 @@ func (s *piSession) sessionIDReady() bool {
 	return v != ""
 }
 
+const (
+	// rpcGracePeriod is how long Close() waits for pi to exit on its own
+	// after stdin EOF before cancelling the session context and falling
+	// back to the hard kill. pi's graceful shutdown is fast (~100ms);
+	// the window only costs time when the child ignores EOF entirely
+	// (previously it burned the engine's 130s close ceiling instead).
+	rpcGracePeriod = 1 * time.Second
+
+	// rpcWaitDelay bounds cmd.Wait() against grandchildren that inherited
+	// the stdout write handle and outlive pi: after the process exits or
+	// Cancel runs, os/exec force-closes the I/O pipes once this delay
+	// elapses, releasing readLoopRPC. Generous, because it only runs
+	// during teardown of an already-wedged process.
+	rpcWaitDelay = 5 * time.Second
+)
+
 // ── Constructor ──────────────────────────────────────────────
 
 func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, thinking string, rpc bool, resumeID string, extraEnv []string) (*piSession, error) {
@@ -196,6 +213,7 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 
 	if rpc {
 		s.rpcReady = make(chan struct{})
+		s.rpcExited = make(chan struct{})
 		s.extPending = make(map[string]string)
 		s.extPendingRev = make(map[string]string)
 		s.extMethod = make(map[string]string)
@@ -262,6 +280,15 @@ func (s *piSession) startRPC(resumeID string) error {
 	}
 	cmd.Stderr = &s.stderrBuf
 
+	// Bound Wait() against inherited stdout handles: a grandchild (e.g. a
+	// shell subprocess pi spawned) may keep the write end of the stdout
+	// pipe open even after pi itself is dead, which would otherwise block
+	// cmd.Wait() — and readLoopRPC — forever. After the process exits or
+	// Cancel runs, os/exec force-closes the I/O pipes once this delay
+	// elapses, releasing the scanner. Only affects teardown; it does not
+	// delay anything while the session is alive.
+	cmd.WaitDelay = rpcWaitDelay
+
 	prepareCmdForKill(cmd)
 
 	if err := cmd.Start(); err != nil {
@@ -303,7 +330,30 @@ func (s *piSession) killRPC() {
 			}
 			_ = s.rpcCmd.Wait() // Join os/exec stderr copying before readLoopRPC reads stderrBuf.
 		}
+		if s.rpcExited != nil {
+			close(s.rpcExited)
+		}
 	})
+}
+
+// waitRPCExit waits up to d for the RPC child to exit on its own and be
+// reaped (killRPC closes rpcExited once Wait() has returned — readLoopRPC
+// calls it as soon as stdout EOF arrives, so a child that exits after
+// observing stdin EOF unblocks this quickly). Returns false when the child
+// is still alive after the grace window, telling Close() to force-kill.
+func (s *piSession) waitRPCExit(d time.Duration) bool {
+	if s.rpcCmd == nil || s.rpcCmd.Process == nil {
+		return true // nothing to wait for
+	}
+	if s.rpcExited == nil {
+		return false // exit not observable (bare test session); fall back at once
+	}
+	select {
+	case <-s.rpcExited:
+		return true
+	case <-time.After(d):
+		return false
+	}
 }
 
 // readLoopRPC is the persistent RPC readLoop goroutine.
@@ -507,6 +557,27 @@ func (s *piSession) sendJSON(prompt string, imageAtFiles []string, filePaths []s
 	return nil
 }
 
+// errRPCStdinClosed is returned when a write is attempted after Close() has
+// already nilled out the RPC stdin pipe. Close() sets rpcStdin = nil under
+// rpcStdinMu, so every write path must go through writeRPCStdin, which turns
+// that state into an ordinary error. Dereferencing s.rpcStdin directly would
+// instead panic and — since this package has no recover() — take the whole
+// daemon down whenever a stale Send or a late permission answer races Close().
+var errRPCStdinClosed = fmt.Errorf("piSession: rpc stdin closed")
+
+// writeRPCStdin writes b to the RPC child's stdin under rpcStdinMu. It is the
+// single place that touches s.rpcStdin so that the closed state is handled
+// uniformly: callers get errRPCStdinClosed instead of a nil-pointer panic.
+func (s *piSession) writeRPCStdin(b []byte) error {
+	s.rpcStdinMu.Lock()
+	defer s.rpcStdinMu.Unlock()
+	if s.rpcStdin == nil {
+		return errRPCStdinClosed
+	}
+	_, err := s.rpcStdin.Write(b)
+	return err
+}
+
 // writeRPCCommand marshals cmd as a single JSONL line and writes it to the
 // RPC process's stdin under rpcStdinMu. Used by both sendRPC (for "prompt"
 // commands during a turn) and startRPC (for the startup "get_state" probe
@@ -518,10 +589,7 @@ func (s *piSession) writeRPCCommand(cmd map[string]any) error {
 	}
 	b = append(b, '\n')
 
-	s.rpcStdinMu.Lock()
-	_, err = s.rpcStdin.Write(b)
-	s.rpcStdinMu.Unlock()
-	if err != nil {
+	if err := s.writeRPCStdin(b); err != nil {
 		return fmt.Errorf("piSession: write stdin: %w", err)
 	}
 	return nil
@@ -1351,10 +1419,7 @@ func (s *piSession) RespondPermission(requestID string, result core.PermissionRe
 	b = append(b, '\n')
 
 	slog.Debug("piSession: sending extension_ui_response", "id", extID, "behavior", result.Behavior)
-	s.rpcStdinMu.Lock()
-	_, err = s.rpcStdin.Write(b)
-	s.rpcStdinMu.Unlock()
-	if err != nil {
+	if err := s.writeRPCStdin(b); err != nil {
 		return fmt.Errorf("piSession: write extension_ui_response: %w", err)
 	}
 
@@ -1379,11 +1444,46 @@ func (s *piSession) Alive() bool {
 func (s *piSession) Close() error {
 	s.alive.Store(false)
 
-	// Cancel context to interrupt any in-flight Send() or readLoopRPC.
-	s.cancel()
-
 	if s.rpc {
-		s.killRPC()
+		// Close pi's stdin FIRST, while the child is still alive, so its
+		// RPC loop observes EOF and runs its graceful shutdown
+		// (process.stdin "end" -> shutdown() -> runtimeHost.dispose() ->
+		// process.exit()); pi typically exits within ~100ms. Then give it a
+		// bounded grace window to exit on its own, and only after that
+		// cancel the session context (which kills the child through
+		// exec.CommandContext) and fall back to the hard kill.
+		//
+		// Ordering is what makes this work: cancelling the context kills
+		// the child outright, so closing stdin after cancel() is inert and
+		// killRPC() immediately afterwards leaves pi's own shutdown no
+		// chance to run. Without a working graceful path, readLoopRPC
+		// blocks indefinitely on stdout — killRPC's hard TerminateProcess
+		// does not reliably terminate the node process on Windows, and any
+		// grandchild holding the inherited stdout write handle keeps the
+		// pipe open even after the parent dies — so the wg.Wait() below is
+		// stuck until the engine's 130s close ceiling, making every session
+		// teardown (e.g. /new) take ~2 minutes and leaking zombie pi
+		// processes.
+		s.rpcStdinMu.Lock()
+		if s.rpcStdin != nil {
+			_ = s.rpcStdin.Close()
+			s.rpcStdin = nil
+		}
+		s.rpcStdinMu.Unlock()
+
+		graceful := s.waitRPCExit(rpcGracePeriod)
+		// Cancel interrupts any in-flight Send() or readLoopRPC still
+		// blocked after the grace window (both modes).
+		s.cancel()
+		if !graceful {
+			// Wedged child (or a grandchild holding the inherited stdout
+			// handle): force-kill as the last resort. killRPC reaps the
+			// child; cmd.WaitDelay bounds the wait against grandchildren.
+			s.killRPC()
+		}
+	} else {
+		// Cancel context to interrupt any in-flight Send() or readLoopRPC.
+		s.cancel()
 	}
 
 	// Wait for all in-flight Send() calls to finish (json mode) or be
