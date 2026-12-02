@@ -82,3 +82,26 @@ func TestAntigravityMissingChildLogDoesNotPretendUsageIsComplete(t *testing.T) {
 		t.Fatalf("missing child log hidden: %+v", event)
 	}
 }
+
+func TestAntigravityTranscriptWithBothRecordShapesCountsOneView(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	path := filepath.Join(t.TempDir(), "child.jsonl")
+	// The same request seen twice under different ids: the native record and
+	// its stream view. Only one of them may be billed.
+	transcript := `{"id":"native-1","type":"gemini","model":"child-model","tokens":{"input":100,"cached":90,"output":20,"thoughts":5}}` + "\n" +
+		`{"type":"assistant","message":{"id":"msg-1","model":"child-model","stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":25,"cache_read_input_tokens":90}}}` + "\n"
+	if err := os.WriteFile(path, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := meterSessionForTest(t, "")
+	requests, err := s.readUsageTranscript(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(requests) != 1 {
+		t.Fatalf("requests = %+v, want the stream view only", requests)
+	}
+	if got := requests["msg-1"].tokens; got.InputTokens != 10 || got.OutputTokens != 25 || got.CacheReadInputTokens != 90 {
+		t.Fatalf("stream view usage = %+v", got)
+	}
+}
