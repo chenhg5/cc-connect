@@ -153,3 +153,47 @@ func TestAgyOutputParser_ResultEchoOfCommentaryIsNotRedelivered(t *testing.T) {
 		})
 	}
 }
+
+func TestAgyOutputParser_ResultEchoOfSeveralNarrationsIsNotRedelivered(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		response  string
+		delivered bool
+	}{
+		{"line_break_separator", "Checking build\n\nRunning tests", false},
+		{"space_separator", "Checking build Running tests", false},
+		{"no_separator", "Checking buildRunning tests", false},
+		{"answer_extends_narration", "Checking build\nRunning tests\nAll green", true},
+		{"distinct_answer", "Build passed", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newAgyOutputParser()
+			var delivered []core.Event
+			for _, line := range []string{
+				`{"event":"step_update","step_update":{"step_index":0,"step_type":"agent_response","text_delta":"Checking build"}}`,
+				`{"event":"step_update","step_update":{"step_index":1,"step_type":"tool","tool_name":"run_command"}}`,
+				`{"event":"step_update","step_update":{"step_index":2,"step_type":"agent_response","text_delta":"Running tests"}}`,
+				`{"event":"step_update","step_update":{"step_index":3,"step_type":"tool","tool_name":"run_command"}}`,
+			} {
+				_, events := p.parseLine([]byte(line))
+				delivered = append(delivered, events...)
+			}
+			result, _ := json.Marshal(map[string]any{"event": "result", "result": map[string]any{"status": "SUCCESS", "response": tt.response}})
+			_, events := p.parseLine(result)
+			delivered = append(delivered, events...)
+			var texts []string
+			for _, event := range delivered {
+				if event.Type == core.EventText || event.Type == core.EventCommentary {
+					texts = append(texts, string(event.Type)+":"+event.Content)
+				}
+			}
+			want := []string{"commentary:Checking build", "commentary:Running tests"}
+			if tt.delivered {
+				want = append(want, "text:"+tt.response)
+			}
+			if strings.Join(texts, "|") != strings.Join(want, "|") {
+				t.Fatalf("delivered = %q, want %q", texts, want)
+			}
+		})
+	}
+}

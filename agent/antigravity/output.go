@@ -17,10 +17,9 @@ type agyOutputParser struct {
 	toolSteps         map[int]bool
 	pendingResponse   strings.Builder
 	responseStep      int
-	// commentary records text already delivered as EventCommentary in this
-	// turn, so the result-envelope fallback cannot deliver it a second time.
-	commentary     strings.Builder
-	lastCommentary string
+	// commentary records each fragment already delivered as EventCommentary
+	// in this turn, so the result-envelope fallback cannot deliver it again.
+	commentary []string
 }
 
 type agyOutputEnvelope struct {
@@ -197,8 +196,7 @@ func (p *agyOutputParser) flushResponse(kind core.EventType) []core.Event {
 			p.hasText = true
 		}
 	case core.EventCommentary:
-		p.commentary.WriteString(text)
-		p.lastCommentary = text
+		p.commentary = append(p.commentary, text)
 	}
 	return []core.Event{{Type: kind, Content: text}}
 }
@@ -206,14 +204,25 @@ func (p *agyOutputParser) flushResponse(kind core.EventType) []core.Event {
 // deliveredAsCommentary reports whether a result-envelope response only
 // repeats text that was already delivered as commentary. In a tool-only turn
 // the last assistant text is the pre-tool narration, and AGY echoes it as the
-// result response; re-emitting it as EventText would show it twice.
+// result response; re-emitting it as EventText would show it twice. The echo
+// may be the last fragment or every fragment of the turn. Fragments are
+// compared with whitespace collapsed and joined with a separator, so an echo
+// that puts a line break between two narrations matches exactly; the
+// separator-free concatenation is still accepted for streams that already
+// carry their own whitespace.
 func (p *agyOutputParser) deliveredAsCommentary(response string) bool {
-	response = strings.TrimSpace(response)
-	if response == "" || p.commentary.Len() == 0 {
+	echo := collapseAgyWhitespace(response)
+	if echo == "" || len(p.commentary) == 0 {
 		return false
 	}
-	return response == strings.TrimSpace(p.lastCommentary) ||
-		response == strings.TrimSpace(p.commentary.String())
+	return echo == collapseAgyWhitespace(p.commentary[len(p.commentary)-1]) ||
+		echo == collapseAgyWhitespace(strings.Join(p.commentary, "\n")) ||
+		echo == collapseAgyWhitespace(strings.Join(p.commentary, ""))
+}
+
+// collapseAgyWhitespace trims s and replaces each whitespace run with one space.
+func collapseAgyWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func formatAgyOutputValue(value any) string {
