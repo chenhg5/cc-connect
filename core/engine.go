@@ -791,6 +791,14 @@ type interactiveState struct {
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
 	// cleared after EventResult or a turn error on a still-live session.
 	eventsNeedResync bool
+	// resumeFailed is set when a turn died because the stored --resume target
+	// conversation no longer exists ("No conversation found with session ID");
+	// the caller retries the turn once in a fresh session.
+	resumeFailed bool
+	// resumeRetryConsumed is set on the state created for that retry: a
+	// second missing-conversation error must reach the user instead of being
+	// silently swallowed by the recovery path again.
+	resumeRetryConsumed bool
 
 	// lastCompletedUserMessageTimeMs is the max platform user-message create time
 	// (ms) for which an agent turn has finished with EventResult.
@@ -5750,72 +5758,105 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.sentAtForPrompt())
 	promptContent, bootstrapHistory := e.historyBootstrapPrompt(session, agent.Name(), promptContent)
 
-	sendStart := time.Now()
-	state.mu.Lock()
-	state.currentMessageID = msg.MessageID
-	state.setTurnActorLocked(msg.UserID)
-	state.fromVoice = msg.FromVoice
-	state.silentEmpty = msg.SilentEmpty
-	state.sideText = ""
-	as := state.agentSession // capture under lock to avoid race with cleanup
-	state.mu.Unlock()
+	for attempt := 0; ; attempt++ {
+		sendStart := time.Now()
+		state.mu.Lock()
+		state.currentMessageID = msg.MessageID
+		state.setTurnActorLocked(msg.UserID)
+		state.fromVoice = msg.FromVoice
+		state.silentEmpty = msg.SilentEmpty
+		state.sideText = ""
+		as := state.agentSession // capture under lock to avoid race with cleanup
+		state.mu.Unlock()
 
-	// Run Send concurrently with processInteractiveEvents. Some agents block inside
-	// Send until the prompt turn finishes (e.g. ACP session/prompt); they may emit
-	// EventPermissionRequest while blocked — the event loop must run in parallel.
-	sendDone := make(chan error, 1)
-	go func() {
-		session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
-		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
-			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
-		if err == nil && bootstrapHistory {
-			session.MarkHistoryBootstrapped(agent.Name())
-			sessions.Save()
-		}
-		if err != nil && msg.retryResend {
-			// The agent-side turn is already reverted. Drop the resend's
-			// local entry too, so both sides stop before this turn, and
-			// hand the text back so the user can simply send it again.
-			if session.DropTrailingUserEntry(msg.Content) {
+		// Run Send concurrently with processInteractiveEvents. Some agents block inside
+		// Send until the prompt turn finishes (e.g. ACP session/prompt); they may emit
+		// EventPermissionRequest while blocked — the event loop must run in parallel.
+		sendDone := make(chan error, 1)
+		go func() {
+			session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
+			err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
+				msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
+			if err == nil && bootstrapHistory {
+				session.MarkHistoryBootstrapped(agent.Name())
 				sessions.Save()
-				e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
-			} else {
+			}
+			if err != nil && msg.retryResend {
+				// The agent-side turn is already reverted. Drop the resend's
+				// local entry too, so both sides stop before this turn, and
+				// hand the text back so the user can simply send it again.
+				if session.DropTrailingUserEntry(msg.Content) {
+					sessions.Save()
+					e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
+				} else {
+					session.ClearAgentPrompt()
+				}
+			} else if err != nil {
+				// The agent never got this turn, so the record must not
+				// point /retry at an earlier turn with the same text.
 				session.ClearAgentPrompt()
 			}
-		} else if err != nil {
-			// The agent never got this turn, so the record must not
-			// point /retry at an earlier turn with the same text.
-			session.ClearAgentPrompt()
-		}
-		sendDone <- err
-	}()
+			sendDone <- err
+		}()
 
-	// Start typing indicator AFTER Send has been dispatched to the agent, so
-	// Ownership is transferred to processInteractiveEvents which manages
-	// stopping/restarting it across queued message turns.
-	var stopTyping func()
-	if ti, ok := p.(TypingIndicator); ok && !state.backgroundState() {
-		stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, msg.ReplyCtx))
-	}
-	defer func() {
-		// Stop typing if ownership was NOT transferred to processInteractiveEvents
-		// (i.e. an early return before that call).
-		if stopTyping != nil {
-			stopTyping()
+		// Start typing indicator AFTER Send has been dispatched to the agent, so
+		// Ownership is transferred to processInteractiveEvents which manages
+		// stopping/restarting it across queued message turns.
+		var stopTyping func()
+		if ti, ok := p.(TypingIndicator); ok && !state.backgroundState() {
+			stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, msg.ReplyCtx))
 		}
-	}()
+		defer func() {
+			// Stop typing if ownership was NOT transferred to processInteractiveEvents
+			// (i.e. an early return before that call).
+			if stopTyping != nil {
+				stopTyping()
+			}
+		}()
 
-	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
-	e.settleLaneAfterTurn(state, sessions)
-	if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
-		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
-	}
-	stopTyping = nil // ownership transferred; prevent defer from double-stopping
-	// A dead-process watchdog may have broken this generation and started a
-	// replacement turn while the old foreground was still unwinding. Its late
-	// completion must not drain or alter the replacement's queue.
-	if !session.ownsBusyLock(lockGen) {
-		return
+		e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
+		e.settleLaneAfterTurn(state, sessions)
+		if elapsed := time.Since(sendStart); elapsed >= slowAgentSend {
+			slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
+		}
+		stopTyping = nil // ownership transferred; prevent defer from double-stopping
+		// A dead-process watchdog may have broken this generation and started a
+		// replacement turn while the old foreground was still unwinding. Its late
+		// completion must not drain or alter the replacement's queue.
+		if !session.ownsBusyLock(lockGen) {
+			return
+		}
+		// Auto-recover from a dead --resume: the stored conversation was
+		// pruned and the turn died at startup. Drop the stale reference and
+		// retry the prompt once in a fresh conversation; a second failure is
+		// surfaced to the user as usual.
+		state.mu.Lock()
+		resumeFailed := state.resumeFailed
+		state.mu.Unlock()
+		if !resumeFailed || attempt > 0 {
+			break
+		}
+		slog.Warn("stored agent session conversation is gone; retrying the turn in a fresh session",
+			"session_key", interactiveKey, "agent_session", session.GetAgentSessionID())
+		session.SetAgentSessionID("", e.agent.Name())
+		sessions.Save()
+		state.mu.Lock()
+		queued := state.pendingMessages
+		state.pendingMessages = nil
+		state.mu.Unlock()
+		e.cleanupInteractiveStateGrace(interactiveKey, retryCloseGrace, state)
+		state = e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey)
+		if state == nil || state.agentSession == nil {
+			if len(queued) > 0 {
+				e.notifyDroppedQueuedMessages(&interactiveState{pendingMessages: queued}, fmt.Errorf("session reset"))
+			}
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), "failed to restart agent session"))
+			return
+		}
+		state.mu.Lock()
+		state.pendingMessages = append(queued, state.pendingMessages...)
+		state.resumeRetryConsumed = true
+		state.mu.Unlock()
 	}
 	// A dead agent's replacement inherits the session whose lock owns its
 	// queue. A /new replacement has a separate turn and drains its own queue.
@@ -6468,14 +6509,14 @@ func startAgentSessionWithModel(ctx context.Context, agent Agent, sessionID, mod
 // to avoid race conditions where concurrent requests see an empty map while the
 // agent session is still being shut down (which can take up to 130s for Stop hooks).
 func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interactiveState) {
-	e.cleanupInteractiveStateWithPolicy(sessionKey, false, expected...)
+	_ = e.cleanupInteractiveStateWithPolicy(sessionKey, false, closeTimeout, expected...)
 }
 
 // A nil observed state is an explicit absent-state snapshot. A replacement
 // installed after that snapshot belongs to a newer turn and must survive.
 // It returns the error of the close it did (nil when there was none).
 func (e *Engine) cleanupInteractiveStateForNew(sessionKey string, observed *interactiveState) error {
-	return e.cleanupInteractiveStateWithPolicy(sessionKey, false, observed)
+	return e.cleanupInteractiveStateWithPolicy(sessionKey, false, closeTimeout, observed)
 }
 
 // cleanupInteractiveStateForRestart preserves queued turns when a dead agent
@@ -6494,10 +6535,21 @@ func (e *Engine) cleanupInteractiveStateForRestart(sessionKey string, expected *
 	}
 	expected.restartQueuedOnExit = true
 	expected.mu.Unlock()
-	e.cleanupInteractiveStateWithPolicy(sessionKey, true, expected)
+	_ = e.cleanupInteractiveStateWithPolicy(sessionKey, true, closeTimeout, expected)
 }
 
-func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQueued bool, expected ...*interactiveState) (closeErr error) {
+// retryCloseGrace bounds the teardown on the missing-conversation recovery
+// path: the CLI has already exited (the resume error killed it), so a short
+// grace is enough and a hung process cannot stall the retry for minutes.
+const retryCloseGrace = 10 * time.Second
+
+// cleanupInteractiveStateGrace is cleanupInteractiveStateWithPolicy with a
+// caller-chosen teardown budget (see closeAgentSessionBounded).
+func (e *Engine) cleanupInteractiveStateGrace(sessionKey string, grace time.Duration, expected ...*interactiveState) {
+	_ = e.cleanupInteractiveStateWithPolicy(sessionKey, false, grace, expected...)
+}
+
+func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQueued bool, closeGrace time.Duration, expected ...*interactiveState) (closeErr error) {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if len(expected) > 0 && state != expected[0] {
@@ -6556,7 +6608,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	// an empty map and reports "No execution in progress" while
 	// the agent session Close() is still blocking (up to 130s).
 	if agentSession != nil {
-		closeErr = e.closeAgentSessionWithTimeout(sessionKey, agentSession, &state.harnessIDs, closePlatform, closeReplyCtx)
+		closeErr = e.closeAgentSessionBounded(sessionKey, agentSession, &state.harnessIDs, closePlatform, closeReplyCtx, closeGrace)
 	}
 
 	// Now delete the state from the map after the session is closed.
@@ -6969,7 +7021,7 @@ func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSes
 	finish := e.beginSessionClose(sessionKey)
 	go func() {
 		defer finish()
-		_ = e.closeAgentSession(sessionKey, agentSession, ids, platform, replyCtx)
+		_ = e.closeAgentSession(sessionKey, agentSession, ids, platform, replyCtx, closeTimeout)
 	}()
 }
 
@@ -6983,17 +7035,24 @@ func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSes
 // ids are the agent session IDs the engine saved for the session (see
 // markUnsafeResume); the error says why its exit was not confirmed.
 func (e *Engine) closeAgentSessionWithTimeout(sessionKey string, agentSession AgentSession, ids *harnessIDs, platform Platform, replyCtx any) error {
+	return e.closeAgentSessionBounded(sessionKey, agentSession, ids, platform, replyCtx, closeTimeout)
+}
+
+// closeAgentSessionBounded is closeAgentSessionWithTimeout with a caller-chosen
+// teardown budget. Recovery paths that expect the process to be dead already
+// pass a short grace so a hung CLI cannot stall the retry for minutes.
+func (e *Engine) closeAgentSessionBounded(sessionKey string, agentSession AgentSession, ids *harnessIDs, platform Platform, replyCtx any, grace time.Duration) error {
 	if agentSession == nil {
 		return nil
 	}
 	finish := e.beginSessionClose(sessionKey)
 	defer finish()
-	return e.closeAgentSession(sessionKey, agentSession, ids, platform, replyCtx)
+	return e.closeAgentSession(sessionKey, agentSession, ids, platform, replyCtx, grace)
 }
 
 // closeAgentSession performs the teardown itself. Callers must have registered
 // the in-flight close (beginSessionClose) first.
-func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession, ids *harnessIDs, platform Platform, replyCtx any) error {
+func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession, ids *harnessIDs, platform Platform, replyCtx any, closeGrace time.Duration) error {
 	if agentSession == nil {
 		return nil
 	}
@@ -7022,11 +7081,11 @@ func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession,
 		if elapsed := time.Since(closeStart); elapsed >= slowAgentClose {
 			slog.Warn("slow agent session close", "elapsed", elapsed, "session", sessionKey)
 		}
-	case <-time.After(closeTimeout):
+	case <-time.After(closeGrace):
 		slog.Error("agent session close timed out, abandoning",
-			"timeout", closeTimeout, "session", sessionKey)
+			"timeout", closeGrace, "session", sessionKey)
 		e.markUnsafeResume(sessionKey, ids)
-		timeoutErr := fmt.Errorf("did not respond within %s", closeTimeout)
+		timeoutErr := fmt.Errorf("did not respond within %s", closeGrace)
 		e.notifySessionCloseFailure(sessionKey, platform, replyCtx, timeoutErr)
 		return timeoutErr
 	}
@@ -7748,6 +7807,13 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 		}
 	}
 	return fmt.Sprintf(e.i18n.T(MsgError), errMsg), "agent_error"
+}
+
+// isMissingConversationError reports whether err means the --resume target
+// conversation no longer exists on disk (Claude Code prunes old session files
+// after a retention window), so the only recovery is a fresh conversation.
+func isMissingConversationError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "No conversation found with session ID")
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
@@ -9804,6 +9870,23 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					session.SetAgentSessionID(currentID, e.agent.Name())
 					sessions.Save()
 				}
+			}
+			// A stale --resume target (conversation pruned by Claude Code after
+			// its retention window) fails with "No conversation found with
+			// session ID" and the process exits. Flag it so the caller retries
+			// the turn once in a fresh conversation instead of surfacing the
+			// error to the user.
+			if isMissingConversationError(event.Error) {
+				state.mu.Lock()
+				firstFailure := !state.resumeRetryConsumed
+				state.resumeFailed = true
+				state.mu.Unlock()
+				if firstFailure {
+					slog.Warn("agent conversation missing; turn will be retried in a fresh session",
+						"session_key", sessionKey, "error", event.Error)
+					return
+				}
+				// The retry already ran out: surface the error to the user.
 			}
 			state.mu.Lock()
 			// A per-turn error does not invalidate a live session's event
