@@ -1338,6 +1338,7 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// early and drop the rest of the turn (issue #481).
 	status := sdkResultStatus(raw)
 	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
+	cancelledByInterrupt := false
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	} else {
@@ -1348,7 +1349,19 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		// Signalled before the cs.events send below, which can block on a slow
 		// consumer — a blocked consumer must not delay the interrupt ack.
 		cs.turnActive.Store(false)
-		cs.signalTurnTerminated()
+		interrupted := cs.signalTurnTerminated()
+		// Claude Code acknowledges our own interrupt (/stop → CancelTurn) with
+		// subtype=error_during_execution and is_error=true. That is the
+		// expected end of a cancelled turn, not a failure to report: keep it on
+		// the EventResult path so the engine finishes the turn silently as it
+		// does for any cancelled turn. Only the subtype the CLI uses for an
+		// interrupt is exempt, and only while CancelTurn is waiting for it; the
+		// same subtype without a pending interrupt is still a real failure.
+		if interrupted && status == core.ResultStatusError && resultSubtype(raw) == "error_during_execution" {
+			slog.Info("claudeSession: interrupted turn acknowledged; not reporting as an error",
+				"session_id", cs.CurrentSessionID())
+			cancelledByInterrupt = true
+		}
 	}
 
 	// Exact context size, in order of preference:
@@ -1435,7 +1448,12 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     cacheReadTokens,
 	}
-	if status == core.ResultStatusError {
+	switch {
+	case cancelledByInterrupt:
+		// The interrupt result carries no answer of its own. Drop any text so
+		// the engine delivers only what was already streamed, or nothing.
+		evt.Content = ""
+	case status == core.ResultStatusError:
 		evt.Type = core.EventError
 		evt.Error = sdkResultError(raw)
 		// Keep provider payloads out of user-visible terminal replies.
@@ -2001,8 +2019,9 @@ func (cs *claudeSession) endCancelWait(ch chan struct{}) {
 }
 
 // signalTurnTerminated wakes every caller waiting on the turn. Safe to call
-// with no waiters registered.
-func (cs *claudeSession) signalTurnTerminated() {
+// with no waiters registered. It reports whether a CancelTurn caller was
+// waiting, i.e. whether the turn ended while our interrupt was pending.
+func (cs *claudeSession) signalTurnTerminated() bool {
 	cs.cancelMu.Lock()
 	waiters := cs.cancelWaiters
 	cs.cancelWaiters = nil
@@ -2010,6 +2029,7 @@ func (cs *claudeSession) signalTurnTerminated() {
 	for ch := range waiters {
 		close(ch)
 	}
+	return len(waiters) > 0
 }
 
 // defaultCancelConfirmTimeout bounds how long CancelTurn waits for the CLI to
