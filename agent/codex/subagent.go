@@ -15,10 +15,22 @@ type codexSubagents struct {
 
 type codexSubagent struct {
 	title, kind string
+	prompt      string // the latest prompt shown on the card
 	finished    bool
 }
 
 func (c *codexSubagents) has(id string) bool { return c.threads[id] != nil }
+
+func (c *codexSubagents) live(id string) bool {
+	a := c.threads[id]
+	return a != nil && !a.finished
+}
+
+// prompted reports whether the thread's card already shows a prompt.
+func (c *codexSubagents) prompted(id string) bool {
+	a := c.threads[id]
+	return a != nil && a.prompt != ""
+}
 
 func (c *codexSubagents) start(id, title, kind, prompt string, emit func(core.Event)) {
 	if id == "" {
@@ -29,6 +41,7 @@ func (c *codexSubagents) start(id, title, kind, prompt string, emit func(core.Ev
 	}
 	a := c.threads[id]
 	if a != nil && !a.finished {
+		c.refresh(id, a, title, kind, prompt, emit)
 		return
 	}
 	if a == nil {
@@ -41,7 +54,36 @@ func (c *codexSubagents) start(id, title, kind, prompt string, emit func(core.Ev
 	if kind != "" {
 		a.kind = kind
 	}
+	if prompt != "" {
+		a.prompt = prompt
+	}
 	a.finished = false
+	c.emit(core.SubagentEvent{ID: id, Phase: core.SubagentStarted, Title: a.title, Kind: a.kind, Prompt: prompt, Background: true}, emit)
+}
+
+// refresh carries details that arrive after a live thread was registered to
+// its card. The registrations race: a collaboration item registers the child
+// under its thread ID with the spawn prompt, while thread/started brings the
+// nickname and role, and subAgentActivity the agent path. A later non-empty
+// name relabels the card (core retitles a card on a SubagentStarted with a
+// new title); a prompt the card does not show yet is added to it.
+func (c *codexSubagents) refresh(id string, a *codexSubagent, title, kind, prompt string, emit func(core.Event)) {
+	changed := false
+	if title != "" && title != a.title {
+		a.title, changed = title, true
+	}
+	if kind != "" && kind != a.kind {
+		a.kind, changed = kind, true
+	}
+	if prompt == a.prompt {
+		prompt = ""
+	}
+	if !changed && prompt == "" {
+		return
+	}
+	if prompt != "" {
+		a.prompt = prompt
+	}
 	c.emit(core.SubagentEvent{ID: id, Phase: core.SubagentStarted, Title: a.title, Kind: a.kind, Prompt: prompt, Background: true}, emit)
 }
 
@@ -67,7 +109,10 @@ func (c *codexSubagents) collab(item map[string]any, emit func(core.Event)) {
 	states, _ := item["agentsStates"].(map[string]any)
 	for _, rawID := range ids {
 		id, _ := rawID.(string)
-		if !c.has(id) {
+		if !c.has(id) || c.live(id) {
+			// Registers the child, or adds the spawn prompt to a card that
+			// thread/started opened first. A finished child is only woken
+			// by the wake tools below.
 			c.start(id, "", "", prompt, emit)
 		}
 		state, _ := states[id].(map[string]any)
@@ -125,7 +170,13 @@ func (s *appServerSession) handleSubagentNotification(method string, raw json.Ra
 				parent = n.Thread.Source.SubAgent.ThreadSpawn.ParentID
 			}
 			if parent != "" && (parent == s.CurrentSessionID() || s.subagents.has(parent)) {
-				s.subagents.start(n.Thread.ID, n.Thread.AgentNickname, n.Thread.AgentRole, n.Thread.Preview, s.emit)
+				// The preview only stands in for a prompt the card lacks: a
+				// collaboration item may have shown the real one already.
+				prompt := n.Thread.Preview
+				if s.subagents.prompted(n.Thread.ID) {
+					prompt = ""
+				}
+				s.subagents.start(n.Thread.ID, n.Thread.AgentNickname, n.Thread.AgentRole, prompt, s.emit)
 			}
 		}
 		return true
