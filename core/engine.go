@@ -1657,10 +1657,16 @@ func (e *Engine) ResetActiveSessionsForModelSwitch(model string) (int, bool) {
 			// teardown freezes the stream. Queued follow-ups get their own
 			// dropped-message notices from the cleanup itself.
 			state.mu.Lock()
-			busy := state.busySession != nil
+			busySession := state.busySession
 			platform := state.platform
 			replyCtx := state.replyCtx
 			state.mu.Unlock()
+			// busySession stays installed on the state between turns, so non-nil
+			// does not mean a turn is running. The in-flight signal is the
+			// session's busy lock, held only while a turn runs — the same
+			// predicate the /new reset relies on. Session.Busy takes the
+			// session's own lock, so it is checked after releasing state.mu.
+			busy := busySession != nil && busySession.Busy()
 			if busy && platform != nil && model != "" {
 				e.reply(platform, replyCtx, e.i18n.Tf(MsgModelSwitchInterrupted, model))
 			}

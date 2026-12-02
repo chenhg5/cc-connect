@@ -143,3 +143,42 @@ func TestResetActiveSessionsForModelSwitch_IdleSessionGetsNoNotice(t *testing.T)
 		t.Fatalf("idle session got the interruption notice anyway: %q", p.getSent())
 	}
 }
+
+// Regression for the reviewer-reported P1: a live session that is idle
+// between turns still has busySession installed on its interactive state
+// (it is assigned when the state is created and not cleared when the turn
+// ends). busySession != nil therefore does not mean a turn is running — the
+// in-flight signal is the session's busy lock. Without the Busy() check the
+// reset told every idle chat that the task in progress was interrupted: a
+// claim that is false and reads as lost work.
+func TestResetActiveSessionsForModelSwitch_LiveIdleWithBusySessionGetsNoNotice(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+
+	// Production shape: the state carries the session in busySession, but
+	// the busy lock was never taken (no turn is running right now).
+	session := e.sessions.GetOrCreateActive(key)
+	sess := newQueuingSession("idle-installed")
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{agentSession: sess, platform: p, replyCtx: "ctx", busySession: session}
+	e.interactiveMu.Unlock()
+
+	if n, completed := e.ResetActiveSessionsForModelSwitch("gpt-x"); n != 1 || !completed {
+		t.Fatalf("ResetActiveSessionsForModelSwitch() = (%d, %v), want (1, true)", n, completed)
+	}
+
+	want := e.i18n.Tf(MsgModelSwitchInterrupted, "gpt-x")
+	if slices.Contains(p.getSent(), want) {
+		t.Fatalf("idle session with an installed busySession got the interruption notice anyway: %q", p.getSent())
+	}
+
+	// The notice is skipped, but the teardown itself must still happen so
+	// the switch actually applies on the next message.
+	e.interactiveMu.Lock()
+	_, stillThere := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if stillThere {
+		t.Fatal("interactive state survived the model-switch reset")
+	}
+}
