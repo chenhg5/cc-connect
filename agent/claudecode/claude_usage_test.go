@@ -217,7 +217,17 @@ Current week
 Resets Dec 23, 11:30am (Asia/Seoul)
 `)
 
-	_, err := parseClaudeUsageReport(text, now)
+	// The weekly block still parses, so it is reported on its own.
+	report, err := parseClaudeUsageReport(text, now)
+	if err != nil {
+		t.Fatalf("parseClaudeUsageReport returned error: %v", err)
+	}
+	if got := report.Buckets[0].Windows; len(got) != 1 || got[0].Name != "Current week" || got[0].UsedPercent != 47 {
+		t.Fatalf("windows = %+v, want only the weekly block", got)
+	}
+
+	// With neither block parseable the report fails on the first block.
+	_, err = parseClaudeUsageReport("Current session\nResets 3:00pm\nCurrent week\nResets 4pm", now)
 	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "current session") {
 		t.Fatalf("err = %v, want current session parse error", err)
 	}
@@ -413,24 +423,54 @@ func TestClaudeUsageAbsoluteCursorColumns(t *testing.T) {
 	}
 }
 
-func TestClaudeUsageReadyRequiresBothWindowsButNotResetTimers(t *testing.T) {
+func TestClaudeUsageBlocksAndPartialReports(t *testing.T) {
 	for _, tc := range []struct {
 		name, screen string
-		ready        bool
+		// want lists "name=percent" for each reported window; empty means the
+		// report fails because no block parses.
+		want []string
 	}{
-		{"legacy", "Current session\n25% used\nResets 2pm\nCurrent week (all models)\n50% used\nResets Apr 2, 4pm", true},
-		{"no resets", "Current session\n0% used\nCurrent week (all models)\n0% used", true},
-		{"partial redraw", "Current session\n25% used\nResets 2pm\nCurrent week (all models)", false},
-		{"model-only week", "Current session\n25% used\nResets 2pm\nCurrent week (Sonnet only)\n50% used", false},
-		{"out of range", "Current session\n125% used\nResets 2pm\nCurrent week\n50% used", false},
+		{"legacy", "Current session\n25% used\nResets 2pm\nCurrent week (all models)\n50% used\nResets Apr 2, 4pm",
+			[]string{"Current session=25", "Current week=50"}},
+		{"no resets", "Current session\n0% used\nCurrent week (all models)\n0% used",
+			[]string{"Current session=0", "Current week=0"}},
+		{"partial redraw", "Current session\n25% used\nResets 2pm\nCurrent week (all models)",
+			[]string{"Current session=25"}},
+		{"model-only week", "Current session\n25% used\nResets 2pm\nCurrent week (Sonnet only)\n50% used",
+			[]string{"Current session=25"}},
+		{"out of range session", "Current session\n125% used\nResets 2pm\nCurrent week\n50% used",
+			[]string{"Current week=50"}},
+		{"week only", "Current week (all models)\n40% used", []string{"Current week=40"}},
+		{"suffixed session header", "Current session · resets in 3h\n25% used\nCurrent week (all models)\n50% used",
+			[]string{"Current session=25", "Current week=50"}},
+		{"suffixed week header", "Current session\n25% used\nCurrent week: all models\n50% used",
+			[]string{"Current session=25", "Current week=50"}},
+		{"all-models week wins over model block above it",
+			"Current session\n25% used\nCurrent week (Opus)\n90% used\nCurrent week (all models)\n50% used",
+			[]string{"Current session=25", "Current week=50"}},
+		{"word boundary", "Current sessions\n25% used\nCurrent weekly\n50% used", nil},
+		{"nothing", "Welcome to Claude Code", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := usageReady(tc.screen); got != tc.ready {
-				t.Fatalf("usageReady = %v, want %v", got, tc.ready)
+			if got := claudeUsageBlocks(tc.screen); got != len(tc.want) {
+				t.Fatalf("claudeUsageBlocks = %d, want %d", got, len(tc.want))
 			}
-			_, err := parseClaudeUsageReport(tc.screen, time.Now())
-			if (err == nil) != tc.ready {
-				t.Fatalf("parseClaudeUsageReport disagrees with readiness: %v", err)
+			report, err := parseClaudeUsageReport(tc.screen, time.Now())
+			if len(tc.want) == 0 {
+				if err == nil {
+					t.Fatalf("expected an error, got %+v", report)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, w := range report.Buckets[0].Windows {
+				got = append(got, w.Name+"="+strconv.Itoa(w.UsedPercent))
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("windows = %v, want %v", got, tc.want)
 			}
 		})
 	}
@@ -491,6 +531,104 @@ printf 'Current week (all models)\n23%% used\n'
 	}
 }
 
+func TestRunClaudeUsageProbeReportsStablePartialPanel(t *testing.T) {
+	setClaudeUsageProbeScript(t, `printf 'Current session\n25%% used\n'
+exec sleep 30
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	start := time.Now()
+	report, err := (&Agent{}).GetUsage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(start); elapsed > 6*time.Second {
+		t.Fatalf("partial panel took %v, want it reported once stable", elapsed)
+	}
+	if got := report.Buckets[0].Windows; len(got) != 1 || got[0].Name != "Current session" || got[0].UsedPercent != 25 {
+		t.Fatalf("windows = %+v, want only the session block", got)
+	}
+}
+
+func TestRunClaudeUsageProbeReportsPartialPanelAtDeadline(t *testing.T) {
+	// Keep redrawing so the partial panel never becomes stable; the deadline
+	// must still return the block that parsed instead of a timeout error.
+	setClaudeUsageProbeScript(t, `i=0
+while :; do
+  i=$((i+1))
+  printf '\033[2J\033[HCurrent session\n25%% used\nframe %s\n' "$i"
+  sleep 0.1
+done
+`)
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	report, err := (&Agent{}).GetUsage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := report.Buckets[0].Windows; len(got) != 1 || got[0].UsedPercent != 25 {
+		t.Fatalf("windows = %+v, want only the session block", got)
+	}
+}
+
+type fakeClaudeUsagePTY struct {
+	claudeUsagePTY
+	kills  int
+	onKill func()
+}
+
+func (p *fakeClaudeUsagePTY) kill() {
+	p.kills++
+	if p.onKill != nil {
+		p.onKill()
+	}
+}
+
+func TestWaitClaudeUsageProbeCleanupKillsProcessThatOutlivesPTY(t *testing.T) {
+	processDone := make(chan struct{})
+	readerExited := make(chan struct{})
+	close(readerExited)
+	p := &fakeClaudeUsagePTY{onKill: func() { close(processDone) }}
+	start := time.Now()
+	if !waitClaudeUsageProbeCleanup(p, processDone, readerExited, 50*time.Millisecond) {
+		t.Fatal("cleanup reported a timeout although the kill stopped the process")
+	}
+	if p.kills != 1 {
+		t.Fatalf("kills = %d, want 1", p.kills)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cleanup took %v", elapsed)
+	}
+}
+
+func TestWaitClaudeUsageProbeCleanupIsBoundedWhenKillFails(t *testing.T) {
+	p := &fakeClaudeUsagePTY{}
+	start := time.Now()
+	if waitClaudeUsageProbeCleanup(p, make(chan struct{}), make(chan struct{}), 50*time.Millisecond) {
+		t.Fatal("cleanup reported success for a process that never exited")
+	}
+	if p.kills != 1 {
+		t.Fatalf("kills = %d, want 1", p.kills)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("cleanup took %v, want two bounded waits", elapsed)
+	}
+}
+
+func TestWaitClaudeUsageProbeCleanupDoesNotKillAnExitedProcess(t *testing.T) {
+	processDone := make(chan struct{})
+	close(processDone)
+	readerExited := make(chan struct{})
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		close(readerExited)
+	}()
+	p := &fakeClaudeUsagePTY{}
+	if !waitClaudeUsageProbeCleanup(p, processDone, readerExited, time.Second) || p.kills != 0 {
+		t.Fatalf("unexpected cleanup result, kills = %d", p.kills)
+	}
+}
+
 func TestRunClaudeUsageProbeTimeoutReapsChild(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell script as a fake claude binary")
@@ -518,7 +656,7 @@ exec sleep 30
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer process.Release()
+	defer func() { _ = process.Release() }()
 	if err := process.Signal(syscall.Signal(0)); !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("probe process was not reaped: %v", err)
 	}

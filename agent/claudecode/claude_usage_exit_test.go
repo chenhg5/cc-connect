@@ -20,7 +20,7 @@ func TestClaudeUsageProcessSignalsBeforeReapingOnNormalExit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ptmx.Close()
+	defer func() { _ = ptmx.Close() }()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -32,7 +32,7 @@ func TestClaudeUsageProcessSignalsBeforeReapingOnNormalExit(t *testing.T) {
 			return
 		}
 		stopClaudeUsageProcess(cmd)
-	})
+	}, func() {})
 	if err != nil || ctx.Err() != nil {
 		t.Fatalf("expected a normal exit before cancellation, got wait=%v context=%v", err, ctx.Err())
 	}

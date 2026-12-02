@@ -19,13 +19,17 @@ func observeClaudeUsageExit(ctx context.Context, pid int) error {
 	if err != nil {
 		return err
 	}
-	defer unix.Close(fd)
+	defer func() { _ = unix.Close(fd) }()
 
 	var change [1]unix.Kevent_t
 	unix.SetKevent(&change[0], pid, unix.EVFILT_PROC, unix.EV_ADD|unix.EV_ONESHOT)
 	change[0].Fflags = unix.NOTE_EXIT
+	// Register with a zero timeout so this call can never block: the wait
+	// below polls with a zero timeout too and checks ctx between polls, so a
+	// cancellation always interrupts the exit observer.
+	var noWait unix.Timespec
 	for {
-		_, err = unix.Kevent(fd, change[:], nil, nil)
+		_, err = unix.Kevent(fd, change[:], nil, &noWait)
 		if err != unix.EINTR {
 			break
 		}

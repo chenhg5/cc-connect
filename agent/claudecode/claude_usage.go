@@ -15,6 +15,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -27,6 +28,12 @@ const (
 	claudeUsageStableFor            = 450 * time.Millisecond
 	claudeUsageActionGap            = 250 * time.Millisecond
 	claudeUsageStderrDrain          = 500 * time.Millisecond
+	// A panel with only one parseable block may still be mid-redraw, so it
+	// must stay unchanged longer than a complete panel before it is reported.
+	claudeUsagePartialStableFor = 2 * time.Second
+	// Bound each teardown wait so a probe that ignores the closed terminal
+	// cannot keep the /usage handler past its budget.
+	claudeUsageCleanupWait = 2 * time.Second
 )
 
 var (
@@ -82,6 +89,8 @@ type claudeUsagePTY interface {
 	read(context.Context, []byte) (int, error)
 	write(context.Context, []byte) error
 	wait(context.Context) error
+	// kill force-stops the probe's process group if it outlives cleanup.
+	kill()
 	Close() error
 }
 
@@ -157,28 +166,29 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 		if err := ptmx.Close(); err != nil {
 			slog.Warn("claudecode: close usage probe pseudo-terminal", "error", err)
 		}
-		<-processDone
-		<-readerExited
+		waitClaudeUsageProbeCleanup(ptmx, processDone, readerExited, claudeUsageCleanupWait)
 	}()
 
 	ticker := time.NewTicker(claudeUsagePollInterval)
 	defer ticker.Stop()
 
 	var (
-		state       claudeUsageProbeState
-		lastScreen  string
-		lastChange  = time.Now()
-		usageScreen string
+		state        claudeUsageProbeState
+		lastScreen   string
+		lastChange   = time.Now()
+		bestScreen   string // latest screen with the most parseable usage blocks
+		bestComplete bool   // bestScreen has both the session and weekly blocks
 	)
 
 	finish := func(readErr error) (string, error) {
 		// The CLI can draw its final panel or error and exit between ticks.
 		screen := normalizeClaudeUsageText(terminal.String())
-		if usageReady(screen) {
+		if blocks := claudeUsageBlocks(screen); blocks == 2 || (blocks > 0 && !bestComplete) {
 			return screen, nil
 		}
-		if usageScreen != "" {
-			return usageScreen, nil
+		if bestScreen != "" {
+			// Report whatever usage blocks were seen rather than failing.
+			return bestScreen, nil
 		}
 		if screenErr := detectClaudeUsageOutputError(screen, stderr.String()); screenErr != nil {
 			return "", screenErr
@@ -235,14 +245,16 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 				lastScreen = screen
 				lastChange = time.Now()
 			}
-			if usageReady(lastScreen) {
-				usageScreen = lastScreen
+			if blocks := claudeUsageBlocks(lastScreen); blocks == 2 || (blocks > 0 && !bestComplete) {
+				bestScreen, bestComplete = lastScreen, blocks == 2
 			}
 			if screenErr := detectClaudeUsageOutputError(lastScreen, stderr.String()); screenErr != nil {
 				return "", screenErr
 			}
-			if usageScreen != "" && time.Since(lastChange) >= claudeUsageStableFor {
-				return usageScreen, nil
+			stableFor := time.Since(lastChange)
+			if bestScreen != "" && (stableFor >= claudeUsagePartialStableFor ||
+				(bestComplete && stableFor >= claudeUsageStableFor)) {
+				return bestScreen, nil
 			}
 			// The first frame can be visible before Claude starts accepting input.
 			if time.Since(lastChange) < claudeUsageActionGap {
@@ -258,6 +270,43 @@ func (a *Agent) runClaudeUsageProbe(ctx context.Context) (string, error) {
 			}
 		}
 	}
+}
+
+// waitClaudeUsageProbeCleanup waits for the probe process and PTY reader after
+// the context is canceled and the PTY is closed. Each wait is bounded: if the
+// process has not exited in time its group is force-killed, and if it still
+// has not been reaped after a second wait the goroutines are left behind
+// rather than blocking the caller. It reports whether both finished.
+func waitClaudeUsageProbeCleanup(p claudeUsagePTY, processDone, readerExited <-chan struct{}, grace time.Duration) bool {
+	bothDone := func(timer <-chan time.Time) bool {
+		for processDone != nil || readerExited != nil {
+			select {
+			case <-processDone:
+				processDone = nil
+			case <-readerExited:
+				readerExited = nil
+			case <-timer:
+				return false
+			}
+		}
+		return true
+	}
+	timer := time.NewTimer(grace)
+	defer timer.Stop()
+	if bothDone(timer.C) {
+		return true
+	}
+	if processDone != nil {
+		slog.Warn("claudecode: usage probe did not exit after its terminal closed; killing it")
+		p.kill()
+	}
+	timer.Reset(grace)
+	if bothDone(timer.C) {
+		return true
+	}
+	slog.Warn("claudecode: usage probe cleanup timed out",
+		"process_exited", processDone == nil, "reader_exited", readerExited == nil)
+	return false
 }
 
 func isClaudeUsagePTYClosed(err error) bool {
@@ -304,7 +353,7 @@ func nextClaudeUsageProbeAction(screen string, state *claudeUsageProbeState, now
 		return action
 	}
 
-	if state.usageSubmitted || usageReady(screen) {
+	if state.usageSubmitted || claudeUsageBlocks(screen) > 0 {
 		return ""
 	}
 	for _, line := range strings.Split(screen, "\n") {
@@ -330,7 +379,7 @@ func promptActionForScreen(lower string) string {
 		(strings.Contains(lower, "2. no") || strings.Contains(lower, "2. disable") || strings.Contains(lower, "2. don't")) {
 		return "\x1b[B\r"
 	}
-	if strings.Contains(lower, "enter to confirm") && !usageReady(lower) {
+	if strings.Contains(lower, "enter to confirm") && claudeUsageBlocks(lower) == 0 {
 		return "\r"
 	}
 	return ""
@@ -340,15 +389,93 @@ func isClaudeUsageTrustPrompt(lower string) bool {
 	return strings.Contains(lower, "quick safety check") || strings.Contains(lower, "yes, i trust this folder")
 }
 
-func usageReady(screen string) bool {
+// claudeUsageBlocks reports how many of the session and weekly blocks on the
+// screen parse: 2 means the panel is complete, 1 means it can be reported
+// partially, 0 means no usage panel is visible yet.
+func claudeUsageBlocks(screen string) int {
 	if !claudeUsagePercentRe.MatchString(screen) {
-		return false
+		return 0
 	}
 	lines := strings.Split(screen, "\n")
 	now := time.Now()
-	_, sessionErr := parseClaudeUsageWindow(lines, "Current session", claudeUsageSessionWindowSeconds, now)
-	_, weekErr := parseClaudeUsageWindow(lines, "Current week", claudeUsageWeekWindowSeconds, now)
-	return sessionErr == nil && weekErr == nil
+	blocks := 0
+	for _, w := range claudeUsageWindowSpecs {
+		if _, err := parseClaudeUsageWindow(lines, w, now); err == nil {
+			blocks++
+		}
+	}
+	return blocks
+}
+
+// claudeUsageWindowSpec describes one usage block of the /usage panel.
+type claudeUsageWindowSpec struct {
+	name          string
+	windowSeconds int
+	// variants are header lines known to start this block, preferred over a
+	// prefix match so that e.g. "Current week (all models)" wins over a
+	// model-scoped weekly block rendered above it.
+	variants []string
+	// excluded rejects prefix matches that name a narrower block.
+	excluded func(suffix string) bool
+}
+
+var claudeUsageWindowSpecs = []claudeUsageWindowSpec{
+	{
+		name:          "Current session",
+		windowSeconds: claudeUsageSessionWindowSeconds,
+		variants:      []string{"current session", "current session (all models)"},
+	},
+	{
+		name:          "Current week",
+		windowSeconds: claudeUsageWeekWindowSeconds,
+		variants:      []string{"current week", "current week (all models)"},
+		excluded:      isClaudeUsageModelScopedSuffix,
+	},
+}
+
+// isClaudeUsageModelScopedSuffix reports whether a header suffix such as
+// "(Sonnet only)" or "(Opus)" names a single-model limit rather than the
+// account-wide one.
+func isClaudeUsageModelScopedSuffix(suffix string) bool {
+	for _, word := range []string{"only", "sonnet", "opus", "haiku"} {
+		if strings.Contains(suffix, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// findClaudeUsageHeader returns the line index that starts the block, or -1.
+// Known variants win; otherwise the first line that starts with the block
+// name at a word boundary is accepted, unless the spec excludes its suffix.
+func findClaudeUsageHeader(lines []string, w claudeUsageWindowSpec) int {
+	prefix := strings.ToLower(w.name)
+	fallback := -1
+	for i, line := range lines {
+		lower := strings.ToLower(strings.TrimSpace(line))
+		for _, v := range w.variants {
+			if lower == v {
+				return i
+			}
+		}
+		if fallback >= 0 || !strings.HasPrefix(lower, prefix) {
+			continue
+		}
+		suffix := strings.TrimSpace(lower[len(prefix):])
+		if next, _ := utf8.DecodeRuneInString(lower[len(prefix):]); unicode.IsLetter(next) || unicode.IsDigit(next) {
+			// "current sessions" is not the "current session" block.
+			continue
+		}
+		if claudeUsagePercentRe.MatchString(suffix) {
+			// A header and its bar drawn on one line is not a header line.
+			continue
+		}
+		if w.excluded != nil && w.excluded(suffix) {
+			continue
+		}
+		fallback = i
+	}
+	return fallback
 }
 
 func normalizeClaudeUsageText(raw string) string {
@@ -390,33 +517,39 @@ func parseClaudeUsageReport(text string, now time.Time) (*core.UsageReport, erro
 	}
 
 	lines := strings.Split(text, "\n")
-	session, err := parseClaudeUsageWindow(lines, "Current session", claudeUsageSessionWindowSeconds, now)
-	if err != nil {
-		return nil, err
+	var (
+		windows  []core.UsageWindow
+		firstErr error
+	)
+	for _, w := range claudeUsageWindowSpecs {
+		window, err := parseClaudeUsageWindow(lines, w, now)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		windows = append(windows, window)
 	}
-	week, err := parseClaudeUsageWindow(lines, "Current week", claudeUsageWeekWindowSeconds, now)
-	if err != nil {
-		return nil, err
+	if len(windows) == 0 {
+		return nil, firstErr
+	}
+	if firstErr != nil {
+		// Degrade to the block that parsed instead of failing the whole report.
+		slog.Warn("claudecode: Claude Code /usage panel parsed partially", "error", firstErr)
 	}
 
 	report.Buckets = []core.UsageBucket{{
 		Name:    "Usage",
 		Allowed: true,
-		Windows: []core.UsageWindow{session, week},
+		Windows: windows,
 	}}
 	return report, nil
 }
 
-func parseClaudeUsageWindow(lines []string, header string, windowSeconds int, now time.Time) (core.UsageWindow, error) {
-	start := -1
-	headerLower := strings.ToLower(header)
-	for i, line := range lines {
-		lower := strings.ToLower(strings.TrimSpace(line))
-		if lower == headerLower || (headerLower == "current week" && lower == "current week (all models)") {
-			start = i
-			break
-		}
-	}
+func parseClaudeUsageWindow(lines []string, w claudeUsageWindowSpec, now time.Time) (core.UsageWindow, error) {
+	header, windowSeconds := w.name, w.windowSeconds
+	start := findClaudeUsageHeader(lines, w)
 	if start < 0 {
 		return core.UsageWindow{}, fmt.Errorf("claudecode: missing %s block in Claude Code /usage output", header)
 	}
