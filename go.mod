@@ -12,6 +12,9 @@ require (
 	github.com/creack/pty v1.1.24
 	github.com/go-telegram/bot v1.20.0
 	github.com/google/uuid v1.6.0
+	// Untagged upstream commit d67f41855da4 ("Use crypto/rand for mask key");
+	// v1.5.3, the latest tag, still masks with math/rand. Move to the first tag
+	// that contains it (gorilla/websocket#1042 asks for v1.5.4).
 	github.com/gorilla/websocket v1.5.4-0.20240701034025-d67f41855da4
 	github.com/larksuite/oapi-sdk-go/v3 v3.12.2
 	github.com/line/line-bot-sdk-go/v8 v8.19.0
