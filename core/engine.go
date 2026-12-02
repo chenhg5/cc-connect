@@ -6777,8 +6777,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if !event.Done {
 				slog.Debug("EventResult: non-terminal result event, continuing event loop",
 					"session", session.ID,
-					"input_tokens", event.InputTokens,
-					"output_tokens", event.OutputTokens,
+					"input_tokens", event.BillableUsage().InputTokens,
+					"output_tokens", event.BillableUsage().OutputTokens,
+					"usage_incomplete", event.UsageIncomplete,
 					"metadata", event.Metadata,
 				)
 				continue
@@ -6997,19 +6998,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var statusFooter string
 			var legacyStatusFooter string
 			if !isSilent {
-				contextUsage := replyFooterSessionContextUsage(state.agentSession)
+				contextUsage, hasContextReporter := replyFooterContextUsage(state.agentSession)
 				footerContext := replyFooterContextText(contextUsage, e.i18n)
 				if e.showContextIndicator {
 					if sdkPlausible {
-						contextTokens, contextWindow := event.InputTokens, modelContextWindow
-						if contextUsage != nil && contextUsage.ContextWindow > 0 {
-							contextWindow = contextUsage.ContextWindow
-							if contextUsage.UsedTokens > 0 {
-								contextTokens = contextUsage.UsedTokens
-							}
+						// A session that reports its own context usage owns the
+						// indicator. Event.InputTokens may count only this turn's
+						// uncached input (Codex), so it is no stand-in for the
+						// reported prompt size: a long session would show ~2%
+						// while the reporter knows it is ~70% full.
+						contextTokens, contextWindow := 0, 0
+						switch {
+						case contextUsage != nil && contextUsage.ContextWindow > 0 && contextUsage.UsedTokens > 0:
+							contextTokens, contextWindow = contextUsage.UsedTokens, contextUsage.ContextWindow
+						case !hasContextReporter:
+							contextTokens, contextWindow = event.InputTokens, modelContextWindow
 						}
 						if text := contextIndicatorText(contextTokens, contextWindow); text != "" {
 							footerContext = text
+						} else if footerContext == "" && selfPct > 0 {
+							footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 						}
 					} else if selfPct > 0 {
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
@@ -7043,8 +7051,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				"tools", toolCount,
 				"response_len", len(fullResponse),
 				"turn_duration", turnDuration,
-				"input_tokens", event.InputTokens,
-				"output_tokens", event.OutputTokens,
+				"input_tokens", event.BillableUsage().InputTokens,
+				"output_tokens", event.BillableUsage().OutputTokens,
+				// The agent knows these counters miss part of the turn (e.g. an
+				// unreadable child transcript); they must not pass as a full bill.
+				"usage_incomplete", event.UsageIncomplete,
 				"silent", isSilent,
 			)
 			// DEBUG: full assistant response for in-depth debugging.

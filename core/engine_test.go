@@ -1,10 +1,12 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -1536,7 +1538,7 @@ func TestProcessInteractiveEvents_AppendsContextIndicatorInsideReplyFooter(t *te
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s-footer-context")
 	state := &interactiveState{
-		agentSession: agentSession,
+		agentSession: nonReportingSession{agentSession},
 		platform:     p,
 		replyCtx:     "ctx-footer-context",
 		agent:        agent,
@@ -1590,6 +1592,105 @@ func TestProcessInteractiveEvents_ContextIndicatorUsesSessionWindow(t *testing.T
 	}
 }
 
+// nonReportingSession hides every optional interface of the wrapped session,
+// ContextUsageReporter included, so the engine falls back to Event usage.
+type nonReportingSession struct{ AgentSession }
+
+// Codex fills Event.InputTokens with the turn's uncached input. For a session
+// that reports its own context usage that number must not drive the
+// indicator: it would show ~2% for a session that is ~70% full.
+func TestProcessInteractiveEvents_ContextIndicatorPrefersReporterOverTurnInput(t *testing.T) {
+	cases := []struct {
+		name    string
+		usage   *ContextUsage
+		want    string
+		notWant string
+	}{
+		{"reported usage", &ContextUsage{UsedTokens: 140_000, ContextWindow: 200_000}, "[ctx: ~70%]", "[ctx: ~2%]"},
+		{"reported total only", &ContextUsage{TotalTokens: 140_000, ContextWindow: 200_000}, "30% left", "[ctx:"},
+		{"no usage reported yet", nil, "", "[ctx:"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			homeDir := t.TempDir()
+			t.Setenv("HOME", homeDir)
+			t.Setenv("USERPROFILE", homeDir)
+
+			agent := &stubReplyFooterAgent{
+				stubModelModeAgent: stubModelModeAgent{model: "gpt-test"},
+				workDir:            homeDir,
+			}
+			p := &stubPlatformEngine{n: "telegram"}
+			e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+			e.SetReplyFooterEnabled(true)
+
+			sessionKey := "telegram:user-reporter-ctx"
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-reporter-ctx")
+			agentSession.contextUsage = tc.usage
+			state := &interactiveState{
+				agentSession: agentSession,
+				platform:     p,
+				replyCtx:     "ctx-reporter-ctx",
+				agent:        agent,
+			}
+			e.interactiveStates[sessionKey] = state
+
+			agentSession.events <- Event{Type: EventResult, Content: "answer", InputTokens: 4_000, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-reporter-ctx", time.Now(), nil, nil, state.replyCtx, 0)
+
+			sent := p.getSent()
+			if len(sent) != 1 {
+				t.Fatalf("sent = %#v, want one final reply", sent)
+			}
+			if tc.want != "" && !strings.Contains(sent[0], tc.want) {
+				t.Fatalf("reply = %q, want %q", sent[0], tc.want)
+			}
+			if strings.Contains(sent[0], tc.notWant) {
+				t.Fatalf("reply = %q, must not contain %q", sent[0], tc.notWant)
+			}
+		})
+	}
+}
+
+func TestProcessInteractiveEvents_TurnLogCarriesUsageIncomplete(t *testing.T) {
+	for _, incomplete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("incomplete=%v", incomplete), func(t *testing.T) {
+			var logs bytes.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelInfo})))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			p := &stubPlatformEngine{n: "telegram"}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			sessionKey := "telegram:user-usage-log"
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-usage-log")
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-usage-log"}
+			e.interactiveStates[sessionKey] = state
+
+			agentSession.events <- Event{Type: EventResult, Content: "answer", InputTokens: 10, OutputTokens: 5,
+				Sidechain: &SidechainUsage{InputTokens: 7}, UsageIncomplete: incomplete, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-usage-log", time.Now(), nil, nil, state.replyCtx, 0)
+
+			var found bool
+			for _, line := range strings.Split(strings.TrimSpace(logs.String()), "\n") {
+				var record map[string]any
+				if json.Unmarshal([]byte(line), &record) != nil || record["msg"] != "turn complete" {
+					continue
+				}
+				found = true
+				if record["input_tokens"] != float64(17) || record["usage_incomplete"] != incomplete {
+					t.Fatalf("turn log = %v, want input_tokens 17 and usage_incomplete %v", record, incomplete)
+				}
+			}
+			if !found {
+				t.Fatalf("no turn complete log in %s", logs.String())
+			}
+		})
+	}
+}
+
 func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -1609,7 +1710,7 @@ func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s-tool-footer")
 	state := &interactiveState{
-		agentSession: agentSession,
+		agentSession: nonReportingSession{agentSession},
 		platform:     p,
 		replyCtx:     "ctx-tool-footer",
 		agent:        agent,
