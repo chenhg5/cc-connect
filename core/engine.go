@@ -3619,11 +3619,32 @@ func (e *Engine) steerMessageForBusySession(p Platform, msg *Message, interactiv
 	}
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
-	e.interactiveMu.Unlock()
-	if !hasState || state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+	if !hasState || state == nil {
+		e.interactiveMu.Unlock()
 		return false
 	}
-	steerer, ok := state.agentSession.(Steerer)
+	// Keep interactiveMu until state.mu is held (same ordering as the queue
+	// path): the teardown writes agentSession and stopped under state.mu, so
+	// reading them without it is a data race that -race turns red.
+	state.mu.Lock()
+	e.interactiveMu.Unlock()
+
+	// Snapshot everything under state.mu and use the captured references
+	// after releasing it. A teardown running concurrently nils the field,
+	// but the captured reference stays valid; a Send into an already-closed
+	// process fails and falls back to the queue path below.
+	session := state.agentSession
+	busy := state.busySession
+	stopped := state.stopped
+	state.mu.Unlock()
+
+	// A stopped session is being torn down (or already handed off to the
+	// closer) — steering would write into a closing process, so let the
+	// queue path handle the message instead.
+	if stopped || session == nil || !session.Alive() {
+		return false
+	}
+	steerer, ok := session.(Steerer)
 	if !ok || !steerer.SupportsSteer() {
 		return false
 	}
@@ -3633,13 +3654,22 @@ func (e *Engine) steerMessageForBusySession(p Platform, msg *Message, interactiv
 			"msg_id", msg.MessageID, "error", err)
 		return false
 	}
+	// The steered message is user input: record it in the session history
+	// like the normal turn path does (and the queue path at delivery), or
+	// /history and the status counters diverge from what the agent actually
+	// saw after a restart. TouchUserActivity for the same reason the queue
+	// path does: the user talking restarts the reset_on_idle_mins clock.
+	if busy != nil {
+		busy.AddHistory("user", msg.Content)
+		busy.TouchUserActivity()
+	}
 	runMessageAccepted(msg)
 	slog.Info("message steered into running turn",
 		"session", msg.SessionKey,
 		"interactive_key", interactiveKey,
 		"msg_id", msg.MessageID,
 	)
-	e.replyEphemeral(p, msg.ReplyCtx, e.i18n.T(MsgMessageSteered), steerNoticeTTL)
+	e.replySteeredNotice(p, msg.ReplyCtx)
 	return true
 }
 
@@ -13742,15 +13772,21 @@ func (e *Engine) reply(p Platform, replyCtx any, content string) {
 // the platform can recall messages. Short enough to feel like a transient toast.
 const steerNoticeTTL = 5 * time.Second
 
-// replyEphemeral sends a notice that self-destructs after ttl when the platform
-// supports recall, and falls back to a normal reply otherwise.
-func (e *Engine) replyEphemeral(p Platform, replyCtx any, content string, ttl time.Duration) {
-	if es, ok := p.(EphemeralSender); ok {
-		if err := es.SendEphemeral(e.ctx, replyCtx, content, ttl); err == nil {
-			return
-		}
+// replySteeredNotice hints that the message went into the running turn. It is
+// intentionally silent on platforms that cannot recall the notice — and when
+// the ephemeral API is unavailable (e.g. Feishu threaded replies) — because a
+// permanent "steered" line on every steered message clutters the chat, and
+// the agent's own reply is the real acknowledgement. Platforms with ephemeral
+// support (Feishu bubble contexts) still get the transient toast.
+func (e *Engine) replySteeredNotice(p Platform, replyCtx any) {
+	es, ok := p.(EphemeralSender)
+	if !ok {
+		return
 	}
-	e.reply(p, replyCtx, content)
+	if err := es.SendEphemeral(e.ctx, replyCtx, e.i18n.T(MsgMessageSteered), steerNoticeTTL); err != nil {
+		slog.Debug("steer: ephemeral notice unavailable, skipping",
+			"platform", p.Name(), "error", err)
+	}
 }
 
 // replyWithButtons sends a reply with inline buttons if the platform supports it,
