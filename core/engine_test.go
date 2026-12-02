@@ -5009,7 +5009,7 @@ func TestCmdModel_MarksSavedFamilyVariant(t *testing.T) {
 		stubModelModeAgent: stubModelModeAgent{model: "family-high"},
 		models: []ModelOption{
 			{Name: "other"},
-			{Name: "family", VariantIDs: []string{"family-low", "family-high"}},
+			{Name: "family", CurrentVariantID: "family-high"},
 		},
 	}
 	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)

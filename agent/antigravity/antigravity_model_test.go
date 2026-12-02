@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"slices"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -101,22 +100,22 @@ func TestAgyModelFamilies_FollowCLIReasoningSupport(t *testing.T) {
 		"\n"
 	models := parseAgyModels(out)
 	legacy := parseAgyHelp("--model <model>")
-	unchanged := collapseAgyModelVariants(models, legacy.supportedEfforts())
+	const current = "gemini-3.8-flash-ultra-high"
+	unchanged := collapseAgyModelVariants(models, legacy.supportedEfforts(), current)
 	if len(unchanged) != 7 || unchanged[0].Name != "gemini-3.8-flash-high" || unchanged[1].Name != "gemini-3.8-flash-low" {
 		t.Fatalf("model variants should remain selectable without --effort, got %+v", unchanged)
 	}
 
 	modern := parseAgyHelp("--model <model>\n--effort Reasoning effort (low|high|ultra-high)")
-	got := collapseAgyModelVariants(models, modern.supportedEfforts())
+	got := collapseAgyModelVariants(models, modern.supportedEfforts(), current)
 	if len(got) != 5 {
 		t.Fatalf("model families = %+v, want 5 models", got)
 	}
 	if got[0].Name != "gemini-3.8-flash" || got[0].Desc != "Gemini 3.8 Flash" {
 		t.Fatalf("first model = %+v", got[0])
 	}
-	wantIDs := []string{"gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-3.8-flash-ultra-high"}
-	if !slices.Equal(got[0].VariantIDs, wantIDs) {
-		t.Fatalf("family variant IDs = %v, want %v", got[0].VariantIDs, wantIDs)
+	if got[0].CurrentVariantID != current {
+		t.Fatalf("selected variant ID = %q, want %q", got[0].CurrentVariantID, current)
 	}
 	if got[1].Name != "claude-sonnet-4-6" || got[2].Name != "gemini-pro-orchestrator-neon" ||
 		got[3].Name != "gemini-pro-orchestrator" || got[4].Name != "unrelated-high" {

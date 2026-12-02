@@ -219,6 +219,7 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 	// Same command line as the capability probe and the turns, so wrappers
 	// such as "timeout 3600 agy" list models through the wrapper.
 	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	current := core.GetProviderModel(a.providers, a.activeIdx, a.model)
 	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
 	a.mu.RUnlock()
 
@@ -236,7 +237,7 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 		return models
 	}
 	caps := agyCapabilitiesFor(ctx, cmdName, extraArgs, env)
-	return collapseAgyModelVariants(models, caps.supportedEfforts())
+	return collapseAgyModelVariants(models, caps.supportedEfforts(), current)
 }
 
 func parseAgyModels(out string) []core.ModelOption {
