@@ -4878,7 +4878,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	if warner, ok := agentSession.(StartupWarner); ok {
 		if msg := warner.StartupWarning(); msg != "" {
 			slog.Warn("agent startup warning", "session_key", sessionKey, "warning", msg)
-			e.notice(p, replyCtx, msg)
+			e.notice(p, replyCtx, noticeAgentStartupWarning, msg)
 		}
 	}
 
@@ -5891,11 +5891,15 @@ func (e *Engine) modelSwitchNotice(ms *ModelSwitch) string {
 	if ms.Category != "" {
 		category = " [" + ms.Category + "]"
 	}
-	key := MsgModelSwitchResponse
+	return e.i18n.Tf(modelSwitchMsgKey(ms), ms.From, category, ms.To)
+}
+
+// modelSwitchMsgKey is the message key of the notice for an EventModelSwitch.
+func modelSwitchMsgKey(ms *ModelSwitch) MsgKey {
 	if ms.SessionWide {
-		key = MsgModelSwitchSession
+		return MsgModelSwitchSession
 	}
-	return e.i18n.Tf(key, ms.From, category, ms.To)
+	return MsgModelSwitchResponse
 }
 
 // relayModelSwitch tells the user that the agent moved to another model on its
@@ -5914,7 +5918,7 @@ func (e *Engine) relayModelSwitch(p Platform, replyCtx any, sessionKey string, m
 		"reason", ms.Reason,
 		"category", ms.Category,
 		"session_wide", ms.SessionWide)
-	e.notice(p, replyCtx, notice)
+	e.notice(p, replyCtx, modelSwitchMsgKey(ms), notice)
 }
 
 type agentErrorHandler struct {
@@ -7323,7 +7327,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if tokenEst > 0 {
 						compressNotice = fmt.Sprintf("%s (~%dk tokens)", compressNotice, tokenEst/1000)
 					}
-					e.notice(state.platform, state.replyCtx, compressNotice)
+					e.notice(state.platform, state.replyCtx, MsgCompressing, compressNotice)
 
 					// Run compress inline while the session is still locked.
 					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen)
