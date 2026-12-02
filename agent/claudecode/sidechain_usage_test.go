@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -146,6 +147,49 @@ func TestSidechainMeterBaselineSkipsWhatAPreviousProcessMetered(t *testing.T) {
 	appendLines(t, path, sidechainLineJSON("req_new", "m", 1, 2, 3, 4))
 	if got := m.collect(dir); got == nil || got.Requests != 1 || got.InputTokens != 1 {
 		t.Fatalf("usage after the baseline, collect = %+v", got)
+	}
+}
+
+// A resumed session whose history could not be baselined must not bill that
+// history to its first turn; the turn is flagged as incomplete instead.
+func TestSidechainMeterUnbaselinedHistoryIsSkippedAndFlagged(t *testing.T) {
+	t.Run("transcript directory unknown at resume", func(t *testing.T) {
+		_, dir := sessionTranscript(t)
+		path := filepath.Join(dir, "agent-aaa.jsonl")
+		appendLines(t, path, sidechainLineJSON("req_old", "m", 10, 20, 30, 40))
+		m := newSidechainMeter()
+		m.baseline("")
+		assertUnbaselinedTurn(t, m, dir, path)
+	})
+	t.Run("transcript unreadable at resume", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("needs POSIX permissions enforced for the test user")
+		}
+		_, dir := sessionTranscript(t)
+		path := filepath.Join(dir, "agent-aaa.jsonl")
+		appendLines(t, path, sidechainLineJSON("req_old", "m", 10, 20, 30, 40))
+		if err := os.Chmod(path, 0); err != nil {
+			t.Fatal(err)
+		}
+		m := newSidechainMeter()
+		m.baseline(dir)
+		if err := os.Chmod(path, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		assertUnbaselinedTurn(t, m, dir, path)
+	})
+}
+
+func assertUnbaselinedTurn(t *testing.T, m *sidechainMeter, dir, path string) {
+	t.Helper()
+	got, incomplete := m.collectTurn(dir)
+	if got != nil || !incomplete {
+		t.Fatalf("unbaselined history: usage %+v incomplete %v, want nil and incomplete", got, incomplete)
+	}
+	appendLines(t, path, sidechainLineJSON("req_new", "m", 1, 2, 3, 4))
+	got, incomplete = m.collectTurn(dir)
+	if got == nil || got.Requests != 1 || got.InputTokens != 1 || incomplete {
+		t.Fatalf("next turn: usage %+v incomplete %v, want only req_new and complete", got, incomplete)
 	}
 }
 
