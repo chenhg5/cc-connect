@@ -38,9 +38,10 @@ const (
 )
 
 type subagentOp struct {
-	event    SubagentEvent
-	platform Platform
-	replyCtx any
+	event        SubagentEvent
+	platform     Platform
+	replyCtx     any
+	workspaceDir string // renders local references like the main card
 }
 
 type subagentCard struct {
@@ -92,11 +93,12 @@ func (e *Engine) handleSubagentEvent(state *interactiveState, event Event) {
 	state.mu.Lock()
 	p := state.platform
 	replyCtx := state.replyCtx
+	workspaceDir := state.workspaceDir
 	state.mu.Unlock()
 	if p == nil {
 		return
 	}
-	e.subagentCardsFor(state).enqueue(subagentOp{event: *event.Subagent, platform: p, replyCtx: replyCtx})
+	e.subagentCardsFor(state).enqueue(subagentOp{event: *event.Subagent, platform: p, replyCtx: replyCtx, workspaceDir: workspaceDir})
 }
 
 // drainEventsKeepSubagents empties the agent's event channel before a turn
@@ -336,7 +338,13 @@ func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
 	} else {
 		label += "subagent"
 	}
-	w := newCompactProgressWriter(c.e.ctx, op.platform, op.replyCtx, label, c.e.i18n.CurrentLang(), nil)
+	// Render local references the way the main progress card does, so a
+	// step reads the same on both cards.
+	p, workspaceDir := op.platform, op.workspaceDir
+	render := func(content string) string {
+		return c.e.renderOutgoingContentForWorkspace(p, content, workspaceDir)
+	}
+	w := newCompactProgressWriter(c.e.ctx, op.platform, op.replyCtx, label, c.e.i18n.CurrentLang(), render)
 	// Keep the label as written: the generic agent-name normalisation would
 	// capitalise a subagent's task.
 	w.agentName = label
