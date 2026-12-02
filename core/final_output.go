@@ -85,6 +85,18 @@ func finalTurnText(resultContent string, textParts []string, segmentStarts []int
 	return ""
 }
 
+// lastFinalSegment is the part of textParts after the last tool call or
+// thinking block recorded in segmentStarts: the segment a final-mode text
+// chunk arriving now belongs to.
+func lastFinalSegment(textParts []string, segmentStarts []int) []string {
+	for i := len(segmentStarts) - 1; i >= 0; i-- {
+		if start := segmentStarts[i]; start >= 0 && start <= len(textParts) {
+			return textParts[start:]
+		}
+	}
+	return textParts
+}
+
 // agentText applies the display's filters to text the agent emitted -- an
 // EventText chunk, a result body or a joined segment: with
 // hide_agent_footer (forced on by final mode) its model/token status footer
@@ -122,10 +134,15 @@ func (e *Engine) finalAnswer(resultContent string, textParts []string, segmentSt
 // boundary match, relaying the literal marker to the platform.
 func (e *Engine) unsolicitedReplyText(resultContent string, textParts []string, segmentStarts []int) string {
 	if e.finalOutput() {
-		parts, starts := dropSilentParts(textParts, segmentStarts, true)
+		parts, starts := dropSilentParts(textParts, segmentStarts, true, e.agentText)
+		if len(parts) < len(textParts) && isSilentReply(e.agentText(resultContent)) {
+			// The result repeats a marker that followed text in its own
+			// segment: that text is the answer, as on the foreground path.
+			resultContent = ""
+		}
 		return e.finalAnswer(resultContent, parts, starts)
 	}
-	parts, _ := dropSilentParts(textParts, nil, false)
+	parts, _ := dropSilentParts(textParts, nil, false, e.agentText)
 	if len(parts) > 0 {
 		return e.agentText(strings.Join(parts, ""))
 	}
@@ -135,11 +152,12 @@ func (e *Engine) unsolicitedReplyText(resultContent string, textParts []string, 
 // dropSilentParts removes the parts of textParts that are exactly the bare
 // NO_REPLY marker and shifts segmentStarts (indexes into textParts at which
 // a tool call or thinking block started a new segment) to match. With
-// keepSoleMarker, a marker that is the only text of its segment is kept: in
-// final mode such a segment is the answer, and dropping the marker would
-// make the narration before the last tool call the answer instead of a
-// silent reply.
-func dropSilentParts(textParts []string, segmentStarts []int, keepSoleMarker bool) ([]string, []int) {
+// keepSoleMarker, a marker that is the only text of its segment (after
+// clean, which removes agent footers that may have arrived split across
+// parts) is kept: in final mode such a segment is the answer, and dropping
+// the marker would make the narration before the last tool call the answer
+// instead of a silent reply.
+func dropSilentParts(textParts []string, segmentStarts []int, keepSoleMarker bool, clean func(string) string) ([]string, []int) {
 	soleText := func(i int) bool {
 		start, end := 0, len(textParts)
 		for _, s := range segmentStarts {
@@ -150,12 +168,13 @@ func dropSilentParts(textParts []string, segmentStarts []int, keepSoleMarker boo
 				end = s
 			}
 		}
+		var rest strings.Builder
 		for j := start; j < end; j++ {
-			if j != i && !isSilentReply(textParts[j]) && strings.TrimSpace(textParts[j]) != "" {
-				return false
+			if !isSilentReply(textParts[j]) {
+				rest.WriteString(textParts[j])
 			}
 		}
-		return true
+		return strings.TrimSpace(clean(rest.String())) == ""
 	}
 	parts := make([]string, 0, len(textParts))
 	newIndex := make([]int, len(textParts)+1)

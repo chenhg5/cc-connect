@@ -8543,7 +8543,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// visible narration. Do not append it directly to the previous
 			// segment or render it in a preview; the concatenation would turn
 			// "narration" + "NO_REPLY" into a visible literal marker.
-			if isSilentReply(content) && strings.TrimSpace(strings.Join(textParts, "")) != "" {
+			//
+			// In final mode only text in the marker's own segment counts:
+			// narration before the last tool call or thinking block is not
+			// part of the answer, so a marker that opens the last segment is
+			// the whole answer and the turn stays silent.
+			heldAfter := textParts
+			if finalMode {
+				heldAfter = lastFinalSegment(textParts, finalSegmentStarts)
+			}
+			if isSilentReply(content) && strings.TrimSpace(strings.Join(heldAfter, "")) != "" {
 				pendingSilentSegment = content
 				continue
 			}
@@ -9010,7 +9019,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				fullResponse = strings.Join(textParts, "")
 			}
 			if standaloneSilentSegment && isSilentReply(fullResponse) {
-				if narrationMode {
+				if finalMode {
+					// The marker followed text in the answer's own segment:
+					// that text is the answer, as in the other modes.
+					fullResponse = e.finalAnswer("", textParts, finalSegmentStarts)
+				} else if narrationMode {
 					if post := strings.Join(textParts[min(segmentStart, len(textParts)):], ""); strings.TrimSpace(post) != "" {
 						fullResponse = post
 					} else if lastNarration != "" {
