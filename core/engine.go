@@ -12795,6 +12795,16 @@ func sanitizeTelegramMenuCommand(cmd string) string {
 	return result
 }
 
+// modelPickerSelection maps a saved variant to its displayed family.
+func modelPickerSelection(current string, models []ModelOption) string {
+	for _, model := range models {
+		if slices.Contains(model.VariantIDs, current) {
+			return model.Name
+		}
+	}
+	return current
+}
+
 func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
@@ -12816,7 +12826,8 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 
 			var sb strings.Builder
-			current, _, _ := e.runtimeConfigSnapshot(agent)
+			currentModel, _, _ := e.runtimeConfigSnapshot(agent)
+			current := modelPickerSelection(currentModel, models)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
@@ -17005,7 +17016,8 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-	current, _, _ := e.runtimeConfigSnapshot(agent)
+	currentModel, _, _ := e.runtimeConfigSnapshot(agent)
+	current := modelPickerSelection(currentModel, models)
 
 	var sb strings.Builder
 	if current == "" {
