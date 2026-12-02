@@ -2,6 +2,7 @@ package codex
 
 import (
 	"encoding/json"
+	"log/slog"
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -9,6 +10,10 @@ import (
 
 // Owned by the session's event reader. A thread keeps its card identity across
 // turns, including work that continues after the parent's turn has ended.
+// Finished threads are kept on purpose for the life of the session: that is
+// how a background child that wakes after the parent's turn ended is still
+// recognised as a descendant (and gets its card back) instead of being
+// discarded as a foreign thread.
 type codexSubagents struct {
 	threads map[string]*codexSubagent
 }
@@ -202,7 +207,10 @@ func (s *appServerSession) handleSubagentNotification(method string, raw json.Ra
 			Error  *struct{ Message string }
 		}
 	}
-	if json.Unmarshal(raw, &n) != nil {
+	if err := json.Unmarshal(raw, &n); err != nil {
+		// Valid JSON with an unexpected item/turn shape: drop it, but leave a
+		// trace so a protocol change does not just look like "no output".
+		slog.Debug("codex: dropping malformed subagent notification", "method", method, "thread", route.ThreadID, "error", err)
 		return true
 	}
 	switch method {
