@@ -44,7 +44,9 @@ cc-connect 完整功能使用指南。
 | `/history [n]` | 查看最近 n 条消息；单条长度受 `[display].history_max_len` 控制，默认 1000 |
 | `/usage` | 查看账号/模型限额使用情况 |
 | `/provider [...]` | 管理 API Provider |
-| `/model [switch <alias>]` | 列出可用模型或按别名切换 |
+| `/model` | 选择可用模型 |
+| `/model list` | 以文本显示完整模型列表 |
+| `/model switch <别名>` | 按模型名、别名或列表序号切换 |
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
 | `/show <引用>` | 按引用查看文件、目录或代码片段 |
 | `/allow <工具名>` | 预授权工具 |
