@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
+	"sync"
 	"syscall"
 	"time"
 
@@ -20,6 +21,11 @@ type unixClaudeUsagePTY struct {
 	*os.File
 	raw syscall.RawConn
 	cmd *exec.Cmd
+
+	// reapMu orders a forced group kill from cleanup before the waiter's
+	// reap, so the group signal never reaches a recycled process group ID.
+	reapMu  sync.Mutex
+	reaping bool
 }
 
 func startClaudeUsagePTY(cmd *exec.Cmd) (claudeUsagePTY, error) {
@@ -45,16 +51,34 @@ func startClaudeUsagePTY(cmd *exec.Cmd) (claudeUsagePTY, error) {
 }
 
 func (p *unixClaudeUsagePTY) wait(ctx context.Context) error {
-	return waitClaudeUsageProcess(ctx, p.cmd, stopClaudeUsageProcess)
+	return waitClaudeUsageProcess(ctx, p.cmd, stopClaudeUsageProcess, p.beginReap)
 }
 
-func waitClaudeUsageProcess(ctx context.Context, cmd *exec.Cmd, stop func(*exec.Cmd)) error {
+func (p *unixClaudeUsagePTY) beginReap() {
+	p.reapMu.Lock()
+	p.reaping = true
+	p.reapMu.Unlock()
+}
+
+// kill force-stops the probe's process group when cleanup gives up waiting.
+// Once the waiter has started reaping it has already signaled the group, and
+// signaling again could hit a recycled process group ID.
+func (p *unixClaudeUsagePTY) kill() {
+	p.reapMu.Lock()
+	defer p.reapMu.Unlock()
+	if !p.reaping {
+		stopClaudeUsageProcess(p.cmd)
+	}
+}
+
+func waitClaudeUsageProcess(ctx context.Context, cmd *exec.Cmd, stop func(*exec.Cmd), beginReap func()) error {
 	// StartWithSize makes the child the leader of a new session and process
 	// group. Observe exit without reaping so its PID cannot be reused before
 	// the group signal. This is the only waiter after successful PTY setup.
 	err := observeClaudeUsageExit(ctx, cmd.Process.Pid)
 	if errors.Is(err, syscall.ECHILD) {
 		// No unreaped child is left to pin the process group ID.
+		beginReap()
 		return cmd.Wait()
 	}
 	if err != nil && ctx.Err() == nil {
@@ -63,6 +87,7 @@ func waitClaudeUsageProcess(ctx context.Context, cmd *exec.Cmd, stop func(*exec.
 		<-ctx.Done()
 	}
 	stop(cmd)
+	beginReap()
 	return cmd.Wait()
 }
 
@@ -124,10 +149,12 @@ func (p *unixClaudeUsagePTY) transfer(ctx context.Context, buf []byte, op func(i
 		if controlErr := p.raw.Control(func(fd uintptr) { n, err = op(int(fd), buf) }); controlErr != nil {
 			return 0, controlErr
 		}
+		// EAGAIN and EWOULDBLOCK are the same value on most, but not all, Unix
+		// targets, so a tagged switch listing both would not compile everywhere.
 		switch {
-		case err == syscall.EINTR:
+		case errors.Is(err, syscall.EINTR):
 			continue
-		case err == syscall.EAGAIN || err == syscall.EWOULDBLOCK:
+		case errors.Is(err, syscall.EAGAIN), errors.Is(err, syscall.EWOULDBLOCK):
 			timer := time.NewTimer(10 * time.Millisecond)
 			select {
 			case <-timer.C:
