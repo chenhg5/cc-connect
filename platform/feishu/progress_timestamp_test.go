@@ -19,12 +19,8 @@ func TestProgressCards_ShowStepTimestamps(t *testing.T) {
 				t.Fatal(err)
 			}
 			item.Kind = kind
-			b, err := json.Marshal(renderProgressEntryElement(item, "en"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(b), "14:03:07") {
-				t.Fatalf("progress row is missing occurrence time: %s", b)
+			if got := progressRowContent(t, renderProgressEntryElement(item, "en")); !strings.HasPrefix(got, "14:03:07 · ") {
+				t.Fatalf("progress row should start with its occurrence time: %q", got)
 			}
 		})
 	}
@@ -35,18 +31,30 @@ func TestProgressCards_ShowStepTimestamps(t *testing.T) {
 				t.Fatal(err)
 			}
 			step.Kind = kind
-			b, err := json.Marshal(richStepElement(step))
-			if err != nil {
-				t.Fatal(err)
+			if got := progressRowContent(t, richStepElement(step)); !strings.HasPrefix(got, "14:03:07 · ") {
+				t.Fatalf("rich row should start with its occurrence time: %q", got)
 			}
-			if !strings.Contains(string(b), "14:03:07") {
-				t.Fatalf("rich row is missing occurrence time: %s", b)
-			}
-			if fallback := compactRichFallbackMarkdown([]core.ToolStep{step}); !strings.Contains(fallback, "14:03:07") {
-				t.Fatalf("oversize card fallback is missing occurrence time: %s", fallback)
+			if fallback := compactRichFallbackMarkdown([]core.ToolStep{step}); !strings.Contains(fallback, "\n- 14:03:07 · ") {
+				t.Fatalf("oversize card fallback row should start with its occurrence time: %q", fallback)
 			}
 		})
 	}
+}
+
+// progressRowContent returns the visible text of a rendered progress row,
+// which sits either on the element itself or on its text child.
+func progressRowContent(t *testing.T, elem map[string]any) string {
+	t.Helper()
+	if content, ok := elem["content"].(string); ok {
+		return content
+	}
+	if text, ok := elem["text"].(map[string]any); ok {
+		if content, ok := text["content"].(string); ok {
+			return content
+		}
+	}
+	t.Fatalf("progress row has no text content: %+v", elem)
+	return ""
 }
 
 func TestProgressCards_LegacyStepsDoNotInventTimestamps(t *testing.T) {
