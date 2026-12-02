@@ -159,7 +159,11 @@ func (as *antigravitySession) readUsageTranscript(path string) (map[string]agyTr
 	defer func() { _ = file.Close() }()
 	scanner := bufio.NewScanner(file)
 	scanner.Buffer(make([]byte, 4096), 32*1024*1024)
-	requests := map[string]agyTranscriptUsage{}
+	// One transcript can hold several views of the same requests: the
+	// native records, their stream view, and per-step usage. Their keys
+	// differ, so merging them would bill a request once per view.
+	native := map[string]agyTranscriptUsage{}
+	assistant := map[string]agyTranscriptUsage{}
 	steps := map[string]agyTranscriptUsage{}
 	for scanner.Scan() {
 		var line struct {
@@ -191,22 +195,25 @@ func (as *antigravitySession) readUsageTranscript(path string) (map[string]agyTr
 		}
 		if line.Type == "gemini" && line.ID != "" && line.Tokens != nil {
 			tokens := line.Tokens
-			requests[line.ID] = agyTranscriptUsage{tokens: core.TokenUsage{InputTokens: max(tokens.Input-tokens.Cached, 0),
+			native[line.ID] = agyTranscriptUsage{tokens: core.TokenUsage{InputTokens: max(tokens.Input-tokens.Cached, 0),
 				OutputTokens: tokens.Output + tokens.Thoughts, CacheReadInputTokens: tokens.Cached, ReasoningOutputTokens: tokens.Thoughts}, model: line.Model}
 		}
 		if line.Type == "assistant" && line.Message.ID != "" && line.Message.StopReason != nil && line.Message.Usage != nil {
 			usage := line.Message.Usage
-			requests[line.Message.ID] = agyTranscriptUsage{tokens: core.TokenUsage{InputTokens: usage.Input, OutputTokens: usage.Output,
+			assistant[line.Message.ID] = agyTranscriptUsage{tokens: core.TokenUsage{InputTokens: usage.Input, OutputTokens: usage.Output,
 				CacheReadInputTokens: usage.CacheRead, CacheCreationInputTokens: usage.CacheWrite}, model: line.Message.Model}
 		}
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, err
 	}
-	// An export can carry both the native records and their stream view.
-	// They describe the same requests, so choose one channel per transcript.
-	if len(requests) > 0 {
-		return requests, nil
+	// Choose exactly one view per transcript. The stream view carries the
+	// full cache breakdown, so it wins over the native records.
+	switch {
+	case len(assistant) > 0:
+		return assistant, nil
+	case len(native) > 0:
+		return native, nil
 	}
 	return steps, nil
 }
