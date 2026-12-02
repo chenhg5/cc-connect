@@ -33,7 +33,7 @@ type RawCardUpdater interface {
 
 // errCardTarget marks a /cards/update request whose platform cannot be
 // determined (unknown name, or several card platforms and no session key).
-var errCardTarget = errors.New("card platform")
+var errCardTarget = errors.New("cannot determine the card platform")
 
 // isJSONObject reports whether raw holds a JSON object.
 func isJSONObject(raw json.RawMessage) bool {
@@ -145,7 +145,7 @@ func (e *Engine) UpdateCard(sessionKey, messageID string, card json.RawMessage) 
 	if sessionKey != "" {
 		p, _ := e.platformForSessionKey(sessionKey)
 		if p == nil {
-			return fmt.Errorf("%w for session key %q not found", errCardTarget, sessionKey)
+			return fmt.Errorf("%w: no platform found for session key %q", errCardTarget, sessionKey)
 		}
 		platformName = p.Name()
 	}

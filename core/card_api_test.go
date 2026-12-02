@@ -272,6 +272,9 @@ func TestCards_WorkspacePrefixedSessionKeyOnBothEndpoints(t *testing.T) {
 	if rec.Code != http.StatusBadRequest {
 		t.Fatalf("unknown platform: status = %d, body=%s", rec.Code, rec.Body.String())
 	}
+	if want := `no platform found for session key "/root/work:telegram:1:2"`; !strings.Contains(rec.Body.String(), want) {
+		t.Fatalf("unknown platform: body=%q, want it to contain %q", rec.Body.String(), want)
+	}
 	if len(p.updates) != 1 {
 		t.Fatalf("an unresolvable key updated a card: %+v", p.updates)
 	}
