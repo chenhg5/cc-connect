@@ -334,7 +334,7 @@ func parseAgyModels(out string) []core.ModelOption {
 		}
 		models = append(models, core.ModelOption{Name: id, Desc: strings.TrimSpace(desc)})
 	}
-	return models
+	return collapseAgyModelVariants(models)
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
