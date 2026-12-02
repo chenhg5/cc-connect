@@ -1,6 +1,9 @@
 package core
 
-import "context"
+import (
+	"context"
+	"log/slog"
+)
 
 func reportDroppedInput(ctx context.Context, p Platform, reply any, reason string) {
 	if reporter, ok := p.(interface {
@@ -35,5 +38,32 @@ func (e *Engine) discardQueuedInputs(state *interactiveState, reason string) {
 			e.admissions.abandonInbound(q.committedInboundReceipt)
 		}
 		reportDroppedInput(e.ctx, q.platform, q.replyCtx, reason)
+	}
+}
+
+// popStaleQueuedInputsLocked detaches the stale prefix from the queue with
+// state.mu held. Keep platform callbacks outside that lock.
+func (e *Engine) popStaleQueuedInputsLocked(state *interactiveState) []queuedMessage {
+	n := 0
+	for n < len(state.pendingMessages) {
+		q := state.pendingMessages[n]
+		if q.committedVoice || q.committedInboundReceipt != nil || !e.isQueuedUserMessageStaleForDrainLocked(state, q.userMessageTimeMs) {
+			break
+		}
+		n++
+	}
+	stale := state.pendingMessages[:n]
+	state.pendingMessages = state.pendingMessages[n:]
+	return stale
+}
+
+func (e *Engine) reportStaleQueuedInputs(stale []queuedMessage, sessionKey, phase string) {
+	if len(stale) == 0 {
+		return
+	}
+	slog.Info("dropped stale queued user messages "+phase, "session", sessionKey, "dropped", len(stale))
+	for _, q := range stale {
+		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
+		reportDroppedInput(e.ctx, q.platform, q.replyCtx, "stale")
 	}
 }
