@@ -666,6 +666,29 @@ while (-not (Test-Path $env:CODEX_RELEASE_FILE)) { Start-Sleep -Milliseconds 10 
 	waitForFileLines(t, startsFile, 2)
 }
 
+func TestBeginTurn_CompletedProcessReleaseHasDeadline(t *testing.T) {
+	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "thread-stuck", "", nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.cancel()
+	cs.turnInFlight.Store(true)
+	cs.turnCompleted = true
+	cs.turnDone = make(chan struct{})
+
+	oldTimeout := codexTurnReleaseTimeout
+	codexTurnReleaseTimeout = 30 * time.Millisecond
+	defer func() { codexTurnReleaseTimeout = oldTimeout }()
+	start := time.Now()
+	err = cs.beginTurn()
+	if err == nil || !strings.Contains(err.Error(), "previous completed turn did not release") {
+		t.Fatalf("beginTurn error = %v, want explicit release timeout", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("beginTurn took %v after deadline", elapsed)
+	}
+}
+
 func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
 	workDir := t.TempDir()
 	binDir := filepath.Join(workDir, "bin")
