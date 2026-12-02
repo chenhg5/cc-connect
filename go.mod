@@ -2,8 +2,6 @@ module github.com/chenhg5/cc-connect
 
 go 1.26.0
 
-toolchain go1.27.4
-
 require (
 	cloud.google.com/go/pubsub/v2 v2.4.0
 	github.com/BurntSushi/toml v1.6.0
