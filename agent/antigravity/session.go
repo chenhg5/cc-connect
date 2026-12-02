@@ -22,24 +22,31 @@ import (
 
 // antigravitySession manages multi-turn conversations with the Antigravity CLI (agy).
 type antigravitySession struct {
-	cmd              string
-	extraArgs        []string // extra args from cmd, prepended before agy args
-	workDir          string
-	model            string
-	effort           string
-	mode             string
-	timeout          time.Duration
-	extraEnv         []string
-	events           chan core.Event
-	closeOnce        sync.Once
-	chatID           atomic.Value // stores string
-	ctx              context.Context
-	cancel           context.CancelFunc
-	wg               sync.WaitGroup
-	alive            atomic.Bool
-	warnedModel      atomic.Bool
-	warnedEffort     atomic.Bool
-	permissionBridge *agyPermissionBridge
+	usageMu              sync.Mutex
+	usageMeter           *core.UsageMeter
+	meterSession         string
+	resuming             bool
+	usageBaselineKnown   bool
+	turnSteps            map[int]agyUsage
+	childUsageIncomplete bool
+	cmd                  string
+	extraArgs            []string // extra args from cmd, prepended before agy args
+	workDir              string
+	model                string
+	effort               string
+	mode                 string
+	timeout              time.Duration
+	extraEnv             []string
+	events               chan core.Event
+	closeOnce            sync.Once
+	chatID               atomic.Value // stores string
+	ctx                  context.Context
+	cancel               context.CancelFunc
+	wg                   sync.WaitGroup
+	alive                atomic.Bool
+	warnedModel          atomic.Bool
+	warnedEffort         atomic.Bool
+	permissionBridge     *agyPermissionBridge
 }
 
 func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, workDir, model, effort, mode, resumeID string, extraEnv []string, timeout time.Duration) (*antigravitySession, error) {
@@ -54,6 +61,7 @@ func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, 
 		as.permissionBridge = bridge
 	}
 
+	as.prepareUsageMeter(resumeID)
 	return as, nil
 }
 
@@ -76,6 +84,7 @@ func newAntigravitySessionState(ctx context.Context, cmd string, extraArgs []str
 
 	if resumeID != "" && resumeID != core.ContinueSession {
 		as.chatID.Store(resumeID)
+		as.resuming = true
 	}
 
 	return as
@@ -86,6 +95,9 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		return fmt.Errorf("session is closed")
 	}
 
+	as.usageMu.Lock()
+	as.turnSteps = nil
+	as.usageMu.Unlock()
 	// Capture existing chat logs so we can identify a new session on first turn
 	preEntries := make(map[string]bool)
 	homeDir, err := os.UserHomeDir()
@@ -201,7 +213,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, preConversations, time.Now())
+		as.readLoop(ctx, cancel, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, preConversations, time.Now())
 	}()
 
 	return nil
@@ -271,8 +283,42 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	return args
 }
 
-func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time) {
+// agyResultGrace is how long agy may keep running after it printed its
+// result event. The turn is over by then; a process that lingers past it is
+// stopped so the next message is not queued behind it.
+var agyResultGrace = 10 * time.Second
+
+type agyUsage struct {
+	InputTokens     int `json:"input_tokens"`
+	OutputTokens    int `json:"output_tokens"`
+	ThinkingTokens  int `json:"thinking_tokens"`
+	CacheReadTokens int `json:"cache_read_tokens"`
+}
+
+// resultEvent maps agy's usage onto cc-connect's. agy's counts overlap: its
+// documented sample has total = input + output, with the cache hits inside
+// input and the thinking inside output. cc-connect wants input net of cache
+// hits, and output with the reasoning included (and also reported apart).
+func (u agyUsage) resultEvent(sessionID string) core.Event {
+	input := u.InputTokens
+	if u.CacheReadTokens > 0 && input >= u.CacheReadTokens {
+		input -= u.CacheReadTokens
+	}
+	return core.Event{
+		Type:                  core.EventResult,
+		SessionID:             sessionID,
+		Done:                  true,
+		InputTokens:           input,
+		OutputTokens:          u.OutputTokens,
+		ReasoningOutputTokens: u.ThinkingTokens,
+		CacheReadInputTokens:  u.CacheReadTokens,
+	}
+}
+
+func (as *antigravitySession) readLoop(ctx context.Context, cancel context.CancelFunc, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time) {
 	defer as.wg.Done()
+	var result *agyStreamResult
+	var pendingResultError *core.Event
 	hasResponse := false
 	reportedError := false
 	parser := newAgyOutputParser()
@@ -283,9 +329,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 
 		err := cmd.Wait()
 
-		// Detect conversation ID if this was the first turn of a fresh session.
-		// agy may flush the chat file only while the process is exiting, so wait
-		// for process reaping before scanning the chat directory.
+		// A terminal result can omit its ID. Recover any still-missing ID
+		// after process reaping, when agy has flushed its chat file.
 		if as.CurrentSessionID() == "" {
 			var sid, rejected string
 			exitedAt := time.Now()
@@ -314,6 +359,20 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 
 		sid := as.CurrentSessionID()
+		if pendingResultError != nil {
+			// A terminal error can precede the chat-file ID. Settle only after
+			// recovery so Error and Done share one persisted meter baseline.
+			usage := as.turnUsageEvent(sid, result.Usage)
+			errorEvent := *pendingResultError
+			errorEvent.SessionID = sid
+			errorEvent.InputTokens, errorEvent.OutputTokens = usage.InputTokens, usage.OutputTokens
+			errorEvent.CacheReadInputTokens, errorEvent.ReasoningOutputTokens = usage.CacheReadInputTokens, usage.ReasoningOutputTokens
+			errorEvent.Sidechain, errorEvent.UsageIncomplete = usage.Sidechain, usage.UsageIncomplete
+			select {
+			case as.events <- errorEvent:
+			case <-as.ctx.Done():
+			}
+		}
 		stderrMsg := redactAgyStderr(stderrBuf.String(), cmd.Env)
 		var processErr error
 		// Only a nonblank terminal response can override a late process error.
@@ -332,15 +391,31 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 		if processErr != nil {
 			slog.Error("antigravitySession: process failed", "error", processErr)
+			// The engine ends this turn on EventError, so its usage belongs on
+			// that event. The final Done event must not bill it a second time.
+			usage := agyUsage{}
+			if result != nil {
+				usage = result.Usage
+			}
+			errorEvent := as.turnUsageEvent(sid, usage)
+			errorEvent.Type, errorEvent.Done, errorEvent.Error = core.EventError, false, processErr
+			errorEvent.UsageIncomplete = errorEvent.UsageIncomplete || result == nil
 			select {
-			case as.events <- core.Event{Type: core.EventError, Error: processErr}:
+			case as.events <- errorEvent:
 			case <-as.ctx.Done():
 			}
 		}
 
 		// Finalize turn.
+		done := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
+		if result != nil {
+			done = as.turnUsageEvent(sid, result.Usage)
+		} else {
+			done = as.turnUsageEvent(sid, agyUsage{})
+			done.UsageIncomplete = true
+		}
 		select {
-		case as.events <- core.Event{Type: core.EventResult, SessionID: sid, Done: true}:
+		case as.events <- done:
 		case <-as.ctx.Done():
 		}
 	}()
@@ -358,6 +433,10 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		isStreamEvent, events := parser.parseLine(line)
 		if isStreamEvent {
 			streamFormatDetected = true
+			if r := parser.Result(); r != nil && result == nil {
+				result = r
+				time.AfterFunc(agyResultGrace, cancel)
+			}
 		} else if !streamFormatDetected {
 			// Keep compatibility with wrappers or older CLIs that ignore the
 			// output-format flag and still write plain text.
@@ -371,11 +450,37 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			if event.SessionID != "" && as.CurrentSessionID() == "" {
 				as.chatID.Store(event.SessionID)
 			}
-			if event.Type == core.EventError {
-				reportedError = true
+			if encoded, ok := event.Metadata["agy_subagents"].(string); ok {
+				var children agySubagentInfo
+				if json.Unmarshal([]byte(encoded), &children) == nil {
+					as.trackSubagentLogs(as.CurrentSessionID(), &children)
+				}
+				continue
+			}
+			if encoded, ok := event.Metadata["agy_step_usage"].(string); ok {
+				var step agyStepUpdate
+				if json.Unmarshal([]byte(encoded), &step) == nil && step.Usage != nil {
+					as.usageMu.Lock()
+					if as.turnSteps == nil {
+						as.turnSteps = map[int]agyUsage{}
+					}
+					as.turnSteps[step.StepIndex] = *step.Usage
+					as.usageMu.Unlock()
+				}
+				continue
 			}
 			if event.Type == core.EventText && strings.TrimSpace(event.Content) != "" {
 				hasResponse = true
+			}
+			if event.Type == core.EventError {
+				reportedError = true
+			}
+			if event.Type == core.EventError && result != nil {
+				if pendingResultError == nil {
+					copy := event
+					pendingResultError = &copy
+				}
+				continue
 			}
 			select {
 			case as.events <- event:
