@@ -5923,6 +5923,9 @@ var agentErrorHandlers = []agentErrorHandler{
 }
 
 func (e *Engine) agentErrorReply(err error) (string, string) {
+	if errors.Is(err, ErrAgentTurnReleaseReset) {
+		return e.i18n.T(MsgAgentTurnReleaseReset), "agent_turn_release_reset"
+	}
 	errMsg := err.Error()
 	lower := strings.ToLower(errMsg)
 	if strings.Contains(lower, "thread-store conflict") || strings.Contains(lower, "already has an active writer") {
@@ -6070,14 +6073,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					stopTyping()
 					stopTyping = nil
 				}
-				e.notifyDroppedQueuedMessages(state, err)
+				userMsg, _ := e.agentErrorReply(err)
+				e.notifyDroppedQueuedMessagesWithText(state, userMsg)
 				if state.agentSession == nil || !state.agentSession.Alive() {
 					e.cleanupInteractiveState(sessionKey, state)
 				}
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
-				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+				e.send(p, replyCtx, userMsg)
 				return
 			}
 			continue
