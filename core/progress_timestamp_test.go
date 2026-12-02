@@ -192,3 +192,75 @@ func TestCompactProgressWriter_ToolResultGetsArrivalTime(t *testing.T) {
 		t.Fatalf("result time %v is outside arrival interval [%v, %v]", at, beforeResult, afterResult)
 	}
 }
+
+// TestProcessInteractiveEvents_StructuredToolRowsRecordDistinctTimes covers the
+// structured card end to end: the tool-use row keeps the time it was observed,
+// and the separate tool-result row records when the result arrived.
+func TestProcessInteractiveEvents_StructuredToolRowsRecordDistinctTimes(t *testing.T) {
+	p := &stubCompactProgressPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "feishu"},
+		style:              "card",
+		supportPayload:     true,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "feishu:structured-timestamps"
+	session := e.sessions.GetOrCreateActive(key)
+	as := newControllableSession("structured-timestamps")
+	state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[key] = state
+
+	before := time.Now()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, key, "m", before, nil, nil, state.replyCtx, 0)
+	}()
+	as.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "pwd"}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(p.getPreviewStarts()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("tool-use row was never rendered")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	const gap = 20 * time.Millisecond
+	time.Sleep(gap)
+	resultSent := time.Now()
+	as.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"}
+	as.events <- Event{Type: EventResult, Content: "done", Done: true}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processInteractiveEvents did not finish")
+	}
+
+	edits := p.getPreviewEdits()
+	if len(edits) == 0 {
+		t.Fatal("no progress card updates")
+	}
+	parsed, ok := ParseProgressCardPayload(edits[len(edits)-1])
+	if !ok {
+		t.Fatalf("final progress card is not a structured payload: %q", edits[len(edits)-1])
+	}
+	var use, result *ProgressCardEntry
+	for i := range parsed.Items {
+		switch parsed.Items[i].Kind {
+		case ProgressEntryToolUse:
+			use = &parsed.Items[i]
+		case ProgressEntryToolResult:
+			result = &parsed.Items[i]
+		}
+	}
+	if use == nil || result == nil {
+		t.Fatalf("want separate tool-use and tool-result rows: %+v", parsed.Items)
+	}
+	if use.Timestamp.Before(before) || !use.Timestamp.Before(resultSent) {
+		t.Fatalf("tool-use time %v should be observed before the result was sent at %v", use.Timestamp, resultSent)
+	}
+	if result.Timestamp.Before(resultSent) || result.Timestamp.After(time.Now()) {
+		t.Fatalf("tool-result time %v should be its arrival time (after %v)", result.Timestamp, resultSent)
+	}
+	if result.Timestamp.Sub(use.Timestamp) < gap {
+		t.Fatalf("tool-use and tool-result rows should carry distinct times: %v vs %v", use.Timestamp, result.Timestamp)
+	}
+}
