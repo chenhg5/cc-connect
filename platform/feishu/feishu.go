@@ -187,6 +187,7 @@ type Platform struct {
 	noReplyToTrigger        bool
 	resolveMentions         bool
 	client                  *lark.Client
+	messageTransport        *feishuMessageTransport // nil uses the authenticated SDK transport
 	replayClient            *lark.Client
 	replayClientMu          sync.Mutex
 	handler                 core.MessageHandler
@@ -5481,11 +5482,11 @@ func (p *Platform) buildReplyMessageReqBodyWithUUID(rc replyContext, msgType, co
 	body := larkim.NewReplyMessageReqBodyBuilder().
 		MsgType(msgType).
 		Content(content)
-	if idempotencyKey != "" {
-		body.Uuid(idempotencyKey)
-	}
 	if p.shouldReplyInThread(rc) {
 		body.ReplyInThread(true)
+	}
+	if idempotencyKey != "" {
+		body.Uuid(idempotencyKey)
 	}
 	return body.Build()
 }
@@ -5514,14 +5515,15 @@ func (p *Platform) replyMessageID(ctx context.Context, rc replyContext, msgType,
 }
 
 func (p *Platform) replyMessageIDWithConfirmation(ctx context.Context, rc replyContext, msgType, content, idempotencyKey string, requireConfirmation bool) (string, error) {
+	body := p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, idempotencyKey)
 	req := larkim.NewReplyMessageReqBuilder().
 		MessageId(rc.messageID).
-		Body(p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, idempotencyKey)).
+		Body(body).
 		Build()
 	var messageID string
 	err := p.withTransientRetry(ctx, "reply", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "reply", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
-			resp, err := client.Im.Message.Reply(ctx, req, options...)
+			resp, err := p.callReplyMessage(ctx, client, rc.messageID, body, req, options...)
 			if err != nil {
 				return fmt.Errorf("%s: reply api call: %w", p.tag(), err)
 			}
@@ -5587,14 +5589,16 @@ func (p *Platform) createMessageIDWithConfirmation(ctx context.Context, chatID, 
 	if uuid != "" {
 		body.Uuid(uuid)
 	}
+	receiveIDType = createMessageReceiveIDType(receiveIDType)
+	requestBody := body.Build()
 	req := larkim.NewCreateMessageReqBuilder().
-		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
-		Body(body.Build()).
+		ReceiveIdType(receiveIDType).
+		Body(requestBody).
 		Build()
 	var messageID string
 	err := p.withTransientRetry(ctx, op, func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
-			resp, err := client.Im.Message.Create(ctx, req, options...)
+			resp, err := p.callCreateMessage(ctx, client, receiveIDType, requestBody, req, options...)
 			if err != nil {
 				return fmt.Errorf("%s: %s api call: %w", p.tag(), op, err)
 			}
@@ -6848,15 +6852,14 @@ func (p *Platform) UpdateMessageWithStatusFooter(ctx context.Context, previewHan
 }
 
 func (p *Platform) patchCardMessage(ctx context.Context, messageID, cardJSON string) error {
+	body := larkim.NewPatchMessageReqBodyBuilder().Content(cardJSON).Build()
 	req := larkim.NewPatchMessageReqBuilder().
 		MessageId(messageID).
-		Body(larkim.NewPatchMessageReqBodyBuilder().
-			Content(cardJSON).
-			Build()).
+		Body(body).
 		Build()
 	return p.withTransientRetry(ctx, "patch message", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "patch message", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
-			resp, err := client.Im.Message.Patch(ctx, req, options...)
+			resp, err := p.callPatchMessage(ctx, client, messageID, body, req, options...)
 			if err != nil {
 				return fmt.Errorf("%s: patch message: %w", p.tag(), err)
 			}
