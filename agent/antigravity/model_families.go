@@ -1,38 +1,40 @@
 package antigravity
 
 import (
+	"slices"
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
 )
 
-// collapseAgyModelVariants keeps one option per model family. Only strip a
-// suffix when the CLI's display name independently identifies it as effort.
-func collapseAgyModelVariants(models []core.ModelOption) []core.ModelOption {
+// collapseAgyModelVariants keeps one option per model family only for effort
+// values the CLI can select separately. The display name must confirm the suffix.
+func collapseAgyModelVariants(models []core.ModelOption, efforts []string) []core.ModelOption {
+	if len(efforts) == 0 {
+		return models
+	}
+
 	var families []core.ModelOption
-	seen := make(map[string]bool, len(models))
+	indices := make(map[string]int, len(models))
 	for _, model := range models {
-		if separator := strings.LastIndexByte(model.Name, '-'); separator > 0 {
-			base, effort := model.Name[:separator], model.Name[separator+1:]
-			suffix := " (" + effort + ")"
-			if isAgyEffortSuffix(effort) && strings.HasSuffix(strings.ToLower(model.Desc), suffix) {
+		original := model.Name
+		if idx := strings.LastIndex(model.Desc, " ("); idx >= 0 {
+			effort, ok := strings.CutSuffix(strings.ToLower(model.Desc[idx+2:]), ")")
+			if base, found := strings.CutSuffix(original, "-"+effort); ok && found && base != "" && slices.Contains(efforts, effort) {
 				model.Name = base
-				model.Desc = model.Desc[:len(model.Desc)-len(suffix)]
+				model.Desc = model.Desc[:idx]
 			}
 		}
-		if !seen[model.Name] {
+
+		index, seen := indices[model.Name]
+		if !seen {
+			index = len(families)
+			indices[model.Name] = index
 			families = append(families, model)
-			seen[model.Name] = true
+		}
+		if original != model.Name {
+			families[index].VariantIDs = append(families[index].VariantIDs, original)
 		}
 	}
 	return families
-}
-
-func isAgyEffortSuffix(effort string) bool {
-	switch effort {
-	case "low", "medium", "high", "xhigh", "max":
-		return true
-	default:
-		return false
-	}
 }

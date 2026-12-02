@@ -52,7 +52,7 @@ cc-connect 完整功能使用指南。
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
 | `/show <引用>` | 按引用查看文件、目录或代码片段 |
 | `/allow <工具名>` | 预授权工具 |
-| `/reasoning [等级]` | 查看或切换推理强度（Codex）|
+| `/reasoning [等级]` | 查看或切换推理强度（例如 Codex 或支持 `--effort` 的 Antigravity）|
 | `/mode [名称]` | 查看或切换权限模式 |
 | `/retry [新内容]` | 撤回最新一轮并重新发送，可替换为新内容（OpenCode）。别名：`/redo` |
 | `/stop` | 停止当前执行 |
