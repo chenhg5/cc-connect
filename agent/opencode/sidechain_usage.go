@@ -4,6 +4,8 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -55,7 +57,13 @@ func (m *opencodeSidechainMeter) collect() *core.SidechainUsage {
 	}
 	if _, err := os.Stat(m.path); err != nil {
 		m.incomplete = true
-		slog.Warn("opencode: child usage database unavailable", "error", err)
+		if errors.Is(err, fs.ErrNotExist) {
+			// No database (yet, or an OpenCode build that keeps sessions
+			// elsewhere): expected, and checked on every turn.
+			slog.Debug("opencode: child usage database not found", "path", m.path)
+		} else {
+			slog.Warn("opencode: child usage database unavailable", "error", err)
+		}
 		return nil
 	}
 	db, err := sql.Open("sqlite", (&url.URL{Scheme: "file", Path: m.path, RawQuery: "mode=ro"}).String())
