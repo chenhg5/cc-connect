@@ -3,6 +3,7 @@ package codex
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
@@ -33,7 +34,20 @@ func (s *appServerSession) GoalActive() bool {
 	return s.goal != nil && s.goal.Status == "active"
 }
 
+// appServerGoalRequestTimeout bounds user-initiated native Goal RPCs.
+const appServerGoalRequestTimeout = 10 * time.Second
+
+// appServerGoalProbeTimeout bounds the startup Goal probe on resumed threads.
+// The probe runs on the session start path, so an app-server that never
+// answers thread/goal/get must not delay startup beyond this. It is a var so
+// tests can shorten it.
+var appServerGoalProbeTimeout = 1500 * time.Millisecond
+
 func (s *appServerSession) goalRequest(method string, params map[string]any) (*core.Goal, error) {
+	return s.goalRequestWithTimeout(method, params, appServerGoalRequestTimeout)
+}
+
+func (s *appServerSession) goalRequestWithTimeout(method string, params map[string]any, timeout time.Duration) (*core.Goal, error) {
 	threadID := s.CurrentSessionID()
 	if threadID == "" {
 		return nil, fmt.Errorf("native goal requires a thread")
@@ -46,7 +60,7 @@ func (s *appServerSession) goalRequest(method string, params map[string]any) (*c
 		Goal    *core.Goal `json:"goal"`
 		Cleared *bool      `json:"cleared"`
 	}
-	if err := s.requestWithTimeout(method, params, &response, 10*time.Second); err != nil {
+	if err := s.requestWithTimeout(method, params, &response, timeout); err != nil {
 		return nil, fmt.Errorf("%s: %w", method, err)
 	}
 	if method == "thread/goal/clear" && response.Cleared == nil {
@@ -68,6 +82,21 @@ func (s *appServerSession) goalRequest(method string, params map[string]any) (*c
 
 func (s *appServerSession) GetGoal() (*core.Goal, error) {
 	return s.goalRequest("thread/goal/get", map[string]any{})
+}
+
+// probeGoal loads the native Goal of a resumed thread so GoalActive reflects
+// it before the first turn (idle cleanup and restart recovery depend on it).
+// A fresh thread cannot have a Goal, so it is not probed. Failure is never
+// fatal: an app-server without the goal RPCs (method-not-found), or one that
+// does not answer within appServerGoalProbeTimeout, leaves the session
+// running with no cached Goal; /goal reports the error when actually used.
+func (s *appServerSession) probeGoal(resumeID string) {
+	if resumeID == "" || resumeID == core.ContinueSession {
+		return
+	}
+	if _, err := s.goalRequestWithTimeout("thread/goal/get", map[string]any{}, appServerGoalProbeTimeout); err != nil {
+		slog.Debug("codex native goals unavailable", "error", err)
+	}
 }
 
 func (s *appServerSession) SetGoal(u core.GoalUpdate) (*core.Goal, error) {
