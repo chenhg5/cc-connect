@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -88,21 +89,34 @@ func TestGetModel_NoProbeWithoutModel(t *testing.T) {
 	}
 }
 
-func TestParseAgyModels(t *testing.T) {
+func TestAgyModelFamilies_FollowCLIReasoningSupport(t *testing.T) {
 	out := "Fetching available models...\n" +
 		"gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n" +
 		"gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n" +
+		"gemini-3.8-flash-ultra-high\tGemini 3.8 Flash (Ultra-High)\n" +
 		"claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n" +
 		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n" +
 		"gemini-pro-orchestrator\tOrchestrator (Carbon)\n" +
 		"unrelated-high\tUnrelated High\n" +
 		"\n"
-	got := parseAgyModels(out)
+	models := parseAgyModels(out)
+	legacy := parseAgyHelp("--model <model>")
+	unchanged := collapseAgyModelVariants(models, legacy.supportedEfforts())
+	if len(unchanged) != 7 || unchanged[0].Name != "gemini-3.8-flash-high" || unchanged[1].Name != "gemini-3.8-flash-low" {
+		t.Fatalf("model variants should remain selectable without --effort, got %+v", unchanged)
+	}
+
+	modern := parseAgyHelp("--model <model>\n--effort Reasoning effort (low|high|ultra-high)")
+	got := collapseAgyModelVariants(models, modern.supportedEfforts())
 	if len(got) != 5 {
-		t.Fatalf("parseAgyModels = %+v, want 5 models", got)
+		t.Fatalf("model families = %+v, want 5 models", got)
 	}
 	if got[0].Name != "gemini-3.8-flash" || got[0].Desc != "Gemini 3.8 Flash" {
 		t.Fatalf("first model = %+v", got[0])
+	}
+	wantIDs := []string{"gemini-3.8-flash-high", "gemini-3.8-flash-low", "gemini-3.8-flash-ultra-high"}
+	if !slices.Equal(got[0].VariantIDs, wantIDs) {
+		t.Fatalf("family variant IDs = %v, want %v", got[0].VariantIDs, wantIDs)
 	}
 	if got[1].Name != "claude-sonnet-4-6" || got[2].Name != "gemini-pro-orchestrator-neon" ||
 		got[3].Name != "gemini-pro-orchestrator" || got[4].Name != "unrelated-high" {

@@ -218,20 +218,25 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 	cmdName := a.cmd
 	// Same command line as the capability probe and the turns, so wrappers
 	// such as "timeout 3600 agy" list models through the wrapper.
-	args := append(append([]string(nil), a.cliExtraArgs...), "models")
+	extraArgs := append([]string(nil), a.cliExtraArgs...)
 	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
 	a.mu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cmdName, args...)
+	cmd := exec.CommandContext(ctx, cmdName, append(extraArgs, "models")...)
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		slog.Debug("antigravity: agy models failed", "error", err)
 		return nil
 	}
-	return parseAgyModels(string(out))
+	models := parseAgyModels(string(out))
+	if len(models) == 0 {
+		return models
+	}
+	caps := agyCapabilitiesFor(ctx, cmdName, extraArgs, env)
+	return collapseAgyModelVariants(models, caps.supportedEfforts())
 }
 
 func parseAgyModels(out string) []core.ModelOption {
@@ -244,7 +249,7 @@ func parseAgyModels(out string) []core.ModelOption {
 		}
 		models = append(models, core.ModelOption{Name: id, Desc: strings.TrimSpace(desc)})
 	}
-	return collapseAgyModelVariants(models)
+	return models
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {

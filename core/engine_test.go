@@ -5003,6 +5003,39 @@ func TestCmdModel_ListShowsFullCatalogAsTextOnCardPlatform(t *testing.T) {
 	}
 }
 
+func TestCmdModel_MarksSavedFamilyVariant(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "family-high"},
+		models: []ModelOption{
+			{Name: "other"},
+			{Name: "family", VariantIDs: []string{"family-low", "family-high"}},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	msg := &Message{SessionKey: "card:user1", ReplyCtx: "ctx"}
+
+	e.cmdModel(p, msg, []string{"list"})
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "> 2. family") || strings.Contains(sent[0], "family-high") {
+		t.Fatalf("expected the family to be displayed and marked, got %v", sent)
+	}
+	e.cmdModel(p, msg, nil)
+	if len(p.repliedCards) != 1 {
+		t.Fatalf("expected the model picker card, got %d cards", len(p.repliedCards))
+	}
+	for _, elem := range p.repliedCards[0].Elements {
+		if selectElem, ok := elem.(CardSelect); ok {
+			if selectElem.InitValue != "act:/model switch 2" || agent.GetModel() != "family-high" {
+				t.Fatalf("unexpected selection %q or stored model %q", selectElem.InitValue, agent.GetModel())
+			}
+			return
+		}
+	}
+	t.Fatal("model picker card is missing its selector")
+}
+
 func TestCmdModel_UpdatesActiveProviderModel(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubModelModeAgent{

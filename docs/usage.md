@@ -48,7 +48,7 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/model switch <alias>` | Switch by model name, alias, or list number |
 | `/dir [path]` | Show or switch the agent work directory |
 | `/allow <tool>` | Pre-allow a tool (next session) |
-| `/reasoning [level]` | View or switch reasoning effort (Codex) |
+| `/reasoning [level]` | View or switch reasoning effort (for example, Codex or Antigravity with `--effort`) |
 | `/mode [name]` | View or switch permission mode |
 | `/stop` | Stop current execution |
 | `/ps <message>` / `/btw <message>` | Send a supplement to the running task |
