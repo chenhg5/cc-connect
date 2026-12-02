@@ -657,8 +657,6 @@ func runBackgroundCombo(t *testing.T, tc comboCase, end string) []string {
 // an answer goes out alone and without the agent footer, a NO_REPLY turn
 // stays silent, and only a turn with no answer at all says "(empty
 // response)" (foreground result path) or nothing (every other path).
-// Background turns do not honour NO_REPLY in any mode (independent of
-// final mode), so NO_REPLY cases run on the foreground paths only.
 func TestFinalMode_AnswerSelectionCombinations(t *testing.T) {
 	cases := finalModeCombos()
 	empty := NewI18n(LangEnglish).T(MsgEmptyResponse)
@@ -667,13 +665,35 @@ func TestFinalMode_AnswerSelectionCombinations(t *testing.T) {
 		if tc.result == "" {
 			checkCombo(t, "foreground channel closed", tc, runForegroundCombo(t, tc, true), nil)
 		}
-		if strings.Contains(tc.name, "/NO_REPLY/") {
-			continue
-		}
 		checkCombo(t, "background result", tc, runBackgroundCombo(t, tc, "result"), nil)
 		if tc.result == "" {
 			checkCombo(t, "background partial flush", tc, runBackgroundCombo(t, tc, "partial"), nil)
 		}
 	}
 	t.Logf("%d combinations", len(cases))
+}
+
+// A NO_REPLY marker that arrives as its own text chunk: right after a tool
+// call it is the whole answer and the turn stays silent; after text in the
+// same segment that text is the answer and the marker is dropped (as in
+// the other modes, #2434). Narration before the last tool call never
+// becomes the answer.
+func TestFinalMode_StandaloneNoReplyChunk(t *testing.T) {
+	text := func(s string) Event { return Event{Type: EventText, Content: s} }
+	tool := Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"}
+	cases := []comboCase{
+		{name: "marker opens the last segment", events: []Event{text("Let me check."), tool, text("NO_REPLY")}, answer: comboSilent},
+		{name: "marker opens the last segment, result repeats it", events: []Event{text("Let me check."), tool, text("NO_REPLY")}, result: "NO_REPLY", answer: comboSilent},
+		{name: "marker after the answer", events: []Event{text("Answer."), text("NO_REPLY")}, answer: "Answer."},
+		{name: "marker after the answer, result repeats it", events: []Event{text("Let me check."), tool, text("Answer."), text("NO_REPLY")}, result: "NO_REPLY", answer: "Answer."},
+		{name: "marker after the answer behind a tool", events: []Event{text("Let me check."), tool, text("Answer."), text("NO_REPLY")}, answer: "Answer."},
+	}
+	empty := NewI18n(LangEnglish).T(MsgEmptyResponse)
+	for _, tc := range cases {
+		checkCombo(t, "foreground result", tc, runForegroundCombo(t, tc, false), []string{empty})
+		checkCombo(t, "background result", tc, runBackgroundCombo(t, tc, "result"), nil)
+		if tc.result == "" {
+			checkCombo(t, "background partial flush", tc, runBackgroundCombo(t, tc, "partial"), nil)
+		}
+	}
 }
