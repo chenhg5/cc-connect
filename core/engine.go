@@ -3963,7 +3963,9 @@ found:
 		slog.Error("failed to send permission response", "error", err)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
 	} else if submitted {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(confirmation))
+		if _, hasButtons := p.(InlineButtonSender); confirmation != MsgPermissionAllowed || !hasButtons {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(confirmation))
+		}
 	}
 	return true
 }

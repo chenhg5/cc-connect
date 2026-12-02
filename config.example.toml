@@ -2460,6 +2460,8 @@ app_secret = "your-feishu-app-secret"
 # work_dir = "/path/to/your/project"
 # base_url = "http://127.0.0.1:3080"
 # token = "<launch token>"
+# # Remote handshake tokens may appear in server/proxy access logs.
+# # Use HTTPS outside loopback; plain HTTP exposes the token on the network.
 # # agent_preset = "standard"
 # # model = "deepseek-official/deepseek-flash"
 # # timeout_mins = 30
