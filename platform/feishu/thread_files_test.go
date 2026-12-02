@@ -50,6 +50,7 @@ type threadFilesServer struct {
 	singleGets []string // message IDs fetched one by one (the quote path)
 	listCode   int
 	failMsgID  string // resource download for this message returns 500
+	hangMsgID  string // resource download for this message never answers
 	items      []map[string]any
 	pages      [][]map[string]any        // when set, served page by page instead of items
 	single     map[string]map[string]any // GET /im/v1/messages/:id responses
@@ -96,8 +97,12 @@ func newThreadFilesServer(t *testing.T, items []map[string]any) *threadFilesServ
 			msgID := strings.Split(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/")[0]
 			s.mu.Lock()
 			s.downloads = append(s.downloads, msgID)
-			fail := msgID == s.failMsgID
+			fail, hang := msgID == s.failMsgID, msgID == s.hangMsgID
 			s.mu.Unlock()
+			if hang {
+				<-r.Context().Done()
+				return
+			}
 			if fail {
 				w.WriteHeader(http.StatusInternalServerError)
 				writeJSON(t, w, map[string]any{"code": 234001, "msg": "boom"})
@@ -315,6 +320,40 @@ func TestThreadBackfillReportsDownloadFailure(t *testing.T) {
 	}
 	if !strings.Contains(msg.ExtraContent, "broken.dbc") || !strings.Contains(msg.ExtraContent, "om_bad") || !strings.Contains(msg.ExtraContent, "download failed") {
 		t.Fatalf("ExtraContent = %q, want a notice naming the file, message and failed stage", msg.ExtraContent)
+	}
+	if msg.Content != "analyse" {
+		t.Fatalf("Content = %q, want the user's text untouched", msg.Content)
+	}
+}
+
+// The backfill runs before the turn is dispatched, so it is bounded: a
+// download that does not finish within threadBackfillTimeout is reported as
+// unavailable and the turn goes ahead with what did arrive.
+func TestThreadBackfillDeadlineBoundsSlowDownload(t *testing.T) {
+	old := threadBackfillTimeout
+	threadBackfillTimeout = 300 * time.Millisecond
+	t.Cleanup(func() { threadBackfillTimeout = old })
+
+	now := time.Now().UnixMilli()
+	s := newThreadFilesServer(t, []map[string]any{
+		threadItem("om_slow", "file", tfAlice, `{"file_key":"file_slow","file_name":"slow.dbc"}`, now-1000, false),
+		threadItem("om_ok", "file", tfAlice, `{"file_key":"file_ok","file_name":"ok.dbc"}`, now-2000, false),
+	})
+	s.hangMsgID = "om_slow"
+	got := make(chan *core.Message, 2)
+	p := s.platform(func(_ core.Platform, msg *core.Message) { got <- msg })
+
+	start := time.Now()
+	sendGroupText(t, p, tfTrigger, tfAlice, "@_user_1 analyse", now, true)
+	msg := waitMessage(t, got)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("turn dispatched after %s, want it bounded by the backfill deadline", elapsed)
+	}
+	if len(msg.Files) != 1 || msg.Files[0].FileName != "ok.dbc" {
+		t.Fatalf("Files = %+v, want only ok.dbc", msg.Files)
+	}
+	if !strings.Contains(msg.ExtraContent, "slow.dbc") || !strings.Contains(msg.ExtraContent, "backfill limit") {
+		t.Fatalf("ExtraContent = %q, want a notice naming the file and the deadline", msg.ExtraContent)
 	}
 	if msg.Content != "analyse" {
 		t.Fatalf("Content = %q, want the user's text untouched", msg.Content)
