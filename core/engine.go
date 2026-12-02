@@ -7814,7 +7814,10 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	if perTurn, ok := state.agentSession.(PerTurnProcessSession); ok && perTurn.SpawnsProcessPerTurn() {
 		// Send would start a second agent process on the same conversation
 		// (see PerTurnProcessSession): run the P.S. as the next turn instead.
-		e.queuePsAsNextTurn(p, msg, text, iKey, session, sessions, agent)
+		state.mu.Lock()
+		workspaceDir := state.workspaceDir
+		state.mu.Unlock()
+		e.queuePsAsNextTurn(p, msg, text, iKey, workspaceDir, session, sessions, agent)
 		return
 	}
 	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
@@ -7827,7 +7830,8 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 
 // queuePsAsNextTurn queues a /ps text like a message sent while the session
 // is busy, telling the user it runs after the current turn rather than in it.
-func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKey string, session *Session, sessions *SessionManager, agent Agent) {
+// workspaceDir is the running turn's workspace (interactiveState.workspaceDir).
+func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKey, workspaceDir string, session *Session, sessions *SessionManager, agent Agent) {
 	queued := *msg
 	queued.Content = text
 	queued.Images, queued.Files = nil, nil
@@ -7838,11 +7842,7 @@ func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKe
 	// As for a queued message: the turn may have ended between the Busy
 	// check and the append, leaving no event loop to drain the queue.
 	if g, ok := session.TryLock(); ok {
-		workspace := strings.TrimSuffix(interactiveKey, ":"+msg.SessionKey)
-		if workspace == interactiveKey {
-			workspace = ""
-		}
-		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspace, g)
+		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, g)
 	}
 }
 
