@@ -49,6 +49,12 @@ const (
 	threadBackfillDeniedMax = 1024
 )
 
+// threadBackfillTimeout bounds the whole backfill (listing plus downloads),
+// which runs inline before the turn is dispatched: attachments that are not in
+// by then are reported as unavailable instead of holding the turn back. A
+// variable so tests can shorten it.
+var threadBackfillTimeout = 15 * time.Second
+
 // threadBackfillScopeHint names the scope Feishu requires to list a group
 // thread ("need scope: im:message.group_msg"); the downloads themselves work
 // with the ordinary message read scope.
@@ -328,6 +334,8 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 	// when it carries no images, so hand images to such a message as files.
 	imagesAsFiles := isSlashText(text)
 	i18n := core.NewI18n(core.DetectLanguage(text))
+	ctx, cancel := context.WithTimeout(ctx, threadBackfillTimeout)
+	defer cancel()
 	metas, limit, err := p.listThreadAttachments(ctx, threadID, currentID, userID, currentMs, skip)
 	if err != nil {
 		var listErr *threadListError
@@ -376,24 +384,25 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 			if name == "" {
 				name = "attachment"
 			}
-			data, err := p.downloadResource(m.messageID, m.key, "file")
+			data, err := p.downloadResourceChunked(ctx, m.messageID, m.key, "file")
 			if err != nil {
 				slog.Error(p.tag()+": download thread file failed",
 					"thread_id", threadID, "message_id", m.messageID, "file_name", name, "error", err)
 				out.notices = append(out.notices, i18n.Tf(core.MsgAttachmentUnavailable,
-					fmt.Sprintf("%s (message %s, download failed: %s)", name, m.messageID, clipThreadNotice(err.Error(), 200))))
+					fmt.Sprintf("%s (message %s, %s)", name, m.messageID, threadDownloadFailure(ctx, err))))
 				continue
 			}
 			out.files = append(out.files, core.FileAttachment{FileName: name, Data: data, MimeType: http.DetectContentType(data)})
 		case "image":
-			data, mimeType, err := p.downloadImage(m.messageID, m.key)
+			data, err := p.downloadResourceChunked(ctx, m.messageID, m.key, "image")
 			if err != nil {
 				slog.Error(p.tag()+": download thread image failed",
 					"thread_id", threadID, "message_id", m.messageID, "error", err)
 				out.notices = append(out.notices, i18n.Tf(core.MsgAttachmentUnavailable,
-					fmt.Sprintf("image (message %s, download failed: %s)", m.messageID, clipThreadNotice(err.Error(), 200))))
+					fmt.Sprintf("image (message %s, %s)", m.messageID, threadDownloadFailure(ctx, err))))
 				continue
 			}
+			mimeType := detectMimeType(data)
 			if imagesAsFiles {
 				out.files = append(out.files, core.FileAttachment{FileName: threadImageFileName(m.messageID, mimeType), Data: data, MimeType: mimeType})
 				break
@@ -430,6 +439,15 @@ func forwardedAttachmentIDs(parentID string, quoted quotedMessage, approved []qu
 		}
 	}
 	return ids
+}
+
+// threadDownloadFailure describes a failed backfill download for the notice
+// the agent sees, naming the backfill deadline when that is what stopped it.
+func threadDownloadFailure(ctx context.Context, err error) string {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return fmt.Sprintf("not downloaded within the %s backfill limit", threadBackfillTimeout)
+	}
+	return "download failed: " + clipThreadNotice(err.Error(), 200)
 }
 
 // clipThreadNotice keeps an error short enough for a notice in the prompt.
