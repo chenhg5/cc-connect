@@ -416,3 +416,70 @@ func TestSubagentCards_IgnoresStepsAfterFinishUntilRestart(t *testing.T) {
 		})
 	}
 }
+
+// TestSubagentCards_RenderLocalReferencesLikeTheMainCard runs the same
+// thinking step on the main agent's progress card and on a subagent card. With local
+// reference rendering enabled, both cards must show the rendered text, not
+// one the rendered and the other the raw path.
+func TestSubagentCards_RenderLocalReferencesLikeTheMainCard(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	e.SetReferenceConfig(ReferenceRenderCfg{
+		NormalizeAgents: []string{"codex"},
+		RenderPlatforms: []string{"feishu"},
+		DisplayPath:     "relative",
+		MarkerStyle:     "emoji",
+		EnclosureStyle:  "code",
+	})
+	e.display.ThinkingMessages = true
+	sessionKey := "feishu:subagent-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	as := newControllableSession("sid-refs")
+	as.events = make(chan Event, 32)
+	state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx", workspaceDir: "/root/code/demo"}
+	e.interactiveStates[sessionKey] = state
+
+	const raw = "look at /root/code/demo/src/app.ts:42"
+	for _, ev := range []Event{
+		{Type: EventThinking, Content: raw},
+		subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose"}),
+		subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStep, Step: ProgressCardEntry{Kind: ProgressEntryThinking, Text: raw}}),
+		subagentEvent(SubagentEvent{ID: "a", Phase: SubagentFinished, Status: "completed"}),
+		{Type: EventResult, Content: "done", Done: true},
+	} {
+		as.events <- ev
+	}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+	cards := waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool {
+		return c[cardA] != nil && c[cardA].State == ProgressCardStateCompleted
+	})
+	thinkingText := func(title string) string {
+		t.Helper()
+		card := cards[title]
+		if card == nil {
+			t.Fatalf("no card %q among %d cards", title, len(cards))
+		}
+		for _, item := range card.Items {
+			if item.Kind == ProgressEntryThinking {
+				return item.Text
+			}
+		}
+		t.Fatalf("card %q has no thinking step: %v", title, cardTexts(card))
+		return ""
+	}
+	var mainTitle string
+	for title := range cards {
+		if title != cardA {
+			mainTitle = title
+		}
+	}
+	mainText, subText := thinkingText(mainTitle), thinkingText(cardA)
+	if mainText == raw {
+		t.Fatalf("main card step was not rendered: %q", mainText)
+	}
+	if subText != mainText {
+		t.Fatalf("subagent card step = %q, main card step = %q; want the same rendering", subText, mainText)
+	}
+}
