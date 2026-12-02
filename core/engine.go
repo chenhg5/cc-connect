@@ -6783,6 +6783,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"session", session.ID,
 					"input_tokens", event.BillableUsage().InputTokens,
 					"output_tokens", event.BillableUsage().OutputTokens,
+					"usage_incomplete", event.UsageIncomplete,
 					"metadata", event.Metadata,
 				)
 				continue
@@ -7001,19 +7002,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var statusFooter string
 			var legacyStatusFooter string
 			if !isSilent {
-				contextUsage := replyFooterSessionContextUsage(state.agentSession)
+				contextUsage, hasContextReporter := replyFooterContextUsage(state.agentSession)
 				footerContext := replyFooterContextText(contextUsage, e.i18n)
 				if e.showContextIndicator {
 					if sdkPlausible {
-						contextTokens, contextWindow := event.InputTokens, modelContextWindow
-						if contextUsage != nil && contextUsage.ContextWindow > 0 {
-							contextWindow = contextUsage.ContextWindow
-							if contextUsage.UsedTokens > 0 {
-								contextTokens = contextUsage.UsedTokens
-							}
+						// A session that reports its own context usage owns the
+						// indicator. Event.InputTokens may count only this turn's
+						// uncached input (Codex), so it is no stand-in for the
+						// reported prompt size: a long session would show ~2%
+						// while the reporter knows it is ~70% full.
+						contextTokens, contextWindow := 0, 0
+						switch {
+						case contextUsage != nil && contextUsage.ContextWindow > 0 && contextUsage.UsedTokens > 0:
+							contextTokens, contextWindow = contextUsage.UsedTokens, contextUsage.ContextWindow
+						case !hasContextReporter:
+							contextTokens, contextWindow = event.InputTokens, modelContextWindow
 						}
 						if text := contextIndicatorText(contextTokens, contextWindow); text != "" {
 							footerContext = text
+						} else if footerContext == "" && selfPct > 0 {
+							footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 						}
 					} else if selfPct > 0 {
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
@@ -7049,6 +7057,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				"turn_duration", turnDuration,
 				"input_tokens", event.BillableUsage().InputTokens,
 				"output_tokens", event.BillableUsage().OutputTokens,
+				// The agent knows these counters miss part of the turn (e.g. an
+				// unreadable child transcript); they must not pass as a full bill.
+				"usage_incomplete", event.UsageIncomplete,
 				"silent", isSilent,
 			)
 			// DEBUG: full assistant response for in-depth debugging.
@@ -12404,7 +12415,7 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 	raw = strings.TrimSpace(raw)
 
 	if strings.HasPrefix(raw, "{") {
-		// JSON format: /provider add accepts provider fields such as name and api_key.
+		// JSON format: /provider add {"name":"relay","api_key":"sk-xxx",...}
 		var jp struct {
 			Name    string            `json:"name"`
 			APIKey  string            `json:"api_key"`
