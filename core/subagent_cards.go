@@ -290,17 +290,20 @@ func (c *subagentCards) apply(op subagentOp) {
 			return // only a new start may reopen a finished card
 		}
 		step := ev.Step
+		// The worker runs beside the turn, so it reads the display options
+		// under their lock: /quiet or /config may change them meanwhile.
+		display := c.e.displaySnapshot()
 		switch step.Kind {
 		case ProgressEntryThinking:
-			if !c.e.display.ThinkingMessages {
+			if !display.ThinkingMessages {
 				return
 			}
-			step.Text = truncateIf(step.Text, c.e.display.ThinkingMaxLen)
+			step.Text = truncateIf(step.Text, display.ThinkingMaxLen)
 		case ProgressEntryToolUse:
-			if !c.e.display.ToolMessages {
+			if !display.ToolMessages {
 				return
 			}
-			step.Text = truncateIf(step.Text, c.e.display.ToolMaxLen)
+			step.Text = truncateIf(step.Text, display.ToolMaxLen)
 		}
 		if step.Kind == ProgressEntryInfo {
 			card.lastText = strings.TrimSpace(step.Text)

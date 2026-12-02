@@ -412,6 +412,7 @@ type Engine struct {
 	speech                SpeechCfg
 	tts                   *TTSCfg
 	display               DisplayCfg
+	displayMu             sync.RWMutex // guards display writes and off-turn reads: updateDisplay, displaySnapshot
 	injectSender          bool
 	sentAtCfg             atomic.Pointer[sentAtConfig]
 	attachmentSendEnabled bool
@@ -1265,7 +1266,23 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
-	e.display = cfg
+	e.updateDisplay(func(d *DisplayCfg) { *d = cfg })
+}
+
+// updateDisplay changes the display options under displayMu, so goroutines
+// that read them with displaySnapshot never see a write in progress.
+func (e *Engine) updateDisplay(fn func(d *DisplayCfg)) {
+	e.displayMu.Lock()
+	defer e.displayMu.Unlock()
+	fn(&e.display)
+}
+
+// displaySnapshot returns a copy of the display options, read under
+// displayMu.
+func (e *Engine) displaySnapshot() DisplayCfg {
+	e.displayMu.RLock()
+	defer e.displayMu.RUnlock()
+	return e.display
 }
 
 // SetInstantReply configures the immediate confirmation reply.
@@ -15734,19 +15751,15 @@ func (e *Engine) cmdQuiet(p Platform, msg *Message, args []string) {
 		}
 	}
 
-	e.display.Mode = newMode
-	switch newMode {
-	case "compact", "quiet":
-		e.display.ThinkingMessages = false
-		e.display.ToolMessages = false
-	default:
-		e.display.ThinkingMessages = true
-		e.display.ToolMessages = true
-	}
+	showSteps := newMode != "compact" && newMode != "quiet"
+	e.updateDisplay(func(d *DisplayCfg) {
+		d.Mode = newMode
+		d.ThinkingMessages = showSteps
+		d.ToolMessages = showSteps
+	})
 
 	if e.displaySaveFunc != nil {
-		tm := e.display.ThinkingMessages
-		tool := e.display.ToolMessages
+		tm, tool := showSteps, showSteps
 		if err := e.displaySaveFunc(&newMode, &tm, nil, nil, &tool); err != nil {
 			slog.Error("failed to persist display config after /quiet", "error", err)
 		}
@@ -21563,20 +21576,18 @@ func (e *Engine) configItems() []configItem {
 			},
 			setFunc: func(v string) error {
 				switch v {
-				case "full":
-					e.display.Mode = "full"
-					e.display.ThinkingMessages = true
-					e.display.ToolMessages = true
-				case "compact", "quiet":
-					e.display.Mode = v
-					e.display.ThinkingMessages = false
-					e.display.ToolMessages = false
+				case "full", "compact", "quiet":
 				default:
 					return fmt.Errorf("must be full, compact, or quiet")
 				}
+				showSteps := v == "full"
+				e.updateDisplay(func(d *DisplayCfg) {
+					d.Mode = v
+					d.ThinkingMessages = showSteps
+					d.ToolMessages = showSteps
+				})
 				if e.displaySaveFunc != nil {
-					tm := e.display.ThinkingMessages
-					tool := e.display.ToolMessages
+					tm, tool := showSteps, showSteps
 					return e.displaySaveFunc(&v, &tm, nil, nil, &tool)
 				}
 				return nil
@@ -21594,7 +21605,7 @@ func (e *Engine) configItems() []configItem {
 				if err != nil {
 					return fmt.Errorf("invalid boolean: %s", v)
 				}
-				e.display.ThinkingMessages = b
+				e.updateDisplay(func(d *DisplayCfg) { d.ThinkingMessages = b })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, &b, nil, nil, nil)
 				}
@@ -21616,7 +21627,7 @@ func (e *Engine) configItems() []configItem {
 				if n < 0 {
 					return fmt.Errorf("value must be >= 0")
 				}
-				e.display.ThinkingMaxLen = n
+				e.updateDisplay(func(d *DisplayCfg) { d.ThinkingMaxLen = n })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, nil, &n, nil, nil)
 				}
@@ -21635,7 +21646,7 @@ func (e *Engine) configItems() []configItem {
 				if err != nil {
 					return fmt.Errorf("invalid boolean: %s", v)
 				}
-				e.display.ToolMessages = b
+				e.updateDisplay(func(d *DisplayCfg) { d.ToolMessages = b })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, nil, nil, nil, &b)
 				}
@@ -21657,7 +21668,7 @@ func (e *Engine) configItems() []configItem {
 				if n < 0 {
 					return fmt.Errorf("value must be >= 0")
 				}
-				e.display.ToolMaxLen = n
+				e.updateDisplay(func(d *DisplayCfg) { d.ToolMaxLen = n })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, nil, nil, &n, nil)
 				}
