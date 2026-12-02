@@ -206,6 +206,7 @@ const (
 	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled          MsgKey = "session_cancelled"
 	MsgThreadWriterConflict      MsgKey = "thread_writer_conflict"
+	MsgPreviousTurnFinishing     MsgKey = "previous_turn_finishing"
 	MsgNoExecution               MsgKey = "no_execution"
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
@@ -921,11 +922,18 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
 	},
 	MsgThreadWriterConflict: {
-		LangEnglish:            "This conversation is open in another client. Close it there and retry, or start a new session.",
-		LangChinese:            "此会话正在另一个客户端中打开。请先在那里关闭后重试，或新建会话。",
-		LangTraditionalChinese: "此對話正在另一個用戶端開啟。請先在那裡關閉後重試，或建立新對話。",
-		LangJapanese:           "この会話は別のクライアントで開いています。そちらで閉じて再試行するか、新しいセッションを作成してください。",
-		LangSpanish:            "Esta conversación está abierta en otro cliente. Ciérrala allí y vuelve a intentarlo, o inicia una sesión nueva.",
+		LangEnglish:            "This conversation is still in use. Retry shortly. If it is open in another client, close it there first.",
+		LangChinese:            "此会话仍在使用中，请稍后重试。如果它在另一个客户端中打开，请先在那里关闭。",
+		LangTraditionalChinese: "此對話仍在使用中，請稍後重試。如果它在另一個用戶端中開啟，請先在那裡關閉。",
+		LangJapanese:           "この会話はまだ使用中です。少し待ってから再試行してください。別のクライアントで開いている場合は、先にそちらで閉じてください。",
+		LangSpanish:            "Esta conversación sigue en uso. Vuelve a intentarlo en unos instantes. Si está abierta en otro cliente, ciérrala allí primero.",
+	},
+	MsgPreviousTurnFinishing: {
+		LangEnglish:            "The previous turn is still finishing. Retry shortly.",
+		LangChinese:            "上一轮仍在收尾，请稍后重试。",
+		LangTraditionalChinese: "上一輪仍在收尾，請稍後重試。",
+		LangJapanese:           "前のターンの終了処理中です。少し待ってから再試行してください。",
+		LangSpanish:            "El turno anterior aún está finalizando. Vuelve a intentarlo en unos instantes.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",

@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -47,6 +48,8 @@ type codexSession struct {
 	closeOnce      sync.Once
 	cmdMu          sync.Mutex
 	cmds           map[*exec.Cmd]struct{}
+	probedBin      string // only accessed by the Send holding the turn guard
+	earlyResume    bool
 
 	pendingMsgs []string // buffered agent_message texts awaiting classification
 
@@ -60,6 +63,11 @@ type codexSession struct {
 	contextUsage *core.ContextUsage
 	sessionFile  string
 }
+
+const (
+	codexTurnExitGrace = 3 * time.Second
+	codexTurnWaitLimit = 8 * time.Second
+)
 
 var codexSessionCloseTimeout = 8 * time.Second
 var codexSessionForceKillWait = 2 * time.Second
@@ -165,37 +173,83 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 
 	slog.Debug("codexSession: launching", "resume", isResume, "args", core.RedactArgs(args))
 
-	cmd := exec.CommandContext(cs.ctx, bin, args...)
-	cmd.Dir = cs.workDir
-	prepareCmdForKill(cmd)
+	var env []string
 	if len(cs.extraEnv) > 0 {
-		cmd.Env = core.MergeEnv(os.Environ(), cs.extraEnv)
+		env = core.MergeEnv(os.Environ(), cs.extraEnv)
 	}
-	cmd.Stdin = strings.NewReader(prompt)
+	if cs.probedBin != bin {
+		cs.earlyResume = supportsEarlyResume(cs.ctx, cs.cmd, cs.cliExtraArgs, bin, cs.workDir, env)
+		cs.probedBin = bin
+	}
+	if err := cs.ctx.Err(); err != nil {
+		return err
+	}
+	var cmd *exec.Cmd
+	if cs.earlyResume {
+		// The context watcher in CommandContext requires Cmd.Wait to finish.
+		// Detachable turns own cancellation and give exec only file descriptors.
+		cmd = exec.Command(bin, args...)
+	} else {
+		cmd = exec.CommandContext(cs.ctx, bin, args...)
+	}
+	cmd.Dir, cmd.Env = cs.workDir, env
+	prepareCmdForKill(cmd)
 
-	stdout, err := cmd.StdoutPipe()
+	pipes, err := startCodexTurn(cmd)
 	if err != nil {
-		return fmt.Errorf("codexSession: stdout pipe: %w", err)
-	}
-
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
-
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("codexSession: start: %w", err)
+		return err
 	}
 	cs.addCmd(cmd)
-
-	go cs.readLoop(cmd, stdout, &stderrBuf)
+	go cs.readLoop(cmd, pipes, prompt)
 	started = true
 
 	return nil
+}
+
+type codexTurnPipes struct {
+	stdin, stdout, stderr *os.File
+}
+
+func startCodexTurn(cmd *exec.Cmd) (codexTurnPipes, error) {
+	// Pass files directly so Cmd.Wait only waits for the process. Inherited
+	// stdio is drained or closed separately, including a blocked stdin write.
+	stdinReader, stdin, err := os.Pipe()
+	if err != nil {
+		return codexTurnPipes{}, fmt.Errorf("codexSession: stdin pipe: %w", err)
+	}
+	defer func() { _ = stdinReader.Close() }()
+
+	stdout, stdoutWriter, err := os.Pipe()
+	if err != nil {
+		_ = stdin.Close()
+		return codexTurnPipes{}, fmt.Errorf("codexSession: stdout pipe: %w", err)
+	}
+	defer func() { _ = stdoutWriter.Close() }()
+
+	stderr, stderrWriter, err := os.Pipe()
+	if err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		return codexTurnPipes{}, fmt.Errorf("codexSession: stderr pipe: %w", err)
+	}
+	defer func() { _ = stderrWriter.Close() }()
+
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = stdinReader, stdoutWriter, stderrWriter
+	if err := cmd.Start(); err != nil {
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		return codexTurnPipes{}, fmt.Errorf("codexSession: start: %w", err)
+	}
+	return codexTurnPipes{stdin, stdout, stderr}, nil
 }
 
 // beginTurn rejects overlapping prompts while the model is working, but lets a
 // follow-up wait for a completed process to release the persisted thread writer.
 // The engine can receive EventResult before that process has actually exited.
 func (cs *codexSession) beginTurn() error {
+	var timer *time.Timer
+	var timeout <-chan time.Time
 	for {
 		cs.turnMu.Lock()
 		if err := cs.ctx.Err(); err != nil {
@@ -218,10 +272,17 @@ func (cs *codexSession) beginTurn() error {
 		}
 		done := cs.turnDone
 		cs.turnMu.Unlock()
+		if timer == nil {
+			timer = time.NewTimer(codexTurnWaitLimit)
+			defer timer.Stop()
+			timeout = timer.C
+		}
 		select {
 		case <-done:
 		case <-cs.ctx.Done():
 			return cs.ctx.Err()
+		case <-timeout:
+			return fmt.Errorf("%w after %s", core.ErrPreviousTurnFinishing, codexTurnWaitLimit)
 		}
 	}
 }
@@ -369,34 +430,149 @@ func codexImageExt(mime string) string {
 	}
 }
 
-func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+type codexTurnOutput struct {
+	terminal string
+	err      error
+}
+
+func (cs *codexSession) readLoop(cmd *exec.Cmd, pipes codexTurnPipes, prompt string) {
 	defer cs.wg.Done()
-	defer func() {
-		defer cs.endTurn()
-		defer cs.removeCmd(cmd)
-		if err := cmd.Wait(); err != nil {
-			stderrMsg := strings.TrimSpace(stderrBuf.String())
-			if stderrMsg != "" {
-				slog.Error("codexSession: process failed", "error", err, "stderr", stderrMsg)
-				evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}
-				select {
-				case cs.events <- evt:
-				case <-cs.ctx.Done():
-					return
-				}
-			}
-		}
-		if tid := cs.CurrentSessionID(); tid != "" {
-			patchSessionSource(tid, getenvFromList(cs.extraEnv, "CODEX_HOME"))
-		}
+	defer cs.endTurn()
+	defer cs.removeCmd(cmd)
+
+	stdinDone := make(chan struct{})
+	go func() {
+		defer close(stdinDone)
+		defer func() { _ = pipes.stdin.Close() }()
+		_, _ = io.WriteString(pipes.stdin, prompt)
 	}()
 
-	if err := readJSONLines(stdout, func(line []byte) error {
-		lineText := string(line)
-		if lineText == "" {
-			return nil
-		}
+	terminal := make(chan struct{})
+	stdoutDone := make(chan codexTurnOutput, 1)
+	go func() {
+		output := cs.readTurnEvents(pipes.stdout, terminal)
+		_ = pipes.stdout.Close()
+		stdoutDone <- output
+	}()
 
+	var stderrBuf bytes.Buffer
+	stderrDone := make(chan struct{})
+	go func() {
+		defer close(stderrDone)
+		defer func() { _ = pipes.stderr.Close() }()
+		_, _ = io.Copy(&stderrBuf, pipes.stderr)
+	}()
+
+	processDone, stopWait := startTurnWait(cmd, cs.earlyResume)
+	// An unverified Windows shim may exit before the native thread writer.
+	// Keep the natural EOF requirement for those commands.
+	canForceDrain := runtime.GOOS != "windows" || stopWait != nil
+	terminalSignal := terminal
+	canceled := cs.ctx.Done()
+	var timer *time.Timer
+	var deadline <-chan time.Time
+	var output codexTurnOutput
+	var waitErr error
+	forced := false
+	detached := false
+	for stdoutDone != nil || stderrDone != nil || processDone != nil {
+		select {
+		case output = <-stdoutDone:
+			stdoutDone = nil
+		case <-stderrDone:
+			stderrDone = nil
+		case err, waited := <-processDone:
+			if waited {
+				waitErr = err
+			}
+			processDone = nil
+			_ = pipes.stdin.Close()
+		case <-terminalSignal:
+			terminalSignal = nil
+		case <-canceled:
+			canceled = nil
+			_ = pipes.stdin.Close()
+			_ = pipes.stdout.Close()
+			_ = pipes.stderr.Close()
+			if cs.earlyResume && !detached && processDone != nil {
+				// This turn uses exec.Command. Preserve CommandContext's
+				// direct cancellation and Close's process-tree fallback.
+				_ = cmd.Process.Kill()
+			}
+		case <-deadline:
+			deadline = nil
+			cs.turnMu.Lock()
+			if cs.ctx.Err() != nil {
+				// Explicit cancellation owns cleanup. Leave the command
+				// tracked for Close's process-tree fallback.
+				cs.turnMu.Unlock()
+				continue
+			}
+			forced = true
+			slog.Warn("codexSession: turn exit grace expired",
+				"pid", cmd.Process.Pid, "grace", codexTurnExitGrace,
+				"stdout_open", stdoutDone != nil, "stderr_open", stderrDone != nil,
+				"process_wait_pending", processDone != nil)
+			if processDone != nil && stopWait != nil {
+				detached = true
+				cs.removeCmd(cmd)
+				close(stopWait)
+			}
+			cs.turnMu.Unlock()
+			_ = pipes.stdin.Close()
+			_ = pipes.stdout.Close()
+			_ = pipes.stderr.Close()
+		}
+		if canForceDrain && timer == nil && (processDone == nil || (stopWait != nil && terminalSignal == nil)) {
+			timer = time.NewTimer(codexTurnExitGrace)
+			defer timer.Stop()
+			deadline = timer.C
+		}
+	}
+	_ = pipes.stdin.Close()
+	<-stdinDone
+	if detached && cmd.ProcessState == nil {
+		_ = cmd.Process.Release()
+	}
+
+	if cs.ctx.Err() != nil {
+		return
+	}
+	if output.terminal != "" {
+		if output.terminal == "turn.completed" && !forced && output.err == nil && waitErr == nil {
+			if tid := cs.CurrentSessionID(); tid != "" {
+				patchSessionSource(tid, getenvFromList(cs.extraEnv, "CODEX_HOME"))
+			}
+		}
+		// The result or failure has already been sent. Late process errors
+		// would otherwise be consumed by the next turn.
+		return
+	}
+
+	stderrMsg := strings.TrimSpace(stderrBuf.String())
+	var turnErr error
+	switch {
+	case stderrMsg != "":
+		turnErr = errors.New(stderrMsg)
+	case output.err != nil && !forced:
+		turnErr = fmt.Errorf("read stdout: %w", output.err)
+	case waitErr != nil:
+		turnErr = fmt.Errorf("codex process exited without a terminal event: %w", waitErr)
+	default:
+		turnErr = errors.New("codex process exited without a terminal event")
+	}
+	slog.Error("codexSession: turn ended without a result", "error", turnErr)
+	cs.markTurnCompleted()
+	select {
+	case cs.events <- core.Event{Type: core.EventError, Error: turnErr}:
+	case <-cs.ctx.Done():
+	}
+}
+
+func (cs *codexSession) readTurnEvents(stdout io.Reader, terminal chan<- struct{}) codexTurnOutput {
+	var output codexTurnOutput
+	output.err = readJSONLines(stdout, func(line []byte) error {
+		lineText := string(line)
 		slog.Debug("codexSession: raw", "line", truncate(lineText, 500))
 
 		var raw map[string]any
@@ -404,18 +580,17 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 			slog.Debug("codexSession: non-JSON line", "line", lineText)
 			return nil
 		}
-
+		if output.terminal != "" {
+			return nil
+		}
+		if eventType, _ := raw["type"].(string); eventType == "turn.completed" || eventType == "turn.failed" {
+			output.terminal = eventType
+			close(terminal)
+		}
 		cs.handleEvent(raw)
 		return nil
-	}); err != nil {
-		slog.Error("codexSession: read stdout error", "error", err)
-		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
-		select {
-		case cs.events <- evt:
-		case <-cs.ctx.Done():
-			return
-		}
-	}
+	})
+	return output
 }
 
 func readJSONLines(r io.Reader, handle func([]byte) error) error {
@@ -995,11 +1170,9 @@ func (cs *codexSession) Close() error {
 		})
 		return nil
 	case <-time.After(codexSessionCloseTimeout):
-		cmds := cs.activeCmds()
 		slog.Warn("codexSession: graceful close timed out, killing active process groups",
-			"wait", codexSessionCloseTimeout,
-			"count", len(cmds))
-		if err := forceKillAllCmds(cmds); err != nil {
+			"wait", codexSessionCloseTimeout)
+		if err := cs.forceKillActiveCmds(); err != nil {
 			slog.Debug("codexSession: force kill failed", "error", err)
 		}
 		select {
@@ -1036,19 +1209,11 @@ func (cs *codexSession) removeCmd(cmd *exec.Cmd) {
 	delete(cs.cmds, cmd)
 }
 
-func (cs *codexSession) activeCmds() []*exec.Cmd {
+func (cs *codexSession) forceKillActiveCmds() error {
 	cs.cmdMu.Lock()
 	defer cs.cmdMu.Unlock()
-	cmds := make([]*exec.Cmd, 0, len(cs.cmds))
-	for cmd := range cs.cmds {
-		cmds = append(cmds, cmd)
-	}
-	return cmds
-}
-
-func forceKillAllCmds(cmds []*exec.Cmd) error {
 	var errs []error
-	for _, cmd := range cmds {
+	for cmd := range cs.cmds {
 		if err := forceKillCmd(cmd); err != nil {
 			errs = append(errs, err)
 		}

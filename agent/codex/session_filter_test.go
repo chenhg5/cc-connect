@@ -92,7 +92,7 @@ func TestCodexCustomSessionFilterPrefixes(t *testing.T) {
 	writeFilterRollout(t, home, workDir, "custom-internal", "Private workflow: sync state")
 	writeFilterRollout(t, home, workDir, "ordinary", "Please review Private workflow: sync state")
 	a, err := New(map[string]any{
-		"cmd": "go", "work_dir": workDir, "codex_home": home,
+		"cmd": codexTestExecutable(t), "work_dir": workDir, "codex_home": home,
 		"session_filter": map[string]any{"ignore_summary_prefixes": []any{" Private workflow:", 17, " "}},
 	})
 	if err != nil {

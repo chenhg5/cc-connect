@@ -32,6 +32,9 @@ func TestSend_FollowupWaitsForCompletedProcess(t *testing.T) {
 				"  while [ ! -f \"$CODEX_RELEASE_FILE\" ]; do sleep 0.01; done\n" +
 				"fi\n"
 			powershellScript := `
+# The .cmd launcher can be canceled while this child still exits.
+# Keep the child's working directory outside the test's TempDir.
+[Environment]::CurrentDirectory = [Environment]::SystemDirectory
 $prompt = [Console]::In.ReadToEnd()
 [IO.File]::AppendAllText($env:CODEX_STARTS_FILE, $prompt + [Environment]::NewLine)
 [Console]::Out.WriteLine('{"type":"turn.completed"}')
@@ -97,7 +100,10 @@ if ($prompt -eq 'first') {
 			if !cancelWaiting {
 				waitForDoneResult(t, cs.Events())
 				waitForFileLines(t, startsFile, 2)
+			} else if err := os.WriteFile(releaseFile, nil, 0o644); err != nil {
+				t.Fatal(err)
 			}
+			waitForCodexTurnIdle(t, cs)
 		})
 	}
 }

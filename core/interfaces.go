@@ -414,6 +414,10 @@ type Agent interface {
 	Stop() error
 }
 
+// ErrPreviousTurnFinishing tells the caller to retry once the agent can
+// safely accept another prompt on the same session.
+var ErrPreviousTurnFinishing = errors.New("previous turn is still finishing")
+
 // AgentSession represents a running interactive agent session with a persistent process.
 type AgentSession interface {
 	// Send sends a user message (with optional images and files) to the running

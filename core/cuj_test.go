@@ -2937,3 +2937,50 @@ type reasoningJourneyPlatform struct {
 func (p *reasoningJourneyPlatform) SetCardNavigationHandler(h CardNavigationHandler) {
 	p.navigation = h
 }
+
+// CUJ A/B/G: a refused writer leaves the conversation available for a
+// manual retry on the same session once the writer releases it.
+func TestCUJ_ThreadWriterConflictKeepsSessionForRetry(t *testing.T) {
+	env := newCUJEnv(t)
+	key := env.userSends("writer", "first prompt")
+	env.waitFor("first result", 3*time.Second, func() bool {
+		return len(env.plat.getSent()) == 1
+	})
+	session := env.activeSession(key)
+	thread := session.GetAgentSessionID()
+	if thread == "" {
+		t.Fatal("first result did not persist an agent session ID")
+	}
+
+	env.agent.mu.Lock()
+	agentSession := env.agent.sessions[0]
+	env.agent.mu.Unlock()
+	agentSession.mu.Lock()
+	agentSession.nextEventOverride = &Event{Type: EventError, Error: errors.New("thread /private/path already has an active writer")}
+	agentSession.mu.Unlock()
+
+	env.userSends("writer", "second prompt")
+	env.waitFor("one actionable writer conflict", 3*time.Second, func() bool {
+		return env.sentContains("Retry shortly")
+	})
+	if env.sentContains("/private/path") || len(env.plat.getSent()) != 2 {
+		t.Fatalf("unexpected conflict replies: %v", env.plat.getSent())
+	}
+	if got := agentSession.getSentPrompts(); len(got) != 2 {
+		t.Fatalf("the conflicted prompt was retried automatically: %v", got)
+	}
+
+	env.userSends("writer", "second prompt")
+	env.waitFor("manual retry result", 3*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 3
+	})
+	if got := env.activeSession(key); got != session || got.GetAgentSessionID() != thread {
+		t.Fatal("writer conflict changed the conversation or its agent session ID")
+	}
+	env.agent.mu.Lock()
+	sessionCount := len(env.agent.sessions)
+	env.agent.mu.Unlock()
+	if got := agentSession.getSentPrompts(); sessionCount != 1 || len(got) != 3 || got[1] != got[2] {
+		t.Fatalf("manual retry did not reuse the agent session: %d sessions, prompts %v", sessionCount, got)
+	}
+}

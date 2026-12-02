@@ -476,6 +476,8 @@ func TestSend_WithImages_PassesImageArgsAndDefaultPrompt(t *testing.T) {
 	if got := args[len(args)-1]; got != "-" {
 		t.Fatalf("last arg = %q, want stdin marker '-'; args=%v", got, args)
 	}
+	waitForDoneResult(t, cs.Events())
+	waitForCodexTurnIdle(t, cs)
 }
 
 // TestCodexSession_ThreadStartedEmitsSessionID 验证首轮启动时立即上报会话 ID，
@@ -553,6 +555,8 @@ func TestSend_ResumeWithImages_PlacesSessionBeforeImageFlags(t *testing.T) {
 	if !(tidIndex < imageIndex && imageIndex < jsonIndex && jsonIndex < promptIndex) {
 		t.Fatalf("unexpected arg order: %v", args)
 	}
+	waitForDoneResult(t, cs.Events())
+	waitForCodexTurnIdle(t, cs)
 }
 
 func TestSend_UsesStdinForMultilinePrompt(t *testing.T) {
@@ -600,6 +604,8 @@ func TestSend_UsesStdinForMultilinePrompt(t *testing.T) {
 	// cat > file creates the path before stdin is fully read; polling until
 	// content matches avoids racing an empty read (flaky under -cover / CI).
 	waitForFileEquals(t, stdinFile, prompt)
+	waitForDoneResult(t, cs.Events())
+	waitForCodexTurnIdle(t, cs)
 }
 
 func TestSend_RejectsConcurrentTurn(t *testing.T) {
@@ -664,6 +670,8 @@ while (-not (Test-Path $env:CODEX_RELEASE_FILE)) { Start-Sleep -Milliseconds 10 
 		t.Fatalf("Send after first process exited: %v", err)
 	}
 	waitForFileLines(t, startsFile, 2)
+	waitForDoneResult(t, cs.Events())
+	waitForCodexTurnIdle(t, cs)
 }
 
 func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
@@ -706,6 +714,8 @@ func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
 	for _, want := range wantParts {
 		waitForFileContains(t, stdinFile, want)
 	}
+	waitForDoneResult(t, cs.Events())
+	waitForCodexTurnIdle(t, cs)
 }
 
 func TestSend_HandlesLargeJSONLines(t *testing.T) {
@@ -843,6 +853,10 @@ func writeFakeCodexScript(t *testing.T, dir, shellScript, powershellScript strin
 		cmdPath := filepath.Join(dir, "codex.cmd")
 		cmdScript := "@echo off\r\n" +
 			"setlocal\r\n" +
+			"if not \"%~1\"==\"--version\" goto setup\r\n" +
+			"echo codex-cli 0.171.0\r\n" +
+			"exit /b 0\r\n" +
+			":setup\r\n" +
 			"set \"CODEX_FAKE_SCRIPT=%~dp0codex.ps1\"\r\n" +
 			"set \"CODEX_FAKE_ARGS_FILE=%TEMP%\\codex-fake-args-%RANDOM%-%RANDOM%.txt\"\r\n" +
 			"type nul > \"%CODEX_FAKE_ARGS_FILE%\"\r\n" +
