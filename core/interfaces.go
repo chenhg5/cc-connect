@@ -55,6 +55,10 @@ var ErrNotSupported = errors.New("operation not supported by this platform")
 // returned after the message was actually delivered.
 var ErrMaybeDelivered = errors.New("message may have been delivered")
 
+// ErrAgentTurnReleaseReset means a completed backend turn never released its
+// process writer. The backend invalidated its session; the user must resend.
+var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
+
 // ReplyContextReconstructor is an optional interface for platforms that can
 // recreate a reply context from a session key. This is needed for cron jobs
 // to send messages to users without an incoming message.

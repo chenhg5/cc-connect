@@ -206,6 +206,7 @@ const (
 	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled          MsgKey = "session_cancelled"
 	MsgThreadWriterConflict      MsgKey = "thread_writer_conflict"
+	MsgAgentTurnReleaseReset     MsgKey = "agent_turn_release_reset"
 	MsgNoExecution               MsgKey = "no_execution"
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
@@ -926,6 +927,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "此對話正在另一個用戶端開啟。請先在那裡關閉後重試，或建立新對話。",
 		LangJapanese:           "この会話は別のクライアントで開いています。そちらで閉じて再試行するか、新しいセッションを作成してください。",
 		LangSpanish:            "Esta conversación está abierta en otro cliente. Ciérrala allí y vuelve a intentarlo, o inicia una sesión nueva.",
+	},
+	MsgAgentTurnReleaseReset: {
+		LangEnglish:            "The previous agent process did not exit, so this session was reset. Please send your message again.",
+		LangChinese:            "上一轮 Agent 进程未退出，已重置会话。请重新发送这条消息。",
+		LangTraditionalChinese: "上一輪 Agent 程序未退出，已重設對話。請重新傳送這則訊息。",
+		LangJapanese:           "前の Agent プロセスが終了しなかったため、セッションをリセットしました。メッセージをもう一度送信してください。",
+		LangSpanish:            "El proceso anterior del agente no terminó, así que se reinició la sesión. Vuelve a enviar el mensaje.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",
