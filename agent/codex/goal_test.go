@@ -258,3 +258,102 @@ func TestAppServerGoalRealCLI(t *testing.T) {
 		}
 	}
 }
+
+// The startup probe runs on every resumed session, including app-servers that
+// do not implement the goal RPCs. It must stay silent, bounded and non-fatal.
+func TestAppServerGoalProbeIsBoundedAndNonFatal(t *testing.T) {
+	old := appServerGoalProbeTimeout
+	appServerGoalProbeTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { appServerGoalProbeTimeout = old })
+	newSession := func() (*appServerSession, *goalRPCWriter) {
+		w := &goalRPCWriter{writes: make(chan []byte, 4)}
+		s := &appServerSession{ctx: context.Background(), stdin: w, pending: make(map[int64]chan rpcResponseEnvelope), events: make(chan core.Event, 8)}
+		s.threadID.Store("probe-thread")
+		s.alive.Store(true)
+		return s, w
+	}
+	readProbe := func(t *testing.T, w *goalRPCWriter) goalRebaseRequest {
+		t.Helper()
+		req := goalRebaseReadRequest(t, w)
+		if req.Method != "thread/goal/get" || req.Params["threadId"] != "probe-thread" {
+			t.Fatalf("unexpected probe request: %+v", req)
+		}
+		return req
+	}
+	assertQuiet := func(t *testing.T, s *appServerSession) {
+		t.Helper()
+		if !s.alive.Load() {
+			t.Fatal("probe failure closed the session")
+		}
+		if s.GoalActive() {
+			t.Fatal("failed probe cached an active goal")
+		}
+		select {
+		case ev := <-s.events:
+			t.Fatalf("probe failure emitted an event: %+v", ev)
+		default:
+		}
+		s.pendingMu.Lock()
+		n := len(s.pending)
+		s.pendingMu.Unlock()
+		if n != 0 {
+			t.Fatalf("probe left %d pending requests", n)
+		}
+	}
+
+	t.Run("fresh_thread_not_probed", func(t *testing.T) {
+		for _, id := range []string{"", core.ContinueSession} {
+			s, w := newSession()
+			s.probeGoal(id)
+			select {
+			case data := <-w.writes:
+				t.Fatalf("fresh thread %q was probed: %s", id, data)
+			default:
+			}
+			assertQuiet(t, s)
+		}
+	})
+
+	t.Run("method_not_found", func(t *testing.T) {
+		s, w := newSession()
+		done := make(chan struct{})
+		go func() { s.probeGoal("probe-thread"); close(done) }()
+		req := readProbe(t, w)
+		s.handleResponse(rpcResponseEnvelope{ID: req.ID, Error: &rpcError{Code: -32601, Message: "Method not found"}})
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("probe did not return after method-not-found")
+		}
+		assertQuiet(t, s)
+	})
+
+	t.Run("no_answer_is_bounded", func(t *testing.T) {
+		s, w := newSession()
+		done := make(chan struct{})
+		start := time.Now()
+		go func() { s.probeGoal("probe-thread"); close(done) }()
+		readProbe(t, w)
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("probe of a silent app-server was not bounded")
+		}
+		if elapsed := time.Since(start); elapsed < appServerGoalProbeTimeout {
+			t.Fatalf("probe returned before its bound without an answer: %v", elapsed)
+		}
+		assertQuiet(t, s)
+	})
+
+	t.Run("active_goal_cached", func(t *testing.T) {
+		s, w := newSession()
+		done := make(chan struct{})
+		go func() { s.probeGoal("probe-thread"); close(done) }()
+		req := readProbe(t, w)
+		s.handleResponse(rpcResponseEnvelope{ID: req.ID, Result: json.RawMessage(`{"goal":{"threadId":"probe-thread","objective":"x","status":"active"}}`)})
+		<-done
+		if !s.GoalActive() {
+			t.Fatal("resumed active goal was not cached")
+		}
+	})
+}
