@@ -368,6 +368,7 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
+	busyActionMu          sync.RWMutex
 	busyAction            string // BusyActionQueue (default) or BusyActionInject
 	attachmentSendEnabled bool
 	startedAt             time.Time
@@ -1151,11 +1152,20 @@ const (
 // SetBusyAction sets the project's busy_action. Unknown values fall back to
 // BusyActionQueue; config validation rejects them earlier.
 func (e *Engine) SetBusyAction(v string) {
+	e.busyActionMu.Lock()
+	defer e.busyActionMu.Unlock()
 	if strings.EqualFold(strings.TrimSpace(v), BusyActionInject) {
 		e.busyAction = BusyActionInject
 		return
 	}
 	e.busyAction = BusyActionQueue
+}
+
+// getBusyAction synchronizes routing with configuration reloads.
+func (e *Engine) getBusyAction() string {
+	e.busyActionMu.RLock()
+	defer e.busyActionMu.RUnlock()
+	return e.busyAction
 }
 
 // SetInjectSender controls whether sender identity (platform and user ID) is
@@ -3599,7 +3609,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		// into the running turn when the agent can take mid-turn input, the
 		// same way /ps does, so the user does not wait for the whole turn
 		// before it is seen.
-		if e.busyAction == BusyActionInject && e.injectMessageIntoBusyTurn(p, msg, interactiveKey, session, sessions) {
+		if e.getBusyAction() == BusyActionInject && e.injectMessageIntoBusyTurn(p, msg, interactiveKey, session, sessions) {
 			return
 		}
 		// Otherwise try to queue the message for the running turn
