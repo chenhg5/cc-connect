@@ -1455,9 +1455,10 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	cs.usageMu.Unlock()
 
 	var sidechain *core.SidechainUsage
+	usageIncomplete := false
 	if !isCompaction {
 		cs.sidechain.persistTo(sidechainStatePath(cs.dataDir, cs.CurrentSessionID()))
-		sidechain = cs.sidechain.collect(subagentsDir(cs.transcriptPath()))
+		sidechain, usageIncomplete = cs.sidechain.collectTurn(subagentsDir(cs.transcriptPath()))
 	}
 	evt := core.Event{
 		Type:                     core.EventResult,
@@ -1470,6 +1471,7 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     cacheReadTokens,
 		Sidechain:                sidechain,
+		UsageIncomplete:          usageIncomplete,
 	}
 	switch {
 	case cancelledByInterrupt:

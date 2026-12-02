@@ -3,6 +3,7 @@ package claudecode
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -67,6 +68,11 @@ type sidechainMeter struct {
 	reported map[string]sidechainRequest // requestId -> usage already reported
 	// statePath is where the state is saved; empty: kept in memory only.
 	statePath string
+	// baselinePending: baseline could not mark the history (the transcript
+	// directory was unknown, or a transcript was unreadable). The next
+	// collect marks it instead of billing it, and reports that turn as
+	// incomplete, because its own calls cannot be told apart from history.
+	baselinePending bool
 }
 
 // sidechainState is the saved form of a meter.
@@ -165,31 +171,58 @@ func subagentsDir(transcript string) string {
 // saved -- the turns that produced those calls were metered by the process
 // before it, and billing them again would count them twice.
 func (m *sidechainMeter) baseline(dir string) {
-	if m == nil || dir == "" {
+	if m == nil {
 		return
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.collectLocked(dir)
+	if dir == "" {
+		m.baselinePending = true
+		return
+	}
+	_, failed := m.collectLocked(dir)
+	m.baselinePending = failed
 }
 
 // collect returns the subagent usage written under dir since the last call,
 // or nil when there is none.
 func (m *sidechainMeter) collect(dir string) *core.SidechainUsage {
-	if m == nil || dir == "" {
-		return nil
+	usage, _ := m.collectTurn(dir)
+	return usage
+}
+
+// collectTurn is collect plus whether the usage is known to be incomplete: a
+// transcript could not be read, or history that baseline could not mark had
+// to be skipped together with this turn's calls.
+func (m *sidechainMeter) collectTurn(dir string) (*core.SidechainUsage, bool) {
+	if m == nil {
+		return nil, false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if dir == "" {
+		return nil, m.baselinePending
+	}
+	if m.baselinePending {
+		_, failed := m.collectLocked(dir)
+		m.baselinePending = failed
+		return nil, true
+	}
 	return m.collectLocked(dir)
 }
 
-func (m *sidechainMeter) collectLocked(dir string) *core.SidechainUsage {
+// collectLocked reports the usage gained under dir, and whether a transcript
+// could not be read (its calls are picked up by a later read).
+func (m *sidechainMeter) collectLocked(dir string) (*core.SidechainUsage, bool) {
 	var files []string
+	failed := false
 	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
 			// Missing until the session's first subagent; unreadable entries
 			// are skipped rather than failing the turn's metering.
+			if !errors.Is(err, fs.ErrNotExist) {
+				failed = true
+			}
 			return nil
 		}
 		name := d.Name()
@@ -204,7 +237,9 @@ func (m *sidechainMeter) collectLocked(dir string) *core.SidechainUsage {
 	byModel := map[string]core.TokenUsage{}
 	models := map[string]bool{}
 	for _, path := range files {
-		for _, req := range m.readNewLocked(path) {
+		lines, ok := m.readNewLocked(path)
+		failed = failed || !ok
+		for _, req := range lines {
 			prev, seen := m.reported[req.id]
 			delta := sidechainRequest{
 				model:       req.model,
@@ -237,7 +272,7 @@ func (m *sidechainMeter) collectLocked(dir string) *core.SidechainUsage {
 		}
 	}
 	if total.Requests == 0 && total.InputTokens+total.OutputTokens+total.CacheCreationInputTokens+total.CacheReadInputTokens == 0 {
-		return nil
+		return nil, failed
 	}
 	m.saveLocked()
 	for model := range models {
@@ -245,7 +280,7 @@ func (m *sidechainMeter) collectLocked(dir string) *core.SidechainUsage {
 	}
 	sort.Strings(total.Models)
 	total.ByModel = byModel
-	return &total
+	return &total, failed
 }
 
 type sidechainLine struct {
@@ -256,11 +291,12 @@ type sidechainLine struct {
 
 // readNewLocked parses the complete lines appended to path since the last
 // read. A trailing partial line is left for the next read: the subagent may
-// be in the middle of writing it.
-func (m *sidechainMeter) readNewLocked(path string) []sidechainLine {
+// be in the middle of writing it. ok is false when path could not be read.
+func (m *sidechainMeter) readNewLocked(path string) (lines []sidechainLine, ok bool) {
 	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		slog.Debug("claudeSession: subagent transcript unreadable", "path", path, "error", err)
+		return nil, errors.Is(err, fs.ErrNotExist)
 	}
 	defer func() { _ = f.Close() }()
 	offset := m.offsets[path]
@@ -270,26 +306,25 @@ func (m *sidechainMeter) readNewLocked(path string) []sidechainLine {
 		offset = 0
 	}
 	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return nil
+		return nil, false
 	}
 	data, err := io.ReadAll(f)
 	if err != nil {
 		slog.Debug("claudeSession: subagent transcript unreadable", "path", path, "error", err)
-		return nil
+		return nil, false
 	}
 	end := bytes.LastIndexByte(data, '\n')
 	if end < 0 {
-		return nil
+		return nil, true
 	}
 	m.offsets[path] = offset + int64(end) + 1
 
-	var out []sidechainLine
 	for _, line := range bytes.Split(data[:end], []byte{'\n'}) {
 		if parsed, ok := parseSidechainLine(line); ok {
-			out = append(out, parsed)
+			lines = append(lines, parsed)
 		}
 	}
-	return out
+	return lines, true
 }
 
 func parseSidechainLine(line []byte) (sidechainLine, bool) {
