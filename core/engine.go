@@ -3644,10 +3644,15 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 	queued := len(state.pendingMessages)
 	stale := e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs)
 	targetMessageID := state.currentMessageID
+	// A stopped state's turn is being torn down, and a turn owned by another
+	// Session (one /new or /cancel retired) is not this message's turn. The
+	// queue path applies the same ownership rules when it drains.
+	stopped := state.stopped
+	foreignTurn := state.busySession != nil && state.busySession != session
 	state.mu.Unlock()
 	// A voice message keeps the queue, as in upstream #523: its turn is the
 	// one that answers by voice (state.fromVoice), which an injection is not.
-	if agentSession == nil || !agentSession.Alive() || queued > 0 || stale || msg.FromVoice {
+	if agentSession == nil || !agentSession.Alive() || stopped || foreignTurn || queued > 0 || stale || msg.FromVoice {
 		return false
 	}
 

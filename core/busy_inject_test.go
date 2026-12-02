@@ -67,11 +67,11 @@ func setupBusySession(t *testing.T, agentSession AgentSession) (*Engine, *stubPl
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	e.SetBusyAction(BusyActionInject)
 	key := "test:user1"
-	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "turn-ctx"}
+	session := e.sessions.GetOrCreateActive(key)
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "turn-ctx", busySession: session}
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = state
 	e.interactiveMu.Unlock()
-	session := e.sessions.GetOrCreateActive(key)
 	if _, ok := session.TryLock(); !ok {
 		t.Fatal("expected to lock session for busy setup")
 	}
@@ -245,6 +245,26 @@ func TestBusyMessage_FallsBackToQueue(t *testing.T) {
 			session: func() AgentSession { return newMidTurnSession("ordered") },
 			prep: func(st *interactiveState) {
 				st.pendingMessages = append(st.pendingMessages, queuedMessage{messageID: "earlier", content: "earlier"})
+			},
+		},
+		{
+			// /stop or a dying process is tearing the turn down; an injected
+			// message would be acknowledged and then lost with it. The queue
+			// keeps it for the restart path.
+			name:    "turn is stopping",
+			session: func() AgentSession { return newMidTurnSession("stopping") },
+			prep: func(st *interactiveState) {
+				st.stopped = true
+				st.restartQueuedOnExit = true
+			},
+		},
+		{
+			// The live process still runs a turn of a Session that /new or
+			// /cancel retired; the message belongs to the active Session.
+			name:    "turn owned by a retired session",
+			session: func() AgentSession { return newMidTurnSession("retired") },
+			prep: func(st *interactiveState) {
+				st.busySession = &Session{ID: "retired"}
 			},
 		},
 	}
