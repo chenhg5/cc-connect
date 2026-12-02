@@ -368,6 +368,8 @@ type Engine struct {
 	injectSender          bool
 	attachmentSendEnabled bool
 	startedAt             time.Time
+	finalDeliveryReceipts atomic.Pointer[chan<- FinalDeliveryReceipt]
+	finalDeliveryPreparer atomic.Pointer[FinalDeliveryPreparer]
 
 	providerSaveFunc        func(providerName string) error
 	providerAddSaveFunc     func(p ProviderConfig) error
@@ -7222,7 +7224,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
 				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
+				if !e.sendFinalText(p, replyCtx, fullResponse, statusFooter, msgID, workspaceDir, sendWorkspaceWithError) {
 					return
 				}
 			}
