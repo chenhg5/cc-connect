@@ -240,6 +240,77 @@ func TestCodexSubagents_WakeRefreshesNonemptyLabels(t *testing.T) {
 	}
 }
 
+// TestAppServerSubagents_LaterNameRelabelsLiveCard reproduces the review
+// probe: a collaboration item registers the child under its thread ID before
+// thread/started brings its nickname and subAgentActivity its agent path. A
+// later non-empty name must reach the card instead of being dropped, and in
+// the other order the spawn prompt must still reach the card.
+func TestAppServerSubagents_LaterNameRelabelsLiveCard(t *testing.T) {
+	type start struct{ title, kind, prompt string }
+	starts := func(t *testing.T, events []core.Event) []start {
+		t.Helper()
+		var out []start
+		for _, e := range events {
+			if e.Type != core.EventSubagent || e.Subagent.ID != "child-1" {
+				t.Fatalf("unexpected event: %+v", e)
+			}
+			if e.Subagent.Phase == core.SubagentStarted {
+				out = append(out, start{e.Subagent.Title, e.Subagent.Kind, e.Subagent.Prompt})
+			}
+		}
+		return out
+	}
+	collab := `{"threadId":"parent","item":{"type":"collabAgentToolCall","tool":"spawnAgent","receiverThreadIds":["child-1"],"prompt":"P: explore the repo","agentsStates":{"child-1":{"status":"running"}}}}`
+	threadStarted := `{"thread":{"id":"child-1","parentThreadId":"parent","agentNickname":"explorer","agentRole":"explorer","preview":"explore the repo"}}`
+	activity := `{"threadId":"parent","item":{"type":"subAgentActivity","kind":"started","agentThreadId":"child-1","agentPath":"src/explorer"}}`
+
+	t.Run("collab first", func(t *testing.T) {
+		s := &appServerSession{ctx: context.Background(), events: make(chan core.Event, 32)}
+		s.threadID.Store("parent")
+		subagentNotification(s, "item/started", collab)
+		subagentNotification(s, "item/completed", collab)
+		subagentNotification(s, "thread/started", threadStarted)
+		subagentNotification(s, "item/completed", activity)
+		subagentNotification(s, "item/completed", activity) // repeated: no new event
+		got := starts(t, subagentEvents(s.events))
+		want := []start{
+			{"child-1", "", "P: explore the repo"},
+			{"explorer", "explorer", ""},
+			{"src/explorer", "explorer", ""},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("starts = %+v, want %+v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("start %d = %+v, want %+v (all: %+v)", i, got[i], want[i], got)
+			}
+		}
+	})
+
+	t.Run("thread/started first", func(t *testing.T) {
+		s := &appServerSession{ctx: context.Background(), events: make(chan core.Event, 32)}
+		s.threadID.Store("parent")
+		subagentNotification(s, "thread/started", threadStarted)
+		subagentNotification(s, "item/completed", collab)
+		subagentNotification(s, "item/completed", activity)
+		got := starts(t, subagentEvents(s.events))
+		want := []start{
+			{"explorer", "explorer", "explore the repo"},
+			{"explorer", "explorer", "P: explore the repo"},
+			{"src/explorer", "explorer", ""},
+		}
+		if len(got) != len(want) {
+			t.Fatalf("starts = %+v, want %+v", got, want)
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Fatalf("start %d = %+v, want %+v (all: %+v)", i, got[i], want[i], got)
+			}
+		}
+	})
+}
+
 func BenchmarkAppServerSubagents_ParentRouting(b *testing.B) {
 	s := &appServerSession{}
 	s.threadID.Store("parent")
