@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -9,6 +10,51 @@ import (
 	"strings"
 	"testing"
 )
+
+func TestOpusDurationMs(t *testing.T) {
+	// Build a minimal Ogg page: granule position counts samples at the
+	// 48 kHz decode rate, so granule 48000 -> 1000ms.
+	buildOggPage := func(granule int64) []byte {
+		page := make([]byte, 0, 28)
+		page = append(page, []byte("OggS")...)   // capture pattern
+		page = append(page, 0)                   // version
+		page = append(page, 0x04)                // header type (EOS)
+		var g [8]byte
+		binary.LittleEndian.PutUint64(g[:], uint64(granule))
+		page = append(page, g[:]...)             // granule position
+		page = append(page, make([]byte, 12)...) // serial+seq+checksum
+		page = append(page, 1)                   // 1 segment
+		page = append(page, 1)                   // segment size 1
+		page = append(page, 0x00)                // payload
+		return page
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+		want int
+	}{
+		{"two seconds granule=96000", buildOggPage(96000), 2000},
+		{"one second granule=48000", buildOggPage(48000), 1000},
+		{"empty data", nil, 0},
+		{"non-ogg data", []byte("hello world, not an ogg stream"), 0},
+		{"truncated header", []byte("OggS"), 0},
+		{"zero granule", buildOggPage(0), 0},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := OpusDurationMs(tc.data); got != tc.want {
+				t.Fatalf("OpusDurationMs() = %d, want %d", got, tc.want)
+			}
+		})
+	}
+
+	// Multiple pages: LastIndex must locate the final page (larger granule).
+	multi := append(buildOggPage(1000), buildOggPage(48000)...)
+	if got := OpusDurationMs(multi); got != 1000 {
+		t.Fatalf("multi-page OpusDurationMs() = %d, want 1000", got)
+	}
+}
 
 func TestNewGeminiSTT_DefaultModel(t *testing.T) {
 	g := NewGeminiSTT("test-key", "")

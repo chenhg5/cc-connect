@@ -363,6 +363,29 @@ func ConvertAudioToOpus(ctx context.Context, audio []byte, srcFormat string) ([]
 	return stdout.Bytes(), nil
 }
 
+// OpusDurationMs returns the total duration of Ogg/Opus audio in milliseconds
+// by reading the granule position of the last Ogg page. For Opus the granule
+// position counts samples at the 48 kHz decode rate, so ms = granule / 48.
+// Returns 0 if data is not a recognizable Ogg/Opus stream.
+func OpusDurationMs(data []byte) int {
+	idx := bytes.LastIndex(data, []byte("OggS"))
+	if idx < 0 || idx+14 > len(data) {
+		return 0
+	}
+	// Ogg page header: "OggS"(4) version(1) headerType(1) granulePos(8, LE) ...
+	if data[idx+4] != 0 {
+		return 0
+	}
+	var granule int64
+	for i := 0; i < 8; i++ {
+		granule |= int64(data[idx+6+i]) << (8 * i)
+	}
+	if granule <= 0 {
+		return 0
+	}
+	return int(granule / 48)
+}
+
 // ConvertAudioToAMR uses ffmpeg to convert audio to AMR-NB format.
 // AMR is a common voice codec for mobile messaging platforms.
 // Returns the AMR bytes. If ffmpeg is not installed, returns an error.
