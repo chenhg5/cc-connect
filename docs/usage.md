@@ -178,6 +178,32 @@ cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
 
 Then set the absolute path under `[projects.agent.options]`, for example `/Users/you/.codex-cc-connect`. To reuse one isolated home across projects, set `CODEX_HOME` in the environment that starts cc-connect instead; an explicit `codex_home` wins over the environment variable.
 
+### Codex managed workspace dependencies (experimental)
+
+Codex artifact skills that call `load_workspace_dependencies` can use a
+locally installed managed runtime, including the bundled `@oai/artifact-tool`.
+This option is off by default and requires the local stdio transport for
+the Codex `app_server` backend.
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# Optional override
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect checks the configured runtime path first, then
+`CODEX_PRIMARY_RUNTIME` from the environment that starts cc-connect, then
+`~/.cache/codex-runtimes/codex-primary-runtime`. The runtime must already be
+installed for the host OS and architecture. cc-connect validates its manifest
+and required files and directories. It uses the installed files as-is.
+
+After enabling the option, use `/new` for threads that do not already have the
+tool registered. The tool returns absolute runtime paths to the Codex session.
+Enable it only for trusted projects and users.
+
 ### Cursor Agent Modes
 
 | Mode | Config Value | Behavior |
