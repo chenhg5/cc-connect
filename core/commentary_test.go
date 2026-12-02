@@ -155,3 +155,45 @@ func TestProcessCompressEvents_CommentaryOnlyForManualCompression(t *testing.T) 
 		})
 	}
 }
+
+func TestProcessInteractiveEvents_CommentaryOnlyTurnIsNotEmpty(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name       string
+		commentary *bool
+		wantCount  int
+	}{
+		{"absent", nil, 1},
+		{"enabled", &yes, 1},
+		{"disabled", &no, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{Mode: "full", ToolMessages: true, CommentaryMessages: tc.commentary})
+			session := e.sessions.GetOrCreateActive("test:commentary-only")
+			s := newControllableSession("commentary-only")
+			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
+			done := make(chan struct{})
+			go func() {
+				e.processInteractiveEvents(state, session, e.sessions, "test:commentary-only", "m", time.Now(), nil, nil, "ctx", 0)
+				close(done)
+			}()
+			t.Cleanup(func() {
+				e.cancel()
+				<-done
+			})
+			s.events <- Event{Type: EventCommentary, Content: "Working"}
+			s.events <- Event{Type: EventResult, Done: true}
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Fatal("turn did not complete")
+			}
+			sent := strings.Join(p.getSent(), "\n")
+			if strings.Count(sent, "Working") != tc.wantCount || strings.Contains(sent, e.i18n.T(MsgEmptyResponse)) {
+				t.Fatalf("commentary-only turn sent %q, want %d narration(s) and no empty-response fallback", sent, tc.wantCount)
+			}
+		})
+	}
+}
