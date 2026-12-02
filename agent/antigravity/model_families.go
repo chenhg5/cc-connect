@@ -9,7 +9,7 @@ import (
 
 // collapseAgyModelVariants keeps one option per model family only for effort
 // values the CLI can select separately. The display name must confirm the suffix.
-func collapseAgyModelVariants(models []core.ModelOption, efforts []string) []core.ModelOption {
+func collapseAgyModelVariants(models []core.ModelOption, efforts []string, current string) []core.ModelOption {
 	if len(efforts) == 0 {
 		return models
 	}
@@ -32,8 +32,8 @@ func collapseAgyModelVariants(models []core.ModelOption, efforts []string) []cor
 			indices[model.Name] = index
 			families = append(families, model)
 		}
-		if original != model.Name {
-			families[index].VariantIDs = append(families[index].VariantIDs, original)
+		if original == current && original != model.Name {
+			families[index].CurrentVariantID = original
 		}
 	}
 	return families
