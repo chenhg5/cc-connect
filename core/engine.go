@@ -6032,7 +6032,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if narrate(cp, segment) {
 				// Only narration kept in the card can answer the turn later;
 				// one already sent as a message must not be sent again.
-				if strings.TrimSpace(segment) != "" && !isSilentReply(segment) {
+				if !narrationHidden(segment) {
 					lastNarration = segment
 				}
 				return

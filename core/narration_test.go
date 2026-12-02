@@ -137,6 +137,26 @@ func TestProcessInteractiveEvents_NarrationSilentSegment(t *testing.T) {
 	}
 }
 
+// A segment that could still be the start of NO_REPLY ("NO") is held back
+// the way the streaming preview holds it: it is not drawn in the card and
+// does not become the answer.
+func TestProcessInteractiveEvents_NarrationHoldsSilentPrefix(t *testing.T) {
+	p := newProgressCardPlatform()
+	e := newNarrationEngine(t, p, narrationProgress)
+	runNarrationTurn(t, e, p, "test:narration-silent-prefix",
+		Event{Type: EventText, Content: "NO"},
+		Event{Type: EventThinking, Content: "checking"},
+		Event{Type: EventText, Content: "_REPLY"},
+		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
+	)
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Fatalf("sent = %q, want a silent turn", sent)
+	}
+	if updates := infoTexts(lastProgressItems(t, p)); len(updates) != 0 {
+		t.Fatalf("partial NO_REPLY reached the card: %q", updates)
+	}
+}
+
 // Without progress cards there is nowhere else to put narration: it is sent
 // as messages, as with the default.
 func TestProcessInteractiveEvents_NarrationWithoutProgressCard(t *testing.T) {
@@ -223,7 +243,6 @@ func (s *queuedTurnSession) Send(string, string, []ImageAttachment, []FileAttach
 	return nil
 }
 
-
 // An aborted turn must stay silent even when narration was already shown in
 // the progress card. /stop (and ACP CancelTurn) ack the user; lastNarration
 // must not become the answer after that.
@@ -260,6 +279,7 @@ func TestProcessInteractiveEvents_NarrationAbortedStaySilent(t *testing.T) {
 		t.Fatalf("progress card updates = %q", updates)
 	}
 }
+
 // A queued turn starts without the previous turn's narration.
 func TestProcessInteractiveEvents_NarrationForgottenBetweenQueuedTurns(t *testing.T) {
 	p := newProgressCardPlatform()
