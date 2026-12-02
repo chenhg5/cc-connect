@@ -1,10 +1,18 @@
 # Progress-card occurrence times
 
 Progress cards show `HH:mm:ss ·` before rows with a recorded occurrence time.
-Feishu rich and structured cards, Discord structured cards, and card-style
-Markdown fallbacks (including Telegram when configured with `progress_style =
-"card"`) display these times. Legacy rows without a timestamp keep their previous
-appearance.
+These times are displayed by:
+
+- Feishu rich and structured cards (`progress_style = "card"`);
+- Discord structured cards (`progress_style = "card"`);
+- the card-style Markdown fallback, which a [bridge](bridge-protocol.md)
+  adapter receives when its progress style resolves to `card` (via
+  `progress_style` metadata, or the `card`, `preview` and `update_message`
+  capabilities) without structured-payload support.
+
+Compact and legacy progress do not show times. Telegram normalises
+`progress_style = "card"` to `compact`, so it shows none. Legacy rows without a
+timestamp keep their previous appearance.
 
 Each timestamp records when the cc-connect process first observes that row:
 
