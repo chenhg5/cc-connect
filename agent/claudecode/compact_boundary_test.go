@@ -1,7 +1,10 @@
 package claudecode
 
 import (
+	"bytes"
+	"log/slog"
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -109,5 +112,28 @@ func TestCompactBoundary_MinimalMetadata(t *testing.T) {
 				t.Fatalf("metadata = %v, want %v", got[0].Metadata, tc.want)
 			}
 		})
+	}
+}
+
+// TestCompactBoundary_LogsTheBoundarysSession pins that the log line names the
+// session the boundary belongs to, not the one stored before this message.
+func TestCompactBoundary_LogsTheBoundarysSession(t *testing.T) {
+	var buf bytes.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	t.Cleanup(func() { slog.SetDefault(prev) })
+
+	cs := newWindowTestSession(t, "")
+	cs.sessionID.Store("previous-sess")
+	cs.handleReadLoopLine(compactBoundaryLine)
+
+	var line string
+	for _, l := range strings.Split(buf.String(), "\n") {
+		if strings.Contains(l, "context compacted") {
+			line = l
+		}
+	}
+	if !strings.Contains(line, "session_id=compact-sess") {
+		t.Fatalf("compaction log line = %q, want session_id=compact-sess", line)
 	}
 }

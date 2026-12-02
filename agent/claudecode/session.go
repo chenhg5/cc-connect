@@ -830,7 +830,13 @@ func (cs *claudeSession) handleCompactBoundary(raw map[string]any) {
 			}
 		}
 	}
-	slog.Info("claudeSession: context compacted", "session_id", cs.CurrentSessionID(), "metadata", meta)
+	// handleSystem stores this message's session_id only after the switch, so
+	// name the session the boundary belongs to rather than the previous one.
+	sessionID, _ := raw["session_id"].(string)
+	if sessionID == "" {
+		sessionID = cs.CurrentSessionID()
+	}
+	slog.Info("claudeSession: context compacted", "session_id", sessionID, "metadata", meta)
 	select {
 	case cs.events <- core.Event{Type: core.EventCompact, Metadata: meta}:
 	case <-cs.ctx.Done():
