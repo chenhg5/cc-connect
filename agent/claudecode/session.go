@@ -33,7 +33,8 @@ type claudeSession struct {
 	// Mid-turn input (SendMidTurn): messages not yet folded or run, and a
 	// turn's result held or merged while a follow-up turn may start.
 	midTurnMu      sync.Mutex
-	midTurnPending int
+	midTurnPending []uint64
+	midTurnNextID  uint64
 	heldResult     *core.Event
 	heldTimer      *time.Timer
 	mergedResult   *core.Event
@@ -705,12 +706,12 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 	eventType, _ := raw["type"].(string)
 	slog.Debug("claudeSession: event", "type", eventType)
 
-	// A held result (deliverResult) is merged when the next turn starts and
-	// released before anything else the stream says.
-	if subtype, _ := raw["subtype"].(string); eventType == "system" && subtype == "init" {
+	// Once a mid-turn write is expected, unrelated stream events must not
+	// release the held result. Some CLI versions emit echoes or system events
+	// before init; a subsequent result can also identify the follow-up.
+	subtype, _ := raw["subtype"].(string)
+	if eventType == "system" && subtype == "init" {
 		cs.followUpTurnStarted()
-	} else if eventType != "rate_limit_event" {
-		cs.releaseHeldResult()
 	}
 
 	switch eventType {
@@ -2044,12 +2045,29 @@ var followUpTurnWindow = 2 * time.Second
 // result instead; that turn is merged into the running one (see
 // deliverResult), so the engine still sees exactly one EventResult.
 func (cs *claudeSession) SendMidTurn(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	// Reserve before writing: the reader can receive a result as soon as
+	// stdin accepts the message, even before Send returns.
+	cs.midTurnMu.Lock()
+	cs.midTurnNextID++
+	reservation := cs.midTurnNextID
+	cs.midTurnPending = append(cs.midTurnPending, reservation)
+	cs.midTurnMu.Unlock()
 	if err := cs.Send(prompt, messageID, images, files); err != nil {
+		cs.midTurnMu.Lock()
+		// Remove only this write's reservation. A follow-up may already
+		// have consumed it while another input is still outstanding.
+		for i, id := range cs.midTurnPending {
+			if id == reservation {
+				cs.midTurnPending = append(cs.midTurnPending[:i], cs.midTurnPending[i+1:]...)
+				break
+			}
+		}
+		if len(cs.midTurnPending) == 0 {
+			cs.releaseHeldResultLocked()
+		}
+		cs.midTurnMu.Unlock()
 		return err
 	}
-	cs.midTurnMu.Lock()
-	cs.midTurnPending++
-	cs.midTurnMu.Unlock()
 	return nil
 }
 
@@ -2061,13 +2079,23 @@ var _ core.MidTurnInputSender = (*claudeSession)(nil)
 // (followUpTurnStarted), otherwise the result is released unchanged.
 func (cs *claudeSession) deliverResult(evt core.Event) {
 	cs.midTurnMu.Lock()
+	// A terminal foreground result inside the window is enough evidence
+	// of the expected follow-up, even if no init event was emitted.
+	cs.followUpTurnStartedLocked()
 	if prev := cs.mergedResult; prev != nil {
 		cs.mergedResult = nil
 		evt = mergeTurnResults(*prev, evt)
 	}
-	if cs.midTurnPending > 0 {
+	if len(cs.midTurnPending) > 0 {
 		cs.heldResult = &evt
-		cs.heldTimer = time.AfterFunc(followUpTurnWindow, cs.releaseHeldResult)
+		cs.heldTimer = time.AfterFunc(followUpTurnWindow, func() {
+			cs.midTurnMu.Lock()
+			defer cs.midTurnMu.Unlock()
+			// An expired callback must not release a later held result.
+			if cs.heldResult == &evt {
+				cs.releaseHeldResultLocked()
+			}
+		})
 		cs.midTurnMu.Unlock()
 		return
 	}
@@ -2080,31 +2108,49 @@ func (cs *claudeSession) deliverResult(evt core.Event) {
 func (cs *claudeSession) followUpTurnStarted() {
 	cs.midTurnMu.Lock()
 	defer cs.midTurnMu.Unlock()
-	if cs.heldResult == nil || !cs.heldTimer.Stop() {
+	if cs.heldResult != nil {
+		// The prior result cleared turnActive. A confirmed follow-up init
+		// starts another native turn, so cancellation must not take idle's
+		// fast path. Do not do this in the result-only fallback helper.
+		cs.turnActive.Store(true)
+	}
+	cs.followUpTurnStartedLocked()
+}
+
+// midTurnMu must be held. The holder of the mutex wins against expiry;
+// stale timer callbacks are tied to their original result.
+func (cs *claudeSession) followUpTurnStartedLocked() {
+	if cs.heldResult == nil {
 		return
 	}
+	cs.heldTimer.Stop()
 	cs.mergedResult = cs.heldResult
 	cs.heldResult = nil
-	if cs.midTurnPending > 0 {
-		cs.midTurnPending--
+	if len(cs.midTurnPending) > 0 {
+		cs.midTurnPending = cs.midTurnPending[1:]
 	}
 	slog.Info("claudeSession: mid-turn message runs as a follow-up turn; merging it into the running turn",
 		"session_id", cs.CurrentSessionID())
 }
 
 // releaseHeldResult emits a held result: the mid-turn messages were folded
-// into the turn, or the stream moved on. Holding midTurnMu across the send
+// into the turn, the write failed, or the process exited. Holding midTurnMu across the send
 // keeps it ahead of whatever the read loop emits next.
 func (cs *claudeSession) releaseHeldResult() {
 	cs.midTurnMu.Lock()
 	defer cs.midTurnMu.Unlock()
+	cs.releaseHeldResultLocked()
+}
+
+// midTurnMu must be held.
+func (cs *claudeSession) releaseHeldResultLocked() {
 	if cs.heldResult == nil {
 		return
 	}
 	cs.heldTimer.Stop()
 	evt := *cs.heldResult
 	cs.heldResult = nil
-	cs.midTurnPending = 0
+	cs.midTurnPending = nil
 	cs.emit(evt)
 }
 
