@@ -278,9 +278,7 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		_ = s.Close()
 		return nil, err
 	}
-	if _, err := s.GetGoal(); err != nil {
-		slog.Debug("codex native goals unavailable", "error", err)
-	}
+	s.probeGoal(resumeID)
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
