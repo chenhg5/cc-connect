@@ -2,6 +2,7 @@ package core
 
 import (
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -284,4 +285,129 @@ func waitForSentTextContaining(t *testing.T, p *stubPlatformEngine, substr strin
 			}
 		}
 	}
+}
+
+// recordingExpireSession wraps the blocking session and records
+// RespondPermission calls, so tests can assert the agent was actually told
+// that its dialog was retired.
+type recordingExpireSession struct {
+	*blockingSendAgentSession
+	mu         sync.Mutex
+	rpCalls    int
+	rpLastID   string
+	rpBehavior string
+}
+
+func (s *recordingExpireSession) RespondPermission(id string, r PermissionResult) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.rpCalls++
+	s.rpLastID = id
+	s.rpBehavior = r.Behavior
+	return nil
+}
+
+func (s *recordingExpireSession) respondCalls() (int, string, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.rpCalls, s.rpLastID, s.rpBehavior
+}
+
+// CUJ: the agent shows a confirm prompt (extension_confirm) with a dialog
+// timeout, then stops waiting for it. The engine must retire the pending,
+// tell the user AND tell the agent (a cancelled/deny response, which resolves
+// pi's still-pending dialog if our timer wins the clock-skew race), and the
+// turn must keep flowing. Before the confirm/input coverage this forwarded
+// timeout was inert on this path: the event loop stayed blocked on
+// <-pending.Resolved forever.
+func TestCUJ_AbandonedConfirmExpires(t *testing.T) {
+	e, p, sess, key, done := newAskExpireEnv(t)
+
+	rec := &recordingExpireSession{blockingSendAgentSession: sess}
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	state.mu.Lock()
+	state.agentSession = rec
+	state.mu.Unlock()
+
+	sess.events <- Event{
+		Type:         EventPermissionRequest,
+		RequestID:    `"req-confirm"`,
+		ToolName:     "extension_confirm",
+		ToolInput:    `{"title":"Run command?","message":"deploy --force"}`,
+		ToolInputRaw: map[string]any{"timeout_ms": 50.0, "method": "confirm"},
+	}
+
+	// The user is told the dialog died.
+	waitForSentTextContaining(t, &p.stubPlatformEngine, "expired")
+
+	// The agent is told too, with a deny (cancelled) response.
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		calls, id, behavior := rec.respondCalls()
+		if calls == 1 {
+			if id != `"req-confirm"` {
+				t.Fatalf("RespondPermission id = %q, want %q", id, `"req-confirm"`)
+			}
+			if behavior != "deny" {
+				t.Fatalf("RespondPermission behavior = %q, want deny (cancelled)", behavior)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("agent was never told about the abandoned confirm: calls=%d", calls)
+		case <-ticker.C:
+		}
+	}
+
+	// The turn keeps flowing after the abandonment.
+	finishAskExpireTurn(t, sess, done)
+}
+
+// Same contract for free-form inputs (extension_input): the forwarded
+// timeout_ms must unblock the turn instead of being silently ignored.
+func TestCUJ_AbandonedInputExpires(t *testing.T) {
+	e, p, sess, key, done := newAskExpireEnv(t)
+
+	rec := &recordingExpireSession{blockingSendAgentSession: sess}
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	state.mu.Lock()
+	state.agentSession = rec
+	state.mu.Unlock()
+
+	sess.events <- Event{
+		Type:         EventPermissionRequest,
+		RequestID:    `"req-input"`,
+		ToolName:     "extension_input",
+		ToolInput:    `{"title":"Project name?","placeholder":"my-app"}`,
+		ToolInputRaw: map[string]any{"timeout_ms": 50.0, "method": "input"},
+	}
+
+	waitForSentTextContaining(t, &p.stubPlatformEngine, "expired")
+
+	deadline := time.After(2 * time.Second)
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		calls, id, behavior := rec.respondCalls()
+		if calls == 1 {
+			if id != `"req-input"` || behavior != "deny" {
+				t.Fatalf("RespondPermission = (%q, %q), want (%q, deny)", id, behavior, `"req-input"`)
+			}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("agent was never told about the abandoned input: calls=%d", calls)
+		case <-ticker.C:
+		}
+	}
+
+	finishAskExpireTurn(t, sess, done)
 }

@@ -769,7 +769,11 @@ type pendingPermission struct {
 	// expireTimer fires when the agent-side dialog's own timeout elapses (pi
 	// sends the timeout in the extension_ui_request). pi resolves the dialog
 	// locally at that moment without notifying us, so the timer is what
-	// retires the stale question. Stopped by resolve().
+	// retires the stale dialog. Stopped by resolve(). Guarded by expireMu:
+	// arming runs on the event-loop goroutine while stopping runs on whichever
+	// goroutine resolves the pending (or inside a timer callback), and
+	// sync.Once does not order the field write against an unlocked read.
+	expireMu    sync.Mutex
 	expireTimer *time.Timer
 	expireOnce  sync.Once
 }
@@ -814,16 +818,20 @@ func (pp *pendingPermission) resolve() {
 // stopExpireTimer cancels the agent-side timeout watcher (no-op if unarmed
 // or already fired).
 func (pp *pendingPermission) stopExpireTimer() {
+	pp.expireMu.Lock()
+	defer pp.expireMu.Unlock()
 	if pp.expireTimer != nil {
 		pp.expireTimer.Stop()
 	}
 }
 
 // armExpireTimer schedules f to run when the agent-side dialog timeout
-// elapses. Only armed for pending questions whose agent reported a timeout
+// elapses. Only armed for pending dialogs whose agent reported a timeout
 // (pi extension dialogs); f runs once, in its own goroutine.
 func (pp *pendingPermission) armExpireTimer(d time.Duration, f func()) {
 	pp.expireOnce.Do(func() {
+		pp.expireMu.Lock()
+		defer pp.expireMu.Unlock()
 		pp.expireTimer = time.AfterFunc(d, f)
 	})
 }
@@ -4092,32 +4100,57 @@ func (e *Engine) dropStaleAskQuestionCallback(p Platform, msg *Message, content 
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgAskQuestionStale))
 }
 
-// expireAbandonedAskQuestion retires a pending AskUserQuestion whose agent
-// side is already gone. The agent session blocks its turn on the question
-// tool; pi resolves its ask-user dialogs locally when the tool's timeout
+// expireAbandonedDialog retires a pending dialog (ask-question, confirm or
+// input) whose agent side is already gone. The agent session blocks its turn
+// on the dialog tool; pi resolves its dialogs locally when the tool's timeout
 // elapses and emits no cancellation notice, so the engine arms a timer with
 // the timeout pi reported (see armExpireTimer) and this is its callback.
-// Tell the user the question died (the prompt card cannot be patched —
-// static cards have no update handle), clear the pending state, and release
-// the Resolved channel so the turn's event loop unblocks. Subsequent clicks
-// fall into dropStaleAskQuestionCallback and get the stale notice instead of
-// being silently swallowed.
-func (e *Engine) expireAbandonedAskQuestion(p Platform, replyCtx any, state *interactiveState, target *pendingPermission) {
+// Tell the user the dialog died (the prompt card cannot be patched —
+// static cards have no update handle), resolve the agent's still-open dialog
+// as cancelled, clear the pending state, and release the Resolved channel so
+// the turn's event loop unblocks. Subsequent clicks fall into
+// dropStaleAskQuestionCallback and get the stale notice instead of being
+// silently swallowed.
+func (e *Engine) expireAbandonedDialog(p Platform, replyCtx any, state *interactiveState, target *pendingPermission) {
 	state.mu.Lock()
 	pending := state.pending
-	if pending == nil || pending != target || len(pending.Questions) == 0 {
-		// Already answered/expired, or a newer question owns the slot — the
+	if pending == nil || pending != target {
+		// Already answered/expired, or a newer dialog owns the slot — the
 		// stale timer must not clobber it (its own resolve() stopped us).
 		state.mu.Unlock()
 		return
 	}
 	state.pending = nil
+	agent := state.agentSession
 	state.mu.Unlock()
 
-	slog.Info("ask-question expired: agent moved on without an answer",
-		"request_id", pending.RequestID)
-	e.reply(p, replyCtx, e.i18n.T(MsgAskQuestionExpiredNote))
+	slog.Info("agent dialog expired: agent moved on without an answer",
+		"request_id", pending.RequestID, "tool", pending.ToolName)
+
+	// Tell the agent too, not just the user: pi resolves its dialogs locally
+	// at the same timeout, so this usually lands as a response to an
+	// already-resolved dialog and is dropped — but when our timer wins the
+	// race (clock skew between the two processes), a cancelled response
+	// cleanly resolves the still-pending dialog instead of leaving it
+	// dangling while the turn continues.
+	if agent != nil {
+		_ = agent.RespondPermission(pending.RequestID, PermissionResult{
+			Behavior: "deny",
+			Message:  "dialog timeout: the agent stopped waiting for a response",
+		})
+	}
+
+	e.reply(p, replyCtx, e.i18n.T(expiryNoteKeyFor(pending)))
 	pending.resolve()
+}
+
+// expiryNoteKeyFor picks the user-facing expiry notice: the question-shaped
+// wording for ask-question cards, a generic one for confirm/input prompts.
+func expiryNoteKeyFor(pending *pendingPermission) MsgKey {
+	if len(pending.Questions) > 0 {
+		return MsgAskQuestionExpiredNote
+	}
+	return MsgDialogExpiredNote
 }
 
 func selectedAskQuestionOption(q UserQuestion, input string) (UserQuestionOption, bool) {
@@ -6779,17 +6812,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if isAskQuestion {
 				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
-				if ms, ok := event.ToolInputRaw["timeout_ms"].(float64); ok && ms > 0 {
-					// pi (and any future agent that reports a dialog timeout)
-					// abandons the question at its own deadline without
-					// telling us — retire it at the same moment. Without
-					// this the event loop stays blocked on <-pending.Resolved
-					// while the agent keeps running, and a late button click
-					// is answered into a request the agent already dropped.
-					pending.armExpireTimer(time.Duration(ms)*time.Millisecond, func() {
-						e.expireAbandonedAskQuestion(p, replyCtx, state, pending)
-					})
-				}
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
@@ -6798,6 +6820,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
 				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput)
+			}
+
+			// Every dialog shape that reports an agent-side timeout gets an
+			// expiry watcher: ask-question cards (extension_select), confirm
+			// prompts (extension_confirm) and free-form inputs (extension_input)
+			// alike. pi (and any future agent that reports a dialog timeout)
+			// abandons the dialog at its own deadline without telling us —
+			// retire it at the same moment. Without this the event loop stays
+			// blocked on <-pending.Resolved while the agent keeps running, and
+			// a late answer is delivered into a request the agent already
+			// dropped. Dialogs without a timeout keep the old behaviour: they
+			// stay live until answered.
+			if ms, ok := event.ToolInputRaw["timeout_ms"].(float64); ok && ms > 0 {
+				pending.armExpireTimer(time.Duration(ms)*time.Millisecond, func() {
+					e.expireAbandonedDialog(p, replyCtx, state, pending)
+				})
 			}
 
 			// Stop idle timer while waiting for user permission response;
