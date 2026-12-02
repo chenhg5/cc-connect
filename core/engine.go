@@ -7396,17 +7396,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Check for queued messages — if present, continue the event loop
 			// for the next turn instead of returning.
 			state.mu.Lock()
-			droppedStale := 0
-			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
-				state.pendingMessages = state.pendingMessages[1:]
-				droppedStale++
-			}
-			if droppedStale > 0 {
-				slog.Info("dropped stale queued user messages after completed turn",
-					"session", sessionKey,
-					"dropped", droppedStale,
-				)
-			}
+			droppedStale := e.popStaleQueuedInputsLocked(state)
 			if len(state.pendingMessages) > 0 {
 				queued := state.pendingMessages[0]
 				state.pendingMessages = state.pendingMessages[1:]
@@ -7418,6 +7408,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 				state.mu.Unlock()
+				e.reportStaleQueuedInputs(droppedStale, sessionKey, "after completed turn")
 
 				// Stop the previous turn's typing indicator
 				if stopTyping != nil {
@@ -7540,6 +7531,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 			state.mu.Unlock()
+			e.reportStaleQueuedInputs(droppedStale, sessionKey, "after completed turn")
 
 			if pendingSend != nil {
 				if err := <-pendingSend; err != nil {
@@ -7769,20 +7761,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			state.mu.Unlock()
 			return true
 		}
-		droppedStale := 0
-		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
-			state.pendingMessages = state.pendingMessages[1:]
-			droppedStale++
-		}
-		if droppedStale > 0 {
-			slog.Info("dropped stale queued user messages while draining",
-				"session", sessionKey,
-				"dropped", droppedStale,
-			)
-		}
+		droppedStale := e.popStaleQueuedInputsLocked(state)
 		if len(state.pendingMessages) == 0 {
 			// Re-check from the top so a deferred restart is not skipped.
 			state.mu.Unlock()
+			e.reportStaleQueuedInputs(droppedStale, sessionKey, "while draining")
 			continue
 		}
 		queued := state.pendingMessages[0]
@@ -7794,6 +7777,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		e.reportStaleQueuedInputs(droppedStale, sessionKey, "while draining")
 
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
@@ -12512,7 +12496,7 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 	raw = strings.TrimSpace(raw)
 
 	if strings.HasPrefix(raw, "{") {
-		// JSON format: /provider add {"name":"relay","api_key":"sk-xxx",...}
+		// JSON format: /provider add {"name":"relay","api_key":"<provider API key>",...}
 		var jp struct {
 			Name    string            `json:"name"`
 			APIKey  string            `json:"api_key"`
