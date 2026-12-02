@@ -1,7 +1,9 @@
 package core
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
 	"strings"
 	"sync"
 	"testing"
@@ -184,16 +186,29 @@ func TestCmdQuiet_FinalModeIsFixed(t *testing.T) {
 // System notices (auto-compress, resume and startup warnings, model
 // switches) are not chat output in final mode; other modes keep them.
 func TestFinalMode_SystemNoticesAreNotSent(t *testing.T) {
+	prev := slog.Default()
+	buf := &bytes.Buffer{}
+	slog.SetDefault(slog.New(slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	defer slog.SetDefault(prev)
 	p := &stubPlatformEngine{n: "test"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
 	e.SetDisplayConfig(DisplayCfg{Mode: "final"})
-	e.notice(p, "ctx", "compressing")
+	const text = "compressing (~42k tokens)"
+	e.notice(p, "ctx", MsgCompressing, text)
 	if sent := p.getSent(); len(sent) != 0 {
 		t.Fatalf("final mode sent notices %q", sent)
 	}
+	// The Debug line names the notice by its message key, never its text.
+	log := buf.String()
+	if !strings.Contains(log, "system notice not sent") || !strings.Contains(log, `"notice":"`+string(MsgCompressing)+`"`) {
+		t.Fatalf("debug log lacks the dropped notice's key:\n%s", log)
+	}
+	if strings.Contains(log, text) || strings.Contains(log, "42k") {
+		t.Fatalf("debug log carries the notice text:\n%s", log)
+	}
 	e.SetDisplayConfig(DisplayCfg{Mode: "quiet"})
-	e.notice(p, "ctx", "compressing")
+	e.notice(p, "ctx", MsgCompressing, text)
 	if sent := p.getSent(); len(sent) != 1 {
 		t.Fatalf("other modes must still send notices, got %q", sent)
 	}

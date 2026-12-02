@@ -24,11 +24,17 @@ func (e *Engine) finalOutput() bool {
 	return e.display.Mode == displayModeFinal
 }
 
+// noticeAgentStartupWarning labels an agent's startup warning in the
+// final-mode log line. The warning text comes from the agent, so it has no
+// message key of its own; this is a log label, not an i18n message.
+const noticeAgentStartupWarning MsgKey = "agent_startup_warning"
+
 // notice sends a system notice (not an answer) unless the project is in
-// final output mode, where only answers reach the chat.
-func (e *Engine) notice(p Platform, replyCtx any, content string) {
+// final output mode, where only answers reach the chat. There it logs the
+// notice's message key at Debug, never the notice text, like warnNotice.
+func (e *Engine) notice(p Platform, replyCtx any, kind MsgKey, content string) {
 	if e.finalOutput() {
-		slog.Debug("final output: system notice not sent", "content", previewText(content, 120))
+		slog.Debug("final output: system notice not sent", "notice", string(kind))
 		return
 	}
 	e.send(p, replyCtx, content)
