@@ -44,16 +44,19 @@ type opencodeSession struct {
 	alive             atomic.Bool
 	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
 	resultSent        atomic.Bool // true when EventResult has been sent for this turn
-	turnUsage         core.TokenUsage
-	usageSteps        map[string]bool
-	sidechain         opencodeSidechainMeter
-	errorSent         atomic.Bool // true when an explicit agent error has been sent for this turn
-	textSent          atomic.Bool // true when this turn streamed visible answer text
-	prepareMu         sync.Mutex
-	prepared          bool // true once the resumed session's question permission is settled (applied or given up)
-	prepareAttempts   int  // preparation attempts made so far; guarded by prepareMu, like prepared
-	usageMu           sync.Mutex
-	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
+	// meterMu guards the metering state below: the previous turn's readLoop
+	// can still be draining its stream when the next Send resets it.
+	meterMu         sync.Mutex
+	turnUsage       core.TokenUsage
+	usageSteps      map[string]bool
+	sidechain       opencodeSidechainMeter
+	errorSent       atomic.Bool // true when an explicit agent error has been sent for this turn
+	textSent        atomic.Bool // true when this turn streamed visible answer text
+	prepareMu       sync.Mutex
+	prepared        bool // true once the resumed session's question permission is settled (applied or given up)
+	prepareAttempts int  // preparation attempts made so far; guarded by prepareMu, like prepared
+	usageMu         sync.Mutex
+	lastUsage       *core.ContextUsage // most recent step-finish usage, see GetContextUsage
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
@@ -99,9 +102,13 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 		return fmt.Errorf("session is closed")
 	}
 
-	s.resultSent.Store(false)
+	// Reset the meter before the turn flags: a previous readLoop that is
+	// still settling its result holds meterMu and must not see them cleared.
+	s.meterMu.Lock()
 	s.turnUsage = core.TokenUsage{}
 	s.usageSteps = nil
+	s.meterMu.Unlock()
+	s.resultSent.Store(false)
 	s.errorSent.Store(false)
 	s.textSent.Store(false)
 	s.expectingContinue.Store(false)
@@ -883,7 +890,9 @@ func (s *opencodeSession) handleStepStart(raw map[string]any) {
 	}
 	if sessionID != "" {
 		s.chatID.Store(sessionID)
+		s.meterMu.Lock()
 		s.sidechain.begin(opencodeDataDir(s.extraEnv), sessionID, false)
+		s.meterMu.Unlock()
 		slog.Debug("opencodeSession: session started", "session_id", sessionID)
 	}
 }
@@ -894,6 +903,7 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	if part != nil {
 		reason, _ = part["reason"].(string)
 		id, _ := part["id"].(string)
+		s.meterMu.Lock()
 		if id == "" || !s.usageSteps[id] {
 			if s.usageSteps == nil {
 				s.usageSteps = map[string]bool{}
@@ -910,6 +920,7 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 					CacheCreationInputTokens: tokens.Cache.Write})
 			}
 		}
+		s.meterMu.Unlock()
 	}
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
@@ -1013,6 +1024,8 @@ func (s *opencodeSession) sendEventResult() {
 // Drain completed requests into their result or error so the turn retains
 // its usage without billing the same requests again.
 func (s *opencodeSession) takeUsage(event *core.Event) {
+	s.meterMu.Lock()
+	defer s.meterMu.Unlock()
 	s.turnUsage.Apply(event)
 	s.turnUsage = core.TokenUsage{}
 	event.Sidechain = s.sidechain.collect()
