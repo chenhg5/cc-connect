@@ -269,3 +269,12 @@ func TestStartSession_UsesConfiguredCLIForBothBackendsAndMetadata(t *testing.T) 
 		})
 	}
 }
+
+func codexTestExecutable(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return exe
+}

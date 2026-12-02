@@ -3,7 +3,6 @@
 package codex
 
 import (
-	"os"
 	"os/exec"
 	"syscall"
 	"testing"
@@ -42,7 +41,7 @@ func TestTaskkillCommandDoesNotCreateConsole(t *testing.T) {
 // detached exec.Cmd, and check that stdout still carries the JSON-RPC event.
 func TestAppServerSession_DoesNotCreateConsole(t *testing.T) {
 	s := newTransportTestSession(t)
-	s.cliBin = os.Args[0]
+	s.cliBin = codexTestExecutable(t)
 	s.cliExtraArgs = []string{"-test.run=^TestAppServerTransportProcessHelper$", "--"}
 	s.workDir = t.TempDir()
 	s.url = "stdio://"

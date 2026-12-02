@@ -6076,7 +6076,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
-				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+				if errors.Is(err, ErrPreviousTurnFinishing) {
+					e.send(p, replyCtx, e.i18n.T(MsgPreviousTurnFinishing))
+				} else {
+					e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+				}
 				return
 			}
 			continue

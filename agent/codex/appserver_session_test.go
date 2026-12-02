@@ -1204,7 +1204,7 @@ func TestAppServerSession_ProcessExitFinishesOnce(t *testing.T) {
 	for _, mode := range []string{"eof", "completed", "failed", "completed_then_failed_exit"} {
 		t.Run(mode, func(t *testing.T) {
 			s := newTransportTestSession(t)
-			s.cliBin = os.Args[0]
+			s.cliBin = codexTestExecutable(t)
 			s.cliExtraArgs = []string{"-test.run=^TestAppServerTransportProcessHelper$", "--"}
 			s.workDir = t.TempDir()
 			s.url = "stdio://"

@@ -12,11 +12,9 @@ import (
 //
 // Regression for: codex agent ignoring opts["env"] in factory.
 func TestNew_ParsesProjectEnvFromOpts(t *testing.T) {
-	// Use "go" as cliBin to satisfy exec.LookPath without requiring codex
-	// to be installed on the test runner.
 	opts := map[string]any{
 		"work_dir": t.TempDir(),
-		"cmd": "go",
+		"cmd":      codexTestExecutable(t),
 		"env": map[string]string{
 			"HTTPS_PROXY": "http://127.0.0.1:10808",
 			"HTTP_PROXY":  "http://127.0.0.1:10808",
@@ -50,7 +48,7 @@ func TestNew_ParsesProjectEnvFromOpts(t *testing.T) {
 func TestNew_ParsesProjectEnvFromMapStringAny(t *testing.T) {
 	opts := map[string]any{
 		"work_dir": t.TempDir(),
-		"cmd": "go",
+		"cmd":      codexTestExecutable(t),
 		"env": map[string]any{
 			"OPENAI_BASE_URL": "https://api.example.com/v1",
 			"CUSTOM_FLAG":     "yes",
@@ -80,7 +78,7 @@ func TestNew_ParsesProjectEnvFromMapStringAny(t *testing.T) {
 func TestNew_NoEnvOpts(t *testing.T) {
 	opts := map[string]any{
 		"work_dir": t.TempDir(),
-		"cmd": "go",
+		"cmd":      codexTestExecutable(t),
 	}
 
 	a, err := New(opts)
@@ -100,7 +98,7 @@ func TestNew_NoEnvOpts(t *testing.T) {
 func TestNew_ParsesProjectPromptsFromOpts(t *testing.T) {
 	opts := map[string]any{
 		"work_dir":             t.TempDir(),
-		"cli_path":             "go",
+		"cli_path":             codexTestExecutable(t),
 		"system_prompt":        "You are Linear Reporter.",
 		"append_system_prompt": "Always use linear-bug-intake.",
 	}
