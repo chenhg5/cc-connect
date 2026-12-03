@@ -1548,6 +1548,21 @@ func TestTurnCard_UnifiedPreamblePinnedAndNeverTruncated(t *testing.T) {
 // The first 初判 block must be pinned immediately, not on the next 5s ticker:
 // render(false) is dropped when it lands inside taskCardMinRenderGap, which is
 // exactly what happens on short Q&A turns.
+func TestPreambleMarkdownUsesRealBlankLinesBetweenSections(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.SetPreamble("初步结论：A。触发机制：B。影响面：C。")
+
+	md := tc.preambleMarkdown()
+	if !strings.Contains(md, "> **初步结论**：A。\n\n> **触发机制**：B。") {
+		t.Fatalf("preamble markdown = %q, want a real blank line between sections", md)
+	}
+}
+
 func TestNormalizePreambleSectionsAddsBlankLines(t *testing.T) {
 	in := "初步结论：A\n触发机制：B\n影响面：C\n候选原因：D\n历史参照：E"
 	out := normalizePreambleSections(in)

@@ -1372,7 +1372,10 @@ func (tc *turnCard) preambleMarkdown() string {
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
 		if t == "" {
-			quoted = append(quoted, ">")
+			// A real blank line breaks the blockquote into separate blocks;
+			// Feishu collapses a ">"-only line, which would glue the five
+			// 初判 sections back into one paragraph.
+			quoted = append(quoted, "")
 			continue
 		}
 		t = strings.TrimPrefix(t, "> ")
