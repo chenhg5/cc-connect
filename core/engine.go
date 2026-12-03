@@ -274,7 +274,7 @@ type Engine struct {
 	// Model router (complexity-based flash/pro selection)
 	routerConfig ModelRouterConfig
 
-	// When true, append [ctx: ~N%] (or model self-report) to assistant replies shown on platforms.
+	// When true, append ctx: ~N% (or model self-report) to assistant replies shown on platforms.
 	showContextIndicator bool
 	replyFooterEnabled   bool
 
@@ -685,7 +685,7 @@ func (e *Engine) SetModelRouter(cfg ModelRouterConfig) {
 	e.routerConfig = cfg
 }
 
-// SetShowContextIndicator controls whether assistant replies include the [ctx: ~N%] suffix.
+// SetShowContextIndicator controls whether assistant replies include the ctx: ~N% suffix.
 func (e *Engine) SetShowContextIndicator(show bool) {
 	e.showContextIndicator = show
 }
@@ -4956,7 +4956,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if sdkPlausible {
 					contextText = contextIndicatorText(event.InputTokens)
 				} else if selfPct > 0 {
-					contextText = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
+					contextText = fmt.Sprintf("ctx: ~%d%%", selfPct)
 				}
 			}
 			turnDuration := time.Since(turnStart)
@@ -5059,7 +5059,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// finished cards and failed card creates all land here).
 				raw := stripReplyFooter(fullResponse, replyFooterText)
 				if replyFooterText != "" {
-					tc.SetFooter(stripCardFooterElapsed(replyFooterText))
+					tc.SetFooter(cardFooterText(replyFooterText, replyFooterWorkDir(state.agentSession, replyAgent, workspaceDir)))
 				}
 				stripped, summary := ExtractSummary(raw)
 				stripped, kbDir := ExtractKnowledgeDir(stripped)
@@ -6547,7 +6547,7 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 		hasStatus = true
 	}
 	if contextFirst {
-		// Already added before model so "[ctx]" stays on the same footer line.
+		// Already added before model so "ctx" stays on the same footer line.
 	} else if contextLeft != "" {
 		parts = append(parts, contextLeft)
 		hasStatus = true
@@ -6592,12 +6592,12 @@ func replyFooterModel(session AgentSession, agent Agent) string {
 	if session != nil {
 		if getter, ok := session.(interface{ GetModel() string }); ok {
 			if model := strings.TrimSpace(getter.GetModel()); model != "" {
-				return model
+				return classifyModelName(model)
 			}
 		}
 	}
 	if getter, ok := agent.(interface{ GetModel() string }); ok {
-		return strings.TrimSpace(getter.GetModel())
+		return classifyModelName(strings.TrimSpace(getter.GetModel()))
 	}
 	return ""
 }
@@ -15141,7 +15141,7 @@ func gitClone(repoURL, dest string) error {
 
 const modelContextWindow = 200_000 // generic fallback window for heuristic context estimates
 
-// contextIndicator returns a suffix like "\n[ctx: ~42%]" based on SDK-reported input tokens.
+// contextIndicator returns a suffix like "\nctx: ~42%" based on SDK-reported input tokens.
 func contextIndicator(inputTokens int) string {
 	text := contextIndicatorText(inputTokens)
 	if text == "" {
@@ -15158,7 +15158,7 @@ func contextIndicatorText(inputTokens int) string {
 	if pct > 100 {
 		pct = 100
 	}
-	return fmt.Sprintf("[ctx: ~%d%%]", pct)
+	return fmt.Sprintf("ctx: ~%d%%", pct)
 }
 
 // ctxSelfReportRe matches agent self-reported context lines like "[ctx: ~42%]".

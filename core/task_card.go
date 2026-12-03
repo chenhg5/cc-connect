@@ -1761,6 +1761,17 @@ func stripCardFooterElapsed(footer string) string {
 	return footer
 }
 
+// cardFooterText trims the reply footer for the unified card: the elapsed tail
+// duplicates the header, and the workspace path is noise in the compact card
+// footer. Plain replies keep both.
+func cardFooterText(footer, workdir string) string {
+	footer = stripCardFooterElapsed(footer)
+	if workdir != "" {
+		footer = strings.Replace(footer, " · "+workdir, "", 1)
+	}
+	return strings.TrimSpace(footer)
+}
+
 // stateTaskCard returns the state's task card without racing the writer.
 func stateTaskCard(state *interactiveState) *turnCard {
 	if state == nil {

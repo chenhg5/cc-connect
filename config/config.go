@@ -189,7 +189,7 @@ type DisplayConfig struct {
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
 	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
-	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
+	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether ctx: ~N% suffix is shown; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
 	// CardTickMs is the independent progress-card refresh interval in
 	// milliseconds. Default 5000; 0 disables the ticker.
@@ -369,7 +369,7 @@ type ProjectConfig struct {
 	// (LD_PRELOAD, PATH, HOME, etc.) are rejected at config validation.
 	// Use this only for variables the target user cannot set in their profile.
 	RunAsEnv []string `toml:"run_as_env,omitempty"`
-	// ShowContextIndicator: nil/true = append [ctx: ~N%] to assistant replies; false = hide.
+	// ShowContextIndicator: nil/true = append ctx: ~N% to assistant replies; false = hide.
 	ShowContextIndicator *bool `toml:"show_context_indicator,omitempty"`
 	// ReplyFooter: nil/true = append a Codex-style footer; false = disable.
 	// (model/reasoning/usage/workdir, when available) to assistant replies.

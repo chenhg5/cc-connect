@@ -1177,7 +1177,7 @@ func TestProcessInteractiveEvents_AppendsContextIndicatorInsideReplyFooter(t *te
 	if len(sent) != 1 {
 		t.Fatalf("sent = %#v, want one final reply", sent)
 	}
-	want := "answer\n\n*[ctx: ~14%] · glm-5.1 · ~/code/TechStudio/projects/core/agents/ceo · ⏱ <1s*"
+	want := "answer\n\n*glm-5.1 · ctx: ~14% · ~/code/TechStudio/projects/core/agents/ceo · ⏱ <1s*"
 	if sent[0] != want {
 		t.Fatalf("final reply = %q, want %q", sent[0], want)
 	}
@@ -1221,7 +1221,7 @@ func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 		t.Fatal("sent = nil, want final reply")
 	}
 	final := sent[len(sent)-1]
-	want := "已处理完成。\n\n*[ctx: ~14%] · glm-5.1 · ~/code/TechStudio/projects/core/agents/ceo · ⏱ <1s*"
+	want := "已处理完成。\n\n*glm-5.1 · ctx: ~14% · ~/code/TechStudio/projects/core/agents/ceo · ⏱ <1s*"
 	if final != want {
 		t.Fatalf("final reply = %q, want %q\nall sent = %#v", final, want, sent)
 	}
@@ -13607,7 +13607,7 @@ func TestBusyModeForDirectChatTopicGate(t *testing.T) {
 }
 
 func TestProcessInteractiveEvents_StripsElapsedFromUnifiedFooter(t *testing.T) {
-	agent := &stubReplyFooterAgent{stubModelModeAgent: stubModelModeAgent{model: "gpt-5.4"}}
+	agent := &stubReplyFooterAgent{stubModelModeAgent: stubModelModeAgent{model: "gpt-5.4"}, workDir: "/tmp/cc-card-workdir"}
 	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangChinese)
 	t.Cleanup(e.cancel)
@@ -13655,5 +13655,15 @@ func TestProcessInteractiveEvents_StripsElapsedFromUnifiedFooter(t *testing.T) {
 	}
 	if !strings.Contains(footer.Text, "gpt-5.4") {
 		t.Fatalf("footer = %q, want the model line", footer.Text)
+	}
+	if strings.Contains(footer.Text, "cc-card-workdir") {
+		t.Fatalf("footer = %q, want the card footer to drop the workspace path", footer.Text)
+	}
+}
+
+func TestReplyFooterModelStripsContextWindowSuffix(t *testing.T) {
+	agent := &stubModelModeAgent{model: "deepseek-flash[1m]"}
+	if got := replyFooterModel(nil, agent); got != "deepseek-flash" {
+		t.Fatalf("replyFooterModel() = %q, want the [1m] suffix stripped", got)
 	}
 }

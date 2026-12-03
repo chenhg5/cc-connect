@@ -1327,7 +1327,7 @@ func TestTurnCardUnifiedFailedHintAndRootCauseNote(t *testing.T) {
 }
 
 func TestStripReplyFooter(t *testing.T) {
-	footer := "[ctx: ~0%] · deepseek-flash · ⏱ 17s"
+	footer := "ctx: ~0% · deepseek-flash · ⏱ 17s"
 	cases := []struct{ name, in, want string }{
 		{"star footer", "答案\n\n*" + footer + "*", "答案"},
 		{"footer only", "*" + footer + "*", ""},
@@ -1640,11 +1640,24 @@ func TestNormalizePreambleSections(t *testing.T) {
 	}
 }
 
+func TestCardFooterText(t *testing.T) {
+	cases := []struct{ footer, workdir, want string }{
+		{"glm-5.1 · ctx: ~14% · ~/code/x · ⏱ 03m12s", "~/code/x", "glm-5.1 · ctx: ~14%"},
+		{"glm-5.1 · ctx: ~14% · ⏱ 03m12s", "", "glm-5.1 · ctx: ~14%"},
+		{"glm-5.1 · ctx: ~14%", "", "glm-5.1 · ctx: ~14%"},
+	}
+	for _, c := range cases {
+		if got := cardFooterText(c.footer, c.workdir); got != c.want {
+			t.Fatalf("cardFooterText(%q, %q) = %q, want %q", c.footer, c.workdir, got, c.want)
+		}
+	}
+}
+
 func TestStripCardFooterElapsed(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"deepseek-flash · max · 剩余 4% · ⏱ 03m12s", "deepseek-flash · max · 剩余 4%"},
-		{"[ctx: ~4%] · deepseek-flash · max · ⏱ 03m12s", "[ctx: ~4%] · deepseek-flash · max"},
-		{"[ctx: ~4%] · deepseek-flash", "[ctx: ~4%] · deepseek-flash"},
+		{"ctx: ~4% · deepseek-flash · max · ⏱ 03m12s", "ctx: ~4% · deepseek-flash · max"},
+		{"ctx: ~4% · deepseek-flash", "ctx: ~4% · deepseek-flash"},
 		{"", ""},
 	}
 	for _, c := range cases {
