@@ -1656,15 +1656,16 @@ func TestStripCardFooterElapsed(t *testing.T) {
 
 func TestTurnCard_HeaderTagsAndPanelStatus(t *testing.T) {
 	cases := []struct {
-		name  string
-		end   taskCardStatus
-		tag   string
-		color string
-		panel string
+		name       string
+		end        taskCardStatus
+		tag        string
+		color      string
+		panel      string
+		panelColor string
 	}{
-		{"done", taskCardDone, "已完成", "green", "已完成"},
-		{"stopped", taskCardStopped, "已停止", "neutral", "已停止"},
-		{"failed", taskCardFailed, "失败", "red", "已中断"},
+		{"done", taskCardDone, "已完成", "green", "已完成", "green"},
+		{"stopped", taskCardStopped, "已停止", "neutral", "已停止", "grey"},
+		{"failed", taskCardFailed, "失败", "red", "已中断", "red"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1699,6 +1700,10 @@ func TestTurnCard_HeaderTagsAndPanelStatus(t *testing.T) {
 			panel := cardPanel(final)
 			if panel == nil || !strings.Contains(panel.Title, c.panel) {
 				t.Fatalf("final panel = %+v, want status %q", panel, c.panel)
+			}
+			wantStatus := "<font color='" + c.panelColor + "'>" + c.panel + "</font>"
+			if !strings.Contains(panel.TitleMarkdown, wantStatus) {
+				t.Fatalf("final panel markdown = %q, want %q", panel.TitleMarkdown, wantStatus)
 			}
 		})
 	}

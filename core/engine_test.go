@@ -13605,3 +13605,55 @@ func TestBusyModeForDirectChatTopicGate(t *testing.T) {
 		t.Fatalf("global queue must apply inside topics, got %q", got)
 	}
 }
+
+func TestProcessInteractiveEvents_StripsElapsedFromUnifiedFooter(t *testing.T) {
+	agent := &stubReplyFooterAgent{stubModelModeAgent: stubModelModeAgent{model: "gpt-5.4"}}
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	e.display.CardMode = "unified"
+	e.SetReplyFooterEnabled(true)
+
+	sessionKey := "test:user-unified-footer"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-unified-footer")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-unified-footer",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	tc := newTurnCard(e, p, "ctx-unified-footer", sessionKey)
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for !tc.Visible() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tc.Visible() {
+		t.Fatal("task card did not become visible")
+	}
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-unified-footer", time.Now().Add(-2*time.Minute), nil, nil, state.replyCtx)
+	if card := stateTaskCard(state); card != nil {
+		card.Finish(taskCardDone, "")
+	}
+
+	final := waitFinalCard(t, p)
+	footer := findFooter(final)
+	if footer == nil {
+		t.Fatal("finished card has no footer")
+	}
+	if strings.Contains(footer.Text, "⏱") {
+		t.Fatalf("footer = %q, want the elapsed tail stripped", footer.Text)
+	}
+	if !strings.Contains(footer.Text, "gpt-5.4") {
+		t.Fatalf("footer = %q, want the model line", footer.Text)
+	}
+}
