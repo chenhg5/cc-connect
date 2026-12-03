@@ -4038,6 +4038,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastRichCardLen int
 	var cardMessageID any
 	var partialText string
+	// afterTool marks that the next assistant text starts a new message after a
+	// tool round, so textParts/partialText must get a separator. Unified mode
+	// joins all accumulated text with "", which used to glue the progress
+	// narration and the final conclusion into one paragraph.
+	afterTool := false
 	triggerAutoCompress := false
 	rotatedCard := false
 	defer func() {
@@ -4446,6 +4451,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolUse:
+			afterTool = true
 			toolCount++
 			// The card starts on its own start-delay timer (turnCard.Start),
 			// not on the first tool event; SetStep only updates memory until
@@ -4591,6 +4597,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolResult:
+			afterTool = true
 			if tc := stateTaskCard(state); tc != nil && e.display.CardMode == "unified" {
 				tc.FinishStep(event.ToolName, toolResultSucceeded(event))
 			}
@@ -4642,6 +4649,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventText:
 			if event.Content != "" && !isEllipsisOnly(event.Content) {
+				// A new assistant message after a tool round must start on a
+				// fresh line; otherwise unified's strings.Join(textParts, "")
+				// glues the narration and the conclusion into one paragraph.
+				if e.display.CardMode == "unified" && afterTool && partialText != "" && !strings.HasSuffix(partialText, "\n") {
+					textParts = append(textParts, "\n")
+					partialText += "\n"
+				}
+				afterTool = false
 				if streamCard != nil && !streamCard.Failed() {
 					// Streaming card path (e.g. DingTalk AI Card): aggregate
 					// answer text into a single updatable card message.
@@ -5326,6 +5341,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = 0
 				toolCount = 0
 				partialText = ""
+				afterTool = false
 				toolSteps = nil
 				cardMessageID = nil
 				lastRichCardUpdate = time.Time{}

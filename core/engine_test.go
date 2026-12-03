@@ -13738,6 +13738,74 @@ func TestProcessInteractiveEvents_KeepsCompleteLivePreambleWhenFinalLacksMarkers
 	}
 }
 
+func TestProcessInteractiveEvents_SeparatesTextAfterToolBoundary(t *testing.T) {
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.display.CardMode = "unified"
+	sessionKey := "test:text-after-tool"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-sep")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-sep",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	tc := newTurnCard(e, p, "ctx-sep", sessionKey)
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for !tc.Visible() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tc.Visible() {
+		t.Fatal("task card did not become visible")
+	}
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-sep", time.Now(), nil, nil, nil)
+		close(done)
+	}()
+
+	agentSession.events <- Event{Type: EventText, Content: "过程旁白"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo hi"}
+	agentSession.events <- Event{Type: EventText, Content: "结论：答案。"}
+	agentSession.events <- Event{Type: EventResult, Content: "", Done: true}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("interactive turn did not finish")
+	}
+	if card := stateTaskCard(state); card != nil {
+		card.Finish(taskCardDone, "")
+	}
+
+	final := waitFinalCard(t, p)
+	body := cardBody(t, final)
+	if !strings.Contains(body, "结论：答案") || strings.Contains(body, "过程旁白") {
+		t.Fatalf("body = %q, want only the conclusion", body)
+	}
+	panel := cardPanel(final)
+	if panel == nil {
+		t.Fatal("want the process panel on the final card")
+	}
+	got := false
+	for _, row := range panel.Rows {
+		if strings.Contains(row.Text, "过程旁白") {
+			got = true
+		}
+	}
+	if !got {
+		t.Fatalf("process panel = %+v, want the narration row", panel.Rows)
+	}
+}
+
 type directChatStubPlatform struct {
 	stubPlatformEngine
 	direct bool
