@@ -102,11 +102,12 @@ func SplitProcessAnswer(md string) (process, answer string, found bool) {
 }
 
 // findInlineConclusion returns the last in-line 结论： marker that follows a
-// sentence boundary (start, newline, or 。；！？.;!?), or -1. The boundary check
-// keeps prose such as "这就可以得出结论：…" from being mistaken for the answer.
+// sentence or clause boundary (start, newline, sentence punctuation, or a
+// colon/close bracket), or -1. The boundary check keeps prose such as
+// "这就可以得出结论：…" from being mistaken for the answer.
 func findInlineConclusion(md string) int {
 	best := -1
-	for _, marker := range []string{"**结论**：", "**结论**:", "结论：", "结论:"} {
+	for _, marker := range []string{"**结论：**", "**结论:**", "**结论**：", "**结论**:", "结论：", "结论:"} {
 		off := 0
 		for {
 			i := strings.Index(md[off:], marker)
@@ -128,7 +129,8 @@ func endsWithConclusionBoundary(s string) bool {
 	if s == "" {
 		return true
 	}
-	for _, p := range []string{"\n", "。", "；", "！", "？", ".", ";", "!", "?"} {
+	for _, p := range []string{"\n", "。", "；", "！", "？", ".", ";", "!", "?",
+		"：", ":", "）", ")", "】", "」", "》"} {
 		if strings.HasSuffix(s, p) {
 			return true
 		}
@@ -304,13 +306,26 @@ func SplitConclusion(md string) (lead, main string) {
 	return "", md
 }
 
+// conclusionLabelRes match a line-start conclusion label. The colon may sit
+// outside the bold run (**结论**：) or inside it (**结论：**), with optional
+// spaces around it; the heading form (#/##/### 结论) is matched separately.
+var conclusionLabelRes = []*regexp.Regexp{
+	regexp.MustCompile(`^\*\*结论\s*[:：]\s*\*\*`), // **结论：** / **结论 : **
+	regexp.MustCompile(`^\*\*结论\*\*\s*[:：]`),    // **结论**： / **结论** :
+	regexp.MustCompile(`^结论\s*[:：]`),            // 结论： / 结论 :
+}
+
+// conclusionHeadingRe matches a markdown heading that names the conclusion
+// section: # 结论 / ## **结论**： / ### 结论与建议.
+var conclusionHeadingRe = regexp.MustCompile(`^#{1,6}\s*(?:\*\*)?结论`)
+
 func isConclusionLine(t string) bool {
-	for _, prefix := range []string{"**结论**：", "**结论**:", "结论：", "结论:"} {
-		if strings.HasPrefix(t, prefix) {
+	for _, re := range conclusionLabelRes {
+		if re.MatchString(t) {
 			return true
 		}
 	}
-	return false
+	return conclusionHeadingRe.MatchString(t)
 }
 
 // SplitParagraphs splits text on blank lines into non-empty paragraphs, so a
@@ -330,6 +345,11 @@ func SplitParagraphs(text string) []string {
 // sentence. Lines that are indented, quoted, list items, table rows, fenced
 // code or already bold are left untouched; "初步结论" (the 初判 section label)
 // never matches.
+// conclusionEmphasisRe matches a bare conclusion label at the start of a
+// flush-left line: 结论 alone or 结论 followed by an optional space and a
+// colon. Already-bold, heading, list, quote and table forms never reach it.
+var conclusionEmphasisRe = regexp.MustCompile(`^(结论)(\s*[：:].*)?$`)
+
 func EmphasizeConclusionLabel(s string) string {
 	lines := strings.Split(s, "\n")
 	inFence := false
@@ -345,11 +365,10 @@ func EmphasizeConclusionLabel(s string) string {
 		if strings.HasPrefix(t, "|") || strings.HasPrefix(t, "**") {
 			continue
 		}
-		switch {
-		case t == "结论":
-			lines[i] = "**结论**"
-		case strings.HasPrefix(t, "结论："), strings.HasPrefix(t, "结论:"):
-			lines[i] = "**结论**" + t[len("结论"):]
+		if loc := conclusionEmphasisRe.FindStringSubmatch(t); loc != nil {
+			// loc[2] keeps the colon (and any spacing before it) plus the rest
+			// of the line, so only the two label characters become bold.
+			lines[i] = "**" + loc[1] + "**" + loc[2]
 		}
 	}
 	return strings.Join(lines, "\n")
