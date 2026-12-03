@@ -13572,6 +13572,65 @@ func TestProcessInteractiveEvents_PinsPreambleIntoUnifiedCard(t *testing.T) {
 	}
 }
 
+func TestProcessInteractiveEvents_KeepsCompleteLivePreambleWhenFinalLacksMarkers(t *testing.T) {
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.display.CardMode = "unified"
+	sessionKey := "test:keeps-live-preamble"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-live")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-live",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	tc := newTurnCard(e, p, "ctx-live", sessionKey)
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for !tc.Visible() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tc.Visible() {
+		t.Fatal("task card did not become visible")
+	}
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-live", time.Now(), nil, nil, nil)
+		close(done)
+	}()
+
+	live := PreambleStartMarker + "\n🔍 排查初判 · 待验证\n初步结论：X\n" + PreambleEndMarker + "\n\n先查日志。\n\n"
+	agentSession.events <- Event{Type: EventText, Content: live}
+	waitCardWhere(t, p, func(card *Card) bool {
+		return cardPreamble(card) != ""
+	})
+
+	// The terminal result omits the marker block; the complete live preamble
+	// must survive instead of being cleared by SetPreamble("").
+	agentSession.events <- Event{Type: EventResult, Content: "答案", Done: true}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("interactive turn did not finish")
+	}
+	if card := stateTaskCard(state); card != nil {
+		card.Finish(taskCardDone, "")
+	}
+
+	final := waitFinalCard(t, p)
+	if pre := cardPreamble(final); !strings.Contains(pre, "初步结论") {
+		t.Fatalf("final preamble = %q, want the complete live block retained", pre)
+	}
+}
+
 type directChatStubPlatform struct {
 	stubPlatformEngine
 	direct bool

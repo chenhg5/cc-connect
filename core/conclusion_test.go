@@ -134,6 +134,9 @@ func TestExtractPreamble(t *testing.T) {
 	}{
 		{"complete", complete, "🔍 排查初判 · 待验证\n初步结论：优先怀疑投递链路。", "先查日志确认投递。\n\n" + ConclusionMarker + "\n答案"},
 		{"quoted markers", quoted, "> 初步结论：带引用。", "答案"},
+		{"glued start", "先加载知识库。" + PreambleStartMarker + "\n初步结论：X\n" + PreambleEndMarker + "\n答案", "初步结论：X", "先加载知识库。\n答案"},
+		{"glued end", PreambleStartMarker + "\n初步结论：X" + PreambleEndMarker + "答案", "初步结论：X", "答案"},
+		{"glued both", "前文" + PreambleStartMarker + "初步结论：X" + PreambleEndMarker + "答案", "初步结论：X", "前文\n答案"},
 		{"missing end degrades", PreambleStartMarker + "\n初步结论：X\n\n先查日志。", "", PreambleStartMarker + "\n初步结论：X\n\n先查日志。"},
 		{"no markers", "只有过程", "", "只有过程"},
 		{"empty block", PreambleStartMarker + "\n" + PreambleEndMarker + "\n答案", "", "答案"},
@@ -161,8 +164,26 @@ func TestExtractPreambleLive(t *testing.T) {
 		t.Fatalf("complete block: got (%q, %q)", p, rest)
 	}
 
+	glued := "先加载知识库。" + PreambleStartMarker + "\n初步结论：还在写"
+	p, rest = ExtractPreambleLive(glued)
+	if p != "初步结论：还在写" || strings.TrimSpace(rest) != "先加载知识库。" {
+		t.Fatalf("glued live block: got (%q, %q)", p, rest)
+	}
+
 	p, rest = ExtractPreambleLive("没有标记")
 	if p != "" || rest != "没有标记" {
 		t.Fatalf("no markers: got (%q, %q)", p, rest)
+	}
+}
+
+func TestPreambleComplete(t *testing.T) {
+	if !PreambleComplete(PreambleStartMarker + "\n初步结论：X\n" + PreambleEndMarker) {
+		t.Fatal("complete block not detected")
+	}
+	if PreambleComplete(PreambleStartMarker + "\n初步结论：X") {
+		t.Fatal("half block reported complete")
+	}
+	if PreambleComplete("没有标记") {
+		t.Fatal("plain text reported complete")
 	}
 }

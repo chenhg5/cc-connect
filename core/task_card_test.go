@@ -1218,6 +1218,12 @@ func TestStripProcessTokensRemovesTokensMarkersAndThinking(t *testing.T) {
 	if !strings.Contains(got, "可见") {
 		t.Fatalf("stripProcessTokens() = %q, lost the visible text", got)
 	}
+
+	// A marker glued to prose must be removed without swallowing the prose.
+	glued := stripProcessTokens("前文" + PreambleStartMarker + "后文\n" + ConclusionMarker + "\n答案")
+	if glued != "前文后文\n答案" {
+		t.Fatalf("stripProcessTokens(glued) = %q, want the prose kept", glued)
+	}
 }
 
 func TestTurnCardDiscardDeletesPostedCard(t *testing.T) {
@@ -1542,6 +1548,16 @@ func TestTurnCard_UnifiedPreamblePinnedAndNeverTruncated(t *testing.T) {
 // The first 初判 block must be pinned immediately, not on the next 5s ticker:
 // render(false) is dropped when it lands inside taskCardMinRenderGap, which is
 // exactly what happens on short Q&A turns.
+func TestNormalizePreambleSectionsAddsBlankLines(t *testing.T) {
+	in := "初步结论：A\n触发机制：B\n影响面：C\n候选原因：D\n历史参照：E"
+	out := normalizePreambleSections(in)
+	for _, label := range []string{"触发机制", "影响面", "候选原因", "历史参照"} {
+		if !strings.Contains(out, "\n\n**"+label+"**") {
+			t.Fatalf("normalizePreambleSections() = %q, want a blank line before %s", out, label)
+		}
+	}
+}
+
 func TestTurnCard_FirstPreambleForcesRender(t *testing.T) {
 	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
 	t.Cleanup(e.cancel)
@@ -1647,17 +1663,17 @@ func TestNormalizePreambleSections(t *testing.T) {
 		t.Fatalf("out = %q, want the first label bolded", out)
 	}
 	for _, want := range []string{
-		"\n**触发机制（疑似）**：",
-		"\n**影响面（3 维）**：",
-		"\n**候选原因（按可能性）**：",
-		"\n**历史参照**：",
+		"\n\n**触发机制（疑似）**：",
+		"\n\n**影响面（3 维）**：",
+		"\n\n**候选原因（按可能性）**：",
+		"\n\n**历史参照**：",
 	} {
 		if !strings.Contains(out, want) {
-			t.Fatalf("out = %q, want break before %q", out, want)
+			t.Fatalf("out = %q, want a blank line before %q", out, want)
 		}
 	}
-	if strings.Count(out, "\n") != 4 {
-		t.Fatalf("out = %q, want exactly 4 section breaks", out)
+	if strings.Count(out, "\n") != 8 {
+		t.Fatalf("out = %q, want blank lines between the 5 sections", out)
 	}
 }
 

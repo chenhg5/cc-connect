@@ -5070,7 +5070,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if preamble, rest := ExtractPreamble(cardText); preamble != "" {
 					tc.SetPreamble(preamble)
 					cardText = rest
-				} else {
+				} else if !tc.PreambleComplete() {
 					tc.SetPreamble("")
 				}
 				scene := e.i18n.T(MsgTaskCardSceneQA)

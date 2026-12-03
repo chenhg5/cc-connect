@@ -69,8 +69,83 @@ const (
 // a marker line (blockquote prefix, bold/italic wrappers).
 func normalizeMarkerLine(line string) string {
 	t := strings.TrimSpace(line)
-	t = strings.TrimPrefix(t, "> ")
+	t = strings.TrimLeft(t, ">")
+	t = strings.TrimSpace(t)
 	return strings.Trim(t, "*_ ")
+}
+
+// findPreambleStart locates the first start marker anywhere in the text.
+// Matching is substring-based rather than line-based: cc-connect joins
+// assistant messages without inserting a separator, so a compliant marker can
+// end up glued to the tail of the preceding paragraph ("…记录。<--- 初判 --->").
+func findPreambleStart(lines []string) (line, col int) {
+	for i, l := range lines {
+		if c := strings.Index(l, PreambleStartMarker); c >= 0 {
+			return i, c
+		}
+	}
+	return -1, -1
+}
+
+// findPreambleEnd locates the closing marker at or after the start marker.
+func findPreambleEnd(lines []string, startLine, startCol int) (line, col int) {
+	for i := startLine; i < len(lines); i++ {
+		c := 0
+		if i == startLine {
+			c = startCol + len(PreambleStartMarker)
+			if c > len(lines[i]) {
+				c = len(lines[i])
+			}
+		}
+		if idx := strings.Index(lines[i][c:], PreambleEndMarker); idx >= 0 {
+			return i, c + idx
+		}
+	}
+	return -1, -1
+}
+
+// keepMarkerFragment returns the prose that shared a line with a marker,
+// dropping markdown decoration that only wrapped the marker ("> ", "**").
+func keepMarkerFragment(frag string) string {
+	if normalizeMarkerLine(frag) == "" {
+		return ""
+	}
+	return strings.TrimSpace(frag)
+}
+
+// extractPreambleBlock pulls the text between the two markers and rebuilds the
+// rest without them, preserving prose glued to either marker.
+func extractPreambleBlock(lines []string, startLine, startCol, endLine, endCol int) (preamble, rest string) {
+	if startLine == endLine {
+		preamble = strings.TrimSpace(lines[startLine][startCol+len(PreambleStartMarker) : endCol])
+	} else {
+		parts := make([]string, 0, endLine-startLine+1)
+		parts = append(parts, keepMarkerFragment(lines[startLine][startCol+len(PreambleStartMarker):]))
+		parts = append(parts, lines[startLine+1:endLine]...)
+		parts = append(parts, keepMarkerFragment(lines[endLine][:endCol]))
+		preamble = strings.TrimSpace(strings.Join(parts, "\n"))
+	}
+	kept := make([]string, 0, len(lines))
+	kept = append(kept, lines[:startLine]...)
+	if frag := keepMarkerFragment(lines[startLine][:startCol]); frag != "" {
+		kept = append(kept, frag)
+	}
+	if frag := keepMarkerFragment(lines[endLine][endCol+len(PreambleEndMarker):]); frag != "" {
+		kept = append(kept, frag)
+	}
+	kept = append(kept, lines[endLine+1:]...)
+	return preamble, strings.Join(kept, "\n")
+}
+
+// PreambleComplete reports whether md contains both preamble markers.
+func PreambleComplete(md string) bool {
+	lines := strings.Split(md, "\n")
+	startLine, startCol := findPreambleStart(lines)
+	if startLine < 0 {
+		return false
+	}
+	endLine, _ := findPreambleEnd(lines, startLine, startCol)
+	return endLine >= 0
 }
 
 // ExtractPreamble pulls a complete preamble block out of md. Complete means
@@ -78,29 +153,15 @@ func normalizeMarkerLine(line string) string {
 // returned unchanged (the block then folds into the process panel as before).
 func ExtractPreamble(md string) (preamble, rest string) {
 	lines := strings.Split(md, "\n")
-	start := -1
-	end := -1
-	for i, line := range lines {
-		t := normalizeMarkerLine(line)
-		if start < 0 {
-			if t == PreambleStartMarker {
-				start = i
-			}
-			continue
-		}
-		if t == PreambleEndMarker {
-			end = i
-			break
-		}
-	}
-	if start < 0 || end <= start {
+	startLine, startCol := findPreambleStart(lines)
+	if startLine < 0 {
 		return "", md
 	}
-	preamble = strings.TrimSpace(strings.Join(lines[start+1:end], "\n"))
-	kept := make([]string, 0, len(lines)-(end-start+1))
-	kept = append(kept, lines[:start]...)
-	kept = append(kept, lines[end+1:]...)
-	return preamble, strings.Join(kept, "\n")
+	endLine, endCol := findPreambleEnd(lines, startLine, startCol)
+	if endLine < 0 || (endLine == startLine && endCol == startCol+len(PreambleStartMarker)) {
+		return "", md
+	}
+	return extractPreambleBlock(lines, startLine, startCol, endLine, endCol)
 }
 
 // ExtractPreambleLive is the streaming variant: a half-written block (closing
@@ -109,32 +170,22 @@ func ExtractPreamble(md string) (preamble, rest string) {
 // avoid duplicating it in the folded process panel.
 func ExtractPreambleLive(md string) (preamble, rest string) {
 	lines := strings.Split(md, "\n")
-	start := -1
-	for i, line := range lines {
-		if normalizeMarkerLine(line) == PreambleStartMarker {
-			start = i
-			break
-		}
-	}
-	if start < 0 {
+	startLine, startCol := findPreambleStart(lines)
+	if startLine < 0 {
 		return "", md
 	}
-	end := -1
-	for i := start + 1; i < len(lines); i++ {
-		if normalizeMarkerLine(lines[i]) == PreambleEndMarker {
-			end = i
-			break
-		}
+	endLine, endCol := findPreambleEnd(lines, startLine, startCol)
+	if endLine >= 0 {
+		return extractPreambleBlock(lines, startLine, startCol, endLine, endCol)
 	}
-	if end < 0 {
-		preamble = truncateIf(strings.TrimSpace(strings.Join(lines[start+1:], "\n")), preambleLiveMaxChars)
-		kept := append([]string{}, lines[:start]...)
-		return preamble, strings.Join(kept, "\n")
+	parts := make([]string, 0, len(lines)-startLine)
+	parts = append(parts, lines[startLine][startCol+len(PreambleStartMarker):])
+	parts = append(parts, lines[startLine+1:]...)
+	preamble = truncateIf(strings.TrimSpace(strings.Join(parts, "\n")), preambleLiveMaxChars)
+	kept := append([]string{}, lines[:startLine]...)
+	if frag := keepMarkerFragment(lines[startLine][:startCol]); frag != "" {
+		kept = append(kept, frag)
 	}
-	preamble = strings.TrimSpace(strings.Join(lines[start+1:end], "\n"))
-	kept := make([]string, 0, len(lines)-(end-start+1))
-	kept = append(kept, lines[:start]...)
-	kept = append(kept, lines[end+1:]...)
 	return preamble, strings.Join(kept, "\n")
 }
 

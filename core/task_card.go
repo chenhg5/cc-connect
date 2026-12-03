@@ -129,6 +129,7 @@ type turnCard struct {
 	unified          bool
 	body             string
 	preamble         string               // unified: pinned opening assessment (初判), never folded
+	preambleComplete bool                 // unified: the live preamble has both markers
 	process          []CardCollapsibleRow // unified: chronological process (tool steps + narrative)
 	narrativeSeen    map[string]struct{}  // unified: folded narrative paragraphs (survives trimming)
 	progressText     string               // unified running body: latest step or streamed narrative
@@ -293,6 +294,7 @@ func (tc *turnCard) RearmStart() {
 		tc.body = ""
 		tc.scene = ""
 		tc.preamble = ""
+		tc.preambleComplete = false
 		tc.kbActionLabel = ""
 		tc.kbActionValue = ""
 	}
@@ -450,6 +452,18 @@ func (tc *turnCard) SetPreamble(preamble string) {
 	tc.render(false)
 }
 
+// PreambleComplete reports whether the live pinned assessment has both
+// markers. The terminal response must not clear a complete live block just
+// because the final result text omits it.
+func (tc *turnCard) PreambleComplete() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.preambleComplete
+}
+
 // SetScene labels the terminal header with the question type (问答 / 告警),
 // so both scenes read "✅ <scene> · 已完成". Empty keeps the generic title.
 func (tc *turnCard) SetScene(scene string) {
@@ -603,6 +617,13 @@ func (tc *turnCard) ObserveLiveText(full string) {
 		}
 		tc.preamble = preamble
 		changed = true
+	}
+	// The closing marker may arrive without changing the preamble text, so
+	// track completeness separately from the text comparison.
+	if preamble == "" {
+		tc.preambleComplete = false
+	} else {
+		tc.preambleComplete = PreambleComplete(full)
 	}
 	if last := lastVisibleParagraph(fullParas); last != "" {
 		if next := truncateIf(last, taskCardMaxProgressTextLen); next != tc.progressText {
@@ -1410,7 +1431,23 @@ func normalizePreambleSections(s string) string {
 			rest = rest[cut:]
 		}
 	}
-	return strings.Join(out, "\n")
+	// Feishu collapses a single newline into a soft break, so the five fixed
+	// sections need a blank line between them to render as separate paragraphs.
+	kept := make([]string, 0, len(out)*2)
+	for _, line := range out {
+		if len(kept) > 0 && strings.TrimSpace(kept[len(kept)-1]) != "" && startsPreambleSection(line) {
+			kept = append(kept, "")
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+// startsPreambleSection reports whether line starts with one of the fixed
+// 初判 section labels (optionally bolded or parenthesised).
+func startsPreambleSection(line string) bool {
+	loc := preambleBreakRe.FindStringIndex(line)
+	return loc != nil && loc[0] == 0
 }
 
 // preambleHasBlockMarkdown reports whether the pinned block contains markdown
@@ -1682,10 +1719,11 @@ func backtickRun(s string) int {
 }
 
 var (
-	thinkBlockRe = regexp.MustCompile(`(?is)<think[^>]*>.*?</think[^>]*>`)
-	thinkTagRe   = regexp.MustCompile(`(?is)</?think[^>]*>`)
-	histBlockRe  = regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`)
-	histTagRe    = regexp.MustCompile(`(?is)</?conversation-history-summary[^>]*>`)
+	thinkBlockRe     = regexp.MustCompile(`(?is)<think[^>]*>.*?</think[^>]*>`)
+	thinkTagRe       = regexp.MustCompile(`(?is)</?think[^>]*>`)
+	histBlockRe      = regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`)
+	histTagRe        = regexp.MustCompile(`(?is)</?conversation-history-summary[^>]*>`)
+	internalMarkerRe = regexp.MustCompile(`<---[^>]*--->`)
 )
 
 // stripProcessTokens removes script-produced token lines, internal markers and
@@ -1702,9 +1740,15 @@ func stripProcessTokens(s string) string {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "KNOWLEDGE_CACHE_DIR=") ||
 			strings.HasPrefix(t, "CC_DELIVER_FILE_") ||
-			strings.HasPrefix(t, "CC_DELIVER_FILE=") ||
-			strings.Contains(t, "<---") {
+			strings.HasPrefix(t, "CC_DELIVER_FILE=") {
 			continue
+		}
+		if strings.Contains(line, "<---") {
+			// Remove internal markers without swallowing prose glued to them.
+			line = internalMarkerRe.ReplaceAllString(line, "")
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
 		}
 		kept = append(kept, line)
 	}
