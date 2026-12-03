@@ -160,6 +160,7 @@ const (
 	MsgTaskCardStarting            MsgKey = "task_card_starting"
 	MsgTaskCardRunningFooter       MsgKey = "task_card_running_footer"
 	MsgTaskCardProcessRunning      MsgKey = "task_card_process_running"
+	MsgTaskCardProcessExpandHint   MsgKey = "task_card_process_expand_hint"
 	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
 	MsgTaskCardFailedHint          MsgKey = "task_card_failed_hint"
 	MsgTaskCardRootCauseNote       MsgKey = "task_card_rootcause_note"
@@ -776,6 +777,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardProcessRunning: {
 		LangEnglish: "▶ Process · %d steps · running",
 		LangChinese: "▶ 排查过程 · %d 步 · 进行中",
+	},
+	MsgTaskCardProcessExpandHint: {
+		LangEnglish: "click to expand",
+		LangChinese: "点击展开",
 	},
 	MsgTaskCardOverflow: {
 		LangEnglish: "… %d earlier steps",
