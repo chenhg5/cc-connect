@@ -4063,7 +4063,8 @@ func (p *Platform) makeSessionKeyWithMode(ctx context.Context, msg *larkim.Event
 		}
 	}
 	if p.unifiedCard.Load() && p.threadIsolation && msg != nil &&
-		stringValue(msg.ChatType) == "p2p" && stringValue(msg.ThreadId) != "" {
+		stringValue(msg.ChatType) == "p2p" &&
+		(stringValue(msg.ThreadId) != "" || stringValue(msg.ParentId) != "") {
 		// Unified private chats can host topics too. A message inside a p2p
 		// topic gets its own session so an interjection is not steered into a
 		// task card that lives in another topic. Plain p2p messages without a

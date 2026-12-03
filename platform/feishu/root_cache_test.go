@@ -1105,3 +1105,20 @@ func TestUnifiedP2PThreadMessageIsIsolated(t *testing.T) {
 		t.Fatalf("p2p topic follow-up = %q, want %q", k2, k1)
 	}
 }
+
+// The first reply that opens a p2p topic may not carry a thread_id yet, but
+// its parent proves it is a threaded reply; it must not fall back to the
+// per-user session and steer into the main-chat task.
+func TestUnifiedP2PThreadReplyWithoutThreadIDIsIsolated(t *testing.T) {
+	stub := &rootStub{rootOf: func(string) (string, bool) { return "", true }}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	reply := &larkim.EventMessage{
+		ChatType: stringPtr("p2p"), MessageId: stringPtr("om_r"),
+		RootId: stringPtr("om_parent"), ParentId: stringPtr("om_parent"), ThreadId: stringPtr(""),
+	}
+	key := p.makeSessionKey(context.Background(), reply, "oc_p2p", "ou_a")
+	if key != "feishu:oc_p2p:root:om_r" {
+		t.Fatalf("p2p threaded reply key = %q, want its own topic key", key)
+	}
+}
