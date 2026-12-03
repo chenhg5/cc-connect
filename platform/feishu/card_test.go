@@ -686,13 +686,12 @@ func cardTextForTest(i int) string {
 	return "单确认校验"
 }
 
-// The toggle hint sits in the panel's top row, right-aligned: a weighted
-// spacer column followed by an auto-width hint column.
-func TestRenderCardMapV2ProcessHeaderHintRightAligned(t *testing.T) {
+// The panel title carries the toggle hint on the same line, rendered as
+// markdown so the whole header inherits the muted grey.
+func TestRenderCardMapV2ProcessTitleIsMutedMarkdown(t *testing.T) {
 	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
 		core.CardCollapsible{
-			Title:      "▶ 排查过程 · 2 步",
-			HeaderHint: "<font color='blue'>▲</font> **点击展开/收起**",
+			Title: "▶ 排查过程 · 1 步  ▲ **点击收起**",
 			Rows: []core.CardCollapsibleRow{
 				{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"},
 			},
@@ -705,32 +704,16 @@ func TestRenderCardMapV2ProcessHeaderHintRightAligned(t *testing.T) {
 	if headerTitle["tag"] != "markdown" {
 		t.Fatalf("panel title tag = %v, want markdown", headerTitle["tag"])
 	}
-	if title := headerTitle["content"].(string); !strings.Contains(title, "grey") {
-		t.Fatalf("panel title = %q, want the muted grey override", title)
+	title := headerTitle["content"].(string)
+	if !strings.Contains(title, "grey") || !strings.Contains(title, "点击收起") {
+		t.Fatalf("panel title = %q, want muted grey + inline hint", title)
 	}
 	elems := panel["elements"].([]any)
-	if len(elems) != 2 {
-		t.Fatalf("panel elements = %d, want hint row + step row", len(elems))
+	if len(elems) != 1 {
+		t.Fatalf("panel elements = %d, want only the step row (hint lives in the title)", len(elems))
 	}
-	hint, ok := elems[0].(map[string]any)
-	if !ok || hint["tag"] != "column_set" {
-		t.Fatalf("hint row = %#v, want column_set", elems[0])
-	}
-	columns := hint["columns"].([]any)
-	if len(columns) != 2 {
-		t.Fatalf("hint columns = %d, want spacer + hint", len(columns))
-	}
-	spacer := columns[0].(map[string]any)
-	if spacer["width"] != "weighted" {
-		t.Fatalf("spacer width = %v, want weighted", spacer["width"])
-	}
-	right := columns[1].(map[string]any)
-	if right["width"] != "auto" {
-		t.Fatalf("hint width = %v, want auto", right["width"])
-	}
-	content := right["elements"].([]any)[0].(map[string]any)["content"].(string)
-	if !strings.Contains(content, "点击展开/收起") {
-		t.Fatalf("hint content = %q", content)
+	if tag := elems[0].(map[string]any)["tag"]; tag != "column_set" {
+		t.Fatalf("step row = %v, want column_set", tag)
 	}
 }
 

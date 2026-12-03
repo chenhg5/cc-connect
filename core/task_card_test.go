@@ -1065,8 +1065,8 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 	if panel == nil || panel.Expanded {
 		t.Fatalf("running panel = %+v, want a collapsed panel", panel)
 	}
-	if !strings.Contains(panel.HeaderHint, "点击展开/收起") {
-		t.Fatalf("panel header hint = %q, want the right-aligned toggle hint", panel.HeaderHint)
+	if !strings.Contains(panel.Title, "点击收起") {
+		t.Fatalf("panel title = %q, want the inline toggle hint", panel.Title)
 	}
 	if len(panel.Rows) != 2 || panel.Rows[0].Name != "Bash" || panel.Rows[1].Name != "" {
 		t.Fatalf("panel rows = %+v, want step then narrative", panel.Rows)

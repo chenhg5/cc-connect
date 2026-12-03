@@ -48,12 +48,11 @@ type CardCollapsibleRow struct {
 // inside. On Feishu it maps to collapsible_panel; other platforms degrade to
 // plain text.
 type CardCollapsible struct {
-	Title      string
-	Lines      []string             // plain-text rows (short steps)
-	Rows       []CardCollapsibleRow // structured name/text rows, preferred over Lines
-	Body       string               // optional markdown (tables/trees); takes the place of Lines when set
-	HeaderHint string               // optional right-aligned hint in the panel's top row
-	Expanded   bool
+	Title    string
+	Lines    []string             // plain-text rows (short steps)
+	Rows     []CardCollapsibleRow // structured name/text rows, preferred over Lines
+	Body     string               // optional markdown (tables/trees); takes the place of Lines when set
+	Expanded bool
 }
 
 // CardActions renders a row of clickable buttons.

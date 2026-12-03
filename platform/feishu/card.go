@@ -694,24 +694,6 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 			elements = append(elements, map[string]any{"tag": "markdown", "content": e.Content})
 		case core.CardCollapsible:
 			panelElements := make([]map[string]any, 0, len(e.Rows)+len(e.Lines)+2)
-			if e.HeaderHint != "" {
-				// Spacer + auto-width hint puts the toggle copy at the top
-				// right, immediately under the panel's clickable header.
-				panelElements = append(panelElements, map[string]any{
-					"tag":       "column_set",
-					"flex_mode": "none",
-					"columns": []map[string]any{
-						{
-							"tag": "column", "width": "weighted", "weight": 5,
-							"elements": []map[string]any{{"tag": "markdown", "content": " "}},
-						},
-						{
-							"tag": "column", "width": "auto",
-							"elements": []map[string]any{{"tag": "markdown", "content": mutedMarkdown(e.HeaderHint)}},
-						},
-					},
-				})
-			}
 			if e.Body != "" {
 				panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": mutedMarkdown(e.Body)})
 			}
@@ -722,9 +704,6 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 			// fall back to the one-element line that cannot trigger 11310.
 			columnRows := 0
 			panelNodes := 0
-			if e.HeaderHint != "" {
-				panelNodes += 5 // column_set + 2 columns + 2 text nodes
-			}
 			for _, row := range e.Rows {
 				if strings.TrimSpace(row.Name) != "" {
 					columnRows++
@@ -891,7 +870,7 @@ const maxTaskCardJSONBytes = 28000
 const maxColumnProcessRows = 14
 
 // maxColumnProcessNodes is the nested-element budget for the column layout.
-// It counts named rows, narrative rows and the header hint, because Feishu's
+// It counts named rows and narrative rows, because Feishu's
 // 11310 limit applies to the whole panel tree (the previous 23-step incident
 // was ~161 nodes). 90 leaves room for the card header/body/footer.
 const maxColumnProcessNodes = 90
