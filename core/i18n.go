@@ -774,8 +774,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "▶ 排查过程 · %d 步 · 进行中",
 	},
 	MsgTaskCardProcessToggleHint: {
-		LangEnglish: "▲ Click to collapse",
-		LangChinese: "▲ 点击收起",
+		LangEnglish: "Click to collapse",
+		LangChinese: "点击收起",
 	},
 	MsgTaskCardOverflow: {
 		LangEnglish: "… %d earlier steps",
