@@ -17,19 +17,10 @@ type Card struct {
 	Version string
 }
 
-// CardHeaderTag is a short status tag shown on the right side of the card
-// header (Feishu Card JSON 2.0 text_tag_list). Platforms without header tags
-// simply ignore it.
-type CardHeaderTag struct {
-	Text  string
-	Color string // neutral, blue, green, red, ...
-}
-
 // CardHeader is the optional colored title bar of a card.
 type CardHeader struct {
 	Title string
 	Color string // blue, green, red, orange, purple, grey, turquoise, violet, indigo, wathet, yellow, carmine
-	Tags  []CardHeaderTag
 }
 
 // CardElement is the interface satisfied by all card content elements.

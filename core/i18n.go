@@ -649,10 +649,6 @@ const (
 	MsgTaskCardProcessStatusFailed  MsgKey = "task_card_process_status_failed"
 	MsgTaskCardLatestProgress       MsgKey = "task_card_latest_progress"
 	MsgTaskCardDoneReceipt          MsgKey = "task_card_done_receipt"
-	MsgTaskCardTagRunning           MsgKey = "task_card_tag_running"
-	MsgTaskCardTagDone              MsgKey = "task_card_tag_done"
-	MsgTaskCardTagStopped           MsgKey = "task_card_tag_stopped"
-	MsgTaskCardTagFailed            MsgKey = "task_card_tag_failed"
 	MsgTaskCardFailedDetail         MsgKey = "task_card_failed_detail"
 )
 
@@ -707,7 +703,7 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTaskCardDone: {
 		LangEnglish: "✅ Done · %s",
-		LangChinese: "✅ 已完成 · %s",
+		LangChinese: "✅ 已完成 · 用时 %s",
 	},
 	MsgTaskCardDoneReceipt: {
 		LangEnglish: "✅ Done · %s",
@@ -715,11 +711,11 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTaskCardStopped: {
 		LangEnglish: "⏹ Stopped · %s",
-		LangChinese: "⏹ 已停止 · %s",
+		LangChinese: "⏹ 已停止 · 用时 %s",
 	},
 	MsgTaskCardFailed: {
 		LangEnglish: "❌ Failed · %s",
-		LangChinese: "❌ 执行失败 · %s",
+		LangChinese: "❌ 执行失败 · 用时 %s",
 	},
 	MsgTaskCardPreparing: {
 		LangEnglish: "Preparing",
@@ -771,7 +767,7 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTaskCardDoneScene: {
 		LangEnglish: "✅ %s · Done · %s",
-		LangChinese: "✅ %s · 已完成 · %s",
+		LangChinese: "✅ %s · 已完成 · 用时 %s",
 	},
 	MsgTaskCardProcessPanel: {
 		LangEnglish: "▶ Process · %d steps",
@@ -812,22 +808,6 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardLatestProgress: {
 		LangEnglish: "Latest",
 		LangChinese: "最新进展",
-	},
-	MsgTaskCardTagRunning: {
-		LangEnglish: "Running",
-		LangChinese: "进行中",
-	},
-	MsgTaskCardTagDone: {
-		LangEnglish: "Done",
-		LangChinese: "已完成",
-	},
-	MsgTaskCardTagStopped: {
-		LangEnglish: "Stopped",
-		LangChinese: "已停止",
-	},
-	MsgTaskCardTagFailed: {
-		LangEnglish: "Failed",
-		LangChinese: "失败",
 	},
 	MsgTaskCardProcessExpandHint: {
 		LangEnglish: "expand/collapse",

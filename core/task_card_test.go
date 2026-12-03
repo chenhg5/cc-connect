@@ -1102,7 +1102,7 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 	tc.Finish(taskCardDone, "")
 
 	final := waitFinalCard(t, p)
-	if !strings.Contains(final.Header.Title, "✅ 问答 · 已完成") {
+	if !strings.Contains(final.Header.Title, "✅ 问答 · 已完成 · 用时 ") {
 		t.Fatalf("final header = %+v, want scene title", final)
 	}
 	if body := cardBody(t, final); !strings.Contains(body, "**门店导出消息约 1/3 从未被消费。**") {
@@ -1641,14 +1641,14 @@ func TestNormalizePreambleSections(t *testing.T) {
 }
 
 func TestCardFooterText(t *testing.T) {
-	cases := []struct{ footer, workdir, want string }{
-		{"glm-5.1 · ctx: ~14% · ~/code/x · ⏱ 03m12s", "~/code/x", "glm-5.1 · ctx: ~14%"},
-		{"glm-5.1 · ctx: ~14% · ⏱ 03m12s", "", "glm-5.1 · ctx: ~14%"},
-		{"glm-5.1 · ctx: ~14%", "", "glm-5.1 · ctx: ~14%"},
+	cases := []struct{ footer, want string }{
+		{"glm-5.1 · ctx: ~14% · ~/code/x · ⏱ 03m12s", "glm-5.1 · ctx: ~14% · ~/code/x"},
+		{"glm-5.1 · ctx: ~14% · ⏱ 03m12s", "glm-5.1 · ctx: ~14%"},
+		{"glm-5.1 · ctx: ~14%", "glm-5.1 · ctx: ~14%"},
 	}
 	for _, c := range cases {
-		if got := cardFooterText(c.footer, c.workdir); got != c.want {
-			t.Fatalf("cardFooterText(%q, %q) = %q, want %q", c.footer, c.workdir, got, c.want)
+		if got := cardFooterText(c.footer); got != c.want {
+			t.Fatalf("cardFooterText(%q) = %q, want %q", c.footer, got, c.want)
 		}
 	}
 }
@@ -1667,18 +1667,17 @@ func TestStripCardFooterElapsed(t *testing.T) {
 	}
 }
 
-func TestTurnCard_HeaderTagsAndPanelStatus(t *testing.T) {
+func TestTurnCard_HeaderTitleAndPanelStatus(t *testing.T) {
 	cases := []struct {
 		name       string
 		end        taskCardStatus
-		tag        string
-		color      string
+		statusText string
 		panel      string
 		panelColor string
 	}{
-		{"done", taskCardDone, "已完成", "green", "已完成", "green"},
-		{"stopped", taskCardStopped, "已停止", "neutral", "已停止", "grey"},
-		{"failed", taskCardFailed, "失败", "red", "已中断", "red"},
+		{"done", taskCardDone, "✅ 已完成", "已完成", "green"},
+		{"stopped", taskCardStopped, "⏹ 已停止", "已停止", "grey"},
+		{"failed", taskCardFailed, "❌ 执行失败", "已中断", "red"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1694,9 +1693,11 @@ func TestTurnCard_HeaderTagsAndPanelStatus(t *testing.T) {
 			tc.render(true)
 
 			running := p.last()
-			if running == nil || running.Header == nil || len(running.Header.Tags) != 1 ||
-				running.Header.Tags[0].Text != "进行中" || running.Header.Tags[0].Color != "blue" {
-				t.Fatalf("running header = %+v, want one blue 进行中 tag", running)
+			if running == nil || running.Header == nil {
+				t.Fatalf("running header = %+v", running)
+			}
+			if title := running.Header.Title; !strings.Contains(title, "正在处理") {
+				t.Fatalf("running title = %q, want status", title)
 			}
 			if panel := cardPanel(running); panel == nil || !strings.Contains(panel.TitleMarkdown, "<font color='blue'>进行中</font>") {
 				t.Fatalf("running panel = %+v, want a blue status segment", panel)
@@ -1704,11 +1705,13 @@ func TestTurnCard_HeaderTagsAndPanelStatus(t *testing.T) {
 
 			tc.Finish(c.end, "")
 			final := waitCardWhere(t, p, func(card *Card) bool {
-				return card.Header != nil && strings.Contains(card.Header.Title, c.tag)
+				return card.Header != nil && strings.Contains(card.Header.Title, c.statusText)
 			})
-			if final.Header == nil || len(final.Header.Tags) != 1 ||
-				final.Header.Tags[0].Text != c.tag || final.Header.Tags[0].Color != c.color {
-				t.Fatalf("final header = %+v, want tag %q/%q", final, c.tag, c.color)
+			if final.Header == nil {
+				t.Fatalf("final header = %+v", final)
+			}
+			if !strings.Contains(final.Header.Title, "用时 ") {
+				t.Fatalf("final title = %q, want labelled elapsed", final.Header.Title)
 			}
 			panel := cardPanel(final)
 			if panel == nil || !strings.Contains(panel.Title, c.panel) {

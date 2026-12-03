@@ -13656,8 +13656,8 @@ func TestProcessInteractiveEvents_StripsElapsedFromUnifiedFooter(t *testing.T) {
 	if !strings.Contains(footer.Text, "gpt-5.4") {
 		t.Fatalf("footer = %q, want the model line", footer.Text)
 	}
-	if strings.Contains(footer.Text, "cc-card-workdir") {
-		t.Fatalf("footer = %q, want the card footer to drop the workspace path", footer.Text)
+	if !strings.Contains(footer.Text, "cc-card-workdir") {
+		t.Fatalf("footer = %q, want the card footer to keep the workspace path", footer.Text)
 	}
 }
 

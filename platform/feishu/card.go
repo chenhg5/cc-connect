@@ -686,21 +686,6 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 			"template": color,
 			"title":    plainText(card.Header.Title),
 		}
-		if len(card.Header.Tags) > 0 {
-			tags := make([]map[string]any, 0, len(card.Header.Tags))
-			for _, tag := range card.Header.Tags {
-				tagColor := tag.Color
-				if tagColor == "" {
-					tagColor = "neutral"
-				}
-				tags = append(tags, map[string]any{
-					"tag":   "text_tag",
-					"text":  plainText(tag.Text),
-					"color": tagColor,
-				})
-			}
-			header["text_tag_list"] = tags
-		}
 		result["header"] = header
 	}
 	var elements []map[string]any

@@ -68,12 +68,9 @@ const (
 	taskCardFailed
 )
 
-// taskCardStatusVisual centralises the header tag and process-panel status
-// wording/colours for each lifecycle state, so adding a state updates both
-// surfaces in one place.
+// taskCardStatusVisual centralises the process-panel status wording/colours for
+// each lifecycle state, so adding a state updates the panel in one place.
 type taskCardStatusVisual struct {
-	tagKey     MsgKey
-	tagColor   string
 	panelKey   MsgKey
 	panelColor string
 }
@@ -82,22 +79,18 @@ func taskCardStatusVisualFor(status taskCardStatus) taskCardStatusVisual {
 	switch status {
 	case taskCardDone:
 		return taskCardStatusVisual{
-			tagKey: MsgTaskCardTagDone, tagColor: "green",
 			panelKey: MsgTaskCardProcessStatusDone, panelColor: "green",
 		}
 	case taskCardStopped:
 		return taskCardStatusVisual{
-			tagKey: MsgTaskCardTagStopped, tagColor: "neutral",
 			panelKey: MsgTaskCardProcessStatusStopped, panelColor: "grey",
 		}
 	case taskCardFailed:
 		return taskCardStatusVisual{
-			tagKey: MsgTaskCardTagFailed, tagColor: "red",
 			panelKey: MsgTaskCardProcessStatusFailed, panelColor: "red",
 		}
 	default:
 		return taskCardStatusVisual{
-			tagKey: MsgTaskCardTagRunning, tagColor: "blue",
 			panelKey: MsgTaskCardProcessStatusRunning, panelColor: "blue",
 		}
 	}
@@ -1442,7 +1435,6 @@ func (tc *turnCard) buildCardLocked() *Card {
 		header.Color = "blue"
 	}
 	visual := taskCardStatusVisualFor(tc.status)
-	header.Tags = []CardHeaderTag{{Text: tc.e.i18n.T(visual.tagKey), Color: visual.tagColor}}
 
 	step := tc.step
 	stepKey := MsgTaskCardStep
@@ -1762,14 +1754,10 @@ func stripCardFooterElapsed(footer string) string {
 }
 
 // cardFooterText trims the reply footer for the unified card: the elapsed tail
-// duplicates the header, and the workspace path is noise in the compact card
-// footer. Plain replies keep both.
-func cardFooterText(footer, workdir string) string {
-	footer = stripCardFooterElapsed(footer)
-	if workdir != "" {
-		footer = strings.Replace(footer, " · "+workdir, "", 1)
-	}
-	return strings.TrimSpace(footer)
+// duplicates the header. The workspace path stays visible. Plain replies keep
+// both.
+func cardFooterText(footer string) string {
+	return strings.TrimSpace(stripCardFooterElapsed(footer))
 }
 
 // stateTaskCard returns the state's task card without racing the writer.

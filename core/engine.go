@@ -5059,7 +5059,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// finished cards and failed card creates all land here).
 				raw := stripReplyFooter(fullResponse, replyFooterText)
 				if replyFooterText != "" {
-					tc.SetFooter(cardFooterText(replyFooterText, replyFooterWorkDir(state.agentSession, replyAgent, workspaceDir)))
+					tc.SetFooter(cardFooterText(replyFooterText))
 				}
 				stripped, summary := ExtractSummary(raw)
 				stripped, kbDir := ExtractKnowledgeDir(stripped)

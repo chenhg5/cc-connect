@@ -771,41 +771,6 @@ func TestRenderCardMapV2ProcessNodeBudgetIncludesNarratives(t *testing.T) {
 	}
 }
 
-func TestRenderCardMapV2HeaderTextTags(t *testing.T) {
-	card := &core.Card{
-		Version: "2.0",
-		Header: &core.CardHeader{
-			Title: "⏳ 正在处理 · 0:37",
-			Color: "blue",
-			Tags:  []core.CardHeaderTag{{Text: "进行中", Color: "blue"}},
-		},
-		Elements: []core.CardElement{core.CardMarkdown{Content: "x"}},
-	}
-	got := decodeRenderedCard(t, card)
-	header, ok := got["header"].(map[string]any)
-	if !ok {
-		t.Fatalf("header = %#v, want an object", got["header"])
-	}
-	tags, ok := header["text_tag_list"].([]any)
-	if !ok || len(tags) != 1 {
-		t.Fatalf("text_tag_list = %#v, want one tag", header["text_tag_list"])
-	}
-	tag, ok := tags[0].(map[string]any)
-	if !ok {
-		t.Fatalf("tag = %#v, want an object", tags[0])
-	}
-	if tag["tag"] != "text_tag" || tag["color"] != "blue" {
-		t.Fatalf("tag = %#v, want text_tag/blue", tag)
-	}
-	text, ok := tag["text"].(map[string]any)
-	if !ok || text["tag"] != "plain_text" || text["content"] != "进行中" {
-		t.Fatalf("tag text = %#v, want plain_text 进行中", tag["text"])
-	}
-	if tags, ok := header["text_tag_list"].([]any); !ok || len(tags) > 3 {
-		t.Fatalf("tag count = %d, want <= 3", len(tags))
-	}
-}
-
 func TestRenderCardMapV2CollapsibleTitleMarkdown(t *testing.T) {
 	raw := "<font color='grey'>▶ 排查过程 · 1 步 · </font><font color='blue'>进行中</font><font color='grey'> · 展开/收起</font>"
 	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
