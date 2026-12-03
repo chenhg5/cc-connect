@@ -356,6 +356,33 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"tag":     "action",
 				"actions": []map[string]any{selectElem},
 			})
+		case core.CardFooter:
+			if strings.TrimSpace(e.Text) != "" {
+				elements = append(elements, map[string]any{
+					"tag":      "note",
+					"elements": []map[string]any{plainText(e.Text)},
+				})
+			}
+			if e.Button != nil {
+				btn := *e.Button
+				btnType := btn.Type
+				if btnType == "" {
+					btnType = "default"
+				}
+				valMap := map[string]string{"action": btn.Value}
+				if sessionKey != "" {
+					valMap["session_key"] = sessionKey
+				}
+				for k, v := range btn.Extra {
+					valMap[k] = v
+				}
+				elements = append(elements, map[string]any{
+					"tag": "action",
+					"actions": []map[string]any{
+						{"tag": "button", "text": plainText(btn.Text), "type": btnType, "value": valMap},
+					},
+				})
+			}
 		case core.CardNote:
 			elements = append(elements, map[string]any{
 				"tag":      "note",
@@ -581,6 +608,30 @@ func rowStatusName(status, name string) string {
 	return name
 }
 
+// v2Button renders a Card JSON 2.0 button with a callback behavior.
+func v2Button(btn core.CardButton, sessionKey string) map[string]any {
+	btnType := btn.Type
+	if btnType == "" {
+		btnType = "default"
+	}
+	valMap := map[string]string{"action": btn.Value}
+	if sessionKey != "" {
+		valMap["session_key"] = sessionKey
+	}
+	for k, v := range btn.Extra {
+		valMap[k] = v
+	}
+	return map[string]any{
+		"tag":   "button",
+		"text":  plainText(btn.Text),
+		"type":  btnType,
+		"value": valMap,
+		"behaviors": []map[string]any{
+			{"type": "callback", "value": valMap},
+		},
+	}
+}
+
 // renderCardMapV2 converts a core.Card into the Feishu Card JSON 2.0 format.
 // It is used by the unified task card: 2.0 markdown renders tables, headings
 // and code blocks that the legacy 1.0 markdown element cannot.
@@ -628,38 +679,30 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				if name == "" {
 					if text != "" {
 						if row.Time != "" {
-							text = "[" + row.Time + "] " + text
+							text = "<font color='grey'>[" + row.Time + "]</font> " + text
 						}
 						panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": text})
 					}
 					continue
 				}
-				name = rowStatusName(row.Status, name)
+				safeName := strings.ReplaceAll(name, "`", "'")
+				columns := make([]map[string]any, 0, 3)
 				if row.Time != "" {
-					name = name + " " + row.Time
+					columns = append(columns, map[string]any{
+						"tag": "column", "width": "auto", "vertical_align": "center",
+						"elements": []map[string]any{{"tag": "markdown", "content": "<font color='grey'>" + row.Time + "</font>"}},
+					})
 				}
-				// Name column hugs its content, the summary takes the rest of
-				// the row; avoids the old 50/50 split that wrapped commands.
+				columns = append(columns, map[string]any{
+					"tag": "column", "width": "auto", "vertical_align": "center",
+					"elements": []map[string]any{{"tag": "markdown", "content": rowStatusName(row.Status, "`"+safeName+"`")}},
+				})
+				columns = append(columns, map[string]any{
+					"tag": "column", "width": "weighted", "weight": 9, "vertical_align": "center",
+					"elements": []map[string]any{{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": text}}},
+				})
 				panelElements = append(panelElements, map[string]any{
-					"tag":       "column_set",
-					"flex_mode": "none",
-					"columns": []map[string]any{
-						{
-							"tag":   "column",
-							"width": "auto",
-							"elements": []map[string]any{
-								{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": name}},
-							},
-						},
-						{
-							"tag":    "column",
-							"width":  "weighted",
-							"weight": 9,
-							"elements": []map[string]any{
-								{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": text}},
-							},
-						},
-					},
+					"tag": "column_set", "flex_mode": "none", "columns": columns,
 				})
 			}
 			elements = append(elements, map[string]any{
@@ -677,26 +720,7 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 		case core.CardActions:
 			var actions []map[string]any
 			for _, btn := range e.Buttons {
-				btnType := btn.Type
-				if btnType == "" {
-					btnType = "default"
-				}
-				valMap := map[string]string{"action": btn.Value}
-				if sessionKey != "" {
-					valMap["session_key"] = sessionKey
-				}
-				for k, v := range btn.Extra {
-					valMap[k] = v
-				}
-				actions = append(actions, map[string]any{
-					"tag":  "button",
-					"text": plainText(btn.Text),
-					"type": btnType,
-					// Card JSON 2.0 delivers button callbacks through behaviors;
-					// the top-level value is a 1.0 field kept for compatibility.
-					"value":     valMap,
-					"behaviors": []map[string]any{{"type": "callback", "value": valMap}},
-				})
+				actions = append(actions, v2Button(btn, sessionKey))
 			}
 			if len(actions) == 0 {
 				continue
@@ -716,6 +740,23 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				elements = append(elements, map[string]any{"tag": "column_set", "columns": columns})
 			} else {
 				elements = append(elements, actions...)
+			}
+		case core.CardFooter:
+			columns := make([]map[string]any, 0, 2)
+			if strings.TrimSpace(e.Text) != "" {
+				columns = append(columns, map[string]any{
+					"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
+					"elements": []map[string]any{{"tag": "markdown", "content": "<font color='grey'>" + strings.TrimSpace(e.Text) + "</font>"}},
+				})
+			}
+			if e.Button != nil {
+				columns = append(columns, map[string]any{
+					"tag": "column", "width": "auto", "vertical_align": "center",
+					"elements": []map[string]any{v2Button(*e.Button, sessionKey)},
+				})
+			}
+			if len(columns) > 0 {
+				elements = append(elements, map[string]any{"tag": "column_set", "flex_mode": "none", "columns": columns})
 			}
 		case core.CardNote:
 			elements = append(elements, map[string]any{"tag": "markdown", "content": e.Text})

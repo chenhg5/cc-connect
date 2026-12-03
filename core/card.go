@@ -61,6 +61,16 @@ type CardActions struct {
 	Layout  CardActionLayout
 }
 
+// CardFooter is the bottom row of a card: a muted status/model line on the
+// left and an optional action button on the right. The unified task card uses
+// it so the process panel sits above the footer (and the footer is compact).
+type CardFooter struct {
+	Text   string
+	Button *CardButton
+}
+
+func (CardFooter) cardElement() {}
+
 // CardNote renders small footnote text at the bottom.
 // Tag is an optional machine-readable identifier (not displayed) used by
 // platform renderers to recognize and handle specific notes programmatically.

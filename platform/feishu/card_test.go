@@ -499,14 +499,49 @@ func TestRenderCardMapV2StatusIcons(t *testing.T) {
 	rowName := func(row any) string {
 		columns := row.(map[string]any)["columns"].([]any)
 		first := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
-		text := first["text"].(map[string]any)
+		if content, ok := first["content"].(string); ok {
+			return content
+		}
+		text, _ := first["text"].(map[string]any)
 		content, _ := text["content"].(string)
 		return content
 	}
-	if got := rowName(rows[0]); !strings.Contains(got, "✅ Bash") {
+	if got := rowName(rows[0]); !strings.Contains(got, "✅") || !strings.Contains(got, "Bash") {
 		t.Fatalf("first name = %q, want ✅ Bash", got)
 	}
-	if got := rowName(rows[1]); !strings.Contains(got, "⏳ Read") {
+	if got := rowName(rows[1]); !strings.Contains(got, "⏳") || !strings.Contains(got, "Read") {
 		t.Fatalf("second name = %q, want ⏳ Read", got)
+	}
+}
+
+func TestRenderCardMapV2FooterRow(t *testing.T) {
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardFooter{
+			Text:   "deepseek-flash · ⏱ 31s",
+			Button: &core.CardButton{Text: "撤销知识库写入", Value: "kb-revert:keep:/tmp/x"},
+		},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	elems := body["elements"].([]any)
+	row := elems[0].(map[string]any)
+	if row["tag"] != "column_set" {
+		t.Fatalf("footer = %#v, want column_set", row)
+	}
+	columns := row["columns"].([]any)
+	if len(columns) != 2 {
+		t.Fatalf("footer columns = %d, want 2", len(columns))
+	}
+	left := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
+	text := left["content"].(string)
+	if !strings.Contains(text, "deepseek-flash") || !strings.Contains(text, "grey") {
+		t.Fatalf("footer text = %q, want grey model line", text)
+	}
+	right := columns[1].(map[string]any)["elements"].([]any)[0].(map[string]any)
+	if right["tag"] != "button" {
+		t.Fatalf("footer action = %#v, want button", right)
+	}
+	if _, ok := right["behaviors"].([]any); !ok {
+		t.Fatalf("footer button = %#v, want callback behaviors", right)
 	}
 }

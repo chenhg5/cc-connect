@@ -90,6 +90,9 @@ func hasStopButton(card *Card) bool {
 		if actions, ok := el.(CardActions); ok && len(actions.Buttons) > 0 {
 			return actions.Buttons[0].Value == "cmd:/stop"
 		}
+		if footer, ok := el.(CardFooter); ok && footer.Button != nil {
+			return footer.Button.Value == "cmd:/stop"
+		}
 	}
 	return false
 }

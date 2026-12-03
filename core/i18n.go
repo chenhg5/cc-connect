@@ -157,6 +157,7 @@ const (
 	MsgTaskCardProcessPanel        MsgKey = "task_card_process_panel"
 	MsgTaskCardQueueOverflow       MsgKey = "task_card_queue_overflow"
 	MsgTaskCardStarting            MsgKey = "task_card_starting"
+	MsgTaskCardRunningFooter       MsgKey = "task_card_running_footer"
 	MsgTaskCardProcessRunning      MsgKey = "task_card_process_running"
 	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
 	MsgTaskCardFailedHint          MsgKey = "task_card_failed_hint"
@@ -758,6 +759,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardStarting: {
 		LangEnglish: "Starting…",
 		LangChinese: "正在启动，请稍候…",
+	},
+	MsgTaskCardRunningFooter: {
+		LangEnglish: "Running · executing tools",
+		LangChinese: "运行中 · 正在执行工具",
 	},
 	MsgTaskCardProcessRunning: {
 		LangEnglish: "Process · %d steps · running",

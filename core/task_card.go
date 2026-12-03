@@ -1366,17 +1366,35 @@ func (tc *turnCard) buildCardLocked() *Card {
 		if tc.finished && tc.rootCauseNote {
 			elements = append(elements, CardNote{Text: tc.e.i18n.T(MsgTaskCardRootCauseNote)})
 		}
-		if tc.finished && tc.footerNote != "" {
-			elements = append(elements, CardNote{Text: tc.footerNote})
+		if len(tc.queue) > 0 && tc.status == taskCardRunning {
+			var queue strings.Builder
+			queue.WriteString(tc.e.i18n.Tf(MsgTaskCardQueue, len(tc.queue)))
+			shown := 0
+			for i, item := range tc.queue {
+				if i >= taskCardMaxQueueItems {
+					queue.WriteString("\n" + tc.e.i18n.Tf(MsgTaskCardQueueOverflow, len(tc.queue)-shown))
+					break
+				}
+				queue.WriteString("\n↳ " + cardInlineCode(truncateIf(item, taskCardMaxQueueItemLen)))
+				shown++
+			}
+			elements = append(elements, CardNote{Text: "<font color='grey'>" + queue.String() + "</font>"})
 		}
+		footerText := ""
+		var footerButton *CardButton
 		if tc.status == taskCardRunning {
-			elements = append(elements, CardActions{
-				Buttons: []CardButton{Btn(tc.e.i18n.T(MsgTaskCardStopBtn), "danger", "cmd:/stop")},
-			})
-		} else if tc.kbActionValue != "" {
-			elements = append(elements, CardActions{
-				Buttons: []CardButton{Btn(tc.kbActionLabel, "default", tc.kbActionValue)},
-			})
+			footerText = tc.e.i18n.T(MsgTaskCardRunningFooter)
+			stop := Btn(tc.e.i18n.T(MsgTaskCardStopBtn), "danger", "cmd:/stop")
+			footerButton = &stop
+		} else {
+			footerText = tc.footerNote
+			if tc.kbActionValue != "" {
+				kb := Btn(tc.kbActionLabel, "default", tc.kbActionValue)
+				footerButton = &kb
+			}
+		}
+		if footerText != "" || footerButton != nil {
+			elements = append(elements, CardFooter{Text: footerText, Button: footerButton})
 		}
 		return &Card{Header: header, Elements: elements, Version: "2.0"}
 	}
