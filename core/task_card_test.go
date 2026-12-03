@@ -1224,6 +1224,12 @@ func TestStripProcessTokensRemovesTokensMarkersAndThinking(t *testing.T) {
 	if glued != "前文后文\n答案" {
 		t.Fatalf("stripProcessTokens(glued) = %q, want the prose kept", glued)
 	}
+
+	// Missing angle brackets must still be stripped.
+	missingBracket := stripProcessTokens("前文" + ConclusionMarker[:len(ConclusionMarker)-1] + "后文\n" + ConclusionMarker[1:])
+	if missingBracket != "前文后文" {
+		t.Fatalf("stripProcessTokens(missing bracket) = %q, want the prose kept", missingBracket)
+	}
 }
 
 func TestTurnCardDiscardDeletesPostedCard(t *testing.T) {

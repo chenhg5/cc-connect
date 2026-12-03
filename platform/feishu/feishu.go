@@ -2763,6 +2763,10 @@ var internalTagBlacklist = []*regexp.Regexp{
 	regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`),
 }
 
+// wrapperMarkerRe matches internal marker/wrapper text with optional leading
+// "<" and trailing ">" so a dropped bracket does not leak the marker line.
+var wrapperMarkerRe = regexp.MustCompile(`<?---[^>\n]*--->?`)
+
 // stripInternalTags 按黑名单移除 AI 内部标签，返回清洗后的文本。
 func stripInternalTags(s string) string {
 	for _, re := range internalTagBlacklist {
@@ -2782,9 +2786,14 @@ func stripInternalTags(s string) string {
 	lines := strings.Split(s, "\n")
 	kept := make([]string, 0, len(lines))
 	for _, line := range lines {
-		if strings.Contains(line, "<---") {
-			slog.Info("stripInternalTags: removed wrapper marker line", "line", line)
-			continue
+		if wrapperMarkerRe.MatchString(line) {
+			// Drop marker-only lines, keep prose glued to a marker.
+			cleaned := strings.TrimSpace(wrapperMarkerRe.ReplaceAllString(line, ""))
+			if cleaned == "" {
+				slog.Info("stripInternalTags: removed wrapper marker line", "line", line)
+				continue
+			}
+			line = cleaned
 		}
 		kept = append(kept, line)
 	}

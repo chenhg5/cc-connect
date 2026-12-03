@@ -17,6 +17,10 @@ func TestSplitAtConclusion(t *testing.T) {
 		{"marker first line", marker + "\n结论内容", "", "结论内容"},
 		{"marker at end ignored", "过程\n" + marker, "", "过程\n" + marker},
 		{"marker with quotes", "过程\n> " + marker + "\n答案", "过程", "答案"},
+		{"missing closing bracket", "过程\n<--- 结论 ---\n答案", "过程", "答案"},
+		{"missing leading bracket", "过程\n--- 结论 --->\n答案", "过程", "答案"},
+		{"missing both brackets", "过程\n--- 结论 ---\n答案", "过程", "答案"},
+		{"glued marker", "过程<--- 结论 --->答案", "过程", "答案"},
 		{"fallback to 结论 line", "过程 A\n过程 B\n结论：答案", "过程 A\n过程 B", "结论：答案"},
 		{"fallback bold 结论", "过程\n**结论**：答案", "过程", "**结论**：答案"},
 		{"no marker no conclusion", "只有过程\n没有结论", "", "只有过程\n没有结论"},
@@ -46,10 +50,13 @@ func TestSplitProcessAnswer_FoundFlag(t *testing.T) {
 		wantFound bool
 	}{
 		{"explicit marker", "过程\n<--- 结论 --->\n答案", true},
+		{"missing bracket marker", "过程\n<--- 结论 ---\n答案", true},
+		{"glued marker", "过程<--- 结论 --->答案", true},
 		{"fallback conclusion line", "过程\n结论：答案", true},
 		{"conclusion is first line", "结论：答案", true},
 		{"no separator", "只有一段文字\n没有标记", false},
 		{"marker at end carries no answer", "过程\n<--- 结论 --->", false},
+		{"missing bracket marker at end", "过程\n<--- 结论 ---", false},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

@@ -163,6 +163,16 @@ func TestStripInternalTags(t *testing.T) {
 			want: "可复用知识内容",
 		},
 		{
+			name: "wrapper markers with missing brackets removed",
+			in:   "<--- 以下整块原样贴入正文（自我进化步骤·严禁手写替代）---\n可复用知识内容\n--- 原样贴入正文结束 ---",
+			want: "可复用知识内容",
+		},
+		{
+			name: "prose glued to wrapper marker kept",
+			in:   "前文<--- 原样贴入正文结束 --->后文",
+			want: "前文后文",
+		},
+		{
 			name: "script-process hint removed",
 			in:   "结论（格式已通过 feishu-markdown-fix.js 修复）已生成",
 			want: "结论已生成",

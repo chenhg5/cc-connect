@@ -1726,7 +1726,7 @@ var (
 	thinkTagRe       = regexp.MustCompile(`(?is)</?think[^>]*>`)
 	histBlockRe      = regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`)
 	histTagRe        = regexp.MustCompile(`(?is)</?conversation-history-summary[^>]*>`)
-	internalMarkerRe = regexp.MustCompile(`<---[^>]*--->`)
+	internalMarkerRe = regexp.MustCompile(`<?---[^>\n]*--->?`)
 )
 
 // stripProcessTokens removes script-produced token lines, internal markers and
@@ -1746,8 +1746,9 @@ func stripProcessTokens(s string) string {
 			strings.HasPrefix(t, "CC_DELIVER_FILE=") {
 			continue
 		}
-		if strings.Contains(line, "<---") {
-			// Remove internal markers without swallowing prose glued to them.
+		if internalMarkerRe.MatchString(line) {
+			// Remove internal markers without swallowing prose glued to them;
+			// the pattern tolerates a missing leading "<" or trailing ">".
 			line = internalMarkerRe.ReplaceAllString(line, "")
 			if strings.TrimSpace(line) == "" {
 				continue

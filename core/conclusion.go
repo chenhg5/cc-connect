@@ -10,6 +10,10 @@ import (
 // process above into a panel; the marker line itself is never shown.
 const ConclusionMarker = "<--- 结论 --->"
 
+// conclusionMarkerRe tolerates a missing leading "<" or trailing ">", matching
+// the 初判 marker handling: one dropped character should not cost the split.
+var conclusionMarkerRe = regexp.MustCompile(`<?--- 结论 --->?`)
+
 // SplitAtConclusion splits a reply into (process, answer).
 //
 // It prefers the explicit ConclusionMarker line, because matching on the word
@@ -26,18 +30,53 @@ func SplitAtConclusion(md string) (process, answer string) {
 // (marker or top-level conclusion line) was found. Callers that fold the
 // process into a panel need the flag: without a separator the whole reply is
 // the answer, so there is no process to fold.
+// findConclusionMarker locates the first conclusion marker anywhere in the
+// text, tolerating a missing leading "<" or trailing ">".
+func findConclusionMarker(lines []string) (line, start, end int) {
+	for i, l := range lines {
+		if loc := conclusionMarkerRe.FindStringIndex(l); loc != nil {
+			return i, loc[0], loc[1]
+		}
+	}
+	return -1, -1, -1
+}
+
+// isConclusionMarkerLine reports whether the line consists only of the
+// conclusion marker, allowing blockquote/bold decoration and a missing angle
+// bracket. Used to keep the marker out of the running body.
+func isConclusionMarkerLine(line string) bool {
+	loc := conclusionMarkerRe.FindStringIndex(line)
+	if loc == nil {
+		return false
+	}
+	before := strings.Trim(line[:loc[0]], "*_ \t>")
+	after := strings.Trim(line[loc[1]:], "*_ \t")
+	return before == "" && after == ""
+}
+
 func SplitProcessAnswer(md string) (process, answer string, found bool) {
 	lines := strings.Split(md, "\n")
-	for i, line := range lines {
-		if !isConclusionMarkerLine(line) {
-			continue
+	if li, start, end := findConclusionMarker(lines); li >= 0 {
+		before := strings.TrimRight(strings.Join(lines[:li], "\n"), "\n")
+		if frag := keepMarkerFragment(lines[li][:start]); frag != "" {
+			if before != "" {
+				before += "\n"
+			}
+			before += frag
 		}
-		before := strings.TrimRight(strings.Join(lines[:i], "\n"), "\n")
-		after := strings.Join(lines[i+1:], "\n")
-		if strings.TrimSpace(after) == "" {
-			break // marker at the very end carries no answer: ignore it
+		afterFrag := keepMarkerFragment(lines[li][end:])
+		after := afterFrag
+		if rest := strings.Join(lines[li+1:], "\n"); rest != "" {
+			if after != "" {
+				after += "\n"
+			}
+			after += rest
 		}
-		return before, strings.TrimLeft(after, "\n"), true
+		if strings.TrimSpace(after) != "" {
+			return before, strings.TrimLeft(after, "\n"), true
+		}
+		// marker at the very end carries no answer: fall through to the
+		// top-level 结论： fallback.
 	}
 	for i, line := range lines {
 		if !isConclusionLine(strings.TrimSpace(line)) {
@@ -49,10 +88,6 @@ func SplitProcessAnswer(md string) (process, answer string, found bool) {
 		return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n"), strings.Join(lines[i:], "\n"), true
 	}
 	return "", md, false
-}
-
-func isConclusionMarkerLine(line string) bool {
-	return normalizeMarkerLine(line) == ConclusionMarker
 }
 
 // Preamble markers pin the opening assessment block (the 初判) outside the
