@@ -156,6 +156,9 @@ const (
 	MsgTaskCardDoneScene           MsgKey = "task_card_done_scene"
 	MsgTaskCardProcessPanel        MsgKey = "task_card_process_panel"
 	MsgTaskCardQueueOverflow       MsgKey = "task_card_queue_overflow"
+	MsgTaskCardStarting            MsgKey = "task_card_starting"
+	MsgTaskCardProcessRunning      MsgKey = "task_card_process_running"
+	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
 	MsgKnowledgeRevertBtn          MsgKey = "knowledge_revert_btn"
 	MsgKnowledgeRetryBtn           MsgKey = "knowledge_retry_btn"
 	MsgSteerAck                    MsgKey = "steer_ack"
@@ -748,6 +751,18 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardQueueOverflow: {
 		LangEnglish: "↳ %d more not shown",
 		LangChinese: "↳ 还有 %d 条未显示",
+	},
+	MsgTaskCardStarting: {
+		LangEnglish: "Starting…",
+		LangChinese: "正在启动，请稍候…",
+	},
+	MsgTaskCardProcessRunning: {
+		LangEnglish: "Process · %d steps · running",
+		LangChinese: "排查过程 · %d 步 · 进行中",
+	},
+	MsgTaskCardOverflow: {
+		LangEnglish: "… %d earlier steps",
+		LangChinese: "… 前面还有 %d 步",
 	},
 	MsgKnowledgeRevertBtn: {
 		LangEnglish: "📚 Undo knowledge write",

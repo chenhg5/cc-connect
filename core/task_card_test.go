@@ -1256,3 +1256,25 @@ func TestTurnCard_UnifiedTextTriggersThrottledRender(t *testing.T) {
 	}
 	tc.Finish(taskCardDone, "")
 }
+
+func TestTurnCardFinishStepMarksStatus(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.AppendStep("Bash", "grep")
+	tc.FinishStep("Bash", true)
+	tc.AppendStep("Read", "配置")
+	tc.FinishStep("Read", false)
+
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if len(tc.process) != 2 {
+		t.Fatalf("rows = %d, want 2", len(tc.process))
+	}
+	if tc.process[0].Status != "done" || tc.process[1].Status != "failed" {
+		t.Fatalf("statuses = %q/%q, want done/failed", tc.process[0].Status, tc.process[1].Status)
+	}
+}

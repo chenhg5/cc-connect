@@ -38,8 +38,9 @@ type CardDivider struct{}
 // label on the left (tool name) and its text on the right. Name may be empty
 // for a full-width narrative row.
 type CardCollapsibleRow struct {
-	Name string
-	Text string
+	Name   string
+	Text   string
+	Status string // running / done / failed / stopped (tool steps only)
 }
 
 // CardCollapsible renders a foldable panel: a one-line title and process rows

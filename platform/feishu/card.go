@@ -193,6 +193,7 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 					}
 					continue
 				}
+				name = rowStatusName(row.Status, name)
 				// Two short fields render side by side (v1 div.fields), giving
 				// the process panel a "tool | what it did" row layout. plain_text
 				// keeps agent/user text literal (no <at>, links or markdown).
@@ -559,6 +560,21 @@ func parseDeleteModeListItemAction(action string) (id string, selectable bool, o
 	}
 }
 
+// rowStatusName prefixes a tool step with its lifecycle icon.
+func rowStatusName(status, name string) string {
+	switch status {
+	case "running":
+		return "⏳ " + name
+	case "done":
+		return "✅ " + name
+	case "failed":
+		return "❌ " + name
+	case "stopped":
+		return "⏹ " + name
+	}
+	return name
+}
+
 // renderCardMapV2 converts a core.Card into the Feishu Card JSON 2.0 format.
 // It is used by the unified task card: 2.0 markdown renders tables, headings
 // and code blocks that the legacy 1.0 markdown element cannot.
@@ -609,6 +625,7 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 					}
 					continue
 				}
+				name = rowStatusName(row.Status, name)
 				panelElements = append(panelElements, map[string]any{
 					"tag": "div",
 					"fields": []map[string]any{

@@ -4555,6 +4555,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolResult:
+			if tc := stateTaskCard(state); tc != nil && e.display.CardMode == "unified" {
+				tc.FinishStep(event.ToolName, toolResultSucceeded(event))
+			}
 			if e.display.ToolMessages && e.display.CardMode != "unified" {
 				result := strings.TrimSpace(event.ToolResult)
 				if result == "" {
@@ -15112,6 +15115,20 @@ func stripTrailingSilent(text string) (string, bool) {
 // couldBeSilentPrefix reports whether the trimmed text is still a case-insensitive
 // prefix of "NO_REPLY". Used during streaming to hold the preview until we know
 // whether the response will resolve to a pure NO_REPLY marker.
+func toolResultSucceeded(event Event) bool {
+	if event.ToolSuccess != nil {
+		return *event.ToolSuccess
+	}
+	if event.ToolExitCode != nil {
+		return *event.ToolExitCode == 0
+	}
+	switch strings.ToLower(strings.TrimSpace(event.ToolStatus)) {
+	case "failed", "error", "failure":
+		return false
+	}
+	return true
+}
+
 func couldBeSilentPrefix(text string) bool {
 	t := strings.TrimSpace(text)
 	if t == "" {

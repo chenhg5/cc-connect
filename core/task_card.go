@@ -98,6 +98,7 @@ type turnCard struct {
 	progressText     string               // unified running body: latest step or streamed narrative
 	progressIsStep   bool                 // unified: progressText came from a tool step (render literally)
 	stepCount        int                  // unified: tool steps seen (panel title)
+	droppedProcess   int                  // unified: process rows trimmed from the head
 	scene            string
 	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
 	kbActionValue    string // "问答" / "告警": prefixes the terminal header like "✅ 问答 · 已完成"
@@ -247,6 +248,7 @@ func (tc *turnCard) RearmStart() {
 		tc.process = nil
 		tc.narrativeSeen = nil
 		tc.stepCount = 0
+		tc.droppedProcess = 0
 		tc.body = ""
 		tc.scene = ""
 		tc.kbActionLabel = ""
@@ -474,17 +476,19 @@ func (tc *turnCard) AppendStep(name, text string) {
 		tc.mu.Unlock()
 		return
 	}
-	tc.process = append(tc.process, CardCollapsibleRow{Name: name, Text: text})
+	status := ""
 	if name != "" {
+		status = "running"
 		tc.stepCount++
 	}
+	tc.process = append(tc.process, CardCollapsibleRow{Name: name, Text: text, Status: status})
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
 }
 
 // ObserveLiveText folds completed process paragraphs into the panel and keeps
-// the running body on the latest streamed text. It never triggers a network
-// render: the 5s ticker draws the frame.
+// the running body on the latest streamed text. It requests a throttled render
+// (1.5s) when something changed; the 5s ticker still advances the clock.
 func (tc *turnCard) ObserveLiveText(full string) {
 	if tc == nil {
 		return
@@ -575,8 +579,9 @@ func (tc *turnCard) removeNarrativeLocked() {
 }
 
 func (tc *turnCard) trimProcessLocked() {
-	if len(tc.process) > taskCardMaxTimeline {
-		tc.process = tc.process[len(tc.process)-taskCardMaxTimeline:]
+	if over := len(tc.process) - taskCardMaxTimeline; over > 0 {
+		tc.process = tc.process[over:]
+		tc.droppedProcess += over
 	}
 }
 
@@ -585,6 +590,31 @@ func (tc *turnCard) processStepCount() int {
 		return tc.stepCount
 	}
 	return len(tc.process)
+}
+
+// FinishStep marks the most recent running row for the tool as done/failed.
+// Tool results arrive after tool-use events, so a reverse scan is enough.
+func (tc *turnCard) FinishStep(toolName string, ok bool) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished {
+		tc.mu.Unlock()
+		return
+	}
+	status := "done"
+	if !ok {
+		status = "failed"
+	}
+	for i := len(tc.process) - 1; i >= 0; i-- {
+		if tc.process[i].Name == toolName && tc.process[i].Status == "running" {
+			tc.process[i].Status = status
+			break
+		}
+	}
+	tc.mu.Unlock()
+	tc.render(false)
 }
 
 // SetQueue mirrors the pending message queue onto the card.
@@ -619,6 +649,20 @@ func (tc *turnCard) Finish(status taskCardStatus, note string) {
 	}
 	tc.finished = true
 	tc.status = status
+	if tc.unified {
+		rowStatus := "done"
+		switch status {
+		case taskCardFailed:
+			rowStatus = "failed"
+		case taskCardStopped:
+			rowStatus = "stopped"
+		}
+		for i := range tc.process {
+			if tc.process[i].Status == "running" {
+				tc.process[i].Status = rowStatus
+			}
+		}
+	}
 	if note != "" {
 		tc.step = truncateIf(note, taskCardMaxStepLen)
 	}
@@ -1219,7 +1263,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 				s = truncateIf(strings.TrimSpace(tc.step), taskCardMaxStepLen)
 			}
 			if s == "" {
-				s = tc.e.i18n.T(MsgTaskCardPreparing)
+				s = tc.e.i18n.T(MsgTaskCardStarting)
 			}
 			if tc.progressIsStep && tc.progressText != "" {
 				// Tool input can echo user text or contain markdown; keep it
@@ -1236,8 +1280,15 @@ func (tc *turnCard) buildCardLocked() *Card {
 			// Copy the rows: the card is rendered after the lock is released,
 			// while later events may still mutate tc.process.
 			rows := append([]CardCollapsibleRow(nil), tc.process...)
+			if tc.droppedProcess > 0 {
+				rows = append([]CardCollapsibleRow{{Text: tc.e.i18n.Tf(MsgTaskCardOverflow, tc.droppedProcess)}}, rows...)
+			}
+			titleKey := MsgTaskCardProcessPanel
+			if !tc.finished {
+				titleKey = MsgTaskCardProcessRunning
+			}
 			elements = append(elements, CardCollapsible{
-				Title:    tc.e.i18n.Tf(MsgTaskCardProcessPanel, tc.processStepCount()),
+				Title:    tc.e.i18n.Tf(titleKey, tc.processStepCount()),
 				Rows:     rows,
 				Expanded: !tc.finished,
 			})

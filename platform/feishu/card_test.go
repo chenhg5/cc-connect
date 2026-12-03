@@ -463,3 +463,32 @@ func TestRenderCardMapV2UnifiedStructure(t *testing.T) {
 		t.Fatalf("third element = %#v, want button", elems[2])
 	}
 }
+
+func TestRenderCardMapV2StatusIcons(t *testing.T) {
+	card := &core.Card{
+		Version: "2.0",
+		Elements: []core.CardElement{
+			core.CardCollapsible{
+				Title: "排查过程 · 2 步",
+				Rows: []core.CardCollapsibleRow{
+					{Name: "Bash", Text: "grep", Status: "done"},
+					{Name: "Read", Text: "配置", Status: "running"},
+				},
+				Expanded: true,
+			},
+		},
+	}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	elems := body["elements"].([]any)
+	panel := elems[0].(map[string]any)
+	rows := panel["elements"].([]any)
+	first := rows[0].(map[string]any)["fields"].([]any)[0].(map[string]any)["text"].(map[string]any)
+	if content, _ := first["content"].(string); !strings.Contains(content, "✅ Bash") {
+		t.Fatalf("first name = %q, want ✅ Bash", content)
+	}
+	second := rows[1].(map[string]any)["fields"].([]any)[0].(map[string]any)["text"].(map[string]any)
+	if content, _ := second["content"].(string); !strings.Contains(content, "⏳ Read") {
+		t.Fatalf("second name = %q, want ⏳ Read", content)
+	}
+}
