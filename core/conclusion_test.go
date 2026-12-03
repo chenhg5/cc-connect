@@ -137,6 +137,10 @@ func TestExtractPreamble(t *testing.T) {
 		{"glued start", "先加载知识库。" + PreambleStartMarker + "\n初步结论：X\n" + PreambleEndMarker + "\n答案", "初步结论：X", "先加载知识库。\n答案"},
 		{"glued end", PreambleStartMarker + "\n初步结论：X" + PreambleEndMarker + "答案", "初步结论：X", "答案"},
 		{"glued both", "前文" + PreambleStartMarker + "初步结论：X" + PreambleEndMarker + "答案", "初步结论：X", "前文\n答案"},
+		{"missing end bracket", PreambleStartMarker + "\n初步结论：X\n<--- 初判结束 ---\n答案", "初步结论：X", "答案"},
+		{"missing both end brackets", PreambleStartMarker + "\n初步结论：X\n--- 初判结束 ---\n答案", "初步结论：X", "答案"},
+		{"missing start bracket", "--- 初判 --->\n初步结论：X\n" + PreambleEndMarker + "\n答案", "初步结论：X", "答案"},
+		{"missing all brackets", "--- 初判 ---\n初步结论：X\n--- 初判结束 ---\n答案", "初步结论：X", "答案"},
 		{"missing end degrades", PreambleStartMarker + "\n初步结论：X\n\n先查日志。", "", PreambleStartMarker + "\n初步结论：X\n\n先查日志。"},
 		{"no markers", "只有过程", "", "只有过程"},
 		{"empty block", PreambleStartMarker + "\n" + PreambleEndMarker + "\n答案", "", "答案"},
@@ -170,6 +174,12 @@ func TestExtractPreambleLive(t *testing.T) {
 		t.Fatalf("glued live block: got (%q, %q)", p, rest)
 	}
 
+	missingBracket := PreambleStartMarker + "\n初步结论：X\n<--- 初判结束 ---\n先查日志。"
+	p, rest = ExtractPreambleLive(missingBracket)
+	if p != "初步结论：X" || !strings.Contains(rest, "先查日志") {
+		t.Fatalf("missing end bracket: got (%q, %q)", p, rest)
+	}
+
 	p, rest = ExtractPreambleLive("没有标记")
 	if p != "" || rest != "没有标记" {
 		t.Fatalf("no markers: got (%q, %q)", p, rest)
@@ -182,6 +192,9 @@ func TestPreambleComplete(t *testing.T) {
 	}
 	if PreambleComplete(PreambleStartMarker + "\n初步结论：X") {
 		t.Fatal("half block reported complete")
+	}
+	if !PreambleComplete(PreambleStartMarker + "\n初步结论：X\n<--- 初判结束 ---") {
+		t.Fatal("missing end bracket should still count as complete")
 	}
 	if PreambleComplete("没有标记") {
 		t.Fatal("plain text reported complete")
