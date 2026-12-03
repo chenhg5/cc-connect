@@ -656,14 +656,22 @@ func TestUnifiedSessionKeySeparatesTopicsQuotingSameMessage(t *testing.T) {
 		t.Fatalf("lookups = %d, want 1 (the shared alert card)", n)
 	}
 
-	// A message that quotes an unrelated message inside the first topic must
-	// stay in the first topic's session instead of following the quote out.
+	// Without a proven topic head, a message that quotes an unrelated
+	// message is provisional: it may start a fallback session, but the walk
+	// is not pinned, so a later in-topic message can recover the real head.
 	quotedExternal := &larkim.EventMessage{
 		ChatType: stringPtr("group"), MessageId: stringPtr("om_c1"),
 		RootId: stringPtr("om_ext"), ThreadId: stringPtr("omt_1"),
 	}
-	if k := p.makeSessionKey(context.Background(), quotedExternal, "oc_1", "ou_d"); k != k1 {
-		t.Fatalf("external quote inside topic = %q, want %q", k, k1)
+	if k := p.makeSessionKey(context.Background(), quotedExternal, "oc_1", "ou_d"); k == k1 {
+		t.Fatalf("external quote was pinned to the provisional head %q", k)
+	}
+	recovery := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_b2"),
+		RootId: stringPtr("om_a1"), ThreadId: stringPtr("omt_1"),
+	}
+	if k := p.makeSessionKey(context.Background(), recovery, "oc_1", "ou_e"); k != k1 {
+		t.Fatalf("recovery key = %q, want %q", k, k1)
 	}
 
 	// Recomputing from the root chain (cache lost, e.g. after a restart) must
@@ -950,5 +958,118 @@ func TestUnifiedNoThreadTriggerIsolatesWithoutAutoThread(t *testing.T) {
 	}
 	if mode != "new_topic_trigger" {
 		t.Fatalf("mode = %q, want new_topic_trigger", mode)
+	}
+}
+
+// A later message that quotes the fallback message itself must not pin that
+// fallback as the topic head. The walk is provisional; a message to the real
+// head (root_id empty) is what establishes the thread cache.
+func TestTopicRootDoesNotPinQuotedFallback(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			switch id {
+			case "om_f":
+				return "om_ext", true
+			case "om_g":
+				return "om_f", true
+			case "om_h", "om_ext":
+				return "", true
+			}
+			return "", false
+		},
+		threadOf: func(id string) (string, bool) {
+			switch id {
+			case "om_f", "om_g", "om_h":
+				return "omt_1", true
+			case "om_ext":
+				return "omt_ext", true
+			}
+			return "", false
+		},
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+	p.rememberMessage("om_f", "om_ext", "omt_1")
+
+	root, mode := p.topicRoot(context.Background(), "om_g", "om_f", "omt_1")
+	if root != "om_f" || mode != "thread_boundary" {
+		t.Fatalf("quoted fallback = %q/%q, want om_f/thread_boundary", root, mode)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); ok {
+		t.Fatalf("thread pinned to fallback %q; want no cache entry", got)
+	}
+
+	// A message to the real head (root_id empty, same thread) is proven and
+	// establishes the mapping.
+	root, mode = p.topicRoot(context.Background(), "om_x", "om_h", "omt_1")
+	if root != "om_h" || mode != "thread_walk" {
+		t.Fatalf("proven head = %q/%q, want om_h/thread_walk", root, mode)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); !ok || got != "om_h" {
+		t.Fatalf("cached thread root = %q/%v, want om_h/true", got, ok)
+	}
+}
+
+// Replies rebuilt outside onMessage (permission/ask/cmd card actions) must
+// consult the provisional-session set; otherwise they pin the fallback root
+// the original turn refused to pin.
+func TestProvisionalSessionReplyFromRebuiltContextDoesNotPin(t *testing.T) {
+	stub := &rootStub{
+		rootOf:        func(string) (string, bool) { return "", true },
+		replyThreadID: "omt_1",
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	fallbackKey := "feishu:oc_test:root:om_f"
+	p.markProvisionalSession(fallbackKey)
+	rc := replyContext{messageID: "om_f", chatID: "oc_test", sessionKey: fallbackKey, forceThread: true}
+	if err := p.replyMessage(context.Background(), rc, larkim.MsgTypeText, `{"text":"hi"}`); err != nil {
+		t.Fatalf("replyMessage() error = %v", err)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); ok {
+		t.Fatalf("provisional reply pinned thread to %q; want no cache entry", got)
+	}
+
+	provenKey := "feishu:oc_test:root:om_h"
+	rc = replyContext{messageID: "om_h", chatID: "oc_test", sessionKey: provenKey, forceThread: true}
+	if err := p.replyMessage(context.Background(), rc, larkim.MsgTypeText, `{"text":"hi"}`); err != nil {
+		t.Fatalf("replyMessage() error = %v", err)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); !ok || got != "om_h" {
+		t.Fatalf("proven reply cached %q/%v, want om_h/true", got, ok)
+	}
+}
+
+// onMessage must mark a provisional session when the topic root was not
+// proven, so a rebuilt reply context can still skip the pin.
+func TestOnMessageMarksProvisionalSession(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			if id == "om_ext" {
+				return "", true
+			}
+			return "", false
+		},
+		threadOf: func(id string) (string, bool) {
+			if id == "om_ext" {
+				return "omt_ext", true
+			}
+			return "", false
+		},
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+	p.botOpenID = "ou_bot"
+	keys := make(chan string, 1)
+	p.handler = func(_ core.Platform, msg *core.Message) { keys <- msg.SessionKey }
+
+	if err := p.onMessage(context.Background(), rootTestEvent("om_c1", "om_ext", "omt_1", "看下")); err != nil {
+		t.Fatalf("onMessage() error = %v", err)
+	}
+	select {
+	case key := <-keys:
+		if !p.isProvisionalSession(key) {
+			t.Fatalf("session %q was not marked provisional", key)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("message was not dispatched")
 	}
 }

@@ -167,7 +167,9 @@ type Platform struct {
 	// threadRoots caches the message that started each topic, keyed by the
 	// Feishu thread id. Unified mode uses it so a new topic that quotes an
 	// older topic's message does not collapse into that older session.
-	threadRoots map[string]threadRootEntry
+	threadRoots         map[string]threadRootEntry
+	provisionalSessions map[string]time.Time // session keys whose topic root is unproven
+
 	// Breaker state: after repeated Feishu failures, fail fast for a cooldown
 	// instead of making every topic wait for the lookup timeout.
 	rootFailStreak  int
@@ -1238,9 +1240,12 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	parentID := stringValue(msg.ParentId)
 
 	sessionKey, sessionMode := p.makeSessionKeyWithMode(ctx, msg, chatID, userID)
+	if sessionMode == "new_topic" || sessionMode == "lookup_failed" || sessionMode == "thread_boundary" {
+		p.markProvisionalSession(sessionKey)
+	}
 	rctx := replyContext{
 		messageID: messageID, chatID: chatID, sessionKey: sessionKey,
-		skipThreadRoot: sessionMode == "new_topic" || sessionMode == "lookup_failed",
+		skipThreadRoot: sessionMode == "new_topic" || sessionMode == "lookup_failed" || sessionMode == "thread_boundary",
 	}
 	slog.Debug(p.tag()+": routed inbound message",
 		"message_id", messageID,

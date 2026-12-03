@@ -30,6 +30,11 @@ const (
 	// long-lived; typos/cross-chat collisions are bounded by the cap.
 	threadRootTTL = 7 * 24 * time.Hour
 	threadRootMax = 4096
+	// provisionalSessionTTL bounds the fallback-root markers. They prevent a
+	// rebuilt reply context (permission/ask/cmd card action) from pinning a
+	// root the original walk refused to pin.
+	provisionalSessionTTL = 7 * 24 * time.Hour
+	provisionalSessionMax = 4096
 )
 
 var errRootLookupBreaker = errors.New("root lookup circuit open")
@@ -211,6 +216,7 @@ func (p *Platform) topicRoot(ctx context.Context, messageID, rootID, threadID st
 	start := time.Now()
 	cur := rootID
 	candidate := ""
+	provenHead := false
 	lookupFailed := false
 	visited := make(map[string]struct{}, 4)
 	for depth := 0; depth < rootWalkMaxDepth; depth++ {
@@ -240,6 +246,7 @@ func (p *Platform) topicRoot(ctx context.Context, messageID, rootID, threadID st
 		}
 		candidate = cur
 		if info.rootID == "" {
+			provenHead = true
 			break
 		}
 		cur = info.rootID
@@ -263,8 +270,61 @@ func (p *Platform) topicRoot(ctx context.Context, messageID, rootID, threadID st
 		// be allowed to retry the walk.
 		return candidate, "lookup_failed"
 	}
+	if !provenHead {
+		// The candidate's parent is outside the topic. It may be the topic
+		// head (a new topic quoting an outside message) or a late-join that
+		// quotes outside. Pinning it would make a later message that quotes
+		// this candidate re-pin the same unproven node. Keep it provisional.
+		return candidate, "thread_boundary"
+	}
 	p.rememberThreadRoot(threadID, candidate)
 	return candidate, "thread_walk"
+}
+
+// markProvisionalSession records that sessionKey owns a topic for this turn
+// but its root is unproven. Replies from rebuilt contexts (card actions,
+// reconstructed contexts) consult this set before pinning a thread root.
+func (p *Platform) markProvisionalSession(sessionKey string) {
+	if sessionKey == "" {
+		return
+	}
+	now := time.Now()
+	p.rootMu.Lock()
+	defer p.rootMu.Unlock()
+	if p.provisionalSessions == nil {
+		p.provisionalSessions = make(map[string]time.Time)
+	}
+	p.provisionalSessions[sessionKey] = now
+	if len(p.provisionalSessions) > provisionalSessionMax {
+		for key, at := range p.provisionalSessions {
+			if now.Sub(at) > provisionalSessionTTL {
+				delete(p.provisionalSessions, key)
+			}
+		}
+		for key := range p.provisionalSessions {
+			if len(p.provisionalSessions) <= provisionalSessionMax*3/4 {
+				break
+			}
+			delete(p.provisionalSessions, key)
+		}
+	}
+}
+
+func (p *Platform) isProvisionalSession(sessionKey string) bool {
+	if sessionKey == "" {
+		return false
+	}
+	p.rootMu.Lock()
+	defer p.rootMu.Unlock()
+	at, ok := p.provisionalSessions[sessionKey]
+	if !ok {
+		return false
+	}
+	if time.Since(at) > provisionalSessionTTL {
+		delete(p.provisionalSessions, sessionKey)
+		return false
+	}
+	return true
 }
 
 func (p *Platform) cachedThreadRoot(threadID string) (string, bool) {
@@ -315,6 +375,9 @@ func (p *Platform) rememberThreadRoot(threadID, rootID string) {
 // session key (feishu:<chat>:root:<messageID>). It is called when the bot
 // replies into a topic, which is also how a bot-opened topic gets its id.
 func (p *Platform) rememberThreadRootFromSession(threadID, sessionKey string) {
+	if p.isProvisionalSession(sessionKey) {
+		return
+	}
 	parts := strings.SplitN(sessionKey, ":", 3)
 	if len(parts) != 3 || !strings.HasPrefix(parts[2], "root:") {
 		return
