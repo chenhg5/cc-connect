@@ -624,13 +624,13 @@ func rowStatusName(status, name string) string {
 func mutedRowStatusName(status, name string) string {
 	switch status {
 	case "running":
-		return "◐ " + name
+		return "◐　" + name
 	case "done":
-		return "✓ " + name
+		return "✓　" + name
 	case "failed":
-		return "✕ " + name
+		return "✕　" + name
 	case "stopped":
-		return "■ " + name
+		return "■　" + name
 	}
 	if name == "👤" {
 		return "›"
@@ -733,7 +733,7 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				}
 				var prefix strings.Builder
 				if row.Time != "" {
-					prefix.WriteString(row.Time + "  ")
+					prefix.WriteString(row.Time + "　")
 				}
 				// Plain text, not an inline-code chip: Feishu code spans keep
 				// their own colour, which would break the panel's uniform
@@ -753,7 +753,7 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 						"flex_mode": "none",
 						"columns": []map[string]any{
 							{
-								"tag": "column", "width": "weighted", "weight": 2,
+								"tag": "column", "width": "weighted", "weight": 1,
 								"vertical_align": "top",
 								"elements": []map[string]any{{
 									"tag":  "div",
@@ -761,7 +761,7 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 								}},
 							},
 							{
-								"tag": "column", "width": "weighted", "weight": 5,
+								"tag": "column", "width": "weighted", "weight": 4,
 								"vertical_align": "top",
 								"elements": []map[string]any{{
 									"tag":  "div",
@@ -778,7 +778,7 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				// the compact single line instead.
 				line := prefix.String()
 				if text != "" {
-					line += "  " + core.CardPlainText(text)
+					line += "　" + core.CardPlainText(text)
 				}
 				panelElements = append(panelElements, map[string]any{
 					"tag":  "div",
