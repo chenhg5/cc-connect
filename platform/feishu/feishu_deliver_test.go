@@ -246,7 +246,7 @@ func TestKnowledgeConfirmCardTokenRe(t *testing.T) {
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			m := knowledgeConfirmCardTokenRe.FindStringSubmatch(c.body)
+			m := knowledgeCardTokenRe.FindStringSubmatch(c.body)
 			if c.want == "" {
 				if m != nil {
 					t.Fatalf("expected no match, got %q", m[1])

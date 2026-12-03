@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"sort"
@@ -750,6 +751,61 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 				Data: renderCardMap(cb.Build(), sessionKey),
 			},
 		}, nil
+	}
+
+	// kb-dismiss: — acknowledge a "未自动写入" card without dispatching
+	// anything to the agent session.
+	if actionVal == "kb-dismiss" {
+		slog.Info(p.tag()+": knowledge card dismissed", "user", userID, "chat", chatID, "message_id", messageID)
+		return &callback.CardActionTriggerResponse{
+			Card: &callback.Card{
+				Type: "raw",
+				Data: renderCardMap(core.NewCard().Title("📚 知识库未自动写入", "grey").
+					Markdown("已忽略，本次结论未写入知识库。").Build(), sessionKey),
+			},
+		}, nil
+	}
+
+	// kb-revert: — revert an auto-written knowledge-base entry in place.
+	// Executed directly (deterministic script, no agent round-trip): the script
+	// deletes only the lines added by this write, so concurrent edits survive.
+	// Same time budget as nav/act: past cardNavTimeout the callback returns a
+	// toast and the finished card is refreshed asynchronously.
+	if strings.HasPrefix(actionVal, "kb-revert:") {
+		if messageID != "" {
+			p.trackCardActionMsg(sessionKey, messageID)
+		}
+		done := make(chan *core.Card, 1)
+		go func() {
+			done <- p.revertKnowledgeWrite(strings.TrimPrefix(actionVal, "kb-revert:"), userID, chatID, messageID)
+		}()
+		select {
+		case card := <-done:
+			return &callback.CardActionTriggerResponse{
+				Card: &callback.Card{
+					Type: "raw",
+					Data: renderCardMap(card, sessionKey),
+				},
+			}, nil
+		case <-time.After(cardNavTimeout):
+			go func() {
+				card := <-done
+				if card == nil {
+					return
+				}
+				if refresher, ok := p.self.(core.CardRefresher); ok {
+					if err := refresher.RefreshCard(context.Background(), sessionKey, card); err != nil {
+						slog.Warn(p.tag()+": async knowledge revert card refresh failed", "err", err)
+					}
+				}
+			}()
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{
+					Type:    "info",
+					Content: "⏳ 撤销执行中... / Reverting...",
+				},
+			}, nil
+		}
 	}
 
 	// cmd: — async command dispatch
@@ -2575,9 +2631,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	return nil
 }
 
-// knowledgeConfirmCardTokenRe matches the KNOWLEDGE_CACHE_DIR (case-insensitive) printed
-// by jinkela-query's save-alert-conclusion.js, used to offer a one-click
-// "write to knowledge base" button.
+// knowledgeCardTokenRe matches the KNOWLEDGE_CACHE_DIR (case-insensitive) printed
+// by jinkela-query's save-alert-conclusion.js. The path is what maybeSendKnowledgeCard
+// keys on to emit the knowledge-base card (written / not-written / legacy confirm).
 //
 // Capture is an ASCII path allowlist ['"`]?([A-Za-z0-9/._:@%+=~-]+)['"`]? (NOT
 // greedy \S+). This is the fix for the "card never pops" bug: the agent echoed
@@ -2588,7 +2644,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 // (b) stops at any non-ASCII char (Chinese/emoji/full-width punctuation) since the
 // cache dir is always an ASCII temp path, and (c) tolerates optional wrapping
 // quote/backtick. The capture group therefore holds only the real path.
-var knowledgeConfirmCardTokenRe = regexp.MustCompile("(?i)KNOWLEDGE_CACHE_DIR[=:]\\s*['\"`]?([A-Za-z0-9/._:@%+=~-]+)['\"`]?")
+var knowledgeCardTokenRe = regexp.MustCompile("(?i)KNOWLEDGE_CACHE_DIR[=:]\\s*['\"`]?([A-Za-z0-9/._:@%+=~-]+)['\"`]?")
 
 // deliverFilePrefixes 是脚本可打印的投递行前缀（按文档顺序最靠前优先命中）。
 // 末尾等号后是临时文件路径。root-cause / alert-summary 各自类型化前缀便于区分；
@@ -2669,11 +2725,14 @@ func stripInternalTags(s string) string {
 	return s
 }
 
-// maybeSendKnowledgeConfirmCard emits an interactive confirmation card with a
-// "写入知识库" button when the outgoing message carries a KNOWLEDGE_CACHE_DIR
-// token. Clicking the button dispatches the token back to the session via the
-// existing `cmd:` card-action branch, so jinkela-query's write flow
-// (knowledge-write-intent.js --cache-dir) runs without re-investigating.
+// maybeSendKnowledgeCard emits the knowledge-base card when the outgoing
+// message carries a KNOWLEDGE_CACHE_DIR token. The shape comes from
+// buildKnowledgeCard, keyed on the write state recorded in <dir>/c.json:
+//
+//	written           → "已写入" + 「撤销写入」 (kb-revert:, executed directly)
+//	skipped/failed    → "未自动写入" + 换标题追加 / 重试写入 / 忽略
+//	no kbWrite        → legacy "写入确认" + 写入知识库 / 不用了 (cmd:, re-injected)
+//
 // The session_key is auto-injected into the button value by renderCardMap,
 // ensuring correct routing in thread-isolated chats.
 //
@@ -2683,13 +2742,12 @@ func stripInternalTags(s string) string {
 // longer called from Reply/Send directly, so the card fires once per reply
 // regardless of delivery path.
 //
-// To avoid the card re-popping after the user clicks "写入知识库" and the
-// agent's write follow-up echoes the same KNOWLEDGE_CACHE_DIR path, a marker
-// file (.knowledge_card) is written into the directory at send time; as long
-// as that marker exists, the card is suppressed on the next reply echoing the
-// same path.
-func (p *Platform) maybeSendKnowledgeConfirmCard(ctx context.Context, rc replyContext, content string) {
-	m := knowledgeConfirmCardTokenRe.FindStringSubmatch(content)
+// To keep the card from re-popping when a later reply echoes the same
+// KNOWLEDGE_CACHE_DIR path (e.g. the agent's follow-up after a button click), a
+// marker file (.knowledge_card) is written into the directory at send time; as
+// long as that marker exists, the card is suppressed.
+func (p *Platform) maybeSendKnowledgeCard(ctx context.Context, rc replyContext, content string) {
+	m := knowledgeCardTokenRe.FindStringSubmatch(content)
 	if m == nil {
 		return
 	}
@@ -2699,13 +2757,13 @@ func (p *Platform) maybeSendKnowledgeConfirmCard(ctx context.Context, rc replyCo
 	if cacheDir == "" {
 		return
 	}
-	// Only offer the button when the path is absolute and the staging
-	// directory still exists. The dir is created by save-alert-conclusion.js and
-	// deleted by knowledge-write-intent.js the moment the conclusion is written
-	// (rm -rf <cacheDir>). If it is already gone, the token is stale (write done
-	// / cleaned) — skip instead of offering a button that would fail on click.
-	// Checking the directory first (before the marker below) also avoids
-	// stat-ing a marker file inside a directory that may no longer exist.
+	// Only emit the card when the path is absolute and the staging directory
+	// still exists. The dir is created by save-alert-conclusion.js and kept for
+	// 24h (so the write can be reverted), then cleaned up. If it is already gone
+	// the token is stale (cleaned) — skip instead of offering buttons that
+	// would fail on click. Checking the directory first (before the marker
+	// below) also avoids stat-ing a marker file inside a directory that may no
+	// longer exist.
 	if !filepath.IsAbs(cacheDir) {
 		slog.Debug(p.tag()+": skip knowledge confirm card, cache dir not absolute", "dir", cacheDir)
 		return
@@ -2714,21 +2772,19 @@ func (p *Platform) maybeSendKnowledgeConfirmCard(ctx context.Context, rc replyCo
 		slog.Debug(p.tag()+": skip knowledge confirm card, cache dir missing (already written or cleaned)", "dir", cacheDir)
 		return
 	}
-	// Skip if a confirm card for this path was already emitted (tracked by the
-	// marker file inside the directory), so the card does not re-pop when the
-	// agent re-quotes the same KNOWLEDGE_CACHE_DIR before the write happens.
+	// Skip if a card for this path was already emitted (tracked by the marker
+	// file inside the directory), so the card does not re-pop when the agent
+	// re-quotes the same KNOWLEDGE_CACHE_DIR in a follow-up reply.
 	if p.knowledgeCardMarkerExists(cacheDir) {
 		slog.Debug(p.tag()+": skip knowledge confirm card, marker already present", "dir", cacheDir)
 		return
 	}
-	card := core.NewCard().
-		Title("📚 知识库写入确认", "blue").
-		Markdown("结论已暂存，点【写入知识库】直接落库").
-		Buttons(
-			core.PrimaryBtn("写入知识库", "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),
-			core.DefaultBtn("不用了", "cmd:不用了"),
-		).
-		Build()
+	// Card shapes, decided by the auto-write state recorded in c.json:
+	//   kbWrite.status == "written"        → 已写入通知 + 「撤销写入」
+	//   kbWrite.reason == "title-exists"   → 未自动写入（已有同名章节）+「换标题追加」「忽略」
+	//   other skipped/failed                → 未自动写入（失败原因）+「重试写入」「忽略」
+	//   no kbWrite (legacy record)         → 原「写入知识库 / 不用了」确认卡
+	card := buildKnowledgeCard(cacheDir)
 	cardJSON := renderCard(card, rc.sessionKey)
 	p.writeKnowledgeCardMarker(cacheDir)
 	var err error
@@ -2743,15 +2799,15 @@ func (p *Platform) maybeSendKnowledgeConfirmCard(ctx context.Context, rc replyCo
 }
 
 // knowledgeCardMarkerFile is the marker written into a KNOWLEDGE_CACHE_DIR
-// directory when a "写入知识库" confirm card is emitted. Its mere existence
-// (not its content) suppresses the card on subsequent replies that echo the
-// same path (e.g. the agent's write follow-up).
+// directory when a knowledge-base card is emitted. Its mere existence (not its
+// content) suppresses the card on subsequent replies that echo the same path
+// (e.g. the agent's follow-up after a button click).
 const knowledgeCardMarkerFile = ".knowledge_card"
 
-// knowledgeCardMarkerExists reports whether a confirm card has already been
-// emitted for cacheDir, by checking for the marker file in the directory. As
-// long as the marker exists, the card is suppressed on the next reply that
-// echoes the same path.
+// knowledgeCardMarkerExists reports whether a card has already been emitted
+// for cacheDir, by checking for the marker file in the directory. As long as
+// the marker exists, the card is suppressed on the next reply that echoes the
+// same path.
 //
 // Every abnormal case is treated as "no marker" (the card may be shown), which
 // is the safe failure mode: a missed suppression only re-pops a card, whereas
@@ -2786,6 +2842,215 @@ func (p *Platform) writeKnowledgeCardMarker(cacheDir string) {
 	}
 }
 
+// knowledgeWriteState mirrors the fields of <cacheDir>/c.json that decide the
+// knowledge card shape and label the target knowledge-base file.
+type knowledgeWriteState struct {
+	KnowledgeFile string `json:"knowledgeFile"`
+	Title         string `json:"title"`
+	KbWrite       *struct {
+		Status     string `json:"status"`
+		Reason     string `json:"reason"`
+		TargetPath string `json:"targetPath"`
+		Title      string `json:"title"`
+	} `json:"kbWrite"`
+}
+
+// buildKnowledgeCard picks the card shape from <cacheDir>/c.json (see the
+// table at the call site in maybeSendKnowledgeCard).
+func buildKnowledgeCard(cacheDir string) *core.Card {
+	st := readKnowledgeWriteState(cacheDir)
+	if st == nil || st.KbWrite == nil {
+		return core.NewCard().
+			Title("📚 知识库写入确认", "blue").
+			Markdown("结论已暂存，点【写入知识库】直接落库").
+			Buttons(
+				core.PrimaryBtn("写入知识库", "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),
+				core.DefaultBtn("不用了", "cmd:不用了"),
+			).
+			Build()
+	}
+	kbFile := filepath.Base(st.KbWrite.TargetPath)
+	if kbFile == "." || kbFile == "" {
+		kbFile = filepath.Base(st.KnowledgeFile)
+	}
+	title := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(st.KbWrite.Title), "#"))
+	if title == "" {
+		title = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(st.Title), "#"))
+	}
+
+	switch {
+	case st.KbWrite.Status == "written":
+		body := "已自动写入 `" + kbFile + "`"
+		if title != "" {
+			body += " › " + title
+		}
+		body += "\n\n24 小时内可撤销；撤销只回退本次写入的内容。"
+		return core.NewCard().
+			Title("📚 知识库已写入", "green").
+			Markdown(body).
+			Buttons(core.DefaultBtn("撤销写入", "kb-revert:"+cacheDir)).
+			Build()
+	case st.KbWrite.Reason == "title-exists":
+		return core.NewCard().
+			Title("📚 知识库未自动写入", "blue").
+			Markdown("`"+kbFile+"` 已有同名章节「"+title+"」，未重复写入。\n\n如需保留本次结论，点【换标题追加】。").
+			Buttons(
+				core.PrimaryBtn("换标题追加", "cmd:标题已存在，请换一个不重复的小节标题后，把本次结论写入知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),
+				core.DefaultBtn("忽略", "kb-dismiss"),
+			).
+			Build()
+	default:
+		reason := strings.Join(strings.Fields(st.KbWrite.Reason), " ")
+		if reason == "" {
+			reason = "原因未记录"
+		}
+		return core.NewCard().
+			Title("📚 知识库未自动写入", "red").
+			Markdown("`"+kbFile+"` 自动写入失败："+truncateRunes(reason, 120)+"\n\n点【重试写入】再试一次。").
+			Buttons(
+				core.PrimaryBtn("重试写入", "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),
+				core.DefaultBtn("忽略", "kb-dismiss"),
+			).
+			Build()
+	}
+}
+
+// truncateRunes cuts s to at most n characters without splitting a
+// multi-byte character.
+func truncateRunes(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
+}
+
+// readKnowledgeWriteState loads <cacheDir>/c.json. Any failure (missing file,
+// malformed JSON) yields nil so the caller falls back to the legacy
+// confirmation card instead of blocking the notification.
+func readKnowledgeWriteState(cacheDir string) *knowledgeWriteState {
+	data, err := os.ReadFile(filepath.Join(cacheDir, "c.json"))
+	if err != nil {
+		return nil
+	}
+	var st knowledgeWriteState
+	if err := json.Unmarshal(data, &st); err != nil {
+		slog.Debug("read knowledge write state: invalid json", "dir", cacheDir, "err", err)
+		return nil
+	}
+	return &st
+}
+
+// knowledgeWriteScript resolves knowledge-write-intent.js. An explicit override
+// wins (useful when AgentSync lives outside $HOME); otherwise the standard
+// AgentSync layout under the user's home directory is used.
+func knowledgeWriteScript() string {
+	if v := os.Getenv("CC_KNOWLEDGE_WRITE_SCRIPT"); v != "" {
+		return v
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(home, "Documents", "ObsidianNotes", "AgentSync", "scripts", "knowledge-write-intent.js")
+}
+
+// revertKnowledgeWrite runs the deterministic revert path
+// (knowledge-write-intent.js --revert) and returns a card describing the
+// outcome, rendered in place of the original "已写入" card. operator/chat/msg
+// identify who clicked, for the audit log.
+func (p *Platform) revertKnowledgeWrite(rawDir, operator, chat, msg string) *core.Card {
+	cacheDir := strings.Trim(strings.TrimSpace(rawDir), "\"`'")
+	audit := []any{"user", operator, "chat", chat, "message_id", msg, "dir", cacheDir}
+	clean := filepath.Clean(cacheDir)
+	if !filepath.IsAbs(cacheDir) || !underTmpRoots(clean) ||
+		!strings.HasPrefix(filepath.Base(clean), "knowledge-write-") {
+		slog.Warn(p.tag()+": reject knowledge revert, invalid cache dir", audit...)
+		return core.NewCard().Title("⚠️ 撤销失败", "red").
+			Markdown("暂存目录不合法，已忽略该操作。").
+			Build()
+	}
+	script := knowledgeWriteScript()
+	if _, err := os.Stat(script); err != nil {
+		slog.Warn(p.tag()+": knowledge revert script missing", append(audit, "path", script, "err", err)...)
+		return core.NewCard().Title("⚠️ 撤销失败", "red").
+			Markdown("未找到撤销脚本，请人工检查 AgentSync 目录。").
+			Build()
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "node", script, "--revert", "--cache-dir="+cacheDir).CombinedOutput()
+	text := string(out)
+	slog.Info(p.tag()+": knowledge revert executed", append(audit, "err", err, "output", strings.TrimSpace(text))...)
+
+	// The script prints KB_FILE= / KB_TITLE= on done and conflict; nothing and
+	// expired (directory already cleaned) carry neither.
+	kbFile, kbTitle := "", ""
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case strings.HasPrefix(line, "KB_FILE="):
+			kbFile = filepath.Base(strings.TrimSpace(strings.TrimPrefix(line, "KB_FILE=")))
+		case strings.HasPrefix(line, "KB_TITLE="):
+			kbTitle = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(strings.TrimPrefix(line, "KB_TITLE=")), "#"))
+		}
+	}
+
+	switch {
+	case strings.Contains(text, "KB_REVERT=done"):
+		body := "本次自动写入的内容已移除"
+		if kbFile != "" {
+			body = "已从 `" + kbFile + "` 移除本次自动写入的内容"
+		}
+		if kbTitle != "" {
+			body += "：" + kbTitle
+		}
+		return core.NewCard().Title("✅ 已撤销知识库写入", "green").Markdown(body).Build()
+	case strings.Contains(text, "KB_REVERT=conflict"):
+		body := "该小节在写入后被改动过，无法安全撤销，请手动删除"
+		if kbFile != "" {
+			body = "`" + kbFile + "` 中的小节在写入后被改动过，无法安全撤销，请手动删除"
+		}
+		if kbTitle != "" {
+			body += "「" + kbTitle + "」"
+		}
+		return core.NewCard().Title("⚠️ 撤销未完成", "red").Markdown(body + "。").Build()
+	case strings.Contains(text, "KB_REVERT=expired"):
+		return core.NewCard().Title("⚠️ 撤销窗口已过", "red").
+			Markdown("已超过 24 小时，撤销记录已被清理，知识库未被改动。该条内容如仍在，请手动删除。").
+			Build()
+	case strings.Contains(text, "KB_REVERT=nothing"):
+		return core.NewCard().Title("ℹ️ 无需撤销", "grey").
+			Markdown("这条记录没有待撤销的写入（此前已撤销过），知识库未被改动。").
+			Build()
+	default:
+		msg := strings.TrimSpace(text)
+		if msg == "" && err != nil {
+			msg = err.Error()
+		}
+		return core.NewCard().Title("⚠️ 撤销失败", "red").Markdown(truncateRunes(msg, 300)).Build()
+	}
+}
+
+// tmpAllowedRoots lists the directories that temp-file tokens may point into:
+// the platform temp dir and the fixed /tmp root. Shared by CC_DELIVER_FILE_*
+// delivery and the kb-revert cache dir so both follow one allow list. It is a
+// function so the platform temp dir is resolved at call time.
+func tmpAllowedRoots() []string {
+	return []string{filepath.Clean(os.TempDir()), "/tmp"}
+}
+
+// underTmpRoots reports whether clean (an absolute, already cleaned path) is
+// one of tmpAllowedRoots or lies beneath one of them.
+func underTmpRoots(clean string) bool {
+	for _, root := range tmpAllowedRoots() {
+		if clean == root || strings.HasPrefix(clean, root+string(os.PathSeparator)) {
+			return true
+		}
+	}
+	return false
+}
+
 // deliverableFileContents scans the outgoing reply for CC_DELIVER_FILE_<type>=
 // lines via full-text literal prefix matching (no regex), reads each referenced
 // temp file, and returns their contents for delivery. Paths are extracted in
@@ -2799,10 +3064,6 @@ func (p *Platform) writeKnowledgeCardMarker(cacheDir string) {
 // tokens.
 func (p *Platform) deliverableFileContents(content string) []string {
 	var out []string
-	// Allowed roots: the platform temp dir (e.g. /var/folders/.../T) and the
-	// fixed /tmp used by the deliverable scripts, so CC_DELIVER_FILE stays
-	// consistent with the knowledge-base write staging under /tmp.
-	allowedRoots := []string{filepath.Clean(os.TempDir()), "/tmp"}
 
 	lower := strings.ToLower(content)
 	off := 0
@@ -2841,13 +3102,8 @@ func (p *Platform) deliverableFileContents(content string) []string {
 			continue
 		}
 		clean := filepath.Clean(raw)
-		underAllowed := false
-		for _, root := range allowedRoots {
-			if clean == root || strings.HasPrefix(clean, root+string(os.PathSeparator)) {
-				underAllowed = true
-				break
-			}
-		}
+		// Same allow list as the kb-revert cache dir (see underTmpRoots).
+		underAllowed := underTmpRoots(clean)
 		if !underAllowed {
 			slog.Warn(p.tag()+": CC_DELIVER_FILE skipped, outside allowed temp dirs", "path", raw)
 			continue
@@ -2902,7 +3158,7 @@ func (p *Platform) AfterReply(ctx context.Context, replyCtx any, content string)
 	// BEFORE the knowledge-base confirm card (SOP step 12), so the chat order
 	// matches the investigation SOP: analysis first, then the write-to-KB card.
 	p.maybeDeliverFileTokens(ctx, rc, content)
-	p.maybeSendKnowledgeConfirmCard(ctx, rc, content)
+	p.maybeSendKnowledgeCard(ctx, rc, content)
 }
 
 // Compile-time check that *Platform satisfies the optional core.PostReplyHook
