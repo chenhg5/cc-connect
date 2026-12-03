@@ -14,9 +14,17 @@ type taskCardStubPlatform struct {
 	mu          sync.Mutex
 	sends       []*Card
 	updates     []*Card
+	deleted     []any
 	failSend    bool
 	failUpdates int // number of upcoming UpdateTaskCard calls to fail
 	updateCalls int
+}
+
+func (p *taskCardStubPlatform) DeletePreviewMessage(_ context.Context, handle any) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.deleted = append(p.deleted, handle)
+	return nil
 }
 
 func (p *taskCardStubPlatform) SendTaskCard(_ context.Context, _ any, card *Card) (any, error) {
@@ -1058,6 +1066,19 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 		t.Fatalf("panel rows = %+v, want step then narrative", panel.Rows)
 	}
 
+	// A steered user message becomes a literal row in the same panel and the
+	// running body shows it as the latest step (inline code, not markdown).
+	tc.SetStep("再查一下投递回调")
+	tc.AppendUserInsert("再查一下投递回调")
+	tc.render(true)
+	steered := p.last()
+	if body := cardBody(t, steered); !strings.Contains(body, "`再查一下投递回调`") {
+		t.Fatalf("steered body = %q, want the insert as inline code", body)
+	}
+	if panel := cardPanel(steered); panel == nil || len(panel.Rows) != 3 || panel.Rows[2].Name != "👤" {
+		t.Fatalf("steered panel = %+v, want a user-insert row", panel)
+	}
+
 	// Finished: same card, conclusion bold in the body, panel collapsed.
 	tc.FinalizeProcess("先查日志确认导出任务。", true)
 	tc.SetScene("问答")
@@ -1111,5 +1132,96 @@ func TestLastVisibleParagraphSkipsMarkerTablesAndCode(t *testing.T) {
 	})
 	if got != "第一段" {
 		t.Fatalf("got %q, want the last readable paragraph", got)
+	}
+}
+
+func TestRotateTaskCardIfFinishedAppliesUnified(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e.display.CardMode = "unified"
+	state := &interactiveState{}
+
+	tc := e.rotateTaskCardIfFinished(state, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("rotateTaskCardIfFinished() = nil")
+	}
+	if !tc.unified {
+		t.Fatal("rotated card must inherit unified layout")
+	}
+	if tc.startDelay != 0 {
+		t.Fatalf("startDelay = %v, want 0 in unified mode", tc.startDelay)
+	}
+}
+
+func TestRearmStartClearsPerTurnState(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.AbortStart()
+	tc.SetStep("Bash · grep")
+	tc.AppendStep("Bash", "grep")
+	tc.AppendUserInsert("再查一下")
+	tc.SetKnowledgeAction("撤销", "kb-revert:keep:/tmp/x")
+	tc.SetBody("上一轮的正文")
+
+	tc.RearmStart()
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if tc.step != "" || tc.progressText != "" || tc.body != "" || tc.kbActionValue != "" {
+		t.Fatalf("per-turn state leaked: step=%q progress=%q body=%q action=%q", tc.step, tc.progressText, tc.body, tc.kbActionValue)
+	}
+	if len(tc.process) != 0 || tc.stepCount != 0 {
+		t.Fatalf("process leaked: rows=%d steps=%d", len(tc.process), tc.stepCount)
+	}
+}
+
+func TestShouldPreStartLoadingSuppressedByUnifiedMode(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	e.display.CardMode = "unified"
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	state := &interactiveState{platform: p, replyCtx: "ctx"}
+	if e.shouldPreStartLoading(state, p) {
+		t.Fatal("unified mode must never start a separate loading preview")
+	}
+}
+
+func TestStripProcessTokensRemovesTokensMarkersAndThinking(t *testing.T) {
+	in := "过程\n<--- 结论 --->\n答案\nKNOWLEDGE_CACHE_DIR=/tmp/x\nCC_DELIVER_FILE_ROOT_CAUSE=/tmp/r\nCC_DELIVER_FILE=/tmp/o\n<think>secret</think>\n可见"
+	got := stripProcessTokens(in)
+	for _, bad := range []string{"KNOWLEDGE_CACHE_DIR", "CC_DELIVER_FILE", "<---", "secret"} {
+		if strings.Contains(got, bad) {
+			t.Fatalf("stripProcessTokens() = %q, still contains %q", got, bad)
+		}
+	}
+	if !strings.Contains(got, "可见") {
+		t.Fatalf("stripProcessTokens() = %q, lost the visible text", got)
+	}
+}
+
+func TestTurnCardDiscardDeletesPostedCard(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.render(true)
+	tc.Discard()
+	p.mu.Lock()
+	deleted := len(p.deleted)
+	p.mu.Unlock()
+	if deleted != 1 {
+		t.Fatalf("deleted = %d, want the task card removed", deleted)
+	}
+	tc.Finish(taskCardDone, "")
+	p.mu.Lock()
+	updates := p.updateCalls
+	p.mu.Unlock()
+	if updates != 0 {
+		t.Fatalf("terminal update calls = %d, want none after Discard", updates)
 	}
 }

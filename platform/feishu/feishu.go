@@ -4957,13 +4957,19 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 		return core.ErrNotSupported
 	}
 
-	h, ok := previewHandle.(*feishuPreviewHandle)
-	if !ok {
+	var messageID string
+	switch h := previewHandle.(type) {
+	case *feishuPreviewHandle:
+		messageID = h.messageID
+	case *feishuTaskCardHandle:
+		// Unified NO_REPLY turns delete their task card so no trace remains.
+		messageID = h.messageID
+	default:
 		return fmt.Errorf("%s: invalid preview handle type %T", p.tag(), previewHandle)
 	}
 
 	req := larkim.NewDeleteMessageReqBuilder().
-		MessageId(h.messageID).
+		MessageId(messageID).
 		Build()
 	return p.withTransientRetry(ctx, "delete preview message", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "delete preview message", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {

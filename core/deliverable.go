@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"os"
+	"path/filepath"
 	"strings"
 )
 
@@ -29,10 +30,31 @@ func ExtractSummary(content string) (stripped, summary string) {
 	return strings.TrimSpace(strings.Join(kept, "\n")), summary
 }
 
+// underTempRoots reports whether p is an absolute path inside a temp root.
+// Deliverable paths come from the agent reply, so they must never be able to
+// read arbitrary files (e.g. ~/.ssh/id_rsa) into a group-visible card.
+func underTempRoots(p string) bool {
+	if !filepath.IsAbs(p) {
+		return false
+	}
+	p = filepath.Clean(p)
+	for _, root := range []string{os.TempDir(), "/tmp", "/private/tmp"} {
+		root = filepath.Clean(root)
+		if p == root || strings.HasPrefix(p, root+string(filepath.Separator)) {
+			return true
+		}
+	}
+	return false
+}
+
 func readDeliverable(line, prefix string) (string, bool) {
 	path := strings.TrimSpace(strings.TrimPrefix(line, prefix))
 	path = strings.Trim(path, "\"'\x60")
 	if path == "" {
+		return "", false
+	}
+	path = filepath.Clean(path)
+	if !underTempRoots(path) {
 		return "", false
 	}
 	b, err := os.ReadFile(path)
@@ -55,7 +77,12 @@ func ExtractKnowledgeDir(content string) (stripped, dir string) {
 			d := strings.TrimSpace(strings.TrimPrefix(t, "KNOWLEDGE_CACHE_DIR="))
 			d = strings.Trim(d, "\"'\x60")
 			if d != "" {
-				dir = d
+				// The path comes from the reply: only accept the staging
+				// directories the scripts create under a temp root.
+				d = filepath.Clean(d)
+				if underTempRoots(d) && strings.HasPrefix(filepath.Base(d), "knowledge-write-") {
+					dir = d
+				}
 				continue
 			}
 		}
@@ -67,6 +94,9 @@ func ExtractKnowledgeDir(content string) (stripped, dir string) {
 // KnowledgeWriteStatus reports <dir>/c.json kbWrite.status ("written",
 // "skipped", ...). Empty means the record is missing or unreadable.
 func KnowledgeWriteStatus(dir string) string {
+	if !underTempRoots(dir) || !strings.HasPrefix(filepath.Base(dir), "knowledge-write-") {
+		return ""
+	}
 	b, err := os.ReadFile(dir + "/c.json")
 	if err != nil {
 		return ""

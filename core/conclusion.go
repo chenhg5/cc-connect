@@ -105,18 +105,43 @@ func BoldFirstLine(s string) string {
 		if t == "" {
 			continue
 		}
+		if strings.TrimLeft(line, " \t") != line {
+			return s // leading indentation (code/quote): leave it alone
+		}
 		switch {
 		case strings.HasPrefix(t, "**"),
 			strings.HasPrefix(t, "#"),
 			strings.HasPrefix(t, "|"),
 			strings.HasPrefix(t, "- "),
 			strings.HasPrefix(t, "* "),
+			strings.HasPrefix(t, "+ "),
 			strings.HasPrefix(t, ">"),
-			strings.HasPrefix(t, "```"):
+			strings.HasPrefix(t, "```"),
+			strings.HasPrefix(t, "---"):
 			return s
 		}
-		lines[i] = "**" + t + "**"
+		if isOrderedListLine(t) || strings.Contains(t, "**") {
+			return s
+		}
+		trimmed := strings.TrimRight(line, " \t")
+		suffix := line[len(trimmed):]
+		lines[i] = "**" + strings.TrimSpace(trimmed) + "**" + suffix
 		return strings.Join(lines, "\n")
 	}
 	return s
+}
+
+// isOrderedListLine reports whether the line starts with "1. " / "1) " / "1、".
+func isOrderedListLine(t string) bool {
+	i := 0
+	for i < len(t) && t[i] >= '0' && t[i] <= '9' {
+		i++
+	}
+	if i == 0 || i >= len(t) {
+		return false
+	}
+	rest := t[i:]
+	return strings.HasPrefix(rest, ". ") || strings.HasPrefix(rest, ".\t") ||
+		strings.HasPrefix(rest, ") ") || strings.HasPrefix(rest, ")\t") ||
+		strings.HasPrefix(rest, "、 ") || strings.HasPrefix(rest, "、\t")
 }

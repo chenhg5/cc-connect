@@ -77,3 +77,21 @@ func TestBoldFirstLine(t *testing.T) {
 		})
 	}
 }
+
+func TestBoldFirstLineSkipsOrderedListsAndIndentedBlocks(t *testing.T) {
+	cases := []string{
+		"1. 第一项\n2. 第二项",
+		"    indented code",
+		"+ plus item",
+		"---",
+		"结论：**X** 已确认",
+	}
+	for _, in := range cases {
+		if got := BoldFirstLine(in); got != in {
+			t.Fatalf("BoldFirstLine(%q) = %q, want unchanged", in, got)
+		}
+	}
+	if got := BoldFirstLine("结论：答案  \n依据"); got != "**结论：答案**  \n依据" {
+		t.Fatalf("hard break = %q", got)
+	}
+}

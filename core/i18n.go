@@ -151,6 +151,13 @@ const (
 	MsgTaskCardStopBtn             MsgKey = "task_card_stop_btn"
 	MsgTaskCardWaitingConfirm      MsgKey = "task_card_waiting_confirm"
 	MsgTaskCardDegraded            MsgKey = "task_card_degraded"
+	MsgTaskCardSceneQA             MsgKey = "task_card_scene_qa"
+	MsgTaskCardSceneAlert          MsgKey = "task_card_scene_alert"
+	MsgTaskCardDoneScene           MsgKey = "task_card_done_scene"
+	MsgTaskCardProcessPanel        MsgKey = "task_card_process_panel"
+	MsgTaskCardQueueOverflow       MsgKey = "task_card_queue_overflow"
+	MsgKnowledgeRevertBtn          MsgKey = "knowledge_revert_btn"
+	MsgKnowledgeRetryBtn           MsgKey = "knowledge_retry_btn"
 	MsgSteerAck                    MsgKey = "steer_ack"
 	MsgAckProcessing               MsgKey = "ack_processing"
 	MsgNoExecution                 MsgKey = "no_execution"
@@ -721,6 +728,34 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardDegraded: {
 		LangEnglish: "⚠️ Progress-card updates keep failing (possibly throttled). The task is still running; the final result will be sent as a normal message.",
 		LangChinese: "⚠️ 进度卡片连续更新失败（可能被限流），任务仍在继续；最终结果会以普通消息发送。",
+	},
+	MsgTaskCardSceneQA: {
+		LangEnglish: "Q&A",
+		LangChinese: "问答",
+	},
+	MsgTaskCardSceneAlert: {
+		LangEnglish: "Alert",
+		LangChinese: "告警",
+	},
+	MsgTaskCardDoneScene: {
+		LangEnglish: "✅ %s · Done (%s)",
+		LangChinese: "✅ %s · 已完成（用时 %s）",
+	},
+	MsgTaskCardProcessPanel: {
+		LangEnglish: "Process · %d steps",
+		LangChinese: "排查过程 · %d 步",
+	},
+	MsgTaskCardQueueOverflow: {
+		LangEnglish: "↳ %d more not shown",
+		LangChinese: "↳ 还有 %d 条未显示",
+	},
+	MsgKnowledgeRevertBtn: {
+		LangEnglish: "📚 Undo knowledge write",
+		LangChinese: "📚 撤销知识库写入",
+	},
+	MsgKnowledgeRetryBtn: {
+		LangEnglish: "📚 Retry knowledge write",
+		LangChinese: "📚 重试知识库写入",
 	},
 	MsgNoExecution: {
 		LangEnglish: "No execution in progress.",

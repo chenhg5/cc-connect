@@ -94,7 +94,9 @@ type turnCard struct {
 	unified          bool
 	body             string
 	process          []CardCollapsibleRow // unified: chronological process (tool steps + narrative)
+	narrativeSeen    map[string]struct{}  // unified: folded narrative paragraphs (survives trimming)
 	progressText     string               // unified running body: latest step or streamed narrative
+	progressIsStep   bool                 // unified: progressText came from a tool step (render literally)
 	stepCount        int                  // unified: tool steps seen (panel title)
 	scene            string
 	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
@@ -235,6 +237,21 @@ func (tc *turnCard) RearmStart() {
 	tc.startScheduled = false
 	tc.startGen++
 	tc.startDelay = tc.e.cardStartDelay
+	// A queued turn reuses the unified card: clear the previous turn's body,
+	// process panel and knowledge action so they cannot leak into the new turn.
+	// Legacy/rich cards keep their previous behavior untouched.
+	if tc.unified {
+		tc.step = ""
+		tc.progressText = ""
+		tc.progressIsStep = false
+		tc.process = nil
+		tc.narrativeSeen = nil
+		tc.stepCount = 0
+		tc.body = ""
+		tc.scene = ""
+		tc.kbActionLabel = ""
+		tc.kbActionValue = ""
+	}
 	tc.mu.Unlock()
 	tc.Start()
 }
@@ -333,6 +350,7 @@ func (tc *turnCard) SetStep(step string) {
 	tc.step = truncateIf(strings.TrimSpace(step), taskCardMaxStepLen)
 	if tc.unified {
 		tc.progressText = tc.step
+		tc.progressIsStep = true
 	}
 	tc.mu.Unlock()
 	tc.render(false)
@@ -415,6 +433,27 @@ func (tc *turnCard) AppendTimeline(line string) {
 	tc.render(false)
 }
 
+// AppendUserInsert appends a steered user message to the process panel. The
+// label sits in the name column so the renderer keeps the text literal, and
+// repeated inserts are all kept (each one is a distinct user message).
+func (tc *turnCard) AppendUserInsert(text string) {
+	if tc == nil {
+		return
+	}
+	text = truncateIf(strings.TrimSpace(stripProcessTokens(text)), taskCardMaxTimelineLineLen)
+	if text == "" {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished {
+		tc.mu.Unlock()
+		return
+	}
+	tc.process = append(tc.process, CardCollapsibleRow{Name: "👤", Text: text})
+	tc.trimProcessLocked()
+	tc.mu.Unlock()
+}
+
 // AppendStep appends one tool step to the unified process panel. The running
 // body is updated separately via SetStep; this only feeds the foldable panel.
 func (tc *turnCard) AppendStep(name, text string) {
@@ -460,6 +499,7 @@ func (tc *turnCard) ObserveLiveText(full string) {
 	}
 	if last := lastVisibleParagraph(fullParas); last != "" {
 		tc.progressText = truncateIf(last, taskCardMaxProgressTextLen)
+		tc.progressIsStep = false
 	}
 	paras := fullParas
 	if boundary {
@@ -498,11 +538,15 @@ func (tc *turnCard) appendNarrativeLocked(text string) {
 	if text == "" || isConclusionMarkerLine(text) {
 		return
 	}
-	for _, row := range tc.process {
-		if row.Name == "" && row.Text == text {
-			return
-		}
+	// Remember every folded paragraph for the whole turn: trimming the panel
+	// must not make ObserveLiveText re-append old paragraphs at the tail.
+	if tc.narrativeSeen == nil {
+		tc.narrativeSeen = make(map[string]struct{})
 	}
+	if _, ok := tc.narrativeSeen[text]; ok {
+		return
+	}
+	tc.narrativeSeen[text] = struct{}{}
 	tc.process = append(tc.process, CardCollapsibleRow{Text: text})
 }
 
@@ -1103,7 +1147,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 	switch tc.status {
 	case taskCardDone:
 		if tc.scene != "" {
-			header.Title = fmt.Sprintf("✅ %s · 已完成（用时 %s）", tc.scene, formatCardElapsed(elapsed))
+			header.Title = tc.e.i18n.Tf(MsgTaskCardDoneScene, tc.scene, formatCardElapsed(elapsed))
 		} else {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardDone, formatCardElapsed(elapsed))
 		}
@@ -1138,7 +1182,11 @@ func (tc *turnCard) buildCardLocked() *Card {
 		shown := 0
 		for i, item := range tc.queue {
 			if i >= taskCardMaxQueueItems {
-				body += fmt.Sprintf("\n↳ 还有 %d 条未显示", len(tc.queue)-shown)
+				if tc.unified {
+					body += "\n" + tc.e.i18n.Tf(MsgTaskCardQueueOverflow, len(tc.queue)-shown)
+				} else {
+					body += fmt.Sprintf("\n↳ 还有 %d 条未显示", len(tc.queue)-shown)
+				}
 				break
 			}
 			body += fmt.Sprintf("\n↳ %d. %s", i+1, cardInlineCode(truncateIf(item, taskCardMaxQueueItemLen)))
@@ -1160,7 +1208,13 @@ func (tc *turnCard) buildCardLocked() *Card {
 			if s == "" {
 				s = tc.e.i18n.T(MsgTaskCardPreparing)
 			}
-			content = "**" + s + "**"
+			if tc.progressIsStep && tc.progressText != "" {
+				// Tool input can echo user text or contain markdown; keep it
+				// literal (the legacy layout uses the same inline-code form).
+				content = "**" + cardInlineCode(s) + "**"
+			} else {
+				content = "**" + s + "**"
+			}
 		} else if content == "" {
 			content = body
 		}
@@ -1170,7 +1224,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 			// while later events may still mutate tc.process.
 			rows := append([]CardCollapsibleRow(nil), tc.process...)
 			elements = append(elements, CardCollapsible{
-				Title:    fmt.Sprintf("排查过程 · %d 步", tc.processStepCount()),
+				Title:    tc.e.i18n.Tf(MsgTaskCardProcessPanel, tc.processStepCount()),
 				Rows:     rows,
 				Expanded: !tc.finished,
 			})
@@ -1184,7 +1238,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 				Buttons: []CardButton{Btn(tc.kbActionLabel, "default", tc.kbActionValue)},
 			})
 		}
-		return &Card{Header: header, Elements: elements}
+		return &Card{Header: header, Elements: elements, Version: "2.0"}
 	}
 
 	card := &Card{
@@ -1227,14 +1281,29 @@ func backtickRun(s string) int {
 	return maxRun
 }
 
-// stripProcessTokens removes script-produced token lines from user-visible
-// text (knowledge staging and deliverable file tokens).
+var (
+	thinkBlockRe = regexp.MustCompile(`(?is)<think[^>]*>.*?</think[^>]*>`)
+	thinkTagRe   = regexp.MustCompile(`(?is)</?think[^>]*>`)
+	histBlockRe  = regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`)
+	histTagRe    = regexp.MustCompile(`(?is)</?conversation-history-summary[^>]*>`)
+)
+
+// stripProcessTokens removes script-produced token lines, internal markers and
+// reasoning blocks from user-visible text. The card path bypasses the platform
+// stripInternalTags helper, so this is the core-side equivalent.
 func stripProcessTokens(s string) string {
+	s = thinkBlockRe.ReplaceAllString(s, "")
+	s = thinkTagRe.ReplaceAllString(s, "")
+	s = histBlockRe.ReplaceAllString(s, "")
+	s = histTagRe.ReplaceAllString(s, "")
 	lines := strings.Split(s, "\n")
 	kept := lines[:0]
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
-		if strings.HasPrefix(t, "KNOWLEDGE_CACHE_DIR=") || strings.HasPrefix(t, "CC_DELIVER_FILE_") {
+		if strings.HasPrefix(t, "KNOWLEDGE_CACHE_DIR=") ||
+			strings.HasPrefix(t, "CC_DELIVER_FILE_") ||
+			strings.HasPrefix(t, "CC_DELIVER_FILE=") ||
+			strings.Contains(t, "<---") {
 			continue
 		}
 		kept = append(kept, line)
@@ -1418,6 +1487,38 @@ func truncateMiddle(s string, max int) string {
 	return string(runes[:head]) + "…" + string(runes[len(runes)-tail:])
 }
 
+// Discard removes a unified card that must not be shown at all (NO_REPLY).
+// It aborts a pending post and deletes the message when the platform supports
+// deletion; the deferred Finish is a no-op afterwards.
+func (tc *turnCard) Discard() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished {
+		tc.mu.Unlock()
+		return
+	}
+	tc.finished = true
+	tc.startAborted = true
+	tc.startScheduled = false
+	tc.startGen++
+	handle := tc.handle
+	tc.mu.Unlock()
+	tc.once.Do(func() { close(tc.done) })
+	if handle == nil {
+		return
+	}
+	if cleaner, ok := tc.sender.(PreviewCleaner); ok {
+		ctx, cancel := context.WithTimeout(tc.e.ctx, 10*time.Second)
+		defer cancel()
+		if err := cleaner.DeletePreviewMessage(ctx, handle); err != nil {
+			slog.Warn("task card discard failed", "platform", tc.senderName(), "error", err)
+		}
+	}
+}
+
+// Finished reports whether the card already reached a terminal state.
 // Finished reports whether the card already reached a terminal state.
 func (tc *turnCard) Finished() bool {
 	if tc == nil {
@@ -1442,6 +1543,12 @@ func (e *Engine) rotateTaskCardIfFinished(state *interactiveState, p Platform, r
 	tc := newTurnCard(e, p, replyCtx, key)
 	if tc == nil {
 		return nil
+	}
+	if e.display.CardMode == "unified" {
+		tc.SetUnified(true)
+		// The merged card is the reply surface: it must appear immediately and
+		// must not fall back to the legacy layout for a queued turn.
+		tc.startDelay = 0
 	}
 	state.mu.Lock()
 	state.taskCard = tc

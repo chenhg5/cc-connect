@@ -399,3 +399,67 @@ func TestDropOldestProcessRow(t *testing.T) {
 		t.Fatal("dropOldestProcessRow() on a row-less card = true, want false")
 	}
 }
+
+func TestRenderCardTrimsProcessRowsOverBudget(t *testing.T) {
+	long := strings.Repeat("长", 400)
+	rows := make([]core.CardCollapsibleRow, 40)
+	for i := range rows {
+		rows[i] = core.CardCollapsibleRow{Name: "Bash", Text: long}
+	}
+	card := &core.Card{Elements: []core.CardElement{
+		core.CardMarkdown{Content: "答案"},
+		core.CardCollapsible{Title: "排查过程", Rows: rows},
+	}}
+	out := renderCard(card, "")
+	if len(out) > maxTaskCardJSONBytes {
+		t.Fatalf("rendered card = %d bytes, want <= %d", len(out), maxTaskCardJSONBytes)
+	}
+	panel, ok := card.Elements[1].(core.CardCollapsible)
+	if !ok || len(panel.Rows) >= 40 {
+		t.Fatalf("panel rows = %d, want the oldest rows trimmed", len(panel.Rows))
+	}
+	body, ok := card.Elements[0].(core.CardMarkdown)
+	if !ok || body.Content != "答案" {
+		t.Fatalf("body = %+v, want the answer kept intact", card.Elements[0])
+	}
+}
+
+func TestRenderCardMapV2UnifiedStructure(t *testing.T) {
+	card := &core.Card{
+		Version: "2.0",
+		Header:  &core.CardHeader{Title: "✅ 问答 · 已完成（用时 0:45）", Color: "green"},
+		Elements: []core.CardElement{
+			core.CardMarkdown{Content: "结论：**X**\n\n| a | b |\n|---|---|\n| 1 | 2 |"},
+			core.CardCollapsible{
+				Title:    "排查过程 · 1 步",
+				Rows:     []core.CardCollapsibleRow{{Name: "Bash", Text: "grep"}},
+				Expanded: false,
+			},
+			core.CardActions{Buttons: []core.CardButton{core.Btn("📚 撤销知识库写入", "default", "kb-revert:keep:/tmp/x")}},
+		},
+	}
+	got := decodeRenderedCard(t, card)
+	if got["schema"] != "2.0" {
+		t.Fatalf("schema = %#v, want 2.0", got["schema"])
+	}
+	if _, ok := got["elements"]; ok {
+		t.Fatal("2.0 card must not carry top-level elements")
+	}
+	body, ok := got["body"].(map[string]any)
+	if !ok {
+		t.Fatalf("body = %#v, want an object", got["body"])
+	}
+	elems, ok := body["elements"].([]any)
+	if !ok || len(elems) != 3 {
+		t.Fatalf("body elements = %#v, want markdown + panel + button", body["elements"])
+	}
+	if md, ok := elems[0].(map[string]any); !ok || md["tag"] != "markdown" {
+		t.Fatalf("first element = %#v, want markdown", elems[0])
+	}
+	if panel, ok := elems[1].(map[string]any); !ok || panel["tag"] != "collapsible_panel" {
+		t.Fatalf("second element = %#v, want collapsible_panel", elems[1])
+	}
+	if btn, ok := elems[2].(map[string]any); !ok || btn["tag"] != "button" {
+		t.Fatalf("third element = %#v, want button", elems[2])
+	}
+}

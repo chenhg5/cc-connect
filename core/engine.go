@@ -2502,7 +2502,7 @@ func (e *Engine) steerBusySession(p Platform, msg *Message, interactiveKey strin
 	sessions.Save()
 	if tc := stateTaskCard(state); tc != nil {
 		tc.SetStep(truncateStr(msg.Content, taskCardMaxStepLen))
-		tc.AppendTimeline("👤 " + truncateStr(msg.Content, taskCardMaxTimelineLineLen))
+		tc.AppendUserInsert(truncateStr(msg.Content, taskCardMaxTimelineLineLen))
 	}
 	// Both cues: emoji reaction on the message plus a short text so the user
 	// knows this went into the running task instead of starting a new one.
@@ -4010,6 +4010,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardMessageID any
 	var partialText string
 	triggerAutoCompress := false
+	rotatedCard := false
+	defer func() {
+		// A unified queued turn gets its own card; the caller's deferred Finish
+		// only owns the first card, so close the last rotated one here.
+		if rotatedCard {
+			if tc := stateTaskCard(state); tc != nil && !tc.Finished() {
+				tc.Finish(taskCardDone, "")
+			}
+		}
+	}()
 	pendingSend := sendDone
 	var stopLoading func() // stops the pre-output loading animation; nil until started
 
@@ -4682,7 +4692,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			// Flush accumulated text segment before permission prompt
 			previewActive := sp.canPreview()
-			if len(textParts) > segmentStart {
+			if e.display.CardMode != "unified" && len(textParts) > segmentStart {
 				if !previewActive && e.display.CardMode != "unified" {
 					segment := strings.Join(textParts[segmentStart:], "")
 					if segment != "" {
@@ -4837,7 +4847,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			if len(textParts) > 0 && segmentStart == 0 && (!e.display.ToolMessages || e.display.CardMode == "unified") {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
@@ -4992,18 +5002,25 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					cardMessageID = nil
 				}
+				// Unified mode posts the task card immediately, so a NO_REPLY turn
+				// must remove it too: no trace means no card.
+				if e.display.CardMode == "unified" {
+					if tc := stateTaskCard(state); tc != nil {
+						tc.Discard()
+					}
+				}
 				slog.Info("silent reply suppressed", "session", session.ID)
-			} else if e.display.CardMode == "unified" && stateTaskCard(state) != nil {
-				// Merged card: the task card already carries steps (and user inserts)
-				// in its folded timeline; fold the reply's narrative in after them and
-				// leave only the answer in the body.
-				tc := stateTaskCard(state)
+			} else if tc := stateTaskCard(state); e.display.CardMode == "unified" && tc != nil && !tc.Finished() && tc.Visible() {
+				// Merged card: the task card is the reply surface. Only a live,
+				// visible card may swallow the reply; otherwise fall through to the
+				// plain-send paths so the answer is never dropped (proactive turns,
+				// finished cards and failed card creates all land here).
 				raw := fullResponse
 				stripped, summary := ExtractSummary(raw)
 				stripped, kbDir := ExtractKnowledgeDir(stripped)
-				scene := "问答"
+				scene := e.i18n.T(MsgTaskCardSceneQA)
 				if summary != "" {
-					scene = "告警"
+					scene = e.i18n.T(MsgTaskCardSceneAlert)
 				}
 				tc.SetScene(scene)
 
@@ -5011,8 +5028,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// button on this card instead of letting the platform post a separate
 				// knowledge card. Title conflicts are auto-renamed by the write
 				// script, so only the written state has a card action.
-				if kbDir != "" && KnowledgeWriteStatus(kbDir) == "written" {
-					tc.SetKnowledgeAction("📚 撤销知识库写入", "kb-revert:keep:"+kbDir)
+				if kbDir != "" {
+					switch KnowledgeWriteStatus(kbDir) {
+					case "written":
+						tc.SetKnowledgeAction(e.i18n.T(MsgKnowledgeRevertBtn), "kb-revert:keep:"+kbDir)
+					case "failed", "skipped":
+						// A failed/skipped write would otherwise be silent in unified
+						// mode; offer the same retry the legacy knowledge card had.
+						tc.SetKnowledgeAction(e.i18n.T(MsgKnowledgeRetryBtn), "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+kbDir)
+					}
 				}
 
 				if summary != "" {
@@ -5023,8 +5047,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// Delivery/receipt paths get exactly what the user sees: the
 					// summary, without tokens or process text.
 					fullResponse = summaryBody
-					process, _, found := SplitProcessAnswer(stripped)
-					tc.FinalizeProcess(process, found)
+					// The body is the generated summary, not the reply text: the
+					// investigation narrative must stay in the process panel even
+					// when the reply has no conclusion separator.
+					process, _, _ := SplitProcessAnswer(stripped)
+					tc.FinalizeProcess(process, true)
 				} else {
 					process, answer, found := SplitProcessAnswer(stripped)
 					tc.FinalizeProcess(process, found)
@@ -5174,10 +5201,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				state.mu.Unlock()
 
-				// The previous turn's result may have aborted the start timer
-				// before its card appeared. The queued turn continues under
-				// the same card, so re-arm it with a fresh threshold.
-				if tc := stateTaskCard(state); tc != nil {
+				// A unified turn owns its card: finish the previous turn's card
+				// (so its answer is rendered) and start the queued turn on a
+				// fresh one. Legacy/rich keep reusing the same card.
+				if e.display.CardMode == "unified" {
+					if old := stateTaskCard(state); old != nil {
+						old.Finish(taskCardDone, "")
+					}
+					rotatedCard = true
+					e.rotateTaskCardIfFinished(state, queued.platform, queued.replyCtx, sessionKey)
+				} else if tc := stateTaskCard(state); tc != nil {
 					tc.RearmStart()
 				}
 
@@ -5227,6 +5260,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = nil
 				segmentStart = 0
 				toolCount = 0
+				partialText = ""
+				toolSteps = nil
+				cardMessageID = nil
+				lastRichCardUpdate = time.Time{}
+				lastRichCardLen = 0
 				turnStart = time.Now()
 				firstEventLogged = false
 				waitStart = time.Now()
@@ -5240,7 +5278,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
-				sp = newStreamPreview(e.streamPreview, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
+				queuedSpCfg := e.streamPreview
+				if e.display.CardMode == "unified" {
+					queuedSpCfg.Enabled = false
+				}
+				sp = newStreamPreview(queuedSpCfg, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
 
 				// Reset streaming card state for the next turn
@@ -5250,7 +5292,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cardAnswerText.Reset()
 
 				// Try to create a new streaming card for the queued turn
-				if scp, ok := queued.platform.(StreamingCardPlatform); ok {
+				if scp, ok := queued.platform.(StreamingCardPlatform); ok && e.display.CardMode != "unified" {
 					if sc, err := scp.CreateStreamingCard(e.ctx, queued.replyCtx); err != nil {
 						slog.Warn("streaming card creation failed for queued turn", "error", err)
 					} else {
@@ -5329,6 +5371,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Info("agent error after user stop; not reported",
 					"session", sessionKey, "error", event.Error)
 				return
+			}
+			if e.display.CardMode == "unified" {
+				if tc := stateTaskCard(state); tc != nil && !tc.Finished() {
+					tc.Finish(taskCardFailed, "")
+				}
 			}
 			if event.Error != nil {
 				errMsg := event.Error.Error()

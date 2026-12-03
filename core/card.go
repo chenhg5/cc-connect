@@ -11,6 +11,10 @@ import (
 type Card struct {
 	Header   *CardHeader
 	Elements []CardElement
+	// Version selects the wire schema: "" keeps the legacy Card JSON 1.0
+	// renderer (all existing cards); "2.0" is used by the unified task card so
+	// its body can render tables and richer markdown.
+	Version string
 }
 
 // CardHeader is the optional colored title bar of a card.

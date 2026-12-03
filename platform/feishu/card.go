@@ -194,17 +194,18 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 					continue
 				}
 				// Two short fields render side by side (v1 div.fields), giving
-				// the process panel a "tool | what it did" row layout.
+				// the process panel a "tool | what it did" row layout. plain_text
+				// keeps agent/user text literal (no <at>, links or markdown).
 				panelElements = append(panelElements, map[string]any{
 					"tag": "div",
 					"fields": []map[string]any{
 						{
 							"is_short": true,
-							"text":     map[string]any{"tag": "lark_md", "content": "**" + name + "**"},
+							"text":     map[string]any{"tag": "plain_text", "content": name},
 						},
 						{
 							"is_short": true,
-							"text":     map[string]any{"tag": "lark_md", "content": text},
+							"text":     map[string]any{"tag": "plain_text", "content": text},
 						},
 					},
 				})
@@ -558,6 +559,124 @@ func parseDeleteModeListItemAction(action string) (id string, selectable bool, o
 	}
 }
 
+// renderCardMapV2 converts a core.Card into the Feishu Card JSON 2.0 format.
+// It is used by the unified task card: 2.0 markdown renders tables, headings
+// and code blocks that the legacy 1.0 markdown element cannot.
+func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
+	result := map[string]any{
+		"schema": "2.0",
+		"config": map[string]any{
+			"update_multi":               true,
+			"enable_forward_interaction": true,
+		},
+	}
+	if card == nil {
+		result["body"] = map[string]any{"elements": []map[string]any{}}
+		return result
+	}
+	if card.Header != nil && card.Header.Title != "" {
+		color := card.Header.Color
+		if color == "" {
+			color = "blue"
+		}
+		result["header"] = map[string]any{
+			"template": color,
+			"title":    plainText(card.Header.Title),
+		}
+	}
+	var elements []map[string]any
+	for _, elem := range card.Elements {
+		switch e := elem.(type) {
+		case core.CardMarkdown:
+			elements = append(elements, map[string]any{"tag": "markdown", "content": e.Content})
+		case core.CardCollapsible:
+			panelElements := make([]map[string]any, 0, len(e.Rows)+len(e.Lines)+1)
+			if e.Body != "" {
+				panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": e.Body})
+			}
+			for _, line := range e.Lines {
+				panelElements = append(panelElements, map[string]any{
+					"tag":  "div",
+					"text": map[string]any{"tag": "plain_text", "content": line},
+				})
+			}
+			for _, row := range e.Rows {
+				text := strings.TrimSpace(row.Text)
+				name := strings.TrimSpace(row.Name)
+				if name == "" {
+					if text != "" {
+						panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": text})
+					}
+					continue
+				}
+				panelElements = append(panelElements, map[string]any{
+					"tag": "div",
+					"fields": []map[string]any{
+						{"is_short": true, "text": map[string]any{"tag": "plain_text", "content": name}},
+						{"is_short": true, "text": map[string]any{"tag": "plain_text", "content": text}},
+					},
+				})
+			}
+			elements = append(elements, map[string]any{
+				"tag":              "collapsible_panel",
+				"expanded":         e.Expanded,
+				"header":           map[string]any{"title": plainText(e.Title)},
+				"background_color": "grey",
+				"border":           map[string]any{"color": "grey"},
+				"vertical_spacing": "8px",
+				"padding":          "4px 8px 4px 8px",
+				"elements":         panelElements,
+			})
+		case core.CardDivider:
+			elements = append(elements, map[string]any{"tag": "hr"})
+		case core.CardActions:
+			var actions []map[string]any
+			for _, btn := range e.Buttons {
+				btnType := btn.Type
+				if btnType == "" {
+					btnType = "default"
+				}
+				valMap := map[string]string{"action": btn.Value}
+				if sessionKey != "" {
+					valMap["session_key"] = sessionKey
+				}
+				for k, v := range btn.Extra {
+					valMap[k] = v
+				}
+				actions = append(actions, map[string]any{
+					"tag":   "button",
+					"text":  plainText(btn.Text),
+					"type":  btnType,
+					"value": valMap,
+				})
+			}
+			if len(actions) == 0 {
+				continue
+			}
+			if e.Layout == core.CardActionLayoutEqualColumns && len(actions) > 1 {
+				columns := make([]map[string]any, 0, len(actions))
+				for _, action := range actions {
+					columns = append(columns, map[string]any{
+						"tag":              "column",
+						"width":            "weighted",
+						"weight":           1,
+						"vertical_align":   "center",
+						"horizontal_align": "center",
+						"elements":         []map[string]any{action},
+					})
+				}
+				elements = append(elements, map[string]any{"tag": "column_set", "columns": columns})
+			} else {
+				elements = append(elements, actions...)
+			}
+		case core.CardNote:
+			elements = append(elements, map[string]any{"tag": "markdown", "content": e.Text})
+		}
+	}
+	result["body"] = map[string]any{"elements": elements}
+	return result
+}
+
 // maxTaskCardJSONBytes mirrors the rich card's payload budget: beyond this the
 // message API rejects the whole card.
 const maxTaskCardJSONBytes = 28000
@@ -566,13 +685,17 @@ const maxTaskCardJSONBytes = 28000
 // If the card exceeds the API payload budget, the oldest process rows are
 // dropped first; the body (the user-facing answer) is never truncated here.
 func renderCard(card *core.Card, sessionKey string) string {
-	b, err := json.Marshal(renderCardMap(card, sessionKey))
+	render := renderCardMap
+	if card != nil && card.Version == "2.0" {
+		render = renderCardMapV2
+	}
+	b, err := json.Marshal(render(card, sessionKey))
 	if err != nil {
 		slog.Error("feishu: renderCard marshal failed", "error", err)
 		return `{"config":{"wide_screen_mode":true},"elements":[]}`
 	}
 	for len(b) > maxTaskCardJSONBytes && dropOldestProcessRow(card) {
-		b, err = json.Marshal(renderCardMap(card, sessionKey))
+		b, err = json.Marshal(render(card, sessionKey))
 		if err != nil {
 			slog.Error("feishu: renderCard marshal failed", "error", err)
 			return `{"config":{"wide_screen_mode":true},"elements":[]}`
@@ -581,8 +704,9 @@ func renderCard(card *core.Card, sessionKey string) string {
 	return string(b)
 }
 
-// dropOldestProcessRow removes the oldest row from the first structured
-// process panel so an oversized card still fits the message API limit.
+// dropOldestProcessRow removes one row from the first structured process panel
+// so an oversized card still fits the message API limit. Plain narrative rows
+// are dropped before tool steps and user inserts; an empty panel is removed.
 func dropOldestProcessRow(card *core.Card) bool {
 	if card == nil {
 		return false
@@ -592,8 +716,19 @@ func dropOldestProcessRow(card *core.Card) bool {
 		if !ok || len(panel.Rows) == 0 {
 			continue
 		}
-		panel.Rows = panel.Rows[1:]
-		card.Elements[i] = panel
+		drop := 0
+		for j, row := range panel.Rows {
+			if row.Name == "" && !strings.HasPrefix(strings.TrimSpace(row.Text), "👤") {
+				drop = j
+				break
+			}
+		}
+		panel.Rows = append(panel.Rows[:drop], panel.Rows[drop+1:]...)
+		if len(panel.Rows) == 0 {
+			card.Elements = append(card.Elements[:i], card.Elements[i+1:]...)
+		} else {
+			card.Elements[i] = panel
+		}
 		return true
 	}
 	return false
