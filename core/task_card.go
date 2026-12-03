@@ -1365,7 +1365,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 				// no extra content row is spent on it. Feishu only toggles a
 				// collapsible panel from its header, and the title is already
 				// rendered as markdown by the 2.0 renderer.
-				Title: tc.e.i18n.Tf(titleKey, tc.processStepCount()) + "  " + tc.e.i18n.T(MsgTaskCardProcessToggleHint),
+				Title: tc.e.i18n.Tf(titleKey, tc.processStepCount()) + "　·　" + tc.e.i18n.T(MsgTaskCardProcessToggleHint),
 				Rows:  rows,
 				// The process detail is always collapsed by default (running and
 				// finished): the card body already shows the latest step; users
