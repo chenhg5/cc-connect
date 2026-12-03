@@ -802,7 +802,7 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		return &callback.CardActionTriggerResponse{
 			Card: &callback.Card{
 				Type: "raw",
-				Data: renderCardMap(core.NewCard().Title("📚 知识库未自动写入", "grey").
+				Data: renderCardMap(core.NewCard().Title("知识库未自动写入", "grey").
 					Markdown("已忽略，本次结论未写入知识库。").Build(), sessionKey),
 			},
 		}, nil
@@ -2934,7 +2934,7 @@ func buildKnowledgeCard(cacheDir string) *core.Card {
 	st := readKnowledgeWriteState(cacheDir)
 	if st == nil || st.KbWrite == nil {
 		return core.NewCard().
-			Title("📚 知识库写入确认", "blue").
+			Title("知识库写入确认", "blue").
 			Markdown("结论已暂存，点【写入知识库】直接落库").
 			Buttons(
 				core.PrimaryBtn("写入知识库", "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),
@@ -2959,13 +2959,13 @@ func buildKnowledgeCard(cacheDir string) *core.Card {
 		}
 		body += "\n\n24 小时内可撤销；撤销只回退本次写入的内容。"
 		return core.NewCard().
-			Title("📚 知识库已写入", "green").
+			Title("知识库已写入", "green").
 			Markdown(body).
 			Buttons(core.DefaultBtn("撤销写入", "kb-revert:"+cacheDir)).
 			Build()
 	case st.KbWrite.Reason == "title-exists":
 		return core.NewCard().
-			Title("📚 知识库未自动写入", "blue").
+			Title("知识库未自动写入", "blue").
 			Markdown("`"+kbFile+"` 已有同名章节「"+title+"」，未重复写入。\n\n如需保留本次结论，点【换标题追加】。").
 			Buttons(
 				core.PrimaryBtn("换标题追加", "cmd:标题已存在，请换一个不重复的小节标题后，把本次结论写入知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),
@@ -2978,7 +2978,7 @@ func buildKnowledgeCard(cacheDir string) *core.Card {
 			reason = "原因未记录"
 		}
 		return core.NewCard().
-			Title("📚 知识库未自动写入", "red").
+			Title("知识库未自动写入", "red").
 			Markdown("`"+kbFile+"` 自动写入失败："+truncateRunes(reason, 120)+"\n\n点【重试写入】再试一次。").
 			Buttons(
 				core.PrimaryBtn("重试写入", "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+cacheDir),

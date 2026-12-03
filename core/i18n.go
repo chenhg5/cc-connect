@@ -648,6 +648,7 @@ const (
 	MsgTaskCardProcessStatusStopped MsgKey = "task_card_process_status_stopped"
 	MsgTaskCardProcessStatusFailed  MsgKey = "task_card_process_status_failed"
 	MsgTaskCardLatestProgress       MsgKey = "task_card_latest_progress"
+	MsgTaskCardDoneReceipt          MsgKey = "task_card_done_receipt"
 	MsgTaskCardTagRunning           MsgKey = "task_card_tag_running"
 	MsgTaskCardTagDone              MsgKey = "task_card_tag_done"
 	MsgTaskCardTagStopped           MsgKey = "task_card_tag_stopped"
@@ -707,6 +708,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardDone: {
 		LangEnglish: "✅ Done · %s",
 		LangChinese: "✅ 已完成 · %s",
+	},
+	MsgTaskCardDoneReceipt: {
+		LangEnglish: "✅ Done · %s",
+		LangChinese: "✅ 已完成 · 用时 %s",
 	},
 	MsgTaskCardStopped: {
 		LangEnglish: "⏹ Stopped · %s",
@@ -833,8 +838,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "… 前面还有 %d 步",
 	},
 	MsgTaskCardFailedDetail: {
-		LangEnglish: "Failure details",
-		LangChinese: "失败详情",
+		LangEnglish: "Failure note",
+		LangChinese: "失败提示",
 	},
 	MsgTaskCardFailedHint: {
 		LangEnglish: "Task failed — see the message below for details.",

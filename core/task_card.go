@@ -68,6 +68,41 @@ const (
 	taskCardFailed
 )
 
+// taskCardStatusVisual centralises the header tag and process-panel status
+// wording/colours for each lifecycle state, so adding a state updates both
+// surfaces in one place.
+type taskCardStatusVisual struct {
+	tagKey     MsgKey
+	tagColor   string
+	panelKey   MsgKey
+	panelColor string
+}
+
+func taskCardStatusVisualFor(status taskCardStatus) taskCardStatusVisual {
+	switch status {
+	case taskCardDone:
+		return taskCardStatusVisual{
+			tagKey: MsgTaskCardTagDone, tagColor: "green",
+			panelKey: MsgTaskCardProcessStatusDone, panelColor: "green",
+		}
+	case taskCardStopped:
+		return taskCardStatusVisual{
+			tagKey: MsgTaskCardTagStopped, tagColor: "neutral",
+			panelKey: MsgTaskCardProcessStatusStopped, panelColor: "grey",
+		}
+	case taskCardFailed:
+		return taskCardStatusVisual{
+			tagKey: MsgTaskCardTagFailed, tagColor: "red",
+			panelKey: MsgTaskCardProcessStatusFailed, panelColor: "red",
+		}
+	default:
+		return taskCardStatusVisual{
+			tagKey: MsgTaskCardTagRunning, tagColor: "blue",
+			panelKey: MsgTaskCardProcessStatusRunning, panelColor: "blue",
+		}
+	}
+}
+
 // turnCard keeps one live progress card for the duration of a turn (or a
 // drained queue of turns):
 //
@@ -1260,7 +1295,7 @@ func (e *Engine) terminalReceipt(tc *turnCard, d time.Duration) string {
 	if !shouldAppendTerminalReceipt(tc) {
 		return ""
 	}
-	return e.i18n.Tf(MsgTaskCardDone, formatCardElapsed(d))
+	return e.i18n.Tf(MsgTaskCardDoneReceipt, formatCardElapsed(d))
 }
 
 // liveTaskCardID returns the message id of the session's current card. Card
@@ -1406,19 +1441,8 @@ func (tc *turnCard) buildCardLocked() *Card {
 		header.Title = tc.e.i18n.Tf(MsgTaskCardRunning, formatCardElapsed(elapsed))
 		header.Color = "blue"
 	}
-	var tagKey MsgKey
-	tagColor := "blue"
-	switch tc.status {
-	case taskCardDone:
-		tagKey, tagColor = MsgTaskCardTagDone, "green"
-	case taskCardStopped:
-		tagKey, tagColor = MsgTaskCardTagStopped, "neutral"
-	case taskCardFailed:
-		tagKey, tagColor = MsgTaskCardTagFailed, "red"
-	default:
-		tagKey = MsgTaskCardTagRunning
-	}
-	header.Tags = []CardHeaderTag{{Text: tc.e.i18n.T(tagKey), Color: tagColor}}
+	visual := taskCardStatusVisualFor(tc.status)
+	header.Tags = []CardHeaderTag{{Text: tc.e.i18n.T(visual.tagKey), Color: visual.tagColor}}
 
 	step := tc.step
 	stepKey := MsgTaskCardStep
@@ -1504,18 +1528,8 @@ func (tc *turnCard) buildCardLocked() *Card {
 			if tc.droppedProcess > 0 {
 				rows = append([]CardCollapsibleRow{{Text: tc.e.i18n.Tf(MsgTaskCardOverflow, tc.droppedProcess)}}, rows...)
 			}
-			statusKey := MsgTaskCardProcessStatusRunning
-			statusColor := "blue"
-			switch tc.status {
-			case taskCardDone:
-				statusKey, statusColor = MsgTaskCardProcessStatusDone, "green"
-			case taskCardStopped:
-				statusKey, statusColor = MsgTaskCardProcessStatusStopped, "grey"
-			case taskCardFailed:
-				statusKey, statusColor = MsgTaskCardProcessStatusFailed, "red"
-			}
 			base := tc.e.i18n.Tf(MsgTaskCardProcessPanel, tc.processStepCount())
-			status := tc.e.i18n.T(statusKey)
+			status := tc.e.i18n.T(visual.panelKey)
 			hint := tc.e.i18n.T(MsgTaskCardProcessExpandHint)
 			elements = append(elements, CardCollapsible{
 				// The toggle hint sits on the same line as the panel title, so
@@ -1526,7 +1540,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 				// The status word carries the state colour; the rest of the
 				// panel header stays muted grey. Kept separate from Title so
 				// non-Feishu platforms still get plain text.
-				TitleMarkdown: "<font color='grey'>" + base + " · </font><font color='" + statusColor + "'>" + status + "</font><font color='grey'> · " + hint + "</font>",
+				TitleMarkdown: "<font color='grey'>" + base + " · </font><font color='" + visual.panelColor + "'>" + status + "</font><font color='grey'> · " + hint + "</font>",
 				Rows:          rows,
 				// The process detail is always collapsed by default (running and
 				// finished): the card body already shows the latest step; users

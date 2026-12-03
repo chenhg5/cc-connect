@@ -1014,7 +1014,7 @@ func TestEngineTerminalReceipt(t *testing.T) {
 		{"no card", nil, ""},
 		{"fresh card", &turnCard{visible: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now()}, ""},
 		{"finished card", &turnCard{visible: true, finished: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now().Add(-time.Minute)}, ""},
-		{"stale card", &turnCard{visible: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now().Add(-20 * time.Second)}, "✅ 已完成 · 2:43"},
+		{"stale card", &turnCard{visible: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now().Add(-20 * time.Second)}, "✅ 已完成 · 用时 2:43"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1041,18 +1041,9 @@ func cardPanel(card *Card) *CardCollapsible {
 // session outbox rather than inline.
 func waitFinalCard(t *testing.T, p *taskCardStubPlatform) *Card {
 	t.Helper()
-	deadline := time.After(2 * time.Second)
-	for {
-		if card := p.last(); card != nil && card.Header != nil && strings.Contains(card.Header.Title, "已完成") {
-			return card
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for the terminal card; last=%+v", p.last())
-		default:
-			time.Sleep(5 * time.Millisecond)
-		}
-	}
+	return waitCardWhere(t, p, func(card *Card) bool {
+		return card.Header != nil && strings.Contains(card.Header.Title, "已完成")
+	})
 }
 
 func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
@@ -1651,8 +1642,9 @@ func TestNormalizePreambleSections(t *testing.T) {
 
 func TestStripCardFooterElapsed(t *testing.T) {
 	cases := []struct{ in, want string }{
-		{"deepseek-flash · max · 上下文 4% · ⏱ 03m12s", "deepseek-flash · max · 上下文 4%"},
-		{"deepseek-flash · 上下文 4%", "deepseek-flash · 上下文 4%"},
+		{"deepseek-flash · max · 剩余 4% · ⏱ 03m12s", "deepseek-flash · max · 剩余 4%"},
+		{"[ctx: ~4%] · deepseek-flash · max · ⏱ 03m12s", "[ctx: ~4%] · deepseek-flash · max"},
+		{"[ctx: ~4%] · deepseek-flash", "[ctx: ~4%] · deepseek-flash"},
 		{"", ""},
 	}
 	for _, c := range cases {
@@ -1752,7 +1744,7 @@ func TestTurnCard_UnifiedFailedHintIsMuted(t *testing.T) {
 	})
 	body := cardBody(t, final)
 	hint := e.i18n.T(MsgTaskCardFailedHint)
-	if !strings.Contains(body, "Agent 报错") || !strings.Contains(body, "**失败详情**") || !strings.Contains(body, "<font color='grey'>"+hint+"</font>") {
+	if !strings.Contains(body, "Agent 报错") || !strings.Contains(body, "**失败提示**") || !strings.Contains(body, "<font color='grey'>"+hint+"</font>") {
 		t.Fatalf("failed body = %q, want the muted hint", body)
 	}
 }

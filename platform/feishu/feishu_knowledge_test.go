@@ -143,11 +143,11 @@ func TestKnowledgeCardShapes(t *testing.T) {
 		wantBtns            int
 		wantFirst, wantMD   string
 	}{
-		{"written", kcardRecord(t, "written", ""), "📚 知识库已写入", "green", 1, "撤销写入 => kb-revert:", "已自动写入 `jinkela-query-knowledge.md` › getXxx_Count 告警"},
-		{"title exists", kcardRecord(t, "skipped", "title-exists"), "📚 知识库未自动写入", "blue", 2, "换标题追加 => cmd:标题已存在", "已有同名章节「getXxx_Count 告警」，未重复写入"},
-		{"failed", kcardRecord(t, "failed", "拒绝写入：目标标题已存在\n第二行"), "📚 知识库未自动写入", "red", 2, "重试写入 => cmd:记录到知识库", "自动写入失败：拒绝写入：目标标题已存在 第二行"},
-		{"target missing", kcardRecord(t, "skipped", "target-not-found"), "📚 知识库未自动写入", "red", 2, "重试写入 => cmd:记录到知识库", "自动写入失败：target-not-found"},
-		{"legacy record", nil, "📚 知识库写入确认", "blue", 2, "写入知识库 => cmd:记录到知识库", "结论已暂存"},
+		{"written", kcardRecord(t, "written", ""), "知识库已写入", "green", 1, "撤销写入 => kb-revert:", "已自动写入 `jinkela-query-knowledge.md` › getXxx_Count 告警"},
+		{"title exists", kcardRecord(t, "skipped", "title-exists"), "知识库未自动写入", "blue", 2, "换标题追加 => cmd:标题已存在", "已有同名章节「getXxx_Count 告警」，未重复写入"},
+		{"failed", kcardRecord(t, "failed", "拒绝写入：目标标题已存在\n第二行"), "知识库未自动写入", "red", 2, "重试写入 => cmd:记录到知识库", "自动写入失败：拒绝写入：目标标题已存在 第二行"},
+		{"target missing", kcardRecord(t, "skipped", "target-not-found"), "知识库未自动写入", "red", 2, "重试写入 => cmd:记录到知识库", "自动写入失败：target-not-found"},
+		{"legacy record", nil, "知识库写入确认", "blue", 2, "写入知识库 => cmd:记录到知识库", "结论已暂存"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -250,7 +250,7 @@ func TestKnowledgeDismissGreysOutCard(t *testing.T) {
 	if err != nil || resp == nil || resp.Card == nil {
 		t.Fatalf("resp=%#v err=%v", resp, err)
 	}
-	if title, color, _, btns := kcardInfoResp(resp); title != "📚 知识库未自动写入" || color != "grey" || len(btns) != 0 {
+	if title, color, _, btns := kcardInfoResp(resp); title != "知识库未自动写入" || color != "grey" || len(btns) != 0 {
 		t.Fatalf("dismiss card: %q %q %q", title, color, btns)
 	}
 }
