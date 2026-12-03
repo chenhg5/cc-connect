@@ -685,23 +685,20 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 					}
 					continue
 				}
-				columns := make([]map[string]any, 0, 3)
+				// One element per step: Feishu rejects cards whose element count
+				// exceeds the limit (11310); a 3-column row costs ~7 elements and
+				// a 23-step panel would blow the budget.
+				var line strings.Builder
 				if row.Time != "" {
-					columns = append(columns, map[string]any{
-						"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
-						"elements": []map[string]any{{"tag": "markdown", "content": "<font color='grey'>" + row.Time + "</font>"}},
-					})
+					line.WriteString("<font color='grey'>" + row.Time + "</font>  ")
 				}
-				columns = append(columns, map[string]any{
-					"tag": "column", "width": "weighted", "weight": 2, "vertical_align": "center",
-					"elements": []map[string]any{{"tag": "markdown", "content": rowStatusName(row.Status, core.CardInlineCode(name))}},
-				})
-				columns = append(columns, map[string]any{
-					"tag": "column", "width": "weighted", "weight": 5, "vertical_align": "center",
-					"elements": []map[string]any{{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": text}}},
-				})
+				line.WriteString(rowStatusName(row.Status, core.CardInlineCode(name)))
+				if text != "" {
+					line.WriteString("  " + core.CardPlainText(text))
+				}
 				panelElements = append(panelElements, map[string]any{
-					"tag": "column_set", "flex_mode": "none", "columns": columns,
+					"tag":  "div",
+					"text": map[string]any{"tag": "lark_md", "content": line.String()},
 				})
 			}
 			elements = append(elements, map[string]any{

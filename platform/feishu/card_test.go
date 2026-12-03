@@ -496,21 +496,16 @@ func TestRenderCardMapV2StatusIcons(t *testing.T) {
 	elems := body["elements"].([]any)
 	panel := elems[0].(map[string]any)
 	rows := panel["elements"].([]any)
-	rowName := func(row any) string {
-		columns := row.(map[string]any)["columns"].([]any)
-		first := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
-		if content, ok := first["content"].(string); ok {
-			return content
-		}
-		text, _ := first["text"].(map[string]any)
+	rowLine := func(row any) string {
+		text, _ := row.(map[string]any)["text"].(map[string]any)
 		content, _ := text["content"].(string)
 		return content
 	}
-	if got := rowName(rows[0]); !strings.Contains(got, "✅") || !strings.Contains(got, "Bash") {
-		t.Fatalf("first name = %q, want ✅ Bash", got)
+	if got := rowLine(rows[0]); !strings.Contains(got, "✅") || !strings.Contains(got, "Bash") {
+		t.Fatalf("first row = %q, want ✅ Bash", got)
 	}
-	if got := rowName(rows[1]); !strings.Contains(got, "⏳") || !strings.Contains(got, "Read") {
-		t.Fatalf("second name = %q, want ⏳ Read", got)
+	if got := rowLine(rows[1]); !strings.Contains(got, "⏳") || !strings.Contains(got, "Read") {
+		t.Fatalf("second row = %q, want ⏳ Read", got)
 	}
 }
 
@@ -546,7 +541,7 @@ func TestRenderCardMapV2FooterRow(t *testing.T) {
 	}
 }
 
-func TestRenderCardMapV2ThreeColumnRow(t *testing.T) {
+func TestRenderCardMapV2ProcessRowIsSingleElement(t *testing.T) {
 	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
 		core.CardCollapsible{Title: "p", Expanded: true, Rows: []core.CardCollapsibleRow{
 			{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"},
@@ -555,22 +550,37 @@ func TestRenderCardMapV2ThreeColumnRow(t *testing.T) {
 	got := decodeRenderedCard(t, card)
 	body := got["body"].(map[string]any)
 	panel := body["elements"].([]any)[0].(map[string]any)
-	row := panel["elements"].([]any)[0].(map[string]any)
-	columns := row["columns"].([]any)
-	if len(columns) != 3 {
-		t.Fatalf("columns = %d, want time/name/summary", len(columns))
+	rows := panel["elements"].([]any)
+	if len(rows) != 1 {
+		t.Fatalf("panel elements = %d, want one element per step", len(rows))
 	}
-	timeCell := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
-	if content, _ := timeCell["content"].(string); !strings.Contains(content, "0:12") || !strings.Contains(content, "grey") {
-		t.Fatalf("time cell = %q, want grey 0:12", content)
+	row := rows[0].(map[string]any)
+	if row["tag"] != "div" {
+		t.Fatalf("row = %#v, want a single div", row)
 	}
-	nameCell := columns[1].(map[string]any)["elements"].([]any)[0].(map[string]any)
-	if content, _ := nameCell["content"].(string); !strings.Contains(content, "Bash") {
-		t.Fatalf("name cell = %q, want Bash", content)
+	line := row["text"].(map[string]any)["content"].(string)
+	if !strings.Contains(line, "0:12") || !strings.Contains(line, "grey") || !strings.Contains(line, "Bash") || !strings.Contains(line, "grep") {
+		t.Fatalf("row line = %q, want grey time + tool + summary", line)
 	}
-	summary := columns[2].(map[string]any)["elements"].([]any)[0].(map[string]any)["text"].(map[string]any)
-	if content, _ := summary["content"].(string); content != "grep" {
-		t.Fatalf("summary = %q, want grep", content)
+}
+
+func TestRenderCardMapV2ProcessElementBudget(t *testing.T) {
+	rows := make([]core.CardCollapsibleRow, 23)
+	for i := range rows {
+		rows[i] = core.CardCollapsibleRow{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"}
+	}
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardCollapsible{Title: "排查过程 · 23 步", Rows: rows, Expanded: true},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	panel := body["elements"].([]any)[0].(map[string]any)
+	if n := len(panel["elements"].([]any)); n != 23 {
+		t.Fatalf("panel elements = %d, want 23 (one per step)", n)
+	}
+	raw := renderCard(card, "")
+	if len(raw) > maxTaskCardJSONBytes {
+		t.Fatalf("card = %d bytes, want <= %d", len(raw), maxTaskCardJSONBytes)
 	}
 }
 

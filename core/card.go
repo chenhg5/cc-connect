@@ -261,6 +261,9 @@ func (b *CardBuilder) Build() *Card {
 // platform renderers can keep tool names / user text literal.
 func CardInlineCode(s string) string { return cardInlineCode(s) }
 
+// CardPlainText escapes text for card markdown without any background.
+func CardPlainText(s string) string { return plainStepText(s) }
+
 // --- Text Fallback ---
 
 // RenderText converts the card to a plain-text representation for platforms
