@@ -1042,6 +1042,7 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 	// the tool step and the narrative in chronological order.
 	tc.SetStep("Bash · grep 门店导出日志")
 	tc.AppendStep("Bash", "grep 门店导出日志")
+	tc.AppendStep("Bash", "grep 门店导出日志") // consecutive duplicate is ignored
 	tc.ObserveLiveText("先查日志确认导出任务。\n\n")
 	tc.render(true)
 
@@ -1098,5 +1099,17 @@ func TestTurnCard_UnifiedDropsProvisionalNarrativeWithoutBoundary(t *testing.T) 
 	}
 	if len(panel.Rows) != 1 || panel.Rows[0].Name != "Bash" {
 		t.Fatalf("panel rows = %+v, want tool steps only without a boundary", panel.Rows)
+	}
+}
+
+func TestLastVisibleParagraphSkipsMarkerTablesAndCode(t *testing.T) {
+	got := lastVisibleParagraph([]string{
+		"第一段",
+		"<--- 结论 --->",
+		"| a | b |",
+		"```bash\ngrep x\n```",
+	})
+	if got != "第一段" {
+		t.Fatalf("got %q, want the last readable paragraph", got)
 	}
 }

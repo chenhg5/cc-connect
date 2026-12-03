@@ -383,3 +383,19 @@ func TestRenderCardMap_CollapsibleStructuredRows(t *testing.T) {
 		t.Fatalf("narrative = %#v, want markdown", inner[1])
 	}
 }
+
+func TestDropOldestProcessRow(t *testing.T) {
+	card := &core.Card{Elements: []core.CardElement{
+		core.CardCollapsible{Rows: []core.CardCollapsibleRow{{Name: "A"}, {Name: "B"}}},
+	}}
+	if !dropOldestProcessRow(card) {
+		t.Fatal("dropOldestProcessRow() = false, want true")
+	}
+	panel, ok := card.Elements[0].(core.CardCollapsible)
+	if !ok || len(panel.Rows) != 1 || panel.Rows[0].Name != "B" {
+		t.Fatalf("panel rows = %+v, want the oldest row dropped", panel.Rows)
+	}
+	if dropOldestProcessRow(&core.Card{}) {
+		t.Fatal("dropOldestProcessRow() on a row-less card = true, want false")
+	}
+}
