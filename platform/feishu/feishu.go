@@ -3154,6 +3154,17 @@ func (p *Platform) deliverableFileContents(content string) []string {
 // even if the agent also pasted the block into the body. We prefer a possible
 // duplicate over a missed delivery (e.g. alert summaries / root-cause blocks).
 func (p *Platform) maybeDeliverFileTokens(ctx context.Context, rc replyContext, content string) {
+	// The styled root-cause card is a unified-mode affordance only; other modes
+	// keep the original generic deliverable path unchanged.
+	if core.CardModeFromContext(ctx) == "unified" {
+		if rootCause, remaining := extractRootCause(content); rootCause != "" {
+			if err := p.sendRootCauseCard(ctx, rc, rootCause); err != nil {
+				slog.Warn(p.tag()+": root-cause card failed, falling back to generic delivery", "err", err)
+			} else {
+				content = remaining
+			}
+		}
+	}
 	for _, text := range p.deliverableFileContents(content) {
 		for _, chunk := range core.SplitMessageCodeFenceAware(text, 10000) {
 			if strings.TrimSpace(chunk) == "" {
@@ -3164,6 +3175,88 @@ func (p *Platform) maybeDeliverFileTokens(ctx context.Context, rc replyContext, 
 			}
 		}
 	}
+}
+
+// extractRootCause reads the CC_DELIVER_FILE_ROOT_CAUSE payload and removes
+// its token line from the reply, leaving the other deliverable tokens for the
+// generic path. The path is restricted to the temp roots like every deliverable.
+func extractRootCause(content string) (rootCause, remaining string) {
+	const prefix = "CC_DELIVER_FILE_ROOT_CAUSE="
+	lines := strings.Split(content, "\n")
+	kept := make([]string, 0, len(lines))
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, prefix) {
+			rest := strings.TrimPrefix(t, prefix)
+			end := 0
+			for end < len(rest) && !isDeliverPathTerm(rest[end]) {
+				end++
+			}
+			raw := strings.Trim(rest[:end], "\"'`")
+			if raw != "" && filepath.IsAbs(raw) && underTmpRoots(filepath.Clean(raw)) {
+				if data, err := os.ReadFile(raw); err == nil {
+					_ = os.Remove(raw)
+					rootCause = string(data)
+					continue // drop only this token line; keep scanning the rest
+				}
+			}
+		}
+		kept = append(kept, line)
+	}
+	if rootCause == "" {
+		return "", content
+	}
+	return rootCause, strings.Join(kept, "\n")
+}
+
+// sendRootCauseCard renders the root-cause payload with the same Card 2.0
+// header/body/footer language as the unified task card. Oversized or
+// table-heavy payloads fall back to the generic send path.
+func (p *Platform) sendRootCauseCard(ctx context.Context, rc replyContext, content string) error {
+	body := trimRootCauseTitle(content)
+	if strings.TrimSpace(body) == "" {
+		return fmt.Errorf("%s: root-cause payload is empty", p.tag())
+	}
+	if countMarkdownTables(body) > maxCardTables {
+		return fmt.Errorf("%s: root-cause payload exceeds the card table limit", p.tag())
+	}
+	card := &core.Card{
+		Version: "2.0",
+		Header:  &core.CardHeader{Title: "🔎 根因分析", Color: "grey"},
+		Elements: []core.CardElement{
+			core.CardMarkdown{Content: body},
+			core.CardFooter{Text: "根因分析 · 独立卡片"},
+		},
+	}
+	cardJSON := renderCard(card, rc.sessionKey)
+	if len(cardJSON) > maxTaskCardJSONBytes {
+		return fmt.Errorf("%s: root-cause card exceeds the payload budget", p.tag())
+	}
+	if p.shouldUseThreadOrReplyAPI(rc) {
+		_, err := p.replyMessageReturningID(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+		return err
+	}
+	if rc.chatID == "" {
+		return fmt.Errorf("%s: chatID is empty, cannot send root-cause card", p.tag())
+	}
+	_, _, err := p.createMessageReturningID(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "root cause card")
+	return err
+}
+
+// trimRootCauseTitle drops a leading heading that repeats the card header.
+func trimRootCauseTitle(content string) string {
+	lines := strings.Split(content, "\n")
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "#") && strings.Contains(t, "根因") {
+			return strings.TrimSpace(strings.Join(lines[i+1:], "\n"))
+		}
+		break
+	}
+	return strings.TrimSpace(content)
 }
 
 // AfterReply implements core.PostReplyHook. It is the single entry point for

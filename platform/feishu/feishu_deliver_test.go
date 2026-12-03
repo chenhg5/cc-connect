@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -185,7 +186,7 @@ func TestStripInternalTags(t *testing.T) {
 		},
 		{
 			name: "mixed: think + new-format wrapper + legit font kept",
-			in:   "<think>根因是 Redis</think>**结论**: <font color='red'>**当前仍异常**</font>\n" +
+			in: "<think>根因是 Redis</think>**结论**: <font color='red'>**当前仍异常**</font>\n" +
 				"<--- 以下整块原样贴入正文（自我进化步骤·严禁手写替代）--->\n" +
 				"内部可复用知识\n" +
 				"<--- 原样贴入正文结束 --->",
@@ -209,9 +210,9 @@ func TestStripInternalTags(t *testing.T) {
 // into the path, otherwise os.Stat fails and the §8.2 gate silently skips the card.
 func TestKnowledgeConfirmCardTokenRe(t *testing.T) {
 	cases := []struct {
-		name    string
-		body    string
-		want    string // expected clean capture; "" means no match
+		name string
+		body string
+		want string // expected clean capture; "" means no match
 	}{
 		{
 			name: "backtick-wrapped with trailing Chinese",
@@ -261,5 +262,41 @@ func TestKnowledgeConfirmCardTokenRe(t *testing.T) {
 				t.Fatalf("path polluted: got %q want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestExtractRootCause(t *testing.T) {
+	f, err := os.CreateTemp("", "cc-rootcause-*.md")
+	if err != nil {
+		t.Fatalf("create temp: %v", err)
+	}
+	path := f.Name()
+	if _, err := f.WriteString("## 根因分析\n\n链路：消费侧未排队"); err != nil {
+		t.Fatalf("write temp: %v", err)
+	}
+	_ = f.Close()
+
+	root, remaining := extractRootCause("过程\nCC_DELIVER_FILE_ROOT_CAUSE=" + path + "\nCC_DELIVER_FILE_ALERT_SUMMARY=" + filepath.Join(os.TempDir(), "none.md"))
+	if root == "" || !strings.Contains(root, "链路") {
+		t.Fatalf("root cause = %q, want payload", root)
+	}
+	if strings.Contains(remaining, "ROOT_CAUSE=") {
+		t.Fatalf("remaining still has the root-cause token: %q", remaining)
+	}
+	if !strings.Contains(remaining, "ALERT_SUMMARY=") {
+		t.Fatalf("remaining lost the other deliverable token: %q", remaining)
+	}
+	if _, statErr := os.Stat(path); !os.IsNotExist(statErr) {
+		t.Fatalf("root-cause temp file was not cleaned: %v", statErr)
+	}
+}
+
+func TestTrimRootCauseTitle(t *testing.T) {
+	got := trimRootCauseTitle("## 根因分析\n\n链路：消费侧未排队")
+	if strings.Contains(got, "## 根因分析") {
+		t.Fatalf("title = %q, want the duplicated heading removed", got)
+	}
+	if !strings.Contains(got, "链路") {
+		t.Fatalf("title = %q, lost the payload", got)
 	}
 }
