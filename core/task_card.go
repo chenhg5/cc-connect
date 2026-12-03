@@ -1325,6 +1325,23 @@ func (tc *turnCard) preambleMarkdown() string {
 // on these matches so every section starts on its own line.
 var preambleBreakRe = regexp.MustCompile(`(\*\*)?(初步结论|触发机制|影响面|候选原因|历史参照)(（[^）]*）)?(\*\*)?[：:]`)
 
+// preambleLabelRe matches a 初判 section label at the start of a line.
+var preambleLabelRe = regexp.MustCompile(`^(初步结论|触发机制|影响面|候选原因|历史参照)(（[^）]*）)?[：:]`)
+
+// boldPreambleLabel bolds the section label that starts a line unless the
+// agent already did. The pinned block always reads as: **触发机制**：…
+func boldPreambleLabel(line string) string {
+	m := preambleLabelRe.FindStringSubmatch(line)
+	if m == nil {
+		return line
+	}
+	label := m[1] + m[2]
+	if strings.HasPrefix(line, "**"+label+"**") {
+		return line
+	}
+	return "**" + label + "**" + line[len(label):]
+}
+
 // normalizePreambleSections inserts line breaks before the fixed 初判 section
 // headings when they appear mid-line, so the pinned block is readable even
 // when the agent ignored the per-line template.
@@ -1345,10 +1362,10 @@ func normalizePreambleSections(s string) string {
 				}
 			}
 			if cut < 0 {
-				out = append(out, strings.TrimSpace(rest))
+				out = append(out, boldPreambleLabel(strings.TrimSpace(rest)))
 				break
 			}
-			out = append(out, strings.TrimSpace(rest[:cut]))
+			out = append(out, boldPreambleLabel(strings.TrimSpace(rest[:cut])))
 			rest = rest[cut:]
 		}
 	}

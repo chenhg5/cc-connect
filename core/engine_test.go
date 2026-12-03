@@ -13556,7 +13556,7 @@ func TestProcessInteractiveEvents_PinsPreambleIntoUnifiedCard(t *testing.T) {
 	}
 
 	final := waitFinalCard(t, p)
-	if pre := cardPreamble(final); !strings.Contains(pre, "初步结论：X") {
+	if pre := cardPreamble(final); !strings.Contains(pre, "**初步结论**：X") {
 		t.Fatalf("preamble = %q, want the pinned block", pre)
 	}
 	body := cardBody(t, final)

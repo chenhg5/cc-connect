@@ -1486,7 +1486,7 @@ func TestTurnCard_UnifiedPreamblePinnedAndNeverTruncated(t *testing.T) {
 	tc.Start()
 	tc.render(true)
 
-	longConclusion := "初步结论：" + strings.Repeat("延迟事件投递链路缺失，日志缺口导致看不到异常；", 8)
+	longConclusion := strings.Repeat("延迟事件投递链路缺失，日志缺口导致看不到异常；", 8)
 	live := PreambleStartMarker + "\n🔍 排查初判 · 待验证\n" + longConclusion + "\n" +
 		PreambleEndMarker + "\n\n先查日志确认投递。\n\n"
 	tc.ObserveLiveText(live)
@@ -1615,11 +1615,14 @@ func TestTurnCard_UnifiedPreambleLengthCapped(t *testing.T) {
 func TestNormalizePreambleSections(t *testing.T) {
 	in := "初步结论：A。触发机制（疑似）：B。影响面（3 维）：C。**候选原因（按可能性）**：D。历史参照：E"
 	out := normalizePreambleSections(in)
+	if !strings.HasPrefix(out, "**初步结论**：A。") {
+		t.Fatalf("out = %q, want the first label bolded", out)
+	}
 	for _, want := range []string{
-		"\n触发机制（疑似）：",
-		"\n影响面（3 维）：",
+		"\n**触发机制（疑似）**：",
+		"\n**影响面（3 维）**：",
 		"\n**候选原因（按可能性）**：",
-		"\n历史参照：",
+		"\n**历史参照**：",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("out = %q, want break before %q", out, want)
