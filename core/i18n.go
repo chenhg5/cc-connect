@@ -791,8 +791,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "任务失败，错误详情见下方消息。",
 	},
 	MsgTaskCardRootCauseNote: {
-		LangEnglish: "🔎 Root-cause analysis was sent as a separate card.",
-		LangChinese: "🔎 根因分析已单独发送。",
+		LangEnglish: "🎯 Root-cause report was sent as a separate card.",
+		LangChinese: "🎯 根因分析报告已单独发送。",
 	},
 	MsgKnowledgeRevertBtn: {
 		LangEnglish: "📚 Undo knowledge write",

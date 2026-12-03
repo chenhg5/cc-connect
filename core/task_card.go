@@ -1295,7 +1295,7 @@ func (tc *turnCard) taskCardMessageID() string {
 // is quoted so it reads as a distinct callout and is never truncated; an empty
 // preamble renders nothing (degradation path when the markers are missing).
 func (tc *turnCard) preambleMarkdown() string {
-	p := truncateIf(strings.TrimSpace(tc.preamble), preambleMaxChars)
+	p := normalizePreambleSections(truncateIf(strings.TrimSpace(tc.preamble), preambleMaxChars))
 	if p == "" {
 		return ""
 	}
@@ -1317,6 +1317,42 @@ func (tc *turnCard) preambleMarkdown() string {
 		quoted = append(quoted, "> "+t)
 	}
 	return label + "\n\n" + strings.Join(quoted, "\n")
+}
+
+// preambleBreakRe matches the fixed 初判 section headings, including optional
+// parentheticals (影响面（3 维）、触发机制（疑似）) and bold wrappers. The
+// model often writes them inline ("初步结论：…触发机制：…"); the card splits
+// on these matches so every section starts on its own line.
+var preambleBreakRe = regexp.MustCompile(`(\*\*)?(初步结论|触发机制|影响面|候选原因|历史参照)(（[^）]*）)?(\*\*)?[：:]`)
+
+// normalizePreambleSections inserts line breaks before the fixed 初判 section
+// headings when they appear mid-line, so the pinned block is readable even
+// when the agent ignored the per-line template.
+func normalizePreambleSections(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		rest := line
+		for {
+			cut := -1
+			for _, loc := range preambleBreakRe.FindAllStringIndex(rest, -1) {
+				if loc[0] > 0 {
+					cut = loc[0]
+					break
+				}
+			}
+			if cut < 0 {
+				out = append(out, strings.TrimSpace(rest))
+				break
+			}
+			out = append(out, strings.TrimSpace(rest[:cut]))
+			rest = rest[cut:]
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 // preambleHasBlockMarkdown reports whether the pinned block contains markdown
