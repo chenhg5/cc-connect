@@ -35,3 +35,45 @@ func TestSplitParagraphs(t *testing.T) {
 		t.Fatalf("got %q", got)
 	}
 }
+
+func TestSplitProcessAnswer_FoundFlag(t *testing.T) {
+	cases := []struct {
+		name      string
+		in        string
+		wantFound bool
+	}{
+		{"explicit marker", "过程\n<--- 结论 --->\n答案", true},
+		{"fallback conclusion line", "过程\n结论：答案", true},
+		{"conclusion is first line", "结论：答案", true},
+		{"no separator", "只有一段文字\n没有标记", false},
+		{"marker at end carries no answer", "过程\n<--- 结论 --->", false},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if _, _, found := SplitProcessAnswer(c.in); found != c.wantFound {
+				t.Fatalf("found = %v, want %v", found, c.wantFound)
+			}
+		})
+	}
+}
+
+func TestBoldFirstLine(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain sentence", "门店导出消息约 1/3 未被消费。\n\n依据：...", "**门店导出消息约 1/3 未被消费。**\n\n依据：..."},
+		{"already bold", "**结论**：答案", "**结论**：答案"},
+		{"heading", "## 结论\n答案", "## 结论\n答案"},
+		{"list", "- 第一项\n- 第二项", "- 第一项\n- 第二项"},
+		{"leading blank lines", "\n\n结论：答案\n依据", "\n\n**结论：答案**\n依据"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := BoldFirstLine(c.in); got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}

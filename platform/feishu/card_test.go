@@ -332,3 +332,54 @@ func isCardV1Padding(s string) bool {
 	}
 	return true
 }
+
+func TestRenderCardMap_CollapsibleStructuredRows(t *testing.T) {
+	card := &core.Card{
+		Elements: []core.CardElement{
+			core.CardCollapsible{
+				Title: "排查过程 · 2 步",
+				Rows: []core.CardCollapsibleRow{
+					{Name: "Bash", Text: "grep 门店导出日志"},
+					{Text: "先查日志确认导出任务。"},
+				},
+				Expanded: true,
+			},
+		},
+	}
+
+	got := decodeRenderedCard(t, card)
+	elements, ok := got["elements"].([]any)
+	if !ok || len(elements) != 1 {
+		t.Fatalf("elements = %#v, want one panel", got["elements"])
+	}
+	panel, ok := elements[0].(map[string]any)
+	if !ok || panel["tag"] != "collapsible_panel" {
+		t.Fatalf("element = %#v, want collapsible_panel", elements[0])
+	}
+	inner, ok := panel["elements"].([]any)
+	if !ok || len(inner) != 2 {
+		t.Fatalf("panel elements = %#v, want a row and a narrative", panel["elements"])
+	}
+
+	row, ok := inner[0].(map[string]any)
+	if !ok || row["tag"] != "div" {
+		t.Fatalf("row = %#v, want div", inner[0])
+	}
+	fields, ok := row["fields"].([]any)
+	if !ok || len(fields) != 2 {
+		t.Fatalf("fields = %#v, want name + text", row["fields"])
+	}
+	nameCell := fields[0].(map[string]any)["text"].(map[string]any)
+	if content, _ := nameCell["content"].(string); !strings.Contains(content, "Bash") {
+		t.Fatalf("name cell = %#v, want Bash", nameCell)
+	}
+	textCell := fields[1].(map[string]any)["text"].(map[string]any)
+	if content, _ := textCell["content"].(string); !strings.Contains(content, "grep 门店导出日志") {
+		t.Fatalf("text cell = %#v, want the step summary", textCell)
+	}
+
+	narrative, ok := inner[1].(map[string]any)
+	if !ok || narrative["tag"] != "markdown" {
+		t.Fatalf("narrative = %#v, want markdown", inner[1])
+	}
+}

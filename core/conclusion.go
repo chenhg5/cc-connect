@@ -15,6 +15,15 @@ const ConclusionMarker = "<--- 结论 --->"
 // the wrong place. Without a marker it falls back to a top-level "结论：" line
 // so older output still folds; a reply with neither is returned unchanged.
 func SplitAtConclusion(md string) (process, answer string) {
+	process, answer, _ = SplitProcessAnswer(md)
+	return process, answer
+}
+
+// SplitProcessAnswer is SplitAtConclusion plus whether an explicit separator
+// (marker or top-level conclusion line) was found. Callers that fold the
+// process into a panel need the flag: without a separator the whole reply is
+// the answer, so there is no process to fold.
+func SplitProcessAnswer(md string) (process, answer string, found bool) {
 	lines := strings.Split(md, "\n")
 	for i, line := range lines {
 		if !isConclusionMarkerLine(line) {
@@ -25,9 +34,18 @@ func SplitAtConclusion(md string) (process, answer string) {
 		if strings.TrimSpace(after) == "" {
 			break // marker at the very end carries no answer: ignore it
 		}
-		return before, strings.TrimLeft(after, "\n")
+		return before, strings.TrimLeft(after, "\n"), true
 	}
-	return SplitConclusion(md)
+	for i, line := range lines {
+		if !isConclusionLine(strings.TrimSpace(line)) {
+			continue
+		}
+		if i == 0 {
+			return "", md, true
+		}
+		return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n"), strings.Join(lines[i:], "\n"), true
+	}
+	return "", md, false
 }
 
 func isConclusionMarkerLine(line string) bool {
@@ -75,4 +93,30 @@ func SplitParagraphs(text string) []string {
 		}
 	}
 	return out
+}
+
+// BoldFirstLine makes the first non-empty line bold so the conclusion reads as
+// the body's lead. Lines that are already bold, headings, lists, tables, quotes
+// or code fences are left untouched.
+func BoldFirstLine(s string) string {
+	lines := strings.Split(s, "\n")
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "**"),
+			strings.HasPrefix(t, "#"),
+			strings.HasPrefix(t, "|"),
+			strings.HasPrefix(t, "- "),
+			strings.HasPrefix(t, "* "),
+			strings.HasPrefix(t, ">"),
+			strings.HasPrefix(t, "```"):
+			return s
+		}
+		lines[i] = "**" + t + "**"
+		return strings.Join(lines, "\n")
+	}
+	return s
 }

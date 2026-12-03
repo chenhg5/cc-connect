@@ -30,13 +30,22 @@ type CardMarkdown struct{ Content string }
 // CardDivider renders a horizontal rule.
 type CardDivider struct{}
 
-// CardCollapsible renders a foldable panel: a one-line title and plain-text
-// lines inside. On Feishu it maps to collapsible_panel; other platforms
-// degrade to the lines as plain text.
+// CardCollapsibleRow is one structured row inside a foldable panel: a short
+// label on the left (tool name) and its text on the right. Name may be empty
+// for a full-width narrative row.
+type CardCollapsibleRow struct {
+	Name string
+	Text string
+}
+
+// CardCollapsible renders a foldable panel: a one-line title and process rows
+// inside. On Feishu it maps to collapsible_panel; other platforms degrade to
+// plain text.
 type CardCollapsible struct {
 	Title    string
-	Lines    []string // plain-text rows (short steps)
-	Body     string   // optional markdown (tables/trees); takes the place of Lines when set
+	Lines    []string             // plain-text rows (short steps)
+	Rows     []CardCollapsibleRow // structured name/text rows, preferred over Lines
+	Body     string               // optional markdown (tables/trees); takes the place of Lines when set
 	Expanded bool
 }
 

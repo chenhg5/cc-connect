@@ -997,3 +997,106 @@ func TestEngineTerminalReceipt(t *testing.T) {
 		})
 	}
 }
+
+func cardPanel(card *Card) *CardCollapsible {
+	if card == nil {
+		return nil
+	}
+	for _, el := range card.Elements {
+		if panel, ok := el.(CardCollapsible); ok {
+			return &panel
+		}
+	}
+	return nil
+}
+
+// waitFinalCard waits for the terminal frame, which Finish delivers on the
+// session outbox rather than inline.
+func waitFinalCard(t *testing.T, p *taskCardStubPlatform) *Card {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		if card := p.last(); card != nil && card.Header != nil && strings.Contains(card.Header.Title, "已完成") {
+			return card
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for the terminal card; last=%+v", p.last())
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
+func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+
+	// Running: the latest streamed narrative is the bold body; the panel keeps
+	// the tool step and the narrative in chronological order.
+	tc.SetStep("Bash · grep 门店导出日志")
+	tc.AppendStep("Bash", "grep 门店导出日志")
+	tc.ObserveLiveText("先查日志确认导出任务。\n\n")
+	tc.render(true)
+
+	running := p.last()
+	if body := cardBody(t, running); !strings.Contains(body, "**先查日志确认导出任务。**") {
+		t.Fatalf("running body = %q, want bold latest narrative", body)
+	}
+	panel := cardPanel(running)
+	if panel == nil || !panel.Expanded {
+		t.Fatalf("running panel = %+v, want an expanded panel", panel)
+	}
+	if len(panel.Rows) != 2 || panel.Rows[0].Name != "Bash" || panel.Rows[1].Name != "" {
+		t.Fatalf("panel rows = %+v, want step then narrative", panel.Rows)
+	}
+
+	// Finished: same card, conclusion bold in the body, panel collapsed.
+	tc.FinalizeProcess("先查日志确认导出任务。", true)
+	tc.SetScene("问答")
+	tc.SetBody(BoldFirstLine("门店导出消息约 1/3 从未被消费。\n\n依据：..."))
+	tc.Finish(taskCardDone, "")
+
+	final := waitFinalCard(t, p)
+	if !strings.Contains(final.Header.Title, "✅ 问答 · 已完成") {
+		t.Fatalf("final header = %+v, want scene title", final)
+	}
+	if body := cardBody(t, final); !strings.Contains(body, "**门店导出消息约 1/3 从未被消费。**") {
+		t.Fatalf("final body = %q, want bold conclusion first", body)
+	}
+	if p := cardPanel(final); p == nil || p.Expanded {
+		t.Fatalf("final panel = %+v, want collapsed", p)
+	}
+}
+
+func TestTurnCard_UnifiedDropsProvisionalNarrativeWithoutBoundary(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+
+	tc.AppendStep("Bash", "grep 日志")
+	tc.ObserveLiveText("这段会先出现在面板里。\n\n")
+	tc.FinalizeProcess("这段会先出现在面板里。", false) // no marker/结论 line: whole reply is the answer
+	tc.SetBody(BoldFirstLine("整段就是答案。"))
+	tc.Finish(taskCardDone, "")
+
+	final := waitFinalCard(t, p)
+	panel := cardPanel(final)
+	if panel == nil {
+		t.Fatal("want the step panel to survive")
+	}
+	if len(panel.Rows) != 1 || panel.Rows[0].Name != "Bash" {
+		t.Fatalf("panel rows = %+v, want tool steps only without a boundary", panel.Rows)
+	}
+}

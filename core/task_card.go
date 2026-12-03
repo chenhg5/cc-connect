@@ -29,6 +29,9 @@ const (
 	// well under the platform's ~30KB payload limit (40 lines × 200 runes).
 	taskCardMaxTimeline        = 40
 	taskCardMaxTimelineLineLen = 200
+	// taskCardMaxProgressTextLen caps the running body's "what is happening
+	// now" line; the finished body is never truncated here.
+	taskCardMaxProgressTextLen = 300
 	// taskCardDegradedThreshold is when the user is told the card is being
 	// throttled. The ticker keeps retrying; it is never permanently disabled
 	// mid-turn.
@@ -90,7 +93,9 @@ type turnCard struct {
 	// progress-only card, so the switch can be rolled out per machine.
 	unified          bool
 	body             string
-	timeline         []string
+	process          []CardCollapsibleRow // unified: chronological process (tool steps + narrative)
+	progressText     string               // unified running body: latest step or streamed narrative
+	stepCount        int                  // unified: tool steps seen (panel title)
 	scene            string
 	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
 	kbActionValue    string // "问答" / "告警": prefixes the terminal header like "✅ 问答 · 已完成"
@@ -326,6 +331,9 @@ func (tc *turnCard) SetStep(step string) {
 		return
 	}
 	tc.step = truncateIf(strings.TrimSpace(step), taskCardMaxStepLen)
+	if tc.unified {
+		tc.progressText = tc.step
+	}
 	tc.mu.Unlock()
 	tc.render(false)
 }
@@ -386,14 +394,14 @@ func (tc *turnCard) SetKnowledgeAction(label, value string) {
 	tc.mu.Unlock()
 }
 
-// AppendTimeline appends one line of process output to the foldable panel.
-// Narrative and tool steps share the same list so they stay in chronological
-// order; lines are capped to keep the card under the platform size limit.
+// AppendTimeline appends one narrative line to the unified process panel.
+// Tool steps use AppendStep; narrative and steps share one ordered list so the
+// panel reads chronologically.
 func (tc *turnCard) AppendTimeline(line string) {
 	if tc == nil {
 		return
 	}
-	line = truncateIf(strings.TrimSpace(line), taskCardMaxTimelineLineLen)
+	line = truncateIf(strings.TrimSpace(stripProcessTokens(line)), taskCardMaxTimelineLineLen)
 	if line == "" {
 		return
 	}
@@ -402,16 +410,124 @@ func (tc *turnCard) AppendTimeline(line string) {
 		tc.mu.Unlock()
 		return
 	}
-	if n := len(tc.timeline); n > 0 && tc.timeline[n-1] == line {
+	tc.appendNarrativeLocked(line)
+	tc.mu.Unlock()
+	tc.render(false)
+}
+
+// AppendStep appends one tool step to the unified process panel. The running
+// body is updated separately via SetStep; this only feeds the foldable panel.
+func (tc *turnCard) AppendStep(name, text string) {
+	if tc == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	text = truncateIf(strings.TrimSpace(stripProcessTokens(text)), taskCardMaxTimelineLineLen)
+	if name == "" && text == "" {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished {
 		tc.mu.Unlock()
 		return
 	}
-	tc.timeline = append(tc.timeline, line)
-	if len(tc.timeline) > taskCardMaxTimeline {
-		tc.timeline = tc.timeline[len(tc.timeline)-taskCardMaxTimeline:]
+	if n := len(tc.process); n > 0 && tc.process[n-1].Name == name && tc.process[n-1].Text == text {
+		tc.mu.Unlock()
+		return
 	}
+	tc.process = append(tc.process, CardCollapsibleRow{Name: name, Text: text})
+	if name != "" {
+		tc.stepCount++
+	}
+	tc.trimProcessLocked()
 	tc.mu.Unlock()
-	tc.render(false)
+}
+
+// ObserveLiveText folds completed process paragraphs into the panel and keeps
+// the running body on the latest streamed text. It never triggers a network
+// render: the 5s ticker draws the frame.
+func (tc *turnCard) ObserveLiveText(full string) {
+	if tc == nil {
+		return
+	}
+	process, _, boundary := SplitProcessAnswer(full)
+	cleaned := stripProcessTokens(full)
+	fullParas := SplitParagraphs(cleaned)
+	tc.mu.Lock()
+	if tc.finished {
+		tc.mu.Unlock()
+		return
+	}
+	if last := lastVisibleParagraph(fullParas); last != "" {
+		tc.progressText = truncateIf(last, taskCardMaxProgressTextLen)
+	}
+	paras := fullParas
+	if boundary {
+		paras = SplitParagraphs(stripProcessTokens(process))
+	} else if !endsWithBlankLine(cleaned) && len(paras) > 0 {
+		paras = paras[:len(paras)-1] // the last paragraph is still growing
+	}
+	for _, para := range paras {
+		tc.appendNarrativeLocked(para)
+	}
+	tc.trimProcessLocked()
+	tc.mu.Unlock()
+}
+
+// FinalizeProcess reconciles the live panel with the final split. When the
+// reply never used a conclusion marker/line the whole text is the answer, so
+// the provisional narrative rows are dropped and the panel keeps tool steps.
+func (tc *turnCard) FinalizeProcess(process string, boundary bool) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if !boundary {
+		tc.removeNarrativeLocked()
+		return
+	}
+	for _, para := range SplitParagraphs(stripProcessTokens(process)) {
+		tc.appendNarrativeLocked(para)
+	}
+	tc.trimProcessLocked()
+}
+
+func (tc *turnCard) appendNarrativeLocked(text string) {
+	text = truncateIf(strings.TrimSpace(text), taskCardMaxTimelineLineLen)
+	if text == "" || isConclusionMarkerLine(text) {
+		return
+	}
+	for _, row := range tc.process {
+		if row.Name == "" && row.Text == text {
+			return
+		}
+	}
+	tc.process = append(tc.process, CardCollapsibleRow{Text: text})
+}
+
+func (tc *turnCard) removeNarrativeLocked() {
+	kept := tc.process[:0]
+	for _, row := range tc.process {
+		// Keep tool steps and user inserts; drop only the provisional narrative.
+		if row.Name != "" || strings.HasPrefix(strings.TrimSpace(row.Text), "👤") {
+			kept = append(kept, row)
+		}
+	}
+	tc.process = kept
+}
+
+func (tc *turnCard) trimProcessLocked() {
+	if len(tc.process) > taskCardMaxTimeline {
+		tc.process = tc.process[len(tc.process)-taskCardMaxTimeline:]
+	}
+}
+
+func (tc *turnCard) processStepCount() int {
+	if tc.stepCount > 0 {
+		return tc.stepCount
+	}
+	return len(tc.process)
 }
 
 // SetQueue mirrors the pending message queue onto the card.
@@ -1034,9 +1150,13 @@ func (tc *turnCard) buildCardLocked() *Card {
 		elements := make([]CardElement, 0, 4)
 		content := tc.body
 		if !tc.finished {
-			// While running the first line is the latest step in bold: the reply
-			// area doubles as "what is happening right now".
-			s := truncateIf(strings.TrimSpace(tc.step), 60)
+			// While running the reply area shows the latest action (streamed
+			// narrative or tool step) in bold, so the user sees what is
+			// happening right now.
+			s := truncateIf(strings.TrimSpace(tc.progressText), taskCardMaxProgressTextLen)
+			if s == "" {
+				s = truncateIf(strings.TrimSpace(tc.step), taskCardMaxStepLen)
+			}
 			if s == "" {
 				s = tc.e.i18n.T(MsgTaskCardPreparing)
 			}
@@ -1045,14 +1165,13 @@ func (tc *turnCard) buildCardLocked() *Card {
 			content = body
 		}
 		elements = append(elements, CardMarkdown{Content: content})
-		if len(tc.timeline) > 0 {
-			lines := tc.timeline
-			if len(lines) > taskCardMaxTimeline {
-				lines = append([]string{fmt.Sprintf("… 前面还有 %d 步", len(lines)-taskCardMaxTimeline)}, lines[len(lines)-taskCardMaxTimeline:]...)
-			}
+		if len(tc.process) > 0 {
+			// Copy the rows: the card is rendered after the lock is released,
+			// while later events may still mutate tc.process.
+			rows := append([]CardCollapsibleRow(nil), tc.process...)
 			elements = append(elements, CardCollapsible{
-				Title:    fmt.Sprintf("排查过程 · %d 步", len(tc.timeline)),
-				Lines:    lines,
+				Title:    fmt.Sprintf("排查过程 · %d 步", tc.processStepCount()),
+				Rows:     rows,
 				Expanded: !tc.finished,
 			})
 		}
@@ -1106,6 +1225,42 @@ func backtickRun(s string) int {
 		run = 0
 	}
 	return maxRun
+}
+
+// stripProcessTokens removes script-produced token lines from user-visible
+// text (knowledge staging and deliverable file tokens).
+func stripProcessTokens(s string) string {
+	lines := strings.Split(s, "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "KNOWLEDGE_CACHE_DIR=") || strings.HasPrefix(t, "CC_DELIVER_FILE_") {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
+// endsWithBlankLine reports whether the streamed text ends at a paragraph
+// boundary, i.e. the final paragraph is complete.
+func endsWithBlankLine(s string) bool {
+	return strings.HasSuffix(strings.TrimRight(s, " \t"), "\n\n")
+}
+
+// lastVisibleParagraph returns the newest paragraph that is safe to show in
+// the running body: the conclusion marker line itself must never surface.
+func lastVisibleParagraph(paras []string) string {
+	for i := len(paras) - 1; i >= 0; i-- {
+		p := strings.TrimSpace(paras[i])
+		// Keep the running body readable: never surface the marker, a table
+		// preview or a code fence as "what is happening now".
+		if p == "" || isConclusionMarkerLine(p) || strings.HasPrefix(p, "|") || strings.HasPrefix(p, "```") {
+			continue
+		}
+		return p
+	}
+	return ""
 }
 
 // formatElapsed renders a duration as m:ss (or h:mm:ss past an hour).

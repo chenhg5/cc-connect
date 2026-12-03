@@ -4168,7 +4168,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
 	// is only needed when the platform doesn't support cards or card creation failed.
-	if e.instantReply.Enabled && streamCard == nil {
+	if e.instantReply.Enabled && streamCard == nil && e.display.CardMode != "unified" {
 		replyContent := e.instantReply.Content
 		if replyContent == "" {
 			replyContent = e.i18n.T(MsgStarting)
@@ -4352,7 +4352,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When thinking messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
+			if !e.display.ThinkingMessages && e.display.CardMode != "unified" && len(textParts) > segmentStart {
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
@@ -4373,7 +4373,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				silentHold = false
 			}
-			if e.display.ThinkingMessages && event.Content != "" {
+			if e.display.ThinkingMessages && event.Content != "" && e.display.CardMode != "unified" {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
@@ -4413,6 +4413,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// the threshold elapses.
 			if tc := stateTaskCard(state); tc != nil {
 				tc.SetStep(taskCardStepText(event.ToolName, event.ToolInput))
+				if e.display.CardMode == "unified" {
+					tc.AppendStep(event.ToolName, truncateIf(event.ToolInput, 120))
+				}
 			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
@@ -4448,7 +4451,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ToolMessages && len(textParts) > segmentStart {
+			if !e.display.ToolMessages && e.display.CardMode != "unified" && len(textParts) > segmentStart {
 				if e.display.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
@@ -4469,7 +4472,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				silentHold = false
 			}
-			if e.display.ToolMessages {
+			if e.display.ToolMessages && e.display.CardMode != "unified" {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					toolInput := event.ToolInput
@@ -4542,7 +4545,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolResult:
-			if e.display.ToolMessages {
+			if e.display.ToolMessages && e.display.CardMode != "unified" {
 				result := strings.TrimSpace(event.ToolResult)
 				if result == "" {
 					result = strings.TrimSpace(event.Content)
@@ -4646,6 +4649,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							sp.appendText(event.Content)
 						}
 					}
+					if tc := stateTaskCard(state); tc != nil && e.display.CardMode == "unified" && !silentHold {
+						tc.ObserveLiveText(partialText)
+					}
 				}
 			}
 			if event.SessionID != "" {
@@ -4677,7 +4683,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Flush accumulated text segment before permission prompt
 			previewActive := sp.canPreview()
 			if len(textParts) > segmentStart {
-				if !previewActive {
+				if !previewActive && e.display.CardMode != "unified" {
 					segment := strings.Join(textParts[segmentStart:], "")
 					if segment != "" {
 						for _, chunk := range splitMessage(segment, maxPlatformMessageLen) {
@@ -4956,6 +4962,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			replyStart := time.Now()
+			hookContent := fullResponse
 
 			// --- StreamingCard path ---
 			if streamCard != nil && !streamCard.Failed() && e.display.CardMode != "unified" {
@@ -4993,48 +5000,44 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				tc := stateTaskCard(state)
 				raw := fullResponse
 				stripped, summary := ExtractSummary(raw)
+				stripped, kbDir := ExtractKnowledgeDir(stripped)
 				scene := "问答"
 				if summary != "" {
 					scene = "告警"
 				}
 				tc.SetScene(scene)
 
-				// The knowledge token usually sits in the narrative; read it from the
-				// raw reply and turn it into a button on this card instead of letting
-				// the platform post a separate one.
-				if _, kbDir := ExtractKnowledgeDir(raw); kbDir != "" {
-					switch KnowledgeWriteStatus(kbDir) {
-					case "written":
-						tc.SetKnowledgeAction("📚 撤销知识库写入", "kb-revert:keep:"+kbDir)
-					case "skipped":
-						// Duplicate title: keep the escape hatch on the card instead of
-						// silently dropping it (the old separate card offered it).
-						tc.SetKnowledgeAction("📚 换标题追加", "cmd:标题已存在，请换一个不重复的小节标题后，把本次结论写入知识库 KNOWLEDGE_CACHE_DIR="+kbDir)
-					}
+				// The knowledge token usually sits in the narrative; turn it into a
+				// button on this card instead of letting the platform post a separate
+				// knowledge card. Title conflicts are auto-renamed by the write
+				// script, so only the written state has a card action.
+				if kbDir != "" && KnowledgeWriteStatus(kbDir) == "written" {
+					tc.SetKnowledgeAction("📚 撤销知识库写入", "kb-revert:keep:"+kbDir)
 				}
 
 				if summary != "" {
 					// Generated alert summary is the reply body; whatever the agent
 					// wrote around it is process material.
-					tc.SetBody(summary)
-					// Downstream hooks (terminal receipt, delivery gate) get exactly what
-					// the user sees: the summary, without tokens or process text.
-					fullResponse = summary
-					if process, _ := SplitAtConclusion(stripped); process != "" {
-						for _, para := range SplitParagraphs(process) {
-							tc.AppendTimeline(para)
-						}
-					}
+					summaryBody := stripProcessTokens(summary)
+					tc.SetBody(BoldFirstLine(summaryBody))
+					// Delivery/receipt paths get exactly what the user sees: the
+					// summary, without tokens or process text.
+					fullResponse = summaryBody
+					process, _, found := SplitProcessAnswer(stripped)
+					tc.FinalizeProcess(process, found)
 				} else {
-					process, answer := SplitAtConclusion(stripped)
-					for _, para := range SplitParagraphs(process) {
-						tc.AppendTimeline(para)
-					}
-					tc.SetBody(answer)
-					if strings.TrimSpace(answer) != "" {
-						fullResponse = answer
+					process, answer, found := SplitProcessAnswer(stripped)
+					tc.FinalizeProcess(process, found)
+					displayAnswer := stripProcessTokens(answer)
+					tc.SetBody(BoldFirstLine(displayAnswer))
+					if strings.TrimSpace(displayAnswer) != "" {
+						fullResponse = displayAnswer
 					}
 				}
+				// The root-cause card (CC_DELIVER_FILE_ROOT_CAUSE) is intentionally
+				// delivered as a separate message by AfterReply; hand it the stripped
+				// reply that still carries that token.
+				hookContent = stripped
 			} else if hasRichCard {
 				parts := []string{fullResponse}
 				if splitter, ok := p.(MarkdownTableSplitter); ok {
@@ -5097,7 +5100,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for silent replies, which produce no user-visible message.
 			if !isSilent {
 				if hook, ok := p.(PostReplyHook); ok {
-					hook.AfterReply(e.ctx, replyCtx, fullResponse)
+					hook.AfterReply(e.ctx, replyCtx, hookContent)
 				}
 			}
 
@@ -5256,7 +5259,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				// Send instant reply for queued turn if no streaming card is active.
-				if e.instantReply.Enabled && streamCard == nil {
+				if e.instantReply.Enabled && streamCard == nil && e.display.CardMode != "unified" {
 					replyContent := e.instantReply.Content
 					if replyContent == "" {
 						replyContent = e.i18n.T(MsgStarting)

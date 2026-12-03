@@ -168,7 +168,7 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"content": e.Content,
 			})
 		case core.CardCollapsible:
-			panelElements := make([]map[string]any, 0, len(e.Lines)+1)
+			panelElements := make([]map[string]any, 0, len(e.Rows)+len(e.Lines)+1)
 			if e.Body != "" {
 				panelElements = append(panelElements, map[string]any{
 					"tag":     "markdown",
@@ -179,6 +179,34 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				panelElements = append(panelElements, map[string]any{
 					"tag":  "div",
 					"text": map[string]any{"tag": "plain_text", "content": line},
+				})
+			}
+			for _, row := range e.Rows {
+				text := strings.TrimSpace(row.Text)
+				name := strings.TrimSpace(row.Name)
+				if name == "" {
+					if text != "" {
+						panelElements = append(panelElements, map[string]any{
+							"tag":     "markdown",
+							"content": text,
+						})
+					}
+					continue
+				}
+				// Two short fields render side by side (v1 div.fields), giving
+				// the process panel a "tool | what it did" row layout.
+				panelElements = append(panelElements, map[string]any{
+					"tag": "div",
+					"fields": []map[string]any{
+						{
+							"is_short": true,
+							"text":     map[string]any{"tag": "lark_md", "content": "**" + name + "**"},
+						},
+						{
+							"is_short": true,
+							"text":     map[string]any{"tag": "lark_md", "content": text},
+						},
+					},
 				})
 			}
 			elements = append(elements, map[string]any{
@@ -530,14 +558,45 @@ func parseDeleteModeListItemAction(action string) (id string, selectable bool, o
 	}
 }
 
+// maxTaskCardJSONBytes mirrors the rich card's payload budget: beyond this the
+// message API rejects the whole card.
+const maxTaskCardJSONBytes = 28000
+
 // renderCard converts a core.Card into the Feishu Interactive Card JSON string.
+// If the card exceeds the API payload budget, the oldest process rows are
+// dropped first; the body (the user-facing answer) is never truncated here.
 func renderCard(card *core.Card, sessionKey string) string {
 	b, err := json.Marshal(renderCardMap(card, sessionKey))
 	if err != nil {
 		slog.Error("feishu: renderCard marshal failed", "error", err)
 		return `{"config":{"wide_screen_mode":true},"elements":[]}`
 	}
+	for len(b) > maxTaskCardJSONBytes && dropOldestProcessRow(card) {
+		b, err = json.Marshal(renderCardMap(card, sessionKey))
+		if err != nil {
+			slog.Error("feishu: renderCard marshal failed", "error", err)
+			return `{"config":{"wide_screen_mode":true},"elements":[]}`
+		}
+	}
 	return string(b)
+}
+
+// dropOldestProcessRow removes the oldest row from the first structured
+// process panel so an oversized card still fits the message API limit.
+func dropOldestProcessRow(card *core.Card) bool {
+	if card == nil {
+		return false
+	}
+	for i, el := range card.Elements {
+		panel, ok := el.(core.CardCollapsible)
+		if !ok || len(panel.Rows) == 0 {
+			continue
+		}
+		panel.Rows = panel.Rows[1:]
+		card.Elements[i] = panel
+		return true
+	}
+	return false
 }
 
 // feishuTaskCardHandle identifies a live task card so it can be patched later.
