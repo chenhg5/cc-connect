@@ -13486,3 +13486,33 @@ func TestRedispatchOnlyImagesReportsToUser(t *testing.T) {
 		t.Fatalf("agent received %d images, want none", len(got))
 	}
 }
+
+type cardModeStubPlatform struct {
+	*stubPlatformEngine
+	mode string
+}
+
+func (p *cardModeStubPlatform) SetCardMode(mode string) { p.mode = mode }
+
+func TestSetDisplayConfigPropagatesCardMode(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, nil, "", LangEnglish)
+	t.Cleanup(e.cancel)
+
+	p := &cardModeStubPlatform{stubPlatformEngine: &stubPlatformEngine{n: "feishu"}}
+	e.AddPlatform(p)
+	if p.mode != "legacy" {
+		t.Fatalf("initial platform card mode = %q, want legacy default", p.mode)
+	}
+
+	e.SetDisplayConfig(DisplayCfg{CardMode: "unified"})
+	if p.mode != "unified" {
+		t.Fatalf("platform card mode after reload = %q, want unified", p.mode)
+	}
+
+	// A platform added after the reload starts on the current mode.
+	p2 := &cardModeStubPlatform{stubPlatformEngine: &stubPlatformEngine{n: "feishu"}}
+	e.AddPlatform(p2)
+	if p2.mode != "unified" {
+		t.Fatalf("late platform card mode = %q, want unified", p2.mode)
+	}
+}

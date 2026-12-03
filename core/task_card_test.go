@@ -143,7 +143,7 @@ func TestTurnCard_ReflectsStepQueueAndFinish(t *testing.T) {
 
 	card := p.last()
 	body := cardBody(t, card)
-	if !strings.Contains(body, "**当前步骤：**`Bash · grep booking_check_fail_rate`") {
+	if !strings.Contains(body, "**当前步骤：** `Bash · grep booking_check_fail_rate`") {
 		t.Fatalf("body = %q, want inline current step", body)
 	}
 	if !strings.Contains(body, "排队中 (2)") {
@@ -229,7 +229,7 @@ func TestTurnCard_DelayedStartPostsCardAfterThreshold(t *testing.T) {
 		t.Fatalf("card posted after %v, want at least the 50ms delay", elapsed)
 	}
 	body := cardBody(t, p.last())
-	if !strings.Contains(body, "**当前步骤：**`Bash · git status`") {
+	if !strings.Contains(body, "**当前步骤：** `Bash · git status`") {
 		t.Fatalf("body = %q, want the pre-threshold step in the first post", body)
 	}
 	if !strings.Contains(body, "↳ 1. `帮我查下订单`") {
@@ -267,7 +267,7 @@ func TestTurnCard_UpdatesBeforeStartStayInMemory(t *testing.T) {
 		}
 	}
 	body := cardBody(t, p.last())
-	if !strings.Contains(body, "**当前步骤：**`Bash · ls`") || !strings.Contains(body, "↳ 1. `排队消息`") {
+	if !strings.Contains(body, "**当前步骤：** `Bash · ls`") || !strings.Contains(body, "↳ 1. `排队消息`") {
 		t.Fatalf("body = %q, want the accumulated step and queue", body)
 	}
 	tc.Finish(taskCardDone, "")
@@ -538,10 +538,10 @@ func TestTaskCardPreparingStaysOnOneLine(t *testing.T) {
 	tc.render(true)
 
 	body := cardBody(t, p.last())
-	if !strings.Contains(body, "**当前步骤：**准备中") {
+	if !strings.Contains(body, "**当前步骤：** 准备中") {
 		t.Fatalf("body = %q, want preparing on the label line", body)
 	}
-	if strings.Contains(body, "**当前步骤：**\n") {
+	if strings.Contains(body, "**当前步骤：** \n") {
 		t.Fatalf("body = %q, preparing must not break the line", body)
 	}
 	tc.Finish(taskCardDone, "")
@@ -565,10 +565,10 @@ func TestTaskCardInlineStepAndQueue(t *testing.T) {
 	if !ok {
 		t.Fatalf("first element = %T, want CardMarkdown", card.Elements[0])
 	}
-	if !strings.Contains(md.Content, "**当前步骤：**`Bash · cat <at id=all></at>`") {
+	if !strings.Contains(md.Content, "**当前步骤：** `Bash · cat <at id=all></at>`") {
 		t.Fatalf("step is not inline-coded verbatim: %q", md.Content)
 	}
-	if strings.Contains(md.Content, "**当前步骤：**\n") {
+	if strings.Contains(md.Content, "**当前步骤：** \n") {
 		t.Fatalf("step label must stay on one line: %q", md.Content)
 	}
 	if !strings.Contains(md.Content, "↳ 1. `[点我](http://x) **急**`") {
@@ -589,7 +589,7 @@ func TestTaskCardBodyCarriesOnlyProgress(t *testing.T) {
 	tc.SetQueue([]string{"再来一个"})
 	tc.render(true)
 
-	want := "**当前步骤：**`Bash · git status`\n📋 排队中 (1)\n↳ 1. `再来一个`"
+	want := "**当前步骤：** `Bash · git status`\n📋 排队中 (1)\n↳ 1. `再来一个`"
 	if body := cardBody(t, p.last()); body != want {
 		t.Fatalf("body = %q, want exactly the progress lines %q", body, want)
 	}
@@ -1064,6 +1064,9 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 	panel := cardPanel(running)
 	if panel == nil || panel.Expanded {
 		t.Fatalf("running panel = %+v, want a collapsed panel", panel)
+	}
+	if !strings.Contains(panel.HeaderHint, "点击展开/收起") {
+		t.Fatalf("panel header hint = %q, want the right-aligned toggle hint", panel.HeaderHint)
 	}
 	if len(panel.Rows) != 2 || panel.Rows[0].Name != "Bash" || panel.Rows[1].Name != "" {
 		t.Fatalf("panel rows = %+v, want step then narrative", panel.Rows)

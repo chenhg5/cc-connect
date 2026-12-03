@@ -289,6 +289,10 @@ func main() {
 			}
 			opts["cc_data_dir"] = cfg.DataDir
 			opts["cc_project"] = proj.Name
+			// The platform needs the effective card mode: unified sessions
+			// isolate topics by thread, legacy/rich keep the old root-chain
+			// behavior byte-for-byte (rollback safety).
+			opts["card_mode"] = config.EffectiveCardMode(cfg, &proj)
 			p, err := core.CreatePlatform(pc.Type, opts)
 			if err != nil {
 				// A config written by an older build may still name a platform

@@ -31,6 +31,15 @@ type MessageRecallDetector interface {
 	IsMessageRecalled(ctx context.Context, replyCtx any) (bool, error)
 }
 
+// CardModeSetter is implemented by platforms whose session or rendering
+// behavior depends on the effective card mode. The engine pushes the mode on
+// startup and on config reload so the platform cannot lag behind the engine
+// (for example, unified-mode topic isolation must not stay enabled after a
+// live rollback to legacy).
+type CardModeSetter interface {
+	SetCardMode(mode string)
+}
+
 // CronReplyTargetResolver is an optional interface for platforms that need to
 // map a logical cron session key to the actual reply target used at execution
 // time. This is useful for platforms where proactive replies may need to create

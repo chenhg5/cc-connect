@@ -159,6 +159,7 @@ const (
 	MsgTaskCardStarting            MsgKey = "task_card_starting"
 	MsgTaskCardRunningFooter       MsgKey = "task_card_running_footer"
 	MsgTaskCardProcessRunning      MsgKey = "task_card_process_running"
+	MsgTaskCardProcessToggleHint   MsgKey = "task_card_process_toggle_hint"
 	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
 	MsgTaskCardFailedHint          MsgKey = "task_card_failed_hint"
 	MsgTaskCardRootCauseNote       MsgKey = "task_card_rootcause_note"
@@ -706,11 +707,15 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTaskCardStep: {
 		LangEnglish: "**Current step:** %s",
-		LangChinese: "**当前步骤：**%s",
+		// A space after the closing ** is required: Feishu's markdown parser
+		// follows CommonMark's flanking rules, and "：**Bash" leaves the
+		// closing run unable to close (punctuation before, letter after), so
+		// the label renders as literal asterisks. "：** Bash" bolds correctly.
+		LangChinese: "**当前步骤：** %s",
 	},
 	MsgTaskCardLastStep: {
 		LangEnglish: "**Last step:** %s",
-		LangChinese: "**最后步骤：**%s",
+		LangChinese: "**最后步骤：** %s",
 	},
 	MsgTaskCardQueue: {
 		LangEnglish: "📋 Queued (%d)",
@@ -749,8 +754,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "✅ %s · 已完成（用时 %s）",
 	},
 	MsgTaskCardProcessPanel: {
-		LangEnglish: "Process · %d steps",
-		LangChinese: "排查过程 · %d 步",
+		LangEnglish: "▶ Process · %d steps",
+		LangChinese: "▶ 排查过程 · %d 步",
 	},
 	MsgTaskCardQueueOverflow: {
 		LangEnglish: "↳ %d more not shown",
@@ -765,8 +770,12 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "运行中 · 正在执行工具",
 	},
 	MsgTaskCardProcessRunning: {
-		LangEnglish: "Process · %d steps · running",
-		LangChinese: "排查过程 · %d 步 · 进行中",
+		LangEnglish: "▶ Process · %d steps · running",
+		LangChinese: "▶ 排查过程 · %d 步 · 进行中",
+	},
+	MsgTaskCardProcessToggleHint: {
+		LangEnglish: "▲ **Click to expand/collapse**",
+		LangChinese: "▲ **点击展开/收起**",
 	},
 	MsgTaskCardOverflow: {
 		LangEnglish: "… %d earlier steps",

@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -112,6 +113,10 @@ type replyContext struct {
 	messageID  string
 	chatID     string
 	sessionKey string
+	// skipThreadRoot: the session key came from a fallback topic-root walk
+	// (lookup failure or a first-hop quote outside the topic). The reply must
+	// not pin the thread to that unproven root.
+	skipThreadRoot bool
 	// forceThread keeps replies inside the message's thread even when
 	// thread_isolation/auto_thread are off (used by cron new_topic runs, where
 	// the freshly created root message must own the conversation).
@@ -135,8 +140,13 @@ type Platform struct {
 	groupReplyAll         bool
 	shareSessionInChannel bool
 	threadIsolation       bool
-	autoThread            bool   // when true, reply with ReplyInThread(true) to auto-create Feishu threads
-	threadAckMessage      string // first reply text when creating thread (e.g. "收到，正在处理中...")
+	// unifiedCard: card_mode=unified. Topic sessions are keyed by the topic
+	// root inside the message's thread instead of the quoted message's root
+	// chain; legacy/rich keep the old behavior exactly. Atomic because the
+	// engine pushes live config reloads while message handlers read it.
+	unifiedCard      atomic.Bool
+	autoThread       bool   // when true, reply with ReplyInThread(true) to auto-create Feishu threads
+	threadAckMessage string // first reply text when creating thread (e.g. "收到，正在处理中...")
 	// threadReplyWithoutMention: inside a thread the bot already joined, accept
 	// messages that do not @ the bot. Threads it never joined still need a
 	// mention, so unrelated conversations are left alone.
@@ -154,6 +164,10 @@ type Platform struct {
 	rootMu       sync.Mutex
 	rootCache    map[string]rootEntry
 	rootInflight map[string]chan struct{}
+	// threadRoots caches the message that started each topic, keyed by the
+	// Feishu thread id. Unified mode uses it so a new topic that quotes an
+	// older topic's message does not collapse into that older session.
+	threadRoots map[string]threadRootEntry
 	// Breaker state: after repeated Feishu failures, fail fast for a cooldown
 	// instead of making every topic wait for the lookup timeout.
 	rootFailStreak  int
@@ -232,6 +246,12 @@ func (p *Platform) SetCardNavigationHandler(h core.CardNavigationHandler) {
 	p.cardNavHandler = h
 }
 
+// SetCardMode is called by the engine on startup and on live config reload.
+// It is safe to call while message handlers read the mode.
+func (p *Platform) SetCardMode(mode string) {
+	p.unifiedCard.Store(strings.EqualFold(strings.TrimSpace(mode), "unified"))
+}
+
 func New(opts map[string]any) (core.Platform, error) {
 	return newPlatform("feishu", lark.FeishuBaseUrl, opts)
 }
@@ -274,6 +294,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	threadIsolation, _ := opts["thread_isolation"].(bool)
+	cardMode, _ := opts["card_mode"].(string)
+	if strings.EqualFold(strings.TrimSpace(cardMode), "unified") && !threadIsolation {
+		slog.Warn("feishu: card_mode=unified requires thread_isolation=true for topic session isolation")
+	}
 	autoThread, _ := opts["auto_thread"].(bool)
 	threadAckMessage, _ := opts["thread_ack_message"].(string)
 	if autoThread && threadAckMessage == "" {
@@ -359,6 +383,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		encryptKey:                encryptKey,
 		peerBots:                  peerBots,
 	}
+	base.SetCardMode(cardMode)
 	base.loadThreadSeen()
 
 	if !useInteractiveCard {
@@ -1212,8 +1237,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
 
-	sessionKey := p.makeSessionKey(ctx, msg, chatID, userID)
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+	sessionKey, sessionMode := p.makeSessionKeyWithMode(ctx, msg, chatID, userID)
+	rctx := replyContext{
+		messageID: messageID, chatID: chatID, sessionKey: sessionKey,
+		skipThreadRoot: sessionMode == "new_topic" || sessionMode == "lookup_failed",
+	}
 	slog.Debug(p.tag()+": routed inbound message",
 		"message_id", messageID,
 		"session_key", sessionKey,
@@ -3981,7 +4009,18 @@ func stripMentions(text string, mentions []*larkim.MentionEvent, botOpenID strin
 // TODO: Session-key derivation and reply-thread behavior are split across multiple code paths here.
 // Should revisit thread/root handling without changing thread_isolation=false behavior.
 func (p *Platform) makeSessionKey(ctx context.Context, msg *larkim.EventMessage, chatID, userID string) string {
+	key, _ := p.makeSessionKeyWithMode(ctx, msg, chatID, userID)
+	return key
+}
+
+// makeSessionKeyWithMode also returns the resolution mode. The reply path
+// uses it to avoid pinning a thread to a fallback root that the root walk
+// could not prove (lookup failure or a first-hop quote outside the topic).
+func (p *Platform) makeSessionKeyWithMode(ctx context.Context, msg *larkim.EventMessage, chatID, userID string) (string, string) {
 	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
+		if p.unifiedCard.Load() {
+			return p.makeUnifiedTopicSessionKey(ctx, msg, chatID, userID)
+		}
 		rootID := stringValue(msg.RootId)
 		if rootID == "" {
 			if messageID := stringValue(msg.MessageId); messageID != "" {
@@ -3992,7 +4031,7 @@ func (p *Platform) makeSessionKey(ctx context.Context, msg *larkim.EventMessage,
 					"chat_id", chatID, "user_id", userID, "message_id", messageID,
 					"root_id", "", "thread_id", stringValue(msg.ThreadId),
 					"canonical_root", messageID, "session_key", key, "mode", "new_root")
-				return key
+				return key, ""
 			}
 		}
 		if rootID != "" {
@@ -4015,13 +4054,66 @@ func (p *Platform) makeSessionKey(ctx context.Context, msg *larkim.EventMessage,
 					"root_id", rootID, "thread_id", stringValue(msg.ThreadId),
 					"canonical_root", top, "session_key", key)
 			}
-			return key
+			return key, ""
 		}
 	}
 	if p.shareSessionInChannel {
-		return fmt.Sprintf("%s:%s", p.tag(), chatID)
+		return fmt.Sprintf("%s:%s", p.tag(), chatID), ""
 	}
-	return fmt.Sprintf("%s:%s:%s", p.tag(), chatID, userID)
+	return fmt.Sprintf("%s:%s:%s", p.tag(), chatID, userID), ""
+}
+
+// makeUnifiedTopicSessionKey isolates one Feishu topic from the next. The
+// quoted message's root chain cannot be the session identity in unified mode:
+// when several people open their own topic on the same alert card, every
+// first message carries root_id=<card> but a different thread_id. Following
+// the root chain merged all of them into the earliest topic, so only that
+// topic ever received the card updates. The topic root is instead the first
+// message inside this thread; the session key stays root:<messageID>, so a
+// reconstructed reply context can still reply to a real message.
+//
+// Legacy and rich modes never enter this function.
+func (p *Platform) makeUnifiedTopicSessionKey(ctx context.Context, msg *larkim.EventMessage, chatID, userID string) (string, string) {
+	messageID := stringValue(msg.MessageId)
+	rootID := stringValue(msg.RootId)
+	threadID := stringValue(msg.ThreadId)
+	if messageID == "" {
+		// Defensive: a topic key needs a real message id. Fall back to the
+		// ordinary group key rather than emit a malformed "root:" session.
+		if p.shareSessionInChannel {
+			return fmt.Sprintf("%s:%s", p.tag(), chatID), ""
+		}
+		return fmt.Sprintf("%s:%s:%s", p.tag(), chatID, userID), ""
+	}
+	if rootID != "" || threadID != "" {
+		// Remember both facts now: later messages in this topic can then stop
+		// their root walk exactly here instead of following a quote out of it.
+		p.rememberMessage(messageID, rootID, threadID)
+	}
+
+	if threadID == "" {
+		// Unified: every trigger without a thread owns its new topic. The
+		// auto_thread setting only decides whether the reply opens that topic;
+		// it must not collapse distinct triggers into the quoted message's
+		// session.
+		key := fmt.Sprintf("%s:%s:root:%s", p.tag(), chatID, messageID)
+		slog.Info(p.tag()+": topic session resolved",
+			"chat_id", chatID, "user_id", userID, "message_id", messageID,
+			"root_id", rootID, "thread_id", "", "canonical_root", messageID,
+			"session_key", key, "mode", "new_topic_trigger")
+		return key, "new_topic_trigger"
+	}
+
+	topicRoot, mode := p.topicRoot(ctx, messageID, rootID, threadID)
+	if topicRoot == "" {
+		topicRoot = messageID
+	}
+	key := fmt.Sprintf("%s:%s:root:%s", p.tag(), chatID, topicRoot)
+	slog.Info(p.tag()+": topic session resolved",
+		"chat_id", chatID, "user_id", userID, "message_id", messageID,
+		"root_id", rootID, "thread_id", threadID, "canonical_root", topicRoot,
+		"session_key", key, "mode", mode)
+	return key, mode
 }
 
 func (p *Platform) sessionKeyFromCardAction(chatID, userID string, value map[string]any) string {
@@ -4099,6 +4191,12 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 			if resp.Data != nil {
 				if tid := stringValue(resp.Data.ThreadId); tid != "" {
 					p.markThread(tid)
+					if p.unifiedCard.Load() {
+						if !rc.skipThreadRoot {
+							p.rememberThreadRootFromSession(tid, rc.sessionKey)
+						}
+						p.rememberMessageThread(rc.messageID, tid)
+					}
 				}
 			}
 			return nil
@@ -4127,6 +4225,12 @@ func (p *Platform) replyMessageReturningID(ctx context.Context, rc replyContext,
 				msgID = stringValue(resp.Data.MessageId)
 				if tid := stringValue(resp.Data.ThreadId); tid != "" {
 					p.markThread(tid)
+					if p.unifiedCard.Load() {
+						if !rc.skipThreadRoot {
+							p.rememberThreadRootFromSession(tid, rc.sessionKey)
+						}
+						p.rememberMessageThread(rc.messageID, tid)
+					}
 				}
 			}
 			return nil

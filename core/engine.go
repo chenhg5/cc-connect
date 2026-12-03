@@ -612,9 +612,20 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 	e.ttsSaveFunc = fn
 }
 
-// SetDisplayConfig overrides the default truncation settings.
+// SetDisplayConfig overrides the default truncation settings. The effective
+// card mode is pushed to platforms that key sessions by it, so a live config
+// reload cannot leave the engine and platform on different modes.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
 	e.display = cfg
+	e.applyCardMode(cfg.CardMode)
+}
+
+func (e *Engine) applyCardMode(mode string) {
+	for _, p := range e.platforms {
+		if setter, ok := p.(CardModeSetter); ok {
+			setter.SetCardMode(mode)
+		}
+	}
 }
 
 // SetInstantReply configures the immediate confirmation reply.
@@ -753,6 +764,9 @@ func (e *Engine) SetModelSaveFunc(fn func(model string) error) {
 // or if the engine is already running, it is started immediately.
 func (e *Engine) AddPlatform(p Platform) {
 	e.platforms = append(e.platforms, p)
+	if setter, ok := p.(CardModeSetter); ok {
+		setter.SetCardMode(e.display.CardMode)
+	}
 }
 
 func (e *Engine) SetCronScheduler(cs *CronScheduler) {

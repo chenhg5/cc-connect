@@ -1362,7 +1362,11 @@ func (tc *turnCard) buildCardLocked() *Card {
 			}
 			elements = append(elements, CardCollapsible{
 				Title: tc.e.i18n.Tf(titleKey, tc.processStepCount()),
-				Rows:  rows,
+				// Right-aligned in the panel's first content row. Feishu only
+				// toggles a collapsible panel from its header, so once the
+				// details are open this points people back to the title.
+				HeaderHint: tc.e.i18n.T(MsgTaskCardProcessToggleHint),
+				Rows:       rows,
 				// The process detail is always collapsed by default (running and
 				// finished): the card body already shows the latest step; users
 				// expand the panel when they want the full timeline.

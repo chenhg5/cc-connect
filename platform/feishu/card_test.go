@@ -497,15 +497,19 @@ func TestRenderCardMapV2StatusIcons(t *testing.T) {
 	panel := elems[0].(map[string]any)
 	rows := panel["elements"].([]any)
 	rowLine := func(row any) string {
-		text, _ := row.(map[string]any)["text"].(map[string]any)
+		cell := row.(map[string]any)
+		if cell["tag"] == "column_set" {
+			cell = cell["columns"].([]any)[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
+		}
+		text, _ := cell["text"].(map[string]any)
 		content, _ := text["content"].(string)
 		return content
 	}
-	if got := rowLine(rows[0]); !strings.Contains(got, "✅") || !strings.Contains(got, "Bash") {
-		t.Fatalf("first row = %q, want ✅ Bash", got)
+	if got := rowLine(rows[0]); !strings.Contains(got, "✓") || !strings.Contains(got, "Bash") {
+		t.Fatalf("first row = %q, want muted ✓ Bash", got)
 	}
-	if got := rowLine(rows[1]); !strings.Contains(got, "⏳") || !strings.Contains(got, "Read") {
-		t.Fatalf("second row = %q, want ⏳ Read", got)
+	if got := rowLine(rows[1]); !strings.Contains(got, "◐") || !strings.Contains(got, "Read") {
+		t.Fatalf("second row = %q, want muted ◐ Read", got)
 	}
 }
 
@@ -541,20 +545,24 @@ func TestRenderCardMapV2FooterRow(t *testing.T) {
 	}
 }
 
-func TestRenderCardMapV2ProcessRowIsSingleElement(t *testing.T) {
+func TestRenderCardMapV2LongProcessRowIsSingleElement(t *testing.T) {
+	// Above the column budget the panel must go back to one element per step;
+	// a multi-column layout at this size is what triggered 11310.
+	rows := make([]core.CardCollapsibleRow, maxColumnProcessRows+1)
+	for i := range rows {
+		rows[i] = core.CardCollapsibleRow{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"}
+	}
 	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
-		core.CardCollapsible{Title: "p", Expanded: true, Rows: []core.CardCollapsibleRow{
-			{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"},
-		}},
+		core.CardCollapsible{Title: "p", Expanded: true, Rows: rows},
 	}}
 	got := decodeRenderedCard(t, card)
 	body := got["body"].(map[string]any)
 	panel := body["elements"].([]any)[0].(map[string]any)
-	rows := panel["elements"].([]any)
-	if len(rows) != 1 {
-		t.Fatalf("panel elements = %d, want one element per step", len(rows))
+	rowsOut := panel["elements"].([]any)
+	if len(rowsOut) != len(rows) {
+		t.Fatalf("panel elements = %d, want one element per step", len(rowsOut))
 	}
-	row := rows[0].(map[string]any)
+	row := rowsOut[0].(map[string]any)
 	if row["tag"] != "div" {
 		t.Fatalf("row = %#v, want a single div", row)
 	}
@@ -577,6 +585,11 @@ func TestRenderCardMapV2ProcessElementBudget(t *testing.T) {
 	panel := body["elements"].([]any)[0].(map[string]any)
 	if n := len(panel["elements"].([]any)); n != 23 {
 		t.Fatalf("panel elements = %d, want 23 (one per step)", n)
+	}
+	for i, raw := range panel["elements"].([]any) {
+		if tag := raw.(map[string]any)["tag"]; tag != "div" {
+			t.Fatalf("step %d tag = %v, want single div (11310 guard)", i, tag)
+		}
 	}
 	raw := renderCard(card, "")
 	if len(raw) > maxTaskCardJSONBytes {
@@ -617,5 +630,150 @@ func TestRenderCardMapV1CardFooter(t *testing.T) {
 	action := elems[1].(map[string]any)
 	if action["tag"] != "action" {
 		t.Fatalf("second = %#v, want action", action)
+	}
+}
+
+// Small panels use the two-column layout so every summary starts at the same
+// x (and wrapped summary lines stay under the command, not at the card edge).
+func TestRenderCardMapV2ProcessRowsAlignSummaries(t *testing.T) {
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardCollapsible{
+			Title: "排查过程 · 2 步",
+			Rows: []core.CardCollapsibleRow{
+				{Name: "Bash", Text: "for kw in a b; do echo $kw; done 单确认校验", Status: "done", Time: "0:12"},
+				{Name: "Log", Text: "单确认校验", Status: "done", Time: "0:13"},
+				{Text: "两步都已完成。", Time: "0:14"},
+			},
+		},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	panel := body["elements"].([]any)[0].(map[string]any)
+	rows := panel["elements"].([]any)
+	if len(rows) != 3 {
+		t.Fatalf("panel elements = %d, want 3", len(rows))
+	}
+
+	for i, wantText := range []string{"Bash", "Log"} {
+		row, ok := rows[i].(map[string]any)
+		if !ok || row["tag"] != "column_set" {
+			t.Fatalf("step row %d = %#v, want column_set", i, rows[i])
+		}
+		columns := row["columns"].([]any)
+		if len(columns) != 2 {
+			t.Fatalf("step row %d columns = %d, want 2", i, len(columns))
+		}
+		prefix := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
+		prefixText := prefix["text"].(map[string]any)["content"].(string)
+		if !strings.Contains(prefixText, wantText) {
+			t.Fatalf("prefix = %q, want tool %q", prefixText, wantText)
+		}
+		summary := columns[1].(map[string]any)["elements"].([]any)[0].(map[string]any)
+		summaryText := summary["text"].(map[string]any)["content"].(string)
+		if want := mutedMarkdown(cardTextForTest(i)); summaryText != want {
+			t.Fatalf("summary %d = %q, want muted %q", i, summaryText, want)
+		}
+	}
+	if tag := rows[2].(map[string]any)["tag"]; tag != "markdown" {
+		t.Fatalf("narrative row tag = %v, want markdown", tag)
+	}
+}
+
+func cardTextForTest(i int) string {
+	if i == 0 {
+		return "for kw in a b; do echo $kw; done 单确认校验"
+	}
+	return "单确认校验"
+}
+
+// The toggle hint sits in the panel's top row, right-aligned: a weighted
+// spacer column followed by an auto-width hint column.
+func TestRenderCardMapV2ProcessHeaderHintRightAligned(t *testing.T) {
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardCollapsible{
+			Title:      "▶ 排查过程 · 2 步",
+			HeaderHint: "<font color='blue'>▲</font> **点击展开/收起**",
+			Rows: []core.CardCollapsibleRow{
+				{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"},
+			},
+		},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	panel := body["elements"].([]any)[0].(map[string]any)
+	headerTitle := panel["header"].(map[string]any)["title"].(map[string]any)
+	if headerTitle["tag"] != "markdown" {
+		t.Fatalf("panel title tag = %v, want markdown", headerTitle["tag"])
+	}
+	if title := headerTitle["content"].(string); !strings.Contains(title, "grey") {
+		t.Fatalf("panel title = %q, want the muted grey override", title)
+	}
+	elems := panel["elements"].([]any)
+	if len(elems) != 2 {
+		t.Fatalf("panel elements = %d, want hint row + step row", len(elems))
+	}
+	hint, ok := elems[0].(map[string]any)
+	if !ok || hint["tag"] != "column_set" {
+		t.Fatalf("hint row = %#v, want column_set", elems[0])
+	}
+	columns := hint["columns"].([]any)
+	if len(columns) != 2 {
+		t.Fatalf("hint columns = %d, want spacer + hint", len(columns))
+	}
+	spacer := columns[0].(map[string]any)
+	if spacer["width"] != "weighted" {
+		t.Fatalf("spacer width = %v, want weighted", spacer["width"])
+	}
+	right := columns[1].(map[string]any)
+	if right["width"] != "auto" {
+		t.Fatalf("hint width = %v, want auto", right["width"])
+	}
+	content := right["elements"].([]any)[0].(map[string]any)["content"].(string)
+	if !strings.Contains(content, "点击展开/收起") {
+		t.Fatalf("hint content = %q", content)
+	}
+}
+
+func TestSetCardMode(t *testing.T) {
+	p := &Platform{}
+	p.SetCardMode(" unified ")
+	if !p.unifiedCard.Load() {
+		t.Fatal("unified mode not enabled")
+	}
+	p.SetCardMode("legacy")
+	if p.unifiedCard.Load() {
+		t.Fatal("legacy mode must disable unified session keys")
+	}
+	p.SetCardMode("")
+	if p.unifiedCard.Load() {
+		t.Fatal("empty card mode must fall back to legacy")
+	}
+}
+
+// The 11310 budget must count narrative rows and the hint, not only named
+// steps. 14 steps + 26 narratives exceeds the node budget and must fall back
+// to the one-element-per-row layout.
+func TestRenderCardMapV2ProcessNodeBudgetIncludesNarratives(t *testing.T) {
+	rows := make([]core.CardCollapsibleRow, 0, 40)
+	for i := 0; i < 14; i++ {
+		rows = append(rows, core.CardCollapsibleRow{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"})
+	}
+	for i := 0; i < 26; i++ {
+		rows = append(rows, core.CardCollapsibleRow{Text: "叙述", Time: "0:13"})
+	}
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardCollapsible{Title: "排查过程 · 14 步", Rows: rows, Expanded: true},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	panel := body["elements"].([]any)[0].(map[string]any)
+	elems := panel["elements"].([]any)
+	if len(elems) != len(rows) {
+		t.Fatalf("panel elements = %d, want %d (one per row)", len(elems), len(rows))
+	}
+	for i, raw := range elems {
+		if tag := raw.(map[string]any)["tag"]; tag == "column_set" {
+			t.Fatalf("row %d used a column_set despite the node budget; want single-line fallback", i)
+		}
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"time"
 
 	larkcore "github.com/larksuite/oapi-sdk-go/v3/core"
@@ -25,13 +26,27 @@ const (
 	// fast for the cooldown, then one probe is allowed through.
 	rootBreakerThreshold = 3
 	rootBreakerCooldown  = 30 * time.Second
+	// threadRootTTL bounds the thread -> topic-root fact. Threads are
+	// long-lived; typos/cross-chat collisions are bounded by the cap.
+	threadRootTTL = 7 * 24 * time.Hour
+	threadRootMax = 4096
 )
 
 var errRootLookupBreaker = errors.New("root lookup circuit open")
 
-// rootEntry records the parent of one message. An empty rootID means the
-// message has no parent, i.e. it is the top of its reply chain.
+// rootEntry records the parent of one message and the topic it belongs to.
+// An empty rootID means the message has no parent, i.e. it is the top of its
+// reply chain. threadID is empty for messages outside topics.
 type rootEntry struct {
+	rootID   string
+	threadID string
+	at       time.Time
+}
+
+// threadRootEntry names the first message of a topic. The root is always a
+// real message id (never the thread id), so reconstructed reply contexts can
+// still call Im.Message.Reply.
+type threadRootEntry struct {
 	rootID string
 	at     time.Time
 }
@@ -45,19 +60,63 @@ type rootEntry struct {
 // rememberRoot records where a message came from. Callers pass fields the
 // Feishu event already carries, so this never costs an API call.
 func (p *Platform) rememberRoot(messageID, rootID string) {
-	if messageID == "" || messageID == rootID {
+	p.rememberMessage(messageID, rootID, "")
+}
+
+// rememberMessage records a message's parent and topic in one fact. The
+// thread id is what lets unified sessions stop a root walk at the topic
+// boundary instead of merging a new topic into the message it quotes.
+func (p *Platform) rememberMessage(messageID, rootID, threadID string) {
+	if messageID == "" {
+		return
+	}
+	if messageID == rootID {
+		rootID = ""
+	}
+	p.rootMu.Lock()
+	defer p.rootMu.Unlock()
+	now := time.Now()
+	threadID = firstNonEmpty(threadID, p.cachedThreadLocked(messageID))
+	p.storeRootLocked(messageID, rootID, threadID, now)
+}
+
+// rememberMessageThread backfills only the topic of an already known message,
+// leaving its parent chain intact. It deliberately does not create an entry:
+// an uncached message must be fetched to learn its real parent.
+func (p *Platform) rememberMessageThread(messageID, threadID string) {
+	if messageID == "" || threadID == "" {
 		return
 	}
 	p.rootMu.Lock()
 	defer p.rootMu.Unlock()
-	p.storeRootLocked(messageID, rootID, time.Now())
+	e, ok := p.rootCache[messageID]
+	if !ok {
+		return
+	}
+	e.threadID = threadID
+	e.at = time.Now()
+	p.storeRootLocked(messageID, e.rootID, e.threadID, e.at)
 }
 
-func (p *Platform) storeRootLocked(messageID, rootID string, now time.Time) {
+func (p *Platform) cachedThreadLocked(messageID string) string {
+	if p.rootCache == nil {
+		return ""
+	}
+	return p.rootCache[messageID].threadID
+}
+
+func firstNonEmpty(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func (p *Platform) storeRootLocked(messageID, rootID, threadID string, now time.Time) {
 	if p.rootCache == nil {
 		p.rootCache = make(map[string]rootEntry)
 	}
-	p.rootCache[messageID] = rootEntry{rootID: rootID, at: now}
+	p.rootCache[messageID] = rootEntry{rootID: rootID, threadID: threadID, at: now}
 	if len(p.rootCache) <= rootCacheMax {
 		return
 	}
@@ -112,14 +171,14 @@ func (p *Platform) canonicalRoot(ctx context.Context, messageID string) string {
 
 		e, ok := p.cachedRoot(cur)
 		if !ok {
-			rootID, err := p.lookupRootID(ctx, cur)
+			info, err := p.lookupMessageInfo(ctx, cur)
 			if err != nil {
 				slog.Warn(p.tag()+": root lookup failed, using current id",
 					"message_id", cur, "root_of", messageID, "hops", depth,
 					"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
 				return cur
 			}
-			e = rootEntry{rootID: rootID}
+			e = info
 		}
 		if e.rootID == "" {
 			return cur
@@ -132,9 +191,144 @@ func (p *Platform) canonicalRoot(ctx context.Context, messageID string) string {
 	return cur
 }
 
-// lookupRootID queries Feishu for one message. Concurrent callers asking for
-// the same message wait for the first lookup instead of hitting the API twice.
-func (p *Platform) lookupRootID(ctx context.Context, messageID string) (string, error) {
+// topicRoot returns the message id that should own the session for threadID.
+// It walks the reply chain but stops at the first message that belongs to a
+// different topic: a new topic that quotes an older topic's card must not be
+// merged into the older session. The returned id is always a real message id,
+// so ReconstructReplyCtx can still reply to it.
+func (p *Platform) topicRoot(ctx context.Context, messageID, rootID, threadID string) (string, string) {
+	if threadID == "" {
+		return p.canonicalRoot(ctx, rootID), "legacy"
+	}
+	if root, ok := p.cachedThreadRoot(threadID); ok {
+		return root, "thread_cache"
+	}
+	if rootID == "" {
+		p.rememberThreadRoot(threadID, messageID)
+		return messageID, "new_root"
+	}
+
+	start := time.Now()
+	cur := rootID
+	candidate := ""
+	lookupFailed := false
+	visited := make(map[string]struct{}, 4)
+	for depth := 0; depth < rootWalkMaxDepth; depth++ {
+		if _, seen := visited[cur]; seen {
+			slog.Warn(p.tag()+": topic root chain cycle detected",
+				"message_id", messageID, "node", cur, "thread_id", threadID)
+			break
+		}
+		visited[cur] = struct{}{}
+
+		info, ok := p.cachedRoot(cur)
+		if !ok {
+			var err error
+			info, err = p.lookupMessageInfo(ctx, cur)
+			if err != nil {
+				slog.Warn(p.tag()+": topic root lookup failed, using current message",
+					"message_id", messageID, "node", cur, "thread_id", threadID,
+					"elapsed_ms", time.Since(start).Milliseconds(), "error", err)
+				lookupFailed = true
+				break
+			}
+		}
+		if info.threadID != threadID {
+			// This node is outside the topic (or outside all topics). The
+			// previous in-topic node is where this topic starts.
+			break
+		}
+		candidate = cur
+		if info.rootID == "" {
+			break
+		}
+		cur = info.rootID
+	}
+	if candidate == "" {
+		// The quoted chain leaves the topic on the first hop. The current
+		// message may be the topic head (a new topic quoting an outside
+		// message) or a late-join message quoting outside. We cannot prove
+		// which, so use it for this turn but do not pin the whole thread: a
+		// later in-topic message walks to the real head and establishes the
+		// mapping. This mirrors the lookup-failure path.
+		if lookupFailed {
+			return messageID, "lookup_failed"
+		}
+		return messageID, "new_topic"
+	}
+	if lookupFailed {
+		// We could not prove where the topic starts (even if an intermediate
+		// ancestor was already cached). Use this candidate for the current
+		// turn, but do not pin the whole thread to it: a later message must
+		// be allowed to retry the walk.
+		return candidate, "lookup_failed"
+	}
+	p.rememberThreadRoot(threadID, candidate)
+	return candidate, "thread_walk"
+}
+
+func (p *Platform) cachedThreadRoot(threadID string) (string, bool) {
+	if threadID == "" {
+		return "", false
+	}
+	p.rootMu.Lock()
+	defer p.rootMu.Unlock()
+	e, ok := p.threadRoots[threadID]
+	if !ok {
+		return "", false
+	}
+	if time.Since(e.at) > threadRootTTL {
+		delete(p.threadRoots, threadID)
+		return "", false
+	}
+	return e.rootID, true
+}
+
+func (p *Platform) rememberThreadRoot(threadID, rootID string) {
+	if threadID == "" || rootID == "" {
+		return
+	}
+	now := time.Now()
+	p.rootMu.Lock()
+	defer p.rootMu.Unlock()
+	if p.threadRoots == nil {
+		p.threadRoots = make(map[string]threadRootEntry)
+	}
+	p.threadRoots[threadID] = threadRootEntry{rootID: rootID, at: now}
+	if len(p.threadRoots) <= threadRootMax {
+		return
+	}
+	for id, e := range p.threadRoots {
+		if now.Sub(e.at) > threadRootTTL {
+			delete(p.threadRoots, id)
+		}
+	}
+	for id := range p.threadRoots {
+		if len(p.threadRoots) <= threadRootMax*3/4 {
+			break
+		}
+		delete(p.threadRoots, id)
+	}
+}
+
+// rememberThreadRootFromSession records the topic owner implied by a turn's
+// session key (feishu:<chat>:root:<messageID>). It is called when the bot
+// replies into a topic, which is also how a bot-opened topic gets its id.
+func (p *Platform) rememberThreadRootFromSession(threadID, sessionKey string) {
+	parts := strings.SplitN(sessionKey, ":", 3)
+	if len(parts) != 3 || !strings.HasPrefix(parts[2], "root:") {
+		return
+	}
+	rootID := strings.TrimPrefix(parts[2], "root:")
+	if rootID != "" {
+		p.rememberThreadRoot(threadID, rootID)
+	}
+}
+
+// lookupMessageInfo queries Feishu for one message. Concurrent callers asking
+// for the same message wait for the first lookup instead of hitting the API
+// twice. It returns the message's parent and the topic it belongs to.
+func (p *Platform) lookupMessageInfo(ctx context.Context, messageID string) (rootEntry, error) {
 	p.rootMu.Lock()
 	if p.rootInflight == nil {
 		p.rootInflight = make(map[string]chan struct{})
@@ -145,33 +339,36 @@ func (p *Platform) lookupRootID(ctx context.Context, messageID string) (string, 
 		select {
 		case <-ch:
 			if e, ok := p.cachedRoot(messageID); ok {
-				return e.rootID, nil
+				return e, nil
 			}
-			return "", fmt.Errorf("%s: lookup for %s failed", p.tag(), messageID)
+			return rootEntry{}, fmt.Errorf("%s: lookup for %s failed", p.tag(), messageID)
 		case <-ctx.Done():
-			return "", ctx.Err()
+			return rootEntry{}, ctx.Err()
 		}
 	}
 	ch := make(chan struct{})
 	p.rootInflight[messageID] = ch
 	p.rootMu.Unlock()
 
-	rootID, err := p.fetchRootID(ctx, messageID)
+	rootID, threadID, err := p.fetchMessageInfo(ctx, messageID)
 
 	p.rootMu.Lock()
 	if err == nil {
 		// Store before closing the channel so waiters can read the result.
-		p.storeRootLocked(messageID, rootID, time.Now())
+		p.storeRootLocked(messageID, rootID, threadID, time.Now())
 	}
 	delete(p.rootInflight, messageID)
 	close(ch)
 	p.rootMu.Unlock()
-	return rootID, err
+	if err != nil {
+		return rootEntry{}, err
+	}
+	return rootEntry{rootID: rootID, threadID: threadID}, nil
 }
 
-func (p *Platform) fetchRootID(ctx context.Context, messageID string) (string, error) {
+func (p *Platform) fetchMessageInfo(ctx context.Context, messageID string) (string, string, error) {
 	if until, open := p.rootBreakerOpen(); open {
-		return "", fmt.Errorf("%s: %w until %s", p.tag(), errRootLookupBreaker, until.Format(time.RFC3339))
+		return "", "", fmt.Errorf("%s: %w until %s", p.tag(), errRootLookupBreaker, until.Format(time.RFC3339))
 	}
 
 	// One budget for the whole lookup: retries and token refresh cannot
@@ -181,24 +378,24 @@ func (p *Platform) fetchRootID(ctx context.Context, messageID string) (string, e
 
 	startedAt := time.Now()
 	req := larkim.NewGetMessageReqBuilder().MessageId(messageID).Build()
-	var rootID string
+	var rootID, threadID string
 	err := p.withTransientRetry(cctx, "root_lookup", func() error {
-		return p.fetchRootOnce(cctx, req, messageID, &rootID)
+		return p.fetchMessageInfoOnce(cctx, req, messageID, &rootID, &threadID)
 	})
 	if err != nil {
 		if ctx.Err() == nil {
 			p.noteRootLookupFailure(messageID, err)
 		}
-		return "", err
+		return "", "", err
 	}
 	p.noteRootLookupSuccess()
 	slog.Info(p.tag()+": root lookup resolved",
-		"message_id", messageID, "root_id", rootID,
+		"message_id", messageID, "root_id", rootID, "thread_id", threadID,
 		"elapsed_ms", time.Since(startedAt).Milliseconds())
-	return rootID, nil
+	return rootID, threadID, nil
 }
 
-func (p *Platform) fetchRootOnce(ctx context.Context, req *larkim.GetMessageReq, messageID string, out *string) error {
+func (p *Platform) fetchMessageInfoOnce(ctx context.Context, req *larkim.GetMessageReq, messageID string, rootOut, threadOut *string) error {
 	resp, err := p.client.Im.Message.Get(ctx, req)
 	if err != nil || (resp != nil && !resp.Success()) {
 		if isTenantAccessTokenInvalid(err) || (resp != nil && resp.Code == 99991663) {
@@ -224,12 +421,14 @@ func (p *Platform) fetchRootOnce(ctx context.Context, req *larkim.GetMessageReq,
 	if resp.Data == nil || len(resp.Data.Items) == 0 || resp.Data.Items[0] == nil {
 		return fmt.Errorf("%s: get message %s: empty data", p.tag(), messageID)
 	}
-	rootID := stringValue(resp.Data.Items[0].RootId)
+	item := resp.Data.Items[0]
+	rootID := stringValue(item.RootId)
 	if rootID == messageID {
 		// Defensive: a self-referencing root_id would look like a cycle.
 		rootID = ""
 	}
-	*out = rootID
+	*rootOut = rootID
+	*threadOut = stringValue(item.ThreadId)
 	return nil
 }
 

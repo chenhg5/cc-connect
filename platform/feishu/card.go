@@ -23,6 +23,16 @@ func plainText(content string) map[string]any {
 	return map[string]any{"tag": "plain_text", "content": content}
 }
 
+// mutedMarkdown lowers the contrast of the process panel's secondary content
+// (a light overlay effect) while keeping it readable, matching the panel
+// title's grey. Only the unified process panel uses it.
+func mutedMarkdown(content string) string {
+	if strings.TrimSpace(content) == "" {
+		return content
+	}
+	return "<font color='grey'>" + content + "</font>"
+}
+
 // trackCardActionMsg remembers the card message for a session so RefreshCard
 // can patch it in place. Expired entries are pruned on every write and the map
 // is capped so a long-running process cannot grow it without bound.
@@ -608,6 +618,26 @@ func rowStatusName(status, name string) string {
 	return name
 }
 
+// mutedRowStatusName uses monochrome glyphs so the status inherits the
+// process panel's grey font. Emoji keep their own colours and would break the
+// low-contrast overlay.
+func mutedRowStatusName(status, name string) string {
+	switch status {
+	case "running":
+		return "◐ " + name
+	case "done":
+		return "✓ " + name
+	case "failed":
+		return "✕ " + name
+	case "stopped":
+		return "■ " + name
+	}
+	if name == "👤" {
+		return "›"
+	}
+	return name
+}
+
 // v2Button renders a Card JSON 2.0 button with a callback behavior.
 func v2Button(btn core.CardButton, sessionKey string) map[string]any {
 	btnType := btn.Type
@@ -663,10 +693,47 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 		case core.CardMarkdown:
 			elements = append(elements, map[string]any{"tag": "markdown", "content": e.Content})
 		case core.CardCollapsible:
-			panelElements := make([]map[string]any, 0, len(e.Rows)+len(e.Lines)+1)
-			if e.Body != "" {
-				panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": e.Body})
+			panelElements := make([]map[string]any, 0, len(e.Rows)+len(e.Lines)+2)
+			if e.HeaderHint != "" {
+				// Spacer + auto-width hint puts the toggle copy at the top
+				// right, immediately under the panel's clickable header.
+				panelElements = append(panelElements, map[string]any{
+					"tag":       "column_set",
+					"flex_mode": "none",
+					"columns": []map[string]any{
+						{
+							"tag": "column", "width": "weighted", "weight": 5,
+							"elements": []map[string]any{{"tag": "markdown", "content": " "}},
+						},
+						{
+							"tag": "column", "width": "auto",
+							"elements": []map[string]any{{"tag": "markdown", "content": mutedMarkdown(e.HeaderHint)}},
+						},
+					},
+				})
 			}
+			if e.Body != "" {
+				panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": mutedMarkdown(e.Body)})
+			}
+			// Two-column rows keep every summary (and every wrapped line)
+			// aligned at the same x, including when the tool name changes
+			// width. Each row costs five nested elements, so cap the column
+			// layout well below the single-card element limit; long panels
+			// fall back to the one-element line that cannot trigger 11310.
+			columnRows := 0
+			panelNodes := 0
+			if e.HeaderHint != "" {
+				panelNodes += 5 // column_set + 2 columns + 2 text nodes
+			}
+			for _, row := range e.Rows {
+				if strings.TrimSpace(row.Name) != "" {
+					columnRows++
+					panelNodes += 5 // column row: see the comment above
+				} else {
+					panelNodes++ // narrative row
+				}
+			}
+			useColumns := columnRows > 0 && columnRows <= maxColumnProcessRows && panelNodes <= maxColumnProcessNodes
 			for _, line := range e.Lines {
 				panelElements = append(panelElements, map[string]any{
 					"tag":  "div",
@@ -679,32 +746,75 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				if name == "" {
 					if text != "" {
 						if row.Time != "" {
-							text = "<font color='grey'>[" + row.Time + "]</font> " + text
+							text = "[" + row.Time + "] " + text
 						}
-						panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": text})
+						panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": mutedMarkdown(text)})
 					}
 					continue
 				}
-				// One element per step: Feishu rejects cards whose element count
-				// exceeds the limit (11310); a 3-column row costs ~7 elements and
-				// a 23-step panel would blow the budget.
-				var line strings.Builder
+				var prefix strings.Builder
 				if row.Time != "" {
-					line.WriteString("<font color='grey'>" + row.Time + "</font>  ")
+					prefix.WriteString(row.Time + "  ")
 				}
-				line.WriteString(rowStatusName(row.Status, core.CardInlineCode(name)))
+				// Plain text, not an inline-code chip: Feishu code spans keep
+				// their own colour, which would break the panel's uniform
+				// low-contrast grey.
+				prefix.WriteString(mutedRowStatusName(row.Status, core.CardPlainText(name)))
+				if useColumns {
+					// The summary lives in its own column, so every row starts
+					// at the same x and a wrapped line (e.g. a trailing Chinese
+					// label after "for kw ...") is indented under the command
+					// instead of falling back to the card's left edge.
+					summary := core.CardPlainText(text)
+					if summary == "" {
+						summary = " "
+					}
+					panelElements = append(panelElements, map[string]any{
+						"tag":       "column_set",
+						"flex_mode": "none",
+						"columns": []map[string]any{
+							{
+								"tag": "column", "width": "weighted", "weight": 2,
+								"vertical_align": "top",
+								"elements": []map[string]any{{
+									"tag":  "div",
+									"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(prefix.String())},
+								}},
+							},
+							{
+								"tag": "column", "width": "weighted", "weight": 5,
+								"vertical_align": "top",
+								"elements": []map[string]any{{
+									"tag":  "div",
+									"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(summary)},
+								}},
+							},
+						},
+					})
+					continue
+				}
+				// Fallback for long panels: one element per step. Feishu rejects
+				// cards whose element count exceeds the limit (11310); a
+				// multi-column row costs ~5 nested elements, so long panels use
+				// the compact single line instead.
+				line := prefix.String()
 				if text != "" {
-					line.WriteString("  " + core.CardPlainText(text))
+					line += "  " + core.CardPlainText(text)
 				}
 				panelElements = append(panelElements, map[string]any{
 					"tag":  "div",
-					"text": map[string]any{"tag": "lark_md", "content": line.String()},
+					"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(line)},
 				})
 			}
 			elements = append(elements, map[string]any{
-				"tag":              "collapsible_panel",
-				"expanded":         e.Expanded,
-				"header":           map[string]any{"title": plainText(e.Title)},
+				"tag":      "collapsible_panel",
+				"expanded": e.Expanded,
+				// Markdown title (Feishu 7.32+) lets the panel title use the
+				// same muted grey as its content; plain_text cannot carry a
+				// colour. Only the panel header, not the card header, changes.
+				"header": map[string]any{"title": map[string]any{
+					"tag": "markdown", "content": mutedMarkdown(e.Title),
+				}},
 				"background_color": "grey",
 				"border":           map[string]any{"color": "grey"},
 				"vertical_spacing": "8px",
@@ -773,6 +883,18 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 // maxTaskCardJSONBytes mirrors the rich card's payload budget: beyond this the
 // message API rejects the whole card.
 const maxTaskCardJSONBytes = 28000
+
+// maxColumnProcessRows caps the two-column process layout. Each row costs a
+// column_set, two columns and two text elements (three of which Feishu counts
+// as nested elements); keeping the row count low leaves headroom under the
+// per-card element limit that produced error 11310 on a 23-step panel.
+const maxColumnProcessRows = 14
+
+// maxColumnProcessNodes is the nested-element budget for the column layout.
+// It counts named rows, narrative rows and the header hint, because Feishu's
+// 11310 limit applies to the whole panel tree (the previous 23-step incident
+// was ~161 nodes). 90 leaves room for the card header/body/footer.
+const maxColumnProcessNodes = 90
 
 // renderCard converts a core.Card into the Feishu Interactive Card JSON string.
 // If the card exceeds the API payload budget, the oldest process rows are
@@ -858,7 +980,14 @@ func (p *interactivePlatform) SendTaskCard(ctx context.Context, rctx any, card *
 		if rc.chatID == "" {
 			return nil, fmt.Errorf("%s: chatID is empty, cannot send task card", p.tag())
 		}
-		msgID, _, err = p.createMessageReturningID(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "task card")
+		var threadID string
+		msgID, threadID, err = p.createMessageReturningID(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "task card")
+		if err == nil && p.unifiedCard.Load() && threadID != "" && !rc.skipThreadRoot {
+			// Create deliberately posts a new top-level card, so its thread
+			// must not be attributed to the trigger message. The session
+			// binding below is the useful fact.
+			p.rememberThreadRootFromSession(threadID, rc.sessionKey)
+		}
 	}
 	if err != nil {
 		return nil, err

@@ -594,3 +594,361 @@ func TestOnMessageNewMessageSkipsCacheAndLookup(t *testing.T) {
 		t.Fatalf("lookups = %d, want 0", n)
 	}
 }
+
+// Unified mode: several people open their own topic on the same alert card.
+// Each topic must get its own session; only the earliest one used to receive
+// the card updates because every first message resolved to the card's root.
+func TestUnifiedSessionKeySeparatesTopicsQuotingSameMessage(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			switch id {
+			case "om_card", "om_ext":
+				return "", true
+			case "om_a1":
+				return "om_card", true
+			case "om_b1":
+				return "om_a1", true
+			}
+			return "", false
+		},
+		threadOf: func(id string) (string, bool) {
+			switch id {
+			case "om_card":
+				return "omt_card", true // the alert card has its own topic
+			case "om_a1", "om_b1":
+				return "omt_1", true
+			case "om_a2":
+				return "omt_2", true
+			case "om_ext":
+				return "omt_ext", true
+			}
+			return "", false
+		},
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	first := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a1"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr("omt_1"),
+	}
+	second := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a2"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr("omt_2"),
+	}
+	followUp := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_b1"),
+		RootId: stringPtr("om_a1"), ThreadId: stringPtr("omt_1"),
+	}
+
+	k1 := p.makeSessionKey(context.Background(), first, "oc_1", "ou_a")
+	k2 := p.makeSessionKey(context.Background(), second, "oc_1", "ou_b")
+	k3 := p.makeSessionKey(context.Background(), followUp, "oc_1", "ou_c")
+	if k1 != "feishu:oc_1:root:om_a1" {
+		t.Fatalf("first topic key = %q", k1)
+	}
+	if k2 != "feishu:oc_1:root:om_a2" {
+		t.Fatalf("second topic key = %q", k2)
+	}
+	if k3 != k1 {
+		t.Fatalf("follow-up in the first topic = %q, want %q", k3, k1)
+	}
+	if n := atomic.LoadInt32(&stub.calls); n != 1 {
+		t.Fatalf("lookups = %d, want 1 (the shared alert card)", n)
+	}
+
+	// A message that quotes an unrelated message inside the first topic must
+	// stay in the first topic's session instead of following the quote out.
+	quotedExternal := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_c1"),
+		RootId: stringPtr("om_ext"), ThreadId: stringPtr("omt_1"),
+	}
+	if k := p.makeSessionKey(context.Background(), quotedExternal, "oc_1", "ou_d"); k != k1 {
+		t.Fatalf("external quote inside topic = %q, want %q", k, k1)
+	}
+
+	// Recomputing from the root chain (cache lost, e.g. after a restart) must
+	// still land on the first topic message, not the quoted card.
+	p.rootMu.Lock()
+	p.threadRoots = nil
+	p.rootMu.Unlock()
+	k4 := p.makeSessionKey(context.Background(), followUp, "oc_1", "ou_e")
+	if k4 != k1 {
+		t.Fatalf("recomputed follow-up key = %q, want %q", k4, k1)
+	}
+}
+
+// A message already in a topic keeps that topic's session even when the topic
+// itself was opened on an existing message.
+func TestUnifiedSessionKeyKeepsOneTopicTogether(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			switch id {
+			case "om_p":
+				return "", true
+			case "om_c":
+				return "om_p", true
+			}
+			return "", false
+		},
+		threadOf: func(id string) (string, bool) {
+			if id == "om_p" || id == "om_c" {
+				return "omt_p", true
+			}
+			return "", false
+		},
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	reply := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_c"),
+		RootId: stringPtr("om_p"), ThreadId: stringPtr("omt_p"),
+	}
+	followUp := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_d"),
+		RootId: stringPtr("om_c"), ThreadId: stringPtr("omt_p"),
+	}
+	k1 := p.makeSessionKey(context.Background(), reply, "oc_1", "ou_a")
+	k2 := p.makeSessionKey(context.Background(), followUp, "oc_1", "ou_b")
+	if k1 != "feishu:oc_1:root:om_p" {
+		t.Fatalf("topic key = %q", k1)
+	}
+	if k2 != k1 {
+		t.Fatalf("follow-up key = %q, want %q", k2, k1)
+	}
+}
+
+// A trigger without a thread yet owns its soon-to-be-created topic. Once the
+// bot replies and Feishu names the thread, later messages must reuse the
+// trigger's session instead of opening a second one.
+func TestUnifiedSessionKeyNewTriggerTracksBotOpenedTopic(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			if id == "om_card" || id == "om_a" {
+				return "", true
+			}
+			return "", false
+		},
+		replyThreadID: "omt_a",
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified", "auto_thread": true})
+	p.botOpenID = "ou_bot"
+
+	trigger := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr(""),
+	}
+	key := p.makeSessionKey(context.Background(), trigger, "oc_1", "ou_a")
+	if key != "feishu:oc_1:root:om_a" {
+		t.Fatalf("trigger key = %q", key)
+	}
+
+	rc := replyContext{messageID: "om_a", chatID: "oc_1", sessionKey: key, forceThread: true}
+	if err := p.replyMessage(context.Background(), rc, larkim.MsgTypeText, `{"text":"hi"}`); err != nil {
+		t.Fatalf("replyMessage() error = %v", err)
+	}
+
+	followUp := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_b"),
+		RootId: stringPtr("om_a"), ThreadId: stringPtr("omt_a"),
+	}
+	if got := p.makeSessionKey(context.Background(), followUp, "oc_1", "ou_b"); got != key {
+		t.Fatalf("follow-up key = %q, want %q", got, key)
+	}
+}
+
+// Legacy parity: without card_mode=unified the old root-chain merge is kept
+// exactly, so rolling the config back restores the previous sessions.
+func TestLegacySessionKeepsSharedRootMerge(t *testing.T) {
+	stub := &rootStub{rootOf: func(id string) (string, bool) {
+		if id == "om_card" {
+			return "", true
+		}
+		return "", false
+	}}
+	p := newRootTestPlatform(t, stub)
+
+	first := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a1"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr("omt_1"),
+	}
+	second := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a2"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr("omt_2"),
+	}
+	k1 := p.makeSessionKey(context.Background(), first, "oc_1", "ou_a")
+	k2 := p.makeSessionKey(context.Background(), second, "oc_1", "ou_b")
+	if k1 != "feishu:oc_1:root:om_card" || k2 != k1 {
+		t.Fatalf("legacy keys = %q / %q, want both root:om_card", k1, k2)
+	}
+}
+
+// Same as TestOnMessageConcurrentMentionsShareTopicSession, but in unified
+// mode: each topic must be dispatched with a distinct session key.
+func TestOnMessageConcurrentMentionsGetSeparateTopicSessions(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			if id == "om_card" {
+				return "", true
+			}
+			return "", false
+		},
+		threadOf: func(id string) (string, bool) {
+			if id == "om_card" {
+				return "omt_card", true
+			}
+			return "", false
+		},
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+	p.botOpenID = "ou_bot"
+
+	const n = 10
+	keys := make(chan string, n)
+	p.handler = func(_ core.Platform, msg *core.Message) { keys <- msg.SessionKey }
+
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			ev := rootTestEvent("om_m"+strconv.Itoa(i), "om_card", "omt_"+strconv.Itoa(i), "看下这条告警")
+			if err := p.onMessage(context.Background(), ev); err != nil {
+				t.Errorf("onMessage(%d) error = %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	seen := make(map[string]int)
+	for i := 0; i < n; i++ {
+		select {
+		case k := <-keys:
+			seen[k]++
+		case <-time.After(2 * time.Second):
+			t.Fatalf("only %d/%d messages dispatched", i, n)
+		}
+	}
+	if len(seen) != n {
+		t.Fatalf("session keys = %v, want %d distinct topic sessions", seen, n)
+	}
+	for i := 0; i < n; i++ {
+		want := "feishu:oc_test:root:om_m" + strconv.Itoa(i)
+		if seen[want] != 1 {
+			t.Fatalf("missing topic key %q in %v", want, seen)
+		}
+	}
+	if got := atomic.LoadInt32(&stub.calls); got != 1 {
+		t.Fatalf("lookups = %d, want 1 (shared alert card)", got)
+	}
+}
+
+func TestTopicRootDoesNotPinAfterPartialLookupFailure(t *testing.T) {
+	stub := &rootStub{rootOf: func(id string) (string, bool) {
+		if id == "om_b2" {
+			return "om_a1", true
+		}
+		// om_a1 lookup fails (timeout/500 or an open breaker): the walk must
+		// not pin the thread to the intermediate om_b2.
+		return "", false
+	}}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+	p.rememberMessage("om_b2", "om_a1", "omt_1")
+
+	root, mode := p.topicRoot(context.Background(), "om_c3", "om_b2", "omt_1")
+	if root != "om_b2" {
+		t.Fatalf("topic root = %q, want the last proven ancestor om_b2 for this turn", root)
+	}
+	if mode != "lookup_failed" {
+		t.Fatalf("mode = %q, want lookup_failed", mode)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); ok {
+		t.Fatalf("thread pinned to %q after partial lookup failure; want no cache entry", got)
+	}
+}
+
+// A late-join message in an existing topic that quotes an outside message must
+// not pin that topic to the quoting message. The next in-topic message walks
+// to the real head and establishes the mapping.
+func TestTopicRootDoesNotPinFirstHopOutsideQuote(t *testing.T) {
+	stub := &rootStub{
+		rootOf: func(id string) (string, bool) {
+			switch id {
+			case "om_a1", "om_ext":
+				return "", true
+			}
+			return "", false
+		},
+		threadOf: func(id string) (string, bool) {
+			switch id {
+			case "om_a1":
+				return "omt_1", true
+			case "om_ext":
+				return "omt_ext", true
+			}
+			return "", false
+		},
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	root, mode := p.topicRoot(context.Background(), "om_c1", "om_ext", "omt_1")
+	if root != "om_c1" || mode != "new_topic" {
+		t.Fatalf("first-hop outside quote = %q/%q, want om_c1/new_topic", root, mode)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); ok {
+		t.Fatalf("thread pinned to %q on an unproven first hop; want no cache entry", got)
+	}
+
+	root, mode = p.topicRoot(context.Background(), "om_d1", "om_a1", "omt_1")
+	if root != "om_a1" || mode != "thread_walk" {
+		t.Fatalf("converged topic root = %q/%q, want om_a1/thread_walk", root, mode)
+	}
+	if got, ok := p.cachedThreadRoot("omt_1"); !ok || got != "om_a1" {
+		t.Fatalf("cached thread root = %q/%v, want om_a1/true", got, ok)
+	}
+}
+
+// The reply for a fallback session must not pin the thread to the fallback
+// root; a later walk is allowed to find the real topic head.
+func TestReplySkipsPinnedRootForFallbackSession(t *testing.T) {
+	stub := &rootStub{
+		rootOf:        func(string) (string, bool) { return "", true },
+		replyThreadID: "omt_fallback",
+	}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	rc := replyContext{
+		messageID: "om_c1", chatID: "oc_test", sessionKey: "feishu:oc_test:root:om_c1",
+		forceThread: true, skipThreadRoot: true,
+	}
+	if err := p.replyMessage(context.Background(), rc, larkim.MsgTypeText, `{"text":"hi"}`); err != nil {
+		t.Fatalf("replyMessage() error = %v", err)
+	}
+	if got, ok := p.cachedThreadRoot("omt_fallback"); ok {
+		t.Fatalf("fallback reply pinned thread to %q; want no cache entry", got)
+	}
+}
+
+// Unified mode isolates a no-thread trigger even when auto_thread is off: the
+// reply path still opens a thread (threadIsolation + root: key), so sharing
+// the quoted message's session would merge the topics.
+func TestUnifiedNoThreadTriggerIsolatesWithoutAutoThread(t *testing.T) {
+	stub := &rootStub{rootOf: func(id string) (string, bool) {
+		if id == "om_card" {
+			return "", true
+		}
+		return "", false
+	}}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"}) // auto_thread default false
+
+	trigger := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr(""),
+	}
+	key, mode := p.makeSessionKeyWithMode(context.Background(), trigger, "oc_1", "ou_a")
+	if key != "feishu:oc_1:root:om_a" {
+		t.Fatalf("trigger key = %q, want its own root even without auto_thread", key)
+	}
+	if mode != "new_topic_trigger" {
+		t.Fatalf("mode = %q, want new_topic_trigger", mode)
+	}
+}
