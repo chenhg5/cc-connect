@@ -118,35 +118,35 @@ type replyContext struct {
 }
 
 type Platform struct {
-	platformName               string
-	domain                     string
-	appID                      string
-	appSecret                  string
-	progressStyle              string
-	useInteractiveCard         bool
-	self                       core.Platform
-	reactionEmoji              string
-	doneEmoji                  string
-	allowFrom                  string
-	allowChat                  string
-	allowFromP2p               string // comma-separated open_ids allowed to private-message (p2p) the bot; "" or "*" = all. Group messages are NOT affected.
-	groupOnly                  bool
-	groupReplyAll              bool
-	shareSessionInChannel      bool
-	threadIsolation            bool
-	autoThread                 bool   // when true, reply with ReplyInThread(true) to auto-create Feishu threads
-	threadAckMessage           string // first reply text when creating thread (e.g. "收到，正在处理中...")
+	platformName          string
+	domain                string
+	appID                 string
+	appSecret             string
+	progressStyle         string
+	useInteractiveCard    bool
+	self                  core.Platform
+	reactionEmoji         string
+	doneEmoji             string
+	allowFrom             string
+	allowChat             string
+	allowFromP2p          string // comma-separated open_ids allowed to private-message (p2p) the bot; "" or "*" = all. Group messages are NOT affected.
+	groupOnly             bool
+	groupReplyAll         bool
+	shareSessionInChannel bool
+	threadIsolation       bool
+	autoThread            bool   // when true, reply with ReplyInThread(true) to auto-create Feishu threads
+	threadAckMessage      string // first reply text when creating thread (e.g. "收到，正在处理中...")
 	// threadReplyWithoutMention: inside a thread the bot already joined, accept
 	// messages that do not @ the bot. Threads it never joined still need a
 	// mention, so unrelated conversations are left alone.
 	threadReplyWithoutMention bool
-	threadSeenMu               sync.Mutex
-	threadSaveMu               sync.Mutex
-	threadSeen             map[string]time.Time
-	threadSeenSaved        map[string]time.Time
-	threadStatePath        string
-	threadSaveTimer        *time.Timer
-	threadSeenWarned       bool
+	threadSeenMu              sync.Mutex
+	threadSaveMu              sync.Mutex
+	threadSeen                map[string]time.Time
+	threadSeenSaved           map[string]time.Time
+	threadStatePath           string
+	threadSaveTimer           *time.Timer
+	threadSeenWarned          bool
 	// rootMu guards rootCache and rootInflight. rootCache maps a message id to
 	// its parent, so a whole topic resolves to one session even when Feishu
 	// reports a different root_id for the topic's first message and the rest.
@@ -168,18 +168,18 @@ type Platform struct {
 	tokenRefreshMu    sync.Mutex
 	tokenRefreshToken string
 	tokenRefreshAt    time.Time
-	wsClient         *larkws.Client
-	handler          core.MessageHandler
-	cardNavHandler   core.CardNavigationHandler
-	cancel           context.CancelFunc
-	dedup            *core.MessageDedup
-	botOpenID        string
-	peerBots         map[string]string // app_id -> friendly alias, for quoted-reply attribution
-	userNameCache    sync.Map          // open_id -> display name
-	chatNameCache    sync.Map          // chat_id -> chat name
-	chatMemberCache  sync.Map          // chatID -> *chatMemberEntry
-	recalledMu       sync.Mutex
-	recalledMsgIDs   map[string]time.Time // message_id -> recall time, short TTL race guard
+	wsClient          *larkws.Client
+	handler           core.MessageHandler
+	cardNavHandler    core.CardNavigationHandler
+	cancel            context.CancelFunc
+	dedup             *core.MessageDedup
+	botOpenID         string
+	peerBots          map[string]string // app_id -> friendly alias, for quoted-reply attribution
+	userNameCache     sync.Map          // open_id -> display name
+	chatNameCache     sync.Map          // chat_id -> chat name
+	chatMemberCache   sync.Map          // chatID -> *chatMemberEntry
+	recalledMu        sync.Mutex
+	recalledMsgIDs    map[string]time.Time // message_id -> recall time, short TTL race guard
 	// Webhook mode fields (for Lark international version)
 	server       *http.Server
 	port         string
@@ -328,35 +328,35 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	}
 
 	base := &Platform{
-		platformName:               name,
-		domain:                     domain,
-		appID:                      appID,
-		appSecret:                  appSecret,
-		progressStyle:              progressStyle,
-		useInteractiveCard:         useInteractiveCard,
-		reactionEmoji:              reactionEmoji,
-		doneEmoji:                  doneEmoji,
-		allowFrom:                  allowFrom,
-		allowChat:                  allowChat,
-		allowFromP2p:               allowFromP2p,
-		groupOnly:                  groupOnly,
-		groupReplyAll:              groupReplyAll,
-		shareSessionInChannel:      shareSessionInChannel,
-		threadIsolation:            threadIsolation,
-		autoThread:                 autoThread,
-		threadAckMessage:           threadAckMessage,
-		threadReplyWithoutMention:  threadReplyWithoutMention,
-		threadSeen:             make(map[string]time.Time),
-		threadStatePath:        threadSeenStatePath(name, opts),
-		resolveMentions:            resolveMentionsOpt,
-		noReplyToTrigger:           noReplyToTrigger,
-		client:                     lark.NewClient(appID, appSecret, clientOpts...),
-		replayClient:               newFeishuReplayClient(appID, appSecret, domain),
-		dedup:                      &core.MessageDedup{},
-		port:                       port,
-		callbackPath:               callbackPath,
-		encryptKey:                 encryptKey,
-		peerBots:                   peerBots,
+		platformName:              name,
+		domain:                    domain,
+		appID:                     appID,
+		appSecret:                 appSecret,
+		progressStyle:             progressStyle,
+		useInteractiveCard:        useInteractiveCard,
+		reactionEmoji:             reactionEmoji,
+		doneEmoji:                 doneEmoji,
+		allowFrom:                 allowFrom,
+		allowChat:                 allowChat,
+		allowFromP2p:              allowFromP2p,
+		groupOnly:                 groupOnly,
+		groupReplyAll:             groupReplyAll,
+		shareSessionInChannel:     shareSessionInChannel,
+		threadIsolation:           threadIsolation,
+		autoThread:                autoThread,
+		threadAckMessage:          threadAckMessage,
+		threadReplyWithoutMention: threadReplyWithoutMention,
+		threadSeen:                make(map[string]time.Time),
+		threadStatePath:           threadSeenStatePath(name, opts),
+		resolveMentions:           resolveMentionsOpt,
+		noReplyToTrigger:          noReplyToTrigger,
+		client:                    lark.NewClient(appID, appSecret, clientOpts...),
+		replayClient:              newFeishuReplayClient(appID, appSecret, domain),
+		dedup:                     &core.MessageDedup{},
+		port:                      port,
+		callbackPath:              callbackPath,
+		encryptKey:                encryptKey,
+		peerBots:                  peerBots,
 	}
 	base.loadThreadSeen()
 
@@ -634,48 +634,48 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 				},
 			}, nil
 		}
-	if p.cardNavHandler != nil {
-		done := make(chan *core.Card, 1)
-		go func() {
-			done <- p.cardNavHandler(actionVal, sessionKey)
-		}()
+		if p.cardNavHandler != nil {
+			done := make(chan *core.Card, 1)
+			go func() {
+				done <- p.cardNavHandler(actionVal, sessionKey)
+			}()
 
-		select {
-		case card := <-done:
-			if card != nil {
+			select {
+			case card := <-done:
+				if card != nil {
+					return &callback.CardActionTriggerResponse{
+						Card: &callback.Card{
+							Type: "raw",
+							Data: renderCardMap(card, sessionKey),
+						},
+					}, nil
+				}
+			case <-time.After(cardNavTimeout):
+				go func() {
+					card := <-done
+					if card == nil {
+						return
+					}
+					if refresher, ok := p.self.(core.CardRefresher); ok {
+						if err := refresher.RefreshCard(context.Background(), sessionKey, card); err != nil {
+							slog.Warn(p.tag()+": async card refresh failed", "action", actionVal, "err", err)
+						}
+					}
+				}()
 				return &callback.CardActionTriggerResponse{
-					Card: &callback.Card{
-						Type: "raw",
-						Data: renderCardMap(card, sessionKey),
+					Toast: &callback.Toast{
+						Type:    "info",
+						Content: "⏳ Loading... / 加载中...",
 					},
 				}, nil
 			}
-		case <-time.After(cardNavTimeout):
-			go func() {
-				card := <-done
-				if card == nil {
-					return
-				}
-				if refresher, ok := p.self.(core.CardRefresher); ok {
-					if err := refresher.RefreshCard(context.Background(), sessionKey, card); err != nil {
-						slog.Warn(p.tag()+": async card refresh failed", "action", actionVal, "err", err)
-					}
-				}
-			}()
-			return &callback.CardActionTriggerResponse{
-				Toast: &callback.Toast{
-					Type:    "info",
-					Content: "⏳ Loading... / 加载中...",
-				},
-			}, nil
 		}
-	}
-	if strings.HasPrefix(actionVal, "act:") {
-		slog.Debug(p.tag()+": card action produced no card update", "action", actionVal)
+		if strings.HasPrefix(actionVal, "act:") {
+			slog.Debug(p.tag()+": card action produced no card update", "action", actionVal)
+			return nil, nil
+		}
+		slog.Warn(p.tag()+": card nav returned nil, ignoring", "action", actionVal)
 		return nil, nil
-	}
-	slog.Warn(p.tag()+": card nav returned nil, ignoring", "action", actionVal)
-	return nil, nil
 	}
 
 	// perm: — permission response with in-place card update
@@ -1120,7 +1120,6 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		p.markThread(stringValue(msg.ThreadId))
 	}
 
-
 	if msg.Content == nil && msgType != "merge_forward" {
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
@@ -1518,7 +1517,6 @@ func (p *Platform) resolveChatName(chatID string) string {
 // --- Mention resolution ---
 
 const chatMemberCacheTTL = 1 * time.Hour
-
 
 type chatMemberEntry struct {
 	members   map[string]string // displayName -> openID
@@ -2169,9 +2167,9 @@ func cardTextLooksIncomplete(content, text string) bool {
 func extractCardElements(elements []json.RawMessage, parts *[]string) {
 	for _, raw := range elements {
 		var elem struct {
-			Tag      string `json:"tag"`
-			Content  string `json:"content"`
-			Columns  json.RawMessage `json:"columns"`  // user_dsl format: columns at element level
+			Tag      string          `json:"tag"`
+			Content  string          `json:"content"`
+			Columns  json.RawMessage `json:"columns"` // user_dsl format: columns at element level
 			Property struct {
 				Content  string            `json:"content"`
 				Contents json.RawMessage   `json:"contents"`
@@ -2625,6 +2623,7 @@ func isDeliverPathTerm(c byte) bool {
 //   - auto-compact 的 <conversation-history-summary>...</conversation-history-summary>
 //   - save-alert-conclusion.js 的 <--- 原样贴入正文 ---> 包裹标记行
 //   - 脚本处理过程提示（如「（格式已通过 feishu-markdown-fix.js 修复）」）
+//
 // 这些都是固定字面串，正常告警结论中不会出现，故黑名单方式无误伤。
 // 仅对两个固定标签块用正则跨行删除整段；残缺片段与字面量标记用精确匹配，
 // 不进入正则，进一步降低误伤风险。
@@ -2838,7 +2837,7 @@ func (p *Platform) deliverableFileContents(content string) []string {
 			continue
 		}
 		if !filepath.IsAbs(raw) {
-			slog.Warn(p.tag() + ": CC_DELIVER_FILE skipped, not absolute", "path", raw)
+			slog.Warn(p.tag()+": CC_DELIVER_FILE skipped, not absolute", "path", raw)
 			continue
 		}
 		clean := filepath.Clean(raw)
@@ -2896,7 +2895,7 @@ func (p *Platform) maybeDeliverFileTokens(ctx context.Context, rc replyContext, 
 func (p *Platform) AfterReply(ctx context.Context, replyCtx any, content string) {
 	rc, ok := replyCtx.(replyContext)
 	if !ok {
-		slog.Debug(p.tag() + ": AfterReply: reply context is not a feishu replyContext, skipping", "type", fmt.Sprintf("%T", replyCtx))
+		slog.Debug(p.tag()+": AfterReply: reply context is not a feishu replyContext, skipping", "type", fmt.Sprintf("%T", replyCtx))
 		return
 	}
 	// Deliver script-produced payloads (root-cause / alert-summary, SOP step 11)
@@ -3506,7 +3505,6 @@ func (p *Platform) fetchBotOpenID() (string, error) {
 	}
 	return result.Bot.OpenID, nil
 }
-
 
 const threadSeenTTL = 3 * 24 * time.Hour
 
