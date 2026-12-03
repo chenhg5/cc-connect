@@ -1073,3 +1073,35 @@ func TestOnMessageMarksProvisionalSession(t *testing.T) {
 		t.Fatal("message was not dispatched")
 	}
 }
+
+// Unified + thread_isolation also isolates a private chat's threads: a p2p
+// message inside a topic must not share the per-user session of the main
+// private chat, or a new-topic interjection is steered into another topic's
+// task card.
+func TestUnifiedP2PThreadMessageIsIsolated(t *testing.T) {
+	stub := &rootStub{rootOf: func(string) (string, bool) { return "", true }}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	main := &larkim.EventMessage{
+		ChatType: stringPtr("p2p"), MessageId: stringPtr("om_main"), ThreadId: stringPtr(""),
+	}
+	if key := p.makeSessionKey(context.Background(), main, "oc_p2p", "ou_a"); key != "feishu:oc_p2p:ou_a" {
+		t.Fatalf("plain p2p key = %q, want the per-user session", key)
+	}
+
+	first := &larkim.EventMessage{
+		ChatType: stringPtr("p2p"), MessageId: stringPtr("om_t1"), ThreadId: stringPtr("omt_t"),
+	}
+	followUp := &larkim.EventMessage{
+		ChatType: stringPtr("p2p"), MessageId: stringPtr("om_t2"), RootId: stringPtr("om_t1"),
+		ThreadId: stringPtr("omt_t"),
+	}
+	k1 := p.makeSessionKey(context.Background(), first, "oc_p2p", "ou_a")
+	k2 := p.makeSessionKey(context.Background(), followUp, "oc_p2p", "ou_a")
+	if k1 != "feishu:oc_p2p:root:om_t1" {
+		t.Fatalf("p2p topic key = %q", k1)
+	}
+	if k2 != k1 {
+		t.Fatalf("p2p topic follow-up = %q, want %q", k2, k1)
+	}
+}

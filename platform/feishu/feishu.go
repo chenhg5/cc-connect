@@ -4062,6 +4062,14 @@ func (p *Platform) makeSessionKeyWithMode(ctx context.Context, msg *larkim.Event
 			return key, ""
 		}
 	}
+	if p.unifiedCard.Load() && p.threadIsolation && msg != nil &&
+		stringValue(msg.ChatType) == "p2p" && stringValue(msg.ThreadId) != "" {
+		// Unified private chats can host topics too. A message inside a p2p
+		// topic gets its own session so an interjection is not steered into a
+		// task card that lives in another topic. Plain p2p messages without a
+		// thread keep the historical per-user session.
+		return p.makeUnifiedTopicSessionKey(ctx, msg, chatID, userID)
+	}
 	if p.shareSessionInChannel {
 		return fmt.Sprintf("%s:%s", p.tag(), chatID), ""
 	}
