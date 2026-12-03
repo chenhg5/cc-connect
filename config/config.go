@@ -111,6 +111,7 @@ type Config struct {
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
+	API                APIConfig               `toml:"api"` // local API socket (cc-connect send, cron, timer)
 	Hooks              []HookConfig            `toml:"hooks"`
 	IdleTimeoutMins    *int                    `toml:"idle_timeout_mins,omitempty"`  // max minutes between consecutive agent events; 0 = no timeout; default 120
 	BusyTimeoutMins    *int                    `toml:"busy_timeout_mins,omitempty"`  // minutes a dead agent's session busy lock may be held before the next message breaks it; 0 = disable; default 2
@@ -196,6 +197,20 @@ type ManagementConfig struct {
 	Token       string   `toml:"token,omitempty"`        // shared secret for authentication; required
 	CORSOrigins []string `toml:"cors_origins,omitempty"` // allowed CORS origins; empty = no CORS
 }
+
+// APIConfig controls who may connect to the local API socket
+// (<data_dir>/run/api.sock). By default only the user running cc-connect can.
+// When a supervisor running as a different user has to reach it, name a group
+// both belong to: the socket is handed to that group and opened to it, and to
+// nobody else.
+type APIConfig struct {
+	SocketGroup string `toml:"socket_group,omitempty"` // group to own the socket; cc-connect must be a member
+	SocketMode  string `toml:"socket_mode,omitempty"`  // "0600" (default) or "0660"; "0660" needs socket_group
+}
+
+// APISocketModes are the permissions socket_mode accepts: never anything for
+// other users.
+var APISocketModes = map[string]os.FileMode{"0600": 0o600, "0660": 0o660}
 
 // Display mode constants.
 const (
@@ -1122,6 +1137,9 @@ func (c *Config) validateInternal(permissive bool) error {
 	default:
 		return fmt.Errorf("config: stop_hook_event must be \"session.ended\" or \"turn.cancelled\"")
 	}
+	if err := validateAPIConfig(&c.API); err != nil {
+		return err
+	}
 	if len(c.Projects) == 0 {
 		return fmt.Errorf("config: at least one [[projects]] entry is required")
 	}
@@ -1170,6 +1188,25 @@ func (c *Config) validateInternal(permissive bool) error {
 		if err := validateDisplayConfig(prefix+".display", proj.Display); err != nil {
 			return err
 		}
+	}
+	return nil
+}
+
+func validateAPIConfig(api *APIConfig) error {
+	group := api.SocketGroup
+	if strings.TrimSpace(group) != group || strings.ContainsAny(group, ":/") {
+		return fmt.Errorf("config: api.socket_group %q is not a group name", group)
+	}
+	mode := strings.TrimSpace(api.SocketMode)
+	if mode == "" {
+		return nil
+	}
+	perm, ok := APISocketModes[mode]
+	if !ok {
+		return fmt.Errorf("config: api.socket_mode must be \"0600\" or \"0660\"")
+	}
+	if perm&0o070 != 0 && group == "" {
+		return fmt.Errorf("config: api.socket_mode %q needs api.socket_group", mode)
 	}
 	return nil
 }
