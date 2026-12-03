@@ -1073,3 +1073,45 @@ func TestOnMessageMarksProvisionalSession(t *testing.T) {
 		t.Fatal("message was not dispatched")
 	}
 }
+
+// A quick interjection sent before Feishu exposes the new topic's thread id
+// still quotes the trigger message. It must inherit that trigger's session
+// instead of opening a second one; quoting the shared alert card must not.
+func TestUnifiedQuickInterjectionInheritsTriggerSession(t *testing.T) {
+	stub := &rootStub{rootOf: func(id string) (string, bool) {
+		if id == "om_card" {
+			return "", true
+		}
+		return "", false
+	}}
+	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
+
+	trigger := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_a"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr(""),
+	}
+	key, mode := p.makeSessionKeyWithMode(context.Background(), trigger, "oc_1", "ou_a")
+	if key != "feishu:oc_1:root:om_a" || mode != "new_topic_trigger" {
+		t.Fatalf("trigger = %q/%q, want root:om_a/new_topic_trigger", key, mode)
+	}
+
+	interjection := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_b"),
+		RootId: stringPtr("om_a"), ThreadId: stringPtr(""),
+	}
+	key, mode = p.makeSessionKeyWithMode(context.Background(), interjection, "oc_1", "ou_b")
+	if key != "feishu:oc_1:root:om_a" || mode != "inherit_session" {
+		t.Fatalf("interjection = %q/%q, want root:om_a/inherit_session", key, mode)
+	}
+
+	// Another person quoting the alert card is a new topic, not an
+	// interjection into the first trigger's session.
+	secondTopic := &larkim.EventMessage{
+		ChatType: stringPtr("group"), MessageId: stringPtr("om_c"),
+		RootId: stringPtr("om_card"), ThreadId: stringPtr(""),
+	}
+	key, mode = p.makeSessionKeyWithMode(context.Background(), secondTopic, "oc_1", "ou_c")
+	if key != "feishu:oc_1:root:om_c" || mode != "new_topic_trigger" {
+		t.Fatalf("second topic = %q/%q, want root:om_c/new_topic_trigger", key, mode)
+	}
+}

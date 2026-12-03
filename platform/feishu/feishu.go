@@ -169,6 +169,7 @@ type Platform struct {
 	// older topic's message does not collapse into that older session.
 	threadRoots         map[string]threadRootEntry
 	provisionalSessions map[string]time.Time // session keys whose topic root is unproven
+	sessionRoots        map[string]time.Time // trigger message ids that own a session
 
 	// Breaker state: after repeated Feishu failures, fail fast for a cooldown
 	// instead of making every topic wait for the lookup timeout.
@@ -4097,11 +4098,23 @@ func (p *Platform) makeUnifiedTopicSessionKey(ctx context.Context, msg *larkim.E
 	}
 
 	if threadID == "" {
+		// A quick interjection before Feishu creates the topic still quotes
+		// the trigger message. If that trigger already owns a session, stay in
+		// it; otherwise start a new trigger session.
+		if rootID != "" && p.isSessionRoot(rootID) {
+			key := fmt.Sprintf("%s:%s:root:%s", p.tag(), chatID, rootID)
+			slog.Info(p.tag()+": topic session resolved",
+				"chat_id", chatID, "user_id", userID, "message_id", messageID,
+				"root_id", rootID, "thread_id", "", "canonical_root", rootID,
+				"session_key", key, "mode", "inherit_session")
+			return key, "inherit_session"
+		}
 		// Unified: every trigger without a thread owns its new topic. The
 		// auto_thread setting only decides whether the reply opens that topic;
 		// it must not collapse distinct triggers into the quoted message's
 		// session.
 		key := fmt.Sprintf("%s:%s:root:%s", p.tag(), chatID, messageID)
+		p.rememberSessionRoot(messageID)
 		slog.Info(p.tag()+": topic session resolved",
 			"chat_id", chatID, "user_id", userID, "message_id", messageID,
 			"root_id", rootID, "thread_id", "", "canonical_root", messageID,
@@ -4113,6 +4126,7 @@ func (p *Platform) makeUnifiedTopicSessionKey(ctx context.Context, msg *larkim.E
 	if topicRoot == "" {
 		topicRoot = messageID
 	}
+	p.rememberSessionRoot(topicRoot)
 	key := fmt.Sprintf("%s:%s:root:%s", p.tag(), chatID, topicRoot)
 	slog.Info(p.tag()+": topic session resolved",
 		"chat_id", chatID, "user_id", userID, "message_id", messageID,
