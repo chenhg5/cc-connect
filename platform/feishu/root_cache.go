@@ -35,10 +35,6 @@ const (
 	// root the original walk refused to pin.
 	provisionalSessionTTL = 7 * 24 * time.Hour
 	provisionalSessionMax = 4096
-	// sessionRootTTL/cap bound the trigger-message -> session-owner facts used
-	// to keep a quick interjection in the topic that is still being created.
-	sessionRootTTL = 7 * 24 * time.Hour
-	sessionRootMax = 4096
 )
 
 var errRootLookupBreaker = errors.New("root lookup circuit open")
@@ -288,51 +284,6 @@ func (p *Platform) topicRoot(ctx context.Context, messageID, rootID, threadID st
 // markProvisionalSession records that sessionKey owns a topic for this turn
 // but its root is unproven. Replies from rebuilt contexts (card actions,
 // reconstructed contexts) consult this set before pinning a thread root.
-// rememberSessionRoot records a message that owns a session, so a message
-// quoting it before Feishu exposes a thread id can inherit that session.
-func (p *Platform) rememberSessionRoot(messageID string) {
-	if messageID == "" {
-		return
-	}
-	now := time.Now()
-	p.rootMu.Lock()
-	defer p.rootMu.Unlock()
-	if p.sessionRoots == nil {
-		p.sessionRoots = make(map[string]time.Time)
-	}
-	p.sessionRoots[messageID] = now
-	if len(p.sessionRoots) > sessionRootMax {
-		for id, at := range p.sessionRoots {
-			if now.Sub(at) > sessionRootTTL {
-				delete(p.sessionRoots, id)
-			}
-		}
-		for id := range p.sessionRoots {
-			if len(p.sessionRoots) <= sessionRootMax*3/4 {
-				break
-			}
-			delete(p.sessionRoots, id)
-		}
-	}
-}
-
-func (p *Platform) isSessionRoot(messageID string) bool {
-	if messageID == "" {
-		return false
-	}
-	p.rootMu.Lock()
-	defer p.rootMu.Unlock()
-	at, ok := p.sessionRoots[messageID]
-	if !ok {
-		return false
-	}
-	if time.Since(at) > sessionRootTTL {
-		delete(p.sessionRoots, messageID)
-		return false
-	}
-	return true
-}
-
 func (p *Platform) markProvisionalSession(sessionKey string) {
 	if sessionKey == "" {
 		return
