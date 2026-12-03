@@ -1075,8 +1075,8 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 	tc.AppendUserInsert("再查一下投递回调")
 	tc.render(true)
 	steered := p.last()
-	if body := cardBody(t, steered); !strings.Contains(body, "`再查一下投递回调`") {
-		t.Fatalf("steered body = %q, want the insert as inline code", body)
+	if body := cardBody(t, steered); !strings.Contains(body, "再查一下投递回调") || strings.Contains(body, "`再查一下投递回调`") {
+		t.Fatalf("steered body = %q, want the insert as plain text", body)
 	}
 	if panel := cardPanel(steered); panel == nil || len(panel.Rows) != 3 || panel.Rows[2].Name != "👤" {
 		t.Fatalf("steered panel = %+v, want a user-insert row", panel)

@@ -1331,8 +1331,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 				s = tc.e.i18n.T(MsgTaskCardStarting)
 			}
 			if tc.progressIsStep && tc.progressText != "" {
-				// A short current-step label (tool + script), not the raw shell.
-				content = tc.e.i18n.Tf(MsgTaskCardStep, cardInlineCode(s))
+				// A short current-step label without the inline-code background;
+				// escape HTML-ish characters so the command stays literal.
+				content = tc.e.i18n.Tf(MsgTaskCardStep, plainStepText(s))
 			} else {
 				content = "**" + s + "**"
 			}
@@ -1417,6 +1418,16 @@ func (tc *turnCard) buildCardLocked() *Card {
 }
 
 var skillNameRe = regexp.MustCompile(`(?i)"skill"\s*:\s*"([^"]+)"`)
+
+// plainStepText keeps a step label literal without an inline-code background:
+// escape the markdown/HTML characters that could otherwise style or tag it.
+func plainStepText(s string) string {
+	s = strings.ReplaceAll(s, "&", "&amp;")
+	s = strings.ReplaceAll(s, "<", "&lt;")
+	s = strings.ReplaceAll(s, ">", "&gt;")
+	s = strings.ReplaceAll(s, "`", "'")
+	return s
+}
 
 // stepDisplayText renders a raw tool input for the unified card body and
 // process rows. It reuses the progress card's compactCommand (cd/export
