@@ -3222,7 +3222,7 @@ func (p *Platform) sendRootCauseCard(ctx context.Context, rc replyContext, conte
 	}
 	card := &core.Card{
 		Version: "2.0",
-		Header:  &core.CardHeader{Title: "🔎 根因分析", Color: "grey"},
+		Header:  &core.CardHeader{Title: "🔎 根因分析", Color: "green"},
 		Elements: []core.CardElement{
 			core.CardMarkdown{Content: body},
 			core.CardFooter{Text: "根因分析 · 独立卡片"},
