@@ -1539,6 +1539,27 @@ func TestTurnCard_UnifiedPreamblePinnedAndNeverTruncated(t *testing.T) {
 	}
 }
 
+// The first 初判 block must be pinned immediately, not on the next 5s ticker:
+// render(false) is dropped when it lands inside taskCardMinRenderGap, which is
+// exactly what happens on short Q&A turns.
+func TestTurnCard_FirstPreambleForcesRender(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true) // sets lastRender; a following render(false) would be throttled
+
+	tc.ObserveLiveText(PreambleStartMarker + "\n🔍 排查初判 · 待验证\n初步结论：X\n" + PreambleEndMarker + "\n\n先查日志。\n\n")
+
+	running := p.last()
+	if pre := cardPreamble(running); !strings.Contains(pre, "初步结论") {
+		t.Fatalf("running card preamble = %q, want the first block rendered without waiting for the ticker", pre)
+	}
+}
+
 func TestTurnCard_UnifiedPreambleDroppedWithoutEndMarker(t *testing.T) {
 	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
 	t.Cleanup(e.cancel)

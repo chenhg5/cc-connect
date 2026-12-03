@@ -580,7 +580,8 @@ func (tc *turnCard) AppendStep(name, text string) {
 
 // ObserveLiveText folds completed process paragraphs into the panel and keeps
 // the running body on the latest streamed text. It requests a throttled render
-// (1.5s) when something changed; the 5s ticker still advances the clock.
+// (1.5s) when something changed; the first pinned 初判 frame is forced so it
+// does not have to wait for the 5s ticker; the ticker still advances the clock.
 func (tc *turnCard) ObserveLiveText(full string) {
 	if tc == nil {
 		return
@@ -595,7 +596,11 @@ func (tc *turnCard) ObserveLiveText(full string) {
 		return
 	}
 	changed := false
+	preambleAppeared := false
 	if preamble != tc.preamble {
+		if tc.preamble == "" && preamble != "" {
+			preambleAppeared = true
+		}
 		tc.preamble = preamble
 		changed = true
 	}
@@ -620,6 +625,14 @@ func (tc *turnCard) ObserveLiveText(full string) {
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
 	if changed {
+		if preambleAppeared {
+			// A throttled render(false) is dropped outright, so a short Q&A turn
+			// could finish before the 5s ticker and only show the pinned 初判 in
+			// the terminal frame. Force this first frame; later increments keep
+			// the normal throttle.
+			tc.render(true)
+			return
+		}
 		// Streaming text arrives many times per second; render(false) is
 		// throttled to taskCardMinRenderGap (1.5s) and coalesced single-flight,
 		// so the body stays live without hammering the message API.
