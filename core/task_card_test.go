@@ -1059,8 +1059,8 @@ func TestTurnCard_UnifiedLiveTextAndProcessPanel(t *testing.T) {
 		t.Fatalf("running body = %q, want bold latest narrative", body)
 	}
 	panel := cardPanel(running)
-	if panel == nil || !panel.Expanded {
-		t.Fatalf("running panel = %+v, want an expanded panel", panel)
+	if panel == nil || panel.Expanded {
+		t.Fatalf("running panel = %+v, want a collapsed panel", panel)
 	}
 	if len(panel.Rows) != 2 || panel.Rows[0].Name != "Bash" || panel.Rows[1].Name != "" {
 		t.Fatalf("panel rows = %+v, want step then narrative", panel.Rows)

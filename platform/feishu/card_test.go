@@ -496,12 +496,17 @@ func TestRenderCardMapV2StatusIcons(t *testing.T) {
 	elems := body["elements"].([]any)
 	panel := elems[0].(map[string]any)
 	rows := panel["elements"].([]any)
-	first := rows[0].(map[string]any)["fields"].([]any)[0].(map[string]any)["text"].(map[string]any)
-	if content, _ := first["content"].(string); !strings.Contains(content, "✅ Bash") {
-		t.Fatalf("first name = %q, want ✅ Bash", content)
+	rowName := func(row any) string {
+		columns := row.(map[string]any)["columns"].([]any)
+		first := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
+		text := first["text"].(map[string]any)
+		content, _ := text["content"].(string)
+		return content
 	}
-	second := rows[1].(map[string]any)["fields"].([]any)[0].(map[string]any)["text"].(map[string]any)
-	if content, _ := second["content"].(string); !strings.Contains(content, "⏳ Read") {
-		t.Fatalf("second name = %q, want ⏳ Read", content)
+	if got := rowName(rows[0]); !strings.Contains(got, "✅ Bash") {
+		t.Fatalf("first name = %q, want ✅ Bash", got)
+	}
+	if got := rowName(rows[1]); !strings.Contains(got, "⏳ Read") {
+		t.Fatalf("second name = %q, want ⏳ Read", got)
 	}
 }

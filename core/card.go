@@ -41,6 +41,7 @@ type CardCollapsibleRow struct {
 	Name   string
 	Text   string
 	Status string // running / done / failed / stopped (tool steps only)
+	Time   string // relative timestamp from turn start, e.g. "0:12"
 }
 
 // CardCollapsible renders a foldable panel: a one-line title and process rows

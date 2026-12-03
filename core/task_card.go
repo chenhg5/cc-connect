@@ -32,6 +32,9 @@ const (
 	// taskCardMaxProgressTextLen caps the running body's "what is happening
 	// now" line; the finished body is never truncated here.
 	taskCardMaxProgressTextLen = 300
+	// taskCardMaxStepRowLen caps a tool row in the process panel so a long
+	// shell command stays a short summary instead of a wall of text.
+	taskCardMaxStepRowLen = 70
 	// taskCardDegradedThreshold is when the user is told the card is being
 	// throttled. The ticker keeps retrying; it is never permanently disabled
 	// mid-turn.
@@ -100,6 +103,7 @@ type turnCard struct {
 	stepCount        int                  // unified: tool steps seen (panel title)
 	droppedProcess   int                  // unified: process rows trimmed from the head
 	rootCauseNote    bool                 // unified: root-cause card was delivered separately
+	footerNote       string               // unified: model/context/elapsed line below the panel
 	scene            string
 	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
 	kbActionValue    string // "问答" / "告警": prefixes the terminal header like "✅ 问答 · 已完成"
@@ -252,6 +256,7 @@ func (tc *turnCard) RearmStart() {
 		tc.stepCount = 0
 		tc.droppedProcess = 0
 		tc.rootCauseNote = false
+		tc.footerNote = ""
 		tc.body = ""
 		tc.scene = ""
 		tc.kbActionLabel = ""
@@ -415,6 +420,21 @@ func (tc *turnCard) SetRootCauseNote() {
 	tc.mu.Unlock()
 }
 
+// SetFooter records the model/context/elapsed line rendered below the process
+// panel (the reply footer is stripped from the card body).
+func (tc *turnCard) SetFooter(text string) {
+	if tc == nil {
+		return
+	}
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	tc.mu.Lock()
+	tc.footerNote = text
+	tc.mu.Unlock()
+}
+
 // SetKnowledgeAction puts a knowledge-base action on the terminal frame (e.g.
 // "撤销知识库写入"). The merged card shows it where the stop button sits while
 // running, so no separate knowledge card is posted.
@@ -465,7 +485,10 @@ func (tc *turnCard) AppendUserInsert(text string) {
 		tc.mu.Unlock()
 		return
 	}
-	tc.process = append(tc.process, CardCollapsibleRow{Name: "👤", Text: text})
+	tc.process = append(tc.process, CardCollapsibleRow{
+		Name: "👤", Text: text,
+		Time: formatCardElapsed(time.Since(tc.started)),
+	})
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
 }
@@ -477,7 +500,7 @@ func (tc *turnCard) AppendStep(name, text string) {
 		return
 	}
 	name = strings.TrimSpace(name)
-	text = truncateIf(strings.TrimSpace(stripProcessTokens(text)), taskCardMaxTimelineLineLen)
+	text = truncateMiddle(strings.TrimSpace(stripProcessTokens(text)), taskCardMaxStepRowLen)
 	if name == "" && text == "" {
 		return
 	}
@@ -495,7 +518,10 @@ func (tc *turnCard) AppendStep(name, text string) {
 		status = "running"
 		tc.stepCount++
 	}
-	tc.process = append(tc.process, CardCollapsibleRow{Name: name, Text: text, Status: status})
+	tc.process = append(tc.process, CardCollapsibleRow{
+		Name: name, Text: text, Status: status,
+		Time: formatCardElapsed(time.Since(tc.started)),
+	})
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
 }
@@ -565,7 +591,7 @@ func (tc *turnCard) FinalizeProcess(process string, boundary bool) {
 
 func (tc *turnCard) appendNarrativeLocked(text string) bool {
 	text = truncateIf(strings.TrimSpace(text), taskCardMaxTimelineLineLen)
-	if text == "" || isConclusionMarkerLine(text) {
+	if !isMeaningfulProgressLine(text) {
 		return false
 	}
 	// Remember every folded paragraph for the whole turn: trimming the panel
@@ -577,7 +603,10 @@ func (tc *turnCard) appendNarrativeLocked(text string) bool {
 		return false
 	}
 	tc.narrativeSeen[text] = struct{}{}
-	tc.process = append(tc.process, CardCollapsibleRow{Text: text})
+	tc.process = append(tc.process, CardCollapsibleRow{
+		Text: text,
+		Time: formatCardElapsed(time.Since(tc.started)),
+	})
 	return true
 }
 
@@ -1326,13 +1355,19 @@ func (tc *turnCard) buildCardLocked() *Card {
 				titleKey = MsgTaskCardProcessRunning
 			}
 			elements = append(elements, CardCollapsible{
-				Title:    tc.e.i18n.Tf(titleKey, tc.processStepCount()),
-				Rows:     rows,
-				Expanded: !tc.finished,
+				Title: tc.e.i18n.Tf(titleKey, tc.processStepCount()),
+				Rows:  rows,
+				// The process detail is always collapsed by default (running and
+				// finished): the card body already shows the latest step; users
+				// expand the panel when they want the full timeline.
+				Expanded: false,
 			})
 		}
 		if tc.finished && tc.rootCauseNote {
 			elements = append(elements, CardNote{Text: tc.e.i18n.T(MsgTaskCardRootCauseNote)})
+		}
+		if tc.finished && tc.footerNote != "" {
+			elements = append(elements, CardNote{Text: tc.footerNote})
 		}
 		if tc.status == taskCardRunning {
 			elements = append(elements, CardActions{
@@ -1426,15 +1461,25 @@ func endsWithBlankLine(s string) bool {
 // the running body: the conclusion marker line itself must never surface.
 func lastVisibleParagraph(paras []string) string {
 	for i := len(paras) - 1; i >= 0; i-- {
-		p := strings.TrimSpace(paras[i])
-		// Keep the running body readable: never surface the marker, a table
-		// preview or a code fence as "what is happening now".
-		if p == "" || isConclusionMarkerLine(p) || strings.HasPrefix(p, "|") || strings.HasPrefix(p, "```") {
-			continue
+		if p := strings.TrimSpace(paras[i]); isMeaningfulProgressLine(p) {
+			return p
 		}
-		return p
 	}
 	return ""
+}
+
+// isMeaningfulProgressLine filters fragments that make a useless running
+// body: bare markdown headings ("##"), list markers and punctuation-only
+// lines. Prose and list items with content still pass.
+func isMeaningfulProgressLine(t string) bool {
+	t = strings.TrimSpace(t)
+	if t == "" || isConclusionMarkerLine(t) || len([]rune(t)) < 3 {
+		return false
+	}
+	if strings.HasPrefix(t, "#") || strings.HasPrefix(t, "|") || strings.HasPrefix(t, "```") {
+		return false
+	}
+	return strings.Trim(t, "#*_- \t>") != ""
 }
 
 // formatElapsed renders a duration as m:ss (or h:mm:ss past an hour).

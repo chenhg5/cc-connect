@@ -4938,14 +4938,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 			}
+			replyFooterText := ""
 			if !isSilent {
 				footerContext := replyFooterContextText(replyFooterSessionContextUsage(state.agentSession), e.i18n)
 				if contextText != "" && e.replyFooterEnabled {
 					footerContext = contextText
 				}
 				if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext, turnDuration); footer != "" {
+					replyFooterText = footer
 					cleanResponse = appendReplyFooter(cleanResponse, footer)
 				} else if contextText != "" {
+					replyFooterText = contextText
 					cleanResponse += "\n" + contextText
 				}
 			}
@@ -5018,7 +5021,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// visible card may swallow the reply; otherwise fall through to the
 				// plain-send paths so the answer is never dropped (proactive turns,
 				// finished cards and failed card creates all land here).
-				raw := fullResponse
+				raw := stripReplyFooter(fullResponse, replyFooterText)
+				if replyFooterText != "" {
+					tc.SetFooter(replyFooterText)
+				}
 				stripped, summary := ExtractSummary(raw)
 				stripped, kbDir := ExtractKnowledgeDir(stripped)
 				scene := e.i18n.T(MsgTaskCardSceneQA)
@@ -6736,6 +6742,21 @@ func compactReplyFooterPath(path string) string {
 		return "…/" + strings.Join(parts[start:], "/")
 	}
 	return slash
+}
+
+// stripReplyFooter removes the reply footer (model/context/elapsed) from the
+// text that becomes the unified card body; the footer is rendered as a card
+// note after the process panel instead.
+func stripReplyFooter(content, footer string) string {
+	if footer == "" {
+		return content
+	}
+	for _, suffix := range []string{"\n\n*" + footer + "*", "*" + footer + "*", "\n" + footer} {
+		if strings.HasSuffix(content, suffix) {
+			return strings.TrimRight(strings.TrimSuffix(content, suffix), "\n")
+		}
+	}
+	return content
 }
 
 func appendReplyFooter(content, footer string) string {

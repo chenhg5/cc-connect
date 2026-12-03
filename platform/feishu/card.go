@@ -186,6 +186,9 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				name := strings.TrimSpace(row.Name)
 				if name == "" {
 					if text != "" {
+						if row.Time != "" {
+							text = "[" + row.Time + "] " + text
+						}
 						panelElements = append(panelElements, map[string]any{
 							"tag":     "markdown",
 							"content": text,
@@ -194,6 +197,9 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 					continue
 				}
 				name = rowStatusName(row.Status, name)
+				if row.Time != "" {
+					name = name + " " + row.Time
+				}
 				// Two short fields render side by side (v1 div.fields), giving
 				// the process panel a "tool | what it did" row layout. plain_text
 				// keeps agent/user text literal (no <at>, links or markdown).
@@ -621,16 +627,38 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				name := strings.TrimSpace(row.Name)
 				if name == "" {
 					if text != "" {
+						if row.Time != "" {
+							text = "[" + row.Time + "] " + text
+						}
 						panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": text})
 					}
 					continue
 				}
 				name = rowStatusName(row.Status, name)
+				if row.Time != "" {
+					name = name + " " + row.Time
+				}
+				// Name column hugs its content, the summary takes the rest of
+				// the row; avoids the old 50/50 split that wrapped commands.
 				panelElements = append(panelElements, map[string]any{
-					"tag": "div",
-					"fields": []map[string]any{
-						{"is_short": true, "text": map[string]any{"tag": "plain_text", "content": name}},
-						{"is_short": true, "text": map[string]any{"tag": "plain_text", "content": text}},
+					"tag":       "column_set",
+					"flex_mode": "none",
+					"columns": []map[string]any{
+						{
+							"tag":   "column",
+							"width": "auto",
+							"elements": []map[string]any{
+								{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": name}},
+							},
+						},
+						{
+							"tag":    "column",
+							"width":  "weighted",
+							"weight": 9,
+							"elements": []map[string]any{
+								{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": text}},
+							},
+						},
 					},
 				})
 			}
