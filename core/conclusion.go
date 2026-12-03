@@ -325,41 +325,34 @@ func SplitParagraphs(text string) []string {
 	return out
 }
 
-// QuoteFirstParagraph renders the first prose paragraph as a blockquote, so
-// the conclusion stands apart from the evidence that follows. Non-prose first
-// blocks (headings, lists, tables, code, quotes) are left untouched.
-func QuoteFirstParagraph(s string) string {
-	if strings.TrimSpace(s) == "" {
-		return s
-	}
-	idx := strings.Index(s, "\n\n")
-	first, rest := s, ""
-	if idx >= 0 {
-		first, rest = s[:idx], s[idx:]
-	}
-	trimmed := strings.TrimSpace(first)
-	if trimmed == "" {
-		return s
-	}
-	switch {
-	case strings.HasPrefix(trimmed, ">"),
-		strings.HasPrefix(trimmed, "#"),
-		strings.HasPrefix(trimmed, "|"),
-		strings.HasPrefix(trimmed, "- "),
-		strings.HasPrefix(trimmed, "* "),
-		strings.HasPrefix(trimmed, "+ "),
-		strings.HasPrefix(trimmed, "```"),
-		strings.HasPrefix(trimmed, "---"):
-		return s
-	}
-	if isOrderedListLine(trimmed) {
-		return s
-	}
-	lines := strings.Split(first, "\n")
+// EmphasizeConclusionLabel bolds just the "结论" word when it starts a line as
+// the conclusion label, so the label stands out without bolding the whole
+// sentence. Lines that are indented, quoted, list items, table rows, fenced
+// code or already bold are left untouched; "初步结论" (the 初判 section label)
+// never matches.
+func EmphasizeConclusionLabel(s string) string {
+	lines := strings.Split(s, "\n")
+	inFence := false
 	for i, line := range lines {
-		lines[i] = "> " + line
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") {
+			inFence = !inFence
+			continue
+		}
+		if inFence || line != t {
+			continue
+		}
+		if strings.HasPrefix(t, "|") || strings.HasPrefix(t, "**") {
+			continue
+		}
+		switch {
+		case t == "结论":
+			lines[i] = "**结论**"
+		case strings.HasPrefix(t, "结论："), strings.HasPrefix(t, "结论:"):
+			lines[i] = "**结论**" + t[len("结论"):]
+		}
 	}
-	return strings.Join(lines, "\n") + rest
+	return strings.Join(lines, "\n")
 }
 
 // BoldFirstLine makes the first non-empty line bold so the conclusion reads as

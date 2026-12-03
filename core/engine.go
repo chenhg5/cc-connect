@@ -5120,9 +5120,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// Generated alert summary is the reply body; whatever the agent
 					// wrote around it is process material.
 					summaryPlain := stripProcessTokens(summary)
-					tc.SetBody(QuoteFirstParagraph(BoldFirstLine(summaryPlain)))
-					// Delivery/receipt/TTS paths get the plain text; the quote bar
-					// is card-only.
+					tc.SetBody(BoldFirstLine(EmphasizeConclusionLabel(summaryPlain)))
+					// Delivery/receipt/TTS paths get the plain text.
 					fullResponse = summaryPlain
 					// The body is the generated summary, not the reply text: the
 					// investigation narrative must stay in the process panel even
@@ -5133,7 +5132,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					process, answer, found := SplitProcessAnswer(cardText)
 					tc.FinalizeProcess(process, found)
 					displayAnswer := stripProcessTokens(answer)
-					tc.SetBody(QuoteFirstParagraph(BoldFirstLine(displayAnswer)))
+					tc.SetBody(BoldFirstLine(EmphasizeConclusionLabel(displayAnswer)))
 					if strings.TrimSpace(displayAnswer) != "" {
 						fullResponse = displayAnswer
 					}

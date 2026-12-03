@@ -13788,7 +13788,7 @@ func TestProcessInteractiveEvents_SeparatesTextAfterToolBoundary(t *testing.T) {
 
 	final := waitFinalCard(t, p)
 	body := cardBody(t, final)
-	if !strings.Contains(body, "结论：答案") || strings.Contains(body, "过程旁白") {
+	if !strings.Contains(body, "**结论**：答案") || strings.Contains(body, "过程旁白") {
 		t.Fatalf("body = %q, want only the conclusion", body)
 	}
 	panel := cardPanel(final)

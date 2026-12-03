@@ -110,23 +110,30 @@ func TestBoldFirstLineSkipsOrderedListsAndIndentedBlocks(t *testing.T) {
 	}
 }
 
-func TestQuoteFirstParagraph(t *testing.T) {
+func TestEmphasizeConclusionLabel(t *testing.T) {
 	cases := []struct {
 		name string
 		in   string
 		want string
 	}{
-		{"plain", "结论：答案\n\n依据：...", "> 结论：答案\n\n依据：..."},
-		{"already bold", "**结论**：答案\n\n依据", "> **结论**：答案\n\n依据"},
-		{"heading", "## 结论\n\n依据", "## 结论\n\n依据"},
-		{"list", "- 第一项\n- 第二项", "- 第一项\n- 第二项"},
-		{"table", "| a | b |\n|---|---|", "| a | b |\n|---|---|"},
-		{"ordered list", "1. 第一项\n2. 第二项", "1. 第一项\n2. 第二项"},
+		{"bare label with colon", "结论：答案\n依据", "**结论**：答案\n依据"},
+		{"halfwidth colon", "结论: 答案", "**结论**: 答案"},
+		{"label alone", "结论\n门店消息未消费", "**结论**\n门店消息未消费"},
+		{"already bold", "**结论**：答案", "**结论**：答案"},
+		{"bold with colon", "**结论：** 答案", "**结论：** 答案"},
+		{"preamble label", "初步结论：X", "初步结论：X"},
+		{"table row", "| 结论：x | y |", "| 结论：x | y |"},
+		{"list item", "- 结论：x", "- 结论：x"},
+		{"quoted line", "> 结论：x", "> 结论：x"},
+		{"indented line", "  结论：x", "  结论：x"},
+		{"prose mention", "这就得出结论：x", "这就得出结论：x"},
+		{"fenced code", "```\n结论：x\n```", "```\n结论：x\n```"},
+		{"label on later line", "背景\n\n结论：答案", "背景\n\n**结论**：答案"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
-			if got := QuoteFirstParagraph(c.in); got != c.want {
-				t.Fatalf("got %q, want %q", got, c.want)
+			if got := EmphasizeConclusionLabel(c.in); got != c.want {
+				t.Fatalf("EmphasizeConclusionLabel(%q) = %q, want %q", c.in, got, c.want)
 			}
 		})
 	}
