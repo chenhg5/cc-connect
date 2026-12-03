@@ -766,8 +766,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "正在启动，请稍候…",
 	},
 	MsgTaskCardRunningFooter: {
-		LangEnglish: "Running · executing tools",
-		LangChinese: "运行中 · 正在执行工具",
+		LangEnglish: "You can interject with more details",
+		LangChinese: "可插话补充要求",
 	},
 	MsgTaskCardProcessRunning: {
 		LangEnglish: "▶ Process · %d steps · running",

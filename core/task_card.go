@@ -1393,6 +1393,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 		footerText := ""
 		var footerButton *CardButton
 		if tc.status == taskCardRunning {
+			// The header already shows the running state and elapsed time; the
+			// footer left side teaches the steer affordance instead of repeating
+			// the status.
 			footerText = tc.e.i18n.T(MsgTaskCardRunningFooter)
 			stop := Btn(tc.e.i18n.T(MsgTaskCardStopBtn), "danger", "cmd:/stop")
 			footerButton = &stop

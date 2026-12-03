@@ -1358,8 +1358,8 @@ func TestTurnCard_UnifiedRunningFooterHasStop(t *testing.T) {
 	if footer == nil || footer.Button == nil || footer.Button.Value != "cmd:/stop" {
 		t.Fatalf("running footer = %+v, want a stop button", footer)
 	}
-	if !strings.Contains(footer.Text, "运行中") {
-		t.Fatalf("running footer text = %q, want the running status", footer.Text)
+	if !strings.Contains(footer.Text, "可插话") {
+		t.Fatalf("running footer text = %q, want the interjection hint", footer.Text)
 	}
 	tc.Finish(taskCardDone, "")
 }
