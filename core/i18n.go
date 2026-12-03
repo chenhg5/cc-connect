@@ -155,6 +155,7 @@ const (
 	MsgTaskCardSceneAlert          MsgKey = "task_card_scene_alert"
 	MsgTaskCardDoneScene           MsgKey = "task_card_done_scene"
 	MsgTaskCardProcessPanel        MsgKey = "task_card_process_panel"
+	MsgTaskCardPreambleLabel       MsgKey = "task_card_preamble_label"
 	MsgTaskCardQueueOverflow       MsgKey = "task_card_queue_overflow"
 	MsgTaskCardStarting            MsgKey = "task_card_starting"
 	MsgTaskCardRunningFooter       MsgKey = "task_card_running_footer"
@@ -756,6 +757,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardProcessPanel: {
 		LangEnglish: "▶ Process · %d steps",
 		LangChinese: "▶ 排查过程 · %d 步",
+	},
+	MsgTaskCardPreambleLabel: {
+		LangEnglish: "Initial assessment",
+		LangChinese: "初步判断",
 	},
 	MsgTaskCardQueueOverflow: {
 		LangEnglish: "↳ %d more not shown",

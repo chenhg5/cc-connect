@@ -1454,3 +1454,112 @@ func TestStepDisplayText(t *testing.T) {
 		})
 	}
 }
+
+// cardPreamble returns the pinned assessment element (the markdown element
+// rendered after the reply body and before the process panel).
+func cardPreamble(card *Card) string {
+	if card == nil {
+		return ""
+	}
+	for i, el := range card.Elements {
+		if i == 0 {
+			continue
+		}
+		if md, ok := el.(CardMarkdown); ok {
+			return md.Content
+		}
+	}
+	return ""
+}
+
+func TestTurnCard_UnifiedPreamblePinnedAndNeverTruncated(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+
+	longConclusion := strings.Repeat("初步结论：优先怀疑延迟事件投递链路，日志缺口导致看不到异常。", 8)
+	live := PreambleStartMarker + "\n🔍 排查初判 · 待验证\n" + longConclusion + "\n" +
+		PreambleEndMarker + "\n\n先查日志确认投递。\n\n"
+	tc.ObserveLiveText(live)
+	tc.render(true)
+
+	running := p.last()
+	if body := cardBody(t, running); !strings.Contains(body, "先查日志确认投递") {
+		t.Fatalf("running body = %q, want the latest narrative", body)
+	}
+	if pre := cardPreamble(running); !strings.Contains(pre, longConclusion) {
+		t.Fatalf("running preamble missing or truncated: %q", pre)
+	}
+
+	// The latest step / narrative must not overwrite the pinned block.
+	tc.SetStep("Bash · grep 投递日志")
+	tc.ObserveLiveText(live + "第二步查回调。\n\n")
+	tc.render(true)
+	again := p.last()
+	if pre := cardPreamble(again); !strings.Contains(pre, longConclusion) {
+		t.Fatalf("preamble overwritten by the latest step: %q", pre)
+	}
+	if body := cardBody(t, again); !strings.Contains(body, "第二步查回调") {
+		t.Fatalf("running body = %q, want the latest narrative", body)
+	}
+
+	tc.FinalizeProcess("先查日志确认投递。\n\n第二步查回调。", true)
+	tc.SetScene("问答")
+	tc.SetBody(BoldFirstLine("结论：消息没发出去。"))
+	tc.Finish(taskCardDone, "")
+
+	final := waitFinalCard(t, p)
+	if pre := cardPreamble(final); !strings.Contains(pre, longConclusion) {
+		t.Fatalf("final preamble missing or truncated: %q", pre)
+	}
+	panel := cardPanel(final)
+	if panel == nil {
+		t.Fatal("want the process panel on the final card")
+	}
+	for _, row := range panel.Rows {
+		if strings.Contains(row.Text, "初步结论") {
+			t.Fatalf("preamble leaked into the folded panel: %+v", row)
+		}
+	}
+}
+
+func TestTurnCard_UnifiedPreambleDroppedWithoutEndMarker(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+
+	tc.ObserveLiveText(PreambleStartMarker + "\n初步结论：X\n\n先查日志。\n\n")
+	tc.render(true)
+
+	// The engine clears the pin when the closing marker is absent and folds
+	// the block back into the process panel.
+	tc.SetPreamble("")
+	tc.FinalizeProcess("初步结论：X\n\n先查日志。", true)
+	tc.SetBody(BoldFirstLine("答案"))
+	tc.Finish(taskCardDone, "")
+
+	final := waitFinalCard(t, p)
+	if pre := cardPreamble(final); pre != "" {
+		t.Fatalf("preamble = %q, want no pinned block without a closing marker", pre)
+	}
+	panel := cardPanel(final)
+	found := false
+	for _, row := range panel.Rows {
+		if strings.Contains(row.Text, "初步结论") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("unclosed preamble must fold into the process panel: %+v", panel.Rows)
+	}
+}

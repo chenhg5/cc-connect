@@ -55,6 +55,88 @@ func isConclusionMarkerLine(line string) bool {
 	return t == ConclusionMarker
 }
 
+// Preamble markers pin the opening assessment block (the 初判) outside the
+// folded process panel. Both markers must be present: a half-written block
+// (streaming, or the model forgot the closing marker) degrades to the normal
+// folding behaviour so no text is lost.
+const (
+	PreambleStartMarker = "<--- 初判 --->"
+	PreambleEndMarker   = "<--- 初判结束 --->"
+)
+
+// normalizeMarkerLine trims the decoration markdown renderers may wrap around
+// a marker line (blockquote prefix, bold/italic wrappers).
+func normalizeMarkerLine(line string) string {
+	t := strings.TrimSpace(line)
+	t = strings.TrimPrefix(t, "> ")
+	return strings.Trim(t, "*_ ")
+}
+
+// ExtractPreamble pulls a complete preamble block out of md. Complete means
+// both markers are present; otherwise the preamble is empty and md is
+// returned unchanged (the block then folds into the process panel as before).
+func ExtractPreamble(md string) (preamble, rest string) {
+	lines := strings.Split(md, "\n")
+	start := -1
+	end := -1
+	for i, line := range lines {
+		t := normalizeMarkerLine(line)
+		if start < 0 {
+			if t == PreambleStartMarker {
+				start = i
+			}
+			continue
+		}
+		if t == PreambleEndMarker {
+			end = i
+			break
+		}
+	}
+	if start < 0 || end <= start {
+		return "", md
+	}
+	preamble = strings.TrimSpace(strings.Join(lines[start+1:end], "\n"))
+	kept := make([]string, 0, len(lines)-(end-start+1))
+	kept = append(kept, lines[:start]...)
+	kept = append(kept, lines[end+1:]...)
+	return preamble, strings.Join(kept, "\n")
+}
+
+// ExtractPreambleLive is the streaming variant: a half-written block (closing
+// marker not arrived yet) is also returned so the pinned area can render while
+// the model is still typing. The block is removed from rest in both cases to
+// avoid duplicating it in the folded process panel.
+func ExtractPreambleLive(md string) (preamble, rest string) {
+	lines := strings.Split(md, "\n")
+	start := -1
+	for i, line := range lines {
+		if normalizeMarkerLine(line) == PreambleStartMarker {
+			start = i
+			break
+		}
+	}
+	if start < 0 {
+		return "", md
+	}
+	end := -1
+	for i := start + 1; i < len(lines); i++ {
+		if normalizeMarkerLine(lines[i]) == PreambleEndMarker {
+			end = i
+			break
+		}
+	}
+	if end < 0 {
+		preamble = strings.TrimSpace(strings.Join(lines[start+1:], "\n"))
+		kept := append([]string{}, lines[:start]...)
+		return preamble, strings.Join(kept, "\n")
+	}
+	preamble = strings.TrimSpace(strings.Join(lines[start+1:end], "\n"))
+	kept := make([]string, 0, len(lines)-(end-start+1))
+	kept = append(kept, lines[:start]...)
+	kept = append(kept, lines[end+1:]...)
+	return preamble, strings.Join(kept, "\n")
+}
+
 // SplitConclusion splits a reply at its first top-level conclusion line
 // ("结论：" / "结论:" / "**结论**："). lead is everything before it (the process
 // narrative), main is the conclusion and what follows. When the conclusion is

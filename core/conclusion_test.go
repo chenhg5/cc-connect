@@ -1,6 +1,9 @@
 package core
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestSplitAtConclusion(t *testing.T) {
 	marker := ConclusionMarker
@@ -115,5 +118,51 @@ func TestQuoteFirstParagraph(t *testing.T) {
 				t.Fatalf("got %q, want %q", got, c.want)
 			}
 		})
+	}
+}
+
+func TestExtractPreamble(t *testing.T) {
+	complete := PreambleStartMarker + "\n🔍 排查初判 · 待验证\n初步结论：优先怀疑投递链路。\n" +
+		PreambleEndMarker + "\n先查日志确认投递。\n\n" + ConclusionMarker + "\n答案"
+	quoted := "> " + PreambleStartMarker + "\n> 初步结论：带引用。\n> " + PreambleEndMarker + "\n答案"
+
+	cases := []struct {
+		name         string
+		in           string
+		wantPreamble string
+		wantRest     string
+	}{
+		{"complete", complete, "🔍 排查初判 · 待验证\n初步结论：优先怀疑投递链路。", "先查日志确认投递。\n\n" + ConclusionMarker + "\n答案"},
+		{"quoted markers", quoted, "> 初步结论：带引用。", "答案"},
+		{"missing end degrades", PreambleStartMarker + "\n初步结论：X\n\n先查日志。", "", PreambleStartMarker + "\n初步结论：X\n\n先查日志。"},
+		{"no markers", "只有过程", "", "只有过程"},
+		{"empty block", PreambleStartMarker + "\n" + PreambleEndMarker + "\n答案", "", "答案"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, rest := ExtractPreamble(c.in)
+			if p != c.wantPreamble || rest != c.wantRest {
+				t.Fatalf("got (%q, %q), want (%q, %q)", p, rest, c.wantPreamble, c.wantRest)
+			}
+		})
+	}
+}
+
+func TestExtractPreambleLive(t *testing.T) {
+	incomplete := PreambleStartMarker + "\n初步结论：还在写"
+	p, rest := ExtractPreambleLive(incomplete)
+	if p != "初步结论：还在写" || strings.TrimSpace(rest) != "" {
+		t.Fatalf("incomplete block: got (%q, %q)", p, rest)
+	}
+
+	complete := PreambleStartMarker + "\n初步结论：X\n" + PreambleEndMarker + "\n先查日志。"
+	p, rest = ExtractPreambleLive(complete)
+	if p != "初步结论：X" || !strings.Contains(rest, "先查日志") {
+		t.Fatalf("complete block: got (%q, %q)", p, rest)
+	}
+
+	p, rest = ExtractPreambleLive("没有标记")
+	if p != "" || rest != "没有标记" {
+		t.Fatalf("no markers: got (%q, %q)", p, rest)
 	}
 }

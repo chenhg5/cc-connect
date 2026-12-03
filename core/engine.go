@@ -5048,6 +5048,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				stripped, summary := ExtractSummary(raw)
 				stripped, kbDir := ExtractKnowledgeDir(stripped)
+				// Pin the opening assessment (初判) between the reply body and the
+				// folded panel. A missing closing marker degrades to folding it as
+				// process material, so no text is lost.
+				cardText := stripped
+				if preamble, rest := ExtractPreamble(cardText); preamble != "" {
+					tc.SetPreamble(preamble)
+					cardText = rest
+				} else {
+					tc.SetPreamble("")
+				}
 				scene := e.i18n.T(MsgTaskCardSceneQA)
 				if summary != "" {
 					scene = e.i18n.T(MsgTaskCardSceneAlert)
@@ -5087,10 +5097,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// The body is the generated summary, not the reply text: the
 					// investigation narrative must stay in the process panel even
 					// when the reply has no conclusion separator.
-					process, _, _ := SplitProcessAnswer(stripped)
+					process, _, _ := SplitProcessAnswer(cardText)
 					tc.FinalizeProcess(process, true)
 				} else {
-					process, answer, found := SplitProcessAnswer(stripped)
+					process, answer, found := SplitProcessAnswer(cardText)
 					tc.FinalizeProcess(process, found)
 					displayAnswer := stripProcessTokens(answer)
 					tc.SetBody(QuoteFirstParagraph(BoldFirstLine(displayAnswer)))

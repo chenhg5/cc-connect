@@ -96,6 +96,7 @@ type turnCard struct {
 	// progress-only card, so the switch can be rolled out per machine.
 	unified          bool
 	body             string
+	preamble         string               // unified: pinned opening assessment (初判), never folded
 	process          []CardCollapsibleRow // unified: chronological process (tool steps + narrative)
 	narrativeSeen    map[string]struct{}  // unified: folded narrative paragraphs (survives trimming)
 	progressText     string               // unified running body: latest step or streamed narrative
@@ -398,6 +399,24 @@ func (tc *turnCard) SetBody(body string) {
 	tc.render(false)
 }
 
+// SetPreamble pins the opening assessment block (初判) between the reply body
+// and the folded process panel. Empty clears it, which is also the degradation
+// path when the marker contract is not honoured.
+func (tc *turnCard) SetPreamble(preamble string) {
+	if tc == nil {
+		return
+	}
+	preamble = strings.TrimSpace(preamble)
+	tc.mu.Lock()
+	if tc.finished || tc.preamble == preamble {
+		tc.mu.Unlock()
+		return
+	}
+	tc.preamble = preamble
+	tc.mu.Unlock()
+	tc.render(false)
+}
+
 // SetScene labels the terminal header with the question type (问答 / 告警),
 // so both scenes read "✅ <scene> · 已完成". Empty keeps the generic title.
 func (tc *turnCard) SetScene(scene string) {
@@ -533,8 +552,9 @@ func (tc *turnCard) ObserveLiveText(full string) {
 	if tc == nil {
 		return
 	}
-	process, _, boundary := SplitProcessAnswer(full)
-	cleaned := stripProcessTokens(full)
+	preamble, liveText := ExtractPreambleLive(full)
+	process, _, boundary := SplitProcessAnswer(liveText)
+	cleaned := stripProcessTokens(liveText)
 	fullParas := SplitParagraphs(cleaned)
 	tc.mu.Lock()
 	if tc.finished {
@@ -542,6 +562,10 @@ func (tc *turnCard) ObserveLiveText(full string) {
 		return
 	}
 	changed := false
+	if preamble != tc.preamble {
+		tc.preamble = preamble
+		changed = true
+	}
 	if last := lastVisibleParagraph(fullParas); last != "" {
 		if next := truncateIf(last, taskCardMaxProgressTextLen); next != tc.progressText {
 			tc.progressText = next
@@ -1262,6 +1286,29 @@ func (tc *turnCard) taskCardMessageID() string {
 	return taskCardHandleID(handle)
 }
 
+// preambleMarkdown renders the pinned opening assessment (初判). The content
+// is quoted so it reads as a distinct callout and is never truncated; an empty
+// preamble renders nothing (degradation path when the markers are missing).
+func (tc *turnCard) preambleMarkdown() string {
+	p := strings.TrimSpace(tc.preamble)
+	if p == "" {
+		return ""
+	}
+	lines := strings.Split(p, "\n")
+	quoted := make([]string, 0, len(lines)+2)
+	for _, line := range lines {
+		t := strings.TrimSpace(line)
+		if t == "" {
+			quoted = append(quoted, ">")
+			continue
+		}
+		t = strings.TrimPrefix(t, "> ")
+		quoted = append(quoted, "> "+t)
+	}
+	label := "<font color='grey'>" + tc.e.i18n.T(MsgTaskCardPreambleLabel) + "</font>"
+	return label + "\n\n" + strings.Join(quoted, "\n")
+}
+
 // buildCardLocked renders the card. Callers must hold tc.mu.
 func (tc *turnCard) buildCardLocked() *Card {
 	elapsed := time.Since(tc.started)
@@ -1317,7 +1364,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 	}
 
 	if tc.unified {
-		elements := make([]CardElement, 0, 4)
+		elements := make([]CardElement, 0, 5)
 		content := tc.body
 		if !tc.finished {
 			// While running the reply area shows the latest action (streamed
@@ -1349,6 +1396,12 @@ func (tc *turnCard) buildCardLocked() *Card {
 			}
 		}
 		elements = append(elements, CardMarkdown{Content: content})
+		// The pinned opening assessment (初判) sits between the reply body and
+		// the folded timeline. It is rendered in full and never truncated:
+		// users anchor the whole investigation on this block.
+		if md := tc.preambleMarkdown(); md != "" {
+			elements = append(elements, CardMarkdown{Content: md})
+		}
 		if len(tc.process) > 0 {
 			// Copy the rows: the card is rendered after the lock is released,
 			// while later events may still mutate tc.process.
