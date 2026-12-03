@@ -99,6 +99,7 @@ type turnCard struct {
 	progressIsStep   bool                 // unified: progressText came from a tool step (render literally)
 	stepCount        int                  // unified: tool steps seen (panel title)
 	droppedProcess   int                  // unified: process rows trimmed from the head
+	rootCauseNote    bool                 // unified: root-cause card was delivered separately
 	scene            string
 	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
 	kbActionValue    string // "问答" / "告警": prefixes the terminal header like "✅ 问答 · 已完成"
@@ -249,6 +250,7 @@ func (tc *turnCard) RearmStart() {
 		tc.narrativeSeen = nil
 		tc.stepCount = 0
 		tc.droppedProcess = 0
+		tc.rootCauseNote = false
 		tc.body = ""
 		tc.scene = ""
 		tc.kbActionLabel = ""
@@ -398,6 +400,17 @@ func (tc *turnCard) SetScene(scene string) {
 	}
 	tc.mu.Lock()
 	tc.scene = scene
+	tc.mu.Unlock()
+}
+
+// SetRootCauseNote marks that a separate root-cause card follows, so the task
+// card can point the user at it without folding the logs into the panel.
+func (tc *turnCard) SetRootCauseNote() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.rootCauseNote = true
 	tc.mu.Unlock()
 }
 
@@ -1275,6 +1288,14 @@ func (tc *turnCard) buildCardLocked() *Card {
 		} else if content == "" {
 			content = body
 		}
+		if tc.finished && tc.status == taskCardFailed {
+			hint := tc.e.i18n.T(MsgTaskCardFailedHint)
+			if strings.TrimSpace(content) == "" {
+				content = hint
+			} else {
+				content += "\n\n" + hint
+			}
+		}
 		elements = append(elements, CardMarkdown{Content: content})
 		if len(tc.process) > 0 {
 			// Copy the rows: the card is rendered after the lock is released,
@@ -1292,6 +1313,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 				Rows:     rows,
 				Expanded: !tc.finished,
 			})
+		}
+		if tc.finished && tc.rootCauseNote {
+			elements = append(elements, CardNote{Text: tc.e.i18n.T(MsgTaskCardRootCauseNote)})
 		}
 		if tc.status == taskCardRunning {
 			elements = append(elements, CardActions{

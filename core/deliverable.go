@@ -64,6 +64,23 @@ func readDeliverable(line, prefix string) (string, bool) {
 	return string(b), true
 }
 
+// HasRootCauseDeliverable reports whether the reply carries a root-cause
+// deliverable line pointing at a temp-root path (the platform sends the card).
+func HasRootCauseDeliverable(content string) bool {
+	const prefix = "CC_DELIVER_FILE_ROOT_CAUSE="
+	for _, line := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(line)
+		if !strings.HasPrefix(t, prefix) {
+			continue
+		}
+		p := strings.Trim(strings.TrimSpace(strings.TrimPrefix(t, prefix)), "\"'\x60")
+		if p != "" && underTempRoots(filepath.Clean(p)) {
+			return true
+		}
+	}
+	return false
+}
+
 // ExtractKnowledgeDir removes the KNOWLEDGE_CACHE_DIR token line from the
 // reply and returns the directory. The merged card turns it into a button on
 // the task card itself, so the platform must not see the token and post a

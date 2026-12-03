@@ -5031,6 +5031,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// button on this card instead of letting the platform post a separate
 				// knowledge card. Title conflicts are auto-renamed by the write
 				// script, so only the written state has a card action.
+				if HasRootCauseDeliverable(stripped) {
+					tc.SetRootCauseNote()
+				}
 				if kbDir != "" {
 					switch KnowledgeWriteStatus(kbDir) {
 					case "written":
@@ -5045,11 +5048,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if summary != "" {
 					// Generated alert summary is the reply body; whatever the agent
 					// wrote around it is process material.
-					summaryBody := stripProcessTokens(summary)
-					tc.SetBody(BoldFirstLine(summaryBody))
-					// Delivery/receipt paths get exactly what the user sees: the
-					// summary, without tokens or process text.
-					fullResponse = summaryBody
+					summaryPlain := stripProcessTokens(summary)
+					tc.SetBody(QuoteFirstParagraph(BoldFirstLine(summaryPlain)))
+					// Delivery/receipt/TTS paths get the plain text; the quote bar
+					// is card-only.
+					fullResponse = summaryPlain
 					// The body is the generated summary, not the reply text: the
 					// investigation narrative must stay in the process panel even
 					// when the reply has no conclusion separator.
@@ -5059,7 +5062,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					process, answer, found := SplitProcessAnswer(stripped)
 					tc.FinalizeProcess(process, found)
 					displayAnswer := stripProcessTokens(answer)
-					tc.SetBody(BoldFirstLine(displayAnswer))
+					tc.SetBody(QuoteFirstParagraph(BoldFirstLine(displayAnswer)))
 					if strings.TrimSpace(displayAnswer) != "" {
 						fullResponse = displayAnswer
 					}

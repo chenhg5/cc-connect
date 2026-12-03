@@ -95,3 +95,25 @@ func TestBoldFirstLineSkipsOrderedListsAndIndentedBlocks(t *testing.T) {
 		t.Fatalf("hard break = %q", got)
 	}
 }
+
+func TestQuoteFirstParagraph(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"plain", "结论：答案\n\n依据：...", "> 结论：答案\n\n依据：..."},
+		{"already bold", "**结论**：答案\n\n依据", "> **结论**：答案\n\n依据"},
+		{"heading", "## 结论\n\n依据", "## 结论\n\n依据"},
+		{"list", "- 第一项\n- 第二项", "- 第一项\n- 第二项"},
+		{"table", "| a | b |\n|---|---|", "| a | b |\n|---|---|"},
+		{"ordered list", "1. 第一项\n2. 第二项", "1. 第一项\n2. 第二项"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := QuoteFirstParagraph(c.in); got != c.want {
+				t.Fatalf("got %q, want %q", got, c.want)
+			}
+		})
+	}
+}

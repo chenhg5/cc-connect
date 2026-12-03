@@ -1278,3 +1278,30 @@ func TestTurnCardFinishStepMarksStatus(t *testing.T) {
 		t.Fatalf("statuses = %q/%q, want done/failed", tc.process[0].Status, tc.process[1].Status)
 	}
 }
+
+func TestTurnCardUnifiedFailedHintAndRootCauseNote(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.SetRootCauseNote()
+	tc.Finish(taskCardFailed, "")
+
+	tc.mu.Lock()
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	if body := cardBody(t, card); !strings.Contains(body, "任务失败") {
+		t.Fatalf("body = %q, want the failed hint", body)
+	}
+	found := false
+	for _, el := range card.Elements {
+		if note, ok := el.(CardNote); ok && strings.Contains(note.Text, "根因分析") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("failed card must point at the separate root-cause card")
+	}
+}

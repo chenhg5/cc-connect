@@ -95,6 +95,43 @@ func SplitParagraphs(text string) []string {
 	return out
 }
 
+// QuoteFirstParagraph renders the first prose paragraph as a blockquote, so
+// the conclusion stands apart from the evidence that follows. Non-prose first
+// blocks (headings, lists, tables, code, quotes) are left untouched.
+func QuoteFirstParagraph(s string) string {
+	if strings.TrimSpace(s) == "" {
+		return s
+	}
+	idx := strings.Index(s, "\n\n")
+	first, rest := s, ""
+	if idx >= 0 {
+		first, rest = s[:idx], s[idx:]
+	}
+	trimmed := strings.TrimSpace(first)
+	if trimmed == "" {
+		return s
+	}
+	switch {
+	case strings.HasPrefix(trimmed, ">"),
+		strings.HasPrefix(trimmed, "#"),
+		strings.HasPrefix(trimmed, "|"),
+		strings.HasPrefix(trimmed, "- "),
+		strings.HasPrefix(trimmed, "* "),
+		strings.HasPrefix(trimmed, "+ "),
+		strings.HasPrefix(trimmed, "```"),
+		strings.HasPrefix(trimmed, "---"):
+		return s
+	}
+	if isOrderedListLine(trimmed) {
+		return s
+	}
+	lines := strings.Split(first, "\n")
+	for i, line := range lines {
+		lines[i] = "> " + line
+	}
+	return strings.Join(lines, "\n") + rest
+}
+
 // BoldFirstLine makes the first non-empty line bold so the conclusion reads as
 // the body's lead. Lines that are already bold, headings, lists, tables, quotes
 // or code fences are left untouched.

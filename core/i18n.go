@@ -159,6 +159,8 @@ const (
 	MsgTaskCardStarting            MsgKey = "task_card_starting"
 	MsgTaskCardProcessRunning      MsgKey = "task_card_process_running"
 	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
+	MsgTaskCardFailedHint          MsgKey = "task_card_failed_hint"
+	MsgTaskCardRootCauseNote       MsgKey = "task_card_rootcause_note"
 	MsgKnowledgeRevertBtn          MsgKey = "knowledge_revert_btn"
 	MsgKnowledgeRetryBtn           MsgKey = "knowledge_retry_btn"
 	MsgSteerAck                    MsgKey = "steer_ack"
@@ -763,6 +765,14 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardOverflow: {
 		LangEnglish: "… %d earlier steps",
 		LangChinese: "… 前面还有 %d 步",
+	},
+	MsgTaskCardFailedHint: {
+		LangEnglish: "Task failed — see the message below for details.",
+		LangChinese: "任务失败，错误详情见下方消息。",
+	},
+	MsgTaskCardRootCauseNote: {
+		LangEnglish: "🔎 Root-cause analysis was sent as a separate card.",
+		LangChinese: "🔎 根因分析已单独发送。",
 	},
 	MsgKnowledgeRevertBtn: {
 		LangEnglish: "📚 Undo knowledge write",
