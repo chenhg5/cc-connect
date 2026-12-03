@@ -484,6 +484,21 @@ level = "info" # debug, info, warn, error
 # cors_origins = ["http://localhost:3000"]  # Allowed CORS origins / 允许的 CORS 来源
 
 # =============================================================================
+# Local API socket (本地 API socket)
+# =============================================================================
+# `cc-connect send`, cron and timer commands talk to <data_dir>/run/api.sock,
+# which only the user running cc-connect can open (0600). When a supervisor
+# running as another user must reach it, hand it to a group both belong to.
+# cc-connect must be a member of the group; if the socket cannot be given the
+# requested access it is not served at all.
+# 默认只有运行 cc-connect 的用户能连接 api.sock（0600）。需要让另一个用户（例如
+# 管理进程）连接时，把 socket 交给双方共同所在的组。
+#
+# [api]
+# socket_group = "cc-connect"           # group to own the socket / socket 所属组
+# socket_mode = "0660"                  # "0600" (default) or "0660"; "0660" needs socket_group
+
+# =============================================================================
 # Hooks (Event Triggers / 事件钩子)
 # =============================================================================
 # Execute shell commands or send HTTP requests when lifecycle events occur.
