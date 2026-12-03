@@ -1328,3 +1328,126 @@ func TestStripReplyFooter(t *testing.T) {
 		})
 	}
 }
+
+func findFooter(card *Card) *CardFooter {
+	if card == nil {
+		return nil
+	}
+	for _, el := range card.Elements {
+		if f, ok := el.(CardFooter); ok {
+			return &f
+		}
+	}
+	return nil
+}
+
+func TestTurnCard_UnifiedRunningFooterHasStop(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	footer := findFooter(p.last())
+	if footer == nil || footer.Button == nil || footer.Button.Value != "cmd:/stop" {
+		t.Fatalf("running footer = %+v, want a stop button", footer)
+	}
+	if !strings.Contains(footer.Text, "运行中") {
+		t.Fatalf("running footer text = %q, want the running status", footer.Text)
+	}
+	tc.Finish(taskCardDone, "")
+}
+
+func TestTurnCard_UnifiedFinishedFooter(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+	tc.SetFooter("deepseek-flash · ⏱ 31s")
+	tc.SetKnowledgeAction("撤销知识库写入", "kb-revert:keep:/tmp/x")
+	tc.SetScene("问答")
+	tc.SetBody("答案")
+	tc.Finish(taskCardDone, "")
+
+	footer := findFooter(waitFinalCard(t, p))
+	if footer == nil || !strings.Contains(footer.Text, "deepseek-flash") {
+		t.Fatalf("finished footer = %+v, want the model line", footer)
+	}
+	if footer.Button == nil || footer.Button.Value != "kb-revert:keep:/tmp/x" {
+		t.Fatalf("finished footer button = %+v, want the knowledge action", footer.Button)
+	}
+}
+
+func TestTurnCard_UnifiedQueueNote(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+	tc.SetQueue([]string{"A", "B"})
+	tc.render(true)
+
+	found := false
+	for _, el := range p.last().Elements {
+		if n, ok := el.(CardNote); ok && strings.Contains(n.Text, "排队中") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("running card must show the queue note")
+	}
+	tc.SetScene("问答")
+	tc.SetBody("答案")
+	tc.Finish(taskCardDone, "")
+	for _, el := range waitFinalCard(t, p).Elements {
+		if n, ok := el.(CardNote); ok && strings.Contains(n.Text, "排队中") {
+			t.Fatal("finished card must not keep the queue note")
+		}
+	}
+}
+
+func TestCardFooterHelpers(t *testing.T) {
+	c := &Card{Elements: []CardElement{CardFooter{
+		Text:   "footer",
+		Button: &CardButton{Text: "btn", Value: "v"},
+	}}}
+	if !c.HasButtons() {
+		t.Fatal("HasButtons() = false, want true for a footer button")
+	}
+	rows := c.CollectButtons()
+	if len(rows) != 1 || rows[0][0].Text != "btn" {
+		t.Fatalf("CollectButtons() = %+v, want the footer button", rows)
+	}
+	text := c.RenderText()
+	if !strings.Contains(text, "footer") || !strings.Contains(text, "[btn]") {
+		t.Fatalf("RenderText() = %q, want the footer text and button hint", text)
+	}
+}
+
+func TestStepDisplayText(t *testing.T) {
+	cases := []struct {
+		name, tool, in, want string
+	}{
+		{"strip cd and pipes", "Bash", "cd /a/b && node qa.js 2>&1 | tail -5", "node qa.js"},
+		{"strip echo noise", "Bash", `echo "=== x ==="; tail -n 20 /tmp/a.log`, "tail -n 20 /tmp/a.log"},
+		{"skill name", "Skill", `{"args":{"查询":"x","skill":"qa-alert"}}`, "qa-alert"},
+		{"plain", "Read", "/tmp/a", "/tmp/a"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := stepDisplayText(c.tool, c.in); got != c.want {
+				t.Fatalf("stepDisplayText() = %q, want %q", got, c.want)
+			}
+		})
+	}
+}

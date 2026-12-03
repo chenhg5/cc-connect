@@ -545,3 +545,67 @@ func TestRenderCardMapV2FooterRow(t *testing.T) {
 		t.Fatalf("footer button = %#v, want callback behaviors", right)
 	}
 }
+
+func TestRenderCardMapV2ThreeColumnRow(t *testing.T) {
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardCollapsible{Title: "p", Expanded: true, Rows: []core.CardCollapsibleRow{
+			{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"},
+		}},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	panel := body["elements"].([]any)[0].(map[string]any)
+	row := panel["elements"].([]any)[0].(map[string]any)
+	columns := row["columns"].([]any)
+	if len(columns) != 3 {
+		t.Fatalf("columns = %d, want time/name/summary", len(columns))
+	}
+	timeCell := columns[0].(map[string]any)["elements"].([]any)[0].(map[string]any)
+	if content, _ := timeCell["content"].(string); !strings.Contains(content, "0:12") || !strings.Contains(content, "grey") {
+		t.Fatalf("time cell = %q, want grey 0:12", content)
+	}
+	nameCell := columns[1].(map[string]any)["elements"].([]any)[0].(map[string]any)
+	if content, _ := nameCell["content"].(string); !strings.Contains(content, "Bash") {
+		t.Fatalf("name cell = %q, want Bash", content)
+	}
+	summary := columns[2].(map[string]any)["elements"].([]any)[0].(map[string]any)["text"].(map[string]any)
+	if content, _ := summary["content"].(string); content != "grep" {
+		t.Fatalf("summary = %q, want grep", content)
+	}
+}
+
+func TestRenderCardMapV2FooterButtonOnlyIsRightAligned(t *testing.T) {
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardFooter{Button: &core.CardButton{Text: "撤销", Value: "kb-revert:keep:/tmp/x"}},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	row := body["elements"].([]any)[0].(map[string]any)
+	columns := row["columns"].([]any)
+	if len(columns) != 2 {
+		t.Fatalf("columns = %d, want spacer + button", len(columns))
+	}
+	last := columns[len(columns)-1].(map[string]any)["elements"].([]any)[0].(map[string]any)
+	if last["tag"] != "button" {
+		t.Fatalf("last column = %#v, want the button", last)
+	}
+}
+
+func TestRenderCardMapV1CardFooter(t *testing.T) {
+	card := &core.Card{Elements: []core.CardElement{
+		core.CardFooter{Text: "footer", Button: &core.CardButton{Text: "btn", Value: "v"}},
+	}}
+	got := decodeRenderedCard(t, card)
+	elems := got["elements"].([]any)
+	if len(elems) != 2 {
+		t.Fatalf("elements = %d, want note + action", len(elems))
+	}
+	note := elems[0].(map[string]any)
+	if note["tag"] != "note" {
+		t.Fatalf("first = %#v, want note", note)
+	}
+	action := elems[1].(map[string]any)
+	if action["tag"] != "action" {
+		t.Fatalf("second = %#v, want action", action)
+	}
+}

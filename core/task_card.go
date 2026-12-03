@@ -912,7 +912,13 @@ func (tc *turnCard) terminalText() string {
 	}
 	for _, el := range card.Elements {
 		if md, ok := el.(CardMarkdown); ok && strings.TrimSpace(md.Content) != "" {
-			return title + "\n" + md.Content
+			text := title + "\n" + md.Content
+			for _, el2 := range card.Elements {
+				if footer, ok := el2.(CardFooter); ok && strings.TrimSpace(footer.Text) != "" {
+					text += "\n\n" + footer.Text
+				}
+			}
+			return text
 		}
 	}
 	return title
@@ -1325,9 +1331,8 @@ func (tc *turnCard) buildCardLocked() *Card {
 				s = tc.e.i18n.T(MsgTaskCardStarting)
 			}
 			if tc.progressIsStep && tc.progressText != "" {
-				// Tool input can echo user text or contain markdown; keep it
-				// literal (the legacy layout uses the same inline-code form).
-				content = "**" + cardInlineCode(s) + "**"
+				// A short current-step label (tool + script), not the raw shell.
+				content = tc.e.i18n.Tf(MsgTaskCardStep, cardInlineCode(s))
 			} else {
 				content = "**" + s + "**"
 			}
@@ -1409,6 +1414,45 @@ func (tc *turnCard) buildCardLocked() *Card {
 		})
 	}
 	return card
+}
+
+var skillNameRe = regexp.MustCompile(`(?i)"skill"\s*:\s*"([^"]+)"`)
+
+// stepDisplayText renders a raw tool input for the unified card body and
+// process rows. It reuses the progress card's compactCommand (cd/export
+// prefixes, ~, long paths) and additionally drops pipe/redirect plumbing so
+// the line stays a short, readable "what it is doing" label.
+func stepDisplayText(toolName, input string) string {
+	if strings.EqualFold(toolName, "Skill") {
+		if m := skillNameRe.FindStringSubmatch(input); len(m) == 2 {
+			return m[1]
+		}
+	}
+	s := compactCommand(input)
+	if s == "" {
+		return ""
+	}
+	for strings.HasPrefix(s, "echo ") || strings.HasPrefix(s, "printf ") {
+		if i := strings.Index(s, ";"); i >= 0 {
+			s = strings.TrimSpace(s[i+1:])
+			continue
+		}
+		break
+	}
+	if i := strings.IndexAny(s, "|;"); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	if i := strings.Index(s, " && "); i >= 0 {
+		s = strings.TrimSpace(s[:i])
+	}
+	for _, noise := range []string{"2>&1", "2>/dev/null", ">/dev/null", "1>/dev/null"} {
+		s = strings.ReplaceAll(s, noise, "")
+	}
+	s = strings.TrimSpace(s)
+	if s == "" {
+		s = compactCommand(input)
+	}
+	return truncateMiddle(s, 60)
 }
 
 // cardInlineCode renders user text as a single-line code span: links, bold,

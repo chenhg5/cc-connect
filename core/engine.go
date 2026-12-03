@@ -4422,9 +4422,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// not on the first tool event; SetStep only updates memory until
 			// the threshold elapses.
 			if tc := stateTaskCard(state); tc != nil {
-				tc.SetStep(taskCardStepText(event.ToolName, event.ToolInput))
+				step := taskCardStepText(event.ToolName, event.ToolInput)
+				appendText := truncateIf(event.ToolInput, 120)
 				if e.display.CardMode == "unified" {
-					tc.AppendStep(event.ToolName, truncateIf(event.ToolInput, 120))
+					summary := stepDisplayText(event.ToolName, event.ToolInput)
+					step = event.ToolName + " · " + summary
+					appendText = summary
+				}
+				tc.SetStep(step)
+				if e.display.CardMode == "unified" {
+					tc.AppendStep(event.ToolName, appendText)
 				}
 			}
 			if hasRichCard {

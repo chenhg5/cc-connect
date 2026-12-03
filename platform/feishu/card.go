@@ -685,20 +685,19 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 					}
 					continue
 				}
-				safeName := strings.ReplaceAll(name, "`", "'")
 				columns := make([]map[string]any, 0, 3)
 				if row.Time != "" {
 					columns = append(columns, map[string]any{
-						"tag": "column", "width": "auto", "vertical_align": "center",
+						"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
 						"elements": []map[string]any{{"tag": "markdown", "content": "<font color='grey'>" + row.Time + "</font>"}},
 					})
 				}
 				columns = append(columns, map[string]any{
-					"tag": "column", "width": "auto", "vertical_align": "center",
-					"elements": []map[string]any{{"tag": "markdown", "content": rowStatusName(row.Status, "`"+safeName+"`")}},
+					"tag": "column", "width": "weighted", "weight": 2, "vertical_align": "center",
+					"elements": []map[string]any{{"tag": "markdown", "content": rowStatusName(row.Status, core.CardInlineCode(name))}},
 				})
 				columns = append(columns, map[string]any{
-					"tag": "column", "width": "weighted", "weight": 9, "vertical_align": "center",
+					"tag": "column", "width": "weighted", "weight": 5, "vertical_align": "center",
 					"elements": []map[string]any{{"tag": "div", "text": map[string]any{"tag": "plain_text", "content": text}}},
 				})
 				panelElements = append(panelElements, map[string]any{
@@ -743,13 +742,21 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 			}
 		case core.CardFooter:
 			columns := make([]map[string]any, 0, 2)
-			if strings.TrimSpace(e.Text) != "" {
+			hasText := strings.TrimSpace(e.Text) != ""
+			if hasText {
 				columns = append(columns, map[string]any{
 					"tag": "column", "width": "weighted", "weight": 1, "vertical_align": "center",
 					"elements": []map[string]any{{"tag": "markdown", "content": "<font color='grey'>" + strings.TrimSpace(e.Text) + "</font>"}},
 				})
 			}
 			if e.Button != nil {
+				if !hasText {
+					// Keep a button-only footer right-aligned.
+					columns = append(columns, map[string]any{
+						"tag": "column", "width": "weighted", "weight": 5, "vertical_align": "center",
+						"elements": []map[string]any{{"tag": "markdown", "content": " "}},
+					})
+				}
 				columns = append(columns, map[string]any{
 					"tag": "column", "width": "auto", "vertical_align": "center",
 					"elements": []map[string]any{v2Button(*e.Button, sessionKey)},

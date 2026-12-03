@@ -257,6 +257,10 @@ func (b *CardBuilder) Build() *Card {
 	return &c
 }
 
+// CardInlineCode renders dynamic text as a single-line inline code span so
+// platform renderers can keep tool names / user text literal.
+func CardInlineCode(s string) string { return cardInlineCode(s) }
+
 // --- Text Fallback ---
 
 // RenderText converts the card to a plain-text representation for platforms
@@ -306,6 +310,16 @@ func (c *Card) RenderText() string {
 		case CardNote:
 			sb.WriteString(e.Text)
 			sb.WriteString("\n")
+		case CardFooter:
+			if strings.TrimSpace(e.Text) != "" {
+				sb.WriteString(e.Text)
+				sb.WriteString("\n")
+			}
+			if e.Button != nil {
+				sb.WriteString("[")
+				sb.WriteString(e.Button.Text)
+				sb.WriteString("]\n")
+			}
 		}
 	}
 
@@ -315,9 +329,13 @@ func (c *Card) RenderText() string {
 // HasButtons returns true if the card contains any interactive elements.
 func (c *Card) HasButtons() bool {
 	for _, elem := range c.Elements {
-		switch elem.(type) {
+		switch e := elem.(type) {
 		case CardActions, CardListItem, CardSelect:
 			return true
+		case CardFooter:
+			if e.Button != nil {
+				return true
+			}
 		}
 	}
 	return false
@@ -340,6 +358,10 @@ func (c *Card) CollectButtons() [][]ButtonOption {
 			}
 		case CardListItem:
 			rows = append(rows, []ButtonOption{{Text: e.BtnText, Data: e.BtnValue}})
+		case CardFooter:
+			if e.Button != nil {
+				rows = append(rows, []ButtonOption{{Text: e.Button.Text, Data: e.Button.Value}})
+			}
 		}
 	}
 	return rows

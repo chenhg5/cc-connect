@@ -1391,6 +1391,12 @@ func serializeCard(c *Card) map[string]any {
 				"type": "select", "placeholder": e.Placeholder,
 				"options": opts, "init_value": e.InitValue,
 			})
+		case CardFooter:
+			m := map[string]any{"type": "footer", "text": e.Text}
+			if e.Button != nil {
+				m["button"] = map[string]any{"text": e.Button.Text, "btn_type": e.Button.Type, "value": e.Button.Value}
+			}
+			elements = append(elements, m)
 		}
 	}
 	result["elements"] = elements
