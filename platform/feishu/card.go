@@ -682,10 +682,26 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 		if color == "" {
 			color = "blue"
 		}
-		result["header"] = map[string]any{
+		header := map[string]any{
 			"template": color,
 			"title":    plainText(card.Header.Title),
 		}
+		if len(card.Header.Tags) > 0 {
+			tags := make([]map[string]any, 0, len(card.Header.Tags))
+			for _, tag := range card.Header.Tags {
+				tagColor := tag.Color
+				if tagColor == "" {
+					tagColor = "neutral"
+				}
+				tags = append(tags, map[string]any{
+					"tag":   "text_tag",
+					"text":  plainText(tag.Text),
+					"color": tagColor,
+				})
+			}
+			header["text_tag_list"] = tags
+		}
+		result["header"] = header
 	}
 	var elements []map[string]any
 	for _, elem := range card.Elements {
@@ -820,6 +836,12 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 					"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(line)},
 				})
 			}
+			title := mutedMarkdown(e.Title)
+			if e.TitleMarkdown != "" {
+				// Raw markdown lets the caller colour the status segment;
+				// Title stays plain text for non-Feishu renderers.
+				title = e.TitleMarkdown
+			}
 			elements = append(elements, map[string]any{
 				"tag":      "collapsible_panel",
 				"expanded": e.Expanded,
@@ -827,12 +849,12 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				// same muted grey as its content; plain_text cannot carry a
 				// colour. Only the panel header, not the card header, changes.
 				"header": map[string]any{"title": map[string]any{
-					"tag": "markdown", "content": mutedMarkdown(e.Title),
+					"tag": "markdown", "content": title,
 				}},
 				"background_color": "grey",
 				"border":           map[string]any{"color": "grey"},
 				"vertical_spacing": "8px",
-				"padding":          "4px 8px 4px 8px",
+				"padding":          "9px 12px 9px 12px",
 				"elements":         panelElements,
 			})
 		case core.CardDivider:

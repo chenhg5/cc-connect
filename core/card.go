@@ -17,10 +17,19 @@ type Card struct {
 	Version string
 }
 
+// CardHeaderTag is a short status tag shown on the right side of the card
+// header (Feishu Card JSON 2.0 text_tag_list). Platforms without header tags
+// simply ignore it.
+type CardHeaderTag struct {
+	Text  string
+	Color string // neutral, blue, green, red, ...
+}
+
 // CardHeader is the optional colored title bar of a card.
 type CardHeader struct {
 	Title string
 	Color string // blue, green, red, orange, purple, grey, turquoise, violet, indigo, wathet, yellow, carmine
+	Tags  []CardHeaderTag
 }
 
 // CardElement is the interface satisfied by all card content elements.
@@ -48,11 +57,16 @@ type CardCollapsibleRow struct {
 // inside. On Feishu it maps to collapsible_panel; other platforms degrade to
 // plain text.
 type CardCollapsible struct {
-	Title    string
-	Lines    []string             // plain-text rows (short steps)
-	Rows     []CardCollapsibleRow // structured name/text rows, preferred over Lines
-	Body     string               // optional markdown (tables/trees); takes the place of Lines when set
-	Expanded bool
+	Title string
+	// TitleMarkdown optionally overrides Title for platforms that render the
+	// panel header as markdown (Feishu 2.0). It lets callers color individual
+	// segments (for example the running/done status word) without changing
+	// the plain-text Title used by other platforms.
+	TitleMarkdown string
+	Lines         []string             // plain-text rows (short steps)
+	Rows          []CardCollapsibleRow // structured name/text rows, preferred over Lines
+	Body          string               // optional markdown (tables/trees); takes the place of Lines when set
+	Expanded      bool
 }
 
 // CardActions renders a row of clickable buttons.

@@ -159,7 +159,6 @@ const (
 	MsgTaskCardQueueOverflow       MsgKey = "task_card_queue_overflow"
 	MsgTaskCardStarting            MsgKey = "task_card_starting"
 	MsgTaskCardRunningFooter       MsgKey = "task_card_running_footer"
-	MsgTaskCardProcessRunning      MsgKey = "task_card_process_running"
 	MsgTaskCardProcessExpandHint   MsgKey = "task_card_process_expand_hint"
 	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
 	MsgTaskCardFailedHint          MsgKey = "task_card_failed_hint"
@@ -641,6 +640,21 @@ const (
 	MsgBackgroundAutoDenied     MsgKey = "background_auto_denied"
 )
 
+// Unified task-card visual state strings. Kept in a separate block so adding
+// longer keys does not re-align the main message-key block.
+const (
+	MsgTaskCardProcessStatusRunning MsgKey = "task_card_process_status_running"
+	MsgTaskCardProcessStatusDone    MsgKey = "task_card_process_status_done"
+	MsgTaskCardProcessStatusStopped MsgKey = "task_card_process_status_stopped"
+	MsgTaskCardProcessStatusFailed  MsgKey = "task_card_process_status_failed"
+	MsgTaskCardLatestProgress       MsgKey = "task_card_latest_progress"
+	MsgTaskCardTagRunning           MsgKey = "task_card_tag_running"
+	MsgTaskCardTagDone              MsgKey = "task_card_tag_done"
+	MsgTaskCardTagStopped           MsgKey = "task_card_tag_stopped"
+	MsgTaskCardTagFailed            MsgKey = "task_card_tag_failed"
+	MsgTaskCardFailedDetail         MsgKey = "task_card_failed_detail"
+)
+
 var messages = map[MsgKey]map[Language]string{
 	MsgStarting: {
 		LangEnglish: "⏳ Processing...",
@@ -692,15 +706,15 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTaskCardDone: {
 		LangEnglish: "✅ Done · %s",
-		LangChinese: "✅ 已完成 · 用时 %s",
+		LangChinese: "✅ 已完成 · %s",
 	},
 	MsgTaskCardStopped: {
 		LangEnglish: "⏹ Stopped · %s",
-		LangChinese: "⏹ 已停止 · 用时 %s",
+		LangChinese: "⏹ 已停止 · %s",
 	},
 	MsgTaskCardFailed: {
 		LangEnglish: "❌ Failed · %s",
-		LangChinese: "❌ 出错了 · 用时 %s",
+		LangChinese: "❌ 执行失败 · %s",
 	},
 	MsgTaskCardPreparing: {
 		LangEnglish: "Preparing",
@@ -724,7 +738,7 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTaskCardStopBtn: {
 		LangEnglish: "⏹ Stop",
-		LangChinese: "⏹ 停止当前",
+		LangChinese: "⏹ 停止",
 	},
 	MsgAckProcessing: {
 		LangEnglish: "Received, processing...",
@@ -751,12 +765,28 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "告警",
 	},
 	MsgTaskCardDoneScene: {
-		LangEnglish: "✅ %s · Done (%s)",
-		LangChinese: "✅ %s · 已完成（用时 %s）",
+		LangEnglish: "✅ %s · Done · %s",
+		LangChinese: "✅ %s · 已完成 · %s",
 	},
 	MsgTaskCardProcessPanel: {
 		LangEnglish: "▶ Process · %d steps",
 		LangChinese: "▶ 排查过程 · %d 步",
+	},
+	MsgTaskCardProcessStatusRunning: {
+		LangEnglish: "running",
+		LangChinese: "进行中",
+	},
+	MsgTaskCardProcessStatusDone: {
+		LangEnglish: "done",
+		LangChinese: "已完成",
+	},
+	MsgTaskCardProcessStatusStopped: {
+		LangEnglish: "stopped",
+		LangChinese: "已停止",
+	},
+	MsgTaskCardProcessStatusFailed: {
+		LangEnglish: "interrupted",
+		LangChinese: "已中断",
 	},
 	MsgTaskCardPreambleLabel: {
 		LangEnglish: "Initial assessment",
@@ -771,12 +801,28 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "规则加载中…",
 	},
 	MsgTaskCardRunningFooter: {
-		LangEnglish: "You can interject with more details",
-		LangChinese: "可插话补充要求",
+		LangEnglish: "Running · reply to add details",
+		LangChinese: "运行中 · 可回复补充",
 	},
-	MsgTaskCardProcessRunning: {
-		LangEnglish: "▶ Process · %d steps · running",
-		LangChinese: "▶ 排查过程 · %d 步 · 进行中",
+	MsgTaskCardLatestProgress: {
+		LangEnglish: "Latest",
+		LangChinese: "最新进展",
+	},
+	MsgTaskCardTagRunning: {
+		LangEnglish: "Running",
+		LangChinese: "进行中",
+	},
+	MsgTaskCardTagDone: {
+		LangEnglish: "Done",
+		LangChinese: "已完成",
+	},
+	MsgTaskCardTagStopped: {
+		LangEnglish: "Stopped",
+		LangChinese: "已停止",
+	},
+	MsgTaskCardTagFailed: {
+		LangEnglish: "Failed",
+		LangChinese: "失败",
 	},
 	MsgTaskCardProcessExpandHint: {
 		LangEnglish: "expand/collapse",
@@ -785,6 +831,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardOverflow: {
 		LangEnglish: "… %d earlier steps",
 		LangChinese: "… 前面还有 %d 步",
+	},
+	MsgTaskCardFailedDetail: {
+		LangEnglish: "Failure details",
+		LangChinese: "失败详情",
 	},
 	MsgTaskCardFailedHint: {
 		LangEnglish: "Task failed — see the message below for details.",
@@ -795,16 +845,16 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "🎯 根因分析报告已单独发送。",
 	},
 	MsgKnowledgeRevertBtn: {
-		LangEnglish: "📚 Undo knowledge write",
-		LangChinese: "📚 撤销知识库写入",
+		LangEnglish: "Undo knowledge write",
+		LangChinese: "撤销知识库写入",
 	},
 	MsgKnowledgeRetryBtn: {
-		LangEnglish: "📚 Retry knowledge write",
-		LangChinese: "📚 重试知识库写入",
+		LangEnglish: "Retry knowledge write",
+		LangChinese: "重试知识库写入",
 	},
 	MsgKnowledgeWriteBtn: {
-		LangEnglish: "📚 Write to knowledge base",
-		LangChinese: "📚 写入知识库",
+		LangEnglish: "Write to knowledge base",
+		LangChinese: "写入知识库",
 	},
 	MsgNoExecution: {
 		LangEnglish: "No execution in progress.",

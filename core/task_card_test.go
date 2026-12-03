@@ -126,6 +126,22 @@ func TestTurnCard_RendersRunningStateWithStopButton(t *testing.T) {
 	}
 }
 
+func waitCardWhere(t *testing.T, p *taskCardStubPlatform, pred func(*Card) bool) *Card {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		if card := p.last(); card != nil && pred(card) {
+			return card
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("timed out waiting for the card; last=%+v", p.last())
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+}
+
 func TestTurnCard_ReflectsStepQueueAndFinish(t *testing.T) {
 	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
 	t.Cleanup(e.cancel)
@@ -998,7 +1014,7 @@ func TestEngineTerminalReceipt(t *testing.T) {
 		{"no card", nil, ""},
 		{"fresh card", &turnCard{visible: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now()}, ""},
 		{"finished card", &turnCard{visible: true, finished: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now().Add(-time.Minute)}, ""},
-		{"stale card", &turnCard{visible: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now().Add(-20 * time.Second)}, "✅ 已完成 · 用时 2:43"},
+		{"stale card", &turnCard{visible: true, tickInterval: 5 * time.Second, lastRenderOK: time.Now().Add(-20 * time.Second)}, "✅ 已完成 · 2:43"},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -1362,7 +1378,7 @@ func TestTurnCard_UnifiedRunningFooterHasStop(t *testing.T) {
 	if footer == nil || footer.Button == nil || footer.Button.Value != "cmd:/stop" {
 		t.Fatalf("running footer = %+v, want a stop button", footer)
 	}
-	if !strings.Contains(footer.Text, "可插话") {
+	if !strings.Contains(footer.Text, "可回复补充") {
 		t.Fatalf("running footer text = %q, want the interjection hint", footer.Text)
 	}
 	tc.Finish(taskCardDone, "")
@@ -1630,5 +1646,113 @@ func TestNormalizePreambleSections(t *testing.T) {
 	}
 	if strings.Count(out, "\n") != 4 {
 		t.Fatalf("out = %q, want exactly 4 section breaks", out)
+	}
+}
+
+func TestStripCardFooterElapsed(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"deepseek-flash · max · 上下文 4% · ⏱ 03m12s", "deepseek-flash · max · 上下文 4%"},
+		{"deepseek-flash · 上下文 4%", "deepseek-flash · 上下文 4%"},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := stripCardFooterElapsed(c.in); got != c.want {
+			t.Fatalf("stripCardFooterElapsed(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestTurnCard_HeaderTagsAndPanelStatus(t *testing.T) {
+	cases := []struct {
+		name  string
+		end   taskCardStatus
+		tag   string
+		color string
+		panel string
+	}{
+		{"done", taskCardDone, "已完成", "green", "已完成"},
+		{"stopped", taskCardStopped, "已停止", "neutral", "已停止"},
+		{"failed", taskCardFailed, "失败", "red", "已中断"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+			t.Cleanup(e.cancel)
+			p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+			tc := newTurnCard(e, p, "ctx", "k")
+			tc.SetUnified(true)
+			tc.Start()
+			tc.SetStep("Bash · grep")
+			tc.AppendStep("Bash", "grep")
+			tc.render(true)
+
+			running := p.last()
+			if running == nil || running.Header == nil || len(running.Header.Tags) != 1 ||
+				running.Header.Tags[0].Text != "进行中" || running.Header.Tags[0].Color != "blue" {
+				t.Fatalf("running header = %+v, want one blue 进行中 tag", running)
+			}
+			if panel := cardPanel(running); panel == nil || !strings.Contains(panel.TitleMarkdown, "<font color='blue'>进行中</font>") {
+				t.Fatalf("running panel = %+v, want a blue status segment", panel)
+			}
+
+			tc.Finish(c.end, "")
+			final := waitCardWhere(t, p, func(card *Card) bool {
+				return card.Header != nil && strings.Contains(card.Header.Title, c.tag)
+			})
+			if final.Header == nil || len(final.Header.Tags) != 1 ||
+				final.Header.Tags[0].Text != c.tag || final.Header.Tags[0].Color != c.color {
+				t.Fatalf("final header = %+v, want tag %q/%q", final, c.tag, c.color)
+			}
+			panel := cardPanel(final)
+			if panel == nil || !strings.Contains(panel.Title, c.panel) {
+				t.Fatalf("final panel = %+v, want status %q", panel, c.panel)
+			}
+		})
+	}
+}
+
+func TestTurnCard_UnifiedLatestProgressLabel(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+	if body := cardBody(t, p.last()); strings.Contains(body, "最新进展") {
+		t.Fatalf("starting body = %q, want no latest-progress label", body)
+	}
+
+	tc.SetStep("Bash · grep")
+	tc.AppendStep("Bash", "grep")
+	tc.ObserveLiveText("先查日志确认导出任务。\n\n")
+	tc.render(true)
+	body := cardBody(t, p.last())
+	if !strings.Contains(body, "<font color='grey'>最新进展</font>") || !strings.Contains(body, "**先查日志确认导出任务。**") {
+		t.Fatalf("running body = %q, want a muted latest-progress label", body)
+	}
+}
+
+func TestTurnCard_UnifiedFailedHintIsMuted(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.SetBody("Agent 报错：exit code 1")
+	tc.render(true)
+	tc.Finish(taskCardFailed, "")
+
+	final := waitCardWhere(t, p, func(card *Card) bool {
+		return card.Header != nil && strings.Contains(card.Header.Title, "执行失败")
+	})
+	body := cardBody(t, final)
+	hint := e.i18n.T(MsgTaskCardFailedHint)
+	if !strings.Contains(body, "Agent 报错") || !strings.Contains(body, "**失败详情**") || !strings.Contains(body, "<font color='grey'>"+hint+"</font>") {
+		t.Fatalf("failed body = %q, want the muted hint", body)
 	}
 }

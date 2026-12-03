@@ -74,7 +74,7 @@ const (
 //	⏳ 正在处理 · 3:12
 //	**当前步骤：**查 jinkela 日志
 //	📋 排队中 (2)
-//	[⏹ 停止当前]
+//	[⏹ 停止]
 //
 // It refreshes on three triggers: agent step changes, queue changes, and the
 // independent ticker, which keeps the elapsed clock moving even when the agent
@@ -1406,6 +1406,19 @@ func (tc *turnCard) buildCardLocked() *Card {
 		header.Title = tc.e.i18n.Tf(MsgTaskCardRunning, formatCardElapsed(elapsed))
 		header.Color = "blue"
 	}
+	var tagKey MsgKey
+	tagColor := "blue"
+	switch tc.status {
+	case taskCardDone:
+		tagKey, tagColor = MsgTaskCardTagDone, "green"
+	case taskCardStopped:
+		tagKey, tagColor = MsgTaskCardTagStopped, "neutral"
+	case taskCardFailed:
+		tagKey, tagColor = MsgTaskCardTagFailed, "red"
+	default:
+		tagKey = MsgTaskCardTagRunning
+	}
+	header.Tags = []CardHeaderTag{{Text: tc.e.i18n.T(tagKey), Color: tagColor}}
 
 	step := tc.step
 	stepKey := MsgTaskCardStep
@@ -1449,6 +1462,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 			if s == "" {
 				s = truncateIf(strings.TrimSpace(tc.step), taskCardMaxStepLen)
 			}
+			hasProgress := s != ""
 			if s == "" {
 				s = tc.e.i18n.T(MsgTaskCardStarting)
 			}
@@ -1456,6 +1470,10 @@ func (tc *turnCard) buildCardLocked() *Card {
 				// A short current-step label without the inline-code background;
 				// escape HTML-ish characters so the command stays literal.
 				content = tc.e.i18n.Tf(MsgTaskCardStep, plainStepText(s))
+			} else if hasProgress {
+				// A muted label keeps the latest narrative distinct from the
+				// pinned assessment below without adding a full section row.
+				content = "<font color='grey'>" + tc.e.i18n.T(MsgTaskCardLatestProgress) + "</font>　**" + s + "**"
 			} else {
 				content = "**" + s + "**"
 			}
@@ -1467,7 +1485,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 			if strings.TrimSpace(content) == "" {
 				content = hint
 			} else {
-				content += "\n\n" + hint
+				// The hint is secondary: muted grey keeps the error body the
+				// only focal text in the failed card.
+				content += "\n\n**" + tc.e.i18n.T(MsgTaskCardFailedDetail) + "**\n<font color='grey'>" + hint + "</font>"
 			}
 		}
 		elements = append(elements, CardMarkdown{Content: content})
@@ -1484,17 +1504,30 @@ func (tc *turnCard) buildCardLocked() *Card {
 			if tc.droppedProcess > 0 {
 				rows = append([]CardCollapsibleRow{{Text: tc.e.i18n.Tf(MsgTaskCardOverflow, tc.droppedProcess)}}, rows...)
 			}
-			titleKey := MsgTaskCardProcessPanel
-			if !tc.finished {
-				titleKey = MsgTaskCardProcessRunning
+			statusKey := MsgTaskCardProcessStatusRunning
+			statusColor := "blue"
+			switch tc.status {
+			case taskCardDone:
+				statusKey, statusColor = MsgTaskCardProcessStatusDone, "green"
+			case taskCardStopped:
+				statusKey, statusColor = MsgTaskCardProcessStatusStopped, "grey"
+			case taskCardFailed:
+				statusKey, statusColor = MsgTaskCardProcessStatusFailed, "red"
 			}
+			base := tc.e.i18n.Tf(MsgTaskCardProcessPanel, tc.processStepCount())
+			status := tc.e.i18n.T(statusKey)
+			hint := tc.e.i18n.T(MsgTaskCardProcessExpandHint)
 			elements = append(elements, CardCollapsible{
 				// The toggle hint sits on the same line as the panel title, so
 				// no extra content row is spent on it. Feishu only toggles a
 				// collapsible panel from its header, and the title is already
 				// rendered as markdown by the 2.0 renderer.
-				Title: tc.e.i18n.Tf(titleKey, tc.processStepCount()) + " · " + tc.e.i18n.T(MsgTaskCardProcessExpandHint),
-				Rows:  rows,
+				Title: base + " · " + status + " · " + hint,
+				// The status word carries the state colour; the rest of the
+				// panel header stays muted grey. Kept separate from Title so
+				// non-Feishu platforms still get plain text.
+				TitleMarkdown: "<font color='grey'>" + base + " · </font><font color='" + statusColor + "'>" + status + "</font><font color='grey'> · " + hint + "</font>",
+				Rows:          rows,
 				// The process detail is always collapsed by default (running and
 				// finished): the card body already shows the latest step; users
 				// expand the panel when they want the full timeline.
@@ -1701,6 +1734,17 @@ func formatCardElapsed(d time.Duration) string {
 		return fmt.Sprintf("%d:%02d:%02d", h, m, s)
 	}
 	return fmt.Sprintf("%d:%02d", m, s)
+}
+
+// stripCardFooterElapsed removes the trailing elapsed-time segment (for
+// example " · ⏱ 03m12s") before a reply footer is shown on the finished task
+// card. The card header already shows the same duration in mm:ss, so keeping
+// the footer copy duplicates it in a different format and crowds the row.
+func stripCardFooterElapsed(footer string) string {
+	if i := strings.LastIndex(footer, " · ⏱ "); i >= 0 {
+		return strings.TrimSpace(footer[:i])
+	}
+	return footer
 }
 
 // stateTaskCard returns the state's task card without racing the writer.

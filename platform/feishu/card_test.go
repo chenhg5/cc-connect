@@ -284,7 +284,7 @@ func TestRenderCardMap_CollapsiblePanelUsesCardV1Padding(t *testing.T) {
 				Lines:    []string{"第 1 步 · grep 中文关键词 ✅", "第 2 步 · 输出 emoji 🚀"},
 				Expanded: true,
 			},
-			core.CardActions{Buttons: []core.CardButton{core.Btn("⏹ 停止当前", "danger", "cmd:/stop")}},
+			core.CardActions{Buttons: []core.CardButton{core.Btn("⏹ 停止", "danger", "cmd:/stop")}},
 		},
 	}
 
@@ -427,7 +427,7 @@ func TestRenderCardTrimsProcessRowsOverBudget(t *testing.T) {
 func TestRenderCardMapV2UnifiedStructure(t *testing.T) {
 	card := &core.Card{
 		Version: "2.0",
-		Header:  &core.CardHeader{Title: "✅ 问答 · 已完成（用时 0:45）", Color: "green"},
+		Header:  &core.CardHeader{Title: "✅ 问答 · 已完成 · 0:45", Color: "green"},
 		Elements: []core.CardElement{
 			core.CardMarkdown{Content: "结论：**X**\n\n| a | b |\n|---|---|\n| 1 | 2 |"},
 			core.CardCollapsible{
@@ -435,7 +435,7 @@ func TestRenderCardMapV2UnifiedStructure(t *testing.T) {
 				Rows:     []core.CardCollapsibleRow{{Name: "Bash", Text: "grep"}},
 				Expanded: false,
 			},
-			core.CardActions{Buttons: []core.CardButton{core.Btn("📚 撤销知识库写入", "default", "kb-revert:keep:/tmp/x")}},
+			core.CardActions{Buttons: []core.CardButton{core.Btn("撤销知识库写入", "default", "kb-revert:keep:/tmp/x")}},
 		},
 	}
 	got := decodeRenderedCard(t, card)
@@ -768,5 +768,58 @@ func TestRenderCardMapV2ProcessNodeBudgetIncludesNarratives(t *testing.T) {
 		if tag := raw.(map[string]any)["tag"]; tag == "column_set" {
 			t.Fatalf("row %d used a column_set despite the node budget; want single-line fallback", i)
 		}
+	}
+}
+
+func TestRenderCardMapV2HeaderTextTags(t *testing.T) {
+	card := &core.Card{
+		Version: "2.0",
+		Header: &core.CardHeader{
+			Title: "⏳ 正在处理 · 0:37",
+			Color: "blue",
+			Tags:  []core.CardHeaderTag{{Text: "进行中", Color: "blue"}},
+		},
+		Elements: []core.CardElement{core.CardMarkdown{Content: "x"}},
+	}
+	got := decodeRenderedCard(t, card)
+	header, ok := got["header"].(map[string]any)
+	if !ok {
+		t.Fatalf("header = %#v, want an object", got["header"])
+	}
+	tags, ok := header["text_tag_list"].([]any)
+	if !ok || len(tags) != 1 {
+		t.Fatalf("text_tag_list = %#v, want one tag", header["text_tag_list"])
+	}
+	tag, ok := tags[0].(map[string]any)
+	if !ok {
+		t.Fatalf("tag = %#v, want an object", tags[0])
+	}
+	if tag["tag"] != "text_tag" || tag["color"] != "blue" {
+		t.Fatalf("tag = %#v, want text_tag/blue", tag)
+	}
+	text, ok := tag["text"].(map[string]any)
+	if !ok || text["tag"] != "plain_text" || text["content"] != "进行中" {
+		t.Fatalf("tag text = %#v, want plain_text 进行中", tag["text"])
+	}
+	if tags, ok := header["text_tag_list"].([]any); !ok || len(tags) > 3 {
+		t.Fatalf("tag count = %d, want <= 3", len(tags))
+	}
+}
+
+func TestRenderCardMapV2CollapsibleTitleMarkdown(t *testing.T) {
+	raw := "<font color='grey'>▶ 排查过程 · 1 步 · </font><font color='blue'>进行中</font><font color='grey'> · 展开/收起</font>"
+	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
+		core.CardCollapsible{
+			Title:         "▶ 排查过程 · 1 步 · 进行中 · 展开/收起",
+			TitleMarkdown: raw,
+			Rows:          []core.CardCollapsibleRow{{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"}},
+		},
+	}}
+	got := decodeRenderedCard(t, card)
+	body := got["body"].(map[string]any)
+	panel := body["elements"].([]any)[0].(map[string]any)
+	title := panel["header"].(map[string]any)["title"].(map[string]any)["content"].(string)
+	if title != raw {
+		t.Fatalf("panel title = %q, want the raw markdown %q", title, raw)
 	}
 }
