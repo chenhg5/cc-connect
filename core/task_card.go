@@ -172,7 +172,9 @@ func (tc *turnCard) Start() {
 	tc.mu.Unlock()
 
 	if delay <= 0 {
-		tc.EnsureStarted()
+		// Post immediately, but never on the caller's goroutine: a slow or
+		// throttled create must not block the turn (that stalled replies).
+		go tc.EnsureStarted()
 		return
 	}
 	slog.Debug("task card start scheduled",

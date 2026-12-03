@@ -410,6 +410,12 @@ func TestTurnCard_StartDelayAnchoredToTurnStart(t *testing.T) {
 		t.Fatalf("started = %v, want the turn start %v", tc.started, started)
 	}
 	tc.Start()
+	// Start posts on its own goroutine now, so give it a moment instead of
+	// asserting synchronously (a blocked create must never stall the turn).
+	waitUntil := time.Now().Add(time.Second)
+	for p.sendCount() == 0 && time.Now().Before(waitUntil) {
+		time.Sleep(5 * time.Millisecond)
+	}
 	if sends := p.sendCount(); sends != 1 {
 		t.Fatalf("card sends = %d, want 1: the threshold already elapsed during startup", sends)
 	}
