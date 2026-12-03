@@ -3252,7 +3252,7 @@ func buildRootCauseCard(body, footer string) *core.Card {
 	}
 	return &core.Card{
 		Version:  "2.0",
-		Header:   &core.CardHeader{Title: "根因分析报告", Color: "green"},
+		Header:   &core.CardHeader{Title: "🎯 根因分析报告", Color: "green"},
 		Elements: elements,
 	}
 }

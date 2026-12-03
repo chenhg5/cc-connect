@@ -305,8 +305,8 @@ func TestTrimRootCauseTitle(t *testing.T) {
 
 func TestBuildRootCauseCardReusesMainCardFooter(t *testing.T) {
 	card := buildRootCauseCard("body", "模型 · ctx · 用时 9:00")
-	if card.Header == nil || card.Header.Title != "根因分析报告" {
-		t.Fatalf("header = %#v, want 根因分析报告", card.Header)
+	if card.Header == nil || card.Header.Title != "🎯 根因分析报告" {
+		t.Fatalf("header = %#v, want 🎯 根因分析报告", card.Header)
 	}
 	if len(card.Elements) != 2 {
 		t.Fatalf("elements = %d, want markdown + footer", len(card.Elements))
