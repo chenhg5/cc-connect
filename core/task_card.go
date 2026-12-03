@@ -108,6 +108,7 @@ type turnCard struct {
 	finished         bool
 	degradedNotified bool
 	creating         bool
+	discardPending   bool // NO_REPLY arrived while the initial create was in flight
 	cardStarted      bool
 	rendering        bool // a card request is in flight
 	pendingRender    bool // a refresh was requested while rendering
@@ -1031,11 +1032,27 @@ func (tc *turnCard) renderWith(policy renderPolicy) {
 			h, err = tc.sender.SendTaskCard(ctx, tc.replyCtx, card)
 			tc.mu.Lock()
 			tc.creating = false
+			discard := tc.finished && tc.discardPending
 			if err == nil {
 				tc.handle = h
 				tc.visible = true
 			}
 			tc.mu.Unlock()
+			if discard && err == nil {
+				// NO_REPLY arrived while this POST was in flight; delete the
+				// message now that it exists so no "processing" card is left.
+				if cleaner, ok := tc.sender.(PreviewCleaner); ok {
+					if delErr := cleaner.DeletePreviewMessage(ctx, h); delErr != nil {
+						slog.Warn("task card discard after create failed", "platform", tc.senderName(), "error", delErr)
+					}
+				}
+				tc.mu.Lock()
+				tc.handle = nil
+				tc.visible = false
+				tc.discardPending = false
+				tc.mu.Unlock()
+				h = nil
+			}
 			msgID = taskCardHandleID(h)
 		} else {
 			// Ticker refreshes use a single attempt so the card's own backoff
@@ -1592,6 +1609,10 @@ func (tc *turnCard) Discard() {
 	tc.startScheduled = false
 	tc.startGen++
 	handle := tc.handle
+	if handle == nil && tc.creating {
+		// The initial POST is in flight: let its completion delete the message.
+		tc.discardPending = true
+	}
 	tc.mu.Unlock()
 	tc.once.Do(func() { close(tc.done) })
 	if handle == nil {

@@ -163,6 +163,7 @@ const (
 	MsgTaskCardRootCauseNote       MsgKey = "task_card_rootcause_note"
 	MsgKnowledgeRevertBtn          MsgKey = "knowledge_revert_btn"
 	MsgKnowledgeRetryBtn           MsgKey = "knowledge_retry_btn"
+	MsgKnowledgeWriteBtn           MsgKey = "knowledge_write_btn"
 	MsgSteerAck                    MsgKey = "steer_ack"
 	MsgAckProcessing               MsgKey = "ack_processing"
 	MsgNoExecution                 MsgKey = "no_execution"
@@ -781,6 +782,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgKnowledgeRetryBtn: {
 		LangEnglish: "📚 Retry knowledge write",
 		LangChinese: "📚 重试知识库写入",
+	},
+	MsgKnowledgeWriteBtn: {
+		LangEnglish: "📚 Write to knowledge base",
+		LangChinese: "📚 写入知识库",
 	},
 	MsgNoExecution: {
 		LangEnglish: "No execution in progress.",

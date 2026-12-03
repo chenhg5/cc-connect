@@ -661,10 +661,13 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 					valMap[k] = v
 				}
 				actions = append(actions, map[string]any{
-					"tag":   "button",
-					"text":  plainText(btn.Text),
-					"type":  btnType,
-					"value": valMap,
+					"tag":  "button",
+					"text": plainText(btn.Text),
+					"type": btnType,
+					// Card JSON 2.0 delivers button callbacks through behaviors;
+					// the top-level value is a 1.0 field kept for compatibility.
+					"value":     valMap,
+					"behaviors": []map[string]any{{"type": "callback", "value": valMap}},
 				})
 			}
 			if len(actions) == 0 {

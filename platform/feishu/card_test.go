@@ -459,8 +459,21 @@ func TestRenderCardMapV2UnifiedStructure(t *testing.T) {
 	if panel, ok := elems[1].(map[string]any); !ok || panel["tag"] != "collapsible_panel" {
 		t.Fatalf("second element = %#v, want collapsible_panel", elems[1])
 	}
-	if btn, ok := elems[2].(map[string]any); !ok || btn["tag"] != "button" {
+	btn, ok := elems[2].(map[string]any)
+	if !ok || btn["tag"] != "button" {
 		t.Fatalf("third element = %#v, want button", elems[2])
+	}
+	behaviors, ok := btn["behaviors"].([]any)
+	if !ok || len(behaviors) != 1 {
+		t.Fatalf("button behaviors = %#v, want one callback", btn["behaviors"])
+	}
+	behavior := behaviors[0].(map[string]any)
+	if behavior["type"] != "callback" {
+		t.Fatalf("behavior type = %#v, want callback", behavior["type"])
+	}
+	value, ok := behavior["value"].(map[string]any)
+	if !ok || value["action"] != "kb-revert:keep:/tmp/x" {
+		t.Fatalf("behavior value = %#v, want the action", behavior["value"])
 	}
 }
 

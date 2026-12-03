@@ -5042,6 +5042,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						// A failed/skipped write would otherwise be silent in unified
 						// mode; offer the same retry the legacy knowledge card had.
 						tc.SetKnowledgeAction(e.i18n.T(MsgKnowledgeRetryBtn), "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+kbDir)
+					default:
+						// No kbWrite record (legacy staging dir): keep the manual
+						// write affordance the separate knowledge card used to give.
+						tc.SetKnowledgeAction(e.i18n.T(MsgKnowledgeWriteBtn), "cmd:记录到知识库 KNOWLEDGE_CACHE_DIR="+kbDir)
 					}
 				}
 
@@ -5197,6 +5201,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.lastError = ""
 				state.errorReported = false
 				state.failureCounted = false
+				state.turnSettled = false
+				state.turnProactive = false
 				state.currentMsg = &Message{
 					SessionKey: queued.msgSessionKey, Platform: queued.msgPlatform,
 					MessageID: queued.messageID, UserID: queued.userID,
@@ -5580,6 +5586,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.pendingMessages = state.pendingMessages[1:]
 		state.platform = queued.platform
 		state.turnProactive = false
+		state.turnSettled = false
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
 		state.fromVoice = queued.fromVoice
