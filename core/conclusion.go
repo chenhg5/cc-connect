@@ -87,7 +87,53 @@ func SplitProcessAnswer(md string) (process, answer string, found bool) {
 		}
 		return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n"), strings.Join(lines[i:], "\n"), true
 	}
+	// Last resort: the model sometimes writes "…。结论：…" inside one
+	// paragraph instead of putting 结论： on its own line. Split at the last
+	// occurrence that follows a sentence boundary, so the conclusion can be
+	// quoted apart from the evidence blob.
+	if pos := findInlineConclusion(md); pos >= 0 {
+		process := strings.TrimRight(strings.TrimSpace(md[:pos]), "\n")
+		answer := strings.TrimSpace(md[pos:])
+		if answer != "" {
+			return process, answer, true
+		}
+	}
 	return "", md, false
+}
+
+// findInlineConclusion returns the last in-line 结论： marker that follows a
+// sentence boundary (start, newline, or 。；！？.;!?), or -1. The boundary check
+// keeps prose such as "这就可以得出结论：…" from being mistaken for the answer.
+func findInlineConclusion(md string) int {
+	best := -1
+	for _, marker := range []string{"**结论**：", "**结论**:", "结论：", "结论:"} {
+		off := 0
+		for {
+			i := strings.Index(md[off:], marker)
+			if i < 0 {
+				break
+			}
+			pos := off + i
+			if strings.TrimSpace(md[pos+len(marker):]) != "" && endsWithConclusionBoundary(md[:pos]) && pos > best {
+				best = pos
+			}
+			off = pos + len(marker)
+		}
+	}
+	return best
+}
+
+func endsWithConclusionBoundary(s string) bool {
+	s = strings.TrimRight(s, " \t")
+	if s == "" {
+		return true
+	}
+	for _, p := range []string{"\n", "。", "；", "！", "？", ".", ";", "!", "?"} {
+		if strings.HasSuffix(s, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // Preamble markers pin the opening assessment block (the 初判) outside the
