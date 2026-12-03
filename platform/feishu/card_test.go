@@ -2,8 +2,10 @@ package feishu
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -264,4 +266,69 @@ func TestRenderCardMap_InjectsSessionKeyIntoCallbacks(t *testing.T) {
 	if selectValue["session_key"] != "feishu:oc_chat:root:om_root" {
 		t.Fatalf("select session_key = %#v, want thread session key", selectValue["session_key"])
 	}
+}
+
+// TestRenderCardMap_CollapsiblePanelUsesCardV1Padding guards the unified task
+// card: this renderer emits Card JSON 1.0, whose collapsible_panel only accepts
+// one or four padding values ([0,28]px). The 2.0-style two-value shorthand
+// ("4px 8px") makes every card update fail with 230099 / ErrCode 10002 /
+// "invalid padding", freezing the progress card and dropping the final reply
+// to a plain message.
+func TestRenderCardMap_CollapsiblePanelUsesCardV1Padding(t *testing.T) {
+	card := &core.Card{
+		Header: &core.CardHeader{Title: "⏳ 正在处理 · 0:29", Color: "blue"},
+		Elements: []core.CardElement{
+			core.CardMarkdown{Content: "**排查中** · 中文命令 /tmp/脚本.js ✅"},
+			core.CardCollapsible{
+				Title:    "排查过程 · 2 步",
+				Lines:    []string{"第 1 步 · grep 中文关键词 ✅", "第 2 步 · 输出 emoji 🚀"},
+				Expanded: true,
+			},
+			core.CardActions{Buttons: []core.CardButton{core.Btn("⏹ 停止当前", "danger", "cmd:/stop")}},
+		},
+	}
+
+	raw := renderCard(card, "feishu:oc_chat:root:om_root")
+	if !utf8.ValidString(raw) {
+		t.Fatalf("rendered card is not valid UTF-8: %q", raw)
+	}
+
+	var got map[string]any
+	if err := json.Unmarshal([]byte(raw), &got); err != nil {
+		t.Fatalf("renderCard JSON decode failed: %v", err)
+	}
+	elements, ok := got["elements"].([]any)
+	if !ok || len(elements) != 3 {
+		t.Fatalf("elements = %#v, want 3 elements", got["elements"])
+	}
+	panel, ok := elements[1].(map[string]any)
+	if !ok || panel["tag"] != "collapsible_panel" {
+		t.Fatalf("elements[1] = %#v, want collapsible_panel", elements[1])
+	}
+	padding, ok := panel["padding"].(string)
+	if !ok {
+		t.Fatalf("panel padding = %#v, want string", panel["padding"])
+	}
+	if !isCardV1Padding(padding) {
+		t.Fatalf("panel padding = %q, Card JSON 1.0 requires one or four <n>px values in [0,28]", padding)
+	}
+}
+
+// isCardV1Padding reports whether s is a legal Card JSON 1.0 padding value:
+// one value ("4px") or four values ("4px 8px 4px 8px"), each within [0,28]px.
+func isCardV1Padding(s string) bool {
+	parts := strings.Split(s, " ")
+	if len(parts) != 1 && len(parts) != 4 {
+		return false
+	}
+	for _, p := range parts {
+		if !strings.HasSuffix(p, "px") {
+			return false
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(p, "px"))
+		if err != nil || n < 0 || n > 28 {
+			return false
+		}
+	}
+	return true
 }

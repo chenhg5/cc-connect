@@ -190,8 +190,12 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"background_color": "grey",
 				"border":           map[string]any{"color": "grey"},
 				"vertical_spacing": "8px",
-				"padding":          "4px 8px",
-				"elements":         panelElements,
+				// This renderer emits Card JSON 1.0, whose collapsible_panel
+				// only accepts one or four padding values ([0,28]px). The
+				// 2.0-style two-value shorthand "4px 8px" is rejected by the
+				// message API with 230099 / ErrCode 10002 / invalid padding.
+				"padding":  "4px 8px 4px 8px",
+				"elements": panelElements,
 			})
 		case core.CardDivider:
 			elements = append(elements, map[string]any{
