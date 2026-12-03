@@ -674,8 +674,18 @@ func TestRenderCardMapV2ProcessRowsAlignSummaries(t *testing.T) {
 			t.Fatalf("summary %d = %q, want muted %q", i, summaryText, want)
 		}
 	}
-	if tag := rows[2].(map[string]any)["tag"]; tag != "markdown" {
-		t.Fatalf("narrative row tag = %v, want markdown", tag)
+	narrative, ok := rows[2].(map[string]any)
+	if !ok || narrative["tag"] != "column_set" {
+		t.Fatalf("narrative row = %#v, want column_set aligned with the steps", rows[2])
+	}
+	cols := narrative["columns"].([]any)
+	prefix := cols[0].(map[string]any)["elements"].([]any)[0].(map[string]any)["text"].(map[string]any)["content"].(string)
+	if !strings.Contains(prefix, "0:14") || !strings.Contains(prefix, "·") {
+		t.Fatalf("narrative prefix = %q, want time + dot", prefix)
+	}
+	narrativeText := cols[1].(map[string]any)["elements"].([]any)[0].(map[string]any)["text"].(map[string]any)["content"].(string)
+	if !strings.Contains(narrativeText, "两步都已完成。") {
+		t.Fatalf("narrative text = %q, want the paragraph", narrativeText)
 	}
 }
 

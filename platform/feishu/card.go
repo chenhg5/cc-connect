@@ -707,10 +707,11 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 			for _, row := range e.Rows {
 				if strings.TrimSpace(row.Name) != "" {
 					columnRows++
-					panelNodes += 5 // column row: see the comment above
-				} else {
-					panelNodes++ // narrative row
 				}
+				// Every row (step or narrative) renders as a column_set when
+				// the column layout is active, so each costs five nested
+				// elements; the budget must count both kinds.
+				panelNodes += 5
 			}
 			useColumns := columnRows > 0 && columnRows <= maxColumnProcessRows && panelNodes <= maxColumnProcessNodes
 			for _, line := range e.Lines {
@@ -723,12 +724,46 @@ func renderCardMapV2(card *core.Card, sessionKey string) map[string]any {
 				text := strings.TrimSpace(row.Text)
 				name := strings.TrimSpace(row.Name)
 				if name == "" {
-					if text != "" {
-						if row.Time != "" {
-							text = "[" + row.Time + "] " + text
-						}
-						panelElements = append(panelElements, map[string]any{"tag": "markdown", "content": mutedMarkdown(text)})
+					if text == "" {
+						continue
 					}
+					// Narrative rows share the step grid (time column + text
+					// column) and the same "time　·" prefix, so interleaved
+					// prose lines align with step summaries instead of
+					// dropping back to the card's left edge as "[0:12] text".
+					prefix := "·"
+					if row.Time != "" {
+						prefix = row.Time + "　·"
+					}
+					if useColumns {
+						panelElements = append(panelElements, map[string]any{
+							"tag":       "column_set",
+							"flex_mode": "none",
+							"columns": []map[string]any{
+								{
+									"tag": "column", "width": "weighted", "weight": 1,
+									"vertical_align": "top",
+									"elements": []map[string]any{{
+										"tag":  "div",
+										"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(prefix)},
+									}},
+								},
+								{
+									"tag": "column", "width": "weighted", "weight": 4,
+									"vertical_align": "top",
+									"elements": []map[string]any{{
+										"tag":  "div",
+										"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(text)},
+									}},
+								},
+							},
+						})
+						continue
+					}
+					panelElements = append(panelElements, map[string]any{
+						"tag":  "div",
+						"text": map[string]any{"tag": "lark_md", "content": mutedMarkdown(prefix + "　" + text)},
+					})
 					continue
 				}
 				var prefix strings.Builder

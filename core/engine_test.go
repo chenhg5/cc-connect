@@ -13516,3 +13516,58 @@ func TestSetDisplayConfigPropagatesCardMode(t *testing.T) {
 		t.Fatalf("late platform card mode = %q, want unified", p2.mode)
 	}
 }
+
+func TestProcessInteractiveEvents_PinsPreambleIntoUnifiedCard(t *testing.T) {
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.display.CardMode = "unified"
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-1",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	tc := newTurnCard(e, p, "ctx-1", sessionKey)
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for !tc.Visible() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tc.Visible() {
+		t.Fatal("task card did not become visible")
+	}
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	content := PreambleStartMarker + "\n🔍 排查初判 · 待验证\n初步结论：X\n" + PreambleEndMarker +
+		"\n\n先查日志。\n\n" + ConclusionMarker + "\n**答案**"
+	agentSession.events <- Event{Type: EventResult, Content: content, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil)
+	// The caller (handleMessage) owns the terminal render; simulate its defer.
+	if card := stateTaskCard(state); card != nil {
+		card.Finish(taskCardDone, "")
+	}
+
+	final := waitFinalCard(t, p)
+	if pre := cardPreamble(final); !strings.Contains(pre, "初步结论：X") {
+		t.Fatalf("preamble = %q, want the pinned block", pre)
+	}
+	body := cardBody(t, final)
+	if strings.Contains(body, "初步结论") || strings.Contains(body, PreambleStartMarker) {
+		t.Fatalf("body = %q, want the answer without the preamble/markers", body)
+	}
+	if panel := cardPanel(final); panel != nil {
+		for _, row := range panel.Rows {
+			if strings.Contains(row.Text, "初步结论") {
+				t.Fatalf("preamble leaked into the process panel: %+v", row)
+			}
+		}
+	}
+}

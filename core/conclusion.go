@@ -49,10 +49,7 @@ func SplitProcessAnswer(md string) (process, answer string, found bool) {
 }
 
 func isConclusionMarkerLine(line string) bool {
-	t := strings.TrimSpace(line)
-	t = strings.TrimPrefix(t, "> ")
-	t = strings.Trim(t, "*_ ")
-	return t == ConclusionMarker
+	return normalizeMarkerLine(line) == ConclusionMarker
 }
 
 // Preamble markers pin the opening assessment block (the 初判) outside the
@@ -62,6 +59,10 @@ func isConclusionMarkerLine(line string) bool {
 const (
 	PreambleStartMarker = "<--- 初判 --->"
 	PreambleEndMarker   = "<--- 初判结束 --->"
+	// preambleLiveMaxChars bounds a half-written block while streaming. The
+	// normal 初判 is far below this; the guard only stops a model that forgot
+	// the closing marker from pinning an unbounded blob into the card.
+	preambleLiveMaxChars = 4000
 )
 
 // normalizeMarkerLine trims the decoration markdown renderers may wrap around
@@ -126,7 +127,7 @@ func ExtractPreambleLive(md string) (preamble, rest string) {
 		}
 	}
 	if end < 0 {
-		preamble = strings.TrimSpace(strings.Join(lines[start+1:], "\n"))
+		preamble = truncateIf(strings.TrimSpace(strings.Join(lines[start+1:], "\n")), preambleLiveMaxChars)
 		kept := append([]string{}, lines[:start]...)
 		return preamble, strings.Join(kept, "\n")
 	}

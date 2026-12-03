@@ -3242,6 +3242,21 @@ func extractRootCause(content string) (rootCause, remaining string) {
 	return rootCause, strings.Join(kept, "\n")
 }
 
+// buildRootCauseCard renders the standalone root-cause card. The footer reuses
+// the main task card's footer line when available (model · ctx · elapsed), so
+// the separate card reads as part of the same turn instead of a bespoke label.
+func buildRootCauseCard(body, footer string) *core.Card {
+	elements := []core.CardElement{core.CardMarkdown{Content: body}}
+	if strings.TrimSpace(footer) != "" {
+		elements = append(elements, core.CardFooter{Text: footer})
+	}
+	return &core.Card{
+		Version:  "2.0",
+		Header:   &core.CardHeader{Title: "🔎 根因分析", Color: "green"},
+		Elements: elements,
+	}
+}
+
 // sendRootCauseCard renders the root-cause payload with the same Card 2.0
 // header/body/footer language as the unified task card. Oversized or
 // table-heavy payloads fall back to the generic send path.
@@ -3253,14 +3268,7 @@ func (p *Platform) sendRootCauseCard(ctx context.Context, rc replyContext, conte
 	if countMarkdownTables(body) > maxCardTables {
 		return fmt.Errorf("%s: root-cause payload exceeds the card table limit", p.tag())
 	}
-	card := &core.Card{
-		Version: "2.0",
-		Header:  &core.CardHeader{Title: "🔎 根因分析", Color: "green"},
-		Elements: []core.CardElement{
-			core.CardMarkdown{Content: body},
-			core.CardFooter{Text: "根因分析 · 独立卡片"},
-		},
-	}
+	card := buildRootCauseCard(body, core.TaskCardFooterFromContext(ctx))
 	cardJSON := renderCard(card, rc.sessionKey)
 	if len(cardJSON) > maxTaskCardJSONBytes {
 		return fmt.Errorf("%s: root-cause card exceeds the payload budget", p.tag())

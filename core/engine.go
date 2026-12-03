@@ -5174,7 +5174,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for silent replies, which produce no user-visible message.
 			if !isSilent {
 				if hook, ok := p.(PostReplyHook); ok {
-					hook.AfterReply(WithCardMode(e.ctx, e.display.CardMode), replyCtx, hookContent)
+					hookCtx := WithTaskCardFooter(WithCardMode(e.ctx, e.display.CardMode), replyFooterText)
+					hook.AfterReply(hookCtx, replyCtx, hookContent)
 				}
 			}
 

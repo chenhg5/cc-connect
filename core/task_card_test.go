@@ -1173,12 +1173,13 @@ func TestRearmStartClearsPerTurnState(t *testing.T) {
 	tc.AppendUserInsert("再查一下")
 	tc.SetKnowledgeAction("撤销", "kb-revert:keep:/tmp/x")
 	tc.SetBody("上一轮的正文")
+	tc.SetPreamble("上一轮的初判")
 
 	tc.RearmStart()
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
-	if tc.step != "" || tc.progressText != "" || tc.body != "" || tc.kbActionValue != "" {
-		t.Fatalf("per-turn state leaked: step=%q progress=%q body=%q action=%q", tc.step, tc.progressText, tc.body, tc.kbActionValue)
+	if tc.step != "" || tc.progressText != "" || tc.body != "" || tc.kbActionValue != "" || tc.preamble != "" {
+		t.Fatalf("per-turn state leaked: step=%q progress=%q body=%q action=%q preamble=%q", tc.step, tc.progressText, tc.body, tc.kbActionValue, tc.preamble)
 	}
 	if len(tc.process) != 0 || tc.stepCount != 0 {
 		t.Fatalf("process leaked: rows=%d steps=%d", len(tc.process), tc.stepCount)
@@ -1561,5 +1562,49 @@ func TestTurnCard_UnifiedPreambleDroppedWithoutEndMarker(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("unclosed preamble must fold into the process panel: %+v", panel.Rows)
+	}
+}
+
+func TestTurnCard_UnifiedPreambleKeepsBlockMarkdown(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+
+	tc.SetPreamble("🔍 排查初判 · 待验证\n\n| 项 | 值 |\n|---|---|\n| a | b |\n\n```bash\ngrep x\n```")
+	tc.render(true)
+
+	pre := cardPreamble(p.last())
+	if strings.Contains(pre, "> |") || strings.Contains(pre, "> ```") {
+		t.Fatalf("block markdown was quoted and would lose its rendering: %q", pre)
+	}
+	if !strings.Contains(pre, "| 项 | 值 |") || !strings.Contains(pre, "```bash") {
+		t.Fatalf("preamble lost table/code content: %q", pre)
+	}
+}
+
+func TestTurnCard_UnifiedPreambleLengthCapped(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+
+	tc.SetPreamble(strings.Repeat("甲", preambleMaxChars+500))
+	tc.render(true)
+
+	pre := cardPreamble(p.last())
+	if !strings.HasSuffix(pre, "...") {
+		t.Fatalf("preamble = %q, want the safety ellipsis", pre)
+	}
+	if got := strings.Count(pre, "甲"); got > preambleMaxChars {
+		t.Fatalf("preamble kept %d runes, want <= %d", got, preambleMaxChars)
 	}
 }

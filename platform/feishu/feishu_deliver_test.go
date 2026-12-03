@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // TestDeliverableFileContents covers the CC_DELIVER_FILE token extraction used
@@ -298,5 +300,21 @@ func TestTrimRootCauseTitle(t *testing.T) {
 	}
 	if !strings.Contains(got, "链路") {
 		t.Fatalf("title = %q, lost the payload", got)
+	}
+}
+
+func TestBuildRootCauseCardReusesMainCardFooter(t *testing.T) {
+	card := buildRootCauseCard("body", "模型 · ctx · 用时 9:00")
+	if len(card.Elements) != 2 {
+		t.Fatalf("elements = %d, want markdown + footer", len(card.Elements))
+	}
+	footer, ok := card.Elements[1].(core.CardFooter)
+	if !ok || footer.Text != "模型 · ctx · 用时 9:00" {
+		t.Fatalf("footer = %#v, want the main card footer text", card.Elements[1])
+	}
+
+	empty := buildRootCauseCard("body", "  ")
+	if len(empty.Elements) != 1 {
+		t.Fatalf("empty footer must not add an element: %#v", empty.Elements)
 	}
 }

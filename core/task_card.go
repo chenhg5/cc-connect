@@ -29,6 +29,10 @@ const (
 	// well under the platform's ~30KB payload limit (40 lines × 200 runes).
 	taskCardMaxTimeline        = 40
 	taskCardMaxTimelineLineLen = 200
+	// preambleMaxChars is a generous safety bound for the pinned opening
+	// assessment: a normal 初判 is far below it, but a pathological block must
+	// not push the card past the platform payload limit.
+	preambleMaxChars = 4000
 	// taskCardMaxProgressTextLen caps the running body's "what is happening
 	// now" line; the finished body is never truncated here.
 	taskCardMaxProgressTextLen = 300
@@ -260,6 +264,7 @@ func (tc *turnCard) RearmStart() {
 		tc.footerNote = ""
 		tc.body = ""
 		tc.scene = ""
+		tc.preamble = ""
 		tc.kbActionLabel = ""
 		tc.kbActionValue = ""
 	}
@@ -1290,9 +1295,15 @@ func (tc *turnCard) taskCardMessageID() string {
 // is quoted so it reads as a distinct callout and is never truncated; an empty
 // preamble renders nothing (degradation path when the markers are missing).
 func (tc *turnCard) preambleMarkdown() string {
-	p := strings.TrimSpace(tc.preamble)
+	p := truncateIf(strings.TrimSpace(tc.preamble), preambleMaxChars)
 	if p == "" {
 		return ""
+	}
+	label := "<font color='grey'>" + tc.e.i18n.T(MsgTaskCardPreambleLabel) + "</font>"
+	// Tables and fenced code cannot live inside a blockquote without losing
+	// their rendering; keep the block as-is and let the label separate it.
+	if preambleHasBlockMarkdown(p) {
+		return label + "\n\n" + p
 	}
 	lines := strings.Split(p, "\n")
 	quoted := make([]string, 0, len(lines)+2)
@@ -1305,8 +1316,19 @@ func (tc *turnCard) preambleMarkdown() string {
 		t = strings.TrimPrefix(t, "> ")
 		quoted = append(quoted, "> "+t)
 	}
-	label := "<font color='grey'>" + tc.e.i18n.T(MsgTaskCardPreambleLabel) + "</font>"
 	return label + "\n\n" + strings.Join(quoted, "\n")
+}
+
+// preambleHasBlockMarkdown reports whether the pinned block contains markdown
+// that cannot be safely quoted (tables or fenced code).
+func preambleHasBlockMarkdown(s string) bool {
+	for _, line := range strings.Split(s, "\n") {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") || strings.HasPrefix(t, "|") {
+			return true
+		}
+	}
+	return false
 }
 
 // buildCardLocked renders the card. Callers must hold tc.mu.
