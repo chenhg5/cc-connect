@@ -1225,3 +1225,34 @@ func TestTurnCardDiscardDeletesPostedCard(t *testing.T) {
 		t.Fatalf("terminal update calls = %d, want none after Discard", updates)
 	}
 }
+
+func TestTurnCard_UnifiedTextTriggersThrottledRender(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	oldGap := taskCardMinRenderGap
+	taskCardMinRenderGap = 0
+	t.Cleanup(func() { taskCardMinRenderGap = oldGap })
+
+	before := p.updateCount()
+	tc.ObserveLiveText("第一段进度。\n\n")
+	deadline := time.After(2 * time.Second)
+	for p.updateCount() <= before {
+		select {
+		case <-deadline:
+			t.Fatal("streamed text did not trigger a card refresh")
+		default:
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	if body := cardBody(t, p.last()); !strings.Contains(body, "第一段进度") {
+		t.Fatalf("body = %q, want the streamed narrative", body)
+	}
+	tc.Finish(taskCardDone, "")
+}

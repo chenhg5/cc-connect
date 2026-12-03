@@ -497,9 +497,13 @@ func (tc *turnCard) ObserveLiveText(full string) {
 		tc.mu.Unlock()
 		return
 	}
+	changed := false
 	if last := lastVisibleParagraph(fullParas); last != "" {
-		tc.progressText = truncateIf(last, taskCardMaxProgressTextLen)
-		tc.progressIsStep = false
+		if next := truncateIf(last, taskCardMaxProgressTextLen); next != tc.progressText {
+			tc.progressText = next
+			tc.progressIsStep = false
+			changed = true
+		}
 	}
 	paras := fullParas
 	if boundary {
@@ -508,10 +512,18 @@ func (tc *turnCard) ObserveLiveText(full string) {
 		paras = paras[:len(paras)-1] // the last paragraph is still growing
 	}
 	for _, para := range paras {
-		tc.appendNarrativeLocked(para)
+		if tc.appendNarrativeLocked(para) {
+			changed = true
+		}
 	}
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
+	if changed {
+		// Streaming text arrives many times per second; render(false) is
+		// throttled to taskCardMinRenderGap (1.5s) and coalesced single-flight,
+		// so the body stays live without hammering the message API.
+		tc.render(false)
+	}
 }
 
 // FinalizeProcess reconciles the live panel with the final split. When the
@@ -533,10 +545,10 @@ func (tc *turnCard) FinalizeProcess(process string, boundary bool) {
 	tc.trimProcessLocked()
 }
 
-func (tc *turnCard) appendNarrativeLocked(text string) {
+func (tc *turnCard) appendNarrativeLocked(text string) bool {
 	text = truncateIf(strings.TrimSpace(text), taskCardMaxTimelineLineLen)
 	if text == "" || isConclusionMarkerLine(text) {
-		return
+		return false
 	}
 	// Remember every folded paragraph for the whole turn: trimming the panel
 	// must not make ObserveLiveText re-append old paragraphs at the tail.
@@ -544,10 +556,11 @@ func (tc *turnCard) appendNarrativeLocked(text string) {
 		tc.narrativeSeen = make(map[string]struct{})
 	}
 	if _, ok := tc.narrativeSeen[text]; ok {
-		return
+		return false
 	}
 	tc.narrativeSeen[text] = struct{}{}
 	tc.process = append(tc.process, CardCollapsibleRow{Text: text})
+	return true
 }
 
 func (tc *turnCard) removeNarrativeLocked() {
