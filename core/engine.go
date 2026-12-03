@@ -5618,6 +5618,8 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 // drainPendingMessages processes all queued messages in the state's pendingMessages
 // queue. It atomically unlocks the session when the queue is empty (while holding
 // state.mu) to close the race window between "queue empty" and "session unlocked".
+// Each drained turn runs with state.turnActive set so it behaves like a turn
+// started by processInteractiveMessageWith for steering and stopping.
 // Returns true if the session was unlocked by this call.
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string) bool {
 	for {
@@ -5640,6 +5642,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.platform = queued.platform
 		state.turnProactive = false
 		state.turnSettled = false
+		// A drained turn is a turn entry point of its own, so mirror the
+		// per-turn resets processInteractiveMessageWith performs. A stop or
+		// restart flag left over from the previous turn must not leak into
+		// this one's result handling.
+		state.interruptedByUser = false
+		state.interruptPending = false
+		state.needsRestart = false
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
 		state.fromVoice = queued.fromVoice
@@ -5702,7 +5711,17 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		slog.Info("processing queued message", "session", sessionKey)
+		// Mark the drained turn active for its whole lifetime. Without this,
+		// mid-turn messages fail steerBusySession's turnActive check and fall
+		// back to queueing, and /stop (interruptInteractiveTurn) cannot
+		// interrupt the turn at all.
+		state.mu.Lock()
+		state.turnActive = true
+		state.mu.Unlock()
 		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx)
+		state.mu.Lock()
+		state.turnActive = false
+		state.mu.Unlock()
 	}
 }
 

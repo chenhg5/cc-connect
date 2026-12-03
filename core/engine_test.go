@@ -7302,6 +7302,113 @@ func TestDrainOrphanedQueue_UsesWorkspaceSessionManager(t *testing.T) {
 	}
 }
 
+// interruptibleQueuingSession adds Interrupt() to the queuing stub so tests can
+// exercise /stop against a turn started by the queue drain.
+type interruptibleQueuingSession struct {
+	*queuingAgentSession
+	interrupts int
+}
+
+func (s *interruptibleQueuingSession) Interrupt(_ string) error {
+	s.interrupts++
+	return nil
+}
+
+// TestDrainPendingMessages_MarksDrainedTurnActive guards the queue-drain path:
+// a turn started by drainPendingMessages must hold turnActive for its whole
+// lifetime, otherwise mid-turn messages fail the steer check and queue instead
+// (re-queueing every turn), and /stop cannot interrupt the drained turn.
+func TestDrainPendingMessages_MarksDrainedTurnActive(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := &interruptibleQueuingSession{queuingAgentSession: newQueuingSession("qs-drain-active")}
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangChinese)
+	t.Cleanup(e.cancel)
+
+	key := "test:user1"
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive(key)
+	if !session.TryLock() {
+		t.Fatal("expected TryLock to succeed")
+	}
+
+	state := &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+		pendingMessages: []queuedMessage{{
+			platform: p, replyCtx: "ctx-q", content: "queued-msg",
+			userID: "u1", userName: "amy", msgPlatform: "test", msgSessionKey: key,
+		}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	drained := make(chan bool, 1)
+	go func() {
+		drained <- e.drainPendingMessages(state, session, sessions, key)
+	}()
+
+	// Wait for the drained turn to start: prompt sent and turnActive set.
+	deadline := time.Now().Add(5 * time.Second)
+	active := false
+	for time.Now().Before(deadline) {
+		sess.sendMu.Lock()
+		sentQueued := len(sess.sendCalls) > 0 && strings.Contains(sess.sendCalls[0], "queued-msg")
+		sess.sendMu.Unlock()
+		state.mu.Lock()
+		active = state.turnActive
+		state.mu.Unlock()
+		if sentQueued && active {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !active {
+		t.Fatal("turnActive = false while a drained turn is running, want true")
+	}
+
+	// Mid-turn messages must steer into the drained turn instead of queueing.
+	steerMsg := &Message{SessionKey: key, Platform: "test", UserID: "u1", UserName: "amy", Content: "steer-now", ReplyCtx: "ctx-steer"}
+	if !e.steerBusySession(p, steerMsg, key, session, sessions, e.busyMode) {
+		t.Fatal("steerBusySession() = false during a drained turn, want true")
+	}
+	state.mu.Lock()
+	queuedAfterSteer := len(state.pendingMessages)
+	state.mu.Unlock()
+	if queuedAfterSteer != 0 {
+		t.Fatalf("pendingMessages = %d after steer, want 0", queuedAfterSteer)
+	}
+
+	// /stop must be able to interrupt the drained turn.
+	if !e.interruptInteractiveTurn(key, "user /stop", false, false) {
+		t.Fatal("interruptInteractiveTurn() = false during a drained turn, want true")
+	}
+	if sess.interrupts != 1 {
+		t.Fatalf("agent interrupts = %d, want 1", sess.interrupts)
+	}
+
+	// Let the interrupted turn settle so the drain can finish.
+	sess.events <- Event{Type: EventResult, Content: "drained-done", Done: true}
+
+	select {
+	case unlocked := <-drained:
+		if !unlocked {
+			t.Fatal("drainPendingMessages() = false, want true (session unlocked)")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("drainPendingMessages did not finish")
+	}
+
+	state.mu.Lock()
+	activeAfter := state.turnActive
+	state.mu.Unlock()
+	if activeAfter {
+		t.Fatal("turnActive = true after the drain finished, want false")
+	}
+}
+
 // ── executeCardAction interactiveKey tests ───────────────────
 
 func TestHandleCardNav_ModelSwitchesAndRefreshesCard(t *testing.T) {
