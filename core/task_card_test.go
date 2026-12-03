@@ -1277,6 +1277,9 @@ func TestTurnCardFinishStepMarksStatus(t *testing.T) {
 	if tc.process[0].Status != "done" || tc.process[1].Status != "failed" {
 		t.Fatalf("statuses = %q/%q, want done/failed", tc.process[0].Status, tc.process[1].Status)
 	}
+	if tc.process[0].Time == "" || tc.process[1].Time == "" {
+		t.Fatalf("step times = %q/%q, want relative timestamps", tc.process[0].Time, tc.process[1].Time)
+	}
 }
 
 func TestTurnCardUnifiedFailedHintAndRootCauseNote(t *testing.T) {
@@ -1303,5 +1306,22 @@ func TestTurnCardUnifiedFailedHintAndRootCauseNote(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("failed card must point at the separate root-cause card")
+	}
+}
+
+func TestStripReplyFooter(t *testing.T) {
+	footer := "[ctx: ~0%] · deepseek-flash · ⏱ 17s"
+	cases := []struct{ name, in, want string }{
+		{"star footer", "答案\n\n*" + footer + "*", "答案"},
+		{"footer only", "*" + footer + "*", ""},
+		{"context line", "答案\n" + footer, "答案"},
+		{"no footer", "答案", "答案"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := stripReplyFooter(c.in, footer); got != c.want {
+				t.Fatalf("stripReplyFooter() = %q, want %q", got, c.want)
+			}
+		})
 	}
 }
