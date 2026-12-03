@@ -800,12 +800,12 @@ func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
 		projDisp = proj.Display
 	}
 	if projDisp != nil && projDisp.CardMode != nil {
-		if m := strings.ToLower(strings.TrimSpace(*projDisp.CardMode)); m == "rich" || m == "legacy" {
+		if m := strings.ToLower(strings.TrimSpace(*projDisp.CardMode)); m == "rich" || m == "legacy" || m == "unified" {
 			return m
 		}
 	}
 	if cfg.Display.CardMode != nil {
-		if m := strings.ToLower(strings.TrimSpace(*cfg.Display.CardMode)); m == "rich" || m == "legacy" {
+		if m := strings.ToLower(strings.TrimSpace(*cfg.Display.CardMode)); m == "rich" || m == "legacy" || m == "unified" {
 			return m
 		}
 	}
@@ -886,9 +886,9 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	}
 	if display.CardMode != nil {
 		switch strings.ToLower(strings.TrimSpace(*display.CardMode)) {
-		case "legacy", "rich":
+		case "legacy", "rich", "unified":
 		default:
-			return fmt.Errorf("config: %s.card_mode must be \"legacy\" or \"rich\"", prefix)
+			return fmt.Errorf("config: %s.card_mode must be \"legacy\", \"rich\" or \"unified\"", prefix)
 		}
 	}
 	return nil

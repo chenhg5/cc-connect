@@ -2502,6 +2502,7 @@ func (e *Engine) steerBusySession(p Platform, msg *Message, interactiveKey strin
 	sessions.Save()
 	if tc := stateTaskCard(state); tc != nil {
 		tc.SetStep(truncateStr(msg.Content, taskCardMaxStepLen))
+		tc.AppendTimeline("👤 " + truncateStr(msg.Content, taskCardMaxTimelineLineLen))
 	}
 	// Both cues: emoji reaction on the message plus a short text so the user
 	// knows this went into the running task instead of starting a new one.
@@ -2968,6 +2969,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	cardOutcome := taskCardDone
 	if !msg.Proactive {
 		taskCard = newTurnCardAt(e, p, msg.ReplyCtx, interactiveKey, turnStart)
+		if taskCard != nil && e.display.CardMode == "unified" {
+			taskCard.SetUnified(true)
+			// The merged card IS the reply surface, so it must appear the moment a
+			// message arrives: no start delay, no "quick answers stay card-free".
+			taskCard.startDelay = 0
+		}
 	}
 	if taskCard != nil {
 		state.mu.Lock()
@@ -3968,7 +3975,9 @@ func (e *Engine) agentErrorUserMessage(raw string) string {
 // create no new card, so the loading animation is their only feedback.
 // Platforms without a task card keep the loading animation.
 func (e *Engine) shouldPreStartLoading(state *interactiveState, p Platform) bool {
-	if e.display.CardMode == "rich" {
+	// rich and unified both own the whole turn's rendering (task card / rich
+	// card), so a separate loading preview would be a second card.
+	if e.display.CardMode == "rich" || e.display.CardMode == "unified" {
 		return false
 	}
 	if tc := stateTaskCard(state); tc != nil && !tc.Finished() {
@@ -4125,7 +4134,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardThinkingText string        // latest thinking text
 	var cardAnswerText strings.Builder // accumulated answer text
 
-	if scp, ok := state.platform.(StreamingCardPlatform); ok {
+	// unified mode renders everything on the task card; creating a streaming
+	// card here would leave a second card that never gets finalized (frozen at
+	// the last streaming frame), which is worse than two finished cards.
+	if scp, ok := state.platform.(StreamingCardPlatform); ok && e.display.CardMode != "unified" {
 		if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
 			slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
 		} else {
@@ -4133,7 +4145,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			slog.Info("streaming card created for turn", "session", sessionKey)
 		}
 	}
-	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
+	// unified mode: the task card is the only surface for this turn. Disabling
+	// the preview here covers the streaming path (sp.append) that the loading
+	// and streaming-card guards do not reach.
+	spCfg := e.streamPreview
+	if e.display.CardMode == "unified" {
+		spCfg.Enabled = false
+	}
+	sp := newStreamPreview(spCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
 
@@ -4405,6 +4424,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Name:    event.ToolName,
 					Summary: truncateIf(event.ToolInput, e.display.ToolMaxLen),
 				})
+				if tc := stateTaskCard(state); tc != nil {
+					tc.AppendTimeline(event.ToolName + " · " + truncateStr(event.ToolInput, 120))
+				}
 				if cardMessageID == nil {
 					card := richCardSupporter.BuildRichCard(CardStatusWorking, "", toolSteps, partialText, true, time.Since(turnStart))
 					if starter, ok := p.(PreviewStarter); ok {
@@ -4936,7 +4958,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			replyStart := time.Now()
 
 			// --- StreamingCard path ---
-			if streamCard != nil && !streamCard.Failed() {
+			if streamCard != nil && !streamCard.Failed() && e.display.CardMode != "unified" {
 				sp.finish("") // cleanup preview (should be no-op if card was active)
 				// Build final card content with full response
 				finalContent := buildCardContent(cardThinkingText, cardToolCalls, fullResponse)
@@ -4964,6 +4986,55 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					cardMessageID = nil
 				}
 				slog.Info("silent reply suppressed", "session", session.ID)
+			} else if e.display.CardMode == "unified" && stateTaskCard(state) != nil {
+				// Merged card: the task card already carries steps (and user inserts)
+				// in its folded timeline; fold the reply's narrative in after them and
+				// leave only the answer in the body.
+				tc := stateTaskCard(state)
+				raw := fullResponse
+				stripped, summary := ExtractSummary(raw)
+				scene := "问答"
+				if summary != "" {
+					scene = "告警"
+				}
+				tc.SetScene(scene)
+
+				// The knowledge token usually sits in the narrative; read it from the
+				// raw reply and turn it into a button on this card instead of letting
+				// the platform post a separate one.
+				if _, kbDir := ExtractKnowledgeDir(raw); kbDir != "" {
+					switch KnowledgeWriteStatus(kbDir) {
+					case "written":
+						tc.SetKnowledgeAction("📚 撤销知识库写入", "kb-revert:keep:"+kbDir)
+					case "skipped":
+						// Duplicate title: keep the escape hatch on the card instead of
+						// silently dropping it (the old separate card offered it).
+						tc.SetKnowledgeAction("📚 换标题追加", "cmd:标题已存在，请换一个不重复的小节标题后，把本次结论写入知识库 KNOWLEDGE_CACHE_DIR="+kbDir)
+					}
+				}
+
+				if summary != "" {
+					// Generated alert summary is the reply body; whatever the agent
+					// wrote around it is process material.
+					tc.SetBody(summary)
+					// Downstream hooks (terminal receipt, delivery gate) get exactly what
+					// the user sees: the summary, without tokens or process text.
+					fullResponse = summary
+					if process, _ := SplitAtConclusion(stripped); process != "" {
+						for _, para := range SplitParagraphs(process) {
+							tc.AppendTimeline(para)
+						}
+					}
+				} else {
+					process, answer := SplitAtConclusion(stripped)
+					for _, para := range SplitParagraphs(process) {
+						tc.AppendTimeline(para)
+					}
+					tc.SetBody(answer)
+					if strings.TrimSpace(answer) != "" {
+						fullResponse = answer
+					}
+				}
 			} else if hasRichCard {
 				parts := []string{fullResponse}
 				if splitter, ok := p.(MarkdownTableSplitter); ok {

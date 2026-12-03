@@ -25,6 +25,10 @@ const (
 	taskCardMaxQueueItems   = 5
 	taskCardMaxStepLen      = 80
 	taskCardMaxQueueItemLen = 40
+	// taskCardMaxTimeline caps the foldable timeline so the merged card stays
+	// well under the platform's ~30KB payload limit (40 lines × 200 runes).
+	taskCardMaxTimeline        = 40
+	taskCardMaxTimelineLineLen = 200
 	// taskCardDegradedThreshold is when the user is told the card is being
 	// throttled. The ticker keeps retrying; it is never permanently disabled
 	// mid-turn.
@@ -75,11 +79,21 @@ type turnCard struct {
 	// the initial message twice.
 	renderMu sync.Mutex
 
-	mu               sync.Mutex
-	handle           any
-	started          time.Time
-	status           taskCardStatus
-	step             string
+	mu      sync.Mutex
+	handle  any
+	started time.Time
+	status  taskCardStatus
+	step    string
+	// unified merges the progress card and the reply card into one card:
+	// timeline (narrative + tool steps, chronological) folds into a panel and
+	// body is rendered as the reply below it. Default false keeps the legacy
+	// progress-only card, so the switch can be rolled out per machine.
+	unified          bool
+	body             string
+	timeline         []string
+	scene            string
+	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
+	kbActionValue    string // "问答" / "告警": prefixes the terminal header like "✅ 问答 · 已完成"
 	queue            []string
 	lastRender       time.Time
 	finished         bool
@@ -310,6 +324,90 @@ func (tc *turnCard) SetStep(step string) {
 		return
 	}
 	tc.step = truncateIf(strings.TrimSpace(step), taskCardMaxStepLen)
+	tc.mu.Unlock()
+	tc.render(false)
+}
+
+// SetUnified switches the card between the legacy progress-only layout and
+// the merged layout (folding timeline + reply body). Call before the first
+// render; changing it later re-renders with the new layout.
+func (tc *turnCard) SetUnified(on bool) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	changed := tc.unified != on
+	tc.unified = on
+	tc.mu.Unlock()
+	if changed {
+		tc.render(false)
+	}
+}
+
+// SetBody sets the reply body rendered under the folded timeline. Used by the
+// merged layout for both streaming text and the final answer.
+func (tc *turnCard) SetBody(body string) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished || tc.body == body {
+		tc.mu.Unlock()
+		return
+	}
+	tc.body = body
+	tc.mu.Unlock()
+	tc.render(false)
+}
+
+// SetScene labels the terminal header with the question type (问答 / 告警),
+// so both scenes read "✅ <scene> · 已完成". Empty keeps the generic title.
+func (tc *turnCard) SetScene(scene string) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.scene = scene
+	tc.mu.Unlock()
+}
+
+// SetKnowledgeAction puts a knowledge-base action on the terminal frame (e.g.
+// "撤销知识库写入"). The merged card shows it where the stop button sits while
+// running, so no separate knowledge card is posted.
+func (tc *turnCard) SetKnowledgeAction(label, value string) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.kbActionLabel = label
+	tc.kbActionValue = value
+	tc.mu.Unlock()
+}
+
+// AppendTimeline appends one line of process output to the foldable panel.
+// Narrative and tool steps share the same list so they stay in chronological
+// order; lines are capped to keep the card under the platform size limit.
+func (tc *turnCard) AppendTimeline(line string) {
+	if tc == nil {
+		return
+	}
+	line = truncateIf(strings.TrimSpace(line), taskCardMaxTimelineLineLen)
+	if line == "" {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished {
+		tc.mu.Unlock()
+		return
+	}
+	if n := len(tc.timeline); n > 0 && tc.timeline[n-1] == line {
+		tc.mu.Unlock()
+		return
+	}
+	tc.timeline = append(tc.timeline, line)
+	if len(tc.timeline) > taskCardMaxTimeline {
+		tc.timeline = tc.timeline[len(tc.timeline)-taskCardMaxTimeline:]
+	}
 	tc.mu.Unlock()
 	tc.render(false)
 }
@@ -886,7 +984,11 @@ func (tc *turnCard) buildCardLocked() *Card {
 	header := &CardHeader{}
 	switch tc.status {
 	case taskCardDone:
-		header.Title = tc.e.i18n.Tf(MsgTaskCardDone, formatCardElapsed(elapsed))
+		if tc.scene != "" {
+			header.Title = fmt.Sprintf("✅ %s · 已完成（用时 %s）", tc.scene, formatCardElapsed(elapsed))
+		} else {
+			header.Title = tc.e.i18n.Tf(MsgTaskCardDone, formatCardElapsed(elapsed))
+		}
 		header.Color = "green"
 	case taskCardStopped:
 		header.Title = tc.e.i18n.Tf(MsgTaskCardStopped, formatCardElapsed(elapsed))
@@ -924,6 +1026,44 @@ func (tc *turnCard) buildCardLocked() *Card {
 			body += fmt.Sprintf("\n↳ %d. %s", i+1, cardInlineCode(truncateIf(item, taskCardMaxQueueItemLen)))
 			shown++
 		}
+	}
+
+	if tc.unified {
+		elements := make([]CardElement, 0, 4)
+		content := tc.body
+		if !tc.finished {
+			// While running the first line is the latest step in bold: the reply
+			// area doubles as "what is happening right now".
+			s := truncateIf(strings.TrimSpace(tc.step), 60)
+			if s == "" {
+				s = tc.e.i18n.T(MsgTaskCardPreparing)
+			}
+			content = "**" + s + "**"
+		} else if content == "" {
+			content = body
+		}
+		elements = append(elements, CardMarkdown{Content: content})
+		if len(tc.timeline) > 0 {
+			lines := tc.timeline
+			if len(lines) > taskCardMaxTimeline {
+				lines = append([]string{fmt.Sprintf("… 前面还有 %d 步", len(lines)-taskCardMaxTimeline)}, lines[len(lines)-taskCardMaxTimeline:]...)
+			}
+			elements = append(elements, CardCollapsible{
+				Title:    fmt.Sprintf("排查过程 · %d 步", len(tc.timeline)),
+				Lines:    lines,
+				Expanded: !tc.finished,
+			})
+		}
+		if tc.status == taskCardRunning {
+			elements = append(elements, CardActions{
+				Buttons: []CardButton{Btn(tc.e.i18n.T(MsgTaskCardStopBtn), "danger", "cmd:/stop")},
+			})
+		} else if tc.kbActionValue != "" {
+			elements = append(elements, CardActions{
+				Buttons: []CardButton{Btn(tc.kbActionLabel, "default", tc.kbActionValue)},
+			})
+		}
+		return &Card{Header: header, Elements: elements}
 	}
 
 	card := &Card{

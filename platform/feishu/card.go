@@ -167,6 +167,32 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"tag":     "markdown",
 				"content": e.Content,
 			})
+		case core.CardCollapsible:
+			panelElements := make([]map[string]any, 0, len(e.Lines)+1)
+			if e.Body != "" {
+				panelElements = append(panelElements, map[string]any{
+					"tag":     "markdown",
+					"content": e.Body,
+				})
+			}
+			for _, line := range e.Lines {
+				panelElements = append(panelElements, map[string]any{
+					"tag":  "div",
+					"text": map[string]any{"tag": "plain_text", "content": line},
+				})
+			}
+			elements = append(elements, map[string]any{
+				"tag":      "collapsible_panel",
+				"expanded": e.Expanded,
+				"header": map[string]any{
+					"title": map[string]any{"tag": "plain_text", "content": e.Title},
+				},
+				"background_color": "grey",
+				"border":           map[string]any{"color": "grey"},
+				"vertical_spacing": "8px",
+				"padding":          "4px 8px",
+				"elements":         panelElements,
+			})
 		case core.CardDivider:
 			elements = append(elements, map[string]any{
 				"tag": "hr",

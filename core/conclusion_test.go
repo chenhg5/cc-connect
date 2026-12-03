@@ -1,0 +1,37 @@
+package core
+
+import "testing"
+
+func TestSplitAtConclusion(t *testing.T) {
+	marker := ConclusionMarker
+	cases := []struct {
+		name        string
+		in          string
+		wantProcess string
+		wantAnswer  string
+	}{
+		{"marker in middle", "查了日志\n发现 NPE\n\n" + marker + "\n**结论：** 是空指针\n依据…", "查了日志\n发现 NPE", "**结论：** 是空指针\n依据…"},
+		{"marker first line", marker + "\n结论内容", "", "结论内容"},
+		{"marker at end ignored", "过程\n" + marker, "", "过程\n" + marker},
+		{"marker with quotes", "过程\n> " + marker + "\n答案", "过程", "答案"},
+		{"fallback to 结论 line", "过程 A\n过程 B\n结论：答案", "过程 A\n过程 B", "结论：答案"},
+		{"fallback bold 结论", "过程\n**结论**：答案", "过程", "**结论**：答案"},
+		{"no marker no conclusion", "只有过程\n没有结论", "", "只有过程\n没有结论"},
+		{"table row is not a conclusion", "| 结论：x | 是表格 |\n数据", "", "| 结论：x | 是表格 |\n数据"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			p, a := SplitAtConclusion(c.in)
+			if p != c.wantProcess || a != c.wantAnswer {
+				t.Fatalf("got (%q, %q), want (%q, %q)", p, a, c.wantProcess, c.wantAnswer)
+			}
+		})
+	}
+}
+
+func TestSplitParagraphs(t *testing.T) {
+	got := SplitParagraphs("A\n\nB\n\n\nC\n")
+	if len(got) != 3 || got[0] != "A" || got[1] != "B" || got[2] != "C" {
+		t.Fatalf("got %q", got)
+	}
+}

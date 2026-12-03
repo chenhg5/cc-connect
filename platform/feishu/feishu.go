@@ -766,6 +766,29 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		}, nil
 	}
 
+	// kb-revert:keep: — the merged card carries the knowledge-base action, so
+	// the result must not replace that card (it holds the answer). Answer with a
+	// toast and leave the card untouched; the action is idempotent.
+	if strings.HasPrefix(actionVal, "kb-revert:keep:") {
+		card := p.revertKnowledgeWrite(strings.TrimPrefix(actionVal, "kb-revert:keep:"), userID, chatID, messageID)
+		text := "已撤销知识库写入"
+		if card != nil && card.Header != nil {
+			switch {
+			case strings.Contains(card.Header.Title, "无需撤销"):
+				text = "该条已撤销过，无需重复操作"
+			case strings.Contains(card.Header.Title, "撤销未完成"):
+				text = "撤销未完成：该小节被改动过，请手动删除"
+			case strings.Contains(card.Header.Title, "窗口已过"):
+				text = "超过 24 小时，需手动删除"
+			case strings.Contains(card.Header.Title, "失败"):
+				text = "撤销失败，详见日志"
+			}
+		}
+		return &callback.CardActionTriggerResponse{
+			Toast: &callback.Toast{Type: "info", Content: text},
+		}, nil
+	}
+
 	// kb-revert: — revert an auto-written knowledge-base entry in place.
 	// Executed directly (deterministic script, no agent round-trip): the script
 	// deletes only the lines added by this write, so concurrent edits survive.
