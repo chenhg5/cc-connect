@@ -220,6 +220,20 @@ type LocationAttachment struct {
 }
 
 // Message represents a unified incoming message from any platform.
+// DirectChatReporter reports whether an inbound reply context belongs to a
+// direct (p2p) chat. Platforms that can distinguish private chats implement
+// it (Feishu does); others fall back to the global busy mode.
+type DirectChatReporter interface {
+	IsDirectChat(replyCtx any) bool
+}
+
+// DirectChatTopicReporter reports whether a direct-chat message belongs to a
+// topic/thread. Direct chats only steer inside a topic; a new topic (or the
+// main timeline) queues.
+type DirectChatTopicReporter interface {
+	IsDirectChatTopic(replyCtx any) bool
+}
+
 type Message struct {
 	SessionKey   string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
 	Platform     string

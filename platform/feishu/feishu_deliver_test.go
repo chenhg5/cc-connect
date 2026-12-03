@@ -321,3 +321,29 @@ func TestBuildRootCauseCardReusesMainCardFooter(t *testing.T) {
 		t.Fatalf("empty footer must not add an element: %#v", empty.Elements)
 	}
 }
+
+func TestIsDirectChat(t *testing.T) {
+	p := &Platform{}
+	if !p.IsDirectChat(replyContext{chatType: "p2p"}) {
+		t.Fatal("p2p context must be direct")
+	}
+	if p.IsDirectChat(replyContext{chatType: "group"}) {
+		t.Fatal("group context must not be direct")
+	}
+	if p.IsDirectChat("not-a-reply-context") {
+		t.Fatal("foreign reply context must not be direct")
+	}
+}
+
+func TestIsDirectChatTopic(t *testing.T) {
+	p := &Platform{}
+	if !p.IsDirectChatTopic(replyContext{chatType: "p2p", inThread: true}) {
+		t.Fatal("p2p topic context must be steerable")
+	}
+	if p.IsDirectChatTopic(replyContext{chatType: "p2p"}) {
+		t.Fatal("p2p main timeline must not be steerable")
+	}
+	if p.IsDirectChatTopic(replyContext{chatType: "group", inThread: true}) {
+		t.Fatal("group context must not use the direct-chat gate")
+	}
+}

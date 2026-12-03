@@ -696,12 +696,12 @@ func cardTextForTest(i int) string {
 	return "单确认校验"
 }
 
-// The panel title carries the toggle hint on the same line, rendered as
-// markdown so the whole header inherits the muted grey.
+// The panel title renders as markdown so the whole header inherits the muted
+// grey.
 func TestRenderCardMapV2ProcessTitleIsMutedMarkdown(t *testing.T) {
 	card := &core.Card{Version: "2.0", Elements: []core.CardElement{
 		core.CardCollapsible{
-			Title: "▶ 排查过程 · 1 步  ▲ **点击收起**",
+			Title: "▶ 排查过程 · 1 步",
 			Rows: []core.CardCollapsibleRow{
 				{Name: "Bash", Text: "grep", Status: "done", Time: "0:12"},
 			},
@@ -715,12 +715,12 @@ func TestRenderCardMapV2ProcessTitleIsMutedMarkdown(t *testing.T) {
 		t.Fatalf("panel title tag = %v, want markdown", headerTitle["tag"])
 	}
 	title := headerTitle["content"].(string)
-	if !strings.Contains(title, "grey") || !strings.Contains(title, "点击收起") {
-		t.Fatalf("panel title = %q, want muted grey + inline hint", title)
+	if !strings.Contains(title, "grey") || !strings.Contains(title, "排查过程") {
+		t.Fatalf("panel title = %q, want muted grey + title", title)
 	}
 	elems := panel["elements"].([]any)
 	if len(elems) != 1 {
-		t.Fatalf("panel elements = %d, want only the step row (hint lives in the title)", len(elems))
+		t.Fatalf("panel elements = %d, want only the step row", len(elems))
 	}
 	if tag := elems[0].(map[string]any)["tag"]; tag != "column_set" {
 		t.Fatalf("step row = %v, want column_set", tag)

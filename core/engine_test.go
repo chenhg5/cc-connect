@@ -13571,3 +13571,37 @@ func TestProcessInteractiveEvents_PinsPreambleIntoUnifiedCard(t *testing.T) {
 		}
 	}
 }
+
+type directChatStubPlatform struct {
+	stubPlatformEngine
+	direct bool
+	topic  bool
+}
+
+func (p *directChatStubPlatform) IsDirectChat(any) bool      { return p.direct }
+func (p *directChatStubPlatform) IsDirectChatTopic(any) bool { return p.topic }
+
+func TestBusyModeForDirectChatTopicGate(t *testing.T) {
+	e := NewEngine("test", &stubAgent{}, nil, "", LangChinese)
+	t.Cleanup(e.cancel)
+	e.busyMode = "steer"
+	p := &directChatStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, direct: true, topic: true}
+
+	if got := e.busyModeFor(p, &Message{ReplyCtx: "ctx"}); got != "steer" {
+		t.Fatalf("same-topic p2p busy mode = %q, want steer", got)
+	}
+	p.topic = false
+	if got := e.busyModeFor(p, &Message{ReplyCtx: "ctx"}); got != "queue" {
+		t.Fatalf("main-timeline p2p busy mode = %q, want queue", got)
+	}
+	p.direct = false
+	if got := e.busyModeFor(p, &Message{ReplyCtx: "ctx"}); got != "steer" {
+		t.Fatalf("group busy mode = %q, want steer", got)
+	}
+	e.busyMode = "queue"
+	p.direct = true
+	p.topic = true
+	if got := e.busyModeFor(p, &Message{ReplyCtx: "ctx"}); got != "queue" {
+		t.Fatalf("global queue must apply inside topics, got %q", got)
+	}
+}

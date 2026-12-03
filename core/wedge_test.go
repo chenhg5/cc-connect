@@ -33,7 +33,7 @@ func TestSteerRefusedAfterStop(t *testing.T) {
 	e.interactiveStates["k"] = state
 
 	msg := &Message{SessionKey: "k", Content: "follow up", ReplyCtx: "ctx", Platform: "test"}
-	if e.steerBusySession(p, msg, "k", session, sessions) {
+	if e.steerBusySession(p, msg, "k", session, sessions, e.busyMode) {
 		t.Fatal("steerBusySession() = true for a session stopped by the user")
 	}
 }

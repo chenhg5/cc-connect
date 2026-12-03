@@ -24,7 +24,7 @@ func TestSteerBusySession_ForwardsIntoRunningTurn(t *testing.T) {
 	session := sessions.GetOrCreateActive("k")
 
 	msg := &Message{SessionKey: "k", Platform: "test", UserID: "u1", UserName: "amy", Content: "快点", ReplyCtx: "ctx"}
-	if !e.steerBusySession(p, msg, "k", session, sessions) {
+	if !e.steerBusySession(p, msg, "k", session, sessions, e.busyMode) {
 		t.Fatal("steerBusySession() = false, want true for a running claude-style session")
 	}
 	if len(state.pendingMessages) != 0 {
@@ -44,7 +44,7 @@ func TestSteerBusySession_QueueModeAndIdleFallBack(t *testing.T) {
 	msg := &Message{SessionKey: "k", Content: "hi", ReplyCtx: "ctx"}
 
 	e.SetBusyMode("queue")
-	if e.steerBusySession(p, msg, "k", session, sessions) {
+	if e.steerBusySession(p, msg, "k", session, sessions, "queue") {
 		t.Fatal("steerBusySession() = true in queue mode, want false")
 	}
 
@@ -52,7 +52,7 @@ func TestSteerBusySession_QueueModeAndIdleFallBack(t *testing.T) {
 	state.mu.Lock()
 	state.turnActive = false
 	state.mu.Unlock()
-	if e.steerBusySession(p, msg, "k", session, sessions) {
+	if e.steerBusySession(p, msg, "k", session, sessions, "steer") {
 		t.Fatal("steerBusySession() = true while idle, want false")
 	}
 }
@@ -66,7 +66,7 @@ func TestSteerBusySession_FallsBackToPlainReply(t *testing.T) {
 	session := sessions.GetOrCreateActive("k")
 
 	msg := &Message{SessionKey: "k", Platform: "test", UserID: "u", Content: "快点", ReplyCtx: "ctx"}
-	if !e.steerBusySession(p, msg, "k", session, sessions) {
+	if !e.steerBusySession(p, msg, "k", session, sessions, e.busyMode) {
 		t.Fatal("steerBusySession() = false, want true")
 	}
 	found := false
@@ -104,7 +104,7 @@ func TestSteerRewritesExistingAck(t *testing.T) {
 	session := sessions.GetOrCreateActive("k")
 
 	msg := &Message{SessionKey: "k", Platform: "test", UserID: "u", Content: "快点", ReplyCtx: "ctx"}
-	if !e.steerBusySession(p, msg, "k", session, sessions) {
+	if !e.steerBusySession(p, msg, "k", session, sessions, e.busyMode) {
 		t.Fatal("steerBusySession() = false")
 	}
 
@@ -163,7 +163,7 @@ func TestSteerBusySession_RoutesReplyAfterTurnEnd(t *testing.T) {
 
 	msg := &Message{SessionKey: "k", Platform: "test", MessageID: "m2", Content: "after end", ReplyCtx: "new-ctx"}
 	result := make(chan bool, 1)
-	go func() { result <- e.steerBusySession(p, msg, "k", session, sessions) }()
+	go func() { result <- e.steerBusySession(p, msg, "k", session, sessions, e.busyMode) }()
 
 	<-sess.started
 	state.mu.Lock()

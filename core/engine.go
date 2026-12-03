@@ -1029,6 +1029,21 @@ func (e *Engine) SetBusyMode(mode string) {
 	}
 }
 
+// busyModeFor returns the effective mid-turn policy for this message.
+// Direct chats only steer inside a topic: a new topic (or the main timeline)
+// always queues, while topics keep the global policy. Group chats are
+// unchanged. Different topics already own different session keys, so the
+// session lock naturally isolates them.
+func (e *Engine) busyModeFor(p Platform, msg *Message) string {
+	if r, ok := p.(DirectChatReporter); ok && r.IsDirectChat(msg.ReplyCtx) {
+		if t, ok := p.(DirectChatTopicReporter); ok && t.IsDirectChatTopic(msg.ReplyCtx) {
+			return e.busyMode
+		}
+		return "queue"
+	}
+	return e.busyMode
+}
+
 // SetMaxQueuedMessages sets the per-session message queue depth.
 // Values <= 0 are ignored.
 func (e *Engine) SetMaxQueuedMessages(n int) {
@@ -2314,8 +2329,8 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 		// Session is busy: by default forward the message into the running
 		// turn (steer). The agent sees it at its next tool boundary without
-		// starting a new turn.
-		if e.steerBusySession(p, msg, interactiveKey, session, sessions) {
+		// starting a new turn. Direct chats may override the policy (queue).
+		if e.steerBusySession(p, msg, interactiveKey, session, sessions, e.busyModeFor(p, msg)) {
 			return
 		}
 		// The turn was stopped by the user: steering is a black hole, restart
@@ -2445,8 +2460,8 @@ func (e *Engine) sendAck(p Platform, msg *Message, text string) {
 // queueing it. The agent CLI treats a mid-turn message as part of the current
 // turn and surfaces it at the next tool boundary; it does NOT emit a second
 // result, so this path must never book a new turn or expect one.
-func (e *Engine) steerBusySession(p Platform, msg *Message, interactiveKey string, session *Session, sessions *SessionManager) bool {
-	if strings.EqualFold(e.busyMode, "queue") {
+func (e *Engine) steerBusySession(p Platform, msg *Message, interactiveKey string, session *Session, sessions *SessionManager, busyMode string) bool {
+	if strings.EqualFold(busyMode, "queue") {
 		return false
 	}
 	e.interactiveMu.Lock()

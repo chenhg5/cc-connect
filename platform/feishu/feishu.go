@@ -112,6 +112,8 @@ func init() {
 type replyContext struct {
 	messageID  string
 	chatID     string
+	chatType   string
+	inThread   bool
 	sessionKey string
 	// skipThreadRoot: the session key came from a fallback topic-root walk
 	// (lookup failure or a first-hop quote outside the topic). The reply must
@@ -121,6 +123,19 @@ type replyContext struct {
 	// thread_isolation/auto_thread are off (used by cron new_topic runs, where
 	// the freshly created root message must own the conversation).
 	forceThread bool
+}
+
+// IsDirectChat reports whether the reply context belongs to a p2p chat.
+func (p *Platform) IsDirectChat(replyCtx any) bool {
+	rc, ok := replyCtx.(replyContext)
+	return ok && rc.chatType == "p2p"
+}
+
+// IsDirectChatTopic reports whether a p2p message lives inside a topic/thread.
+// Direct chats only steer inside a topic; the main timeline queues.
+func (p *Platform) IsDirectChatTopic(replyCtx any) bool {
+	rc, ok := replyCtx.(replyContext)
+	return ok && rc.chatType == "p2p" && rc.inThread
 }
 
 type Platform struct {
@@ -1244,7 +1259,9 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		p.markProvisionalSession(sessionKey)
 	}
 	rctx := replyContext{
-		messageID: messageID, chatID: chatID, sessionKey: sessionKey,
+		messageID: messageID, chatID: chatID, chatType: chatType,
+		inThread:       threadID != "" || parentID != "",
+		sessionKey:     sessionKey,
 		skipThreadRoot: sessionMode == "new_topic" || sessionMode == "lookup_failed" || sessionMode == "thread_boundary",
 	}
 	slog.Debug(p.tag()+": routed inbound message",
@@ -4071,12 +4088,11 @@ func (p *Platform) makeSessionKeyWithMode(ctx context.Context, msg *larkim.Event
 		}
 	}
 	if p.unifiedCard.Load() && p.threadIsolation && msg != nil &&
-		stringValue(msg.ChatType) == "p2p" &&
-		(stringValue(msg.ThreadId) != "" || stringValue(msg.ParentId) != "") {
-		// Unified private chats can host topics too. A message inside a p2p
-		// topic gets its own session so an interjection is not steered into a
-		// task card that lives in another topic. Plain p2p messages without a
-		// thread keep the historical per-user session.
+		stringValue(msg.ChatType) == "p2p" {
+		// Unified private chats treat every trigger as its own topic: a
+		// message inside a topic resumes that topic's session, while a new
+		// main-timeline message starts a separate session so distinct topics
+		// run concurrently. Only same-topic messages are steerable.
 		return p.makeUnifiedTopicSessionKey(ctx, msg, chatID, userID)
 	}
 	if p.shareSessionInChannel {

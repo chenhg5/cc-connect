@@ -1074,10 +1074,9 @@ func TestOnMessageMarksProvisionalSession(t *testing.T) {
 	}
 }
 
-// Unified + thread_isolation also isolates a private chat's threads: a p2p
-// message inside a topic must not share the per-user session of the main
-// private chat, or a new-topic interjection is steered into another topic's
-// task card.
+// Unified + thread_isolation gives every p2p trigger its own topic session:
+// a main-timeline message starts a new topic (so distinct topics run
+// concurrently), while a message inside a topic resumes that topic.
 func TestUnifiedP2PThreadMessageIsIsolated(t *testing.T) {
 	stub := &rootStub{rootOf: func(string) (string, bool) { return "", true }}
 	p := newRootTestPlatform(t, stub, map[string]any{"card_mode": "unified"})
@@ -1085,8 +1084,16 @@ func TestUnifiedP2PThreadMessageIsIsolated(t *testing.T) {
 	main := &larkim.EventMessage{
 		ChatType: stringPtr("p2p"), MessageId: stringPtr("om_main"), ThreadId: stringPtr(""),
 	}
-	if key := p.makeSessionKey(context.Background(), main, "oc_p2p", "ou_a"); key != "feishu:oc_p2p:ou_a" {
-		t.Fatalf("plain p2p key = %q, want the per-user session", key)
+	if key := p.makeSessionKey(context.Background(), main, "oc_p2p", "ou_a"); key != "feishu:oc_p2p:root:om_main" {
+		t.Fatalf("plain p2p key = %q, want a per-message topic session", key)
+	}
+	second := &larkim.EventMessage{
+		ChatType: stringPtr("p2p"), MessageId: stringPtr("om_second"), ThreadId: stringPtr(""),
+	}
+	mk1 := p.makeSessionKey(context.Background(), main, "oc_p2p", "ou_a")
+	mk2 := p.makeSessionKey(context.Background(), second, "oc_p2p", "ou_a")
+	if mk1 == mk2 {
+		t.Fatalf("two main-timeline p2p messages share %q, want separate topic sessions", mk1)
 	}
 
 	first := &larkim.EventMessage{
