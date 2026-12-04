@@ -23,18 +23,19 @@ func init() {
 
 // Agent drives the pi coding agent CLI.
 type Agent struct {
-	cmd          string   // path to pi binary
-	cliExtraArgs []string // extra args from cmd after the binary name
-	configEnv    []string // env vars from [projects.agent.options.env]
-	workDir      string
-	model        string
-	mode         string // "default" | "yolo"
-	thinking     string // reasoning effort: off, minimal, low, medium, high, xhigh
-	rpc          bool   // true = --mode rpc (persistent, extension_ui); false = --mode json (one-shot, default)
-	language     string
-	i18n         *core.I18n
-	sessionEnv   []string
-	mu           sync.Mutex
+	cmd           string   // path to pi binary
+	cliExtraArgs  []string // extra args from cmd after the binary name
+	configEnv     []string // env vars from [projects.agent.options.env]
+	workDir       string
+	attachmentDir string
+	model         string
+	mode          string // "default" | "yolo"
+	thinking      string // reasoning effort: off, minimal, low, medium, high, xhigh
+	rpc           bool   // true = --mode rpc (persistent, extension_ui); false = --mode json (one-shot, default)
+	language      string
+	i18n          *core.I18n
+	sessionEnv    []string
+	mu            sync.Mutex
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -42,6 +43,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if workDir == "" {
 		workDir = "."
 	}
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	model, _ := opts["model"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
@@ -74,16 +77,17 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 
 	return &Agent{
-		cmd:          cmd,
-		cliExtraArgs: extraArgs,
-		configEnv:    core.ParseConfigEnv(opts),
-		workDir:      workDir,
-		model:        model,
-		mode:         mode,
-		thinking:     thinking,
-		rpc:          rpc,
-		language:     language,
-		i18n:         core.NewI18n(core.NormalizeLanguageString(language)),
+		cmd:           cmd,
+		cliExtraArgs:  extraArgs,
+		configEnv:     core.ParseConfigEnv(opts),
+		workDir:       workDir,
+		attachmentDir: attachmentDir,
+		model:         model,
+		mode:          mode,
+		thinking:      thinking,
+		rpc:           rpc,
+		language:      language,
+		i18n:          core.NewI18n(core.NormalizeLanguageString(language)),
 	}, nil
 }
 
@@ -121,6 +125,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.thinking != "" {
 		opts["thinking"] = a.thinking
+	}
+	if a.attachmentDir != "" {
+		opts["attachment_dir"] = a.attachmentDir
 	}
 	return opts
 }
@@ -197,13 +204,21 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	// 优先生效（getenv 返回第一个匹配项）。
 	extraEnv = append(extraEnv, core.InjectedAgentEnv(mode)...)
 	rpc := a.rpc
+	attachmentDir := a.attachmentDir
 	a.mu.Unlock()
 	if rpc {
 		if err := checkRPCVersion(ctx, cmd, workDir, i18n, extraArgs, extraEnv); err != nil {
 			return nil, err
 		}
 	}
-	return newPiSession(ctx, cmd, extraArgs, workDir, model, mode, thinking, rpc, sessionID, extraEnv)
+	s, err := newPiSession(ctx, cmd, extraArgs, workDir, model, mode, thinking, rpc, sessionID, extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	if attachmentDir != "" {
+		s.setAttachmentDir(workDir, attachmentDir)
+	}
+	return s, nil
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {

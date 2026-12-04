@@ -63,3 +63,43 @@ func TestWorkspaceAgentOptions_PropagatesTimeoutAndCommand(t *testing.T) {
 		})
 	}
 }
+
+func TestWorkspaceAgentOptions_PreservesAttachmentDir(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	withoutCustom, err := New(map[string]any{
+		"cmd":      bin,
+		"work_dir": t.TempDir(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := withoutCustom.(*Agent).WorkspaceAgentOptions()["attachment_dir"]; ok {
+		t.Fatal("workspace snapshot must omit attachment_dir when unset")
+	}
+
+	attachDir := t.TempDir()
+	original, err := New(map[string]any{
+		"cmd":            bin,
+		"work_dir":       t.TempDir(),
+		"attachment_dir": attachDir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	opts := original.(*Agent).WorkspaceAgentOptions()
+	if got := opts["attachment_dir"]; got != attachDir {
+		t.Fatalf("WorkspaceAgentOptions()[attachment_dir] = %v, want %q", got, attachDir)
+	}
+	opts["work_dir"] = t.TempDir()
+	rebuilt, err := New(opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := rebuilt.(*Agent).attachmentDir; got != attachDir {
+		t.Fatalf("rebuilt attachmentDir = %q, want %q", got, attachDir)
+	}
+}

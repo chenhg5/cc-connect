@@ -106,14 +106,55 @@ type FileAttachment struct {
 	FileName string // original filename
 }
 
-// SaveFilesToDisk saves file attachments to disk and returns the list of
-// absolute file paths. Agents can reference these paths in their prompts so
-// the CLI can read them with built-in tools.
+func absPathOrRaw(dir, label string) string {
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		// Fall back to the original input. filepath.Join on a relative
+		// path is still better than failing the whole save, and
+		// AppendFileRefs below defensively absolutizes anyway.
+		slog.Warn("SaveFilesToDisk: filepath.Abs failed, using raw path", "kind", label, "path", dir, "error", err)
+		return dir
+	}
+	return absDir
+}
+
+// ResolveAttachmentDir returns the root directory for saved attachments.
+// When attachmentDir is non-empty, it is absolutized and used directly;
+// otherwise it falls back to <absWorkDir>/.cc-connect/attachments.
+func ResolveAttachmentDir(workDir, attachmentDir string) string {
+	if custom := strings.TrimSpace(attachmentDir); custom != "" {
+		return absPathOrRaw(custom, "attachmentDir")
+	}
+	return filepath.Join(absPathOrRaw(workDir, "workDir"), ".cc-connect", "attachments")
+}
+
+// ResolveImageDir returns the directory for staged image attachments.
+// When attachmentDir is non-empty, images live in <absAttachmentDir>/images;
+// otherwise they fall back to <absWorkDir>/.cc-connect/images.
+func ResolveImageDir(workDir, attachmentDir string) string {
+	if custom := strings.TrimSpace(attachmentDir); custom != "" {
+		return filepath.Join(absPathOrRaw(custom, "attachmentDir"), "images")
+	}
+	return filepath.Join(absPathOrRaw(workDir, "workDir"), ".cc-connect", "images")
+}
+
+// SaveFilesToDisk saves file attachments to disk under <workDir>/.cc-connect/attachments
+// and returns the list of absolute file paths.
+func SaveFilesToDisk(workDir, messageID string, files []FileAttachment) []string {
+	if len(files) == 0 {
+		return nil
+	}
+	return SaveFilesToDiskIn(ResolveAttachmentDir(workDir, ""), messageID, files)
+}
+
+// SaveFilesToDiskIn saves file attachments under attachRoot and returns the
+// list of absolute file paths. Agents can reference these paths in their
+// prompts so the CLI can read them with built-in tools.
 //
 // Layout:
 //
-//	messageID == "": <workDir>/.cc-connect/attachments/<sanitized_name>
-//	messageID != "": <workDir>/.cc-connect/attachments/<messageID>/<sanitized_name>
+//	messageID == "": <attachRoot>/<sanitized_name>
+//	messageID != "": <attachRoot>/<messageID>/<sanitized_name>
 //
 // Scoping files to a per-message subdirectory (issue #1552) prevents the
 // silent-overwrite data loss that occurred when two different messages
@@ -125,14 +166,8 @@ type FileAttachment struct {
 // in different directories and both survive. Duplicate names within one message
 // receive a numeric suffix rather than replacing an earlier attachment.
 //
-// workDir may be absolute or relative; the returned paths are always
-// absolute. When workDir is relative, filepath.Abs resolves it against
-// the cc-connect process's current working directory, so callers running
-// from different cwd contexts (especially those where the agent's
-// "workDir" is itself relative to the user's home, like "~/project") still
-// get paths the agent can actually open. An empty workDir falls back to
-// the process cwd, which is a reasonable last-resort default for
-// misconfigured deploys.
+// attachRoot may be absolute or relative; the returned paths are always
+// absolute.
 //
 // The attachment FileName is treated as untrusted user input (it comes
 // from the IM/HTTP upload metadata) and is sanitized to a basename before
@@ -154,25 +189,13 @@ type FileAttachment struct {
 //	overwrite) and the file is skipped. This protects against within-call
 //	collisions but does not protect against concurrent calls racing on the
 //	same name — that case is fixed only when messageID is provided.
-func SaveFilesToDisk(workDir, messageID string, files []FileAttachment) []string {
+func SaveFilesToDiskIn(attachRoot, messageID string, files []FileAttachment) []string {
 	if len(files) == 0 {
 		return nil
 	}
-	// Absolutize workDir so the returned paths are usable no matter where the
-	// process is invoked from. See issue #1459: when workDir is relative
-	// (e.g. ".cc-connect" or "project/sub"), the agent's prompt referenced
-	// ".cc-connect/attachments/<file>" while the file actually landed at
-	// workDir/.cc-connect/attachments/<file> — a path mismatch that lost
-	// every attachment.
-	absWorkDir, err := filepath.Abs(workDir)
-	if err != nil {
-		// Fall back to the original input. filepath.Join on a relative
-		// workDir is still better than failing the whole save, and
-		// AppendFileRefs below defensively absolutizes anyway.
-		absWorkDir = workDir
-		slog.Warn("SaveFilesToDisk: filepath.Abs failed, using raw workDir", "workDir", workDir, "error", err)
-	}
-	attachDir := filepath.Join(absWorkDir, ".cc-connect", "attachments")
+	// Absolutize attachRoot so the returned paths are usable no matter where the
+	// process is invoked from (issue #1459).
+	attachDir := absPathOrRaw(attachRoot, "attachRoot")
 	scoped := false
 	if messageID != "" {
 		safeMid := sanitizeAttachmentFileName(messageID)
