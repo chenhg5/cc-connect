@@ -104,8 +104,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	preConversations := snapshotAgyConversations()
 
 	// Save images and files into the resolved attachment directory
-	attachBase := core.ResolveAttachmentDir(as.workDir, as.attachmentDir)
-	attachDir := attachBase
+	attachDir := core.ResolveAttachmentDir(as.workDir, as.attachmentDir)
 	if (len(images) > 0 || len(files) > 0) && os.MkdirAll(attachDir, 0o755) != nil {
 		attachDir = os.TempDir()
 	}
@@ -135,7 +134,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	// collision-protection guarantees this brings.
 	var filePaths []string
 	if len(files) > 0 {
-		filePaths = core.SaveFilesToDiskIn(attachBase, messageID, files)
+		filePaths = core.SaveFilesToDiskIn(attachDir, messageID, files)
 	}
 
 	chatID := as.CurrentSessionID()
