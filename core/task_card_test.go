@@ -1953,6 +1953,48 @@ func TestTurnCard_SubagentTitleOverride(t *testing.T) {
 	}
 }
 
+func TestTurnCard_BackfillTaskMeta(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+	tc.UpsertTask(EventTaskStarted, TaskInfo{
+		TaskID:       "t1",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+		Description:  "父子Agent卡片测试",
+	})
+
+	repeat := &TaskInfo{TaskID: "t1", Status: "completed"}
+	if !tc.BackfillTaskMeta(repeat) {
+		t.Fatal("BackfillTaskMeta() = false, want true for a known subagent")
+	}
+	if repeat.TaskType != "local_agent" || repeat.SubagentType != "general-purpose" ||
+		repeat.Description != "父子Agent卡片测试" {
+		t.Fatalf("backfilled task = %+v, want the card's subagent metadata", repeat)
+	}
+
+	explicit := &TaskInfo{TaskID: "t1", TaskType: "shell", SubagentType: "explicit-type", Description: "explicit"}
+	if tc.BackfillTaskMeta(explicit) {
+		t.Fatal("BackfillTaskMeta() = true, want false when every field is already set")
+	}
+	if explicit.TaskType != "shell" || explicit.SubagentType != "explicit-type" || explicit.Description != "explicit" {
+		t.Fatalf("backfill overwrote explicit fields: %+v", explicit)
+	}
+
+	unknown := &TaskInfo{TaskID: "t2"}
+	if tc.BackfillTaskMeta(unknown) || unknown.TaskType != "" || unknown.Description != "" {
+		t.Fatalf("backfill modified an unknown task: %+v", unknown)
+	}
+}
+
 func TestUnsolicitedHasSubagent(t *testing.T) {
 	sub := TaskInfo{TaskID: "s1", TaskType: "local_agent", SubagentType: "general-purpose"}
 	shell := TaskInfo{TaskID: "b1", TaskType: "local_bash"}

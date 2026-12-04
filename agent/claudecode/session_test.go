@@ -451,6 +451,22 @@ func TestHandleSystemTaskLifecycle(t *testing.T) {
 	if done.Task.TaskType != "local_agent" || done.Task.SubagentType != "general-purpose" {
 		t.Fatalf("notification metadata = %+v, want backfilled local_agent/general-purpose", done.Task)
 	}
+
+	// The same task may notify again: an interim stop while its own background
+	// work is still running, then the final completion. The cache must survive
+	// the first notification, otherwise the later one is misclassified as a
+	// background shell and loses its subagent result card.
+	cs.handleSystem(map[string]any{
+		"type": "system", "subtype": "task_notification", "task_id": "t1",
+		"status": "completed", "summary": `Agent "CR order-remix TOB-15063" finished`,
+		"output_file": "/tmp/t1.output",
+	})
+	again := nextTaskEvent(t, cs.events, core.EventTaskNotification)
+	if again.Task == nil || again.Task.TaskType != "local_agent" ||
+		again.Task.SubagentType != "general-purpose" ||
+		again.Task.Description != "CR order-remix TOB-15063" {
+		t.Fatalf("second notification metadata = %+v, want backfilled from the retained cache", again.Task)
+	}
 }
 
 func TestSyntheticTurnOriginCarriedToResult(t *testing.T) {

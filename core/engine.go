@@ -3797,6 +3797,7 @@ func (e *Engine) reconcileWaitingTasks(state *interactiveState, current *turnCar
 		} else if task != nil && c.HasTask(task.TaskID) {
 			// Waiting cards only track the tasks they already own; a new
 			// turn's task_started must not pollute them.
+			c.BackfillTaskMeta(task)
 			c.UpsertTask(kind, *task)
 		}
 	}
@@ -4040,6 +4041,10 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				cur := stateTaskCard(state)
 				if event.Task != nil {
 					if cur != nil {
+						// Repeat notifications may arrive without task type
+						// metadata; recover it from this card's subagent entry
+						// before classifying the result.
+						cur.BackfillTaskMeta(event.Task)
 						cur.UpsertTask(event.Type, *event.Task)
 					}
 					if event.Type == EventTaskNotification {
@@ -4684,6 +4689,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case EventTaskStarted, EventTaskUpdated, EventTaskNotification:
 			cur := stateTaskCard(state)
 			if cur != nil && event.Task != nil {
+				cur.BackfillTaskMeta(event.Task)
 				cur.UpsertTask(event.Type, *event.Task)
 			}
 			e.reconcileWaitingTasks(state, cur, event.Type, event.Task, nil)

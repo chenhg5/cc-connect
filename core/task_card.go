@@ -970,6 +970,38 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 	}
 }
 
+// BackfillTaskMeta fills missing task type/description on an incoming task
+// event from this card's known subagent entry. The CLI's task_notification
+// frames carry no task_type/subagent_type, and the same task_id may notify
+// more than once (an interim stop while its own background work is still
+// running, then the final completion), so the adapter-level cache alone is not
+// always enough. Returns true when at least one field was filled.
+func (tc *turnCard) BackfillTaskMeta(t *TaskInfo) bool {
+	if tc == nil || t == nil || t.TaskID == "" {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	a := tc.subagents[t.TaskID]
+	if a == nil {
+		return false
+	}
+	filled := false
+	if t.TaskType == "" && a.taskType != "" {
+		t.TaskType = a.taskType
+		filled = true
+	}
+	if t.SubagentType == "" && a.subagentType != "" {
+		t.SubagentType = a.subagentType
+		filled = true
+	}
+	if t.Description == "" && a.description != "" {
+		t.Description = a.description
+		filled = true
+	}
+	return filled
+}
+
 // SyncTasks applies the background_tasks_changed level signal: the set is
 // authoritative, so consumers never wedge on a missed edge frame.
 func (tc *turnCard) SyncTasks(tasks []TaskInfo) {

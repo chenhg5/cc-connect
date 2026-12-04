@@ -11753,6 +11753,73 @@ func TestUnsolicitedReader_RelaysEventResult(t *testing.T) {
 	}
 }
 
+// TestUnsolicitedReader_RepeatNotificationStillUsesSubagentCard verifies that
+// a second task_notification for a task the main card already knows (the CLI
+// notifies once for an interim stop and again for the final completion) still
+// produces a subagent result card, not a plain message.
+func TestUnsolicitedReader_RepeatNotificationStillUsesSubagentCard(t *testing.T) {
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	defer e.Stop()
+	e.display.CardMode = "unified"
+
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive("test:repeat:u1")
+	agentSession := newControllableSession("unsol-repeat")
+
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+
+	// The main card learned the task type/description from the first turn and
+	// has since closed on the interim notification.
+	tc := newTurnCard(e, p, "ctx", "test:repeat:u1")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+	tc.UpsertTask(EventTaskStarted, TaskInfo{
+		TaskID: "t1", TaskType: "local_agent", SubagentType: "general-purpose",
+		Description: "父子Agent卡片测试",
+	})
+	tc.Finish(taskCardDone, "")
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	iKey := "test:repeat:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+
+	e.startUnsolicitedReader(state, session, sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	// The repeat notification carries no task_type/subagent_type; the engine
+	// must recover them from the card's retained subagent entry.
+	agentSession.events <- Event{Type: EventTaskNotification, Task: &TaskInfo{TaskID: "t1", Status: "completed"}}
+	agentSession.events <- Event{Type: EventResult, Content: "final subagent report", Done: true}
+
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent")
+	})
+	if !strings.Contains(card.Header.Title, "父子Agent卡片测试") {
+		t.Fatalf("subagent card title = %q, want the retained description", card.Header.Title)
+	}
+	if body := allCardText(card); !strings.Contains(body, "final subagent report") {
+		t.Fatalf("card body = %q, want the repeat notification's result", body)
+	}
+	for _, msg := range p.getSent() {
+		if strings.Contains(msg, "final subagent report") {
+			t.Fatalf("repeat notification fell back to a plain message: %q", msg)
+		}
+	}
+}
+
 // TestUnsolicitedReader_StopsOnCancel verifies that stopUnsolicitedReader
 // cleanly stops the reader goroutine and waits for it to exit.
 func TestUnsolicitedReader_StopsOnCancel(t *testing.T) {

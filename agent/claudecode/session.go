@@ -443,8 +443,11 @@ func (cs *claudeSession) handleTaskSystem(raw map[string]any) {
 		// The CLI's notification frame carries no task_type/subagent_type;
 		// backfill them from the start/level cache so the engine can tell an
 		// Agent subagent from a background shell.
+		// Keep the metadata after the notification: the same task_id may notify
+		// again (an interim stop while its own background work is still running,
+		// then the final completion). Dropping it here would make the later
+		// notification look like a background shell and lose its result card.
 		t = cs.enrichTask(t)
-		cs.dropTaskMeta(t.TaskID)
 		cs.emitTaskEvent(core.Event{Type: core.EventTaskNotification, Task: &t})
 	case "task_updated":
 		t := parseTaskInfo(raw)
@@ -518,12 +521,6 @@ func (cs *claudeSession) enrichTask(t core.TaskInfo) core.TaskInfo {
 		t.Description = m.Description
 	}
 	return t
-}
-
-func (cs *claudeSession) dropTaskMeta(taskID string) {
-	cs.taskMu.Lock()
-	delete(cs.taskMeta, taskID)
-	cs.taskMu.Unlock()
 }
 
 // syntheticTurnOrigin returns the host label for a synthetic scheduling turn
