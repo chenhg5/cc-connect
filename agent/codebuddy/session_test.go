@@ -275,7 +275,7 @@ func TestHandleControlRequest_DontAskAutoDenies(t *testing.T) {
 	r, w, _ := os.Pipe()
 	s.stdin = w
 	s.handleLine(`{"type":"control_request","request_id":"rq-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}}`)
-	w.Close()
+	_ = w.Close()
 	buf := make([]byte, 1024)
 	n, _ := r.Read(buf)
 	if !strings.Contains(string(buf[:n]), `"allowed":false`) {

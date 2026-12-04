@@ -213,7 +213,7 @@ func getSessionHistory(configHome, workDir, sessionID string, limit int) ([]core
 	if err != nil {
 		return nil, fmt.Errorf("codebuddy: open session file: %w", err)
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	var entries []core.HistoryEntry
 	sc := newLineScanner(f)
@@ -300,7 +300,7 @@ func tailUsageFromTranscript(path string, windowBytes int64, override int) *core
 	if err != nil {
 		return nil
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	st, err := f.Stat()
 	if err != nil {
@@ -380,7 +380,7 @@ func compactSummaryFromTranscript(path string) (string, int) {
 	if err != nil {
 		return "", 0
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	st, err := f.Stat()
 	if err != nil {

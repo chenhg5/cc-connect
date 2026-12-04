@@ -244,15 +244,6 @@ func newSession(ctx context.Context, opts sessionOpts) (*session, error) {
 	return s, nil
 }
 
-// debugStderr returns whatever the child process has written to stderr so far
-// (test/diagnostic seam; the buffer itself stays private to the read loop).
-func (s *session) debugStderr() string {
-	if s.debugStderrFn == nil {
-		return ""
-	}
-	return s.debugStderrFn()
-}
-
 func (s *session) setPermissionMode(mode string) {
 	s.permissionMode.Store(mode)
 	s.autoApprove.Store(mode == "bypassPermissions")
