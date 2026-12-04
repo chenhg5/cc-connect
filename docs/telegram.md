@@ -223,6 +223,10 @@ as part of the Telegram session key, so each topic has its own independent
 conversation context. This applies to forum topics in groups and private chat
 topics when Telegram includes `message_thread_id`.
 
+### 6.4 Replying to Messages
+
+When Telegram includes the original message, the agent receives its available text, including supported rich content, as `[Reply to NAME]: ...`. A non-empty quote selection supplied by Telegram appears as `[Quote]: ...`. Rich excerpts and quote selections are each limited to 2,000 Unicode code points, including any `[truncated]` marker. A rich excerpt can also be marked `[truncated]` if it reaches a processing limit.
+
 ---
 
 ## Usage Example

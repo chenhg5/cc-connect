@@ -308,9 +308,11 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 		tgbot.WithDefaultHandler(handler),
 		tgbot.WithNotAsyncHandlers(),
 	}
-	if httpClient != nil {
-		opts = append(opts, tgbot.WithHTTPClient(60*time.Second, httpClient))
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: time.Minute}
 	}
+	opts = append(opts, tgbot.WithHTTPClient(time.Minute, telegramReplyPollClient{client: httpClient}),
+		tgbot.WithErrorsHandler(func(err error) { logTelegramBotError(err, token) }))
 	b, err := tgbot.New(token, opts...)
 	if err != nil {
 		return nil, nil, nil, err
