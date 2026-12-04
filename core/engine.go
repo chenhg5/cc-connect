@@ -457,6 +457,13 @@ type Engine struct {
 	autoCompressAllowHeuristic bool
 	resetOnIdle                time.Duration
 
+	// modelScopeSession reports whether /model switch pins the model to the
+	// current session only (model_scope = "session"). When false (the
+	// default, ModelScopeGlobal) it switches the shared agent model for the
+	// current and future sessions. Atomic because config reload writes it
+	// while message goroutines read it.
+	modelScopeSession atomic.Bool
+
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
 	//   line 2 — workspace directory                       (gated by showWorkdirIndicator)
@@ -602,6 +609,11 @@ type interactiveState struct {
 	pendingProviderAdd       *pendingProviderAddState
 	lastAutoCompressAt       time.Time
 	lastAutoCompressTokens   int
+
+	// sessionModel is the per-session model override the live agent session
+	// was started with (model_scope = "session"); empty means the agent
+	// default. Used to recycle the process when the session's model changes.
+	sessionModel string
 
 	// Unsolicited event reader: a background goroutine that consumes agent
 	// events between user-initiated turns (e.g. background task completions).
@@ -1023,6 +1035,27 @@ func (e *Engine) SetAutoCompressConfigWithSource(enabled bool, maxTokens int, mi
 // when the auto-compress decision relies on a text-length estimate.
 func (e *Engine) SetAutoCompressOverheadTokens(tokens int) {
 	e.autoCompressOverheadTokens = max(0, tokens)
+}
+
+// Model scopes accepted by SetModelScope (project option model_scope).
+const (
+	// ModelScopeGlobal makes /model switch change the agent's model, so the
+	// current session and every future session use it. This is the default.
+	ModelScopeGlobal = "global"
+	// ModelScopeSession makes /model switch pin the model to the current
+	// session only. Other sessions keep their model and new sessions start
+	// with the agent's configured default model.
+	ModelScopeSession = "session"
+)
+
+// SetModelScope configures whether /model switch applies globally (default)
+// or only to the current session. Unknown values fall back to global.
+func (e *Engine) SetModelScope(scope string) {
+	e.modelScopeSession.Store(strings.EqualFold(strings.TrimSpace(scope), ModelScopeSession))
+}
+
+func (e *Engine) sessionModelScope() bool {
+	return e.modelScopeSession.Load()
 }
 
 // SetResetOnIdle configures automatic session rotation after prolonged inactivity.
@@ -4712,6 +4745,11 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
 		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
+		if !needRecycle && e.sessionModelScope() && state.sessionModel != strings.TrimSpace(session.GetModel()) {
+			// model_scope = "session": the live process was started with a
+			// different per-session model than this session wants.
+			needRecycle = true
+		}
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
@@ -4824,9 +4862,16 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
+	// model_scope = "session": resume with the session's pinned model (if
+	// any) without touching the agent default shared by other sessions.
+	sessionModel := ""
+	if e.sessionModelScope() {
+		sessionModel = strings.TrimSpace(session.GetModel())
+	}
+
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+	agentSession, err := startAgentSessionWithModel(e.ctx, agent, startSessionID, sessionModel)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -4839,7 +4884,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
 			startAt = time.Now()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = startAgentSessionWithModel(e.ctx, agent, "", sessionModel)
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -4898,6 +4943,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		replyCtx:         replyCtx,
 		agent:            agent,
 		eventsNeedResync: true,
+		sessionModel:     sessionModel,
 	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
@@ -4916,6 +4962,18 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	})
 
 	return state
+}
+
+// startAgentSessionWithModel starts or resumes an agent session. A non-empty
+// model is passed to agents implementing SessionModelStarter as a per-session
+// override; otherwise the agent's own default model is used.
+func startAgentSessionWithModel(ctx context.Context, agent Agent, sessionID, model string) (AgentSession, error) {
+	if model != "" {
+		if starter, ok := agent.(SessionModelStarter); ok {
+			return starter.StartSessionWithModel(ctx, sessionID, model)
+		}
+	}
+	return agent.StartSession(ctx, sessionID)
 }
 
 // cleanupInteractiveState removes the interactive state for the given session key
@@ -11241,11 +11299,15 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			models := switcher.AvailableModels(fetchCtx)
 
 			var sb strings.Builder
-			current := switcher.GetModel()
+			current := e.effectiveSessionModel(switcher, sessions, msg.SessionKey)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
 				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+				sb.WriteString("\n")
+			}
+			if e.sessionModelScope() {
+				sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, switcher.GetModel()))
 				sb.WriteString("\n")
 			}
 			sb.WriteString("\n")
@@ -11308,6 +11370,11 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		target = resolveModelSwitchTarget(target, models)
 	}
 
+	if e.sessionModelScope() {
+		e.switchCurrentSessionModel(p, msg, agent, sessions, interactiveKey, target)
+		return
+	}
+
 	target, err = e.switchModelOnAgent(agent, target, agent == e.agent)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
@@ -11329,6 +11396,58 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
+}
+
+// switchCurrentSessionModel implements /model switch under
+// model_scope = "session": the model is pinned to the active session only and
+// the agent default (used by other and new sessions) is left untouched. The
+// agent session ID is kept, so the next turn resumes the same conversation
+// with the new model.
+func (e *Engine) switchCurrentSessionModel(p Platform, msg *Message, agent Agent, sessions *SessionManager, interactiveKey, target string) {
+	if err := e.pinSessionModel(agent, sessions, msg.SessionKey, target); err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
+		return
+	}
+	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
+	if !deferred {
+		e.cleanupInteractiveState(interactiveKey)
+	}
+	if deferred {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelSessionChangeQueued, target))
+		return
+	}
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelSessionChanged, target))
+}
+
+// pinSessionModel stores target as the model of the active session for
+// sessionKey (model_scope = "session"). The caller must restart the live
+// agent session so the change takes effect.
+func (e *Engine) pinSessionModel(agent Agent, sessions *SessionManager, sessionKey, target string) error {
+	if _, ok := agent.(SessionModelStarter); !ok {
+		return errors.New(e.i18n.T(MsgModelSessionScopeUnsupported))
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return errors.New(e.i18n.T(MsgModelUsage))
+	}
+	session := sessions.GetOrCreateActive(sessionKey)
+	session.SetModel(target)
+	sessions.Save()
+	return nil
+}
+
+// effectiveSessionModel returns the model the active session for sessionKey
+// uses: under model_scope = "session" its pinned model if any, otherwise the
+// agent's current model (always the case under the default global scope).
+func (e *Engine) effectiveSessionModel(switcher ModelSwitcher, sessions *SessionManager, sessionKey string) string {
+	if e.sessionModelScope() && sessions != nil {
+		if session := sessions.FindByID(sessions.ActiveSessionID(sessionKey)); session != nil {
+			if model := strings.TrimSpace(session.GetModel()); model != "" {
+				return model
+			}
+		}
+	}
+	return switcher.GetModel()
 }
 
 // deferRestartIfTurnInFlight reports whether a turn is running on the live
@@ -13925,6 +14044,17 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		cancel()
 	}
 
+	if e.sessionModelScope() {
+		err := e.pinSessionModel(agent, sessions, sessionKey, target)
+		if err == nil {
+			interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+			if !e.deferRestartIfTurnInFlight(interactiveKey) {
+				e.cleanupInteractiveState(interactiveKey)
+			}
+		}
+		return e.renderModelSwitchResultCard(target, err)
+	}
+
 	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
 	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
 	if err == nil {
@@ -14000,7 +14130,12 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			target = resolveModelSwitchTarget(target, models)
 		}
 		cancel()
-		e.cleanupInteractiveState(interactiveKey)
+		if _, ok := agent.(SessionModelStarter); ok || !e.sessionModelScope() {
+			// Under model_scope = "session" an agent without per-session
+			// model support only gets an "unsupported" reply, so keep its
+			// live process.
+			e.cleanupInteractiveState(interactiveKey)
+		}
 		e.interactiveMu.Lock()
 		state := e.interactiveStates[interactiveKey]
 		if state == nil {
@@ -14544,11 +14679,17 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 }
 
 func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string) {
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
-	if err == nil {
-		interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
-		sessions.Save()
+	resolved := target
+	var err error
+	if e.sessionModelScope() {
+		err = e.pinSessionModel(agent, sessions, sessionKey, target)
+	} else {
+		resolved, err = e.switchModelOnAgent(agent, target, agent == e.agent)
+		if err == nil {
+			interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+			e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
+			sessions.Save()
+		}
 	}
 
 	resultCard := e.renderModelSwitchResultCard(resolved, err)
@@ -14775,8 +14916,9 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	}
 
 	agent := e.agent
+	sessions := e.sessions
 	if sessionKey != "" {
-		agent, _ = e.sessionContextForKey(sessionKey)
+		agent, sessions = e.sessionContextForKey(sessionKey)
 	}
 
 	switcher, ok := agent.(ModelSwitcher)
@@ -14787,13 +14929,17 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
-	current := switcher.GetModel()
+	current := e.effectiveSessionModel(switcher, sessions, sessionKey)
 
 	var sb strings.Builder
 	if current == "" {
 		sb.WriteString(e.i18n.T(MsgModelDefault))
 	} else {
 		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+	}
+	if e.sessionModelScope() {
+		sb.WriteString("\n")
+		sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, switcher.GetModel()))
 	}
 
 	var opts []CardSelectOption
