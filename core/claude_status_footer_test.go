@@ -3,10 +3,12 @@ package core
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // newClaudeFooterEngine returns an Engine with all three footer-related flags
@@ -42,7 +44,7 @@ func TestBuildClaudeStatusLineFooter_NilUsage(t *testing.T) {
 		workDir: "/tmp/ws",
 	}
 	e := newClaudeFooterEngine()
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("expected empty footer for nil usage, got %q", got)
 	}
 }
@@ -61,7 +63,7 @@ func TestBuildClaudeStatusLineFooter_NoCacheTokens(t *testing.T) {
 		},
 	}
 	e := newClaudeFooterEngine()
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("expected empty footer when cache tokens absent, got %q", got)
 	}
 }
@@ -80,7 +82,7 @@ func TestBuildClaudeStatusLineFooter_FullRender(t *testing.T) {
 		},
 	}
 	e := newClaudeFooterEngine()
-	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws")
+	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", "")
 	// 41772 / 1_000_000 = 4.17% → rounds to 4%.
 	// Output is two lines:
 	//   line 1: <model id> · out N · in N cw N cr N · ctx N%
@@ -127,7 +129,7 @@ func TestBuildClaudeStatusLineFooter_FooterDisabled(t *testing.T) {
 	}
 	e := newClaudeFooterEngine()
 	e.SetReplyFooterEnabled(false)
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("reply_footer=false must suppress footer, got %q", got)
 	}
 }
@@ -149,7 +151,7 @@ func TestBuildClaudeStatusLineFooter_HideContextLine(t *testing.T) {
 	}
 	e := newClaudeFooterEngine()
 	e.SetShowContextIndicator(false)
-	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws")
+	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", "")
 	if strings.Contains(got, "\n") {
 		t.Errorf("line 1 should be hidden — got multi-line footer: %q", got)
 	}
@@ -178,7 +180,7 @@ func TestBuildClaudeStatusLineFooter_HideWorkdirLine(t *testing.T) {
 	}
 	e := newClaudeFooterEngine()
 	e.SetShowWorkdirIndicator(false)
-	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws")
+	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", "")
 	if strings.Contains(got, "\n") {
 		t.Errorf("line 2 should be hidden — got multi-line footer: %q", got)
 	}
@@ -208,7 +210,7 @@ func TestBuildClaudeStatusLineFooter_HideBothLines(t *testing.T) {
 	e := newClaudeFooterEngine()
 	e.SetShowContextIndicator(false)
 	e.SetShowWorkdirIndicator(false)
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("both lines hidden should yield empty footer, got %q", got)
 	}
 }
@@ -244,7 +246,7 @@ func TestBuildReplyFooter_LegacyAllSegments(t *testing.T) {
 	e := newLegacyFooterEngine()
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
-	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left")
+	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left")
 	wantSubs := []string{"gpt-5.4", "xhigh", "100% left", "ws"}
 	for _, sub := range wantSubs {
 		if !strings.Contains(got, sub) {
@@ -262,7 +264,7 @@ func TestBuildReplyFooter_NoUsageShowsUnknownContext(t *testing.T) {
 	e.ctx = context.Background()
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "claude-test", workDir: "/tmp/ws"}
-	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "")
+	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "")
 	for _, segment := range []string{"claude-test", "ctx: ?", "ws"} {
 		if !strings.Contains(got, segment) {
 			t.Errorf("footer with missing usage = %q, missing %q", got, segment)
@@ -274,7 +276,7 @@ func TestComposeRichStatusFooter_NoUsageShowsUnknownContext(t *testing.T) {
 	e := newClaudeFooterEngine()
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "claude-test", workDir: "/tmp/ws"}
-	got := e.composeRichStatusFooter(false, time.Now(), agent, nil, "/tmp/ws")
+	got := e.composeRichStatusFooter(false, time.Now(), agent, nil, "/tmp/ws", "")
 	for _, segment := range []string{"claude-test", "ctx: ?", "ws"} {
 		if !strings.Contains(got, segment) {
 			t.Errorf("rich footer with missing usage = %q, missing %q", got, segment)
@@ -304,7 +306,7 @@ func TestBuildReplyFooter_LegacyHidesContextSegments(t *testing.T) {
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
 	// With model/effort/contextLeft all suppressed, only cwd would remain —
 	// and a workdir-only footer is suppressed entirely (regression #701).
-	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left"); got != "" {
+	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left"); got != "" {
 		t.Errorf("legacy footer with show_context_indicator=false = %q, want empty (workdir-only suppressed)", got)
 	}
 }
@@ -314,7 +316,7 @@ func TestBuildReplyFooter_LegacyHidesWorkdirSegment(t *testing.T) {
 	e.SetShowWorkdirIndicator(false)
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
-	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left")
+	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left")
 	if got == "" {
 		t.Fatalf("legacy footer should still render line-1 segments")
 	}
@@ -333,7 +335,7 @@ func TestBuildReplyFooter_LegacyMasterToggleOff(t *testing.T) {
 	e.SetReplyFooterEnabled(false)
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
-	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left"); got != "" {
+	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left"); got != "" {
 		t.Errorf("reply_footer=false must short-circuit, got %q", got)
 	}
 }
@@ -480,5 +482,150 @@ func TestAppendReplyFooter_UsesUpstreamWrappedFooterShape(t *testing.T) {
 	// Empty footer is a no-op.
 	if got := appendReplyFooter("body", ""); got != "body" {
 		t.Errorf("empty footer should be no-op, got %q", got)
+	}
+}
+
+// TDD: replyFooterGitBranch reads .git/HEAD directly (no subprocess), supports
+// normal repos, linked worktrees, detached HEAD and long branch truncation.
+func TestReplyFooterGitBranch_NormalRepo(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/main\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj", read); got != "(main)" {
+		t.Fatalf("got %q, want (main)", got)
+	}
+}
+
+func TestReplyFooterGitBranch_LinkedWorktree(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		switch path {
+		case "/proj/.git":
+			return []byte("gitdir: /real/.git/worktrees/wt\n"), nil
+		case "/real/.git/worktrees/wt/HEAD":
+			return []byte("ref: refs/heads/feature/foo\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj", read); got != "(feature/foo)" {
+		t.Fatalf("got %q, want (feature/foo)", got)
+	}
+}
+
+func TestReplyFooterGitBranch_DetachedHEADShowsShortSHA(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("abc1234def567890abcdef1234567890abcdef12\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj", read); got != "(@abc1234)" {
+		t.Fatalf("got %q, want (@abc1234)", got)
+	}
+}
+
+func TestReplyFooterGitBranch_NonGitReturnsEmpty(t *testing.T) {
+	read := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	if got := replyFooterGitBranch("/not-a-repo", read); got != "" {
+		t.Fatalf("got %q, want empty", got)
+	}
+}
+
+func TestReplyFooterGitBranch_TruncatesLongMultibyteBranch(t *testing.T) {
+	long := "feature/" + strings.Repeat("客户工单", 12) // multibyte, >30 runes
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/" + long + "\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	got := replyFooterGitBranch("/proj", read)
+	if !strings.HasSuffix(got, "…)") {
+		t.Fatalf("long branch not truncated with ellipsis: %q", got)
+	}
+	if utf8.RuneCountInString(got) > 30+2+2 { // "(" + 30 runes + "…" + ")"
+		t.Fatalf("truncated branch too long: %d runes %q", utf8.RuneCountInString(got), got)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("invalid utf8 after truncation: %q", got)
+	}
+}
+
+// TDD: a pre-resolved branch label is appended to the workdir line in all
+// three footer builders (legacy, claude-status, rich-card), and omitted when
+// empty — the caller resolves it exactly once per turn.
+func TestFooterWorkDirIncludesBranchLabel(t *testing.T) {
+	label := "(main-82030615-local)"
+	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
+
+	e := newLegacyFooterEngine()
+	e.i18n = NewI18n(LangEnglish)
+	legacy := e.buildReplyFooter(agent, nil, "/tmp/ws", label, "100% left")
+	if !strings.Contains(legacy, label) {
+		t.Fatalf("legacy footer missing branch label: %q", legacy)
+	}
+
+	session := &controllableAgentSession{
+		model:        "claude-opus-4-7[1m]",
+		workDir:      "/tmp/ws",
+		contextUsage: &ContextUsage{InputTokens: 1000, OutputTokens: 200, CachedInputTokens: 500, CacheCreationInputTokens: 100, ContextWindow: 1_000_000, UsedTokens: 1600},
+	}
+	ce := newClaudeFooterEngine()
+	ce.i18n = NewI18n(LangEnglish)
+	claude := ce.buildClaudeStatusLineFooter(agent, session, "/tmp/ws", label)
+	if !strings.Contains(claude, label) {
+		t.Fatalf("claude footer missing branch label: %q", claude)
+	}
+
+	re := newClaudeFooterEngine()
+	re.i18n = NewI18n(LangEnglish)
+	rich := re.composeRichStatusFooter(false, time.Now(), agent, session, "/tmp/ws", label)
+	if !strings.Contains(rich, label) {
+		t.Fatalf("rich footer missing branch label: %q", rich)
+	}
+
+	// Empty label leaves the workdir unchanged.
+	plain := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left")
+	if strings.Contains(plain, "(") {
+		t.Fatalf("empty branch label leaked parentheses: %q", plain)
+	}
+}
+
+// TDD (#1053 owner review): rich finalization builds the footer more than
+// once, but git must be consulted only ONCE per turn. Our design resolves the
+// label in processInteractiveEvents into a string passed to every footer
+// builder — so the builders themselves never read git. Assert here that the
+// legacy/claude/rich builders, given a pre-resolved label, do not touch the
+// injected file reader at all.
+func TestFooterBuildersDoNotReReadGit(t *testing.T) {
+	orig := gitBranchReadFile
+	defer func() { gitBranchReadFile = orig }()
+	calls := 0
+	gitBranchReadFile = func(string) ([]byte, error) {
+		calls++
+		return nil, os.ErrNotExist
+	}
+
+	label := replyFooterGitBranch("/tmp/ws", gitBranchReadFile)
+	// Resolution may try .git/HEAD then .git (worktree fallback) = 2 reads.
+	resolveCalls := calls
+	if resolveCalls == 0 || resolveCalls > 2 {
+		t.Fatalf("unexpected git read calls during resolve: %d", resolveCalls)
+	}
+	agent := &stubFooterAgent{model: "gpt-5.4", workDir: "/tmp/ws"}
+	session := &controllableAgentSession{
+		model:        "claude-opus-4-7[1m]",
+		workDir:      "/tmp/ws",
+		contextUsage: &ContextUsage{InputTokens: 1000, OutputTokens: 200, CachedInputTokens: 500, CacheCreationInputTokens: 100, ContextWindow: 1_000_000, UsedTokens: 1600},
+	}
+	e := newClaudeFooterEngine()
+	e.i18n = NewI18n(LangEnglish)
+	e.buildReplyFooter(agent, session, "/tmp/ws", label, "100% left")
+	e.buildClaudeStatusLineFooter(agent, session, "/tmp/ws", label)
+	e.composeRichStatusFooter(false, time.Now(), agent, session, "/tmp/ws", label)
+	if calls != resolveCalls {
+		t.Fatalf("footer builders re-read git: calls = %d, want %d", calls, resolveCalls)
 	}
 }
