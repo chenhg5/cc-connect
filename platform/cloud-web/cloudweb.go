@@ -366,6 +366,7 @@ func (p *Platform) handleMessage(raw []byte) {
 		UserID:     m.UserID,
 		UserName:   firstNonEmpty(m.UserName, m.UserID),
 		Content:    m.Content,
+		QueueOnly:  m.QueueOnly,
 		Images:     decodeImages(m.Images),
 		Files:      decodeFiles(m.Files),
 		Audio:      decodeAudio(m.Audio),

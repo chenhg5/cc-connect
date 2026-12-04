@@ -3425,7 +3425,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		// into the running turn when the agent can take mid-turn input, the
 		// same way /ps does, so the user does not wait for the whole turn
 		// before it is seen.
-		if e.getBusyAction() == BusyActionInject && e.injectMessageIntoBusyTurn(p, msg, interactiveKey, session, sessions) {
+		if e.getBusyAction() == BusyActionInject && !msg.QueueOnly && e.injectMessageIntoBusyTurn(p, msg, interactiveKey, session, sessions) {
 			return
 		}
 		// Otherwise try to queue the message for the running turn
