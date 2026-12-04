@@ -3841,6 +3841,24 @@ func unsolicitedHasSubagent(completed []TaskInfo, last TaskInfo) bool {
 	return len(completed) == 0 && isSubagentTask(last)
 }
 
+// upsertTaskInfo keeps one entry per task id, holding the latest frame. The
+// CLI can send the same task_notification more than once (an interim stop
+// followed by the final completion); without this de-duplication those repeats
+// look like several coalesced completions and the subagent description is
+// dropped from the result-card title.
+func upsertTaskInfo(list []TaskInfo, task TaskInfo) []TaskInfo {
+	if task.TaskID == "" {
+		return append(list, task)
+	}
+	for i := range list {
+		if list[i].TaskID == task.TaskID {
+			list[i] = task
+			return list
+		}
+	}
+	return append(list, task)
+}
+
 // unsolicitedScene names the subagent behind a background result. When one
 // completion triggered this turn, its description becomes the scene
 // ("subAgent · CR order-remix TOB-15063"); coalesced completions fall back to
@@ -4051,12 +4069,22 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// that still knows this task, and it backfills the same TaskInfo
 				// pointer. Classification below must see the enriched copy.
 				if event.Task != nil && event.Type == EventTaskNotification {
-					completedSinceOutput = append(completedSinceOutput, *event.Task)
+					// The CLI may notify twice for one task (interim stop,
+					// then the final completion). Keep one entry per task so a
+					// repeated notification does not look like a coalesced
+					// multi-agent completion and erase the subagent title.
+					completedSinceOutput = upsertTaskInfo(completedSinceOutput, *event.Task)
 					lastCompletedTask = *event.Task
+				}
+				status, description, background := "", "", false
+				if event.Task != nil {
+					status, description = event.Task.Status, event.Task.Description
+					background = event.Task.IsBackgrounded == nil || *event.Task.IsBackgrounded
 				}
 				slog.Debug("unsolicited task event",
 					"session", sessionKey, "type", event.Type,
-					"task_id", taskIDOf(event.Task))
+					"task_id", taskIDOf(event.Task), "status", status,
+					"description", description, "background", background)
 
 			case EventTasksChanged:
 				cur := stateTaskCard(state)

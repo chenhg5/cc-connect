@@ -81,7 +81,7 @@ type taskCardStatusVisual struct {
 	panelColor string
 }
 
-func taskCardStatusVisualFor(status taskCardStatus) taskCardStatusVisual {
+func taskCardStatusVisualFor(status taskCardStatus, processingResults bool) taskCardStatusVisual {
 	switch status {
 	case taskCardDone:
 		return taskCardStatusVisual{
@@ -96,6 +96,16 @@ func taskCardStatusVisualFor(status taskCardStatus) taskCardStatusVisual {
 			panelKey: MsgTaskCardProcessStatusFailed, panelColor: "red",
 		}
 	case taskCardWaiting:
+		// Two distinct phases hide behind taskCardWaiting: waiting for child
+		// agents (they are still running) and processing their results (all
+		// children finished, the main agent is writing the answer). The panel
+		// must follow the same phase as the header instead of always claiming
+		// the children are still running.
+		if processingResults {
+			return taskCardStatusVisual{
+				panelKey: MsgTaskCardProcessStatusProcessing, panelColor: "blue",
+			}
+		}
 		return taskCardStatusVisual{
 			panelKey: MsgTaskCardProcessStatusWaiting, panelColor: "orange",
 		}
@@ -114,9 +124,13 @@ type subagentEntry struct {
 	subagentType string
 	taskType     string
 	status       string
-	background   bool // registered in the background (may outlive the turn)
-	started      time.Time
-	finished     time.Time
+	// pendingFinalStatus records a terminal status reported by a notification
+	// while the background_tasks_changed level still lists the task. The level
+	// is authoritative: the task is only finished once it leaves the level.
+	pendingFinalStatus string
+	background         bool // registered in the background (may outlive the turn)
+	started            time.Time
+	finished           time.Time
 }
 
 // turnCard keeps one live progress card for the duration of a turn (or a
@@ -875,6 +889,18 @@ func normalizeTaskStatus(s string) string {
 	}
 }
 
+// isTerminalTaskStatus reports whether a task status means the subagent has
+// ended. Used to decide whether a notification may be remembered as the
+// pending final status while the level signal still lists the task.
+func isTerminalTaskStatus(status string) bool {
+	switch status {
+	case "completed", "failed", "stopped", "killed":
+		return true
+	default:
+		return false
+	}
+}
+
 func (tc *turnCard) ensureSubagentLocked(taskID string) *subagentEntry {
 	if tc.subagents == nil {
 		tc.subagents = map[string]*subagentEntry{}
@@ -926,21 +952,40 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 			tc.runningAgents[t.TaskID] = true
 		}
 	case EventTaskNotification:
-		a.status = normalizeTaskStatus(t.Status)
-		a.finished = time.Now()
-		delete(tc.runningAgents, t.TaskID)
+		st := normalizeTaskStatus(t.Status)
+		if a.background && tc.levelSeen && tc.runningAgents[t.TaskID] {
+			// The background_tasks_changed level is authoritative and a
+			// finishing task leaves it only after its final notification.
+			// Notifications may repeat (interim stop, then final completion),
+			// so they must not end the task or clear the running set early.
+			// Keep the reported terminal status for the level-drop moment.
+			if isTerminalTaskStatus(st) {
+				a.pendingFinalStatus = st
+			}
+		} else {
+			a.status = st
+			a.finished = time.Now()
+			delete(tc.runningAgents, t.TaskID)
+		}
 	case EventTaskUpdated:
 		if t.Status != "" {
 			st := normalizeTaskStatus(t.Status)
 			switch st {
 			case "completed", "failed", "stopped", "killed":
-				a.status = st
-				a.finished = time.Now()
-				delete(tc.runningAgents, t.TaskID)
+				if a.background && tc.levelSeen && tc.runningAgents[t.TaskID] {
+					// Same authority rule as task_notification: the level
+					// snapshot, not a status edge, decides when the task ends.
+					a.pendingFinalStatus = st
+				} else {
+					a.status = st
+					a.finished = time.Now()
+					delete(tc.runningAgents, t.TaskID)
+				}
 			case "running", "pending", "paused":
 				// pending/paused are not terminal; keep the task in the
 				// running set so the parent does not close early.
 				a.status = "running"
+				a.pendingFinalStatus = ""
 				if a.background {
 					if tc.runningAgents == nil {
 						tc.runningAgents = map[string]bool{}
@@ -1035,10 +1080,13 @@ func (tc *turnCard) SyncTasks(tasks []TaskInfo) {
 		a.background = true // the level signal only lists background tasks
 		if isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
 			running[t.TaskID] = true
-			// The level and the notification bookends have undefined order;
-			// never downgrade a terminal status back to running.
+			// The level snapshot is authoritative for liveness. "completed" is
+			// ambiguous: the CLI may send it as an interim notification before
+			// the final result, so a task still present in the level stays
+			// running. Hard terminal states (failed/stopped/killed) are never
+			// downgraded.
 			switch a.status {
-			case "", "running", "pending", "paused":
+			case "", "running", "pending", "paused", "completed":
 				a.status = "running"
 			}
 		}
@@ -1053,7 +1101,12 @@ func (tc *turnCard) SyncTasks(tasks []TaskInfo) {
 			continue
 		}
 		if a.status == "" || a.status == "running" {
-			a.status = "completed"
+			if isTerminalTaskStatus(a.pendingFinalStatus) {
+				a.status = a.pendingFinalStatus
+			} else {
+				a.status = "completed"
+			}
+			a.pendingFinalStatus = ""
 			if a.finished.IsZero() {
 				a.finished = time.Now()
 			}
@@ -2179,6 +2232,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 	case taskCardWaiting:
 		if tc.processingResults {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardProcessingResults, formatCardElapsed(elapsed))
+			// The main agent is working again, not waiting: use the running
+			// colour so the card does not look stuck after the children end.
+			header.Color = "blue"
 		} else {
 			total := tc.totalSubagentsLocked()
 			done := total - tc.runningSubagentsLocked()
@@ -2186,8 +2242,8 @@ func (tc *turnCard) buildCardLocked() *Card {
 				done = 0
 			}
 			header.Title = tc.e.i18n.Tf(MsgTaskCardWaiting, done, total, formatCardElapsed(elapsed))
+			header.Color = "orange"
 		}
-		header.Color = "orange"
 	case taskCardStopped:
 		header.Title = tc.e.i18n.Tf(MsgTaskCardStopped, formatCardElapsed(elapsed))
 		header.Color = "grey"
@@ -2215,7 +2271,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardRunning, formatCardElapsed(elapsed))
 		}
 	}
-	visual := taskCardStatusVisualFor(tc.status)
+	visual := taskCardStatusVisualFor(tc.status, tc.processingResults)
 
 	step := tc.step
 	stepKey := MsgTaskCardStep

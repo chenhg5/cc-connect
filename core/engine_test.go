@@ -11753,6 +11753,77 @@ func TestUnsolicitedReader_RelaysEventResult(t *testing.T) {
 	}
 }
 
+func TestUpsertTaskInfoKeepsSubagentDescriptionOnRepeatNotification(t *testing.T) {
+	completed := upsertTaskInfo(nil, TaskInfo{
+		TaskID: "t1", Description: "CR 报价 open-price 分支", Status: "completed",
+	})
+	completed = upsertTaskInfo(completed, TaskInfo{
+		TaskID: "t1", Description: "CR 报价 open-price 分支", Status: "completed",
+	})
+	if len(completed) != 1 {
+		t.Fatalf("completed = %d entries, want 1 after de-duplicating the repeat notification", len(completed))
+	}
+	if scene := unsolicitedScene(completed, completed[0]); !strings.Contains(scene, "CR 报价 open-price 分支") {
+		t.Fatalf("scene = %q, want the subagent description", scene)
+	}
+}
+
+// TestUnsolicitedReader_TwoNotificationsBeforeResultKeepSubagentTitle covers
+// the real-world ordering that lost the first two subagent titles: the CLI
+// sends the same task_notification twice (interim + final) before the parent
+// turn produces its result. Both frames must collapse into one completion so
+// the description survives on the result card.
+func TestUnsolicitedReader_TwoNotificationsBeforeResultKeepSubagentTitle(t *testing.T) {
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	defer e.Stop()
+	e.display.CardMode = "unified"
+
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive("test:repeat2:u1")
+	agentSession := newControllableSession("unsol-repeat2")
+
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	tc := newTurnCard(e, p, "ctx", "test:repeat2:u1")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+	tc.UpsertTask(EventTaskStarted, TaskInfo{
+		TaskID: "t1", TaskType: "local_agent", SubagentType: "general-purpose",
+		Description: "CR 营销 salespromotion 分支",
+	})
+	tc.Finish(taskCardDone, "")
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	iKey := "test:repeat2:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+
+	e.startUnsolicitedReader(state, session, sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	agentSession.events <- Event{Type: EventTaskNotification, Task: &TaskInfo{TaskID: "t1", Status: "completed"}}
+	agentSession.events <- Event{Type: EventTaskNotification, Task: &TaskInfo{TaskID: "t1", Status: "completed"}}
+	agentSession.events <- Event{Type: EventResult, Content: "final subagent report", Done: true}
+
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent")
+	})
+	if !strings.Contains(card.Header.Title, "CR 营销 salespromotion 分支") {
+		t.Fatalf("subagent card title = %q, want the subagent description after duplicate notifications", card.Header.Title)
+	}
+}
+
 // TestUnsolicitedReader_RepeatNotificationStillUsesSubagentCard verifies that
 // a second task_notification for a task the main card already knows (the CLI
 // notifies once for an interim stop and again for the final completion) still

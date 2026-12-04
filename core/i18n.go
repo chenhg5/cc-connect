@@ -643,25 +643,26 @@ const (
 // Unified task-card visual state strings. Kept in a separate block so adding
 // longer keys does not re-align the main message-key block.
 const (
-	MsgTaskCardProcessStatusRunning MsgKey = "task_card_process_status_running"
-	MsgTaskCardProcessStatusDone    MsgKey = "task_card_process_status_done"
-	MsgTaskCardProcessStatusStopped MsgKey = "task_card_process_status_stopped"
-	MsgTaskCardProcessStatusFailed  MsgKey = "task_card_process_status_failed"
-	MsgTaskCardProcessStatusWaiting MsgKey = "task_card_process_status_waiting"
-	MsgTaskCardLatestProgress       MsgKey = "task_card_latest_progress"
-	MsgTaskCardDoneReceipt          MsgKey = "task_card_done_receipt"
-	MsgTaskCardFailedDetail         MsgKey = "task_card_failed_detail"
-	MsgTaskCardWaiting              MsgKey = "task_card_waiting"
-	MsgTaskCardParentRunning        MsgKey = "task_card_parent_running"
-	MsgTaskCardParentRunningSolo    MsgKey = "task_card_parent_running_solo"
-	MsgTaskCardProcessingResults    MsgKey = "task_card_processing_results"
-	MsgTaskCardAllDone              MsgKey = "task_card_all_done"
-	MsgTaskCardAllDoneFailed        MsgKey = "task_card_all_done_failed"
-	MsgTaskCardSubagents            MsgKey = "task_card_subagents"
-	MsgTaskCardSubagentDone         MsgKey = "task_card_subagent_done"
-	MsgTaskCardSubagentFailed       MsgKey = "task_card_subagent_failed"
-	MsgTaskCardSubagentStopped      MsgKey = "task_card_subagent_stopped"
-	MsgTaskCardLoopDone             MsgKey = "task_card_loop_done"
+	MsgTaskCardProcessStatusRunning    MsgKey = "task_card_process_status_running"
+	MsgTaskCardProcessStatusDone       MsgKey = "task_card_process_status_done"
+	MsgTaskCardProcessStatusStopped    MsgKey = "task_card_process_status_stopped"
+	MsgTaskCardProcessStatusFailed     MsgKey = "task_card_process_status_failed"
+	MsgTaskCardProcessStatusWaiting    MsgKey = "task_card_process_status_waiting"
+	MsgTaskCardProcessStatusProcessing MsgKey = "task_card_process_status_processing"
+	MsgTaskCardLatestProgress          MsgKey = "task_card_latest_progress"
+	MsgTaskCardDoneReceipt             MsgKey = "task_card_done_receipt"
+	MsgTaskCardFailedDetail            MsgKey = "task_card_failed_detail"
+	MsgTaskCardWaiting                 MsgKey = "task_card_waiting"
+	MsgTaskCardParentRunning           MsgKey = "task_card_parent_running"
+	MsgTaskCardParentRunningSolo       MsgKey = "task_card_parent_running_solo"
+	MsgTaskCardProcessingResults       MsgKey = "task_card_processing_results"
+	MsgTaskCardAllDone                 MsgKey = "task_card_all_done"
+	MsgTaskCardAllDoneFailed           MsgKey = "task_card_all_done_failed"
+	MsgTaskCardSubagents               MsgKey = "task_card_subagents"
+	MsgTaskCardSubagentDone            MsgKey = "task_card_subagent_done"
+	MsgTaskCardSubagentFailed          MsgKey = "task_card_subagent_failed"
+	MsgTaskCardSubagentStopped         MsgKey = "task_card_subagent_stopped"
+	MsgTaskCardLoopDone                MsgKey = "task_card_loop_done"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -848,6 +849,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardProcessStatusWaiting: {
 		LangEnglish: "subAgents running",
 		LangChinese: "子Agent运行中",
+	},
+	MsgTaskCardProcessStatusProcessing: {
+		LangEnglish: "processing results",
+		LangChinese: "处理结果中",
 	},
 	MsgTaskCardPreambleLabel: {
 		LangEnglish: "Initial assessment",

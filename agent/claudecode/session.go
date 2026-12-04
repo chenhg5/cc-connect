@@ -432,6 +432,18 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 // subtypes, so their behaviour is untouched.
 func (cs *claudeSession) handleTaskSystem(raw map[string]any) {
 	subtype, _ := raw["subtype"].(string)
+	// Debug-only breadcrumb for task lifecycle ordering. The card now trusts
+	// the level snapshot over edge frames, so keeping every frame visible at
+	// debug level makes future ordering regressions diagnosable.
+	if subtype != "" {
+		slog.Debug("claude task frame",
+			"subtype", subtype,
+			"task_id", strVal(raw, "task_id"),
+			"status", strVal(raw, "status"),
+			"task_type", strVal(raw, "task_type"),
+			"subagent_type", strVal(raw, "subagent_type"),
+			"is_backgrounded", raw["is_backgrounded"])
+	}
 	switch subtype {
 	case "task_started":
 		t := parseTaskInfo(raw)

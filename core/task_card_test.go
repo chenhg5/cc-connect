@@ -2016,6 +2016,7 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	tc.startDelay = 0
 	tc.SetFooter("model-x · ctx: ~10% · ⏱ 01s")
 	tc.EnsureStarted()
+	tc.AppendStep("Bash", "echo hi")
 
 	task := TaskInfo{
 		TaskID:       "t1",
@@ -2045,6 +2046,13 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	if !strings.Contains(body, "model-x") {
 		t.Fatalf("card footer missing footer items: %q", body)
 	}
+	waitingPanel := cardPanel(card)
+	if waitingPanel == nil || !strings.Contains(waitingPanel.Title, "子Agent运行中") {
+		t.Fatalf("waiting panel = %+v, want 子Agent运行中", waitingPanel)
+	}
+	if card.Header.Color != "orange" {
+		t.Fatalf("waiting header color = %q, want orange", card.Header.Color)
+	}
 
 	// Subagents finished, but the main agent is woken to process the report:
 	// this is not "all done" yet.
@@ -2055,6 +2063,16 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	if !strings.Contains(processing.Header.Title, "父Agent处理结果中") {
 		t.Fatalf("processing title = %q, want 父Agent处理结果中", processing.Header.Title)
 	}
+	if processing.Header.Color != "blue" {
+		t.Fatalf("processing header color = %q, want blue", processing.Header.Color)
+	}
+	processingPanel := cardPanel(processing)
+	if processingPanel == nil || !strings.Contains(processingPanel.Title, "处理结果中") {
+		t.Fatalf("processing panel = %+v, want 处理结果中", processingPanel)
+	}
+	if strings.Contains(processingPanel.Title, "子Agent运行中") {
+		t.Fatalf("processing panel = %q, must not claim subAgents are still running", processingPanel.Title)
+	}
 
 	// The follow-up turn ends -> the whole task is done.
 	tc.MarkResultsProcessed()
@@ -2063,6 +2081,62 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	})
 	if !strings.Contains(done.Header.Title, "父+子Agent全部完成") {
 		t.Fatalf("done title = %q, want 父+子Agent全部完成", done.Header.Title)
+	}
+}
+
+func TestTaskCardStatusVisualForProcessingResults(t *testing.T) {
+	if got := taskCardStatusVisualFor(taskCardWaiting, true); got.panelKey != MsgTaskCardProcessStatusProcessing || got.panelColor != "blue" {
+		t.Fatalf("processing visual = %+v, want processing/blue", got)
+	}
+	if got := taskCardStatusVisualFor(taskCardWaiting, false); got.panelKey != MsgTaskCardProcessStatusWaiting || got.panelColor != "orange" {
+		t.Fatalf("waiting visual = %+v, want waiting/orange", got)
+	}
+}
+
+func TestTurnCard_BackgroundNotificationWaitsForLevelDrop(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	task := TaskInfo{
+		TaskID:       "t1",
+		Description:  "CR order-remix TOB-15063",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+	}
+	tc.UpsertTask(EventTaskStarted, task)
+	tc.SyncTasks([]TaskInfo{task})
+
+	// A task_notification can be an interim/repeat frame. While the level
+	// still lists the task it must not be treated as finished.
+	tc.UpsertTask(EventTaskNotification, TaskInfo{
+		TaskID: "t1", Status: "completed", Description: task.Description,
+	})
+	if got := tc.runningSubagentsLocked(); got != 1 {
+		t.Fatalf("running subagents = %d, want 1 until the level drops the task", got)
+	}
+	if got := tc.subagents["t1"].status; got != "running" {
+		t.Fatalf("subagent status = %q, want running until the level drops the task", got)
+	}
+	if got := tc.subagents["t1"].pendingFinalStatus; got != "completed" {
+		t.Fatalf("pending final status = %q, want completed", got)
+	}
+
+	// The level snapshot now removes the task: this is the authoritative end.
+	tc.SyncTasks(nil)
+	if got := tc.runningSubagentsLocked(); got != 0 {
+		t.Fatalf("running subagents = %d, want 0 after the level drops the task", got)
+	}
+	if got := tc.subagents["t1"].status; got != "completed" {
+		t.Fatalf("subagent status = %q, want completed after the level drops the task", got)
 	}
 }
 
