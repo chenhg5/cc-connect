@@ -70,6 +70,18 @@ type stubPlatformEngine struct {
 	mu   sync.Mutex
 }
 
+type sendMarkerPlatform struct {
+	stubPlatformEngine
+	marker string
+}
+
+func (p *sendMarkerPlatform) Send(ctx context.Context, replyCtx any, content string) error {
+	if err := os.WriteFile(p.marker, []byte("sent"), 0o600); err != nil {
+		return err
+	}
+	return p.stubPlatformEngine.Send(ctx, replyCtx, content)
+}
+
 func (p *stubPlatformEngine) Name() string               { return p.n }
 func (p *stubPlatformEngine) Start(MessageHandler) error { return nil }
 func (p *stubPlatformEngine) Reply(_ context.Context, _ any, content string) error {
@@ -1113,6 +1125,130 @@ func TestProcessInteractiveEvents_SuppressesDuplicateSideChannelText(t *testing.
 
 	if got := p.getSent(); len(got) != 1 || got[0] != sideText {
 		t.Fatalf("sent text = %#v, want one side-channel message", got)
+	}
+}
+
+func TestProcessInteractiveEvents_MessageSentHookRunsAfterPlatformSend(t *testing.T) {
+	dir := t.TempDir()
+	sentMarker := filepath.Join(dir, "sent")
+	hookMarker := filepath.Join(dir, "hook")
+	p := &sendMarkerPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "test"},
+		marker:             sentMarker,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetHooks(NewHookManager("test", []HookConfig{{
+		Event:   "message.sent",
+		Type:    "command",
+		Command: "test -f " + sentMarker + " && touch " + hookMarker,
+		Async:   boolPtr(false),
+	}}, "sh", "-c", ""))
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-1"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+	if _, err := os.Stat(hookMarker); err != nil {
+		t.Fatalf("message.sent hook did not observe completed platform send: %v", err)
+	}
+}
+
+type failingSendPlatform struct {
+	stubPlatformEngine
+}
+
+func (p *failingSendPlatform) Send(context.Context, any, string) error {
+	return errors.New("send failed")
+}
+
+func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailure(t *testing.T) {
+	dir := t.TempDir()
+	hookMarker := filepath.Join(dir, "hook")
+	p := &failingSendPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetHooks(NewHookManager("test", []HookConfig{{
+		Event:   "message.sent",
+		Type:    "command",
+		Command: "touch " + hookMarker,
+		Async:   boolPtr(false),
+	}}, "sh", "-c", ""))
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-1"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+	if _, err := os.Stat(hookMarker); err == nil {
+		t.Fatal("message.sent hook fired even though platform send failed")
+	}
+}
+
+func TestProcessInteractiveEvents_MessageSentHookRunsAfterSendOnChannelClose(t *testing.T) {
+	dir := t.TempDir()
+	sentMarker := filepath.Join(dir, "sent")
+	hookMarker := filepath.Join(dir, "hook")
+	p := &sendMarkerPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "test"},
+		marker:             sentMarker,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetHooks(NewHookManager("test", []HookConfig{{
+		Event:   "message.sent",
+		Type:    "command",
+		Command: "test -f " + sentMarker + " && touch " + hookMarker,
+		Async:   boolPtr(false),
+	}}, "sh", "-c", ""))
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	// receiptAgentSession closes its event channel at most once, so the
+	// engine's own cleanup after the exit does not double-close it.
+	agentSession := &receiptAgentSession{queuingAgentSession: newQueuingSession("s1")}
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-1"}
+	e.interactiveStates[sessionKey] = state
+
+	// The agent streams some text and then exits without an EventResult,
+	// which takes the channelClosed path.
+	agentSession.events <- Event{Type: EventText, Content: "partial answer"}
+	_ = agentSession.Close()
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+	if _, err := os.Stat(hookMarker); err != nil {
+		t.Fatalf("message.sent hook did not observe completed platform send on channel close: %v", err)
+	}
+}
+
+func TestProcessInteractiveEvents_MessageSentHookSkippedOnSendFailureOnChannelClose(t *testing.T) {
+	dir := t.TempDir()
+	hookMarker := filepath.Join(dir, "hook")
+	p := &failingSendPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetHooks(NewHookManager("test", []HookConfig{{
+		Event:   "message.sent",
+		Type:    "command",
+		Command: "touch " + hookMarker,
+		Async:   boolPtr(false),
+	}}, "sh", "-c", ""))
+	sessionKey := "test:user1"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	// receiptAgentSession closes its event channel at most once, so the
+	// engine's own cleanup after the exit does not double-close it.
+	agentSession := &receiptAgentSession{queuingAgentSession: newQueuingSession("s1")}
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-1"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "partial answer"}
+	_ = agentSession.Close()
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+	if _, err := os.Stat(hookMarker); err == nil {
+		t.Fatal("message.sent hook fired on channel close even though platform send failed")
 	}
 }
 
@@ -8219,7 +8355,7 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 		UserName:   "User One",
 		Content:    "hello",
 		ReplyCtx:   "ctx",
-	}, session, agent, e.sessions, "test:chat:user1", "", "", 0)
+	}, session, agent, e.sessions, "test:chat:user1", "", "", "test:chat:user1", 0)
 
 	waitForAgentSessionID(t, session, "result-session")
 	waitForInteractiveStateRemoved(t, e, "test:chat:user1")
@@ -8293,7 +8429,7 @@ func TestSessionMismatch_RecyclesStaleAgent(t *testing.T) {
 	// The active Session now wants a DIFFERENT agent session ID.
 	session := &Session{AgentSessionID: "new-agent-id"}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 
 	if state.agentSession == oldSess {
 		t.Fatal("expected stale agent session to be replaced")
@@ -8330,7 +8466,7 @@ func TestSessionClearedAfterNew_RecyclesAliveAgent(t *testing.T) {
 
 	session := &Session{AgentSessionID: ""}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 	if state.agentSession == oldSess {
 		t.Fatal("expected stale agent to be recycled when AgentSessionID was cleared")
 	}
@@ -8365,7 +8501,7 @@ func TestSessionMismatch_ReusesWhenIDsMatch(t *testing.T) {
 
 	session := &Session{AgentSessionID: "matching-id"}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 	if state != existingState {
 		t.Fatal("expected existing state to be reused when session IDs match")
 	}
@@ -8383,7 +8519,7 @@ func TestSessionIDWriteback_ImmediateAfterStartSession(t *testing.T) {
 	key := "test:user1"
 	session := &Session{AgentSessionID: ""} // empty — no prior binding
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 
 	got := session.GetAgentSessionID()
 
@@ -8404,7 +8540,7 @@ func TestSessionIDWriteback_MapsSessionName(t *testing.T) {
 	key := "test:user1"
 	session := e.sessions.NewSession(key, "我的自定义会话")
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 
 	got := e.sessions.GetSessionName("agent-uuid-456")
 	if got != "我的自定义会话" {
@@ -8426,7 +8562,7 @@ func TestSessionIDWriteback_TracksLiveForkedID(t *testing.T) {
 	key := "test:user1"
 	session := &Session{AgentSessionID: "existing-uuid"}
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 
 	got := session.GetAgentSessionID()
 
@@ -8452,7 +8588,7 @@ func TestInteractiveWriteBack_TracksForkedSessionID(t *testing.T) {
 	// Session already holds the original (now stale) ID from a prior turn.
 	session := &Session{AgentSessionID: "orig-id", AgentType: "controllable"}
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 
 	if got := session.GetAgentSessionID(); got != "forked-id" {
 		t.Fatalf("AgentSessionID = %q, want %q — must track the live forked ID", got, "forked-id")
@@ -8474,7 +8610,7 @@ func TestInteractiveWriteBack_NamingBindsOnlyOnFirstAssignment(t *testing.T) {
 	session := &Session{Name: "my-feature", AgentType: "controllable"}
 
 	// First assignment: name should bind to first-id.
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 	if got := e.sessions.GetSessionName("first-id"); got != "my-feature" {
 		t.Fatalf("first-id name = %q, want %q on first assignment", got, "my-feature")
 	}
@@ -8487,7 +8623,7 @@ func TestInteractiveWriteBack_NamingBindsOnlyOnFirstAssignment(t *testing.T) {
 	delete(e.interactiveStates, key) // force a fresh start path
 	e.interactiveMu.Unlock()
 
-	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 	if got := session.GetAgentSessionID(); got != "forked-id" {
 		t.Fatalf("AgentSessionID = %q, want %q after fork", got, "forked-id")
 	}
@@ -8554,7 +8690,7 @@ func TestResumeFallback_ClearsStaleSessionID(t *testing.T) {
 	// Session has a stale AgentSessionID from a previously killed agent.
 	session := &Session{AgentSessionID: "stale-id", AgentType: "controllable"}
 
-	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
 
 	// The new agent session should be the fresh one.
 	if state.agentSession != freshSess {
@@ -8595,7 +8731,7 @@ func TestStaleGoroutineCleanup_RaceSimulation(t *testing.T) {
 
 	// Step 3: New turn creates Session B and calls getOrCreateInteractiveStateWith.
 	sessionB := &Session{AgentSessionID: ""}
-	newState := e.getOrCreateInteractiveStateWith(key, p, "ctx", sessionB, e.sessions, nil, "")
+	newState := e.getOrCreateInteractiveStateWith(key, p, "ctx", sessionB, e.sessions, nil, "", key)
 
 	// Verify S2 is in the map.
 	e.interactiveMu.Lock()
@@ -9097,7 +9233,7 @@ func TestResumeFailureFallbackToFreshSession(t *testing.T) {
 	session.SetAgentSessionID("old-session-id", "stub")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:user1", p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith("test:user1", p, "ctx", session, e.sessions, nil, "", "test:user1")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil after fallback")
@@ -9135,7 +9271,7 @@ func TestFreshSessionWithoutSavedSessionIDStartsFresh(t *testing.T) {
 	session := e.sessions.GetOrCreateActive("test:user2")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:user2", p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith("test:user2", p, "ctx", session, e.sessions, nil, "", "test:user2")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil")
@@ -9172,7 +9308,7 @@ func TestWorkspaceReconnectWithSavedSessionIDUsesExactResume(t *testing.T) {
 	session.SetAgentSessionID("saved-session-id", "stub")
 
 	p := &stubPlatformEngine{n: "test"}
-	state := e.getOrCreateInteractiveStateWith("test:user3", p, "ctx", session, e.sessions, nil, "")
+	state := e.getOrCreateInteractiveStateWith("test:user3", p, "ctx", session, e.sessions, nil, "", "test:user3")
 
 	if state.agentSession == nil {
 		t.Fatal("expected agentSession to be non-nil")
@@ -9461,7 +9597,7 @@ func TestReapIdleWorkspaces_SkipsWorkspaceWithActiveTurn(t *testing.T) {
 			UserID:     "user1",
 			Content:    "long running task",
 			ReplyCtx:   "ctx",
-		}, session, e.agent, e.sessions, sessionKey, workspaceDir, sessionKey, 0)
+		}, session, e.agent, e.sessions, sessionKey, workspaceDir, sessionKey, sessionKey, 0)
 		close(done)
 	}()
 
@@ -9514,7 +9650,7 @@ func TestReapIdleWorkspaces_SkipsWorkspaceWaitingForPermission(t *testing.T) {
 			UserID:     "user2",
 			Content:    "needs approval",
 			ReplyCtx:   "ctx",
-		}, session, e.agent, e.sessions, sessionKey, workspaceDir, sessionKey, 0)
+		}, session, e.agent, e.sessions, sessionKey, workspaceDir, sessionKey, sessionKey, 0)
 		close(done)
 	}()
 
@@ -10558,7 +10694,7 @@ func TestProcessInteractiveMessageWith_NilAgentSession_NoPanic(t *testing.T) {
 			UserID:     "user-nil",
 			Content:    "trigger nil guard",
 			ReplyCtx:   "ctx-nil",
-		}, session, e.agent, e.sessions, sessionKey, "", sessionKey, 0)
+		}, session, e.agent, e.sessions, sessionKey, "", sessionKey, sessionKey, 0)
 	}()
 
 	select {
@@ -11466,7 +11602,7 @@ func TestCmdCancel_ForcesCloseAfterGracefulCancel(t *testing.T) {
 
 	e.cmdCancel(p, &Message{SessionKey: key, ReplyCtx: "ctx"})
 
-	// Wait for the async closeAgentSessionAsync goroutine to finish.
+	// Wait for /cancel's asynchronous reset cleanup to close the process.
 	deadline := time.After(2 * time.Second)
 	for !sess.closeFinished.Load() {
 		select {
@@ -15480,6 +15616,136 @@ func TestUnsolicitedReader_RelaysEventResult(t *testing.T) {
 	state.mu.Unlock()
 	if resync {
 		t.Error("expected eventsNeedResync=false after clean unsolicited EventResult")
+	}
+}
+
+// TestUnsolicitedReader_StripsTrailingNoReplyDeliversText verifies that on an
+// unsolicited turn, text written before a trailing NO_REPLY marker is
+// delivered with the marker stripped — mirroring the foreground EventResult
+// handling. Before the fix, event.Content ("NO_REPLY") took precedence and the
+// pre-marker text was silently dropped.
+func TestUnsolicitedReader_StripsTrailingNoReplyDeliversText(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newControllableSession("unsol-strip")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive("test:ch1:u1")
+
+	state := &interactiveState{
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
+		eventsNeedResync: false,
+	}
+	iKey := "test:ch1:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+
+	e.startUnsolicitedReader(state, session, sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	// A background turn that streams progress text and then ends with a bare
+	// NO_REPLY marker as the final assistant segment.
+	sess.events <- Event{Type: EventText, Content: "Merge scan finished: 3 proposals ready for review\n"}
+	sess.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+
+	sent := waitForPlatformSend(p, 1, 5*time.Second)
+	if len(sent) == 0 {
+		t.Fatal("expected pre-NO_REPLY text to be delivered, got nothing")
+	}
+	joined := strings.Join(sent, "\n")
+	if !strings.Contains(joined, "Merge scan finished") {
+		t.Errorf("expected delivered content to contain pre-NO_REPLY text, got %v", sent)
+	}
+	if strings.Contains(joined, "NO_REPLY") {
+		t.Errorf("expected NO_REPLY marker to be stripped from delivery, got %v", sent)
+	}
+}
+
+// TestUnsolicitedReader_BareMarkerSegmentStrippedBeforeJoin verifies the
+// fused-marker scenario: the final assistant segment is exactly NO_REPLY and
+// arrives as its own EventText while the preceding report does not end with a
+// newline. Joining textParts with no separator would fuse the two
+// ("reportNO_REPLY"), defeating silentReplyTrailingRe's boundary match and
+// relaying the literal marker to the platform. The bare-marker segment must
+// be dropped before joining.
+func TestUnsolicitedReader_BareMarkerSegmentStrippedBeforeJoin(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newControllableSession("unsol-marker-seg")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive("test:ch1:u1")
+
+	state := &interactiveState{
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
+		eventsNeedResync: false,
+	}
+	iKey := "test:ch1:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+
+	e.startUnsolicitedReader(state, session, sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	// The report segment does NOT end with a newline, and the NO_REPLY marker
+	// arrives as its own text event — the two would fuse on join.
+	sess.events <- Event{Type: EventText, Content: "Merge scan finished: 3 proposals ready for review"}
+	sess.events <- Event{Type: EventText, Content: "NO_REPLY"}
+	sess.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+
+	sent := waitForPlatformSend(p, 1, 5*time.Second)
+	if len(sent) == 0 {
+		t.Fatal("expected pre-NO_REPLY text to be delivered, got nothing")
+	}
+	joined := strings.Join(sent, "\n")
+	if !strings.Contains(joined, "Merge scan finished") {
+		t.Errorf("expected delivered content to contain pre-NO_REPLY text, got %v", sent)
+	}
+	if strings.Contains(joined, "NO_REPLY") {
+		t.Errorf("expected bare NO_REPLY segment to be dropped from delivery, got %v", sent)
+	}
+}
+
+// TestUnsolicitedReader_BareNoReplyStaysSilent verifies that a bare NO_REPLY
+// marker on an unsolicited turn stays fully silent — the marker must never be
+// relayed verbatim to the platform.
+func TestUnsolicitedReader_BareNoReplyStaysSilent(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newControllableSession("unsol-silent")
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	sessions := e.sessions
+	session := sessions.GetOrCreateActive("test:ch1:u1")
+
+	state := &interactiveState{
+		agentSession:     sess,
+		platform:         p,
+		replyCtx:         "ctx",
+		eventsNeedResync: false,
+	}
+	iKey := "test:ch1:u1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[iKey] = state
+	e.interactiveMu.Unlock()
+
+	e.startUnsolicitedReader(state, session, sessions, iKey, "")
+	defer e.stopUnsolicitedReader(state)
+
+	sess.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+
+	// Give the reader time to (incorrectly) relay; then assert silence.
+	time.Sleep(300 * time.Millisecond)
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Errorf("expected bare NO_REPLY to stay silent on unsolicited turn, got %v", sent)
 	}
 }
 

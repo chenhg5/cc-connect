@@ -126,3 +126,82 @@ func TestUnsolicitedReader_PartialFlushHonorsNoReply(t *testing.T) {
 		})
 	}
 }
+
+// TestProcessInteractiveEvents_QuietNonPreviewSeparatesSilentMarkerAcrossToolCalls
+// verifies that quiet mode with hidden tool/thinking messages separates text
+// segments even on non-preview platforms (such as WeCom), so a trailing
+// NO_REPLY segment does not fuse into "...checks.NO_REPLY" and leak to chat.
+func TestProcessInteractiveEvents_QuietNonPreviewSeparatesSilentMarkerAcrossToolCalls(t *testing.T) {
+	cases := []struct {
+		name        string
+		segments    []Event
+		wantContain string
+		forbidSub   string
+	}{
+		{
+			name: "trailing NO_REPLY after hidden tool call is stripped",
+			segments: []Event{
+				{Type: EventText, Content: "I started the background checks."},
+				{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo ok"},
+				{Type: EventText, Content: "NO_REPLY"},
+				{Type: EventResult, Content: "NO_REPLY", Done: true},
+			},
+			wantContain: "I started the background checks.",
+			forbidSub:   "NO_REPLY",
+		},
+		{
+			name: "chunked trailing NO_REPLY after hidden tool and thinking events is stripped",
+			segments: []Event{
+				{Type: EventText, Content: "Checking."},
+				{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo 1"},
+				{Type: EventThinking, Content: "thinking"},
+				{Type: EventText, Content: "NO_"},
+				{Type: EventText, Content: "REPLY"},
+				{Type: EventResult, Content: "NO_REPLY", Done: true},
+			},
+			wantContain: "Checking.",
+			forbidSub:   "NO_REPLY",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "wecom"}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			t.Cleanup(func() { _ = e.Stop() })
+			e.SetDisplayConfig(DisplayCfg{
+				Mode:             "quiet",
+				CardMode:         "legacy",
+				ThinkingMessages: false,
+				ToolMessages:     false,
+			})
+
+			sessionKey := "wecom:user-quiet-nonpreview-" + tc.name
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-quiet-nonpreview")
+			state := &interactiveState{
+				agentSession: agentSession,
+				platform:     p,
+				replyCtx:     "ctx-quiet-nonpreview",
+			}
+			e.interactiveStates[sessionKey] = state
+
+			for _, ev := range tc.segments {
+				agentSession.events <- ev
+			}
+
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-quiet", time.Now(), nil, nil, state.replyCtx, 0)
+
+			sent := p.getSent()
+			if len(sent) != 1 {
+				t.Fatalf("expected 1 sent message, got %d: %v", len(sent), sent)
+			}
+			if !strings.Contains(sent[0], tc.wantContain) {
+				t.Fatalf("sent[0] = %q, want substring %q", sent[0], tc.wantContain)
+			}
+			if tc.forbidSub != "" && strings.Contains(sent[0], tc.forbidSub) {
+				t.Fatalf("sent[0] = %q unexpectedly contained %q", sent[0], tc.forbidSub)
+			}
+		})
+	}
+}
