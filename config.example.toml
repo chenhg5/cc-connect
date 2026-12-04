@@ -1052,7 +1052,7 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 #
 # # MiniMax — OpenAI-compatible agent provider with 1M context window
 # # MiniMax — 兼容 OpenAI 接口的大模型 Agent provider，支持 1M 超长上下文
-# # Models: MiniMax-M3.1-Flash (default), MiniMax-M3
+# # Models: MiniMax-M3.1-Flash (default), MiniMax-M4, MiniMax-M3
 # # Docs: https://platform.minimaxi.com
 # # China-region accounts may use https://api.minimaxi.com/v1 / 中国区账号可使用 https://api.minimaxi.com/v1
 # [[projects.agent.providers]]
@@ -1063,6 +1063,9 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 # [[projects.agent.providers.models]]
 # model = "MiniMax-M3.1-Flash"
 # alias = "m31flash"
+# [[projects.agent.providers.models]]
+# model = "MiniMax-M4"
+# alias = "m4"
 # [[projects.agent.providers.models]]
 # model = "MiniMax-M3"
 # alias = "m3"

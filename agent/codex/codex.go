@@ -269,10 +269,15 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.reasoningEffort
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if levels := core.MiniMaxM4ReasoningEfforts(a.providers, a.activeIdx, a.model); levels != nil {
+		return levels
+	}
 	return []string{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
 }
 
@@ -284,7 +289,7 @@ func (a *Agent) configuredModels() []core.ModelOption {
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	a.mu.RLock()
-	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx)
+	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
 	a.mu.RUnlock()
 	if len(minimaxModels) > 0 {
 		return minimaxModels
@@ -564,7 +569,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Lock()
 	mode := a.mode
 	model := a.model
-	reasoningEffort := a.reasoningEffort
+	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
