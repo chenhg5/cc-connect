@@ -338,6 +338,12 @@ const (
 	MsgCronBtnUnmute          MsgKey = "cron_btn_unmute"
 	MsgCronBtnDelete          MsgKey = "cron_btn_delete"
 
+	// Per-session model scope (model_scope = "session").
+	MsgModelSessionChanged          MsgKey = "model_session_changed"
+	MsgModelSessionChangeQueued     MsgKey = "model_session_change_queued"
+	MsgModelSessionDefault          MsgKey = "model_session_default"
+	MsgModelSessionScopeUnsupported MsgKey = "model_session_scope_unsupported"
+
 	MsgStatusTitle           MsgKey = "status_title"
 	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
 	MsgModelCurrent          MsgKey = "model_current"
@@ -2349,6 +2355,34 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "模型已切換為 `%s`。目前回覆仍在進行中，新模型將在其完成後生效。",
 		LangJapanese:           "モデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。",
 		LangSpanish:            "Modelo cambiado a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine.",
+	},
+	MsgModelSessionChanged: {
+		LangEnglish:            "Model for this session switched to `%s`. Other sessions and the default model for new sessions are unchanged.",
+		LangChinese:            "当前会话的模型已切换为 `%s`，其他会话和新会话的默认模型不变。",
+		LangTraditionalChinese: "當前會話的模型已切換為 `%s`，其他會話和新會話的預設模型不變。",
+		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。他のセッションと新規セッションのデフォルトモデルは変わりません。",
+		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Las demás sesiones y el modelo predeterminado de las sesiones nuevas no cambian.",
+	},
+	MsgModelSessionChangeQueued: {
+		LangEnglish:            "Model for this session switched to `%s`. A reply is still in progress; the new model takes effect once it finishes. Other sessions are unchanged.",
+		LangChinese:            "当前会话的模型已切换为 `%s`。当前回复仍在进行中，新模型将在其完成后生效；其他会话不受影响。",
+		LangTraditionalChinese: "當前會話的模型已切換為 `%s`。目前回覆仍在進行中，新模型將在其完成後生效；其他會話不受影響。",
+		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。他のセッションは変わりません。",
+		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine. Las demás sesiones no cambian.",
+	},
+	MsgModelSessionDefault: {
+		LangEnglish:            "Default model for new sessions: %s",
+		LangChinese:            "新会话默认模型: %s",
+		LangTraditionalChinese: "新會話預設模型: %s",
+		LangJapanese:           "新規セッションのデフォルトモデル: %s",
+		LangSpanish:            "Modelo predeterminado para sesiones nuevas: %s",
+	},
+	MsgModelSessionScopeUnsupported: {
+		LangEnglish:            "This agent does not support per-session model switching (model_scope = \"session\").",
+		LangChinese:            "当前 Agent 不支持按会话切换模型（model_scope = \"session\"）。",
+		LangTraditionalChinese: "當前 Agent 不支援按會話切換模型（model_scope = \"session\"）。",
+		LangJapanese:           "このエージェントはセッション単位のモデル切り替え（model_scope = \"session\"）をサポートしていません。",
+		LangSpanish:            "Este agente no soporta el cambio de modelo por sesión (model_scope = \"session\").",
 	},
 	MsgModelChangeFailed: {
 		LangEnglish:            "❌ Failed to change model: %v",

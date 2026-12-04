@@ -504,6 +504,13 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// SessionModelStarter is an optional interface for agents that can start or
+// resume a session with a model override without mutating the agent's default
+// model. It is required for model_scope = "session".
+type SessionModelStarter interface {
+	StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error)
+}
+
 // ReasoningEffortSwitcher is an optional interface for agents that support
 // runtime switching of reasoning effort.
 type ReasoningEffortSwitcher interface {
