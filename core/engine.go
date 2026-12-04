@@ -5087,14 +5087,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				stripped, summary := ExtractSummary(raw)
 				stripped, kbDir := ExtractKnowledgeDir(stripped)
+				// Capture the live preamble state before finalization may clear
+				// it; the diagnostic line distinguishes final / live_kept /
+				// cleared / none.
+				liveLen, liveComplete := tc.preambleLiveState()
 				// Pin the opening assessment (初判) between the reply body and the
 				// folded panel. A missing closing marker degrades to folding it as
 				// process material, so no text is lost.
 				cardText := stripped
+				preFinal := ""
 				if preamble, rest := ExtractPreamble(cardText); preamble != "" {
+					preFinal = preamble
 					tc.SetPreamble(preamble)
 					cardText = rest
-				} else if !tc.PreambleComplete() {
+				} else if !liveComplete {
 					tc.SetPreamble("")
 				}
 				scene := e.i18n.T(MsgTaskCardSceneQA)
@@ -5125,20 +5131,36 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
+				var (
+					bodyText        string
+					answerText      string
+					processText     string
+					found           bool
+					splitSrc        splitSource
+					splitLabel      string
+					splitBoundary   string
+					tokensStripped  int
+					boldReason      string
+					emphasizedCount int
+				)
 				if summary != "" {
 					// Generated alert summary is the reply body; whatever the agent
 					// wrote around it is process material.
-					summaryPlain := stripProcessTokens(summary)
-					tc.SetBody(BoldFirstLine(EmphasizeConclusionLabel(summaryPlain)))
+					summaryPlain, removed := stripProcessTokensCount(summary)
+					tokensStripped = removed
+					emphasized, count := emphasizeConclusionLabel(summaryPlain)
+					emphasizedCount = count
+					bodyText, boldReason = boldFirstLine(emphasized)
+					tc.SetBody(bodyText)
 					// Delivery/receipt/TTS paths get the plain text.
 					fullResponse = summaryPlain
 					// The body is the generated summary, not the reply text: the
 					// investigation narrative must stay in the process panel even
 					// when the reply has no conclusion separator.
-					process, _, _ := SplitProcessAnswer(cardText)
-					tc.FinalizeProcess(process, true)
+					processText, _, found, splitSrc, splitLabel, splitBoundary = splitProcessAnswer(cardText)
+					tc.FinalizeProcess(processText, true)
 				} else {
-					process, answer, found := SplitProcessAnswer(cardText)
+					processText, answerText, found, splitSrc, splitLabel, splitBoundary = splitProcessAnswer(cardText)
 					if !found && lastToolTextIdx > 0 {
 						// Structural fallback: everything before the last tool
 						// event is progress narration, everything after it is
@@ -5147,13 +5169,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						// not recognise.
 						if _, sa := SplitAtToolBoundary(textParts, lastToolTextIdx); sa != "" {
 							if idx := strings.LastIndex(cardText, strings.TrimSpace(sa)); idx > 0 {
-								process, answer, found = cardText[:idx], cardText[idx:], true
+								processText, answerText, found = cardText[:idx], cardText[idx:], true
+								splitSrc = splitSourceToolBoundary
+								splitLabel = "tool_boundary"
+								splitBoundary = ""
 							}
 						}
 					}
-					tc.FinalizeProcess(process, found)
-					displayAnswer := stripProcessTokens(answer)
-					tc.SetBody(BoldFirstLine(EmphasizeConclusionLabel(displayAnswer)))
+					tc.FinalizeProcess(processText, found)
+					displayAnswer, removed := stripProcessTokensCount(answerText)
+					tokensStripped = removed
+					emphasized, count := emphasizeConclusionLabel(displayAnswer)
+					emphasizedCount = count
+					bodyText, boldReason = boldFirstLine(emphasized)
+					tc.SetBody(bodyText)
 					if strings.TrimSpace(displayAnswer) != "" {
 						fullResponse = displayAnswer
 					}
@@ -5170,6 +5199,67 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							"first_line", truncateIf(firstLine, 80))
 					}
 				}
+				// One structured line per unified turn plus warnings for anomalies,
+				// so the target machine can be diagnosed from logs alone.
+				preInfo := AnalyzePreamble(stripped)
+				preDecision := "none"
+				switch {
+				case preFinal != "":
+					preDecision = "final"
+				case liveLen > 0 && liveComplete:
+					preDecision = "live_kept"
+				case liveLen > 0:
+					preDecision = "cleared"
+				}
+				processRows, processSteps, processDropped := tc.processStats()
+				cardBodyDiag{
+					Session:           sessionKey,
+					Mode:              e.display.CardMode,
+					Scene:             scene,
+					ReplyLen:          len([]rune(raw)),
+					Footer:            replyFooterText != "",
+					Summary:           summary != "",
+					SummaryToken:      strings.Contains(raw, "CC_DELIVER_FILE_ALERT_SUMMARY="),
+					SummaryRead:       summary != "",
+					KBToken:           strings.Contains(raw, "KNOWLEDGE_CACHE_DIR="),
+					KBAccepted:        kbDir != "",
+					RootCauseToken:    HasRootCauseDeliverable(stripped),
+					PreStart:          preInfo.StartCount,
+					PreEnd:            preInfo.EndCount,
+					PreOrdered:        preInfo.Ordered,
+					PreGluedBefore:    preInfo.GluedBefore,
+					PreGluedAfter:     preInfo.GluedAfter,
+					PreQuoted:         preInfo.Quoted,
+					PreFenced:         preInfo.Fenced,
+					PreFinalLen:       len([]rune(preFinal)),
+					PreLiveLen:        liveLen,
+					PreLiveComplete:   liveComplete,
+					PreDecision:       preDecision,
+					PreTruncated:      len([]rune(preFinal)) > preambleMaxChars,
+					PreEmptyBlock:     preFinal == "" && preInfo.StartCount > 0 && preInfo.EndCount > 0 && preInfo.Ordered,
+					PreSections:       PreambleSectionCount(preFinal),
+					PreRawBlock:       preambleHasBlockMarkdown(preFinal),
+					PreHint:           preambleHintPresent(stripped),
+					PreSnippet:        diagSnippet(stripped, []string{"初步结论", "排查初判", "初判"}, 80),
+					SplitFound:        found,
+					SplitSource:       splitSrc,
+					SplitLabel:        splitLabel,
+					SplitBoundary:     splitBoundary,
+					ProcessLen:        len([]rune(processText)),
+					AnswerLen:         len([]rune(answerText)),
+					AnswerEmpty:       strings.TrimSpace(answerText) == "",
+					ConclusionPresent: conclusionLabelPresent(cardText),
+					ConclusionSnippet: diagSnippet(cardText, []string{"结论：", "结论:", "**结论", "结论"}, 80),
+					TokensStripped:    tokensStripped,
+					BoldReason:        boldReason,
+					Emphasized:        emphasizedCount,
+					BodyLen:           len([]rune(bodyText)),
+					BodyEmpty:         strings.TrimSpace(bodyText) == "",
+					ProcessRows:       processRows,
+					ProcessSteps:      processSteps,
+					ProcessDropped:    processDropped,
+					NarrativeKept:     processRows > processSteps,
+				}.log()
 				// The root-cause card (CC_DELIVER_FILE_ROOT_CAUSE) is intentionally
 				// delivered as a separate message by AfterReply; hand it the stripped
 				// reply that still carries that token.

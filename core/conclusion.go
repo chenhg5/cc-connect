@@ -112,7 +112,25 @@ func isConclusionMarkerLine(line string) bool {
 	return before == "" && after == ""
 }
 
+// splitSource records which rule produced the answer split, for diagnostics.
+type splitSource string
+
+const (
+	splitSourceNone         splitSource = "none"
+	splitSourceMarker       splitSource = "marker"
+	splitSourceLine         splitSource = "line"
+	splitSourceInline       splitSource = "inline"
+	splitSourceToolBoundary splitSource = "tool_boundary"
+)
+
 func SplitProcessAnswer(md string) (process, answer string, found bool) {
+	process, answer, found, _, _, _ = splitProcessAnswer(md)
+	return
+}
+
+// splitProcessAnswer is SplitProcessAnswer plus the matched source, label and
+// inline boundary, so callers can log why a reply did (or did not) split.
+func splitProcessAnswer(md string) (process, answer string, found bool, src splitSource, label, boundary string) {
 	lines := strings.Split(md, "\n")
 	if li, start, end := findConclusionMarker(lines); li >= 0 {
 		before := strings.TrimRight(strings.Join(lines[:li], "\n"), "\n")
@@ -131,41 +149,59 @@ func SplitProcessAnswer(md string) (process, answer string, found bool) {
 			after += rest
 		}
 		if strings.TrimSpace(after) != "" {
-			return before, strings.TrimLeft(after, "\n"), true
+			return before, strings.TrimLeft(after, "\n"), true, splitSourceMarker, markerVariant(lines[li]), ""
 		}
 		// marker at the very end carries no answer: fall through to the
 		// top-level 结论： fallback.
 	}
 	for i, line := range lines {
-		if !isConclusionLine(strings.TrimSpace(line)) {
+		t := strings.TrimSpace(line)
+		if !isConclusionLine(t) {
 			continue
 		}
 		if i == 0 {
-			return "", md, true
+			return "", md, true, splitSourceLine, diagCut(t, 40), ""
 		}
-		return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n"), strings.Join(lines[i:], "\n"), true
+		return strings.TrimRight(strings.Join(lines[:i], "\n"), "\n"), strings.Join(lines[i:], "\n"), true, splitSourceLine, diagCut(t, 40), ""
 	}
 	// Last resort: the model sometimes writes "…。结论：…" inside one
 	// paragraph instead of putting 结论： on its own line. Split at the last
 	// occurrence that follows a sentence boundary, so the conclusion can be
 	// quoted apart from the evidence blob.
-	if pos := findInlineConclusion(md); pos >= 0 {
-		process := strings.TrimRight(strings.TrimSpace(md[:pos]), "\n")
-		answer := strings.TrimSpace(md[pos:])
+	if ic := findInlineConclusion(md); ic.pos >= 0 {
+		process := strings.TrimRight(strings.TrimSpace(md[:ic.pos]), "\n")
+		answer := strings.TrimSpace(md[ic.pos:])
 		if answer != "" {
-			return process, answer, true
+			return process, answer, true, splitSourceInline, ic.label, ic.boundary
 		}
 	}
-	return "", md, false
+	return "", md, false, splitSourceNone, "", ""
+}
+
+// markerVariant reports whether the marker matched the canonical text exactly
+// or only via the missing-bracket tolerance.
+func markerVariant(line string) string {
+	if strings.Contains(line, ConclusionMarker) {
+		return "exact"
+	}
+	return "fuzzy"
+}
+
+// inlineConclusion is the last in-line 结论： occurrence that follows a valid
+// boundary, plus the data needed to explain the match in logs.
+type inlineConclusion struct {
+	pos      int
+	label    string
+	boundary string
 }
 
 // findInlineConclusion returns the last in-line 结论： marker that follows a
 // sentence or clause boundary (start, newline, sentence punctuation, or a
-// colon/close bracket), or -1. The boundary check keeps prose such as
+// colon/close bracket), or pos == -1. The boundary check keeps prose such as
 // "这就可以得出结论：…" from being mistaken for the answer, and markers
 // mentioned inside inline code or fenced code are ignored.
-func findInlineConclusion(md string) int {
-	best := -1
+func findInlineConclusion(md string) inlineConclusion {
+	best := inlineConclusion{pos: -1}
 	markers := []string{"**结论：**", "**结论:**", "**结论**：", "**结论**:", "结论：", "结论:"}
 	lines := strings.Split(md, "\n")
 	fenced := fencedLines(lines)
@@ -194,8 +230,8 @@ func findInlineConclusion(md string) int {
 					}
 					abs := offset + answerPos
 					if strings.TrimSpace(md[offset+pos+len(marker):]) != "" &&
-						endsWithConclusionBoundary(md[:abs]) && abs > best {
-						best = abs
+						endsWithConclusionBoundary(md[:abs]) && abs > best.pos {
+						best = inlineConclusion{pos: abs, label: marker, boundary: boundaryChar(md[:abs])}
 					}
 					off = pos + len(marker)
 				}
@@ -221,6 +257,16 @@ func SplitAtToolBoundary(parts []string, boundary int) (process, answer string) 
 		return "", ""
 	}
 	return process, answer
+}
+
+// boundaryChar returns the last rune before the marker ("" at the start).
+func boundaryChar(prefix string) string {
+	trimmed := strings.TrimRight(prefix, " \t")
+	if trimmed == "" {
+		return ""
+	}
+	runes := []rune(trimmed)
+	return string(runes[len(runes)-1])
 }
 
 func endsWithConclusionBoundary(s string) bool {
@@ -350,6 +396,86 @@ func extractPreambleBlock(lines []string, startLine, startStart, startEnd, endLi
 	return preamble, strings.Join(kept, "\n")
 }
 
+// PreambleInfo describes the preamble markers found in a reply, for
+// diagnostics. Counts are per marker occurrence; Ordered reports whether the
+// first start marker precedes the last end marker.
+type PreambleInfo struct {
+	StartCount  int
+	EndCount    int
+	Ordered     bool
+	GluedBefore bool // prose shares the start-marker line before the marker
+	GluedAfter  bool // prose shares the end-marker line after the marker
+	Quoted      bool // a marker line is blockquoted
+	Fenced      bool // a marker sits inside a fenced code block
+}
+
+// AnalyzePreamble inspects the raw reply for preamble markers without
+// extracting anything. It never fails and never mutates the text.
+func AnalyzePreamble(md string) PreambleInfo {
+	info := PreambleInfo{Ordered: true}
+	lines := strings.Split(md, "\n")
+	inFence := false
+	firstStartLine, firstStartEnd := -1, -1
+	lastEndLine, lastEndStart := -1, -1
+	for i, line := range lines {
+		t := strings.TrimSpace(line)
+		if strings.HasPrefix(t, "```") {
+			inFence = !inFence
+			continue
+		}
+		for _, loc := range preambleStartRe.FindAllStringIndex(line, -1) {
+			info.StartCount++
+			if inFence {
+				info.Fenced = true
+			}
+			if strings.HasPrefix(t, ">") {
+				info.Quoted = true
+			}
+			if firstStartLine < 0 {
+				firstStartLine, firstStartEnd = i, loc[1]
+			}
+		}
+		for _, loc := range preambleEndRe.FindAllStringIndex(line, -1) {
+			info.EndCount++
+			if inFence {
+				info.Fenced = true
+			}
+			if strings.HasPrefix(t, ">") {
+				info.Quoted = true
+			}
+			lastEndLine, lastEndStart = i, loc[0]
+		}
+	}
+	if firstStartLine < 0 || lastEndLine < 0 ||
+		lastEndLine < firstStartLine ||
+		(lastEndLine == firstStartLine && lastEndStart < firstStartEnd) {
+		info.Ordered = false
+	}
+	if firstStartLine >= 0 {
+		if loc := preambleStartRe.FindStringIndex(lines[firstStartLine]); loc != nil {
+			info.GluedBefore = keepMarkerFragment(lines[firstStartLine][:loc[0]]) != ""
+		}
+	}
+	if lastEndLine >= 0 {
+		if loc := preambleEndRe.FindStringIndex(lines[lastEndLine]); loc != nil {
+			info.GluedAfter = keepMarkerFragment(lines[lastEndLine][loc[1]:]) != ""
+		}
+	}
+	return info
+}
+
+// PreambleSectionCount counts how many of the five fixed 初判 sections appear
+// in the extracted block (0–5). Diagnostic only.
+func PreambleSectionCount(p string) int {
+	n := 0
+	for _, label := range []string{"初步结论", "触发机制", "影响面", "候选原因", "历史参照"} {
+		if strings.Contains(p, label) {
+			n++
+		}
+	}
+	return n
+}
+
 // PreambleComplete reports whether md contains both preamble markers.
 func PreambleComplete(md string) bool {
 	lines := strings.Split(md, "\n")
@@ -467,8 +593,16 @@ func SplitParagraphs(text string) []string {
 var conclusionEmphasisRe = regexp.MustCompile(`^(结论)(\s*[：:].*)?$`)
 
 func EmphasizeConclusionLabel(s string) string {
+	out, _ := emphasizeConclusionLabel(s)
+	return out
+}
+
+// emphasizeConclusionLabel is EmphasizeConclusionLabel plus the number of
+// labels it bolded, for diagnostics.
+func emphasizeConclusionLabel(s string) (string, int) {
 	lines := strings.Split(s, "\n")
 	inFence := false
+	emphasized := 0
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
 		if strings.HasPrefix(t, "```") {
@@ -485,15 +619,23 @@ func EmphasizeConclusionLabel(s string) string {
 			// loc[2] keeps the colon (and any spacing before it) plus the rest
 			// of the line, so only the two label characters become bold.
 			lines[i] = "**" + loc[1] + "**" + loc[2]
+			emphasized++
 		}
 	}
-	return strings.Join(lines, "\n")
+	return strings.Join(lines, "\n"), emphasized
 }
 
 // BoldFirstLine makes the first non-empty line bold so the conclusion reads as
 // the body's lead. Lines that are already bold, headings, lists, tables, quotes
 // or code fences are left untouched.
 func BoldFirstLine(s string) string {
+	out, _ := boldFirstLine(s)
+	return out
+}
+
+// boldFirstLine is BoldFirstLine plus the reason the first line was left
+// untouched (already bold, heading, list, ...), for diagnostics.
+func boldFirstLine(s string) (string, string) {
 	lines := strings.Split(s, "\n")
 	for i, line := range lines {
 		t := strings.TrimSpace(line)
@@ -501,29 +643,36 @@ func BoldFirstLine(s string) string {
 			continue
 		}
 		if strings.TrimLeft(line, " \t") != line {
-			return s // leading indentation (code/quote): leave it alone
+			return s, "indented" // leading indentation (code/quote): leave it alone
 		}
 		switch {
-		case strings.HasPrefix(t, "**"),
-			strings.HasPrefix(t, "#"),
-			strings.HasPrefix(t, "|"),
-			strings.HasPrefix(t, "- "),
-			strings.HasPrefix(t, "* "),
-			strings.HasPrefix(t, "+ "),
-			strings.HasPrefix(t, ">"),
-			strings.HasPrefix(t, "```"),
-			strings.HasPrefix(t, "---"):
-			return s
+		case strings.HasPrefix(t, "**"):
+			return s, "already_bold"
+		case strings.HasPrefix(t, "#"):
+			return s, "heading"
+		case strings.HasPrefix(t, "|"):
+			return s, "table"
+		case strings.HasPrefix(t, "- "), strings.HasPrefix(t, "* "), strings.HasPrefix(t, "+ "):
+			return s, "list"
+		case strings.HasPrefix(t, ">"):
+			return s, "quote"
+		case strings.HasPrefix(t, "```"):
+			return s, "fenced_code"
+		case strings.HasPrefix(t, "---"):
+			return s, "rule"
 		}
-		if isOrderedListLine(t) || strings.Contains(t, "**") {
-			return s
+		if isOrderedListLine(t) {
+			return s, "ordered_list"
+		}
+		if strings.Contains(t, "**") {
+			return s, "contains_bold"
 		}
 		trimmed := strings.TrimRight(line, " \t")
 		suffix := line[len(trimmed):]
 		lines[i] = "**" + strings.TrimSpace(trimmed) + "**" + suffix
-		return strings.Join(lines, "\n")
+		return strings.Join(lines, "\n"), "applied"
 	}
-	return s
+	return s, "empty"
 }
 
 // isOrderedListLine reports whether the line starts with "1. " / "1) " / "1、".

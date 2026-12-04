@@ -464,6 +464,33 @@ func (tc *turnCard) PreambleComplete() bool {
 	return tc.preambleComplete
 }
 
+// preambleLiveState returns the live preamble length in runes and whether the
+// live stream has seen both markers. Diagnostic only.
+func (tc *turnCard) preambleLiveState() (int, bool) {
+	if tc == nil {
+		return 0, false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return len([]rune(tc.preamble)), tc.preambleComplete
+}
+
+// processStats returns the panel's total rows, tool-step rows and how many
+// oldest rows were dropped. Diagnostic only.
+func (tc *turnCard) processStats() (rows, steps, dropped int) {
+	if tc == nil {
+		return 0, 0, 0
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	for _, row := range tc.process {
+		if row.Name != "" {
+			steps++
+		}
+	}
+	return len(tc.process), steps, tc.droppedProcess
+}
+
 // SetScene labels the terminal header with the question type (问答 / 告警),
 // so both scenes read "✅ <scene> · 已完成". Empty keeps the generic title.
 func (tc *turnCard) SetScene(scene string) {
@@ -1737,9 +1764,21 @@ var (
 // reasoning blocks from user-visible text. The card path bypasses the platform
 // stripInternalTags helper, so this is the core-side equivalent.
 func stripProcessTokens(s string) string {
+	out, _ := stripProcessTokensCount(s)
+	return out
+}
+
+// stripProcessTokensCount is stripProcessTokens plus how many token lines,
+// reasoning blocks and internal markers it removed, for diagnostics.
+func stripProcessTokensCount(s string) (string, int) {
+	removed := 0
+	removed += len(thinkBlockRe.FindAllStringIndex(s, -1))
 	s = thinkBlockRe.ReplaceAllString(s, "")
+	removed += len(thinkTagRe.FindAllStringIndex(s, -1))
 	s = thinkTagRe.ReplaceAllString(s, "")
+	removed += len(histBlockRe.FindAllStringIndex(s, -1))
 	s = histBlockRe.ReplaceAllString(s, "")
+	removed += len(histTagRe.FindAllStringIndex(s, -1))
 	s = histTagRe.ReplaceAllString(s, "")
 	lines := strings.Split(s, "\n")
 	kept := lines[:0]
@@ -1751,6 +1790,7 @@ func stripProcessTokens(s string) string {
 		if strings.HasPrefix(t, "KNOWLEDGE_CACHE_DIR=") ||
 			strings.HasPrefix(t, "CC_DELIVER_FILE_") ||
 			strings.HasPrefix(t, "CC_DELIVER_FILE=") {
+			removed++
 			continue
 		}
 		if delim, rest, ok := fenceDelimiter(line); ok {
@@ -1759,6 +1799,13 @@ func stripProcessTokens(s string) string {
 			continue
 		}
 		if !inFence && internalMarkerRe.MatchString(line) {
+			// Count only the markers actually stripped: matches inside inline
+			// code are documentation, not protocol markers.
+			for _, loc := range internalMarkerRe.FindAllStringIndex(line, -1) {
+				if !inInlineCode(line, loc[0]) {
+					removed++
+				}
+			}
 			// Remove internal markers without swallowing prose glued to them;
 			// the pattern tolerates a missing leading "<" or trailing ">".
 			// Markers quoted inside inline code are documentation, not protocol
@@ -1770,7 +1817,7 @@ func stripProcessTokens(s string) string {
 		}
 		kept = append(kept, line)
 	}
-	return strings.Join(kept, "\n")
+	return strings.Join(kept, "\n"), removed
 }
 
 // stripMarkersOutsideInlineCode removes internal marker matches that are not
