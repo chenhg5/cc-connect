@@ -2039,7 +2039,7 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	if !strings.Contains(body, "CR order-remix TOB-15063") {
 		t.Fatalf("card body missing subagent list: %q", body)
 	}
-	if !strings.Contains(body, "**🧩 子Agent（1）**") {
+	if !strings.Contains(body, "**🧩 子Agent 0/1**") {
 		t.Fatalf("card body missing the bold subagent header: %q", body)
 	}
 	if !strings.Contains(body, "model-x") {
@@ -2295,6 +2295,9 @@ func TestTurnCard_WaitingTitleShowsCompletedOverTotal(t *testing.T) {
 	})
 	if !strings.Contains(card.Header.Title, "子Agent 2/3") {
 		t.Fatalf("waiting title = %q, want 子Agent 2/3 (2 completed of 3)", card.Header.Title)
+	}
+	if body := allCardText(card); !strings.Contains(body, "**🧩 子Agent 2/3**") {
+		t.Fatalf("card body = %q, want the bold 🧩 子Agent 2/3 section header", body)
 	}
 
 	// All children done -> the result-processing title drops the ratio.

@@ -1344,8 +1344,14 @@ func (tc *turnCard) subagentMarkdownLocked() string {
 	if len(rows) == 0 {
 		return ""
 	}
+	done := 0
+	for _, r := range rows {
+		if r.status != "" && r.status != "running" {
+			done++
+		}
+	}
 	var sb strings.Builder
-	sb.WriteString("**" + tc.e.i18n.Tf(MsgTaskCardSubagents, len(rows)) + "**")
+	sb.WriteString("**" + tc.e.i18n.Tf(MsgTaskCardSubagents, done, len(rows)) + "**")
 	shown := 0
 	for _, r := range rows {
 		if shown >= 12 {

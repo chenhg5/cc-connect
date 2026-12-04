@@ -810,8 +810,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "❌ 父+子Agent完成 · 子Agent%d个失败 · 总用时 %s",
 	},
 	MsgTaskCardSubagents: {
-		LangEnglish: "🧩 Child agents (%d)",
-		LangChinese: "🧩 子Agent（%d）",
+		LangEnglish: "🧩 Child agents %d/%d",
+		LangChinese: "🧩 子Agent %d/%d",
 	},
 	MsgTaskCardSubagentDone: {
 		LangEnglish: "🧩 %s · done",
