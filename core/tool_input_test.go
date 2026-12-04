@@ -31,10 +31,10 @@ func TestFormatToolInputTodoWriteFallback(t *testing.T) {
 }
 
 func TestTodoWriteStepReplacesPreviousList(t *testing.T) {
-	steps := appendToolStep(nil, "TodoWrite", "⬜ first")
-	steps = appendToolStep(steps, "Bash", "echo hi")
-	steps = appendToolStep(steps, "TodoWrite", "✅ first")
-	if len(steps) != 2 || steps[0].Summary != "✅ first" || steps[1].Name != "Bash" {
+	steps := appendToolStep(nil, "TodoWrite", "⬜ first", "")
+	steps = appendToolStep(steps, "Bash", "echo hi", "")
+	steps = appendToolStep(steps, "TodoWrite", "✅ first", "update")
+	if len(steps) != 2 || steps[0].ItemID != "update" || steps[0].Summary != "✅ first" || steps[1].Name != "Bash" {
 		t.Fatalf("latest checklist should replace prior TodoWrite step: %+v", steps)
 	}
 }

@@ -41,8 +41,8 @@ func formatToolInput(name, raw string) string {
 	return strings.Join(lines, "\n")
 }
 
-func appendToolStep(steps []ToolStep, name, summary string) []ToolStep {
-	step := ToolStep{Kind: ToolStepKindTool, Name: name, Summary: summary}
+func appendToolStep(steps []ToolStep, name, summary, itemID string) []ToolStep {
+	step := ToolStep{ItemID: itemID, Kind: ToolStepKindTool, Name: name, Summary: summary}
 	if strings.EqualFold(name, "TodoWrite") {
 		for i := len(steps) - 1; i >= 0; i-- {
 			if steps[i].Kind == ToolStepKindTool && strings.EqualFold(steps[i].Name, name) {

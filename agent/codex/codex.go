@@ -41,6 +41,7 @@ type Agent struct {
 	reasoningEffort       string
 	mode                  string // "suggest" | "auto-edit" | "full-auto" | "yolo"
 	backend               string // "exec" | "app_server"
+	appServerTransport    string
 	appServerURL          string
 	permissionProfile     string
 	codexHome             string
@@ -76,6 +77,39 @@ func New(opts map[string]any) (core.Agent, error) {
 	appendPrompt, _ := opts["append_system_prompt"].(string)
 	mode = normalizeMode(mode)
 	backend = normalizeBackend(backend)
+	transport, typed := opts["app_server_transport"].(string)
+	if _, exists := opts["app_server_transport"]; exists && !typed {
+		return nil, fmt.Errorf("codex: app_server_transport must be a string")
+	}
+	transport = strings.ToLower(strings.TrimSpace(transport))
+	if transport == "" {
+		transport = "stdio"
+	}
+	if transport != "stdio" && transport != "managed_daemon" {
+		return nil, fmt.Errorf("codex: app_server_transport must be stdio or managed_daemon")
+	}
+	if transport == "managed_daemon" && backend != "app_server" {
+		return nil, fmt.Errorf("codex: managed_daemon transport requires backend=app_server")
+	}
+	if transport != "managed_daemon" {
+		for key := range opts {
+			if strings.HasPrefix(key, "daemon_") {
+				return nil, fmt.Errorf("codex: %s requires managed_daemon transport", key)
+			}
+		}
+	}
+	var daemon managedOptions
+	if transport == "managed_daemon" {
+		// An omitted mode must not override the daemon's permission defaults.
+		// Owned exec/stdio backends retain their existing suggest default.
+		rawMode, _ := opts["mode"].(string)
+		mode = normalizeManagedMode(rawMode)
+		var err error
+		daemon, err = parseManagedOptions(opts)
+		if err != nil {
+			return nil, err
+		}
+	}
 	appServerURL = normalizeAppServerURL(appServerURL)
 
 	var permissionProfile string
@@ -98,7 +132,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	if cmd == "" {
 		cmd = strings.TrimSpace(os.Getenv("CODEX_CLI_PATH"))
 	}
-	if _, err := resolveCodexExecutable(cmd); err != nil {
+	if _, err := resolveCodexExecutable(cmd); err != nil && (transport != "managed_daemon" || daemon.socket == "") {
 		return nil, fmt.Errorf("codex: CLI lookup failed (set cmd or install with npm install -g @openai/codex): %w", err)
 	}
 
@@ -119,7 +153,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		}
 	}
 
-	return &Agent{
+	agent := &Agent{
 		workDir:                 workDir,
 		model:                   model,
 		reasoningEffort:         normalizeReasoningEffort(reasoningEffort),
@@ -127,16 +161,39 @@ func New(opts map[string]any) (core.Agent, error) {
 		backend:                 backend,
 		appServerURL:            appServerURL,
 		permissionProfile:       permissionProfile,
+		appServerTransport:      transport,
 		codexHome:               strings.TrimSpace(codexHome),
 		systemPrompt:            strings.TrimSpace(systemPrompt),
 		appendPrompt:            strings.TrimSpace(appendPrompt),
 		requestUserInputTimeout: requestUserInputTimeout,
+		ignoreSessionPrefixes:   parseSessionFilterPrefixes(opts["session_filter"]),
 		cmd:                     cmd,
 		cliExtraArgs:            cliExtraArgs,
 		configEnv:               configEnv,
-		ignoreSessionPrefixes:   parseSessionFilterPrefixes(opts["session_filter"]),
 		activeIdx:               -1,
-	}, nil
+	}
+	if transport == "managed_daemon" {
+		approvalMode := ""
+		if raw, exists := opts["approval_mode"]; exists {
+			value, ok := raw.(string)
+			if !ok {
+				return nil, fmt.Errorf("codex: approval_mode must be a string")
+			}
+			approvalMode = strings.ToLower(strings.TrimSpace(value))
+			switch approvalMode {
+			case "", "default":
+				approvalMode = ""
+			case "request", "auto-review":
+			default:
+				return nil, fmt.Errorf("codex: approval_mode must be default, request or auto-review")
+			}
+		}
+		return &managedAgent{Agent: agent, daemon: daemon, approvalMode: approvalMode}, nil
+	}
+	if _, exists := opts["approval_mode"]; exists {
+		return nil, fmt.Errorf("codex: approval_mode requires managed_daemon transport")
+	}
+	return agent, nil
 }
 
 // parseRequestUserInputTimeoutMins converts request_user_input_timeout_mins
@@ -659,6 +716,11 @@ func (a *Agent) GetMode() string {
 func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	return a.workspaceAgentOptionsLocked()
+}
+
+// Caller holds a.mu, including when exporting managed permission overrides.
+func (a *Agent) workspaceAgentOptionsLocked() map[string]any {
 
 	opts := map[string]any{
 		"mode":    a.mode,

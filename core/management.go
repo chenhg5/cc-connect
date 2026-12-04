@@ -1265,7 +1265,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *http.Request, e *Engine, sessionID string) {
 	switch r.Method {
 	case http.MethodGet:
-		s := e.sessions.FindByID(sessionID)
+		agent, sessions, s, workspace := e.findSessionHistoryOwner(sessionID)
 		if s == nil {
 			mgmtError(w, http.StatusNotFound, "session not found")
 			return
@@ -1276,7 +1276,9 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 				histLimit = n
 			}
 		}
-		hist := s.GetHistory(histLimit)
+		// The helper logs upstream failures and retains local history. Session
+		// metadata must remain readable while the shared runtime is offline.
+		hist, _ := e.historyForSession(agent, s, histLimit)
 
 		histJSON := make([]map[string]any, len(hist))
 		for i, h := range hist {
@@ -1287,11 +1289,15 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 			}
 		}
 
-		idToKey, activeIDs := e.sessions.SessionKeyMap()
+		idToKey, activeIDs := sessions.SessionKeyMap()
 		sessionKey := idToKey[s.ID]
 
+		interactiveKey := sessionKey
+		if workspace != "" {
+			interactiveKey = workspace + ":" + sessionKey
+		}
 		e.interactiveMu.Lock()
-		_, live := e.interactiveStates[sessionKey]
+		_, live := e.interactiveStates[interactiveKey]
 		e.interactiveMu.Unlock()
 
 		s.mu.Lock()
@@ -1355,6 +1361,14 @@ func (m *ManagementServer) handleProjectSessionSwitch(w http.ResponseWriter, r *
 		mgmtError(w, http.StatusBadRequest, "session_key and session_id are required")
 		return
 	}
+	if _, shared := e.agent.(AgentSessionAttacher); shared {
+		if s, err := e.switchSharedManagementSession(body.SessionKey, body.SessionID); err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+		} else {
+			mgmtJSON(w, http.StatusOK, map[string]any{"message": "active session switched", "active_session_id": s.ID})
+		}
+		return
+	}
 	s, err := e.sessions.SwitchSession(body.SessionKey, body.SessionID)
 	if err != nil {
 		mgmtError(w, http.StatusNotFound, err.Error())
@@ -1408,6 +1422,14 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			action = parts[1]
 		}
 		if action == "activate" && r.Method == http.MethodPost {
+			if defaultSettingsOnly(e.agent) {
+				if _, err := e.applyDefaultProvider(e.agent, []string{"switch", provName}); err != nil {
+					mgmtError(w, http.StatusBadRequest, err.Error())
+					return
+				}
+				mgmtJSON(w, http.StatusOK, map[string]any{"active_provider": provName, "message": e.i18n.T(MsgDefaultSettingsSaved), "scope": "new_threads"})
+				return
+			}
 			found := false
 			for _, p := range ps.ListProviders() {
 				if p.Name == provName {
@@ -1642,6 +1664,10 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 	model, err := e.switchModel(body.Model)
 	if err != nil {
 		mgmtError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if defaultSettingsOnly(e.agent) {
+		mgmtJSON(w, http.StatusOK, map[string]any{"model": model, "message": e.i18n.T(MsgDefaultSettingsSaved), "scope": "new_threads"})
 		return
 	}
 	mgmtJSON(w, http.StatusOK, map[string]any{
