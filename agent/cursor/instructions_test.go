@@ -104,3 +104,64 @@ func TestMissingInstructionsFileRefusesTurn(t *testing.T) {
 		t.Fatalf("missing managed instructions must fail explicitly, got %v", err)
 	}
 }
+
+func TestCursorAttachmentDir_WritesOutsideWorkDir(t *testing.T) {
+	workDir := t.TempDir()
+	attachDir := filepath.Join(t.TempDir(), "cursor-attachments")
+	cli := filepath.Join(t.TempDir(), "cursor-agent")
+	script := "#!/bin/sh\nfor arg do printf '%s\\n' \"$arg\"; done > \"$CURSOR_TEST_ARGS\"\nprintf '%s\\n' '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"session_id\":\"cursor-att\"}'\n"
+	if err := os.WriteFile(cli, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	argsFile := filepath.Join(t.TempDir(), "args")
+	a, err := New(map[string]any{
+		"cmd":            cli,
+		"work_dir":       workDir,
+		"attachment_dir": attachDir,
+		"mode":           "yolo",
+		"env":            map[string]any{"CURSOR_TEST_ARGS": argsFile},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	session, err := a.StartSession(ctx, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = session.Close() }()
+
+	if err := session.Send(
+		"check",
+		"msg-cursor-1",
+		[]core.ImageAttachment{{MimeType: "image/png", Data: []byte("cur-img")}},
+		[]core.FileAttachment{{FileName: "brief.txt", Data: []byte("cur-file")}},
+	); err != nil {
+		t.Fatal(err)
+	}
+	for {
+		select {
+		case event := <-session.Events():
+			if event.Type == core.EventError {
+				t.Fatal(event.Error)
+			}
+			if event.Type == core.EventResult {
+				goto done
+			}
+		case <-ctx.Done():
+			t.Fatal(ctx.Err())
+		}
+	}
+done:
+	if _, err := os.Stat(filepath.Join(workDir, ".cc-connect")); !os.IsNotExist(err) {
+		t.Fatalf("workDir/.cc-connect must not be created, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(attachDir, "msg-cursor-1", "brief.txt")); err != nil {
+		t.Fatalf("expected file attachment in attachDir: %v", err)
+	}
+	imgs, err := filepath.Glob(filepath.Join(attachDir, "msg-cursor-1", "img_*.png"))
+	if err != nil || len(imgs) != 1 {
+		t.Fatalf("expected 1 image in attachDir/msg-cursor-1, got %v (err=%v)", imgs, err)
+	}
+}

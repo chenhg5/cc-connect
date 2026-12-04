@@ -31,6 +31,7 @@ func init() {
 //   - "yolo":    auto mode (uses the permission flag supported by the installed CLI)
 type Agent struct {
 	workDir              string
+	attachmentDir        string
 	model                string
 	variant              string // passed as --variant (model variant / reasoning effort)
 	mode                 string
@@ -69,6 +70,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if workDir == "" {
 		workDir = "."
 	}
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	model, _ := opts["model"].(string)
 	variant, _ := opts["variant"].(string)
 	variant = normalizeVariant(variant)
@@ -90,6 +93,7 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	return &Agent{
 		workDir:              workDir,
+		attachmentDir:        attachmentDir,
 		model:                model,
 		variant:              variant,
 		mode:                 mode,
@@ -248,6 +252,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.agentName != "" {
 		opts["agent"] = a.agentName
+	}
+	if a.attachmentDir != "" {
+		opts["attachment_dir"] = a.attachmentDir
 	}
 	if len(a.configEnv) > 0 {
 		env := make(map[string]string, len(a.configEnv))
@@ -561,6 +568,7 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, vari
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
+	attachmentDir := a.attachmentDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
 	if modelOverride != "" {
@@ -581,6 +589,7 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, vari
 		return nil, err
 	}
 	s.variant = variant
+	s.attachmentDir = attachmentDir
 	return s, nil
 }
 
