@@ -19,7 +19,7 @@ type issue2468Transport struct {
 }
 
 func (transport *issue2468Transport) RoundTrip(request *http.Request) (*http.Response, error) {
-	defer request.Body.Close()
+	defer func() { _ = request.Body.Close() }()
 
 	var payload struct {
 		RichMessage struct {
