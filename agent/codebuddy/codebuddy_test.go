@@ -9,16 +9,20 @@ import (
 
 func TestNew_ParsesOptions(t *testing.T) {
 	opts := map[string]any{
-		"work_dir":             t.TempDir(),
-		"model":                "space-bunny",
-		"reasoning_effort":     "high",
-		"mode":                 "yolo",
-		"allowed_tools":        []any{"Read", "Grep"},
-		"disallowed_tools":     []any{"WebSearch"},
-		"max_context_tokens":   5000,
+		// run_as_user triggers isolation mode so New() skips the external
+		// codebuddy CLI lookup — this test only checks option parsing and
+		// must not require the CLI on the runner.
+		"run_as_user":           "test-user",
+		"work_dir":              t.TempDir(),
+		"model":                 "space-bunny",
+		"reasoning_effort":      "high",
+		"mode":                  "yolo",
+		"allowed_tools":         []any{"Read", "Grep"},
+		"disallowed_tools":      []any{"WebSearch"},
+		"max_context_tokens":    5000,
 		"context_window_tokens": 1000000,
-		"plugin_dir":           []any{"/tmp/p1", "/tmp/p2"},
-		"env":                  map[string]any{"CODEBUDDY_CONFIG_DIR": "/tmp/cb"},
+		"plugin_dir":            []any{"/tmp/p1", "/tmp/p2"},
+		"env":                   map[string]any{"CODEBUDDY_CONFIG_DIR": "/tmp/cb"},
 	}
 	a, err := New(opts)
 	if err != nil {

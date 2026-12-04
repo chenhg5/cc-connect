@@ -358,7 +358,11 @@ func (s *session) handleLine(line string) {
 		requestID, _ := raw["request_id"].(string)
 		slog.Debug("codebuddy: permission cancelled", "request_id", requestID)
 	default:
-		slog.Debug("codebuddy: unrecognized event type", "type", eventType, "raw", raw)
+		// Never log the raw event map: it can carry prompts, tool results and
+		// other sensitive content (cmd/logcheck rejects it). Known fields
+		// only; include subtype when present to keep the message diagnostic.
+		subtype, _ := raw["subtype"].(string)
+		slog.Debug("codebuddy: unrecognized event type", "type", eventType, "subtype", subtype)
 	}
 }
 
