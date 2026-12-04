@@ -207,9 +207,10 @@ func findInlineConclusion(md string) int {
 }
 
 // SplitAtToolBoundary splits accumulated assistant text chunks at the index
-// that started after the last tool result. Everything before the boundary is
-// process narration; everything after it is the final answer. It returns
-// ("", "") when either side would be empty.
+// that started after the last tool event (tool_use or tool_result, whichever
+// the adapter emits). Everything before the boundary is process narration;
+// everything after it is the final answer. It returns ("", "") when either
+// side would be empty.
 func SplitAtToolBoundary(parts []string, boundary int) (process, answer string) {
 	if boundary <= 0 || boundary >= len(parts) {
 		return "", ""

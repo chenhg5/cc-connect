@@ -4028,9 +4028,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 	var textParts []string
-	// lastToolTextIdx is len(textParts) at the last tool result: the text
-	// accumulated after it is the final answer, everything before is process
-	// narration. -1 means no tool round happened in this turn.
+	// lastToolTextIdx is len(textParts) at the last tool event (use or result):
+	// the text accumulated after it is the final answer, everything before is
+	// process narration. -1 means no tool round happened in this turn.
 	lastToolTextIdx := -1
 	var segmentStart int // index into textParts: text before this has been sent/displayed
 	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
@@ -4456,6 +4456,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			afterTool = true
+			// Mark the tool boundary here as well: the claude adapter emits
+			// tool_use but no tool_result event, so relying on EventToolResult
+			// alone left the structural split with no boundary at all.
+			lastToolTextIdx = len(textParts)
 			toolCount++
 			// The card starts on its own start-delay timer (turnCard.Start),
 			// not on the first tool event; SetStep only updates memory until
@@ -5137,7 +5141,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					process, answer, found := SplitProcessAnswer(cardText)
 					if !found && lastToolTextIdx > 0 {
 						// Structural fallback: everything before the last tool
-						// result is progress narration, everything after it is
+						// event is progress narration, everything after it is
 						// the final answer. Keeps the body conclusion-first even
 						// when the model uses a label shape the splitter does
 						// not recognise.
@@ -5161,6 +5165,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						slog.Warn("card body has no conclusion separator; progress narration may stay in the body",
 							"session", sessionKey,
 							"body_len", len([]rune(displayAnswer)),
+							"last_tool_text_idx", lastToolTextIdx,
+							"text_parts", len(textParts),
 							"first_line", truncateIf(firstLine, 80))
 					}
 				}

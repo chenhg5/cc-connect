@@ -13680,6 +13680,14 @@ func TestProcessInteractiveEvents_PinsPreambleIntoUnifiedCard(t *testing.T) {
 }
 
 func TestProcessInteractiveEvents_StructuralSplitFoldsNarrationIntoPanel(t *testing.T) {
+	// The claude adapter emits tool_use but no tool_result; codex/gemini emit
+	// both. The boundary must exist in either stream shape.
+	t.Run("tool_use_only", func(t *testing.T) { assertStructuralSplitFoldsNarration(t, false) })
+	t.Run("tool_use_and_result", func(t *testing.T) { assertStructuralSplitFoldsNarration(t, true) })
+}
+
+func assertStructuralSplitFoldsNarration(t *testing.T, includeToolResult bool) {
+	t.Helper()
 	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
 	e.display.CardMode = "unified"
@@ -13704,10 +13712,12 @@ func TestProcessInteractiveEvents_StructuralSplitFoldsNarrationIntoPanel(t *test
 	state.taskCard = tc
 	state.mu.Unlock()
 
-	success := true
 	agentSession.events <- Event{Type: EventText, Content: "先查知识库。"}
 	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "x"}
-	agentSession.events <- Event{Type: EventToolResult, ToolName: "Read", ToolResult: "ok", ToolStatus: "completed", ToolSuccess: &success}
+	if includeToolResult {
+		success := true
+		agentSession.events <- Event{Type: EventToolResult, ToolName: "Read", ToolResult: "ok", ToolStatus: "completed", ToolSuccess: &success}
+	}
 	agentSession.events <- Event{Type: EventText, Content: "关键信息：已永久屏蔽，不会再报。"}
 	agentSession.events <- Event{Type: EventResult, Content: "关键信息：已永久屏蔽，不会再报。", Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-struct", time.Now(), nil, nil, nil)
