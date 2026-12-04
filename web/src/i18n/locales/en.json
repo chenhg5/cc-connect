@@ -8,7 +8,10 @@
     "cron": "Cron",
     "bridge": "Bridge",
     "skills": "Skills",
-    "system": "System"
+    "system": "System",
+    "openMenu": "Open menu",
+    "closeMenu": "Close menu",
+    "navigation": "Navigation"
   },
   "dashboard": {
     "title": "Dashboard",
@@ -56,13 +59,41 @@
       "overview": "Overview",
       "providers": "Providers",
       "heartbeat": "Heartbeat",
-      "settings": "Settings"
-    }
+      "settings": "Settings",
+      "workspaces": "Workspaces"
+    },
+    "workspaceMode": "Multi-workspace mode",
+    "workspaceModeHint": "Route different chat channels to different working directories under a shared base directory.",
+    "workspaceModeEnable": "Enable multi-workspace mode",
+    "workspaceModeWarning": "Switching modes requires a restart. The single work_dir is not used while multi-workspace mode is on.",
+    "workspaceBaseDir": "Base directory",
+    "workspaceBaseDirRequired": "Base directory is required to enable multi-workspace mode.",
+    "workspaceModeConfirm": "Changing workspace mode requires a service restart. Continue?",
+    "workspaceBindings": "Channel bindings",
+    "workspaceNoBindings": "No channels are bound to a workspace yet.",
+    "workspaceActive": "active",
+    "workspaceIdle": "idle",
+    "workspaceAddBinding": "Bind a channel",
+    "workspaceChannelKey": "Channel key",
+    "workspaceChannelName": "Channel name (optional)",
+    "workspacePath": "Workspace path",
+    "workspaceSuggestions": "Unbound directories in base_dir:",
+    "workspaceBind": "Bind"
   },
   "sessions": {
     "title": "Sessions",
     "id": "ID",
     "sessionKey": "Session key",
+    "userName": "User name",
+    "userId": "User ID",
+    "chatName": "Chat name",
+    "chatId": "Chat ID",
+    "chatType": "Chat type",
+    "chatTypeGroup": "Group",
+    "chatTypeSingle": "Private chat",
+    "sessionId": "Session ID",
+    "agentSessionId": "Agent session ID",
+    "copy": "Copy",
     "name": "Name",
     "platform": "Platform",
     "active": "Active",
@@ -82,7 +113,9 @@
     "bridgeConnected": "connected",
     "bridgeConnecting": "connecting...",
     "bridgeDisconnected": "disconnected",
-    "bridgeNotAvailable": "Bridge not available. Enable [bridge] in config.toml to chat from web."
+    "bridgeNotAvailable": "Bridge not available. Enable [bridge] in config.toml to chat from web.",
+    "managementUnavailable": "Cannot reach the management API, or authentication failed. Check the API connection and token.",
+    "bridgeStartFailed": "Bridge failed to start{{detail}}. Check the server logs."
   },
   "providers": {
     "title": "Providers",

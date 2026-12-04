@@ -8,7 +8,10 @@
     "cron": "スケジュールジョブ",
     "bridge": "ブリッジ",
     "skills": "スキル",
-    "system": "システム"
+    "system": "システム",
+    "openMenu": "メニューを開く",
+    "closeMenu": "メニューを閉じる",
+    "navigation": "ナビゲーション"
   },
   "dashboard": {
     "title": "ダッシュボード",
@@ -56,13 +59,41 @@
       "overview": "概要",
       "providers": "プロバイダー",
       "heartbeat": "ハートビート",
-      "settings": "設定"
-    }
+      "settings": "設定",
+      "workspaces": "ワークスペース"
+    },
+    "workspaceMode": "マルチワークスペースモード",
+    "workspaceModeHint": "共有のベースディレクトリの下で、異なるチャットチャンネルを異なる作業ディレクトリにルーティングします。",
+    "workspaceModeEnable": "マルチワークスペースモードを有効化",
+    "workspaceModeWarning": "モードの切り替えには再起動が必要です。マルチワークスペースモードが有効な間は単一の work_dir は使用されません。",
+    "workspaceBaseDir": "ベースディレクトリ",
+    "workspaceBaseDirRequired": "マルチワークスペースモードを有効にするにはベースディレクトリが必要です。",
+    "workspaceModeConfirm": "ワークスペースモードの変更にはサービスの再起動が必要です。続行しますか？",
+    "workspaceBindings": "チャンネルの紐付け",
+    "workspaceNoBindings": "まだワークスペースに紐付けられたチャンネルはありません。",
+    "workspaceActive": "実行中",
+    "workspaceIdle": "アイドル",
+    "workspaceAddBinding": "チャンネルを紐付け",
+    "workspaceChannelKey": "チャンネルキー",
+    "workspaceChannelName": "チャンネル名（任意）",
+    "workspacePath": "ワークスペースのパス",
+    "workspaceSuggestions": "base_dir 内の未紐付けディレクトリ:",
+    "workspaceBind": "紐付け"
   },
   "sessions": {
     "title": "セッション",
     "id": "ID",
     "sessionKey": "セッションキー",
+    "userName": "ユーザー名",
+    "userId": "ユーザー ID",
+    "chatName": "チャット名",
+    "chatId": "チャット ID",
+    "chatType": "チャット種別",
+    "chatTypeGroup": "グループ",
+    "chatTypeSingle": "個別チャット",
+    "sessionId": "セッション ID",
+    "agentSessionId": "Agent セッション ID",
+    "copy": "コピー",
     "name": "名前",
     "platform": "プラットフォーム",
     "active": "アクティブ",
@@ -82,7 +113,9 @@
     "bridgeConnected": "接続済み",
     "bridgeConnecting": "接続中...",
     "bridgeDisconnected": "未接続",
-    "bridgeNotAvailable": "ブリッジが利用できません。config.toml で [bridge] を有効にしてください。"
+    "bridgeNotAvailable": "ブリッジが利用できません。config.toml で [bridge] を有効にしてください。",
+    "managementUnavailable": "管理 API に接続できないか、認証に失敗しました。接続とトークンを確認してください。",
+    "bridgeStartFailed": "ブリッジの起動に失敗しました{{detail}}。サーバーログを確認してください。"
   },
   "providers": {
     "title": "プロバイダー",

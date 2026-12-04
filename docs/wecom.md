@@ -59,6 +59,7 @@ type = "wecom"
 mode = "websocket"
 bot_id = "your-bot-id"
 bot_secret = "your-bot-secret"
+ws_url = "wss://openws.work.weixin.qq.com"   # optional; 私有化部署时填写私有 WebSocket 地址
 allow_from = "*"
 ```
 
@@ -69,6 +70,7 @@ allow_from = "*"
 | `mode` | ✅ | 必须为 `"websocket"` |
 | `bot_id` | ✅ | 智能机器人 BotID |
 | `bot_secret` | ✅ | 智能机器人 Secret |
+| `ws_url` | ❌ | WebSocket 端点地址（默认 `wss://openws.work.weixin.qq.com`；**私有化部署**时改为你的私有地址，如 `wss://your-wecom-host:port/im_openws?bizid=<id>`） |
 | `allow_from` | ❌ | 允许的用户 ID（默认 `"*"` 允许所有） |
 
 ### 第三步：启动并验证
@@ -86,14 +88,110 @@ level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
 
 在企业微信中找到你的机器人，发送一条消息测试即可。
 
+引用文件时，下载成功的附件会在传给 AI 的引用上下文中标注文件名，例如 `[file: 合同.pdf]`。如果企微回调未提供文件对象或下载地址（例如群聊中引用机器人发送的文件），或下载失败，上下文会明确标注 `[file unavailable: quoted attachment could not be retrieved]`，表示本次没有取得该引用文件。此时可重新上传文件后再提问。文件名是附件的名称提示；实际落盘时可能因同名冲突而添加后缀。
+
 ### 技术细节
 
-- **连接地址**：`wss://openws.work.weixin.qq.com`
+- **连接地址**：默认 `wss://openws.work.weixin.qq.com`（公有云）；可通过 `ws_url` 覆盖为私有化部署地址（格式同 `wss://your-wecom-host:port/im_openws?bizid=<id>`）
 - **认证方式**：连接后发送 `aibot_subscribe`（bot_id + secret）
 - **心跳**：每 30 秒发送 `ping`
 - **自动重连**：连接断开后指数退避重连（1s → 2s → 4s → ... → 30s max）
 - **图片回传**：通过 `aibot_upload_media_*` 上传临时素材，再用 `aibot_send_msg` 发送图片
 - **限制**：同一机器人仅支持 1 个长连接；30 条/分钟、1000 条/小时
+
+---
+
+## 私有化部署（自定义 WebSocket 地址）
+
+如果你的企业微信是**私有化部署**（on-premise / 自建服务器），智能机器人的 WebSocket 端点不再是公有云的 `wss://openws.work.weixin.qq.com`，而是你公司内网或专有云中的地址。cc-connect 支持通过 `ws_url` 配置项覆盖默认端点。
+
+### 何时使用
+
+- 企业微信为**私有化部署**版本
+- 智能机器人 WebSocket 服务地址与公有云不同
+- 需要连接到内网/专有云的 `wss://your-host:port/im_openws?bizid=<id>` 端点
+
+> ⚠️ 如果你使用的是企业微信**公有云**（SaaS）服务，**不需要**配置 `ws_url`，保持默认即可。错误地填写私有化地址会导致无法连接公有云服务。
+
+### 配置方法
+
+在 `config.toml` 的 wecom 平台配置中增加 `ws_url` 项：
+
+```toml
+[[projects.platforms]]
+type = "wecom"
+
+[projects.platforms.options]
+mode = "websocket"
+bot_id = "your-bot-id"
+bot_secret = "your-bot-secret"
+# 私有化部署：填写你的私有 WebSocket 地址
+ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"
+allow_from = "*"
+```
+
+#### 配置项说明
+
+| 配置项 | 必填 | 说明 |
+|--------|------|------|
+| `ws_url` | ❌ | WebSocket 端点地址。**公有云**无需填写（默认 `wss://openws.work.weixin.qq.com`）；**私有化部署**填写你的私有地址，如 `wss://your-wecom-host:port/im_openws?bizid=<id>` |
+
+### 获取私有化 WebSocket 地址
+
+私有化部署的 WebSocket 地址通常由你的企业微信运维团队提供，一般格式为：
+
+```
+wss://<私有化域名或IP>:<端口>/im_openws?bizid=<企业/业务ID>
+```
+
+如果不确定地址，请联系企业管理员或参考企业微信私有化部署文档。
+
+### 部署步骤
+
+1. **确认私有化地址**：向企业微信运维团队索取智能机器人 WebSocket 端点地址（含 `bizid` 等参数）。
+
+2. **配置 `config.toml`**：按上方示例填写 `mode = "websocket"`、`bot_id`、`bot_secret` 及 `ws_url`。
+
+3. **网络连通性检查**：确保 cc-connect 所在服务器可访问 `ws_url` 指定的地址（内网或专有云环境需放通防火墙 / 安全组策略）。
+
+   ```bash
+   # 测试 TLS 握手连通性（替换为你的地址）
+   openssl s_client -connect your-wecom-host:port -servername your-wecom-host </dev/null
+   ```
+
+4. **启动 cc-connect**：
+
+   ```bash
+   cc-connect -config /path/to/config.toml
+   ```
+
+5. **验证连接**：日志中应出现你配置的私有化地址，并订阅成功：
+
+   ```
+   level=INFO msg="wecom-ws: connecting" endpoint=wss://your-wecom-host:port/im_openws?bizid=10001
+   level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
+   ```
+
+6. **功能测试**：在企业微信中找到机器人发送一条消息，确认能正常收发。
+
+### 注意事项
+
+- **协议**：`ws_url` 必须使用 `wss://`（TLS 加密）协议；明文 `ws://` 仅在受信任的内网测试环境使用，生产环境不建议。
+- **证书**：若私有化端点使用自签名证书，需确保 cc-connect 运行环境的 CA 信任链包含该证书，否则握手会失败。可通过系统证书库或 `SSL_CERT_FILE` / `SSL_CERT_DIR` 环境变量指定。
+- **端口**：确认端口已在防火墙 / 安全组放通，且未被其他服务占用。
+- **bizid 参数**：地址中的 `bizid` 等查询参数由私有化部署方提供，缺失或错误会导致订阅失败。
+- **回退行为**：`ws_url` 留空或仅含空白字符时，自动回退到默认公有云地址 `wss://openws.work.weixin.qq.com`，不会因配置缺省而报错。
+- **同一机器人单连接**：私有化部署同样遵循「同一机器人仅支持 1 个长连接」的限制，请勿多实例同时连接同一 `bot_id`。
+
+### 故障排查
+
+| 现象 | 可能原因 / 处理 |
+|------|----------------|
+| `dial: ... connection refused` | 地址或端口不对，或防火墙未放通 |
+| `dial: ... certificate signed by unknown authority` | 自签名证书未被信任，配置 CA 证书 |
+| `dial: ... tls: handshake failure` | 端点不支持 TLS，或协议版本不匹配；确认应使用 `wss://` |
+| 日志 `endpoint=wss://openws.work.weixin.qq.com`（非你的私有地址） | `ws_url` 未生效，检查缩进 / 拼写 / 是否在 `[projects.platforms.options]` 下 |
+| 订阅后无响应 | `bizid` 等参数错误，或 `bot_id` / `bot_secret` 与私有化部署方提供的不一致 |
 
 ---
 
@@ -394,6 +492,43 @@ proxy = "http://vps-ip:8888"
 │                                                              │
 └─────────────────────────────────────────────────────────────┘
 ```
+
+---
+
+## 出站消息与上传限流
+
+默认关闭。需要限制消息和媒体上传频率时，在对应的 `[projects.platforms.options]` 所有选项之后添加：
+
+```toml
+[projects.platforms.options.outbound_quota]
+enabled = true
+messages_per_minute = 20
+messages_per_hour = 900
+uploads_per_minute = 20
+uploads_per_hour = 900
+```
+
+只写 `enabled = true` 时，其余四项采用上述默认值。额度必须为正整数，可按部署环境调整；设为 `enabled = false` 关闭。`uploads_*` 仅用于 WebSocket 模式。
+
+`bot_id`、`corp_id` 等平台选项须放在这个子表之前，避免被 TOML 解析为配额选项。
+
+`burst_limit` / `burst_window_secs` 属于微信（`weixin`）平台配置，并非企业微信（`wecom`）选项。企业微信配置中出现这些键会报错，请移除并按上例配置 `outbound_quota`；字符串、负数、非整数和未知的配额选项均会报错。这些配置错误会导致整个 cc-connect 守护进程启动失败，影响全部项目和平台。
+
+**修改后须重启生效**：聊天命令 `/config reload` 不会重新创建平台实例，因此不会更新 `outbound_quota`。修改后请重启 cc-connect 进程；如果通过项目管理重新创建平台实例，须覆盖所有共用该账号的项目，并确保它们的有效配置一致。
+
+| 操作 | 配额范围 | 计数方式 |
+|---|---|---|
+| HTTP 文本、Markdown、图片消息 | 同一应用的接收成员 | 每个消息请求一次；长文本每个分片一次 |
+| WebSocket 回复、主动文本、图片、文件消息 | 同一机器人的会话 | 回复和主动消息共用；同群所有成员共用群额度 |
+| WebSocket 媒体上传 | 同一机器人 | 每次上传初始化一次；上传分片和完成请求不重复计数 |
+
+`20/900` 是留有余量的本地默认值。服务端限制见[应用消息规则](https://developer.work.weixin.qq.com/document/path/90236)和[长连接规则](https://developer.work.weixin.qq.com/document/path/101463)。
+
+- **等待发送**：分钟和小时两个滚动窗口同时生效。超额后按入队顺序等待，直到有额度、请求取消或平台停止；小时额度耗尽时可能长时间排队。排队时间计入调用方的超时，超时或取消后不会继续排队发送。
+- **消息与上传分别计数**：媒体上传后，发送媒体消息另计消息额度；HTTP 素材上传不占成员消息额度。失败的网络尝试也计入额度，不自动重试。
+- **跨项目共享**：同进程、同一端点的相同账号共享额度，启用状态和有效额度须一致；只给其中一个项目启用、另一个项目未配置配额也会冲突。冲突会列出字段及双方数值，并使整个 cc-connect 守护进程启动失败，影响全部项目和平台。HTTP 模式的 `uploads_*` 不参与额度冲突检查。重连保留计数，进程重启后重置；其他进程的发送量不在统计范围内。
+- **与通用限流叠加**：可配合 `[outgoing_rate_limit.platforms.wecom]` 使用；本功能按实际发送请求计数，包含长文本分片和媒体消息。应用日配额和 IP 级 API 限制需另行管理。
+- **未授权消息提示**：WebSocket 模式下，每个平台实例最多保留一个拒绝提示任务，繁忙时直接丢弃额外提示，不建立待发队列；即使配额关闭也有此保护。提示仍遵守消息配额，等待超过 5 秒或平台停止时取消。超时不保证中断已经开始的底层 socket 写入，在途任务结束前不会接纳新提示。无论提示是否发出，未授权消息都不会交给 agent。
 
 ---
 

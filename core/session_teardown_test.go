@@ -64,8 +64,8 @@ func TestAwaitSessionCloseReturnsImmediatelyWhenNoTeardown(t *testing.T) {
 	}
 }
 
-// An overlapping teardown replaces the registration; the first one finishing
-// must not release a waiter that the second one is still holding.
+// Overlapping teardowns share one barrier; the first one finishing must not
+// release a waiter while the second is still running.
 func TestOverlappingTeardownKeepsSpawnBlocked(t *testing.T) {
 	e := newTestEngine()
 	defer e.cancel()
@@ -95,6 +95,60 @@ func TestOverlappingTeardownKeepsSpawnBlocked(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("awaitSessionClose did not return after the overlapping teardown finished")
+	}
+}
+
+func TestCmdCancelRepliesBeforeCloseAndKeepsSpawnBarrier(t *testing.T) {
+	e := newTestEngine()
+	defer e.cancel()
+	p := &stubPlatformEngine{n: "test"}
+	const key = "test:cancel-close-barrier"
+	old := newBlockingCloseSession("old-agent")
+	defer func() {
+		select {
+		case <-old.releaseClose:
+		default:
+			close(old.releaseClose)
+		}
+	}()
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{agentSession: old, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Unlock()
+
+	commandDone := make(chan struct{})
+	go func() {
+		e.cmdCancel(p, &Message{SessionKey: key, ReplyCtx: "ctx"})
+		close(commandDone)
+	}()
+	select {
+	case <-old.closeStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old process Close did not start")
+	}
+	select {
+	case <-commandDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/cancel waited for blocked Close before replying")
+	}
+	if got := p.getSent(); len(got) == 0 || got[len(got)-1] != e.i18n.T(MsgSessionCancelled) {
+		t.Fatalf("/cancel reply = %v", got)
+	}
+
+	barrierDone := make(chan bool, 1)
+	go func() { barrierDone <- e.awaitSessionClose(key) }()
+	select {
+	case <-barrierDone:
+		t.Fatal("new session could start while old Close is blocked")
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(old.releaseClose)
+	select {
+	case clean := <-barrierDone:
+		if !clean {
+			t.Fatal("close barrier reported an unclean wait")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("close barrier remained after old process exited")
 	}
 }
 

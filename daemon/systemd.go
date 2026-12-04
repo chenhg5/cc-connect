@@ -17,6 +17,16 @@ const (
 	systemdServiceName = ServiceName + ".service"
 )
 
+// systemdTemplateOwnedEnvKeys are keys the unit template renders directly; if
+// they also appear in cfg.EnvExtra the template version wins.
+var systemdTemplateOwnedEnvKeys = map[string]struct{}{
+	"CC_LOG_FILE":        {},
+	"CC_LOG_MAX_SIZE":    {},
+	"CC_LOG_MAX_BACKUPS": {},
+	"PATH":               {},
+	"HOME":               {},
+}
+
 type systemdManager struct {
 	system bool // true = system-level (/etc/systemd/system), false = user-level (~/.config/systemd/user)
 }
@@ -188,6 +198,14 @@ func (m *systemdManager) buildUnit(cfg Config) string {
 	if cfg.EnvPATH != "" {
 		fmt.Fprintf(&sb, "Environment=\"PATH=%s\"\n", cfg.EnvPATH)
 	}
+	// HOME: systemd does not propagate HOME to system units by default.
+	// Without this line, os.UserHomeDir() fails in the daemon and any
+	// subprocess it spawns; config.Load then falls back to a relative
+	// data_dir which agents (cd'd into work_dir) resolve to the wrong
+	// place, e.g. <work_dir>/.cc-connect instead of <HOME>/.cc-connect.
+	if cfg.HomeDir != "" {
+		fmt.Fprintf(&sb, "Environment=\"HOME=%s\"\n", escapeSystemdEnvValue(cfg.HomeDir))
+	}
 	if len(cfg.EnvExtra) > 0 {
 		keys := make([]string, 0, len(cfg.EnvExtra))
 		for key := range cfg.EnvExtra {
@@ -195,6 +213,9 @@ func (m *systemdManager) buildUnit(cfg Config) string {
 		}
 		sort.Strings(keys)
 		for _, key := range keys {
+			if _, owned := systemdTemplateOwnedEnvKeys[key]; owned {
+				continue
+			}
 			if !isValidEnvName(key) {
 				slog.Warn("daemon: systemd: dropping invalid env name from EnvExtra",
 					"key", key)
@@ -220,6 +241,13 @@ func (m *systemdManager) buildUnit(cfg Config) string {
 // quotes of an `Environment="KEY=VALUE"` directive. Per systemd.exec(5),
 // backslashes and double quotes need escaping; literal newlines and tabs
 // must be encoded as `\n` / `\t` so the unit file remains a single line.
+//
+// `%` is escaped to `%%` as well. systemd expands specifiers in Environment=
+// values, so a literal `%` in a path is not inert: `%Q` (or any other
+// unknown specifier) makes the unit invalid, and `%n` silently expands to
+// the unit name — which would point HOME at a directory that does not
+// exist. A home directory is a plausible place for a `%`, so it must
+// survive verbatim.
 func escapeSystemdEnvValue(v string) string {
 	var b strings.Builder
 	b.Grow(len(v))
@@ -235,6 +263,8 @@ func escapeSystemdEnvValue(v string) string {
 			b.WriteString(`\r`)
 		case '\t':
 			b.WriteString(`\t`)
+		case '%':
+			b.WriteString(`%%`)
 		default:
 			b.WriteRune(r)
 		}

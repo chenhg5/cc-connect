@@ -5,7 +5,9 @@ import (
 	"context"
 	"flag"
 	"io"
+	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -50,6 +52,144 @@ func (s *stubMainAgentSession) Events() <-chan core.Event                       
 func (s *stubMainAgentSession) Close() error                                          { return nil }
 func (s *stubMainAgentSession) CurrentSessionID() string                              { return "" }
 func (s *stubMainAgentSession) Alive() bool                                           { return true }
+
+type versionProbeTransport func(*http.Request) (*http.Response, error)
+
+func (f versionProbeTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Run the real entry point in a child so os.Exit and logging cannot affect
+// other tests. Any accidental update request stays inside this fake transport.
+func TestVersionProbeHelperProcess(t *testing.T) {
+	if os.Getenv("CC_CONNECT_VERSION_PROBE_TEST") != "1" {
+		return
+	}
+	separator := 0
+	for i, arg := range os.Args {
+		if arg == "--" {
+			separator = i
+			break
+		}
+	}
+	if separator == 0 {
+		t.Fatal("missing helper argument separator")
+	}
+	os.Args = append([]string{"cc-connect"}, os.Args[separator+1:]...)
+	version, commit, buildTime = "v0.0.0-test", "test-commit", "test-build"
+	requests := make(chan struct{}, 1)
+	http.DefaultTransport = versionProbeTransport(func(*http.Request) (*http.Response, error) {
+		select {
+		case requests <- struct{}{}:
+		default:
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"tag_name":"v0.0.0-test"}`))}, nil
+	})
+	main()
+	select {
+	case <-requests:
+		t.Fatal("version query started a background update request")
+	case <-time.After(50 * time.Millisecond):
+	}
+	os.Exit(0)
+}
+
+func runVersionProbe(t *testing.T, dir, logFile string, args ...string) (string, string, error) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], append([]string{"-test.run=^TestVersionProbeHelperProcess$", "--"}, args...)...)
+	cmd.Dir = dir
+	cmd.Env = core.MergeEnv(os.Environ(), []string{
+		"CC_CONNECT_VERSION_PROBE_TEST=1", "CC_LOG_FILE=" + logFile,
+		"CC_LOG_MAX_SIZE=1", "CC_LOG_MAX_BACKUPS=1", "GORACE=atexit_sleep_ms=0",
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	err := cmd.Run()
+	return stdout.String(), stderr.String(), err
+}
+
+func TestVersionProbeHasNoDaemonSideEffects(t *testing.T) {
+	for _, logState := range []string{"new", "existing", "invalid_parent"} {
+		for _, variant := range []string{"long", "short", "explicit_true", "config", "invalid_log_size"} {
+			t.Run(logState+"/"+variant, func(t *testing.T) {
+				dir := t.TempDir()
+				logFile := filepath.Join(dir, "new-directory", "daemon.log")
+				switch logState {
+				case "existing":
+					logFile = filepath.Join(dir, "daemon.log")
+					for _, file := range []string{logFile, logFile + ".1"} {
+						if err := os.WriteFile(file, []byte("existing log contents\n"), 0600); err != nil {
+							t.Fatal(err)
+						}
+					}
+				case "invalid_parent":
+					parent := filepath.Join(dir, "regular-file")
+					if err := os.WriteFile(parent, []byte("not a directory"), 0600); err != nil {
+						t.Fatal(err)
+					}
+					logFile = filepath.Join(parent, "daemon.log")
+				}
+				args := []string{"--version"}
+				switch variant {
+				case "short":
+					args = []string{"-version"}
+				case "explicit_true":
+					args = []string{"--version=true"}
+				case "config":
+					args = []string{"--config", filepath.Join(dir, "missing.toml"), "--version"}
+				case "invalid_log_size":
+					args = []string{"--log-max-size", "invalid", "--version"}
+				}
+				stdout, stderr, err := runVersionProbe(t, dir, logFile, args...)
+				if err != nil {
+					t.Fatalf("version query: %v; stderr=%s", err, stderr)
+				}
+				if stdout != "cc-connect v0.0.0-test\ncommit:  test-commit\nbuilt:   test-build\n" || stderr != "" {
+					t.Fatalf("unexpected output: stdout=%q stderr=%q", stdout, stderr)
+				}
+				switch logState {
+				case "existing":
+					for _, file := range []string{logFile, logFile + ".1"} {
+						data, err := os.ReadFile(file)
+						if err != nil || string(data) != "existing log contents\n" {
+							t.Fatalf("version query changed log %s: %q, %v", file, data, err)
+						}
+					}
+				case "new":
+					if _, err := os.Stat(filepath.Dir(logFile)); !os.IsNotExist(err) {
+						t.Fatalf("version query created the log directory: %v", err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestVersionFalseRetainsNormalStartup(t *testing.T) {
+	dir := t.TempDir()
+	parent := filepath.Join(dir, "regular-file")
+	if err := os.WriteFile(parent, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	stdout, stderr, err := runVersionProbe(t, dir, filepath.Join(parent, "daemon.log"), "--version=true", "--version=false")
+	if err == nil || !strings.Contains(stderr, "failed to open log file") || stdout != "" {
+		t.Fatalf("--version=false bypassed normal startup: err=%v stdout=%q stderr=%q", err, stdout, stderr)
+	}
+}
+
+func TestParseRootCLIOptionsVersionSemantics(t *testing.T) {
+	for _, args := range [][]string{
+		{"--version=false"},
+		{"--version=true", "--version=false"},
+		{"--config", "--version"},
+		{"send", "--version"},
+	} {
+		opts, err := parseRootCLIOptions(args)
+		if err != nil || opts.showVersion {
+			t.Fatalf("args %q: showVersion=%v, error=%v", args, opts.showVersion, err)
+		}
+	}
+}
 
 func TestProjectStatePath(t *testing.T) {
 	dataDir := t.TempDir()
@@ -120,6 +260,33 @@ func TestApplyProjectStateOverride(t *testing.T) {
 	}
 	if agent.workDir != overrideDir {
 		t.Fatalf("agent workDir = %q, want %q", agent.workDir, overrideDir)
+	}
+}
+
+// In multi-workspace mode the working directory is decided per topic by the
+// binding table, and each workspace gets its own agent. A project-wide
+// work_dir_override left over from single-workspace mode must not be pushed
+// onto the global agent: it would shadow every binding, so /status reports the
+// same directory in all topics.
+func TestApplyProjectStateOverride_MultiWorkspaceKeepsConfiguredWorkDir(t *testing.T) {
+	baseDir := t.TempDir()
+	overrideDir := filepath.Join(t.TempDir(), "override")
+	if err := os.Mkdir(overrideDir, 0o755); err != nil {
+		t.Fatalf("mkdir override dir: %v", err)
+	}
+
+	store := core.NewProjectStateStore(filepath.Join(t.TempDir(), "projects", "demo.state.json"))
+	store.SetWorkDirOverride(overrideDir)
+
+	agent := &stubMainAgent{workDir: baseDir}
+	got := applyProjectStateOverrideForMode("demo", agent, baseDir, store, true)
+
+	if got != baseDir {
+		t.Fatalf("effective workDir = %q, want the configured %q", got, baseDir)
+	}
+	if agent.workDir != baseDir {
+		t.Fatalf("global agent workDir = %q, want %q; a project-wide override must not shadow the binding table",
+			agent.workDir, baseDir)
 	}
 }
 
@@ -219,6 +386,39 @@ func TestWireAgentProvidersStartsRefreshAfterProviderWiring(t *testing.T) {
 	}
 }
 
+func TestWireAgentProvidersAutoSelectsOnlyProvider(t *testing.T) {
+	agent := &stubProviderRefreshAgent{activateOK: true}
+	result := wireAgentProviders(agent, config.AgentConfig{Type: "claudecode", Providers: []config.ProviderConfig{{Name: "only", BaseURL: "https://example.com"}}})
+	if result.explicitProviderRequested || !result.activeProviderApplied || agent.activeName != "only" {
+		t.Fatalf("single provider was not selected: result=%+v active=%q", result, agent.activeName)
+	}
+	if !reflect.DeepEqual(agent.calls, []string{"set_providers", "set_active_provider"}) {
+		t.Fatalf("calls = %v", agent.calls)
+	}
+}
+
+func TestWireAgentProvidersDoesNotGuessAmongMultiple(t *testing.T) {
+	agent := &stubProviderRefreshAgent{activateOK: true}
+	result := wireAgentProviders(agent, config.AgentConfig{Type: "claudecode", Providers: []config.ProviderConfig{{Name: "first"}, {Name: "second"}}})
+	if result.activeProviderApplied || agent.activeName != "" {
+		t.Fatalf("multiple providers unexpectedly selected: result=%+v active=%q", result, agent.activeName)
+	}
+	if !reflect.DeepEqual(agent.calls, []string{"set_providers"}) {
+		t.Fatalf("calls = %v", agent.calls)
+	}
+}
+
+func TestWireAgentProvidersSelectsOnlyApplicableProvider(t *testing.T) {
+	agent := &stubProviderRefreshAgent{activateOK: true}
+	result := wireAgentProviders(agent, config.AgentConfig{Type: "claudecode", Providers: []config.ProviderConfig{
+		{Name: "codex-only", AgentTypes: []string{"codex"}},
+		{Name: "claude-only", AgentTypes: []string{"claudecode"}},
+	}})
+	if !result.activeProviderApplied || agent.activeName != "claude-only" {
+		t.Fatalf("applicable provider was not selected: result=%+v active=%q", result, agent.activeName)
+	}
+}
+
 func TestWireAgentProviders_SkipsRefreshWhenExplicitProviderActivationFails(t *testing.T) {
 	agent := &stubProviderRefreshAgent{}
 	agent.activateOK = false
@@ -308,13 +508,22 @@ func captureStderr(t *testing.T, fn func()) string {
 		os.Stderr = old
 	}()
 
+	// Drain concurrently. A Windows anonymous pipe buffers only 4KB, and
+	// printUsage emits its whole help text in a single Fprintf, so reading
+	// after fn returns deadlocks as soon as that output exceeds the buffer.
+	var buf bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		_, err := io.Copy(&buf, r)
+		done <- err
+	}()
+
 	fn()
 
 	if err := w.Close(); err != nil {
 		t.Fatalf("close writer: %v", err)
 	}
-	var buf bytes.Buffer
-	if _, err := io.Copy(&buf, r); err != nil {
+	if err := <-done; err != nil {
 		t.Fatalf("copy stderr: %v", err)
 	}
 	if err := r.Close(); err != nil {

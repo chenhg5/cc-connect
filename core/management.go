@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,6 +31,8 @@ type ProjectSettingsUpdate struct {
 	ReplyFooter          *bool
 	InjectSender         *bool
 	PlatformAllowFrom    map[string]string
+	WorkspaceMode        *string
+	WorkspaceBaseDir     *string
 }
 
 // ManagementServer provides an HTTP REST API for external management tools
@@ -145,10 +148,10 @@ type GlobalProviderInfo struct {
 		Model string `json:"model"`
 		Alias string `json:"alias,omitempty"`
 	} `json:"models,omitempty"`
-	Endpoints       map[string]string              `json:"endpoints,omitempty"`
-	AgentModels     map[string]string              `json:"agent_models,omitempty"`
-	AgentModelLists map[string][]GlobalModelEntry   `json:"agent_model_lists,omitempty"`
-	Codex           *GlobalCodexConfig              `json:"codex,omitempty"`
+	Endpoints       map[string]string             `json:"endpoints,omitempty"`
+	AgentModels     map[string]string             `json:"agent_models,omitempty"`
+	AgentModelLists map[string][]GlobalModelEntry `json:"agent_model_lists,omitempty"`
+	Codex           *GlobalCodexConfig            `json:"codex,omitempty"`
 }
 
 // GlobalModelEntry is a model entry inside AgentModelLists.
@@ -187,12 +190,39 @@ func (m *ManagementServer) SetListCCSwitchProviders(fn func() ([]CCSwitchProvide
 
 // CCSwitchProviderInfo represents a provider read from the cc-switch database.
 type CCSwitchProviderInfo struct {
-	Name      string `json:"name"`
-	AppType   string `json:"app_type"`
-	APIKey    string `json:"api_key,omitempty"`
-	BaseURL   string `json:"base_url,omitempty"`
-	Model     string `json:"model,omitempty"`
-	IsCurrent bool   `json:"is_current"`
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	ImportName string `json:"import_name,omitempty"`
+	AppType    string `json:"app_type"`
+	APIKey     string `json:"api_key,omitempty"`
+	BaseURL    string `json:"base_url,omitempty"`
+	Model      string `json:"model,omitempty"`
+	IsCurrent  bool   `json:"is_current"`
+}
+
+// nameCCSwitchImports gives same-named source providers stable distinct
+// destination names while leaving unique names unchanged.
+func nameCCSwitchImports(providers []CCSwitchProviderInfo) []CCSwitchProviderInfo {
+	nameCounts := make(map[string]int, len(providers))
+	for _, p := range providers {
+		nameCounts[p.Name]++
+	}
+	result := make([]CCSwitchProviderInfo, len(providers))
+	copy(result, providers)
+	baseCounts := make(map[string]int, len(result))
+	for i := range result {
+		result[i].ImportName = result[i].Name
+		if nameCounts[result[i].Name] > 1 {
+			result[i].ImportName = fmt.Sprintf("%s (%s)", result[i].Name, result[i].AppType)
+		}
+		baseCounts[result[i].ImportName]++
+	}
+	for i := range result {
+		if baseCounts[result[i].ImportName] > 1 {
+			result[i].ImportName += " [" + result[i].ID + "]"
+		}
+	}
+	return result
 }
 
 func (m *ManagementServer) Start() {
@@ -412,9 +442,9 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 				info := ph.PlatformHealth()
 				if info.Degraded {
 					entry := map[string]any{
-						"name":    info.Name,
-						"reason":  info.DegradedReason,
-						"since":   info.DegradedSince,
+						"name":   info.Name,
+						"reason": info.DegradedReason,
+						"since":  info.DegradedSince,
 					}
 					degradedEntries = append(degradedEntries, entry)
 				}
@@ -439,15 +469,17 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 		"bridge_adapters":     adapters,
 		"degraded_platforms":  degradedEntries,
 	}
+	bridgeStatus := map[string]any{"enabled": false, "listening": false, "last_error": ""}
 	if m.bridgeServer != nil {
-		resp["bridge"] = map[string]any{
-			"enabled":   true,
-			"port":      m.bridgeServer.port,
-			"path":      m.bridgeServer.path,
-			"token":     m.bridgeServer.token,
-			"token_set": m.bridgeServer.token != "",
-		}
+		bridgeStatus["enabled"] = true
+		bridgeStatus["listening"] = m.bridgeServer.Listening()
+		bridgeStatus["last_error"] = m.bridgeServer.LastError()
+		bridgeStatus["port"] = m.bridgeServer.port
+		bridgeStatus["path"] = m.bridgeServer.path
+		bridgeStatus["token"] = m.bridgeServer.token
+		bridgeStatus["token_set"] = m.bridgeServer.token != ""
 	}
+	resp["bridge"] = bridgeStatus
 	mgmtJSON(w, http.StatusOK, resp)
 }
 
@@ -646,6 +678,8 @@ func (m *ManagementServer) handleProjectRoutes(w http.ResponseWriter, r *http.Re
 		m.handleProjectHeartbeat(w, r, projName, rest)
 	case "users":
 		m.handleProjectUsers(w, r, engine)
+	case "workspaces":
+		m.handleProjectWorkspaces(w, r, projName, engine, rest)
 	default:
 		mgmtError(w, http.StatusNotFound, "not found")
 	}
@@ -750,6 +784,8 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 			ReplyFooter          *bool             `json:"reply_footer"`
 			InjectSender         *bool             `json:"inject_sender"`
 			PlatformAllowFrom    map[string]string `json:"platform_allow_from"`
+			WorkspaceMode        *string           `json:"workspace_mode"`
+			WorkspaceBaseDir     *string           `json:"workspace_base_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -762,6 +798,37 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 				return
 			}
 			*body.WorkDir = workDir
+		}
+		if body.WorkspaceBaseDir != nil {
+			baseDir, err := validateProjectWorkDir(*body.WorkspaceBaseDir)
+			if err != nil {
+				mgmtError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			*body.WorkspaceBaseDir = baseDir
+		}
+		if body.WorkspaceMode != nil {
+			wm := strings.TrimSpace(*body.WorkspaceMode)
+			if wm != "" && wm != "single" && wm != "multi-workspace" {
+				mgmtError(w, http.StatusBadRequest, fmt.Sprintf("invalid workspace_mode %q", wm))
+				return
+			}
+			if wm == "multi-workspace" {
+				effectiveBaseDir := ""
+				if body.WorkspaceBaseDir != nil {
+					effectiveBaseDir = *body.WorkspaceBaseDir
+				} else if m.getProjectConfig != nil {
+					if extra := m.getProjectConfig(name); extra != nil {
+						if bd, ok := extra["workspace_base_dir"].(string); ok {
+							effectiveBaseDir = bd
+						}
+					}
+				}
+				if strings.TrimSpace(effectiveBaseDir) == "" {
+					mgmtError(w, http.StatusBadRequest, "workspace_base_dir is required to enable multi-workspace mode")
+					return
+				}
+			}
 		}
 
 		if body.Language != nil {
@@ -823,6 +890,9 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 			}
 			restartRequired = true
 		}
+		if body.WorkspaceMode != nil || body.WorkspaceBaseDir != nil {
+			restartRequired = true
+		}
 
 		if m.saveProjectSettings != nil {
 			patch := ProjectSettingsUpdate{
@@ -837,6 +907,8 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 				ReplyFooter:          body.ReplyFooter,
 				InjectSender:         body.InjectSender,
 				PlatformAllowFrom:    body.PlatformAllowFrom,
+				WorkspaceMode:        body.WorkspaceMode,
+				WorkspaceBaseDir:     body.WorkspaceBaseDir,
 			}
 			if err := m.saveProjectSettings(name, patch); err != nil {
 				slog.Warn("management: failed to persist project settings", "project", name, "error", err)
@@ -939,6 +1011,140 @@ func (m *ManagementServer) handleProjectUsers(w http.ResponseWriter, r *http.Req
 	}
 }
 
+// ── Workspace endpoints ───────────────────────────────────────
+
+// handleProjectWorkspaces manages channel↔workspace bindings for a project
+// running in multi-workspace mode (see Engine.SetMultiWorkspace).
+func (m *ManagementServer) handleProjectWorkspaces(w http.ResponseWriter, r *http.Request, projName string, e *Engine, rest string) {
+	if !e.multiWorkspace || e.workspaceBindings == nil {
+		mgmtError(w, http.StatusBadRequest, fmt.Sprintf("project %q is not in multi-workspace mode", projName))
+		return
+	}
+	projectKey := "project:" + projName
+
+	if rest != "" {
+		if r.Method != http.MethodDelete {
+			mgmtError(w, http.StatusMethodNotAllowed, "DELETE only")
+			return
+		}
+		e.workspaceBindings.Unbind(projectKey, rest)
+		mgmtOK(w, "workspace binding removed")
+		return
+	}
+
+	switch r.Method {
+	case http.MethodGet:
+		bindings := e.workspaceBindings.ListByProject(projectKey)
+		bound := make(map[string]bool, len(bindings))
+		list := make([]map[string]any, 0, len(bindings))
+		for channelKey, b := range bindings {
+			entry := map[string]any{
+				"channel_key":         channelKey,
+				"channel_name":        b.ChannelName,
+				"workspace":           b.Workspace,
+				"previous_workspaces": b.PreviousWorkspaces,
+				"bound_at":            b.BoundAt.Time,
+			}
+			if ws := e.workspacePool.Get(b.Workspace); ws != nil {
+				entry["active"] = ws.HasActiveTurn()
+				entry["last_activity"] = ws.LastActivity()
+			}
+			list = append(list, entry)
+			bound[normalizeWorkspacePath(b.Workspace)] = true
+		}
+
+		var suggestions []string
+		if e.baseDir != "" {
+			if entries, err := os.ReadDir(e.baseDir); err == nil {
+				for _, ent := range entries {
+					if !ent.IsDir() {
+						continue
+					}
+					candidate := filepath.Join(e.baseDir, ent.Name())
+					if bound[normalizeWorkspacePath(candidate)] {
+						continue
+					}
+					suggestions = append(suggestions, candidate)
+				}
+			}
+		}
+
+		mgmtJSON(w, http.StatusOK, map[string]any{
+			"base_dir":    e.baseDir,
+			"bindings":    list,
+			"suggestions": suggestions,
+		})
+
+	case http.MethodPost:
+		var body struct {
+			ChannelKey  string `json:"channel_key"`
+			ChannelName string `json:"channel_name"`
+			Workspace   string `json:"workspace"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
+			return
+		}
+		channelKey := strings.TrimSpace(body.ChannelKey)
+		if channelKey == "" {
+			mgmtError(w, http.StatusBadRequest, "channel_key is required")
+			return
+		}
+		workspace, err := validateWorkspacePath(e.baseDir, body.Workspace)
+		if err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		channelName := strings.TrimSpace(body.ChannelName)
+		if channelName == "" {
+			channelName = channelKey
+		}
+		e.workspaceBindings.Bind(projectKey, channelKey, channelName, workspace)
+		mgmtJSON(w, http.StatusCreated, map[string]any{"message": "workspace bound", "workspace": workspace})
+
+	default:
+		mgmtError(w, http.StatusMethodNotAllowed, "GET or POST only")
+	}
+}
+
+// validateWorkspacePath ensures a workspace path is an existing directory
+// located under baseDir, rejecting traversal outside it.
+func validateWorkspacePath(baseDir, target string) (string, error) {
+	trimmed := strings.TrimSpace(target)
+	if trimmed == "" {
+		return "", fmt.Errorf("workspace path is required")
+	}
+	if baseDir == "" {
+		return "", fmt.Errorf("project has no base_dir configured")
+	}
+	if !filepath.IsAbs(trimmed) {
+		trimmed = filepath.Join(baseDir, trimmed)
+	}
+	cleaned := filepath.Clean(trimmed)
+	resolved, err := filepath.EvalSymlinks(cleaned)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", fmt.Errorf("workspace does not exist: %s", cleaned)
+		}
+		return "", fmt.Errorf("workspace is not accessible: %s: %w", cleaned, err)
+	}
+	cleanBase := filepath.Clean(baseDir)
+	if evalBase, err := filepath.EvalSymlinks(cleanBase); err == nil {
+		cleanBase = evalBase
+	}
+	if resolved != cleanBase && !strings.HasPrefix(resolved, cleanBase+string(filepath.Separator)) {
+		return "", fmt.Errorf("workspace path escapes base_dir")
+	}
+	info, err := os.Stat(resolved)
+	if err != nil {
+		return "", fmt.Errorf("workspace is not accessible: %s: %w", resolved, err)
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("workspace is not a directory: %s", resolved)
+	}
+	return resolved, nil
+}
+
 // ── Session endpoints ─────────────────────────────────────────
 
 func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.Request, projName string, e *Engine, rest string) {
@@ -985,15 +1191,16 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 				}
 			}
 			info := map[string]any{
-				"id":            s.ID,
-				"name":          s.Name,
-				"session_key":   idToKey[s.ID],
-				"agent_type":    s.AgentType,
-				"active":        activeIDs[s.ID],
-				"history_count": histCount,
-				"created_at":    s.CreatedAt,
-				"updated_at":    s.UpdatedAt,
-				"last_message":  lastMsg,
+				"id":               s.ID,
+				"name":             s.Name,
+				"session_key":      idToKey[s.ID],
+				"agent_session_id": s.AgentSessionID,
+				"agent_type":       s.AgentType,
+				"active":           activeIDs[s.ID],
+				"history_count":    histCount,
+				"created_at":       s.CreatedAt,
+				"updated_at":       s.UpdatedAt,
+				"last_message":     lastMsg,
 			}
 			s.mu.Unlock()
 
@@ -1010,8 +1217,11 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 			}
 
 			if meta := e.sessions.GetUserMeta(sessionKey); meta != nil {
+				info["user_id"] = meta.UserID
 				info["user_name"] = meta.UserName
+				info["chat_id"] = meta.ChatID
 				info["chat_name"] = meta.ChatName
+				info["chat_type"] = meta.ChatType
 			}
 
 			sessions = append(sessions, info)
@@ -1106,6 +1316,13 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 				data["platform"] = parts[0]
 			}
 		}
+		if meta := e.sessions.GetUserMeta(sessionKey); meta != nil {
+			data["user_id"] = meta.UserID
+			data["user_name"] = meta.UserName
+			data["chat_id"] = meta.ChatID
+			data["chat_name"] = meta.ChatName
+			data["chat_type"] = meta.ChatType
+		}
 
 		mgmtJSON(w, http.StatusOK, data)
 
@@ -1191,14 +1408,26 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			action = parts[1]
 		}
 		if action == "activate" && r.Method == http.MethodPost {
-			if !ps.SetActiveProvider(provName) {
+			found := false
+			for _, p := range ps.ListProviders() {
+				if p.Name == provName {
+					found = true
+					break
+				}
+			}
+			if !found {
 				mgmtError(w, http.StatusNotFound, fmt.Sprintf("provider not found: %s", provName))
 				return
 			}
-			e.resetAllSessions()
 			if e.providerSaveFunc != nil {
-				_ = e.providerSaveFunc(provName)
+				if err := e.providerSaveFunc(provName); err != nil {
+					slog.Error("failed to save active provider", "provider", provName, "error", err)
+					mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
+					return
+				}
 			}
+			ps.SetActiveProvider(provName)
+			e.resetAllSessions()
 			mgmtJSON(w, http.StatusOK, map[string]any{
 				"active_provider": provName,
 				"message":         "provider activated",
@@ -1225,10 +1454,14 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 				mgmtError(w, http.StatusNotFound, fmt.Sprintf("provider not found: %s", provName))
 				return
 			}
-			ps.SetProviders(remaining)
 			if e.providerRemoveSaveFunc != nil {
-				_ = e.providerRemoveSaveFunc(provName)
+				if err := e.providerRemoveSaveFunc(provName); err != nil {
+					slog.Error("failed to persist provider removal", "provider", provName, "error", err)
+					mgmtError(w, http.StatusInternalServerError, "failed to persist provider removal: "+err.Error())
+					return
+				}
 			}
+			ps.SetProviders(remaining)
 			mgmtOK(w, "provider removed")
 			return
 		}
@@ -1283,12 +1516,16 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			Thinking: body.Thinking,
 			Env:      body.Env,
 		}
+		if e.providerAddSaveFunc != nil {
+			if err := e.providerAddSaveFunc(prov); err != nil {
+				slog.Error("failed to persist provider", "provider", prov.Name, "error", err)
+				mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
+				return
+			}
+		}
 		providers := ps.ListProviders()
 		providers = append(providers, prov)
 		ps.SetProviders(providers)
-		if e.providerAddSaveFunc != nil {
-			_ = e.providerAddSaveFunc(prov)
-		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
 			"name":    body.Name,
 			"message": "provider added",
@@ -1875,7 +2112,7 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 			mgmtJSON(w, http.StatusOK, map[string]any{"providers": []any{}, "available": false, "error": err.Error()})
 			return
 		}
-		mgmtJSON(w, http.StatusOK, map[string]any{"providers": providers, "available": true})
+		mgmtJSON(w, http.StatusOK, map[string]any{"providers": nameCCSwitchImports(providers), "available": true})
 
 	case http.MethodPost:
 		if m.listCCSwitchProviders == nil || m.addGlobalProvider == nil {
@@ -1883,13 +2120,15 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 			return
 		}
 		var body struct {
-			Names []string `json:"names"`
+			Names    []string `json:"names"`
+			IDs      []string `json:"ids"`
+			Language string   `json:"language,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		if len(body.Names) == 0 {
+		if len(body.Names) == 0 && len(body.IDs) == 0 {
 			mgmtError(w, http.StatusBadRequest, "names is required")
 			return
 		}
@@ -1899,20 +2138,52 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 			mgmtError(w, http.StatusInternalServerError, "read cc-switch: "+err.Error())
 			return
 		}
+		all = nameCCSwitchImports(all)
 		byName := make(map[string]CCSwitchProviderInfo, len(all))
+		byID := make(map[string]CCSwitchProviderInfo, len(all))
+		ambiguous := make(map[string]bool)
 		for _, p := range all {
+			if _, exists := byName[p.Name]; exists {
+				ambiguous[p.Name] = true
+			}
 			byName[p.Name] = p
+			if p.ID != "" {
+				byID[p.ID] = p
+			}
+		}
+
+		// Validate the entire selection before writing any providers. A name
+		// alone cannot identify which same-named source provider was selected.
+		if len(body.IDs) == 0 {
+			for _, name := range body.Names {
+				if ambiguous[name] {
+					mgmtError(w, http.StatusBadRequest, NewI18n(NormalizeLanguageString(body.Language)).Tf(MsgCCSwitchAmbiguousProvider, name))
+					return
+				}
+			}
 		}
 
 		var imported, skipped []string
-		for _, name := range body.Names {
-			src, ok := byName[name]
+		selected := body.Names
+		useIDs := len(body.IDs) > 0
+		if useIDs {
+			selected = body.IDs
+		}
+		for _, selection := range selected {
+			src, ok := byName[selection]
+			if useIDs {
+				src, ok = byID[selection]
+			}
 			if !ok {
-				skipped = append(skipped, name)
+				skipped = append(skipped, selection)
 				continue
 			}
+			importName := src.Name
+			if useIDs {
+				importName = src.ImportName
+			}
 			gp := GlobalProviderInfo{
-				Name:    src.Name,
+				Name:    importName,
 				APIKey:  src.APIKey,
 				BaseURL: src.BaseURL,
 				Model:   src.Model,
@@ -1923,10 +2194,10 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 				gp.AgentTypes = []string{"codex"}
 			}
 			if err := m.addGlobalProvider(gp); err != nil {
-				skipped = append(skipped, name)
+				skipped = append(skipped, importName)
 				continue
 			}
-			imported = append(imported, name)
+			imported = append(imported, importName)
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
 			"imported": imported,
@@ -1942,10 +2213,10 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 // applying per-agent-type overrides for base_url, model, and models.
 func resolveGlobalProviderForAgent(g GlobalProviderInfo, agentType string) ProviderConfig {
 	pc := ProviderConfig{
-		Name:   g.Name,
-		APIKey: g.APIKey,
+		Name:    g.Name,
+		APIKey:  g.APIKey,
 		BaseURL: g.BaseURL,
-		Model:  g.Model,
+		Model:   g.Model,
 	}
 	if ep, ok := g.Endpoints[agentType]; ok && ep != "" {
 		pc.BaseURL = ep

@@ -252,6 +252,9 @@ func TestHandleMsgCallback_SingleChat_ChatIDFallback(t *testing.T) {
 		if rc.chatID != "zhangsan" {
 			t.Fatalf("expected chatID to fall back to userID 'zhangsan', got %q", rc.chatID)
 		}
+		if msg.ChatID != "zhangsan" || msg.ChatType != "single" {
+			t.Fatalf("single chat identity = (%q, %q)", msg.ChatID, msg.ChatType)
+		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("handler not called")
 	}
@@ -280,6 +283,9 @@ func TestHandleMsgCallback_GroupChat_ChatIDPreserved(t *testing.T) {
 		rc := msg.ReplyCtx.(wsReplyContext)
 		if rc.chatID != "group_chat_id_123" {
 			t.Fatalf("expected chatID 'group_chat_id_123', got %q", rc.chatID)
+		}
+		if msg.ChatID != "group_chat_id_123" || msg.ChatType != "group" {
+			t.Fatalf("group chat identity = (%q, %q)", msg.ChatID, msg.ChatType)
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("handler not called")
@@ -1094,5 +1100,50 @@ func TestNewWebSocket_ValidConfig(t *testing.T) {
 	ws := p.(*WSPlatform)
 	if ws.botID != "aibTest" || ws.secret != "secretXYZ" || ws.allowFrom != "user1,user2" {
 		t.Fatalf("unexpected config: botID=%s secret=%s allowFrom=%s", ws.botID, ws.secret, ws.allowFrom)
+	}
+}
+
+func TestNewWebSocket_DefaultWSEndpoint(t *testing.T) {
+	p, err := newWebSocket(map[string]any{
+		"bot_id":     "aibTest",
+		"bot_secret": "secretXYZ",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	ws := p.(*WSPlatform)
+	if ws.wsURL != wsEndpoint {
+		t.Fatalf("expected default wsURL %q, got %q", wsEndpoint, ws.wsURL)
+	}
+}
+
+func TestNewWebSocket_CustomWSEndpoint(t *testing.T) {
+	const custom = "wss://corp.example.com:85/im_openws?bizid=1"
+	p, err := newWebSocket(map[string]any{
+		"bot_id":     "aibTest",
+		"bot_secret": "secretXYZ",
+		"ws_url":     custom,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	ws := p.(*WSPlatform)
+	if ws.wsURL != custom {
+		t.Fatalf("expected custom wsURL %q, got %q", custom, ws.wsURL)
+	}
+}
+
+func TestNewWebSocket_BlankWSEndpointFallsBack(t *testing.T) {
+	p, err := newWebSocket(map[string]any{
+		"bot_id":     "aibTest",
+		"bot_secret": "secretXYZ",
+		"ws_url":     "   ",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	ws := p.(*WSPlatform)
+	if ws.wsURL != wsEndpoint {
+		t.Fatalf("expected blank ws_url to fall back to %q, got %q", wsEndpoint, ws.wsURL)
 	}
 }

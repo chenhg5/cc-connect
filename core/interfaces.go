@@ -47,6 +47,18 @@ type Platform interface {
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
+// ErrMaybeDelivered marks a send error where the platform reported a failure
+// but the message may in fact have reached the chat. A caller must NOT blindly
+// re-send on such an error, or it will post a second copy of the same reply.
+// Platforms wrap this sentinel (e.g. fmt.Errorf("...: %w", core.ErrMaybeDelivered))
+// for transient failures like Feishu's code=2200 "internal error" that are
+// returned after the message was actually delivered.
+var ErrMaybeDelivered = errors.New("message may have been delivered")
+
+// ErrAgentTurnReleaseReset means a completed backend turn never released its
+// process writer. The backend invalidated its session; the user must resend.
+var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
+
 // ReplyContextReconstructor is an optional interface for platforms that can
 // recreate a reply context from a session key. This is needed for cron jobs
 // to send messages to users without an incoming message.
@@ -68,6 +80,20 @@ type ReplyContextReconstructor interface {
 // Returning ("", false) → core falls back to the legacy default.
 type RelayGroupVisibilityTarget interface {
 	RelayGroupVisibilityKey(callerSessionKey string) (groupSessionKey string, ok bool)
+}
+
+// ChannelScopedSessionKey is an optional interface for platforms whose session
+// keys encode a per-thread channel scope, such as a Feishu topic or a Discord
+// thread. Such platforms can bind one workspace per thread, and the binding key
+// must carry that scope.
+//
+// Core cannot parse platform-private session-key layouts, so platforms convert
+// their own format via this interface. Implementations return the channel scope
+// WITHOUT the platform name — core prepends it. Returning ("", false) makes
+// core fall back to its generic parsing, which keeps the chat-level key and is
+// correct for platforms without per-thread scoping.
+type ChannelScopedSessionKey interface {
+	ChannelKeyFromSessionKey(sessionKey string) (channelKey string, ok bool)
 }
 
 // MessageRecallDetector is an optional interface for platforms that can check
@@ -301,13 +327,50 @@ type CardSender interface {
 
 // CardNavigationHandler is called by platforms to render a card for in-place
 // card updates (e.g. Feishu card.action.trigger callback). The action string
-// uses prefixes like "nav:/model" or "act:/model 3".
+// uses prefixes like "nav:/model" or "act:/model 3". This legacy API does not
+// carry authenticated identity: privileged commands, and with user roles
+// configured every action except read-only views such as nav:/help and
+// nav:/status, require UserAwareCardNavigable and are refused without it.
 type CardNavigationHandler func(action string, sessionKey string) *Card
+
+// UserAwareCardNavigationHandler receives the authenticated clicker separately
+// from the session key, which may be shared by several users.
+type UserAwareCardNavigationHandler func(action, sessionKey, userID string) *Card
+
+// UserAwareCardNavigable is preferred over CardNavigable when available, so
+// role policies follow the clicker rather than a user inferred from the session.
+// CardNavigable remains supported for adapters using the original callback API.
+type UserAwareCardNavigable interface {
+	SetUserAwareCardNavigationHandler(h UserAwareCardNavigationHandler)
+}
 
 // CardNavigable is an optional interface for platforms that support in-place
 // card navigation (updating the existing card instead of sending a new message).
 type CardNavigable interface {
 	SetCardNavigationHandler(h CardNavigationHandler)
+}
+
+// Localizer returns the user-facing text for key in the engine's current
+// language.
+type Localizer func(key MsgKey) string
+
+// LocalizerAware is an optional interface for platforms that show
+// user-facing text of their own (toasts, inline notices). The engine hands
+// them its localizer so that text follows the configured language.
+type LocalizerAware interface {
+	SetLocalizer(l Localizer)
+}
+
+// AskQuestionLiveCheck reports whether an AskUserQuestion option click
+// (action "askq:...") for sessionKey would still answer a waiting question.
+type AskQuestionLiveCheck func(sessionKey, action string) bool
+
+// AskQuestionStateAware is an optional interface for platforms that render
+// the answered state of an AskUserQuestion card themselves when an option
+// is clicked. Checking first lets them leave a stale card alone instead of
+// showing an answer the agent never received.
+type AskQuestionStateAware interface {
+	SetAskQuestionLiveCheck(c AskQuestionLiveCheck)
 }
 
 // CardRefresher is an optional interface for platforms that can update a
@@ -381,6 +444,12 @@ type PermissionResult struct {
 	Behavior     string         `json:"behavior"`               // "allow" or "deny"
 	UpdatedInput map[string]any `json:"updatedInput,omitempty"` // echoed back for allow
 	Message      string         `json:"message,omitempty"`      // reason for deny
+}
+
+// UserInputSteerer delivers an answer to a non-blocking question while the agent
+// continues working. False means there is no active turn; use normal Send instead.
+type UserInputSteerer interface {
+	SteerUserInput(prompt string) (bool, error)
 }
 
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
@@ -497,6 +566,14 @@ type ContextUsageReporter interface {
 	GetContextUsage() *ContextUsage
 }
 
+// UsageSourceReporter is an optional refinement of ContextUsageReporter: it
+// reports where the current usage value came from. Used by auto-compress to
+// distinguish a live API-reported number ("event") from one recovered out of
+// the on-disk transcript ("transcript-recovered") in logs and diagnostics.
+type UsageSourceReporter interface {
+	GetUsageSource() string
+}
+
 // ContextUsage describes runtime context consumption for the active session.
 type ContextUsage struct {
 	// UsedTokens is the current token load to compare against ContextWindow when
@@ -549,6 +626,13 @@ type CommandProvider interface {
 // different agent types.
 type SkillProvider interface {
 	SkillDirs() []string
+}
+
+// SkillCatalogProvider supplies the agent's authoritative enabled skills for
+// its current workspace. It takes precedence over directory discovery; errors
+// must not fall back to scanning directories that can contain disabled skills.
+type SkillCatalogProvider interface {
+	ListSkills(ctx context.Context) ([]*Skill, error)
 }
 
 // SessionDeleter is an optional interface for agents that support deleting sessions.

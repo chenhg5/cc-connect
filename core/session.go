@@ -25,11 +25,16 @@ const ExplicitActivationTTL = 7 * 24 * time.Hour
 
 // Session tracks one conversation between a user and the agent.
 type Session struct {
-	ID                  string         `json:"id"`
-	Name                string         `json:"name"`
-	AgentSessionID      string         `json:"agent_session_id"`
-	AgentType           string         `json:"agent_type,omitempty"`
-	PastAgentSessionIDs []string       `json:"past_agent_session_ids,omitempty"`
+	ID                  string   `json:"id"`
+	Name                string   `json:"name"`
+	AgentSessionID      string   `json:"agent_session_id"`
+	AgentType           string   `json:"agent_type,omitempty"`
+	PastAgentSessionIDs []string `json:"past_agent_session_ids,omitempty"`
+	// HiddenFromList marks a completed one-off scheduled run. Its transcript
+	// remains on disk, but it is omitted from the normal session picker.
+	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
+	HistoryBootstrappedAgentType string `json:"history_bootstrapped_agent_type,omitempty"`
+	HistoryBootstrapPending      bool   `json:"history_bootstrap_pending,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -56,18 +61,28 @@ type Session struct {
 	// sessions cannot permanently occupy the active slot.
 	ExplicitActivatedAt time.Time `json:"explicit_activated_at,omitempty"`
 
-	mu   sync.Mutex `json:"-"`
-	busy bool       `json:"-"`
+	mu        sync.Mutex `json:"-"`
+	busy      bool       `json:"-"`
+	busySince time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
+	lockGen   uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
 }
 
-func (s *Session) TryLock() bool {
+// TryLock acquires the busy lock for a new turn. It returns a generation
+// number the holder MUST pass back to Unlock/UnlockWithoutUpdate; an unlock
+// carrying a stale generation (the lock was broken and re-acquired by a newer
+// turn) is silently dropped so a late unlock can never crosstalk with the
+// next turn. A gen of 0 bypasses the check (legacy escape hatch).
+// (custom 2026-09-12: busy stale-lock self-heal)
+func (s *Session) TryLock() (uint64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.busy {
-		return false
+		return 0, false
 	}
 	s.busy = true
-	return true
+	s.busySince = time.Now()
+	s.lockGen++
+	return s.lockGen, true
 }
 
 // Busy reports whether the session is currently locked for an in-flight turn.
@@ -78,21 +93,92 @@ func (s *Session) Busy() bool {
 	return s.busy
 }
 
-func (s *Session) Unlock() {
-	s.unlock(true)
+func (s *Session) Unlock(gen uint64) {
+	s.unlock(true, gen)
 }
 
-func (s *Session) UnlockWithoutUpdate() {
-	s.unlock(false)
+func (s *Session) UnlockWithoutUpdate(gen uint64) {
+	s.unlock(false, gen)
 }
 
-func (s *Session) unlock(update bool) {
+func (s *Session) unlock(update bool, gen uint64) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// gen == 0 bypasses generation validation: a compatibility shim for tests
+	// written against the old bool Unlock() API. All production callers pass
+	// the gen they captured from TryLock. TODO: migrate the remaining
+	// Unlock(0) test call sites and drop this shim.
+	if gen != 0 && gen != s.lockGen {
+		// Late unlock after BreakStaleLock reassigned the lock to a newer
+		// turn: dropping it is the only safe option — applying it would clear
+		// busy underneath the new holder and let a third turn run concurrently.
+		return
+	}
 	s.busy = false
+	s.busySince = time.Time{}
 	if update {
 		s.UpdatedAt = time.Now()
 	}
+}
+
+// BreakStaleLock releases a busy lock held longer than maxHeld and bumps
+// lockGen so the previous holder's late Unlock is invalidated. The caller
+// MUST first verify the agent process is dead — a live agent's legitimate
+// long turn must never be broken. The threshold callers should use is
+// deliberately above the 120s stop-hook wait cap so a graceful stop can
+// never collide with it. (custom 2026-09-12: busy stale-lock self-heal)
+func (s *Session) BreakStaleLock(maxHeld time.Duration) (time.Time, bool) {
+	return s.breakStaleLockIfGeneration(maxHeld, 0)
+}
+
+// busyLockSnapshot identifies the current holder so a delayed recovery cannot
+// break a different turn that acquired the lock while the timer was waiting.
+func (s *Session) busyLockSnapshot() (uint64, time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.busy {
+		return 0, time.Time{}
+	}
+	return s.lockGen, s.busySince
+}
+
+func (s *Session) breakStaleLockIfGeneration(maxHeld time.Duration, expected uint64) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.busy || s.busySince.IsZero() || (expected != 0 && s.lockGen != expected) {
+		return time.Time{}, false
+	}
+	if time.Since(s.busySince) > maxHeld {
+		since := s.busySince
+		s.busy = false
+		s.busySince = time.Time{}
+		s.lockGen++ // invalidate the old holder's late unlock
+		return since, true
+	}
+	return time.Time{}, false
+}
+
+// busyStaleLockMaxHeld is how long the busy lock may be held by a dead agent
+// process before the next incoming message breaks it (custom 2026-09-12).
+// Deliberately above the 120s stop-hook wait cap so a graceful stop can
+// never collide with the self-heal.
+const busyStaleLockMaxHeld = 2 * time.Minute
+
+// ForceUnlock releases the busy lock unconditionally and bumps lockGen so
+// any late Unlock from the interrupted turn is dropped. Intended for paths
+// that tear the turn's execution environment down (e.g. /stop): the lock
+// holder will never run to its own Unlock. Returns true when a held lock
+// was released (#1830).
+func (s *Session) ForceUnlock() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.busy {
+		return false
+	}
+	s.busy = false
+	s.busySince = time.Time{}
+	s.lockGen++
+	return true
 }
 
 func (s *Session) AddHistory(role, content string) {
@@ -103,6 +189,18 @@ func (s *Session) AddHistory(role, content string) {
 		Content:   content,
 		Timestamp: time.Now(),
 	})
+}
+
+// SeedHistoryIfEmpty imports a backend transcript without duplicating history
+// already recorded by the bridge or by another concurrent switch.
+func (s *Session) SeedHistoryIfEmpty(entries []HistoryEntry) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.History) != 0 || len(entries) == 0 {
+		return false
+	}
+	s.History = append([]HistoryEntry(nil), entries...)
+	return true
 }
 
 // recordPastAgentSessionID saves the current AgentSessionID to PastAgentSessionIDs
@@ -129,6 +227,10 @@ func (s *Session) SetAgentInfo(agentSessionID, agentType, name string) {
 	defer s.mu.Unlock()
 	if s.AgentSessionID != agentSessionID {
 		s.recordPastAgentSessionID()
+	}
+	if s.AgentType != "" && s.AgentType != agentType {
+		s.HistoryBootstrappedAgentType = ""
+		s.HistoryBootstrapPending = true
 	}
 	s.AgentSessionID = agentSessionID
 	s.AgentType = agentType
@@ -237,6 +339,10 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	if s.AgentSessionID != id {
 		s.recordPastAgentSessionID()
 	}
+	if s.AgentType != "" && s.AgentType != agentType {
+		s.HistoryBootstrappedAgentType = ""
+		s.HistoryBootstrapPending = true
+	}
 	s.AgentSessionID = id
 	s.AgentType = agentType
 }
@@ -252,6 +358,10 @@ func (s *Session) CompareAndSetAgentSessionID(id, agentType string) bool {
 	defer s.mu.Unlock()
 	if s.AgentSessionID != "" && s.AgentSessionID != ContinueSession {
 		return false
+	}
+	if s.AgentType != "" && s.AgentType != agentType {
+		s.HistoryBootstrappedAgentType = ""
+		s.HistoryBootstrapPending = true
 	}
 	s.AgentSessionID = id
 	s.AgentType = agentType
@@ -270,6 +380,7 @@ func (s *Session) ClearHistory() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.History = nil
+	s.HistoryBootstrapPending = false
 }
 
 // HistoryLen returns the current number of history entries.
@@ -292,10 +403,37 @@ func (s *Session) GetHistory(n int) []HistoryEntry {
 	return out
 }
 
-// UserMeta stores human-readable display info for a session key.
+// HistoryForAgentSwitch returns earlier entries when this session has moved
+// from another agent type and the new agent has not received them yet. The
+// current user message is already the final history entry at this call site.
+func (s *Session) HistoryForAgentSwitch(agentType string) []HistoryEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if agentType == "" || !s.HistoryBootstrapPending || s.HistoryBootstrappedAgentType == agentType {
+		return nil
+	}
+	if len(s.History) < 2 {
+		s.HistoryBootstrapPending = false
+		s.HistoryBootstrappedAgentType = agentType
+		return nil
+	}
+	return append([]HistoryEntry(nil), s.History[:len(s.History)-1]...)
+}
+
+func (s *Session) MarkHistoryBootstrapped(agentType string) {
+	s.mu.Lock()
+	s.HistoryBootstrappedAgentType = agentType
+	s.HistoryBootstrapPending = false
+	s.mu.Unlock()
+}
+
+// UserMeta stores the identity and display info for a session key.
 type UserMeta struct {
+	UserID   string `json:"user_id,omitempty"`
 	UserName string `json:"user_name,omitempty"`
+	ChatID   string `json:"chat_id,omitempty"`
 	ChatName string `json:"chat_name,omitempty"`
+	ChatType string `json:"chat_type,omitempty"`
 }
 
 // snapshotVersion tracks the schema version so we can detect data saved by
@@ -507,7 +645,12 @@ func (sm *SessionManager) GetSessionName(agentSessionID string) string {
 // UpdateUserMeta updates the human-readable metadata for a session key.
 // Only non-empty fields are applied (merge behavior).
 func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) {
-	if userName == "" && chatName == "" {
+	sm.UpdateUserIdentity(sessionKey, UserMeta{UserName: userName, ChatName: chatName})
+}
+
+// UpdateUserIdentity merges non-empty identity fields from an incoming message.
+func (sm *SessionManager) UpdateUserIdentity(sessionKey string, incoming UserMeta) {
+	if incoming == (UserMeta{}) {
 		return
 	}
 	sm.mu.Lock()
@@ -517,11 +660,20 @@ func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) 
 		meta = &UserMeta{}
 		sm.userMeta[sessionKey] = meta
 	}
-	if userName != "" {
-		meta.UserName = userName
+	if incoming.UserID != "" {
+		meta.UserID = incoming.UserID
 	}
-	if chatName != "" {
-		meta.ChatName = chatName
+	if incoming.UserName != "" {
+		meta.UserName = incoming.UserName
+	}
+	if incoming.ChatID != "" {
+		meta.ChatID = incoming.ChatID
+	}
+	if incoming.ChatName != "" {
+		meta.ChatName = incoming.ChatName
+	}
+	if incoming.ChatType != "" {
+		meta.ChatType = incoming.ChatType
 	}
 }
 
@@ -577,6 +729,68 @@ func (sm *SessionManager) KnownAgentSessionIDs() map[string]struct{} {
 		s.mu.Unlock()
 	}
 	return ids
+}
+
+// HiddenAgentSessionIDs returns transcript IDs belonging to completed
+// one-off runs. Legacy sessions have no marker and remain visible.
+func (sm *SessionManager) HiddenAgentSessionIDs() map[string]struct{} {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	ids := make(map[string]struct{})
+	visible := make(map[string]struct{})
+	for _, s := range sm.sessions {
+		s.mu.Lock()
+		target := visible
+		if s.HiddenFromList {
+			target = ids
+		}
+		if s.AgentSessionID != "" {
+			target[s.AgentSessionID] = struct{}{}
+		}
+		for _, past := range s.PastAgentSessionIDs {
+			target[past] = struct{}{}
+		}
+		s.mu.Unlock()
+	}
+	// A provider may reuse a transcript ID later in an interactive session.
+	// The visible owner wins so a completed run cannot hide that chat.
+	for id := range visible {
+		delete(ids, id)
+	}
+	return ids
+}
+
+// AgentSessionOwners maps each known agent session ID to the user key
+// (session_key) that last used it. Agent sessions created directly through the
+// CLI have no owner and are absent from the map, so callers can tell "belongs to
+// another conversation" apart from "belongs to nobody".
+//
+// Returns nil while the store predates ID tracking, matching
+// KnownAgentSessionIDs.
+func (sm *SessionManager) AgentSessionOwners() map[string]string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if sm.legacyData {
+		return nil
+	}
+	owners := make(map[string]string)
+	for userKey, ids := range sm.userSessions {
+		for _, sid := range ids {
+			s, ok := sm.sessions[sid]
+			if !ok {
+				continue
+			}
+			s.mu.Lock()
+			if s.AgentSessionID != "" {
+				owners[s.AgentSessionID] = userKey
+			}
+			for _, past := range s.PastAgentSessionIDs {
+				owners[past] = userKey
+			}
+			s.mu.Unlock()
+		}
+	}
+	return owners
 }
 
 // SessionKeyMap returns a mapping from session ID to the user key (session_key) it belongs to,
@@ -680,15 +894,18 @@ func (sm *SessionManager) saveLocked() {
 			s.AgentSessionID = ""
 		}
 		snapSessions[id] = &Session{
-			ID:                  s.ID,
-			Name:                s.Name,
-			AgentSessionID:      agentSID,
-			AgentType:           s.AgentType,
-			PastAgentSessionIDs: append([]string(nil), s.PastAgentSessionIDs...),
-			History:             append([]HistoryEntry(nil), s.History...),
-			CreatedAt:           s.CreatedAt,
-			UpdatedAt:           s.UpdatedAt,
-			LastUserActivity:    s.LastUserActivity,
+			ID:                           s.ID,
+			Name:                         s.Name,
+			AgentSessionID:               agentSID,
+			AgentType:                    s.AgentType,
+			PastAgentSessionIDs:          append([]string(nil), s.PastAgentSessionIDs...),
+			HiddenFromList:               s.HiddenFromList,
+			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
+			HistoryBootstrapPending:      s.HistoryBootstrapPending,
+			History:                      append([]HistoryEntry(nil), s.History...),
+			CreatedAt:                    s.CreatedAt,
+			UpdatedAt:                    s.UpdatedAt,
+			LastUserActivity:             s.LastUserActivity,
 			// #1731: explicit-activation timestamp must survive a process
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
@@ -819,6 +1036,8 @@ func (sm *SessionManager) InvalidateForAgent(agentType string) {
 			s.recordPastAgentSessionID()
 			s.AgentSessionID = ""
 			s.AgentType = agentType
+			s.HistoryBootstrappedAgentType = ""
+			s.HistoryBootstrapPending = true
 			invalidated++
 		}
 		s.mu.Unlock()
@@ -876,7 +1095,7 @@ func (sm *SessionManager) PruneDuplicateSessions(mergeHistory bool) PruneResult 
 	defer sm.mu.Unlock()
 
 	// Group sessions by baseChat
-	chatSessions := make(map[string][]*Session) // baseChat -> sessions
+	chatSessions := make(map[string][]*Session)  // baseChat -> sessions
 	sessionToBaseChat := make(map[string]string) // session.ID -> baseChat
 
 	for userKey, sessionIDs := range sm.userSessions {
