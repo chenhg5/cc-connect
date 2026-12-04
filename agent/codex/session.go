@@ -63,6 +63,9 @@ type codexSession struct {
 
 var codexSessionCloseTimeout = 8 * time.Second
 var codexSessionForceKillWait = 2 * time.Second
+var codexTurnEOFGrace = 2 * time.Second
+var codexTurnProcessWaitTimeout = 15 * time.Second
+var codexTurnReleaseTimeout = 24 * time.Second
 var codexRuntimeConfigCacheTTL = 5 * time.Second
 var codexRuntimeConfigTimeout = 1500 * time.Millisecond
 var codexContextUsageRetryDelay = 50 * time.Millisecond
@@ -167,6 +170,12 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 
 	cmd := exec.CommandContext(cs.ctx, bin, args...)
 	cmd.Dir = cs.workDir
+	eofGrace := codexTurnEOFGrace
+	processWaitTimeout := codexTurnProcessWaitTimeout
+	// A background child can inherit stdout/stderr after codex exits. WaitDelay
+	// starts when the process exits (or its context is cancelled), then bounds
+	// the additional time spent waiting for inherited pipe copies.
+	cmd.WaitDelay = eofGrace
 	prepareCmdForKill(cmd)
 	if len(cs.extraEnv) > 0 {
 		cmd.Env = core.MergeEnv(os.Environ(), cs.extraEnv)
@@ -186,7 +195,7 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 	}
 	cs.addCmd(cmd)
 
-	go cs.readLoop(cmd, stdout, &stderrBuf)
+	go cs.readLoop(cmd, stdout, &stderrBuf, eofGrace, processWaitTimeout)
 	started = true
 
 	return nil
@@ -196,6 +205,8 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 // follow-up wait for a completed process to release the persisted thread writer.
 // The engine can receive EventResult before that process has actually exited.
 func (cs *codexSession) beginTurn() error {
+	releaseTimeout := codexTurnReleaseTimeout
+	deadline := time.Now().Add(releaseTimeout)
 	for {
 		cs.turnMu.Lock()
 		if err := cs.ctx.Err(); err != nil {
@@ -218,12 +229,44 @@ func (cs *codexSession) beginTurn() error {
 		}
 		done := cs.turnDone
 		cs.turnMu.Unlock()
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			select {
+			case <-done:
+				continue
+			default:
+			}
+			return cs.resetAfterTurnReleaseTimeout(releaseTimeout)
+		}
+		timer := time.NewTimer(remaining)
 		select {
 		case <-done:
 		case <-cs.ctx.Done():
+			timer.Stop()
 			return cs.ctx.Err()
+		case <-timer.C:
+			select {
+			case <-done:
+				continue
+			default:
+			}
+			return cs.resetAfterTurnReleaseTimeout(releaseTimeout)
 		}
+		timer.Stop()
 	}
+}
+
+func (cs *codexSession) resetAfterTurnReleaseTimeout(timeout time.Duration) error {
+	slog.Error("codexSession: completed turn did not release the process writer; resetting session",
+		"timeout", timeout, "thread_id", cs.CurrentSessionID())
+	// Kill the process tree before cancellation can kill only a Windows cmd.exe
+	// launcher. A new session must not share the rollout with a surviving codex.
+	if err := forceKillAllCmds(cs.activeCmds()); err != nil {
+		slog.Warn("codexSession: reset process tree kill failed", "error", err)
+	}
+	cs.alive.Store(false)
+	cs.cancel()
+	return core.ErrAgentTurnReleaseReset
 }
 
 func (cs *codexSession) endTurn() {
@@ -369,15 +412,51 @@ func codexImageExt(mime string) string {
 	}
 }
 
-func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, eofGrace, processWaitTimeout time.Duration) {
+	var waitDone chan error
+	terminalSeen := false
+	readDone := make(chan struct{})
+	forceKillWait := codexSessionForceKillWait
 	defer cs.wg.Done()
 	defer func() {
 		defer cs.endTurn()
 		defer cs.removeCmd(cmd)
-		if err := cmd.Wait(); err != nil {
+		if waitDone == nil {
+			waitDone = make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+		}
+		var waitErr error
+		waitTimer := time.NewTimer(processWaitTimeout)
+		defer waitTimer.Stop()
+		select {
+		case waitErr = <-waitDone:
+		case <-waitTimer.C:
+			slog.Warn("codexSession: process did not exit after stdout closed; killing stuck process",
+				"timeout", processWaitTimeout, "pid", cmd.Process.Pid)
+			// On Windows cmd.exe can launch node/codex.exe. Kill that entire
+			// tree so a resumed turn cannot overlap an old rollout writer.
+			// This rare timeout also terminates background descendants.
+			if err := killStuckCompletedCmd(cmd); err != nil {
+				slog.Warn("codexSession: kill stuck codex process failed", "error", err)
+			}
+			forceTimer := time.NewTimer(forceKillWait)
+			defer forceTimer.Stop()
+			select {
+			case waitErr = <-waitDone:
+			case <-forceTimer.C:
+				slog.Error("codexSession: process wait still blocked after force kill",
+					"timeout", forceKillWait, "pid", cmd.Process.Pid)
+				return
+			}
+		}
+		if waitErr != nil {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
-			if stderrMsg != "" {
-				slog.Error("codexSession: process failed", "error", err, "stderr", stderrMsg)
+			if terminalSeen {
+				// EventResult/EventError has already been delivered. ErrWaitDelay
+				// means only an inherited pipe outlived the codex process.
+				slog.Warn("codexSession: process cleanup after terminal event", "error", waitErr)
+			} else if stderrMsg != "" {
+				slog.Error("codexSession: process failed", "error", waitErr, "stderr", stderrMsg)
 				evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}
 				select {
 				case cs.events <- evt:
@@ -406,8 +485,37 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		}
 
 		cs.handleEvent(raw)
+		if !terminalSeen {
+			kind, _ := raw["type"].(string)
+			if kind == "turn.completed" || kind == "turn.failed" {
+				terminalSeen = true
+				// WaitDelay begins at process exit. This separate timer begins
+				// at the terminal event so a live process or inherited writer
+				// cannot keep readJSONLines waiting forever.
+				waitDone = make(chan error, 1)
+				go func() { waitDone <- cmd.Wait() }()
+				go func() {
+					timer := time.NewTimer(eofGrace)
+					defer timer.Stop()
+					select {
+					case <-readDone:
+					case <-timer.C:
+						slog.Warn("codexSession: stdout remained open after terminal event; closing reader",
+							"grace", eofGrace, "pid", cmd.Process.Pid)
+						_ = stdout.Close()
+					}
+				}()
+			}
+		}
 		return nil
 	}); err != nil {
+		close(readDone)
+		if terminalSeen {
+			// WaitDelay or the EOF guard can close the reader after the
+			// terminal event. The result is already in the event stream.
+			slog.Debug("codexSession: stdout closed after terminal event", "error", err)
+			return
+		}
 		slog.Error("codexSession: read stdout error", "error", err)
 		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
 		select {
@@ -415,7 +523,9 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		case <-cs.ctx.Done():
 			return
 		}
+		return
 	}
+	close(readDone)
 }
 
 func readJSONLines(r io.Reader, handle func([]byte) error) error {
