@@ -208,7 +208,7 @@ func readWorkspaceDependenciesManifest(path string) (workspaceDependenciesManife
 }
 
 func workspaceDependenciesTargetMatches(platform, arch string) bool {
-	if platform != runtime.GOOS && !(runtime.GOOS == "windows" && platform == "win32") {
+	if platform != runtime.GOOS && (runtime.GOOS != "windows" || platform != "win32") {
 		return false
 	}
 	// The runtime build can use Node.js architecture names in its manifest.
