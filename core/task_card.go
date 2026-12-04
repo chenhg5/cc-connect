@@ -1743,17 +1743,27 @@ func stripProcessTokens(s string) string {
 	s = histTagRe.ReplaceAllString(s, "")
 	lines := strings.Split(s, "\n")
 	kept := lines[:0]
+	inFence := false
 	for _, line := range lines {
 		t := strings.TrimSpace(line)
+		// Token lines are internal directives: remove them everywhere, even
+		// inside a code block, so they never reach user-visible text.
 		if strings.HasPrefix(t, "KNOWLEDGE_CACHE_DIR=") ||
 			strings.HasPrefix(t, "CC_DELIVER_FILE_") ||
 			strings.HasPrefix(t, "CC_DELIVER_FILE=") {
 			continue
 		}
-		if internalMarkerRe.MatchString(line) {
+		if delim, rest, ok := fenceDelimiter(line); ok {
+			inFence = updateFence(inFence, delim, rest)
+			kept = append(kept, line)
+			continue
+		}
+		if !inFence && internalMarkerRe.MatchString(line) {
 			// Remove internal markers without swallowing prose glued to them;
 			// the pattern tolerates a missing leading "<" or trailing ">".
-			line = internalMarkerRe.ReplaceAllString(line, "")
+			// Markers quoted inside inline code are documentation, not protocol
+			// markers — keep them so prose about the marker stays readable.
+			line = stripMarkersOutsideInlineCode(line)
 			if strings.TrimSpace(line) == "" {
 				continue
 			}
@@ -1761,6 +1771,22 @@ func stripProcessTokens(s string) string {
 		kept = append(kept, line)
 	}
 	return strings.Join(kept, "\n")
+}
+
+// stripMarkersOutsideInlineCode removes internal marker matches that are not
+// inside a `code span` on the line.
+func stripMarkersOutsideInlineCode(line string) string {
+	var b strings.Builder
+	last := 0
+	for _, loc := range internalMarkerRe.FindAllStringIndex(line, -1) {
+		if inInlineCode(line, loc[0]) {
+			continue
+		}
+		b.WriteString(line[last:loc[0]])
+		last = loc[1]
+	}
+	b.WriteString(line[last:])
+	return b.String()
 }
 
 // endsWithBlankLine reports whether the streamed text ends at a paragraph

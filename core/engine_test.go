@@ -13679,6 +13679,66 @@ func TestProcessInteractiveEvents_PinsPreambleIntoUnifiedCard(t *testing.T) {
 	}
 }
 
+func TestProcessInteractiveEvents_StructuralSplitFoldsNarrationIntoPanel(t *testing.T) {
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.display.CardMode = "unified"
+	sessionKey := "test:structural-split"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-struct")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-struct"}
+	e.interactiveStates[sessionKey] = state
+
+	tc := newTurnCard(e, p, "ctx-struct", sessionKey)
+	tc.SetUnified(true)
+	tc.Start()
+	tc.render(true)
+	deadline := time.Now().Add(2 * time.Second)
+	for !tc.Visible() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tc.Visible() {
+		t.Fatal("task card did not become visible")
+	}
+	state.mu.Lock()
+	state.taskCard = tc
+	state.mu.Unlock()
+
+	success := true
+	agentSession.events <- Event{Type: EventText, Content: "先查知识库。"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "x"}
+	agentSession.events <- Event{Type: EventToolResult, ToolName: "Read", ToolResult: "ok", ToolStatus: "completed", ToolSuccess: &success}
+	agentSession.events <- Event{Type: EventText, Content: "关键信息：已永久屏蔽，不会再报。"}
+	agentSession.events <- Event{Type: EventResult, Content: "关键信息：已永久屏蔽，不会再报。", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-struct", time.Now(), nil, nil, nil)
+	// The caller (handleMessage) owns the terminal render; simulate its defer.
+	if card := stateTaskCard(state); card != nil {
+		card.Finish(taskCardDone, "")
+	}
+
+	final := waitFinalCard(t, p)
+	body := strings.TrimLeft(strings.TrimSpace(cardBody(t, final)), "*")
+	if !strings.HasPrefix(body, "关键信息：") {
+		t.Fatalf("body = %q, want the final answer first", body)
+	}
+	if strings.Contains(body, "先查知识库") {
+		t.Fatalf("narration leaked into the body: %q", body)
+	}
+	panel := cardPanel(final)
+	if panel == nil {
+		t.Fatal("process panel missing")
+	}
+	found := false
+	for _, row := range panel.Rows {
+		if strings.Contains(row.Text, "先查知识库") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("narration missing from the process panel: %+v", panel.Rows)
+	}
+}
+
 func TestProcessInteractiveEvents_KeepsCompleteLivePreambleWhenFinalLacksMarkers(t *testing.T) {
 	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)

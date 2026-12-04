@@ -282,6 +282,34 @@ func TestKnowledgeConfirmCardTokenRe(t *testing.T) {
 	}
 }
 
+func TestKnowledgeCacheDirSkipsCodeAndMidLineMentions(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want string
+	}{
+		{"plain line-start token", "答案\nKNOWLEDGE_CACHE_DIR=/tmp/knowledge-write-abc\n更多", "/tmp/knowledge-write-abc"},
+		{"quoted path", "KNOWLEDGE_CACHE_DIR='/tmp/knowledge-write-abc'这是说明", "/tmp/knowledge-write-abc"},
+		{"inline code mention", "说明 `KNOWLEDGE_CACHE_DIR=/tmp/knowledge-write-abc` 的用法", ""},
+		{"fenced code mention", "```\nKNOWLEDGE_CACHE_DIR=/tmp/knowledge-write-abc\n```", ""},
+		{"mid-line mention", "路径 KNOWLEDGE_CACHE_DIR=/tmp/knowledge-write-abc 结束", ""},
+		{"root path captured, later rejected by the dir guard", "KNOWLEDGE_CACHE_DIR=/", "/"},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			if got := knowledgeCacheDir(c.body); got != c.want {
+				t.Fatalf("knowledgeCacheDir(%q) = %q, want %q", c.body, got, c.want)
+			}
+		})
+	}
+	if isKnowledgeStagingDir("/") {
+		t.Fatal("root dir must not be treated as a knowledge staging dir")
+	}
+	if !isKnowledgeStagingDir("/tmp/knowledge-write-abc") {
+		t.Fatal("knowledge-write-* dir must be accepted")
+	}
+}
+
 func TestExtractRootCause(t *testing.T) {
 	f, err := os.CreateTemp("", "cc-rootcause-*.md")
 	if err != nil {

@@ -2719,6 +2719,70 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 // quote/backtick. The capture group therefore holds only the real path.
 var knowledgeCardTokenRe = regexp.MustCompile("(?i)KNOWLEDGE_CACHE_DIR[=:]\\s*['\"`]?([A-Za-z0-9/._:@%+=~-]+)['\"`]?")
 
+// knowledgeCacheDir returns the first real KNOWLEDGE_CACHE_DIR token in
+// content. Only a token that starts a line counts, and mentions inside inline
+// code or a fenced code block are ignored: prose that documents the token must
+// not trigger the knowledge card.
+func knowledgeCacheDir(content string) string {
+	inFence := false
+	for _, line := range strings.Split(content, "\n") {
+		if delim, rest, ok := knowledgeFenceDelimiter(line); ok {
+			inFence = knowledgeFenceNext(inFence, delim, rest)
+			continue
+		}
+		if inFence {
+			continue
+		}
+		for _, loc := range knowledgeCardTokenRe.FindAllStringSubmatchIndex(line, -1) {
+			if strings.TrimSpace(line[:loc[0]]) != "" {
+				continue // mid-line mention, not a protocol token line
+			}
+			if knowledgeInlineCodeAt(line, loc[0]) {
+				continue
+			}
+			if dir := strings.Trim(line[loc[2]:loc[3]], "\"`'"); dir != "" {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+// knowledgeFenceDelimiter mirrors the core renderer's fence handling: a
+// one-line fence ("```cmd```") is code but does not open a block, and inside
+// a block only a bare delimiter closes it.
+func knowledgeFenceDelimiter(line string) (delim, rest string, ok bool) {
+	t := strings.TrimSpace(line)
+	for _, d := range []string{"```", "~~~"} {
+		if strings.HasPrefix(t, d) {
+			return d, strings.TrimSpace(t[len(d):]), true
+		}
+	}
+	return "", "", false
+}
+
+func knowledgeFenceNext(inFence bool, delim, rest string) bool {
+	if inFence {
+		return rest != ""
+	}
+	return !strings.HasSuffix(rest, delim)
+}
+
+// knowledgeInlineCodeAt reports whether pos on line is inside a `code span`.
+func knowledgeInlineCodeAt(line string, pos int) bool {
+	if pos > len(line) {
+		pos = len(line)
+	}
+	return strings.Count(line[:pos], "`")%2 == 1
+}
+
+// isKnowledgeStagingDir reports whether dir is one of the agent's own
+// knowledge-write-* staging directories, mirroring core ExtractKnowledgeDir's
+// guard. It keeps stray absolute paths such as "/" from popping a card.
+func isKnowledgeStagingDir(dir string) bool {
+	return strings.HasPrefix(filepath.Base(dir), "knowledge-write-")
+}
+
 // deliverFilePrefixes 是脚本可打印的投递行前缀（按文档顺序最靠前优先命中）。
 // 末尾等号后是临时文件路径。root-cause / alert-summary 各自类型化前缀便于区分；
 // 保留历史兜底 CC_DELIVER_FILE= 以兼容旧脚本输出。
@@ -2832,13 +2896,7 @@ func stripInternalTags(s string) string {
 // marker file (.knowledge_card) is written into the directory at send time; as
 // long as that marker exists, the card is suppressed.
 func (p *Platform) maybeSendKnowledgeCard(ctx context.Context, rc replyContext, content string) {
-	m := knowledgeCardTokenRe.FindStringSubmatch(content)
-	if m == nil {
-		return
-	}
-	// Trim optional surrounding quotes/backticks so the captured path is clean
-	// regardless of how the agent printed it (e.g. KNOWLEDGE_CACHE_DIR='/tmp/x').
-	cacheDir := strings.Trim(m[1], "\"`'")
+	cacheDir := knowledgeCacheDir(content)
 	if cacheDir == "" {
 		return
 	}
@@ -2851,6 +2909,14 @@ func (p *Platform) maybeSendKnowledgeCard(ctx context.Context, rc replyContext, 
 	// longer exist.
 	if !filepath.IsAbs(cacheDir) {
 		slog.Debug(p.tag()+": skip knowledge confirm card, cache dir not absolute", "dir", cacheDir)
+		return
+	}
+	// Match the core ExtractKnowledgeDir guard: only the agent's own
+	// knowledge-write-* staging directories may get a card. Without this, a
+	// stray token mentioning "/" or another existing absolute directory popped
+	// a bogus card and even tried to write a marker inside it.
+	if !isKnowledgeStagingDir(cacheDir) {
+		slog.Debug(p.tag()+": skip knowledge confirm card, not a knowledge staging dir", "dir", cacheDir)
 		return
 	}
 	if info, err := os.Stat(cacheDir); err != nil || !info.IsDir() {

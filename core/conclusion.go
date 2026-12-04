@@ -30,15 +30,73 @@ func SplitAtConclusion(md string) (process, answer string) {
 // (marker or top-level conclusion line) was found. Callers that fold the
 // process into a panel need the flag: without a separator the whole reply is
 // the answer, so there is no process to fold.
-// findConclusionMarker locates the first conclusion marker anywhere in the
-// text, tolerating a missing leading "<" or trailing ">".
+// findConclusionMarker locates the first real conclusion marker anywhere in
+// the text, tolerating a missing leading "<" or trailing ">". A marker that is
+// merely mentioned inside inline code or a fenced code block is ignored: the
+// model often documents the marker itself, and treating that mention as a
+// separator folds the actual answer into the process panel.
 func findConclusionMarker(lines []string) (line, start, end int) {
+	fenced := fencedLines(lines)
 	for i, l := range lines {
-		if loc := conclusionMarkerRe.FindStringIndex(l); loc != nil {
+		if fenced[i] {
+			continue
+		}
+		for _, loc := range conclusionMarkerRe.FindAllStringIndex(l, -1) {
+			if inInlineCode(l, loc[0]) {
+				continue
+			}
 			return i, loc[0], loc[1]
 		}
 	}
 	return -1, -1, -1
+}
+
+// fenceDelimiter reports whether line starts a code fence and returns the
+// delimiter plus the remainder after it. A one-line fence such as
+// "```go test ./...```" is a complete code line, not a block opener.
+func fenceDelimiter(line string) (delim, rest string, ok bool) {
+	t := strings.TrimSpace(line)
+	for _, d := range []string{"```", "~~~"} {
+		if strings.HasPrefix(t, d) {
+			return d, strings.TrimSpace(t[len(d):]), true
+		}
+	}
+	return "", "", false
+}
+
+// updateFence returns the fence state after a delimiter line. A line that both
+// opens and closes on the same line does not change the state; inside a block
+// only a bare delimiter closes it.
+func updateFence(inFence bool, delim, rest string) bool {
+	if inFence {
+		return rest != ""
+	}
+	return !strings.HasSuffix(rest, delim)
+}
+
+// fencedLines marks the lines that belong to a fenced code block, including
+// the fence delimiter lines themselves.
+func fencedLines(lines []string) []bool {
+	out := make([]bool, len(lines))
+	inFence := false
+	for i, l := range lines {
+		delim, rest, ok := fenceDelimiter(l)
+		if ok {
+			out[i] = true
+			inFence = updateFence(inFence, delim, rest)
+			continue
+		}
+		out[i] = inFence
+	}
+	return out
+}
+
+// inInlineCode reports whether pos on line falls inside a `code span`.
+func inInlineCode(line string, pos int) bool {
+	if pos > len(line) {
+		pos = len(line)
+	}
+	return strings.Count(line[:pos], "`")%2 == 1
 }
 
 // isConclusionMarkerLine reports whether the line consists only of the
@@ -104,31 +162,64 @@ func SplitProcessAnswer(md string) (process, answer string, found bool) {
 // findInlineConclusion returns the last in-line 结论： marker that follows a
 // sentence or clause boundary (start, newline, sentence punctuation, or a
 // colon/close bracket), or -1. The boundary check keeps prose such as
-// "这就可以得出结论：…" from being mistaken for the answer.
+// "这就可以得出结论：…" from being mistaken for the answer, and markers
+// mentioned inside inline code or fenced code are ignored.
 func findInlineConclusion(md string) int {
 	best := -1
-	for _, marker := range []string{"**结论：**", "**结论:**", "**结论**：", "**结论**:", "结论：", "结论:"} {
-		off := 0
-		for {
-			i := strings.Index(md[off:], marker)
-			if i < 0 {
-				break
+	markers := []string{"**结论：**", "**结论:**", "**结论**：", "**结论**:", "结论：", "结论:"}
+	lines := strings.Split(md, "\n")
+	fenced := fencedLines(lines)
+	offset := 0
+	for li, line := range lines {
+		if !fenced[li] {
+			for _, marker := range markers {
+				off := 0
+				for {
+					i := strings.Index(line[off:], marker)
+					if i < 0 {
+						break
+					}
+					pos := off + i
+					if inInlineCode(line, pos) {
+						off = pos + len(marker)
+						continue
+					}
+					// Keep a bold opener with the conclusion: for
+					// "…。**结论：答案**" the split must land before "**",
+					// otherwise the process keeps a dangling "**" and the
+					// answer loses its opening bold run.
+					answerPos := pos
+					for answerPos >= 2 && line[answerPos-1] == '*' && line[answerPos-2] == '*' {
+						answerPos -= 2
+					}
+					abs := offset + answerPos
+					if strings.TrimSpace(md[offset+pos+len(marker):]) != "" &&
+						endsWithConclusionBoundary(md[:abs]) && abs > best {
+						best = abs
+					}
+					off = pos + len(marker)
+				}
 			}
-			pos := off + i
-			// Keep a bold opener with the conclusion: for "…。**结论：答案**"
-			// the split must land before "**", otherwise the process keeps a
-			// dangling "**" and the answer loses its opening bold run.
-			answerPos := pos
-			for answerPos >= 2 && md[answerPos-1] == '*' && md[answerPos-2] == '*' {
-				answerPos -= 2
-			}
-			if strings.TrimSpace(md[pos+len(marker):]) != "" && endsWithConclusionBoundary(md[:answerPos]) && answerPos > best {
-				best = answerPos
-			}
-			off = pos + len(marker)
 		}
+		offset += len(line) + 1
 	}
 	return best
+}
+
+// SplitAtToolBoundary splits accumulated assistant text chunks at the index
+// that started after the last tool result. Everything before the boundary is
+// process narration; everything after it is the final answer. It returns
+// ("", "") when either side would be empty.
+func SplitAtToolBoundary(parts []string, boundary int) (process, answer string) {
+	if boundary <= 0 || boundary >= len(parts) {
+		return "", ""
+	}
+	process = strings.Join(parts[:boundary], "")
+	answer = strings.Join(parts[boundary:], "")
+	if strings.TrimSpace(process) == "" || strings.TrimSpace(answer) == "" {
+		return "", ""
+	}
+	return process, answer
 }
 
 func endsWithConclusionBoundary(s string) bool {
@@ -183,8 +274,15 @@ var (
 // end up glued to the tail of the preceding paragraph ("…记录。<--- 初判 --->").
 // It returns the matched marker's start and end offsets.
 func findPreambleStart(lines []string) (line, start, end int) {
+	fenced := fencedLines(lines)
 	for i, l := range lines {
-		if loc := preambleStartRe.FindStringIndex(l); loc != nil {
+		if fenced[i] {
+			continue
+		}
+		for _, loc := range preambleStartRe.FindAllStringIndex(l, -1) {
+			if inInlineCode(l, loc[0]) {
+				continue
+			}
 			return i, loc[0], loc[1]
 		}
 	}
@@ -193,8 +291,13 @@ func findPreambleStart(lines []string) (line, start, end int) {
 
 // findPreambleEnd locates the closing marker at or after the start marker.
 // from is the offset on startLine to begin searching (past the start marker).
+// Markers inside inline code or fenced code are mentions, not real markers.
 func findPreambleEnd(lines []string, startLine, from int) (line, start, end int) {
+	fenced := fencedLines(lines)
 	for i := startLine; i < len(lines); i++ {
+		if fenced[i] {
+			continue
+		}
 		off := 0
 		if i == startLine {
 			off = from
@@ -202,8 +305,12 @@ func findPreambleEnd(lines []string, startLine, from int) (line, start, end int)
 				off = len(lines[i])
 			}
 		}
-		if loc := preambleEndRe.FindStringIndex(lines[i][off:]); loc != nil {
-			return i, off + loc[0], off + loc[1]
+		for _, loc := range preambleEndRe.FindAllStringIndex(lines[i][off:], -1) {
+			pos := off + loc[0]
+			if inInlineCode(lines[i], pos) {
+				continue
+			}
+			return i, pos, off + loc[1]
 		}
 	}
 	return -1, -1, -1

@@ -4028,6 +4028,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 	var textParts []string
+	// lastToolTextIdx is len(textParts) at the last tool result: the text
+	// accumulated after it is the final answer, everything before is process
+	// narration. -1 means no tool round happened in this turn.
+	lastToolTextIdx := -1
 	var segmentStart int // index into textParts: text before this has been sent/displayed
 	silentHold := false  // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
@@ -4598,6 +4602,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolResult:
 			afterTool = true
+			lastToolTextIdx = len(textParts)
 			if tc := stateTaskCard(state); tc != nil && e.display.CardMode == "unified" {
 				tc.FinishStep(event.ToolName, toolResultSucceeded(event))
 			}
@@ -5130,11 +5135,33 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					tc.FinalizeProcess(process, true)
 				} else {
 					process, answer, found := SplitProcessAnswer(cardText)
+					if !found && lastToolTextIdx > 0 {
+						// Structural fallback: everything before the last tool
+						// result is progress narration, everything after it is
+						// the final answer. Keeps the body conclusion-first even
+						// when the model uses a label shape the splitter does
+						// not recognise.
+						if _, sa := SplitAtToolBoundary(textParts, lastToolTextIdx); sa != "" {
+							if idx := strings.LastIndex(cardText, strings.TrimSpace(sa)); idx > 0 {
+								process, answer, found = cardText[:idx], cardText[idx:], true
+							}
+						}
+					}
 					tc.FinalizeProcess(process, found)
 					displayAnswer := stripProcessTokens(answer)
 					tc.SetBody(BoldFirstLine(EmphasizeConclusionLabel(displayAnswer)))
 					if strings.TrimSpace(displayAnswer) != "" {
 						fullResponse = displayAnswer
+					}
+					if !found && len([]rune(displayAnswer)) > 200 {
+						firstLine := strings.TrimSpace(displayAnswer)
+						if i := strings.IndexByte(firstLine, '\n'); i >= 0 {
+							firstLine = firstLine[:i]
+						}
+						slog.Warn("card body has no conclusion separator; progress narration may stay in the body",
+							"session", sessionKey,
+							"body_len", len([]rune(displayAnswer)),
+							"first_line", truncateIf(firstLine, 80))
 					}
 				}
 				// The root-cause card (CC_DELIVER_FILE_ROOT_CAUSE) is intentionally
@@ -5337,6 +5364,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
 				textParts = nil
+				lastToolTextIdx = -1
 				segmentStart = 0
 				toolCount = 0
 				partialText = ""

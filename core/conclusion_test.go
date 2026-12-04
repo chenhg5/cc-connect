@@ -21,6 +21,9 @@ func TestSplitAtConclusion(t *testing.T) {
 		{"missing leading bracket", "过程\n--- 结论 --->\n答案", "过程", "答案"},
 		{"missing both brackets", "过程\n--- 结论 ---\n答案", "过程", "答案"},
 		{"glued marker", "过程<--- 结论 --->答案", "过程", "答案"},
+		{"marker in inline code ignored", "说明 `" + marker + "` 只是标记\n真正答案", "", "说明 `" + marker + "` 只是标记\n真正答案"},
+		{"marker in fenced code ignored", "```\n" + marker + "\n```\n答案", "", "```\n" + marker + "\n```\n答案"},
+		{"real marker after inline mention", "说明 `" + marker + "` 用法\n过程\n" + marker + "\n答案", "说明 `" + marker + "` 用法\n过程", "答案"},
 		{"fallback to 结论 line", "过程 A\n过程 B\n结论：答案", "过程 A\n过程 B", "结论：答案"},
 		{"inline conclusion", "过程一。过程二。结论：答案。", "过程一。过程二。", "结论：答案。"},
 		{"inline conclusion after semicolon", "过程；结论：答案", "过程；", "结论：答案"},
@@ -71,6 +74,8 @@ func TestSplitProcessAnswer_FoundFlag(t *testing.T) {
 		{"no separator", "只有一段文字\n没有标记", false},
 		{"marker at end carries no answer", "过程\n<--- 结论 --->", false},
 		{"missing bracket marker at end", "过程\n<--- 结论 ---", false},
+		{"marker in inline code ignored", "说明 `<--- 结论 --->`\n答案", false},
+		{"real marker after inline mention", "说明 `<--- 结论 --->`\n<--- 结论 --->\n答案", true},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {
@@ -171,6 +176,8 @@ func TestExtractPreamble(t *testing.T) {
 		{"missing start bracket", "--- 初判 --->\n初步结论：X\n" + PreambleEndMarker + "\n答案", "初步结论：X", "答案"},
 		{"missing all brackets", "--- 初判 ---\n初步结论：X\n--- 初判结束 ---\n答案", "初步结论：X", "答案"},
 		{"missing end degrades", PreambleStartMarker + "\n初步结论：X\n\n先查日志。", "", PreambleStartMarker + "\n初步结论：X\n\n先查日志。"},
+		{"inline code start ignored", "说明 `" + PreambleStartMarker + "`\n初步结论：X\n" + PreambleEndMarker + "\n答案", "", "说明 `" + PreambleStartMarker + "`\n初步结论：X\n" + PreambleEndMarker + "\n答案"},
+		{"fenced markers ignored", "```\n" + PreambleStartMarker + "\n" + PreambleEndMarker + "\n```\n答案", "", "```\n" + PreambleStartMarker + "\n" + PreambleEndMarker + "\n```\n答案"},
 		{"no markers", "只有过程", "", "只有过程"},
 		{"empty block", PreambleStartMarker + "\n" + PreambleEndMarker + "\n答案", "", "答案"},
 	}
