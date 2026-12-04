@@ -2877,6 +2877,8 @@ func TestCUJ_C8_CompressShowsCollapsibleSummaryCard(t *testing.T) {
 
 	// 4. The user sees a collapsible card, not the raw summary text.
 	env.waitFor("compaction summary card", 3*time.Second, func() bool {
+		plat.mu.Lock()
+		defer plat.mu.Unlock()
 		return len(plat.sentCards) > 0
 	})
 	plat.mu.Lock()

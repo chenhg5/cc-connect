@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -438,15 +439,25 @@ func waitForCond(t *testing.T, timeout time.Duration, cond func() bool) {
 type failAfterCardPlatform struct {
 	stubCardPlatform
 	failAfter int
+	mu        sync.Mutex // guards calls: SendCard runs on the engine goroutine
 	calls     int
 }
 
 func (p *failAfterCardPlatform) SendCard(ctx context.Context, rc any, card *Card) error {
+	p.mu.Lock()
 	p.calls++
-	if p.calls > p.failAfter {
+	fail := p.calls > p.failAfter
+	p.mu.Unlock()
+	if fail {
 		return errors.New("simulated mid-sequence card failure")
 	}
 	return p.stubCardPlatform.SendCard(ctx, rc, card)
+}
+
+func (p *failAfterCardPlatform) callCount() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.calls
 }
 
 // Auto partial failure: cards sent before the failure stay delivered, the
@@ -470,7 +481,7 @@ func TestDeliverCompressResult_AutoPartialFailure_StopsSilently(t *testing.T) {
 	sess.events <- Event{Type: EventText, Content: "AUTOCHUNK-B" + strings.Repeat("y", 15000), Done: false}
 	sess.events <- Event{Type: EventResult, Content: "", Done: true, InputTokens: 45000}
 
-	waitForCond(t, 3*time.Second, func() bool { return p.calls >= 2 })
+	waitForCond(t, 3*time.Second, func() bool { return p.callCount() >= 2 })
 	time.Sleep(50 * time.Millisecond) // allow any (unexpected) fallback sends to land
 
 	p.mu.Lock()
@@ -500,7 +511,7 @@ func TestDeliverCompressResult_ExplicitPartialFailure_SendsRemainderOnly(t *test
 	sess.events <- Event{Type: EventText, Content: "EXPL-B" + strings.Repeat("y", 15000), Done: false}
 	sess.events <- Event{Type: EventResult, Content: "", Done: true, InputTokens: 45000}
 
-	waitForCond(t, 5*time.Second, func() bool { return p.calls >= 2 })
+	waitForCond(t, 5*time.Second, func() bool { return p.callCount() >= 2 })
 
 	p.mu.Lock()
 	n := len(p.sentCards)
