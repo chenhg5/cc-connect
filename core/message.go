@@ -269,7 +269,31 @@ const (
 	EventError             EventType = "error"              // error occurred
 	EventPermissionRequest EventType = "permission_request" // agent requests permission via stdio protocol
 	EventThinking          EventType = "thinking"           // thinking/processing status
+	// Background-task lifecycle (Claude Code system events). These let the
+	// engine keep the main card honest: a turn's result can arrive while
+	// background subagents keep running.
+	EventTaskStarted      EventType = "task_started"             // a background task/subagent started
+	EventTaskNotification EventType = "task_notification"        // a background task/subagent finished
+	EventTaskUpdated      EventType = "task_updated"             // a patch to a running task (status / backgrounded)
+	EventTasksChanged     EventType = "background_tasks_changed" // level signal: full set of running background tasks
 )
+
+// TaskInfo mirrors the subset of Claude Code's task_* system events the card
+// renderer needs. Status is one of running/completed/failed/stopped/killed.
+type TaskInfo struct {
+	TaskID         string
+	RunID          string
+	ToolUseID      string
+	Description    string
+	SubagentType   string
+	TaskType       string
+	Status         string
+	IsBackgrounded *bool // nil when the producer omitted it
+	OutputFile     string
+	Summary        string
+	ParentTaskID   string
+	Ambient        bool
+}
 
 // UserQuestion represents a structured question from AskUserQuestion.
 type UserQuestion struct {
@@ -290,6 +314,7 @@ type Event struct {
 	Type         EventType
 	Content      string
 	ToolName     string         // populated for EventToolUse, EventPermissionRequest
+	ToolUseID    string         // tool_use block id (EventToolUse; matches task_* tool_use_id)
 	ToolInput    string         // human-readable summary of tool input
 	ToolInputRaw map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
 	ToolResult   string         // populated for EventToolResult
@@ -304,6 +329,10 @@ type Event struct {
 	IsError      bool // result frame reported an error (API failure, max tokens, ...)
 	InputTokens  int  // token usage from agent result events
 	OutputTokens int
+	PendingTurns int            // result frames: queued follow-up turns still to run
+	Model        string         // model behind the result (footer rendering)
+	Task         *TaskInfo      // populated for task_started/task_notification/task_updated
+	Tasks        []TaskInfo     // populated for background_tasks_changed (level signal)
 	Metadata     map[string]any // optional metadata from agent (e.g. compaction_continue)
 	Synthetic    bool           // true if this is a synthetic/generated message (not from real user)
 }

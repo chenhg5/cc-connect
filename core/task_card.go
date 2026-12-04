@@ -66,6 +66,10 @@ const (
 	taskCardDone
 	taskCardStopped
 	taskCardFailed
+	// taskCardWaiting: the main turn's result arrived but background subagents
+	// are still running. The card stays open so it can flip to done when the
+	// task level signal empties.
+	taskCardWaiting
 )
 
 // taskCardStatusVisual centralises the process-panel status wording/colours for
@@ -89,11 +93,28 @@ func taskCardStatusVisualFor(status taskCardStatus) taskCardStatusVisual {
 		return taskCardStatusVisual{
 			panelKey: MsgTaskCardProcessStatusFailed, panelColor: "red",
 		}
+	case taskCardWaiting:
+		return taskCardStatusVisual{
+			panelKey: MsgTaskCardProcessStatusWaiting, panelColor: "orange",
+		}
 	default:
 		return taskCardStatusVisual{
 			panelKey: MsgTaskCardProcessStatusRunning, panelColor: "blue",
 		}
 	}
+}
+
+// subagentEntry is one Claude Code background subagent (task_type=local_agent)
+// as seen on the card. Status is running/completed/failed/stopped/killed.
+type subagentEntry struct {
+	taskID       string
+	description  string
+	subagentType string
+	taskType     string
+	status       string
+	background   bool // registered in the background (may outlive the turn)
+	started      time.Time
+	finished     time.Time
 }
 
 // turnCard keeps one live progress card for the duration of a turn (or a
@@ -139,18 +160,30 @@ type turnCard struct {
 	rootCauseNote    bool                 // unified: root-cause card was delivered separately
 	footerNote       string               // unified: model/context/elapsed line below the panel
 	scene            string
+	titleOverride    string // exact terminal title (subagent result cards)
+	headerColor      string // exact terminal header colour (subagent result cards)
 	kbActionLabel    string // merged card: knowledge-base action shown on the terminal frame
 	kbActionValue    string // "问答" / "告警": prefixes the terminal header like "✅ 问答 · 已完成"
 	queue            []string
-	lastRender       time.Time
-	finished         bool
-	degradedNotified bool
-	creating         bool
-	discardPending   bool // NO_REPLY arrived while the initial create was in flight
-	cardStarted      bool
-	rendering        bool // a card request is in flight
-	pendingRender    bool // a refresh was requested while rendering
-	failCount        int
+	// Background subagents (Claude Code task_* events). Kept separate from the
+	// tool timeline so the card can stay "waiting" after the main result and
+	// each completed subagent can be labelled on its own result card.
+	subagents         map[string]*subagentEntry
+	subagentOrder     []string
+	runningAgents     map[string]bool // authoritative set from background_tasks_changed
+	levelSeen         bool            // background_tasks_changed has arrived (set is authoritative)
+	waitingAgents     bool            // terminal status deferred until runningAgents empties
+	processingResults bool            // subagents all done; main agent's follow-up turn still running
+	allDoneAgents     bool            // terminal title variant after waiting resolves
+	lastRender        time.Time
+	finished          bool
+	degradedNotified  bool
+	creating          bool
+	discardPending    bool // NO_REPLY arrived while the initial create was in flight
+	cardStarted       bool
+	rendering         bool // a card request is in flight
+	pendingRender     bool // a refresh was requested while rendering
+	failCount         int
 	// Refresh telemetry: fields only, never a log line of its own. Attached to
 	// the terminal line so a frozen clock can be explained from one log entry.
 	renderCalls      int           // refreshes that reached the network
@@ -502,6 +535,28 @@ func (tc *turnCard) SetScene(scene string) {
 	tc.mu.Unlock()
 }
 
+// SetHeaderColor pins the terminal header colour (subagent result cards use
+// green for done, red for failed and grey for stopped).
+func (tc *turnCard) SetHeaderColor(color string) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.headerColor = color
+	tc.mu.Unlock()
+}
+
+// SetTitleOverride pins an exact terminal title (used by subagent result
+// cards, whose title is "🧩 subAgent · <description> · 已完成").
+func (tc *turnCard) SetTitleOverride(title string) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	tc.titleOverride = title
+	tc.mu.Unlock()
+}
+
 // SetRootCauseNote marks that a separate root-cause card follows, so the task
 // card can point the user at it without folding the logs into the panel.
 func (tc *turnCard) SetRootCauseNote() {
@@ -793,6 +848,455 @@ func (tc *turnCard) SetQueue(items []string) {
 	tc.render(false)
 }
 
+// isSubagentTask reports whether a task_* frame describes an Agent-tool
+// subagent (local_agent) rather than a background shell/monitor task.
+func isSubagentTask(t TaskInfo) bool {
+	if t.TaskType == "local_agent" {
+		return true
+	}
+	if t.TaskType == "" && t.SubagentType != "" {
+		return true
+	}
+	return false
+}
+
+func normalizeTaskStatus(s string) string {
+	switch s {
+	case "", "completed", "failed", "stopped", "killed", "running":
+		if s == "" {
+			return "completed"
+		}
+		return s
+	default:
+		return s
+	}
+}
+
+func (tc *turnCard) ensureSubagentLocked(taskID string) *subagentEntry {
+	if tc.subagents == nil {
+		tc.subagents = map[string]*subagentEntry{}
+	}
+	a := tc.subagents[taskID]
+	if a == nil {
+		a = &subagentEntry{taskID: taskID, started: time.Now()}
+		tc.subagents[taskID] = a
+		tc.subagentOrder = append(tc.subagentOrder, taskID)
+	}
+	return a
+}
+
+// UpsertTask applies one task_started / task_updated / task_notification frame.
+func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
+	if tc == nil || t.TaskID == "" {
+		return
+	}
+	tc.mu.Lock()
+	a := tc.subagents[t.TaskID]
+	if a == nil {
+		// Only a start can introduce a task to this card. Notifications and
+		// level updates for unknown ids belong to another turn and must not
+		// contaminate this card's list.
+		if kind != EventTaskStarted {
+			tc.mu.Unlock()
+			return
+		}
+		a = tc.ensureSubagentLocked(t.TaskID)
+	}
+	if t.Description != "" {
+		a.description = t.Description
+	}
+	if t.SubagentType != "" {
+		a.subagentType = t.SubagentType
+	}
+	if t.TaskType != "" {
+		a.taskType = t.TaskType
+	}
+	switch kind {
+	case EventTaskStarted:
+		a.status = "running"
+		a.background = t.IsBackgrounded == nil || *t.IsBackgrounded
+		if a.background {
+			tc.processingResults = false
+			if tc.runningAgents == nil {
+				tc.runningAgents = map[string]bool{}
+			}
+			tc.runningAgents[t.TaskID] = true
+		}
+	case EventTaskNotification:
+		a.status = normalizeTaskStatus(t.Status)
+		a.finished = time.Now()
+		delete(tc.runningAgents, t.TaskID)
+	case EventTaskUpdated:
+		if t.Status != "" {
+			st := normalizeTaskStatus(t.Status)
+			switch st {
+			case "completed", "failed", "stopped", "killed":
+				a.status = st
+				a.finished = time.Now()
+				delete(tc.runningAgents, t.TaskID)
+			case "running", "pending", "paused":
+				// pending/paused are not terminal; keep the task in the
+				// running set so the parent does not close early.
+				a.status = "running"
+				if a.background {
+					if tc.runningAgents == nil {
+						tc.runningAgents = map[string]bool{}
+					}
+					tc.runningAgents[t.TaskID] = true
+				}
+			default:
+				a.status = st
+			}
+		}
+		if t.IsBackgrounded != nil {
+			a.background = *t.IsBackgrounded
+			if a.background {
+				tc.processingResults = false
+				if tc.runningAgents == nil {
+					tc.runningAgents = map[string]bool{}
+				}
+				tc.runningAgents[t.TaskID] = true
+			} else {
+				delete(tc.runningAgents, t.TaskID)
+			}
+		}
+	}
+	tc.mu.Unlock()
+	// Task lifecycle changes are infrequent and must land immediately, but
+	// only when the card is allowed to exist (started / not aborted).
+	tc.renderTaskUpdate()
+	if !tc.maybeResolveWaiting() {
+		tc.refreshWaitingCard()
+	}
+}
+
+// SyncTasks applies the background_tasks_changed level signal: the set is
+// authoritative, so consumers never wedge on a missed edge frame.
+func (tc *turnCard) SyncTasks(tasks []TaskInfo) {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	running := map[string]bool{}
+	for _, t := range tasks {
+		if t.TaskID == "" {
+			continue
+		}
+		a := tc.subagents[t.TaskID]
+		if a == nil {
+			// The level signal is session-wide; only tasks this card already
+			// adopted (via task_started) belong to it.
+			continue
+		}
+		if t.Description != "" {
+			a.description = t.Description
+		}
+		if t.SubagentType != "" {
+			a.subagentType = t.SubagentType
+		}
+		if t.TaskType != "" {
+			a.taskType = t.TaskType
+		}
+		a.background = true // the level signal only lists background tasks
+		if isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
+			running[t.TaskID] = true
+			// The level and the notification bookends have undefined order;
+			// never downgrade a terminal status back to running.
+			switch a.status {
+			case "", "running", "pending", "paused":
+				a.status = "running"
+			}
+		}
+	}
+	// Tasks that dropped out of the level either finished or were killed; the
+	// task_notification carries the exact status when it arrives. Foreground
+	// agents are not part of the level signal at all, so leave their status
+	// alone until their own notification lands.
+	for _, id := range tc.subagentOrder {
+		a := tc.subagents[id]
+		if a == nil || running[id] || !a.background {
+			continue
+		}
+		if a.status == "" || a.status == "running" {
+			a.status = "completed"
+			if a.finished.IsZero() {
+				a.finished = time.Now()
+			}
+		}
+	}
+	tc.runningAgents = running
+	tc.levelSeen = true
+	if len(running) > 0 {
+		// A new subagent joined while the main agent was processing results:
+		// the card must go back to the waiting phase.
+		tc.processingResults = false
+	}
+	tc.mu.Unlock()
+	// Task lifecycle changes are infrequent and must land immediately, but
+	// only when the card is allowed to exist (started / not aborted).
+	tc.renderTaskUpdate()
+	if !tc.maybeResolveWaiting() {
+		tc.refreshWaitingCard()
+	}
+}
+
+// runningSubagentsLocked returns the number of subagents still running.
+func (tc *turnCard) runningSubagentsLocked() int {
+	if tc.levelSeen {
+		n := 0
+		for id := range tc.runningAgents {
+			if a := tc.subagents[id]; a != nil && isSubagentTask(TaskInfo{
+				TaskType: a.taskType, SubagentType: a.subagentType,
+			}) {
+				n++
+			}
+		}
+		return n
+	}
+	n := 0
+	for _, a := range tc.subagents {
+		if !a.background {
+			continue
+		}
+		if a.status == "" || a.status == "running" {
+			if isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// hasSubagentsLocked reports whether this turn ever involved a subagent, which
+// switches the running title to the parent/child wording.
+func (tc *turnCard) hasSubagentsLocked() bool {
+	for _, a := range tc.subagents {
+		if isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
+			return true
+		}
+	}
+	return false
+}
+
+func (tc *turnCard) failedSubagentsLocked() int {
+	n := 0
+	for _, a := range tc.subagents {
+		if a.status == "failed" {
+			n++
+		}
+	}
+	return n
+}
+
+// IsWaiting reports whether the card still owns background subagents and must
+// receive later task events (also after a new turn has taken over the session).
+func (tc *turnCard) IsWaiting() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.waitingAgents
+}
+
+// HasTask reports whether this card already tracks the given task id.
+func (tc *turnCard) HasTask(taskID string) bool {
+	if tc == nil || taskID == "" {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.subagents[taskID] != nil
+}
+
+// BeginWaiting flips a completed turn's card into the "main agent finished,
+// subagents still running" terminal state. Returns false when nothing is
+// running (the caller keeps the normal done card).
+func (tc *turnCard) BeginWaiting() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	n := tc.runningSubagentsLocked()
+	tc.mu.Unlock()
+	if n == 0 {
+		return false
+	}
+	tc.finishInternal(taskCardWaiting, "", true)
+	// A task may have finished between the count check and the terminal build;
+	// in that case resolve straight to the all-done frame.
+	tc.maybeResolveWaiting()
+	return true
+}
+
+// maybeResolveWaiting advances a waiting card once every subagent has left the
+// running set. The task is still not done: the main agent gets woken by the
+// last task notification and works another turn, so the card moves to the
+// "processing results" phase instead of all-done.
+func (tc *turnCard) maybeResolveWaiting() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	if !tc.waitingAgents || tc.runningSubagentsLocked() > 0 || tc.processingResults {
+		tc.mu.Unlock()
+		return false
+	}
+	tc.processingResults = true
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	if !tc.canApply() {
+		return false
+	}
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card subagent-results-processing update failed",
+				"platform", tc.senderName(), "session", tc.key, "error", err)
+			return
+		}
+		slog.Info("task card subagent-results-processing delivered",
+			"platform", tc.senderName(), "session", tc.key, "title", cardTitle(card))
+	})
+	return true
+}
+
+// refreshWaitingCard re-applies the waiting card after a task-state change
+// while the terminal (finished) waiting card is live. Normal render() skips a
+// finished card, so the phase transition back to waiting needs an explicit
+// patch.
+func (tc *turnCard) refreshWaitingCard() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if !tc.waitingAgents {
+		tc.mu.Unlock()
+		return
+	}
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	if !tc.canApply() {
+		return
+	}
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card waiting refresh failed",
+				"platform", tc.senderName(), "session", tc.key, "error", err)
+			return
+		}
+		slog.Info("task card waiting refresh delivered",
+			"platform", tc.senderName(), "session", tc.key, "title", cardTitle(card))
+	})
+}
+
+// StopWaiting closes a waiting card when its session is torn down and no
+// further task events can arrive.
+func (tc *turnCard) StopWaiting() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if !tc.waitingAgents {
+		tc.mu.Unlock()
+		return
+	}
+	tc.waitingAgents = false
+	tc.processingResults = false
+	tc.status = taskCardStopped
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	if !tc.canApply() {
+		return
+	}
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card waiting-stop update failed",
+				"platform", tc.senderName(), "session", tc.key, "error", err)
+		}
+	})
+}
+
+// MarkResultsProcessed flips the card to all-done after the main agent's
+// follow-up turn (triggered by the last task notification) has completed.
+func (tc *turnCard) MarkResultsProcessed() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	if !tc.waitingAgents || tc.runningSubagentsLocked() > 0 {
+		tc.mu.Unlock()
+		return
+	}
+	tc.waitingAgents = false
+	tc.processingResults = false
+	tc.allDoneAgents = true
+	tc.status = taskCardDone
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	if !tc.canApply() {
+		return
+	}
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card subagent-all-done update failed",
+				"platform", tc.senderName(), "session", tc.key, "error", err)
+			return
+		}
+		slog.Info("task card subagent-all-done delivered",
+			"platform", tc.senderName(), "session", tc.key, "title", cardTitle(card))
+	})
+}
+
+// subagentMarkdownLocked renders the visible subagent list on the card.
+func (tc *turnCard) subagentMarkdownLocked() string {
+	if len(tc.subagentOrder) == 0 {
+		return ""
+	}
+	type row struct {
+		desc, status string
+	}
+	rows := make([]row, 0, len(tc.subagentOrder))
+	for _, id := range tc.subagentOrder {
+		a := tc.subagents[id]
+		if a == nil {
+			continue
+		}
+		if !isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
+			continue
+		}
+		desc := truncateIf(strings.TrimSpace(a.description), 60)
+		if desc == "" {
+			desc = id
+		}
+		rows = append(rows, row{desc: desc, status: a.status})
+	}
+	if len(rows) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	sb.WriteString(tc.e.i18n.Tf(MsgTaskCardSubagents, len(rows)))
+	shown := 0
+	for _, r := range rows {
+		if shown >= 12 {
+			sb.WriteString(fmt.Sprintf("\n- … +%d", len(rows)-shown))
+			break
+		}
+		icon := "🕐"
+		word := tc.e.i18n.T(MsgSubagentStatusRunning)
+		switch r.status {
+		case "completed":
+			icon, word = "✅", tc.e.i18n.T(MsgSubagentStatusDone)
+		case "failed":
+			icon, word = "❌", tc.e.i18n.T(MsgSubagentStatusFailed)
+		case "stopped", "killed":
+			icon, word = "⏹", tc.e.i18n.T(MsgSubagentStatusStopped)
+		}
+		sb.WriteString(fmt.Sprintf("\n- %s %s · %s", icon, r.desc, word))
+		shown++
+	}
+	return sb.String()
+}
+
 // Finish renders the terminal state once and stops the heartbeat.
 //
 // The terminal update is the only signal that tells the user the turn is over.
@@ -800,6 +1304,10 @@ func (tc *turnCard) SetQueue(items []string) {
 // single PATCH failed (typically a 230429 rate limit), which users then read as
 // "still running". Deliver it with retries and fall back to a plain message.
 func (tc *turnCard) Finish(status taskCardStatus, note string) {
+	tc.finishInternal(status, note, false)
+}
+
+func (tc *turnCard) finishInternal(status taskCardStatus, note string, waiting bool) {
 	if tc == nil {
 		return
 	}
@@ -810,6 +1318,7 @@ func (tc *turnCard) Finish(status taskCardStatus, note string) {
 	}
 	tc.finished = true
 	tc.status = status
+	tc.waitingAgents = waiting
 	if tc.unified {
 		rowStatus := "done"
 		switch status {
@@ -1061,6 +1570,38 @@ func renderPolicyName(p renderPolicy) string {
 	}
 }
 
+// renderTaskUpdate refreshes after a task lifecycle change. Forced renders are
+// only allowed once the card is actually allowed to exist; otherwise the
+// normal start-delay gate applies, and an aborted start never posts a card.
+func (tc *turnCard) renderTaskUpdate() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	started := tc.cardStarted || tc.visible
+	aborted := tc.startAborted
+	finished := tc.finished
+	tc.mu.Unlock()
+	if finished || aborted {
+		return
+	}
+	if started {
+		tc.render(true)
+		return
+	}
+	tc.render(false)
+}
+
+// canApply reports whether a terminal/waiting update has a card to update.
+func (tc *turnCard) canApply() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.visible || tc.handle != nil || tc.creating
+}
+
 func (tc *turnCard) render(force bool) {
 	policy := renderThrottled
 	if force {
@@ -1158,8 +1699,12 @@ func (tc *turnCard) renderWith(policy renderPolicy) {
 			finished := tc.finished
 			tc.mu.Unlock()
 			// Flush one coalesced refresh now that the in-flight request is done.
+			// Use the forced policy: the pending flag means a state change was
+			// dropped while the request was in flight, and the normal throttle
+			// would silently swallow it (e.g. a subagent title transition right
+			// after the initial card create).
 			if pending && !finished {
-				tc.render(false)
+				tc.render(true)
 			}
 		}()
 		// A heartbeat refresh queued before Finish may run after the terminal
@@ -1498,12 +2043,31 @@ func (tc *turnCard) buildCardLocked() *Card {
 	header := &CardHeader{}
 	switch tc.status {
 	case taskCardDone:
-		if tc.scene != "" {
+		header.Color = "green"
+		if tc.titleOverride != "" {
+			header.Title = tc.titleOverride
+		} else if tc.allDoneAgents {
+			if failed := tc.failedSubagentsLocked(); failed > 0 {
+				header.Title = tc.e.i18n.Tf(MsgTaskCardAllDoneFailed, failed, formatCardElapsed(elapsed))
+				header.Color = "red"
+			} else {
+				header.Title = tc.e.i18n.Tf(MsgTaskCardAllDone, formatCardElapsed(elapsed))
+			}
+		} else if tc.scene != "" {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardDoneScene, tc.scene, formatCardElapsed(elapsed))
 		} else {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardDone, formatCardElapsed(elapsed))
 		}
-		header.Color = "green"
+		if tc.headerColor != "" {
+			header.Color = tc.headerColor
+		}
+	case taskCardWaiting:
+		if tc.processingResults {
+			header.Title = tc.e.i18n.T(MsgTaskCardProcessingResults)
+		} else {
+			header.Title = tc.e.i18n.Tf(MsgTaskCardWaiting, tc.runningSubagentsLocked())
+		}
+		header.Color = "orange"
 	case taskCardStopped:
 		header.Title = tc.e.i18n.Tf(MsgTaskCardStopped, formatCardElapsed(elapsed))
 		header.Color = "grey"
@@ -1511,8 +2075,18 @@ func (tc *turnCard) buildCardLocked() *Card {
 		header.Title = tc.e.i18n.Tf(MsgTaskCardFailed, formatCardElapsed(elapsed))
 		header.Color = "red"
 	default:
-		header.Title = tc.e.i18n.Tf(MsgTaskCardRunning, formatCardElapsed(elapsed))
 		header.Color = "blue"
+		if tc.hasSubagentsLocked() {
+			// Parent/child scenario: name both roles once a child agent enters
+			// the turn, instead of the generic "working" wording.
+			if n := tc.runningSubagentsLocked(); n > 0 {
+				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunning, n)
+			} else {
+				header.Title = tc.e.i18n.T(MsgTaskCardParentRunningSolo)
+			}
+		} else {
+			header.Title = tc.e.i18n.Tf(MsgTaskCardRunning, formatCardElapsed(elapsed))
+		}
 	}
 	visual := taskCardStatusVisualFor(tc.status)
 
@@ -1593,6 +2167,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 		if md := tc.preambleMarkdown(); md != "" {
 			elements = append(elements, CardMarkdown{Content: md})
 		}
+		if md := tc.subagentMarkdownLocked(); md != "" {
+			elements = append(elements, CardMarkdown{Content: md})
+		}
 		if len(tc.process) > 0 {
 			// Copy the rows: the card is rendered after the lock is released,
 			// while later events may still mutate tc.process.
@@ -1648,6 +2225,11 @@ func (tc *turnCard) buildCardLocked() *Card {
 			footerButton = &stop
 		} else {
 			footerText = tc.footerNote
+			// The waiting title carries no clock (the turn is over but the
+			// subagents are not), so keep the elapsed time in the footer.
+			if tc.status == taskCardWaiting && footerText != "" && !strings.Contains(footerText, "⏱") {
+				footerText += " · ⏱ " + formatCardElapsed(elapsed)
+			}
 			if tc.kbActionValue != "" {
 				kb := Btn(tc.kbActionLabel, "default", tc.kbActionValue)
 				footerButton = &kb

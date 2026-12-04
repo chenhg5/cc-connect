@@ -29,20 +29,23 @@ import (
 // In "auto" mode, permission requests are auto-approved internally
 // (avoiding --dangerously-skip-permissions which fails under root).
 type claudeSession struct {
-	cmd             *exec.Cmd
-	stdin           io.WriteCloser
-	stdinMu         sync.Mutex
+	cmd     *exec.Cmd
+	stdin   io.WriteCloser
+	stdinMu sync.Mutex
 
 	// Incremental streaming state: when --include-partial-messages is active the
 	// CLI emits text deltas first and then the completed assistant message.
 	// Tracking the message id lets us emit each piece of text exactly once.
-	streamMu     sync.Mutex
-	streamMsgID  string
-	streamedText int
+	streamMu        sync.Mutex
+	streamMsgID     string
+	streamedText    int
 	events          chan core.Event
 	sessionID       atomic.Value // stores string
 	model           atomic.Value // stores string — actual model the process was spawned with (routing-aware)
-	permissionMode  atomic.Value // stores string
+	autoTurnOrigin  atomic.Value // stores string — turnOrigin/wakeupSource of a synthetic (loop/scheduled) turn
+	taskMu          sync.Mutex
+	taskMeta        map[string]core.TaskInfo // task_id -> type/description learned from task_started/level
+	permissionMode  atomic.Value             // stores string
 	autoApprove     atomic.Bool
 	acceptEditsOnly atomic.Bool
 	dontAsk         atomic.Bool
@@ -417,6 +420,173 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 	if m, ok := raw["model"].(string); ok && m != "" {
 		cs.model.Store(m)
 	}
+	cs.handleTaskSystem(raw)
+}
+
+// handleTaskSystem forwards the claudecode agent's background-task lifecycle
+// frames, exactly as defined by the Claude Code SDK stream schema (verified
+// against CLI 2.1.331): task_started / task_notification / task_updated edge
+// events plus the background_tasks_changed level signal. The engine uses them
+// to keep the main card's status honest while background subagents outlive the
+// turn, and to label the subagent result cards. Other agents never emit these
+// subtypes, so their behaviour is untouched.
+func (cs *claudeSession) handleTaskSystem(raw map[string]any) {
+	subtype, _ := raw["subtype"].(string)
+	switch subtype {
+	case "task_started":
+		t := parseTaskInfo(raw)
+		t.Status = "running"
+		cs.storeTaskMeta(&t)
+		cs.emitTaskEvent(core.Event{Type: core.EventTaskStarted, Task: &t})
+	case "task_notification":
+		t := parseTaskInfo(raw)
+		// The CLI's notification frame carries no task_type/subagent_type;
+		// backfill them from the start/level cache so the engine can tell an
+		// Agent subagent from a background shell.
+		t = cs.enrichTask(t)
+		cs.dropTaskMeta(t.TaskID)
+		cs.emitTaskEvent(core.Event{Type: core.EventTaskNotification, Task: &t})
+	case "task_updated":
+		t := parseTaskInfo(raw)
+		if patch, ok := raw["patch"].(map[string]any); ok {
+			if s, ok := patch["status"].(string); ok {
+				t.Status = s
+			}
+			if b, ok := patch["is_backgrounded"].(bool); ok {
+				t.IsBackgrounded = &b
+			}
+		}
+		cs.storeTaskMeta(&t)
+		cs.emitTaskEvent(core.Event{Type: core.EventTaskUpdated, Task: &t})
+	case "background_tasks_changed":
+		tasks := parseTaskList(raw["tasks"])
+		for i := range tasks {
+			cs.storeTaskMeta(&tasks[i])
+		}
+		cs.emitTaskEvent(core.Event{Type: core.EventTasksChanged, Tasks: tasks})
+	}
+}
+
+func (cs *claudeSession) emitTaskEvent(evt core.Event) {
+	select {
+	case cs.events <- evt:
+	case <-cs.ctx.Done():
+	}
+}
+
+// storeTaskMeta remembers the task type/description that only start/level
+// frames carry, so a later notification (which omits them) can be classified.
+func (cs *claudeSession) storeTaskMeta(t *core.TaskInfo) {
+	if t == nil || t.TaskID == "" || (t.TaskType == "" && t.SubagentType == "" && t.Description == "") {
+		return
+	}
+	cs.taskMu.Lock()
+	if cs.taskMeta == nil {
+		cs.taskMeta = map[string]core.TaskInfo{}
+	}
+	if len(cs.taskMeta) > 1024 {
+		cs.taskMeta = map[string]core.TaskInfo{} // bound a long-lived session
+	}
+	cur := cs.taskMeta[t.TaskID]
+	if t.TaskType != "" {
+		cur.TaskType = t.TaskType
+	}
+	if t.SubagentType != "" {
+		cur.SubagentType = t.SubagentType
+	}
+	if t.Description != "" {
+		cur.Description = t.Description
+	}
+	cs.taskMeta[t.TaskID] = cur
+	cs.taskMu.Unlock()
+}
+
+func (cs *claudeSession) enrichTask(t core.TaskInfo) core.TaskInfo {
+	cs.taskMu.Lock()
+	defer cs.taskMu.Unlock()
+	m, ok := cs.taskMeta[t.TaskID]
+	if !ok {
+		return t
+	}
+	if t.TaskType == "" {
+		t.TaskType = m.TaskType
+	}
+	if t.SubagentType == "" {
+		t.SubagentType = m.SubagentType
+	}
+	if t.Description == "" {
+		t.Description = m.Description
+	}
+	return t
+}
+
+func (cs *claudeSession) dropTaskMeta(taskID string) {
+	cs.taskMu.Lock()
+	delete(cs.taskMeta, taskID)
+	cs.taskMu.Unlock()
+}
+
+// syntheticTurnOrigin returns the host label for a synthetic scheduling turn
+// (loop wakeup / CLI scheduled task). Session auto-resume origins such as
+// sleep-auto-resume are deliberately ignored: they are not loops and must keep
+// the plain-message path.
+func syntheticTurnOrigin(raw map[string]any) string {
+	if v, _ := raw["wakeupSource"].(string); v != "" {
+		return v
+	}
+	if v, _ := raw["scheduledTaskId"].(string); v != "" {
+		return "scheduled"
+	}
+	for _, key := range []string{"turnOrigin", "promptSource"} {
+		v, _ := raw[key].(string)
+		if v == "" {
+			continue
+		}
+		lv := strings.ToLower(v)
+		if strings.Contains(lv, "scheduled") || strings.Contains(lv, "loop") ||
+			strings.Contains(lv, "wakeup") || strings.Contains(lv, "auto_continuation") {
+			return v
+		}
+	}
+	return ""
+}
+
+func parseTaskInfo(raw map[string]any) core.TaskInfo {
+	t := core.TaskInfo{
+		TaskID:       strVal(raw, "task_id"),
+		RunID:        strVal(raw, "run_id"),
+		ToolUseID:    strVal(raw, "tool_use_id"),
+		Description:  strVal(raw, "description"),
+		SubagentType: strVal(raw, "subagent_type"),
+		TaskType:     strVal(raw, "task_type"),
+		Status:       strVal(raw, "status"),
+		OutputFile:   strVal(raw, "output_file"),
+		Summary:      strVal(raw, "summary"),
+		ParentTaskID: strVal(raw, "parent_task_id"),
+	}
+	if b, ok := raw["is_backgrounded"].(bool); ok {
+		t.IsBackgrounded = &b
+	}
+	if b, ok := raw["ambient"].(bool); ok {
+		t.Ambient = b
+	}
+	return t
+}
+
+func parseTaskList(v any) []core.TaskInfo {
+	arr, ok := v.([]any)
+	if !ok {
+		return nil
+	}
+	out := make([]core.TaskInfo, 0, len(arr))
+	for _, item := range arr {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		out = append(out, parseTaskInfo(m))
+	}
+	return out
 }
 
 func (cs *claudeSession) handleAssistant(raw map[string]any) {
@@ -446,8 +616,9 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 			if toolName == "AskUserQuestion" {
 				continue
 			}
+			toolUseID, _ := item["id"].(string)
 			inputSummary := summarizeInput(toolName, item["input"])
-			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: inputSummary}
+			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolUseID: toolUseID, ToolInput: inputSummary}
 			select {
 			case cs.events <- evt:
 			case <-cs.ctx.Done():
@@ -514,6 +685,12 @@ func (cs *claudeSession) handleStreamEvent(raw map[string]any) {
 }
 
 func (cs *claudeSession) handleUser(raw map[string]any) {
+	// Synthetic turns (loop wakeups, scheduled tasks) arrive as user frames
+	// with a non-user turnOrigin/wakeupSource/scheduledTaskId. Remember the
+	// label so the result can be delivered as an autonomous-turn card.
+	if origin := syntheticTurnOrigin(raw); origin != "" {
+		cs.autoTurnOrigin.Store(origin)
+	}
 	msg, ok := raw["message"].(map[string]any)
 	if !ok {
 		return
@@ -563,16 +740,28 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 			outputTokens = int(v)
 		}
 	}
+	pendingTurns := 0
+	if v, ok := raw["queued_turn_count"].(float64); ok {
+		pendingTurns = int(v)
+	}
 	isError, _ := raw["is_error"].(bool)
 
+	var metadata map[string]any
+	if v, ok := cs.autoTurnOrigin.Load().(string); ok && v != "" {
+		metadata = map[string]any{"turn_origin": v}
+		cs.autoTurnOrigin.Store("")
+	}
 	evt := core.Event{
 		Type:         core.EventResult,
 		Content:      content,
 		SessionID:    cs.CurrentSessionID(),
+		Model:        cs.GetModel(),
+		Metadata:     metadata,
 		Done:         true,
 		IsError:      isError,
 		InputTokens:  inputTokens,
 		OutputTokens: outputTokens,
+		PendingTurns: pendingTurns,
 	}
 	select {
 	case cs.events <- evt:

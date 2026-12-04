@@ -1834,3 +1834,503 @@ func TestTurnCard_UnifiedFailedHintIsMuted(t *testing.T) {
 		t.Fatalf("failed body = %q, want the muted hint", body)
 	}
 }
+
+func allCardText(card *Card) string {
+	var sb strings.Builder
+	for _, el := range card.Elements {
+		switch v := el.(type) {
+		case CardMarkdown:
+			sb.WriteString(v.Content)
+		case CardFooter:
+			sb.WriteString(v.Text)
+		}
+		sb.WriteString("\n")
+	}
+	return sb.String()
+}
+
+func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.SetFooter("model-x · ctx: ~10% · ⏱ 01s")
+	tc.EnsureStarted()
+
+	task := TaskInfo{
+		TaskID:       "t1",
+		Description:  "CR order-remix TOB-15063",
+		TaskType:     "local_agent",
+		SubagentType: "general-purpose",
+	}
+	tc.UpsertTask(EventTaskStarted, task)
+	tc.SyncTasks([]TaskInfo{task})
+
+	if !tc.BeginWaiting() {
+		t.Fatal("BeginWaiting() = false, want true with one running subagent")
+	}
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
+	})
+	if !strings.Contains(card.Header.Title, "子Agent1个运行中") {
+		t.Fatalf("waiting title = %q, want 子Agent1个运行中", card.Header.Title)
+	}
+	body := allCardText(card)
+	if !strings.Contains(body, "CR order-remix TOB-15063") {
+		t.Fatalf("card body missing subagent list: %q", body)
+	}
+	if !strings.Contains(body, "model-x") {
+		t.Fatalf("card footer missing footer items: %q", body)
+	}
+
+	// Subagents finished, but the main agent is woken to process the report:
+	// this is not "all done" yet.
+	tc.SyncTasks(nil)
+	processing := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "处理子Agent结果中")
+	})
+	if !strings.Contains(processing.Header.Title, "父Agent处理子Agent结果中") {
+		t.Fatalf("processing title = %q, want 父Agent处理子Agent结果中", processing.Header.Title)
+	}
+
+	// The follow-up turn ends -> the whole task is done.
+	tc.MarkResultsProcessed()
+	done := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "全部完成")
+	})
+	if !strings.Contains(done.Header.Title, "父+子Agent全部完成") {
+		t.Fatalf("done title = %q, want 父+子Agent全部完成", done.Header.Title)
+	}
+}
+
+func TestTurnCard_ForegroundAgentDoesNotWait(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	fg := false
+	tc.UpsertTask(EventTaskStarted, TaskInfo{
+		TaskID: "f1", Description: "foreground agent", TaskType: "local_agent",
+		SubagentType: "general-purpose", IsBackgrounded: &fg,
+	})
+	if tc.BeginWaiting() {
+		t.Fatal("BeginWaiting() = true for a foreground agent, want false")
+	}
+}
+
+func TestTurnCard_SubagentTitleOverride(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.SetTitleOverride("🧩 子Agent · CR order-remix TOB-15063 · 已完成")
+	tc.SetBody("result body")
+	tc.EnsureStarted()
+	tc.Finish(taskCardDone, "")
+
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "🧩 子Agent")
+	})
+	if card.Header.Title != "🧩 子Agent · CR order-remix TOB-15063 · 已完成" {
+		t.Fatalf("title = %q, want the subagent override verbatim", card.Header.Title)
+	}
+	if !strings.Contains(allCardText(card), "result body") {
+		t.Fatalf("card body missing the subagent result")
+	}
+}
+
+func TestUnsolicitedHasSubagent(t *testing.T) {
+	sub := TaskInfo{TaskID: "s1", TaskType: "local_agent", SubagentType: "general-purpose"}
+	shell := TaskInfo{TaskID: "b1", TaskType: "local_bash"}
+	if !unsolicitedHasSubagent([]TaskInfo{sub}, TaskInfo{}) {
+		t.Fatal("a local_agent notification must select the subagent card")
+	}
+	if unsolicitedHasSubagent([]TaskInfo{shell}, TaskInfo{}) {
+		t.Fatal("a background shell must keep the plain-message path")
+	}
+	if !unsolicitedHasSubagent(nil, sub) {
+		t.Fatal("a lone local_agent notification must select the subagent card")
+	}
+	if unsolicitedHasSubagent(nil, shell) {
+		t.Fatal("a lone background shell must keep the plain-message path")
+	}
+}
+
+func TestTurnCard_NewSubagentDuringProcessingResumesWaiting(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	sub1 := TaskInfo{TaskID: "t1", Description: "first", TaskType: "local_agent"}
+	tc.UpsertTask(EventTaskStarted, sub1)
+	tc.SyncTasks([]TaskInfo{sub1})
+	if !tc.BeginWaiting() {
+		t.Fatal("BeginWaiting() = false, want true")
+	}
+	tc.SyncTasks(nil)
+	waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "处理子Agent结果中")
+	})
+
+	sub2 := TaskInfo{TaskID: "t2", Description: "second", TaskType: "local_agent"}
+	tc.UpsertTask(EventTaskStarted, sub2)
+	tc.SyncTasks([]TaskInfo{sub2})
+	back := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
+	})
+	if !strings.Contains(back.Header.Title, "子Agent1个运行中") {
+		t.Fatalf("title = %q, want back to waiting with 1 running subagent", back.Header.Title)
+	}
+
+	tc.SyncTasks(nil)
+	tc.MarkResultsProcessed()
+	waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "全部完成")
+	})
+}
+
+func TestTurnCard_ParentChildRunningTitle(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	// Before any child agent starts: the generic working title.
+	waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "正在处理")
+	})
+
+	// A child agent enters the turn: switch to the parent/child wording.
+	tc.UpsertTask(EventTaskStarted, TaskInfo{
+		TaskID: "t1", Description: "child", TaskType: "local_agent",
+	})
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
+	})
+	if !strings.Contains(card.Header.Title, "子Agent1个运行中") {
+		t.Fatalf("title = %q, want 子Agent1个运行中", card.Header.Title)
+	}
+
+	// The child finished but the parent is still working.
+	tc.UpsertTask(EventTaskNotification, TaskInfo{
+		TaskID: "t1", TaskType: "local_agent", Status: "completed",
+	})
+	solo := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent已全部完成")
+	})
+	if !strings.Contains(solo.Header.Title, "父Agent处理中") {
+		t.Fatalf("title = %q, want the parent processing wording", solo.Header.Title)
+	}
+}
+
+func TestSubagentTitleKey(t *testing.T) {
+	cases := []struct {
+		status string
+		want   MsgKey
+	}{
+		{"completed", MsgTaskCardSubagentDone},
+		{"", MsgTaskCardSubagentDone},
+		{"failed", MsgTaskCardSubagentFailed},
+		{"stopped", MsgTaskCardSubagentStopped},
+		{"killed", MsgTaskCardSubagentStopped},
+	}
+	for _, c := range cases {
+		if got := subagentTitleKey(c.status); got != c.want {
+			t.Errorf("subagentTitleKey(%q) = %q, want %q", c.status, got, c.want)
+		}
+	}
+}
+
+func TestWaitingCardReconcilesAcrossTurns(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	state := &interactiveState{}
+
+	card1 := newTurnCard(e, p, "ctx", "k1")
+	card1.SetUnified(true)
+	card1.startDelay = 0
+	card1.EnsureStarted()
+	sub := TaskInfo{TaskID: "t1", Description: "child", TaskType: "local_agent"}
+	card1.UpsertTask(EventTaskStarted, sub)
+	card1.SyncTasks([]TaskInfo{sub})
+	if !card1.BeginWaiting() {
+		t.Fatal("BeginWaiting() = false, want true")
+	}
+	e.registerWaitingCard(state, card1)
+	if len(state.waitingCards) != 1 {
+		t.Fatalf("waitingCards = %d, want 1", len(state.waitingCards))
+	}
+
+	// A new user turn starts; the old card must still follow its task events.
+	card2 := newTurnCard(e, p, "ctx", "k2")
+	card2.SetUnified(true)
+	card2.startDelay = 0
+	card2.EnsureStarted()
+
+	foreign := TaskInfo{TaskID: "t2", Description: "other turn", TaskType: "local_agent"}
+	e.reconcileWaitingTasks(state, card2, EventTasksChanged, nil, []TaskInfo{sub, foreign})
+	if !card1.IsWaiting() {
+		t.Fatal("old waiting card must stay waiting while the child still runs")
+	}
+	card1.mu.Lock()
+	_, hasForeign := card1.subagents["t2"]
+	card1.mu.Unlock()
+	if hasForeign {
+		t.Fatal("old waiting card must ignore tasks from other turns")
+	}
+	foreignStart := TaskInfo{TaskID: "t3", Description: "other turn start", TaskType: "local_agent"}
+	e.reconcileWaitingTasks(state, card2, EventTaskStarted, &foreignStart, nil)
+	card1.mu.Lock()
+	_, hasForeignStart := card1.subagents["t3"]
+	card1.mu.Unlock()
+	if hasForeignStart {
+		t.Fatal("old waiting card must ignore foreign task_started events")
+	}
+
+	e.reconcileWaitingTasks(state, card2, EventTasksChanged, nil, nil)
+	if !card1.IsWaiting() {
+		t.Fatal("old card should be in the processing phase, not closed")
+	}
+
+	e.reconcileWaitingOnResult(state, card2, 0)
+	if card1.IsWaiting() {
+		t.Fatal("old waiting card was not closed by the later result")
+	}
+	if len(state.waitingCards) != 0 {
+		t.Fatalf("waitingCards = %d, want 0 after pruning", len(state.waitingCards))
+	}
+}
+
+func TestAutoTurnTitleKey(t *testing.T) {
+	cases := []struct {
+		origin string
+		want   MsgKey
+	}{
+		{"scheduled-task", MsgTaskCardLoopDone},
+		{"loop-wakeup", MsgTaskCardLoopDone},
+		{"auto_continuation", MsgTaskCardLoopDone},
+		{"", MsgTaskCardLoopDone},
+	}
+	for _, c := range cases {
+		if got := autoTurnTitleKey(c.origin); got != c.want {
+			t.Errorf("autoTurnTitleKey(%q) = %q, want %q", c.origin, got, c.want)
+		}
+	}
+}
+
+func TestSyncTasksKeepsForegroundAgentRunning(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	fg := false
+	tc.UpsertTask(EventTaskStarted, TaskInfo{
+		TaskID: "f1", Description: "foreground", TaskType: "local_agent", IsBackgrounded: &fg,
+	})
+	// The level signal only lists background tasks; its absence must not mark
+	// a foreground agent as completed.
+	tc.SyncTasks(nil)
+
+	tc.mu.Lock()
+	a := tc.subagents["f1"]
+	status, bg := a.status, a.background
+	tc.mu.Unlock()
+	if status != "running" {
+		t.Fatalf("foreground status = %q, want running", status)
+	}
+	if bg {
+		t.Fatal("foreground agent must not be marked background")
+	}
+}
+
+func TestCombinedTaskStatus(t *testing.T) {
+	cases := []struct {
+		completed []TaskInfo
+		last      TaskInfo
+		want      string
+	}{
+		{[]TaskInfo{{Status: "completed"}, {Status: "completed"}}, TaskInfo{}, "completed"},
+		{[]TaskInfo{{Status: "completed"}, {Status: "failed"}}, TaskInfo{}, "failed"},
+		{[]TaskInfo{{Status: "completed"}, {Status: "stopped"}}, TaskInfo{}, "stopped"},
+		{[]TaskInfo{{Status: "killed"}}, TaskInfo{}, "stopped"},
+		{nil, TaskInfo{Status: "completed"}, "completed"},
+		{nil, TaskInfo{Status: ""}, "completed"},
+	}
+	for _, c := range cases {
+		if got := combinedTaskStatus(c.completed, c.last); got != c.want {
+			t.Errorf("combinedTaskStatus(%v, %+v) = %q, want %q", c.completed, c.last, got, c.want)
+		}
+	}
+}
+
+func TestTurnCard_HeaderColorOverride(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.SetTitleOverride("❌ 子Agent · demo · 失败")
+	tc.SetHeaderColor("red")
+	tc.EnsureStarted()
+	tc.Finish(taskCardDone, "")
+
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "demo")
+	})
+	if card.Header.Color != "red" {
+		t.Fatalf("header color = %q, want red", card.Header.Color)
+	}
+}
+
+func TestSyncTasksIgnoresForeignTasks(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	own := TaskInfo{TaskID: "t1", Description: "own", TaskType: "local_agent"}
+	foreign := TaskInfo{TaskID: "t2", Description: "foreign", TaskType: "local_agent"}
+	tc.UpsertTask(EventTaskStarted, own)
+	tc.SyncTasks([]TaskInfo{own, foreign})
+
+	tc.mu.Lock()
+	_, hasForeign := tc.subagents["t2"]
+	tc.mu.Unlock()
+	if hasForeign {
+		t.Fatal("level signal from another turn must not add tasks to this card")
+	}
+}
+
+func TestTurnCard_TaskUpdatedPendingPausedStaysRunning(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	sub := TaskInfo{TaskID: "t1", Description: "child", TaskType: "local_agent"}
+	tc.UpsertTask(EventTaskStarted, sub)
+	if !tc.BeginWaiting() {
+		t.Fatal("BeginWaiting() = false")
+	}
+	for _, st := range []string{"paused", "pending", "running"} {
+		tc.UpsertTask(EventTaskUpdated, TaskInfo{TaskID: "t1", Status: st})
+		tc.mu.Lock()
+		status := tc.subagents["t1"].status
+		running := tc.runningAgents["t1"]
+		tc.mu.Unlock()
+		if status != "running" || !running {
+			t.Fatalf("status %q -> entry=%q running=%v, want running/true", st, status, running)
+		}
+	}
+	tc.UpsertTask(EventTaskUpdated, TaskInfo{TaskID: "t1", Status: "completed"})
+	tc.mu.Lock()
+	status := tc.subagents["t1"].status
+	running := tc.runningAgents["t1"]
+	tc.mu.Unlock()
+	if status != "completed" || running {
+		t.Fatalf("completed -> entry=%q running=%v, want completed/false", status, running)
+	}
+}
+
+func TestTurnCard_LevelDoesNotDowngradeTerminal(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	sub := TaskInfo{TaskID: "t1", Description: "child", TaskType: "local_agent"}
+	tc.UpsertTask(EventTaskStarted, sub)
+	tc.UpsertTask(EventTaskNotification, TaskInfo{TaskID: "t1", TaskType: "local_agent", Status: "failed"})
+	// A stale level frame still lists the task after the notification.
+	tc.SyncTasks([]TaskInfo{sub})
+
+	tc.mu.Lock()
+	status := tc.subagents["t1"].status
+	tc.mu.Unlock()
+	if status != "failed" {
+		t.Fatalf("status = %q, want failed (level must not downgrade a terminal status)", status)
+	}
+}
+
+func TestTurnCard_TaskEventDoesNotBypassStartDelay(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = time.Hour // quick answers must stay card-free
+	tc.UpsertTask(EventTaskStarted, TaskInfo{TaskID: "t1", Description: "child", TaskType: "local_agent"})
+	if n := p.sendCount(); n != 0 {
+		t.Fatalf("task event posted %d cards before the start threshold", n)
+	}
+	tc.Finish(taskCardStopped, "")
+}
+
+func TestCloseStateCardsStopsWaiting(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	state := &interactiveState{}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+	tc.UpsertTask(EventTaskStarted, TaskInfo{TaskID: "t1", Description: "child", TaskType: "local_agent"})
+	if !tc.BeginWaiting() {
+		t.Fatal("BeginWaiting() = false")
+	}
+	e.registerWaitingCard(state, tc)
+
+	e.closeStateCards(state)
+	if tc.IsWaiting() {
+		t.Fatal("closeStateCards left a waiting card open")
+	}
+	if len(state.waitingCards) != 0 {
+		t.Fatalf("waitingCards = %d, want 0", len(state.waitingCards))
+	}
+}

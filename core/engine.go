@@ -391,6 +391,11 @@ type interactiveState struct {
 	unsolicitedCancel context.CancelFunc // nil when no reader is running
 	unsolicitedDone   chan struct{}      // closed when the reader goroutine exits
 
+	// waitingCards are finished cards of earlier turns that still track
+	// background subagents. They must be reconciled by later turns' task
+	// events, otherwise a new user message leaves the old card waiting forever.
+	waitingCards []*turnCard
+
 	// eventsNeedResync is true when buffered events should be drained before
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
 	// cleared to false only after a clean EventResult.
@@ -3015,10 +3020,21 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		taskCard.Start()
 		defer func() {
 			// No-op when a terminal state was already rendered (stop/failure).
-			taskCard.Finish(cardOutcome, "")
+			// A successful turn whose background subagents are still running is
+			// not "done": keep the card in the waiting state so it can flip to
+			// done when the task level signal empties.
+			if cardOutcome != taskCardDone || !taskCard.BeginWaiting() {
+				taskCard.Finish(cardOutcome, "")
+			} else {
+				e.registerWaitingCard(state, taskCard)
+			}
 			// A queued turn may have rotated in a fresh card; close it too.
 			if cur := stateTaskCard(state); cur != nil && cur != taskCard {
-				cur.Finish(cardOutcome, "")
+				if cardOutcome != taskCardDone || !cur.BeginWaiting() {
+					cur.Finish(cardOutcome, "")
+				} else {
+					e.registerWaitingCard(state, cur)
+				}
 			}
 		}()
 	}
@@ -3307,6 +3323,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			"have_agent_session", currentID,
 		)
 		e.stopUnsolicitedReader(state)
+		e.closeStateCards(state)
 		state.markStopped()
 		// Close synchronously to prevent race condition where old agent
 		// continues outputting while new agent starts (issue #327).
@@ -3484,6 +3501,24 @@ func (e *Engine) sendModelRouterCard(p Platform, replyCtx any, res ModelRouteRes
 // IMPORTANT: The state is deleted from the map AFTER the agent session is closed
 // to avoid race conditions where concurrent requests see an empty map while the
 // agent session is still being shut down (which can take up to 130s for Stop hooks).
+// closeStateCards finalizes every card owned by a torn-down state: the live
+// card as stopped and every cross-turn waiting card as stopped.
+func (e *Engine) closeStateCards(state *interactiveState) {
+	if state == nil {
+		return
+	}
+	if tc := stateTaskCard(state); tc != nil {
+		tc.Finish(taskCardStopped, "")
+	}
+	state.mu.Lock()
+	cards := append([]*turnCard(nil), state.waitingCards...)
+	state.waitingCards = nil
+	state.mu.Unlock()
+	for _, c := range cards {
+		c.StopWaiting()
+	}
+}
+
 func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interactiveState) {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
@@ -3508,9 +3543,9 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 
 	// Notify senders of any queued messages that will never be processed.
 	if ok && state != nil {
-		if tc := stateTaskCard(state); tc != nil {
-			tc.Finish(taskCardStopped, "")
-		}
+		// Waiting cards from earlier turns can never resolve after a reset;
+		// close every card explicitly instead of leaving some waiting forever.
+		e.closeStateCards(state)
 		// Stop unsolicited reader before marking stopped to avoid goroutine leak.
 		e.stopUnsolicitedReader(state)
 
@@ -3698,6 +3733,220 @@ func (e *Engine) startUnsolicitedReader(state *interactiveState, session *Sessio
 	go e.runUnsolicitedReader(ctx, cancel, done, state, agentSession, session, sessions, sessionKey, workspaceDir)
 }
 
+// registerWaitingCard records a finished card that still owns background
+// subagents, so task events arriving during a later turn keep it in sync.
+func (e *Engine) registerWaitingCard(state *interactiveState, tc *turnCard) {
+	if state == nil || tc == nil || !tc.IsWaiting() {
+		return
+	}
+	state.mu.Lock()
+	if state.stopped {
+		state.mu.Unlock()
+		return
+	}
+	for _, c := range state.waitingCards {
+		if c == tc {
+			state.mu.Unlock()
+			return
+		}
+	}
+	state.waitingCards = append(state.waitingCards, tc)
+	state.mu.Unlock()
+}
+
+func (e *Engine) waitingCardsSnapshot(state *interactiveState) []*turnCard {
+	if state == nil {
+		return nil
+	}
+	state.mu.Lock()
+	out := append([]*turnCard(nil), state.waitingCards...)
+	state.mu.Unlock()
+	return out
+}
+
+// pruneWaitingCards drops cards that no longer wait on anything.
+func (e *Engine) pruneWaitingCards(state *interactiveState) {
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	kept := state.waitingCards[:0]
+	for _, c := range state.waitingCards {
+		if c.IsWaiting() {
+			kept = append(kept, c)
+		}
+	}
+	state.waitingCards = kept
+	state.mu.Unlock()
+}
+
+// reconcileWaitingTasks mirrors task lifecycle events into waiting cards from
+// earlier turns. current is the live turn's card (updated by its own loop) and
+// is skipped to avoid double renders.
+func (e *Engine) reconcileWaitingTasks(state *interactiveState, current *turnCard, kind EventType, task *TaskInfo, tasks []TaskInfo) {
+	cards := e.waitingCardsSnapshot(state)
+	if len(cards) == 0 {
+		return
+	}
+	for _, c := range cards {
+		if c == nil || c == current {
+			continue
+		}
+		if kind == EventTasksChanged {
+			c.SyncTasks(tasks)
+		} else if task != nil && c.HasTask(task.TaskID) {
+			// Waiting cards only track the tasks they already own; a new
+			// turn's task_started must not pollute them.
+			c.UpsertTask(kind, *task)
+		}
+	}
+	e.pruneWaitingCards(state)
+}
+
+// reconcileWaitingOnResult closes waiting cards whose subagents have all
+// finished once a main-agent result lands (pendingTurns == 0). This is the
+// cross-turn fallback: the result may belong to a later user turn, but the old
+// card's children are done and must not stay "waiting" forever.
+func (e *Engine) reconcileWaitingOnResult(state *interactiveState, current *turnCard, pendingTurns int) {
+	if pendingTurns > 0 {
+		return
+	}
+	for _, c := range e.waitingCardsSnapshot(state) {
+		if c == nil || c == current {
+			continue
+		}
+		c.MarkResultsProcessed()
+	}
+	e.pruneWaitingCards(state)
+}
+
+// taskIDOf keeps debug logs nil-safe.
+func taskIDOf(t *TaskInfo) string {
+	if t == nil {
+		return ""
+	}
+	return t.TaskID
+}
+
+// unsolicitedHasSubagent reports whether this unsolicited turn was triggered
+// by an Agent-tool subagent (local_agent) rather than a background shell or
+// monitor task.
+func unsolicitedHasSubagent(completed []TaskInfo, last TaskInfo) bool {
+	for _, t := range completed {
+		if isSubagentTask(t) {
+			return true
+		}
+	}
+	return len(completed) == 0 && isSubagentTask(last)
+}
+
+// unsolicitedScene names the subagent behind a background result. When one
+// completion triggered this turn, its description becomes the scene
+// ("subAgent · CR order-remix TOB-15063"); coalesced completions fall back to
+// the generic label.
+func unsolicitedScene(completed []TaskInfo, last TaskInfo) string {
+	desc := ""
+	if len(completed) == 1 {
+		desc = strings.TrimSpace(completed[0].Description)
+	} else if len(completed) == 0 {
+		desc = strings.TrimSpace(last.Description)
+	}
+	if desc == "" {
+		return "子Agent"
+	}
+	return "子Agent · " + desc
+}
+
+// subagentTitleKey picks the child-agent result card title from the task status.
+func subagentTitleKey(status string) MsgKey {
+	switch normalizeTaskStatus(status) {
+	case "failed":
+		return MsgTaskCardSubagentFailed
+	case "stopped", "killed":
+		return MsgTaskCardSubagentStopped
+	default:
+		return MsgTaskCardSubagentDone
+	}
+}
+
+// relayUnsolicitedAsCard delivers one background-task result as a unified card
+// with the same shell and footer items as the main card. Returns false when the
+// platform cannot host a card or unified mode is off, so the caller can fall
+// back to a plain message.
+func (e *Engine) relayUnsolicitedAsCard(p Platform, replyCtx any, sessionKey string, agentSession AgentSession, workspaceDir, scene, status, body, contextText string, elapsed time.Duration) bool {
+	color := "green"
+	switch normalizeTaskStatus(status) {
+	case "failed":
+		color = "red"
+	case "stopped", "killed":
+		color = "grey"
+	}
+	return e.relayUnsolicitedCard(p, replyCtx, sessionKey, agentSession, workspaceDir,
+		e.i18n.Tf(subagentTitleKey(status), scene), color, body, contextText, elapsed)
+}
+
+// relayAutoTurnAsCard delivers a loop wakeup / scheduled task turn. These turns
+// have no user message but must use the same card shell as normal replies.
+func (e *Engine) relayAutoTurnAsCard(p Platform, replyCtx any, sessionKey string, agentSession AgentSession, workspaceDir, origin, body, contextText string, elapsed time.Duration) bool {
+	return e.relayUnsolicitedCard(p, replyCtx, sessionKey, agentSession, workspaceDir,
+		e.i18n.T(autoTurnTitleKey(origin)), "purple", body, contextText, elapsed)
+}
+
+// combinedTaskStatus picks the most severe status when one parent output
+// covers several child completions (failed > stopped > completed).
+func combinedTaskStatus(completed []TaskInfo, last TaskInfo) string {
+	tasks := completed
+	if len(tasks) == 0 {
+		tasks = []TaskInfo{last}
+	}
+	worst := "completed"
+	for _, t := range tasks {
+		switch normalizeTaskStatus(t.Status) {
+		case "failed":
+			return "failed"
+		case "stopped", "killed":
+			worst = "stopped"
+		}
+	}
+	return worst
+}
+
+// autoTurnTitleKey maps the CLI's synthetic turn label to a card title.
+// All synthetic turns (loop wakeups and CLI scheduled tasks) use the same
+// title; the distinction is kept in logs only.
+func autoTurnTitleKey(origin string) MsgKey {
+	return MsgTaskCardLoopDone
+}
+
+// relayUnsolicitedCard is the shared unified-card path for background results
+// (subagent reports and autonomous loop/scheduled turns).
+func (e *Engine) relayUnsolicitedCard(p Platform, replyCtx any, sessionKey string, agentSession AgentSession, workspaceDir, title, color, body, contextText string, elapsed time.Duration) bool {
+	if e.display.CardMode != "unified" {
+		return false
+	}
+	tc := newTurnCard(e, p, replyCtx, sessionKey)
+	if tc == nil {
+		return false
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.SetTitleOverride(title)
+	if color != "" {
+		tc.SetHeaderColor(color)
+	}
+	tc.SetBody(body)
+	if footer := e.buildReplyFooter(e.agent, agentSession, workspaceDir, contextText, elapsed); footer != "" {
+		tc.SetFooter(footer)
+	}
+	// Post the card synchronously (EnsureStarted marks it as creating) before
+	// the terminal frame, so the outbox orders create → update on one message.
+	tc.EnsureStarted()
+	tc.Finish(taskCardDone, "")
+	slog.Info("unsolicited result delivered as card",
+		"session", sessionKey, "title", title, "body_len", len([]rune(body)))
+	return true
+}
+
 // runUnsolicitedReader is the goroutine body for the unsolicited event reader.
 // agentSession is captured by the caller so we don't race with
 // cleanupInteractiveState nilling state.agentSession.
@@ -3720,6 +3969,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 	var textParts []string
 	var toolsUsed []string
+	var turnStart time.Time
+	var completedSinceOutput []TaskInfo
+	var lastCompletedTask TaskInfo
 
 	for {
 		select {
@@ -3739,6 +3991,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 						"tools_used", toolsUsed,
 						"text_fragments", len(textParts))
 				}
+				e.closeStateCards(state)
 				state.mu.Lock()
 				state.eventsNeedResync = true
 				state.mu.Unlock()
@@ -3767,6 +4020,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// Mark workspace active on first event.
 			if !turnActive {
 				turnActive = true
+				turnStart = time.Now()
 				if workspaceDir != "" && e.workspacePool != nil {
 					if ws := e.workspacePool.Get(workspaceDir); ws != nil {
 						ws.BeginTurn()
@@ -3782,6 +4036,31 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			state.mu.Unlock()
 
 			switch event.Type {
+			case EventTaskStarted, EventTaskUpdated, EventTaskNotification:
+				cur := stateTaskCard(state)
+				if event.Task != nil {
+					if cur != nil {
+						cur.UpsertTask(event.Type, *event.Task)
+					}
+					if event.Type == EventTaskNotification {
+						completedSinceOutput = append(completedSinceOutput, *event.Task)
+						lastCompletedTask = *event.Task
+					}
+				}
+				e.reconcileWaitingTasks(state, cur, event.Type, event.Task, nil)
+				slog.Debug("unsolicited task event",
+					"session", sessionKey, "type", event.Type,
+					"task_id", taskIDOf(event.Task))
+
+			case EventTasksChanged:
+				cur := stateTaskCard(state)
+				if cur != nil {
+					cur.SyncTasks(event.Tasks)
+				}
+				e.reconcileWaitingTasks(state, cur, event.Type, nil, event.Tasks)
+				slog.Debug("unsolicited task level",
+					"session", sessionKey, "tasks", len(event.Tasks))
+
 			case EventText:
 				if event.Content != "" {
 					textParts = append(textParts, event.Content)
@@ -3811,13 +4090,50 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				}
 
 				if fullResponse != "" {
+					elapsed := time.Since(turnStart)
+					contextText := ""
 					if e.showContextIndicator && event.InputTokens >= 100 {
-						fullResponse += contextIndicator(event.InputTokens)
+						contextText = contextIndicatorText(event.InputTokens)
 					}
-					for _, chunk := range splitMessage(fullResponse, maxPlatformMessageLen) {
-						e.send(p, replyCtx, chunk)
+					autoOrigin := ""
+					if event.Metadata != nil {
+						if v, ok := event.Metadata["turn_origin"].(string); ok {
+							autoOrigin = v
+						}
+					}
+					posted := false
+					// Only Agent-tool subagents get the subagent card. A single
+					// agent's background shell/monitor output keeps the old
+					// plain-message path, so single-agent behaviour is unchanged.
+					if unsolicitedHasSubagent(completedSinceOutput, lastCompletedTask) {
+						scene := unsolicitedScene(completedSinceOutput, lastCompletedTask)
+						taskStatus := combinedTaskStatus(completedSinceOutput, lastCompletedTask)
+						posted = e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, scene, taskStatus, fullResponse, contextText, elapsed)
+					}
+					// Loop wakeups / scheduled tasks also get a unified card.
+					if !posted && autoOrigin != "" {
+						posted = e.relayAutoTurnAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, autoOrigin, fullResponse, contextText, elapsed)
+					}
+					if !posted {
+						body := fullResponse
+						if contextText != "" {
+							body += "\n" + contextText
+						}
+						for _, chunk := range splitMessage(body, maxPlatformMessageLen) {
+							e.send(p, replyCtx, chunk)
+						}
 					}
 				}
+				// The follow-up turn that processes the last subagent report
+				// has finished; only then is the whole task done. PendingTurns
+				// covers notifications queued behind this result.
+				cur := stateTaskCard(state)
+				if event.PendingTurns == 0 && cur != nil {
+					cur.MarkResultsProcessed()
+				}
+				e.reconcileWaitingOnResult(state, cur, event.PendingTurns)
+				completedSinceOutput = nil
+				lastCompletedTask = TaskInfo{}
 
 				// Safety note: concurrent writes to session.History by the
 				// unsolicited reader and a foreground turn cannot overlap.
@@ -3894,6 +4210,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					slog.Error("unsolicited agent error", "error", event.Error, "session", sessionKey)
 					e.send(p, replyCtx, e.agentErrorUserMessage(event.Error.Error()))
 				}
+				// No further task events can arrive; do not leave waiting cards
+				// stuck in the processing phase.
+				e.closeStateCards(state)
 				state.mu.Lock()
 				state.eventsNeedResync = true
 				state.mu.Unlock()
@@ -4362,6 +4681,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 
 		switch event.Type {
+		case EventTaskStarted, EventTaskUpdated, EventTaskNotification:
+			cur := stateTaskCard(state)
+			if cur != nil && event.Task != nil {
+				cur.UpsertTask(event.Type, *event.Task)
+			}
+			e.reconcileWaitingTasks(state, cur, event.Type, event.Task, nil)
+			break
+		case EventTasksChanged:
+			cur := stateTaskCard(state)
+			if cur != nil {
+				cur.SyncTasks(event.Tasks)
+			}
+			e.reconcileWaitingTasks(state, cur, event.Type, nil, event.Tasks)
+			break
 		case EventThinking:
 			if isEllipsisOnly(event.Content) {
 				break
@@ -4883,6 +5216,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = false
 			state.turnSettled = true
 			state.mu.Unlock()
+
+			// Cross-turn reconciliation: earlier turns' waiting cards still
+			// following background subagents must be closed by later results.
+			e.reconcileWaitingOnResult(state, stateTaskCard(state), event.PendingTurns)
 
 			// A user-requested interrupt ends the turn with an exception-style
 			// result and no assistant text. Surface it as a cancel instead of an
@@ -5408,7 +5745,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// fresh one. Legacy/rich keep reusing the same card.
 				if e.display.CardMode == "unified" {
 					if old := stateTaskCard(state); old != nil {
-						old.Finish(taskCardDone, "")
+						if !old.BeginWaiting() {
+							old.Finish(taskCardDone, "")
+						} else {
+							e.registerWaitingCard(state, old)
+						}
 					}
 					rotatedCard = true
 					e.rotateTaskCardIfFinished(state, queued.platform, queued.replyCtx, sessionKey)
@@ -5771,7 +6112,11 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			idleCard := state.taskCard
 			state.mu.Unlock()
 			if idleCard != nil {
-				idleCard.Finish(taskCardDone, "")
+				if !idleCard.BeginWaiting() {
+					idleCard.Finish(taskCardDone, "")
+				} else {
+					e.registerWaitingCard(state, idleCard)
+				}
 			}
 			session.Unlock()
 			return true
@@ -9624,9 +9969,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 	agentSession := state.agentSession
 	state.mu.Unlock()
 
-	if tc := stateTaskCard(state); tc != nil {
-		tc.Finish(taskCardStopped, "")
-	}
+	e.closeStateCards(state)
 	state.markStopped()
 	delete(e.interactiveStates, sessionKey)
 	e.interactiveMu.Unlock()

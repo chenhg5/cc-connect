@@ -647,9 +647,25 @@ const (
 	MsgTaskCardProcessStatusDone    MsgKey = "task_card_process_status_done"
 	MsgTaskCardProcessStatusStopped MsgKey = "task_card_process_status_stopped"
 	MsgTaskCardProcessStatusFailed  MsgKey = "task_card_process_status_failed"
+	MsgTaskCardProcessStatusWaiting MsgKey = "task_card_process_status_waiting"
 	MsgTaskCardLatestProgress       MsgKey = "task_card_latest_progress"
 	MsgTaskCardDoneReceipt          MsgKey = "task_card_done_receipt"
 	MsgTaskCardFailedDetail         MsgKey = "task_card_failed_detail"
+	MsgTaskCardWaiting              MsgKey = "task_card_waiting"
+	MsgTaskCardParentRunning        MsgKey = "task_card_parent_running"
+	MsgTaskCardParentRunningSolo    MsgKey = "task_card_parent_running_solo"
+	MsgTaskCardProcessingResults    MsgKey = "task_card_processing_results"
+	MsgTaskCardAllDone              MsgKey = "task_card_all_done"
+	MsgTaskCardAllDoneFailed        MsgKey = "task_card_all_done_failed"
+	MsgTaskCardSubagents            MsgKey = "task_card_subagents"
+	MsgTaskCardSubagentDone         MsgKey = "task_card_subagent_done"
+	MsgTaskCardSubagentFailed       MsgKey = "task_card_subagent_failed"
+	MsgTaskCardSubagentStopped      MsgKey = "task_card_subagent_stopped"
+	MsgTaskCardLoopDone             MsgKey = "task_card_loop_done"
+	MsgSubagentStatusRunning        MsgKey = "subagent_status_running"
+	MsgSubagentStatusDone           MsgKey = "subagent_status_done"
+	MsgSubagentStatusFailed         MsgKey = "subagent_status_failed"
+	MsgSubagentStatusStopped        MsgKey = "subagent_status_stopped"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -769,6 +785,66 @@ var messages = map[MsgKey]map[Language]string{
 		LangEnglish: "✅ %s · Done · %s",
 		LangChinese: "✅ %s · 已完成 · 用时 %s",
 	},
+	MsgTaskCardWaiting: {
+		LangEnglish: "⏳ Parent agent waiting · %d child agent(s) running",
+		LangChinese: "⏳ 父Agent等待 · 子Agent%d个运行中",
+	},
+	MsgTaskCardParentRunning: {
+		LangEnglish: "⏳ Parent agent working · %d child agent(s) running",
+		LangChinese: "⏳ 父Agent运行中 · 子Agent%d个运行中",
+	},
+	MsgTaskCardParentRunningSolo: {
+		LangEnglish: "⏳ Parent agent processing · all child agents done",
+		LangChinese: "⏳ 父Agent处理中 · 子Agent已全部完成",
+	},
+	MsgTaskCardProcessingResults: {
+		LangEnglish: "⏳ Parent agent processing child agent results",
+		LangChinese: "⏳ 父Agent处理子Agent结果中",
+	},
+	MsgTaskCardAllDone: {
+		LangEnglish: "✅ Parent + child agents done · total %s",
+		LangChinese: "✅ 父+子Agent全部完成 · 总用时 %s",
+	},
+	MsgTaskCardAllDoneFailed: {
+		LangEnglish: "❌ Parent + child agents done · %d child agent(s) failed · total %s",
+		LangChinese: "❌ 父+子Agent完成 · 子Agent%d个失败 · 总用时 %s",
+	},
+	MsgTaskCardSubagents: {
+		LangEnglish: "🧩 Child agents (%d)",
+		LangChinese: "🧩 子Agent（%d）",
+	},
+	MsgTaskCardSubagentDone: {
+		LangEnglish: "🧩 %s · done",
+		LangChinese: "🧩 %s · 已完成",
+	},
+	MsgTaskCardSubagentFailed: {
+		LangEnglish: "❌ %s · failed",
+		LangChinese: "❌ %s · 失败",
+	},
+	MsgTaskCardSubagentStopped: {
+		LangEnglish: "⏹ %s · stopped",
+		LangChinese: "⏹ %s · 已停止",
+	},
+	MsgTaskCardLoopDone: {
+		LangEnglish: "🔁 Loop · done",
+		LangChinese: "🔁 Loop · 已完成",
+	},
+	MsgSubagentStatusRunning: {
+		LangEnglish: "running",
+		LangChinese: "运行中",
+	},
+	MsgSubagentStatusDone: {
+		LangEnglish: "done",
+		LangChinese: "已完成",
+	},
+	MsgSubagentStatusFailed: {
+		LangEnglish: "failed",
+		LangChinese: "失败",
+	},
+	MsgSubagentStatusStopped: {
+		LangEnglish: "stopped",
+		LangChinese: "已停止",
+	},
 	MsgTaskCardProcessPanel: {
 		LangEnglish: "▶ Process · %d steps",
 		LangChinese: "▶ 排查过程 · %d 步",
@@ -788,6 +864,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardProcessStatusFailed: {
 		LangEnglish: "interrupted",
 		LangChinese: "已中断",
+	},
+	MsgTaskCardProcessStatusWaiting: {
+		LangEnglish: "subAgents running",
+		LangChinese: "子Agent运行中",
 	},
 	MsgTaskCardPreambleLabel: {
 		LangEnglish: "Initial assessment",

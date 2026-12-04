@@ -27,9 +27,10 @@ func TestHandleResultParsesUsage(t *testing.T) {
 	cs.alive.Store(true)
 
 	raw := map[string]any{
-		"type":       "result",
-		"result":     "done",
-		"session_id": "test-session",
+		"type":              "result",
+		"result":            "done",
+		"session_id":        "test-session",
+		"queued_turn_count": float64(2),
 		"usage": map[string]any{
 			"input_tokens":  float64(150000),
 			"output_tokens": float64(2000),
@@ -44,6 +45,9 @@ func TestHandleResultParsesUsage(t *testing.T) {
 	}
 	if evt.OutputTokens != 2000 {
 		t.Errorf("OutputTokens = %d, want 2000", evt.OutputTokens)
+	}
+	if evt.PendingTurns != 2 {
+		t.Errorf("PendingTurns = %d, want 2", evt.PendingTurns)
 	}
 }
 
@@ -381,5 +385,134 @@ func TestSendDeduplicatesIdenticalImages(t *testing.T) {
 	}
 	if len(entries) != 1 {
 		t.Fatalf("attachment files = %d, want 1", len(entries))
+	}
+}
+
+func nextTaskEvent(t *testing.T, ch <-chan core.Event, want core.EventType) core.Event {
+	t.Helper()
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case evt := <-ch:
+			if evt.Type == want {
+				return evt
+			}
+		case <-deadline:
+			t.Fatalf("no %s event received", want)
+		}
+	}
+}
+
+func TestHandleSystemTaskLifecycle(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 16), ctx: ctx}
+
+	cs.handleSystem(map[string]any{
+		"type": "system", "subtype": "task_started", "session_id": "s1",
+		"task_id": "t1", "run_id": "r1", "tool_use_id": "call_1",
+		"description":   "CR order-remix TOB-15063",
+		"subagent_type": "general-purpose", "task_type": "local_agent",
+		"is_backgrounded": true,
+	})
+	started := nextTaskEvent(t, cs.events, core.EventTaskStarted)
+	if started.Task == nil || started.Task.TaskID != "t1" ||
+		started.Task.Description != "CR order-remix TOB-15063" ||
+		started.Task.SubagentType != "general-purpose" ||
+		started.Task.IsBackgrounded == nil || !*started.Task.IsBackgrounded {
+		t.Fatalf("task_started = %+v, want the parsed subagent fields", started.Task)
+	}
+
+	cs.handleSystem(map[string]any{
+		"type": "system", "subtype": "background_tasks_changed",
+		"tasks": []any{map[string]any{
+			"task_id": "t1", "description": "CR order-remix TOB-15063",
+			"subagent_type": "general-purpose", "task_type": "local_agent",
+		}},
+	})
+	level := nextTaskEvent(t, cs.events, core.EventTasksChanged)
+	if len(level.Tasks) != 1 || level.Tasks[0].TaskID != "t1" ||
+		level.Tasks[0].SubagentType != "general-purpose" {
+		t.Fatalf("background_tasks_changed = %+v, want one subagent entry", level.Tasks)
+	}
+
+	cs.handleSystem(map[string]any{
+		"type": "system", "subtype": "task_notification", "task_id": "t1",
+		"status": "completed", "summary": `Agent "CR order-remix TOB-15063" finished`,
+		"output_file": "/tmp/t1.output", "description": "CR order-remix TOB-15063",
+	})
+	done := nextTaskEvent(t, cs.events, core.EventTaskNotification)
+	if done.Task == nil || done.Task.Status != "completed" ||
+		done.Task.OutputFile != "/tmp/t1.output" {
+		t.Fatalf("task_notification = %+v, want completed with output file", done.Task)
+	}
+	// The notification frame itself has no task_type/subagent_type; they must
+	// be backfilled from the task_started cache.
+	if done.Task.TaskType != "local_agent" || done.Task.SubagentType != "general-purpose" {
+		t.Fatalf("notification metadata = %+v, want backfilled local_agent/general-purpose", done.Task)
+	}
+}
+
+func TestSyntheticTurnOriginCarriedToResult(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 8), ctx: ctx}
+	cs.sessionID.Store("s")
+
+	cs.handleUser(map[string]any{
+		"type":       "user",
+		"message":    map[string]any{"role": "user", "content": "loop tick"},
+		"turnOrigin": "scheduled-task",
+	})
+	cs.handleResult(map[string]any{"type": "result", "result": "tick done", "session_id": "s"})
+	evt := <-cs.events
+	if evt.Metadata == nil || evt.Metadata["turn_origin"] != "scheduled-task" {
+		t.Fatalf("metadata = %+v, want turn_origin=scheduled-task", evt.Metadata)
+	}
+
+	// A real user turn must not be tagged as synthetic.
+	cs.handleUser(map[string]any{
+		"type":       "user",
+		"message":    map[string]any{"role": "user", "content": "hello"},
+		"turnOrigin": "user",
+	})
+	cs.handleResult(map[string]any{"type": "result", "result": "hi", "session_id": "s"})
+	evt = <-cs.events
+	if evt.Metadata != nil {
+		t.Fatalf("metadata = %+v, want none for a real user turn", evt.Metadata)
+	}
+
+	// A task notification has its own subagent/plain-text path; it must not
+	// be mislabelled as a Loop turn.
+	cs.handleUser(map[string]any{
+		"type":       "user",
+		"message":    map[string]any{"role": "user", "content": "<task-notification>done</task-notification>"},
+		"turnOrigin": "task_notification",
+	})
+	cs.handleResult(map[string]any{"type": "result", "result": "bg done", "session_id": "s"})
+	evt = <-cs.events
+	if evt.Metadata != nil {
+		t.Fatalf("metadata = %+v, want none for a task notification", evt.Metadata)
+	}
+}
+
+func TestSyntheticTurnOriginLabels(t *testing.T) {
+	cases := []struct {
+		raw  map[string]any
+		want string
+	}{
+		{map[string]any{"turnOrigin": "scheduled-task"}, "scheduled-task"},
+		{map[string]any{"turnOrigin": "sleep-auto-resume"}, ""},
+		{map[string]any{"turnOrigin": "sleep-auto-resume", "wakeupSource": "loop_wakeup"}, "loop_wakeup"},
+		{map[string]any{"scheduledTaskId": "job1"}, "scheduled"},
+		{map[string]any{"promptSource": "scheduled"}, "scheduled"},
+		{map[string]any{"turnOrigin": "task_notification"}, ""},
+		{map[string]any{"turnOrigin": "user"}, ""},
+		{map[string]any{"promptSource": "sdk"}, ""},
+	}
+	for _, c := range cases {
+		if got := syntheticTurnOrigin(c.raw); got != c.want {
+			t.Errorf("syntheticTurnOrigin(%v) = %q, want %q", c.raw, got, c.want)
+		}
 	}
 }
