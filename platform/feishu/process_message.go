@@ -76,12 +76,13 @@ func (p *Platform) sendProcessPlain(ctx context.Context, rc replyContext, text s
 // one markdown element per entry. The panel header shows the entry count so a
 // collapsed card still advertises that it can be expanded.
 func buildProcessCardJSON(entries []string, title string, index, total int) string {
+	// Each entry is its own segmented row with a "working" icon, mirroring the
+	// thinking card's per-entry layout so a reader can scan distinct steps.
+	// Original text (sanitized for the card) is kept verbatim — no inlineCodeText,
+	// which would strip markdown the user may need.
 	elements := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
-		elements = append(elements, map[string]any{
-			"tag":     "markdown",
-			"content": sanitizeCardMarkdownForCard(entry),
-		})
+		elements = append(elements, processEntryElement(entry))
 	}
 	card := map[string]any{
 		"schema": "2.0",
@@ -91,11 +92,26 @@ func buildProcessCardJSON(entries []string, title string, index, total int) stri
 				"tag":     "plain_text",
 				"content": fmt.Sprintf("%s %d", title, index),
 			},
+			"template": "green", // process cards are emitted after the turn completes
 		},
 		"body": map[string]any{"elements": []map[string]any{buildRichPanel(fmt.Sprintf("%s (%d)", title, len(entries)), elements)}},
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
+}
+
+// processEntryElement renders one intermediate message as a segmented row with
+// a "working" icon, mirroring the thinking card. Shared by the card renderer
+// and the byte-budget splitter so cost estimates match the real card size.
+func processEntryElement(entry string) map[string]any {
+	return map[string]any{
+		"tag":  "div",
+		"icon": map[string]any{"tag": "standard_icon", "token": reasoningToolIcon},
+		"text": map[string]any{
+			"tag":     "lark_md",
+			"content": sanitizeCardMarkdownForCard(entry),
+		},
+	}
 }
 
 // splitByByteBudget greedily groups whole entries so that each batch's
@@ -114,10 +130,7 @@ func (p *Platform) splitByByteBudget(entries []string, budget int) [][]string {
 	var current []string
 	used := 0
 	for _, entry := range entries {
-		b, err := json.Marshal(map[string]any{
-			"tag":     "markdown",
-			"content": sanitizeCardMarkdownForCard(entry),
-		})
+		b, err := json.Marshal(processEntryElement(entry))
 		cost := len(b)
 		if err != nil {
 			// json.Marshal of strings cannot fail, but stay conservative.

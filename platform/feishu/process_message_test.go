@@ -90,6 +90,7 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 					Tag     string `json:"tag"`
 					Content string `json:"content"`
 				} `json:"title"`
+				Template string `json:"template"`
 			} `json:"header"`
 		}
 		if err := json.Unmarshal([]byte(cardJSON), &card); err != nil {
@@ -127,7 +128,14 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 	for i, cardJSON := range sentCards {
 		var card struct {
 			Schema string `json:"schema"`
-			Body   struct {
+			Header struct {
+				Title struct {
+					Tag     string `json:"tag"`
+					Content string `json:"content"`
+				} `json:"title"`
+				Template string `json:"template"`
+			} `json:"header"`
+			Body struct {
 				Elements []struct {
 					Tag      string `json:"tag"`
 					Expanded bool   `json:"expanded"`
@@ -140,6 +148,14 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 					Elements []struct {
 						Tag     string `json:"tag"`
 						Content string `json:"content"`
+						Icon    struct {
+							Tag   string `json:"tag"`
+							Token string `json:"token"`
+						} `json:"icon"`
+						Text struct {
+							Tag     string `json:"tag"`
+							Content string `json:"content"`
+						} `json:"text"`
 					} `json:"elements"`
 				} `json:"elements"`
 			} `json:"body"`
@@ -149,6 +165,9 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 		}
 		if card.Schema != "2.0" {
 			t.Errorf("card %d schema = %q, want 2.0", i+1, card.Schema)
+		}
+		if card.Header.Template != "green" {
+			t.Errorf("card %d header template = %q, want green (completed state)", i+1, card.Header.Template)
 		}
 		if len(card.Body.Elements) != 1 {
 			t.Fatalf("card %d body elements = %d, want 1", i+1, len(card.Body.Elements))
@@ -162,10 +181,13 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 			t.Errorf("card %d panel header = %q, want %q (expand hint)", i+1, panel.Header.Title.Content, wantPanelTitle)
 		}
 		for _, el := range panel.Elements {
-			if el.Tag != "markdown" {
-				t.Errorf("card %d element tag = %q, want markdown", i+1, el.Tag)
+			if el.Tag != "div" {
+				t.Errorf("card %d element tag = %q, want div (segmented like thinking card)", i+1, el.Tag)
 			}
-			collected = append(collected, el.Content)
+			if el.Icon.Tag != "standard_icon" || el.Icon.Token == "" {
+				t.Errorf("card %d element icon = %+v, want standard_icon with token (working icon)", i+1, el.Icon)
+			}
+			collected = append(collected, el.Text.Content)
 		}
 	}
 
