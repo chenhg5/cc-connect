@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -238,12 +239,23 @@ func main() {
 		return
 	}
 
+	rootOpts, err := parseRootCLIOptions(os.Args[1:])
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return
+		}
+		os.Exit(2)
+	}
+	if rootOpts.showVersion {
+		fmt.Printf("cc-connect %s\ncommit:  %s\nbuilt:   %s\n", version, commit, buildTime)
+		return
+	}
+
 	checkUpdateAsync()
 	// When started as a daemon (CC_LOG_FILE set), redirect logs to a rotating file.
-	// Log file setup happens before flag.Parse() so the rotating writer is in
-	// place before any slog output. To still honour --log-max-size, we
-	// pre-scan os.Args here for the flag value; this is a small, deliberate
-	// duplication of flag parsing for one well-known key.
+	// Pure CLI queries exit above before opening files or checking updates.
+	// Set up the writer before runtime slog output; retain the existing
+	// flag/environment precedence for log limits.
 	var logWriter io.Writer
 	var logCloser io.Closer
 	if logFile := os.Getenv("CC_LOG_FILE"); logFile != "" {
@@ -260,14 +272,6 @@ func main() {
 		slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	}
 
-	rootOpts, err := parseRootCLIOptions(os.Args[1:])
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return
-		}
-		os.Exit(2)
-	}
-
 	// Cross-check: the rotating-writer setup above consumed a pre-scanned
 	// value of --log-max-size. Validate the parsed value too so malformed
 	// values surface a clear warning.
@@ -278,11 +282,6 @@ func main() {
 	}
 	if rootOpts.logMaxBackups < 0 {
 		fmt.Fprintf(os.Stderr, "warning: --log-max-backups=%d must be >= 0 (0 means use env/default)\n", rootOpts.logMaxBackups)
-	}
-
-	if rootOpts.showVersion {
-		fmt.Printf("cc-connect %s\ncommit:  %s\nbuilt:   %s\n", version, commit, buildTime)
-		return
 	}
 
 	if runTopLevelCommand(rootOpts.args) {
@@ -421,7 +420,7 @@ func main() {
 		engine := core.NewEngine(proj.Name, agent, platforms, sessionFile, lang)
 		// Wire display settings including show_context_indicator and reply_footer
 		// Global [display] config can be overridden by project-level settings
-		_, _, _, _, _, showCtx, showFooter, _ := config.EffectiveDisplay(cfg, &proj)
+		mode, thinkingMessages, toolMessages, _, _, showCtx, showFooter, _ := config.EffectiveDisplay(cfg, &proj)
 		engine.SetShowContextIndicator(showCtx)
 		showWorkdir := true
 		if proj.ShowWorkdirIndicator != nil {
@@ -429,6 +428,18 @@ func main() {
 		}
 		engine.SetShowWorkdirIndicator(showWorkdir)
 		engine.SetReplyFooterEnabled(showFooter)
+		var statusFooterPlatforms []string
+		for _, p := range platforms {
+			if _, ok := p.(core.StatusFooterSender); ok {
+				statusFooterPlatforms = append(statusFooterPlatforms, p.Name())
+			}
+		}
+		slog.Info("effective display settings",
+			"project", proj.Name, "mode", mode,
+			"thinking_messages", thinkingMessages, "tool_messages", toolMessages,
+			"reply_footer", showFooter, "show_context_indicator", showCtx,
+			"show_workdir_indicator", showWorkdir,
+			"status_footer_platforms", statusFooterPlatforms)
 		engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
 		engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 		engine.SetBaseWorkDir(workDir)
@@ -612,6 +623,13 @@ func main() {
 			if cfg.StreamPreview.DisabledPlatforms != nil {
 				spcfg.DisabledPlatforms = cfg.StreamPreview.DisabledPlatforms
 			}
+			if cfg.StreamPreview.StopBehavior != nil {
+				if !core.StopBehaviorIsValid(*cfg.StreamPreview.StopBehavior) {
+					slog.Error("invalid [stream_preview] stop_behavior: expected discard or freeze", "value", *cfg.StreamPreview.StopBehavior)
+					os.Exit(1)
+				}
+				spcfg.StopBehavior = *cfg.StreamPreview.StopBehavior
+			}
 			engine.SetStreamPreviewCfg(spcfg)
 		}
 
@@ -640,6 +658,7 @@ func main() {
 				})
 			}
 		}
+		applyDedupConfig(cfg, engine)
 		// Wire outgoing rate limiting
 		{
 			var maxPS float64
@@ -719,7 +738,9 @@ func main() {
 				maxTokens = 12000
 			}
 			engine.SetAutoCompressConfigWithSource(true, maxTokens, minGap, proj.AutoCompress.AllowHeuristic)
+			engine.SetAutoCompressOverheadTokens(resolveAutoCompressOverheadTokens(proj.AutoCompress.OverheadTokens))
 		}
+		applyHistoryBootstrapConfig(&proj, engine)
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
 		if defaulted {
@@ -1085,7 +1106,9 @@ func main() {
 			bridgeSrv.RegisterEngine(cfg.Projects[i].Name, e, bp)
 			e.AddPlatform(bp)
 		}
-		bridgeSrv.Start()
+		if err := bridgeSrv.Start(); err != nil {
+			slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
+		}
 	}
 
 	// Start webhook server if enabled
@@ -1791,6 +1814,20 @@ func setupLogger(level string, w io.Writer) {
 	})))
 }
 
+func applyDedupConfig(cfg *config.Config, engine *core.Engine) {
+	enabled := cfg.Dedup.Enabled == nil || *cfg.Dedup.Enabled
+	windowSecs := 30
+	if cfg.Dedup.WindowSecs != nil && *cfg.Dedup.WindowSecs > 0 {
+		windowSecs = *cfg.Dedup.WindowSecs
+	}
+	engine.SetDedupConfig(enabled, time.Duration(windowSecs)*time.Second)
+}
+
+func applyHistoryBootstrapConfig(proj *config.ProjectConfig, engine *core.Engine) {
+	enabled := proj.HistoryBootstrap.Enabled == nil || *proj.HistoryBootstrap.Enabled
+	engine.SetHistoryBootstrap(enabled, derefInt(proj.HistoryBootstrap.MaxEntries), derefInt(proj.HistoryBootstrap.MaxTokens))
+}
+
 // reloadConfig re-reads config.toml and applies hot-reloadable settings
 // (display, providers, commands) to the given engine.
 func reloadConfig(configPath, projName string, engine *core.Engine) (*core.ConfigReloadResult, error) {
@@ -1853,9 +1890,11 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 			maxTokens = 12000
 		}
 		engine.SetAutoCompressConfigWithSource(true, maxTokens, minGap, proj.AutoCompress.AllowHeuristic)
+		engine.SetAutoCompressOverheadTokens(resolveAutoCompressOverheadTokens(proj.AutoCompress.OverheadTokens))
 	} else {
 		engine.SetAutoCompressConfig(false, 0, 0)
 	}
+	applyHistoryBootstrapConfig(proj, engine)
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
 	if defaulted {
@@ -1900,6 +1939,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
 
+	applyDedupConfig(cfg, engine)
 	// Reload filter_external_sessions
 	engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 
@@ -2035,8 +2075,48 @@ func wireAgentProviders(agent core.Agent, agentCfg config.AgentConfig) providerW
 	if result.explicitProviderRequested {
 		result.activeProviderApplied = ps.SetActiveProvider(active)
 		result.canStartInitialRefresh = result.activeProviderApplied
+	} else {
+		var applicable []core.ProviderConfig
+		for i, p := range agentCfg.Providers {
+			if len(p.AgentTypes) == 0 || containsString(p.AgentTypes, agentCfg.Type) {
+				applicable = append(applicable, providers[i])
+			}
+		}
+		switch len(applicable) {
+		case 1:
+			result.activeProviderApplied = ps.SetActiveProvider(applicable[0].Name)
+			result.canStartInitialRefresh = result.activeProviderApplied
+			if result.activeProviderApplied {
+				logActiveProviderRoute(applicable[0])
+			}
+		case 0:
+			// No configured provider applies to this agent type.
+		default:
+			names := make([]string, len(applicable))
+			for i, p := range applicable {
+				names[i] = p.Name
+			}
+			slog.Warn("multiple providers available; set options.provider to select one", "providers", names)
+		}
+	}
+	if result.explicitProviderRequested && result.activeProviderApplied {
+		if p := ps.GetActiveProvider(); p != nil {
+			logActiveProviderRoute(*p)
+		}
 	}
 	return result
+}
+
+func logActiveProviderRoute(p core.ProviderConfig) {
+	host := ""
+	if u, err := url.Parse(p.BaseURL); err == nil {
+		host = u.Hostname()
+	}
+	model := p.Model
+	if model == "" {
+		model = p.Env["ANTHROPIC_MODEL"]
+	}
+	slog.Info("agent provider route selected", "provider", p.Name, "base_url_host", host, "model", model)
 }
 
 func startInitialRefreshIfReady(agent core.Agent, result providerWiringResult) {
@@ -2162,4 +2242,11 @@ func derefInt(v *int) int {
 		return 0
 	}
 	return *v
+}
+
+func resolveAutoCompressOverheadTokens(configured *int) int {
+	if configured != nil {
+		return *configured
+	}
+	return core.DefaultAutoCompressOverheadTokens
 }

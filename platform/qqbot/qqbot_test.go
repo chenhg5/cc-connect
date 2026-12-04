@@ -1,9 +1,11 @@
 package qqbot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,10 +15,55 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+func TestAttachmentDownloadLogsDoNotExposeSignedURL(t *testing.T) {
+	const secret = "SIGNED-URL-SENTINEL"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	signedURL := server.URL + "/private-" + secret + "?sig=" + secret
+	downloadAttachmentImages([]attachment{{ContentType: "image/png", URL: signedURL}})
+	downloadAttachmentFiles([]attachment{{ContentType: "application/pdf", URL: signedURL}})
+	server.Close()
+	downloadAttachmentImages([]attachment{{ContentType: "image/png", URL: signedURL}})
+	downloadAttachmentFiles([]attachment{{ContentType: "application/pdf", URL: signedURL}})
+	if strings.Contains(logs.String(), secret) {
+		t.Fatal("attachment download log exposed signed URL")
+	}
+	if !strings.Contains(logs.String(), "status=403") {
+		t.Fatal("attachment download log lost HTTP status")
+	}
+}
+
 func TestPlatform_Name(t *testing.T) {
 	p := &Platform{}
 	if got := p.Name(); got != "qqbot" {
 		t.Errorf("Name() = %q, want %q", got, "qqbot")
+	}
+}
+
+func TestAPIRequestErrorRedactsResponse(t *testing.T) {
+	const sentinel = "SENTINEL_QQBOT_CREDENTIAL"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"` + sentinel + `"}`))
+	}))
+	defer server.Close()
+	p := &Platform{token: sentinel, tokenExpiry: time.Now().Add(time.Hour)}
+	for _, request := range []func() error{
+		func() error { return p.apiRequest(http.MethodPost, server.URL+"/api?secret="+sentinel, nil) },
+		func() error { return p.apiRequestJSON(http.MethodPost, server.URL+"/api?secret="+sentinel, nil, nil) },
+	} {
+		err := request()
+		if err == nil || strings.Contains(err.Error(), sentinel) || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("unsafe QQBot error: %v", err)
+		}
 	}
 }
 
@@ -1381,5 +1428,32 @@ func TestPlatformImplementsInlineButtonSender(t *testing.T) {
 	p := &Platform{}
 	if _, ok := any(p).(core.InlineButtonSender); !ok {
 		t.Error("Platform does not implement core.InlineButtonSender")
+	}
+}
+
+// A reply that takes longer than msgSeqTTL used to reset the per-event counter to
+// 1, and QQ rejected the duplicate number with 40054005 ("消息被去重") — the bot's
+// answer vanished. This is the regression test for that: it fails on the pre-fix
+// 5-minute window (the stale entry is evicted and the counter restarts at 1).
+func TestNextMsgSeqKeepsCountingPastOldTTL(t *testing.T) {
+	p := &Platform{}
+	used := &msgSeqEntry{createdAt: time.Now().Add(-10 * time.Minute)}
+	used.seq.Store(1) // the event already got one reply ten minutes ago
+	p.msgSeqMap = map[string]*msgSeqEntry{"event-msg-1": used}
+
+	if got := p.nextMsgSeq("event-msg-1"); got != 2 {
+		t.Fatalf("msg_seq after a 10-minute-old entry = %d, want 2; a reset to 1 makes QQ deduplicate the reply (40054005)", got)
+	}
+}
+
+// The 24h window must not turn into an unbounded map on a long-lived daemon.
+func TestNextMsgSeqMapStaysBounded(t *testing.T) {
+	p := &Platform{}
+	for i := 0; i < msgSeqMaxEntries+100; i++ {
+		p.nextMsgSeq(fmt.Sprintf("event-msg-%d", i))
+	}
+
+	if got := len(p.msgSeqMap); got > msgSeqMaxEntries {
+		t.Fatalf("msgSeqMap grew to %d entries, want at most %d", got, msgSeqMaxEntries)
 	}
 }

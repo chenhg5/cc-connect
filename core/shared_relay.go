@@ -27,7 +27,11 @@ func (e *Engine) handleSharedRelay(ctx context.Context, agent Agent, sessions *S
 	if agent != e.agent {
 		override = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(relayKey, target.platform, target.replyCtx, session, sessions, override, sourceKey)
+	state := e.getOrCreateInteractiveStateWith(relayKey, target.platform, target.replyCtx, session, sessions, override, sourceKey, relayKey)
+	if state == nil {
+		session.Unlock(gen)
+		return "", fmt.Errorf("shared relay session was reset")
+	}
 	state.mu.Lock()
 	as, _ := state.agentSession.(SharedAgentSession)
 	state.shared.sessionKey = sourceKey

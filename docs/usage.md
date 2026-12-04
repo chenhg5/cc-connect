@@ -214,6 +214,18 @@ the turn explicitly. Leave it unset to keep the existing prompt behavior.
 | Default | `default` | Standard permissions |
 | YOLO | `yolo` | Skip all checks |
 
+> **OpenCode `question` tool:** `opencode run --format json` cannot forward or
+> answer OpenCode's native interactive `question` tool, so a model calling it
+> would hang the turn forever. cc-connect therefore denies that tool for its
+> OpenCode sessions (it sets `"question": "deny"` in `OPENCODE_PERMISSION`,
+> keeping any other permissions you configured there). When resuming an existing
+> session, it also checks the session's persisted permission rules through a
+> temporary loopback `opencode serve` and appends a wildcard deny for `question`
+> if needed. That resumed-session check is best effort: if it cannot be applied,
+> cc-connect logs a warning and still sends the message, and the turn can still
+> hang if the model calls `question`. The model can still ask for clarification
+> as ordinary chat text.
+
 ### Configuration
 
 ```toml
@@ -277,6 +289,13 @@ model = "MiniMax-M3.1-Flash"
 name = "bedrock"
 env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_PROFILE = "bedrock" }
 ```
+
+When exactly one provider applies to the agent, cc-connect selects it automatically.
+If several apply, set `provider = "name"` under `[projects.agent.options]` to choose one;
+otherwise none is selected. Claude Code environment values are applied in this order:
+`options.env`, active provider `env`, then session env (later values win).
+If requests still reach a different endpoint, check Claude Code's `settings.json`
+for conflicting environment values and remove them there.
 
 ### CLI Commands
 

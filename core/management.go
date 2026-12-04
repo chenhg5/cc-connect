@@ -190,12 +190,39 @@ func (m *ManagementServer) SetListCCSwitchProviders(fn func() ([]CCSwitchProvide
 
 // CCSwitchProviderInfo represents a provider read from the cc-switch database.
 type CCSwitchProviderInfo struct {
-	Name      string `json:"name"`
-	AppType   string `json:"app_type"`
-	APIKey    string `json:"api_key,omitempty"`
-	BaseURL   string `json:"base_url,omitempty"`
-	Model     string `json:"model,omitempty"`
-	IsCurrent bool   `json:"is_current"`
+	ID         string `json:"id,omitempty"`
+	Name       string `json:"name"`
+	ImportName string `json:"import_name,omitempty"`
+	AppType    string `json:"app_type"`
+	APIKey     string `json:"api_key,omitempty"`
+	BaseURL    string `json:"base_url,omitempty"`
+	Model      string `json:"model,omitempty"`
+	IsCurrent  bool   `json:"is_current"`
+}
+
+// nameCCSwitchImports gives same-named source providers stable distinct
+// destination names while leaving unique names unchanged.
+func nameCCSwitchImports(providers []CCSwitchProviderInfo) []CCSwitchProviderInfo {
+	nameCounts := make(map[string]int, len(providers))
+	for _, p := range providers {
+		nameCounts[p.Name]++
+	}
+	result := make([]CCSwitchProviderInfo, len(providers))
+	copy(result, providers)
+	baseCounts := make(map[string]int, len(result))
+	for i := range result {
+		result[i].ImportName = result[i].Name
+		if nameCounts[result[i].Name] > 1 {
+			result[i].ImportName = fmt.Sprintf("%s (%s)", result[i].Name, result[i].AppType)
+		}
+		baseCounts[result[i].ImportName]++
+	}
+	for i := range result {
+		if baseCounts[result[i].ImportName] > 1 {
+			result[i].ImportName += " [" + result[i].ID + "]"
+		}
+	}
+	return result
 }
 
 func (m *ManagementServer) Start() {
@@ -442,15 +469,17 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 		"bridge_adapters":     adapters,
 		"degraded_platforms":  degradedEntries,
 	}
+	bridgeStatus := map[string]any{"enabled": false, "listening": false, "last_error": ""}
 	if m.bridgeServer != nil {
-		resp["bridge"] = map[string]any{
-			"enabled":   true,
-			"port":      m.bridgeServer.port,
-			"path":      m.bridgeServer.path,
-			"token":     m.bridgeServer.token,
-			"token_set": m.bridgeServer.token != "",
-		}
+		bridgeStatus["enabled"] = true
+		bridgeStatus["listening"] = m.bridgeServer.Listening()
+		bridgeStatus["last_error"] = m.bridgeServer.LastError()
+		bridgeStatus["port"] = m.bridgeServer.port
+		bridgeStatus["path"] = m.bridgeServer.path
+		bridgeStatus["token"] = m.bridgeServer.token
+		bridgeStatus["token_set"] = m.bridgeServer.token != ""
 	}
+	resp["bridge"] = bridgeStatus
 	mgmtJSON(w, http.StatusOK, resp)
 }
 
@@ -1010,10 +1039,11 @@ func (m *ManagementServer) handleProjectWorkspaces(w http.ResponseWriter, r *htt
 		list := make([]map[string]any, 0, len(bindings))
 		for channelKey, b := range bindings {
 			entry := map[string]any{
-				"channel_key":  channelKey,
-				"channel_name": b.ChannelName,
-				"workspace":    b.Workspace,
-				"bound_at":     b.BoundAt.Time,
+				"channel_key":         channelKey,
+				"channel_name":        b.ChannelName,
+				"workspace":           b.Workspace,
+				"previous_workspaces": b.PreviousWorkspaces,
+				"bound_at":            b.BoundAt.Time,
 			}
 			if ws := e.workspacePool.Get(b.Workspace); ws != nil {
 				entry["active"] = ws.HasActiveTurn()
@@ -1161,15 +1191,16 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 				}
 			}
 			info := map[string]any{
-				"id":            s.ID,
-				"name":          s.Name,
-				"session_key":   idToKey[s.ID],
-				"agent_type":    s.AgentType,
-				"active":        activeIDs[s.ID],
-				"history_count": histCount,
-				"created_at":    s.CreatedAt,
-				"updated_at":    s.UpdatedAt,
-				"last_message":  lastMsg,
+				"id":               s.ID,
+				"name":             s.Name,
+				"session_key":      idToKey[s.ID],
+				"agent_session_id": s.AgentSessionID,
+				"agent_type":       s.AgentType,
+				"active":           activeIDs[s.ID],
+				"history_count":    histCount,
+				"created_at":       s.CreatedAt,
+				"updated_at":       s.UpdatedAt,
+				"last_message":     lastMsg,
 			}
 			s.mu.Unlock()
 
@@ -1186,8 +1217,11 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 			}
 
 			if meta := e.sessions.GetUserMeta(sessionKey); meta != nil {
+				info["user_id"] = meta.UserID
 				info["user_name"] = meta.UserName
+				info["chat_id"] = meta.ChatID
 				info["chat_name"] = meta.ChatName
+				info["chat_type"] = meta.ChatType
 			}
 
 			sessions = append(sessions, info)
@@ -1287,6 +1321,13 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 			if len(parts) > 0 {
 				data["platform"] = parts[0]
 			}
+		}
+		if meta := e.sessions.GetUserMeta(sessionKey); meta != nil {
+			data["user_id"] = meta.UserID
+			data["user_name"] = meta.UserName
+			data["chat_id"] = meta.ChatID
+			data["chat_name"] = meta.ChatName
+			data["chat_type"] = meta.ChatType
 		}
 
 		mgmtJSON(w, http.StatusOK, data)
@@ -2097,7 +2138,7 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 			mgmtJSON(w, http.StatusOK, map[string]any{"providers": []any{}, "available": false, "error": err.Error()})
 			return
 		}
-		mgmtJSON(w, http.StatusOK, map[string]any{"providers": providers, "available": true})
+		mgmtJSON(w, http.StatusOK, map[string]any{"providers": nameCCSwitchImports(providers), "available": true})
 
 	case http.MethodPost:
 		if m.listCCSwitchProviders == nil || m.addGlobalProvider == nil {
@@ -2106,13 +2147,14 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 		}
 		var body struct {
 			Names    []string `json:"names"`
+			IDs      []string `json:"ids"`
 			Language string   `json:"language,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		if len(body.Names) == 0 {
+		if len(body.Names) == 0 && len(body.IDs) == 0 {
 			mgmtError(w, http.StatusBadRequest, "names is required")
 			return
 		}
@@ -2122,33 +2164,52 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 			mgmtError(w, http.StatusInternalServerError, "read cc-switch: "+err.Error())
 			return
 		}
+		all = nameCCSwitchImports(all)
 		byName := make(map[string]CCSwitchProviderInfo, len(all))
+		byID := make(map[string]CCSwitchProviderInfo, len(all))
 		ambiguous := make(map[string]bool)
 		for _, p := range all {
 			if _, exists := byName[p.Name]; exists {
 				ambiguous[p.Name] = true
 			}
 			byName[p.Name] = p
+			if p.ID != "" {
+				byID[p.ID] = p
+			}
 		}
 
 		// Validate the entire selection before writing any providers. A name
 		// alone cannot identify which same-named source provider was selected.
-		for _, name := range body.Names {
-			if ambiguous[name] {
-				mgmtError(w, http.StatusBadRequest, NewI18n(NormalizeLanguageString(body.Language)).Tf(MsgCCSwitchAmbiguousProvider, name))
-				return
+		if len(body.IDs) == 0 {
+			for _, name := range body.Names {
+				if ambiguous[name] {
+					mgmtError(w, http.StatusBadRequest, NewI18n(NormalizeLanguageString(body.Language)).Tf(MsgCCSwitchAmbiguousProvider, name))
+					return
+				}
 			}
 		}
 
 		var imported, skipped []string
-		for _, name := range body.Names {
-			src, ok := byName[name]
+		selected := body.Names
+		useIDs := len(body.IDs) > 0
+		if useIDs {
+			selected = body.IDs
+		}
+		for _, selection := range selected {
+			src, ok := byName[selection]
+			if useIDs {
+				src, ok = byID[selection]
+			}
 			if !ok {
-				skipped = append(skipped, name)
+				skipped = append(skipped, selection)
 				continue
 			}
+			importName := src.Name
+			if useIDs {
+				importName = src.ImportName
+			}
 			gp := GlobalProviderInfo{
-				Name:    src.Name,
+				Name:    importName,
 				APIKey:  src.APIKey,
 				BaseURL: src.BaseURL,
 				Model:   src.Model,
@@ -2159,10 +2220,10 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 				gp.AgentTypes = []string{"codex"}
 			}
 			if err := m.addGlobalProvider(gp); err != nil {
-				skipped = append(skipped, name)
+				skipped = append(skipped, importName)
 				continue
 			}
-			imported = append(imported, name)
+			imported = append(imported, importName)
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
 			"imported": imported,

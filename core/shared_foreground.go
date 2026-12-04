@@ -79,7 +79,7 @@ func (f *sharedForeground) copySideText(event Event) {
 	f.view.mu.Unlock()
 }
 
-func (e *Engine) processSharedMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, key, workspace string, lockGen uint64) {
+func (e *Engine) processSharedMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, key, workspace, sessionOwnerKey string, lockGen uint64) {
 	defer session.Unlock(lockGen)
 	if workspace != "" && e.workspacePool != nil {
 		ws := e.workspacePool.GetOrCreate(workspace)
@@ -90,7 +90,11 @@ func (e *Engine) processSharedMessageWith(p Platform, msg *Message, session *Ses
 	if agent != e.agent {
 		override = agent
 	}
-	state := e.getOrCreateInteractiveStateWith(key, p, msg.ReplyCtx, session, sessions, override, msg.SessionKey)
+	state := e.getOrCreateInteractiveStateWith(key, p, msg.ReplyCtx, session, sessions, override, msg.SessionKey, sessionOwnerKey)
+	if state == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
+		return
+	}
 	state.mu.Lock()
 	as, _ := state.agentSession.(SharedAgentSession)
 	generation := state.shared.stopGeneration

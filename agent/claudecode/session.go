@@ -28,20 +28,23 @@ import (
 // In "auto" mode, permission requests are auto-approved internally
 // (avoiding --dangerously-skip-permissions which fails under root).
 type claudeSession struct {
-	cmd             *exec.Cmd
-	stdin           io.WriteCloser
-	stdinMu         sync.Mutex
-	events          chan core.Event
-	sessionID       atomic.Value // stores string
-	permissionMode  atomic.Value // stores string
-	autoApprove     atomic.Bool
-	acceptEditsOnly atomic.Bool
-	dontAsk         atomic.Bool
-	workDir         string
-	ctx             context.Context
-	cancel          context.CancelFunc
-	done            chan struct{}
-	alive           atomic.Bool
+	quotaReset       int64 // read-loop only; consumed by a terminal result
+	quotaCredits     bool
+	cmd              *exec.Cmd
+	stdin            io.WriteCloser
+	stdinMu          sync.Mutex
+	events           chan core.Event
+	sessionID        atomic.Value // stores string
+	permissionMode   atomic.Value // stores string
+	autoApprove      atomic.Bool
+	acceptEditsOnly  atomic.Bool
+	dontAsk          atomic.Bool
+	workDir          string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	done             chan struct{}
+	alive            atomic.Bool
+	toolResultMaxLen int
 
 	// activeModel stores the model id reported by the CLI's init event (e.g.
 	// "claude-opus-4-7[1m]"). It may be empty if the init event hasn't
@@ -293,8 +296,12 @@ func buildAppendSystemPrompt(agentPrompt, platformPrompt, userAppend string) str
 	return strings.Join(parts, "\n")
 }
 
-func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs []string, cmdArgsFlag string, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt string, allowedTools, disallowedTools []string, pluginDirs []string, extraEnv []string, platformPrompt string, disableVerbose bool, spawnOpts core.SpawnOptions, maxContextTokens int, ctxWindowTokens int, ccDataDir string, lang core.Language) (*claudeSession, error) {
+func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs []string, cmdArgsFlag string, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt string, allowedTools, disallowedTools []string, pluginDirs []string, extraEnv []string, platformPrompt string, spawnOpts core.SpawnOptions, maxContextTokens int, ctxWindowTokens int, ccDataDir string, lang core.Language, toolResultMaxLen ...int) (*claudeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
+	resultLimit := defaultToolResultMaxLen
+	if len(toolResultMaxLen) > 0 && toolResultMaxLen[0] > 0 {
+		resultLimit = toolResultMaxLen[0]
+	}
 
 	// Claude Code rejects bypassPermissions when running as root.
 	// Downgrade to "auto" which auto-approves internally in cc-connect.
@@ -320,9 +327,7 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 		"--output-format", "stream-json",
 		"--input-format", "stream-json",
 		"--permission-prompt-tool", "stdio",
-	}
-	if !disableVerbose {
-		innerArgs = append(innerArgs, "--verbose")
+		"--verbose",
 	}
 
 	if mode != "" && mode != "default" {
@@ -570,6 +575,7 @@ func newClaudeSession(ctx context.Context, workDir, cliBin string, cliExtraArgs 
 		promptFilePath:       cleanupPromptPath,
 		ctxWindowOverride:    ctxWindowTokens,
 		configuredEffort:     effort,
+		toolResultMaxLen:     resultLimit,
 	}
 	cs.setPermissionMode(mode)
 	cs.sessionID.Store(sessionID)
@@ -691,6 +697,23 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 	slog.Debug("claudeSession: event", "type", eventType)
 
 	switch eventType {
+	case "rate_limit_event":
+		// Field names follow the CLI's SDKRateLimitEvent (status, resetsAt,
+		// errorCode). A rejected snapshot alone does not mark the turn as
+		// quota-exhausted; it only annotates a confirmed terminal refusal.
+		info, _ := raw["rate_limit_info"].(map[string]any)
+		status, _ := info["status"].(string)
+		switch status {
+		case "allowed", "allowed_warning":
+			cs.quotaReset = 0
+			cs.quotaCredits = false
+		case "rejected":
+			if reset, ok := info["resetsAt"].(float64); ok && reset > 0 && reset < 1e12 {
+				cs.quotaReset = int64(reset)
+			}
+			code, _ := info["errorCode"].(string)
+			cs.quotaCredits = code == "credits_required"
+		}
 	case "system":
 		cs.handleSystem(raw)
 	case "assistant":
@@ -1167,6 +1190,10 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 			}
 		case "text":
 			if text, ok := item["text"].(string); ok && text != "" {
+				text = stripClaudeInternalOutput(text)
+				if text == "" {
+					continue
+				}
 				evt := core.Event{Type: core.EventText, Content: text}
 				select {
 				case cs.events <- evt:
@@ -1223,7 +1250,7 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 				result = strings.Join(parts, "\n")
 			}
 			if isError {
-				slog.Debug("claudeSession: tool error", "content", result)
+				slog.Debug("claudeSession: tool error", "content_bytes", len(result))
 			}
 			success := !isError
 			code := 0
@@ -1232,7 +1259,7 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 			}
 			evt := core.Event{
 				Type:         core.EventToolResult,
-				ToolResult:   truncateStr(strings.TrimSpace(result), 500),
+				ToolResult:   truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
 				ToolExitCode: &code,
 				ToolSuccess:  &success,
 			}
@@ -1245,10 +1272,43 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 	}
 }
 
+// stripClaudeInternalOutput removes CLI-internal instructions that sometimes
+// arrive inside assistant text and would otherwise be relayed to chat. An
+// unclosed reminder is discarded through the end of the block: forwarding a
+// partial internal instruction is worse than losing that malformed tail.
+func stripClaudeInternalOutput(text string) string {
+	const opening = "<system-reminder>"
+	const closing = "</system-reminder>"
+	var clean strings.Builder
+	for {
+		start := strings.Index(text, opening)
+		if start < 0 {
+			clean.WriteString(text)
+			break
+		}
+		clean.WriteString(text[:start])
+		text = text[start+len(opening):]
+		end := strings.Index(text, closing)
+		if end < 0 {
+			break
+		}
+		text = text[end+len(closing):]
+	}
+	lines := strings.Split(clean.String(), "\n")
+	kept := lines[:0]
+	for _, line := range lines {
+		if strings.TrimSpace(strings.TrimSuffix(line, ".")) == "Continue from where you left off" {
+			continue
+		}
+		kept = append(kept, line)
+	}
+	return strings.Join(kept, "\n")
+}
+
 func (cs *claudeSession) handleResult(raw map[string]any) {
 	var content string
 	if result, ok := raw["result"].(string); ok {
-		content = result
+		content = stripClaudeInternalOutput(result)
 	}
 	if sid, ok := raw["session_id"].(string); ok && sid != "" {
 		cs.sessionID.Store(sid)
@@ -1372,6 +1432,23 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		OutputTokens:             outputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     cacheReadTokens,
+	}
+	if !isCompaction {
+		// Claude Code sets the typed api_error kind "usage_limit_reached" on
+		// the turn's result when the account's usage limit refused the request
+		// (checked against CLI 2.1.308); api_error_status is the HTTP status.
+		// Result text and a bare HTTP 429 are deliberately not enough.
+		isError, _ := raw["is_error"].(bool)
+		code, _ := raw["api_error"].(string)
+		status, hasStatus := raw["api_error_status"].(float64)
+		if isError && code == "usage_limit_reached" && (!hasStatus || status == 429 || status == 402) {
+			evt.Type = core.EventError
+			evt.Content = ""
+			evt.Error = fmt.Errorf("quota exhausted")
+			evt.Metadata = map[string]any{"quota_exhausted": true, "quota_resets_at": cs.quotaReset, "quota_credits_required": cs.quotaCredits}
+		}
+		cs.quotaReset = 0
+		cs.quotaCredits = false
 	}
 	select {
 	case cs.events <- evt:
