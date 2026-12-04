@@ -98,3 +98,10 @@ func TestWorkspaceAgentOptions_RoundTripThroughParseConfigEnv(t *testing.T) {
 		t.Fatalf("round-trip env = %v, want %v", got, want)
 	}
 }
+
+func TestWorkspaceAgentOptions_PreservesAttachmentDir(t *testing.T) {
+	a := &Agent{mode: "yolo", attachmentDir: "/tmp/oc-attachments"}
+	if got := a.WorkspaceAgentOptions()["attachment_dir"]; got != "/tmp/oc-attachments" {
+		t.Fatalf("WorkspaceAgentOptions()[attachment_dir] = %v, want /tmp/oc-attachments", got)
+	}
+}

@@ -390,3 +390,46 @@ func TestAppendFileRefs_AbsoluteInputsPassthrough(t *testing.T) {
 		}
 	}
 }
+
+func TestResolveAttachmentAndImageDir(t *testing.T) {
+	workDir := t.TempDir()
+	customDir := t.TempDir()
+
+	if got, want := ResolveAttachmentDir(workDir, ""), filepath.Join(workDir, ".cc-connect", "attachments"); got != want {
+		t.Errorf("ResolveAttachmentDir(default) = %q, want %q", got, want)
+	}
+	if got, want := ResolveAttachmentDir(workDir, "  "+customDir+"  "), customDir; got != want {
+		t.Errorf("ResolveAttachmentDir(custom) = %q, want %q", got, want)
+	}
+	if got, want := ResolveImageDir(workDir, ""), filepath.Join(workDir, ".cc-connect", "images"); got != want {
+		t.Errorf("ResolveImageDir(default) = %q, want %q", got, want)
+	}
+	if got, want := ResolveImageDir(workDir, customDir), filepath.Join(customDir, "images"); got != want {
+		t.Errorf("ResolveImageDir(custom) = %q, want %q", got, want)
+	}
+}
+
+func TestSaveFilesToDiskIn_CustomRootOutsideWorkDir(t *testing.T) {
+	workDir := t.TempDir()
+	attachRoot := filepath.Join(t.TempDir(), "external-attachments")
+
+	paths := SaveFilesToDiskIn(attachRoot, "msg-99", []FileAttachment{
+		{FileName: "../../escape.txt", Data: []byte("safe")},
+		{FileName: "report.pdf", Data: []byte("pdf-bytes")},
+	})
+	if len(paths) != 2 {
+		t.Fatalf("SaveFilesToDiskIn returned %d paths, want 2", len(paths))
+	}
+	wantDir := filepath.Join(attachRoot, "msg-99") + string(filepath.Separator)
+	for _, p := range paths {
+		if !filepath.IsAbs(p) {
+			t.Errorf("expected absolute path, got %q", p)
+		}
+		if !strings.HasPrefix(p, wantDir) {
+			t.Errorf("path %q escaped attachRoot %q", p, wantDir)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(workDir, ".cc-connect")); !os.IsNotExist(err) {
+		t.Fatalf("workDir/.cc-connect must not be created when using external attachRoot, stat err=%v", err)
+	}
+}

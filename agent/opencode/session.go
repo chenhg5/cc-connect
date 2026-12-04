@@ -32,6 +32,7 @@ type opencodeSession struct {
 	cmd               string
 	extraArgs         []string // extra args from cmd, prepended before opencode args
 	workDir           string
+	attachmentDir     string
 	model             string
 	mode              string
 	agentName         string
@@ -84,7 +85,7 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	s.prepareHeadlessSession(chatID, isResume)
 
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
+		filePaths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(s.workDir, s.attachmentDir), messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
 	}
 	prompt, imagePaths, err := s.stageImages(prompt, images)
@@ -473,7 +474,7 @@ func (s *opencodeSession) stageImages(prompt string, images []core.ImageAttachme
 		return prompt, nil, nil
 	}
 
-	imgDir := filepath.Join(s.workDir, ".cc-connect", "images")
+	imgDir := core.ResolveImageDir(s.workDir, s.attachmentDir)
 	if err := os.MkdirAll(imgDir, 0o755); err != nil {
 		return "", nil, fmt.Errorf("opencodeSession: create image dir: %w", err)
 	}

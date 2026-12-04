@@ -1389,3 +1389,51 @@ func TestToolResultMaxLenOption(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachmentDir_ClaudeWritesOutsideWorkDirAndPropagates(t *testing.T) {
+	workDir := t.TempDir()
+	attachDir := filepath.Join(t.TempDir(), "claude-attachments")
+
+	a, err := New(map[string]any{
+		"work_dir":       workDir,
+		"attachment_dir": attachDir,
+		"run_as_user":    "ci-test-skip-cli-lookup",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := a.(*Agent).WorkspaceAgentOptions()["attachment_dir"]; got != attachDir {
+		t.Fatalf("WorkspaceAgentOptions()[attachment_dir] = %v, want %q", got, attachDir)
+	}
+
+	stdinFile, err := os.Create(filepath.Join(t.TempDir(), "stdin.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stdinFile.Close()
+
+	cs := &claudeSession{
+		workDir:       workDir,
+		attachmentDir: attachDir,
+		stdin:         stdinFile,
+	}
+	cs.alive.Store(true)
+	if err := cs.Send(
+		"see attached",
+		"msg-claude-1",
+		[]core.ImageAttachment{{MimeType: "image/png", Data: []byte("png-data")}},
+		[]core.FileAttachment{{FileName: "spec.txt", Data: []byte("spec-data")}},
+	); err != nil {
+		t.Fatalf("claudeSession.Send: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, ".cc-connect")); !os.IsNotExist(err) {
+		t.Fatalf("workDir/.cc-connect must not be created, err=%v", err)
+	}
+	if _, err := os.Stat(filepath.Join(attachDir, "msg-claude-1", "spec.txt")); err != nil {
+		t.Fatalf("expected file attachment under %q: %v", attachDir, err)
+	}
+	imgs, err := filepath.Glob(filepath.Join(attachDir, "img_*.png"))
+	if err != nil || len(imgs) != 1 {
+		t.Fatalf("expected 1 image under %q, got %v (err=%v)", attachDir, imgs, err)
+	}
+}

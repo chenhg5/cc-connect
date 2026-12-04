@@ -30,6 +30,7 @@ func init() {
 //   - "yolo":    auto mode (opencode run is auto by default in non-interactive mode)
 type Agent struct {
 	workDir              string
+	attachmentDir        string
 	model                string
 	mode                 string
 	cmd                  string   // CLI binary name, default "opencode"
@@ -66,6 +67,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if workDir == "" {
 		workDir = "."
 	}
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	model, _ := opts["model"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
@@ -85,6 +88,7 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	return &Agent{
 		workDir:              workDir,
+		attachmentDir:        attachmentDir,
 		model:                model,
 		mode:                 mode,
 		cmd:                  cmd,
@@ -215,6 +219,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.agentName != "" {
 		opts["agent"] = a.agentName
+	}
+	if a.attachmentDir != "" {
+		opts["attachment_dir"] = a.attachmentDir
 	}
 	if len(a.configEnv) > 0 {
 		env := make(map[string]string, len(a.configEnv))
@@ -500,6 +507,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
+	attachmentDir := a.attachmentDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
@@ -512,7 +520,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	a.mu.Unlock()
 
-	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	s.attachmentDir = attachmentDir
+	return s, nil
 }
 
 // withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the

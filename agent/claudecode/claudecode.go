@@ -37,6 +37,7 @@ func init() {
 //   - "bypassPermissions": auto-approve everything (alias: yolo)
 type Agent struct {
 	workDir             string
+	attachmentDir       string
 	cmd                 string   // CLI binary name (default: "claude")
 	cliExtraArgs        []string // extra args parsed from cmd (e.g. ["code", "-t", "foo"])
 	configEnv           []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
@@ -161,6 +162,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	systemPrompt, _ := opts["system_prompt"].(string)
 	appendSystemPrompt, _ := opts["append_system_prompt"].(string)
 	ccDataDir, _ := opts["cc_data_dir"].(string)
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	// Issue #1655: pass the operator's configured cc-connect language into the
 	// agent so per-spawn prompts can be localized. Empty string (legacy callers)
 	// falls back to English via AgentSystemPromptForLang.
@@ -328,6 +331,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		routerAPIKey:        routerAPIKey,
 		spawnOpts:           spawnOpts,
 		ccDataDir:           ccDataDir,
+		attachmentDir:       attachmentDir,
 
 		appendSystemPrompt: appendSystemPrompt,
 		lang:               lang,
@@ -577,6 +581,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	model := a.model
 	effort := a.reasoningEffort
 	workDir := a.workDir
+	attachmentDir := a.attachmentDir
 	mode := a.mode
 	pluginDirs := make([]string, len(a.pluginDirs))
 	copy(pluginDirs, a.pluginDirs)
@@ -605,7 +610,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	lang := a.lang
 	a.mu.Unlock()
 
-	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang, toolResultMaxLen)
+	cs, err := newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang, toolResultMaxLen)
+	if err != nil {
+		return nil, err
+	}
+	cs.attachmentDir = attachmentDir
+	return cs, nil
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
@@ -1005,6 +1015,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if len(a.pluginDirs) > 0 {
 		opts["plugin_dir"] = stringsToAny(a.pluginDirs)
+	}
+	if a.attachmentDir != "" {
+		opts["attachment_dir"] = a.attachmentDir
 	}
 	return opts
 }
