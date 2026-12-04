@@ -71,8 +71,10 @@ func (p *Platform) sendProcessPlain(ctx context.Context, rc replyContext, text s
 }
 
 // buildProcessCardJSON renders one batch: a schema 2.0 card whose header
-// carries "title i/N" as plain_text and whose body holds a single collapsed
-// panel with one markdown element per entry.
+// carries "title i" (sequential number only; the total is not meaningful to
+// the reader) as plain_text and whose body holds a single collapsed panel with
+// one markdown element per entry. The panel header shows the entry count so a
+// collapsed card still advertises that it can be expanded.
 func buildProcessCardJSON(entries []string, title string, index, total int) string {
 	elements := make([]map[string]any, 0, len(entries))
 	for _, entry := range entries {
@@ -87,10 +89,10 @@ func buildProcessCardJSON(entries []string, title string, index, total int) stri
 		"header": map[string]any{
 			"title": map[string]any{
 				"tag":     "plain_text",
-				"content": fmt.Sprintf("%s %d/%d", title, index, total),
+				"content": fmt.Sprintf("%s %d", title, index),
 			},
 		},
-		"body": map[string]any{"elements": []map[string]any{buildRichPanel("", elements)}},
+		"body": map[string]any{"elements": []map[string]any{buildRichPanel(fmt.Sprintf("%s (%d)", title, len(entries)), elements)}},
 	}
 	b, _ := json.Marshal(card)
 	return string(b)

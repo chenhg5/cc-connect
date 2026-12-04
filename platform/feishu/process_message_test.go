@@ -117,7 +117,7 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 		t.Fatalf("expected multiple cards, got %d", n)
 	}
 	for i, title := range titles {
-		want := testProcessTitle + " " + strconv.Itoa(i+1) + "/" + strconv.Itoa(n)
+		want := testProcessTitle + " " + strconv.Itoa(i+1)
 		if title != want {
 			t.Errorf("card %d title = %q, want %q", i+1, title, want)
 		}
@@ -131,6 +131,12 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 				Elements []struct {
 					Tag      string `json:"tag"`
 					Expanded bool   `json:"expanded"`
+					Header   struct {
+						Title struct {
+							Tag     string `json:"tag"`
+							Content string `json:"content"`
+						} `json:"title"`
+					} `json:"header"`
 					Elements []struct {
 						Tag     string `json:"tag"`
 						Content string `json:"content"`
@@ -150,6 +156,10 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 		panel := card.Body.Elements[0]
 		if panel.Tag != "collapsible_panel" || panel.Expanded {
 			t.Errorf("card %d panel tag=%q expanded=%v, want collapsible_panel expanded=false", i+1, panel.Tag, panel.Expanded)
+		}
+		wantPanelTitle := testProcessTitle + " (" + strconv.Itoa(len(panel.Elements)) + ")"
+		if panel.Header.Title.Content != wantPanelTitle {
+			t.Errorf("card %d panel header = %q, want %q (expand hint)", i+1, panel.Header.Title.Content, wantPanelTitle)
 		}
 		for _, el := range panel.Elements {
 			if el.Tag != "markdown" {
