@@ -1430,7 +1430,7 @@ func TestAttachmentDir_ClaudeWritesOutsideWorkDirAndPropagates(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer stdinFile.Close()
+	defer func() { _ = stdinFile.Close() }()
 
 	cs := &claudeSession{
 		workDir:       workDir,
