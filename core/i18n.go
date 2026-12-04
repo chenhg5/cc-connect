@@ -786,20 +786,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "✅ %s · 已完成 · 用时 %s",
 	},
 	MsgTaskCardWaiting: {
-		LangEnglish: "⏳ Parent agent waiting · %d child agent(s) running",
-		LangChinese: "⏳ 父Agent等待 · 子Agent%d个运行中",
+		LangEnglish: "⏳ Parent agent waiting · %d child agent(s) running · %s elapsed",
+		LangChinese: "⏳ 父Agent等待 · 子Agent%d个运行中 · 用时 %s",
 	},
 	MsgTaskCardParentRunning: {
-		LangEnglish: "⏳ Parent agent working · %d child agent(s) running",
-		LangChinese: "⏳ 父Agent运行中 · 子Agent%d个运行中",
+		LangEnglish: "⏳ Parent agent working · %d child agent(s) running · %s elapsed",
+		LangChinese: "⏳ 父Agent运行中 · 子Agent%d个运行中 · 用时 %s",
 	},
 	MsgTaskCardParentRunningSolo: {
-		LangEnglish: "⏳ Parent agent processing · all child agents done",
-		LangChinese: "⏳ 父Agent处理中 · 子Agent已全部完成",
+		LangEnglish: "⏳ Parent agent processing · all child agents done · %s elapsed",
+		LangChinese: "⏳ 父Agent处理中 · 子Agent已全部完成 · 用时 %s",
 	},
 	MsgTaskCardProcessingResults: {
-		LangEnglish: "⏳ Parent agent processing child agent results",
-		LangChinese: "⏳ 父Agent处理子Agent结果中",
+		LangEnglish: "⏳ Parent agent processing child agent results · %s elapsed",
+		LangChinese: "⏳ 父Agent处理子Agent结果中 · 用时 %s",
 	},
 	MsgTaskCardAllDone: {
 		LangEnglish: "✅ Parent + child agents done · total %s",

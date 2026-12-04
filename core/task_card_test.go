@@ -2087,16 +2087,17 @@ func TestTurnCard_ForegroundAgentDoesNotWait(t *testing.T) {
 	running := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
 	})
-	if !strings.Contains(running.Header.Title, "子Agent1个运行中") {
-		t.Fatalf("running title = %q, want 子Agent1个运行中", running.Header.Title)
+	if !strings.Contains(running.Header.Title, "子Agent1个运行中") ||
+		!strings.Contains(running.Header.Title, "用时 ") {
+		t.Fatalf("running title = %q, want 子Agent1个运行中 and elapsed", running.Header.Title)
 	}
 
 	tc.UpsertTask(EventTaskNotification, TaskInfo{TaskID: "f1", Status: "completed"})
 	done := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent已全部完成")
 	})
-	if done.Header.Title != "⏳ 父Agent处理中 · 子Agent已全部完成" {
-		t.Fatalf("completed title = %q, want 父Agent处理中 · 子Agent已全部完成", done.Header.Title)
+	if !strings.HasPrefix(done.Header.Title, "⏳ 父Agent处理中 · 子Agent已全部完成 · 用时 ") {
+		t.Fatalf("completed title = %q, want 父Agent处理中 · 子Agent已全部完成 · 用时 X", done.Header.Title)
 	}
 }
 
