@@ -1,131 +1,164 @@
-# 过程消息卡片流式化 + 停止按钮 设计
+# 过程消息卡片流式化 + 停止按钮 设计（对抗审查修正版）
 
 ## 需求来源
 
 用户在端到端验证中发现两个体验痛点：
-1. **长时间执行时飞书无任何消息，用户担心卡死**——过程消息现在是延迟写卡（轮次结束才一次性发），处理中用户看不到任何反馈。
-2. **跑偏时无法及时停止**——用户必须记得 `/stop` 命令，没有可点击的入口。
+1. **长时间执行飞书无消息，用户担心卡死**——过程消息现在延迟写卡（轮次结束才发），处理中无反馈。
+2. **跑偏时无法及时停止**——必须记得 `/stop` 命令，无可点击入口。
 
 目标：用户能看到**流式输出**（内容持续流入、数字跳动），并**随时点击停止**。
 
-## 根因分析（已实证）
+## 根因（已实证）
 
-- 过程消息功能开启时，`flushBoundary`（`core/engine.go:6235`）的 `collector.Captures()` 分支把中间文本全部收进 collector，跳过 `streamPreview`——这正是"长时间无消息"的直接原因。之前 grill 修正为避免刷屏关掉了流式预览，却没有补新的流式反馈。
-- 但飞书官方能力都现成：
-  - **流式输出**：cardkit-v1 卡片实体 + `StreamRichCardText`（打字机）。思考卡片已用（`engine.go:6630`）。
-  - **停止按钮**：`card.action.trigger` 按钮回调 → 现有 `cmd:/stop` → `executeCardAction "/stop"`（`engine.go:12058`）。
+- 过程消息开启时，`flushBoundary`（`core/engine.go:6235`）的 `collector.Captures()` 分支把中间文本收进 collector，跳过 `streamPreview`——这是"处理中无消息"的直接原因。
+- 飞书能力现成：cardkit-v1 流式（`engine.go:6630` 的 `StreamRichCardText`）、按钮回调（`card.action.trigger` → `cmd:/stop`，`engine.go:12058`）。
 
-## 设计决策（经 codebase-design 审查）
+## 设计决策（经 codebase-design + 对抗审查）
 
 ### 决策 1：切独立 seam，不复用 streamPreview
 
-`codebase-design` 原则四指出 "one adapter means a hypothetical seam"。但此处 seam 两侧存在**真实变异**：过程卡片要流式化，思考卡片必须保持不变。这是 locality 优先的有意识选择——接受单 adapter（飞书），换取"思考卡片零改动"的隔离性。
+seam 两侧存在真实变异（过程卡片要流式化、思考卡片必须不变），locality 优先，接受单 adapter（飞书）。过程卡片走自己的链路，`streamPreview` / `flushBoundary` 关闭路径 / `BuildRichCard` 一行不碰。底层 `createCardEntity`/`StreamRichCardText` 是 platform 层只读工具，两条路径共用但不改。
 
-- 过程卡片走**自己的完整链路**，engine 的 `streamPreview`、`flushBoundary` 关闭路径、`BuildRichCard` 一行不碰。
-- 底层 `createCardEntity` / `StreamRichCardText` 是 platform 层只读工具函数，两条路径都可调用，但不改其实现。
-- 唯一新增接口：`ProcessCardStreamer`（`core/interfaces.go`），仅飞书实现。
+### 决策 2：停止按钮只放过程卡片（用户确认）
 
-### 决策 2：停止按钮只放过程卡片
+### 决策 3：超长封卡（用户确认）
 
-用户明确要求不影响思考卡片。停止按钮仅渲染在过程卡片上。
+接近 28KB 时封旧卡、开新卡，编号由 adapter 内部维护。
 
-### 决策 3：超长封卡策略
+### 决策 4：懒启动 + 静默定格（对抗审查 P0-2 修正）
 
-接近 28KB 预算时封住旧卡（停止更新、按钮置灰）、新建第 2 张卡（header 序号递增）。沿用现有 `splitByByteBudget` 的字节预算语义，从"预拆"改为"运行时封卡"。
+**原方案（已否决）**：轮次开始即 Start 卡片，静默用 Abort 删除。
+**否决理由**：原设计 `2026-12-04-process-messages-design.md:53` 明确记载删卡会显示"撤回了一条消息"，这正是延迟写卡的立论基础。且 `TestProcessMessage_ChannelClosedFinishesOrAbortsCollector` 证明静默轮次也可能带中间文本——"推迟到第一个中间段才 Start"仍会为静默轮次建卡。
+
+**修正**：
+- Start 懒触发：第一个中间文本出现时才 Start（纯 NO_REPLY 无中间段 → 不建卡，完全静默）。
+- 已 Start 的卡片若最终判静默：**不删除，定格为灰色「已结束（无答复）」**——避免"撤回"提示。代价：静默轮次可见一张灰卡，这是可接受的权衡（用户发了消息，看到代理确实处理过）。
+
+### 决策 5：defer 兜底终结（对抗审查 P0-1 修正）
+
+engine 事件循环有 4 处提前 return（stopCh `engine.go:6100`、发送失败 `:6124`、idle 超时 `:6137`、turn 超时 `:6152`）只调 `sp.discard()`。流式卡片必须用 `defer streamer.Finish(ctx, reason)` 覆盖全部 return 路径，`reason` 由各路径设置：
+- stopCh（含点停止）→ `Stopped`（橙）
+- 发送失败/idle/超时 → `Failed`（红）
+- 正常完成 → `Completed`（绿）
+- 静默 → `Silent`（灰）
+
+### 决策 6：停止按钮携带 turn 标识（对抗审查 P0-3 修正）
+
+`sessionKeyFromCardAction`（`feishu.go:4820`）只有 session key，无 turn ID。修正：按钮 `value` 携带 `session_key` + `turn_id`（引擎生成的单调递增 ID）。回调按 turn_id 定位 streamer，命中后立即置灰防重复点击；若 turn 已结束，回 toast「该任务已结束」而非误停别的会话。
 
 ## 架构
 
 ```
 engine 过程消息路径（独立，不碰 streamPreview）
   └─ ProcessCardStreamer 接口（新 seam，仅飞书 adapter）
-       └─ feishu adapter
-            ├─ createCardEntity        cardkit-v1 卡片实体
-            ├─ Append                  StreamRichCardText（打字机）
-            ├─ StopButton              card.action.trigger → cmd:/stop（复用现有命令）
-            └─ Finish/Abort            定格绿/橙 或 DeleteMessage（静默）
+       └─ feishu adapter（内部自持：字节预算 / 封卡 / 编号 / 多卡状态）
+            ├─ Start        cardkit-v1 卡片实体 + 停止按钮(value 带 turn_id)
+            ├─ Append       流式追加；内部封卡/开卡/编号，调用方不可见
+            └─ Finish       按 reason 定格全部卡片(绿/橙/红/灰)或禁用按钮
 ```
 
 ### 接口 `ProcessCardStreamer`（core/interfaces.go）
 
 ```go
-// ProcessCardStreamer drives a live streaming card for one turn's
-// intermediate messages. It is deliberately separate from streamPreview
-// so the thinking-card path is untouched. Implementations own the card's
-// lifecycle from creation to finalization.
+type FinishReason int
+const (
+    FinishCompleted FinishReason = iota // 绿
+    FinishStopped                       // 橙
+    FinishFailed                        // 红
+    FinishSilent                        // 灰（静默定格，不删卡）
+)
+
+// ProcessCardStreamer drives one turn's live card(s). Deliberately separate
+// from streamPreview so the thinking-card path is untouched. The adapter owns
+// byte budgeting, card sealing and sequential numbering — callers see only
+// start / append / finish.
 type ProcessCardStreamer interface {
-    // Start creates the card entity with a "working" header and a stop
-    // button (action=cmd:/stop). Must be called once per turn.
-    Start(ctx context.Context, replyCtx any, title, panelTitle string) error
-    // Append streams one new segment into the card (typewriter). Returns
-    // false when the card hit its byte budget and was sealed; the caller
-    // must Start a new card and continue appending there.
-    Append(ctx context.Context, segment string) (sealed bool, err error)
-    // Finish finalizes the card as "completed" (green) and disables the
-    // stop button.
-    Finish(ctx context.Context) error
-    // Abort removes the card with no trace (NO_REPLY silent turn).
-    Abort(ctx context.Context) error
+    // Start creates the first card with a working header and a stop button
+    // whose value carries session_key + turn_id. Called lazily on the first
+    // intermediate segment, not at turn start.
+    Start(ctx context.Context, replyCtx any, turnID, title, panelTitle string) error
+    // Append streams one segment. Sealing/renumbering is internal. Returns an
+    // error only on real failure; callers never manage multiple cards.
+    Append(ctx context.Context, segment string) error
+    // Finish finalizes ALL cards with the given reason. Called exactly once
+    // via defer, covering every early-return path.
+    Finish(ctx context.Context, reason FinishReason) error
 }
 ```
 
-**接口即测试面**：调用方与测试跨同一个 seam。stub 实现记录调用序列即可断言行为，不需要测试卡片 JSON 内部。
+**接口即测试面**：stub 记录 `Start/Append/Finish` 调用序列即可断言行为，不测卡片 JSON 内部。深度：调用方学 3 个方法 + 1 个 reason 枚举，即可驱动全部卡片行为（含封卡/编号/多卡），符合 codebase-design 的"深度是接口属性"。
 
 ### 生命周期
 
 | 阶段 | 动作 | 用户所见 |
 |---|---|---|
-| 轮次开始（开关开） | `Start` | 蓝色「进行中」卡片 + 停止按钮 |
-| 收到中间文本 | `Append`（打字机） | 内容持续流入，计数 `(1)→(2)` 跳动 |
-| 超 28KB | `Append` 返回 `sealed` | 旧卡定格、开新卡（序号 2） |
-| 点停止 | `cmd:/stop` → 杀进程 → `Finish`(stopped) | 橙色「已停止」，按钮置灰 |
-| 轮次完成 | `Finish` | 绿色「已完成」，按钮置灰 |
-| NO_REPLY | `Abort`（DeleteMessage） | 卡片无痕消失 |
+| 轮次开始 | 不建卡；`StartTyping` 表情反馈（已有） | 消息上挂 OnIt 表情 |
+| 第一个中间文本 | `Start`（懒触发） | 蓝色「进行中」卡 + 停止按钮 |
+| 后续中间文本 | `Append`（打字机，内部封卡/编号） | 内容流入，计数跳动 |
+| 点停止 | 回调定位 turn → 置灰按钮 → 异步 `cmd:/stop` → stopCh → `Finish(Stopped)` | 橙色「已停止」 |
+| 完成 | `defer Finish(Completed)` | 绿色「已完成」，按钮置灰 |
+| 静默（无中间段） | 不 Start | 完全静默，和现在一致 |
+| 静默（有中间段） | `Finish(Silent)` | 灰色「已结束（无答复）」 |
+| 异常/idle/超时 | `Finish(Failed)` | 红色「已失败」 |
 
-### 停止按钮回调
+### 停止回调与竞态（对抗审查 P1-4 修正）
 
-复用现有 `onCardAction`（`feishu.go:1052`）的 `cmd:/stop` 前缀路由。按钮 `action` 值为 `cmd:/stop`，点击后走 `executeCardAction "/stop"` 杀 agent 进程（保留 AgentSessionID 以便 `--resume`）。回调须在 3 秒内响应：先回 toast「正在停止」，杀进程异步进行。
+- `cmd:` 分支异步 dispatch（`feishu.go:1536`），先回 toast「正在停止」，不阻塞 3 秒回调。
+- 命中 streamer 后立即置灰按钮（防止重复点击），杀进程异步进行。
+- 竞态：用 `sync.Mutex` 保护"停止标志"，`Append` 检查标志后不再写入；`Finish(Stopped)` 用 `updateCardEntity`（`feishu.go:6247`）整卡替换 header 色 + disabled 按钮。
+- 引擎侧：stopCh 路径设 `reason=Stopped`，`defer` 据此定格橙色。
 
-### 隔离保证（硬约束）
+### 降级（对抗审查 P1-6 修正）
 
-1. 思考卡片的 `streamPreview` / `BuildRichCard` / `flushBoundary` 关闭路径——**零改动**。
-2. 过程消息开关关闭时——行为零变化，所有原测试全绿。
-3. 不改 `core/interfaces.go` 以外的既有接口；`ProcessCardStreamer` 是新增 interface，不是改 `ProcessMessageWriter`。
+流式 `Append/Finish` 报错时**不**回退到 `WriteProcessMessages` 整批发货（会重复且残留半卡），改为就地 `updateCardEntity` 补全内容并定格。接口层面明确：`ProcessCardStreamer` 与 `ProcessMessageWriter` **二选一**——平台实现了 Streamer 且开关开时走流式，否则走原 writer。
 
-## 测试矩阵（TDD）
+### 能力探测（对抗审查 P2-8 修正）
 
-先 Red 后 Green，每个测试对应一个行为：
+engine 用 type assertion 检查平台是否实现 `ProcessCardStarter`（Streamer 的建卡入口）；非飞书平台即使开关开了也不进流式分支，走原 writer。
+
+## 隔离保证（硬约束）
+
+1. 思考卡片 `streamPreview`/`BuildRichCard`/`flushBoundary` 关闭路径——零改动。
+2. 开关关闭——行为零变化，原测试全绿。
+3. `ProcessCardStreamer` 是新增接口，不改 `ProcessMessageWriter` 语义。
+
+## 测试矩阵（TDD，先 Red 后 Green）
 
 | 类别 | 测试 | 断言 |
 |---|---|---|
-| 正向 | Start→Append→Finish | 调用序列正确，卡片定格绿 |
-| 反向 | 开关关闭 | 不创建 streamer，走原延迟写卡 |
-| 静默 | NO_REPLY → Abort | 调 Abort 而非 Finish，卡片删除 |
-| 停止 | 按钮回调 cmd:/stop | 触发 stop，卡片定格橙 |
-| 边界 | Append 超预算返回 sealed | 调用方 Start 新卡继续 |
-| 隔离 | 思考卡片回归 | `TestCUJ` 全绿，sp 路径不受影响 |
-| 异常 | Append/Finish 报错 | 降级到原延迟写卡，不丢内容 |
+| 正向 | Start→Append→Finish(Completed) | 调用序列正确，绿 |
+| 反向 | 开关关闭 / 无 Streamer 能力 | 不 Start，走原 writer |
+| 懒启动 | 无中间段的 NO_REPLY | 不 Start，完全静默 |
+| 静默 | 有中间段 + NO_REPLY | Finish(Silent)，不删卡 |
+| 停止 | 按钮回调 cmd:/stop | 按 turn_id 命中、置灰、Finish(Stopped) |
+| 停止竞态 | 停止后 Append 并发 | 停止标志生效，不再写入 |
+| 生命周期 | 4 处提前 return | 每处 defer Finish 的 reason 正确 |
+| 边界 | 超 28KB 封卡 | adapter 内部开新卡、编号正确（调用方无感） |
+| 降级 | Append/Finish 报错 | 就地补全，不调 WriteProcessMessages |
+| 隔离 | 思考卡片 CUJ 回归 | `TestCUJ` 全绿，sp 路径不受影响 |
 
-**CUJ**（用户视角，≥3 动作）：发消息 → 看到流式卡片追加 → 点停止 → 卡片定格橙色 → 最终无答复刷屏。
+**CUJ**：发消息 → 看到流式卡追加 → 点停止 → 橙卡定格 → 无最终答复刷屏。
 
 ## 改动清单
 
-- `core/interfaces.go`：新增 `ProcessCardStreamer`
-- `core/process_message.go`：collector 持有 streamer，生命周期驱动（Start/Append/Finish/Abort）
-- `core/engine.go`：仅过程消息路径接线（不动 sp 代码）
-- `platform/feishu/process_message.go`：adapter 实现 + 停止按钮渲染
-- `platform/feishu/feishu.go`：只读复用 cardkit-v1 工具，可能加 `StartProcessCard`
+- `core/interfaces.go`：新增 `ProcessCardStreamer` + `FinishReason`
+- `core/process_message.go`：collector 持有 streamer，懒启动 + defer 终结
+- `core/engine.go`：仅过程消息路径接线（4 处 return 设 reason），不动 sp
+- `platform/feishu/process_message.go`：adapter + 停止按钮（value 带 turn_id）
+- `platform/feishu/feishu.go`：复用 cardkit-v1 工具 + `cmd:/stop` 定位 turn
 - 测试：`core/process_message_test.go`、`core/engine_process_message_test.go`、`platform/feishu/process_message_test.go`、`core/cuj_test.go`
 
 ## 风险与边界
 
-- **停止按钮 3 秒响应**：先回 toast，杀进程异步，避免超时。
-- **`cmd:/stop` 授权校验**：已有 `allow_from` 过滤（`feishu.go:1085`），按钮点击同样受限——符合预期。
-- **单 adapter seam**：这是有意识的设计取舍（locality 优先）。第二个平台若要流式过程卡片，需另行实现 adapter。
-- **卡片字节预算**：封卡后旧卡不可再追加，新卡独立计数；静默删除要删所有卡片。
-- **机制性改动风险**：这是对稳定方案的改动，必须完整 TDD + 全量 `go test ./...` + `go test ./core/ -run TestCUJ`。
+- **静默可见灰卡**：这是"不删卡"的代价，已论证可接受（见决策 4）。
+- **停止按钮 3 秒响应**：先回 toast，杀进程异步。
+- **单 adapter seam**：有意识的 locality 取舍（见决策 1）。
+- **竞态**：停止标志 + 互斥锁保护，需 race detector 验证（`go test -race ./core/`）。
+- **机制性改动**：必须完整 TDD + 全量 + CUJ + race 才允许部署。
 
 ## 不做的
 
-- 不改思考卡片任何行为（流式、样式、按钮都不加）。
+- 不改思考卡片任何行为。
 - 不改全局 stream preview 配置。
-- 不动已部署的 `5c30ef34` 功能，直到本方案实现并通过全部测试、用户确认部署。
+- 不删任何已发出的卡片（避免"撤回"提示）。
+- 未通过全部测试与用户确认前，不动已部署的 `5c30ef34`。
