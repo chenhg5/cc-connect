@@ -1722,11 +1722,15 @@ func backtickRun(s string) int {
 }
 
 var (
-	thinkBlockRe     = regexp.MustCompile(`(?is)<think[^>]*>.*?</think[^>]*>`)
-	thinkTagRe       = regexp.MustCompile(`(?is)</?think[^>]*>`)
-	histBlockRe      = regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`)
-	histTagRe        = regexp.MustCompile(`(?is)</?conversation-history-summary[^>]*>`)
-	internalMarkerRe = regexp.MustCompile(`<?---[^>\n]*--->?`)
+	thinkBlockRe = regexp.MustCompile(`(?is)<think[^>]*>.*?</think[^>]*>`)
+	thinkTagRe   = regexp.MustCompile(`(?is)</?think[^>]*>`)
+	histBlockRe  = regexp.MustCompile(`(?is)<conversation-history-summary[^>]*>.*?</conversation-history-summary[^>]*>`)
+	histTagRe    = regexp.MustCompile(`(?is)</?conversation-history-summary[^>]*>`)
+	// The marker body must start with a non-dash, non-pipe character: a run of
+	// six or more dashes ("------", the |------|------| separator) must not be
+	// read as "---<body>---", and crossing "|" is forbidden so table rows never
+	// match. Otherwise table separators get rewritten into "||" and break.
+	internalMarkerRe = regexp.MustCompile(`<?---[^-|\n>][^>|\n]{0,200}--->?`)
 )
 
 // stripProcessTokens removes script-produced token lines, internal markers and

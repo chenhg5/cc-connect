@@ -205,6 +205,11 @@ func TestStripInternalTags(t *testing.T) {
 			want: "**结论**: <font color='red'>**当前仍异常**</font>\n" +
 				"内部可复用知识",
 		},
+		{
+			name: "markdown table separator survives",
+			in:   "| 项目 | 内容 |\n|------|------|\n| **告警指标** | preSell_pay_monitor |",
+			want: "| 项目 | 内容 |\n|------|------|\n| **告警指标** | preSell_pay_monitor |",
+		},
 	}
 	for _, c := range cases {
 		t.Run(c.name, func(t *testing.T) {

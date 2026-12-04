@@ -2765,7 +2765,10 @@ var internalTagBlacklist = []*regexp.Regexp{
 
 // wrapperMarkerRe matches internal marker/wrapper text with optional leading
 // "<" and trailing ">" so a dropped bracket does not leak the marker line.
-var wrapperMarkerRe = regexp.MustCompile(`<?---[^>\n]*--->?`)
+// The marker body must start with a non-dash, non-pipe character and never
+// cross "|", so a Markdown table separator (|------|------|) is not mistaken
+// for a marker; otherwise it gets rewritten into "||" and breaks the table.
+var wrapperMarkerRe = regexp.MustCompile(`<?---[^-|\n>][^>|\n]{0,200}--->?`)
 
 // stripInternalTags 按黑名单移除 AI 内部标签，返回清洗后的文本。
 func stripInternalTags(s string) string {

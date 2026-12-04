@@ -1230,6 +1230,13 @@ func TestStripProcessTokensRemovesTokensMarkersAndThinking(t *testing.T) {
 	if missingBracket != "前文后文" {
 		t.Fatalf("stripProcessTokens(missing bracket) = %q, want the prose kept", missingBracket)
 	}
+
+	// Markdown tables must survive: the |---|---| separator is not a marker, and
+	// stripping it turned the table into raw pipe text on the card.
+	table := "| 项目 | 内容 |\n|------|------|\n| **告警指标** | preSell_pay_monitor |"
+	if got := stripProcessTokens(table); got != table {
+		t.Fatalf("stripProcessTokens(table) = %q, want the table kept intact", got)
+	}
 }
 
 func TestTurnCardDiscardDeletesPostedCard(t *testing.T) {
