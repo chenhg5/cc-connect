@@ -1330,7 +1330,7 @@ func (tc *turnCard) subagentMarkdownLocked() string {
 		return ""
 	}
 	var sb strings.Builder
-	sb.WriteString(tc.e.i18n.Tf(MsgTaskCardSubagents, len(rows)))
+	sb.WriteString("**" + tc.e.i18n.Tf(MsgTaskCardSubagents, len(rows)) + "**")
 	shown := 0
 	for _, r := range rows {
 		if shown >= 12 {
@@ -2155,7 +2155,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 		if tc.processingResults {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardProcessingResults, formatCardElapsed(elapsed))
 		} else {
-			header.Title = tc.e.i18n.Tf(MsgTaskCardWaiting, tc.runningSubagentsLocked(), formatCardElapsed(elapsed))
+			header.Title = tc.e.i18n.Tf(MsgTaskCardWaiting, formatCardElapsed(elapsed))
 		}
 		header.Color = "orange"
 	case taskCardStopped:
@@ -2172,7 +2172,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 			// foreground agents too; they block the parent turn (so they never
 			// drive the waiting state) but are still visibly running.
 			if n := tc.runningSubagentsForTitleLocked(); n > 0 {
-				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunning, n, formatCardElapsed(elapsed))
+				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunning, formatCardElapsed(elapsed))
 			} else {
 				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunningSolo, formatCardElapsed(elapsed))
 			}

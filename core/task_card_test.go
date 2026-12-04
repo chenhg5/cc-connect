@@ -2032,12 +2032,15 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	card := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
 	})
-	if !strings.Contains(card.Header.Title, "子Agent1个运行中") {
-		t.Fatalf("waiting title = %q, want 子Agent1个运行中", card.Header.Title)
+	if !strings.Contains(card.Header.Title, "用时 ") {
+		t.Fatalf("waiting title = %q, want elapsed time", card.Header.Title)
 	}
 	body := allCardText(card)
 	if !strings.Contains(body, "CR order-remix TOB-15063") {
 		t.Fatalf("card body missing subagent list: %q", body)
+	}
+	if !strings.Contains(body, "**🧩 子Agent（1）**") {
+		t.Fatalf("card body missing the bold subagent header: %q", body)
 	}
 	if !strings.Contains(body, "model-x") {
 		t.Fatalf("card footer missing footer items: %q", body)
@@ -2047,10 +2050,10 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	// this is not "all done" yet.
 	tc.SyncTasks(nil)
 	processing := waitCardWhere(t, p, func(c *Card) bool {
-		return c.Header != nil && strings.Contains(c.Header.Title, "处理子Agent结果中")
+		return c.Header != nil && strings.Contains(c.Header.Title, "处理结果中")
 	})
-	if !strings.Contains(processing.Header.Title, "父Agent处理子Agent结果中") {
-		t.Fatalf("processing title = %q, want 父Agent处理子Agent结果中", processing.Header.Title)
+	if !strings.Contains(processing.Header.Title, "父Agent处理结果中") {
+		t.Fatalf("processing title = %q, want 父Agent处理结果中", processing.Header.Title)
 	}
 
 	// The follow-up turn ends -> the whole task is done.
@@ -2087,17 +2090,20 @@ func TestTurnCard_ForegroundAgentDoesNotWait(t *testing.T) {
 	running := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
 	})
-	if !strings.Contains(running.Header.Title, "子Agent1个运行中") ||
+	if !strings.Contains(running.Header.Title, "父Agent运行中") ||
 		!strings.Contains(running.Header.Title, "用时 ") {
-		t.Fatalf("running title = %q, want 子Agent1个运行中 and elapsed", running.Header.Title)
+		t.Fatalf("running title = %q, want 父Agent运行中 and elapsed", running.Header.Title)
+	}
+	if strings.Contains(running.Header.Title, "子Agent1个运行中") {
+		t.Fatalf("running title = %q, want the compact title without the child count", running.Header.Title)
 	}
 
 	tc.UpsertTask(EventTaskNotification, TaskInfo{TaskID: "f1", Status: "completed"})
 	done := waitCardWhere(t, p, func(c *Card) bool {
-		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent已全部完成")
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent处理中")
 	})
-	if !strings.HasPrefix(done.Header.Title, "⏳ 父Agent处理中 · 子Agent已全部完成 · 用时 ") {
-		t.Fatalf("completed title = %q, want 父Agent处理中 · 子Agent已全部完成 · 用时 X", done.Header.Title)
+	if !strings.HasPrefix(done.Header.Title, "⏳ 父Agent处理中 · 用时 ") {
+		t.Fatalf("completed title = %q, want 父Agent处理中 · 用时 X", done.Header.Title)
 	}
 }
 
@@ -2202,7 +2208,7 @@ func TestTurnCard_NewSubagentDuringProcessingResumesWaiting(t *testing.T) {
 	}
 	tc.SyncTasks(nil)
 	waitCardWhere(t, p, func(c *Card) bool {
-		return c.Header != nil && strings.Contains(c.Header.Title, "处理子Agent结果中")
+		return c.Header != nil && strings.Contains(c.Header.Title, "处理结果中")
 	})
 
 	sub2 := TaskInfo{TaskID: "t2", Description: "second", TaskType: "local_agent"}
@@ -2211,8 +2217,8 @@ func TestTurnCard_NewSubagentDuringProcessingResumesWaiting(t *testing.T) {
 	back := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
 	})
-	if !strings.Contains(back.Header.Title, "子Agent1个运行中") {
-		t.Fatalf("title = %q, want back to waiting with 1 running subagent", back.Header.Title)
+	if !strings.Contains(back.Header.Title, "父Agent等待") || !strings.Contains(back.Header.Title, "用时 ") {
+		t.Fatalf("title = %q, want back to waiting with elapsed time", back.Header.Title)
 	}
 
 	tc.SyncTasks(nil)
@@ -2244,8 +2250,8 @@ func TestTurnCard_ParentChildRunningTitle(t *testing.T) {
 	card := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
 	})
-	if !strings.Contains(card.Header.Title, "子Agent1个运行中") {
-		t.Fatalf("title = %q, want 子Agent1个运行中", card.Header.Title)
+	if !strings.Contains(card.Header.Title, "用时 ") {
+		t.Fatalf("title = %q, want elapsed time", card.Header.Title)
 	}
 
 	// The child finished but the parent is still working.
@@ -2253,7 +2259,7 @@ func TestTurnCard_ParentChildRunningTitle(t *testing.T) {
 		TaskID: "t1", TaskType: "local_agent", Status: "completed",
 	})
 	solo := waitCardWhere(t, p, func(c *Card) bool {
-		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent已全部完成")
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent处理中")
 	})
 	if !strings.Contains(solo.Header.Title, "父Agent处理中") {
 		t.Fatalf("title = %q, want the parent processing wording", solo.Header.Title)
