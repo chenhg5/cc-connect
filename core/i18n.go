@@ -206,6 +206,7 @@ const (
 	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled          MsgKey = "session_cancelled"
 	MsgThreadWriterConflict      MsgKey = "thread_writer_conflict"
+	MsgAgentTurnReleaseReset     MsgKey = "agent_turn_release_reset"
 	MsgNoExecution               MsgKey = "no_execution"
 	MsgPreviousProcessing        MsgKey = "previous_processing"
 	MsgQueueFull                 MsgKey = "queue_full"
@@ -526,13 +527,14 @@ const (
 	MsgAliasNotFound   MsgKey = "alias_not_found"
 	MsgAliasUsage      MsgKey = "alias_usage"
 
-	MsgNewSessionCreated       MsgKey = "new_session_created"
-	MsgNewSessionCreatedName   MsgKey = "new_session_created_name"
-	MsgPreviousTaskStopped     MsgKey = "previous_task_stopped"
-	MsgPreviousTaskUnconfirmed MsgKey = "previous_task_unconfirmed"
-	MsgQueuedMessagesDropped   MsgKey = "queued_messages_dropped"
-	MsgSessionAutoResetIdle    MsgKey = "session_auto_reset_idle"
-	MsgSessionClosingGraceful  MsgKey = "session_closing_graceful"
+	MsgNewSessionCreated              MsgKey = "new_session_created"
+	MsgNewSessionCreatedName          MsgKey = "new_session_created_name"
+	MsgPreviousTaskStopped            MsgKey = "previous_task_stopped"
+	MsgPreviousTaskUnconfirmed        MsgKey = "previous_task_unconfirmed"
+	MsgQueuedMessagesDropped          MsgKey = "queued_messages_dropped"
+	MsgMessageDiscardedBySessionReset MsgKey = "message_discarded_by_session_reset"
+	MsgSessionAutoResetIdle           MsgKey = "session_auto_reset_idle"
+	MsgSessionClosingGraceful         MsgKey = "session_closing_graceful"
 
 	MsgDeleteUsage              MsgKey = "delete_usage"
 	MsgDeleteSuccess            MsgKey = "delete_success"
@@ -925,6 +927,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "此對話正在另一個用戶端開啟。請先在那裡關閉後重試，或建立新對話。",
 		LangJapanese:           "この会話は別のクライアントで開いています。そちらで閉じて再試行するか、新しいセッションを作成してください。",
 		LangSpanish:            "Esta conversación está abierta en otro cliente. Ciérrala allí y vuelve a intentarlo, o inicia una sesión nueva.",
+	},
+	MsgAgentTurnReleaseReset: {
+		LangEnglish:            "The previous agent process did not exit, so this session was reset. Please send your message again.",
+		LangChinese:            "上一轮 Agent 进程未退出，已重置会话。请重新发送这条消息。",
+		LangTraditionalChinese: "上一輪 Agent 程序未退出，已重設對話。請重新傳送這則訊息。",
+		LangJapanese:           "前の Agent プロセスが終了しなかったため、セッションをリセットしました。メッセージをもう一度送信してください。",
+		LangSpanish:            "El proceso anterior del agente no terminó, así que se reinició la sesión. Vuelve a enviar el mensaje.",
 	},
 	MsgFailedToStartAgentSession: {
 		LangEnglish:            "❌ Error: failed to start agent session",
@@ -3330,6 +3339,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "重設對話時捨棄了 %d 則佇列訊息。",
 		LangJapanese:           "セッションのリセット時にキュー内のメッセージ %d 件を破棄しました。",
 		LangSpanish:            "Se descartaron %d mensajes en cola al reiniciar la sesión.",
+	},
+	MsgMessageDiscardedBySessionReset: {
+		LangEnglish:            "This message was discarded because the session was reset. Please send it again in the new session.",
+		LangChinese:            "会话已重置，这条消息未执行。请在新会话中重新发送。",
+		LangTraditionalChinese: "對話已重設，這則訊息未執行。請在新對話中重新傳送。",
+		LangJapanese:           "セッションがリセットされたため、このメッセージは実行されませんでした。新しいセッションでもう一度送信してください。",
+		LangSpanish:            "Este mensaje se descartó porque se reinició la sesión. Envíalo de nuevo en la sesión nueva.",
 	},
 	MsgSessionAutoResetIdle: {
 		LangEnglish:            "⏰ Session auto-reset after %d minute(s) of inactivity.",

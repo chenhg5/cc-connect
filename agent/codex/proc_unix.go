@@ -30,3 +30,15 @@ func forceKillCmd(cmd *exec.Cmd) error {
 	}
 	return nil
 }
+
+// The normal Unix timeout kills only the direct Codex process. A detached
+// background child may legitimately keep running after its turn completes.
+func killStuckCompletedCmd(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+		return err
+	}
+	return nil
+}

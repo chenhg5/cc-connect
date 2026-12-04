@@ -68,7 +68,7 @@ func (a *Agent) ListSkills(ctx context.Context) ([]*core.Skill, error) {
 	}
 	var result codexSkillsResponse
 	if err := rpcRequestOverIO(stdin, reader, 2, "skills/list", map[string]any{
-		"cwds": []string{absDir}, "forceReload": true,
+		"cwds": []string{resolveCodexSkillsPath(absDir)}, "forceReload": true,
 	}, &result); err != nil {
 		return nil, fmt.Errorf("codex: list skills: %w", err)
 	}
@@ -91,9 +91,23 @@ type codexSkillsResponse struct {
 	} `json:"data"`
 }
 
+// Codex may report the physical cwd for a symlinked workspace (for example,
+// macOS /var and /private/var). Resolve aliases for catalog requests and
+// matching, retaining the original path if resolution is unavailable.
+func resolveCodexSkillsPath(path string) string {
+	if path == "" {
+		return ""
+	}
+	if resolved, err := filepath.EvalSymlinks(path); err == nil {
+		return resolved
+	}
+	return path
+}
+
 func (r codexSkillsResponse) load(workDir string) ([]*core.Skill, error) {
+	resolvedDir := resolveCodexSkillsPath(workDir)
 	for _, entry := range r.Data {
-		if !sameCodexPath(entry.Cwd, workDir) {
+		if !sameCodexPath(resolveCodexSkillsPath(entry.Cwd), resolvedDir) {
 			continue
 		}
 		if len(entry.Errors) > 0 {
