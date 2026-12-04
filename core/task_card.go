@@ -1123,6 +1123,21 @@ func (tc *turnCard) runningSubagentsForTitleLocked() int {
 	return n
 }
 
+// totalSubagentsLocked counts every child agent that entered the turn. It is
+// the denominator of the "子Agent R/T" title ratio. Callers must hold tc.mu.
+func (tc *turnCard) totalSubagentsLocked() int {
+	n := 0
+	for _, a := range tc.subagents {
+		if a == nil {
+			continue
+		}
+		if isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
+			n++
+		}
+	}
+	return n
+}
+
 // hasSubagentsLocked reports whether this turn ever involved a subagent, which
 // switches the running title to the parent/child wording.
 func (tc *turnCard) hasSubagentsLocked() bool {
@@ -2155,7 +2170,12 @@ func (tc *turnCard) buildCardLocked() *Card {
 		if tc.processingResults {
 			header.Title = tc.e.i18n.Tf(MsgTaskCardProcessingResults, formatCardElapsed(elapsed))
 		} else {
-			header.Title = tc.e.i18n.Tf(MsgTaskCardWaiting, formatCardElapsed(elapsed))
+			total := tc.totalSubagentsLocked()
+			done := total - tc.runningSubagentsLocked()
+			if done < 0 {
+				done = 0
+			}
+			header.Title = tc.e.i18n.Tf(MsgTaskCardWaiting, done, total, formatCardElapsed(elapsed))
 		}
 		header.Color = "orange"
 	case taskCardStopped:
@@ -2171,8 +2191,13 @@ func (tc *turnCard) buildCardLocked() *Card {
 			// the turn, instead of the generic "working" wording. This counts
 			// foreground agents too; they block the parent turn (so they never
 			// drive the waiting state) but are still visibly running.
-			if n := tc.runningSubagentsForTitleLocked(); n > 0 {
-				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunning, formatCardElapsed(elapsed))
+			if running := tc.runningSubagentsForTitleLocked(); running > 0 {
+				total := tc.totalSubagentsLocked()
+				done := total - running
+				if done < 0 {
+					done = 0
+				}
+				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunning, done, total, formatCardElapsed(elapsed))
 			} else {
 				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunningSolo, formatCardElapsed(elapsed))
 			}

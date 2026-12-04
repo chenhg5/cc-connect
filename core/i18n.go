@@ -786,12 +786,12 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "✅ %s · 已完成 · 用时 %s",
 	},
 	MsgTaskCardWaiting: {
-		LangEnglish: "⏳ Parent agent waiting · %s elapsed",
-		LangChinese: "⏳ 父Agent等待 · 用时 %s",
+		LangEnglish: "⏳ Parent agent waiting · child agents %d/%d · %s elapsed",
+		LangChinese: "⏳ 父Agent等待 · 子Agent %d/%d · 用时 %s",
 	},
 	MsgTaskCardParentRunning: {
-		LangEnglish: "⏳ Parent agent working · %s elapsed",
-		LangChinese: "⏳ 父Agent运行中 · 用时 %s",
+		LangEnglish: "⏳ Parent agent working · child agents %d/%d · %s elapsed",
+		LangChinese: "⏳ 父Agent运行中 · 子Agent %d/%d · 用时 %s",
 	},
 	MsgTaskCardParentRunningSolo: {
 		LangEnglish: "⏳ Parent agent processing · %s elapsed",

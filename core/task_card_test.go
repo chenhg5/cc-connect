@@ -2032,8 +2032,8 @@ func TestTurnCard_WaitsForBackgroundSubagents(t *testing.T) {
 	card := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
 	})
-	if !strings.Contains(card.Header.Title, "用时 ") {
-		t.Fatalf("waiting title = %q, want elapsed time", card.Header.Title)
+	if !strings.Contains(card.Header.Title, "子Agent 0/1") || !strings.Contains(card.Header.Title, "用时 ") {
+		t.Fatalf("waiting title = %q, want 子Agent 0/1 and elapsed time", card.Header.Title)
 	}
 	body := allCardText(card)
 	if !strings.Contains(body, "CR order-remix TOB-15063") {
@@ -2091,8 +2091,9 @@ func TestTurnCard_ForegroundAgentDoesNotWait(t *testing.T) {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
 	})
 	if !strings.Contains(running.Header.Title, "父Agent运行中") ||
+		!strings.Contains(running.Header.Title, "子Agent 0/1") ||
 		!strings.Contains(running.Header.Title, "用时 ") {
-		t.Fatalf("running title = %q, want 父Agent运行中 and elapsed", running.Header.Title)
+		t.Fatalf("running title = %q, want 父Agent运行中 · 子Agent 0/1 · 用时", running.Header.Title)
 	}
 	if strings.Contains(running.Header.Title, "子Agent1个运行中") {
 		t.Fatalf("running title = %q, want the compact title without the child count", running.Header.Title)
@@ -2217,8 +2218,10 @@ func TestTurnCard_NewSubagentDuringProcessingResumesWaiting(t *testing.T) {
 	back := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
 	})
-	if !strings.Contains(back.Header.Title, "父Agent等待") || !strings.Contains(back.Header.Title, "用时 ") {
-		t.Fatalf("title = %q, want back to waiting with elapsed time", back.Header.Title)
+	if !strings.Contains(back.Header.Title, "父Agent等待") ||
+		!strings.Contains(back.Header.Title, "子Agent 1/2") ||
+		!strings.Contains(back.Header.Title, "用时 ") {
+		t.Fatalf("title = %q, want back to waiting with 子Agent 1/2 and elapsed time", back.Header.Title)
 	}
 
 	tc.SyncTasks(nil)
@@ -2250,8 +2253,8 @@ func TestTurnCard_ParentChildRunningTitle(t *testing.T) {
 	card := waitCardWhere(t, p, func(c *Card) bool {
 		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
 	})
-	if !strings.Contains(card.Header.Title, "用时 ") {
-		t.Fatalf("title = %q, want elapsed time", card.Header.Title)
+	if !strings.Contains(card.Header.Title, "子Agent 0/1") || !strings.Contains(card.Header.Title, "用时 ") {
+		t.Fatalf("title = %q, want 子Agent 0/1 and elapsed time", card.Header.Title)
 	}
 
 	// The child finished but the parent is still working.
@@ -2263,6 +2266,44 @@ func TestTurnCard_ParentChildRunningTitle(t *testing.T) {
 	})
 	if !strings.Contains(solo.Header.Title, "父Agent处理中") {
 		t.Fatalf("title = %q, want the parent processing wording", solo.Header.Title)
+	}
+}
+
+func TestTurnCard_WaitingTitleShowsCompletedOverTotal(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	t1 := TaskInfo{TaskID: "t1", Description: "one", TaskType: "local_agent"}
+	t2 := TaskInfo{TaskID: "t2", Description: "two", TaskType: "local_agent"}
+	t3 := TaskInfo{TaskID: "t3", Description: "three", TaskType: "local_agent"}
+	for _, task := range []TaskInfo{t1, t2, t3} {
+		tc.UpsertTask(EventTaskStarted, task)
+	}
+	// Two children finished, one is still running.
+	tc.SyncTasks([]TaskInfo{t3})
+	if !tc.BeginWaiting() {
+		t.Fatal("BeginWaiting() = false, want true with one running subagent")
+	}
+	card := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent等待")
+	})
+	if !strings.Contains(card.Header.Title, "子Agent 2/3") {
+		t.Fatalf("waiting title = %q, want 子Agent 2/3 (2 completed of 3)", card.Header.Title)
+	}
+
+	// All children done -> the result-processing title drops the ratio.
+	tc.SyncTasks(nil)
+	processing := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent处理结果中")
+	})
+	if strings.Contains(processing.Header.Title, "子Agent ") {
+		t.Fatalf("processing title = %q, want no child ratio once all are done", processing.Header.Title)
 	}
 }
 
