@@ -4025,36 +4025,32 @@ func (p *Platform) formatMergeForwardTree(parentID, resourceMessageID string, ch
 }
 
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
+	_, err := p.SendWithMessageID(ctx, rctx, content)
+	return err
+}
+
+// SendWithMessageID sends through the ordinary reply path and returns the
+// provider's message ID if the send was confirmed.
+func (p *Platform) SendWithMessageID(ctx context.Context, rctx any, content string) (string, error) {
 	rc, ok := rctx.(replyContext)
 	if !ok {
-		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
+		return "", fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
 	}
 
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
 	msgType, msgBody := buildReplyContent(content)
 
 	if !p.shouldUseThreadOrReplyAPI(rc) {
-		return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
+		return p.sendNewMessageToChatWithID(ctx, rc, msgType, msgBody)
 	}
-	return p.replyMessage(ctx, rc, msgType, msgBody)
+	return p.replyMessageWithID(ctx, rc, msgType, msgBody)
 }
 
 // Send sends a message. When the original message ID is available, the message
 // is sent as a reply (quoting the original) so the conversation stays threaded.
 // Falls back to creating a standalone message when no message ID exists.
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
-	rc, ok := rctx.(replyContext)
-	if !ok {
-		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
-	}
-
-	if p.shouldUseThreadOrReplyAPI(rc) {
-		return p.Reply(ctx, rctx, content)
-	}
-
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
-	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
+	return p.Reply(ctx, rctx, content)
 }
 
 // SendWithStatusFooter implements core.StatusFooterSender: send a reply with
@@ -4917,10 +4913,15 @@ func (p *Platform) shouldUseThreadOrReplyAPI(rc replyContext) bool {
 }
 
 func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, msgType, content string) error {
+	_, err := p.sendNewMessageToChatWithID(ctx, rc, msgType, content)
+	return err
+}
+
+func (p *Platform) sendNewMessageToChatWithID(ctx context.Context, rc replyContext, msgType, content string) (string, error) {
 	if rc.chatID == "" {
-		return fmt.Errorf("%s: chatID is empty, cannot send new message", p.tag())
+		return "", fmt.Errorf("%s: chatID is empty, cannot send new message", p.tag())
 	}
-	return p.createMessage(ctx, rc.chatID, rc.receiveIDType, msgType, content, "send")
+	return p.createMessageWithID(ctx, rc.chatID, rc.receiveIDType, msgType, content, "send")
 }
 
 func (p *Platform) buildReplyMessageReqBody(rc replyContext, msgType, content string) *larkim.ReplyMessageReqBody {
@@ -4946,6 +4947,11 @@ func (p *Platform) buildReplyMessageReqBodyWithUUID(rc replyContext, msgType, co
 }
 
 func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, content string) error {
+	_, err := p.replyMessageWithID(ctx, rc, msgType, content)
+	return err
+}
+
+func (p *Platform) replyMessageWithID(ctx context.Context, rc replyContext, msgType, content string) (string, error) {
 	// One idempotency key for every attempt of this send. Feishu dedupes on
 	// Uuid, so a transient retry (or a caller re-send that reuses the same
 	// logical send) does not post a duplicate when an earlier attempt already
@@ -4955,7 +4961,8 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 		MessageId(rc.messageID).
 		Body(p.buildReplyMessageReqBodyWithUUID(rc, msgType, content, replyUUID)).
 		Build()
-	return p.withTransientRetry(ctx, "reply", func() error {
+	var messageID string
+	err := p.withTransientRetry(ctx, "reply", func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, "reply", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 			resp, err := client.Im.Message.Reply(ctx, req, options...)
 			if err != nil {
@@ -4970,9 +4977,13 @@ func (p *Platform) replyMessage(ctx context.Context, rc replyContext, msgType, c
 				}
 				return fmt.Errorf("%s: reply failed code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
 			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				messageID = *resp.Data.MessageId
+			}
 			return nil
 		})
 	})
+	return messageID, err
 }
 
 // createMessageReceiveIDType maps the reply context's receive ID type onto the
@@ -4990,6 +5001,11 @@ func createMessageReceiveIDType(receiveIDType string) string {
 }
 
 func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msgType, content, op string) error {
+	_, err := p.createMessageWithID(ctx, chatID, receiveIDType, msgType, content, op)
+	return err
+}
+
+func (p *Platform) createMessageWithID(ctx context.Context, chatID, receiveIDType, msgType, content, op string) (string, error) {
 	req := larkim.NewCreateMessageReqBuilder().
 		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
 		Body(larkim.NewCreateMessageReqBodyBuilder().
@@ -4998,7 +5014,8 @@ func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msg
 			Content(content).
 			Build()).
 		Build()
-	return p.withTransientRetry(ctx, op, func() error {
+	var messageID string
+	err := p.withTransientRetry(ctx, op, func() error {
 		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
 			resp, err := client.Im.Message.Create(ctx, req, options...)
 			if err != nil {
@@ -5007,9 +5024,13 @@ func (p *Platform) createMessage(ctx context.Context, chatID, receiveIDType, msg
 			if !resp.Success() {
 				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
 			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				messageID = *resp.Data.MessageId
+			}
 			return nil
 		})
 	})
+	return messageID, err
 }
 
 func (p *Platform) withFreshTenantAccessTokenRetry(ctx context.Context, operation string, fn feishuRequestFunc) error {
