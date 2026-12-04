@@ -128,9 +128,14 @@ type subagentEntry struct {
 	// while the background_tasks_changed level still lists the task. The level
 	// is authoritative: the task is only finished once it leaves the level.
 	pendingFinalStatus string
-	background         bool // registered in the background (may outlive the turn)
-	started            time.Time
-	finished           time.Time
+	// interimWaiting marks a subagent that reported "waiting on its own
+	// background work" / "waiting on agents it started". It is not finished
+	// yet and may notify again; keep it in the running set even after the
+	// level drops it.
+	interimWaiting bool
+	background     bool // registered in the background (may outlive the turn)
+	started        time.Time
+	finished       time.Time
 }
 
 // turnCard keeps one live progress card for the duration of a turn (or a
@@ -901,6 +906,16 @@ func isTerminalTaskStatus(status string) bool {
 	}
 }
 
+// isInterimTaskSummary reports whether a task_notification is only an interim
+// report. The CLI keeps status=completed for a subagent that pauses while its
+// own background work (or a child agent it started) is still running and will
+// notify again with the real report; the summary is the only discriminator.
+func isInterimTaskSummary(summary string) bool {
+	s := strings.ToLower(strings.TrimSpace(summary))
+	return strings.Contains(s, "waiting on its own background work") ||
+		strings.Contains(s, "waiting on agents it started")
+}
+
 func (tc *turnCard) ensureSubagentLocked(taskID string) *subagentEntry {
 	if tc.subagents == nil {
 		tc.subagents = map[string]*subagentEntry{}
@@ -952,27 +967,47 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 			tc.runningAgents[t.TaskID] = true
 		}
 	case EventTaskNotification:
-		st := normalizeTaskStatus(t.Status)
-		if a.background && tc.levelSeen && tc.runningAgents[t.TaskID] {
-			// The background_tasks_changed level is authoritative and a
-			// finishing task leaves it only after its final notification.
-			// Notifications may repeat (interim stop, then final completion),
-			// so they must not end the task or clear the running set early.
-			// Keep the reported terminal status for the level-drop moment.
-			if isTerminalTaskStatus(st) {
-				a.pendingFinalStatus = st
+		if isInterimTaskSummary(t.Summary) {
+			// "waiting on its own background work" / "waiting on agents it
+			// started": the status is completed but the real report is still
+			// pending. Keep the task running and ignore the level drop.
+			a.interimWaiting = true
+			a.pendingFinalStatus = ""
+			a.status = "running"
+			if a.background {
+				if tc.runningAgents == nil {
+					tc.runningAgents = map[string]bool{}
+				}
+				tc.runningAgents[t.TaskID] = true
 			}
 		} else {
-			a.status = st
-			a.finished = time.Now()
-			delete(tc.runningAgents, t.TaskID)
+			a.interimWaiting = false
+			st := normalizeTaskStatus(t.Status)
+			if a.background && tc.levelSeen && tc.runningAgents[t.TaskID] {
+				// The background_tasks_changed level is authoritative and a
+				// finishing task leaves it only after its final notification.
+				// Notifications may repeat (interim stop, then final completion),
+				// so they must not end the task or clear the running set early.
+				// Keep the reported terminal status for the level-drop moment.
+				if isTerminalTaskStatus(st) {
+					a.pendingFinalStatus = st
+				}
+			} else {
+				a.status = st
+				a.finished = time.Now()
+				delete(tc.runningAgents, t.TaskID)
+			}
 		}
 	case EventTaskUpdated:
 		if t.Status != "" {
 			st := normalizeTaskStatus(t.Status)
 			switch st {
 			case "completed", "failed", "stopped", "killed":
-				if a.background && tc.levelSeen && tc.runningAgents[t.TaskID] {
+				if a.interimWaiting {
+					// The subagent paused and will resume; a status edge must
+					// not end it before the real report arrives.
+					a.status = "running"
+				} else if a.background && tc.levelSeen && tc.runningAgents[t.TaskID] {
 					// Same authority rule as task_notification: the level
 					// snapshot, not a status edge, decides when the task ends.
 					a.pendingFinalStatus = st
@@ -1004,7 +1039,9 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 					tc.runningAgents = map[string]bool{}
 				}
 				tc.runningAgents[t.TaskID] = true
-			} else {
+			} else if !a.interimWaiting {
+				// A foregrounding edge is not completion. Interim tasks stay
+				// running until their real report arrives.
 				delete(tc.runningAgents, t.TaskID)
 			}
 		}
@@ -1097,7 +1134,7 @@ func (tc *turnCard) SyncTasks(tasks []TaskInfo) {
 	// alone until their own notification lands.
 	for _, id := range tc.subagentOrder {
 		a := tc.subagents[id]
-		if a == nil || running[id] || !a.background {
+		if a == nil || running[id] || !a.background || a.interimWaiting {
 			continue
 		}
 		if a.status == "" || a.status == "running" {
@@ -1132,10 +1169,15 @@ func (tc *turnCard) SyncTasks(tasks []TaskInfo) {
 func (tc *turnCard) runningSubagentsLocked() int {
 	if tc.levelSeen {
 		n := 0
-		for id := range tc.runningAgents {
-			if a := tc.subagents[id]; a != nil && isSubagentTask(TaskInfo{
+		for id, a := range tc.subagents {
+			if a == nil || !isSubagentTask(TaskInfo{
 				TaskType: a.taskType, SubagentType: a.subagentType,
 			}) {
+				continue
+			}
+			// Interim tasks may already have left the level while their real
+			// report is still pending; they stay running until that report.
+			if tc.runningAgents[id] || a.interimWaiting {
 				n++
 			}
 		}

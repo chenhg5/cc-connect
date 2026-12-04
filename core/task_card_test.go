@@ -2140,6 +2140,76 @@ func TestTurnCard_BackgroundNotificationWaitsForLevelDrop(t *testing.T) {
 	}
 }
 
+func TestIsInterimTaskSummary(t *testing.T) {
+	for _, summary := range []string{
+		`Agent "验证2-慢子Agent" is waiting on its own background work`,
+		`Agent "child" is waiting on agents it started`,
+	} {
+		if !isInterimTaskSummary(summary) {
+			t.Fatalf("isInterimTaskSummary(%q) = false, want true", summary)
+		}
+	}
+	for _, summary := range []string{"", `Agent "child" finished`, "SLOW-DONE"} {
+		if isInterimTaskSummary(summary) {
+			t.Fatalf("isInterimTaskSummary(%q) = true, want false", summary)
+		}
+	}
+}
+
+func TestTurnCard_InterimNotificationStaysRunningUntilFinalReport(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	tc.EnsureStarted()
+
+	task := TaskInfo{
+		TaskID: "t1", Description: "验证2-慢子Agent",
+		TaskType: "local_agent", SubagentType: "general-purpose",
+	}
+	tc.UpsertTask(EventTaskStarted, task)
+	tc.SyncTasks([]TaskInfo{task})
+
+	// The CLI reports status=completed but the summary says it is waiting on
+	// its own background work; the real report is still pending.
+	tc.UpsertTask(EventTaskNotification, TaskInfo{
+		TaskID: "t1", Status: "completed",
+		Summary: `Agent "验证2-慢子Agent" is waiting on its own background work`,
+	})
+	if got := tc.runningSubagentsLocked(); got != 1 {
+		t.Fatalf("running subagents = %d, want 1 while the interim report is pending", got)
+	}
+	if got := tc.subagents["t1"].interimWaiting; !got {
+		t.Fatal("interimWaiting = false, want true")
+	}
+
+	// A level drop while waiting for the background work must not finish it.
+	tc.SyncTasks(nil)
+	if got := tc.runningSubagentsLocked(); got != 1 {
+		t.Fatalf("running subagents = %d, want 1 after the level drops an interim task", got)
+	}
+	if got := tc.subagents["t1"].status; got != "running" {
+		t.Fatalf("subagent status = %q, want running after an interim level drop", got)
+	}
+
+	// The real report arrives; now it can finish.
+	tc.UpsertTask(EventTaskNotification, TaskInfo{
+		TaskID: "t1", Status: "completed", Summary: `Agent "验证2-慢子Agent" finished`,
+	})
+	if got := tc.runningSubagentsLocked(); got != 0 {
+		t.Fatalf("running subagents = %d, want 0 after the final report", got)
+	}
+	if got := tc.subagents["t1"].status; got != "completed" {
+		t.Fatalf("subagent status = %q, want completed after the final report", got)
+	}
+}
+
 func TestTurnCard_ForegroundAgentDoesNotWait(t *testing.T) {
 	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
 	t.Cleanup(e.cancel)
