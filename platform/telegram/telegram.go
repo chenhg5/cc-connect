@@ -324,7 +324,8 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 
 	// Start polling with Telegram's pending updates intact. A getUpdates call
 	// with offset=-1 acknowledges earlier offline messages before we see them.
-	return newRateLimitRetryBot(b), me, b.Start, nil
+	self := &models.User{ID: me.ID, IsBot: me.IsBot, FirstName: me.FirstName, Username: me.Username}
+	return newRateLimitRetryBot(b), self, b.Start, nil
 }
 
 func (p *Platform) connectLoop(ctx context.Context) {
