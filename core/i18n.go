@@ -662,10 +662,6 @@ const (
 	MsgTaskCardSubagentFailed       MsgKey = "task_card_subagent_failed"
 	MsgTaskCardSubagentStopped      MsgKey = "task_card_subagent_stopped"
 	MsgTaskCardLoopDone             MsgKey = "task_card_loop_done"
-	MsgSubagentStatusRunning        MsgKey = "subagent_status_running"
-	MsgSubagentStatusDone           MsgKey = "subagent_status_done"
-	MsgSubagentStatusFailed         MsgKey = "subagent_status_failed"
-	MsgSubagentStatusStopped        MsgKey = "subagent_status_stopped"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -828,22 +824,6 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardLoopDone: {
 		LangEnglish: "🔁 Loop · done",
 		LangChinese: "🔁 Loop · 已完成",
-	},
-	MsgSubagentStatusRunning: {
-		LangEnglish: "running",
-		LangChinese: "运行中",
-	},
-	MsgSubagentStatusDone: {
-		LangEnglish: "done",
-		LangChinese: "已完成",
-	},
-	MsgSubagentStatusFailed: {
-		LangEnglish: "failed",
-		LangChinese: "失败",
-	},
-	MsgSubagentStatusStopped: {
-		LangEnglish: "stopped",
-		LangChinese: "已停止",
 	},
 	MsgTaskCardProcessPanel: {
 		LangEnglish: "▶ Process · %d steps",

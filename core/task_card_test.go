@@ -2328,6 +2328,43 @@ func TestSubagentTitleKey(t *testing.T) {
 	}
 }
 
+func TestSubagentMarkdown_StatusStyledLikeProcessPanel(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+
+	tc.mu.Lock()
+	tc.subagents = map[string]*subagentEntry{
+		"s1": {taskID: "s1", description: "复杂场景子Agent", subagentType: "general-purpose", taskType: "local_agent", status: "running"},
+		"s2": {taskID: "s2", description: "done child", subagentType: "general-purpose", taskType: "local_agent", status: "completed"},
+		"s3": {taskID: "s3", description: "failed child", subagentType: "general-purpose", taskType: "local_agent", status: "failed"},
+		"s4": {taskID: "s4", description: "stopped child", subagentType: "general-purpose", taskType: "local_agent", status: "stopped"},
+	}
+	tc.subagentOrder = []string{"s1", "s2", "s3", "s4"}
+	md := tc.subagentMarkdownLocked()
+	tc.mu.Unlock()
+
+	wants := []string{
+		"🕐 复杂场景子Agent · <font color='blue'>进行中</font>",
+		"✅ done child · <font color='green'>已完成</font>",
+		"❌ failed child · <font color='red'>已中断</font>",
+		"⏹ stopped child · <font color='grey'>已停止</font>",
+	}
+	for _, want := range wants {
+		if !strings.Contains(md, want) {
+			t.Errorf("subagent markdown missing %q in:\n%s", want, md)
+		}
+	}
+	if strings.Contains(md, "运行中") {
+		t.Errorf("subagent markdown still uses 运行中:\n%s", md)
+	}
+}
+
 func TestWaitingCardReconcilesAcrossTurns(t *testing.T) {
 	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
 	t.Cleanup(e.cancel)

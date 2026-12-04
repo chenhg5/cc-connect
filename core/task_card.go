@@ -1358,17 +1358,21 @@ func (tc *turnCard) subagentMarkdownLocked() string {
 			sb.WriteString(fmt.Sprintf("\n- … +%d", len(rows)-shown))
 			break
 		}
+		// Wording and colour reuse the parent card's process-panel statuses
+		// (running=blue 进行中, done=green 已完成, failed=red 已中断,
+		// stopped=grey 已停止) so both lists read the same way.
+		key, color := MsgTaskCardProcessStatusRunning, "blue"
 		icon := "🕐"
-		word := tc.e.i18n.T(MsgSubagentStatusRunning)
 		switch r.status {
 		case "completed":
-			icon, word = "✅", tc.e.i18n.T(MsgSubagentStatusDone)
+			icon, key, color = "✅", MsgTaskCardProcessStatusDone, "green"
 		case "failed":
-			icon, word = "❌", tc.e.i18n.T(MsgSubagentStatusFailed)
+			icon, key, color = "❌", MsgTaskCardProcessStatusFailed, "red"
 		case "stopped", "killed":
-			icon, word = "⏹", tc.e.i18n.T(MsgSubagentStatusStopped)
+			icon, key, color = "⏹", MsgTaskCardProcessStatusStopped, "grey"
 		}
-		sb.WriteString(fmt.Sprintf("\n- %s %s · %s", icon, r.desc, word))
+		word := tc.e.i18n.T(key)
+		sb.WriteString(fmt.Sprintf("\n- %s %s · <font color='%s'>%s</font>", icon, r.desc, color, word))
 		shown++
 	}
 	return sb.String()
