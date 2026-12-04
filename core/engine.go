@@ -7760,6 +7760,7 @@ var builtinCommands = []struct {
 	{[]string{"timer", "at", "remind"}, "timer"},
 	{[]string{"heartbeat", "hb"}, "heartbeat"},
 	{[]string{"compress", "compact"}, "compress"},
+	{[]string{"retry", "redo"}, "retry"},
 	{[]string{"stop"}, "stop"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
@@ -8020,6 +8021,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdHeartbeat(p, msg, args)
 	case "compress":
 		e.cmdCompress(p, msg)
+	case "retry":
+		e.cmdRetry(p, msg, raw)
 	case "stop":
 		e.cmdStop(p, msg)
 	case "cancel":
@@ -8112,6 +8115,92 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		return false
 	}
 	return true
+}
+
+// retryReplacement returns the text after the command word, if any.
+func retryReplacement(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if idx := strings.IndexAny(raw, " \t\r\n"); idx >= 0 {
+		return strings.TrimSpace(raw[idx:])
+	}
+	return ""
+}
+
+// cmdRetry handles /retry [new text]: it asks the agent session to revert its
+// latest user turn, drops that turn from the local history and submits the
+// latest user message again (or the replacement text) as a normal turn.
+func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
+	agent, sessions, interactiveKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	lockGen, locked := session.TryLock()
+	if !locked {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			session.UnlockWithoutUpdate(lockGen)
+		}
+	}()
+
+	latest, ok := session.LatestUserContent()
+	if !ok || strings.TrimSpace(latest) == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
+		return
+	}
+	replacement := retryReplacement(raw)
+	if replacement == "" {
+		replacement = latest
+	}
+	if session.GetAgentSessionID() == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoSession))
+		return
+	}
+
+	var agentOverride Agent
+	if agent != e.agent {
+		agentOverride = agent
+	}
+	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, msg.SessionKey, msg.SessionKey)
+	if state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoSession))
+		return
+	}
+	reverter, ok := state.agentSession.(SessionLatestTurnReverter)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNotSupported))
+		return
+	}
+	if err := reverter.RevertLatestUserMessage(latest); err != nil {
+		switch {
+		case errors.Is(err, ErrNoRetryableMessage):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
+		case errors.Is(err, ErrRetryTurnHasTools):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryToolBlocked))
+		case errors.Is(err, ErrRetryTurnMismatch):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		default:
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryFailed, err))
+		}
+		return
+	}
+
+	session.RevertLatestTurn()
+	sessions.Save()
+	retryMsg := *msg
+	retryMsg.Content = replacement
+	retryMsg.Images = nil
+	retryMsg.Files = nil
+	retryMsg.Audio = nil
+	retryMsg.Location = nil
+	retryMsg.ExtraContent = ""
+	transferred = true
+	go e.processInteractiveMessageWith(p, &retryMsg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
 func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string) {
@@ -10986,6 +11075,7 @@ func helpCardGroups() []helpCardGroup {
 				{command: "/alias", action: "nav:/alias"},
 				{command: "/skills", action: "nav:/skills"},
 				{command: "/compress", action: "cmd:/compress"},
+				{command: "/retry", action: "cmd:/retry"},
 				{command: "/stop", action: "act:/stop"},
 				{command: "/ps", action: "cmd:/ps"},
 			},
