@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -664,6 +665,90 @@ while (-not (Test-Path $env:CODEX_RELEASE_FILE)) { Start-Sleep -Milliseconds 10 
 		t.Fatalf("Send after first process exited: %v", err)
 	}
 	waitForFileLines(t, startsFile, 2)
+}
+
+func TestBeginTurn_CompletedProcessReleaseHasDeadline(t *testing.T) {
+	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "thread-stuck", "", nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.cancel()
+	cs.turnInFlight.Store(true)
+	cs.turnCompleted = true
+	cs.turnDone = make(chan struct{})
+
+	oldTimeout := codexTurnReleaseTimeout
+	codexTurnReleaseTimeout = 30 * time.Millisecond
+	defer func() { codexTurnReleaseTimeout = oldTimeout }()
+	start := time.Now()
+	err = cs.Send("retry", "", nil, nil)
+	if !errors.Is(err, core.ErrAgentTurnReleaseReset) {
+		t.Fatalf("Send error = %v, want reset sentinel", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("beginTurn took %v after deadline", elapsed)
+	}
+	if cs.Alive() {
+		t.Fatal("timed-out session still reports alive")
+	}
+	start = time.Now()
+	if err := cs.beginTurn(); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("next beginTurn = %v; dead session should fail immediately", err)
+	}
+}
+
+func TestIssue2470_CompletedTurnExitingAfterTwoSecondsKeepsOutput(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	startsFile := filepath.Join(workDir, "starts.txt")
+	finishedFile := filepath.Join(workDir, "finished.txt")
+	script := `#!/bin/sh
+prompt=$(cat)
+printf '%s\n' "$prompt" >> "$CODEX_STARTS_FILE"
+printf '%s\n' '{"type":"turn.completed"}'
+if [ "$prompt" = first ]; then
+  sleep 2
+  printf 'complete\n' > "$CODEX_FINISHED_FILE"
+fi
+`
+	powershellScript := `
+$prompt = [Console]::In.ReadToEnd()
+[IO.File]::AppendAllText($env:CODEX_STARTS_FILE, "$prompt` + "`n" + `")
+[Console]::Out.WriteLine('{"type":"turn.completed"}')
+if ($prompt -eq 'first') {
+  Start-Sleep -Seconds 2
+  [IO.File]::WriteAllText($env:CODEX_FINISHED_FILE, "complete")
+}
+`
+	writeFakeCodexScript(t, binDir, script, powershellScript)
+	t.Setenv("CODEX_STARTS_FILE", startsFile)
+	t.Setenv("CODEX_FINISHED_FILE", finishedFile)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-slow-exit", "", nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	if err := cs.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForDoneResult(t, cs.Events())
+	followup := make(chan error, 1)
+	go func() { followup <- cs.Send("second", "", nil, nil) }()
+	select {
+	case err := <-followup:
+		if err != nil {
+			t.Fatalf("second Send: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("second Send did not resume after slow but healthy exit")
+	}
+	waitForFileContains(t, finishedFile, "complete")
+	waitForFileLines(t, startsFile, 2)
+	waitForDoneResult(t, cs.Events())
 }
 
 func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
