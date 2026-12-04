@@ -61,7 +61,7 @@ func TestProcessMessageSplitByByteBudget_CardJSONWithinBudget(t *testing.T) {
 		t.Fatalf("expected multiple batches, got %d", n)
 	}
 	for i, batch := range batches {
-		cardJSON := buildProcessCardJSON(batch, testProcessTitle, i+1, n)
+		cardJSON := buildProcessCardJSON(batch, testProcessTitle, testProcessTitle, i+1, n)
 		if len(cardJSON) > maxRichCardJSONBytes {
 			t.Fatalf("batch %d/%d card JSON = %d bytes, budget = %d", i+1, n, len(cardJSON), maxRichCardJSONBytes)
 		}
@@ -109,7 +109,7 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 
 	rc := replyContext{chatID: "oc_chat"}
 	batches := p.splitByByteBudget(entries, testSmallBudget)
-	if err := p.writeProcessBatches(context.Background(), rc, batches, testProcessTitle, sendCard, sendPlain); err != nil {
+	if err := p.writeProcessBatches(context.Background(), rc, batches, testProcessTitle, testProcessTitle, sendCard, sendPlain); err != nil {
 		t.Fatalf("writeProcessBatches: %v", err)
 	}
 
@@ -226,7 +226,7 @@ func TestProcessMessageWriteProcessMessages_FallbackSendsOriginalText(t *testing
 	}
 
 	rc := replyContext{chatID: "oc_chat"}
-	if err := p.writeProcessBatches(context.Background(), rc, batches, testProcessTitle, sendCard, sendPlain); err != nil {
+	if err := p.writeProcessBatches(context.Background(), rc, batches, testProcessTitle, testProcessTitle, sendCard, sendPlain); err != nil {
 		t.Fatalf("degradation should deliver all content: %v", err)
 	}
 	if len(plain) != len(entries) {

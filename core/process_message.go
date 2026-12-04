@@ -12,20 +12,22 @@ import (
 // textParts, segmentStart or the silent* flags, and it never advances any
 // external cursor. When capturing is off it is a strict no-op.
 type ProcessMessageCollector struct {
-	enabled bool
-	writer  ProcessMessageWriter
-	title   string
-	entries []string
+	enabled    bool
+	writer     ProcessMessageWriter
+	title      string
+	panelTitle string
+	entries    []string
 }
 
 // NewProcessMessageCollector creates a collector. enabled plus a non-nil
 // writer decides whether this turn is captured; title is passed verbatim to
 // the writer on Finish.
-func NewProcessMessageCollector(enabled bool, writer ProcessMessageWriter, title string) *ProcessMessageCollector {
+func NewProcessMessageCollector(enabled bool, writer ProcessMessageWriter, title, panelTitle string) *ProcessMessageCollector {
 	return &ProcessMessageCollector{
-		enabled: enabled,
-		writer:  writer,
-		title:   title,
+		enabled:    enabled,
+		writer:     writer,
+		title:      title,
+		panelTitle: panelTitle,
 	}
 }
 
@@ -60,7 +62,7 @@ func (c *ProcessMessageCollector) Finish(ctx context.Context, replyCtx any) erro
 	if len(entries) == 0 {
 		return nil
 	}
-	return c.writer.WriteProcessMessages(ctx, replyCtx, entries, c.title)
+	return c.writer.WriteProcessMessages(ctx, replyCtx, entries, c.title, c.panelTitle)
 }
 
 // Abort discards buffered entries without calling the writer.

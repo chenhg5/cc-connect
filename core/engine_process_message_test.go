@@ -16,8 +16,8 @@ type processMessageTestPlatform struct {
 	writer stubProcessMessageWriter
 }
 
-func (p *processMessageTestPlatform) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title string) error {
-	return p.writer.WriteProcessMessages(ctx, replyCtx, entries, title)
+func (p *processMessageTestPlatform) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title, panelTitle string) error {
+	return p.writer.WriteProcessMessages(ctx, replyCtx, entries, title, panelTitle)
 }
 
 func newProcessMessageTestPlatform() *processMessageTestPlatform {
@@ -171,7 +171,7 @@ func TestProcessMessage_SwitchOnCollectsAndSuppressesPreview(t *testing.T) {
 	}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, "ctx-1", 0)
 
-	wantTitle := e.i18n.T(MsgProcessMessage)
+	wantTitle := e.processMessageAgentTitle()
 	if len(p.writer.calls) != 1 {
 		t.Fatalf("writer calls = %d, want 1: %#v", len(p.writer.calls), p.writer.calls)
 	}
@@ -302,7 +302,7 @@ func TestProcessMessage_QueuedTurnsDoNotCrossContaminate(t *testing.T) {
 	if got := as.sends(); got != 1 {
 		t.Fatalf("queued-turn Send calls = %d, want 1", got)
 	}
-	wantTitle := e.i18n.T(MsgProcessMessage)
+	wantTitle := e.processMessageAgentTitle()
 	if len(p.writer.calls) != 2 {
 		t.Fatalf("writer calls = %d, want 2: %#v", len(p.writer.calls), p.writer.calls)
 	}
@@ -429,7 +429,7 @@ func TestProcessMessage_ChannelClosedFinishesOrAbortsCollector(t *testing.T) {
 			if tc.wantWrites == 0 {
 				return
 			}
-			wantTitle := e.i18n.T(MsgProcessMessage)
+			wantTitle := e.processMessageAgentTitle()
 			if p.writer.calls[0].title != wantTitle {
 				t.Fatalf("title = %q, want %q", p.writer.calls[0].title, wantTitle)
 			}
@@ -504,5 +504,20 @@ func TestProcessMessage_EmptyResultContentDoesNotDuplicateIntermediates(t *testi
 				t.Fatalf("final reply re-broadcast folded intermediate %q: %q", intermediate, sent)
 			}
 		}
+	}
+}
+
+// The card header title must match the thinking card's "<Agent> · Completed/Done"
+// convention so the two card types look consistent (adversarial UI review).
+func TestProcessMessageAgentTitle_MatchesThinkingCardConvention(t *testing.T) {
+	en := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "feishu"}}, "", LangEnglish)
+	defer en.cancel()
+	if got, want := en.processMessageAgentTitle(), "Stub · Completed"; got != want {
+		t.Fatalf("English title = %q, want %q", got, want)
+	}
+	zh := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "feishu"}}, "", LangChinese)
+	defer zh.cancel()
+	if got, want := zh.processMessageAgentTitle(), "Stub · 已完成"; got != want {
+		t.Fatalf("Chinese title = %q, want %q", got, want)
 	}
 }

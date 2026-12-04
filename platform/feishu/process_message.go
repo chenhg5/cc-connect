@@ -30,24 +30,24 @@ type sendProcessPlainFunc func(ctx context.Context, rc replyContext, text string
 // cards. Batches are sized before any send so the i/N title is correct on the
 // first send and no card can exceed Feishu's 30KB limit. A card that fails to
 // send is degraded to an ordinary text message carrying the original text.
-func (p *Platform) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title string) error {
+func (p *Platform) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title, panelTitle string) error {
 	rc, ok := replyCtx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: WriteProcessMessages: invalid reply context type %T", p.tag(), replyCtx)
 	}
-	batches := p.fitProcessBatches(entries, title, maxRichCardJSONBytes)
-	return p.writeProcessBatches(ctx, rc, batches, title, p.sendProcessCard, p.sendProcessPlain)
+	batches := p.fitProcessBatches(entries, title, panelTitle, maxRichCardJSONBytes)
+	return p.writeProcessBatches(ctx, rc, batches, title, panelTitle, p.sendProcessCard, p.sendProcessPlain)
 }
 
 // writeProcessBatches sends each pre-split batch as one card and degrades a
 // failed card to plain text, preserving every entry.
-func (p *Platform) writeProcessBatches(ctx context.Context, rc replyContext, batches [][]string, title string, sendCard sendProcessCardFunc, sendPlain sendProcessPlainFunc) error {
+func (p *Platform) writeProcessBatches(ctx context.Context, rc replyContext, batches [][]string, title, panelTitle string, sendCard sendProcessCardFunc, sendPlain sendProcessPlainFunc) error {
 	n := len(batches)
 	for i, batch := range batches {
 		if len(batch) == 0 {
 			continue
 		}
-		cardJSON := buildProcessCardJSON(batch, title, i+1, n)
+		cardJSON := buildProcessCardJSON(batch, title, panelTitle, i+1, n)
 		if err := sendCard(ctx, rc, cardJSON); err != nil {
 			slog.Warn("feishu: process message card failed, falling back to plain message",
 				"batch", i+1, "total", n, "error", err)
@@ -75,7 +75,7 @@ func (p *Platform) sendProcessPlain(ctx context.Context, rc replyContext, text s
 // the reader) as plain_text and whose body holds a single collapsed panel with
 // one markdown element per entry. The panel header shows the entry count so a
 // collapsed card still advertises that it can be expanded.
-func buildProcessCardJSON(entries []string, title string, index, total int) string {
+func buildProcessCardJSON(entries []string, title, panelTitle string, index, total int) string {
 	// Each entry is its own segmented row with a "working" icon, mirroring the
 	// thinking card's per-entry layout so a reader can scan distinct steps.
 	// Original text (sanitized for the card) is kept verbatim — no inlineCodeText,
@@ -94,7 +94,7 @@ func buildProcessCardJSON(entries []string, title string, index, total int) stri
 			},
 			"template": "green", // process cards are emitted after the turn completes
 		},
-		"body": map[string]any{"elements": []map[string]any{buildRichPanel(fmt.Sprintf("%s (%d)", title, len(entries)), elements)}},
+		"body": map[string]any{"elements": []map[string]any{buildRichPanel(fmt.Sprintf("%s (%d)", panelTitle, len(entries)), elements)}},
 	}
 	b, _ := json.Marshal(card)
 	return string(b)
@@ -154,13 +154,13 @@ func (p *Platform) splitByByteBudget(entries []string, budget int) [][]string {
 // if a caller-supplied title makes a card overflow, re-split with a tighter
 // budget and recompute N. Bail out if the batch count cannot increase (a
 // single entry is atomic and cannot be subdivided).
-func (p *Platform) fitProcessBatches(entries []string, title string, budget int) [][]string {
+func (p *Platform) fitProcessBatches(entries []string, title, panelTitle string, budget int) [][]string {
 	batches := p.splitByByteBudget(entries, budget)
 	for attempt := 0; attempt < 8; attempt++ {
 		n := len(batches)
 		overflow := 0
 		for i, batch := range batches {
-			if need := len(buildProcessCardJSON(batch, title, i+1, n)); need > budget && need-budget > overflow {
+			if need := len(buildProcessCardJSON(batch, title, panelTitle, i+1, n)); need > budget && need-budget > overflow {
 				overflow = need - budget
 			}
 		}

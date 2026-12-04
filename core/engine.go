@@ -1017,6 +1017,18 @@ func (e *Engine) SetProcessMessages(enabled bool) {
 	e.display.ProcessMessages = enabled
 }
 
+// processMessageAgentTitle returns the header title for process-message cards,
+// matching the thinking card's "<Agent> · Completed/Done" convention so the two
+// card types look consistent in the chat.
+func (e *Engine) processMessageAgentTitle() string {
+	// Same label + status convention as the thinking card (progressStateMeta).
+	agent := normalizeProgressAgentLabel(e.agent.Name())
+	if e.i18n.IsZhLike() {
+		return fmt.Sprintf("%s · 已完成", agent)
+	}
+	return fmt.Sprintf("%s · Completed", agent)
+}
+
 // SetInstantReply configures the immediate confirmation reply.
 func (e *Engine) SetInstantReply(cfg InstantReplyCfg) {
 	e.instantReply = cfg
@@ -6574,7 +6586,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Folded process messages are a per-turn concern: decide once whether this
 	// turn is captured, before creating the preview (capture mode disables it).
 	pmWriter, _ := state.platform.(ProcessMessageWriter)
-	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && pmWriter != nil, pmWriter, e.i18n.T(MsgProcessMessage))
+	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && pmWriter != nil, pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage))
 	collectedStart := 0 // independent cursor: capturing never advances segmentStart
 	spCfg := e.streamPreview
 	if collector.Captures() {
@@ -8140,7 +8152,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// The queued turn has its own platform/reply context, so it
 				// needs a fresh collector and cursor as well as a fresh preview.
 				queuedPMWriter, _ := queued.platform.(ProcessMessageWriter)
-				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && queuedPMWriter != nil, queuedPMWriter, e.i18n.T(MsgProcessMessage))
+				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && queuedPMWriter != nil, queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage))
 				collectedStart = 0
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)

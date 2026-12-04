@@ -23,7 +23,7 @@ type stubProcessMessageWriter struct {
 
 var _ ProcessMessageWriter = (*stubProcessMessageWriter)(nil)
 
-func (w *stubProcessMessageWriter) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title string) error {
+func (w *stubProcessMessageWriter) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title, panelTitle string) error {
 	cp := append([]string(nil), entries...)
 	w.calls = append(w.calls, processMessageWriteCall{
 		ctx: ctx, replyCtx: replyCtx, entries: cp, title: title,
@@ -35,7 +35,7 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 	w := &stubProcessMessageWriter{}
 
 	// Default state: disabled even though a writer is available.
-	c := NewProcessMessageCollector(false, w, "title")
+	c := NewProcessMessageCollector(false, w, "title", "panel")
 	if c.Captures() {
 		t.Fatal("disabled collector must report Captures()==false")
 	}
@@ -48,7 +48,7 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 	}
 
 	// Enabled but platform does not implement the capability: still no capture.
-	noWriter := NewProcessMessageCollector(true, nil, "title")
+	noWriter := NewProcessMessageCollector(true, nil, "title", "panel")
 	if noWriter.Captures() {
 		t.Fatal("collector without writer must report Captures()==false")
 	}
@@ -60,7 +60,7 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 
 func TestProcessMessageCollector_CollectThenFinish(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "my title")
+	c := NewProcessMessageCollector(true, w, "my title", "my panel")
 	if !c.Captures() {
 		t.Fatal("enabled collector with writer must report Captures()==true")
 	}
@@ -107,7 +107,7 @@ type testCtxKey struct{}
 
 func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title")
+	c := NewProcessMessageCollector(true, w, "title", "panel")
 
 	c.Collect("one")
 	if err := c.Finish(context.Background(), nil); err != nil {
@@ -130,7 +130,7 @@ func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
 
 func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title")
+	c := NewProcessMessageCollector(true, w, "title", "panel")
 
 	c.Collect("one")
 	c.Collect("two")
@@ -158,7 +158,7 @@ func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
 	wantErr := errors.New("writer failed")
 	w := &stubProcessMessageWriter{returnErr: wantErr}
-	c := NewProcessMessageCollector(true, w, "title")
+	c := NewProcessMessageCollector(true, w, "title", "panel")
 	c.Collect("one")
 	if err := c.Finish(context.Background(), nil); !errors.Is(err, wantErr) {
 		t.Fatalf("Finish error = %v, want %v", err, wantErr)
@@ -170,7 +170,7 @@ func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
 // collector must be robust on its own so an empty card is never emitted.
 func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title")
+	c := NewProcessMessageCollector(true, w, "title", "panel")
 
 	// "\u2026" is the single-character ellipsis (U+2026); "...", "", and
 	// whitespace-only segments are equally empty for the collector.
@@ -190,7 +190,7 @@ func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T
 // cleaned-up display form produced by the Feishu card renderer.
 func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title")
+	c := NewProcessMessageCollector(true, w, "title", "panel")
 
 	original := "use `code` and <tag> and **bold**"
 	c.Collect(original)
