@@ -314,9 +314,7 @@ func tailUsageFromTranscript(path string, windowBytes int64, override int) *core
 		// Skip the (likely partial) first line after seeking.
 		sc := bufio.NewScanner(f)
 		sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
-		if sc.Scan() {
-			// discarded partial line
-		}
+		sc.Scan() // discard the partial first line
 		var last *core.ContextUsage
 		for sc.Scan() {
 			if u := usageFromTranscriptLine(sc.Bytes(), override); u != nil {
