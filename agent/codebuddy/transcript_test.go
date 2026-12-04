@@ -152,8 +152,10 @@ func TestTailUsageFromTranscript(t *testing.T) {
 		t.Fatal("no usage recovered")
 	}
 	// The LAST assistant per-call figure wins; the result aggregate must not.
-	if u.UsedTokens != 300+250+40 {
-		t.Errorf("UsedTokens = %d, want %d", u.UsedTokens, 300+250+40)
+	// CB input_tokens is the full prompt (cache inclusive); adding cc/cr would
+	// double-count, so UsedTokens must equal input_tokens alone.
+	if u.UsedTokens != 300 {
+		t.Errorf("UsedTokens = %d, want 300 (CB input_tokens is full prompt, no cache double-count)", u.UsedTokens)
 	}
 }
 

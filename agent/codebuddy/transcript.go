@@ -354,7 +354,10 @@ func usageFromTranscriptLine(line []byte, override int) *core.ContextUsage {
 		return nil
 	}
 	input, _, cc, cr := parseUsage(raw.Message.Usage)
-	used := input + cc + cr
+	// CB input_tokens is the full prompt size (cache prefix included), unlike
+	// Anthropic's disjoint counters. Adding cc/cr would double-count and
+	// inflate the context percentage. Raw counters remain for display only.
+	used := input
 	if used <= 0 {
 		return nil
 	}
