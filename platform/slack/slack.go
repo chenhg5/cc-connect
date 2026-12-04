@@ -48,6 +48,7 @@ type Platform struct {
 	allowFrom        string
 	sessionScope     string // "user" (default) | "channel" | "thread"
 	apiURL           string // Web API root override (base_url); "" = SDK default
+	dmThreads        bool   // dm_threads: thread top-level DMs like top-level channel messages
 	client           *slack.Client
 	socket           *socketmode.Client
 	handler          core.MessageHandler
@@ -76,6 +77,14 @@ func New(opts map[string]any) (core.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	dmThreads := false
+	if v, present := opts["dm_threads"]; present && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("slack: dm_threads must be a boolean, got %T", v)
+		}
+		dmThreads = b
+	}
 	if apiURL != "" {
 		// Log where both tokens will go, so a typo in base_url is visible.
 		slog.Info("slack: using custom Web API root", "base_url", describeAPIURL(apiURL))
@@ -92,6 +101,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		allowFrom:        allowFrom,
 		sessionScope:     scope,
 		apiURL:           apiURL,
+		dmThreads:        dmThreads,
 		channelNameCache: make(map[string]string),
 	}, nil
 }
@@ -323,8 +333,9 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				// Use the same timestamp the reply will be routed to
 				// (assistantOrThreadTS): thread root in a thread, the message ts
 				// for a top-level channel message, and "" for a top-level DM —
-				// so DMs fall back to the user-scoped key and stay continuous.
-				threadTS := assistantOrThreadTS(ev)
+				// so DMs fall back to the user-scoped key and stay continuous,
+				// unless dm_threads is set, in which case they are threaded too.
+				threadTS := assistantOrThreadTS(ev, p.dmThreads)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
 				ts := ev.TimeStamp
 
@@ -501,14 +512,17 @@ func slackFileDisplayName(f slackevents.File) string {
 // preserving the old behavior of keeping conversations in threads.
 //
 // For DM messages (channel_type=im) that are not in an Assistant thread:
-// return empty so replies go top-level (natural 1-on-1 conversation).
-func assistantOrThreadTS(ev *slackevents.MessageEvent) string {
+// return empty so replies go top-level (natural 1-on-1 conversation), unless
+// dmThreads is set (the dm_threads option): then a top-level DM is treated like
+// a top-level channel message, so the reply is threaded under it and, with
+// session_scope = "thread", that thread is its own session.
+func assistantOrThreadTS(ev *slackevents.MessageEvent, dmThreads bool) string {
 	if ev.ThreadTimeStamp != "" {
 		// Already in a thread (Assistant Chat tab or regular thread reply).
 		return ev.ThreadTimeStamp
 	}
-	// For non-DM channels, thread under the user's message.
-	if ev.ChannelType != "im" {
+	// For non-DM channels (and DMs when dm_threads is on), thread under the user's message.
+	if ev.ChannelType != "im" || dmThreads {
 		return ev.TimeStamp
 	}
 	// DM top-level: top-level reply is natural.
