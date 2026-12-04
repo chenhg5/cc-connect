@@ -629,28 +629,64 @@ func TestWaitClaudeUsageProbeCleanupDoesNotKillAnExitedProcess(t *testing.T) {
 	}
 }
 
-func TestRunClaudeUsageProbeTimeoutReapsChild(t *testing.T) {
+func TestRunClaudeUsageProbeCancellationReapsChildAfterSlowStartup(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses a POSIX shell script as a fake claude binary")
 	}
 	pidFile := filepath.Join(t.TempDir(), "pid")
 	t.Setenv("CC_CONNECT_PROBE_TEST_PID_FILE", pidFile)
-	setClaudeUsageProbeScript(t, `printf '%s' "$$" > "$CC_CONNECT_PROBE_TEST_PID_FILE"
+	// Startup can outlast the old 400ms deadline on a busy runner. Wait for
+	// the complete PID record before exercising cancellation and reaping.
+	setClaudeUsageProbeScript(t, `sleep 0.6
+printf '%s\n' "$$" > "$CC_CONNECT_PROBE_TEST_PID_FILE"
 exec sleep 30
 `)
-	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
-	defer cancel()
-	_, err := (&Agent{}).GetUsage(ctx)
-	if !errors.Is(err, context.DeadlineExceeded) {
-		t.Fatalf("expected deadline exceeded, got %v", err)
+	ctx, cancel := context.WithCancel(context.Background())
+	var probeErr error
+	done := make(chan struct{})
+	go func() {
+		_, probeErr = (&Agent{}).GetUsage(ctx)
+		close(done)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("usage probe did not return after cleanup cancellation")
+		}
+	})
+	startup := time.NewTimer(5 * time.Second)
+	defer startup.Stop()
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	var raw []byte
+	for !strings.HasSuffix(string(raw), "\n") {
+		select {
+		case <-done:
+			t.Fatalf("probe exited before startup handshake: %v", probeErr)
+		case <-startup.C:
+			t.Fatal("probe did not publish its PID before startup deadline")
+		case <-ticker.C:
+			var err error
+			raw, err = os.ReadFile(pidFile)
+			if err != nil && !errors.Is(err, os.ErrNotExist) {
+				t.Fatal(err)
+			}
+		}
 	}
-	raw, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatal(err)
+	pid, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+	if err != nil || pid <= 1 {
+		t.Fatalf("unexpected probe PID %q", raw)
 	}
-	pid, err := strconv.Atoi(string(raw))
-	if err != nil {
-		t.Fatal(err)
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("usage probe did not return after cancellation")
+	}
+	if !errors.Is(probeErr, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", probeErr)
 	}
 	process, err := os.FindProcess(pid)
 	if err != nil {

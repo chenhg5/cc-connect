@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -79,5 +80,28 @@ exit 7
 	}
 	if probeErr == nil || !strings.Contains(probeErr.Error(), "exit status 7") {
 		t.Fatalf("expected probe exit status, got %v", probeErr)
+	}
+}
+
+// Start the deadline only after exec has supplied the child PID.
+func TestClaudeUsageProcessDeadlineReapsChild(t *testing.T) {
+	cmd := exec.Command("sh", "-c", "exec sleep 30")
+	ptmx, err := startClaudeUsagePTY(cmd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ptmx.Close() }()
+	ctx, cancel := context.WithTimeout(context.Background(), 400*time.Millisecond)
+	defer cancel()
+	err = ptmx.wait(ctx)
+	if !errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		t.Fatalf("expected deadline to stop the child, got context=%v wait=%v", ctx.Err(), err)
+	}
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || cmd.ProcessState == nil || cmd.ProcessState.Success() {
+		t.Fatalf("expected the terminated child to be reaped, got wait=%v state=%v", err, cmd.ProcessState)
+	}
+	if err := cmd.Process.Signal(syscall.Signal(0)); !errors.Is(err, os.ErrProcessDone) && !errors.Is(err, syscall.ESRCH) {
+		t.Fatalf("probe process was not reaped: %v", err)
 	}
 }
