@@ -27,6 +27,8 @@ func TestSplitAtConclusion(t *testing.T) {
 		{"inline non-boundary ignored", "这就可以得出结论：答案", "", "这就可以得出结论：答案"},
 		{"fallback bold 结论", "过程\n**结论**：答案", "过程", "**结论**：答案"},
 		{"fallback bold colon inside", "过程\n**结论：** 答案", "过程", "**结论：** 答案"},
+		{"bold conclusion spanning the sentence", "过程 A\n**结论：这是答案**\n依据", "过程 A", "**结论：这是答案**\n依据"},
+		{"inline bold conclusion", "过程。**结论：答案**", "过程。", "**结论：答案**"},
 		{"fallback label with spaces", "过程\n结论 ：答案", "过程", "结论 ：答案"},
 		{"fallback heading", "过程\n### 结论\n答案", "过程", "### 结论\n答案"},
 		{"inline after fullwidth colon", "叙述（带 traceId）：结论：答案", "叙述（带 traceId）：", "结论：答案"},

@@ -115,8 +115,15 @@ func findInlineConclusion(md string) int {
 				break
 			}
 			pos := off + i
-			if strings.TrimSpace(md[pos+len(marker):]) != "" && endsWithConclusionBoundary(md[:pos]) && pos > best {
-				best = pos
+			// Keep a bold opener with the conclusion: for "…。**结论：答案**"
+			// the split must land before "**", otherwise the process keeps a
+			// dangling "**" and the answer loses its opening bold run.
+			answerPos := pos
+			for answerPos >= 2 && md[answerPos-1] == '*' && md[answerPos-2] == '*' {
+				answerPos -= 2
+			}
+			if strings.TrimSpace(md[pos+len(marker):]) != "" && endsWithConclusionBoundary(md[:answerPos]) && answerPos > best {
+				best = answerPos
 			}
 			off = pos + len(marker)
 		}
@@ -130,7 +137,7 @@ func endsWithConclusionBoundary(s string) bool {
 		return true
 	}
 	for _, p := range []string{"\n", "。", "；", "！", "？", ".", ";", "!", "?",
-		"：", ":", "）", ")", "】", "」", "》"} {
+		"：", ":", "）", ")", "】", "」", "》", "*"} {
 		if strings.HasSuffix(s, p) {
 			return true
 		}
@@ -312,6 +319,7 @@ func SplitConclusion(md string) (lead, main string) {
 var conclusionLabelRes = []*regexp.Regexp{
 	regexp.MustCompile(`^\*\*结论\s*[:：]\s*\*\*`), // **结论：** / **结论 : **
 	regexp.MustCompile(`^\*\*结论\*\*\s*[:：]`),    // **结论**： / **结论** :
+	regexp.MustCompile(`^\*\*结论\s*[:：]`),        // **结论：整句加粗**（bold run spans the whole sentence）
 	regexp.MustCompile(`^结论\s*[:：]`),            // 结论： / 结论 :
 }
 
