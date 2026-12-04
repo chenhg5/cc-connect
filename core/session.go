@@ -80,6 +80,11 @@ type Session struct {
 	// ResumeGoal records continuation intent; native goal state stays authoritative.
 	ResumeGoal bool `json:"resume_goal,omitempty"`
 
+	// Model is the model pinned to this session by `/model switch` when the
+	// project uses model_scope = "session". Empty means "use the agent's
+	// default model". Never set under the default global scope.
+	Model string `json:"model,omitempty"`
+
 	mu                 sync.Mutex `json:"-"`
 	busy               bool       `json:"-"`
 	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
@@ -415,6 +420,23 @@ func (s *Session) GetActiveProvider() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ActiveProvider
+}
+
+// SetModel pins model to this session without changing the agent default.
+// Pass an empty string to fall back to the agent default. Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Model = strings.TrimSpace(model)
+}
+
+// GetModel atomically reads the model pinned to this session. Empty means
+// "use the agent default".
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.
@@ -1299,6 +1321,7 @@ func (sm *SessionManager) saveLocked() {
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
 			AgentCwd:                      s.AgentCwd,
+			Model:                         s.Model,
 			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
 			HiddenFromList:                s.HiddenFromList,
 			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
