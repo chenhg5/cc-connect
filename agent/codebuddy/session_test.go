@@ -471,3 +471,33 @@ func TestHandleUser_MissingSummaryReportsFailure(t *testing.T) {
 		t.Errorf("UsedTokens = %d, want 93115", s.lastUsage.UsedTokens)
 	}
 }
+
+// Regression: CodeBuddy replays past tool notifications inside <cb_summary>,
+// and those notifications contain <summary> tags with raw tool errors. The
+// human-readable summary is the one at the TOP level of <cb_summary>; picking
+// a replayed <summary> makes looksLikeCompactFailure misreport "摘要生成失败".
+func TestCompactDisplaySummary_SkipsNestedHistorySummaries(t *testing.T) {
+	replayedError := "Background command \"git fetch\" failed with exit code 128"
+	payload := "<cb_summary>\n" +
+		"Summary of the conversation so far:\n" +
+		"<previous_user_message><task-notification><summary>" + replayedError + "</summary></task-notification></previous_user_message>\n" +
+		"<previous_assistant_message><summary>another replayed tool error: exit code 1</summary></previous_assistant_message>\n" +
+		"</cb_summary>"
+
+	if got := compactDisplaySummary(payload); got != "" {
+		t.Errorf("compactDisplaySummary() = %q, want empty (only replayed history summaries present)", got)
+	}
+}
+
+func TestCompactDisplaySummary_PrefersTopLevelSummary(t *testing.T) {
+	payload := "<cb_summary>" +
+		"<previous_user_message><task-notification><summary>Background command failed with exit code 128</summary></task-notification></previous_user_message>" +
+		"<summary>The user asked about X; the agent did Y.</summary>" +
+		"</cb_summary>"
+
+	got := compactDisplaySummary(payload)
+	want := "The user asked about X; the agent did Y."
+	if got != want {
+		t.Errorf("compactDisplaySummary() = %q, want top-level %q", got, want)
+	}
+}

@@ -511,28 +511,88 @@ func compactSummaryFromContent(text string) string {
 	return ""
 }
 
+// replayContainerTags are the wrappers CodeBuddy uses to replay past turns
+// inside <cb_summary>. A <summary> nested in one of these is a tool
+// notification's error text, NOT the human-readable compaction summary.
+var replayContainerTags = []string{
+	"previous_user_message", "previous_assistant_message",
+	"task-notification", "system-reminder",
+}
+
 // compactDisplaySummary returns the human-readable <summary> section only.
 // CodeBuddy's <cb_summary> replays the conversation for agent continuity;
-// showing all of it produces a wall of tool calls instead of a summary.
+// showing all of it produces a wall of tool calls instead of a summary. Only
+// a <summary> at the TOP level (outside any replay container) qualifies —
+// otherwise replayed task-notification errors get mistaken for the summary
+// and reported as "摘要生成失败".
 func compactDisplaySummary(payload string) string {
 	lower := strings.ToLower(payload)
-	for _, tag := range []string{"summary", "conversation_history_summary"} {
-		open := "<" + tag + ">"
-		idx := strings.Index(lower, open)
-		if idx < 0 {
+	const tag = "summary"
+	open, close := "<"+tag+">", "</"+tag+">"
+	for pos := 0; pos < len(lower); {
+		nextOpen := strings.Index(lower[pos:], open)
+		nextClose := strings.Index(lower[pos:], close)
+		if nextOpen < 0 {
+			break
+		}
+		start := pos + nextOpen
+		// Walk the container tags before this <summary>; if any replay
+		// wrapper is still open, this is nested history — skip it.
+		if replayDepth(lower[:start]) > 0 {
+			pos = start + len(open)
 			continue
 		}
-		start := idx + len(open)
-		end := strings.Index(strings.ToLower(payload[start:]), "</"+tag+">")
+		bodyStart := start + len(open)
+		end := strings.Index(lower[bodyStart:], close)
 		if end < 0 {
-			continue
+			break
 		}
-		body := strings.TrimSpace(html.UnescapeString(payload[start : start+end]))
+		body := strings.TrimSpace(html.UnescapeString(payload[bodyStart : bodyStart+end]))
 		if body != "" {
 			return body
 		}
+		pos = bodyStart + end + len(close)
+		_ = nextClose // close tags are counted in replayDepth, not here
 	}
 	return ""
+}
+
+// replayDepth counts currently-open replay container tags in text. Tags with
+// attributes (e.g. <task-notification data-x="y">) are handled by matching
+// only up to '>', and explicit closing tags decrement the depth.
+func replayDepth(text string) int {
+	depth := 0
+	for pos := 0; pos < len(text); {
+		l := strings.IndexByte(text[pos:], '<')
+		if l < 0 {
+			break
+		}
+		lt := pos + l
+		gt := strings.IndexByte(text[lt:], '>')
+		if gt < 0 {
+			break
+		}
+		tagEnd := lt + gt
+		inner := strings.TrimSpace(strings.ToLower(text[lt+1 : tagEnd]))
+		inner = strings.TrimSuffix(inner, "/")
+		closing := strings.HasPrefix(inner, "/")
+		name := strings.TrimPrefix(inner, "/")
+		if i := strings.IndexAny(name, " \t\n\r"); i >= 0 {
+			name = name[:i]
+		}
+		for _, wrapper := range replayContainerTags {
+			if name == wrapper {
+				if closing {
+					depth--
+				} else {
+					depth++
+				}
+				break
+			}
+		}
+		pos = tagEnd + 1
+	}
+	return depth
 }
 
 // looksLikeCompactFailure rejects summaries that are obviously a tool error
