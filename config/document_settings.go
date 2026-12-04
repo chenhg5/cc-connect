@@ -36,6 +36,9 @@ func globalSettingsEdits(u GlobalSettingsUpdate) []documentEdit {
 	if u.ToolMaxLen != nil {
 		add("display", "tool_max_len", *u.ToolMaxLen)
 	}
+	if u.ProcessMessages != nil {
+		add("display", "process_messages", *u.ProcessMessages)
+	}
 	if u.StreamPreviewOn != nil {
 		add("stream_preview", "enabled", *u.StreamPreviewOn)
 	}

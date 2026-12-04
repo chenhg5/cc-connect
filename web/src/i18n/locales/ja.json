@@ -378,6 +378,8 @@
     "toolMessagesHint": "ツール呼び出し進捗メッセージの表示・非表示を切替",
     "toolMaxLen": "ツールの最大文字数",
     "toolMaxLenHint": "ツール使用メッセージの最大文字数；0 = 制限なし",
+    "processMessages": "プロセスメッセージ",
+    "processMessagesHint": "中間メッセージを折りたたみカードにまとめます。card_mode が rich の場合は無効",
     "streamPreview": "ストリームプレビュー",
     "streamPreviewEnabled": "有効化",
     "streamPreviewEnabledHint": "IMでリアルタイムのストリーミング更新を表示",

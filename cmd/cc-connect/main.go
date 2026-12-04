@@ -580,6 +580,7 @@ func main() {
 				HistoryMaxLen:    &historyMaxLen,
 				HideAgentFooter:  hideAgentFooter,
 			})
+			engine.SetProcessMessages(config.EffectiveProcessMessages(cfg, &proj))
 		}
 
 		// Wire shell configuration
@@ -1256,6 +1257,9 @@ func main() {
 				iv := int(v)
 				u.ToolMaxLen = &iv
 			}
+			if v, ok := updates["process_messages"].(bool); ok {
+				u.ProcessMessages = &v
+			}
 			if v, ok := updates["stream_preview_enabled"].(bool); ok {
 				u.StreamPreviewOn = &v
 			}
@@ -1876,6 +1880,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		HistoryMaxLen:    &historyMaxLen,
 		HideAgentFooter:  hideAgentFooter,
 	})
+	engine.SetProcessMessages(config.EffectiveProcessMessages(cfg, proj))
 	result.DisplayUpdated = true
 
 	// Wire show_context_indicator and reply_footer from display config

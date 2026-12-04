@@ -195,6 +195,7 @@ type MsgKey string
 const (
 	MsgStarting                    MsgKey = "starting"
 	MsgThinking                    MsgKey = "thinking"
+	MsgProcessMessage              MsgKey = "process_message"
 	MsgTool                        MsgKey = "tool"
 	MsgToolResult                  MsgKey = "tool_result"
 	MsgToolResultFmtStatus         MsgKey = "tool_result_fmt_status"
@@ -925,6 +926,13 @@ var messages = map[MsgKey]map[Language]string{
 	MsgThinking: {
 		LangEnglish: "💭 %s",
 		LangChinese: "💭 %s",
+	},
+	MsgProcessMessage: {
+		LangEnglish:            "Process messages",
+		LangChinese:            "过程消息",
+		LangTraditionalChinese: "過程訊息",
+		LangJapanese:           "プロセスメッセージ",
+		LangSpanish:            "Mensajes de proceso",
 	},
 	MsgTool: {
 		LangEnglish:            "🔧 **Tool #%d: %s**\n---\n%s",

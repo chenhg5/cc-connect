@@ -343,6 +343,12 @@ type ProgressUpdateThrottler interface {
 	ProgressUpdateInterval() time.Duration
 }
 
+// ProcessMessageWriter is an optional Platform capability for platforms that
+// can render a turn's intermediate messages as folded cards.
+type ProcessMessageWriter interface {
+	WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title string) error
+}
+
 // ButtonOption represents a clickable inline button.
 type ButtonOption struct {
 	Text string // display text on the button

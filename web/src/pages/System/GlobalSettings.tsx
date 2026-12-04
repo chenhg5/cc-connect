@@ -79,6 +79,7 @@ export default function GlobalSettings() {
   const [thinkingMaxLen, setThinkingMaxLen] = useState(300);
   const [toolMessages, setToolMessages] = useState(true);
   const [toolMaxLen, setToolMaxLen] = useState(500);
+  const [processMessages, setProcessMessages] = useState(false);
   const [spEnabled, setSpEnabled] = useState(true);
   const [spInterval, setSpInterval] = useState(1500);
   const [rlMax, setRlMax] = useState(20);
@@ -96,6 +97,7 @@ export default function GlobalSettings() {
       setThinkingMaxLen(s.thinking_max_len ?? 300);
       setToolMessages(s.tool_messages ?? true);
       setToolMaxLen(s.tool_max_len ?? 500);
+      setProcessMessages(s.process_messages ?? false);
       setSpEnabled(s.stream_preview_enabled ?? true);
       setSpInterval(s.stream_preview_interval_ms ?? 1500);
       setRlMax(s.rate_limit_max_messages ?? 20);
@@ -122,6 +124,7 @@ export default function GlobalSettings() {
         thinking_max_len: thinkingMaxLen,
         tool_messages: toolMessages,
         tool_max_len: toolMaxLen,
+        process_messages: processMessages,
         stream_preview_enabled: spEnabled,
         stream_preview_interval_ms: spInterval,
         rate_limit_max_messages: rlMax,
@@ -204,6 +207,12 @@ export default function GlobalSettings() {
             onChange={setToolMaxLen}
             min={0}
             hint={t('settings.toolMaxLenHint', 'Max characters for tool use messages; 0 = no truncation')}
+          />
+          <Toggle
+            label={t('settings.processMessages', 'Process messages')}
+            value={processMessages}
+            onChange={setProcessMessages}
+            hint={t('settings.processMessagesHint', 'Fold intermediate messages into a collapsed card; inactive when card_mode is rich')}
           />
         </div>
       </Card>

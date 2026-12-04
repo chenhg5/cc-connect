@@ -378,6 +378,8 @@
     "toolMessagesHint": "Show or hide tool progress messages",
     "toolMaxLen": "Tool max length",
     "toolMaxLenHint": "Max characters for tool use messages; 0 = no truncation",
+    "processMessages": "Process messages",
+    "processMessagesHint": "Fold intermediate messages into a collapsed card; inactive when card_mode is rich",
     "streamPreview": "Stream preview",
     "streamPreviewEnabled": "Enable",
     "streamPreviewEnabledHint": "Show real-time streaming updates in IM",

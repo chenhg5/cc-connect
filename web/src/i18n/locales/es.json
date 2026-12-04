@@ -378,6 +378,8 @@
     "toolMessagesHint": "Mostrar u ocultar mensajes de progreso de herramientas",
     "toolMaxLen": "Longitud máx. de herramientas",
     "toolMaxLenHint": "Caracteres máximos para mensajes de uso de herramientas; 0 = sin truncar",
+    "processMessages": "Mensajes de proceso",
+    "processMessagesHint": "Agrupa los mensajes intermedios en una tarjeta plegable; inactivo cuando card_mode es rich",
     "streamPreview": "Vista previa en tiempo real",
     "streamPreviewEnabled": "Activar",
     "streamPreviewEnabledHint": "Mostrar actualizaciones en tiempo real en IM",

@@ -1,0 +1,209 @@
+package core
+
+import (
+	"context"
+	"errors"
+	"reflect"
+	"testing"
+)
+
+type processMessageWriteCall struct {
+	ctx      context.Context
+	replyCtx any
+	entries  []string
+	title    string
+}
+
+// stubProcessMessageWriter records every handoff so tests can assert what the
+// collector passed on, without depending on any real platform.
+type stubProcessMessageWriter struct {
+	calls     []processMessageWriteCall
+	returnErr error
+}
+
+var _ ProcessMessageWriter = (*stubProcessMessageWriter)(nil)
+
+func (w *stubProcessMessageWriter) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title string) error {
+	cp := append([]string(nil), entries...)
+	w.calls = append(w.calls, processMessageWriteCall{
+		ctx: ctx, replyCtx: replyCtx, entries: cp, title: title,
+	})
+	return w.returnErr
+}
+
+func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+
+	// Default state: disabled even though a writer is available.
+	c := NewProcessMessageCollector(false, w, "title")
+	if c.Captures() {
+		t.Fatal("disabled collector must report Captures()==false")
+	}
+	c.Collect(" intermediate ")
+	if err := c.Finish(context.Background(), "reply"); err != nil {
+		t.Fatalf("disabled Finish: %v", err)
+	}
+	if len(w.calls) != 0 {
+		t.Fatalf("disabled collector called writer %d times, want 0", len(w.calls))
+	}
+
+	// Enabled but platform does not implement the capability: still no capture.
+	noWriter := NewProcessMessageCollector(true, nil, "title")
+	if noWriter.Captures() {
+		t.Fatal("collector without writer must report Captures()==false")
+	}
+	noWriter.Collect(" ignored ")
+	if err := noWriter.Finish(context.Background(), "reply"); err != nil {
+		t.Fatalf("no-writer Finish: %v", err)
+	}
+}
+
+func TestProcessMessageCollector_CollectThenFinish(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	c := NewProcessMessageCollector(true, w, "my title")
+	if !c.Captures() {
+		t.Fatal("enabled collector with writer must report Captures()==true")
+	}
+
+	ctx := context.WithValue(context.Background(), testCtxKey{}, "ctx-value")
+	replyCtx := &struct{ ID string }{ID: "reply"}
+
+	c.Collect("  first segment  ")
+	c.Collect("second segment")
+	c.Collect("")
+	c.Collect("   ")
+	c.Collect("\tthird segment\n")
+
+	if len(w.calls) != 0 {
+		t.Fatalf("Collect must not call writer, got %d calls", len(w.calls))
+	}
+
+	if err := c.Finish(ctx, replyCtx); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(w.calls) != 1 {
+		t.Fatalf("Finish called writer %d times, want 1", len(w.calls))
+	}
+	call := w.calls[0]
+	want := []string{"first segment", "second segment", "third segment"}
+	if !reflect.DeepEqual(call.entries, want) {
+		t.Fatalf("entries = %q, want %q", call.entries, want)
+	}
+	if call.title != "my title" {
+		t.Fatalf("title = %q, want %q", call.title, "my title")
+	}
+	if call.ctx != ctx {
+		t.Fatal("Finish did not forward ctx to writer")
+	}
+	if call.replyCtx != replyCtx {
+		t.Fatal("Finish did not forward replyCtx to writer")
+	}
+	if call.ctx.Value(testCtxKey{}) != "ctx-value" {
+		t.Fatal("Finish forwarded a different context")
+	}
+}
+
+type testCtxKey struct{}
+
+func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	c := NewProcessMessageCollector(true, w, "title")
+
+	c.Collect("one")
+	if err := c.Finish(context.Background(), nil); err != nil {
+		t.Fatalf("first Finish: %v", err)
+	}
+	c.Collect("two")
+	if err := c.Finish(context.Background(), nil); err != nil {
+		t.Fatalf("second Finish: %v", err)
+	}
+	if len(w.calls) != 2 {
+		t.Fatalf("writer called %d times, want 2", len(w.calls))
+	}
+	if want := []string{"one"}; !reflect.DeepEqual(w.calls[0].entries, want) {
+		t.Fatalf("first call entries = %q, want %q", w.calls[0].entries, want)
+	}
+	if want := []string{"two"}; !reflect.DeepEqual(w.calls[1].entries, want) {
+		t.Fatalf("second call entries = %q, want %q (buffer not cleared)", w.calls[1].entries, want)
+	}
+}
+
+func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	c := NewProcessMessageCollector(true, w, "title")
+
+	c.Collect("one")
+	c.Collect("two")
+	c.Abort()
+	if err := c.Finish(context.Background(), nil); err != nil {
+		t.Fatalf("Finish after Abort: %v", err)
+	}
+	if len(w.calls) != 0 {
+		t.Fatalf("Abort must not call writer, got %d calls", len(w.calls))
+	}
+
+	// Buffer is empty after Abort: a later collection starts fresh.
+	c.Collect("three")
+	if err := c.Finish(context.Background(), nil); err != nil {
+		t.Fatalf("Finish after re-collect: %v", err)
+	}
+	if len(w.calls) != 1 {
+		t.Fatalf("writer called %d times, want 1", len(w.calls))
+	}
+	if want := []string{"three"}; !reflect.DeepEqual(w.calls[0].entries, want) {
+		t.Fatalf("entries = %q, want %q (Abort did not clear buffer)", w.calls[0].entries, want)
+	}
+}
+
+func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
+	wantErr := errors.New("writer failed")
+	w := &stubProcessMessageWriter{returnErr: wantErr}
+	c := NewProcessMessageCollector(true, w, "title")
+	c.Collect("one")
+	if err := c.Finish(context.Background(), nil); !errors.Is(err, wantErr) {
+		t.Fatalf("Finish error = %v, want %v", err, wantErr)
+	}
+}
+
+// Gap 1: segments that are blank or contain only an ellipsis marker must not
+// produce a card. The engine already drops standalone ellipsis events, but the
+// collector must be robust on its own so an empty card is never emitted.
+func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	c := NewProcessMessageCollector(true, w, "title")
+
+	// "\u2026" is the single-character ellipsis (U+2026); "...", "", and
+	// whitespace-only segments are equally empty for the collector.
+	for _, seg := range []string{"", "   ", "\t\n", "\u2026", "  \u2026  ", "..."} {
+		c.Collect(seg)
+	}
+	if err := c.Finish(context.Background(), nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(w.calls) != 0 {
+		t.Fatalf("writer called %d times for empty/ellipsis-only segments, want 0: %#v", len(w.calls), w.calls)
+	}
+}
+
+// Gap 2: the collector must buffer the original text verbatim. The design
+// explicitly requires storing raw markdown/HTML, not the inlineCodeText
+// cleaned-up display form produced by the Feishu card renderer.
+func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	c := NewProcessMessageCollector(true, w, "title")
+
+	original := "use `code` and <tag> and **bold**"
+	c.Collect(original)
+	if err := c.Finish(context.Background(), nil); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(w.calls) != 1 {
+		t.Fatalf("writer called %d times, want 1", len(w.calls))
+	}
+	if len(w.calls[0].entries) != 1 {
+		t.Fatalf("entries = %#v, want exactly one entry", w.calls[0].entries)
+	}
+	if got := w.calls[0].entries[0]; got != original {
+		t.Fatalf("entry = %q, want original text %q (must not be sanitized/rendered)", got, original)
+	}
+}

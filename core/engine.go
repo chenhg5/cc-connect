@@ -338,6 +338,7 @@ type DisplayCfg struct {
 	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
 	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
 	ToolMessages     bool
+	ProcessMessages  bool // fold intermediate messages into cards (platforms with ProcessMessageWriter only)
 	HistoryMaxLen    *int // max runes for /history entries; nil = default, 0 = no truncation
 	HideAgentFooter  bool // strip model/token footer lines emitted as agent text
 }
@@ -1007,6 +1008,13 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
 	e.display = cfg
+}
+
+// SetProcessMessages enables or disables folded intermediate-message cards.
+// The actual capture is decided per turn by ProcessMessageCollector.Captures(),
+// which also requires the platform to implement ProcessMessageWriter.
+func (e *Engine) SetProcessMessages(enabled bool) {
+	e.display.ProcessMessages = enabled
 }
 
 // SetInstantReply configures the immediate confirmation reply.
@@ -6563,7 +6571,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	buildStreamCardContent := func(thinking string, tools []cardToolEntry, answer string) string {
 		return buildCardContent(workspaceRenderer(thinking), renderCardToolReferences(tools, workspaceRenderer), workspaceRenderer(answer))
 	}
-	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
+	// Folded process messages are a per-turn concern: decide once whether this
+	// turn is captured, before creating the preview (capture mode disables it).
+	pmWriter, _ := state.platform.(ProcessMessageWriter)
+	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && pmWriter != nil, pmWriter, e.i18n.T(MsgProcessMessage))
+	collectedStart := 0 // independent cursor: capturing never advances segmentStart
+	spCfg := e.streamPreview
+	if collector.Captures() {
+		spCfg.Enabled = false
+	}
+	sp := newStreamPreview(spCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
 
@@ -6759,6 +6776,28 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		p := state.platform
 		state.mu.Unlock()
 
+		// One seam for all intermediate boundaries. The collector owns the
+		// captured text and its own cursor; freeze/detach stay at the call
+		// sites so the default (switch-off) path is byte-for-byte unchanged.
+		flushBoundary := func(previewActive bool) {
+			segment := strings.Join(textParts[collectedStart:], "")
+			if collector.Captures() {
+				collector.Collect(segment)
+				collectedStart = len(textParts)
+				return
+			}
+			if !previewActive && segment != "" {
+				for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
+					sendWorkspace(p, replyCtx, chunk)
+				}
+			}
+			// Keep the private cursor in step with the original one so the
+			// switch-off path stays identical across multiple boundaries.
+			collectedStart = len(textParts)
+			segmentStart = len(textParts)
+			silentHold = false
+		}
+
 		// main codebase has no per-session quiet flag; pr309 referenced
 		// sessionQuiet which we drop. e.display.ThinkingMessages /
 		// ToolMessages handle user-level quiet in the fallback branches.
@@ -6791,6 +6830,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Claude Code emits this between a Stop-hook-rejected draft and its
 			// rewritten answer. Discard only per-segment assistant text state so
 			// final aggregation cannot concatenate the invalid draft.
+			collector.Abort()
+			collectedStart = 0
 			textParts = nil
 			segmentStart = 0
 			silentBoundary = 0
@@ -6849,18 +6890,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						textParts = append(textParts, "\n\n")
 					}
 				} else {
-					if sp.canPreview() {
+					previewActive := sp.canPreview()
+					if previewActive {
 						sp.freeze()
 						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
 					}
-					segmentStart = len(textParts)
+					flushBoundary(previewActive)
 				}
 				silentHold = false
 			}
@@ -6875,16 +6910,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Flush accumulated text segment before thinking display
 				previewActive := sp.canPreview()
 				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-					silentHold = false
+					flushBoundary(previewActive)
 				}
 				sp.freeze()
 				if previewActive {
@@ -6936,18 +6962,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						textParts = append(textParts, "\n\n")
 					}
 				} else {
-					if sp.canPreview() {
+					previewActive := sp.canPreview()
+					if previewActive {
 						sp.freeze()
 						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
 					}
-					segmentStart = len(textParts)
+					flushBoundary(previewActive)
 				}
 				silentHold = false
 			}
@@ -6988,16 +7008,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Flush accumulated text segment before tool display
 				previewActive := sp.canPreview()
 				if len(textParts) > segmentStart {
-					if !previewActive {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-					silentHold = false
+					flushBoundary(previewActive)
 				}
 				sp.freeze()
 				if previewActive {
@@ -7325,16 +7336,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Flush accumulated text segment before permission prompt
 			previewActive := sp.canPreview()
 			if len(textParts) > segmentStart {
-				if !previewActive {
-					segment := strings.Join(textParts[segmentStart:], "")
-					if segment != "" {
-						for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-							sendWorkspace(p, replyCtx, chunk)
-						}
-					}
-				}
-				segmentStart = len(textParts)
-				silentHold = false
+				flushBoundary(previewActive)
 			}
 			// A permission prompt is a visible break in the rich-card stream.
 			// Finish the current card before waiting, then let the continuation
@@ -7505,13 +7507,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			// Folded turns keep segmentStart at 0 on purpose; skip the
+			// "all text" fallback so intermediate segments are not duplicated
+			// into the final reply.
+			// When folding is active, the collected segments are already on their
+			// way to the process card. The final reply must contain only the
+			// trailing text that was NOT collected (textParts[collectedStart:]).
+			// Using the full textParts here would re-broadcast every folded
+			// intermediate into the final answer (codex/opencode emit an empty
+			// EventResult.Content and rely entirely on these fallbacks).
+			uncollected := func() string {
+				if collector.Captures() {
+					if collectedStart < len(textParts) {
+						return strings.Join(textParts[collectedStart:], "")
+					}
+					return ""
+				}
+				return strings.Join(textParts, "")
+			}
+			if !collector.Captures() && len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && len(textParts) > 0 {
-				fullResponse = strings.Join(textParts, "")
+				fullResponse = uncollected()
 			}
 			if standaloneSilentSegment && isSilentReply(fullResponse) {
-				fullResponse = strings.Join(textParts, "")
+				fullResponse = uncollected()
 			}
 			if fullResponse == "" {
 				state.mu.Lock()
@@ -7647,6 +7667,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						cleanResponse = stripped
 					}
 				}
+			}
+
+			// Only a non-silent turn may surface folded process messages.
+			if isSilent {
+				collector.Abort()
+			} else if err := collector.Finish(e.ctx, replyCtx); err != nil {
+				slog.Warn("failed to write process messages", "error", err, "session", sessionKey)
 			}
 
 			if !isSilent && deliveryLabel != "" {
@@ -8086,6 +8113,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				segmentStart = 0
 				commentaryFlushActive = false
 				commentaryTextSurfaced = false
+				silentBoundary = 0
+				pendingSilentSegment = ""
+				silentHold = false
 				toolCount = 0
 				turnStart = time.Now()
 				firstEventLogged = false
@@ -8107,10 +8137,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				richSegmentStart = 0
 				lastRichCardUpdate = time.Time{}
 				lastRichCardLen = 0
+				// The queued turn has its own platform/reply context, so it
+				// needs a fresh collector and cursor as well as a fresh preview.
+				queuedPMWriter, _ := queued.platform.(ProcessMessageWriter)
+				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && queuedPMWriter != nil, queuedPMWriter, e.i18n.T(MsgProcessMessage))
+				collectedStart = 0
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
-				sp = newStreamPreview(e.streamPreview, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
+				queuedSpCfg := e.streamPreview
+				if collector.Captures() {
+					queuedSpCfg.Enabled = false
+				}
+				sp = newStreamPreview(queuedSpCfg, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
 
 				// Reset streaming card state for the next turn
@@ -8246,7 +8285,16 @@ channelClosed:
 		p := state.platform
 		state.mu.Unlock()
 
-		fullResponse := strings.Join(textParts, "")
+		// On abnormal exit with folding active, the collected segments already
+		// went to the process card via collector.Finish below. Keep the final
+		// reply limited to the uncollected trailing text so intermediates are not
+		// broadcast twice.
+		var fullResponse string
+		if collector.Captures() && collectedStart < len(textParts) {
+			fullResponse = strings.Join(textParts[collectedStart:], "")
+		} else {
+			fullResponse = strings.Join(textParts, "")
+		}
 		session.AddHistory("assistant", fullResponse)
 		// Persist immediately — this path runs on abnormal channel close,
 		// so deferring the save until the next foreground turn risks losing
@@ -8255,22 +8303,34 @@ channelClosed:
 
 		// Respect NO_REPLY even on abnormal exit so silent turns stay silent.
 		if isSilentReply(fullResponse) {
+			collector.Abort()
 			sp.discard()
 			slog.Info("silent reply suppressed (channel closed)", "session", session.ID)
 			return
 		}
 		if stripped, ok := stripTrailingSilentWithBoundary(fullResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
 			if strings.TrimSpace(stripped) == "" {
+				collector.Abort()
 				sp.discard()
 				return
 			}
 			fullResponse = stripped
 		}
+		if err := collector.Finish(e.ctx, replyCtx); err != nil {
+			slog.Warn("failed to write process messages on channel close", "error", err, "session", sessionKey)
+		}
 
-		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced {
+		// In folding mode segmentStart stays 0 on purpose, so the "unsent"
+		// boundary must come from collectedStart — otherwise every folded
+		// intermediate would be re-sent as the final reply on abnormal exit.
+		sendFrom := segmentStart
+		if collector.Captures() {
+			sendFrom = collectedStart
+		}
+		if (toolCount > 0 && sendFrom > 0) || commentaryTextSurfaced {
 			sp.discard()
-			if segmentStart < len(textParts) {
-				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
+			if sendFrom < len(textParts) {
+				unsent := stripSilentRemainder(textParts[sendFrom:], silentBoundary-sendFrom, e.display.HideAgentFooter)
 				if unsent != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
 						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
