@@ -30,18 +30,19 @@ func init() {
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
-	workDir      string
-	model        string
-	effort       string // passed as agy --effort
-	mode         string
-	cmd          string   // CLI binary name, default "agy"
-	cliExtraArgs []string // extra args from cmd after the binary name
-	configEnv    []string // env vars from [projects.agent.options.env]
-	timeout      time.Duration
-	providers    []core.ProviderConfig
-	activeIdx    int
-	sessionEnv   []string
-	mu           sync.RWMutex
+	workDir       string
+	attachmentDir string
+	model         string
+	effort        string // passed as agy --effort
+	mode          string
+	cmd           string   // CLI binary name, default "agy"
+	cliExtraArgs  []string // extra args from cmd after the binary name
+	configEnv     []string // env vars from [projects.agent.options.env]
+	timeout       time.Duration
+	providers     []core.ProviderConfig
+	activeIdx     int
+	sessionEnv    []string
+	mu            sync.RWMutex
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -49,6 +50,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if workDir == "" {
 		workDir = "."
 	}
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	model, _ := opts["model"].(string)
 	effort, _ := opts["reasoning_effort"].(string)
 	mode, _ := opts["mode"].(string)
@@ -78,15 +81,16 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 
 	return &Agent{
-		workDir:      workDir,
-		model:        model,
-		effort:       normalizeEffort(effort),
-		mode:         mode,
-		cmd:          cmd,
-		cliExtraArgs: extraArgs,
-		configEnv:    core.ParseConfigEnv(opts),
-		timeout:      timeout,
-		activeIdx:    -1,
+		workDir:       workDir,
+		attachmentDir: attachmentDir,
+		model:         model,
+		effort:        normalizeEffort(effort),
+		mode:          mode,
+		cmd:           cmd,
+		cliExtraArgs:  extraArgs,
+		configEnv:     core.ParseConfigEnv(opts),
+		timeout:       timeout,
+		activeIdx:     -1,
 	}, nil
 }
 
@@ -310,6 +314,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
+	attachmentDir := a.attachmentDir
 	timeout := a.timeout
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
@@ -322,9 +327,19 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+		s, err := newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+		if err != nil {
+			return nil, err
+		}
+		s.attachmentDir = attachmentDir
+		return s, nil
 	}
-	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	as, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	if err != nil {
+		return nil, err
+	}
+	as.attachmentDir = attachmentDir
+	return as, nil
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {

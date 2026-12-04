@@ -1024,3 +1024,23 @@ func TestOpencodeSessionSkipsPermissionPreparationForNewSession(t *testing.T) {
 		t.Fatal("new session not marked prepared")
 	}
 }
+
+func TestOpencodeSessionStageImages_UsesCustomAttachmentDir(t *testing.T) {
+	workDir := t.TempDir()
+	attachDir := filepath.Join(t.TempDir(), "opencode-attachments")
+	s := &opencodeSession{workDir: workDir, attachmentDir: attachDir}
+
+	_, imagePaths, err := s.stageImages("look", []core.ImageAttachment{
+		{MimeType: "image/png", Data: []byte("png")},
+	})
+	if err != nil {
+		t.Fatalf("stageImages: %v", err)
+	}
+	wantPrefix := filepath.Join(attachDir, "images") + string(filepath.Separator)
+	if len(imagePaths) != 1 || !strings.HasPrefix(imagePaths[0], wantPrefix) {
+		t.Fatalf("imagePaths = %v, want prefix %q", imagePaths, wantPrefix)
+	}
+	if _, err := os.Stat(filepath.Join(workDir, ".cc-connect")); !os.IsNotExist(err) {
+		t.Fatalf("workDir/.cc-connect must not be created, err=%v", err)
+	}
+}

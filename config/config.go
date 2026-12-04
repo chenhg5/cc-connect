@@ -739,7 +739,7 @@ func resolveEnvInConfig(cfg *Config) {
 }
 
 // expandHomeInConfig expands a leading ~ / ~/ in path-like agent options
-// (work_dir, base_dir) to the user's home directory. Without this, a config
+// (work_dir, attachment_dir, base_dir) to the user's home directory. Without this, a config
 // like work_dir = "~/.codex/workspace" is passed literally to exec.Cmd.Dir,
 // which fails at spawn time with a misleading "fork/exec ...: no such file
 // or directory" that points at the agent binary instead of the directory.
@@ -751,9 +751,11 @@ func expandHomeInConfig(cfg *Config) {
 	for i := range cfg.Projects {
 		proj := &cfg.Projects[i]
 		proj.BaseDir = expandLeadingHome(proj.BaseDir, home)
-		if v, ok := proj.Agent.Options["work_dir"]; ok {
-			if s, ok := v.(string); ok {
-				proj.Agent.Options["work_dir"] = expandLeadingHome(s, home)
+		for _, key := range []string{"work_dir", "attachment_dir"} {
+			if v, ok := proj.Agent.Options[key]; ok {
+				if s, ok := v.(string); ok {
+					proj.Agent.Options[key] = expandLeadingHome(s, home)
+				}
 			}
 		}
 	}

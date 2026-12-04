@@ -243,6 +243,10 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 	return s, nil
 }
 
+func (s *piSession) setAttachmentDir(workDir, attachmentDir string) {
+	s.attachDir = filepath.Join(core.ResolveAttachmentDir(workDir, attachmentDir), fmt.Sprintf("pi_%d", time.Now().UnixNano()))
+}
+
 // ── RPC process helpers (rpc=true) ──────────────────────────
 
 func (s *piSession) startRPC(resumeID string) error {

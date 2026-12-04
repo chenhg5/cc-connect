@@ -27,6 +27,7 @@ type cursorSession struct {
 	cmd              string   // CLI binary name
 	extraArgs        []string // extra args from cmd, prepended before agent args
 	workDir          string
+	attachmentDir    string
 	model            string
 	mode             string
 	extraEnv         []string
@@ -105,11 +106,11 @@ func (cs *cursorSession) Send(prompt string, messageID string, images []core.Ima
 				FileName: name,
 			})
 		}
-		imagePaths := core.SaveFilesToDisk(cs.workDir, messageID, imgFiles)
+		imagePaths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(cs.workDir, cs.attachmentDir), messageID, imgFiles)
 		prompt = core.AppendImageRefs(prompt, imagePaths)
 	}
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(cs.workDir, messageID, files)
+		filePaths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(cs.workDir, cs.attachmentDir), messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
 	}
 	if !cs.alive.Load() {

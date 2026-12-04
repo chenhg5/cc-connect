@@ -3569,3 +3569,30 @@ func TestSetModelThinkingSuffix(t *testing.T) {
 		t.Fatalf("after SetModel(acme/deep): model/thinking = %q/%q, want acme/deep/high", a.GetModel(), a.GetReasoningEffort())
 	}
 }
+
+func TestAttachmentDir_PiUsesCustomDirAndPropagates(t *testing.T) {
+	workDir := t.TempDir()
+	attachDir := filepath.Join(t.TempDir(), "pi-attachments")
+	ag, err := New(map[string]any{
+		"cmd":            "echo",
+		"work_dir":       workDir,
+		"attachment_dir": attachDir,
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := ag.(*Agent)
+	if got := a.WorkspaceAgentOptions()["attachment_dir"]; got != attachDir {
+		t.Fatalf("WorkspaceAgentOptions()[attachment_dir] = %v, want %q", got, attachDir)
+	}
+	sess, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = sess.Close() }()
+	ps := sess.(*piSession)
+	wantPrefix := attachDir + string(filepath.Separator) + "pi_"
+	if !strings.HasPrefix(ps.attachDir, wantPrefix) {
+		t.Fatalf("piSession.attachDir = %q, want prefix %q", ps.attachDir, wantPrefix)
+	}
+}
