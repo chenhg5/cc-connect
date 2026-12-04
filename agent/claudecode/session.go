@@ -571,6 +571,7 @@ func parseTaskInfo(raw map[string]any) core.TaskInfo {
 		Status:       strVal(raw, "status"),
 		OutputFile:   strVal(raw, "output_file"),
 		Summary:      strVal(raw, "summary"),
+		Result:       strVal(raw, "result"),
 		ParentTaskID: strVal(raw, "parent_task_id"),
 	}
 	if b, ok := raw["is_backgrounded"].(bool); ok {

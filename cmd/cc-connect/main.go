@@ -79,6 +79,63 @@ func cardTickInterval(cfg *config.Config) time.Duration {
 	return d
 }
 
+// subagentCardsV2 returns whether the parent/child result-card v2 semantics
+// are enabled. Default true; false restores the legacy parent-output cards.
+func subagentCardsV2(cfg *config.Config) bool {
+	if cfg.Display.SubagentCardsV2 == nil {
+		return true
+	}
+	return *cfg.Display.SubagentCardsV2
+}
+
+// waitingTickerInterval returns the configured [display] waiting_ticker_ms,
+// defaulting to 5s. Zero disables the waiting heartbeat; positive values are
+// clamped to [1s, 60s] so a bad config cannot hammer the platform API.
+func waitingTickerInterval(cfg *config.Config) time.Duration {
+	const (
+		defaultWaitingTick = 5 * time.Second
+		minWaitingTick     = time.Second
+		maxWaitingTick     = 60 * time.Second
+	)
+	if cfg.Display.WaitingTickerMs == nil {
+		return defaultWaitingTick
+	}
+	if *cfg.Display.WaitingTickerMs <= 0 {
+		return 0
+	}
+	d := time.Duration(*cfg.Display.WaitingTickerMs) * time.Millisecond
+	if d < minWaitingTick {
+		return minWaitingTick
+	}
+	if d > maxWaitingTick {
+		return maxWaitingTick
+	}
+	return d
+}
+
+// subagentResultDigestChars returns the child-card digest cap. Default 2000;
+// 0 means the full result; negative values fall back to the default and very
+// large values are capped so one card cannot exceed the platform payload.
+func subagentResultDigestChars(cfg *config.Config) int {
+	const (
+		defaultDigest = 2000
+		// Keep the configured cap well under the 28KB card budget even for
+		// CJK text (3 bytes/rune); the engine also enforces a byte cap.
+		maxDigest = 8000
+	)
+	if cfg.Display.SubagentResultDigestChars == nil {
+		return defaultDigest
+	}
+	n := *cfg.Display.SubagentResultDigestChars
+	if n < 0 {
+		return defaultDigest
+	}
+	if n > maxDigest {
+		return maxDigest
+	}
+	return n
+}
+
 // cardStartDelay returns the configured [display] card_delay_ms. Unset falls
 // back to the engine default (single source of truth in core). A value <= 0
 // posts the card as soon as the turn starts; positive values are clamped to
@@ -432,12 +489,14 @@ func main() {
 		{
 			mode, tm, tool, tmlen, toollen, _, _ := config.EffectiveDisplay(cfg, &proj)
 			engine.SetDisplayConfig(core.DisplayCfg{
-				Mode:             mode,
-				CardMode:         config.EffectiveCardMode(cfg, &proj),
-				ThinkingMessages: tm,
-				ThinkingMaxLen:   tmlen,
-				ToolMaxLen:       toollen,
-				ToolMessages:     tool,
+				Mode:                      mode,
+				CardMode:                  config.EffectiveCardMode(cfg, &proj),
+				ThinkingMessages:          tm,
+				ThinkingMaxLen:            tmlen,
+				ToolMaxLen:                toollen,
+				ToolMessages:              tool,
+				SubagentCardsV2:           subagentCardsV2(cfg),
+				SubagentResultDigestChars: subagentResultDigestChars(cfg),
 			})
 		}
 
@@ -567,6 +626,8 @@ func main() {
 
 		// Card ticker: independent progress-card refresh (default 5s, 0 = off).
 		engine.SetCardTickInterval(cardTickInterval(cfg))
+		// Waiting-card heartbeat while background subagents run (default 5s).
+		engine.SetWaitingTickInterval(waitingTickerInterval(cfg))
 		// Card delay: quick answers stay card-free (default 2s, 0 = immediate).
 		engine.SetCardStartDelay(cardStartDelay(cfg))
 
@@ -1487,15 +1548,18 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload display config (includes legacy quiet → display mapping)
 	mode, tm, tool, tmlen, toollen, showCtx, showFooter := config.EffectiveDisplay(cfg, proj)
 	engine.SetDisplayConfig(core.DisplayCfg{
-		Mode:             mode,
-		CardMode:         config.EffectiveCardMode(cfg, proj),
-		ThinkingMessages: tm,
-		ThinkingMaxLen:   tmlen,
-		ToolMaxLen:       toollen,
-		ToolMessages:     tool,
+		Mode:                      mode,
+		CardMode:                  config.EffectiveCardMode(cfg, proj),
+		ThinkingMessages:          tm,
+		ThinkingMaxLen:            tmlen,
+		ToolMaxLen:                toollen,
+		ToolMessages:              tool,
+		SubagentCardsV2:           subagentCardsV2(cfg),
+		SubagentResultDigestChars: subagentResultDigestChars(cfg),
 	})
 	engine.SetCardTickInterval(cardTickInterval(cfg))
 	engine.SetCardStartDelay(cardStartDelay(cfg))
+	engine.SetWaitingTickInterval(waitingTickerInterval(cfg))
 	result.DisplayUpdated = true
 
 	// Wire show_context_indicator and reply_footer from display config

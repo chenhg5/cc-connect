@@ -198,6 +198,17 @@ type DisplayConfig struct {
 	// posted, in milliseconds. Default 2000: quick answers finish below the
 	// threshold and never post a card; 0 posts the card immediately.
 	CardDelayMs *int `toml:"card_delay_ms"`
+	// SubagentCardsV2 switches the parent/child result-card semantics:
+	// each child card uses the subagent's own result, and the parent's final
+	// aggregate is written back to the waiting main card. Default true;
+	// false restores the legacy behavior (child cards show the parent output).
+	SubagentCardsV2 *bool `toml:"subagent_cards_v2"`
+	// WaitingTickerMs is the heartbeat interval for a card waiting on
+	// background subagents, in milliseconds. Default 5000; 0 disables it.
+	WaitingTickerMs *int `toml:"waiting_ticker_ms"`
+	// SubagentResultDigestChars caps the subagent result shown on its own
+	// result card, in runes. Default 2000; 0 shows the full result.
+	SubagentResultDigestChars *int `toml:"subagent_result_digest_chars"`
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.

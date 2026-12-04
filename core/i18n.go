@@ -663,6 +663,11 @@ const (
 	MsgTaskCardSubagentFailed          MsgKey = "task_card_subagent_failed"
 	MsgTaskCardSubagentStopped         MsgKey = "task_card_subagent_stopped"
 	MsgTaskCardLoopDone                MsgKey = "task_card_loop_done"
+	MsgTaskCardFinalConclusion         MsgKey = "task_card_final_conclusion"
+	MsgTaskCardSubagentGeneric         MsgKey = "task_card_subagent_generic"
+	MsgTaskCardSubagentScene           MsgKey = "task_card_subagent_scene"
+	MsgTaskCardSubagentNoText          MsgKey = "task_card_subagent_no_text"
+	MsgTaskCardSubagentTruncated       MsgKey = "task_card_subagent_truncated"
 )
 
 var messages = map[MsgKey]map[Language]string{
@@ -825,6 +830,26 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardLoopDone: {
 		LangEnglish: "🔁 Loop · done",
 		LangChinese: "🔁 Loop · 已完成",
+	},
+	MsgTaskCardFinalConclusion: {
+		LangEnglish: "✅ Final conclusion · total %s",
+		LangChinese: "✅ 最终结论 · 总用时 %s",
+	},
+	MsgTaskCardSubagentGeneric: {
+		LangEnglish: "Child agent",
+		LangChinese: "子Agent",
+	},
+	MsgTaskCardSubagentScene: {
+		LangEnglish: "Child agent · %s",
+		LangChinese: "子Agent · %s",
+	},
+	MsgTaskCardSubagentNoText: {
+		LangEnglish: "（no text result）",
+		LangChinese: "（无文本结果）",
+	},
+	MsgTaskCardSubagentTruncated: {
+		LangEnglish: "\n\n… (%d chars total)",
+		LangChinese: "\n\n…（完整结果共 %d 字）",
 	},
 	MsgTaskCardProcessPanel: {
 		LangEnglish: "▶ Process · %d steps",

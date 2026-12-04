@@ -291,6 +291,7 @@ type TaskInfo struct {
 	IsBackgrounded *bool // nil when the producer omitted it
 	OutputFile     string
 	Summary        string
+	Result         string // task_notification final report (subagent output)
 	ParentTaskID   string
 	Ambient        bool
 }

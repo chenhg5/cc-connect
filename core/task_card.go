@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -21,6 +22,27 @@ var taskCardRetryGap = 15 * time.Second
 
 const (
 	defaultCardTickInterval = 5 * time.Second
+	// defaultSubagentResultDigestChars keeps a child result card readable while
+	// still showing its own conclusion/P0/P1 summary. The full report stays in
+	// the final aggregate on the main card.
+	defaultSubagentResultDigestChars = 2000
+	// finalResultBodyMaxBytes bounds the body written back to the main card.
+	// Feishu rejects cards over ~28KB of JSON, so the cap must be in bytes,
+	// not runes (CJK is 3 bytes/rune). Leaves room for the header, subagent
+	// list and footer.
+	finalResultBodyMaxBytes = 24000
+	// finalResultPanelCutoffBytes clears the folded process panel when the
+	// final body is large, keeping the main card under the payload budget.
+	finalResultPanelCutoffBytes = 12000
+	// maxChildCardBodyBytes keeps a subagent result card under the same
+	// payload budget; the digest notice reserves a little room.
+	maxChildCardBodyBytes = 22000
+	// maxFinalCardBodyBytes is the dedicated final-conclusion card budget
+	// (no process panel, but still header/footer).
+	maxFinalCardBodyBytes = 25000
+	// waitingTickerMaxDuration bounds an otherwise unbounded waiting
+	// heartbeat, so a lost task notification cannot PATCH Feishu forever.
+	waitingTickerMaxDuration = 6 * time.Hour
 	// DefaultCardStartDelay keeps quick answers card-free: a turn that finishes
 	// within this window replies normally and never posts a card. Long turns
 	// get the progress card at the threshold, without waiting for any event.
@@ -134,8 +156,11 @@ type subagentEntry struct {
 	// level drops it.
 	interimWaiting bool
 	background     bool // registered in the background (may outlive the turn)
-	started        time.Time
-	finished       time.Time
+	// resultCarded prevents a repeated final notification from posting the
+	// same subagent result card twice.
+	resultCarded bool
+	started      time.Time
+	finished     time.Time
 }
 
 // turnCard keeps one live progress card for the duration of a turn (or a
@@ -189,8 +214,11 @@ type turnCard struct {
 	// Background subagents (Claude Code task_* events). Kept separate from the
 	// tool timeline so the card can stay "waiting" after the main result and
 	// each completed subagent can be labelled on its own result card.
-	subagents         map[string]*subagentEntry
-	subagentOrder     []string
+	subagents     map[string]*subagentEntry
+	subagentOrder []string
+	// deliveredResults dedupes result cards for task ids the card never
+	// adopted via task_started (a repeated notification across turns).
+	deliveredResults  map[string]bool
 	runningAgents     map[string]bool // authoritative set from background_tasks_changed
 	levelSeen         bool            // background_tasks_changed has arrived (set is authoritative)
 	waitingAgents     bool            // terminal status deferred until runningAgents empties
@@ -198,14 +226,18 @@ type turnCard struct {
 	allDoneAgents     bool            // terminal title variant after waiting resolves
 	lastRender        time.Time
 	finished          bool
-	degradedNotified  bool
-	creating          bool
-	discardPending    bool // NO_REPLY arrived while the initial create was in flight
-	cardStarted       bool
-	rendering         bool        // a card request is in flight
-	pendingRender     bool        // a refresh was requested while rendering
-	backoffTimer      *time.Timer // one-shot retry scheduled while failure backoff holds
-	failCount         int
+	// finalized is set when the waiting card is closed with the parent's
+	// final aggregate. It prevents a queued waiting tick from overwriting the
+	// terminal frame with a stale "waiting" snapshot.
+	finalized        bool
+	degradedNotified bool
+	creating         bool
+	discardPending   bool // NO_REPLY arrived while the initial create was in flight
+	cardStarted      bool
+	rendering        bool        // a card request is in flight
+	pendingRender    bool        // a refresh was requested while rendering
+	backoffTimer     *time.Timer // one-shot retry scheduled while failure backoff holds
+	failCount        int
 	// Refresh telemetry: fields only, never a log line of its own. Attached to
 	// the terminal line so a frozen clock can be explained from one log entry.
 	renderCalls      int           // refreshes that reached the network
@@ -222,8 +254,9 @@ type turnCard struct {
 	startAborted     bool          // the turn's result arrived first; never post
 	startGen         int           // invalidates timers superseded by abort/rearm
 
-	done chan struct{}
-	once sync.Once
+	done        chan struct{}
+	once        sync.Once
+	waitingDone chan struct{} // closes the waiting heartbeat; nil when stopped
 }
 
 // newTurnCard returns nil when the platform cannot host a live card, so all
@@ -870,8 +903,6 @@ func (tc *turnCard) SetQueue(items []string) {
 	tc.render(false)
 }
 
-// isSubagentTask reports whether a task_* frame describes an Agent-tool
-// subagent (local_agent) rather than a background shell/monitor task.
 // taskDescription returns the subagent description, falling back to the
 // harness summary (`Agent "<description>" finished` / `is waiting on ...`)
 // when the notification frame omits the description field.
@@ -888,6 +919,8 @@ func taskDescription(t TaskInfo) string {
 	return ""
 }
 
+// isSubagentTask reports whether a task_* frame describes an Agent-tool
+// subagent (local_agent) rather than a background shell/monitor task.
 func isSubagentTask(t TaskInfo) bool {
 	if t.TaskType == "local_agent" {
 		return true
@@ -1057,7 +1090,16 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 				tc.runningAgents[t.TaskID] = true
 			} else if !a.interimWaiting {
 				// A foregrounding edge is not completion. Interim tasks stay
-				// running until their real report arrives.
+				// running until their real report arrives. A terminal status
+				// stored while the level still listed the task must not be
+				// lost just because the task was foregrounded.
+				if isTerminalTaskStatus(a.pendingFinalStatus) {
+					a.status = a.pendingFinalStatus
+					a.pendingFinalStatus = ""
+					if a.finished.IsZero() {
+						a.finished = time.Now()
+					}
+				}
 				delete(tc.runningAgents, t.TaskID)
 			}
 		}
@@ -1263,7 +1305,9 @@ func (tc *turnCard) hasSubagentsLocked() bool {
 func (tc *turnCard) failedSubagentsLocked() int {
 	n := 0
 	for _, a := range tc.subagents {
-		if a.status == "failed" {
+		if a.status == "failed" && isSubagentTask(TaskInfo{
+			TaskType: a.taskType, SubagentType: a.subagentType,
+		}) {
 			n++
 		}
 	}
@@ -1291,6 +1335,47 @@ func (tc *turnCard) HasTask(taskID string) bool {
 	return tc.subagents[taskID] != nil
 }
 
+// ClaimSubagentResultCard marks a subagent's result card as delivered so a
+// repeated final notification cannot post the same card twice. Returns true
+// for unknown ids (legacy frames without task metadata).
+func (tc *turnCard) ClaimSubagentResultCard(taskID string) bool {
+	if tc == nil || taskID == "" {
+		return true
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if a := tc.subagents[taskID]; a != nil {
+		if a.resultCarded {
+			return false
+		}
+		a.resultCarded = true
+		return true
+	}
+	if tc.deliveredResults == nil {
+		tc.deliveredResults = map[string]bool{}
+	}
+	if tc.deliveredResults[taskID] {
+		return false
+	}
+	tc.deliveredResults[taskID] = true
+	return true
+}
+
+// ReleaseSubagentResultCard undoes ClaimSubagentResultCard when the card
+// delivery failed, so a later retry can still post it.
+func (tc *turnCard) ReleaseSubagentResultCard(taskID string) {
+	if tc == nil || taskID == "" {
+		return
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	if a := tc.subagents[taskID]; a != nil {
+		a.resultCarded = false
+		return
+	}
+	delete(tc.deliveredResults, taskID)
+}
+
 // BeginWaiting flips a completed turn's card into the "main agent finished,
 // subagents still running" terminal state. Returns false when nothing is
 // running (the caller keeps the normal done card).
@@ -1305,10 +1390,106 @@ func (tc *turnCard) BeginWaiting() bool {
 		return false
 	}
 	tc.finishInternal(taskCardWaiting, "", true)
+	// The normal card ticker stopped with the parent turn. Without a waiting
+	// heartbeat the elapsed clock would freeze between task events (which can
+	// be minutes apart), so the card looks stuck even though the subagents are
+	// still running.
+	tc.startWaitingTicker()
 	// A task may have finished between the count check and the terminal build;
 	// in that case resolve straight to the all-done frame.
 	tc.maybeResolveWaiting()
 	return true
+}
+
+// startWaitingTicker starts the heartbeat that keeps a waiting card's elapsed
+// clock moving. It is a no-op when waiting_ticker_ms is 0 or the card is not
+// waiting.
+func (tc *turnCard) startWaitingTicker() {
+	if tc == nil {
+		return
+	}
+	interval := time.Duration(atomic.LoadInt64(&tc.e.waitingTickNanos))
+	tc.mu.Lock()
+	if tc.waitingDone != nil || !tc.waitingAgents || tc.finalized || interval <= 0 {
+		tc.mu.Unlock()
+		return
+	}
+	done := make(chan struct{})
+	tc.waitingDone = done
+	tc.mu.Unlock()
+	slog.Info("task card waiting ticker started",
+		"platform", tc.senderName(), "interval", interval, "session", tc.key)
+	go tc.waitingHeartbeat(interval, done)
+}
+
+// waitingHeartbeat refreshes only the elapsed clock and subagent list. It
+// reuses the normal failure backoff/single-flight so a rate-limited platform
+// is never hammered.
+func (tc *turnCard) waitingHeartbeat(interval time.Duration, done chan struct{}) {
+	ticker := time.NewTicker(interval)
+	deadline := time.NewTimer(waitingTickerMaxDuration)
+	clearDone := func() {
+		tc.mu.Lock()
+		if tc.waitingDone == done {
+			tc.waitingDone = nil
+		}
+		tc.mu.Unlock()
+	}
+	defer func() {
+		ticker.Stop()
+		deadline.Stop()
+		clearDone()
+		slog.Info("task card waiting ticker stopped",
+			"platform", tc.senderName(), "session", tc.key)
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		case <-tc.e.ctx.Done():
+			return
+		case <-deadline.C:
+			slog.Warn("task card waiting ticker deadline reached",
+				"platform", tc.senderName(), "session", tc.key,
+				"limit", waitingTickerMaxDuration)
+			return
+		case <-ticker.C:
+			// A config reload may disable or change the interval while the
+			// card is already waiting; apply it without a restart.
+			current := time.Duration(atomic.LoadInt64(&tc.e.waitingTickNanos))
+			if current <= 0 {
+				return
+			}
+			if current != interval {
+				ticker.Stop()
+				interval = current
+				ticker = time.NewTicker(interval)
+				continue
+			}
+			tc.mu.Lock()
+			active := tc.waitingAgents && !tc.finalized
+			tc.mu.Unlock()
+			if !active {
+				return
+			}
+			tc.refreshWaitingTick()
+		}
+	}
+}
+
+// stopWaitingTicker closes the waiting heartbeat. Safe to call multiple times
+// and from any path that closes or finalizes the card.
+func (tc *turnCard) stopWaitingTicker() {
+	if tc == nil {
+		return
+	}
+	tc.mu.Lock()
+	done := tc.waitingDone
+	tc.waitingDone = nil
+	tc.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
 }
 
 // maybeResolveWaiting advances a waiting card once every subagent has left the
@@ -1345,25 +1526,85 @@ func (tc *turnCard) maybeResolveWaiting() bool {
 // refreshWaitingCard re-applies the waiting card after a task-state change
 // while the terminal (finished) waiting card is live. Normal render() skips a
 // finished card, so the phase transition back to waiting needs an explicit
-// patch.
+// patch. Event-driven refreshes keep their immediate path.
 func (tc *turnCard) refreshWaitingCard() {
+	tc.refreshWaitingCardWithPolicy(false)
+}
+
+// refreshWaitingTick is the heartbeat path: it advances the elapsed clock and
+// honours the same failure backoff/single-flight as the running ticker.
+func (tc *turnCard) refreshWaitingTick() {
+	tc.refreshWaitingCardWithPolicy(true)
+}
+
+func (tc *turnCard) refreshWaitingCardWithPolicy(ticker bool) {
 	if tc == nil {
 		return
 	}
 	tc.mu.Lock()
-	if !tc.waitingAgents {
+	if !tc.waitingAgents || tc.finalized {
 		tc.mu.Unlock()
 		return
 	}
+	if ticker {
+		if tc.rendering {
+			tc.skipsInFlight++
+			tc.mu.Unlock()
+			return
+		}
+		minGap := time.Duration(0)
+		if tc.failCount > 0 {
+			minGap = taskCardRetryGap
+		}
+		if tc.failCount >= taskCardDegradedThreshold {
+			minGap = taskCardDegradedGap
+		}
+		if time.Since(tc.lastRender) < minGap {
+			tc.skipsThrottled++
+			tc.mu.Unlock()
+			return
+		}
+		tc.rendering = true
+		tc.renderCalls++
+	}
+	// applyCard owns failCount/lastRenderOK; stamping lastRender here lets the
+	// next tick honour the 15s/30s backoff after a rejected PATCH even for an
+	// event-driven refresh.
+	tc.lastRender = time.Now()
 	card := tc.buildCardLocked()
 	tc.mu.Unlock()
 	if !tc.canApply() {
+		if ticker {
+			tc.mu.Lock()
+			tc.rendering = false
+			tc.mu.Unlock()
+		}
 		return
 	}
 	tc.e.outboxFor(tc.key).push(func() {
-		if err := tc.applyCard(card); err != nil {
+		if ticker {
+			defer func() {
+				tc.mu.Lock()
+				tc.rendering = false
+				tc.mu.Unlock()
+			}()
+		}
+		// A waiting tick queued after the final frame must never resurrect the
+		// waiting state.
+		tc.mu.Lock()
+		finalized := tc.finalized
+		tc.mu.Unlock()
+		if finalized {
+			return
+		}
+		if err := tc.applyCardWithPolicy(card, ticker); err != nil {
 			slog.Warn("task card waiting refresh failed",
 				"platform", tc.senderName(), "session", tc.key, "error", err)
+			return
+		}
+		if ticker {
+			slog.Debug("task card waiting tick delivered",
+				"platform", tc.senderName(), "session", tc.key, "title", cardTitle(card))
 			return
 		}
 		slog.Info("task card waiting refresh delivered",
@@ -1382,11 +1623,13 @@ func (tc *turnCard) StopWaiting() {
 		tc.mu.Unlock()
 		return
 	}
+	tc.finalized = true
 	tc.waitingAgents = false
 	tc.processingResults = false
 	tc.status = taskCardStopped
 	card := tc.buildCardLocked()
 	tc.mu.Unlock()
+	tc.stopWaitingTicker()
 	if !tc.canApply() {
 		return
 	}
@@ -1404,17 +1647,24 @@ func (tc *turnCard) MarkResultsProcessed() {
 	if tc == nil {
 		return
 	}
+	// A final notification may have stored pendingFinalStatus while the level
+	// still listed the task, and the level drop may then be missed entirely.
+	// Apply those stale terminal states before deciding the card is still
+	// waiting, otherwise it would stay "父Agent等待" forever.
+	tc.ResolveStalePendingSubagents()
 	tc.mu.Lock()
 	if !tc.waitingAgents || tc.runningSubagentsLocked() > 0 {
 		tc.mu.Unlock()
 		return
 	}
+	tc.finalized = true
 	tc.waitingAgents = false
 	tc.processingResults = false
 	tc.allDoneAgents = true
 	tc.status = taskCardDone
 	card := tc.buildCardLocked()
 	tc.mu.Unlock()
+	tc.stopWaitingTicker()
 	if !tc.canApply() {
 		return
 	}
@@ -1426,6 +1676,186 @@ func (tc *turnCard) MarkResultsProcessed() {
 		}
 		slog.Info("task card subagent-all-done delivered",
 			"platform", tc.senderName(), "session", tc.key, "title", cardTitle(card))
+	})
+}
+
+// Elapsed is the time since the turn that owns this card started. The final
+// frame and the fallback conclusion card use the total, not the last
+// unsolicited turn's duration.
+func (tc *turnCard) Elapsed() time.Duration {
+	if tc == nil {
+		return 0
+	}
+	return time.Since(tc.started)
+}
+
+// HasRunningSubagents reports whether this waiting card still owns a running
+// subagent. The engine uses it to distinguish the final parent turn from an
+// intermediate report.
+func (tc *turnCard) HasRunningSubagents() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	defer tc.mu.Unlock()
+	return tc.runningSubagentsLocked() > 0
+}
+
+// ResolveStalePendingSubagents applies a terminal pendingFinalStatus for tasks
+// that are only still "running" because the authoritative
+// background_tasks_changed frame never arrived (or was dropped). It is a
+// last-resort fallback used when the parent says it has no more queued turns,
+// so a missing level drop cannot hide the final aggregate forever. Interim
+// tasks are never resolved this way.
+func (tc *turnCard) ResolveStalePendingSubagents() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	changed := false
+	for id, a := range tc.subagents {
+		if a == nil || a.interimWaiting || !isTerminalTaskStatus(a.pendingFinalStatus) {
+			continue
+		}
+		a.status = a.pendingFinalStatus
+		a.pendingFinalStatus = ""
+		if a.finished.IsZero() {
+			a.finished = time.Now()
+		}
+		delete(tc.runningAgents, id)
+		changed = true
+	}
+	tc.mu.Unlock()
+	return changed
+}
+
+// FinishWaitingWithResult closes a waiting card with the parent's final
+// aggregate answer, reusing the same message. The waiting card is already
+// terminal (finished=true), so SetBody/render refuse; this writes the body
+// directly. Returns false when the caller must send a dedicated final card
+// instead (body too large, no visible card, or the card is no longer waiting).
+// onApplyFailure, when non-nil, is called asynchronously if the platform
+// rejects the body frame; the card is then closed without a body.
+func (tc *turnCard) FinishWaitingWithResult(body string, onApplyFailure func(string)) bool {
+	if tc == nil {
+		return false
+	}
+	if len(body) > finalResultBodyMaxBytes {
+		return false
+	}
+	tc.mu.Lock()
+	if !tc.waitingAgents || tc.finalized || tc.runningSubagentsLocked() > 0 {
+		tc.mu.Unlock()
+		return false
+	}
+	if !tc.visible && tc.handle == nil && !tc.creating {
+		tc.mu.Unlock()
+		return false
+	}
+	tc.finalized = true
+	tc.waitingAgents = false
+	tc.processingResults = false
+	tc.allDoneAgents = true
+	tc.status = taskCardDone
+	tc.body = body
+	tc.preamble = ""
+	if len(body) >= finalResultPanelCutoffBytes {
+		// The answer is the payload that matters at this point; the folded
+		// process panel would push the card over the platform budget.
+		tc.process = nil
+		tc.droppedProcess = 0
+		tc.stepCount = 0
+	}
+	if tc.backoffTimer != nil {
+		tc.backoffTimer.Stop()
+		tc.backoffTimer = nil
+	}
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	tc.stopWaitingTicker()
+	if !tc.canApply() {
+		// The initial create failed and the handle is gone. The card was
+		// already finalized above, so the caller must deliver the aggregate in
+		// a dedicated card instead of dropping it.
+		if onApplyFailure != nil {
+			onApplyFailure(body)
+		}
+		return true
+	}
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card final result update failed",
+				"platform", tc.senderName(), "session", tc.key,
+				"body_len", len([]rune(body)), "error", err)
+			tc.applyDoneWithoutBody()
+			if onApplyFailure != nil {
+				onApplyFailure(body)
+			}
+			return
+		}
+		slog.Info("task card final result delivered",
+			"platform", tc.senderName(), "session", tc.key,
+			"body_len", len([]rune(body)), "title", cardTitle(card))
+	})
+	return true
+}
+
+// FinishWaitingAllDone closes a waiting card without a final body. Used when
+// the answer is delivered in a dedicated final-conclusion card.
+func (tc *turnCard) FinishWaitingAllDone() bool {
+	if tc == nil {
+		return false
+	}
+	tc.mu.Lock()
+	if !tc.waitingAgents || tc.finalized || tc.runningSubagentsLocked() > 0 {
+		tc.mu.Unlock()
+		return false
+	}
+	if !tc.visible && tc.handle == nil && !tc.creating {
+		tc.mu.Unlock()
+		return false
+	}
+	tc.finalized = true
+	tc.waitingAgents = false
+	tc.processingResults = false
+	tc.allDoneAgents = true
+	tc.status = taskCardDone
+	// The aggregate is delivered in a dedicated card; do not leave the
+	// first-turn progress summary looking like the final answer.
+	tc.body = ""
+	tc.preamble = ""
+	card := tc.buildCardLocked()
+	tc.mu.Unlock()
+	tc.stopWaitingTicker()
+	if !tc.canApply() {
+		return false
+	}
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card all-done update failed",
+				"platform", tc.senderName(), "session", tc.key, "error", err)
+			return
+		}
+		slog.Info("task card all-done delivered",
+			"platform", tc.senderName(), "session", tc.key, "title", cardTitle(card))
+	})
+	return true
+}
+
+// applyDoneWithoutBody patches a no-body all-done frame after a failed final
+// body apply, so the card does not stay visually "processing results".
+func (tc *turnCard) applyDoneWithoutBody() {
+	tc.mu.Lock()
+	saved := tc.body
+	tc.body = ""
+	card := tc.buildCardLocked()
+	tc.body = saved
+	tc.mu.Unlock()
+	tc.e.outboxFor(tc.key).push(func() {
+		if err := tc.applyCard(card); err != nil {
+			slog.Warn("task card all-done fallback failed",
+				"platform", tc.senderName(), "session", tc.key, "error", err)
+		}
 	})
 }
 
@@ -1631,6 +2061,13 @@ func (tc *turnCard) deliverTerminalFallback(status taskCardStatus, lastErr error
 // applyCard performs one card create/update with a bounded network timeout.
 // It runs on the session outbox goroutine (terminal delivery).
 func (tc *turnCard) applyCard(card *Card) error {
+	return tc.applyCardWithPolicy(card, false)
+}
+
+// applyCardWithPolicy is applyCard with a ticker flag. Ticker refreshes use
+// the platform's single-attempt update (no internal retry storm) and record
+// failures so the caller's 15s/30s backoff actually engages.
+func (tc *turnCard) applyCardWithPolicy(card *Card, ticker bool) error {
 	ctx, cancel := context.WithTimeout(tc.e.ctx, 10*time.Second)
 	defer cancel()
 
@@ -1653,6 +2090,11 @@ func (tc *turnCard) applyCard(card *Card) error {
 			tc.visible = true
 			tc.failCount = 0
 			tc.lastRenderOK = time.Now()
+		} else {
+			tc.failCount++
+			if tc.failCount > tc.failMax {
+				tc.failMax = tc.failCount
+			}
 		}
 		tc.mu.Unlock()
 		if err == nil {
@@ -1665,13 +2107,26 @@ func (tc *turnCard) applyCard(card *Card) error {
 				"title", cardTitle(card), "error", err)
 		}
 	} else {
-		err = tc.sender.UpdateTaskCard(ctx, handle, card)
+		if ticker {
+			if once, ok := tc.sender.(TaskCardTickerSender); ok {
+				err = once.UpdateTaskCardOnce(ctx, handle, card)
+			} else {
+				err = tc.sender.UpdateTaskCard(ctx, handle, card)
+			}
+		} else {
+			err = tc.sender.UpdateTaskCard(ctx, handle, card)
+		}
+		tc.mu.Lock()
 		if err == nil {
-			tc.mu.Lock()
 			tc.failCount = 0
 			tc.lastRenderOK = time.Now()
-			tc.mu.Unlock()
+		} else {
+			tc.failCount++
+			if tc.failCount > tc.failMax {
+				tc.failMax = tc.failCount
+			}
 		}
+		tc.mu.Unlock()
 	}
 	return err
 }

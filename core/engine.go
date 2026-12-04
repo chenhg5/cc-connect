@@ -21,6 +21,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 )
@@ -168,6 +169,13 @@ type DisplayCfg struct {
 	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
 	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
 	ToolMessages     bool
+	// SubagentCardsV2 makes child result cards carry the subagent's own
+	// result and routes the parent's final aggregate back to the waiting
+	// main card. False keeps the legacy parent-output child cards.
+	SubagentCardsV2 bool
+	// SubagentResultDigestChars caps the subagent result shown on its own
+	// result card (runes). 0 = full result.
+	SubagentResultDigestChars int
 }
 
 // InstantReplyCfg controls the immediate confirmation reply sent when a message
@@ -264,6 +272,13 @@ type Engine struct {
 	// posted; 0 posts it immediately. Quick turns below the threshold never
 	// create a card at all.
 	cardStartDelay time.Duration
+	// waitingTickNanos is the heartbeat interval for a card that is waiting
+	// on background subagents; 0 disables it. Atomic so a config reload is
+	// visible to a running heartbeat without a data race. The waiting card is
+	// already finished (the parent turn returned), so the normal card ticker
+	// has stopped and task events alone would leave the elapsed clock frozen
+	// for minutes.
+	waitingTickNanos int64
 
 	// Auto-compress settings
 	autoCompressEnabled   bool
@@ -486,7 +501,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		cancel:                cancel,
 		i18n:                  NewI18n(lang),
 		attachmentSendEnabled: true,
-		display:               DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true, CardMode: "legacy"},
+		display:               DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true, CardMode: "legacy", SubagentCardsV2: true, SubagentResultDigestChars: defaultSubagentResultDigestChars},
 		commands:              NewCommandRegistry(),
 		skills:                NewSkillRegistry(),
 		aliases:               make(map[string]string),
@@ -502,6 +517,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		showContextIndicator:  true,
 		cardTickInterval:      defaultCardTickInterval,
 		cardStartDelay:        DefaultCardStartDelay,
+		waitingTickNanos:      int64(defaultCardTickInterval),
 	}
 
 	if ag != nil {
@@ -1062,6 +1078,43 @@ func (e *Engine) SetMaxQueuedMessages(n int) {
 func (e *Engine) SetCardTickInterval(d time.Duration) {
 	if d >= 0 {
 		e.cardTickInterval = d
+	}
+}
+
+// SetWaitingTickInterval controls the heartbeat interval for a card that is
+// waiting on background subagents. Zero disables it.
+func (e *Engine) SetWaitingTickInterval(d time.Duration) {
+	if d < 0 {
+		return
+	}
+	atomic.StoreInt64(&e.waitingTickNanos, int64(d))
+	if d > 0 {
+		e.restartWaitingTickers()
+	}
+}
+
+// restartWaitingTickers re-arms the heartbeat for cards that are already
+// waiting when a config reload re-enables it. A heartbeat that is already
+// running observes the atomic interval change on its next tick, so this is a
+// no-op for those cards.
+func (e *Engine) restartWaitingTickers() {
+	e.interactiveMu.Lock()
+	states := make([]*interactiveState, 0, len(e.interactiveStates))
+	for _, st := range e.interactiveStates {
+		states = append(states, st)
+	}
+	e.interactiveMu.Unlock()
+	for _, st := range states {
+		st.mu.Lock()
+		cur := st.taskCard
+		waiting := append([]*turnCard(nil), st.waitingCards...)
+		st.mu.Unlock()
+		if cur != nil {
+			cur.startWaitingTicker()
+		}
+		for _, c := range waiting {
+			c.startWaitingTicker()
+		}
 	}
 }
 
@@ -3821,6 +3874,224 @@ func (e *Engine) reconcileWaitingOnResult(state *interactiveState, current *turn
 	e.pruneWaitingCards(state)
 }
 
+// waitingCardForTask finds the waiting card that owns this task. The live
+// state card is checked first; a new user turn may have rotated it into
+// state.waitingCards while the old card keeps tracking its children.
+func (e *Engine) waitingCardForTask(state *interactiveState, cur *turnCard, taskID string) *turnCard {
+	if state == nil {
+		return nil
+	}
+	if cur != nil && cur.IsWaiting() {
+		if taskID == "" {
+			if !cur.HasRunningSubagents() {
+				return cur
+			}
+			return nil
+		}
+		if cur.HasTask(taskID) {
+			return cur
+		}
+	}
+	if taskID == "" {
+		return nil
+	}
+	for _, c := range e.waitingCardsSnapshot(state) {
+		if c != nil && c.IsWaiting() && c.HasTask(taskID) {
+			return c
+		}
+	}
+	return nil
+}
+
+// handleParentChildResult delivers one unsolicited parent turn for the
+// parent/child card v2 semantics:
+//
+//   - every real subagent gets its own result card, including the last one;
+//   - a non-final parent output (a short acknowledgement) is not posted as a
+//     child card;
+//   - the final parent aggregate is written back to the waiting main card, or
+//     to a dedicated final-conclusion card when the main card cannot hold it.
+//
+// Returns true when the output was handled and the caller must not fall back
+// to the legacy child card / plain message path.
+func (e *Engine) handleParentChildResult(p Platform, replyCtx any, state *interactiveState, sessionKey string, agentSession AgentSession, workspaceDir, fullResponse, contextText string, elapsed time.Duration, completed []TaskInfo, last TaskInfo, pendingTurns int) bool {
+	subagents := subagentTaskInfos(completed)
+	if len(subagents) == 0 {
+		return false
+	}
+	cur := stateTaskCard(state)
+	// A background shell completion may be the frame that triggered this
+	// turn; the waiting card owns the last real subagent, not the shell.
+	ownerID := last.TaskID
+	if !isSubagentTask(last) && len(subagents) > 0 {
+		ownerID = subagents[len(subagents)-1].TaskID
+	}
+	waiting := e.waitingCardForTask(state, cur, ownerID)
+	if waiting == nil {
+		// A notification may carry a task the card never adopted, while a
+		// sibling in the same batch is tracked; try every subagent id.
+		for _, t := range subagents {
+			if t.TaskID == ownerID {
+				continue
+			}
+			if c := e.waitingCardForTask(state, cur, t.TaskID); c != nil {
+				waiting = c
+				break
+			}
+		}
+	}
+	if waiting == nil {
+		// No waiting card to own the final aggregate (restart, rotated card,
+		// or lost handle). Prefer the children's own reports; fall back to the
+		// legacy parent-output card when those are unavailable.
+		if fullResponse == "" {
+			for _, t := range subagents {
+				if isInterimTaskSummary(t.Summary) || strings.TrimSpace(t.Result) == "" {
+					continue
+				}
+				status := combinedTaskStatus([]TaskInfo{t}, t)
+				e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, e.subagentSceneFor(t), status, e.subagentResultDigest(t.Result), contextText, elapsed)
+			}
+			return true
+		}
+		scene := e.unsolicitedScene(completed, last)
+		status := combinedTaskStatus(completed, last)
+		return e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, scene, status, fullResponse, contextText, elapsed)
+	}
+
+	// Skip interim "waiting on its own background work" frames: they are not
+	// the subagent's report and must not produce an empty result card.
+	emit := make([]TaskInfo, 0, len(subagents))
+	ownResults := false
+	for _, t := range subagents {
+		if isInterimTaskSummary(t.Summary) {
+			// Explicitly interim ("waiting on its own background work"): the
+			// real report is still pending, so no result card yet.
+			continue
+		}
+		emit = append(emit, t)
+		if strings.TrimSpace(t.Result) != "" {
+			ownResults = true
+		}
+	}
+	if len(emit) == 0 {
+		// The waiting card already owns this turn; only interim or already
+		// carded children are in the batch. Suppress the parent's ack.
+		return true
+	}
+
+	// Safety net for a missed background_tasks_changed drop: when the parent
+	// reports no queued turns, a task whose final notification was already
+	// recorded must not keep the card waiting forever. Interim tasks are
+	// excluded by ResolveStalePendingSubagents.
+	if pendingTurns == 0 && waiting.HasRunningSubagents() {
+		if waiting.ResolveStalePendingSubagents() {
+			waiting.maybeResolveWaiting()
+		}
+	}
+	isFinal := pendingTurns == 0 && !waiting.HasRunningSubagents()
+
+	posted := false
+	if ownResults {
+		for _, t := range emit {
+			if strings.TrimSpace(t.Result) == "" && !isFinal {
+				// A later notification may still carry this child's real
+				// report; do not claim the task with an empty placeholder.
+				continue
+			}
+			if !waiting.ClaimSubagentResultCard(t.TaskID) {
+				continue
+			}
+			body := e.subagentResultDigest(t.Result)
+			if body == "" {
+				body = e.i18n.T(MsgTaskCardSubagentNoText)
+			}
+			status := combinedTaskStatus([]TaskInfo{t}, t)
+			if e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, e.subagentSceneFor(t), status, body, contextText, elapsed) {
+				posted = true
+			} else {
+				waiting.ReleaseSubagentResultCard(t.TaskID)
+			}
+		}
+	} else if !isFinal && fullResponse != "" {
+		// Legacy CLI: task_notification has no result. Keep the old single
+		// card built from the parent's output for intermediate turns. On the
+		// final turn this output is the aggregate conclusion and belongs on
+		// the main card, not on a mislabeled child card.
+		scene := e.unsolicitedScene(completed, last)
+		status := combinedTaskStatus(completed, last)
+		posted = e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, scene, status, fullResponse, contextText, elapsed)
+	}
+
+	if !isFinal {
+		// The parent's short acknowledgement is intentionally not posted: the
+		// child cards carry the actual reports. With own results this output
+		// is suppressed even if every card was already delivered.
+		return ownResults || posted
+	}
+
+	return e.deliverFinalAggregate(p, replyCtx, sessionKey, agentSession, workspaceDir, fullResponse, contextText, waiting)
+}
+
+// deliverFinalAggregate writes the parent's final aggregate to the waiting
+// main card, or to a dedicated final-conclusion card when the main card cannot
+// hold it. Either way the waiting card is closed as all-done.
+func (e *Engine) deliverFinalAggregate(p Platform, replyCtx any, sessionKey string, agentSession AgentSession, workspaceDir, fullResponse, contextText string, waiting *turnCard) bool {
+	// Strip internal reasoning/marker blocks the same way a normal final reply
+	// is prepared.
+	finalBody := strings.TrimSpace(stripProcessTokens(fullResponse))
+	if finalBody == "" {
+		finalBody = fullResponse
+	}
+	totalElapsed := waiting.Elapsed()
+	if footer := e.buildReplyFooter(e.agent, agentSession, workspaceDir, contextText, totalElapsed); footer != "" {
+		waiting.SetFooter(footer)
+	}
+	deliverFallback := func(body string) bool {
+		if e.relayFinalConclusionCard(p, replyCtx, sessionKey, agentSession, workspaceDir, body, contextText, totalElapsed) {
+			return true
+		}
+		plain := body
+		if contextText != "" {
+			plain += "\n" + contextText
+		}
+		for _, chunk := range splitMessage(plain, maxPlatformMessageLen) {
+			e.send(p, replyCtx, chunk)
+		}
+		return false
+	}
+	if strings.TrimSpace(fullResponse) == "" {
+		waiting.FinishWaitingAllDone()
+		return true
+	}
+	onFailure := func(body string) {
+		deliverFallback(body)
+	}
+	if waiting.FinishWaitingWithResult(finalBody, onFailure) {
+		return true
+	}
+	// A new child may have joined between the isFinal check and the write, or
+	// another path may have finalized the card. In both cases this output is
+	// not the final aggregate; leave the card waiting and do not emit a
+	// mislabeled final card.
+	if !waiting.IsWaiting() {
+		// StopWaiting/teardown finalized the card while this aggregate was in
+		// flight; the answer still has to reach the user.
+		deliverFallback(finalBody)
+		return true
+	}
+	if waiting.HasRunningSubagents() {
+		// A new child joined after the isFinal check; this output is not the
+		// final aggregate. Leave the card waiting.
+		return true
+	}
+	// The main card cannot take the body (too large / lost handle). Close it
+	// without a body and send the dedicated final-conclusion card.
+	waiting.FinishWaitingAllDone()
+	deliverFallback(finalBody)
+	return true
+}
+
 // taskIDOf keeps debug logs nil-safe.
 func taskIDOf(t *TaskInfo) string {
 	if t == nil {
@@ -3855,6 +4126,12 @@ func upsertTaskInfo(list []TaskInfo, task TaskInfo) []TaskInfo {
 	}
 	for i := range list {
 		if list[i].TaskID == task.TaskID {
+			// A repeat notification may omit the report (interim stop, level
+			// edge); keep the last non-empty result so the child card can be
+			// rendered after the parent finally reports it.
+			if strings.TrimSpace(task.Result) == "" && strings.TrimSpace(list[i].Result) != "" {
+				task.Result = list[i].Result
+			}
 			list[i] = task
 			return list
 		}
@@ -3894,6 +4171,76 @@ func unsolicitedScene(completed []TaskInfo, last TaskInfo) string {
 	return "子Agent · " + desc
 }
 
+// unsolicitedScene is the i18n-aware scene label used by the delivery paths.
+// The package-level helper remains for legacy tests.
+func (e *Engine) unsolicitedScene(completed []TaskInfo, last TaskInfo) string {
+	subagents := subagentTaskInfos(completed)
+	desc := ""
+	if len(subagents) == 1 {
+		desc = strings.TrimSpace(taskDescription(subagents[0]))
+	} else if len(subagents) == 0 && isSubagentTask(last) {
+		desc = strings.TrimSpace(taskDescription(last))
+	}
+	if desc == "" {
+		return e.i18n.T(MsgTaskCardSubagentGeneric)
+	}
+	return e.i18n.Tf(MsgTaskCardSubagentScene, desc)
+}
+
+// subagentSceneFor names one concrete subagent result card. Unlike
+// unsolicitedScene it is used when a batch contains several children and each
+// gets its own card.
+func (e *Engine) subagentSceneFor(t TaskInfo) string {
+	desc := strings.TrimSpace(taskDescription(t))
+	if desc == "" {
+		return e.i18n.T(MsgTaskCardSubagentGeneric)
+	}
+	return e.i18n.Tf(MsgTaskCardSubagentScene, desc)
+}
+
+// subagentResultDigest caps the text shown on a child result card while
+// keeping the full report in the final aggregate. The rune cap comes from
+// config (0 = none); a byte cap is always enforced because Feishu's card
+// budget is measured in bytes.
+func (e *Engine) subagentResultDigest(result string) string {
+	result = strings.TrimSpace(stripProcessTokens(result))
+	if result == "" {
+		return result
+	}
+	runes := []rune(result)
+	total := len(runes)
+	truncated := false
+	if maxRunes := e.display.SubagentResultDigestChars; maxRunes > 0 && total > maxRunes {
+		runes = runes[:maxRunes]
+		truncated = true
+	}
+	out := string(runes)
+	if len(out) > maxChildCardBodyBytes {
+		out = truncateUTF8Bytes(out, maxChildCardBodyBytes-128)
+		truncated = true
+	}
+	if truncated {
+		out += e.i18n.Tf(MsgTaskCardSubagentTruncated, total)
+	}
+	return out
+}
+
+// truncateUTF8Bytes cuts s to at most maxBytes without splitting a rune.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	b := []byte(s)
+	cut := maxBytes
+	for cut > 0 && cut < len(b) && b[cut]&0xC0 == 0x80 {
+		cut--
+	}
+	return string(b[:cut])
+}
+
 // subagentTitleKey picks the child-agent result card title from the task status.
 func subagentTitleKey(status string) MsgKey {
 	switch normalizeTaskStatus(status) {
@@ -3927,6 +4274,17 @@ func (e *Engine) relayUnsolicitedAsCard(p Platform, replyCtx any, sessionKey str
 func (e *Engine) relayAutoTurnAsCard(p Platform, replyCtx any, sessionKey string, agentSession AgentSession, workspaceDir, origin, body, contextText string, elapsed time.Duration) bool {
 	return e.relayUnsolicitedCard(p, replyCtx, sessionKey, agentSession, workspaceDir,
 		e.i18n.T(autoTurnTitleKey(origin)), "purple", body, contextText, elapsed)
+}
+
+// relayFinalConclusionCard is the fallback used when the parent's final
+// aggregate cannot be written back to the waiting main card (payload limit or
+// lost handle). The title deliberately does not name a subagent.
+func (e *Engine) relayFinalConclusionCard(p Platform, replyCtx any, sessionKey string, agentSession AgentSession, workspaceDir, body, contextText string, elapsed time.Duration) bool {
+	if len(body) > maxFinalCardBodyBytes {
+		return false
+	}
+	return e.relayUnsolicitedCard(p, replyCtx, sessionKey, agentSession, workspaceDir,
+		e.i18n.Tf(MsgTaskCardFinalConclusion, formatCardElapsed(elapsed)), "green", body, contextText, elapsed)
 }
 
 // combinedTaskStatus picks the most severe status when one parent output
@@ -4146,39 +4504,47 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					fullResponse = strings.Join(textParts, "")
 				}
 
-				if fullResponse != "" {
-					elapsed := time.Since(turnStart)
-					contextText := ""
-					if e.showContextIndicator && event.InputTokens >= 100 {
-						contextText = contextIndicatorText(event.InputTokens)
+				elapsed := time.Since(turnStart)
+				contextText := ""
+				if e.showContextIndicator && event.InputTokens >= 100 {
+					contextText = contextIndicatorText(event.InputTokens)
+				}
+				autoOrigin := ""
+				if event.Metadata != nil {
+					if v, ok := event.Metadata["turn_origin"].(string); ok {
+						autoOrigin = v
 					}
-					autoOrigin := ""
-					if event.Metadata != nil {
-						if v, ok := event.Metadata["turn_origin"].(string); ok {
-							autoOrigin = v
-						}
+				}
+				posted := false
+				hasSubagentResults := len(subagentTaskInfos(completedSinceOutput)) > 0
+				// Parent/child v2: each child card carries the subagent's
+				// own result, and the final aggregate goes back to the
+				// waiting main card. It must run even when the parent text
+				// is empty: the child reports and the all-done frame still
+				// have to be delivered. Legacy platforms/CLIs keep the old
+				// parent-output child card.
+				if e.display.SubagentCardsV2 && e.display.CardMode == "unified" && (fullResponse != "" || hasSubagentResults) {
+					posted = e.handleParentChildResult(p, replyCtx, state, sessionKey, agentSession, workspaceDir, fullResponse, contextText, elapsed, completedSinceOutput, lastCompletedTask, event.PendingTurns)
+				} else if unsolicitedHasSubagent(completedSinceOutput, lastCompletedTask) && fullResponse != "" {
+					// Only Agent-tool subagents get the subagent card. A
+					// single agent's background shell/monitor output keeps
+					// the old plain-message path, so single-agent behaviour
+					// is unchanged.
+					scene := e.unsolicitedScene(completedSinceOutput, lastCompletedTask)
+					taskStatus := combinedTaskStatus(completedSinceOutput, lastCompletedTask)
+					posted = e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, scene, taskStatus, fullResponse, contextText, elapsed)
+				}
+				// Loop wakeups / scheduled tasks also get a unified card.
+				if !posted && autoOrigin != "" && fullResponse != "" {
+					posted = e.relayAutoTurnAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, autoOrigin, fullResponse, contextText, elapsed)
+				}
+				if !posted && fullResponse != "" {
+					body := fullResponse
+					if contextText != "" {
+						body += "\n" + contextText
 					}
-					posted := false
-					// Only Agent-tool subagents get the subagent card. A single
-					// agent's background shell/monitor output keeps the old
-					// plain-message path, so single-agent behaviour is unchanged.
-					if unsolicitedHasSubagent(completedSinceOutput, lastCompletedTask) {
-						scene := unsolicitedScene(completedSinceOutput, lastCompletedTask)
-						taskStatus := combinedTaskStatus(completedSinceOutput, lastCompletedTask)
-						posted = e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, scene, taskStatus, fullResponse, contextText, elapsed)
-					}
-					// Loop wakeups / scheduled tasks also get a unified card.
-					if !posted && autoOrigin != "" {
-						posted = e.relayAutoTurnAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, autoOrigin, fullResponse, contextText, elapsed)
-					}
-					if !posted {
-						body := fullResponse
-						if contextText != "" {
-							body += "\n" + contextText
-						}
-						for _, chunk := range splitMessage(body, maxPlatformMessageLen) {
-							e.send(p, replyCtx, chunk)
-						}
+					for _, chunk := range splitMessage(body, maxPlatformMessageLen) {
+						e.send(p, replyCtx, chunk)
 					}
 				}
 				// The follow-up turn that processes the last subagent report
