@@ -7073,7 +7073,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = []string{event.Content}
 				segmentStart = 0
 				partialText = event.Content
-				richSegmentStart, richBoundary = 0, 0
+				richSegmentStart = 0
 				cardAnswerText.Reset()
 				cardAnswerText.WriteString(event.Content)
 			}
