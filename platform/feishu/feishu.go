@@ -2791,10 +2791,16 @@ func isKnowledgeStagingDir(dir string) bool {
 // 正文命中已知前缀即取其后的路径。等价地保留原「防路径污染」语义——路径在遇到
 // 空白/引号/反引号即截断，避免把尾随中文或正文吞进路径（与 KNOWLEDGE_CACHE_DIR
 // 同一思路），allowedRoots 守卫再兜底拒绝越权路径。
+const (
+	deliverPrefixRootCause    = "CC_DELIVER_FILE_ROOT_CAUSE="
+	deliverPrefixAlertSummary = "CC_DELIVER_FILE_ALERT_SUMMARY="
+	deliverPrefixGeneric      = "CC_DELIVER_FILE="
+)
+
 var deliverFilePrefixes = []string{
-	"CC_DELIVER_FILE_ROOT_CAUSE=",
-	"CC_DELIVER_FILE_ALERT_SUMMARY=",
-	"CC_DELIVER_FILE=",
+	deliverPrefixRootCause,
+	deliverPrefixAlertSummary,
+	deliverPrefixGeneric,
 }
 
 // isDeliverPathTerm reports whether c terminates a CC_DELIVER_FILE path: any
@@ -3202,19 +3208,27 @@ func underTmpRoots(clean string) bool {
 	return false
 }
 
-// deliverableFileContents scans the outgoing reply for CC_DELIVER_FILE_<type>=
-// lines via full-text literal prefix matching (no regex), reads each referenced
-// temp file, and returns their contents for delivery. Paths are extracted in
-// document order, so multiple tokens (and the two distinct types) appear in the
-// chat in the same order the agent emitted them. Only absolute paths under the
-// platform temp dir or the fixed /tmp root are accepted, so a malformed or
+// deliverableFile is one CC_DELIVER_FILE_<type>= payload read from the reply.
+// The prefix identifies its type so callers can choose the delivery shape
+// (root-cause / alert-summary cards vs. generic text).
+type deliverableFile struct {
+	prefix string
+	text   string
+}
+
+// deliverableFiles scans the outgoing reply for CC_DELIVER_FILE_<type>= lines
+// via full-text literal prefix matching (no regex), reads each referenced temp
+// file, and returns their contents with the matched prefix. Paths are extracted
+// in document order, so multiple tokens (and the two distinct types) appear in
+// the chat in the same order the agent emitted them. Only absolute paths under
+// the platform temp dir or the fixed /tmp root are accepted, so a malformed or
 // malicious line cannot make cc-connect read arbitrary files. This mirrors the
 // knowledge-base write convention (save-alert-conclusion.js), which stages files
 // under /tmp. Files are removed after a successful read. Failures (missing file,
 // unsafe path) are logged and skipped, never aborting delivery of the remaining
 // tokens.
-func (p *Platform) deliverableFileContents(content string) []string {
-	var out []string
+func (p *Platform) deliverableFiles(content string) []deliverableFile {
+	var out []deliverableFile
 
 	lower := strings.ToLower(content)
 	off := 0
@@ -3222,6 +3236,7 @@ func (p *Platform) deliverableFileContents(content string) []string {
 		// 选定当前位置起最靠前的已知前缀命中（保持文档顺序，而非按前缀分组）。
 		best := -1
 		bestLen := 0
+		bestPrefix := ""
 		for _, prefix := range deliverFilePrefixes {
 			i := strings.Index(lower[off:], strings.ToLower(prefix))
 			if i < 0 {
@@ -3231,6 +3246,7 @@ func (p *Platform) deliverableFileContents(content string) []string {
 			if best < 0 || abs < best {
 				best = abs
 				bestLen = len(prefix)
+				bestPrefix = prefix
 			}
 		}
 		if best < 0 {
@@ -3264,7 +3280,7 @@ func (p *Platform) deliverableFileContents(content string) []string {
 			slog.Warn(p.tag()+": CC_DELIVER_FILE read failed", "path", raw, "err", err)
 			continue
 		}
-		out = append(out, string(data))
+		out = append(out, deliverableFile{prefix: bestPrefix, text: string(data)})
 		if rmErr := os.Remove(raw); rmErr != nil {
 			slog.Debug(p.tag()+": CC_DELIVER_FILE temp cleanup failed", "path", raw, "err", rmErr)
 		}
@@ -3272,15 +3288,32 @@ func (p *Platform) deliverableFileContents(content string) []string {
 	return out
 }
 
-// maybeDeliverFileTokens reads CC_DELIVER_FILE payloads (see deliverableFileContents)
+// deliverableFileContents is the text-only view used by tests and callers that
+// do not need the per-token type.
+func (p *Platform) deliverableFileContents(content string) []string {
+	files := p.deliverableFiles(content)
+	out := make([]string, 0, len(files))
+	for _, f := range files {
+		out = append(out, f.text)
+	}
+	return out
+}
+
+// maybeDeliverFileTokens reads CC_DELIVER_FILE payloads (see deliverableFiles)
 // and posts each as one or more Feishu messages, split on code-fence-aware
 // boundaries like the engine does for the body. It is invoked solely from
 // AfterReply, after the body has already been delivered, so the file content
 // appears as additional messages in the same chat/thread.
 //
-// Delivery is unconditional: every CC_DELIVER_FILE payload is always posted,
-// even if the agent also pasted the block into the body. We prefer a possible
-// duplicate over a missed delivery (e.g. alert summaries / root-cause blocks).
+// The alert summary is special: when the unified engine already rendered it
+// into the main card body (WithSummaryMerged), it is skipped here so the same
+// summary never appears as a second, headerless card. When it was NOT merged
+// (non-unified modes, or the unified card was not available), it is delivered
+// as a titled "📋 告警处理总结" card instead of the default headerless card,
+// which Feishu renders as a bare "[卡片]".
+//
+// Every other CC_DELIVER_FILE payload is delivered unconditionally: we prefer
+// a possible duplicate over a missed delivery.
 func (p *Platform) maybeDeliverFileTokens(ctx context.Context, rc replyContext, content string) {
 	// The styled root-cause card is a unified-mode affordance only; other modes
 	// keep the original generic deliverable path unchanged.
@@ -3293,8 +3326,19 @@ func (p *Platform) maybeDeliverFileTokens(ctx context.Context, rc replyContext, 
 			}
 		}
 	}
-	for _, text := range p.deliverableFileContents(content) {
-		for _, chunk := range core.SplitMessageCodeFenceAware(text, 10000) {
+	summaryMerged := core.SummaryMergedFromContext(ctx)
+	for _, file := range p.deliverableFiles(content) {
+		if file.prefix == deliverPrefixAlertSummary {
+			if summaryMerged {
+				continue // already rendered in the unified main card body
+			}
+			if err := p.sendAlertSummaryCard(ctx, rc, file.text); err != nil {
+				slog.Warn(p.tag()+": alert summary card failed, falling back to generic delivery", "err", err)
+			} else {
+				continue
+			}
+		}
+		for _, chunk := range core.SplitMessageCodeFenceAware(file.text, 10000) {
 			if strings.TrimSpace(chunk) == "" {
 				continue
 			}
@@ -3393,6 +3437,49 @@ func trimRootCauseTitle(content string) string {
 		break
 	}
 	return strings.TrimSpace(content)
+}
+
+// buildAlertSummaryCard renders the standalone alert-summary card used when
+// the summary was not merged into the unified main card. Without a header the
+// markdown card shows up as a bare "[卡片]" in Feishu, so it gets a title and
+// the same footer language as the main task card.
+func buildAlertSummaryCard(body, footer string) *core.Card {
+	elements := []core.CardElement{core.CardMarkdown{Content: body}}
+	if strings.TrimSpace(footer) != "" {
+		elements = append(elements, core.CardFooter{Text: footer})
+	}
+	return &core.Card{
+		Version:  "2.0",
+		Header:   &core.CardHeader{Title: "📋 告警处理总结", Color: "blue"},
+		Elements: elements,
+	}
+}
+
+// sendAlertSummaryCard renders the alert-summary payload as a titled Card 2.0.
+// Oversized or table-heavy payloads fall back to the generic send path so the
+// summary is never dropped.
+func (p *Platform) sendAlertSummaryCard(ctx context.Context, rc replyContext, content string) error {
+	body := strings.TrimSpace(content)
+	if body == "" {
+		return fmt.Errorf("%s: alert summary payload is empty", p.tag())
+	}
+	if countMarkdownTables(body) > maxCardTables {
+		return fmt.Errorf("%s: alert summary payload exceeds the card table limit", p.tag())
+	}
+	card := buildAlertSummaryCard(body, core.TaskCardFooterFromContext(ctx))
+	cardJSON := renderCard(card, rc.sessionKey)
+	if len(cardJSON) > maxTaskCardJSONBytes {
+		return fmt.Errorf("%s: alert summary card exceeds the payload budget", p.tag())
+	}
+	if p.shouldUseThreadOrReplyAPI(rc) {
+		_, err := p.replyMessageReturningID(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+		return err
+	}
+	if rc.chatID == "" {
+		return fmt.Errorf("%s: chatID is empty, cannot send alert summary card", p.tag())
+	}
+	_, _, err := p.createMessageReturningID(ctx, rc.chatID, larkim.MsgTypeInteractive, cardJSON, "alert summary card")
+	return err
 }
 
 // AfterReply implements core.PostReplyHook. It is the single entry point for

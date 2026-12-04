@@ -116,6 +116,32 @@ func TestDeliverableFileContents(t *testing.T) {
 		}
 	})
 
+	t.Run("typed tokens keep their prefix for delivery-shape decisions", func(t *testing.T) {
+		fA, _ := os.CreateTemp("", "cc-deliver-*.md")
+		fR, _ := os.CreateTemp("", "cc-deliver-*.md")
+		fG, _ := os.CreateTemp("", "cc-deliver-*.md")
+		fA.WriteString("A")
+		fR.WriteString("R")
+		fG.WriteString("G")
+		fA.Close()
+		fR.Close()
+		fG.Close()
+		defer os.Remove(fA.Name())
+		defer os.Remove(fR.Name())
+		defer os.Remove(fG.Name())
+		content := "CC_DELIVER_FILE_ALERT_SUMMARY=" + fA.Name() + "\nCC_DELIVER_FILE_ROOT_CAUSE=" + fR.Name() + "\nCC_DELIVER_FILE=" + fG.Name()
+		files := p.deliverableFiles(content)
+		if len(files) != 3 {
+			t.Fatalf("expected 3 deliverables, got %d", len(files))
+		}
+		wantPrefixes := []string{deliverPrefixAlertSummary, deliverPrefixRootCause, deliverPrefixGeneric}
+		for i, want := range wantPrefixes {
+			if files[i].prefix != want {
+				t.Fatalf("deliverable %d prefix = %q, want %q", i, files[i].prefix, want)
+			}
+		}
+	})
+
 	t.Run("mixed typed tokens in one line preserve document order", func(t *testing.T) {
 		fA, _ := os.CreateTemp("", "cc-deliver-*.md")
 		fR, _ := os.CreateTemp("", "cc-deliver-*.md")
@@ -360,6 +386,28 @@ func TestBuildRootCauseCardReusesMainCardFooter(t *testing.T) {
 	}
 
 	empty := buildRootCauseCard("body", "  ")
+	if len(empty.Elements) != 1 {
+		t.Fatalf("empty footer must not add an element: %#v", empty.Elements)
+	}
+}
+
+func TestBuildAlertSummaryCard(t *testing.T) {
+	card := buildAlertSummaryCard("body", "模型 · ctx · 用时 9:00")
+	if card.Header == nil || card.Header.Title != "📋 告警处理总结" {
+		t.Fatalf("header = %#v, want 📋 告警处理总结", card.Header)
+	}
+	if card.Version != "2.0" {
+		t.Fatalf("version = %q, want 2.0", card.Version)
+	}
+	if len(card.Elements) != 2 {
+		t.Fatalf("elements = %d, want markdown + footer", len(card.Elements))
+	}
+	footer, ok := card.Elements[1].(core.CardFooter)
+	if !ok || footer.Text != "模型 · ctx · 用时 9:00" {
+		t.Fatalf("footer = %#v, want the main card footer text", card.Elements[1])
+	}
+
+	empty := buildAlertSummaryCard("body", "  ")
 	if len(empty.Elements) != 1 {
 		t.Fatalf("empty footer must not add an element: %#v", empty.Elements)
 	}

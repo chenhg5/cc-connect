@@ -5376,6 +5376,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			replyStart := time.Now()
 			hookContent := fullResponse
+			// summaryMerged records that the alert summary was rendered into the
+			// unified main card body; the post-reply hook must not deliver a
+			// second copy as a standalone message.
+			summaryMerged := false
 
 			// --- StreamingCard path ---
 			if streamCard != nil && !streamCard.Failed() && e.display.CardMode != "unified" {
@@ -5481,6 +5485,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					emphasizedCount int
 				)
 				if summary != "" {
+					summaryMerged = true
 					// Generated alert summary is the reply body; whatever the agent
 					// wrote around it is process material.
 					summaryPlain, removed := stripProcessTokensCount(summary)
@@ -5664,6 +5669,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if !isSilent {
 				if hook, ok := p.(PostReplyHook); ok {
 					hookCtx := WithTaskCardFooter(WithCardMode(e.ctx, e.display.CardMode), replyFooterText)
+					if summaryMerged {
+						hookCtx = WithSummaryMerged(hookCtx)
+					}
 					hook.AfterReply(hookCtx, replyCtx, hookContent)
 				}
 			}

@@ -17,6 +17,24 @@ func CardModeFromContext(ctx context.Context) string {
 	return v
 }
 
+// summaryMergedCtxKey reports that the alert summary (the
+// CC_DELIVER_FILE_ALERT_SUMMARY payload) was rendered into the unified main
+// card body. Platforms use it to skip the standalone summary delivery, so the
+// same summary never appears twice (main card + a second, headerless card).
+type summaryMergedCtxKey struct{}
+
+// WithSummaryMerged marks ctx as "the alert summary is already in the main card".
+func WithSummaryMerged(ctx context.Context) context.Context {
+	return context.WithValue(ctx, summaryMergedCtxKey{}, true)
+}
+
+// SummaryMergedFromContext reports whether the alert summary was merged into
+// the unified main card body for this reply.
+func SummaryMergedFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(summaryMergedCtxKey{}).(bool)
+	return v
+}
+
 // taskCardFooterCtxKey carries the unified main card's terminal footer text
 // (model · ctx · elapsed) to post-reply hooks, so a separately delivered card
 // can reuse the same footer instead of inventing a bespoke label.
