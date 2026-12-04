@@ -526,6 +526,7 @@ func TestWithTransientRetry_BackoffTiming(t *testing.T) {
 // must be retried; otherwise a long turn's card stays stuck at "处理中".
 func TestIsTransientError_RateLimitCodes(t *testing.T) {
 	cases := []string{
+		"feishu: update task card code=230020 msg=This operation triggers the frequency limit, ext=Update the single messages too frequently",
 		"feishu: update task card code=230429 msg=This operation triggers the frequency limit.",
 		"feishu: refresh card code=99991400 msg=too many requests",
 		"feishu: reply failed: frequency limit",

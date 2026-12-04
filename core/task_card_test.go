@@ -674,28 +674,182 @@ func TestTurnCard_FinishFallsBackToTextWhenUpdatesFail(t *testing.T) {
 	}
 }
 
+func waitForUpdateCount(t *testing.T, p *taskCardStubPlatform, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.updateCount() >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("UpdateTaskCard calls = %d, want at least %d", p.updateCount(), want)
+}
+
+func waitForSendCount(t *testing.T, p *taskCardStubPlatform, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if p.sendCount() >= want {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatalf("SendTaskCard calls = %d, want at least %d", p.sendCount(), want)
+}
+
+// waitForRenderIdle waits until the card's in-flight platform call (and its
+// failure-counter update) has fully completed.
+func waitForRenderIdle(t *testing.T, tc *turnCard) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		tc.mu.Lock()
+		idle := !tc.rendering && !tc.creating
+		tc.mu.Unlock()
+		if idle {
+			return
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	t.Fatal("card render did not become idle")
+}
+
+func TestTurnCard_ForcedRenderRespectsFailureBackoff(t *testing.T) {
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	tc.startDelay = 0
+	// Pretend the card was created and is live; no ticker is started.
+	tc.mu.Lock()
+	tc.cardStarted = true
+	tc.visible = true
+	tc.handle = "handle-1"
+	tc.lastRender = time.Now()
+	tc.mu.Unlock()
+
+	// A healthy card still gets immediate forced renders (task transitions /
+	// pending-state flushes are not subject to the 1.5s cadence gap).
+	tc.render(true)
+	waitForUpdateCount(t, p, 1)
+	waitForRenderIdle(t, tc)
+
+	// After a failure, forced renders must respect the retry backoff instead
+	// of hammering the rate-limited message (Feishu 230020).
+	tc.mu.Lock()
+	tc.failCount = 1
+	tc.lastRender = time.Now()
+	tc.mu.Unlock()
+	tc.render(true)
+	tc.renderTaskUpdate()
+	time.Sleep(50 * time.Millisecond)
+	if got := p.updateCount(); got != 1 {
+		t.Fatalf("UpdateTaskCard calls = %d, want 1 (forced renders bypassed the failure backoff)", got)
+	}
+
+	// Once the retry gap has elapsed, the next forced render goes through.
+	tc.mu.Lock()
+	tc.lastRender = time.Now().Add(-taskCardRetryGap - time.Second)
+	tc.mu.Unlock()
+	tc.renderTaskUpdate()
+	waitForUpdateCount(t, p, 2)
+}
+
+func TestTurnCard_ForcedRenderRetriesAfterBackoffWithoutTicker(t *testing.T) {
+	oldGap := taskCardRetryGap
+	taskCardRetryGap = 50 * time.Millisecond
+	t.Cleanup(func() { taskCardRetryGap = oldGap })
+
+	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
+	t.Cleanup(e.cancel)
+	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+
+	tc := newTurnCard(e, p, "ctx", "k")
+	if tc == nil {
+		t.Fatal("newTurnCard() = nil, want a card")
+	}
+	tc.SetUnified(true)
+	// Pretend the card was created and is live; no ticker is started, as with
+	// card_tick_ms=0.
+	tc.mu.Lock()
+	tc.cardStarted = true
+	tc.visible = true
+	tc.handle = "handle-1"
+	tc.failCount = 1
+	tc.lastRender = time.Now()
+	tc.mu.Unlock()
+
+	// The forced render is suppressed by the retry gap, but a one-shot timer
+	// must fire afterwards so the state change is not lost without a ticker.
+	tc.render(true)
+	waitForUpdateCount(t, p, 1)
+	waitForRenderIdle(t, tc)
+
+	// It must be a single deferred attempt, not a retry storm.
+	time.Sleep(2 * taskCardRetryGap)
+	if got := p.updateCount(); got != 1 {
+		t.Fatalf("UpdateTaskCard calls = %d, want 1 (deferred retry must not storm)", got)
+	}
+}
+
 func TestTurnCard_DegradedNoticeKeepsRetrying(t *testing.T) {
 	e := NewEngine("test", &resultAgent{session: newResultAgentSession("ok")}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangChinese)
 	t.Cleanup(e.cancel)
 	p := &taskCardStubPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, failUpdates: 100}
 
 	tc := newTurnCard(e, p, "ctx", "k")
-	tc.Start()
+	tc.SetUnified(true)
+	tc.startDelay = 0
 	tc.render(true) // create the card (succeeds)
+	waitForSendCount(t, p, 1)
+	waitForRenderIdle(t, tc)
+
 	for i := 0; i < taskCardDegradedThreshold; i++ {
-		tc.render(true) // updates are rejected -> degraded notice, but not disabled
+		// Each retry is allowed only after the current backoff gap; the card
+		// must not hammer the platform while it is rate-limited.
+		tc.mu.Lock()
+		tc.lastRender = time.Now().Add(-taskCardDegradedGap - time.Second)
+		tc.mu.Unlock()
+		before := p.updateCount()
+		tc.render(true)
+		waitForUpdateCount(t, p, before+1)
+		waitForRenderIdle(t, tc)
 	}
 
-	sent := p.getSent()
-	if len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "任务仍在继续") {
-		t.Fatalf("sent = %v, want a degraded-card notice for the user", sent)
+	deadline := time.After(2 * time.Second)
+	for {
+		sent := p.getSent()
+		if len(sent) > 0 && strings.Contains(sent[len(sent)-1], "任务仍在继续") {
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("sent = %v, want a degraded-card notice for the user", sent)
+		default:
+			time.Sleep(10 * time.Millisecond)
+		}
 	}
 
+	// Degraded cards back off further instead of retrying on every forced event.
 	before := p.updateCount()
-	tc.render(true) // force another attempt
-	if got := p.updateCount(); got <= before {
-		t.Fatalf("UpdateTaskCard calls = %d, want > %d (card must keep retrying)", got, before)
+	tc.render(true)
+	time.Sleep(50 * time.Millisecond)
+	if got := p.updateCount(); got != before {
+		t.Fatalf("UpdateTaskCard calls = %d, want %d (degraded backoff must hold)", got, before)
 	}
+
+	// ...but they are not permanently disabled: the next gap allows a retry.
+	tc.mu.Lock()
+	tc.lastRender = time.Now().Add(-taskCardDegradedGap - time.Second)
+	tc.mu.Unlock()
+	tc.render(true)
+	waitForUpdateCount(t, p, before+1)
 }
 
 // If the turn ends while the initial card POST is still in flight, Finish must
@@ -1926,6 +2080,23 @@ func TestTurnCard_ForegroundAgentDoesNotWait(t *testing.T) {
 	})
 	if tc.BeginWaiting() {
 		t.Fatal("BeginWaiting() = true for a foreground agent, want false")
+	}
+
+	// Foreground agents block the parent turn, but the running title must
+	// still show the child as running instead of claiming all children done.
+	running := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "父Agent运行中")
+	})
+	if !strings.Contains(running.Header.Title, "子Agent1个运行中") {
+		t.Fatalf("running title = %q, want 子Agent1个运行中", running.Header.Title)
+	}
+
+	tc.UpsertTask(EventTaskNotification, TaskInfo{TaskID: "f1", Status: "completed"})
+	done := waitCardWhere(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "子Agent已全部完成")
+	})
+	if done.Header.Title != "⏳ 父Agent处理中 · 子Agent已全部完成" {
+		t.Fatalf("completed title = %q, want 父Agent处理中 · 子Agent已全部完成", done.Header.Title)
 	}
 }
 

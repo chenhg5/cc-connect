@@ -15,6 +15,10 @@ import (
 // taskCardMinRenderGap is a variable so tests can disable the throttle.
 var taskCardMinRenderGap = 1500 * time.Millisecond
 
+// taskCardRetryGap slows refreshes down while the platform is rejecting them.
+// It is a variable so tests can shorten the backoff.
+var taskCardRetryGap = 15 * time.Second
+
 const (
 	defaultCardTickInterval = 5 * time.Second
 	// DefaultCardStartDelay keeps quick answers card-free: a turn that finishes
@@ -43,8 +47,6 @@ const (
 	// throttled. The ticker keeps retrying; it is never permanently disabled
 	// mid-turn.
 	taskCardDegradedThreshold = 5
-	// taskCardRetryGap slows refreshes down while the platform is rejecting them.
-	taskCardRetryGap = 15 * time.Second
 	// taskCardDegradedGap is the slower cadence after sustained rejections.
 	taskCardDegradedGap = 30 * time.Second
 	// taskCardStaleReceiptGap is how old the card's last accepted frame may be
@@ -181,8 +183,9 @@ type turnCard struct {
 	creating          bool
 	discardPending    bool // NO_REPLY arrived while the initial create was in flight
 	cardStarted       bool
-	rendering         bool // a card request is in flight
-	pendingRender     bool // a refresh was requested while rendering
+	rendering         bool        // a card request is in flight
+	pendingRender     bool        // a refresh was requested while rendering
+	backoffTimer      *time.Timer // one-shot retry scheduled while failure backoff holds
 	failCount         int
 	// Refresh telemetry: fields only, never a log line of its own. Attached to
 	// the terminal line so a frozen clock can be explained from one log entry.
@@ -1099,6 +1102,27 @@ func (tc *turnCard) runningSubagentsLocked() int {
 	return n
 }
 
+// runningSubagentsForTitleLocked counts every running subagent, including
+// foreground ones. Foreground agents (is_backgrounded=false) block the parent
+// turn and are deliberately excluded from the waiting/background set, but the
+// running title must still say they are executing instead of claiming all
+// children are done. Callers must hold tc.mu.
+func (tc *turnCard) runningSubagentsForTitleLocked() int {
+	n := 0
+	for _, a := range tc.subagents {
+		if a == nil {
+			continue
+		}
+		if a.status != "" && a.status != "running" {
+			continue
+		}
+		if isSubagentTask(TaskInfo{TaskType: a.taskType, SubagentType: a.subagentType}) {
+			n++
+		}
+	}
+	return n
+}
+
 // hasSubagentsLocked reports whether this turn ever involved a subagent, which
 // switches the running title to the parent/child wording.
 func (tc *turnCard) hasSubagentsLocked() bool {
@@ -1351,6 +1375,10 @@ func (tc *turnCard) finishInternal(status taskCardStatus, note string, waiting b
 	tc.finished = true
 	tc.status = status
 	tc.waitingAgents = waiting
+	if tc.backoffTimer != nil {
+		tc.backoffTimer.Stop()
+		tc.backoffTimer = nil
+	}
 	if tc.unified {
 		rowStatus := "done"
 		switch status {
@@ -1647,6 +1675,25 @@ func (tc *turnCard) render(force bool) {
 // so a rate-limited platform is not hammered.
 func (tc *turnCard) renderTick() { tc.renderWith(renderTicker) }
 
+// scheduleForcedRetryLocked schedules one deferred forced render after the
+// remaining failure-backoff gap. Callers must hold tc.mu. A ticker would
+// eventually retry, but card_tick_ms=0 deployments have none, so a suppressed
+// task transition must not be dropped.
+func (tc *turnCard) scheduleForcedRetryLocked(delay time.Duration) {
+	if delay <= 0 || tc.finished || tc.backoffTimer != nil {
+		return
+	}
+	tc.backoffTimer = time.AfterFunc(delay, func() {
+		tc.mu.Lock()
+		tc.backoffTimer = nil
+		finished := tc.finished
+		tc.mu.Unlock()
+		if !finished {
+			tc.render(true)
+		}
+	})
+}
+
 func (tc *turnCard) renderWith(policy renderPolicy) {
 	if tc == nil {
 		return
@@ -1701,8 +1748,19 @@ func (tc *turnCard) renderWith(policy renderPolicy) {
 		// changes every second and the user expects a steady cadence.
 		minGap = 0
 	}
-	if policy != renderForced && now.Sub(tc.lastRender) < minGap {
+	// Forced renders (task transitions and pending-state flushes) may skip the
+	// normal cadence throttle, but not the failure backoff: after the platform
+	// rejects an update, hammering the same message immediately deepens the
+	// rate limit (Feishu 230020) and can cascade into the degraded plain-text
+	// path. Only a healthy card may bypass the normal 1.5s gap.
+	if now.Sub(tc.lastRender) < minGap && !(policy == renderForced && tc.failCount == 0) {
 		gap := now.Sub(tc.lastRender)
+		if policy == renderForced && tc.failCount > 0 {
+			// A ticker would retry eventually, but card_tick_ms=0 deployments
+			// have none: schedule one deferred attempt so the state change is
+			// not dropped on the floor.
+			tc.scheduleForcedRetryLocked(minGap - gap)
+		}
 		tc.skipsThrottled++
 		tc.mu.Unlock()
 		slog.Debug("task card refresh skipped",
@@ -2110,8 +2168,10 @@ func (tc *turnCard) buildCardLocked() *Card {
 		header.Color = "blue"
 		if tc.hasSubagentsLocked() {
 			// Parent/child scenario: name both roles once a child agent enters
-			// the turn, instead of the generic "working" wording.
-			if n := tc.runningSubagentsLocked(); n > 0 {
+			// the turn, instead of the generic "working" wording. This counts
+			// foreground agents too; they block the parent turn (so they never
+			// drive the waiting state) but are still visibly running.
+			if n := tc.runningSubagentsForTitleLocked(); n > 0 {
 				header.Title = tc.e.i18n.Tf(MsgTaskCardParentRunning, n)
 			} else {
 				header.Title = tc.e.i18n.T(MsgTaskCardParentRunningSolo)

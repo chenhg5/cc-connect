@@ -4039,20 +4039,21 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			switch event.Type {
 			case EventTaskStarted, EventTaskUpdated, EventTaskNotification:
 				cur := stateTaskCard(state)
-				if event.Task != nil {
-					if cur != nil {
-						// Repeat notifications may arrive without task type
-						// metadata; recover it from this card's subagent entry
-						// before classifying the result.
-						cur.BackfillTaskMeta(event.Task)
-						cur.UpsertTask(event.Type, *event.Task)
-					}
-					if event.Type == EventTaskNotification {
-						completedSinceOutput = append(completedSinceOutput, *event.Task)
-						lastCompletedTask = *event.Task
-					}
+				if event.Task != nil && cur != nil {
+					// Repeat notifications may arrive without task type
+					// metadata; recover it from this card's subagent entry
+					// before classifying the result.
+					cur.BackfillTaskMeta(event.Task)
+					cur.UpsertTask(event.Type, *event.Task)
 				}
 				e.reconcileWaitingTasks(state, cur, event.Type, event.Task, nil)
+				// Append after reconcile: a waiting card may be the only one
+				// that still knows this task, and it backfills the same TaskInfo
+				// pointer. Classification below must see the enriched copy.
+				if event.Task != nil && event.Type == EventTaskNotification {
+					completedSinceOutput = append(completedSinceOutput, *event.Task)
+					lastCompletedTask = *event.Task
+				}
 				slog.Debug("unsolicited task event",
 					"session", sessionKey, "type", event.Type,
 					"task_id", taskIDOf(event.Task))

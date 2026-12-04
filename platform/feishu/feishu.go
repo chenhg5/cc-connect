@@ -4611,7 +4611,8 @@ func isRateLimitError(err error) bool {
 		return false
 	}
 	msg := err.Error()
-	return strings.Contains(msg, "code=230429") ||
+	return strings.Contains(msg, "code=230020") ||
+		strings.Contains(msg, "code=230429") ||
 		strings.Contains(msg, "code=99991400") ||
 		strings.Contains(msg, "frequency limit")
 }
@@ -4648,6 +4649,7 @@ func isTransientError(err error) bool {
 		// Feishu throttling: a failed progress-card PATCH due to the frequency
 		// limit is transient and must be retried, otherwise a long turn's card
 		// stays stuck at "处理中" forever.
+		"code=230020",
 		"code=230429",
 		"code=99991400",
 		"frequency limit",
