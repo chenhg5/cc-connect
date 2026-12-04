@@ -872,6 +872,22 @@ func (tc *turnCard) SetQueue(items []string) {
 
 // isSubagentTask reports whether a task_* frame describes an Agent-tool
 // subagent (local_agent) rather than a background shell/monitor task.
+// taskDescription returns the subagent description, falling back to the
+// harness summary (`Agent "<description>" finished` / `is waiting on ...`)
+// when the notification frame omits the description field.
+func taskDescription(t TaskInfo) string {
+	if d := strings.TrimSpace(t.Description); d != "" {
+		return d
+	}
+	s := t.Summary
+	if i := strings.Index(s, `"`); i >= 0 {
+		if j := strings.Index(s[i+1:], `"`); j > 0 {
+			return strings.TrimSpace(s[i+1 : i+1+j])
+		}
+	}
+	return ""
+}
+
 func isSubagentTask(t TaskInfo) bool {
 	if t.TaskType == "local_agent" {
 		return true
@@ -946,8 +962,8 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 		}
 		a = tc.ensureSubagentLocked(t.TaskID)
 	}
-	if t.Description != "" {
-		a.description = t.Description
+	if desc := taskDescription(t); desc != "" {
+		a.description = desc
 	}
 	if t.SubagentType != "" {
 		a.subagentType = t.SubagentType

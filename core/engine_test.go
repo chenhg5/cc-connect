@@ -11755,16 +11755,44 @@ func TestUnsolicitedReader_RelaysEventResult(t *testing.T) {
 
 func TestUpsertTaskInfoKeepsSubagentDescriptionOnRepeatNotification(t *testing.T) {
 	completed := upsertTaskInfo(nil, TaskInfo{
-		TaskID: "t1", Description: "CR 报价 open-price 分支", Status: "completed",
+		TaskID: "t1", TaskType: "local_agent", SubagentType: "general-purpose",
+		Description: "CR 报价 open-price 分支", Status: "completed",
 	})
 	completed = upsertTaskInfo(completed, TaskInfo{
-		TaskID: "t1", Description: "CR 报价 open-price 分支", Status: "completed",
+		TaskID: "t1", TaskType: "local_agent", SubagentType: "general-purpose",
+		Description: "CR 报价 open-price 分支", Status: "completed",
 	})
 	if len(completed) != 1 {
 		t.Fatalf("completed = %d entries, want 1 after de-duplicating the repeat notification", len(completed))
 	}
 	if scene := unsolicitedScene(completed, completed[0]); !strings.Contains(scene, "CR 报价 open-price 分支") {
 		t.Fatalf("scene = %q, want the subagent description", scene)
+	}
+}
+
+func TestUnsolicitedSceneIgnoresBackgroundShell(t *testing.T) {
+	completed := []TaskInfo{
+		{
+			TaskID: "s1", TaskType: "local_agent", SubagentType: "general-purpose",
+			Description: "验证4-结果卡标题", Status: "completed",
+		},
+		{TaskID: "b1", TaskType: "local_bash", Status: "failed"},
+	}
+	if scene := unsolicitedScene(completed, completed[1]); !strings.Contains(scene, "验证4-结果卡标题") {
+		t.Fatalf("scene = %q, want the subagent description even with a background shell", scene)
+	}
+	if got := combinedTaskStatus(completed, completed[1]); got != "completed" {
+		t.Fatalf("combinedTaskStatus = %q, want completed (a failed shell must not fail the subagent card)", got)
+	}
+
+	// Notification frames can omit description; the harness summary still
+	// carries it as Agent "<description>" finished.
+	noDesc := []TaskInfo{{
+		TaskID: "s2", TaskType: "local_agent", SubagentType: "general-purpose",
+		Status: "completed", Summary: `Agent "验证4-结果卡标题" finished`,
+	}}
+	if scene := unsolicitedScene(noDesc, noDesc[0]); !strings.Contains(scene, "验证4-结果卡标题") {
+		t.Fatalf("scene = %q, want the description parsed from the summary", scene)
 	}
 }
 

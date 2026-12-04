@@ -3847,6 +3847,9 @@ func unsolicitedHasSubagent(completed []TaskInfo, last TaskInfo) bool {
 // look like several coalesced completions and the subagent description is
 // dropped from the result-card title.
 func upsertTaskInfo(list []TaskInfo, task TaskInfo) []TaskInfo {
+	if desc := taskDescription(task); desc != "" && task.Description == "" {
+		task.Description = desc
+	}
 	if task.TaskID == "" {
 		return append(list, task)
 	}
@@ -3859,16 +3862,31 @@ func upsertTaskInfo(list []TaskInfo, task TaskInfo) []TaskInfo {
 	return append(list, task)
 }
 
+// subagentTaskInfos filters out background shells/other tasks that a subagent
+// may have started. They share the notification stream, but only subagents
+// may name the result card.
+func subagentTaskInfos(tasks []TaskInfo) []TaskInfo {
+	out := make([]TaskInfo, 0, len(tasks))
+	for _, t := range tasks {
+		if isSubagentTask(t) {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
 // unsolicitedScene names the subagent behind a background result. When one
-// completion triggered this turn, its description becomes the scene
-// ("subAgent · CR order-remix TOB-15063"); coalesced completions fall back to
-// the generic label.
+// subagent completion triggered this turn, its description becomes the scene
+// ("subAgent · CR order-remix TOB-15063"). Coalesced subagents fall back to
+// the generic label; background shells are ignored so they cannot erase the
+// subagent's description.
 func unsolicitedScene(completed []TaskInfo, last TaskInfo) string {
+	subagents := subagentTaskInfos(completed)
 	desc := ""
-	if len(completed) == 1 {
-		desc = strings.TrimSpace(completed[0].Description)
-	} else if len(completed) == 0 {
-		desc = strings.TrimSpace(last.Description)
+	if len(subagents) == 1 {
+		desc = taskDescription(subagents[0])
+	} else if len(subagents) == 0 && isSubagentTask(last) {
+		desc = taskDescription(last)
 	}
 	if desc == "" {
 		return "子Agent"
@@ -3914,7 +3932,12 @@ func (e *Engine) relayAutoTurnAsCard(p Platform, replyCtx any, sessionKey string
 // combinedTaskStatus picks the most severe status when one parent output
 // covers several child completions (failed > stopped > completed).
 func combinedTaskStatus(completed []TaskInfo, last TaskInfo) string {
-	tasks := completed
+	tasks := subagentTaskInfos(completed)
+	if len(tasks) == 0 {
+		// Metadata may be absent on legacy frames; fall back to the raw list
+		// rather than treating every completion as a non-subagent task.
+		tasks = completed
+	}
 	if len(tasks) == 0 {
 		tasks = []TaskInfo{last}
 	}
