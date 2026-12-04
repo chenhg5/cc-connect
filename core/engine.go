@@ -12645,7 +12645,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		if !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
-			models := switcher.AvailableModels(fetchCtx)
+			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 
 			var sb strings.Builder
 			current, _, _ := e.runtimeConfigSnapshot(agent)
@@ -12711,7 +12711,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := switcher.AvailableModels(fetchCtx)
+		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 		target = resolveModelSwitchTarget(target, models)
 	}
 
@@ -12788,6 +12788,42 @@ func resolveModelSwitchTarget(input string, models []ModelOption) string {
 		}
 	}
 	return input
+}
+
+// modelOptionsForCurrentProvider narrows the /model list to the active
+// cc-connect provider. Without an active provider the agent's list is returned
+// unchanged, so agents that deliberately list models across providers (e.g. pi)
+// keep their full catalog.
+func modelOptionsForCurrentProvider(switcher ModelSwitcher, models []ModelOption) []ModelOption {
+	if len(models) == 0 {
+		return models
+	}
+	if providerSwitcher, ok := switcher.(ProviderSwitcher); ok {
+		if active := providerSwitcher.GetActiveProvider(); active != nil {
+			if len(active.Models) > 0 {
+				return active.Models
+			}
+			if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
+				return filtered
+			}
+		}
+	}
+	return models
+}
+
+func filterModelOptionsByProvider(models []ModelOption, provider string) []ModelOption {
+	provider = strings.TrimSpace(provider)
+	if provider == "" {
+		return nil
+	}
+	prefix := provider + "/"
+	filtered := make([]ModelOption, 0, len(models))
+	for _, m := range models {
+		if strings.HasPrefix(m.Name, prefix) {
+			filtered = append(filtered, m)
+		}
+	}
+	return filtered
 }
 
 func modelSwitchNeedsLookup(input string) bool {
@@ -15909,7 +15945,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 	target = strings.TrimSpace(target)
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
-		models := switcher.AvailableModels(fetchCtx)
+		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 		target = resolveModelSwitchTarget(target, models)
 		cancel()
 	}
@@ -16011,7 +16047,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		}
 		target = strings.TrimSpace(target)
 		if modelSwitchNeedsLookup(target) {
-			models := switcher.AvailableModels(fetchCtx)
+			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 			target = resolveModelSwitchTarget(target, models)
 		}
 		cancel()
@@ -16793,7 +16829,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
-	models := switcher.AvailableModels(fetchCtx)
+	models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 	current, _, _ := e.runtimeConfigSnapshot(agent)
 
 	var sb strings.Builder
