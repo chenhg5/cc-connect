@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -160,6 +159,7 @@ type appServerSession struct {
 	cliExtraArgs      []string
 	url               string
 	workDir           string
+	attachmentDir     string
 	model             string
 	effort            string
 	mode              string
@@ -547,7 +547,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	}
 
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
+		filePaths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(s.workDir, s.attachmentDir), messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
 	}
 
@@ -663,17 +663,25 @@ func (s *appServerSession) stageImages(prompt string, images []core.ImageAttachm
 		return prompt, nil, nil
 	}
 
-	imgDir := filepath.Join(s.workDir, ".cc-connect", "images")
+	imgDir := core.ResolveImageDir(s.workDir, s.attachmentDir)
 	if err := os.MkdirAll(imgDir, 0o755); err != nil {
 		return "", nil, fmt.Errorf("codex app-server: create image dir: %w", err)
 	}
 
 	imagePaths := make([]string, 0, len(images))
-	for i, img := range images {
+	for _, img := range images {
 		ext := codexImageExt(img.MimeType)
-		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
-		fpath := filepath.Join(imgDir, fname)
-		if err := os.WriteFile(fpath, img.Data, 0o644); err != nil {
+		file, err := os.CreateTemp(imgDir, "img_*"+ext)
+		if err != nil {
+			return "", nil, fmt.Errorf("codex app-server: create image: %w", err)
+		}
+		fpath := file.Name()
+		_, writeErr := file.Write(img.Data)
+		closeErr := file.Close()
+		if err := errors.Join(writeErr, closeErr); err != nil {
+			if removeErr := os.Remove(fpath); removeErr != nil {
+				slog.Warn("codex app-server: remove incomplete image", "path", fpath, "error", removeErr)
+			}
 			return "", nil, fmt.Errorf("codex app-server: save image: %w", err)
 		}
 		imagePaths = append(imagePaths, fpath)

@@ -34,6 +34,7 @@ func init() {
 type Agent struct {
 	instructionsFile string
 	workDir          string
+	attachmentDir    string
 	model            string
 	mode             string
 	cmd              string   // CLI binary name, default "agent"
@@ -50,6 +51,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if workDir == "" {
 		workDir = "."
 	}
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	instructionsFile, _ := opts["instructions_file"].(string)
 	model, _ := opts["model"].(string)
 	mode, _ := opts["mode"].(string)
@@ -62,6 +65,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	return &Agent{
 		instructionsFile: instructionsFile,
 		workDir:          workDir,
+		attachmentDir:    attachmentDir,
 		model:            model,
 		mode:             mode,
 		cmd:              cmd,
@@ -191,6 +195,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
+	attachmentDir := a.attachmentDir
 	instructionsFile := a.instructionsFile
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
@@ -202,7 +207,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	a.mu.RUnlock()
 
-	return newCursorSession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, instructionsFile)
+	cs, err := newCursorSession(ctx, cmd, extraArgs, workDir, model, mode, sessionID, extraEnv, instructionsFile)
+	if err != nil {
+		return nil, err
+	}
+	cs.attachmentDir = attachmentDir
+	return cs, nil
 }
 
 // ListSessions reads sessions from Cursor Agent CLI chat storage.

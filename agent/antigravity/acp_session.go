@@ -283,7 +283,7 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 		s.stateMu.Unlock()
 		return fmt.Errorf("antigravity ACP is waiting for a permission or question answer")
 	}
-	paths := core.SaveFilesToDisk(s.workDir, messageID, files)
+	paths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(s.workDir, s.attachmentDir), messageID, files)
 	prompt = core.AppendFileRefs(prompt, paths)
 	blocks := []any{map[string]any{"type": "text", "text": prompt}}
 	for _, img := range images {
