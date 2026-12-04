@@ -2374,6 +2374,69 @@ func TestCUJ_I5_LocalReferencesPreserveReplyContent(t *testing.T) {
 	}
 }
 
+type localizedRichCardCUJPlatform struct{ *stubPlatformEngine }
+
+func (*localizedRichCardCUJPlatform) BuildRichCard(_ CardStatus, _ string, _ []ToolStep, markdown string, _ bool, _ string) string {
+	return "legacy builder: " + markdown
+}
+
+func (*localizedRichCardCUJPlatform) BuildRichCardWithLang(status CardStatus, _ string, _ []ToolStep, markdown string, _ bool, _ string, lang Language) string {
+	i18n := NewI18n(lang)
+	key := MsgRichCardWorking
+	if status == CardStatusDone {
+		key = MsgRichCardDone
+	}
+	return i18n.T(key) + " | " + markdown
+}
+
+func (p *localizedRichCardCUJPlatform) SendPreviewStart(ctx context.Context, replyCtx any, content string) (any, error) {
+	return replyCtx, p.Send(ctx, replyCtx, content)
+}
+
+func (p *localizedRichCardCUJPlatform) UpdateMessage(ctx context.Context, handle any, content string) error {
+	return p.Send(ctx, handle, content)
+}
+
+func (*localizedRichCardCUJPlatform) SplitMarkdownByTables(markdown string) []string {
+	return []string{markdown, "overflow"}
+}
+
+// CUJ-I6: auto-detect a language on the first turn, change it with /lang,
+// and see the explicit language on the next rich-card turn.
+func TestCUJ_I6_RichCardFollowsLanguage(t *testing.T) {
+	output := &stubPlatformEngine{n: "test"}
+	platform := &localizedRichCardCUJPlatform{stubPlatformEngine: output}
+	agent := &cujAgent{}
+	engine := NewEngine("rich-card", agent, []Platform{platform}, filepath.Join(t.TempDir(), "sessions.json"), LangAuto)
+	t.Cleanup(func() { _ = engine.Stop() })
+	engine.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ThinkingMessages: true})
+	env := &cujEnv{t: t, engine: engine, plat: output, agent: agent}
+
+	agent.setNextSessionEvents([]Event{
+		{Type: EventThinking, Content: "checking"},
+		{Type: EventResult, Content: "first answer", Done: true},
+	}, 0)
+	send := func(id, content string) {
+		engine.ReceiveMessage(platform, &Message{
+			SessionKey: "test:reader", Platform: "test", UserID: "reader", ReplyCtx: "reader",
+			MessageID: id, Content: content,
+		})
+	}
+	send("first", "检查一下")
+	env.waitFor("Chinese progress card", 2*time.Second, func() bool { return env.sentContains("处理中... |") })
+	env.waitFor("Chinese final card", 2*time.Second, func() bool { return env.sentContains("已完成 | first answer") })
+	env.waitFor("Chinese overflow card", 2*time.Second, func() bool { return env.sentContains("已完成 | overflow") })
+	env.waitFor("first turn finished", 2*time.Second, func() bool { return !env.activeSession("test:reader").Busy() })
+
+	send("lang", "/lang ja")
+	env.waitFor("language confirmation", 2*time.Second, func() bool {
+		return env.sentContains(NewI18n(LangJapanese).Tf(MsgLangChanged, "日本語"))
+	})
+	send("second", "another question in English")
+	env.waitFor("Japanese final card", 2*time.Second, func() bool { return env.sentContains("完了 | ok") })
+	env.waitFor("Japanese overflow card", 2*time.Second, func() bool { return env.sentContains("完了 | overflow") })
+}
+
 // ===========================================================================
 // CUJ-H2 · Two platforms attached to the same engine handle concurrent
 // messages without bleeding state into each other.
