@@ -7,12 +7,15 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 type workspaceSkillAgent struct {
 	stubAgent
 	name, workDir, global string
+	startCount            *atomic.Int32
 }
 
 func (a *workspaceSkillAgent) Name() string { return a.name }
@@ -20,6 +23,9 @@ func (a *workspaceSkillAgent) SkillDirs() []string {
 	return []string{filepath.Join(a.workDir, ".agents", "skills"), a.global}
 }
 func (a *workspaceSkillAgent) StartSession(context.Context, string) (AgentSession, error) {
+	if a.startCount != nil {
+		a.startCount.Add(1)
+	}
 	return &workspaceSkillSession{cujAgentSession: newCUJAgentSession(), workDir: a.workDir}, nil
 }
 
@@ -127,6 +133,53 @@ func newWorkspaceSkillsEngine(t *testing.T, p Platform) (*Engine, string, string
 	}
 	t.Cleanup(func() { _ = e.Stop() })
 	return e, a, b
+}
+
+func TestWorkspaceCommandUsesItsOwnSessionBucket(t *testing.T) {
+	for _, command := range []string{"skill", "custom"} {
+		t.Run(command, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "feishu"}
+			e, workspace, _ := newWorkspaceSkillsEngine(t, p)
+			var starts atomic.Int32
+			base := e.agent.(*workspaceSkillAgent)
+			RegisterAgent(base.name, func(opts map[string]any) (Agent, error) {
+				return &workspaceSkillAgent{name: base.name, workDir: opts["work_dir"].(string), global: base.global, startCount: &starts}, nil
+			})
+			if command == "custom" {
+				e.commands.Add("mycmd", "test command", "Custom command marker", "", "", "test")
+			}
+			e.ReceiveMessage(p, skillMessage(p.Name(), "a", "ordinary message"))
+			env := &cujEnv{t: t, engine: e, plat: p}
+			env.waitFor("ordinary workspace response", 3*time.Second, func() bool {
+				for _, text := range p.getSent() {
+					if strings.Contains(text, "Executed in "+workspace) {
+						return true
+					}
+				}
+				return false
+			})
+			beforeStarts := starts.Load()
+			beforeReplies := len(p.getSent())
+			prompt := "/shared-skill"
+			marker := "Instructions a"
+			if command == "custom" {
+				prompt = "/mycmd"
+				marker = "Custom command marker"
+			}
+			e.ReceiveMessage(p, skillMessage(p.Name(), "a", prompt))
+			env.waitFor(command+" workspace response", 3*time.Second, func() bool {
+				for _, text := range p.getSent()[beforeReplies:] {
+					if strings.Contains(text, marker) {
+						return true
+					}
+				}
+				return false
+			})
+			if got := starts.Load(); got <= beforeStarts {
+				t.Fatalf("%s did not start a process for its session bucket: starts %d -> %d", command, beforeStarts, got)
+			}
+		})
+	}
 }
 func skillMessage(platform, channel, content string) *Message {
 	return &Message{Platform: platform, SessionKey: platform + ":oc_" + channel + ":user", ChannelKey: "oc_" + channel, UserID: "user", Content: content, ReplyCtx: channel}
