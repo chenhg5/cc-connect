@@ -49,6 +49,8 @@ type opencodeSession struct {
 	prepareMu         sync.Mutex
 	prepared          bool // true once the resumed session's question permission is settled (applied or given up)
 	prepareAttempts   int  // preparation attempts made so far; guarded by prepareMu, like prepared
+	usageMu           sync.Mutex
+	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
@@ -880,11 +882,88 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	if part != nil {
 		reason, _ = part["reason"].(string)
 	}
+	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
 
 	if reason == "stop" && s.textSent.Load() {
 		s.sendEventResult()
 	}
+}
+
+// ── ContextUsageReporter ─────────────────────────────────────
+
+// defaultContextWindow mirrors the pi adapter's fallback: OpenCode's run
+// output does not carry the model's context window, so assume a common
+// 200k window instead of leaving the reply footer at "ctx: ?". The
+// percentage may overstate for larger-window models, but the used-token
+// counts stay exact and a real number beats no number.
+const defaultContextWindow = 200_000
+
+// recordStepUsage captures the tokens block of a step-finish part.
+//
+// OpenCode emits one step-finish per LLM call with that call's usage:
+//
+//	"tokens": {"input": N, "output": N, "reasoning": N,
+//	           "cache": {"read": N, "write": N}}
+//
+// input + cache.read + cache.write are disjoint subsets that sum to the
+// prompt the model saw on that call — i.e. the current context footprint.
+// Keeping only the most recent step therefore yields exactly what the
+// reply footer and auto-compress need, even after multi-step tool loops.
+func (s *opencodeSession) recordStepUsage(part map[string]any) {
+	if part == nil {
+		return
+	}
+	tokens, _ := part["tokens"].(map[string]any)
+	if tokens == nil {
+		return
+	}
+	input := intFromAny(tokens["input"])
+	output := intFromAny(tokens["output"])
+	reasoning := intFromAny(tokens["reasoning"])
+	cacheRead, cacheWrite := 0, 0
+	if cache, ok := tokens["cache"].(map[string]any); ok {
+		cacheRead = intFromAny(cache["read"])
+		cacheWrite = intFromAny(cache["write"])
+	}
+	used := input + cacheRead + cacheWrite
+	if used <= 0 && output <= 0 && reasoning <= 0 {
+		return
+	}
+	usage := &core.ContextUsage{
+		UsedTokens:               used,
+		TotalTokens:              used + output + reasoning,
+		InputTokens:              input,
+		OutputTokens:             output,
+		CachedInputTokens:        cacheRead,
+		CacheCreationInputTokens: cacheWrite,
+		ReasoningOutputTokens:    reasoning,
+		ContextWindow:            defaultContextWindow,
+	}
+	s.usageMu.Lock()
+	s.lastUsage = usage
+	s.usageMu.Unlock()
+}
+
+// GetContextUsage implements core.ContextUsageReporter with the most recent
+// step-finish token usage. Returns nil before the first step finishes so the
+// engine can tell "not reported yet" apart from "reported zero".
+func (s *opencodeSession) GetContextUsage() *core.ContextUsage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	if s.lastUsage == nil {
+		return nil
+	}
+	u := *s.lastUsage
+	return &u
+}
+
+// intFromAny converts a decoded JSON number to int; anything else is 0.
+func intFromAny(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
 }
 
 func (s *opencodeSession) sendEventResult() {
