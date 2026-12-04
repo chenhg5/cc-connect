@@ -12,6 +12,13 @@ import (
 	"time"
 )
 
+type apiTestAgentSession struct {
+	stubAgentSession
+	id string
+}
+
+func (s *apiTestAgentSession) CurrentSessionID() string { return s.id }
+
 func TestHandleSend_AllowsAttachmentOnly(t *testing.T) {
 	engine := NewEngine("test", &stubAgent{}, []Platform{&stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}, "", LangEnglish)
 	engine.interactiveStates["session-1"] = &interactiveState{
@@ -41,6 +48,80 @@ func TestHandleSend_AllowsAttachmentOnly(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
 	}
+}
+
+func TestHandleSessionKey_ReturnsOnlyActiveDiscordMatch(t *testing.T) {
+	discord := &stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "discord"}}
+	telegram := &stubMediaPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	engine := NewEngine("project-a", &stubAgent{}, []Platform{discord, telegram}, "", LangEnglish)
+	engine.interactiveStates["discord:channel:thread"] = &interactiveState{
+		agentSession: &apiTestAgentSession{id: "discord-session"},
+		platform:     discord,
+	}
+	engine.interactiveStates["telegram:chat:thread"] = &interactiveState{
+		agentSession: &apiTestAgentSession{id: "telegram-session"},
+		platform:     telegram,
+	}
+	api := &APIServer{engines: map[string]*Engine{"project-a": engine}}
+
+	t.Run("matching active Discord session", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/session-key?project=project-a&agent_session_id=discord-session", nil)
+		rec := httptest.NewRecorder()
+		api.handleSessionKey(rec, req)
+
+		if rec.Code != http.StatusOK {
+			t.Fatalf("status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var got map[string]string
+		if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+			t.Fatalf("decode response: %v", err)
+		}
+		if len(got) != 1 || got["session_key"] != "discord:channel:thread" {
+			t.Fatalf("response = %#v, want only matching session_key", got)
+		}
+	})
+
+	for _, tc := range []struct {
+		name string
+		path string
+	}{
+		{name: "wrong project", path: "/session-key?project=project-b&agent_session_id=stub-session"},
+		{name: "wrong platform", path: "/session-key?project=project-a&agent_session_id=telegram-session"},
+		{name: "missing ID match", path: "/session-key?project=project-a&agent_session_id=unknown-session"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			rec := httptest.NewRecorder()
+			api.handleSessionKey(rec, req)
+
+			if rec.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want 404; body=%s", rec.Code, rec.Body.String())
+			}
+			if strings.Contains(rec.Body.String(), "discord:channel:thread") || strings.Contains(rec.Body.String(), "telegram:chat:thread") {
+				t.Fatalf("404 leaked session mapping: %s", rec.Body.String())
+			}
+		})
+	}
+
+	t.Run("required query parameters", func(t *testing.T) {
+		for _, path := range []string{"/session-key", "/session-key?project=project-a"} {
+			req := httptest.NewRequest(http.MethodGet, path, nil)
+			rec := httptest.NewRecorder()
+			api.handleSessionKey(rec, req)
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("GET %s status = %d, want 400; body=%s", path, rec.Code, rec.Body.String())
+			}
+		}
+	})
+
+	t.Run("GET only", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/session-key?project=project-a&agent_session_id=discord-session", nil)
+		rec := httptest.NewRecorder()
+		api.handleSessionKey(rec, req)
+		if rec.Code != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", rec.Code)
+		}
+	})
 }
 
 func TestHandleSend_AllowsTTSTextOnly(t *testing.T) {

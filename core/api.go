@@ -91,6 +91,7 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	}
 	s.mux.HandleFunc("/send", s.handleSend)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
+	s.mux.HandleFunc("/session-key", s.handleSessionKey)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
 	s.mux.HandleFunc("/cron/info", s.handleCronInfo)
@@ -309,6 +310,55 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiJSON(w, http.StatusOK, result)
+}
+
+// handleSessionKey resolves one active Discord session key from the
+// agent-side session ID. It intentionally requires a project and returns no
+// broader session listing, since the result is used to route a single
+// attachment request to its originating Discord conversation.
+func (s *APIServer) handleSessionKey(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+		return
+	}
+
+	query := r.URL.Query()
+	projects := query["project"]
+	agentSessionIDs := query["agent_session_id"]
+	if len(projects) != 1 || strings.TrimSpace(projects[0]) == "" ||
+		len(agentSessionIDs) != 1 || strings.TrimSpace(agentSessionIDs[0]) == "" {
+		http.Error(w, "project and agent_session_id are required", http.StatusBadRequest)
+		return
+	}
+	project := projects[0]
+	agentSessionID := agentSessionIDs[0]
+
+	s.mu.RLock()
+	engine := s.engines[project]
+	if engine == nil {
+		s.mu.RUnlock()
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	engine.interactiveMu.Lock()
+	var sessionKey string
+	for key, state := range engine.interactiveStates {
+		if state == nil || state.platform == nil || state.platform.Name() != "discord" || state.agentSession == nil {
+			continue
+		}
+		if state.agentSession.CurrentSessionID() == agentSessionID {
+			sessionKey = key
+			break
+		}
+	}
+	engine.interactiveMu.Unlock()
+	s.mu.RUnlock()
+
+	if sessionKey == "" {
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	apiJSON(w, http.StatusOK, map[string]string{"session_key": sessionKey})
 }
 
 // ── Cron API ───────────────────────────────────────────────────
