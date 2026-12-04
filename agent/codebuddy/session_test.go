@@ -315,6 +315,32 @@ func TestParseUsage(t *testing.T) {
 	}
 }
 
+// TestHandleAssistant_UsedTokensIsFullPromptNotDoubleCounted reproduces the
+// "footer ctx 74% but CLI /context 37%" report. CodeBuddy's stream-json
+// assistant usage.input_tokens is the FULL prompt size (cached tokens
+// included), unlike Anthropic's input_tokens which excludes the cache. Adding
+// cache_read on top therefore roughly doubles the reported context load.
+func TestHandleAssistant_UsedTokensIsFullPromptNotDoubleCounted(t *testing.T) {
+	s := testSessionWithEvents(t)
+	line := `{"type":"assistant","message":{"role":"assistant","content":[],"usage":{"input_tokens":356200,"output_tokens":120,"cache_creation_input_tokens":0,"cache_read_input_tokens":355900}}}`
+	s.handleLine(line)
+
+	u := s.GetContextUsage()
+	if u == nil {
+		t.Fatal("no context usage reported")
+	}
+	if u.UsedTokens != 356200 {
+		t.Errorf("UsedTokens = %d, want 356200 (CB input_tokens is the full prompt; cache_read must NOT be added)", u.UsedTokens)
+	}
+	if u.ContextWindow != 1_000_000 {
+		t.Errorf("ContextWindow = %d, want 1000000 fallback", u.ContextWindow)
+	}
+	// Raw counters are display-only and must stay as reported.
+	if u.InputTokens != 356200 || u.CachedInputTokens != 355900 {
+		t.Errorf("raw counters changed: in=%d cr=%d", u.InputTokens, u.CachedInputTokens)
+	}
+}
+
 func TestConfigHomeFromEnv(t *testing.T) {
 	if got := configHomeFromEnv([]string{"CODEBUDDY_CONFIG_DIR=/x"}); got != "/x" {
 		t.Errorf("env override = %q", got)

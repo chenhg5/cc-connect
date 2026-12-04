@@ -398,7 +398,14 @@ func (s *session) handleAssistant(raw map[string]any) {
 	}
 	if usageRaw, ok := msg["usage"].(map[string]any); ok {
 		input, _, cc, cr := parseUsage(usageRaw)
-		used := input + cc + cr
+		// CB's stream-json assistant usage.input_tokens is the FULL prompt
+		// size — it already includes cache-read/cache-creation tokens
+		// (verified against CLI 2.188.1: input_tokens=28278 with
+		// cache_read=28160, while result.modelUsage reports the uncached
+		// portion as inputTokens=118). Anthropic's API uses disjoint
+		// counters, but CB does not: adding cc/cr here double-counts the
+		// cached prefix and roughly doubles the footer's ctx%.
+		used := input
 		if used > 0 {
 			window := s.contextWindow(s.GetModel())
 			s.usageMu.Lock()
