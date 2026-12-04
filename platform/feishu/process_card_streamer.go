@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -40,6 +41,7 @@ type liveProcessCard struct {
 type processCardSeams struct {
 	create func(ctx context.Context, cardJSON string) (*feishuPreviewHandle, error)
 	update func(ctx context.Context, handle *feishuPreviewHandle, cardJSON string) error
+	send   func(ctx context.Context, rc replyContext, content string) error
 }
 
 var _ core.ProcessCardStreamer = (*processCardStreamer)(nil)
@@ -68,7 +70,12 @@ func newProcessCardStreamerWithSeams(s *processCardSeams) *processCardStreamer {
 	return &processCardStreamer{
 		createFn: s.create,
 		updateFn: s.update,
-		sendFn:   func(_ context.Context, _ replyContext, _ string) error { return nil },
+		sendFn: func(ctx context.Context, rc replyContext, content string) error {
+			if s.send != nil {
+				return s.send(ctx, rc, content)
+			}
+			return nil
+		},
 	}
 }
 
@@ -84,20 +91,22 @@ func (s *processCardStreamer) Start(ctx context.Context, replyCtx any, turnID, t
 	s.title = title
 	s.panelTitle = panelTitle
 	s.stopped = false
-	if s.platform != nil {
-		s.platform.processCardStreamers.Store(turnID, s)
-	}
 	return s.openCard(ctx)
 }
 
-// openCard creates a new card entity and sends it as a message. Caller holds s.mu.
+// openCard creates a new card entity and sends a message that REFERENCES it
+// ({"type":"card","data":{"card_id":...}}). Sending the inline card JSON would
+// detach the message from the entity, making every later updateCardEntity
+// invisible — this is the cardkit-v1 two-step flow used by SendPreviewStart.
+// Caller holds s.mu.
 func (s *processCardStreamer) openCard(ctx context.Context) error {
-	cardJSON := s.renderCard(nil, cardStateWorking)
+	cardJSON := s.renderCard(nil, cardStateWorking, 1)
 	handle, err := s.createFn(ctx, cardJSON)
 	if err != nil {
 		return fmt.Errorf("feishu: process card create: %w", err)
 	}
-	if err := s.sendFn(ctx, s.rc, cardJSON); err != nil {
+	ref := fmt.Sprintf(`{"type":"card","data":{"card_id":"%s"}}`, handle.cardID)
+	if err := s.sendFn(ctx, s.rc, ref); err != nil {
 		return fmt.Errorf("feishu: process card send: %w", err)
 	}
 	s.cards = append(s.cards, &liveProcessCard{
@@ -105,6 +114,9 @@ func (s *processCardStreamer) openCard(ctx context.Context) error {
 		entries: nil,
 		index:   len(s.cards) + 1,
 	})
+	if s.platform != nil && s.turnID != "" {
+		s.platform.processCardStreamers.Store(s.turnID, s)
+	}
 	return nil
 }
 
@@ -117,7 +129,7 @@ func (s *processCardStreamer) Append(ctx context.Context, segment string) error 
 	cur := s.cards[len(s.cards)-1]
 	cur.entries = append(cur.entries, segment)
 	// If the card would exceed the budget, seal it and open a fresh one.
-	if len(s.renderCard(cur.entries, cardStateWorking)) > maxRichCardJSONBytes-len(segment)-512 {
+	if len(s.renderCard(cur.entries, cardStateWorking, cur.index)) > maxRichCardJSONBytes-len(segment)-512 {
 		if err := s.updateCard(ctx, cur, cardStateWorking); err != nil {
 			return err
 		}
@@ -149,7 +161,7 @@ func (s *processCardStreamer) Finish(ctx context.Context, reason core.FinishReas
 }
 
 func (s *processCardStreamer) updateCard(ctx context.Context, c *liveProcessCard, state cardState) error {
-	cardJSON := s.renderCard(c.entries, state)
+	cardJSON := s.renderCard(c.entries, state, c.index)
 	if err := s.updateFn(ctx, c.handle, cardJSON); err != nil {
 		slog.Warn("feishu: process card update failed", "error", err, "index", c.index)
 		return err
@@ -205,16 +217,13 @@ func cardTemplate(state cardState) (template string, suffix string) {
 // renderCard builds the live card JSON: a colored header with the sequence
 // number, a collapsible panel of segmented entries, and a stop button whose
 // value carries session_key + turn_id. The button is disabled in final states.
-func (s *processCardStreamer) renderCard(entries []string, state cardState) string {
+func (s *processCardStreamer) renderCard(entries []string, state cardState, index int) string {
 	elements := make([]map[string]any, 0, len(entries))
 	for _, e := range entries {
 		elements = append(elements, processEntryElement(e))
 	}
 	template, suffix := cardTemplate(state)
-	index := len(s.cards) + 1
-	if state != cardStateWorking && len(s.cards) > 0 {
-		index = len(s.cards) // finalized cards render with their own number
-	}
+	baseTitle := stripProcessStatusSuffix(s.title)
 	panelElements := []map[string]any{buildRichPanel(fmt.Sprintf("%s (%d)", s.panelTitle, len(entries)), elements)}
 	// Stop button lives at the card body level, below the panel.
 	panelElements = append(panelElements, s.stopButton(state))
@@ -222,7 +231,7 @@ func (s *processCardStreamer) renderCard(entries []string, state cardState) stri
 		"schema": "2.0",
 		"config": map[string]any{"width_mode": "fill"},
 		"header": map[string]any{
-			"title":    map[string]any{"tag": "plain_text", "content": fmt.Sprintf("%s%s %d", s.title, suffix, index)},
+			"title":    map[string]any{"tag": "plain_text", "content": fmt.Sprintf("%s%s %d", baseTitle, suffix, index)},
 			"template": template,
 		},
 		"body": map[string]any{"elements": panelElements},
@@ -235,7 +244,7 @@ func (s *processCardStreamer) stopButton(state cardState) map[string]any {
 	disabled := state != cardStateWorking
 	val := map[string]string{
 		"action":      "cmd:/stop",
-		"session_key": s.rc.chatID,
+		"session_key": s.rc.sessionKey,
 		"turn_id":     s.turnID,
 	}
 	btn := map[string]any{
@@ -249,7 +258,25 @@ func (s *processCardStreamer) stopButton(state cardState) map[string]any {
 		btn["disabled"] = true
 	}
 	return map[string]any{
-		"tag":      "column",
-		"elements": []map[string]any{btn},
+		"tag":              "column_set",
+		"horizontal_align": "left",
+		"columns": []map[string]any{
+			{
+				"tag":      "column",
+				"width":    "auto",
+				"elements": []map[string]any{btn},
+			},
+		},
 	}
+}
+
+// stripProcessStatusSuffix removes the engine-supplied "· Completed"/"· 已完成"
+// suffix so the live card can append its own state suffix without duplication.
+func stripProcessStatusSuffix(title string) string {
+	for _, suffix := range []string{" · Completed", " · 已完成", " · Failed", " · 失败"} {
+		if strings.HasSuffix(title, suffix) {
+			return strings.TrimSuffix(title, suffix)
+		}
+	}
+	return title
 }

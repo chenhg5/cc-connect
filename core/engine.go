@@ -6605,6 +6605,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// idle timeout, turn deadline) and the normal/channelClosed paths. Each
 	// path sets finishReason before returning.
 	finishReason := FinishCompleted
+	turnStopped := false // set when the user cancels/stops mid-turn
 	collectorFinalized := false
 	defer func() {
 		if collectorFinalized {
@@ -6783,6 +6784,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.cleanupInteractiveState(sessionKey, state)
 			return
 		case <-e.ctx.Done():
+			finishReason = FinishFailed
 			state.mu.Lock()
 			state.eventsNeedResync = true
 			state.mu.Unlock()
@@ -6790,6 +6792,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 
 		if state.isStopped() {
+			finishReason = FinishStopped
 			sp.discard()
 			state.mu.Lock()
 			state.eventsNeedResync = true
@@ -7587,6 +7590,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// User-aborted/cancelled mid-turn with no agent output: stay silent —
 					// the /stop ack already told the user. Reuses the NO_REPLY
 					// silent-delivery path so no "(empty response)" noise is sent.
+					if cancelled || stopped {
+						turnStopped = true
+					}
 					fullResponse = "NO_REPLY"
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
@@ -7714,7 +7720,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			// Only a non-silent turn may surface folded process messages.
 			// Reason is consumed by the deferred Finish at function exit.
-			if isSilent {
+			if turnStopped {
+				finishReason = FinishStopped
+			} else if isSilent {
 				finishReason = FinishSilent
 			} else {
 				finishReason = FinishCompleted

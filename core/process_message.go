@@ -60,10 +60,10 @@ func (c *ProcessMessageCollector) Collect(segment string) {
 	}
 	if c.streamer != nil {
 		if !c.started {
+			c.started = true // mark attempted even on failure to avoid repeat Start calls
 			if err := c.streamer.Start(c.ctx, c.replyCtx, c.turnID, c.title, c.panelTitle); err != nil {
 				return
 			}
-			c.started = true
 		}
 		_ = c.streamer.Append(c.ctx, s)
 		return
