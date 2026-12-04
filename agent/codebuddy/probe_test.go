@@ -510,7 +510,7 @@ func TestIntegrationAdapterSessionEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSession: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	// NOTE: in --print mode CB emits system/init only after the first user
 	// message arrives — so Send FIRST, then read events. The init event

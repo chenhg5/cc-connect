@@ -42,7 +42,7 @@ func TestNewSession_EmitsInitSessionID(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSession: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	gotInit := false
 	for ev := range s.Events() {
@@ -75,7 +75,7 @@ func TestNewSession_ResumeAppendsFlag(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newSession resume: %v", err)
 	}
-	s.Close()
+	_ = s.Close()
 }
 
 func TestRespondPermission_SpikeVerifiedShape(t *testing.T) {
@@ -105,7 +105,7 @@ func TestRespondPermission_SpikeVerifiedShape(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("deny respond: %v", err)
 	}
-	w.Close()
+	_ = w.Close()
 
 	buf := make([]byte, 4096)
 	n, _ := r.Read(buf)
@@ -158,7 +158,7 @@ func TestSend_PlainText(t *testing.T) {
 	if err := s.Send("hello", "", nil, nil); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	w.Close()
+	_ = w.Close()
 	buf := make([]byte, 1024)
 	n, _ := r.Read(buf)
 	var msg map[string]any
@@ -189,7 +189,7 @@ func TestSend_WithImageUsesPathHint(t *testing.T) {
 	if err := s.Send("what is this", "mid-1", []core.ImageAttachment{img}, nil); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
-	w.Close()
+	_ = w.Close()
 	buf := make([]byte, 8192)
 	n, _ := r.Read(buf)
 	var msg map[string]any

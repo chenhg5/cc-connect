@@ -715,7 +715,7 @@ func readTranscriptCwd(path string) string {
 	if err != nil {
 		return ""
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 	sc := newLineScanner(f)
 	for sc.Scan() {
 		var probe struct {

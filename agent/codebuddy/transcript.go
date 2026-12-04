@@ -73,7 +73,7 @@ func scanSessionMeta(path string) (string, int) {
 	if err != nil {
 		return "", 0
 	}
-	defer f.Close()
+	defer func() { _ = f.Close() }()
 
 	sc := newLineScanner(f)
 	var firstUserMessage, aiTitle, customTitle string
