@@ -593,39 +593,39 @@ func TestFooterWorkDirIncludesBranchLabel(t *testing.T) {
 	}
 }
 
-// TDD (#1053 owner review): rich finalization builds the footer more than
-// once, but git must be consulted only ONCE per turn. Our design resolves the
-// label in processInteractiveEvents into a string passed to every footer
-// builder — so the builders themselves never read git. Assert here that the
-// legacy/claude/rich builders, given a pre-resolved label, do not touch the
-// injected file reader at all.
-func TestFooterBuildersDoNotReReadGit(t *testing.T) {
+// TDD (#1053 owner review): a turn builds the footer many times (streaming
+// cards, finalization), but git must be consulted only ONCE per turn. Drive a
+// real processInteractiveEvents and assert the injected reader is called a
+// bounded number of times regardless of how many footers are composed.
+func TestTurnResolvesGitBranchOnlyOnce(t *testing.T) {
 	orig := gitBranchReadFile
 	defer func() { gitBranchReadFile = orig }()
 	calls := 0
 	gitBranchReadFile = func(string) ([]byte, error) {
 		calls++
-		return nil, os.ErrNotExist
+		return []byte("ref: refs/heads/feature/foo\n"), nil
 	}
 
-	label := replyFooterGitBranch("/tmp/ws", gitBranchReadFile)
-	// Resolution may try .git/HEAD then .git (worktree fallback) = 2 reads.
-	resolveCalls := calls
-	if resolveCalls == 0 || resolveCalls > 2 {
-		t.Fatalf("unexpected git read calls during resolve: %d", resolveCalls)
-	}
-	agent := &stubFooterAgent{model: "gpt-5.4", workDir: "/tmp/ws"}
-	session := &controllableAgentSession{
-		model:        "claude-opus-4-7[1m]",
-		workDir:      "/tmp/ws",
-		contextUsage: &ContextUsage{InputTokens: 1000, OutputTokens: 200, CachedInputTokens: 500, CacheCreationInputTokens: 100, ContextWindow: 1_000_000, UsedTokens: 1600},
-	}
-	e := newClaudeFooterEngine()
-	e.i18n = NewI18n(LangEnglish)
-	e.buildReplyFooter(agent, session, "/tmp/ws", label, "100% left")
-	e.buildClaudeStatusLineFooter(agent, session, "/tmp/ws", label)
-	e.composeRichStatusFooter(false, time.Now(), agent, session, "/tmp/ws", label)
-	if calls != resolveCalls {
-		t.Fatalf("footer builders re-read git: calls = %d, want %d", calls, resolveCalls)
+	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
+	defer e.cancel()
+	e.showGitBranchIndicator = true
+	e.showWorkdirIndicator = true
+	sessionKey := "test:git-branch"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: &stubPlatformEngine{n: "test"}, replyCtx: "ctx-git", workspaceDir: "/proj"}
+	e.interactiveStates[sessionKey] = state
+
+	// Multiple events => multiple footer compositions in the same turn.
+	agentSession.events <- Event{Type: EventThinking, Content: "thinking"}
+	agentSession.events <- Event{Type: EventText, Content: "answer"}
+	agentSession.events <- Event{Type: EventResult, Content: "final", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, "ctx-git", 0)
+
+	// Only the single Start-time resolution reads .git/HEAD (1 call, since our
+	// stub succeeds on the first read). If any footer builder re-read git this
+	// count would climb with the number of events.
+	if calls != 1 {
+		t.Fatalf("git reader called %d times in one turn, want 1", calls)
 	}
 }
