@@ -35,12 +35,12 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 	w := &stubProcessMessageWriter{}
 
 	// Default state: disabled even though a writer is available.
-	c := NewProcessMessageCollector(false, w, "title", "panel")
+	c := NewProcessMessageCollector(false, w, "title", "panel", nil, "")
 	if c.Captures() {
 		t.Fatal("disabled collector must report Captures()==false")
 	}
 	c.Collect(" intermediate ")
-	if err := c.Finish(context.Background(), "reply"); err != nil {
+	if err := c.Finish(context.Background(), "reply", FinishCompleted); err != nil {
 		t.Fatalf("disabled Finish: %v", err)
 	}
 	if len(w.calls) != 0 {
@@ -48,19 +48,19 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 	}
 
 	// Enabled but platform does not implement the capability: still no capture.
-	noWriter := NewProcessMessageCollector(true, nil, "title", "panel")
+	noWriter := NewProcessMessageCollector(true, nil, "title", "panel", nil, "")
 	if noWriter.Captures() {
 		t.Fatal("collector without writer must report Captures()==false")
 	}
 	noWriter.Collect(" ignored ")
-	if err := noWriter.Finish(context.Background(), "reply"); err != nil {
+	if err := noWriter.Finish(context.Background(), "reply", FinishCompleted); err != nil {
 		t.Fatalf("no-writer Finish: %v", err)
 	}
 }
 
 func TestProcessMessageCollector_CollectThenFinish(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "my title", "my panel")
+	c := NewProcessMessageCollector(true, w, "my title", "my panel", nil, "")
 	if !c.Captures() {
 		t.Fatal("enabled collector with writer must report Captures()==true")
 	}
@@ -78,7 +78,7 @@ func TestProcessMessageCollector_CollectThenFinish(t *testing.T) {
 		t.Fatalf("Collect must not call writer, got %d calls", len(w.calls))
 	}
 
-	if err := c.Finish(ctx, replyCtx); err != nil {
+	if err := c.Finish(ctx, replyCtx, FinishCompleted); err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
 	if len(w.calls) != 1 {
@@ -107,14 +107,14 @@ type testCtxKey struct{}
 
 func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "")
 
 	c.Collect("one")
-	if err := c.Finish(context.Background(), nil); err != nil {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
 		t.Fatalf("first Finish: %v", err)
 	}
 	c.Collect("two")
-	if err := c.Finish(context.Background(), nil); err != nil {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
 		t.Fatalf("second Finish: %v", err)
 	}
 	if len(w.calls) != 2 {
@@ -130,12 +130,12 @@ func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
 
 func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "")
 
 	c.Collect("one")
 	c.Collect("two")
 	c.Abort()
-	if err := c.Finish(context.Background(), nil); err != nil {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
 		t.Fatalf("Finish after Abort: %v", err)
 	}
 	if len(w.calls) != 0 {
@@ -144,7 +144,7 @@ func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 
 	// Buffer is empty after Abort: a later collection starts fresh.
 	c.Collect("three")
-	if err := c.Finish(context.Background(), nil); err != nil {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
 		t.Fatalf("Finish after re-collect: %v", err)
 	}
 	if len(w.calls) != 1 {
@@ -158,9 +158,9 @@ func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
 	wantErr := errors.New("writer failed")
 	w := &stubProcessMessageWriter{returnErr: wantErr}
-	c := NewProcessMessageCollector(true, w, "title", "panel")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "")
 	c.Collect("one")
-	if err := c.Finish(context.Background(), nil); !errors.Is(err, wantErr) {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); !errors.Is(err, wantErr) {
 		t.Fatalf("Finish error = %v, want %v", err, wantErr)
 	}
 }
@@ -170,14 +170,14 @@ func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
 // collector must be robust on its own so an empty card is never emitted.
 func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "")
 
 	// "\u2026" is the single-character ellipsis (U+2026); "...", "", and
 	// whitespace-only segments are equally empty for the collector.
 	for _, seg := range []string{"", "   ", "\t\n", "\u2026", "  \u2026  ", "..."} {
 		c.Collect(seg)
 	}
-	if err := c.Finish(context.Background(), nil); err != nil {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
 	if len(w.calls) != 0 {
@@ -190,11 +190,11 @@ func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T
 // cleaned-up display form produced by the Feishu card renderer.
 func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "")
 
 	original := "use `code` and <tag> and **bold**"
 	c.Collect(original)
-	if err := c.Finish(context.Background(), nil); err != nil {
+	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
 	if len(w.calls) != 1 {
@@ -205,5 +205,73 @@ func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
 	}
 	if got := w.calls[0].entries[0]; got != original {
 		t.Fatalf("entry = %q, want original text %q (must not be sanitized/rendered)", got, original)
+	}
+}
+
+// stubProcessCardStreamer records the streamer lifecycle for tests.
+type stubProcessCardStreamer struct {
+	starts  []string // turnID per Start
+	appends []string
+	reasons []FinishReason
+	err     error
+}
+
+var _ ProcessCardStreamer = (*stubProcessCardStreamer)(nil)
+
+func (s *stubProcessCardStreamer) Start(_ context.Context, _ any, turnID, _, _ string) error {
+	s.starts = append(s.starts, turnID)
+	return s.err
+}
+func (s *stubProcessCardStreamer) Append(_ context.Context, segment string) error {
+	s.appends = append(s.appends, segment)
+	return s.err
+}
+func (s *stubProcessCardStreamer) Finish(_ context.Context, reason FinishReason) error {
+	s.reasons = append(s.reasons, reason)
+	return s.err
+}
+
+// TDD: streaming collector starts lazily on the FIRST segment and finalizes
+// with the reason supplied by the caller. No Start for an empty turn.
+func TestProcessMessageCollector_StreamingLazilyStartsAndFinishesWithReason(t *testing.T) {
+	s := &stubProcessCardStreamer{}
+	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-42")
+	if !c.Captures() {
+		t.Fatal("streaming collector must capture")
+	}
+	// No segments yet: no Start.
+	if len(s.starts) != 0 {
+		t.Fatalf("Start called before any segment: %#v", s.starts)
+	}
+	c.Collect("  first  ")
+	c.Collect("second")
+	c.Collect("   ") // blank ignored
+	if len(s.starts) != 1 || s.starts[0] != "turn-42" {
+		t.Fatalf("Start calls = %#v, want [turn-42]", s.starts)
+	}
+	if !reflect.DeepEqual(s.appends, []string{"first", "second"}) {
+		t.Fatalf("appends = %#v, want [first second]", s.appends)
+	}
+	if err := c.Finish(context.Background(), "reply", FinishStopped); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if !reflect.DeepEqual(s.reasons, []FinishReason{FinishStopped}) {
+		t.Fatalf("reasons = %#v, want [FinishStopped]", s.reasons)
+	}
+}
+
+// TDD: a streaming turn with no segments never starts a card, so a pure
+// NO_REPLY produces no visible card at all.
+func TestProcessMessageCollector_StreamingEmptyTurnNeverStarts(t *testing.T) {
+	s := &stubProcessCardStreamer{}
+	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-1")
+	if err := c.Finish(context.Background(), "reply", FinishSilent); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(s.starts) != 0 {
+		t.Fatalf("Start called on empty turn: %#v", s.starts)
+	}
+	if len(s.reasons) != 0 {
+		t.Fatalf("Finish called on empty turn: %#v", s.reasons)
 	}
 }

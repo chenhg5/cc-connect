@@ -6585,8 +6585,35 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	// Folded process messages are a per-turn concern: decide once whether this
 	// turn is captured, before creating the preview (capture mode disables it).
+	// A streaming card capability takes priority over the one-shot writer; the
+	// two are mutually exclusive. Everything here is independent of the
+	// thinking-card streamPreview path.
 	pmWriter, _ := state.platform.(ProcessMessageWriter)
-	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && pmWriter != nil, pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage))
+	var pmStreamer ProcessCardStreamer
+	// ProcessCardStarter is the capability probe: a platform must be able to
+	// start a streaming card before we route intermediate messages through it.
+	if starter, ok := state.platform.(ProcessCardStarter); ok {
+		pmStreamer = starter.ProcessCardStreamer()
+	}
+	var pmTurnID string
+	if pmStreamer != nil {
+		pmTurnID = fmt.Sprintf("%s:%s", sessionKey, msgID)
+	}
+	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (pmWriter != nil || pmStreamer != nil), pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), pmStreamer, pmTurnID)
+	collector.Bind(e.ctx, replyCtx)
+	// Single finalization point covering every early return (stop, send error,
+	// idle timeout, turn deadline) and the normal/channelClosed paths. Each
+	// path sets finishReason before returning.
+	finishReason := FinishCompleted
+	collectorFinalized := false
+	defer func() {
+		if collectorFinalized {
+			return
+		}
+		if err := collector.Finish(e.ctx, replyCtx, finishReason); err != nil {
+			slog.Warn("failed to finalize process messages", "error", err, "session", sessionKey)
+		}
+	}()
 	collectedStart := 0 // independent cursor: capturing never advances segmentStart
 	spCfg := e.streamPreview
 	if collector.Captures() {
@@ -6649,6 +6676,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else {
 				sp.discard()
 			}
+			finishReason = FinishStopped
 			return
 		case event, ok = <-events:
 			if !ok {
@@ -6685,6 +6713,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
 					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
 				}
+				finishReason = FinishFailed
 				return
 			}
 			continue
@@ -6701,8 +6730,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgAgentIdleTimeout), e.eventIdleTimeout))
 			e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgQueuedMessageTimedOut))
 			e.cleanupInteractiveState(sessionKey, state)
+			finishReason = FinishFailed
 			return
 		case <-turnDeadlineCh:
+			finishReason = FinishFailed // all exits from this branch are failures
 			elapsed := time.Since(turnStart)
 			slog.Warn("agent turn exceeded max_turn_time: sending stop signal, will force-kill if needed",
 				"session_key", sessionKey, "max_turn_time", e.maxTurnTime, "elapsed", elapsed)
@@ -7682,10 +7713,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// Only a non-silent turn may surface folded process messages.
+			// Reason is consumed by the deferred Finish at function exit.
 			if isSilent {
-				collector.Abort()
-			} else if err := collector.Finish(e.ctx, replyCtx); err != nil {
-				slog.Warn("failed to write process messages", "error", err, "session", sessionKey)
+				finishReason = FinishSilent
+			} else {
+				finishReason = FinishCompleted
 			}
 
 			if !isSilent && deliveryLabel != "" {
@@ -8119,6 +8151,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.i18n.DetectAndSet(queued.content)
 				}
 
+				// The previous turn completed normally (finishReason was set on
+				// the one-shot path). Finalize its collector NOW, before we
+				// rebind the variable — otherwise the deferred Finish would
+				// apply to the new turn's collector and lose this one.
+				if err := collector.Finish(e.ctx, replyCtx, finishReason); err != nil {
+					slog.Warn("failed to finalize process messages before queued turn", "error", err, "session", sessionKey)
+				}
+				collectorFinalized = true
+
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
 				textParts = nil
@@ -8152,7 +8193,18 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// The queued turn has its own platform/reply context, so it
 				// needs a fresh collector and cursor as well as a fresh preview.
 				queuedPMWriter, _ := queued.platform.(ProcessMessageWriter)
-				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && queuedPMWriter != nil, queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage))
+				var queuedPMStreamer ProcessCardStreamer
+				if starter, ok := queued.platform.(ProcessCardStarter); ok {
+					queuedPMStreamer = starter.ProcessCardStreamer()
+				}
+				var queuedTurnID string
+				if queuedPMStreamer != nil {
+					queuedTurnID = fmt.Sprintf("%s:%s", sessionKey, queued.messageID)
+				}
+				finishReason = FinishCompleted // this queued turn starts fresh
+				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (queuedPMWriter != nil || queuedPMStreamer != nil), queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), queuedPMStreamer, queuedTurnID)
+				collector.Bind(e.ctx, queued.replyCtx)
+				collectorFinalized = false // new turn needs its own deferred Finish
 				collectedStart = 0
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
@@ -8314,23 +8366,22 @@ channelClosed:
 		sessions.Save()
 
 		// Respect NO_REPLY even on abnormal exit so silent turns stay silent.
+		// finishReason is consumed by the deferred Finish at function exit.
 		if isSilentReply(fullResponse) {
-			collector.Abort()
+			finishReason = FinishSilent
 			sp.discard()
 			slog.Info("silent reply suppressed (channel closed)", "session", session.ID)
 			return
 		}
 		if stripped, ok := stripTrailingSilentWithBoundary(fullResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
 			if strings.TrimSpace(stripped) == "" {
-				collector.Abort()
+				finishReason = FinishSilent
 				sp.discard()
 				return
 			}
 			fullResponse = stripped
 		}
-		if err := collector.Finish(e.ctx, replyCtx); err != nil {
-			slog.Warn("failed to write process messages on channel close", "error", err, "session", sessionKey)
-		}
+		finishReason = FinishCompleted
 
 		// In folding mode segmentStart stays 0 on purpose, so the "unsent"
 		// boundary must come from collectedStart — otherwise every folded

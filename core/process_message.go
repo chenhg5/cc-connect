@@ -5,41 +5,51 @@ import (
 	"strings"
 )
 
-// ProcessMessageCollector buffers a turn's intermediate messages so they can
-// be handed off as a single batch once the turn is known to be non-silent.
+// ProcessMessageCollector buffers a turn's intermediate messages. It has two
+// strategies, chosen at construction:
+//   - writer (one-shot): buffer segments, hand them off once the turn is known
+//     to be non-silent (the original folded-card behavior).
+//   - streamer (live): lazily start a streaming card on the first segment,
+//     append each segment, and finalize with a reason. Byte budgeting, card
+//     sealing and numbering are the adapter's concern.
 //
-// It owns only its private buffer: it never touches engine state such as
-// textParts, segmentStart or the silent* flags, and it never advances any
-// external cursor. When capturing is off it is a strict no-op.
+// The collector owns only this state; it never touches engine cursors or the
+// silent* flags. Capturing off is a strict no-op.
 type ProcessMessageCollector struct {
 	enabled    bool
 	writer     ProcessMessageWriter
+	streamer   ProcessCardStreamer
+	turnID     string
 	title      string
 	panelTitle string
 	entries    []string
+	started    bool
+	replyCtx   any
+	ctx        context.Context
 }
 
-// NewProcessMessageCollector creates a collector. enabled plus a non-nil
-// writer decides whether this turn is captured; title is passed verbatim to
-// the writer on Finish.
-func NewProcessMessageCollector(enabled bool, writer ProcessMessageWriter, title, panelTitle string) *ProcessMessageCollector {
+// NewProcessMessageCollector creates a walled-off collector. Exactly one of
+// writer/streamer should be non-nil. title/panelTitle are passed verbatim to
+// whichever strategy is active. turnID identifies the turn for a stop button.
+func NewProcessMessageCollector(enabled bool, writer ProcessMessageWriter, title, panelTitle string, streamer ProcessCardStreamer, turnID string) *ProcessMessageCollector {
 	return &ProcessMessageCollector{
 		enabled:    enabled,
 		writer:     writer,
+		streamer:   streamer,
+		turnID:     turnID,
 		title:      title,
 		panelTitle: panelTitle,
 	}
 }
 
 // Captures reports whether this collector takes over intermediate messages.
-// It is false when disabled or when the platform has no writer capability.
 func (c *ProcessMessageCollector) Captures() bool {
-	return c.enabled && c.writer != nil
+	return c.enabled && (c.writer != nil || c.streamer != nil)
 }
 
-// Collect buffers one segment's original text, trimmed of surrounding
-// whitespace. Empty segments are ignored. It has no side effects outside the
-// private buffer.
+// Collect consumes one segment. For a writer it buffers; for a streamer it
+// starts the card lazily on the first non-empty segment and appends. Empty and
+// ellipsis-only segments are ignored.
 func (c *ProcessMessageCollector) Collect(segment string) {
 	if !c.Captures() {
 		return
@@ -48,24 +58,50 @@ func (c *ProcessMessageCollector) Collect(segment string) {
 	if s == "" || isEllipsisOnly(s) {
 		return
 	}
+	if c.streamer != nil {
+		if !c.started {
+			if err := c.streamer.Start(c.ctx, c.replyCtx, c.turnID, c.title, c.panelTitle); err != nil {
+				return
+			}
+			c.started = true
+		}
+		_ = c.streamer.Append(c.ctx, s)
+		return
+	}
 	c.entries = append(c.entries, s)
 }
 
-// Finish hands the buffered entries to the writer in one call, then clears
-// the buffer. It is a no-op when not capturing or when nothing was collected.
-func (c *ProcessMessageCollector) Finish(ctx context.Context, replyCtx any) error {
+// Bind supplies the context and reply context needed for lazy streamer Start.
+// Called by the engine right after construction; no-op for the writer path.
+func (c *ProcessMessageCollector) Bind(ctx context.Context, replyCtx any) {
+	c.ctx, c.replyCtx = ctx, replyCtx
+}
+
+// Finish finalizes the collector. For a streamer it calls Finish(reason) only
+// if a card was actually started (so pure NO_REPLY never creates one). For a
+// writer it hands off buffered entries once, unless the reason is FinishSilent
+// (the turn was silent) — matching the original abort-on-silent behavior.
+func (c *ProcessMessageCollector) Finish(ctx context.Context, replyCtx any, reason FinishReason) error {
 	if !c.Captures() {
 		return nil
 	}
+	if c.streamer != nil {
+		if !c.started {
+			return nil
+		}
+		return c.streamer.Finish(ctx, reason)
+	}
 	entries := c.entries
 	c.entries = nil
-	if len(entries) == 0 {
+	if len(entries) == 0 || reason == FinishSilent {
 		return nil
 	}
 	return c.writer.WriteProcessMessages(ctx, replyCtx, entries, c.title, c.panelTitle)
 }
 
-// Abort discards buffered entries without calling the writer.
+// Abort discards buffered entries without emitting anything. For a streamer,
+// prefer Finish(FinishSilent) so the card can be finalized rather than left
+// dangling; Abort only clears the buffer.
 func (c *ProcessMessageCollector) Abort() {
 	c.entries = nil
 }

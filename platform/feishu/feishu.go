@@ -307,6 +307,10 @@ type Platform struct {
 	// When nil, defaults to fetchFreshTenantAccessToken. Indirected so unit
 	// tests can inject a stub without spinning up the full lark SDK.
 	fetchResourceToken func(ctx context.Context) (string, error)
+
+	// processCardStreamers tracks live process cards by turn_id so a stop
+	// button click can mark the right turn's streamer and halt further appends.
+	processCardStreamers sync.Map // turnID -> *processCardStreamer
 }
 
 // defaultImageBatchWindow is the quiet period after the last image in a
@@ -1376,6 +1380,21 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			return nil, nil
 		}
 
+		// Process-card stop button: locate the exact turn's streamer by
+		// turn_id and prevent further appends. We STILL dispatch cmd:/stop
+		// below so the engine actually kills the agent; the turn's stopCh
+		// then drives Finish(FinishStopped) via the deferred finalizer.
+		isProcessCardStop := event.Event.Action.Name == "process_card_stop"
+		if isProcessCardStop {
+			if turnID, _ := event.Event.Action.Value["turn_id"].(string); turnID != "" {
+				if raw, ok := p.processCardStreamers.Load(turnID); ok {
+					if streamer, ok := raw.(*processCardStreamer); ok {
+						streamer.markStopped()
+					}
+				}
+			}
+		}
+
 		slog.Info(p.tag()+": card action dispatched as command", "cmd", cmdText, "user", userID)
 
 		p.dispatchCardActionMessage(chatID, &core.Message{
@@ -1411,6 +1430,11 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 					},
 				}, nil
 			}
+		}
+		if isProcessCardStop {
+			return &callback.CardActionTriggerResponse{
+				Toast: &callback.Toast{Type: "info", Content: "正在停止… (Stopping…)"},
+			}, nil
 		}
 	}
 
