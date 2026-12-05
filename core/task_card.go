@@ -751,8 +751,8 @@ func (tc *turnCard) AppendToolStep(name, text, toolUseID string) {
 }
 
 // AppendThinking folds one completed thinking block into the process panel and
-// mirrors it into the running body (grey "🧠" line), so the card feels close to
-// the native Claude terminal without storing the full reasoning.
+// mirrors it into the running body (grey "✦" line), so the card feels close
+// to the native Claude terminal without storing the full reasoning.
 func (tc *turnCard) AppendThinking(text string) {
 	if tc == nil {
 		return
@@ -766,15 +766,15 @@ func (tc *turnCard) AppendThinking(text string) {
 		tc.mu.Unlock()
 		return
 	}
-	if n := len(tc.process); n > 0 && tc.process[n-1].Name == "🧠" && tc.process[n-1].Text == snippet {
+	if n := len(tc.process); n > 0 && tc.process[n-1].Name == "✦" && tc.process[n-1].Text == snippet {
 		tc.mu.Unlock()
 		return
 	}
 	tc.process = append(tc.process, CardCollapsibleRow{
-		Name: "🧠", Text: snippet, Status: "done",
+		Name: "✦", Text: snippet, Status: "",
 		Time: formatCardElapsed(time.Since(tc.started)),
 	})
-	tc.progressText = "🧠 " + snippet
+	tc.progressText = "✦ 思考：" + snippet
 	tc.progressIsStep = false
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
@@ -784,7 +784,10 @@ func (tc *turnCard) AppendThinking(text string) {
 // summarizeProcessSnippet turns a raw thinking/tool-result block into one
 // concise, secret-safe line for the card.
 func summarizeProcessSnippet(text string, max int) string {
-	text = FirstOutputLine(SanitizeToolOutput(text))
+	// Tool output often starts with an absolute path (grep/ls/git results).
+	// Reuse the command-row path compressor so the one-line digest shows
+	// …/last2 instead of a wall of directory names.
+	text = shortenPaths(FirstOutputLine(SanitizeToolOutput(text)))
 	if text == "" {
 		return ""
 	}

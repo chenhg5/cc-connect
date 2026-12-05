@@ -5178,7 +5178,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				processRec.AddThinking(event.Content)
 			}
 			if e.display.CardMode == "unified" {
-				// The unified card shows thinking as a grey 🧠 row + the live
+				// The unified card shows thinking as a grey ✦ row + the live
 				// body line. The attachment records it regardless of this flag.
 				if e.display.ThinkingMessages {
 					if tc := stateTaskCard(state); tc != nil {

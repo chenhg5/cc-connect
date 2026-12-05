@@ -61,7 +61,7 @@ func TestProcessInteractiveEventsUnifiedThinkingAndToolResult(t *testing.T) {
 	var thinking, tool *CardCollapsibleRow
 	for i := range rows {
 		switch rows[i].Name {
-		case "🧠":
+		case "✦":
 			thinking = &rows[i]
 		case "Bash":
 			tool = &rows[i]
@@ -93,7 +93,7 @@ func TestProcessInteractiveEventsUnifiedThinkingHiddenButRecorded(t *testing.T) 
 	tc.mu.Lock()
 	defer tc.mu.Unlock()
 	for _, row := range tc.process {
-		if row.Name == "🧠" {
+		if row.Name == "✦" {
 			t.Fatalf("thinking row must be hidden when thinking_messages=false: %+v", row)
 		}
 	}

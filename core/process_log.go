@@ -161,7 +161,7 @@ func (r *processRecorder) Markdown(sessionKey string) []byte {
 				b.WriteString("\n\n")
 			}
 		case processKindThinking:
-			fmt.Fprintf(&b, "### [%s] 🧠 思考\n\n", stamp)
+			fmt.Fprintf(&b, "### [%s] ✦ 思考\n\n", stamp)
 			if e.omitted {
 				b.WriteString("（内容过大，已省略）\n\n")
 			} else {

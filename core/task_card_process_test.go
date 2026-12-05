@@ -34,7 +34,7 @@ func TestTurnCardAppendThinkingAndToolResult(t *testing.T) {
 	if len(rows) != 2 {
 		t.Fatalf("rows = %d, want thinking + tool", len(rows))
 	}
-	if rows[0].Name != "🧠" || rows[0].Status != "done" {
+	if rows[0].Name != "✦" || rows[0].Status != "" {
 		t.Fatalf("thinking row = %+v", rows[0])
 	}
 	if got := len([]rune(rows[0].Text)); got > 83 { // 80 + "..."
@@ -105,6 +105,22 @@ func TestTurnCardProcessBudgetTrimsOldest(t *testing.T) {
 	}
 	if len(panel.Rows) == 0 || !strings.Contains(panel.Rows[0].Text, "前面还有") {
 		t.Fatalf("panel rows = %+v, want the overflow row first", panel.Rows)
+	}
+}
+
+func TestSummarizeProcessSnippetShortensPaths(t *testing.T) {
+	longPath := "/Users/qitmac001665/Repository/PersonalWork/cc-connect/core/task_card.go:730"
+	got := summarizeProcessSnippet(longPath+" 命中 3 条", 160)
+	if strings.Contains(got, "/Users/qitmac001665/Repository") {
+		t.Fatalf("snippet kept the full path: %q", got)
+	}
+	if !strings.Contains(got, "…/core/task_card.go") {
+		t.Fatalf("snippet = %q, want the shortened tail", got)
+	}
+
+	// Short/relative paths and ordinary text stay untouched.
+	if got := summarizeProcessSnippet("core/task_card.go:730 命中 3 条", 160); !strings.Contains(got, "core/task_card.go:730") {
+		t.Fatalf("short path was mangled: %q", got)
 	}
 }
 

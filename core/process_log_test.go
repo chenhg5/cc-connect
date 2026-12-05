@@ -21,7 +21,7 @@ func TestProcessRecorderMarkdown(t *testing.T) {
 	md := string(r.Markdown("feishu:test"))
 	for _, want := range []string{
 		"# cc-connect 排查过程",
-		"🧠 思考",
+		"✦ 思考",
 		"先确认工具结果链路。",
 		"🔧 Bash",
 		"node scripts/check.js --token=***",

@@ -853,8 +853,8 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "\n\n…（完整结果共 %d 字）",
 	},
 	MsgTaskCardProcessPanel: {
-		LangEnglish: "▶ Process · %d steps",
-		LangChinese: "▶ 排查过程 · %d 步",
+		LangEnglish: "▶ Thinking process · %d steps",
+		LangChinese: "▶ 思考过程 · %d 步",
 	},
 	MsgTaskCardProcessStatusRunning: {
 		LangEnglish: "running",
