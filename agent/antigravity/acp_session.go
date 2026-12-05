@@ -535,7 +535,12 @@ func (s *agyACPSession) finishACPTurn() {
 	s.flushACPThought()
 	s.flushACPText(core.EventText)
 	if s.turnError != nil {
-		s.emitACP(core.Event{Type: core.EventError, Error: s.turnError})
+		ev := core.Event{Type: core.EventError, Error: s.turnError}
+		if isAgyQuotaExhaustion(s.turnError.Error()) {
+			ev.Error = fmt.Errorf("quota exhausted")
+			ev.Metadata = map[string]any{"quota_exhausted": true}
+		}
+		s.emitACP(ev)
 	}
 	event := core.Event{Type: core.EventResult, Done: true, Metadata: map[string]any{"agy_usage_incomplete": s.usageIncomplete}}
 	s.usage.Apply(&event)
