@@ -19,13 +19,14 @@ A lightweight Windows tray controller for an already configured `cc-connect daem
   - optional stop-on-exit
   - EN/ZH/KO/JA/FR menu language support
 - Maintainer: [STAR-REIN](https://github.com/STAR-REIN)
+
 ## deja-vu
 
 Local session memory, BM25 transcript search, and cross-agent handoff for Claude Code, Codex, Cursor, Gemini CLI, and other agents bridged by `cc-connect`.
 
 - Repository: https://github.com/vshulcz/deja-vu
 - Platform: macOS, Linux, Windows
-- Package: single Go binary via Homebrew (`brew install vshulcz/tap/deja`), npm (`@vshulcz/deja-vu`), or GitHub Releases
+- Package: single Go binary via Homebrew (`brew install deja-vu`), npm (`@vshulcz/deja-vu`), or GitHub Releases
 - Features:
   - full-text BM25 search across local transcripts from 53 coding agents
   - MCP server and lifecycle hooks for session-start recall and compaction survival
