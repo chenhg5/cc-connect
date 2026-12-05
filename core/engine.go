@@ -455,7 +455,12 @@ type Engine struct {
 	// unaffected and always use the heuristic; see the gate in
 	// processInteractiveEvents.
 	autoCompressAllowHeuristic bool
-	resetOnIdle                time.Duration
+	// steerWhenBusy, when true, injects user messages arriving while a turn
+	// is still running directly into that turn (agent steering) instead of
+	// queueing them as follow-up turns. Only agents whose AgentSession
+	// implements Steerer take this path; others fall back to queueing.
+	steerWhenBusy bool
+	resetOnIdle   time.Duration
 
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
@@ -1033,6 +1038,14 @@ func (e *Engine) SetResetOnIdle(d time.Duration) {
 		return
 	}
 	e.resetOnIdle = d
+}
+
+// SetSteerWhenBusy enables injecting user messages that arrive while a turn
+// is still running directly into that running turn (steering), mirroring the
+// pi TUI experience, instead of queueing them as follow-up turns. Ignored for
+// agent sessions that do not implement Steerer.
+func (e *Engine) SetSteerWhenBusy(enabled bool) {
+	e.steerWhenBusy = enabled
 }
 
 // SetAgentSessionIdleTimeout 配置单轮正常结束后的 live agent 空闲关闭时间。
@@ -3389,6 +3402,12 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			}
 		}
 		// ── end self-heal; queueing path below is unchanged ────────────────
+		// Session is busy — steer into the running turn when enabled and the
+		// agent supports it (pi TUI-like mid-task delivery); otherwise queue
+		// the message so the agent processes it after the current turn ends.
+		if e.steerMessageForBusySession(p, msg, interactiveKey) {
+			return
+		}
 		// Session is busy — try to queue the message for the running turn
 		// so the agent processes it immediately after the current turn ends.
 		if e.queueMessageForBusySession(p, msg, interactiveKey) {
@@ -3583,6 +3602,75 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSessionAutoResetIdle, int(e.resetOnIdle/time.Minute)))
 	return newSession, newGen
+}
+
+// steerMessageForBusySession tries to deliver a user message directly into
+// the agent's currently running turn (steering), mirroring the pi TUI
+// experience: the message is delivered after the current tool batch finishes
+// and before the next LLM call, so the model sees it in the context of the
+// ongoing task instead of as a fresh follow-up turn.
+//
+// Returns true when the message was handed to the agent. Returns false (and
+// the caller falls back to queueing) when steering is disabled, the state has
+// no live steering-capable agent session, or the send fails mid-flight.
+func (e *Engine) steerMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
+	if !e.steerWhenBusy {
+		return false
+	}
+	e.interactiveMu.Lock()
+	state, hasState := e.interactiveStates[interactiveKey]
+	if !hasState || state == nil {
+		e.interactiveMu.Unlock()
+		return false
+	}
+	// Keep interactiveMu until state.mu is held (same ordering as the queue
+	// path): the teardown writes agentSession and stopped under state.mu, so
+	// reading them without it is a data race that -race turns red.
+	state.mu.Lock()
+	e.interactiveMu.Unlock()
+
+	// Snapshot everything under state.mu and use the captured references
+	// after releasing it. A teardown running concurrently nils the field,
+	// but the captured reference stays valid; a Send into an already-closed
+	// process fails and falls back to the queue path below.
+	session := state.agentSession
+	busy := state.busySession
+	stopped := state.stopped
+	state.mu.Unlock()
+
+	// A stopped session is being torn down (or already handed off to the
+	// closer) — steering would write into a closing process, so let the
+	// queue path handle the message instead.
+	if stopped || session == nil || !session.Alive() {
+		return false
+	}
+	steerer, ok := session.(Steerer)
+	if !ok || !steerer.SupportsSteer() {
+		return false
+	}
+	if err := steerer.Send(msg.Content, msg.MessageID, msg.Images, msg.Files); err != nil {
+		slog.Warn("steer: send failed, falling back to queue",
+			"session", msg.SessionKey, "interactive_key", interactiveKey,
+			"msg_id", msg.MessageID, "error", err)
+		return false
+	}
+	// The steered message is user input: record it in the session history
+	// like the normal turn path does (and the queue path at delivery), or
+	// /history and the status counters diverge from what the agent actually
+	// saw after a restart. TouchUserActivity for the same reason the queue
+	// path does: the user talking restarts the reset_on_idle_mins clock.
+	if busy != nil {
+		busy.AddHistory("user", msg.Content)
+		busy.TouchUserActivity()
+	}
+	runMessageAccepted(msg)
+	slog.Info("message steered into running turn",
+		"session", msg.SessionKey,
+		"interactive_key", interactiveKey,
+		"msg_id", msg.MessageID,
+	)
+	e.replySteeredNotice(p, msg.ReplyCtx)
+	return true
 }
 
 // queueMessageForBusySession queues a message for later delivery when the
@@ -13688,6 +13776,27 @@ func (e *Engine) replyWithError(p Platform, replyCtx any, content string) error 
 // reply wraps p.Reply with error logging, slow-operation warnings, and outgoing rate limiting.
 func (e *Engine) reply(p Platform, replyCtx any, content string) {
 	_ = e.replyWithError(p, replyCtx, content)
+}
+
+// steerNoticeTTL is how long the "message steered" hint stays in the chat when
+// the platform can recall messages. Short enough to feel like a transient toast.
+const steerNoticeTTL = 5 * time.Second
+
+// replySteeredNotice hints that the message went into the running turn. It is
+// intentionally silent on platforms that cannot recall the notice — and when
+// the ephemeral API is unavailable (e.g. Feishu threaded replies) — because a
+// permanent "steered" line on every steered message clutters the chat, and
+// the agent's own reply is the real acknowledgement. Platforms with ephemeral
+// support (Feishu bubble contexts) still get the transient toast.
+func (e *Engine) replySteeredNotice(p Platform, replyCtx any) {
+	es, ok := p.(EphemeralSender)
+	if !ok {
+		return
+	}
+	if err := es.SendEphemeral(e.ctx, replyCtx, e.i18n.T(MsgMessageSteered), steerNoticeTTL); err != nil {
+		slog.Debug("steer: ephemeral notice unavailable, skipping",
+			"platform", p.Name(), "error", err)
+	}
 }
 
 // replyWithButtons sends a reply with inline buttons if the platform supports it,

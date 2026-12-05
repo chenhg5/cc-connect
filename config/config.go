@@ -535,6 +535,12 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// SteerWhenBusy injects user messages arriving while a turn is still
+	// running directly into that running turn (steering, like the pi TUI)
+	// instead of queueing them as follow-up turns. Requires an agent session
+	// that supports mid-turn steering (e.g. pi in RPC mode); other agents fall
+	// back to normal queueing. Default false preserves the queueing behavior.
+	SteerWhenBusy bool `toml:"steer_when_busy,omitempty"`
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
