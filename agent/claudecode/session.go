@@ -1258,10 +1258,11 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 				code = 1
 			}
 			evt := core.Event{
-				Type:         core.EventToolResult,
-				ToolResult:   truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
-				ToolExitCode: &code,
-				ToolSuccess:  &success,
+				Type:           core.EventToolResult,
+				ToolResult:     truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
+				ToolResultTail: core.ToolOutputTail(result),
+				ToolExitCode:   &code,
+				ToolSuccess:    &success,
 			}
 			select {
 			case cs.events <- evt:
