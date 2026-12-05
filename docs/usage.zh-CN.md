@@ -43,6 +43,7 @@ cc-connect 完整功能使用指南。
 | `/current` | 查看当前会话 |
 | `/history [n]` | 查看最近 n 条消息；单条长度受 `[display].history_max_len` 控制，默认 1000 |
 | `/usage` | 查看账号/模型限额使用情况 |
+| `/compress` | 压缩当前会话的上下文（需 Agent 支持） |
 | `/provider [...]` | 管理 API Provider |
 | `/model [switch <alias>]` | 列出可用模型或按别名切换 |
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
@@ -55,6 +56,8 @@ cc-connect 完整功能使用指南。
 | `/help` | 显示可用命令 |
 
 会话中 Agent 请求工具权限时，回复 **允许** / **拒绝** / **允许所有**。
+
+使用 Antigravity 时，`/usage` 显示 CLI 返回的各模型组剩余额度及重置时间。`/compress` 在当前会话中执行 Antigravity 的原生 `/compact` 命令，需要 Antigravity CLI 1.2.15 或更新版本。
 
 任务运行时，可用 `/ps`（或 `/btw`）补充指令；会话空闲时会拒绝该命令。送达确认表示桥接已发送请求，不表示 Agent 已完成处理。
 
