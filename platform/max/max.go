@@ -24,7 +24,7 @@ func init() {
 }
 
 const (
-	defaultAPIBase = "https://platform-api.max.ru"
+	defaultAPIBase = "https://platform-api2.max.ru"
 	// pollTimeout — long-poll timeout sent to MAX (seconds). API allows 0–90,
 	// dev docs default = 30. Using 30 balances responsiveness and load.
 	pollTimeout = 30
@@ -135,7 +135,7 @@ type Platform struct {
 //	[projects.platforms.options]
 //	token          = "<bot-token>"
 //	allow_from     = "<user_id>,<user_id>"   # optional, "*" or empty = all
-//	api_base       = "https://platform-api.max.ru"  # optional override
+//	api_base       = "https://platform-api2.max.ru"  # optional override
 //	webhook_url    = "https://your.domain/webhook"  # optional; switches
 //	                                               # platform to webhook mode
 //	webhook_listen = ":8080"                       # optional, default ":8080"
