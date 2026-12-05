@@ -2,7 +2,7 @@
 
 The MAX platform adapter (`platform/max`) supports two delivery modes:
 
-- **Long-poll** (default) — bot pulls updates from `platform-api.max.ru/updates`. Works behind NAT, no public URL needed. From 2026-05-11 MAX throttles long-poll to 2 RPS, so this is best for personal/low-traffic bots.
+- **Long-poll** (default) — bot pulls updates from `platform-api2.max.ru/updates`. Works behind NAT, no public URL needed. From 2026-05-11 MAX throttles long-poll to 2 RPS, so this is best for personal/low-traffic bots.
 - **Webhook** — MAX pushes each update to your HTTPS endpoint. Recommended for production; required if you need >2 RPS sustained.
 
 This guide covers the three real-world topologies and a copy-paste config for each.
@@ -166,7 +166,7 @@ Use this for personal bots, development, or behind restrictive corporate network
 |---|---|---|---|
 | `token` | yes | — | Bot token from MAX bot creator |
 | `allow_from` | no | `*` (all) | Comma-separated user IDs allowed to message the bot. `*` or empty = no restriction. **Always set this in production** |
-| `api_base` | no | `https://platform-api.max.ru` | Override for MAX API base URL (rarely needed) |
+| `api_base` | no | `https://platform-api2.max.ru` | Override for MAX API base URL (rarely needed) |
 | `webhook_url` | no | (empty → long-poll) | Public HTTPS URL MAX will POST updates to. Setting this enables webhook mode |
 | `webhook_listen` | no | `:8080` | TCP address the bot binds for incoming webhooks. Use `127.0.0.1:PORT` to restrict to loopback (recommended when behind a reverse proxy) |
 | `webhook_path` | no | `/webhook` | Path component the bot serves. Must match the path in `webhook_url`. Lets you host multiple bots on one domain (e.g. `/bot1`, `/bot2`) |
@@ -215,7 +215,8 @@ When the bot stops, it makes a best-effort `DELETE /subscriptions?url=...` to re
 
 ```bash
 curl -X DELETE \
-  "https://platform-api.max.ru/subscriptions?url=$(printf %s "$URL" | jq -sRr @uri)&access_token=$TOKEN"
+  -H "Authorization: $TOKEN" \
+  "https://platform-api2.max.ru/subscriptions?url=$(printf %s "$URL" | jq -sRr @uri)"
 ```
 
 After that, restart the bot in long-poll mode.
@@ -232,7 +233,7 @@ The bot is not listening on `webhook_listen`. Check, in order:
 ### Bot logs `max: connected` but nothing after
 
 Stuck during `Start()`. Common causes:
-- `subscribe` HTTP call is timing out — check `platform-api.max.ru` reachability and TLS.
+- `subscribe` HTTP call is timing out — check `platform-api2.max.ru` reachability and TLS.
 - A mutex deadlock — file a bug.
 
 ### Webhook returns 401
@@ -249,7 +250,7 @@ Either the secret is wrong, or the request isn't bringing it. Check:
 ### How to verify what MAX has registered
 
 ```bash
-curl "https://platform-api.max.ru/subscriptions?access_token=$TOKEN" | jq
+curl -H "Authorization: $TOKEN" "https://platform-api2.max.ru/subscriptions" | jq
 ```
 
 Returns the active webhook URL(s) for the bot. Should be at most one.
