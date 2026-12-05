@@ -1367,8 +1367,8 @@ app_secret = "your-feishu-app-secret"
 # allow_from = "you@cisco.com"            # comma-separated email allowlist / 逗号分隔的邮箱白名单
 
 # MAX messenger (uncomment to enable / 取消注释以启用)
-# 1. Create a bot via @MasterBot in MAX, get the access token
-#    在 MAX 中通过 @MasterBot 创建机器人，获取 access token
+# 1. Create a bot in the MAX partner portal: https://dev.max.ru/docs/chatbots/bots-coding/prepare
+#    在 MAX 合作伙伴平台创建机器人并获取令牌，见 docs/max.md
 # 2. Paste the token below / 填入下方 token
 # Connection: long-poll by default; webhook supported (see docs/max-webhook.md)
 # 默认长轮询；如需 webhook 模式见 docs/max-webhook.md
