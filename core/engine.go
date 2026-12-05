@@ -4544,6 +4544,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 						autoOrigin = v
 					}
 				}
+				// A silent turn (bare NO_REPLY) must not be posted on any
+				// fallback path either: a background-shell notification has no
+				// subagent batch, so the parent/child handler returns false and
+				// the sentinel used to leak out as a plain message.
+				silentTurn := isSilentTurnText(fullResponse)
 				posted := false
 				hasSubagentResults := len(subagentTaskInfos(completedSinceOutput)) > 0
 				// Parent/child v2: each child card carries the subagent's
@@ -4554,7 +4559,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// parent-output child card.
 				if e.display.SubagentCardsV2 && e.display.CardMode == "unified" && (fullResponse != "" || hasSubagentResults) {
 					posted = e.handleParentChildResult(p, replyCtx, state, sessionKey, agentSession, workspaceDir, fullResponse, contextText, elapsed, completedSinceOutput, lastCompletedTask, event.PendingTurns)
-				} else if unsolicitedHasSubagent(completedSinceOutput, lastCompletedTask) && fullResponse != "" {
+				} else if unsolicitedHasSubagent(completedSinceOutput, lastCompletedTask) && fullResponse != "" && !silentTurn {
 					// Only Agent-tool subagents get the subagent card. A
 					// single agent's background shell/monitor output keeps
 					// the old plain-message path, so single-agent behaviour
@@ -4564,10 +4569,10 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					posted = e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, scene, taskStatus, fullResponse, contextText, elapsed)
 				}
 				// Loop wakeups / scheduled tasks also get a unified card.
-				if !posted && autoOrigin != "" && fullResponse != "" {
+				if !posted && autoOrigin != "" && fullResponse != "" && !silentTurn {
 					posted = e.relayAutoTurnAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, autoOrigin, fullResponse, contextText, elapsed)
 				}
-				if !posted && fullResponse != "" {
+				if !posted && fullResponse != "" && !silentTurn {
 					body := fullResponse
 					if contextText != "" {
 						body += "\n" + contextText
@@ -4582,7 +4587,6 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				cur := stateTaskCard(state)
 				// A silent turn carries no aggregate and is also what an interim
 				// child stop produces; it must not close the waiting card.
-				silentTurn := isSilentTurnText(fullResponse)
 				if event.PendingTurns == 0 && cur != nil && !silentTurn {
 					cur.MarkResultsProcessed()
 				}

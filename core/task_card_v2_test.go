@@ -505,3 +505,33 @@ func TestIsInterimTaskInfoCoversBackgroundCommandSummaries(t *testing.T) {
 		t.Error("interim phrase in result must be detected")
 	}
 }
+
+func TestEngine_SubagentV2_SilentUnsolicitedTurnPostsNothing(t *testing.T) {
+	e, p := newV2Engine(t)
+	const key = "test:v2-silent-fallback:u1"
+	agentSession := newControllableSession(key)
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+	e.startUnsolicitedReader(state, e.sessions.GetOrCreateActive(key), e.sessions, key, "")
+	t.Cleanup(func() { e.stopUnsolicitedReader(state) })
+
+	// No subagent in the batch: the parent/child handler declines and the
+	// plain fallback would post the sentinel as a message.
+	agentSession.events <- Event{Type: EventResult, Content: "NO_REPLY", PendingTurns: 0, Done: true}
+
+	time.Sleep(80 * time.Millisecond)
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Fatalf("silent unsolicited turn sent %q, want nothing", sent)
+	}
+	for _, c := range allStubCards(p) {
+		if strings.Contains(allCardText(c), "NO_REPLY") {
+			t.Fatalf("silent sentinel leaked into a card: %q", allCardText(c))
+		}
+	}
+}
