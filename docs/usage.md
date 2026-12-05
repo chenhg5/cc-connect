@@ -286,6 +286,8 @@ name = "bedrock"
 env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_PROFILE = "bedrock" }
 ```
 
+With either direct MiniMax preset, select `MiniMax-M4` using `/model`. Claude Code and Codex offer `low`, `medium`, `high`, `xhigh`, and `max` through `/reasoning`. M4 uses `max` when a saved level is unset or unsupported.
+
 When exactly one provider applies to the agent, cc-connect selects it automatically.
 If several apply, set `provider = "name"` under `[projects.agent.options]` to choose one;
 otherwise none is selected. Claude Code environment values are applied in this order:
