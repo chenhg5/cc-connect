@@ -382,6 +382,20 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 	eventType, _ := raw["type"].(string)
 	slog.Debug("claudeSession: event", "type", eventType)
 
+	// Frames from a subagent sidechain carry parent_tool_use_id. Their text
+	// and tool traffic must not enter the parent turn's stream: the unified
+	// card joins text parts without separators, so a subagent sentence could
+	// splice into the parent's sentence mid-way. Subagent results still arrive
+	// through the task_notification / background_tasks_changed system frames.
+	if pid, _ := raw["parent_tool_use_id"].(string); pid != "" {
+		switch eventType {
+		case "assistant", "user", "stream_event":
+			slog.Debug("claudeSession: skip subagent frame",
+				"type", eventType, "parent_tool_use_id", pid)
+			return
+		}
+	}
+
 	switch eventType {
 	case "system":
 		cs.handleSystem(raw)

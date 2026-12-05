@@ -49,3 +49,27 @@ func TestAssistantTextWithoutPartialStreaming(t *testing.T) {
 		t.Fatal("no event emitted for assistant text")
 	}
 }
+
+// A subagent sidechain's text frames carry parent_tool_use_id. They must not
+// reach the parent's stream: the unified card joins text parts without
+// separators, so subagent words used to splice into the parent's sentence.
+func TestSubagentFramesDoNotLeakIntoParentStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cs := &claudeSession{events: make(chan core.Event, 8), ctx: ctx}
+
+	cs.handleReadLoopLine(`{"type":"stream_event","parent_tool_use_id":"toolu_1","event":{"type":"content_block_delta","delta":{"type":"text_delta","text":"按照要求只执行这一条命令。"}}}`)
+	cs.handleReadLoopLine(`{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"id":"m3","content":[{"type":"text","text":"subagent words"}]}}`)
+	cs.handleReadLoopLine(`{"type":"assistant","message":{"id":"m4","content":[{"type":"text","text":"parent words"}]}}`)
+
+	var texts []string
+	for len(cs.events) > 0 {
+		evt := <-cs.events
+		if evt.Type == core.EventText {
+			texts = append(texts, evt.Content)
+		}
+	}
+	if len(texts) != 1 || texts[0] != "parent words" {
+		t.Fatalf("text events = %v, want only the parent text", texts)
+	}
+}
