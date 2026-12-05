@@ -65,9 +65,10 @@ func (s *recordingAgentSession) RespondPermission(id string, res PermissionResul
 }
 
 type stubPlatformEngine struct {
-	n    string
-	sent []string
-	mu   sync.Mutex
+	n          string
+	sent       []string
+	mu         sync.Mutex
+	sentNotify chan string // optional test observer; configured before dispatch
 }
 
 type sendMarkerPlatform struct {
@@ -88,12 +89,18 @@ func (p *stubPlatformEngine) Reply(_ context.Context, _ any, content string) err
 	p.mu.Lock()
 	p.sent = append(p.sent, content)
 	p.mu.Unlock()
+	if p.sentNotify != nil {
+		p.sentNotify <- content
+	}
 	return nil
 }
 func (p *stubPlatformEngine) Send(_ context.Context, _ any, content string) error {
 	p.mu.Lock()
 	p.sent = append(p.sent, content)
 	p.mu.Unlock()
+	if p.sentNotify != nil {
+		p.sentNotify <- content
+	}
 	return nil
 }
 func (p *stubPlatformEngine) Stop() error { return nil }
@@ -9025,6 +9032,8 @@ func TestCmdCronExec_TriggersJob(t *testing.T) {
 				t.Fatal(err)
 			}
 			scheduler := NewCronScheduler(store)
+			completed := make(chan cronRunResult, 1)
+			scheduler.afterRun = func(id string, err error) { completed <- cronRunResult{id: id, err: err} }
 			platform := &stubCronReplyTargetPlatform{
 				stubPlatformEngine: stubPlatformEngine{n: "plain"},
 			}
@@ -9049,40 +9058,11 @@ func TestCmdCronExec_TriggersJob(t *testing.T) {
 
 			msg := &Message{SessionKey: "plain:user1", ReplyCtx: "ctx"}
 			e.cmdCron(platform, msg, []string{subcommand, job.ID})
-
-			deadline := time.Now().Add(2 * time.Second)
-			for time.Now().Before(deadline) {
-				sent := platform.getSent()
-				if sentContains(sent, "triggered") && sentContains(sent, "manual run complete") {
-					// RunJobNow runs the job asynchronously and its completion
-					// bookkeeping (MarkRun → store save) can land after the
-					// output is sent. Wait for it before returning, otherwise
-					// the late write races t.TempDir() removal and the test
-					// flakes with "crons: directory not empty". MarkRun sets
-					// LastRun and saves while holding store.mu, so reading it
-					// under that lock both avoids a data race on the field and
-					// proves the save has completed. (store.Get returns the
-					// shared *CronJob, so reading the field after Get returns
-					// is unsynchronized.)
-					for time.Now().Before(deadline) {
-						store.mu.Lock()
-						marked := false
-						for _, j := range store.jobs {
-							if j.ID == job.ID && !j.LastRun.IsZero() {
-								marked = true
-							}
-						}
-						store.mu.Unlock()
-						if marked {
-							return
-						}
-						time.Sleep(10 * time.Millisecond)
-					}
-					t.Fatalf("timed out waiting for cron persistence, sent=%v", platform.getSent())
-				}
-				time.Sleep(10 * time.Millisecond)
+			awaitCronRun(t, completed, job.ID)
+			sent := platform.getSent()
+			if !sentContains(sent, "triggered") || !sentContains(sent, "manual run complete") {
+				t.Fatalf("run output missing, sent=%v", sent)
 			}
-			t.Fatalf("timed out waiting for run output, sent=%v", platform.getSent())
 		})
 	}
 }

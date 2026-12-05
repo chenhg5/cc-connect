@@ -1428,10 +1428,13 @@ func TestCUJ_A4_VoiceMessageWithoutSTTSurfacesClearMessage(t *testing.T) {
 
 // CUJ-A5 · User uploads file → engine routes it to the agent.
 func TestCUJ_A5_FileReachesAgent(t *testing.T) {
-	plat := &stubPlatformEngine{n: "test"}
-	agent := &cujAgent{}
+	const finalReply = "file-f1-complete"
+	replies := make(chan string, 8)
+	plat := &stubPlatformEngine{n: "test", sentNotify: replies}
+	agent := &cujAgent{nextSessionEvents: []Event{{Type: EventResult, Content: finalReply, Done: true}}}
 	dir := t.TempDir()
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	e.SetReplyFooterEnabled(false)
 	t.Cleanup(func() { _ = e.Stop() })
 
 	msg := &Message{
@@ -1445,25 +1448,24 @@ func TestCUJ_A5_FileReachesAgent(t *testing.T) {
 
 	deadline := time.After(2 * time.Second)
 	for {
-		agent.mu.Lock()
-		var session *cujAgentSession
-		if len(agent.sessions) > 0 {
-			session = agent.sessions[0]
-		}
-		agent.mu.Unlock()
-		if session != nil {
-			for _, send := range session.getSentFiles() {
-				if len(send) == 1 && send[0].FileName == "note.txt" && string(send[0].Data) == "hello world" &&
-					len(plat.getSent()) > 0 && !e.sessions.GetOrCreateActive("test:file").Busy() {
-					return
-				}
-			}
-		}
 		select {
+		case reply := <-replies:
+			if reply != finalReply {
+				continue
+			}
+			agent.mu.Lock()
+			sessions := append([]*cujAgentSession(nil), agent.sessions...)
+			agent.mu.Unlock()
+			if len(sessions) != 1 {
+				t.Fatalf("got %d agent sessions, want 1", len(sessions))
+			}
+			files := sessions[0].getSentFiles()
+			if len(files) != 1 || len(files[0]) != 1 || files[0][0].FileName != "note.txt" || files[0][0].MimeType != "text/plain" || string(files[0][0].Data) != "hello world" {
+				t.Fatalf("agent Send files = %#v, want note.txt with uploaded bytes", files)
+			}
+			return
 		case <-deadline:
-			t.Fatal("agent never received the message with file attachment")
-		default:
-			time.Sleep(10 * time.Millisecond)
+			t.Fatal("file turn's final reply was not sent")
 		}
 	}
 }
