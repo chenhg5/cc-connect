@@ -338,21 +338,22 @@ const (
 	MsgCronBtnUnmute          MsgKey = "cron_btn_unmute"
 	MsgCronBtnDelete          MsgKey = "cron_btn_delete"
 
-	MsgStatusTitle           MsgKey = "status_title"
-	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
-	MsgModelCurrent          MsgKey = "model_current"
-	MsgModelChanged          MsgKey = "model_changed"
-	MsgModelChangeFailed     MsgKey = "model_change_failed"
-	MsgModelChangeQueued     MsgKey = "model_change_queued"
-	MsgModelCardSwitching    MsgKey = "model_card_switching"
-	MsgModelCardSwitched     MsgKey = "model_card_switched"
-	MsgModelCardSwitchFailed MsgKey = "model_card_switch_failed"
-	MsgModelNotSupported     MsgKey = "model_not_supported"
-	MsgModelSwitchSession    MsgKey = "model_switch_session"
-	MsgModelSwitchResponse   MsgKey = "model_switch_response"
-	MsgReasoningCurrent      MsgKey = "reasoning_current"
-	MsgReasoningChanged      MsgKey = "reasoning_changed"
-	MsgReasoningNotSupported MsgKey = "reasoning_not_supported"
+	MsgStatusTitle            MsgKey = "status_title"
+	MsgReplyFooterRemaining   MsgKey = "reply_footer_remaining"
+	MsgModelCurrent           MsgKey = "model_current"
+	MsgModelChanged           MsgKey = "model_changed"
+	MsgModelChangeFailed      MsgKey = "model_change_failed"
+	MsgModelChangeQueued      MsgKey = "model_change_queued"
+	MsgModelSwitchInterrupted MsgKey = "model_switch_interrupted"
+	MsgModelCardSwitching     MsgKey = "model_card_switching"
+	MsgModelCardSwitched      MsgKey = "model_card_switched"
+	MsgModelCardSwitchFailed  MsgKey = "model_card_switch_failed"
+	MsgModelNotSupported      MsgKey = "model_not_supported"
+	MsgModelSwitchSession     MsgKey = "model_switch_session"
+	MsgModelSwitchResponse    MsgKey = "model_switch_response"
+	MsgReasoningCurrent       MsgKey = "reasoning_current"
+	MsgReasoningChanged       MsgKey = "reasoning_changed"
+	MsgReasoningNotSupported  MsgKey = "reasoning_not_supported"
 
 	MsgCompressNotSupported MsgKey = "compress_not_supported"
 	MsgCompressing          MsgKey = "compressing"
@@ -2349,6 +2350,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "模型已切換為 `%s`。目前回覆仍在進行中，新模型將在其完成後生效。",
 		LangJapanese:           "モデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。",
 		LangSpanish:            "Modelo cambiado a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine.",
+	},
+	MsgModelSwitchInterrupted: {
+		LangEnglish:            "🔄 Model switched to `%s` — this session was restarted and the task in progress was interrupted. Send a new message to continue with the new model.",
+		LangChinese:            "🔄 模型已切换为 `%s` —— 当前会话已重启，正在执行的任务被中断。请重新发送消息以使用新模型继续。",
+		LangTraditionalChinese: "🔄 模型已切換為 `%s` —— 目前會話已重啟，正在執行的任務被中斷。請重新發送訊息以使用新模型繼續。",
+		LangJapanese:           "🔄 モデルが `%s` に切り替えられたため、このセッションは再起動され、実行中のタスクは中断されました。新しいモデルで続けるにはメッセージを送ってください。",
+		LangSpanish:            "🔄 Modelo cambiado a `%s`: esta sesión se reinició y la tarea en curso fue interrumpida. Envía un nuevo mensaje para continuar con el nuevo modelo.",
 	},
 	MsgModelChangeFailed: {
 		LangEnglish:            "❌ Failed to change model: %v",

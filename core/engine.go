@@ -83,6 +83,13 @@ const (
 // exits sooner — this is the ceiling, not the typical duration.
 const closeTimeout = 150 * time.Second
 
+// modelSwitchSessionCloseWait bounds how long an API-driven model switch
+// waits for the active sessions to be torn down. The teardown itself keeps
+// running in the background when this budget is exceeded; a message arriving
+// meanwhile either finds no live state and spawns a fresh process with the
+// new model, or is serialized behind the session being closed.
+const modelSwitchSessionCloseWait = 10 * time.Second
+
 const (
 	replyFooterUsageTimeout  = 1500 * time.Millisecond
 	replyFooterUsageCacheTTL = 30 * time.Second
@@ -1591,6 +1598,97 @@ func (e *Engine) ActiveSessionKeys() []string {
 		}
 	}
 	return keys
+}
+
+// ResetActiveSessionsForModelSwitch tears down every active interactive agent
+// session after the project's model selection changed.
+//
+// StartSession is the only place that passes --model to the agent CLI, and a
+// live process keeps the model it was spawned with. A model switch therefore
+// has no observable effect until that process is replaced. The /model chat
+// command tears down its own session for this reason; API-driven switches
+// (management panel, scripts, quota hooks) have no session context and must
+// reset all of them. The next message then respawns with the new model while
+// the conversation context survives via the agent's session resume.
+//
+// A turn that is running when the switch arrives is cut short: its partial
+// output stops mid-stream. Each affected chat is told why before the teardown
+// freezes the output (the same information /stop gives via
+// MsgExecutionStopped) — silence would read as a crash.
+//
+// Teardowns run concurrently and the call waits up to
+// modelSwitchSessionCloseWait for them. The returned flag reports whether
+// every teardown finished inside that budget; if it did not, the remaining
+// closes continue in the background while new spawns queue behind them, so
+// API callers can report that sessions are still restarting instead of
+// claiming an instant switch.
+func (e *Engine) ResetActiveSessionsForModelSwitch(model string) (int, bool) {
+	keys := e.ActiveSessionKeys()
+	if len(keys) == 0 {
+		return 0, true
+	}
+
+	// Snapshot each session's state before tearing anything down and pass it
+	// as the expected state. cleanupInteractiveState's final map delete is
+	// only guarded when an expected state is supplied: without it, a spawn
+	// that slips in between the close barrier finishing and the delete would
+	// have its freshly installed session removed, orphaning a live agent
+	// process the engine no longer tracks. A nil entry is the explicit
+	// absent snapshot: a replacement installed after it belongs to a newer
+	// turn and must survive (the same contract cleanupInteractiveStateForNew
+	// relies on).
+	e.interactiveMu.Lock()
+	observed := make(map[string]*interactiveState, len(keys))
+	for _, key := range keys {
+		observed[key] = e.interactiveStates[key]
+	}
+	e.interactiveMu.Unlock()
+
+	var wg sync.WaitGroup
+	for _, key := range keys {
+		wg.Add(1)
+		go func(k string) {
+			defer wg.Done()
+			state := observed[k]
+			if state == nil {
+				return
+			}
+			// Warn the chat whose turn is about to be cut short, before the
+			// teardown freezes the stream. Queued follow-ups get their own
+			// dropped-message notices from the cleanup itself.
+			state.mu.Lock()
+			busySession := state.busySession
+			platform := state.platform
+			replyCtx := state.replyCtx
+			state.mu.Unlock()
+			// busySession stays installed on the state between turns, so non-nil
+			// does not mean a turn is running. The in-flight signal is the
+			// session's busy lock, held only while a turn runs — the same
+			// predicate the /new reset relies on. Session.Busy takes the
+			// session's own lock, so it is checked after releasing state.mu.
+			busy := busySession != nil && busySession.Busy()
+			if busy && platform != nil && model != "" {
+				e.reply(platform, replyCtx, e.i18n.Tf(MsgModelSwitchInterrupted, model))
+			}
+			e.cleanupInteractiveState(k, state)
+		}(key)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	completed := true
+	select {
+	case <-done:
+	case <-time.After(modelSwitchSessionCloseWait):
+		completed = false
+		slog.Warn("model switch: active session teardown still running; continuing in background",
+			"sessions", len(keys))
+	}
+	return len(keys), completed
 }
 
 // ExecuteCronJob runs a cron job by injecting a synthetic message into the engine.
