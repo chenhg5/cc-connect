@@ -72,6 +72,7 @@ type Platform struct {
 	sandbox               bool
 	allowFrom             string
 	shareSessionInChannel bool
+	requireMention        bool
 	intents               int
 	markdownSupport       bool // enable markdown messages (msg_type: 2)
 	handler               core.MessageHandler
@@ -164,6 +165,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	sandbox, _ := opts["sandbox"].(bool)
 	allowFrom, _ := opts["allow_from"].(string)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	requireMention := true
+	if v, ok := opts["require_mention"].(bool); ok {
+		requireMention = v
+	}
 	markdownSupport, _ := opts["markdown_support"].(bool)
 
 	intents := defaultIntents
@@ -181,6 +186,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		sandbox:               sandbox,
 		allowFrom:             allowFrom,
 		shareSessionInChannel: shareSessionInChannel,
+		requireMention:        requireMention,
 		intents:               intents,
 		markdownSupport:       markdownSupport,
 		messageCachePath:      qqbotMessageCachePath(dataDir),
@@ -1030,7 +1036,9 @@ func (p *Platform) sendResume(conn *websocket.Conn, token string) error {
 func (p *Platform) handleDispatch(eventType string, data json.RawMessage) {
 	switch eventType {
 	case "GROUP_AT_MESSAGE_CREATE":
-		p.handleGroupMessage(data)
+		p.handleGroupMessageEvent(data, true)
+	case "GROUP_MESSAGE_CREATE":
+		p.handleGroupMessageEvent(data, false)
 	case "C2C_MESSAGE_CREATE":
 		p.handleC2CMessage(data)
 	case "INTERACTION_CREATE":
@@ -1159,13 +1167,23 @@ func (p *Platform) ackInteraction(interactionID string) error {
 	return p.apiRequestJSON("PUT", url, body, nil)
 }
 
+type groupMention struct {
+	ID    string `json:"id"`
+	IsYou bool   `json:"is_you"`
+}
+
 func (p *Platform) handleGroupMessage(data json.RawMessage) {
+	p.handleGroupMessageEvent(data, true)
+}
+
+func (p *Platform) handleGroupMessageEvent(data json.RawMessage, isAtEvent bool) {
 	var d struct {
 		ID               string            `json:"id"`
 		GroupOpenID      string            `json:"group_openid"`
 		Content          string            `json:"content"`
 		Timestamp        string            `json:"timestamp"`
 		Attachments      []attachment      `json:"attachments"`
+		Mentions         []groupMention    `json:"mentions"`
 		MessageReference *messageReference `json:"message_reference"`
 		MessageType      *int              `json:"message_type"`
 		MsgElements      []msgElement      `json:"msg_elements"`
@@ -1195,12 +1213,24 @@ func (p *Platform) handleGroupMessage(data json.RawMessage) {
 		return
 	}
 
+	if !isAtEvent && p.requireMention && !p.isBotMentioned(d.Content, d.Mentions) {
+		slog.Debug("qqbot: ignoring unmentioned group message", "id", d.ID, "group", d.GroupOpenID)
+		return
+	}
+
 	if !core.AllowList(p.allowFrom, d.Author.MemberOpenID) {
 		return
 	}
 
-	// Strip leading @bot mention (the official API includes it as content prefix)
-	content := stripAtMention(d.Content)
+	// Strip @bot mention tag. GROUP_AT_MESSAGE_CREATE prefixes a leading
+	// "<@!botid> "; GROUP_MESSAGE_CREATE may carry the bot's own tag anywhere
+	// or mention other users that should be left intact.
+	var content string
+	if isAtEvent {
+		content = stripAtMention(d.Content)
+	} else {
+		content = stripBotMentions(d.Content, p.appID, d.Mentions)
+	}
 	quotedText := p.resolveQuotedText(d.MessageReference)
 	if quotedText == "" && d.MessageType != nil && *d.MessageType == msgTypeQuote {
 		quotedText = quotedTextFromElements(d.MsgElements)
@@ -1645,6 +1675,52 @@ func stripAtMention(content string) string {
 		}
 	}
 	return content
+}
+
+func (p *Platform) isBotMentioned(content string, mentions []groupMention) bool {
+	for _, m := range mentions {
+		if m.IsYou {
+			return true
+		}
+	}
+	if p.appID != "" {
+		if strings.Contains(content, "<@!"+p.appID+">") || strings.Contains(content, "<@"+p.appID+">") {
+			return true
+		}
+	}
+	return false
+}
+
+func stripBotMentions(content, appID string, mentions []groupMention) string {
+	var ids []string
+	if appID != "" {
+		ids = append(ids, appID)
+	}
+	for _, m := range mentions {
+		if m.IsYou && m.ID != "" && m.ID != appID {
+			ids = append(ids, m.ID)
+		}
+	}
+	for _, id := range ids {
+		content = removeMentionTag(content, "<@!"+id+">")
+		content = removeMentionTag(content, "<@"+id+">")
+	}
+	return strings.TrimSpace(content)
+}
+
+func removeMentionTag(content, tag string) string {
+	for {
+		idx := strings.Index(content, tag)
+		if idx < 0 {
+			return content
+		}
+		before := content[:idx]
+		after := content[idx+len(tag):]
+		if strings.HasSuffix(before, " ") && strings.HasPrefix(after, " ") {
+			after = after[1:]
+		}
+		content = before + after
+	}
 }
 
 func qqbotMessageCachePath(dataDir string) string {

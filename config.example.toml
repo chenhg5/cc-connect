@@ -2037,6 +2037,7 @@ app_secret = "your-feishu-app-secret"
 # allow_from = "*"      # Allowed user openids, e.g. "OPEN_ID_1,OPEN_ID_2"; "*" = all
 #                       # 允许的用户 openid，如 "OPEN_ID_1,OPEN_ID_2"；"*" 表示所有
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
+# require_mention = true            # For GROUP_MESSAGE_CREATE (full group receive mode): only reply when @mentioned (default true) / 群全量接收模式下是否仅响应 @机器人（默认 true）
 # markdown_support = false  # Enable Markdown messages (msg_type: 2). Requires bot permission. / 启用 Markdown 消息（msg_type: 2）。需要机器人具备该权限。
 # intents = 100663296  # WebSocket identify intents. Default: (1<<25)|(1<<26) = 100663296
 #                       #   bit 25 (33554432): GROUP_AT_MESSAGE_CREATE — 群聊 @ 消息
