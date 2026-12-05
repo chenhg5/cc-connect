@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -33,6 +34,8 @@ type Agent struct {
 	workDir      string
 	model        string
 	effort       string // passed as agy --effort
+	planner      string // Orchestrator planner model, passed via --settings
+	executor     string // Orchestrator executor model, passed via --settings
 	mode         string
 	cmd          string   // CLI binary name, default "agy"
 	cliExtraArgs []string // extra args from cmd after the binary name
@@ -51,6 +54,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	model, _ := opts["model"].(string)
 	effort, _ := opts["reasoning_effort"].(string)
+	planner, _ := opts["orchestrator_planner"].(string)
+	executor, _ := opts["orchestrator_executor"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "agy")
@@ -81,6 +86,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir:      workDir,
 		model:        model,
 		effort:       normalizeEffort(effort),
+		planner:      planner,
+		executor:     executor,
 		mode:         mode,
 		cmd:          cmd,
 		cliExtraArgs: extraArgs,
@@ -120,6 +127,9 @@ func (a *Agent) SetModel(model string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.model = model
+	if !supportsEffort(model) {
+		a.effort = ""
+	}
 	slog.Info("antigravity: model changed", "model", model)
 }
 
@@ -140,11 +150,15 @@ func (a *Agent) GetModel() string {
 // normalizeEffort only canonicalizes the spelling. Whether agy accepts the
 // value is decided against the CLI's own help text (see capabilities.go).
 func normalizeEffort(raw string) string {
-	raw = strings.ToLower(strings.TrimSpace(raw))
-	if !agyEffortToken.MatchString(raw) {
+	effort := strings.ToLower(strings.TrimSpace(raw))
+	if !agyEffortToken.MatchString(effort) {
+		if effort != "" {
+			// The value comes straight from user input; do not echo it.
+			slog.Warn("antigravity: ignoring unknown reasoning effort", "input_len", len(raw))
+		}
 		return ""
 	}
-	return raw
+	return effort
 }
 
 // capabilities reports what the configured agy CLI accepts (probed once per
@@ -165,7 +179,7 @@ func (a *Agent) SetReasoningEffort(effort string) {
 		// and let the per-turn gate decide whether it can be passed.
 		if caps := a.capabilities(); caps.probed && !caps.supportsEffort(normalized) {
 			slog.Warn("antigravity: reasoning effort not supported by this agy, ignoring",
-				"effort", normalized, "supported", caps.supportedEfforts())
+				"input_len", len(effort), "supported", caps.supportedEfforts())
 			normalized = ""
 		}
 	}
@@ -184,6 +198,9 @@ func (a *Agent) GetReasoningEffort() string {
 // AvailableReasoningEfforts lists the values the installed agy accepts for
 // --effort. It is empty when agy has no --effort flag.
 func (a *Agent) AvailableReasoningEfforts() []string {
+	if !supportsEffort(a.GetModel()) {
+		return nil
+	}
 	return a.capabilities().supportedEfforts()
 }
 
@@ -194,13 +211,7 @@ func (a *Agent) configuredModels() []core.ModelOption {
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
-	if models := a.configuredModels(); len(models) > 0 {
-		return models
-	}
-	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
-		return models
-	}
-	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+	if models := a.catalogModels(ctx); len(models) > 0 {
 		return models
 	}
 	return []core.ModelOption{
@@ -209,6 +220,64 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
 		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
 	}
+}
+
+// catalogModels lists the models the provider, agy or the API actually
+// report, without the hardcoded fallback that only serves the model card.
+func (a *Agent) catalogModels(ctx context.Context) []core.ModelOption {
+	if models := a.configuredModels(); len(models) > 0 {
+		return models
+	}
+	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		return models
+	}
+	return a.fetchModelsFromAPI(ctx)
+}
+
+// agyModelEffortSuffixes are the effort suffixes agy appends to model IDs
+// (e.g. "gemini-4-neon-high"); the effort itself is chosen with /reasoning.
+var agyModelEffortSuffixes = []string{"low", "medium", "high", "xhigh", "max"}
+
+// ValidateModel runs before the engine persists or applies a model change.
+func (a *Agent) ValidateModel(ctx context.Context, model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" || strings.HasPrefix(model, "-") || strings.ContainsFunc(model, unicode.IsControl) {
+		return fmt.Errorf("antigravity: invalid model name")
+	}
+	// Keep enough of the caller's budget for a manual switch if the
+	// catalog command or API is slow rather than immediately unavailable.
+	catalogCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	models := a.catalogModels(catalogCtx)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if len(models) == 0 {
+		// Older CLIs and offline sessions may not provide a catalog. Do
+		// not block every switch: let agy validate the literal model value.
+		slog.Warn("antigravity: model catalog unavailable; deferring model validation to agy")
+		return nil
+	}
+	for _, option := range models {
+		if strings.EqualFold(model, option.Name) || strings.EqualFold(model, option.Desc) {
+			return nil
+		}
+		for _, effort := range agyModelEffortSuffixes {
+			if strings.TrimSuffix(option.Name, "-"+effort) == model {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("antigravity: unknown model %q", model)
+}
+
+// supportsEffort reports whether a reasoning effort applies to model.
+// Orchestrator models pick the effort of their planner and executor.
+func supportsEffort(model string) bool {
+	model = strings.ToLower(strings.TrimSpace(model))
+	return model != "gemini-pro-orchestrator" &&
+		!strings.HasPrefix(model, "gemini-pro-orchestrator-") &&
+		!strings.HasPrefix(model, "orchestrator (")
 }
 
 // fetchModelsFromCLI asks agy for the models available to the signed-in
@@ -226,12 +295,20 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cmdName, args...)
 	cmd.Env = env
+	// Bound stdout draining even if a descendant survives the CLI and keeps the pipe open.
+	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		slog.Debug("antigravity: agy models failed", "error", err)
 		return nil
 	}
-	return parseAgyModels(string(out))
+	// Recent agy versions print one id<TAB>label pair per line. Older
+	// versions may only print display labels, which cannot identify an ID.
+	models := parseAgyModels(string(out))
+	if len(models) == 0 {
+		slog.Debug("antigravity: agy models returned no ID and label pairs; trying the API catalog")
+	}
+	return models
 }
 
 func parseAgyModels(out string) []core.ModelOption {
@@ -264,7 +341,8 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		slog.Debug("antigravity: failed to fetch models", "error", err)
+		// Request errors can include the API key in the URL.
+		slog.Debug("antigravity: failed to fetch models")
 		return nil
 	}
 	defer func() {
@@ -306,6 +384,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Lock()
 	model := a.model
 	effort := a.effort
+	planner, executor := a.planner, a.executor
 	mode := a.mode
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
@@ -320,11 +399,45 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 	}
 	a.mu.Unlock()
-
-	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+	if !supportsEffort(model) {
+		effort = ""
 	}
-	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	settingsArgs, err := orchestratorSettingsArgs(planner, executor)
+	if err != nil {
+		return nil, err
+	}
+
+	// Probe with the base wrapper arguments, not flags for a specific session.
+	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
+		return newAgyACPSession(ctx, cmd, append(extraArgs, settingsArgs...), workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+	}
+	s, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	if err != nil {
+		return nil, err
+	}
+	// Kept apart from extraArgs so the capability probe sees the base command.
+	s.sessionArgs = settingsArgs
+	return s, nil
+}
+
+// orchestratorSettingsArgs returns the --settings flag that selects the
+// Orchestrator planner and executor models, or nil when neither is set.
+func orchestratorSettingsArgs(planner, executor string) ([]string, error) {
+	if planner == "" && executor == "" {
+		return nil, nil
+	}
+	orchestrator := map[string]string{}
+	if planner != "" {
+		orchestrator["planner"] = planner
+	}
+	if executor != "" {
+		orchestrator["executor"] = executor
+	}
+	settings, err := json.Marshal(map[string]any{"orchestrator": orchestrator})
+	if err != nil {
+		return nil, err
+	}
+	return []string{"--settings", string(settings)}, nil
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
