@@ -122,6 +122,7 @@ type wireInboundMessage struct {
 	UserID     string      `json:"user_id"`
 	UserName   string      `json:"user_name,omitempty"`
 	Content    string      `json:"content"`
+	QueueOnly  bool        `json:"queue_only,omitempty"`
 	ReplyCtx   string      `json:"reply_ctx"`
 	ChatType   string      `json:"chat_type,omitempty"`
 	Mentioned  *bool       `json:"mentioned,omitempty"`
@@ -186,7 +187,8 @@ func buildRegisterPayload(name, project, transport string) wireRegister {
 		Project:   project,
 		Transport: transport,
 		Metadata: map[string]any{
-			"protocol_version": protocolVersion,
+			"protocol_version":  protocolVersion,
+			"input_receipts_v1": true,
 		},
 	}
 }
