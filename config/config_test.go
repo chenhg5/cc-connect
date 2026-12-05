@@ -3693,3 +3693,41 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 		t.Errorf("proj2 provider_refs: want [], got %v", refs2)
 	}
 }
+
+func TestLoad_APISocketAccess(t *testing.T) {
+	cases := []struct {
+		name    string
+		api     string
+		wantErr string
+	}{
+		{name: "unset keeps the socket private"},
+		{name: "explicit private", api: "[api]\nsocket_mode = \"0600\"\n"},
+		{name: "group readable with a group", api: "[api]\nsocket_group = \"agents\"\nsocket_mode = \"0660\"\n"},
+		{name: "a group alone changes only the owner", api: "[api]\nsocket_group = \"agents\"\n"},
+		{name: "group mode without a group", api: "[api]\nsocket_mode = \"0660\"\n", wantErr: "needs api.socket_group"},
+		{name: "never open to others", api: "[api]\nsocket_group = \"agents\"\nsocket_mode = \"0666\"\n", wantErr: "api.socket_mode must be"},
+		{name: "not octal", api: "[api]\nsocket_mode = \"rw\"\n", wantErr: "api.socket_mode must be"},
+		{name: "group with a separator", api: "[api]\nsocket_group = \"a:b\"\n", wantErr: "not a group name"},
+		{name: "group with padding", api: "[api]\nsocket_group = \" agents\"\n", wantErr: "not a group name"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv("HOME", dir)
+			cfgPath := filepath.Join(dir, "config.toml")
+			if err := os.WriteFile(cfgPath, []byte(tc.api+baseConfigTOML), 0o644); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			_, err := Load(cfgPath)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Load() error: %v", err)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("Load() error = %v, want it to mention %q", err, tc.wantErr)
+			}
+		})
+	}
+}
