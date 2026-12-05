@@ -6324,7 +6324,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					silentBoundary = len(textParts)
 					break
 				}
-				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
+				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(toolInputPreview(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen), e.display.ToolMaxLen))
+				setRichProgressStepID(toolSteps, event)
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
@@ -6446,8 +6447,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Truncate the tool input that goes into the progress card payload so
 				// tool_max_len applies uniformly to progress_style=card, matching
 				// the rich-card path. event.ToolInput itself is left untouched.
-				cardToolInput := truncateIf(toolInput, e.display.ToolMaxLen)
-				if !cp.AppendEvent(ProgressEntryToolUse, cardToolInput, event.ToolName, toolMsg) {
+				cardToolInput := toolInputPreview(toolInput, e.display.ToolMaxLen)
+				if !cp.AppendStructured(ProgressCardEntry{Kind: ProgressEntryToolUse, Text: cardToolInput, Tool: event.ToolName, ToolCallID: toolCallID(event)}, toolMsg) {
 					// Compact/card progress is best-effort. If its editable card
 					// fails, do not turn every subsequent tool event into a new
 					// chat message; the final answer remains authoritative.
@@ -6466,7 +6467,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					result = strings.TrimSpace(event.Content)
 				}
 				if result != "" {
-					result = truncateIf(result, e.display.ToolMaxLen)
+					result = TruncateToolOutput(result, e.display.ToolMaxLen)
 				}
 				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil {
 					if hasRichCard {
@@ -6491,12 +6492,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					resultMsg := e.formatToolResultEventFallback(event.ToolName, result, event.ToolStatus, event.ToolExitCode, event.ToolSuccess)
 					entry := ProgressCardEntry{
-						Kind:     ProgressEntryToolResult,
-						Tool:     event.ToolName,
-						Text:     result,
-						Status:   event.ToolStatus,
-						ExitCode: event.ToolExitCode,
-						Success:  event.ToolSuccess,
+						ToolCallID: toolCallID(event),
+						Input:      toolInputPreview(event.ToolInput, e.display.ToolMaxLen),
+						Kind:       ProgressEntryToolResult,
+						Tool:       event.ToolName,
+						Text:       result,
+						Status:     event.ToolStatus,
+						ExitCode:   event.ToolExitCode,
+						Success:    event.ToolSuccess,
 					}
 					if !cp.AppendStructured(entry, resultMsg) {
 						if progressStyleForTarget(p, replyCtx) == progressStyleLegacy && !SuppressStandaloneToolResultEvent(p) {
@@ -7566,24 +7569,39 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 	}
 
 	idx := -1
+	callID := toolCallID(event)
 	for i := len(steps) - 1; i >= 0; i-- {
 		if steps[i].Kind == ToolStepKindThinking {
 			continue
 		}
+		if callID != "" {
+			if steps[i].ToolCallID == callID {
+				idx = i
+				break
+			}
+			continue
+		}
+		if steps[i].Done {
+			continue
+		}
 		if strings.TrimSpace(steps[i].Name) == "" || strings.TrimSpace(steps[i].Name) == toolName {
+			if idx >= 0 {
+				idx = -1
+				break
+			}
 			idx = i
-			break
 		}
 	}
 	if idx == -1 {
 		summary := strings.TrimSpace(formatToolInput(toolName, event.ToolInput))
 		if summary != "" {
-			summary = truncateIf(summary, maxLen)
+			summary = toolInputPreview(summary, maxLen)
 		}
 		steps = append(steps, ToolStep{
-			Kind:    ToolStepKindTool,
-			Name:    toolName,
-			Summary: summary,
+			ToolCallID: callID,
+			Kind:       ToolStepKindTool,
+			Name:       toolName,
+			Summary:    summary,
 		})
 		idx = len(steps) - 1
 	}
@@ -7595,7 +7613,7 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 		steps[idx].Kind = ToolStepKindTool
 	}
 	if strings.TrimSpace(steps[idx].Summary) == "" && strings.TrimSpace(event.ToolInput) != "" {
-		steps[idx].Summary = truncateIf(strings.TrimSpace(formatToolInput(toolName, event.ToolInput)), maxLen)
+		steps[idx].Summary = toolInputPreview(strings.TrimSpace(formatToolInput(toolName, event.ToolInput)), maxLen)
 	}
 	steps[idx].Result = result
 	steps[idx].Status = strings.TrimSpace(event.ToolStatus)
@@ -12082,7 +12100,9 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		)
 	}
 
-	var textParts []string
+	var output strings.Builder
+	var budget compressOutputBudget
+	toolResults := 0
 	events := state.agentSession.Events()
 	stopCh := state.stopSignal()
 
@@ -12107,10 +12127,10 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 				logCompletion("eof")
 				e.cleanupInteractiveState(sessionKey, state)
 				if !auto {
-					if len(textParts) > 0 {
-						e.send(p, replyCtx, strings.Join(textParts, ""))
+					if output.Len() > 0 {
+						e.sendCompressOutput(p, replyCtx, output.String(), false)
 					} else {
-						e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
+						e.sendCompressOutput(p, replyCtx, e.i18n.T(MsgCompressDone), true)
 					}
 				}
 				e.notifyDroppedQueuedMessages(state, fmt.Errorf("agent process exited during compress"))
@@ -12119,7 +12139,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		case <-idleCh:
 			logCompletion("idle_timeout")
 			if !auto {
-				e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "compress timed out"))
+				e.sendCompressOutput(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), "compress timed out"), false)
 			}
 			e.cleanupInteractiveState(sessionKey, state)
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("compress timed out"))
@@ -12146,36 +12166,39 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 
 		switch event.Type {
 		case EventText:
-			if !auto && event.Content != "" {
-				textParts = append(textParts, event.Content)
+			if !auto && !budget.omitted && event.Content != "" {
+				output.WriteString(budget.take(boundedCompressText(event.Content)))
 			}
 		case EventToolResult:
-			if !auto {
-				out := strings.TrimSpace(event.Content)
+			if !auto && !budget.omitted && toolResults < maxCompressToolResults {
+				toolResults++
+				out := boundedCompressText(event.Content)
 				if out == "" {
-					out = strings.TrimSpace(event.ToolResult)
+					out = boundedCompressText(event.ToolResult)
 				}
 				if out == "" {
 					break
 				}
-				tn := strings.TrimSpace(event.ToolName)
+				out = TruncateToolOutput(out, e.display.ToolMaxLen)
+				tn := TruncateToolOutput(boundedCompressText(event.ToolName), 128)
 				if tn == "" {
 					tn = "tool"
 				}
-				textParts = append(textParts, fmt.Sprintf(e.i18n.T(MsgToolResult), tn, out)+"\n")
+				output.WriteString(budget.take(fmt.Sprintf(e.i18n.T(MsgToolResult), tn, out) + "\n"))
 			}
 		case EventResult:
 			// Finish compression before draining queued turns, which may run for minutes.
 			logCompletion("result")
-			result := event.Content
-			if result == "" && len(textParts) > 0 {
-				result = strings.Join(textParts, "")
+			// A final answer has its own budget: tool chatter cannot crowd it out.
+			result := boundedCompressText(event.Content)
+			if result == "" && output.Len() > 0 {
+				result = output.String()
 			}
 			if !auto {
 				if result != "" {
-					e.send(p, replyCtx, result)
+					e.sendCompressOutput(p, replyCtx, result, false)
 				} else {
-					e.reply(p, replyCtx, e.i18n.T(MsgCompressDone))
+					e.sendCompressOutput(p, replyCtx, e.i18n.T(MsgCompressDone), true)
 				}
 			}
 
@@ -12185,7 +12208,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		case EventError:
 			logCompletion("error")
 			if !auto && event.Error != nil {
-				e.reply(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), event.Error))
+				e.sendCompressOutput(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), boundedCompressText(event.Error.Error())), true)
 			}
 			// Only drop queued messages if the agent is dead; some agents
 			// emit per-turn EventError while staying alive.
@@ -12404,7 +12427,7 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 	raw = strings.TrimSpace(raw)
 
 	if strings.HasPrefix(raw, "{") {
-		// JSON format: /provider add {"name":"relay","api_key":"sk-xxx",...}
+		// JSON format: /provider add {"name":"relay",...} with the api_key field supplied separately in the object.
 		var jp struct {
 			Name    string            `json:"name"`
 			APIKey  string            `json:"api_key"`
