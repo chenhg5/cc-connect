@@ -2618,11 +2618,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Modelos disponibles:\n",
 	},
 	MsgModelUsage: {
-		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`",
-		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`",
-		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`",
-		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`",
-		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`",
+		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`. See all options with `/model list`",
+		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`。查看完整列表请用 `/model list`",
+		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`。查看完整清單請用 `/model list`",
+		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`。一覧は `/model list` で表示します。",
+		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`. Consulta la lista completa con `/model list`",
 	},
 	MsgReasoningDefault: {
 		LangEnglish:            "Current reasoning effort: (not set, using default)\n",
