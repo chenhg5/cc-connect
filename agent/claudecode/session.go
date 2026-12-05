@@ -575,6 +575,12 @@ func syntheticTurnOrigin(raw map[string]any) string {
 }
 
 func parseTaskInfo(raw map[string]any) core.TaskInfo {
+	result := taskResultText(raw["result"])
+	if result == "" && boolVal(raw, "summary_is_report") {
+		// When the CLI flags the summary as the report, it is the only
+		// textual report on the frame (no result object).
+		result = strings.TrimSpace(strVal(raw, "summary"))
+	}
 	t := core.TaskInfo{
 		TaskID:       strVal(raw, "task_id"),
 		RunID:        strVal(raw, "run_id"),
@@ -585,7 +591,7 @@ func parseTaskInfo(raw map[string]any) core.TaskInfo {
 		Status:       strVal(raw, "status"),
 		OutputFile:   strVal(raw, "output_file"),
 		Summary:      strVal(raw, "summary"),
-		Result:       strVal(raw, "result"),
+		Result:       result,
 		ParentTaskID: strVal(raw, "parent_task_id"),
 	}
 	if b, ok := raw["is_backgrounded"].(bool); ok {
@@ -595,6 +601,31 @@ func parseTaskInfo(raw map[string]any) core.TaskInfo {
 		t.Ambient = b
 	}
 	return t
+}
+
+// taskResultText extracts the textual report from a task_notification
+// "result" field. The CLI emits it as an object
+// ({content:[{type,text},...],isError:...}), not a bare string; legacy frames
+// may still carry a plain string.
+func taskResultText(v any) string {
+	switch r := v.(type) {
+	case string:
+		return strings.TrimSpace(r)
+	case map[string]any:
+		blocks, _ := r["content"].([]any)
+		parts := make([]string, 0, len(blocks))
+		for _, block := range blocks {
+			m, ok := block.(map[string]any)
+			if !ok {
+				continue
+			}
+			if text, ok := m["text"].(string); ok && strings.TrimSpace(text) != "" {
+				parts = append(parts, strings.TrimSpace(text))
+			}
+		}
+		return strings.Join(parts, "\n")
+	}
+	return ""
 }
 
 func parseTaskList(v any) []core.TaskInfo {
