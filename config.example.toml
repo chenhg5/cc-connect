@@ -98,6 +98,16 @@ level = "info" # debug, info, warn, error
 # thinking_max_len = 300    # Max chars for thinking messages (default: 300) / 思考消息最大字符数（默认 300）
 # tool_max_len = 500        # Max chars for tool use messages (default: 500) / 工具调用消息最大字符数（默认 500）
 # tool_messages = true      # Show/hide tool progress messages (default: true) / 是否显示工具进度消息（默认 true）
+# tool_result_messages = true  # Unified card: one-line digest of each tool result (default: true)
+#                              # unified 卡片：工具结果的一行摘要（默认 true）
+# tool_result_max_len = 160    # Max runes for the tool-result digest (default: 160)
+#                              # 工具结果摘要字数上限（默认 160）
+# card_max_rows = 40           # Unified process panel row cap (default: 40)
+#                              # unified 过程面板行数上限（默认 40）
+# card_max_bytes = 20000       # Soft JSON budget for the unified card (default: 20000; hard platform limit 28000)
+#                              # unified 卡片软预算（默认 20000；平台硬上限 28000）
+# process_attachment = true    # Send the full thinking/tool transcript as a markdown file at turn end (default: true)
+#                              # 回合结束把完整思考/工具输出作为 .md 文件发送（默认 true）
 # show_context_indicator = true  # Show "[ctx: ~N%]" suffix on assistant replies (default: true)
 #                                # 在助手回复末尾显示「[ctx: ~N%]」上下文占用提示（默认 true 显示）
 # reply_footer = true            # Show Codex-like footer on assistant replies (default: true)

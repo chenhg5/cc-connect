@@ -204,6 +204,7 @@ type turnCard struct {
 	stepCount        int                  // unified: tool steps seen (panel title)
 	droppedProcess   int                  // unified: process rows trimmed from the head
 	rootCauseNote    bool                 // unified: root-cause card was delivered separately
+	attachmentNote   string               // unified: full process was sent as a file
 	footerNote       string               // unified: model/context/elapsed line below the panel
 	scene            string
 	titleOverride    string // exact terminal title (subagent result cards)
@@ -378,6 +379,7 @@ func (tc *turnCard) RearmStart() {
 		tc.stepCount = 0
 		tc.droppedProcess = 0
 		tc.rootCauseNote = false
+		tc.attachmentNote = ""
 		tc.footerNote = ""
 		tc.body = ""
 		tc.scene = ""
@@ -481,7 +483,9 @@ func (tc *turnCard) SetStep(step string) {
 		tc.mu.Unlock()
 		return
 	}
-	tc.step = truncateIf(strings.TrimSpace(step), taskCardMaxStepLen)
+	// Defense in depth: agents other than claude may not sanitize tool input,
+	// and the running body is group-visible.
+	tc.step = truncateIf(strings.TrimSpace(SanitizeToolOutput(step)), taskCardMaxStepLen)
 	if tc.unified {
 		tc.progressText = tc.step
 		tc.progressIsStep = true
@@ -696,14 +700,25 @@ func (tc *turnCard) AppendUserInsert(text string) {
 	tc.mu.Unlock()
 }
 
-// AppendStep appends one tool step to the unified process panel. The running
-// body is updated separately via SetStep; this only feeds the foldable panel.
+// AppendStep appends one tool step to the unified process panel. Kept for
+// callers that have no tool_use id (tests and agents that do not emit one);
+// AppendToolStep is the id-aware variant used by the Claude adapter.
 func (tc *turnCard) AppendStep(name, text string) {
+	tc.AppendToolStep(name, text, "")
+}
+
+// AppendToolStep appends one tool step to the unified process panel. The
+// running body is updated separately via SetStep; this only feeds the foldable
+// panel. toolUseID lets the matching tool_result attach to this exact row,
+// which matters when the same tool runs in parallel.
+func (tc *turnCard) AppendToolStep(name, text, toolUseID string) {
 	if tc == nil {
 		return
 	}
 	name = strings.TrimSpace(name)
-	text = truncateMiddle(strings.TrimSpace(stripProcessTokens(text)), taskCardMaxStepRowLen)
+	// Defense in depth: the process panel is group-visible even when the
+	// agent adapter did not sanitize its tool input.
+	text = truncateMiddle(strings.TrimSpace(stripProcessTokens(SanitizeToolOutput(text))), taskCardMaxStepRowLen)
 	if name == "" && text == "" {
 		return
 	}
@@ -712,9 +727,15 @@ func (tc *turnCard) AppendStep(name, text string) {
 		tc.mu.Unlock()
 		return
 	}
-	if n := len(tc.process); n > 0 && tc.process[n-1].Name == name && tc.process[n-1].Text == text {
-		tc.mu.Unlock()
-		return
+	// Deduplicate only the same call. Two parallel invocations with an
+	// identical command have different tool_use ids and must keep separate
+	// rows, otherwise the second result can never find its row.
+	if n := len(tc.process); n > 0 {
+		last := tc.process[n-1]
+		if last.Name == name && last.Text == text && last.ToolUseID == toolUseID {
+			tc.mu.Unlock()
+			return
+		}
 	}
 	status := ""
 	if name != "" {
@@ -722,11 +743,72 @@ func (tc *turnCard) AppendStep(name, text string) {
 		tc.stepCount++
 	}
 	tc.process = append(tc.process, CardCollapsibleRow{
-		Name: name, Text: text, Status: status,
+		Name: name, Text: text, Status: status, ToolUseID: toolUseID,
 		Time: formatCardElapsed(time.Since(tc.started)),
 	})
 	tc.trimProcessLocked()
 	tc.mu.Unlock()
+}
+
+// AppendThinking folds one completed thinking block into the process panel and
+// mirrors it into the running body (grey "🧠" line), so the card feels close to
+// the native Claude terminal without storing the full reasoning.
+func (tc *turnCard) AppendThinking(text string) {
+	if tc == nil {
+		return
+	}
+	snippet := summarizeProcessSnippet(text, tc.e.display.ThinkingMaxLen)
+	if snippet == "" {
+		return
+	}
+	tc.mu.Lock()
+	if tc.finished {
+		tc.mu.Unlock()
+		return
+	}
+	if n := len(tc.process); n > 0 && tc.process[n-1].Name == "🧠" && tc.process[n-1].Text == snippet {
+		tc.mu.Unlock()
+		return
+	}
+	tc.process = append(tc.process, CardCollapsibleRow{
+		Name: "🧠", Text: snippet, Status: "done",
+		Time: formatCardElapsed(time.Since(tc.started)),
+	})
+	tc.progressText = "🧠 " + snippet
+	tc.progressIsStep = false
+	tc.trimProcessLocked()
+	tc.mu.Unlock()
+	tc.render(false)
+}
+
+// summarizeProcessSnippet turns a raw thinking/tool-result block into one
+// concise, secret-safe line for the card.
+func summarizeProcessSnippet(text string, max int) string {
+	text = FirstOutputLine(SanitizeToolOutput(text))
+	if text == "" {
+		return ""
+	}
+	return truncateIf(text, max)
+}
+
+// findToolRowLocked finds the newest row for a tool_use id (or, as a fallback
+// for agents without ids, the newest row with the same tool name).
+func (tc *turnCard) findToolRowLocked(toolUseID, toolName string) int {
+	if toolUseID != "" {
+		for i := len(tc.process) - 1; i >= 0; i-- {
+			if tc.process[i].ToolUseID == toolUseID {
+				return i
+			}
+		}
+	}
+	if toolName != "" {
+		for i := len(tc.process) - 1; i >= 0; i-- {
+			if tc.process[i].Name == toolName {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // ObserveLiveText folds completed process paragraphs into the panel and keeps
@@ -850,10 +932,72 @@ func (tc *turnCard) removeNarrativeLocked() {
 }
 
 func (tc *turnCard) trimProcessLocked() {
-	if over := len(tc.process) - taskCardMaxTimeline; over > 0 {
+	maxRows := taskCardMaxTimeline
+	if tc.e != nil && tc.e.display.CardMaxRows > 0 {
+		maxRows = tc.e.display.CardMaxRows
+	}
+	if over := len(tc.process) - maxRows; over > 0 {
 		tc.process = tc.process[over:]
 		tc.droppedProcess += over
 	}
+}
+
+// trimProcessBudgetLocked keeps the process panel under the configured soft
+// JSON budget before the card is built. Rows are dropped oldest-first and the
+// dropped count feeds the "… N earlier steps" row, so the panel never silently
+// loses history. The platform's hard 28KB guard remains the final backstop.
+func (tc *turnCard) trimProcessBudgetLocked() {
+	if tc.e == nil || len(tc.process) == 0 {
+		return
+	}
+	budget := tc.e.display.CardMaxBytes
+	if budget <= 0 {
+		return
+	}
+	// Body, pinned assessment, footer and card chrome all share the payload.
+	fixed := len(tc.body) + len(tc.preamble) + len(tc.footerNote) + len(tc.attachmentNote) + 2500
+	remaining := budget - fixed
+	if remaining < 0 {
+		remaining = 0
+	}
+	rowBytes := func(row CardCollapsibleRow) int {
+		// JSON escaping and per-row structure overhead; 80 bytes is a generous
+		// constant that keeps the estimate conservative.
+		return len(row.Name) + len(row.Text) + len(row.Time) + 80
+	}
+	total := 0
+	for _, row := range tc.process {
+		total += rowBytes(row)
+	}
+	drop := 0
+	for total > remaining && drop < len(tc.process) {
+		total -= rowBytes(tc.process[drop])
+		drop++
+	}
+	// Keep one row so the overflow counter still has a panel to live in.
+	if drop >= len(tc.process) && len(tc.process) > 0 {
+		drop = len(tc.process) - 1
+	}
+	if drop > 0 {
+		tc.process = tc.process[drop:]
+		tc.droppedProcess += drop
+	}
+}
+
+// SetAttachmentNote tells the final card where the full process transcript
+// went. The file itself is delivered separately, so no card payload is spent
+// on its contents.
+func (tc *turnCard) SetAttachmentNote(name string) {
+	if tc == nil {
+		return
+	}
+	name = strings.TrimSpace(name)
+	if name == "" {
+		return
+	}
+	tc.mu.Lock()
+	tc.attachmentNote = name
+	tc.mu.Unlock()
 }
 
 func (tc *turnCard) processStepCount() int {
@@ -866,26 +1010,68 @@ func (tc *turnCard) processStepCount() int {
 // FinishStep marks the most recent running row for the tool as done/failed.
 // Tool results arrive after tool-use events, so a reverse scan is enough.
 func (tc *turnCard) FinishStep(toolName string, ok bool) {
+	tc.FinishStepByID("", toolName, ok)
+}
+
+// FinishStepByID is the id-aware variant: parallel calls of the same tool get
+// their own row marked instead of the newest one being picked by name.
+func (tc *turnCard) FinishStepByID(toolUseID, toolName string, ok bool) {
+	tc.CompleteToolStep(toolUseID, toolName, "", ok, false)
+}
+
+// CompleteToolStep marks a tool row done/failed and (optionally) attaches the
+// one-line result digest in the same frame. One lock + one render avoids the
+// status/result frames racing each other through the 1.5s card throttle.
+func (tc *turnCard) CompleteToolStep(toolUseID, toolName, result string, ok, showResult bool) {
 	if tc == nil {
 		return
+	}
+	snippet := ""
+	if showResult {
+		snippet = summarizeProcessSnippet(result, tc.e.display.ToolResultMaxLen)
 	}
 	tc.mu.Lock()
 	if tc.finished {
 		tc.mu.Unlock()
 		return
 	}
-	status := "done"
-	if !ok {
-		status = "failed"
+	idx := tc.findRunningToolRowLocked(toolUseID, toolName)
+	if idx < 0 {
+		idx = tc.findToolRowLocked(toolUseID, toolName)
 	}
-	for i := len(tc.process) - 1; i >= 0; i-- {
-		if tc.process[i].Name == toolName && tc.process[i].Status == "running" {
-			tc.process[i].Status = status
-			break
+	if idx >= 0 {
+		status := "done"
+		if !ok {
+			status = "failed"
+		}
+		row := &tc.process[idx]
+		row.Status = status
+		if snippet != "" && !strings.Contains(row.Text, "↳") {
+			row.Text += " · ↳ " + snippet
 		}
 	}
 	tc.mu.Unlock()
 	tc.render(false)
+}
+
+// findRunningToolRowLocked prefers an unfinished row for the tool; a result
+// frame may arrive after the row was already marked (or after a duplicate).
+func (tc *turnCard) findRunningToolRowLocked(toolUseID, toolName string) int {
+	if toolUseID != "" {
+		for i := len(tc.process) - 1; i >= 0; i-- {
+			if tc.process[i].ToolUseID == toolUseID && tc.process[i].Status == "running" {
+				return i
+			}
+		}
+	}
+	if toolName != "" {
+		for i := len(tc.process) - 1; i >= 0; i-- {
+			if tc.process[i].Name == toolName && tc.process[i].Status == "running" {
+				return i
+			}
+		}
+	}
+	return -1
 }
 
 // SetQueue mirrors the pending message queue onto the card.
@@ -2740,6 +2926,9 @@ func preambleHasBlockMarkdown(s string) bool {
 
 // buildCardLocked renders the card. Callers must hold tc.mu.
 func (tc *turnCard) buildCardLocked() *Card {
+	if tc.unified {
+		tc.trimProcessBudgetLocked()
+	}
 	elapsed := time.Since(tc.started)
 	header := &CardHeader{}
 	switch tc.status {
@@ -2886,7 +3075,7 @@ func (tc *turnCard) buildCardLocked() *Card {
 		if md := tc.subagentMarkdownLocked(); md != "" {
 			elements = append(elements, CardMarkdown{Content: md})
 		}
-		if len(tc.process) > 0 {
+		if len(tc.process) > 0 || tc.droppedProcess > 0 {
 			// Copy the rows: the card is rendered after the lock is released,
 			// while later events may still mutate tc.process.
 			rows := append([]CardCollapsibleRow(nil), tc.process...)
@@ -2915,6 +3104,9 @@ func (tc *turnCard) buildCardLocked() *Card {
 		}
 		if tc.finished && tc.rootCauseNote {
 			elements = append(elements, CardNote{Text: tc.e.i18n.T(MsgTaskCardRootCauseNote)})
+		}
+		if tc.finished && tc.attachmentNote != "" {
+			elements = append(elements, CardNote{Text: "<font color='grey'>" + tc.e.i18n.Tf(MsgTaskCardProcessAttachment, tc.attachmentNote) + "</font>"})
 		}
 		if len(tc.queue) > 0 && tc.status == taskCardRunning {
 			var queue strings.Builder

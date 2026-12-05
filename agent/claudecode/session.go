@@ -36,9 +36,13 @@ type claudeSession struct {
 	// Incremental streaming state: when --include-partial-messages is active the
 	// CLI emits text deltas first and then the completed assistant message.
 	// Tracking the message id lets us emit each piece of text exactly once.
-	streamMu        sync.Mutex
-	streamMsgID     string
-	streamedText    int
+	streamMu     sync.Mutex
+	streamMsgID  string
+	streamedText int
+	// toolNames pairs a tool_use block id with its tool name so a later
+	// tool_result frame (which carries only tool_use_id) can be labelled.
+	toolMu          sync.Mutex
+	toolNames       map[string]string
 	events          chan core.Event
 	sessionID       atomic.Value // stores string
 	model           atomic.Value // stores string — actual model the process was spawned with (routing-aware)
@@ -672,7 +676,8 @@ func (cs *claudeSession) handleAssistant(raw map[string]any) {
 				continue
 			}
 			toolUseID, _ := item["id"].(string)
-			inputSummary := summarizeInput(toolName, item["input"])
+			cs.rememberToolName(toolUseID, toolName)
+			inputSummary := core.SanitizeToolOutput(summarizeInput(toolName, item["input"]))
 			evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolUseID: toolUseID, ToolInput: inputSummary}
 			select {
 			case cs.events <- evt:
@@ -760,14 +765,111 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 			continue
 		}
 		contentType, _ := item["type"].(string)
-		if contentType == "tool_result" {
-			isError, _ := item["is_error"].(bool)
-			if isError {
-				result, _ := item["content"].(string)
-				slog.Debug("claudeSession: tool error", "content", result)
-			}
+		if contentType != "tool_result" {
+			continue
+		}
+		toolUseID, _ := item["tool_use_id"].(string)
+		isError, _ := item["is_error"].(bool)
+		result := core.SanitizeToolOutput(toolResultText(item["content"]))
+		result = truncateClaudeRunes(result, maxToolResultRunes)
+		if isError {
+			slog.Debug("claudeSession: tool error", "tool_use_id", toolUseID, "content", truncateClaudeRunes(result, 500))
+		}
+		success := !isError
+		status := "completed"
+		if isError {
+			status = "failed"
+		}
+		evt := core.Event{
+			Type:        core.EventToolResult,
+			ToolName:    cs.takeToolName(toolUseID),
+			ToolUseID:   toolUseID,
+			ToolResult:  result,
+			ToolStatus:  status,
+			ToolSuccess: &success,
+		}
+		select {
+		case cs.events <- evt:
+		case <-cs.ctx.Done():
+			return
 		}
 	}
+}
+
+// maxToolResultRunes caps a single tool result before it enters the event
+// stream. The full output is only needed for the attachment, and a runaway
+// command (cat of a giant log) must not balloon every card render.
+const maxToolResultRunes = 20000
+
+// toolResultText extracts text from the stream-json tool_result content, which
+// may be a plain string, a list of content blocks (text/image/...), or an
+// object carrying a text field.
+func toolResultText(v any) string {
+	switch c := v.(type) {
+	case string:
+		return c
+	case []any:
+		var b strings.Builder
+		for _, raw := range c {
+			m, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ, _ := m["type"].(string)
+			switch typ {
+			case "text":
+				if s, ok := m["text"].(string); ok {
+					b.WriteString(s)
+				}
+			case "image":
+				b.WriteString("\n[image]")
+			default:
+				if typ != "" {
+					b.WriteString("\n[" + typ + "]")
+				}
+			}
+		}
+		return b.String()
+	case map[string]any:
+		if s, ok := c["text"].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+func (cs *claudeSession) rememberToolName(id, name string) {
+	if id == "" {
+		return
+	}
+	cs.toolMu.Lock()
+	if cs.toolNames == nil {
+		cs.toolNames = make(map[string]string)
+	}
+	cs.toolNames[id] = name
+	cs.toolMu.Unlock()
+}
+
+func (cs *claudeSession) takeToolName(id string) string {
+	if id == "" {
+		return ""
+	}
+	cs.toolMu.Lock()
+	name := cs.toolNames[id]
+	delete(cs.toolNames, id)
+	cs.toolMu.Unlock()
+	return name
+}
+
+func truncateClaudeRunes(s string, max int) string {
+	if max <= 0 {
+		return s
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max]) + "…"
 }
 
 func (cs *claudeSession) handleResult(raw map[string]any) {

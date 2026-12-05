@@ -176,6 +176,12 @@ type DisplayCfg struct {
 	// SubagentResultDigestChars caps the subagent result shown on its own
 	// result card (runes). 0 = full result.
 	SubagentResultDigestChars int
+	// Unified-card process extras (concise tier).
+	ToolResultMessages bool // show a one-line tool-result digest under each tool step
+	ToolResultMaxLen   int  // max runes for the result digest
+	CardMaxRows        int  // process panel row cap
+	CardMaxBytes       int  // soft JSON budget for the unified card
+	ProcessAttachment  bool // send the full process as a markdown attachment
 }
 
 // InstantReplyCfg controls the immediate confirmation reply sent when a message
@@ -4872,6 +4878,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// never block on the platform API, otherwise a slow send keeps the session
 	// locked and every later message looks unanswered.
 	out := e.outboxFor(sessionKey)
+	// Full-transcript recorder for the process attachment. The unified card
+	// only carries concise digests; the recorder keeps the complete
+	// thinking/tool stream for the markdown file sent at turn end.
+	var processRec *processRecorder
+	if e.display.CardMode == "unified" && e.display.ProcessAttachment {
+		processRec = newProcessRecorder(turnStart)
+	}
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
 		pl, rc, c := p, replyCtx, content
 		out.push(func() { e.sendForWorkspace(pl, rc, c, workspaceDir) })
@@ -5161,6 +5174,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if isEllipsisOnly(event.Content) {
 				break
 			}
+			if processRec != nil {
+				processRec.AddThinking(event.Content)
+			}
+			if e.display.CardMode == "unified" {
+				// The unified card shows thinking as a grey 🧠 row + the live
+				// body line. The attachment records it regardless of this flag.
+				if e.display.ThinkingMessages {
+					if tc := stateTaskCard(state); tc != nil {
+						tc.AppendThinking(event.Content)
+					}
+				}
+				break
+			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
 				if !e.display.ThinkingMessages {
@@ -5256,6 +5282,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// alone left the structural split with no boundary at all.
 			lastToolTextIdx = len(textParts)
 			toolCount++
+			if processRec != nil {
+				processRec.AddToolUse(event.ToolName, event.ToolInput)
+			}
 			// The card starts on its own start-delay timer (turnCard.Start),
 			// not on the first tool event; SetStep only updates memory until
 			// the threshold elapses.
@@ -5269,7 +5298,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				tc.SetStep(step)
 				if e.display.CardMode == "unified" {
-					tc.AppendStep(event.ToolName, appendText)
+					tc.AppendToolStep(event.ToolName, appendText, event.ToolUseID)
 				}
 			}
 			if hasRichCard {
@@ -5402,8 +5431,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case EventToolResult:
 			afterTool = true
 			lastToolTextIdx = len(textParts)
+			ok := toolResultSucceeded(event)
+			// Some adapters (gemini/pi/...) put the output in Content instead
+			// of ToolResult; mirror the legacy branch's fallback so unified
+			// cards and the attachment do not show an empty result.
+			result := event.ToolResult
+			if strings.TrimSpace(result) == "" {
+				result = event.Content
+			}
+			if processRec != nil {
+				processRec.AddToolResult(event.ToolName, result, ok)
+			}
 			if tc := stateTaskCard(state); tc != nil && e.display.CardMode == "unified" {
-				tc.FinishStep(event.ToolName, toolResultSucceeded(event))
+				tc.CompleteToolStep(event.ToolUseID, event.ToolName, result, ok, e.display.ToolResultMessages)
 			}
 			if e.display.ToolMessages && e.display.CardMode != "unified" {
 				result := strings.TrimSpace(event.ToolResult)
@@ -5453,6 +5493,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventText:
 			if event.Content != "" && !isEllipsisOnly(event.Content) {
+				if processRec != nil {
+					processRec.AddText(event.Content)
+				}
 				// A new assistant message after a tool round must start on a
 				// fresh line; otherwise unified's strings.Join(textParts, "")
 				// glues the narration and the conclusion into one paragraph.
@@ -5775,6 +5818,36 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Platform:   p.Name(),
 					Content:    baseResponse,
 				})
+			}
+
+			// Full process transcript: the card stays concise, the attachment
+			// carries the complete thinking/tool output. Only turns that did
+			// real tool/thinking work get a file; plain Q&A does not.
+			if sender, ok := p.(FileSender); ok && !isSilent && processRec != nil && processRec.HasToolActivity() {
+				if path, data, err := processRec.WriteFile(sessionKey); err != nil {
+					slog.Warn("process attachment write failed", "session", sessionKey, "error", err)
+				} else {
+					name := filepath.Base(path)
+					if tc := stateTaskCard(state); e.display.CardMode == "unified" && tc != nil {
+						tc.SetAttachmentNote(name)
+					}
+					fileCtx := replyCtx // queued turns reassign replyCtx later
+					file := FileAttachment{
+						MimeType: "text/markdown",
+						Data:     data,
+						FileName: name,
+					}
+					out.push(func() {
+						// The bytes are already in memory, so the temp file is
+						// only needed until the upload finishes.
+						defer os.Remove(path)
+						if err := sender.SendFile(e.ctx, fileCtx, file); err != nil {
+							slog.Warn("process attachment send failed", "session", sessionKey, "file", name, "error", err)
+						} else {
+							slog.Info("process attachment sent", "session", sessionKey, "file", name, "bytes", len(data))
+						}
+					})
+				}
 			}
 
 			contextText := ""
@@ -6286,6 +6359,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				turnStart = time.Now()
 				firstEventLogged = false
 				waitStart = time.Now()
+				if e.display.CardMode == "unified" && e.display.ProcessAttachment {
+					processRec = newProcessRecorder(turnStart)
+				} else {
+					processRec = nil
+				}
 				// Reassign the local replyCtx parameter to the queued message's
 				// trigger context. state.replyCtx was updated above, but the
 				// function-scope replyCtx is what gets passed to p.Send / p.Reply

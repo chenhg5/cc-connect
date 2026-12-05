@@ -488,6 +488,7 @@ func main() {
 		// Wire display truncation settings (includes legacy quiet → display mapping)
 		{
 			mode, tm, tool, tmlen, toollen, _, _ := config.EffectiveDisplay(cfg, &proj)
+			extras := config.EffectiveDisplayExtras(cfg, &proj)
 			engine.SetDisplayConfig(core.DisplayCfg{
 				Mode:                      mode,
 				CardMode:                  config.EffectiveCardMode(cfg, &proj),
@@ -497,6 +498,11 @@ func main() {
 				ToolMessages:              tool,
 				SubagentCardsV2:           subagentCardsV2(cfg),
 				SubagentResultDigestChars: subagentResultDigestChars(cfg),
+				ToolResultMessages:        extras.ToolResultMessages,
+				ToolResultMaxLen:          extras.ToolResultMaxLen,
+				CardMaxRows:               extras.CardMaxRows,
+				CardMaxBytes:              extras.CardMaxBytes,
+				ProcessAttachment:         extras.ProcessAttachment,
 			})
 		}
 
@@ -1547,6 +1553,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload display config (includes legacy quiet → display mapping)
 	mode, tm, tool, tmlen, toollen, showCtx, showFooter := config.EffectiveDisplay(cfg, proj)
+	extras := config.EffectiveDisplayExtras(cfg, proj)
 	engine.SetDisplayConfig(core.DisplayCfg{
 		Mode:                      mode,
 		CardMode:                  config.EffectiveCardMode(cfg, proj),
@@ -1556,6 +1563,11 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		ToolMessages:              tool,
 		SubagentCardsV2:           subagentCardsV2(cfg),
 		SubagentResultDigestChars: subagentResultDigestChars(cfg),
+		ToolResultMessages:        extras.ToolResultMessages,
+		ToolResultMaxLen:          extras.ToolResultMaxLen,
+		CardMaxRows:               extras.CardMaxRows,
+		CardMaxBytes:              extras.CardMaxBytes,
+		ProcessAttachment:         extras.ProcessAttachment,
 	})
 	engine.SetCardTickInterval(cardTickInterval(cfg))
 	engine.SetCardStartDelay(cardStartDelay(cfg))

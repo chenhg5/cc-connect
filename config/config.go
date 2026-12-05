@@ -209,6 +209,21 @@ type DisplayConfig struct {
 	// SubagentResultDigestChars caps the subagent result shown on its own
 	// result card, in runes. Default 2000; 0 shows the full result.
 	SubagentResultDigestChars *int `toml:"subagent_result_digest_chars"`
+	// ToolResultMessages controls whether a unified card shows a one-line
+	// digest of each tool result under its tool step. Default true.
+	ToolResultMessages *bool `toml:"tool_result_messages"`
+	// ToolResultMaxLen caps the tool-result digest shown in the card, in
+	// runes. Default 160; 0 = no truncation (not recommended for cards).
+	ToolResultMaxLen *int `toml:"tool_result_max_len"`
+	// CardMaxRows caps the unified process panel rows. Default 40.
+	CardMaxRows *int `toml:"card_max_rows"`
+	// CardMaxBytes is the soft JSON budget for the unified task card. Default
+	// 20000; the hard platform limit (28000) always remains the final guard.
+	CardMaxBytes *int `toml:"card_max_bytes"`
+	// ProcessAttachment writes the full thinking/tool transcript to a
+	// markdown file and sends it as a file attachment at the end of unified
+	// turns. Default true.
+	ProcessAttachment *bool `toml:"process_attachment"`
 }
 
 // StreamPreviewConfig controls real-time streaming preview in IM.
@@ -801,6 +816,106 @@ func EffectiveDisplay(cfg *Config, proj *ProjectConfig) (mode string, thinkingMe
 	}
 
 	return
+}
+
+// DisplayExtras carries the unified-card display knobs introduced for the
+// concise process tier. They are kept out of EffectiveDisplay's long return
+// list so existing callers stay untouched.
+type DisplayExtras struct {
+	ToolResultMessages bool
+	ToolResultMaxLen   int
+	CardMaxRows        int
+	CardMaxBytes       int
+	ProcessAttachment  bool
+}
+
+// EffectiveDisplayExtras resolves the unified-card extras with the same
+// precedence as EffectiveDisplay: project [projects.display] > global
+// [display] > built-in default.
+func EffectiveDisplayExtras(cfg *Config, proj *ProjectConfig) DisplayExtras {
+	var projDisp *DisplayConfig
+	if proj != nil {
+		projDisp = proj.Display
+	}
+	pickBool := func(projVal, globalVal *bool, dflt bool) bool {
+		if projVal != nil {
+			return *projVal
+		}
+		if globalVal != nil {
+			return *globalVal
+		}
+		return dflt
+	}
+	pickInt := func(projVal, globalVal *int, dflt int) int {
+		if projVal != nil {
+			return *projVal
+		}
+		if globalVal != nil {
+			return *globalVal
+		}
+		return dflt
+	}
+	getProjBool := func(f func(*DisplayConfig) *bool) *bool {
+		if projDisp == nil {
+			return nil
+		}
+		return f(projDisp)
+	}
+	getProjInt := func(f func(*DisplayConfig) *int) *int {
+		if projDisp == nil {
+			return nil
+		}
+		return f(projDisp)
+	}
+
+	out := DisplayExtras{
+		ToolResultMessages: pickBool(
+			getProjBool(func(d *DisplayConfig) *bool { return d.ToolResultMessages }),
+			cfg.Display.ToolResultMessages,
+			true,
+		),
+		ToolResultMaxLen: pickInt(
+			getProjInt(func(d *DisplayConfig) *int { return d.ToolResultMaxLen }),
+			cfg.Display.ToolResultMaxLen,
+			160,
+		),
+		CardMaxRows: pickInt(
+			getProjInt(func(d *DisplayConfig) *int { return d.CardMaxRows }),
+			cfg.Display.CardMaxRows,
+			40,
+		),
+		CardMaxBytes: pickInt(
+			getProjInt(func(d *DisplayConfig) *int { return d.CardMaxBytes }),
+			cfg.Display.CardMaxBytes,
+			20000,
+		),
+		ProcessAttachment: pickBool(
+			getProjBool(func(d *DisplayConfig) *bool { return d.ProcessAttachment }),
+			cfg.Display.ProcessAttachment,
+			true,
+		),
+	}
+	if out.ToolResultMaxLen < 0 {
+		out.ToolResultMaxLen = 0
+	}
+	if out.ToolResultMaxLen > 2000 {
+		out.ToolResultMaxLen = 2000
+	}
+	if out.CardMaxRows < 10 {
+		out.CardMaxRows = 10
+	}
+	if out.CardMaxRows > 200 {
+		out.CardMaxRows = 200
+	}
+	// The platform rejects cards beyond ~28KB; leave the final hard guard in
+	// place but never let a misconfigured soft budget exceed it.
+	if out.CardMaxBytes < 8000 {
+		out.CardMaxBytes = 8000
+	}
+	if out.CardMaxBytes > 27000 {
+		out.CardMaxBytes = 27000
+	}
+	return out
 }
 
 // EffectiveCardMode returns the card rendering mode for the project: "rich" (Feishu Card 2.0)

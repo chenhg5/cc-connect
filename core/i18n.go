@@ -163,6 +163,7 @@ const (
 	MsgTaskCardOverflow            MsgKey = "task_card_overflow"
 	MsgTaskCardFailedHint          MsgKey = "task_card_failed_hint"
 	MsgTaskCardRootCauseNote       MsgKey = "task_card_rootcause_note"
+	MsgTaskCardProcessAttachment   MsgKey = "task_card_process_attachment"
 	MsgKnowledgeRevertBtn          MsgKey = "knowledge_revert_btn"
 	MsgKnowledgeRetryBtn           MsgKey = "knowledge_retry_btn"
 	MsgKnowledgeWriteBtn           MsgKey = "knowledge_write_btn"
@@ -918,6 +919,10 @@ var messages = map[MsgKey]map[Language]string{
 	MsgTaskCardRootCauseNote: {
 		LangEnglish: "🎯 Root-cause report was sent as a separate card.",
 		LangChinese: "🎯 根因分析报告已单独发送。",
+	},
+	MsgTaskCardProcessAttachment: {
+		LangEnglish: "📎 Full process file (thinking + tool output): %s",
+		LangChinese: "📎 完整过程文件（思考 + 工具输出）：%s",
 	},
 	MsgKnowledgeRevertBtn: {
 		LangEnglish: "Undo knowledge write",
