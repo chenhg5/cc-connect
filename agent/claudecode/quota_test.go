@@ -39,19 +39,27 @@ func TestConfirmedQuotaFailureUsesControlCodeRatherThanTextOrHTTP429(t *testing.
 		}
 	})
 
-	for _, tc := range []struct{ name, result string }{
-		{"generic_http_429", `{"type":"result","subtype":"success","is_error":true,"api_error":"rate_limit","api_error_status":429,"result":"rate limit"}`},
-		{"no_typed_code", `{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"You've hit your limit"}`},
-		{"code_without_error", `{"type":"result","subtype":"success","is_error":false,"api_error":"usage_limit_reached","result":"done"}`},
-		{"code_with_other_status", `{"type":"result","subtype":"success","is_error":true,"api_error":"usage_limit_reached","api_error_status":500,"result":"oops"}`},
+	// Explicit failures that are not a confirmed quota refusal stay ordinary
+	// SDK failures; a non-failing result stays a normal reply.
+	for _, tc := range []struct {
+		name, result string
+		want         core.EventType
+	}{
+		{"generic_http_429", `{"type":"result","subtype":"success","is_error":true,"api_error":"rate_limit","api_error_status":429,"result":"rate limit"}`, core.EventError},
+		{"no_typed_code", `{"type":"result","subtype":"success","is_error":true,"api_error_status":429,"result":"You've hit your limit"}`, core.EventError},
+		{"code_without_error", `{"type":"result","subtype":"success","is_error":false,"api_error":"usage_limit_reached","result":"done"}`, core.EventResult},
+		{"code_with_other_status", `{"type":"result","subtype":"success","is_error":true,"api_error":"usage_limit_reached","api_error_status":500,"result":"oops"}`, core.EventError},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cs := newWindowTestSession(t, "")
 			cs.handleReadLoopLine(rejected)
 			cs.handleReadLoopLine(tc.result)
 			ev := <-cs.events
-			if ev.Type != core.EventResult || ev.Metadata["quota_exhausted"] == true {
-				t.Fatalf("classified as exhausted: %+v", ev)
+			if ev.Type != tc.want || ev.Metadata["quota_exhausted"] == true {
+				t.Fatalf("classified as exhausted or wrong type: %+v", ev)
+			}
+			if ev.Type == core.EventError && (ev.Error == nil || ev.Error.Error() == "quota exhausted") {
+				t.Fatalf("generic failure reported as quota exhaustion: %+v", ev)
 			}
 		})
 	}
