@@ -176,6 +176,29 @@ cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
 
 然后在 `[projects.agent.options]` 中填写绝对路径，例如 `/Users/you/.codex-cc-connect`。如果多个项目要共用一个独立 home，也可以改用启动 cc-connect 的进程环境中的 `CODEX_HOME`；显式配置的 `codex_home` 优先于环境变量。
 
+### Codex 托管工作区依赖（实验性）
+
+调用 `load_workspace_dependencies` 的 Codex 文档和表格技能可以使用本机已安装的
+托管运行时，包括其中的 `@oai/artifact-tool`。此选项默认关闭，仅支持 Codex
+`app_server` 后端的本机 stdio 连接。
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# 可选，覆盖运行时路径
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect 依次使用配置中的运行时路径、启动 cc-connect 的进程环境变量
+`CODEX_PRIMARY_RUNTIME` 和默认路径 `~/.cache/codex-runtimes/codex-primary-runtime`。
+运行时需提前安装，并与宿主机的操作系统和架构匹配。cc-connect 会验证运行时清单及必需的
+文件和目录，并直接使用已安装的文件。
+
+启用后，如果已有会话尚未注册该工具，请用 `/new` 新建会话。该工具会把运行时的绝对路径
+返回给 Codex 会话，请仅向可信项目和用户开放。
+
 ### Cursor Agent 模式
 
 | 模式 | 配置值 | 行为 |

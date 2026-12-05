@@ -1869,6 +1869,17 @@ app_secret = "your-feishu-app-secret"
 # Requires a Codex version that confirms activePermissionProfile; see docs/usage.md.
 # 需要支持 activePermissionProfile 的 Codex 版本；详见 docs/usage.zh-CN.md。
 #
+# Optional: allow Codex artifact skills to discover an installed managed
+# workspace runtime. Disabled by default. Requires app_server over local stdio.
+# 可选：让 Codex 文档和表格技能找到本机已安装的托管运行时。默认关闭，
+# 仅支持 app_server 的本机 stdio 连接。
+# app_server_url = "stdio://"
+# workspace_dependencies = true
+# Optional override: defaults to CODEX_PRIMARY_RUNTIME or
+# ~/.cache/codex-runtimes/codex-primary-runtime.
+# 可选路径：默认使用 CODEX_PRIMARY_RUNTIME 或上述缓存目录。
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+#
 # Optional (app_server only): minutes to wait for an AskUserQuestion answer
 # before declining it. Default 5; values <= 0 or invalid fall back to 5.
 # 可选（仅 app_server）：等待 AskUserQuestion 回答的分钟数，超时后拒绝。
