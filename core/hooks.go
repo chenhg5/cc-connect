@@ -67,6 +67,7 @@ type HookEvent struct {
 	Project    string         `json:"project"`
 	SessionKey string         `json:"session_key,omitempty"`
 	Platform   string         `json:"platform,omitempty"`
+	MessageID  string         `json:"message_id,omitempty"` // inbound message's platform id (message.received), e.g. Feishu "om_..."
 	UserID     string         `json:"user_id,omitempty"`
 	UserName   string         `json:"user_name,omitempty"`
 	Content    string         `json:"content,omitempty"`
@@ -252,6 +253,9 @@ func eventToEnv(e HookEvent) []string {
 	}
 	if e.Platform != "" {
 		env = append(env, "CC_HOOK_PLATFORM="+e.Platform)
+	}
+	if e.MessageID != "" {
+		env = append(env, "CC_HOOK_MESSAGE_ID="+e.MessageID)
 	}
 	if e.UserID != "" {
 		env = append(env, "CC_HOOK_USER_ID="+e.UserID)
