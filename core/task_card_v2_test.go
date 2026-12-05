@@ -432,3 +432,76 @@ func TestEngine_SubagentV2_EmptyResultDoesNotBlockLaterReport(t *testing.T) {
 		t.Fatalf("late child card body = %q, want its real report", allCardText(card))
 	}
 }
+
+func TestEngine_SubagentV2_SilentFinalTurnDoesNotCloseOrWriteMarker(t *testing.T) {
+	e, p := newV2Engine(t)
+	const key = "test:v2-silent:u1"
+	tc := newV2WaitingCard(t, e, p, key,
+		v2Subagent("t1", "快速子Agent"),
+		v2Subagent("t2", "慢速子Agent"),
+	)
+	agentSession := startV2Reader(t, e, p, tc, key)
+
+	// t1 has a real report; t2 leaves the running level without a real report
+	// yet (the CLI's interim "waiting on its own background work" stop). The
+	// card must not treat that as all-done.
+	agentSession.events <- Event{Type: EventTaskNotification, Task: &TaskInfo{
+		TaskID: "t1", TaskType: "local_agent", SubagentType: "general-purpose",
+		Description: "快速子Agent", Status: "completed", Result: "FAST-AGENT-OK",
+	}}
+	agentSession.events <- Event{Type: EventTasksChanged, Tasks: nil}
+	// The parent turn is silent.
+	agentSession.events <- Event{Type: EventResult, Content: "NO_REPLY", PendingTurns: 0, Done: true}
+
+	waitAnyCard(t, p, func(c *Card) bool {
+		return c.Header != nil && strings.Contains(c.Header.Title, "快速子Agent")
+	})
+	time.Sleep(80 * time.Millisecond)
+	for _, c := range allStubCards(p) {
+		if strings.Contains(allCardText(c), "NO_REPLY") {
+			t.Fatalf("silent sentinel leaked into a card: %q", allCardText(c))
+		}
+		if c.Header != nil && strings.Contains(c.Header.Title, "父+子Agent全部完成") {
+			t.Fatalf("silent turn closed the waiting card prematurely: %q", c.Header.Title)
+		}
+	}
+
+	// The slow agent's real report arrives; the parent now produces the final
+	// aggregate, which must land on the main card.
+	agentSession.events <- Event{Type: EventTaskNotification, Task: &TaskInfo{
+		TaskID: "t2", TaskType: "local_agent", SubagentType: "general-purpose",
+		Description: "慢速子Agent", Status: "completed", Result: "SLOW-AGENT-OK",
+	}}
+	agentSession.events <- Event{Type: EventResult, Content: "最终真实汇总", PendingTurns: 0, Done: true}
+
+	main := waitAnyCard(t, p, func(c *Card) bool {
+		return c.Header != nil &&
+			strings.Contains(c.Header.Title, "父+子Agent全部完成") &&
+			strings.Contains(allCardText(c), "最终真实汇总")
+	})
+	if main == nil {
+		t.Fatal("main card did not receive the real final aggregate")
+	}
+}
+
+func TestIsInterimTaskInfoCoversBackgroundCommandSummaries(t *testing.T) {
+	cases := []string{
+		`Agent "x" is waiting on its own background work`,
+		`Agent "x" is waiting on background commands`,
+		`Agent "x" is waiting on background tasks`,
+		`Agent "x" is waiting for a background task`,
+		`Agent "x" is waiting on agents it started`,
+		`Agent "x" is waiting on something it started`,
+	}
+	for _, s := range cases {
+		if !isInterimTaskInfo(TaskInfo{Summary: s}) {
+			t.Errorf("isInterimTaskInfo(%q) = false, want true", s)
+		}
+	}
+	if isInterimTaskInfo(TaskInfo{Summary: `Agent "x" finished`}) {
+		t.Error("finished notification must not be classified as interim")
+	}
+	if !isInterimTaskInfo(TaskInfo{Result: `Agent "x" is waiting on its own background work`}) {
+		t.Error("interim phrase in result must be detected")
+	}
+}

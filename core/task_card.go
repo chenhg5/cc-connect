@@ -961,8 +961,28 @@ func isTerminalTaskStatus(status string) bool {
 // notify again with the real report; the summary is the only discriminator.
 func isInterimTaskSummary(summary string) bool {
 	s := strings.ToLower(strings.TrimSpace(summary))
-	return strings.Contains(s, "waiting on its own background work") ||
-		strings.Contains(s, "waiting on agents it started")
+	for _, phrase := range []string{
+		"waiting on its own background work",
+		"waiting on agents it started",
+		"waiting on background commands",
+		"waiting on background tasks",
+		"waiting on background work",
+		"waiting for a background task",
+		"waiting on something it started",
+	} {
+		if strings.Contains(s, phrase) {
+			return true
+		}
+	}
+	return false
+}
+
+// isInterimTaskInfo reports whether a task notification is only an interim
+// "the agent stopped to wait on its own background work" frame. The CLI puts
+// the phrase in summary for some stops and only in result for others, so both
+// fields are checked before a notification is treated as a real report.
+func isInterimTaskInfo(t TaskInfo) bool {
+	return isInterimTaskSummary(t.Summary) || isInterimTaskSummary(t.Result)
 }
 
 func (tc *turnCard) ensureSubagentLocked(taskID string) *subagentEntry {
@@ -1016,7 +1036,7 @@ func (tc *turnCard) UpsertTask(kind EventType, t TaskInfo) {
 			tc.runningAgents[t.TaskID] = true
 		}
 	case EventTaskNotification:
-		if isInterimTaskSummary(t.Summary) {
+		if isInterimTaskInfo(t) {
 			// "waiting on its own background work" / "waiting on agents it
 			// started": the status is completed but the real report is still
 			// pending. Keep the task running and ignore the level drop.

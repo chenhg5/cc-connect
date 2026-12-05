@@ -3919,6 +3919,11 @@ func (e *Engine) handleParentChildResult(p Platform, replyCtx any, state *intera
 	if len(subagents) == 0 {
 		return false
 	}
+	// A silent parent turn (bare NO_REPLY) carries no aggregate text. It must
+	// never become the main card body or close a waiting card: the CLI also
+	// returns silence when a child only stopped to wait on its own background
+	// work, and the real report/aggregate arrives in a later turn.
+	silentTurn := isSilentTurnText(fullResponse)
 	cur := stateTaskCard(state)
 	// A background shell completion may be the frame that triggered this
 	// turn; the waiting card owns the last real subagent, not the shell.
@@ -3946,12 +3951,16 @@ func (e *Engine) handleParentChildResult(p Platform, replyCtx any, state *intera
 		// legacy parent-output card when those are unavailable.
 		if fullResponse == "" {
 			for _, t := range subagents {
-				if isInterimTaskSummary(t.Summary) || strings.TrimSpace(t.Result) == "" {
+				if isInterimTaskInfo(t) || strings.TrimSpace(t.Result) == "" {
 					continue
 				}
 				status := combinedTaskStatus([]TaskInfo{t}, t)
 				e.relayUnsolicitedAsCard(p, replyCtx, sessionKey, agentSession, workspaceDir, e.subagentSceneFor(t), status, e.subagentResultDigest(t.Result), contextText, elapsed)
 			}
+			return true
+		}
+		if silentTurn {
+			// Never post the sentinel into a child card.
 			return true
 		}
 		scene := e.unsolicitedScene(completed, last)
@@ -3964,7 +3973,7 @@ func (e *Engine) handleParentChildResult(p Platform, replyCtx any, state *intera
 	emit := make([]TaskInfo, 0, len(subagents))
 	ownResults := false
 	for _, t := range subagents {
-		if isInterimTaskSummary(t.Summary) {
+		if isInterimTaskInfo(t) {
 			// Explicitly interim ("waiting on its own background work"): the
 			// real report is still pending, so no result card yet.
 			continue
@@ -4013,7 +4022,7 @@ func (e *Engine) handleParentChildResult(p Platform, replyCtx any, state *intera
 				waiting.ReleaseSubagentResultCard(t.TaskID)
 			}
 		}
-	} else if !isFinal && fullResponse != "" {
+	} else if !isFinal && fullResponse != "" && !silentTurn {
 		// Legacy CLI: task_notification has no result. Keep the old single
 		// card built from the parent's output for intermediate turns. On the
 		// final turn this output is the aggregate conclusion and belongs on
@@ -4029,6 +4038,15 @@ func (e *Engine) handleParentChildResult(p Platform, replyCtx any, state *intera
 		// is suppressed even if every card was already delivered.
 		return ownResults || posted
 	}
+	if silentTurn {
+		// A silent parent turn has no aggregate to write. It must not close the
+		// waiting card either: a child that only stopped to wait on its own
+		// background work can look "finished" at the level while its real
+		// report is still pending, and the aggregate arrives in a later turn.
+		slog.Info("task card final aggregate deferred: silent parent turn",
+			"session", sessionKey, "running_subagents", waiting.HasRunningSubagents())
+		return true
+	}
 
 	return e.deliverFinalAggregate(p, replyCtx, sessionKey, agentSession, workspaceDir, fullResponse, contextText, waiting)
 }
@@ -4040,8 +4058,17 @@ func (e *Engine) deliverFinalAggregate(p Platform, replyCtx any, sessionKey stri
 	// Strip internal reasoning/marker blocks the same way a normal final reply
 	// is prepared.
 	finalBody := strings.TrimSpace(stripProcessTokens(fullResponse))
+	if stripped, ok := stripTrailingSilent(finalBody); ok {
+		finalBody = strings.TrimSpace(stripped)
+	}
+	if isSilentReply(finalBody) {
+		finalBody = ""
+	}
 	if finalBody == "" {
-		finalBody = fullResponse
+		finalBody = strings.TrimSpace(stripProcessTokens(fullResponse))
+		if isSilentTurnText(finalBody) {
+			finalBody = ""
+		}
 	}
 	totalElapsed := waiting.Elapsed()
 	if footer := e.buildReplyFooter(e.agent, agentSession, workspaceDir, contextText, totalElapsed); footer != "" {
@@ -4060,7 +4087,9 @@ func (e *Engine) deliverFinalAggregate(p Platform, replyCtx any, sessionKey stri
 		}
 		return false
 	}
-	if strings.TrimSpace(fullResponse) == "" {
+	if strings.TrimSpace(fullResponse) == "" || finalBody == "" {
+		// Nothing substantive to write (empty output or a bare silence
+		// sentinel): close the card without a body.
 		waiting.FinishWaitingAllDone()
 		return true
 	}
@@ -4551,10 +4580,15 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// has finished; only then is the whole task done. PendingTurns
 				// covers notifications queued behind this result.
 				cur := stateTaskCard(state)
-				if event.PendingTurns == 0 && cur != nil {
+				// A silent turn carries no aggregate and is also what an interim
+				// child stop produces; it must not close the waiting card.
+				silentTurn := isSilentTurnText(fullResponse)
+				if event.PendingTurns == 0 && cur != nil && !silentTurn {
 					cur.MarkResultsProcessed()
 				}
-				e.reconcileWaitingOnResult(state, cur, event.PendingTurns)
+				if !silentTurn {
+					e.reconcileWaitingOnResult(state, cur, event.PendingTurns)
+				}
 				completedSinceOutput = nil
 				lastCompletedTask = TaskInfo{}
 
@@ -5643,7 +5677,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			// Cross-turn reconciliation: earlier turns' waiting cards still
 			// following background subagents must be closed by later results.
-			e.reconcileWaitingOnResult(state, stateTaskCard(state), event.PendingTurns)
+			// A silent turn has no aggregate and must not close them.
+			if !isSilentTurnText(event.Content) {
+				e.reconcileWaitingOnResult(state, stateTaskCard(state), event.PendingTurns)
+			}
 
 			// A user-requested interrupt ends the turn with an exception-style
 			// result and no assistant text. Surface it as a cancel instead of an
@@ -16121,6 +16158,19 @@ func stripTrailingSilent(text string) (string, bool) {
 		return text, false
 	}
 	return strings.TrimRight(stripped, " \t\r\n"), true
+}
+
+// isSilentTurnText reports whether a turn produced no visible content: either
+// a bare NO_REPLY marker or a trailing marker after text that strips to empty.
+// Card write-back paths use it so the sentinel can never become a card body.
+func isSilentTurnText(text string) bool {
+	if isSilentReply(text) {
+		return true
+	}
+	if stripped, ok := stripTrailingSilent(text); ok && strings.TrimSpace(stripped) == "" {
+		return true
+	}
+	return false
 }
 
 // couldBeSilentPrefix reports whether the trimmed text is still a case-insensitive
