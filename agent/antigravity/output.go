@@ -15,6 +15,11 @@ type agyOutputParser struct {
 	sessionID         string
 	hasText           bool
 	toolSteps         map[int]bool
+	pendingResponse   strings.Builder
+	responseStep      int
+	// commentary records each fragment already delivered as EventCommentary
+	// in this turn, so the result-envelope fallback cannot deliver it again.
+	commentary []string
 }
 
 type agyOutputEnvelope struct {
@@ -95,13 +100,18 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 		switch step.StepType {
 		case "agent_response":
 			if step.TextDelta != "" {
-				// Whitespace belongs in the stream but does not replace a terminal response.
-				if strings.TrimSpace(step.TextDelta) != "" {
-					p.hasText = true
-				}
-				events = append(events, core.Event{Type: core.EventText, Content: step.TextDelta})
+				// AGY has no commentary/final phase marker. Keep response
+				// deltas together until a later tool proves they are progress.
+				p.pendingResponse.WriteString(step.TextDelta)
+				p.responseStep = step.StepIndex
 			}
 		case "tool":
+			// A late or same-index tool must not consume a newer answer. AGY
+			// supplies no phase marker; only a strictly later tool establishes
+			// commentary. Ambiguous text remains on the final-answer path.
+			if step.StepIndex > p.responseStep {
+				events = append(events, p.flushResponse(core.EventCommentary)...)
+			}
 			toolName := step.ToolName
 			var input map[string]any
 			if step.ToolInfo != nil {
@@ -151,9 +161,10 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 			break
 		}
 		p.resultReceived = true
+		events = append(events, p.flushResponse(core.EventText)...)
 		if strings.TrimSpace(result.Response) != "" {
 			p.resultHasResponse = true
-			if !p.hasText {
+			if !p.hasText && !p.deliveredAsCommentary(result.Response) {
 				p.hasText = true
 				events = append(events, core.Event{Type: core.EventText, Content: result.Response})
 			}
@@ -169,6 +180,49 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 		}
 	}
 	return true, events
+}
+
+// flushResponse is also used at EOF by wrappers that omit the result envelope.
+func (p *agyOutputParser) flushResponse(kind core.EventType) []core.Event {
+	if p.pendingResponse.Len() == 0 {
+		return nil
+	}
+	text := p.pendingResponse.String()
+	p.pendingResponse.Reset()
+	switch kind {
+	case core.EventText:
+		// Whitespace belongs in the stream but does not replace a terminal response.
+		if strings.TrimSpace(text) != "" {
+			p.hasText = true
+		}
+	case core.EventCommentary:
+		p.commentary = append(p.commentary, text)
+	}
+	return []core.Event{{Type: kind, Content: text}}
+}
+
+// deliveredAsCommentary reports whether a result-envelope response only
+// repeats text that was already delivered as commentary. In a tool-only turn
+// the last assistant text is the pre-tool narration, and AGY echoes it as the
+// result response; re-emitting it as EventText would show it twice. The echo
+// may be the last fragment or every fragment of the turn. Fragments are
+// compared with whitespace collapsed and joined with a separator, so an echo
+// that puts a line break between two narrations matches exactly; the
+// separator-free concatenation is still accepted for streams that already
+// carry their own whitespace.
+func (p *agyOutputParser) deliveredAsCommentary(response string) bool {
+	echo := collapseAgyWhitespace(response)
+	if echo == "" || len(p.commentary) == 0 {
+		return false
+	}
+	return echo == collapseAgyWhitespace(p.commentary[len(p.commentary)-1]) ||
+		echo == collapseAgyWhitespace(strings.Join(p.commentary, "\n")) ||
+		echo == collapseAgyWhitespace(strings.Join(p.commentary, ""))
+}
+
+// collapseAgyWhitespace trims s and replaces each whitespace run with one space.
+func collapseAgyWhitespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }
 
 func formatAgyOutputValue(value any) string {
