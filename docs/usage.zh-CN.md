@@ -76,6 +76,8 @@ reset_on_idle_mins = 60
 
 `/model` 切换模型时保留当前会话——agent 会在新模型下继续对话（不额外消耗 token）。注意模型切换作用于共享的 agent 实例——如果多个平台使用同一个 project，模型变更会影响所有平台。
 
+如果希望每个会话各自保留模型，可在 project 上设置 `model_scope = "session"`（见[模型作用范围](#模型作用范围model_scope)）。
+
 ---
 
 ## 权限模式
@@ -369,6 +371,29 @@ alias = "spark"
 ```
 
 配置了 `models` 时，`/model` 直接显示该列表，不发起 API 请求。未配置时，自动从 Provider API 获取或使用内置备选列表。
+
+### 模型作用范围（`model_scope`）
+
+默认情况下 `/model switch` 是**全局**的：它修改 project 的 agent 模型，当前会话和之后的所有会话都使用新模型（并写回配置文件）。
+
+设置 `model_scope = "session"` 后，`/model switch` **只作用于当前会话**：
+
+```toml
+[[projects]]
+name = "my-project"
+model_scope = "session"   # "global"（默认）或 "session"
+```
+
+`model_scope = "session"` 时：
+
+- `/model switch <模型>` 把模型固定到当前 cc-connect 会话。agent 会话 ID 保持不变，下一轮用新模型续接同一个对话（不回放历史）。如果当前回复仍在进行，切换在其完成后生效（同步的模型卡片也一样；在用卡片异步切换的平台上，会话会立即重启，和 global 模式相同）。
+- 其他已有会话保留各自的模型，agent 默认模型和配置文件都不变。
+- 新会话（`/new`，或从未执行过 `/model switch` 的会话）使用配置的默认模型。
+- 固定的模型随会话一起保存，cc-connect 重启后依然有效。
+- `/model` 会同时显示当前会话的模型和新会话的默认模型。
+- 支持 `claudecode`、`codex`、`opencode` 三种 agent。其他 agent 执行 `/model switch` 会提示不支持按会话切换，请对它们保持默认的 `global`。
+- 固定的模型不会随 `/provider switch` 校验：新的 provider 不提供这个模型时，下一轮会失败，需要重新给会话切一次模型。
+- 把 `model_scope` 改回 `global` 后，已保存的固定模型会保留（再切回 `session` 时重新生效）；正在运行的会话在重启前继续用固定的模型。
 
 ---
 
