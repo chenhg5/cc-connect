@@ -72,6 +72,43 @@ func TestCUJ_A8_ImmediateReceiptsDuringStartupAndQueue(t *testing.T) {
 	env.assertReceipts("first", "second")
 }
 
+// A client may require a separate answer even when automatic steering is on.
+func TestCUJ_A10_QueueOnlyPreservesSeparateAnswers(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	s := &queueOnlyAgentSession{&receiptAgentSession{queuingAgentSession: newQueuingSession("queue-only")}}
+	e := NewEngine("queue-only", &resultAgent{session: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	e.SetBusyAction(BusyActionInject)
+	t.Cleanup(func() { _ = e.Stop() })
+	env := &cujEnv{t: t, engine: e, plat: p}
+	send := func(id, content string, queueOnly bool) {
+		e.ReceiveMessage(p, &Message{SessionKey: "test:queue-user", Platform: "test", UserID: "queue-user", MessageID: id, Content: content, ReplyCtx: id, QueueOnly: queueOnly})
+	}
+	visible := func(text string) {
+		env.waitFor(text, 3*time.Second, func() bool { return sentContains(p.getSent(), text) })
+	}
+	awaitCalls := func(count int) {
+		env.waitFor("agent input", 3*time.Second, func() bool {
+			s.sendMu.Lock()
+			defer s.sendMu.Unlock()
+			return len(s.sendCalls) == count
+		})
+	}
+
+	// User action 1: start a question while the external agent holds its reply.
+	send("first", "first question", false)
+	awaitCalls(1)
+	// User action 2: ask for a distinct answer instead of steering the first.
+	send("second", "second question", true)
+	visible(e.i18n.T(MsgMessageQueued))
+	// User action 3: check status while both questions are outstanding.
+	send("status", "/status", false)
+	s.events <- Event{Type: EventResult, Content: "first independent answer", Done: true}
+	visible("first independent answer")
+	awaitCalls(2)
+	s.events <- Event{Type: EventResult, Content: "second independent answer", Done: true}
+	visible("second independent answer")
+}
+
 // psSupplementSession echoes the actual supplement while leaving the initial
 // task open. The engine still owns all command routing and turn completion.
 type psSupplementSession struct {
