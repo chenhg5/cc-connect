@@ -427,6 +427,31 @@ func (s *Session) MarkHistoryBootstrapped(agentType string) {
 	s.mu.Unlock()
 }
 
+// LatestUserContent returns the content of the latest user history entry.
+func (s *Session) LatestUserContent() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			return s.History[i].Content, true
+		}
+	}
+	return "", false
+}
+
+// RevertLatestTurn removes the latest user entry and everything after it.
+func (s *Session) RevertLatestTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			s.History = s.History[:i]
+			return true
+		}
+	}
+	return false
+}
+
 // UserMeta stores the identity and display info for a session key.
 type UserMeta struct {
 	UserID   string `json:"user_id,omitempty"`

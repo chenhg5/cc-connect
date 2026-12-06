@@ -8,6 +8,25 @@ import (
 	"time"
 )
 
+func TestSessionRevertLatestTurn(t *testing.T) {
+	s := &Session{}
+	s.AddHistory("user", "first")
+	s.AddHistory("assistant", "answer")
+	s.AddHistory("user", "latest")
+	s.AddHistory("assistant", "failed")
+
+	if got, ok := s.LatestUserContent(); !ok || got != "latest" {
+		t.Fatalf("LatestUserContent() = %q, %v; want latest, true", got, ok)
+	}
+	if !s.RevertLatestTurn() {
+		t.Fatal("RevertLatestTurn() = false, want true")
+	}
+	history := s.GetHistory(0)
+	if len(history) != 2 || history[0].Content != "first" || history[1].Content != "answer" {
+		t.Fatalf("history after revert = %#v", history)
+	}
+}
+
 func TestSessionManager_GetOrCreateActive(t *testing.T) {
 	sm := NewSessionManager("")
 	s1 := sm.GetOrCreateActive("user1")

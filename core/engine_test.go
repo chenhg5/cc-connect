@@ -8052,6 +8052,157 @@ type controllableAgentSession struct {
 	cancelCalls  atomic.Int32 // how many times CancelTurn was invoked
 }
 
+type retryAgentSession struct {
+	*controllableAgentSession
+	mu          sync.Mutex
+	revertErr   error
+	revertCalls int
+	sentPrompt  string
+}
+
+func (s *retryAgentSession) RevertLatestUserMessage(expectedText string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revertCalls++
+	return s.revertErr
+}
+
+func (s *retryAgentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	s.mu.Lock()
+	s.sentPrompt = prompt
+	s.mu.Unlock()
+	s.events <- Event{Type: EventResult, Content: "retried answer", Done: true}
+	return nil
+}
+
+func (s *retryAgentSession) snapshot() (int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revertCalls, s.sentPrompt
+}
+
+func newRetryTestEngine(t *testing.T, agentSession AgentSession) (*Engine, *stubPlatformEngine, *Message, *Session) {
+	t.Helper()
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", UserID: "user1", UserName: "User", Platform: "test", ReplyCtx: "ctx"}
+	session := e.sessions.GetOrCreateActive(msg.SessionKey)
+	session.SetAgentSessionID("s1", "opencode")
+	session.AddHistory("user", "old question")
+	session.AddHistory("assistant", "old answer")
+	e.interactiveStates[msg.SessionKey] = &interactiveState{agentSession: agentSession, platform: p, replyCtx: msg.ReplyCtx}
+	return e, p, msg, session
+}
+
+func waitForRetrySent(p *stubPlatformEngine) []string {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.getSent()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return p.getSent()
+}
+
+func TestCmdRetryRevertsAndReplacesLatestTurn(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "replacement question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != "replacement question" || history[1].Role != "assistant" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryResendsLatestUserMessage(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/redo") {
+		t.Fatal("/redo was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "old question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Content != "old question" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryRefusals(t *testing.T) {
+	tests := []struct {
+		name      string
+		session   func() AgentSession
+		noHistory bool
+		want      string
+	}{
+		{
+			name:    "agent without revert support",
+			session: func() AgentSession { return newControllableSession("s1") },
+			want:    "does not support retrying",
+		},
+		{
+			name: "latest turn used tools",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasTools}
+			},
+			want: "used tools",
+		},
+		{
+			name: "agent has no user message",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrNoRetryableMessage}
+			},
+			want: "No previous user message",
+		},
+		{
+			name: "no message in local history",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			noHistory: true,
+			want:      "No previous user message",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentSession := tt.session()
+			e, p, msg, session := newRetryTestEngine(t, agentSession)
+			if tt.noHistory {
+				session.ClearHistory()
+			}
+			if !e.handleCommand(p, msg, "/retry") {
+				t.Fatal("/retry was not handled")
+			}
+			got := p.getSent()
+			if len(got) != 1 || !strings.Contains(got[0], tt.want) {
+				t.Fatalf("sent = %#v, want %q", got, tt.want)
+			}
+			if session.Busy() {
+				t.Fatal("session left locked after a refused retry")
+			}
+			if tt.noHistory {
+				return
+			}
+			history := session.GetHistory(0)
+			if len(history) != 2 || history[0].Content != "old question" {
+				t.Fatalf("history changed after a refused retry: %#v", history)
+			}
+		})
+	}
+}
+
 func newControllableSession(id string) *controllableAgentSession {
 	return &controllableAgentSession{
 		sessionID: id,
