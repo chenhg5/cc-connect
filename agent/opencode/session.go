@@ -43,8 +43,7 @@ type opencodeSession struct {
 	wg                sync.WaitGroup
 	alive             atomic.Bool
 	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
-	resultSent        atomic.Bool // true when EventResult has been sent for this turn
-	errorSent         atomic.Bool // true when an explicit agent error has been sent for this turn
+	terminalSent      atomic.Bool // true when EventError or EventResult has been sent for this turn
 	textSent          atomic.Bool // true when this turn streamed visible answer text
 	prepareMu         sync.Mutex
 	prepared          bool // true once the resumed session's question permission is settled (applied or given up)
@@ -95,8 +94,7 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 		return fmt.Errorf("session is closed")
 	}
 
-	s.resultSent.Store(false)
-	s.errorSent.Store(false)
+	s.terminalSent.Store(false)
 	s.textSent.Store(false)
 	s.expectingContinue.Store(false)
 
@@ -531,7 +529,7 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	// In yolo/auto mode, skip permission prompts entirely so headless
 	// runs don't get stuck with auto-rejected external-directory ops.
 	if s.mode == "yolo" {
-		args = append(args, "--dangerously-skip-permissions")
+		args = append(args, "--auto")
 	}
 
 	for _, imagePath := range imagePaths {
@@ -549,6 +547,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 	waited := false
 	defer func() {
 		if !waited {
+			_ = stdout.Close()
 			_ = cmd.Wait()
 		}
 	}()
@@ -577,12 +576,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		}
 		s.alive.Store(false)
 		slog.Error("opencodeSession: scanner error", "error", err)
-		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-			return
-		}
+		s.sendTerminalEvent(core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)})
 		return
 	}
 
@@ -595,25 +589,18 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 	}
 
 	stderrMsg := stderrBuf.String()
-	if waitErr != nil {
+	if waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay) {
 		s.alive.Store(false)
 		slog.Error("opencodeSession: process error", "error", waitErr, "stderr", truncate(stderrMsg, 500))
 		if strings.Contains(stderrMsg, "Session not found") {
 			s.chatID.Store("")
 			slog.Warn("opencodeSession: cleared stale session ID")
 		}
-		if s.errorSent.Load() {
-			return
-		}
 		err := fmt.Errorf("opencode exited without a result: %w", waitErr)
 		if stderrMsg != "" {
 			err = fmt.Errorf("opencode exited without a result: %w: %s", waitErr, stderrMsg)
 		}
-		evt := core.Event{Type: core.EventError, Error: err}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-		}
+		s.sendTerminalEvent(core.Event{Type: core.EventError, Error: err})
 		return
 	}
 
@@ -625,11 +612,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		s.expectingContinue.Store(false)
 		return
 	}
-
-	if s.resultSent.Load() {
-		return
-	}
-	if s.errorSent.Load() {
+	if s.terminalSent.Load() {
 		return
 	}
 	if s.textSent.Load() {
@@ -642,10 +625,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		err = fmt.Errorf("opencode exited without a result: %s", stderrMsg)
 	}
 	slog.Error("opencodeSession: turn ended without a result", "error", err, "session_id", s.CurrentSessionID())
-	select {
-	case s.events <- core.Event{Type: core.EventError, Error: err}:
-	case <-s.ctx.Done():
-	}
+	s.sendTerminalEvent(core.Event{Type: core.EventError, Error: err})
 }
 
 // OpenCode NDJSON event structure:
@@ -812,13 +792,7 @@ func (s *opencodeSession) handleReasoning(raw map[string]any) {
 func (s *opencodeSession) handleError(raw map[string]any) {
 	errMsg := extractErrorMessage(raw)
 	slog.Error("opencodeSession: agent error", "error", errMsg)
-	s.errorSent.Store(true)
-	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
-	select {
-	case s.events <- evt:
-	case <-s.ctx.Done():
-		return
-	}
+	s.sendTerminalEvent(core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)})
 }
 
 // extractErrorMessage tries to pull a human-readable message from various
@@ -967,13 +941,15 @@ func intFromAny(v any) int {
 }
 
 func (s *opencodeSession) sendEventResult() {
-	if s.resultSent.Load() {
-		slog.Debug("opencodeSession: EventResult already sent, skipping", "session_id", s.CurrentSessionID())
+	sid := s.CurrentSessionID()
+	s.sendTerminalEvent(core.Event{Type: core.EventResult, SessionID: sid, Done: true})
+}
+
+func (s *opencodeSession) sendTerminalEvent(evt core.Event) {
+	if !s.terminalSent.CompareAndSwap(false, true) {
+		slog.Debug("opencodeSession: terminal event already sent, skipping", "session_id", s.CurrentSessionID(), "type", evt.Type)
 		return
 	}
-	s.resultSent.Store(true)
-	sid := s.CurrentSessionID()
-	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
 	select {
 	case s.events <- evt:
 	case <-s.ctx.Done():
