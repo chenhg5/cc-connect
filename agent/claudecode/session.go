@@ -1336,7 +1336,9 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// assistant messages after the compaction step. Treating these as
 	// Done=true would make the engine's processInteractiveEvents return
 	// early and drop the rest of the turn (issue #481).
-	isCompaction := isCompactionResult(raw)
+	status := sdkResultStatus(raw)
+	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
+	cancelledByInterrupt := false
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	} else {
@@ -1347,7 +1349,19 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		// Signalled before the cs.events send below, which can block on a slow
 		// consumer — a blocked consumer must not delay the interrupt ack.
 		cs.turnActive.Store(false)
-		cs.signalTurnTerminated()
+		interrupted := cs.signalTurnTerminated()
+		// Claude Code acknowledges our own interrupt (/stop → CancelTurn) with
+		// subtype=error_during_execution and is_error=true. That is the
+		// expected end of a cancelled turn, not a failure to report: keep it on
+		// the EventResult path so the engine finishes the turn silently as it
+		// does for any cancelled turn. Only the subtype the CLI uses for an
+		// interrupt is exempt, and only while CancelTurn is waiting for it; the
+		// same subtype without a pending interrupt is still a real failure.
+		if interrupted && status == core.ResultStatusError && resultSubtype(raw) == "error_during_execution" {
+			slog.Info("claudeSession: interrupted turn acknowledged; not reporting as an error",
+				"session_id", cs.CurrentSessionID())
+			cancelledByInterrupt = true
+		}
 	}
 
 	// Exact context size, in order of preference:
@@ -1428,20 +1442,33 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		Content:                  content,
 		SessionID:                cs.CurrentSessionID(),
 		Done:                     !isCompaction,
+		ResultStatus:             status,
 		InputTokens:              inputTokens,
 		OutputTokens:             outputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     cacheReadTokens,
 	}
+	switch {
+	case cancelledByInterrupt:
+		// The interrupt result carries no answer of its own. Drop any text so
+		// the engine delivers only what was already streamed, or nothing.
+		evt.Content = ""
+	case status == core.ResultStatusError:
+		evt.Type = core.EventError
+		evt.Error = sdkResultError(raw)
+		// Keep provider payloads out of user-visible terminal replies.
+		evt.Content = evt.Error.Error()
+	}
 	if !isCompaction {
 		// Claude Code sets the typed api_error kind "usage_limit_reached" on
 		// the turn's result when the account's usage limit refused the request
 		// (checked against CLI 2.1.308); api_error_status is the HTTP status.
-		// Result text and a bare HTTP 429 are deliberately not enough.
+		// Result text and a bare HTTP 429 are deliberately not enough. This
+		// more specific classification overrides the generic SDK failure.
 		isError, _ := raw["is_error"].(bool)
 		code, _ := raw["api_error"].(string)
-		status, hasStatus := raw["api_error_status"].(float64)
-		if isError && code == "usage_limit_reached" && (!hasStatus || status == 429 || status == 402) {
+		httpStatus, hasStatus := raw["api_error_status"].(float64)
+		if isError && code == "usage_limit_reached" && (!hasStatus || httpStatus == 429 || httpStatus == 402) {
 			evt.Type = core.EventError
 			evt.Content = ""
 			evt.Error = fmt.Errorf("quota exhausted")
@@ -1992,8 +2019,9 @@ func (cs *claudeSession) endCancelWait(ch chan struct{}) {
 }
 
 // signalTurnTerminated wakes every caller waiting on the turn. Safe to call
-// with no waiters registered.
-func (cs *claudeSession) signalTurnTerminated() {
+// with no waiters registered. It reports whether a CancelTurn caller was
+// waiting, i.e. whether the turn ended while our interrupt was pending.
+func (cs *claudeSession) signalTurnTerminated() bool {
 	cs.cancelMu.Lock()
 	waiters := cs.cancelWaiters
 	cs.cancelWaiters = nil
@@ -2001,6 +2029,7 @@ func (cs *claudeSession) signalTurnTerminated() {
 	for ch := range waiters {
 		close(ch)
 	}
+	return len(waiters) > 0
 }
 
 // defaultCancelConfirmTimeout bounds how long CancelTurn waits for the CLI to
