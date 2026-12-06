@@ -202,26 +202,26 @@ level = "info" # debug, info, warn, error
 # attention. The previous session is preserved and remains accessible via
 # /list and /switch.
 #
-# Default: 30 minutes when unset. Set to 0 to opt out and always continue the
-# previous session (the pre-default behavior).
+# Default: disabled. Unset or 0 means the next message always continues the
+# previous session; set a number of minutes to turn rotation on.
 # 用户长时间未发消息后，自动切换到一个新的活跃会话。
 # 这与 idle_timeout_mins 不同：它不是检测 agent 卡住，而是用户回来后自动开始新会话。
-# 默认值为 30 分钟（未设置时）。设为 0 可以禁用此行为，恢复始终继续上次会话。
+# 默认禁用：未设置或设为 0 时，下一条消息始终继续上次会话；设为分钟数即可开启。
 # [[projects]]
-# reset_on_idle_mins = 30   # default when unset / 未设置时的默认值；设为 0 表示禁用
+# reset_on_idle_mins = 30   # opt-in; unset or 0 = disabled / 需显式开启；未设置或 0 表示禁用
 
 # Close an idle live agent process after a clean turn while preserving the
 # cc-connect session and saved agent session ID. The next message in the same
 # chat/thread starts a new agent process and resumes the same conversation.
 # This is per chat session/thread, unlike workspace_idle_timeout_mins which
 # reaps an entire workspace. Set to 0 or leave unset to disable.
-# Unlike reset_on_idle_mins, this defaults to disabled because closing a live
-# agent process is an opt-in resource optimization.
+# Like reset_on_idle_mins, this defaults to disabled; closing a live agent
+# process is an opt-in resource optimization.
 # 在单次对话正常完成后，如果该聊天会话/主题长时间没有新消息，则关闭对应的 live agent
 # 进程，但保留 cc-connect 会话和已保存的 agent_session_id。下次同一会话有消息时会
 # 重新启动 agent 进程并续接原会话。这是按会话/主题生效，不同于按 workspace 回收的
 # workspace_idle_timeout_mins。设为 0 或不设置表示禁用。
-# 与 reset_on_idle_mins 不同，此项默认禁用，因为关闭 live agent 进程属于显式开启的资源优化。
+# 与 reset_on_idle_mins 一样，此项默认禁用；关闭 live agent 进程属于显式开启的资源优化。
 # [[projects]]
 # agent_session_idle_timeout_mins = 30
 

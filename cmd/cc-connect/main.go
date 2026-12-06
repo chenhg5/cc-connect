@@ -38,15 +38,16 @@ var (
 var globalAPIServer *core.APIServer
 
 // defaultResetOnIdleMins is applied when a project does not set
-// reset_on_idle_mins. After this many minutes of user inactivity, cc-connect
-// rotates to a fresh session for the next message instead of resuming the
+// reset_on_idle_mins. It is 0, so idle rotation is opt-in: unset (or 0) means
+// the next message always continues the previous session.
+//
+// Setting reset_on_idle_mins = N makes cc-connect rotate to a fresh session for
+// the next message after N minutes of user inactivity, instead of resuming the
 // previous transcript via --continue. This avoids "context drift" where stale
 // chat history (failed commands, debugging noise, abandoned tangents) is
 // repeatedly re-ingested and starts to dominate the model's attention. The
 // previous session is preserved and remains accessible via /list and /switch.
-//
-// Set reset_on_idle_mins = 0 in config.toml to opt out and restore the
-// previous behavior of always continuing the prior session.
+// (The default was briefly 30 in e04247e5 and reverted to 0 in f8d25a11.)
 const defaultResetOnIdleMins = 0
 
 // resolveResetOnIdle returns the configured reset-on-idle duration for a
