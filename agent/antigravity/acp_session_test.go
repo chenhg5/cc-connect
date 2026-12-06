@@ -897,6 +897,91 @@ func TestAgyACPUsageUpdateAndPlan(t *testing.T) {
 	}
 }
 
+func TestAgyACPTurnUsagePreservesUsageUpdateContext(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	sendUpdate := func(upd map[string]any) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params":  map[string]any{"sessionId": "unit-session", "update": upd},
+		})
+		s.dispatchACP(raw)
+	}
+	sendPromptReply := func(id int, usage map[string]any) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"result": map[string]any{
+				"stopReason": "end_turn",
+				"usage":      usage,
+			},
+		})
+		s.dispatchACP(raw)
+	}
+
+	// Turn 1: multi-step tool call emits streaming usage_update with actual context
+	// size (401,699), then prompt completion reports cumulative turn totals (1,400,000).
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+	sendUpdate(map[string]any{"sessionUpdate": "usage_update", "used": 180000, "size": 1048576})
+	sendUpdate(map[string]any{"sessionUpdate": "usage_update", "used": 401699, "size": 1048576})
+	sendPromptReply(1, map[string]any{
+		"inputTokens":      200000,
+		"cachedReadTokens": 1200000,
+		"outputTokens":     5000,
+		"thoughtTokens":    1000,
+	})
+	events := drainACPEvents(s.events)
+	if len(events) != 1 || events[0].Type != core.EventResult || events[0].InputTokens != 200000 || events[0].CacheReadInputTokens != 1200000 || events[0].OutputTokens != 5000 {
+		t.Fatalf("turn 1 result event = %+v", events)
+	}
+	got := s.GetContextUsage()
+	if got == nil || got.UsedTokens != 401699 || got.ContextWindow != 1048576 ||
+		got.InputTokens != 200000 || got.CachedInputTokens != 1200000 || got.OutputTokens != 5000 || got.ReasoningOutputTokens != 1000 {
+		t.Fatalf("turn 1 GetContextUsage = %+v, want UsedTokens=401699 (not cumulative 1400000)", got)
+	}
+
+	// Turn 2: after compaction lowers context to 95,000, prompt completion must keep 95,000.
+	s.stateMu.Lock()
+	s.prompts["2"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+	sendUpdate(map[string]any{"sessionUpdate": "usage_update", "used": 95000, "size": 1048576})
+	sendPromptReply(2, map[string]any{
+		"inputTokens":      150000,
+		"cachedReadTokens": 300000,
+		"outputTokens":     800,
+	})
+	_ = drainACPEvents(s.events)
+	got = s.GetContextUsage()
+	if got == nil || got.UsedTokens != 95000 {
+		t.Fatalf("turn 2 GetContextUsage = %+v, want UsedTokens=95000", got)
+	}
+
+	// Fallback: without any usage_update, UsedTokens falls back to u.Input + u.Cache.
+	sFallback := newUnitAgyACPSession()
+	defer sFallback.cancel()
+	sFallback.stateMu.Lock()
+	sFallback.prompts["1"] = &agyACPPrompt{}
+	sFallback.stateMu.Unlock()
+	raw, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 400, "cachedReadTokens": 600, "outputTokens": 50},
+		},
+	})
+	sFallback.dispatchACP(raw)
+	_ = drainACPEvents(sFallback.events)
+	fb := sFallback.GetContextUsage()
+	if fb == nil || fb.UsedTokens != 1000 || fb.TotalTokens != 1050 {
+		t.Fatalf("fallback GetContextUsage = %+v, want UsedTokens=1000 TotalTokens=1050", fb)
+	}
+}
+
 type acpCategoryCardPlatform struct {
 	sent     chan string
 	payloads chan core.ProgressCardPayload
