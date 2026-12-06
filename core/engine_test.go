@@ -805,6 +805,18 @@ func (a *stubUsageAgent) GetUsage(_ context.Context) (*UsageReport, error) {
 	return a.report, a.err
 }
 
+type manualUsageAgent struct {
+	stubUsageAgent
+	queries int
+}
+
+func (a *manualUsageAgent) SkipReplyFooterUsage() bool { return true }
+
+func (a *manualUsageAgent) GetUsage(ctx context.Context) (*UsageReport, error) {
+	a.queries++
+	return a.stubUsageAgent.GetUsage(ctx)
+}
+
 type stubReplyFooterAgent struct {
 	stubModelModeAgent
 	workDir string
@@ -6578,6 +6590,28 @@ func TestCmdDiff_RejectsDashTarget(t *testing.T) {
 	}
 	if !strings.Contains(p.sent[0], "must not start with '-'") {
 		t.Fatalf("sent = %q, want rejection of dash target", p.sent[0])
+	}
+}
+
+func TestCmdUsage_FooterOptOutStillAllowsExplicitQuery(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &manualUsageAgent{stubUsageAgent: stubUsageAgent{report: &UsageReport{
+		Buckets: []UsageBucket{{Windows: []UsageWindow{{UsedPercent: 23, WindowSeconds: 18000}}}},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+
+	e.buildReplyFooter(agent, nil, "", "")
+	if agent.queries != 0 {
+		t.Fatalf("reply footer ran %d quota queries, want 0", agent.queries)
+	}
+	e.ReceiveMessage(p, &Message{SessionKey: "plain:user1", Platform: p.Name(),
+		UserID: "user1", ReplyCtx: "ctx", Content: "/usage"})
+	sent := p.getSent()
+	if agent.queries != 1 || len(sent) != 1 || !strings.Contains(sent[0], "Remaining: 77%") {
+		t.Fatalf("/usage ran %d quota queries and sent %v", agent.queries, sent)
 	}
 }
 

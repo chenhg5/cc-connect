@@ -2335,6 +2335,46 @@ func TestCUJ_I4_StreamingToggleLinkedToIntegration(t *testing.T) {
 	t.Log("CUJ-I4: covered by release-gate TestCC_STREAM_01_off + TestCC_STREAM_02_on + core/streaming_test.go (14 unit tests)")
 }
 
+func TestCUJ_I6_UsageCardKeepsAllGroupsAfterLanguageSwitch(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	agent := &stubUsageAgent{report: &UsageReport{
+		ShowAllBuckets: true,
+		Buckets: []UsageBucket{
+			{Name: "Group A", Windows: []UsageWindow{
+				{UsedPercent: 23, WindowSeconds: 18000, ResetAfterSeconds: 3600},
+				{UsedPercent: 42, WindowSeconds: 604800, ResetAfterSeconds: 86400},
+			}},
+			{Name: "Group B", Windows: []UsageWindow{
+				{UsedPercent: 100, WindowSeconds: 18000, ResetAfterSeconds: 7200},
+				{Name: "Monthly limit", UsedPercent: 10},
+			}},
+		},
+	}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(command string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "feishu:user1", Platform: p.Name(),
+			UserID: "user1", ReplyCtx: "ctx", Content: command})
+	}
+	checkCard := func(wantCount int, labels ...string) {
+		t.Helper()
+		if len(p.repliedCards) != wantCount {
+			t.Fatalf("replied with %d cards, want %d", len(p.repliedCards), wantCount)
+		}
+		got := p.repliedCards[wantCount-1].RenderText()
+		for _, want := range append(labels, "Group A", "Group B", "Monthly limit") {
+			if !strings.Contains(got, want) {
+				t.Fatalf("usage card = %q, missing %q", got, want)
+			}
+		}
+	}
+	send("/usage")
+	checkCard(1, "Remaining: 77%", "Remaining: 58%", "Remaining: 0%", "Resets: 2h", "Remaining: 90%")
+	send("/lang zh")
+	send("/usage")
+	checkCard(2, "剩余：77%", "剩余：58%", "剩余：0%", "重置：2小时", "剩余：90%")
+}
+
 type referenceRenderCUJAgent struct{ *cujAgent }
 
 func (a *referenceRenderCUJAgent) Name() string { return "codex" }
