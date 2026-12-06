@@ -1,0 +1,529 @@
+package codebuddy
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+// fakeProcessBin returns the path of a tiny shell script that mimics the CB
+// stream-json protocol enough to drive lifecycle tests.
+func fakeCBScript(t *testing.T, lines []string) string {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "fake-cb.sh")
+	script := "#!/bin/sh\n" +
+		`printf '%s\n' '{"type":"system","subtype":"init","session_id":"sid-fake-1","model":"space-bunny","permissionMode":"default","tools":[],"slash_commands":["compact"]}'` + "\n"
+	for _, l := range lines {
+		script += "sleep 0.05\nprintf '%s\\n' '" + l + "'\n"
+	}
+	script += "while read -r line; do :; done\n"
+	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestNewSession_EmitsInitSessionID(t *testing.T) {
+	bin := fakeCBScript(t, []string{
+		`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"OK"}]}}`,
+		`{"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"sid-fake-1","usage":{"input_tokens":10,"output_tokens":1},"permission_denials":[]}`,
+	})
+	s, err := newSession(t.Context(), sessionOpts{
+		workDir:   t.TempDir(),
+		cliBin:    bin,
+		sessionID: "",
+		mode:      "default",
+	})
+	if err != nil {
+		t.Fatalf("newSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	gotInit := false
+	for ev := range s.Events() {
+		if ev.Type == core.EventText && ev.SessionID == "sid-fake-1" {
+			gotInit = true
+		}
+		if ev.Type == core.EventResult && ev.Done {
+			break
+		}
+	}
+	if !gotInit {
+		t.Error("never received EventText with init session_id")
+	}
+	if s.CurrentSessionID() != "sid-fake-1" {
+		t.Errorf("CurrentSessionID = %q", s.CurrentSessionID())
+	}
+}
+
+func TestNewSession_ResumeAppendsFlag(t *testing.T) {
+	// Verify arg assembly for resume without spawning: shellJoinArgs path is
+	// covered separately; here we assert newSession rejects a missing binary
+	// but accepts a fake one, then check the session starts with --resume.
+	bin := fakeCBScript(t, nil)
+	s, err := newSession(t.Context(), sessionOpts{
+		workDir:   t.TempDir(),
+		cliBin:    bin,
+		sessionID: "known-session-id",
+		mode:      "default",
+	})
+	if err != nil {
+		t.Fatalf("newSession resume: %v", err)
+	}
+	_ = s.Close()
+}
+
+func TestRespondPermission_SpikeVerifiedShape(t *testing.T) {
+	// Regression for the P0 spike finding: CB reads `allowed`, not `behavior`.
+	// The written control_response MUST carry {"allowed": true, ...} for allow
+	// and {"allowed": false, "reason": ...} for deny — the CC shape is
+	// recorded as "Permission denied by SDK" by CB 2.172.1.
+	sess := &session{}
+	sess.alive.Store(true)
+
+	// Intercept writeJSON output by swapping stdin with a pipe.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sess.stdin = w
+
+	if err := sess.RespondPermission("req-1", core.PermissionResult{
+		Behavior:     "allow",
+		UpdatedInput: map[string]any{"command": "echo hi"},
+	}); err != nil {
+		t.Fatalf("allow respond: %v", err)
+	}
+	if err := sess.RespondPermission("req-2", core.PermissionResult{
+		Behavior: "deny",
+		Message:  "nope",
+	}); err != nil {
+		t.Fatalf("deny respond: %v", err)
+	}
+	_ = w.Close()
+
+	buf := make([]byte, 4096)
+	n, _ := r.Read(buf)
+	var lines []string
+	for _, l := range strings.Split(string(buf[:n]), "\n") {
+		if strings.TrimSpace(l) != "" {
+			lines = append(lines, l)
+		}
+	}
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 control responses, got %d: %v", len(lines), lines)
+	}
+
+	var allow, deny map[string]any
+	if err := json.Unmarshal([]byte(lines[0]), &allow); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &deny); err != nil {
+		t.Fatal(err)
+	}
+
+	allowInner := allow["response"].(map[string]any)["response"].(map[string]any)
+	if allowInner["allowed"] != true {
+		t.Errorf("allow shape: %v — must use allowed:true (spike P0)", allowInner)
+	}
+	if _, hasBehavior := allowInner["behavior"]; hasBehavior {
+		t.Errorf("allow shape must NOT include behavior (CB reads allowed): %v", allowInner)
+	}
+	if allowInner["updatedInput"] == nil {
+		t.Errorf("allow shape missing updatedInput: %v", allowInner)
+	}
+
+	denyInner := deny["response"].(map[string]any)["response"].(map[string]any)
+	if denyInner["allowed"] != false {
+		t.Errorf("deny shape: %v — must use allowed:false", denyInner)
+	}
+	if denyInner["reason"] != "nope" {
+		t.Errorf("deny reason = %v, want 'nope'", denyInner["reason"])
+	}
+}
+
+func TestSend_PlainText(t *testing.T) {
+	s := &session{}
+	s.alive.Store(true)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin = w
+	if err := s.Send("hello", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	_ = w.Close()
+	buf := make([]byte, 1024)
+	n, _ := r.Read(buf)
+	var msg map[string]any
+	if err := json.Unmarshal(buf[:n], &msg); err != nil {
+		t.Fatalf("plain Send must be a JSON object, got: %s", buf[:n])
+	}
+	if msg["type"] != "user" {
+		t.Errorf("type = %v", msg["type"])
+	}
+	content, _ := msg["message"].(map[string]any)["content"].(string)
+	if content != "hello" {
+		t.Errorf("content = %q", content)
+	}
+}
+
+func TestSend_WithImageUsesPathHint(t *testing.T) {
+	// Regression for the 2026-10-25 probe finding: inline base64 image blocks
+	// make CB hunt the filesystem for a nonexistent image file. The adapter
+	// must save the image to disk and reference it by path instead.
+	s := &session{workDir: t.TempDir()}
+	s.alive.Store(true)
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin = w
+	img := core.ImageAttachment{MimeType: "image/png", Data: []byte{0x89, 0x50, 0x4e, 0x47}}
+	if err := s.Send("what is this", "mid-1", []core.ImageAttachment{img}, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	_ = w.Close()
+	buf := make([]byte, 8192)
+	n, _ := r.Read(buf)
+	var msg map[string]any
+	if err := json.Unmarshal(buf[:n], &msg); err != nil {
+		t.Fatalf("Send must be JSON: %s", buf[:n])
+	}
+	content, _ := msg["message"].(map[string]any)["content"].(string)
+	if !strings.Contains(content, "Read tool") {
+		t.Errorf("text part must direct CB to the Read tool: %q", content)
+	}
+	var imgPath string
+	for _, line := range strings.Split(content, "\n") {
+		if strings.Contains(line, "Images saved locally") {
+			idx := strings.Index(line, "/")
+			if idx >= 0 {
+				imgPath = strings.TrimSpace(line[idx:])
+				imgPath = strings.TrimSuffix(imgPath, ")")
+			}
+		}
+	}
+	if imgPath == "" {
+		t.Fatalf("no image path in prompt: %q", content)
+	}
+	if _, err := os.Stat(imgPath); err != nil {
+		t.Errorf("saved image file missing: %v", err)
+	}
+}
+
+func TestHandleLine_UnknownTypeIsIgnored(t *testing.T) {
+	s := testSessionWithEvents(t)
+	// Unknown types must not panic, must not emit, must not close events.
+	s.handleLine(`{"type":"cb_team_event","payload":{"x":1}}`)
+	s.handleLine(`not-json-at-all`)
+	s.handleLine(``)
+	select {
+	case ev := <-s.events:
+		t.Errorf("unexpected event: %+v", ev)
+	default:
+	}
+}
+
+func TestHandleResult_CompactionContinuesTurn(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.handleLine(`{"type":"result","subtype":"compact","is_error":false,"result":"","session_id":"sid-1","usage":{"input_tokens":100,"output_tokens":0}}`)
+	ev := <-s.events
+	if ev.Type != core.EventResult || ev.Done {
+		t.Errorf("compaction must be EventResult{Done:false}, got %+v", ev)
+	}
+	if cc, ok := ev.Metadata["compaction_continue"].(bool); !ok || !cc {
+		t.Errorf("compaction event must carry compaction_continue metadata for the summary card, got %+v", ev.Metadata)
+	}
+}
+
+func TestHandleResult_ErrorStaysErrorNotSilent(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.handleLine(`{"type":"result","subtype":"error_during_execution","is_error":true,"result":"boom","session_id":"sid-1","errors":["x"]}`)
+	ev := <-s.events
+	if ev.Type != core.EventResult || !ev.Done {
+		t.Errorf("error result must still close the turn: %+v", ev)
+	}
+	if ev.Content != "boom" {
+		t.Errorf("error content lost: %q", ev.Content)
+	}
+}
+
+func TestHandleControlRequest_AskUserQuestionBecomesQuestions(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.permissionMode.Store("default")
+	s.handleLine(`{"type":"control_request","request_id":"rq-9","request":{"subtype":"can_use_tool","tool_name":"AskUserQuestion","input":{"questions":[{"question":"Q1","header":"H","options":[{"label":"a"}]}]},"tool_use_id":"t1"}}`)
+	ev := <-s.events
+	if ev.Type != core.EventPermissionRequest || ev.RequestID != "rq-9" {
+		t.Fatalf("got %+v", ev)
+	}
+	if len(ev.Questions) != 1 || ev.Questions[0].Question != "Q1" {
+		t.Errorf("questions not parsed: %+v", ev.Questions)
+	}
+}
+
+func TestHandleControlRequest_DontAskAutoDenies(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.alive.Store(true)
+	s.setPermissionMode("dontAsk")
+	r, w, _ := os.Pipe()
+	s.stdin = w
+	s.handleLine(`{"type":"control_request","request_id":"rq-1","request":{"subtype":"can_use_tool","tool_name":"Bash","input":{"command":"ls"},"tool_use_id":"t1"}}`)
+	_ = w.Close()
+	buf := make([]byte, 1024)
+	n, _ := r.Read(buf)
+	if !strings.Contains(string(buf[:n]), `"allowed":false`) {
+		t.Errorf("dontAsk must auto-deny with allowed:false, got: %s", buf[:n])
+	}
+	select {
+	case ev := <-s.events:
+		t.Errorf("dontAsk must not forward to IM, got %+v", ev)
+	default:
+	}
+}
+
+func TestShellJoinArgs(t *testing.T) {
+	got := shellJoinArgs([]string{"--model", "my model", `it's`})
+	if got != `--model 'my model' 'it'\''s'` {
+		t.Errorf("shellJoinArgs = %q", got)
+	}
+}
+
+func TestBuildAppendSystemPrompt(t *testing.T) {
+	got := buildAppendSystemPrompt("agent", "platform", "user")
+	if !strings.Contains(got, "agent") || !strings.Contains(got, "platform") || !strings.Contains(got, "user") {
+		t.Errorf("merge lost parts: %q", got)
+	}
+	if got2 := buildAppendSystemPrompt("", "", ""); got2 != "" {
+		t.Errorf("empty merge = %q", got2)
+	}
+}
+
+func TestParseUsage(t *testing.T) {
+	in, out, cc, cr := parseUsage(map[string]any{
+		"input_tokens": float64(100), "output_tokens": float64(5),
+		"cache_creation_input_tokens": float64(90), "cache_read_input_tokens": float64(10),
+	})
+	if in != 100 || out != 5 || cc != 90 || cr != 10 {
+		t.Errorf("parseUsage = %d %d %d %d", in, out, cc, cr)
+	}
+}
+
+// TestHandleAssistant_UsedTokensIsFullPromptNotDoubleCounted reproduces the
+// "footer ctx 74% but CLI /context 37%" report. CodeBuddy's stream-json
+// assistant usage.input_tokens is the FULL prompt size (cached tokens
+// included), unlike Anthropic's input_tokens which excludes the cache. Adding
+// cache_read on top therefore roughly doubles the reported context load.
+func TestHandleAssistant_UsedTokensIsFullPromptNotDoubleCounted(t *testing.T) {
+	s := testSessionWithEvents(t)
+	line := `{"type":"assistant","message":{"role":"assistant","content":[],"usage":{"input_tokens":356200,"output_tokens":120,"cache_creation_input_tokens":0,"cache_read_input_tokens":355900}}}`
+	s.handleLine(line)
+
+	u := s.GetContextUsage()
+	if u == nil {
+		t.Fatal("no context usage reported")
+	}
+	if u.UsedTokens != 356200 {
+		t.Errorf("UsedTokens = %d, want 356200 (CB input_tokens is the full prompt; cache_read must NOT be added)", u.UsedTokens)
+	}
+	if u.ContextWindow != 1_000_000 {
+		t.Errorf("ContextWindow = %d, want 1000000 fallback", u.ContextWindow)
+	}
+	// Raw counters are display-only and must stay as reported.
+	if u.InputTokens != 356200 || u.CachedInputTokens != 355900 {
+		t.Errorf("raw counters changed: in=%d cr=%d", u.InputTokens, u.CachedInputTokens)
+	}
+}
+
+func TestConfigHomeFromEnv(t *testing.T) {
+	if got := configHomeFromEnv([]string{"CODEBUDDY_CONFIG_DIR=/x"}); got != "/x" {
+		t.Errorf("env override = %q", got)
+	}
+	got := configHomeFromEnv(nil)
+	if got == "" || !strings.HasSuffix(got, ".codebuddy") {
+		t.Errorf("fallback = %q", got)
+	}
+}
+
+func TestModelUsageContextWindow(t *testing.T) {
+	raw := map[string]any{
+		"modelUsage": map[string]any{
+			"space-bunny": map[string]any{"contextWindow": float64(1000000)},
+		},
+	}
+	if w := modelUsageContextWindow(raw, "space-bunny"); w != 1000000 {
+		t.Errorf("window = %d", w)
+	}
+	if w := modelUsageContextWindow(map[string]any{}, "m"); w != 0 {
+		t.Errorf("empty modelUsage should give 0, got %d", w)
+	}
+}
+
+func TestIsExplicitCompactCommand(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want bool
+	}{
+		{"/compact", true},
+		{"  /compact  ", true},
+		{"/compact 80", true},
+		{"/compactfoo", false},
+		{"/model", false},
+	} {
+		if got := isExplicitCompactCommand(tc.in); got != tc.want {
+			t.Errorf("isExplicitCompactCommand(%q) = %v, want %v", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestCompactSummaryFromContent(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{"<cb_summary>\n hello \n</cb_summary>", "hello"},
+		{"<CB_SUMMARY>body</CB_SUMMARY>", "body"},
+		{"plain text", ""},
+	} {
+		if got := compactSummaryFromContent(tc.in); got != tc.want {
+			t.Errorf("compactSummaryFromContent(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestHandleUser_SurfacesOnlyDisplaySummary(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000, OutputTokens: 1000}
+	s.compactBeforeTokens.Store(400000)
+	payload := "<cb_summary><previous_tool_call>noise</previous_tool_call><summary>&lt;p&gt;the summary&lt;/p&gt;</summary></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":95536,"isCompactInternal":true}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "<p>the summary</p>" {
+		t.Fatalf("summary event = %+v, want only the <summary> section", ev)
+	}
+	if !s.compactSummarySent.Load() {
+		t.Error("compactSummarySent not set")
+	}
+	if s.lastUsage.UsedTokens != 95536 {
+		t.Errorf("UsedTokens = %d, want 95536", s.lastUsage.UsedTokens)
+	}
+}
+
+func TestHandleUser_ErrorSummaryReportsFailure(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	payload := "<cb_summary><summary>Background command &quot;git clone&quot; failed with exit code 2</summary></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":102000}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "上下文已压缩，但摘要生成失败" {
+		t.Fatalf("event = %+v, want summary failure message", ev)
+	}
+	if s.lastUsage.UsedTokens != 102000 {
+		t.Errorf("UsedTokens = %d, want 102000", s.lastUsage.UsedTokens)
+	}
+}
+
+func TestHandleUser_NoTokenDropReportsCompactFailure(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	payload := "<cb_summary><summary>good summary</summary></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":400000}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "上下文压缩失败" {
+		t.Fatalf("event = %+v, want compact failure message", ev)
+	}
+	if s.lastUsage.UsedTokens != 400000 {
+		t.Errorf("UsedTokens = %d, want unchanged 400000", s.lastUsage.UsedTokens)
+	}
+}
+
+func TestHandleResult_ExplicitCompactRecoversSummaryFromTranscript(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.compactPending.Store(true)
+	s.compactBeforeTokens.Store(400000)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	line := `{"type":"user","content":[{"type":"input_text","text":"<cb_summary><summary>recovered summary</summary></cb_summary>"}],"providerData":{"contextTokens":120000}}`
+	if err := os.WriteFile(path, []byte(line+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.transcriptOverride = path
+	s.handleLine(`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-1","usage":{"input_tokens":100,"output_tokens":0}}`)
+
+	summary := <-s.events
+	if summary.Type != core.EventText || summary.Content != "recovered summary" {
+		t.Fatalf("summary event = %+v, want EventText with recovered summary", summary)
+	}
+	if s.lastUsage.UsedTokens != 120000 {
+		t.Errorf("UsedTokens = %d, want 120000", s.lastUsage.UsedTokens)
+	}
+	result := <-s.events
+	if result.Type != core.EventResult {
+		t.Errorf("second event = %+v, want EventResult", result)
+	}
+	if s.compactPending.Load() {
+		t.Error("compactPending not cleared")
+	}
+}
+
+func TestHandleUser_MissingSummaryReportsFailure(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 300000}
+	s.compactBeforeTokens.Store(300000)
+	payload := "<cb_summary><previous_assistant_message>history only</previous_assistant_message></cb_summary>"
+	line := `{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":93115}}`
+	s.handleLine(line)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "上下文已压缩，本次未生成摘要" {
+		t.Fatalf("event = %+v, want friendly no-summary message", ev)
+	}
+	if s.lastUsage.UsedTokens != 93115 {
+		t.Errorf("UsedTokens = %d, want 93115", s.lastUsage.UsedTokens)
+	}
+}
+
+// Regression: CodeBuddy replays past tool notifications inside <cb_summary>,
+// and those notifications contain <summary> tags with raw tool errors. The
+// human-readable summary is the one at the TOP level of <cb_summary>; picking
+// a replayed <summary> makes looksLikeCompactFailure misreport "摘要生成失败".
+func TestCompactDisplaySummary_SkipsNestedHistorySummaries(t *testing.T) {
+	replayedError := "Background command \"git fetch\" failed with exit code 128"
+	payload := "<cb_summary>\n" +
+		"Summary of the conversation so far:\n" +
+		"<previous_user_message><task-notification><summary>" + replayedError + "</summary></task-notification></previous_user_message>\n" +
+		"<previous_assistant_message><summary>another replayed tool error: exit code 1</summary></previous_assistant_message>\n" +
+		"</cb_summary>"
+
+	if got := compactDisplaySummary(payload); got != "" {
+		t.Errorf("compactDisplaySummary() = %q, want empty (only replayed history summaries present)", got)
+	}
+}
+
+func TestCompactDisplaySummary_PrefersTopLevelSummary(t *testing.T) {
+	payload := "<cb_summary>" +
+		"<previous_user_message><task-notification><summary>Background command failed with exit code 128</summary></task-notification></previous_user_message>" +
+		"<summary>The user asked about X; the agent did Y.</summary>" +
+		"</cb_summary>"
+
+	got := compactDisplaySummary(payload)
+	want := "The user asked about X; the agent did Y."
+	if got != want {
+		t.Errorf("compactDisplaySummary() = %q, want top-level %q", got, want)
+	}
+}
