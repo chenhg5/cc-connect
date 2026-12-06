@@ -494,6 +494,26 @@ type MemoryFileProvider interface {
 	GlobalMemoryFile() string  // user-level instruction file (e.g., ~/.claude/CLAUDE.md)
 }
 
+// Steerer is an optional AgentSession interface for agents that can accept
+// user messages injected into the currently running turn (steering), the way
+// the pi TUI delivers mid-task input, instead of queueing them for a
+// follow-up turn.
+type Steerer interface {
+	AgentSession
+	// SupportsSteer reports whether this session can currently accept
+	// mid-turn steering messages (e.g. pi in RPC mode; pi's one-shot json
+	// mode cannot).
+	SupportsSteer() bool
+}
+
+// EphemeralSender is an optional Platform interface for platforms that can
+// recall a message they just sent. Used for short-lived status notices (e.g.
+// the "message steered into the running turn" hint) so they do not clutter
+// the chat. Platforms that do not implement it fall back to a normal send.
+type EphemeralSender interface {
+	SendEphemeral(ctx context.Context, replyCtx any, content string, ttl time.Duration) error
+}
+
 // ModelSwitcher is an optional interface for agents that support runtime model switching.
 // Model changes take effect on the next session (existing sessions keep their model).
 type ModelSwitcher interface {
