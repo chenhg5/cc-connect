@@ -386,6 +386,7 @@ func TestEventToEnv(t *testing.T) {
 		Project:    "myproj",
 		SessionKey: "tg:1:1",
 		Platform:   "telegram",
+		MessageID:  "42",
 		UserID:     "U123",
 		UserName:   "alice",
 		Content:    "hello world",
@@ -405,6 +406,7 @@ func TestEventToEnv(t *testing.T) {
 		"CC_HOOK_PROJECT":     "myproj",
 		"CC_HOOK_SESSION_KEY": "tg:1:1",
 		"CC_HOOK_PLATFORM":    "telegram",
+		"CC_HOOK_MESSAGE_ID":  "42",
 		"CC_HOOK_USER_ID":     "U123",
 		"CC_HOOK_USER_NAME":   "alice",
 		"CC_HOOK_CONTENT":     "hello world",
@@ -429,6 +431,7 @@ func TestEventToEnv_EmptyFieldsOmitted(t *testing.T) {
 	for _, kv := range env {
 		if strings.HasPrefix(kv, "CC_HOOK_SESSION_KEY=") ||
 			strings.HasPrefix(kv, "CC_HOOK_PLATFORM=") ||
+			strings.HasPrefix(kv, "CC_HOOK_MESSAGE_ID=") ||
 			strings.HasPrefix(kv, "CC_HOOK_USER_ID=") ||
 			strings.HasPrefix(kv, "CC_HOOK_CONTENT=") {
 			t.Errorf("expected empty field to be omitted: %s", kv)
@@ -530,5 +533,59 @@ func TestEmit_TimestampAutoFilled(t *testing.T) {
 
 	if receivedTime.Before(before) {
 		t.Errorf("expected auto-filled timestamp >= %v, got %v", before, receivedTime)
+	}
+}
+
+// A message.received hook gets the platform's id of the message it fires
+// for, so it can look the message up on the platform (who sent it, in which
+// thread) instead of trusting the event's other fields. Command hooks read
+// CC_HOOK_MESSAGE_ID, HTTP hooks the message_id field.
+func TestHandleMessage_HookGetsMessageID(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix shell commands (printenv) not available on Windows")
+	}
+	outFile := filepath.Join(t.TempDir(), "message_id")
+	var mu sync.Mutex
+	var posted HookEvent
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		_ = json.NewDecoder(r.Body).Decode(&posted)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+	p := &stubPlatformEngine{n: "feishu"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetHooks(NewHookManager("test", []HookConfig{
+		{
+			Event:   "message.received",
+			Type:    "command",
+			Command: "printenv CC_HOOK_MESSAGE_ID > " + outFile,
+			Async:   boolPtr(false),
+		},
+		{Event: "message.received", Type: "http", URL: srv.URL, Async: boolPtr(false)},
+	}, "sh", "-c", ""))
+
+	e.handleMessage(p, &Message{
+		SessionKey: "feishu:oc_chat:root:om_root",
+		Platform:   "feishu",
+		MessageID:  "om_reply",
+		UserID:     "ou_asker",
+		UserName:   "asker",
+		Content:    "hello",
+		ReplyCtx:   "ctx",
+	})
+
+	data, err := os.ReadFile(outFile)
+	if err != nil {
+		t.Fatalf("hook did not run: %v", err)
+	}
+	if got := strings.TrimSpace(string(data)); got != "om_reply" {
+		t.Fatalf("CC_HOOK_MESSAGE_ID = %q, want om_reply", got)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if posted.MessageID != "om_reply" {
+		t.Fatalf("http hook message_id = %q, want om_reply", posted.MessageID)
 	}
 }
