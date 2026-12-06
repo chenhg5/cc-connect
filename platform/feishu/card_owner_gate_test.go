@@ -129,19 +129,21 @@ func TestOnCardAction_NonRequesterPermClickRejected(t *testing.T) {
 func TestOnCardAction_RequesterPermClickDispatches(t *testing.T) {
 	ip, msgCh := newAllowFromTestPlatform(t, "*")
 
-	resp, err := ip.onCardAction(cardActionEventWithKey("ou_owner", "perm:allow", "feishu:oc_test_chat:ou_owner"))
+	ev := cardActionEventWithKey("ou_owner", "perm:allow", "feishu:oc_test_chat:ou_owner")
+	ev.Event.Action.Value["perm_request_id"] = "req-owner-1"
+	resp, err := ip.onCardAction(ev)
 	if err != nil {
 		t.Fatalf("onCardAction() error = %v", err)
 	}
 	msg := waitAnyMessage(t, msgCh, 3*time.Second, "requester perm click")
-	if msg.Content != "allow" {
-		t.Errorf("dispatched content = %q, want %q", msg.Content, "allow")
+	if msg.Content != "perm:req-owner-1:allow" {
+		t.Errorf("dispatched content = %q, want %q", msg.Content, "perm:req-owner-1:allow")
 	}
 	if !msg.IsPermissionResponse {
 		t.Error("IsPermissionResponse = false, want true")
 	}
-	if resp == nil || resp.Card == nil {
-		t.Fatal("response card = nil, want replacement card")
+	if resp != nil {
+		t.Errorf("response = %#v, want nil (permission decision is confirmed by engine after validation)", resp)
 	}
 }
 
