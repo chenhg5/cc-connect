@@ -1253,15 +1253,10 @@ func (cs *claudeSession) handleUser(raw map[string]any) {
 				slog.Debug("claudeSession: tool error", "content_bytes", len(result))
 			}
 			success := !isError
-			code := 0
-			if isError {
-				code = 1
-			}
 			evt := core.Event{
-				Type:         core.EventToolResult,
-				ToolResult:   truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
-				ToolExitCode: &code,
-				ToolSuccess:  &success,
+				Type:        core.EventToolResult,
+				ToolResult:  truncateToolResult(strings.TrimSpace(result), cs.toolResultMaxLen),
+				ToolSuccess: &success,
 			}
 			select {
 			case cs.events <- evt:
