@@ -1,6 +1,7 @@
 package antigravity
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -59,5 +60,46 @@ func TestAgyOutputParser_PlainTextFallback(t *testing.T) {
 	recognized, events := parser.parseLine([]byte("plain response"))
 	if recognized || len(events) != 0 {
 		t.Fatalf("plain line = recognized %v, events %+v", recognized, events)
+	}
+}
+
+func TestAgyOutputParser_ClassifiesQuotaExhaustionWithoutConfusingRateLimit(t *testing.T) {
+	const secret = "synthetic-provider-detail"
+	quotaParser := newAgyOutputParser()
+	_, quotaEvents := quotaParser.parseLine([]byte(`{"event":"result","result":{"status":"ERROR","response":"","error":"RESOURCE_EXHAUSTED: Gemini 4 Neon quota exceeded (` + secret + `)"}}`))
+	if len(quotaEvents) != 1 || quotaEvents[0].Type != core.EventError {
+		t.Fatalf("expected one error event, got %+v", quotaEvents)
+	}
+	if quotaEvents[0].Metadata["quota_exhausted"] != true || quotaEvents[0].Error.Error() != "quota exhausted" || strings.Contains(quotaEvents[0].Error.Error(), secret) {
+		t.Fatalf("expected sanitized quota_exhausted metadata without leaking provider text, got %+v", quotaEvents[0])
+	}
+
+	insufficientParser := newAgyOutputParser()
+	_, insufficientEvents := insufficientParser.parseLine([]byte(`{"event":"result","result":{"status":"ERROR","response":"","error":"429 Too Many Requests: insufficient quota"}}`))
+	if len(insufficientEvents) != 1 || insufficientEvents[0].Type != core.EventError || insufficientEvents[0].Metadata["quota_exhausted"] != true || insufficientEvents[0].Error.Error() != "quota exhausted" {
+		t.Fatalf("expected quota_exhausted metadata for 429 insufficient quota, got %+v", insufficientEvents)
+	}
+
+	rateParser := newAgyOutputParser()
+	_, rateEvents := rateParser.parseLine([]byte(`{"event":"result","result":{"status":"ERROR","response":"","error":"rate_limit_exceeded: too many requests per minute"}}`))
+	if len(rateEvents) != 1 || rateEvents[0].Type != core.EventError || rateEvents[0].Metadata["quota_exhausted"] == true {
+		t.Fatalf("expected ordinary rate-limit error without quota_exhausted metadata, got %+v", rateEvents)
+	}
+}
+
+func TestAgyExtractStderrErrorLineAvoidsInformationalFalsePositive(t *testing.T) {
+	infoThenErr := "Info: weekly quota resets on Monday 08:00 UTC\nError: connection reset by peer"
+	if isAgyQuotaExhaustion(extractAgyStderrErrorLine(infoThenErr)) {
+		t.Fatalf("informational stderr + non-quota failure triggered quota exhaustion")
+	}
+
+	infoThenQuota := "Info: retrying\nRESOURCE_EXHAUSTED: quota exceeded"
+	if !isAgyQuotaExhaustion(extractAgyStderrErrorLine(infoThenQuota)) {
+		t.Fatalf("trailing quota error was not recognized")
+	}
+
+	jsonLine := "warning line\n{\"error\":\"429 Too Many Requests: insufficient quota\"}\n"
+	if !isAgyQuotaExhaustion(extractAgyStderrErrorLine(jsonLine)) {
+		t.Fatalf("trailing JSON quota error was not recognized")
 	}
 }
