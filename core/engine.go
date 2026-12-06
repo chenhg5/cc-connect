@@ -1601,7 +1601,8 @@ func (e *Engine) ActiveSessionKeys() []string {
 }
 
 // ResetActiveSessionsForModelSwitch tears down every active interactive agent
-// session after the project's model selection changed.
+// session that will actually run the new model, after the project's model
+// selection changed.
 //
 // StartSession is the only place that passes --model to the agent CLI, and a
 // live process keeps the model it was spawned with. A model switch therefore
@@ -1611,17 +1612,27 @@ func (e *Engine) ActiveSessionKeys() []string {
 // reset all of them. The next message then respawns with the new model while
 // the conversation context survives via the agent's session resume.
 //
+// In multi-workspace mode each chat is served by its workspace's own agent
+// instance, so the new model is first pushed into the cached workspace
+// agents (applyModelToWorkspaceAgents) — resetting only the global agent
+// would interrupt those chats' turns without changing anything. Workspaces
+// with an explicit per-workspace model override are left alone entirely:
+// their agent keeps the pinned model, so their sessions are not reset.
+//
 // A turn that is running when the switch arrives is cut short: its partial
-// output stops mid-stream. Each affected chat is told why before the teardown
-// freezes the output (the same information /stop gives via
-// MsgExecutionStopped) — silence would read as a crash.
+// output stops mid-stream. Each affected chat is told why (the same
+// information /stop gives via MsgExecutionStopped) — silence would read as a
+// crash. Idle chats are not told their task was interrupted (nothing was),
+// but they do learn that their session is restarting, because their next
+// message queues behind the teardown and would otherwise look like a
+// silent hang.
 //
 // Teardowns run concurrently and the call waits up to
-// modelSwitchSessionCloseWait for them. The returned flag reports whether
-// every teardown finished inside that budget; if it did not, the remaining
-// closes continue in the background while new spawns queue behind them, so
-// API callers can report that sessions are still restarting instead of
-// claiming an instant switch.
+// modelSwitchSessionCloseWait for them. The returned count is the number of
+// sessions actually reset; the flag reports whether every teardown finished
+// inside that budget. If it did not, the remaining closes continue in the
+// background while new spawns queue behind them, so API callers can report
+// that sessions are still restarting instead of claiming an instant switch.
 func (e *Engine) ResetActiveSessionsForModelSwitch(model string) (int, bool) {
 	keys := e.ActiveSessionKeys()
 	if len(keys) == 0 {
@@ -1637,39 +1648,84 @@ func (e *Engine) ResetActiveSessionsForModelSwitch(model string) (int, bool) {
 	// absent snapshot: a replacement installed after it belongs to a newer
 	// turn and must survive (the same contract cleanupInteractiveStateForNew
 	// relies on).
+	e.applyModelToWorkspaceAgents(model)
+	pinned := e.workspaceModelOverrideAgents()
+
+	// Snapshot each session's state before tearing anything down and pass it
+	// as the expected state. cleanupInteractiveState's final map delete is
+	// only guarded when an expected state is supplied: without it, a spawn
+	// that slips in between the close barrier finishing and the delete would
+	// have its freshly installed session removed, orphaning a live agent
+	// process the engine no longer tracks. A nil entry is the explicit
+	// absent snapshot: a replacement installed after it belongs to a newer
+	// turn and must survive (the same contract cleanupInteractiveStateForNew
+	// relies on).
+	//
+	// Register the close barrier for every key before releasing
+	// interactiveMu, mirroring /new and /cancel: a message arriving between
+	// the snapshot and the teardown's own registration would otherwise reuse
+	// the live session, start a turn on the old-model process, and then be
+	// cut short by the reset — with the busy flag sampled before that turn
+	// began, it would not even get the interruption notice.
 	e.interactiveMu.Lock()
 	observed := make(map[string]*interactiveState, len(keys))
+	finishes := make(map[string]func(), len(keys))
 	for _, key := range keys {
 		observed[key] = e.interactiveStates[key]
+		finishes[key] = e.beginSessionClose(key)
 	}
 	e.interactiveMu.Unlock()
 
-	var wg sync.WaitGroup
+	var (
+		wg         sync.WaitGroup
+		resetCount atomic.Int64
+	)
 	for _, key := range keys {
 		wg.Add(1)
 		go func(k string) {
 			defer wg.Done()
+			finish := finishes[k]
+			defer finish()
 			state := observed[k]
 			if state == nil {
 				return
 			}
-			// Warn the chat whose turn is about to be cut short, before the
-			// teardown freezes the stream. Queued follow-ups get their own
-			// dropped-message notices from the cleanup itself.
 			state.mu.Lock()
 			busySession := state.busySession
 			platform := state.platform
 			replyCtx := state.replyCtx
+			stateAgent := state.agent
 			state.mu.Unlock()
+
+			// Sessions bound to a workspace with an explicit model override
+			// keep their pinned model — the switch never reaches them, so
+			// leave them (and any turn they are running) untouched.
+			if stateAgent != nil && pinned[stateAgent] {
+				return
+			}
+
 			// busySession stays installed on the state between turns, so non-nil
 			// does not mean a turn is running. The in-flight signal is the
 			// session's busy lock, held only while a turn runs — the same
 			// predicate the /new reset relies on. Session.Busy takes the
 			// session's own lock, so it is checked after releasing state.mu.
 			busy := busySession != nil && busySession.Busy()
-			if busy && platform != nil && model != "" {
-				e.reply(platform, replyCtx, e.i18n.Tf(MsgModelSwitchInterrupted, model))
+			if platform != nil && model != "" {
+				if busy {
+					// Mark the state stopped before speaking, so the notice is
+					// the last message of the interrupted turn instead of being
+					// followed by a trailing fragment of the output it describes.
+					state.markStopped()
+					e.reply(platform, replyCtx, e.i18n.Tf(MsgModelSwitchInterrupted, model))
+				} else {
+					// Nothing was cut short here, so no interruption notice —
+					// but the chat must learn that its session is restarting:
+					// its next message queues behind the teardown and would
+					// otherwise look like a silent hang for up to ~3 minutes.
+					e.reply(platform, replyCtx, e.i18n.Tf(MsgModelSwitchRestarting, model))
+				}
 			}
+			resetCount.Add(1)
 			e.cleanupInteractiveState(k, state)
 		}(key)
 	}
@@ -1688,7 +1744,65 @@ func (e *Engine) ResetActiveSessionsForModelSwitch(model string) (int, bool) {
 		slog.Warn("model switch: active session teardown still running; continuing in background",
 			"sessions", len(keys))
 	}
-	return len(keys), completed
+	return int(resetCount.Load()), completed
+}
+
+// applyModelToWorkspaceAgents switches every cached workspace agent that
+// follows the project default to model, so a management-driven switch reaches
+// chats bound to a workspace instead of only the global agent — without this
+// the reset would interrupt a workspace chat's running turn while its respawn
+// still answered with the old model. Workspaces carrying an explicit
+// per-workspace model override keep their pinned model: the override is the
+// user's own /model choice and is restored on every recreation, so switching
+// the cached instance here would be undone by the next spawn anyway.
+// Must be called before the sessions are torn down.
+func (e *Engine) applyModelToWorkspaceAgents(model string) int {
+	if model == "" {
+		return 0
+	}
+	if _, ok := e.agent.(ModelSwitcher); !ok {
+		return 0
+	}
+	if e.workspacePool == nil {
+		return 0
+	}
+	switched := 0
+	for path, ws := range e.workspacePool.All() {
+		if e.projectState != nil && e.projectState.WorkspaceModelOverride(path) != "" {
+			continue
+		}
+		ws.mu.Lock()
+		if ws.agent != nil {
+			if _, err := e.switchModelOnAgent(ws.agent, model, false); err == nil {
+				switched++
+			}
+		}
+		ws.mu.Unlock()
+	}
+	return switched
+}
+
+// workspaceModelOverrideAgents returns the agents bound to cached workspaces
+// that carry a per-workspace model override. Their sessions are skipped by
+// the model-switch reset: the pinned agent keeps serving the old model by
+// design, so tearing its session down would only interrupt a turn for
+// nothing.
+func (e *Engine) workspaceModelOverrideAgents() map[Agent]bool {
+	pinned := make(map[Agent]bool)
+	if e.workspacePool == nil {
+		return pinned
+	}
+	for path, ws := range e.workspacePool.All() {
+		if e.projectState == nil || e.projectState.WorkspaceModelOverride(path) == "" {
+			continue
+		}
+		ws.mu.Lock()
+		if ws.agent != nil {
+			pinned[ws.agent] = true
+		}
+		ws.mu.Unlock()
+	}
+	return pinned
 }
 
 // ExecuteCronJob runs a cron job by injecting a synthetic message into the engine.

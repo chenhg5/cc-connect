@@ -1,7 +1,11 @@
 package core
 
 import (
+	"context"
+	"path/filepath"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -122,10 +126,11 @@ func TestResetActiveSessionsForModelSwitch_TellsBusyChatAboutInterruption(t *tes
 	}
 }
 
-// An idle session (no turn in flight) is torn down silently: the next
-// message simply respawns with the new model, and an interruption notice
-// would be noise.
-func TestResetActiveSessionsForModelSwitch_IdleSessionGetsNoNotice(t *testing.T) {
+// An idle session (no turn in flight) is torn down with a restart notice,
+// not an interruption notice: the next message queues behind the teardown
+// and can otherwise look like a silent hang for up to ~3 minutes, but
+// claiming an interruption would be false — nothing was cut short.
+func TestResetActiveSessionsForModelSwitch_IdleChatToldSessionIsRestarting(t *testing.T) {
 	p := &stubPlatformEngine{n: "test"}
 	sess := newQueuingSession("idle1")
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -138,8 +143,12 @@ func TestResetActiveSessionsForModelSwitch_IdleSessionGetsNoNotice(t *testing.T)
 		t.Fatalf("ResetActiveSessionsForModelSwitch() = (%d, %v), want (1, true)", n, completed)
 	}
 
-	want := e.i18n.Tf(MsgModelSwitchInterrupted, "gpt-x")
-	if slices.Contains(p.getSent(), want) {
+	restarting := e.i18n.Tf(MsgModelSwitchRestarting, "gpt-x")
+	if !slices.Contains(p.getSent(), restarting) {
+		t.Fatalf("replies = %q, want restart notice %q", p.getSent(), restarting)
+	}
+	interrupted := e.i18n.Tf(MsgModelSwitchInterrupted, "gpt-x")
+	if slices.Contains(p.getSent(), interrupted) {
 		t.Fatalf("idle session got the interruption notice anyway: %q", p.getSent())
 	}
 }
@@ -181,4 +190,268 @@ func TestResetActiveSessionsForModelSwitch_LiveIdleWithBusySessionGetsNoNotice(t
 	if stillThere {
 		t.Fatal("interactive state survived the model-switch reset")
 	}
+}
+
+// modelTestAgent implements Agent + ModelSwitcher so multi-workspace model
+// propagation can be tested without a real CLI agent.
+type modelTestAgent struct {
+	mu    sync.Mutex
+	model string
+}
+
+const modelTestAgentName = "model-switch-reset-test-agent"
+
+func (a *modelTestAgent) Name() string { return modelTestAgentName }
+func (a *modelTestAgent) StartSession(_ context.Context, _ string) (AgentSession, error) {
+	return &stubAgentSession{}, nil
+}
+func (a *modelTestAgent) ListSessions(_ context.Context) ([]AgentSessionInfo, error) { return nil, nil }
+func (a *modelTestAgent) Stop() error                                                { return nil }
+func (a *modelTestAgent) SetModel(m string)                                          { a.mu.Lock(); a.model = m; a.mu.Unlock() }
+func (a *modelTestAgent) GetModel() string                                           { a.mu.Lock(); m := a.model; a.mu.Unlock(); return m }
+func (a *modelTestAgent) AvailableModels(_ context.Context) []ModelOption            { return nil }
+
+func newModelResetTestEngine(t *testing.T) (*Engine, *modelTestAgent) {
+	t.Helper()
+	RegisterAgent(modelTestAgentName, func(opts map[string]any) (Agent, error) {
+		m, _ := opts["model"].(string)
+		return &modelTestAgent{model: m}, nil
+	})
+	global := &modelTestAgent{model: "old-model"}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", global, []Platform{p}, "", LangEnglish)
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	e.SetProjectStateStore(NewProjectStateStore(filepath.Join(t.TempDir(), "project.json")))
+	return e, global
+}
+
+// The management API is the project-wide switch, but in multi-workspace mode
+// each chat is served by its workspace's own agent instance. The reset must
+// push the new model into the cached workspace agent, otherwise the teardown
+// interrupts the workspace chat's turn and its respawn still answers with
+// the old model — strictly worse than not resetting it at all.
+func TestResetActiveSessionsForModelSwitch_WorkspaceAgentReceivesNewModel(t *testing.T) {
+	e, global := newModelResetTestEngine(t)
+	p := e.platforms[0].(*stubPlatformEngine)
+
+	wsDir := normalizeWorkspacePath(t.TempDir())
+	wsAgent, _, err := e.getOrCreateWorkspaceAgent(wsDir)
+	if err != nil {
+		t.Fatalf("getOrCreateWorkspaceAgent: %v", err)
+	}
+	if got := wsAgent.(*modelTestAgent).GetModel(); got != "old-model" {
+		t.Fatalf("workspace agent created with model %q, want old-model", got)
+	}
+
+	key := "test:ws:user1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: newQueuingSession("ws1"), platform: p, replyCtx: "ctx", agent: wsAgent,
+	}
+	e.interactiveMu.Unlock()
+
+	if n, completed := e.ResetActiveSessionsForModelSwitch("new-model"); n != 1 || !completed {
+		t.Fatalf("ResetActiveSessionsForModelSwitch() = (%d, %v), want (1, true)", n, completed)
+	}
+
+	if got := wsAgent.(*modelTestAgent).GetModel(); got != "new-model" {
+		t.Fatalf("workspace agent model = %q after the reset, want new-model: the respawn would answer with the old model", got)
+	}
+	if got := global.GetModel(); got != "old-model" {
+		t.Fatalf("global agent model changed by the reset itself: %q", got)
+	}
+	e.interactiveMu.Lock()
+	_, stillThere := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if stillThere {
+		t.Fatal("workspace session survived the model-switch reset")
+	}
+}
+
+// A workspace with an explicit per-workspace model override keeps its pinned
+// model: the switch never reaches it, so its session must not be torn down
+// (that would only interrupt a turn for nothing) and must not be counted as
+// reset.
+func TestResetActiveSessionsForModelSwitch_PinnedWorkspaceLeftAlone(t *testing.T) {
+	e, _ := newModelResetTestEngine(t)
+	p := e.platforms[0].(*stubPlatformEngine)
+
+	wsDir := normalizeWorkspacePath(t.TempDir())
+	wsAgent, _, err := e.getOrCreateWorkspaceAgent(wsDir)
+	if err != nil {
+		t.Fatalf("getOrCreateWorkspaceAgent: %v", err)
+	}
+	e.projectState.SetWorkspaceModelOverride(wsDir, "pinned-model")
+
+	wsKey := "test:ws:user1"
+	wsState := &interactiveState{
+		agentSession: newQueuingSession("ws-pin"), platform: p, replyCtx: "ctx", agent: wsAgent,
+	}
+	globalKey := "test:user2"
+	globalState := &interactiveState{
+		agentSession: newQueuingSession("global1"), platform: p, replyCtx: "ctx",
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[wsKey] = wsState
+	e.interactiveStates[globalKey] = globalState
+	e.interactiveMu.Unlock()
+
+	// Only the global-agent session is reset; the pinned workspace session is
+	// skipped, so the count reflects what was actually torn down.
+	if n, completed := e.ResetActiveSessionsForModelSwitch("new-model"); n != 1 || !completed {
+		t.Fatalf("ResetActiveSessionsForModelSwitch() = (%d, %v), want (1, true)", n, completed)
+	}
+
+	if got := wsAgent.(*modelTestAgent).GetModel(); got != "old-model" {
+		t.Fatalf("pinned workspace agent model changed to %q; the override must win", got)
+	}
+	e.interactiveMu.Lock()
+	_, wsSurvived := e.interactiveStates[wsKey]
+	_, globalSurvived := e.interactiveStates[globalKey]
+	e.interactiveMu.Unlock()
+	if !wsSurvived {
+		t.Fatal("pinned workspace session was torn down even though its agent keeps the old model")
+	}
+	if globalSurvived {
+		t.Fatal("global session survived the reset")
+	}
+	if got := p.getSent(); len(got) != 1 {
+		t.Fatalf("replies = %q, want exactly one notice (for the reset global session)", got)
+	}
+}
+
+// The reset must register the close barrier for every key before the
+// teardown starts, so a message arriving in between cannot reuse the live
+// session and start a turn on the old-model process. The widest window is
+// the busy chat's notice — a blocking platform send issued before the
+// teardown begins — so that is exactly where this test parks the reset and
+// checks that a concurrent spawn wait (awaitSessionClose) is already held by
+// the barrier.
+func TestResetActiveSessionsForModelSwitch_BarrierRegisteredBeforeTeardown(t *testing.T) {
+	p := &blockingReplyPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, release: make(chan struct{})}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "test:user1"
+
+	session := e.sessions.GetOrCreateActive(key)
+	lockGen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("could not lock session")
+	}
+	defer session.Unlock(lockGen)
+
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: newQueuingSession("barrier1"), platform: p, replyCtx: "ctx", busySession: session,
+	}
+	e.interactiveMu.Unlock()
+
+	resetDone := make(chan struct{})
+	go func() {
+		defer close(resetDone)
+		e.ResetActiveSessionsForModelSwitch("gpt-x")
+	}()
+
+	// Wait until the reset has snapshotted and registered the barrier, while
+	// it is still stuck in the blocking notice send (the teardown itself has
+	// not started yet).
+	deadline := time.After(2 * time.Second)
+	barrierSeen := false
+	for !barrierSeen {
+		select {
+		case <-deadline:
+			t.Fatal("reset never reached the blocking notice send")
+		default:
+		}
+		e.closingMu.Lock()
+		barrierSeen = e.closingSessions[key] != nil
+		e.closingMu.Unlock()
+		if !barrierSeen {
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+
+	// A spawn arriving now must queue behind the barrier even though the
+	// teardown itself has not begun.
+	waitDone := make(chan bool, 1)
+	go func() { waitDone <- e.awaitSessionClose(key) }()
+
+	select {
+	case v := <-waitDone:
+		t.Fatalf("awaitSessionClose returned %v while the reset was still in its pre-teardown window", v)
+	case <-time.After(150 * time.Millisecond):
+	}
+
+	close(p.release) // let the notice out; the teardown proceeds
+	select {
+	case <-resetDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("reset did not finish")
+	}
+	select {
+	case v := <-waitDone:
+		if !v {
+			t.Fatal("awaitSessionClose reported an unclean wait")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("awaitSessionClose never returned after the teardown finished")
+	}
+}
+
+// blockingReplyPlatform parks every Reply until release is closed, simulating
+// a slow platform send.
+type blockingReplyPlatform struct {
+	stubPlatformEngine
+	release chan struct{}
+}
+
+func (p *blockingReplyPlatform) Reply(ctx context.Context, replyCtx any, content string) error {
+	<-p.release
+	return p.stubPlatformEngine.Reply(ctx, replyCtx, content)
+}
+
+// The interruption notice must go out after the state is marked stopped, so
+// it is the last message of the interrupted turn instead of being followed by
+// a trailing fragment of the very output it describes.
+func TestResetActiveSessionsForModelSwitch_NoticeSentAfterMarkStopped(t *testing.T) {
+	e := NewEngine("test", &stubAgent{}, nil, "", LangEnglish)
+	p := &noticeOrderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	key := "test:user1"
+
+	session := e.sessions.GetOrCreateActive(key)
+	lockGen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("could not lock session")
+	}
+	defer session.Unlock(lockGen)
+
+	st := &interactiveState{
+		agentSession: newQueuingSession("order1"), platform: p, replyCtx: "ctx", busySession: session,
+	}
+	p.state = st
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = st
+	e.interactiveMu.Unlock()
+
+	if n, completed := e.ResetActiveSessionsForModelSwitch("gpt-x"); n != 1 || !completed {
+		t.Fatalf("ResetActiveSessionsForModelSwitch() = (%d, %v), want (1, true)", n, completed)
+	}
+
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.HasPrefix(sent[0], "STOPPED-FIRST:") {
+		t.Fatalf("sent = %q, want the notice sent with the state already marked stopped", sent)
+	}
+}
+
+// noticeOrderPlatform annotates the notice with whether the state was
+// already marked stopped when the send began.
+type noticeOrderPlatform struct {
+	stubPlatformEngine
+	state *interactiveState
+}
+
+func (p *noticeOrderPlatform) Reply(ctx context.Context, replyCtx any, content string) error {
+	if p.state.isStopped() {
+		content = "STOPPED-FIRST:" + content
+	}
+	return p.stubPlatformEngine.Reply(ctx, replyCtx, content)
 }

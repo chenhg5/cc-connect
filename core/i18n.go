@@ -345,6 +345,7 @@ const (
 	MsgModelChangeFailed      MsgKey = "model_change_failed"
 	MsgModelChangeQueued      MsgKey = "model_change_queued"
 	MsgModelSwitchInterrupted MsgKey = "model_switch_interrupted"
+	MsgModelSwitchRestarting  MsgKey = "model_switch_restarting"
 	MsgModelCardSwitching     MsgKey = "model_card_switching"
 	MsgModelCardSwitched      MsgKey = "model_card_switched"
 	MsgModelCardSwitchFailed  MsgKey = "model_card_switch_failed"
@@ -2357,6 +2358,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "🔄 模型已切換為 `%s` —— 目前會話已重啟，正在執行的任務被中斷。請重新發送訊息以使用新模型繼續。",
 		LangJapanese:           "🔄 モデルが `%s` に切り替えられたため、このセッションは再起動され、実行中のタスクは中断されました。新しいモデルで続けるにはメッセージを送ってください。",
 		LangSpanish:            "🔄 Modelo cambiado a `%s`: esta sesión se reinició y la tarea en curso fue interrumpida. Envía un nuevo mensaje para continuar con el nuevo modelo.",
+	},
+	MsgModelSwitchRestarting: {
+		LangEnglish:            "🔄 Model switched to `%s` — this chat's session is restarting to apply it. The next message may take a moment.",
+		LangChinese:            "🔄 模型已切换为 `%s` —— 当前会话正在重启以应用新模型，下一条消息可能需要稍等片刻。",
+		LangTraditionalChinese: "🔄 模型已切換為 `%s` —— 目前會話正在重啟以套用新模型，下一則訊息可能需要稍等片刻。",
+		LangJapanese:           "🔄 モデルが `%s` に切り替えられたため、このチャットのセッションを再起動しています。次のメッセージは少し時間がかかる場合があります。",
+		LangSpanish:            "🔄 Modelo cambiado a `%s`: la sesión de este chat se está reiniciando para aplicarlo. El siguiente mensaje puede tardar un momento.",
 	},
 	MsgModelChangeFailed: {
 		LangEnglish:            "❌ Failed to change model: %v",
