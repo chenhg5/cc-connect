@@ -1644,9 +1644,31 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		mgmtError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
+	// switchModel only updates the in-memory selection and the persisted
+	// config; a live agent process keeps the --model it was spawned with, so
+	// without a teardown this switch silently does not apply until some
+	// unrelated restart. The /model chat command tears down its own session
+	// for exactly this reason; the management API has no session context, so
+	// reset every active session of the project — the next message respawns
+	// with the new model (session resume keeps the conversation context).
+	sessionsReset, teardownCompleted := e.ResetActiveSessionsForModelSwitch(model)
+	if sessionsReset > 0 {
+		slog.Info("model switch: reset active sessions so the new model takes effect",
+			"model", model, "sessions", sessionsReset, "teardown_completed", teardownCompleted)
+	}
+	// When the close budget expired the remaining teardowns are still
+	// finishing in the background; say so instead of claiming an instant
+	// switch, so a polling caller knows new messages may briefly wait for
+	// the restart.
+	message := "model updated"
+	if sessionsReset > 0 && !teardownCompleted {
+		message = "model updated; session teardown still finishing in the background — new messages may briefly wait for the restart"
+	}
 	mgmtJSON(w, http.StatusOK, map[string]any{
-		"model":   model,
-		"message": "model updated",
+		"model":              model,
+		"message":            message,
+		"sessions_reset":     sessionsReset,
+		"teardown_completed": teardownCompleted,
 	})
 }
 
