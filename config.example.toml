@@ -492,6 +492,9 @@ level = "info" # debug, info, warn, error
 # Supported events / 支持的事件:
 #   message.received   — user message arrives / 用户消息到达
 #   message.sent       — agent reply sent / Agent 回复发送完成
+#                        fires only after the reply was delivered to the platform;
+#                        not fired for silent (NO_REPLY) replies or if delivery fails
+#                        仅在回复已成功发到平台后触发；静默回复（NO_REPLY）或发送失败时不触发
 #   session.started    — agent session spawned / Agent 会话启动
 #   session.ended      — agent session stopped / Agent 会话结束
 #   turn.cancelled     — an agent turn was cancelled by /stop / 一轮对话被 /stop 取消
@@ -792,6 +795,8 @@ level = "info" # debug, info, warn, error
 # [projects.platforms.options]
 # bot_token = "xoxb-..."
 # app_token = "xapp-..."
+# require_mention = true                   # channels reply only when @-mentioned (DMs always); default true
+# thread_require_explicit_mention = false  # require @ on every msg even in joined threads; default false (auto-follow)
 
 # =============================================================================
 # Project 1 / 项目 1
@@ -1049,7 +1054,7 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 #
 # # MiniMax — OpenAI-compatible agent provider with 1M context window
 # # MiniMax — 兼容 OpenAI 接口的大模型 Agent provider，支持 1M 超长上下文
-# # Models: MiniMax-M3.1-Flash (default), MiniMax-M3
+# # Models: MiniMax-M3.1-Flash (default), MiniMax-M4, MiniMax-M3
 # # Docs: https://platform.minimaxi.com
 # # China-region accounts may use https://api.minimaxi.com/v1 / 中国区账号可使用 https://api.minimaxi.com/v1
 # [[projects.agent.providers]]
@@ -1060,6 +1065,9 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 # [[projects.agent.providers.models]]
 # model = "MiniMax-M3.1-Flash"
 # alias = "m31flash"
+# [[projects.agent.providers.models]]
+# model = "MiniMax-M4"
+# alias = "m4"
 # [[projects.agent.providers.models]]
 # model = "MiniMax-M3"
 # alias = "m3"
@@ -1150,6 +1158,8 @@ app_secret = "your-feishu-app-secret"
 #                           # Agent 完成回复后添加的表情回复（如 "Done"）；设为 "none" 可禁用
 # group_reply_all = false   # If true, respond to ALL group messages without requiring @mention
 #                           # 设为 true 时，群聊中无需 @机器人 也会响应所有消息（默认 false）
+# solo_chat_reply_all = false  # If true, a group whose members are one person and one bot needs no @mention (unless the message @-mentions someone else)
+#                              # 设为 true 时，群里只有一个人和一个机器人时无需 @机器人；@ 了别人的消息仍不触发（默认 false）
 # skip_when_mention_others = false # If true, with group_reply_all or group_reply_all_chats enabled, ignore messages that @ others but not this bot
 #                                  # 设为 true 且开启 group_reply_all 或 group_reply_all_chats 时，@其他人但未 @本机器人 的消息不会触发
 # group_reply_all_chats = "oc_group_a,oc_group_b" # Only these groups bypass @mention; a non-empty list overrides group_reply_all / require_mention
@@ -1315,6 +1325,8 @@ app_secret = "your-feishu-app-secret"
 #                             # so "card" is normalized to "compact". Set "legacy" to disable streaming edits.
 #                             # 进度展示：legacy | compact（默认）。Telegram 不支持富卡片，"card" 会被规整为 "compact"。
 #                             # 设为 "legacy" 可关闭流式 edit。
+# expand_auto_details = false # Set true to start generated Details blocks expanded in new and edited rich messages.
+#                             # 设为 true 时，新消息和编辑后的富文本消息中，自动生成的 Details 区块初始展开。
 
 # Matrix (uncomment to enable / 取消注释以启用)
 # 1. Create an account on your Matrix homeserver (matrix.org or self-hosted)
@@ -1359,8 +1371,8 @@ app_secret = "your-feishu-app-secret"
 # allow_from = "you@cisco.com"            # comma-separated email allowlist / 逗号分隔的邮箱白名单
 
 # MAX messenger (uncomment to enable / 取消注释以启用)
-# 1. Create a bot via @MasterBot in MAX, get the access token
-#    在 MAX 中通过 @MasterBot 创建机器人，获取 access token
+# 1. Create a bot in the MAX partner portal: https://dev.max.ru/docs/chatbots/bots-coding/prepare
+#    在 MAX 合作伙伴平台创建机器人并获取令牌，见 docs/max.md
 # 2. Paste the token below / 填入下方 token
 # Connection: long-poll by default; webhook supported (see docs/max-webhook.md)
 # 默认长轮询；如需 webhook 模式见 docs/max-webhook.md
@@ -1420,6 +1432,11 @@ app_secret = "your-feishu-app-secret"
 #                         #  replies inside a DM thread get a per-thread session).
 #                         # 会话粒度："user"(默认) | "channel"(整个频道一个会话) | "thread"(每个 Slack 话题串一个会话；
 #                         #  私信里的顶层消息不拆分，仍是同一个连续会话，只有在私信的话题串里回复才单独成会话)
+# dm_threads = false  # If true, a top-level DM is treated like a top-level channel message: the reply goes
+#                     # into that message's thread, and with session_scope = "thread" each top-level DM starts
+#                     # its own session. Trade-off: the DM is no longer one continuous conversation.
+#                     # 私信顶层消息按频道顶层消息处理：回复进该消息的话题串；配合 session_scope = "thread"
+#                     # 每条顶层私信各开一个会话。代价：私信不再是一段连续的对话。
 
 # Google Chat (uncomment to enable / 取消注释以启用)
 # Uses a registered Google Chat app whose Cloud Pub/Sub connection publishes
@@ -1611,6 +1628,18 @@ app_secret = "your-feishu-app-secret"
 #             # 示例："http://你的VPS-IP:8888" — 将 VPS IP 加入可信 IP 列表
 # proxy_username = ""  # optional: proxy authentication username / 代理认证用户名
 # proxy_password = ""  # optional: proxy authentication password / 代理认证密码
+# Optional recipient-level minute/hour quota; disabled unless explicitly enabled.
+# 可选：按接收成员同时限制分钟和小时额度；默认关闭。
+# [projects.platforms.options.outbound_quota]
+# enabled = true
+# messages_per_minute = 20  # default when enabled / 启用后的默认值
+# messages_per_hour = 900   # default when enabled / 启用后的默认值
+# Applies to each text chunk and image message, across projects in this process.
+# 每个文本分片、图片消息分别计数；同进程相同应用跨项目共享，配置必须一致。
+# Stacks with [outgoing_rate_limit.platforms.wecom]; see docs/wecom.md.
+# 与通用出站令牌桶叠加；等待可被取消，详情见 docs/wecom.md。
+# Restart cc-connect after changing outbound_quota; /config reload does not recreate platforms.
+# 修改 outbound_quota 后须重启进程；/config reload 不会重新创建平台实例。
 
 # WeChat Work WebSocket / 企业微信长连接模式 (uncomment to enable / 取消注释以启用)
 # No public URL, no message encryption, no IP allowlist needed!
@@ -1631,6 +1660,21 @@ app_secret = "your-feishu-app-secret"
 # bot_secret = "your-bot-secret"
 # ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"  # optional / 可选：私有化部署 WebSocket 地址，留空默认公有云 wss://openws.work.weixin.qq.com
 # allow_from = "*"  # Allowed user IDs / 允许的用户 ID
+# Optional outbound quota; disabled unless explicitly enabled / 可选出站额度，默认关闭
+# [projects.platforms.options.outbound_quota]
+# enabled = true
+# messages_per_minute = 20  # Per conversation, reply + proactive + media / 每会话，回复、主动消息及媒体共用
+# messages_per_hour = 900
+# uploads_per_minute = 20   # Per bot, one slot per upload task / 每机器人，每个上传任务计一次
+# uploads_per_hour = 900
+# Same-account projects in this process must use identical effective settings.
+# 同进程相同机器人跨项目共享配额，有效配置必须一致；重启后计数重置。
+# Waits until admission or cancellation; no automatic retries. See docs/wecom.md.
+# 等待至可发或取消，不自动重试；详细边界见 docs/wecom.md。
+# Restart all same-account platform instances (or the process) after changing outbound_quota.
+# 修改后须重启所有共用账号的平台实例（或进程）；/config reload 不会更新额度。
+# Unauthorized notices: one in flight per platform, 5s queue timeout; extra notices are dropped.
+# 未授权提示每平台最多一个在途任务，排队超时 5 秒；繁忙时丢弃额外提示，配额关闭时也生效。
 
 # Weixin personal (ilink bot) / 微信个人号（ilink 机器人网关）
 # Same HTTP API as OpenClaw @tencent-weixin/openclaw-weixin: long-poll getUpdates + sendMessage.
@@ -1829,6 +1873,17 @@ app_secret = "your-feishu-app-secret"
 # Requires a Codex version that confirms activePermissionProfile; see docs/usage.md.
 # 需要支持 activePermissionProfile 的 Codex 版本；详见 docs/usage.zh-CN.md。
 #
+# Optional: allow Codex artifact skills to discover an installed managed
+# workspace runtime. Disabled by default. Requires app_server over local stdio.
+# 可选：让 Codex 文档和表格技能找到本机已安装的托管运行时。默认关闭，
+# 仅支持 app_server 的本机 stdio 连接。
+# app_server_url = "stdio://"
+# workspace_dependencies = true
+# Optional override: defaults to CODEX_PRIMARY_RUNTIME or
+# ~/.cache/codex-runtimes/codex-primary-runtime.
+# 可选路径：默认使用 CODEX_PRIMARY_RUNTIME 或上述缓存目录。
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+#
 # Optional (app_server only): minutes to wait for an AskUserQuestion answer
 # before declining it. Default 5; values <= 0 or invalid fall back to 5.
 # 可选（仅 app_server）：等待 AskUserQuestion 回答的分钟数，超时后拒绝。
@@ -1986,6 +2041,7 @@ app_secret = "your-feishu-app-secret"
 # allow_from = "*"      # Allowed user openids, e.g. "OPEN_ID_1,OPEN_ID_2"; "*" = all
 #                       # 允许的用户 openid，如 "OPEN_ID_1,OPEN_ID_2"；"*" 表示所有
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
+# require_mention = true            # For GROUP_MESSAGE_CREATE (full group receive mode): only reply when @mentioned (default true) / 群全量接收模式下是否仅响应 @机器人（默认 true）
 # markdown_support = false  # Enable Markdown messages (msg_type: 2). Requires bot permission. / 启用 Markdown 消息（msg_type: 2）。需要机器人具备该权限。
 # intents = 100663296  # WebSocket identify intents. Default: (1<<25)|(1<<26) = 100663296
 #                       #   bit 25 (33554432): GROUP_AT_MESSAGE_CREATE — 群聊 @ 消息

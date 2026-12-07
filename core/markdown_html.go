@@ -435,13 +435,31 @@ func IsRTL(s string) bool {
 	return false
 }
 
+// TelegramRichMarkdownOptions configures automatic Details blocks in Telegram rich messages.
+type TelegramRichMarkdownOptions struct {
+	// MinCollapseLength overrides the default minimum body length for an automatic Details block.
+	// Values less than or equal to zero use the default threshold.
+	MinCollapseLength int
+	// ExpandAutoDetails adds the HTML open attribute to automatically generated Details blocks.
+	ExpandAutoDetails bool
+}
+
 // FormatSmartTelegramRichMarkdown formats markdown text for Telegram Bot API 10.x sendRichMessage.
 // If body text exceeds minCollapseLength, it uses <details><summary>Title</summary>\n\nBody\n</details>
 // while preserving tables, code blocks, headers, and footer quotes.
 func FormatSmartTelegramRichMarkdown(text string, minCollapseLength ...int) string {
-	minLen := 150
-	if len(minCollapseLength) > 0 && minCollapseLength[0] > 0 {
-		minLen = minCollapseLength[0]
+	options := TelegramRichMarkdownOptions{}
+	if len(minCollapseLength) > 0 {
+		options.MinCollapseLength = minCollapseLength[0]
+	}
+	return FormatSmartTelegramRichMarkdownWithOptions(text, options)
+}
+
+// FormatSmartTelegramRichMarkdownWithOptions formats Telegram rich markdown with explicit options.
+func FormatSmartTelegramRichMarkdownWithOptions(text string, options TelegramRichMarkdownOptions) string {
+	minLen := options.MinCollapseLength
+	if minLen <= 0 {
+		minLen = 150
 	}
 
 	trimmed := strings.TrimSpace(text)
@@ -606,7 +624,11 @@ func FormatSmartTelegramRichMarkdown(text string, minCollapseLength ...int) stri
 	collapseBody := strings.Join(collapseParts, "\n\n")
 	var resultParts []string
 	if collapseBody != "" {
-		resultParts = append(resultParts, fmt.Sprintf("<details>\n<summary>%s</summary>\n\n%s\n</details>", header, collapseBody))
+		detailsTag := "<details>"
+		if options.ExpandAutoDetails {
+			detailsTag = "<details open>"
+		}
+		resultParts = append(resultParts, fmt.Sprintf("%s\n<summary>%s</summary>\n\n%s\n</details>", detailsTag, header, collapseBody))
 	} else if header != "" {
 		resultParts = append(resultParts, "### "+header)
 	}
