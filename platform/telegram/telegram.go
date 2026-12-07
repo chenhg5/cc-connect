@@ -118,6 +118,7 @@ type Platform struct {
 	httpClient             *http.Client
 	offlineMessageMaxAge   time.Duration
 	skippedOfflineMessages atomic.Int64
+	localizer              atomic.Pointer[core.Localizer]
 
 	mu                  sync.RWMutex
 	bot                 telegramBot
@@ -510,9 +511,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if len(msg.Photo) > 0 {
 		best := msg.Photo[len(msg.Photo)-1]
-		imgData, err := p.downloadFile(best.FileID)
+		imgData, err := p.downloadAttachment(ctx, rctx, "photo", best.FileID, "", int64(best.FileSize))
 		if err != nil {
-			slog.Error("telegram: download photo failed", "error", err)
 			return
 		}
 		caption := stripBotMention(msg.Caption, botName)
@@ -530,9 +530,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if msg.Voice != nil {
 		slog.Debug("telegram: voice received", "user", userName, "duration", msg.Voice.Duration)
-		audioData, err := p.downloadFile(msg.Voice.FileID)
+		audioData, err := p.downloadAttachment(ctx, rctx, "voice", msg.Voice.FileID, "", msg.Voice.FileSize)
 		if err != nil {
-			slog.Error("telegram: download voice failed", "error", err)
 			return
 		}
 		p.dispatchMessage(&core.Message{
@@ -553,9 +552,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if msg.Audio != nil {
 		slog.Debug("telegram: audio file received", "user", userName)
-		audioData, err := p.downloadFile(msg.Audio.FileID)
+		audioData, err := p.downloadAttachment(ctx, rctx, "audio", msg.Audio.FileID, msg.Audio.FileName, msg.Audio.FileSize)
 		if err != nil {
-			slog.Error("telegram: download audio failed", "error", err)
 			return
 		}
 		format := "mp3"
@@ -583,9 +581,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if msg.Document != nil {
 		slog.Info("telegram: document received", "user", userName, "file_name", msg.Document.FileName, "mime", msg.Document.MimeType, "file_id", msg.Document.FileID)
-		fileData, err := p.downloadFile(msg.Document.FileID)
+		fileData, err := p.downloadAttachment(ctx, rctx, "document", msg.Document.FileID, msg.Document.FileName, msg.Document.FileSize)
 		if err != nil {
-			slog.Error("telegram: download document failed", "error", err)
 			return
 		}
 		caption := stripBotMention(msg.Caption, botName)
@@ -1645,32 +1642,6 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 		slog.Debug("telegram: delete preview message failed", "error", err)
 	}
 	return err
-}
-
-func (p *Platform) downloadFile(fileID string) ([]byte, error) {
-	bot, err := p.connectedBot("download file")
-	if err != nil {
-		return nil, err
-	}
-	ctx := context.Background()
-	f, err := bot.GetFile(ctx, &tgbot.GetFileParams{FileID: fileID})
-	if err != nil {
-		return nil, fmt.Errorf("get file: %w", err)
-	}
-	if f.FilePath == "" {
-		return nil, fmt.Errorf("get file: empty file_path returned for file_id %s", fileID)
-	}
-	link := bot.FileDownloadLink(f)
-
-	resp, err := p.httpClient.Get(link)
-	if err != nil {
-		return nil, fmt.Errorf("download file %s: %w", fileID, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download file %s: status %d", fileID, resp.StatusCode)
-	}
-	return io.ReadAll(resp.Body)
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
