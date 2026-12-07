@@ -3105,7 +3105,14 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			return
 		}
 	}
+	e.processMessage(p, msg)
+}
 
+// processMessage handles an inbound message that has already passed the
+// retry dedup in handleMessage. Engine-internal re-dispatches of the same
+// delivery (e.g. a voice message after transcription) enter here so they are
+// not dropped as duplicates of themselves.
+func (e *Engine) processMessage(p Platform, msg *Message) {
 	slog.Info("message received",
 		"platform", msg.Platform, "msg_id", msg.MessageID,
 		"session", msg.SessionKey, "user", msg.UserName,
@@ -3806,7 +3813,7 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	msg.Audio = nil
 	msg.Content = text
 	msg.FromVoice = true
-	e.handleMessage(p, msg)
+	e.processMessage(p, msg)
 }
 
 // ──────────────────────────────────────────────────────────────
