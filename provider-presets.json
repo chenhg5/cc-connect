@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "brocoding",
+      "display_name": "Brocoding",
+      "description": "AI API gateway with one key for Claude, GPT, Gemini, DeepSeek and GLM models, through Anthropic Messages, OpenAI Responses and Chat Completions APIs. Pay as you go.",
+      "description_zh": "AI API 网关，一个密钥即可调用 Claude、GPT、Gemini、DeepSeek 和 GLM 模型，支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口，按量计费。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://brocod.ing",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://brocod.ing",
+          "model": "claude-sonnet-5.5",
+          "models": ["claude-sonnet-5.5", "claude-opus-5.5", "claude-fable-5.2", "deepseek-v4.1", "glm-5.3"]
+        },
+        "codex": {
+          "base_url": "https://brocod.ing/v1",
+          "model": "gpt-6.2-sol",
+          "models": ["gpt-6.2-sol", "gpt-6-astra"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://brocod.ing/v1",
+          "model": "claude-sonnet-5.5",
+          "models": ["claude-sonnet-5.5", "gpt-6.2-sol", "gemini-4-carbon", "deepseek-v4.1", "glm-5.3"]
+        }
+      }
     }
   ]
 }
