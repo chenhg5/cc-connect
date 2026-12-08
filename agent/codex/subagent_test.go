@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -309,6 +310,44 @@ func TestAppServerSubagents_LaterNameRelabelsLiveCard(t *testing.T) {
 			}
 		}
 	})
+}
+
+// A full event queue drops steps, but a subagent's start and finish must
+// wait for room: a lost finish leaves its card running forever.
+func TestAppServerSubagents_LifecycleSurvivesFullQueue(t *testing.T) {
+	s := &appServerSession{ctx: context.Background(), events: make(chan core.Event, 4)}
+	s.threadID.Store("parent")
+	subagentNotification(s, "thread/started", `{"thread":{"id":"child","parentThreadId":"parent","agentNickname":"Scout"}}`)
+	<-s.events // the start
+	for len(s.events) < cap(s.events) {
+		s.events <- core.Event{Type: core.EventThinking, Content: "queued"}
+	}
+	// A step is dropped rather than blocking the read loop.
+	subagentNotification(s, "item/completed", `{"threadId":"child","item":{"type":"agentMessage","text":"dropped"}}`)
+	done := make(chan struct{})
+	go func() {
+		subagentNotification(s, "turn/completed", `{"threadId":"child","turn":{"id":"t","status":"completed"}}`)
+		close(done)
+	}()
+	select {
+	case <-done:
+		t.Fatal("finish was dropped instead of waiting for room in the queue")
+	case <-time.After(20 * time.Millisecond):
+	}
+	for i := 0; i < cap(s.events); i++ {
+		if event := <-s.events; event.Type != core.EventThinking {
+			t.Fatalf("queued event %d displaced: %+v", i, event)
+		}
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("finish was not delivered once the queue had room")
+	}
+	events := subagentEvents(s.events)
+	if len(events) != 1 || events[0].Type != core.EventSubagent || events[0].Subagent.Phase != core.SubagentFinished || events[0].Subagent.ID != "child" {
+		t.Fatalf("after the queue drained got %+v, want only the child's finish", events)
+	}
 }
 
 func BenchmarkAppServerSubagents_ParentRouting(b *testing.B) {
