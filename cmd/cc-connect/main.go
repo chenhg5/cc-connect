@@ -726,6 +726,12 @@ func main() {
 		if cfg.Queue.MaxDepth != nil && *cfg.Queue.MaxDepth > 0 {
 			engine.SetMaxQueuedMessages(*cfg.Queue.MaxDepth)
 		}
+		if cfg.Queue.Coalesce != nil {
+			engine.SetCoalesceQueuedMessages(*cfg.Queue.Coalesce)
+		}
+		if cfg.Queue.Notice != nil {
+			engine.SetQueuedNotice(*cfg.Queue.Notice)
+		}
 
 		// Wire auto-compress settings
 		if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
