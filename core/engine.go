@@ -5940,13 +5940,10 @@ func (e *Engine) resumePendingAfterStoppedTurn(state *interactiveState, session 
 	pending := append([]queuedMessage(nil), state.pendingMessages...)
 	state.pendingMessages = nil
 	state.recallHandoff = false
-	ownerKey := state.sessionOwnerKey
+	sessionOwnerKey := state.sessionOwnerKey
 	state.mu.Unlock()
 	state.finishRecallHandoff()
-	if ownerKey == "" {
-		ownerKey = ccSessionKey
-	}
-	if activeID := sessions.ActiveSessionID(ownerKey); activeID != "" && activeID != session.ID {
+	if activeID := sessions.ActiveSessionID(sessionOwnerKey); activeID != "" && activeID != session.ID {
 		session.Unlock(lockGen)
 		e.interactiveMu.Unlock()
 		for _, queued := range pending {
@@ -5980,7 +5977,7 @@ func (e *Engine) resumePendingAfterStoppedTurn(state *interactiveState, session 
 		"next_msg_id", next.messageID,
 		"remaining_queue", len(pending)-1,
 	)
-	e.processInteractiveMessageWith(next.platform, nextMessage, session, agent, sessions, interactiveKey, workspaceDir, ccSessionKey, ownerKey, lockGen)
+	e.processInteractiveMessageWith(next.platform, nextMessage, session, agent, sessions, interactiveKey, workspaceDir, ccSessionKey, sessionOwnerKey, lockGen)
 	return true
 }
 
