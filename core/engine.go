@@ -13687,28 +13687,6 @@ func (e *Engine) sendRaw(p Platform, replyCtx any, content string) {
 	_ = e.sendAlreadyRenderedWithError(p, replyCtx, content)
 }
 
-// drainEvents discards any buffered events from the channel.
-// Called before a new turn to prevent stale events from a previous turn's
-// agent process from being mistaken for the new turn's response.
-func drainEvents(ch <-chan Event) {
-	drained := 0
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				// Channel is closed; stop immediately to avoid an infinite loop.
-				return
-			}
-			drained++
-		default:
-			if drained > 0 {
-				slog.Warn("drained stale events from previous turn", "count", drained)
-			}
-			return
-		}
-	}
-}
-
 // replyWithError applies outgoing rate limiting and p.Reply.
 func (e *Engine) replyWithError(p Platform, replyCtx any, content string) error {
 	if err := e.waitOutgoing(p); err != nil {

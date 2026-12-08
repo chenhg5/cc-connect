@@ -112,16 +112,17 @@ func (e *Engine) handleSubagentEvent(state *interactiveState, event Event) {
 	e.subagentCardsFor(state).enqueue(subagentOp{event: *event.Subagent, platform: p, replyCtx: replyCtx, workspaceDir: workspaceDir})
 }
 
-// drainEventsKeepSubagents empties the agent's event channel before a turn
-// like drainEvents, but hands subagent events to their cards: a background
+// drainEventsKeepSubagents empties the agent's event channel before a turn,
+// discarding the previous turn's leftovers, but hands subagent events to
+// their cards: a background
 // subagent keeps writing them across turns, so they are no leftovers, and a
 // dropped one would leave its card without a title or stuck running.
 func (e *Engine) drainEventsKeepSubagents(state *interactiveState, ch <-chan Event) {
 	e.handleSubagentEvents(state, drainEventsExceptSubagents(ch))
 }
 
-// drainEventsExceptSubagents empties ch like drainEvents and returns the
-// subagent events it held, in order, for handleSubagentEvents. It takes no
+// drainEventsExceptSubagents empties ch, discarding everything but subagent
+// events, and returns the subagent events it held, in order, for handleSubagentEvents. It takes no
 // lock, so a caller holding state.mu drains with it and hands the events
 // over once it has released the lock.
 func drainEventsExceptSubagents(ch <-chan Event) []Event {
