@@ -1429,14 +1429,17 @@ app_secret = "your-feishu-app-secret"
 #                         # "thread" (one session per Slack thread — a new top-level channel message
 #                         #  starts a fresh session, replies in the same thread continue it; top-level
 #                         #  DMs are not split: they stay one continuous per-user session; only
-#                         #  replies inside a DM thread get a per-thread session).
+#                         #  replies inside a DM thread get a per-thread session — unless dm_threads = true).
 #                         # 会话粒度："user"(默认) | "channel"(整个频道一个会话) | "thread"(每个 Slack 话题串一个会话；
-#                         #  私信里的顶层消息不拆分，仍是同一个连续会话，只有在私信的话题串里回复才单独成会话)
+#                         #  私信里的顶层消息不拆分，仍是同一个连续会话，只有在私信的话题串里回复才单独成会话；dm_threads = true 时除外)
 # dm_threads = false  # If true, a top-level DM is treated like a top-level channel message: the reply goes
 #                     # into that message's thread, and with session_scope = "thread" each top-level DM starts
-#                     # its own session. Trade-off: the DM is no longer one continuous conversation.
+#                     # its own session. Trade-off: the DM is no longer one continuous conversation, and
+#                     # every top-level DM keeps its own session; agent_session_idle_timeout_mins can close
+#                     # the idle agent processes those sessions leave behind.
 #                     # 私信顶层消息按频道顶层消息处理：回复进该消息的话题串；配合 session_scope = "thread"
-#                     # 每条顶层私信各开一个会话。代价：私信不再是一段连续的对话。
+#                     # 每条顶层私信各开一个会话。代价：私信不再是一段连续的对话，且每条顶层私信都留下一个会话；
+#                     # 空闲的 agent 进程可用 agent_session_idle_timeout_mins 回收。
 
 # Google Chat (uncomment to enable / 取消注释以启用)
 # Uses a registered Google Chat app whose Cloud Pub/Sub connection publishes
