@@ -667,52 +667,60 @@ func TestSubagentCards_EngineStopClosesOpenCards(t *testing.T) {
 	}
 }
 
-// TestSubagentCards_SilentCardsCloseAndClosedCardsArePruned drives the
-// worker's tick by hand: subagents silent for subagentCardIdle get their
-// cards closed as failed, and a closed card is dropped from the map once
-// subagentCardRetain has passed, so a long conversation does not keep every
-// card it ever showed.
+// TestSubagentCards_SilentCardsCloseAndClosedCardsArePruned runs the worker
+// with its timings shortened: subagents silent for the silence interval get
+// their cards closed as failed, and a closed card is dropped from the map
+// once the retention has passed, so a long conversation does not keep every
+// card it ever showed. A later start reopens a card closed for silence.
 func TestSubagentCards_SilentCardsCloseAndClosedCardsArePruned(t *testing.T) {
 	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	defer func() { _ = e.Stop() }()
-	c := &subagentCards{e: e, cards: make(map[string]*subagentCard)}
-	apply := func(ev SubagentEvent) { c.apply(subagentOp{event: ev, platform: p, replyCtx: "ctx"}) }
-	apply(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count"})
-	apply(SubagentEvent{ID: "b", Phase: SubagentStarted, Title: "Find the config", Kind: "Explore", Prompt: "where"})
-	apply(SubagentEvent{ID: "b", Phase: SubagentFinished, Status: "completed"})
-	tick := func(silent bool) bool {
-		if silent {
-			c.closeOpen()
+	c := newSubagentCards(e)
+	c.interval = 10 * time.Millisecond
+	c.tick = 10 * time.Millisecond
+	c.retain = 100 * time.Millisecond
+	c.silence = 400 * time.Millisecond // well past b's retention
+	enqueue := func(ev SubagentEvent) { c.enqueue(subagentOp{event: ev, platform: p, replyCtx: "ctx"}) }
+	running := func() bool {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		return c.running
+	}
+
+	enqueue(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count"})
+	enqueue(SubagentEvent{ID: "b", Phase: SubagentStarted, Title: "Find the config", Kind: "Explore", Prompt: "where"})
+	enqueue(SubagentEvent{ID: "b", Phase: SubagentFinished, Status: "completed"})
+	// a never finishes: only its silence closes it, and only then may the
+	// worker exit.
+	deadline := time.Now().Add(5 * time.Second)
+	for running() {
+		if time.Now().After(deadline) {
+			t.Fatal("worker still running long after its subagents went silent")
 		}
-		for _, card := range c.cards {
-			card.writer.lastUpdateAt = time.Time{}
-			c.flush(card)
-		}
-		c.prune()
-		return c.idle(silent)
+		time.Sleep(10 * time.Millisecond)
 	}
-	if tick(false) || c.open != 1 {
-		t.Fatalf("worker with an open card went idle (open=%d)", c.open)
+	if cards := p.cards(t); cards[cardA] == nil || cards[cardA].State != ProgressCardStateFailed ||
+		cards[cardB] == nil || cards[cardB].State != ProgressCardStateCompleted {
+		t.Fatalf("cards = %+v; want the silent one failed, the finished one completed", cards)
 	}
-	if !tick(true) || c.open != 0 {
-		t.Fatalf("silent worker did not close its cards (open=%d)", c.open)
+	// The worker has exited (seen under c.mu), so its map is ours to read.
+	c.mu.Lock()
+	_, keptB := c.cards["b"]
+	keptA := c.cards["a"] != nil
+	c.mu.Unlock()
+	if keptB || !keptA {
+		t.Fatalf("prune kept the expired card (b: %v) or dropped the recent one (a: %v)", keptB, keptA)
 	}
-	if cards := p.cards(t); cards[cardA].State != ProgressCardStateFailed || cards[cardB].State != ProgressCardStateCompleted {
-		t.Fatalf("A %s, B %s; want the silent one failed, the finished one completed", cards[cardA].State, cards[cardB].State)
-	}
-	if len(c.cards) != 2 {
-		t.Fatalf("recently closed cards were pruned: %d left", len(c.cards))
-	}
-	c.cards["b"].closedAt = time.Now().Add(-subagentCardRetain)
-	c.prune()
-	if _, ok := c.cards["b"]; ok || c.cards["a"] == nil {
-		t.Fatalf("prune kept the expired card or dropped the recent one: %v", c.cards)
-	}
-	// A later start reopens the card closed for silence.
-	apply(SubagentEvent{ID: "a", Phase: SubagentStarted})
-	if card := c.cards["a"]; card.finished || card.state != ProgressCardStateRunning || c.open != 1 {
-		t.Fatalf("start did not reopen the silent card: %+v (open=%d)", card, c.open)
+
+	// A later start reopens the card closed for silence, in place: a second
+	// card with the same title would fail p.cards.
+	enqueue(SubagentEvent{ID: "a", Phase: SubagentStarted})
+	cards := waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool {
+		return c[cardA].State == ProgressCardStateRunning
+	})
+	if cards[cardA].State != ProgressCardStateRunning {
+		t.Fatalf("start did not reopen the silent card: state %s", cards[cardA].State)
 	}
 }
 

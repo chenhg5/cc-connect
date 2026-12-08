@@ -79,6 +79,25 @@ type subagentCards struct {
 	open    int           // cards not yet closed; written by the worker under mu
 
 	cards map[string]*subagentCard // worker only
+
+	// The worker's timings: the subagentCard* constants, which tests may
+	// shorten before the first event.
+	interval time.Duration // subagentCardInterval
+	tick     time.Duration // subagentCardTick
+	silence  time.Duration // subagentCardIdle
+	retain   time.Duration // subagentCardRetain
+}
+
+func newSubagentCards(e *Engine) *subagentCards {
+	return &subagentCards{
+		e:        e,
+		wake:     make(chan struct{}, 1),
+		cards:    make(map[string]*subagentCard),
+		interval: subagentCardInterval,
+		tick:     subagentCardTick,
+		silence:  subagentCardIdle,
+		retain:   subagentCardRetain,
+	}
 }
 
 // subagentCardsFor returns the conversation's subagent cards, creating them
@@ -90,12 +109,8 @@ func (e *Engine) subagentCardsFor(state *interactiveState) *subagentCards {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.subagents == nil {
-		state.subagents = &subagentCards{
-			e:      e,
-			wake:   make(chan struct{}, 1),
-			cards:  make(map[string]*subagentCard),
-			closed: state.stopped,
-		}
+		state.subagents = newSubagentCards(e)
+		state.subagents.closed = state.stopped
 	}
 	return state.subagents
 }
@@ -263,7 +278,7 @@ func (c *subagentCards) take() []subagentOp {
 
 func (c *subagentCards) run(done chan struct{}) {
 	defer close(done)
-	ticker := time.NewTicker(subagentCardTick)
+	ticker := time.NewTicker(c.tick)
 	defer ticker.Stop()
 	lastEvent := time.Now()
 	for {
@@ -285,7 +300,7 @@ func (c *subagentCards) run(done chan struct{}) {
 				}
 			}
 		case <-ticker.C:
-			silent := time.Since(lastEvent) >= subagentCardIdle
+			silent := time.Since(lastEvent) >= c.silence
 			if silent {
 				if n := c.closeOpen(); n > 0 {
 					slog.Info("subagent cards: closing subagents that went silent without finishing", "open", n)
@@ -330,10 +345,10 @@ func (c *subagentCards) closeOpen() int {
 	return n
 }
 
-// prune drops cards closed longer than subagentCardRetain ago.
+// prune drops cards closed longer than c.retain (subagentCardRetain) ago.
 func (c *subagentCards) prune() {
 	for id, card := range c.cards {
-		if card.finished && card.state == "" && !card.closedAt.IsZero() && time.Since(card.closedAt) >= subagentCardRetain {
+		if card.finished && card.state == "" && !card.closedAt.IsZero() && time.Since(card.closedAt) >= c.retain {
 			delete(c.cards, id)
 		}
 	}
@@ -508,8 +523,8 @@ func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
 	// Keep the label as written: the generic agent-name normalisation would
 	// capitalise a subagent's task.
 	w.agentName = label
-	if w.minUpdateInterval < subagentCardInterval {
-		w.minUpdateInterval = subagentCardInterval
+	if w.minUpdateInterval < c.interval {
+		w.minUpdateInterval = c.interval
 	}
 	return w
 }
