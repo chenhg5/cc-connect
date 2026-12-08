@@ -8368,6 +8368,29 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 	waitForInteractiveStateRemoved(t, e, "test:chat:user1")
 }
 
+func TestAgentSessionIdleTimeout_ClosesSessionNeedingResync(t *testing.T) {
+	e := newTestEngine()
+	e.SetAgentSessionIdleTimeout(20 * time.Millisecond)
+	key := "test:user1"
+	sess := newControllableSession("s1")
+	// The previous turn ended abnormally: the process is alive and idle, and
+	// only the next turn has to resync its events.
+	state := &interactiveState{agentSession: sess, eventsNeedResync: true}
+
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	e.scheduleAgentSessionIdleClose(key, state)
+
+	select {
+	case <-sess.closed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("agent session left alive after an abnormal turn end")
+	}
+	waitForInteractiveStateRemoved(t, e, key)
+}
+
 // TestCleanupCAS_ConcurrentUnconditionalCloseOnce verifies that two concurrent
 // unconditional cleanups for the same key only Close() the agent session once.
 func TestCleanupCAS_ConcurrentUnconditionalCloseOnce(t *testing.T) {

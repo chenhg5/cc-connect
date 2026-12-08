@@ -4504,12 +4504,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// The schedule's own state checks (agentSession nil, stopped, etc.) and
 	// cleanupInteractiveStateForIdleToken's stale-token guard make it safe to
 	// leave a scheduled timer running across drain.
+	// A turn that ended abnormally (error, cancel) leaves eventsNeedResync
+	// set on a still-live process. That only means the next turn must resync
+	// its events; the process is as idle as after a clean turn, so it gets
+	// the same idle close. Otherwise every failed turn pins its process
+	// forever.
 	state.mu.Lock()
-	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
+	live := state.agentSession != nil && state.agentSession.Alive() && !state.stopped
+	alive := live && !state.eventsNeedResync
 	state.mu.Unlock()
-	if alive {
+	if live {
 		e.scheduleAgentSessionIdleClose(interactiveKey, state)
-	} else {
+	}
+	if !alive {
 		e.scheduleUnsolicitedReaderRecovery(state, session, sessions, interactiveKey, workspaceDir)
 	}
 
@@ -5062,7 +5069,6 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 	if state.stopped ||
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
-		state.eventsNeedResync ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
@@ -5101,7 +5107,6 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
 		state.stopped ||
-		state.eventsNeedResync ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
