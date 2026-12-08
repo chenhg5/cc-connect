@@ -439,6 +439,84 @@ func TestHandleSend_CardUUIDBoundToFirstCard(t *testing.T) {
 	}
 }
 
+// A send that fails before reaching the platform (the engine is stopping,
+// so the outgoing rate limiter gives up) does not keep its uuid: a
+// corrected card can use it right away. A send that reached the platform
+// keeps it.
+func TestHandleSend_CardUUIDFreedWhenSendNeverReachedPlatform(t *testing.T) {
+	p := &stubRawCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.interactiveStates["feishu:oc:ou"] = &interactiveState{platform: p, replyCtx: "c"}
+	api := &APIServer{engines: map[string]*Engine{"test": e}}
+	const otherCard = `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"fixed"}]}}`
+	send := func(card string) *httptest.ResponseRecorder {
+		return postJSON(t, api.handleSend, "/send", `{"session_key":"feishu:oc:ou","uuid":"build-1","card":`+card+`}`)
+	}
+
+	// Drain the only token, then stop the engine's context: the next send
+	// waits for a token and gives up without reaching the platform.
+	e.SetOutgoingRateLimitCfg(OutgoingRateLimitCfg{MaxPerSecond: 0.001, Burst: 1}, nil)
+	if err := e.outgoingRL.Wait(context.Background(), "feishu"); err != nil {
+		t.Fatal(err)
+	}
+	liveCtx := e.ctx
+	stopped, stop := context.WithCancel(context.Background())
+	stop()
+	e.ctx = stopped
+	if rec := send(testCard); rec.Code == http.StatusOK || len(p.sends) != 0 {
+		t.Fatalf("send while stopping: status = %d, platform sends = %d; want a failure that never reached the platform", rec.Code, len(p.sends))
+	}
+	e.ctx = liveCtx
+	e.outgoingRL = nil
+
+	if rec := send(otherCard); rec.Code != http.StatusOK {
+		t.Fatalf("corrected card with the unused uuid: status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if rec := send(testCard); rec.Code != http.StatusConflict {
+		t.Fatalf("first card again after the corrected one was sent: status = %d, want 409", rec.Code)
+	}
+	if len(p.sends) != 1 {
+		t.Fatalf("platform sends = %d, want 1", len(p.sends))
+	}
+}
+
+// settle keeps a uuid while another send of the same card holds it or once
+// any send went to the platform, and drops it otherwise.
+func TestCardUUIDGuard_Settle(t *testing.T) {
+	var g cardUUIDGuard
+	a := cardDigest("s", json.RawMessage(`{"n":1}`))
+	b := cardDigest("s", json.RawMessage(`{"n":2}`))
+	mustClaim := func(d [32]byte) {
+		t.Helper()
+		if err := g.claim("k", d); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	mustClaim(a)
+	g.settle("k", a, false)
+	mustClaim(b) // unused uuid: free again
+	g.settle("k", b, false)
+
+	mustClaim(a)
+	mustClaim(a) // a concurrent retry of the same card
+	g.settle("k", a, false)
+	if g.claim("k", b) == nil {
+		t.Fatal("uuid freed while another send of the same card still held it")
+	}
+	g.settle("k", a, true)
+	if g.claim("k", b) == nil {
+		t.Fatal("uuid freed after a send reached the platform")
+	}
+
+	mustClaim(a)
+	g.settle("k", a, false) // a later send that never reached the platform
+	if g.claim("k", b) == nil {
+		t.Fatal("uuid freed by a failed send after an earlier one reached the platform")
+	}
+}
+
 // Concurrent sends that reuse one uuid for different cards: exactly one is
 // let through.
 func TestCardUUIDGuard_ConcurrentClaims(t *testing.T) {

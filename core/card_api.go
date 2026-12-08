@@ -58,8 +58,10 @@ const cardUUIDWindow = time.Hour
 const maxCardUUIDs = 4096
 
 type cardUUIDEntry struct {
-	digest [sha256.Size]byte
-	at     time.Time
+	digest  [sha256.Size]byte
+	at      time.Time
+	pending int  // claims not yet settled
+	sent    bool // a send with this uuid has gone to the platform
 }
 
 // cardUUIDGuard binds each recent card uuid to the session and card it was
@@ -86,8 +88,7 @@ func cardDigest(sessionKey string, card json.RawMessage) [sha256.Size]byte {
 }
 
 // claim binds uuid to digest. It fails with errCardUUIDReused when uuid is
-// still bound to another digest. A claim is kept even if the send then
-// fails: the platform may have consumed the uuid already.
+// still bound to another digest. Every successful claim must be settled.
 func (g *cardUUIDGuard) claim(uuid string, digest [sha256.Size]byte) error {
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -99,6 +100,8 @@ func (g *cardUUIDGuard) claim(uuid string, digest [sha256.Size]byte) error {
 		if entry.digest != digest {
 			return fmt.Errorf("%w for a different card or session in the last hour; the platform would keep the first card, so use a new uuid for new content", errCardUUIDReused)
 		}
+		entry.pending++
+		g.entries[uuid] = entry
 		return nil
 	}
 	if g.entries == nil {
@@ -107,8 +110,31 @@ func (g *cardUUIDGuard) claim(uuid string, digest [sha256.Size]byte) error {
 	if len(g.entries) >= maxCardUUIDs {
 		g.evictLocked(now)
 	}
-	g.entries[uuid] = cardUUIDEntry{digest: digest, at: now}
+	g.entries[uuid] = cardUUIDEntry{digest: digest, at: now, pending: 1}
 	return nil
+}
+
+// settle ends a claim. sent says whether the send went on to the platform:
+// the binding is then kept even if the send fails, because the platform may
+// have consumed the uuid already. A send that stopped before the platform
+// saw the uuid drops the binding, unless another send of the same card holds
+// or has used it, so a corrected card can take the uuid.
+func (g *cardUUIDGuard) settle(uuid string, digest [sha256.Size]byte, sent bool) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.entries[uuid]
+	if !ok || entry.digest != digest {
+		return
+	}
+	if entry.pending > 0 {
+		entry.pending--
+	}
+	entry.sent = entry.sent || sent
+	if !entry.sent && entry.pending == 0 {
+		delete(g.entries, uuid)
+		return
+	}
+	g.entries[uuid] = entry
 }
 
 // evictLocked drops expired uuids, and the oldest one if none has expired.
@@ -144,12 +170,21 @@ func (e *Engine) SendCardToSession(sessionKey string, card json.RawMessage, uuid
 	if !ok {
 		return "", fmt.Errorf("platform %s cannot send cards: %w", p.Name(), ErrNotSupported)
 	}
+	var digest [sha256.Size]byte
 	if uuid != "" {
-		if err := e.cardUUIDs.claim(uuid, cardDigest(sessionKey, card)); err != nil {
+		digest = cardDigest(sessionKey, card)
+		if err := e.cardUUIDs.claim(uuid, digest); err != nil {
 			return "", err
 		}
 	}
-	if err := e.waitOutgoing(p); err != nil {
+	err = e.waitOutgoing(p)
+	if uuid != "" {
+		// A send that never reached the platform (the engine is stopping)
+		// leaves the uuid unused; one that does may consume it even if it
+		// then fails.
+		e.cardUUIDs.settle(uuid, digest, err == nil)
+	}
+	if err != nil {
 		return "", err
 	}
 	return sender.SendRawCard(e.ctx, replyCtx, card, uuid)
