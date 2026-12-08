@@ -23,24 +23,28 @@ func (s *appServerSession) workspaceDependenciesEnabled() bool {
 }
 
 func (s *appServerSession) handleDynamicToolCall(rawID, paramsRaw json.RawMessage) {
+	s.handleDynamicToolCallWithGen(rawID, paramsRaw, 0)
+}
+
+func (s *appServerSession) handleDynamicToolCallWithGen(rawID, paramsRaw json.RawMessage, procGen uint64) {
 	if !s.workspaceDependenciesEnabled() {
-		s.rejectDynamicToolCall(rawID)
+		s.rejectDynamicToolCallWithGen(rawID, procGen)
 		return
 	}
 
 	var params appServerDynamicToolCallParams
 	if err := json.Unmarshal(paramsRaw, &params); err != nil || !isWorkspaceDependenciesTool(params.Namespace, params.Tool) {
-		s.rejectDynamicToolCall(rawID)
+		s.rejectDynamicToolCallWithGen(rawID, procGen)
 		return
 	}
 
 	var args map[string]json.RawMessage
 	if json.Unmarshal(params.Arguments, &args) != nil || args == nil || len(args) != 0 ||
 		strings.TrimSpace(params.CallID) == "" || !s.isWorkspaceDependenciesTurn(params) {
-		s.rejectDynamicToolCall(rawID)
+		s.rejectDynamicToolCallWithGen(rawID, procGen)
 		return
 	}
-	s.startWorkspaceLookup(rawID, params, loadWorkspaceDependencies, workspaceLookupTimeout)
+	s.startWorkspaceLookupWithGen(rawID, params, loadWorkspaceDependencies, workspaceLookupTimeout, procGen)
 }
 
 func (s *appServerSession) isWorkspaceDependenciesTurn(params appServerDynamicToolCallParams) bool {
@@ -54,12 +58,20 @@ func (s *appServerSession) isWorkspaceDependenciesTurn(params appServerDynamicTo
 }
 
 func (s *appServerSession) rejectDynamicToolCall(rawID json.RawMessage) {
-	_ = s.writeJSON(dynamicToolResult(rawID, false, "tool not available on this client"))
+	s.rejectDynamicToolCallWithGen(rawID, 0)
+}
+
+func (s *appServerSession) rejectDynamicToolCallWithGen(rawID json.RawMessage, procGen uint64) {
+	_ = s.writeServerResponse(procGen, dynamicToolResult(rawID, false, "tool not available on this client"))
 }
 
 func (s *appServerSession) startWorkspaceLookup(rawID json.RawMessage, params appServerDynamicToolCallParams, load func(string) (string, error), timeout time.Duration) {
+	s.startWorkspaceLookupWithGen(rawID, params, load, timeout, 0)
+}
+
+func (s *appServerSession) startWorkspaceLookupWithGen(rawID json.RawMessage, params appServerDynamicToolCallParams, load func(string) (string, error), timeout time.Duration, procGen uint64) {
 	if !s.workspaceLookupBusy.CompareAndSwap(false, true) {
-		_ = s.writeJSON(dynamicToolResult(rawID, false, "workspace dependency lookup already in progress"))
+		_ = s.writeServerResponse(procGen, dynamicToolResult(rawID, false, "workspace dependency lookup already in progress"))
 		return
 	}
 
@@ -105,7 +117,7 @@ func (s *appServerSession) startWorkspaceLookup(rawID json.RawMessage, params ap
 			return
 		default:
 		}
-		if err := s.writeJSONWithTimeout("item/tool/call", response, timeout); err != nil {
+		if err := s.writeServerResponseWithTimeout(procGen, "item/tool/call", response, timeout); err != nil {
 			slog.Debug("codex app-server: workspace dependency response failed", "error", err)
 		}
 	}()
