@@ -189,6 +189,17 @@ func (s *appServerSession) handleSubagentNotification(method string, raw json.Ra
 		}
 		return true
 	}
+	switch method {
+	case "turn/started", "turn/completed", "item/started", "item/completed",
+		"thread/tokenUsage/updated", "error":
+		// The thread-scoped methods the generic handler acts on: a child's
+		// must be claimed here, or it would reach the parent's turn.
+	default:
+		// The generic handler ignores every other method, so a child's cannot
+		// leak into the parent. Skip the probe: deltas are the bulk of the
+		// stream.
+		return false
+	}
 	// Inspect only the routing field first. Parent notifications are decoded by
 	// the generic handler; do not allocate their item maps a second time here.
 	var route struct {
