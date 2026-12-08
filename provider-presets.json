@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "atlara",
+      "display_name": "Atlara",
+      "description": "Local-first, OpenAI-compatible AI API for open models (DeepSeek, GLM, Kimi, Qwen). The Atlara desktop app runs them on your own computer, and the same API serves them in the cloud, through Anthropic Messages, OpenAI Responses and Chat Completions APIs. Pay per token from prepaid credits.",
+      "description_zh": "本地优先、兼容 OpenAI 的 AI API，面向开源模型（DeepSeek、GLM、Kimi、Qwen）。Atlara 桌面应用在你自己的电脑上运行这些模型，同一个 API 也在云端提供，支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。按 Token 从预付额度扣费。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "Open Models"],
+      "tier": 3,
+      "website": "https://atlara.ai",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.atlara.ai",
+          "model": "DeepSeek-V4.1-Flash",
+          "models": ["DeepSeek-V4.1-Flash", "GLM-5.3", "moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4-pro"]
+        },
+        "codex": {
+          "base_url": "https://api.atlara.ai/v1",
+          "model": "DeepSeek-V4.1-Flash",
+          "models": ["DeepSeek-V4.1-Flash", "GLM-5.3", "moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4-pro"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.atlara.ai/v1",
+          "model": "DeepSeek-V4.1-Flash",
+          "models": ["DeepSeek-V4.1-Flash", "GLM-5.3", "moonshotai/kimi-k3.1-pro", "deepseek/deepseek-v4-pro"]
+        }
+      }
     }
   ]
 }
