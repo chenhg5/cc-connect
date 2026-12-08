@@ -793,8 +793,8 @@ func (s *interactiveState) isStopped() bool {
 
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped {
+		s.mu.Unlock()
 		return
 	}
 	s.stopped = true
@@ -802,6 +802,13 @@ func (s *interactiveState) markStopped() {
 		s.stopCh = make(chan struct{})
 	}
 	close(s.stopCh)
+	subagents := s.subagents
+	s.mu.Unlock()
+	// The agent session is going away, and its subagents with it: close
+	// their cards rather than leave them running.
+	if subagents != nil {
+		subagents.interrupt()
+	}
 }
 
 // resolve safely closes the Resolved channel exactly once.
@@ -2548,6 +2555,10 @@ func (e *Engine) Stop() error {
 	if e.observeCancel != nil {
 		e.observeCancel()
 	}
+
+	// Let the subagent card workers close their open cards while the
+	// platforms can still edit them.
+	e.awaitSubagentCards()
 
 	// Stop platforms after cancellation so they can unwind against the closed context.
 	var errs []error

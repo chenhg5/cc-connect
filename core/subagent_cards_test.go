@@ -595,3 +595,123 @@ func TestSubagentCards_LaterTitleRelabelsTheCard(t *testing.T) {
 		t.Fatalf("woken card state = %s, want running", payload.State)
 	}
 }
+
+// TestSubagentCards_SessionTeardownClosesOpenCards resets a conversation
+// while one subagent still runs and another has just finished. The agent
+// session is gone, so nothing would ever finish the running one: its card
+// must close as failed instead of spinning forever, the finished one keeps
+// its outcome, and events that arrive after the teardown are ignored.
+func TestSubagentCards_SessionTeardownClosesOpenCards(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	sessionKey := "test:subagent-teardown"
+	state := &interactiveState{agentSession: newControllableSession("sid"), platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[sessionKey] = state
+	e.interactiveMu.Unlock()
+
+	send := func(ev SubagentEvent) { e.handleSubagentEvent(state, subagentEvent(ev)) }
+	send(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count 1 2 3"})
+	send(SubagentEvent{ID: "b", Phase: SubagentStarted, Title: "Find the config", Kind: "Explore", Prompt: "where is config.toml"})
+	send(SubagentEvent{ID: "b", Phase: SubagentFinished, Status: "completed"})
+	waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool { return c[cardA] != nil && c[cardB] != nil })
+
+	e.cleanupInteractiveState(sessionKey)
+	send(SubagentEvent{ID: "a", Phase: SubagentStep, Step: ProgressCardEntry{Kind: ProgressEntryInfo, Text: "after teardown"}})
+	send(SubagentEvent{ID: "c", Phase: SubagentStarted, Title: "Late", Prompt: "late"})
+
+	cards := waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool {
+		return c[cardA].State == ProgressCardStateFailed && c[cardB].State == ProgressCardStateCompleted
+	})
+	if cards[cardA].State != ProgressCardStateFailed || cards[cardB].State != ProgressCardStateCompleted {
+		t.Fatalf("after teardown: A %s, B %s; want A failed, B completed", cards[cardA].State, cards[cardB].State)
+	}
+	if len(cards) != 2 || strings.Contains(strings.Join(cardTexts(cards[cardA]), "\n"), "after teardown") {
+		t.Fatalf("events after teardown reached the cards: %+v", cards)
+	}
+	c := e.subagentCardsFor(state)
+	deadline := time.Now().Add(2 * subagentCardTick)
+	for {
+		c.mu.Lock()
+		running := c.running
+		c.mu.Unlock()
+		if !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("card worker still running after every card closed")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestSubagentCards_EngineStopClosesOpenCards stops the engine while a
+// subagent runs. Stop must close the card before it returns, i.e. before the
+// platforms are stopped, although the engine context is already cancelled.
+func TestSubagentCards_EngineStopClosesOpenCards(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	state := &interactiveState{platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates["test:subagent-stop"] = state
+	e.interactiveMu.Unlock()
+
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count 1 2 3"}))
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStep, Step: ProgressCardEntry{Kind: ProgressEntryInfo, Text: "one"}}))
+	waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool { return c[cardA] != nil })
+
+	_ = e.Stop()
+	if card := p.cards(t)[cardA]; card == nil || card.State != ProgressCardStateFailed {
+		t.Fatalf("card after Stop = %+v, want it closed as failed", card)
+	}
+}
+
+// TestSubagentCards_SilentCardsCloseAndClosedCardsArePruned drives the
+// worker's tick by hand: subagents silent for subagentCardIdle get their
+// cards closed as failed, and a closed card is dropped from the map once
+// subagentCardRetain has passed, so a long conversation does not keep every
+// card it ever showed.
+func TestSubagentCards_SilentCardsCloseAndClosedCardsArePruned(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	c := &subagentCards{e: e, cards: make(map[string]*subagentCard)}
+	apply := func(ev SubagentEvent) { c.apply(subagentOp{event: ev, platform: p, replyCtx: "ctx"}) }
+	apply(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count"})
+	apply(SubagentEvent{ID: "b", Phase: SubagentStarted, Title: "Find the config", Kind: "Explore", Prompt: "where"})
+	apply(SubagentEvent{ID: "b", Phase: SubagentFinished, Status: "completed"})
+	tick := func(silent bool) bool {
+		if silent {
+			c.closeOpen()
+		}
+		for _, card := range c.cards {
+			card.writer.lastUpdateAt = time.Time{}
+			c.flush(card)
+		}
+		c.prune()
+		return c.idle(silent)
+	}
+	if tick(false) || c.open != 1 {
+		t.Fatalf("worker with an open card went idle (open=%d)", c.open)
+	}
+	if !tick(true) || c.open != 0 {
+		t.Fatalf("silent worker did not close its cards (open=%d)", c.open)
+	}
+	if cards := p.cards(t); cards[cardA].State != ProgressCardStateFailed || cards[cardB].State != ProgressCardStateCompleted {
+		t.Fatalf("A %s, B %s; want the silent one failed, the finished one completed", cards[cardA].State, cards[cardB].State)
+	}
+	if len(c.cards) != 2 {
+		t.Fatalf("recently closed cards were pruned: %d left", len(c.cards))
+	}
+	c.cards["b"].closedAt = time.Now().Add(-subagentCardRetain)
+	c.prune()
+	if _, ok := c.cards["b"]; ok || c.cards["a"] == nil {
+		t.Fatalf("prune kept the expired card or dropped the recent one: %v", c.cards)
+	}
+	// A later start reopens the card closed for silence.
+	apply(SubagentEvent{ID: "a", Phase: SubagentStarted})
+	if card := c.cards["a"]; card.finished || card.state != ProgressCardStateRunning || c.open != 1 {
+		t.Fatalf("start did not reopen the silent card: %+v (open=%d)", card, c.open)
+	}
+}
