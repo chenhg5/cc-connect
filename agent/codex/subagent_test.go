@@ -350,6 +350,24 @@ func TestAppServerSubagents_LifecycleSurvivesFullQueue(t *testing.T) {
 	}
 }
 
+// Only the methods the generic handler acts on are probed for a child's
+// thread ID; a child's error is still kept away from the parent's turn.
+func TestAppServerSubagents_ProbesOnlyThreadScopedMethods(t *testing.T) {
+	s := &appServerSession{ctx: context.Background(), events: make(chan core.Event, 8), currentTurn: "parent-turn"}
+	s.threadID.Store("parent")
+	subagentNotification(s, "thread/started", `{"thread":{"id":"child","parentThreadId":"parent"}}`)
+	<-s.events
+	delta := json.RawMessage(`{"threadId":"child","turnId":"t","itemId":"i","delta":"partial"}`)
+	if s.handleSubagentNotification("item/agentMessage/delta", delta) {
+		t.Fatal("a method the generic handler ignores must not be probed")
+	}
+	subagentNotification(s, "item/agentMessage/delta", string(delta))
+	subagentNotification(s, "error", `{"threadId":"child","turnId":"t","error":{"message":"child failed"},"message":"child failed","willRetry":false}`)
+	if events := subagentEvents(s.events); len(events) != 0 || s.currentTurn != "parent-turn" {
+		t.Fatalf("child notifications reached the parent: events=%+v turn=%q", events, s.currentTurn)
+	}
+}
+
 func BenchmarkAppServerSubagents_ParentRouting(b *testing.B) {
 	s := &appServerSession{}
 	s.threadID.Store("parent")
