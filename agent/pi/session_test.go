@@ -740,7 +740,7 @@ done
 	if err != nil {
 		t.Fatalf("newPiSession resume failed: %v", err)
 	}
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 
 	if got := s.CurrentSessionID(); got != wantID {
 		t.Fatalf("CurrentSessionID() = %q, want %q", got, wantID)
