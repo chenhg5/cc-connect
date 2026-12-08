@@ -202,7 +202,7 @@ func TestAppServerSubagents_IdleBeforeAuthoritativeCompletion(t *testing.T) {
 }
 
 func TestExecSubagents_AllWakeToolSpellingsReopenFinishedCard(t *testing.T) {
-	for _, tool := range []string{"sendInput", "send_input", "resumeAgent", "resume_agent", "followupTask", "followup_task"} {
+	for _, tool := range []string{"sendInput", "send_input", "sendMessage", "send_message", "resumeAgent", "resume_agent", "followupTask", "followup_task"} {
 		t.Run(tool, func(t *testing.T) {
 			s := &codexSession{ctx: context.Background(), events: make(chan core.Event, 32)}
 			for _, item := range []map[string]any{
