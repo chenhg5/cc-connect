@@ -52,6 +52,8 @@ type threadFilesServer struct {
 	failMsgID  string          // resource download for this message returns 500
 	hangIDs    map[string]bool // resource downloads for these messages never answer
 	hangList   bool            // the thread listing never answers
+	hangPage   int             // when > 0, listing pages from this index on never answer
+	failPage   int             // when > 0, listing pages from this index on return an error code
 	items      []map[string]any
 	pages      [][]map[string]any        // when set, served page by page instead of items
 	single     map[string]map[string]any // GET /im/v1/messages/:id responses
@@ -73,7 +75,7 @@ func newThreadFilesServer(t *testing.T, items []map[string]any) *threadFilesServ
 		case r.URL.Path == "/open-apis/im/v1/messages":
 			s.mu.Lock()
 			s.listCalls++
-			code, items, pages, hangList := s.listCode, s.items, s.pages, s.hangList
+			code, items, pages, hangList, hangPage, failPage := s.listCode, s.items, s.pages, s.hangList, s.hangPage, s.failPage
 			s.mu.Unlock()
 			if hangList {
 				<-r.Context().Done()
@@ -91,6 +93,14 @@ func newThreadFilesServer(t *testing.T, items []map[string]any) *threadFilesServ
 				idx := 0
 				if tok := q.Get("page_token"); tok != "" {
 					idx, _ = strconv.Atoi(tok)
+				}
+				if hangPage > 0 && idx >= hangPage {
+					<-r.Context().Done()
+					return
+				}
+				if failPage > 0 && idx >= failPage {
+					writeJSON(t, w, map[string]any{"code": 230001, "msg": "internal error"})
+					return
 				}
 				next := strconv.Itoa(idx + 1)
 				writeJSON(t, w, map[string]any{"code": 0, "msg": "success", "data": map[string]any{
@@ -478,6 +488,55 @@ func TestThreadBackfillListingHasOwnBudget(t *testing.T) {
 	if !strings.Contains(msg.ExtraContent, "listing the thread took longer than 200ms") {
 		t.Fatalf("ExtraContent = %q, want a notice that the listing ran out of time", msg.ExtraContent)
 	}
+}
+
+// A listing whose later page hangs or fails still forwards what the pages
+// already read hold: listing is newest first, so those are the attachments
+// closest to the instruction.
+func TestThreadBackfillKeepsPagesListedBeforeListingCut(t *testing.T) {
+	now := time.Now().UnixMilli()
+	newPages := func() [][]map[string]any {
+		return [][]map[string]any{
+			{
+				threadItem("om_new", "file", tfAlice, `{"file_key":"kn","file_name":"new.log"}`, now-1000, false),
+				threadItem("om_chat", "text", tfBob, `{"text":"chatter"}`, now-2000, false),
+			},
+			{threadItem("om_old", "file", tfAlice, `{"file_key":"ko","file_name":"old.log"}`, now-3000, false)},
+		}
+	}
+	check := func(t *testing.T, s *threadFilesServer, wantNotice string) {
+		t.Helper()
+		got := make(chan *core.Message, 1)
+		p := s.platform(func(_ core.Platform, msg *core.Message) { got <- msg })
+		start := time.Now()
+		sendGroupText(t, p, tfTrigger, tfAlice, "@_user_1 analyse", now, true)
+		msg := waitMessage(t, got)
+		if elapsed := time.Since(start); elapsed > 2*time.Second {
+			t.Fatalf("turn dispatched after %s, want the listing cut off at its own budget", elapsed)
+		}
+		if len(msg.Files) != 1 || msg.Files[0].FileName != "new.log" {
+			t.Fatalf("Files = %+v, want new.log from the first page", msg.Files)
+		}
+		if !strings.Contains(msg.ExtraContent, "latest 2 messages") || !strings.Contains(msg.ExtraContent, wantNotice) {
+			t.Fatalf("ExtraContent = %q, want a notice that only the latest 2 messages were read (%q)", msg.ExtraContent, wantNotice)
+		}
+		if calls, downloads := s.stats(); calls != 2 || len(downloads) != 1 || downloads[0] != "om_new" {
+			t.Fatalf("list calls = %d, downloads = %v, want 2 calls and om_new only", calls, downloads)
+		}
+	}
+
+	t.Run("second page hangs", func(t *testing.T) {
+		shortenThreadBackfill(t, 5*time.Second, 200*time.Millisecond)
+		s := newThreadFilesServer(t, nil)
+		s.pages, s.hangPage = newPages(), 1
+		check(t, s, "listing older messages took longer than 200ms")
+	})
+
+	t.Run("second page fails", func(t *testing.T) {
+		s := newThreadFilesServer(t, nil)
+		s.pages, s.failPage = newPages(), 1
+		check(t, s, "listing older messages failed")
+	})
 }
 
 func TestThreadBackfillReportsMissingScopeOncePerThread(t *testing.T) {

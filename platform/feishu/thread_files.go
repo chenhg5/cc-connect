@@ -118,6 +118,7 @@ const (
 	threadWindowComplete      threadWindowLimit = iota
 	threadWindowAttachmentCap                   // more than threadBackfillMaxAttachments in the window
 	threadWindowPageCap                         // threadBackfillMaxPages pages read, boundary not reached
+	threadWindowListCut                         // a later page failed or ran out of time; earlier pages kept
 )
 
 // deniedThreads is a small bounded TTL set of threads already told that
@@ -234,17 +235,27 @@ func threadItemAttachment(item threadListItem) (threadAttachmentMeta, bool) {
 
 // listThreadAttachments walks the thread newest-first and returns the file
 // and image messages userID posted after their previous non-command @bot
-// message, oldest first. When a cap stops the walk early, the newest
-// attachments are kept (they are the ones closest to the instruction) and
-// limit says which cap was hit.
-func (p *Platform) listThreadAttachments(ctx context.Context, threadID, currentID, userID string, currentMs int64, skip map[string]bool) ([]threadAttachmentMeta, threadWindowLimit, error) {
+// message, oldest first, and how many thread messages it listed. When a cap
+// stops the walk early, the newest attachments are kept (they are the ones
+// closest to the instruction) and limit says which cap was hit. When a page
+// after the first fails or runs out of time, the attachments from the pages
+// already read are kept the same way: limit is threadWindowListCut and err is
+// the failure. A failure on the first page returns no attachments.
+func (p *Platform) listThreadAttachments(ctx context.Context, threadID, currentID, userID string, currentMs int64, skip map[string]bool) ([]threadAttachmentMeta, threadWindowLimit, int, error) {
 	if p.client == nil {
-		return nil, threadWindowComplete, nil
+		return nil, threadWindowComplete, 0, nil
 	}
 	var found []threadAttachmentMeta
 	limit := threadWindowComplete
+	listed := 0
 	pageToken := ""
 	page := 0
+	fail := func(err error) ([]threadAttachmentMeta, threadWindowLimit, int, error) {
+		if page == 0 {
+			return nil, limit, 0, err
+		}
+		return oldestFirst(found), threadWindowListCut, listed, err
+	}
 walk:
 	for ; page < threadBackfillMaxPages; page++ {
 		q := url.Values{}
@@ -260,15 +271,16 @@ walk:
 		}
 		apiResp, err := p.client.Get(ctx, "/open-apis/im/v1/messages?"+q.Encode(), nil, larkcore.AccessTokenTypeTenant)
 		if err != nil {
-			return nil, limit, fmt.Errorf("list thread messages: %w", err)
+			return fail(fmt.Errorf("list thread messages: %w", err))
 		}
 		var resp threadListResponse
 		if err := json.Unmarshal(apiResp.RawBody, &resp); err != nil {
-			return nil, limit, fmt.Errorf("list thread messages: parse response: %w", err)
+			return fail(fmt.Errorf("list thread messages: parse response: %w", err))
 		}
 		if resp.Code != 0 {
-			return nil, limit, &threadListError{code: resp.Code, msg: resp.Msg}
+			return fail(&threadListError{code: resp.Code, msg: resp.Msg})
 		}
+		listed += len(resp.Data.Items)
 		for _, item := range resp.Data.Items {
 			if item.MessageID == currentID || item.Deleted {
 				continue
@@ -304,10 +316,15 @@ walk:
 	if page == threadBackfillMaxPages {
 		limit = threadWindowPageCap
 	}
-	for i, j := 0, len(found)-1; i < j; i, j = i+1, j-1 {
-		found[i], found[j] = found[j], found[i]
+	return oldestFirst(found), limit, listed, nil
+}
+
+// oldestFirst reverses metas collected newest first, in place.
+func oldestFirst(metas []threadAttachmentMeta) []threadAttachmentMeta {
+	for i, j := 0, len(metas)-1; i < j; i, j = i+1, j-1 {
+		metas[i], metas[j] = metas[j], metas[i]
 	}
-	return found, limit, nil
+	return metas
 }
 
 type threadListError struct {
@@ -347,10 +364,10 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 	ctx, cancel := context.WithTimeout(ctx, threadBackfillTimeout)
 	defer cancel()
 	listCtx, cancelList := context.WithTimeout(ctx, threadBackfillListTimeout)
-	metas, limit, err := p.listThreadAttachments(listCtx, threadID, currentID, userID, currentMs, skip)
+	metas, limit, listed, err := p.listThreadAttachments(listCtx, threadID, currentID, userID, currentMs, skip)
 	listTimedOut := errors.Is(listCtx.Err(), context.DeadlineExceeded)
 	cancelList()
-	if err != nil {
+	if err != nil && limit != threadWindowListCut {
 		var listErr *threadListError
 		if errors.As(err, &listErr) && listErr.denied() {
 			if !p.threadBackfillDenied.firstNotice(threadID, time.Now()) {
@@ -389,6 +406,18 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 		out.notices = append(out.notices, fmt.Sprintf(
 			"[Only files and images among the latest %d messages of this thread are attached; older ones are not.]",
 			threadBackfillMaxPages*threadBackfillPageSize))
+	case threadWindowListCut:
+		// The newest pages are in: forward what they hold rather than
+		// nothing, and say the older part of the window was not read.
+		reason := fmt.Sprintf("listing older messages took longer than %s", threadBackfillListTimeout)
+		if !listTimedOut {
+			reason = "listing older messages failed: " + clipThreadNotice(err.Error(), 200)
+		}
+		slog.Warn(p.tag()+": thread attachment backfill listing cut short; forwarding attachments from the pages read",
+			"thread_id", threadID, "message_id", currentID, "listed_messages", listed, "attachments", len(metas), "error", err)
+		out.notices = append(out.notices, fmt.Sprintf(
+			"[Only files and images among the latest %d messages of this thread are attached; %s, so older ones are not.]",
+			listed, reason))
 	}
 	if len(metas) == 0 {
 		slog.Debug(p.tag()+": no thread attachments to backfill", "thread_id", threadID, "message_id", currentID)
