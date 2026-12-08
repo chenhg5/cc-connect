@@ -81,14 +81,20 @@ type subagentCards struct {
 	cards map[string]*subagentCard // worker only
 }
 
+// subagentCardsFor returns the conversation's subagent cards, creating them
+// on first use. Once the state is stopped (its agent session is going away)
+// the cards it returns are closed and ignore events: checked under the same
+// lock markStopped takes, so a reader still running after markStopped cannot
+// open a card that nothing would ever close.
 func (e *Engine) subagentCardsFor(state *interactiveState) *subagentCards {
 	state.mu.Lock()
 	defer state.mu.Unlock()
 	if state.subagents == nil {
 		state.subagents = &subagentCards{
-			e:     e,
-			wake:  make(chan struct{}, 1),
-			cards: make(map[string]*subagentCard),
+			e:      e,
+			wake:   make(chan struct{}, 1),
+			cards:  make(map[string]*subagentCard),
+			closed: state.stopped,
 		}
 	}
 	return state.subagents

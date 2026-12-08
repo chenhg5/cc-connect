@@ -5694,14 +5694,21 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// could relay (or worse, respond to) an event that belongs to
 			// the incoming foreground turn. The caller has already set
 			// eventsNeedResync on timeout, so any buffered events will be
-			// drained before the foreground turn reads them.
+			// drained before the foreground turn reads them. A subagent
+			// event is the exception: it belongs to no turn, so it still
+			// goes to its card.
 			select {
 			case <-ctx.Done():
-				slog.Warn("unsolicited reader: event received after cancellation, dropping",
-					"session", sessionKey, "event_type", event.Type)
-				state.mu.Lock()
-				state.eventsNeedResync = true
-				state.mu.Unlock()
+				if event.Type == EventSubagent {
+					// A lost finish would leave its card running.
+					e.handleSubagentEvent(state, event)
+				} else {
+					slog.Warn("unsolicited reader: event received after cancellation, dropping",
+						"session", sessionKey, "event_type", event.Type)
+					state.mu.Lock()
+					state.eventsNeedResync = true
+					state.mu.Unlock()
+				}
 				flushPartial("cancelled")
 				return
 			default:

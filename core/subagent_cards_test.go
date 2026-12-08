@@ -715,3 +715,70 @@ func TestSubagentCards_SilentCardsCloseAndClosedCardsArePruned(t *testing.T) {
 		t.Fatalf("start did not reopen the silent card: %+v (open=%d)", card, c.open)
 	}
 }
+
+// TestSubagentCards_StoppedStateOpensNoCards covers a reader still running
+// after markStopped found no cards to close: its subagent events must not
+// open a card on the stopped state, where nothing would ever close it.
+func TestSubagentCards_StoppedStateOpensNoCards(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	state := &interactiveState{platform: p, replyCtx: "ctx"}
+	state.markStopped() // no subagent cards yet: nothing to close
+
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count 1 2 3"}))
+	c := e.subagentCardsFor(state)
+	c.mu.Lock()
+	running, closed, queued := c.running, c.closed, len(c.pending)
+	c.mu.Unlock()
+	if running || !closed || queued != 0 {
+		t.Fatalf("stopped state took a subagent event: running=%v closed=%v queued=%d", running, closed, queued)
+	}
+	p.cardsMu.Lock()
+	shown := len(p.order)
+	p.cardsMu.Unlock()
+	if shown != 0 {
+		t.Fatalf("stopped state showed %d subagent cards", shown)
+	}
+}
+
+// TestSubagentCards_UnsolicitedReaderKeepsSubagentEventOnCancel races the
+// unsolicited reader's cancellation against a subagent event: with both
+// ready, the reader may read the event and then see that it was cancelled.
+// It drops other events then, but a subagent event must still reach its card
+// (a lost finish would leave the card running). The reader runs many times
+// so that it reads the event, rather than seeing the cancellation first, in
+// some of them.
+func TestSubagentCards_UnsolicitedReaderKeepsSubagentEventOnCancel(t *testing.T) {
+	p := &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	key := "test:subagent-cancelled-reader"
+	session := e.sessions.GetOrCreateActive(key)
+	state := &interactiveState{platform: p, replyCtx: "ctx"}
+
+	read := 0
+	for i := 0; i < 64; i++ {
+		as := newControllableSession("sid")
+		as.events <- subagentEvent(SubagentEvent{ID: fmt.Sprintf("s%d", i), Phase: SubagentStarted, Title: fmt.Sprintf("task %d", i), Prompt: "go"})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		e.runUnsolicitedReader(ctx, cancel, make(chan struct{}), make(chan struct{}), state, as, session, e.sessions, key, "")
+		if len(as.events) == 0 {
+			read++
+		}
+	}
+	if read == 0 {
+		t.Skip("the reader never read an event after its cancellation")
+	}
+	cards := waitForCards(t, p, func(c map[string]*ProgressCardPayload) bool { return len(c) == read })
+	if len(cards) != read {
+		t.Fatalf("reader read %d subagent starts after its cancellation, but %d reached a card", read, len(cards))
+	}
+	state.mu.Lock()
+	resync := state.eventsNeedResync
+	state.mu.Unlock()
+	if resync {
+		t.Fatal("a subagent event handed to its card must not force a resync")
+	}
+}
