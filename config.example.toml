@@ -1893,6 +1893,15 @@ app_secret = "your-feishu-app-secret"
 # 默认 5；<= 0 或无效值回退为 5。
 # request_user_input_timeout_mins = 5
 #
+# Optional (app_server over local stdio only): share one Codex app-server
+# between all sessions of this project, each session being one thread of it,
+# instead of one process per session. Each thread keeps its own cwd and session
+# env (via shell_environment_policy.set). Disabled by default.
+# 可选（仅 app_server 本机 stdio）：本项目所有会话共用一个 Codex app-server，
+# 每个会话是其中一个 thread，而不是每个会话一个进程。每个 thread 保留自己的
+# cwd 和会话环境变量（通过 shell_environment_policy.set）。默认关闭。
+# codex_shared_app_server = true
+#
 # Mode options / 模式说明:
 # - "suggest":   read-only; app_server requests approval when needed, exec cannot prompt / 只读；app_server 按需请求审批，exec 无交互审批
 # - "auto-edit": workspace-write with no approval prompts (same as full-auto) / 工作区可写，无审批提示（等同 full-auto）
