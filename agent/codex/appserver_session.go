@@ -210,9 +210,11 @@ type appServerSession struct {
 	turnRevision uint64 // terminal notifications can precede the turn/start response
 	preambleSent bool
 
-	runtimeMu sync.RWMutex
-	usage     *core.UsageReport
-	context   *core.ContextUsage
+	goal         *core.Goal
+	goalRevision uint64
+	runtimeMu    sync.RWMutex
+	usage        *core.UsageReport
+	context      *core.ContextUsage
 }
 
 const (
@@ -276,6 +278,7 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		_ = s.Close()
 		return nil, err
 	}
+	s.probeGoal(resumeID)
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
@@ -1296,6 +1299,8 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
 	switch method {
+	case "thread/goal/updated", "thread/goal/cleared":
+		s.handleGoalNotification(method, paramsRaw)
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) {
