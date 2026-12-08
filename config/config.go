@@ -912,15 +912,19 @@ func projectQuietEffective(cfg *Config, proj *ProjectConfig) bool {
 }
 
 // EffectiveNarration resolves [display] narration: project, then global,
-// then "message".
+// then "message". Values are matched case-insensitively, like card_mode.
 func EffectiveNarration(cfg *Config, proj *ProjectConfig) string {
 	if proj != nil && proj.Display != nil && proj.Display.Narration != nil {
-		return *proj.Display.Narration
+		return normalizeNarration(*proj.Display.Narration)
 	}
 	if cfg.Display.Narration != nil {
-		return *cfg.Display.Narration
+		return normalizeNarration(*cfg.Display.Narration)
 	}
 	return NarrationMessage
+}
+
+func normalizeNarration(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
 }
 
 // EffectiveDisplay resolves the per-project [projects.display] override on top
@@ -1216,7 +1220,7 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
 	}
 	if display.Narration != nil {
-		switch *display.Narration {
+		switch normalizeNarration(*display.Narration) {
 		case NarrationMessage, NarrationProgress:
 		default:
 			return fmt.Errorf("config: %s.narration must be \"message\" or \"progress\"", prefix)

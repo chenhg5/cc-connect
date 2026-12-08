@@ -8,9 +8,14 @@ import (
 
 func newNarrationEngine(t *testing.T, p Platform, narration string) *Engine {
 	t.Helper()
+	return newNarrationEngineWith(t, p, DisplayCfg{Mode: "full", ThinkingMessages: true, ToolMessages: true, Narration: narration})
+}
+
+func newNarrationEngineWith(t *testing.T, p Platform, cfg DisplayCfg) *Engine {
+	t.Helper()
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
-	e.SetDisplayConfig(DisplayCfg{Mode: "full", ThinkingMessages: true, ToolMessages: true, Narration: narration})
+	e.SetDisplayConfig(cfg)
 	return e
 }
 
@@ -154,6 +159,64 @@ func TestProcessInteractiveEvents_NarrationHoldsSilentPrefix(t *testing.T) {
 	}
 	if updates := infoTexts(lastProgressItems(t, p)); len(updates) != 0 {
 		t.Fatalf("partial NO_REPLY reached the card: %q", updates)
+	}
+}
+
+// The compact progress style cannot take text back either: a partial
+// NO_REPLY is held out of it too.
+func TestProcessInteractiveEvents_NarrationHoldsSilentPrefixCompact(t *testing.T) {
+	p := &stubCompactProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, style: "compact"}
+	e := newNarrationEngine(t, p, narrationProgress)
+	runNarrationTurn(t, e, p, "test:narration-silent-prefix-compact",
+		Event{Type: EventText, Content: "Looking."},
+		Event{Type: EventThinking, Content: "checking"},
+		Event{Type: EventText, Content: "NO"},
+		Event{Type: EventThinking, Content: "checking again"},
+		Event{Type: EventText, Content: "_REPLY"},
+		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
+	)
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Fatalf("sent = %q, want a silent turn", sent)
+	}
+	drawn := append(p.getPreviewStarts(), p.getPreviewEdits()...)
+	if len(drawn) == 0 || !strings.Contains(drawn[len(drawn)-1], "Looking.") {
+		t.Fatalf("narration missing from the compact progress: %q", drawn)
+	}
+	for _, content := range drawn {
+		for _, line := range strings.Split(content, "\n") {
+			if strings.TrimSpace(line) == "NO" {
+				t.Fatalf("partial NO_REPLY reached the compact progress: %q", content)
+			}
+		}
+	}
+}
+
+// Without a progress card nothing can be taken back once shown, so there is
+// nothing to hold a partial NO_REPLY for: a segment that merely looks like
+// the start of one ("NO", "No") is sent as a message, as with "message", and
+// a turn ending on a tool call after it is not left without a reply.
+func TestProcessInteractiveEvents_NarrationSilentPrefixWithoutProgressCard(t *testing.T) {
+	for _, segment := range []string{"N", "NO", "No", "NO_R"} {
+		t.Run(segment, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			e := newNarrationEngine(t, p, narrationProgress)
+			runNarrationTurn(t, e, p, "test:narration-plain-prefix-"+segment,
+				Event{Type: EventText, Content: segment},
+				Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
+				Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+				Event{Type: EventResult, Done: true},
+			)
+			sent := p.getSent()
+			count := 0
+			for _, msg := range sent {
+				if msg == segment {
+					count++
+				}
+			}
+			if count != 1 {
+				t.Fatalf("%q sent %d times, want once; sent=%q", segment, count, sent)
+			}
+		})
 	}
 }
 
@@ -312,5 +375,73 @@ func TestProcessInteractiveEvents_NarrationForgottenBetweenQueuedTurns(t *testin
 	}
 	if sent := strings.Join(p.getSent(), "\n"); strings.Count(sent, "First answer.") != 1 {
 		t.Fatalf("first answer sent %d times: %q", strings.Count(sent, "First answer."), sent)
+	}
+}
+
+// visibleOutput is everything a stub platform showed: messages, previews
+// started and preview edits.
+func visibleOutput(p *stubCompactProgressPlatform) []string {
+	out := append([]string{}, p.getSent()...)
+	out = append(out, "--previews--")
+	out = append(out, p.getPreviewStarts()...)
+	out = append(out, "--edits--")
+	return append(out, p.getPreviewEdits()...)
+}
+
+// display.mode = "quiet" keeps its own path under narration "progress": all
+// text in one streamed card, its parts kept apart by the separator, exactly
+// as with "message".
+func TestProcessInteractiveEvents_NarrationQuietKeepsQuietPath(t *testing.T) {
+	events := []Event{
+		{Type: EventText, Content: "First part"},
+		{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
+		{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+		{Type: EventThinking, Content: "planning"},
+		{Type: EventText, Content: "Second part"},
+		{Type: EventResult, Content: "Second part", Done: true},
+	}
+	run := func(narration string) []string {
+		p := &stubCompactProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+		e := newNarrationEngineWith(t, p, DisplayCfg{Mode: "quiet", CardMode: "legacy", Narration: narration})
+		runNarrationTurn(t, e, p, "telegram:narration-quiet-"+narration, events...)
+		return visibleOutput(p)
+	}
+	progress := run(narrationProgress)
+	if joined := strings.Join(progress, "\n"); !strings.Contains(joined, "First part\n\nSecond part") ||
+		strings.Contains(joined, "First partSecond part") {
+		t.Fatalf("quiet text parts not kept apart under narration progress: %q", progress)
+	}
+	if message := run("message"); strings.Join(message, "\x00") != strings.Join(progress, "\x00") {
+		t.Fatalf("quiet output differs:\nmessage:  %q\nprogress: %q", message, progress)
+	}
+}
+
+// card_mode = "rich" keeps its own path under narration "progress": the
+// narration stays in the rich card and no progress card is drawn.
+func TestProcessInteractiveEvents_NarrationRichKeepsRichPath(t *testing.T) {
+	events := []Event{
+		{Type: EventText, Content: "Let me check."},
+		{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
+		{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+		{Type: EventText, Content: "Answer."},
+		{Type: EventResult, Content: "Answer.", Done: true},
+	}
+	run := func(narration string) []string {
+		p := newProgressCardPlatform()
+		e := newNarrationEngineWith(t, p, DisplayCfg{Mode: "full", CardMode: "rich", ThinkingMessages: true, ToolMessages: true, Narration: narration})
+		runNarrationTurn(t, e, p, "test:narration-rich-"+narration, events...)
+		return visibleOutput(p)
+	}
+	progress := run(narrationProgress)
+	if !strings.Contains(strings.Join(progress, "\n"), "Let me check.") {
+		t.Fatalf("narration missing from the rich card: %q", progress)
+	}
+	for _, content := range progress {
+		if strings.HasPrefix(content, ProgressCardPayloadPrefix) {
+			t.Fatalf("rich mode drew a progress card under narration progress: %q", progress)
+		}
+	}
+	if message := run("message"); strings.Join(message, "\x00") != strings.Join(progress, "\x00") {
+		t.Fatalf("rich output differs:\nmessage:  %q\nprogress: %q", message, progress)
 	}
 }

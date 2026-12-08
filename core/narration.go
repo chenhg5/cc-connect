@@ -14,25 +14,46 @@ import "strings"
 const narrationProgress = "progress"
 
 // narrationInProgress reports whether narration goes into the progress card.
+// It applies to the default legacy card path only: card_mode = "rich" and
+// display.mode = "quiet" keep their own paths (rich card, one quiet card with
+// its streaming preview and separators), as if narration were "message".
 func (e *Engine) narrationInProgress() bool {
-	return e.display.Narration == narrationProgress
+	return e.display.Narration == narrationProgress &&
+		e.display.CardMode != "rich" &&
+		e.display.Mode != "quiet"
 }
 
-// narrationHidden reports whether a narration segment shows nothing: blank
-// text, a bare NO_REPLY, or text that could still be the start of one
-// ("NO"). The streaming preview holds such text back (silentHold); narration
-// "progress" has no preview, so the card holds it back itself.
-func narrationHidden(segment string) bool {
-	return couldBeSilentPrefix(segment) || isSilentReply(segment)
-}
+// narrationRoute is where narrate put a finished narration segment.
+type narrationRoute int
 
-// narrate puts one finished narration segment into the progress card and
-// reports whether it did; false means the caller sends it as a message.
-// A hidden segment (see narrationHidden) is handled by showing nothing.
-func narrate(cp *compactProgressWriter, segment string) bool {
+const (
+	// narrationAsMessage: the card cannot take the segment; the caller sends
+	// it as a message of its own.
+	narrationAsMessage narrationRoute = iota
+	// narrationCarded: the segment is an update in the progress card.
+	narrationCarded
+	// narrationHeld: the segment shows nothing anywhere.
+	narrationHeld
+)
+
+// narrate routes one finished narration segment. Blank text and a bare
+// NO_REPLY are held whatever the platform. Text that could still be the
+// start of NO_REPLY ("NO") is held only when it would go into the card,
+// which unlike the streaming preview (silentHold) cannot take text back; a
+// platform without progress cards sends it as a message, as with "message".
+func narrate(cp *compactProgressWriter, segment string) narrationRoute {
 	segment = strings.TrimSpace(segment)
-	if narrationHidden(segment) {
-		return true
+	if segment == "" || isSilentReply(segment) {
+		return narrationHeld
 	}
-	return cp.AppendStructured(ProgressCardEntry{Kind: ProgressEntryInfo, Text: segment}, segment)
+	if !cp.accepting() {
+		return narrationAsMessage
+	}
+	if couldBeSilentPrefix(segment) {
+		return narrationHeld
+	}
+	if cp.AppendStructured(ProgressCardEntry{Kind: ProgressEntryInfo, Text: segment}, segment) {
+		return narrationCarded
+	}
+	return narrationAsMessage
 }

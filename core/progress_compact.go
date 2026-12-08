@@ -380,9 +380,15 @@ func (w *compactProgressWriter) AppendEvent(kind ProgressCardEntryKind, text str
 	}, fallback)
 }
 
+// accepting reports whether AppendStructured can take an item: the platform
+// has an in-place progress message and it has not failed.
+func (w *compactProgressWriter) accepting() bool {
+	return w.enabled && !w.failed
+}
+
 // AppendStructured appends one structured progress event and updates the in-place message.
 func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallback string) bool {
-	if !w.enabled || w.failed {
+	if !w.accepting() {
 		return false
 	}
 	text := strings.TrimSpace(item.Text)

@@ -6013,12 +6013,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Narration "progress" (see narration.go): segments go into the progress
 	// card, nothing is previewed, and lastNarration is the last segment that
 	// went there, which answers a turn that ends on a tool call.
-	narrationMode := e.narrationInProgress()
+	var narrationMode bool
 	var lastNarration string
-	previewCfg := e.streamPreview
-	if narrationMode {
-		previewCfg.Enabled = false
+	var previewCfg StreamPreviewCfg
+	// resetNarration reads the narration setting for a turn: /display can
+	// switch the mode between the turns of one loop.
+	resetNarration := func() {
+		narrationMode = e.narrationInProgress()
+		lastNarration = ""
+		previewCfg = e.streamPreview
+		if narrationMode {
+			previewCfg.Enabled = false
+		}
 	}
+	resetNarration()
 	sp := newStreamPreview(previewCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	// sendSegment surfaces a text segment that a tool call, thinking block
@@ -6029,12 +6037,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 		}
 		if narrationMode {
-			if narrate(cp, segment) {
+			switch narrate(cp, segment) {
+			case narrationCarded:
 				// Only narration kept in the card can answer the turn later;
 				// one already sent as a message must not be sent again.
-				if !narrationHidden(segment) {
-					lastNarration = segment
-				}
+				lastNarration = segment
+				return
+			case narrationHeld:
 				return
 			}
 			lastNarration = ""
@@ -7409,9 +7418,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
+				resetNarration()
 				sp = newStreamPreview(previewCfg, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
-				lastNarration = ""
 
 				// Reset streaming card state for the next turn
 				streamCard = nil

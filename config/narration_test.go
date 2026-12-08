@@ -20,10 +20,15 @@ func TestEffectiveNarration(t *testing.T) {
 	if got := EffectiveNarration(cfg, proj); got != NarrationProgress {
 		t.Fatalf("global fallback = %q, want progress", got)
 	}
+	spelled := " Progress "
+	proj.Display.Narration = &spelled
+	if got := EffectiveNarration(cfg, proj); got != NarrationProgress {
+		t.Fatalf("%q = %q, want progress", spelled, got)
+	}
 }
 
 func TestValidateNarration(t *testing.T) {
-	for _, v := range []string{NarrationMessage, NarrationProgress} {
+	for _, v := range []string{NarrationMessage, NarrationProgress, "Progress", " MESSAGE "} {
 		cfg := Config{Projects: []ProjectConfig{validProject("demo")}}
 		cfg.Projects[0].Display = &DisplayConfig{Narration: &v}
 		if err := cfg.validate(); err != nil {
