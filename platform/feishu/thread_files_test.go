@@ -49,8 +49,9 @@ type threadFilesServer struct {
 	downloads  []string // message IDs whose resource was fetched
 	singleGets []string // message IDs fetched one by one (the quote path)
 	listCode   int
-	failMsgID  string // resource download for this message returns 500
-	hangMsgID  string // resource download for this message never answers
+	failMsgID  string          // resource download for this message returns 500
+	hangIDs    map[string]bool // resource downloads for these messages never answer
+	hangList   bool            // the thread listing never answers
 	items      []map[string]any
 	pages      [][]map[string]any        // when set, served page by page instead of items
 	single     map[string]map[string]any // GET /im/v1/messages/:id responses
@@ -72,8 +73,12 @@ func newThreadFilesServer(t *testing.T, items []map[string]any) *threadFilesServ
 		case r.URL.Path == "/open-apis/im/v1/messages":
 			s.mu.Lock()
 			s.listCalls++
-			code, items, pages := s.listCode, s.items, s.pages
+			code, items, pages, hangList := s.listCode, s.items, s.pages, s.hangList
 			s.mu.Unlock()
+			if hangList {
+				<-r.Context().Done()
+				return
+			}
 			q := r.URL.Query()
 			if q.Get("container_id_type") != "thread" || q.Get("container_id") != tfThread || q.Get("sort_type") != "ByCreateTimeDesc" || q.Get("user_id_type") != "open_id" {
 				t.Errorf("unexpected list query %q", r.URL.RawQuery)
@@ -97,7 +102,7 @@ func newThreadFilesServer(t *testing.T, items []map[string]any) *threadFilesServ
 			msgID := strings.Split(strings.TrimPrefix(r.URL.Path, "/open-apis/im/v1/messages/"), "/")[0]
 			s.mu.Lock()
 			s.downloads = append(s.downloads, msgID)
-			fail, hang := msgID == s.failMsgID, msgID == s.hangMsgID
+			fail, hang := msgID == s.failMsgID, s.hangIDs[msgID]
 			s.mu.Unlock()
 			if hang {
 				<-r.Context().Done()
@@ -146,6 +151,11 @@ func (s *threadFilesServer) platform(handler func(core.Platform, *core.Message))
 		attachmentWaitTTL: time.Hour,
 		dedup:             &core.MessageDedup{},
 		handler:           handler,
+		// Set as the constructor does: the backfill downloads concurrently,
+		// and downloadResourceChunked fills these in lazily when unset.
+		resourceDownloadHTTP: &http.Client{Timeout: 60 * time.Second},
+		resourceChunkSize:    defaultResourceChunkSize(),
+		resourceMaxBytes:     defaultResourceMaxBytes,
 		client: lark.NewClient(tfAppID, "secret",
 			lark.WithOpenBaseUrl(s.srv.URL),
 			lark.WithHttpClient(s.srv.Client()),
@@ -330,16 +340,14 @@ func TestThreadBackfillReportsDownloadFailure(t *testing.T) {
 // download that does not finish within threadBackfillTimeout is reported as
 // unavailable and the turn goes ahead with what did arrive.
 func TestThreadBackfillDeadlineBoundsSlowDownload(t *testing.T) {
-	old := threadBackfillTimeout
-	threadBackfillTimeout = 300 * time.Millisecond
-	t.Cleanup(func() { threadBackfillTimeout = old })
+	shortenThreadBackfill(t, 300*time.Millisecond, 300*time.Millisecond)
 
 	now := time.Now().UnixMilli()
 	s := newThreadFilesServer(t, []map[string]any{
 		threadItem("om_slow", "file", tfAlice, `{"file_key":"file_slow","file_name":"slow.dbc"}`, now-1000, false),
 		threadItem("om_ok", "file", tfAlice, `{"file_key":"file_ok","file_name":"ok.dbc"}`, now-2000, false),
 	})
-	s.hangMsgID = "om_slow"
+	s.hangIDs = map[string]bool{"om_slow": true}
 	got := make(chan *core.Message, 2)
 	p := s.platform(func(_ core.Platform, msg *core.Message) { got <- msg })
 
@@ -352,11 +360,123 @@ func TestThreadBackfillDeadlineBoundsSlowDownload(t *testing.T) {
 	if len(msg.Files) != 1 || msg.Files[0].FileName != "ok.dbc" {
 		t.Fatalf("Files = %+v, want only ok.dbc", msg.Files)
 	}
-	if !strings.Contains(msg.ExtraContent, "slow.dbc") || !strings.Contains(msg.ExtraContent, "backfill limit") {
+	if !strings.Contains(msg.ExtraContent, "slow.dbc (message om_slow, download timed out)") || !strings.Contains(msg.ExtraContent, "backfill limit") {
 		t.Fatalf("ExtraContent = %q, want a notice naming the file and the deadline", msg.ExtraContent)
 	}
 	if msg.Content != "analyse" {
 		t.Fatalf("Content = %q, want the user's text untouched", msg.Content)
+	}
+}
+
+// shortenThreadBackfill sets the backfill budgets for one test.
+func shortenThreadBackfill(t *testing.T, total, list time.Duration) {
+	t.Helper()
+	oldTotal, oldList := threadBackfillTimeout, threadBackfillListTimeout
+	threadBackfillTimeout, threadBackfillListTimeout = total, list
+	t.Cleanup(func() { threadBackfillTimeout, threadBackfillListTimeout = oldTotal, oldList })
+}
+
+// The backfill window is one shared budget, so one slow download must not cost
+// the other attachments theirs, wherever it sits in the window.
+func TestThreadBackfillSlowAttachmentDoesNotStarveOthers(t *testing.T) {
+	for _, slow := range []string{"om_a", "om_b", "om_c"} { // oldest, middle, newest
+		t.Run(slow, func(t *testing.T) {
+			shortenThreadBackfill(t, 300*time.Millisecond, 300*time.Millisecond)
+			now := time.Now().UnixMilli()
+			s := newThreadFilesServer(t, []map[string]any{
+				threadItem("om_c", "file", tfAlice, `{"file_key":"file_c","file_name":"c.dbc"}`, now-1000, false),
+				threadItem("om_b", "file", tfAlice, `{"file_key":"file_b","file_name":"b.dbc"}`, now-2000, false),
+				threadItem("om_a", "file", tfAlice, `{"file_key":"file_a","file_name":"a.dbc"}`, now-3000, false),
+			})
+			s.hangIDs = map[string]bool{slow: true}
+			got := make(chan *core.Message, 2)
+			p := s.platform(func(_ core.Platform, msg *core.Message) { got <- msg })
+
+			sendGroupText(t, p, tfTrigger, tfAlice, "@_user_1 analyse", now, true)
+			msg := waitMessage(t, got)
+			var names []string
+			for _, f := range msg.Files {
+				names = append(names, f.FileName)
+			}
+			want := map[string]string{"om_a": "b.dbc,c.dbc", "om_b": "a.dbc,c.dbc", "om_c": "a.dbc,b.dbc"}[slow]
+			if strings.Join(names, ",") != want {
+				t.Fatalf("Files = %v, want %s in upload order", names, want)
+			}
+			if n := strings.Count(msg.ExtraContent, "backfill limit"); n != 1 || !strings.Contains(msg.ExtraContent, "message "+slow+", download timed out") {
+				t.Fatalf("ExtraContent = %q, want one notice naming only %s as timed out", msg.ExtraContent, slow)
+			}
+		})
+	}
+}
+
+// Downloads start with the newest attachment, the one the instruction usually
+// refers to. When slow downloads fill every slot until the deadline, the
+// attachments left unstarted are the oldest, and the single notice tells
+// the timed-out ones apart from the unstarted ones.
+func TestThreadBackfillDownloadsNewestFirst(t *testing.T) {
+	shortenThreadBackfill(t, 300*time.Millisecond, 300*time.Millisecond)
+	now := time.Now().UnixMilli()
+	var items []map[string]any
+	hang := map[string]bool{}
+	for i := 1; i <= threadBackfillDownloadWorkers+2; i++ { // om_f1 is the newest
+		id := "om_f" + strconv.Itoa(i)
+		items = append(items, threadItem(id, "file", tfAlice, `{"file_key":"file_`+id+`","file_name":"`+id+`.dbc"}`, now-int64(i)*1000, false))
+		if i <= threadBackfillDownloadWorkers {
+			hang[id] = true
+		}
+	}
+	s := newThreadFilesServer(t, items)
+	s.hangIDs = hang
+	got := make(chan *core.Message, 2)
+	p := s.platform(func(_ core.Platform, msg *core.Message) { got <- msg })
+
+	sendGroupText(t, p, tfTrigger, tfAlice, "@_user_1 analyse", now, true)
+	msg := waitMessage(t, got)
+	if len(msg.Files) != 0 {
+		t.Fatalf("Files = %d, want none: every slot was held by a hanging download", len(msg.Files))
+	}
+	_, downloads := s.stats()
+	started := map[string]bool{}
+	for _, id := range downloads {
+		started[id] = true
+	}
+	for i := 1; i <= threadBackfillDownloadWorkers+2; i++ {
+		if id := "om_f" + strconv.Itoa(i); started[id] != hang[id] {
+			t.Fatalf("downloads = %v, want exactly the %d newest attachments started", downloads, threadBackfillDownloadWorkers)
+		}
+	}
+	if n := strings.Count(msg.ExtraContent, "backfill limit"); n != 1 {
+		t.Fatalf("ExtraContent = %q, want one summary notice", msg.ExtraContent)
+	}
+	for i := 1; i <= threadBackfillDownloadWorkers+2; i++ {
+		id := "om_f" + strconv.Itoa(i)
+		want := "message " + id + ", download timed out"
+		if !hang[id] {
+			want = "message " + id + ", not started"
+		}
+		if !strings.Contains(msg.ExtraContent, want) {
+			t.Fatalf("ExtraContent = %q, want %q", msg.ExtraContent, want)
+		}
+	}
+}
+
+// A listing that hangs spends only its own share of the window.
+func TestThreadBackfillListingHasOwnBudget(t *testing.T) {
+	shortenThreadBackfill(t, 5*time.Second, 200*time.Millisecond)
+	now := time.Now().UnixMilli()
+	s := newThreadFilesServer(t, nil)
+	s.hangList = true
+	got := make(chan *core.Message, 2)
+	p := s.platform(func(_ core.Platform, msg *core.Message) { got <- msg })
+
+	start := time.Now()
+	sendGroupText(t, p, tfTrigger, tfAlice, "@_user_1 analyse", now, true)
+	msg := waitMessage(t, got)
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("turn dispatched after %s, want the listing cut off at its own budget", elapsed)
+	}
+	if !strings.Contains(msg.ExtraContent, "listing the thread took longer than 200ms") {
+		t.Fatalf("ExtraContent = %q, want a notice that the listing ran out of time", msg.ExtraContent)
 	}
 }
 
