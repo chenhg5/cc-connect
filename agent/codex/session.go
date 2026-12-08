@@ -11,7 +11,6 @@ import (
 	"log/slog"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +24,7 @@ import (
 // First Send() uses `codex exec`, subsequent ones use `codex exec resume <threadID>`.
 type codexSession struct {
 	workDir        string
+	attachmentDir  string
 	model          string
 	effort         string
 	mode           string
@@ -143,7 +143,7 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 	}()
 
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(cs.workDir, messageID, files)
+		filePaths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(cs.workDir, cs.attachmentDir), messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
 	}
 
@@ -287,7 +287,7 @@ func (cs *codexSession) stageImages(prompt string, images []core.ImageAttachment
 		return prompt, nil, nil
 	}
 
-	imgDir := filepath.Join(cs.workDir, ".cc-connect", "images")
+	imgDir := core.ResolveImageDir(cs.workDir, cs.attachmentDir)
 	if err := os.MkdirAll(imgDir, 0o755); err != nil {
 		return "", nil, fmt.Errorf("codexSession: create image dir: %w", err)
 	}

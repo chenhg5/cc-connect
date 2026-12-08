@@ -634,6 +634,33 @@ func TestLoad_DataDirExpandsCurrentUserHome(t *testing.T) {
 	}
 }
 
+func TestLoad_AttachmentDirExpandsCurrentUserHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	cfgPath := filepath.Join(t.TempDir(), "config.toml")
+	body := strings.Replace(
+		baseConfigTOML,
+		"[projects.agent.options]\nmode = \"default\"",
+		"[projects.agent.options]\nmode = \"default\"\nattachment_dir = \"~/.cc-connect/attachments\"",
+		1,
+	)
+	if err := os.WriteFile(cfgPath, []byte(body), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load() error: %v", err)
+	}
+
+	want := filepath.Join(home, ".cc-connect", "attachments")
+	got, _ := cfg.Projects[0].Agent.Options["attachment_dir"].(string)
+	if got != want {
+		t.Fatalf("Load() attachment_dir = %q, want %q", got, want)
+	}
+}
+
 // TestLoad_DataDirAbsoluteWhenHOMEEmpty covers the fallback path when
 // os.UserHomeDir fails. This is exercised by service managers like
 // launchd (gui/... bootstrap) and systemd (system units) that do not

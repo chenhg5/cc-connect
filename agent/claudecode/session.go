@@ -40,6 +40,7 @@ type claudeSession struct {
 	acceptEditsOnly  atomic.Bool
 	dontAsk          atomic.Bool
 	workDir          string
+	attachmentDir    string
 	ctx              context.Context
 	cancel           context.CancelFunc
 	done             chan struct{}
@@ -1561,7 +1562,7 @@ func (cs *claudeSession) Send(prompt string, messageID string, images []core.Ima
 		})
 	}
 
-	attachDir := filepath.Join(cs.workDir, ".cc-connect", "attachments")
+	attachDir := core.ResolveAttachmentDir(cs.workDir, cs.attachmentDir)
 	if err := os.MkdirAll(attachDir, 0o755); err != nil {
 		slog.Warn("claudeSession: mkdir attachments failed", "error", err, "path", attachDir)
 	}
@@ -1596,7 +1597,7 @@ func (cs *claudeSession) Send(prompt string, messageID string, images []core.Ima
 	}
 
 	// Save files to disk so Claude Code can read them
-	filePaths := core.SaveFilesToDisk(cs.workDir, messageID, files)
+	filePaths := core.SaveFilesToDiskIn(attachDir, messageID, files)
 
 	// Build text part: user prompt + file path references
 	textPart := prompt
