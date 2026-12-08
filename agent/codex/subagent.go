@@ -131,8 +131,11 @@ func (c *codexSubagents) collab(item map[string]any, emit func(core.Event)) {
 		case "interrupted", "shutdown":
 			c.finish(id, "interrupted", message, emit)
 		case "running", "pendingInit", "pending_init":
+			// Tools that hand a child more work. Each may wake a child that
+			// already finished; its per-agent state says whether it did.
 			switch tool {
-			case "sendInput", "send_input", "resumeAgent", "resume_agent", "followupTask", "followup_task":
+			case "sendInput", "send_input", "sendMessage", "send_message",
+				"resumeAgent", "resume_agent", "followupTask", "followup_task":
 				c.start(id, "", "", prompt, emit)
 			}
 		}
