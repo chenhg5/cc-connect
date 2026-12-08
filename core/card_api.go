@@ -2,53 +2,139 @@ package core
 
 import (
 	"bytes"
-	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strings"
+	"sync"
+	"time"
 	"unicode/utf8"
 )
-
-// RawCardSender is an optional Platform interface for platforms that send a
-// card authored by the caller in the platform's own format (a Feishu card
-// JSON object, for example) and report the message it became. A non-empty
-// uuid is the platform's send deduplication key (Feishu sends at most one
-// message per uuid an hour).
-type RawCardSender interface {
-	SendRawCard(ctx context.Context, replyCtx any, card json.RawMessage, uuid string) (messageID string, err error)
-}
 
 // MaxCardUUIDLen is the longest /send card uuid, in characters (Feishu's
 // limit on its message uuid).
 const MaxCardUUIDLen = 50
 
-// RawCardUpdater is an optional Platform interface for platforms that
-// replace a card message they sent earlier, in place.
-type RawCardUpdater interface {
-	UpdateRawCard(ctx context.Context, messageID string, card json.RawMessage) error
-}
+// MaxCardBytes is the largest card /send and /cards/update accept. Platform
+// card limits are tens of kilobytes (Feishu: 30 KB), so this only keeps a
+// card request from claiming the attachment-sized /send body limit.
+const MaxCardBytes = 1 << 20 // 1 MiB
+
+// cardUpdateBodyLimit bounds a /cards/update body: one card plus the other
+// fields.
+const cardUpdateBodyLimit = MaxCardBytes + 64<<10
+
+// CardSendStatusOK and CardSendStatusNoID are the "status" of a successful
+// card send: "ok" comes with the card's message_id, "sent_without_id" means
+// the platform accepted the card but reported no message id, so the card
+// cannot be updated through /cards/update. Neither should be retried.
+const (
+	CardSendStatusOK   = "ok"
+	CardSendStatusNoID = "sent_without_id"
+)
 
 // errCardTarget marks a /cards/update request whose platform cannot be
 // determined (unknown name, or several card platforms and no session key).
 var errCardTarget = errors.New("cannot determine the card platform")
 
-// isJSONObject reports whether raw holds a JSON object.
+// errCardUUIDReused marks a card send whose uuid was already used, within
+// the platform's deduplication window, for a different card or session.
+var errCardUUIDReused = errors.New("uuid already used")
+
+// isJSONObject reports whether raw holds a JSON object. It only scans raw;
+// the card itself is never decoded.
 func isJSONObject(raw json.RawMessage) bool {
 	trimmed := bytes.TrimSpace(raw)
-	if len(trimmed) == 0 || trimmed[0] != '{' {
-		return false
+	return len(trimmed) > 0 && trimmed[0] == '{' && json.Valid(trimmed)
+}
+
+// cardUUIDWindow is how long a card uuid stays bound to its first card:
+// Feishu's deduplication window for a message uuid.
+const cardUUIDWindow = time.Hour
+
+// maxCardUUIDs bounds the card uuids an engine remembers.
+const maxCardUUIDs = 4096
+
+type cardUUIDEntry struct {
+	digest [sha256.Size]byte
+	at     time.Time
+}
+
+// cardUUIDGuard binds each recent card uuid to the session and card it was
+// first sent with. The platform deduplicates by uuid alone, so a reused uuid
+// with a different card would be answered as a success while the chat keeps
+// the first card; the guard turns that into an error instead. It is local to
+// the process and bounded; the zero value is ready to use.
+type cardUUIDGuard struct {
+	mu      sync.Mutex
+	now     func() time.Time // nil means time.Now; tests override it
+	entries map[string]cardUUIDEntry
+}
+
+// cardDigest identifies a card send: the session key plus the card with
+// insignificant whitespace removed.
+func cardDigest(sessionKey string, card json.RawMessage) [sha256.Size]byte {
+	var buf bytes.Buffer
+	buf.WriteString(sessionKey)
+	buf.WriteByte(0)
+	if err := json.Compact(&buf, card); err != nil {
+		buf.Write(card)
 	}
-	var v map[string]any
-	return json.Unmarshal(trimmed, &v) == nil
+	return sha256.Sum256(buf.Bytes())
+}
+
+// claim binds uuid to digest. It fails with errCardUUIDReused when uuid is
+// still bound to another digest. A claim is kept even if the send then
+// fails: the platform may have consumed the uuid already.
+func (g *cardUUIDGuard) claim(uuid string, digest [sha256.Size]byte) error {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	now := time.Now()
+	if g.now != nil {
+		now = g.now()
+	}
+	if entry, ok := g.entries[uuid]; ok && now.Sub(entry.at) < cardUUIDWindow {
+		if entry.digest != digest {
+			return fmt.Errorf("%w for a different card or session in the last hour; the platform would keep the first card, so use a new uuid for new content", errCardUUIDReused)
+		}
+		return nil
+	}
+	if g.entries == nil {
+		g.entries = make(map[string]cardUUIDEntry)
+	}
+	if len(g.entries) >= maxCardUUIDs {
+		g.evictLocked(now)
+	}
+	g.entries[uuid] = cardUUIDEntry{digest: digest, at: now}
+	return nil
+}
+
+// evictLocked drops expired uuids, and the oldest one if none has expired.
+func (g *cardUUIDGuard) evictLocked(now time.Time) {
+	oldest := ""
+	var oldestAt time.Time
+	for uuid, entry := range g.entries {
+		if now.Sub(entry.at) >= cardUUIDWindow {
+			delete(g.entries, uuid)
+			continue
+		}
+		if oldest == "" || entry.at.Before(oldestAt) {
+			oldest, oldestAt = uuid, entry.at
+		}
+	}
+	if len(g.entries) >= maxCardUUIDs {
+		delete(g.entries, oldest)
+	}
 }
 
 // SendCardToSession sends a caller-authored card into a session and returns
-// its message id. The session is resolved like a text send: its live state,
-// else a reply context rebuilt from the key. uuid, when set, deduplicates
-// the send on the platform.
+// its message id, which is empty when the platform reported none. The
+// session is resolved like a text send: its live state, else a reply
+// context rebuilt from the key. uuid, when set, deduplicates the send on
+// the platform; reusing it within the platform's window for a different
+// card or session fails with errCardUUIDReused.
 func (e *Engine) SendCardToSession(sessionKey string, card json.RawMessage, uuid string) (string, error) {
 	_, p, replyCtx, err := e.resolveOutboundSessionTarget(sessionKey, false)
 	if err != nil {
@@ -57,6 +143,11 @@ func (e *Engine) SendCardToSession(sessionKey string, card json.RawMessage, uuid
 	sender, ok := p.(RawCardSender)
 	if !ok {
 		return "", fmt.Errorf("platform %s cannot send cards: %w", p.Name(), ErrNotSupported)
+	}
+	if uuid != "" {
+		if err := e.cardUUIDs.claim(uuid, cardDigest(sessionKey, card)); err != nil {
+			return "", err
+		}
 	}
 	if err := e.waitOutgoing(p); err != nil {
 		return "", err
@@ -73,6 +164,10 @@ func (r SendRequest) hasCard() bool {
 
 // sendCard serves a /send request that carries a card.
 func (s *APIServer) sendCard(w http.ResponseWriter, req SendRequest) {
+	if len(req.Card) > MaxCardBytes {
+		http.Error(w, fmt.Sprintf("card exceeds %d bytes", MaxCardBytes), http.StatusRequestEntityTooLarge)
+		return
+	}
 	if !isJSONObject(req.Card) {
 		http.Error(w, "card must be a JSON object", http.StatusBadRequest)
 		return
@@ -86,13 +181,18 @@ func (s *APIServer) sendCard(w http.ResponseWriter, req SendRequest) {
 		http.Error(w, "card cannot be combined with at_users or at_all", http.StatusBadRequest)
 		return
 	}
+	if strings.TrimSpace(req.WorkDir) != "" || strings.TrimSpace(req.CWD) != "" {
+		// work_dir starts or binds an agent session for a message; a card
+		// only posts into the session's chat, so the field would be ignored.
+		http.Error(w, "card cannot be combined with work_dir or cwd", http.StatusBadRequest)
+		return
+	}
 	if !validCardUUID(req.UUID) {
 		http.Error(w, fmt.Sprintf("uuid must be at most %d characters", MaxCardUUIDLen), http.StatusBadRequest)
 		return
 	}
-	engine, status, msg := s.resolveEngine(req.Project)
+	engine := s.resolveEngine(w, req.Project)
 	if engine == nil {
-		http.Error(w, msg, status)
 		return
 	}
 	messageID, err := engine.SendCardToSession(req.SessionKey, req.Card, req.UUID)
@@ -100,7 +200,11 @@ func (s *APIServer) sendCard(w http.ResponseWriter, req SendRequest) {
 		http.Error(w, err.Error(), cardErrorStatus(err))
 		return
 	}
-	apiJSON(w, http.StatusOK, map[string]string{"status": "ok", "message_id": messageID})
+	status := CardSendStatusOK
+	if messageID == "" {
+		status = CardSendStatusNoID
+	}
+	apiJSON(w, http.StatusOK, map[string]string{"status": status, "message_id": messageID})
 }
 
 // validCardUUID reports whether uuid fits MaxCardUUIDLen.
@@ -190,14 +294,17 @@ type CardUpdateRequest struct {
 }
 
 // cardErrorStatus maps a card send/update failure to an HTTP status: a
-// platform without cards is 501, an undeterminable platform 400, anything
-// else (the platform API failed) 500.
+// platform without cards is 501, an undeterminable platform 400, a uuid
+// reused for a different card 409, anything else (the platform API failed)
+// 500.
 func cardErrorStatus(err error) int {
 	switch {
 	case errors.Is(err, ErrNotSupported):
 		return http.StatusNotImplemented
 	case errors.Is(err, errCardTarget):
 		return http.StatusBadRequest
+	case errors.Is(err, errCardUUIDReused):
+		return http.StatusConflict
 	}
 	return http.StatusInternalServerError
 }
@@ -208,9 +315,18 @@ func (s *APIServer) handleCardsUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req CardUpdateRequest
-	// Same body limit as /send, so a card that can be sent can be updated.
-	if err := json.NewDecoder(io.LimitReader(r.Body, s.sendBodyLimit())).Decode(&req); err != nil {
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, cardUpdateBodyLimit)).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			http.Error(w, fmt.Sprintf("card exceeds %d bytes", MaxCardBytes), http.StatusRequestEntityTooLarge)
+			return
+		}
 		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if len(req.Card) > MaxCardBytes {
+		// Same card limit as /send, so a card that can be sent can be updated.
+		http.Error(w, fmt.Sprintf("card exceeds %d bytes", MaxCardBytes), http.StatusRequestEntityTooLarge)
 		return
 	}
 	if strings.TrimSpace(req.MessageID) == "" {
@@ -221,9 +337,8 @@ func (s *APIServer) handleCardsUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "card must be a JSON object", http.StatusBadRequest)
 		return
 	}
-	engine, status, msg := s.resolveEngine(req.Project)
+	engine := s.resolveEngine(w, req.Project)
 	if engine == nil {
-		http.Error(w, msg, status)
 		return
 	}
 	if err := engine.UpdateCard(req.SessionKey, strings.TrimSpace(req.MessageID), req.Card); err != nil {

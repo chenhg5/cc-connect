@@ -394,6 +394,8 @@ func TestParseSendArgs_CardRejections(t *testing.T) {
 		"uuid alone":      {"--uuid", "k", "-m", "hi"},
 		"with at-users":   {"--card", card, "--at-users", "u1,u2"},
 		"with at-all":     {"--card", card, "--at-all"},
+		"with cwd":        {"--card", card, "--cwd", dir},
+		"with work-dir":   {"--work-dir", dir, "--card", card},
 	} {
 		if _, _, err := parseSendArgs(args); err == nil {
 			t.Errorf("%s: expected an error", name)
@@ -401,19 +403,25 @@ func TestParseSendArgs_CardRejections(t *testing.T) {
 	}
 }
 
-// A card send that comes back without a message id is a failure: a script
-// capturing the id must not get an empty string and a zero exit status.
-func TestCardMessageID(t *testing.T) {
-	if id, err := cardMessageID([]byte(`{"status":"ok","message_id":"om_1"}`)); err != nil || id != "om_1" {
-		t.Fatalf("cardMessageID = %q, %v", id, err)
+// A card send answers with the card's message id, or "sent_without_id"
+// when the platform delivered it without one: that is a success with no id
+// to print, not an error, so `set -e` scripts do not abort and retry. Any
+// other answer without an id is an error: a script capturing the id must
+// not get an empty string and a zero exit status by accident.
+func TestCardSendResult(t *testing.T) {
+	if id, err := cardSendResult([]byte(`{"status":"ok","message_id":"om_1"}`)); err != nil || id != "om_1" {
+		t.Fatalf("cardSendResult = %q, %v", id, err)
+	}
+	if id, err := cardSendResult([]byte(`{"status":"sent_without_id","message_id":""}`)); err != nil || id != "" {
+		t.Fatalf("sent_without_id: cardSendResult = %q, %v", id, err)
 	}
 	for name, body := range map[string]string{
 		"no message_id":    `{"status":"ok"}`,
 		"empty message_id": `{"status":"ok","message_id":""}`,
 		"not JSON":         `ok`,
 	} {
-		if id, err := cardMessageID([]byte(body)); err == nil {
-			t.Errorf("%s: cardMessageID = %q, want an error", name, id)
+		if id, err := cardSendResult([]byte(body)); err == nil {
+			t.Errorf("%s: cardSendResult = %q, want an error", name, id)
 		}
 	}
 }
