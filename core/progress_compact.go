@@ -488,6 +488,12 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		return true
 	}
 
+	w.updatePending()
+	return true
+}
+
+// updatePending writes the buffered content to the established message.
+func (w *compactProgressWriter) updatePending() {
 	callCtx, cancel := w.withAPITimeout()
 	err := w.updater.UpdateMessage(callCtx, w.handle, w.content)
 	cancel()
@@ -496,11 +502,31 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		// Keep the handle and buffered entries so the next event can recover
 		// the same message. Returning false would emit per-event fallback spam.
 		w.retryAfter = time.Now().Add(compactProgressRetryInterval)
-		return true
+		return
 	}
 	w.lastSent = w.content
 	w.lastUpdateAt = time.Now()
-	return true
+}
+
+// heldEditDelay reports how long until the content that the update interval
+// held back may be sent, so the event loop can flush it without waiting for
+// the next event. Content held after a failed edit waits for the next event,
+// as before, instead of retrying on a timer.
+func (w *compactProgressWriter) heldEditDelay() (time.Duration, bool) {
+	if w == nil || !w.enabled || w.failed || w.handle == nil || w.content == "" || w.content == w.lastSent {
+		return 0, false
+	}
+	if w.ctx.Err() != nil || time.Now().Before(w.retryAfter) || w.minUpdateInterval <= 0 {
+		return 0, false
+	}
+	return max(w.minUpdateInterval-time.Since(w.lastUpdateAt), 0), true
+}
+
+// flushHeldEdit sends the content the update interval held back once it is due.
+func (w *compactProgressWriter) flushHeldEdit() {
+	if delay, held := w.heldEditDelay(); held && delay == 0 {
+		w.updatePending()
+	}
 }
 
 // Finalize updates card progress state (running/completed/failed) without

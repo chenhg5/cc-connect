@@ -6051,7 +6051,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		var event Event
 		var ok bool
 
+		// A progress edit the platform's update interval held back is sent
+		// once the interval passes, not only with the next agent event.
+		var heldEditCh <-chan time.Time
+		if delay, held := cp.heldEditDelay(); held {
+			heldEditCh = time.After(delay)
+		}
+
 		select {
+		case <-heldEditCh:
+			cp.flushHeldEdit()
+			continue
 		case <-stopCh:
 			if e.streamPreview.StopBehavior == StopBehaviorFreeze {
 				sp.freeze()
