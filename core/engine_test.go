@@ -2680,6 +2680,74 @@ func TestProcessInteractiveEvents_RichCard_NoReplyAfterRejectedDraftKeepsCard(t 
 	}
 }
 
+func TestProcessInteractiveEvents_HookRejectedResetsRichCardSegmentStart(t *testing.T) {
+	p := &trackedRichPermissionPlatform{
+		stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}},
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ToolMessages: true})
+	key := "feishu:rich-hook-rejected"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("s-rich-hook-rejected")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-hook-rejected"}
+	e.interactiveStates[key] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "draft before permission"}
+	agentSession.events <- Event{Type: EventPermissionRequest, RequestID: "r1", ToolName: "Bash", ToolInput: "echo ok"}
+	agentSession.events <- Event{Type: EventHookRejected}
+	agentSession.events <- Event{Type: EventText, Content: "rewritten answer"}
+	agentSession.events <- Event{Type: EventResult, Content: "rewritten answer", Done: true}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, key, "m-rich-hook-rejected", time.Now(), nil, nil, state.replyCtx, 0)
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		state.mu.Lock()
+		pending := state.pending
+		state.mu.Unlock()
+		if pending != nil {
+			close(pending.Resolved)
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("permission request was not reached")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after hook rejection")
+	}
+
+	starts, _, updates, _ := p.snapshot()
+	if len(starts) != 2 {
+		t.Fatalf("rich card starts = %v; want two cards (pre-permission and rewritten continuation)", starts)
+	}
+	p.trackerMu.Lock()
+	handles := append([]any(nil), p.updateHandle...)
+	p.trackerMu.Unlock()
+	if len(handles) < 2 || handles[0] != "handle-1" || handles[len(handles)-1] != "handle-2" {
+		t.Fatalf("card update handles = %v; want handle-1 frozen and handle-2 finalized", handles)
+	}
+	if len(updates) == 0 || !strings.Contains(updates[len(updates)-1], `body="rewritten answer"`) {
+		t.Fatalf("final card updates = %v, want rewritten answer", updates)
+	}
+	if strings.Contains(updates[len(updates)-1], "draft before permission") {
+		t.Fatalf("final continuation card leaked rejected draft: %q", updates[len(updates)-1])
+	}
+	history := session.GetHistory(0)
+	if len(history) == 0 || history[len(history)-1].Content != "rewritten answer" {
+		t.Fatalf("history = %#v, want rewritten answer", history)
+	}
+}
+
 type richSilentNoUpdaterPlatform struct {
 	stubPlatformEngine
 	starts, deletes int
