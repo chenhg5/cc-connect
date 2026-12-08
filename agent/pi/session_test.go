@@ -2,9 +2,13 @@ package pi
 
 import (
 	"bytes"
+	"context"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -182,7 +186,7 @@ func writeBytes(path string, data []byte) error {
 }
 
 func TestBuildJSONArgs_AttachmentsAfterCoreFlags(t *testing.T) {
-	// The @-args must come after --mode/--model/--session-id so the
+	// The @-args must come after --mode/--model/--session so the
 	// flags pi parses eagerly still see the correct values, not the
 	// path strings. This matches pi's CLI surface where trailing
 	// positional args are treated as inputs.
@@ -214,12 +218,10 @@ func TestBuildJSONArgs_OptionalFlagsOnlyWhenSet(t *testing.T) {
 	// pairs when unset — pi would either reject them or treat them
 	// as a literal empty value.
 	args := buildJSONArgs(nil, "p", "", "", "", nil)
-	for i, a := range args {
+	for _, a := range args {
 		switch a {
-		case "--session-id", "--model", "--thinking":
-			if i+1 >= len(args) {
-				t.Errorf("flag %q at end of args with no value", a)
-			}
+		case "--session", "--session-id", "--model", "--thinking":
+			t.Errorf("unexpected optional flag %q when value is empty: %v", a, args)
 		}
 	}
 }
@@ -615,5 +617,164 @@ func TestSaveImagesToDisk_DoesNotConsumeFileSlots(t *testing.T) {
 	}
 	if !strings.HasSuffix(paths[0], ".png") {
 		t.Errorf("image path missing .png suffix: %q", paths[0])
+	}
+}
+
+func TestBuildRPCArgs_SessionAndContinueFlags(t *testing.T) {
+	// Pi CLI accepts --session <path|id> (never --session-id) and --continue.
+	t.Run("resume by session ID uses --session", func(t *testing.T) {
+		args := buildRPCArgs([]string{"--no-skills"}, "01a25528-ddb5-72b7-b188-c8a42ac77fc2", "provider/model", "low")
+		foundSession := false
+		for i, a := range args {
+			if a == "--session-id" {
+				t.Fatalf("must not emit unsupported --session-id flag: %v", args)
+			}
+			if a == "--session" {
+				if i+1 >= len(args) || args[i+1] != "01a25528-ddb5-72b7-b188-c8a42ac77fc2" {
+					t.Fatalf("--session must be followed by resume ID, got %v", args)
+				}
+				foundSession = true
+			}
+		}
+		if !foundSession {
+			t.Fatalf("expected --session flag in args, got %v", args)
+		}
+	})
+
+	t.Run("ContinueSession sentinel uses --continue", func(t *testing.T) {
+		args := buildRPCArgs(nil, core.ContinueSession, "", "")
+		foundContinue := false
+		for _, a := range args {
+			if a == "--session" || a == "--session-id" || a == core.ContinueSession {
+				t.Fatalf("must not pass ContinueSession sentinel as session ID: %v", args)
+			}
+			if a == "--continue" {
+				foundContinue = true
+			}
+		}
+		if !foundContinue {
+			t.Fatalf("expected --continue flag in args, got %v", args)
+		}
+	})
+
+	t.Run("fresh session omits session flags", func(t *testing.T) {
+		args := buildRPCArgs(nil, "", "", "")
+		for _, a := range args {
+			if a == "--session" || a == "--session-id" || a == "--continue" {
+				t.Fatalf("unexpected session flag %q for fresh session: %v", a, args)
+			}
+		}
+	})
+}
+
+func TestBuildJSONArgs_SessionAndContinueFlags(t *testing.T) {
+	args := buildJSONArgs(nil, "hi", "sess-123", "", "", nil)
+	foundSession := false
+	for i, a := range args {
+		if a == "--session-id" {
+			t.Fatalf("must not emit unsupported --session-id flag: %v", args)
+		}
+		if a == "--session" && i+1 < len(args) && args[i+1] == "sess-123" {
+			foundSession = true
+		}
+	}
+	if !foundSession {
+		t.Fatalf("expected --session sess-123 in args, got %v", args)
+	}
+
+	contArgs := buildJSONArgs(nil, "hi", core.ContinueSession, "", "", nil)
+	foundContinue := false
+	for _, a := range contArgs {
+		if a == "--session" || a == "--session-id" || a == core.ContinueSession {
+			t.Fatalf("must not pass ContinueSession sentinel as session ID: %v", contArgs)
+		}
+		if a == "--continue" {
+			foundContinue = true
+		}
+	}
+	if !foundContinue {
+		t.Fatalf("expected --continue in args, got %v", contArgs)
+	}
+}
+
+func TestPiSession_RPCResumePassesSessionFlag(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX sh")
+	}
+
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "fake-pi")
+	// Reject --session-id just like real pi CLI; require --session <id> and
+	// answer the get_state probe with that sessionId.
+	src := `#!/bin/sh
+sess=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --session-id)
+      echo "Error: Unknown option: --session-id" >&2
+      exit 1
+      ;;
+    --session)
+      sess="$2"
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*)
+      printf '{"id":"` + stateProbeID + `","type":"response","command":"get_state","success":true,"data":{"sessionId":"%s"}}\n' "$sess"
+      ;;
+  esac
+done
+`
+	if err := os.WriteFile(script, []byte(src), 0o755); err != nil {
+		t.Fatalf("write fake-pi: %v", err)
+	}
+
+	const wantID = "01a25528-ddb5-72b7-b188-c8a42ac77fc2"
+	s, err := newPiSession(context.Background(), script, nil, tmp, "", "default", "", true, wantID, nil)
+	if err != nil {
+		t.Fatalf("newPiSession resume failed: %v", err)
+	}
+	defer s.Close()
+
+	if got := s.CurrentSessionID(); got != wantID {
+		t.Fatalf("CurrentSessionID() = %q, want %q", got, wantID)
+	}
+}
+
+func TestPiSession_RPCFailFastOnEarlyExit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture requires POSIX sh")
+	}
+
+	tmp := t.TempDir()
+	script := filepath.Join(tmp, "failing-pi")
+	src := `#!/bin/sh
+echo "Error: Unknown option: --bogus" >&2
+exit 1
+`
+	if err := os.WriteFile(script, []byte(src), 0o755); err != nil {
+		t.Fatalf("write failing-pi: %v", err)
+	}
+
+	start := time.Now()
+	s, err := newPiSession(context.Background(), script, nil, tmp, "", "default", "", true, "", nil)
+	elapsed := time.Since(start)
+	if s != nil {
+		_ = s.Close()
+	}
+	if err == nil {
+		t.Fatal("expected error when RPC process exits immediately, got nil")
+	}
+	if elapsed > 5*time.Second {
+		t.Fatalf("expected fail-fast on early RPC exit, took %v (err=%v)", elapsed, err)
+	}
+	if !strings.Contains(err.Error(), "Unknown option: --bogus") {
+		t.Fatalf("expected stderr message in error, got %q", err.Error())
 	}
 }
