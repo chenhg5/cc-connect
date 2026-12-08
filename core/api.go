@@ -61,13 +61,17 @@ type SendRequest struct {
 	AtUsers    []string          `json:"at_users,omitempty"`
 	AtAll      bool              `json:"at_all,omitempty"`
 	// Card is a card in the platform's own format (a Feishu card JSON
-	// object, for example), sent as it is. It stands alone: no message,
-	// tts_text or attachments with it. The response then carries the card's
-	// message_id, which POST /cards/update accepts.
+	// object of at most MaxCardBytes, for example), sent as it is. It
+	// stands alone: no message, tts_text, attachments, mentions or work_dir
+	// with it. The response then carries the card's message_id, which POST
+	// /cards/update accepts, with status CardSendStatusOK, or status
+	// CardSendStatusNoID if the platform reported no id.
 	Card json.RawMessage `json:"card,omitempty"`
 	// UUID, only with Card, is the platform's deduplication key for the
 	// send (at most MaxCardUUIDLen characters): a retry with the same uuid
-	// does not send a second card.
+	// does not send a second card. The platform does not compare content,
+	// so a uuid reused within its window for a different card or session
+	// is refused with 409 (see cardUUIDGuard).
 	UUID string `json:"uuid,omitempty"`
 }
 
@@ -211,25 +215,31 @@ func apiJSON(w http.ResponseWriter, status int, v any) {
 }
 
 // resolveEngine picks the engine a /send or /cards/update request targets:
-// the named project, or the only one when none is named. On failure it
-// returns a nil engine with the HTTP status and message to answer. An
-// unknown project name never falls back to the single engine -- that would
-// misroute the request (same rule as webhook.go and handleCronAdd).
-func (s *APIServer) resolveEngine(project string) (*Engine, int, string) {
+// the named project, or the only one when none is named. When there is
+// none it answers the request itself and returns nil, so a caller only
+// returns. An unknown project name never falls back to the single engine --
+// that would misroute the request (same rule as webhook.go and
+// handleCronAdd).
+func (s *APIServer) resolveEngine(w http.ResponseWriter, project string) *Engine {
 	s.mu.RLock()
-	defer s.mu.RUnlock()
+	var engine *Engine
 	if project != "" {
-		if engine, ok := s.engines[project]; ok {
-			return engine, 0, ""
-		}
-		return nil, http.StatusNotFound, fmt.Sprintf("project %q not found", project)
-	}
-	if len(s.engines) == 1 {
-		for _, engine := range s.engines {
-			return engine, 0, ""
+		engine = s.engines[project]
+	} else if len(s.engines) == 1 {
+		for _, e := range s.engines {
+			engine = e
 		}
 	}
-	return nil, http.StatusBadRequest, "project is required (multiple projects configured)"
+	s.mu.RUnlock()
+	switch {
+	case engine != nil:
+		return engine
+	case project != "":
+		http.Error(w, fmt.Sprintf("project %q not found", project), http.StatusNotFound)
+	default:
+		http.Error(w, "project is required (multiple projects configured)", http.StatusBadRequest)
+	}
+	return nil
 }
 
 func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
@@ -262,9 +272,8 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	engine, status, msg := s.resolveEngine(req.Project)
+	engine := s.resolveEngine(w, req.Project)
 	if engine == nil {
-		http.Error(w, msg, status)
 		return
 	}
 

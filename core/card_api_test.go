@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 type rawCardCall struct {
@@ -24,12 +26,16 @@ type stubRawCardPlatform struct {
 	cardMu  sync.Mutex
 	sends   []rawCardCall
 	updates []rawCardCall
+	noID    bool // SendRawCard succeeds without reporting a message id
 }
 
 func (p *stubRawCardPlatform) SendRawCard(_ context.Context, replyCtx any, card json.RawMessage, uuid string) (string, error) {
 	p.cardMu.Lock()
 	defer p.cardMu.Unlock()
 	p.sends = append(p.sends, rawCardCall{replyCtx: replyCtx, card: string(card), uuid: uuid})
+	if p.noID {
+		return "", nil
+	}
 	return "om_card_1", nil
 }
 
@@ -142,6 +148,9 @@ func TestHandleSend_CardRejections(t *testing.T) {
 		"uuid without card":     {`{"session_key":"feishu:oc:ou","uuid":"asst-1","message":"hi"}`, http.StatusBadRequest},
 		"with at_users":         {`{"session_key":"feishu:oc:ou","card":` + testCard + `,"at_users":["u1"]}`, http.StatusBadRequest},
 		"with at_all":           {`{"session_key":"feishu:oc:ou","card":` + testCard + `,"at_all":true}`, http.StatusBadRequest},
+		"with work_dir":         {`{"session_key":"feishu:oc:ou","card":` + testCard + `,"work_dir":"/repo"}`, http.StatusBadRequest},
+		"with cwd":              {`{"session_key":"feishu:oc:ou","card":` + testCard + `,"cwd":"/repo"}`, http.StatusBadRequest},
+		"card over the limit":   {`{"session_key":"feishu:oc:ou","card":{"t":"` + strings.Repeat("x", MaxCardBytes) + `"}}`, http.StatusRequestEntityTooLarge},
 	} {
 		if rec := postJSON(t, api.handleSend, "/send", tc.body); rec.Code != tc.code {
 			t.Errorf("%s: status = %d, want %d, body=%s", name, rec.Code, tc.code, rec.Body.String())
@@ -335,23 +344,146 @@ func TestUpdateCard_WaitsForOutgoingRateLimit(t *testing.T) {
 	}
 }
 
-// /cards/update accepts any body /send accepts: a card above the old fixed
-// 4 MiB cap still goes through.
-func TestHandleCardsUpdate_UsesSendBodyLimit(t *testing.T) {
+// /send and /cards/update accept the same card sizes: a card of
+// MaxCardBytes goes through both, a larger one is 413 on both, and so is an
+// oversized /cards/update body.
+func TestCardEndpoints_ShareCardSizeLimit(t *testing.T) {
 	cards := &stubRawCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{cards}, "", LangEnglish)
 	defer e.cancel()
+	e.interactiveStates["feishu:oc:ou"] = &interactiveState{platform: cards, replyCtx: "c"}
 	api := &APIServer{engines: map[string]*Engine{"test": e}}
-	big := `{"body":{"text":"` + strings.Repeat("x", 5<<20) + `"}}`
-	if int64(len(big)) >= api.sendBodyLimit() {
-		t.Fatalf("test card (%d bytes) must fit the /send body limit (%d)", len(big), api.sendBodyLimit())
+	cardOfSize := func(n int) string {
+		const frame = `{"t":""}`
+		return `{"t":"` + strings.Repeat("x", n-len(frame)) + `"}`
 	}
-	rec := postJSON(t, api.handleCardsUpdate, "/cards/update", `{"message_id":"om_1","card":`+big+`}`)
+	for _, tc := range []struct {
+		size int
+		code int
+	}{{MaxCardBytes, http.StatusOK}, {MaxCardBytes + 1, http.StatusRequestEntityTooLarge}} {
+		card := cardOfSize(tc.size)
+		if rec := postJSON(t, api.handleSend, "/send", `{"session_key":"feishu:oc:ou","card":`+card+`}`); rec.Code != tc.code {
+			t.Errorf("send %d bytes: status = %d, want %d, body=%.200s", tc.size, rec.Code, tc.code, rec.Body.String())
+		}
+		if rec := postJSON(t, api.handleCardsUpdate, "/cards/update", `{"message_id":"om_1","card":`+card+`}`); rec.Code != tc.code {
+			t.Errorf("update %d bytes: status = %d, want %d, body=%.200s", tc.size, rec.Code, tc.code, rec.Body.String())
+		}
+	}
+	padded := `{"message_id":"om_1","pad":"` + strings.Repeat("x", cardUpdateBodyLimit) + `","card":{}}`
+	if rec := postJSON(t, api.handleCardsUpdate, "/cards/update", padded); rec.Code != http.StatusRequestEntityTooLarge {
+		t.Errorf("oversized update body: status = %d, body=%.200s", rec.Code, rec.Body.String())
+	}
+	if len(cards.sends) != 1 || len(cards.updates) != 1 {
+		t.Fatalf("sends = %d, updates = %d, want 1 each", len(cards.sends), len(cards.updates))
+	}
+}
+
+// A card the platform accepted without reporting a message id is answered
+// 200 with status "sent_without_id", not "ok" with an empty id.
+func TestHandleSend_CardSentWithoutMessageID(t *testing.T) {
+	p := &stubRawCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, noID: true}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.interactiveStates["feishu:oc:ou"] = &interactiveState{platform: p, replyCtx: "c"}
+	api := &APIServer{engines: map[string]*Engine{"test": e}}
+	rec := postJSON(t, api.handleSend, "/send", `{"session_key":"feishu:oc:ou","card":`+testCard+`}`)
 	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, body=%.200s", rec.Code, rec.Body.String())
+		t.Fatalf("status = %d, body=%s", rec.Code, rec.Body.String())
 	}
-	if len(cards.updates) != 1 {
-		t.Fatalf("updates = %d", len(cards.updates))
+	var resp map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil || resp["status"] != CardSendStatusNoID || resp["message_id"] != "" {
+		t.Fatalf("response = %s (%v)", rec.Body.String(), err)
+	}
+	if len(p.sends) != 1 {
+		t.Fatalf("sends = %+v", p.sends)
+	}
+}
+
+// A uuid stays bound to the session and card it was first sent with for
+// the platform's window: the same card again (a retry, whitespace aside)
+// reaches the platform, which deduplicates it; a different card or session
+// is refused with 409 instead of being answered "ok" while the chat keeps
+// the first card. After the window the uuid is free again.
+func TestHandleSend_CardUUIDBoundToFirstCard(t *testing.T) {
+	p := &stubRawCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.interactiveStates["feishu:oc:ou"] = &interactiveState{platform: p, replyCtx: "c"}
+	e.interactiveStates["feishu:oc2:ou"] = &interactiveState{platform: p, replyCtx: "c2"}
+	now := time.Unix(1_800_000_000, 0)
+	e.cardUUIDs.now = func() time.Time { return now }
+	api := &APIServer{engines: map[string]*Engine{"test": e}}
+	const otherCard = `{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"done"}]}}`
+	send := func(session, card string) int {
+		return postJSON(t, api.handleSend, "/send", `{"session_key":"`+session+`","uuid":"build-1","card":`+card+`}`).Code
+	}
+
+	if code := send("feishu:oc:ou", testCard); code != http.StatusOK {
+		t.Fatalf("first send: status = %d", code)
+	}
+	if code := send("feishu:oc:ou", "\n  "+strings.ReplaceAll(testCard, ",", ", ")); code != http.StatusOK {
+		t.Fatalf("retry of the same card: status = %d", code)
+	}
+	if code := send("feishu:oc:ou", otherCard); code != http.StatusConflict {
+		t.Fatalf("same uuid, different card: status = %d, want 409", code)
+	}
+	if code := send("feishu:oc2:ou", testCard); code != http.StatusConflict {
+		t.Fatalf("same uuid, different session: status = %d, want 409", code)
+	}
+	if len(p.sends) != 2 {
+		t.Fatalf("platform sends = %d, want 2 (the refused ones must not reach it)", len(p.sends))
+	}
+	now = now.Add(cardUUIDWindow)
+	if code := send("feishu:oc:ou", otherCard); code != http.StatusOK {
+		t.Fatalf("after the window: status = %d", code)
+	}
+}
+
+// Concurrent sends that reuse one uuid for different cards: exactly one is
+// let through.
+func TestCardUUIDGuard_ConcurrentClaims(t *testing.T) {
+	var g cardUUIDGuard
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	won := 0
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if g.claim("k", cardDigest("s", json.RawMessage(`{"n":`+strconv.Itoa(i)+`}`))) == nil {
+				mu.Lock()
+				won++
+				mu.Unlock()
+			}
+		}(i)
+	}
+	wg.Wait()
+	if won != 1 {
+		t.Fatalf("%d of 8 different cards claimed one uuid, want 1", won)
+	}
+}
+
+// The guard stays bounded: a full table drops expired uuids, else the
+// oldest one.
+func TestCardUUIDGuard_Bounded(t *testing.T) {
+	now := time.Unix(1_800_000_000, 0)
+	g := cardUUIDGuard{now: func() time.Time { return now }}
+	digest := cardDigest("s", json.RawMessage(`{}`))
+	for i := 0; i < maxCardUUIDs; i++ {
+		if err := g.claim("k"+strconv.Itoa(i), digest); err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(time.Millisecond)
+	}
+	if err := g.claim("new", digest); err != nil || len(g.entries) != maxCardUUIDs {
+		t.Fatalf("claim on a full table: err=%v entries=%d", err, len(g.entries))
+	}
+	if _, ok := g.entries["k0"]; ok {
+		t.Fatal("the oldest uuid was not evicted")
+	}
+	now = now.Add(cardUUIDWindow)
+	if err := g.claim("later", digest); err != nil || len(g.entries) != 1 {
+		t.Fatalf("expired uuids were not dropped: err=%v entries=%d", err, len(g.entries))
 	}
 }
 

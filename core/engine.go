@@ -535,6 +535,10 @@ type Engine struct {
 
 	// Data directory for socket path injection
 	dataDir string
+
+	// cardUUIDs binds recent /send card uuids to the card they were sent
+	// with (see SendCardToSession).
+	cardUUIDs cardUUIDGuard
 }
 
 // DefaultAutoCompressOverheadTokens preserves the historical text-only

@@ -65,13 +65,19 @@ func runSend(args []string) {
 
 	if len(req.Card) > 0 {
 		// A card's message id is what POST /cards/update needs later; print
-		// it alone so scripts can capture it.
-		// A missing id fails the command, so `id=$(cc-connect send --card
-		// ...)` cannot silently capture an empty id.
-		id, err := cardMessageID(body)
+		// it alone so scripts can capture it. A card the platform accepted
+		// without an id is still sent: say so on stderr, print nothing and
+		// exit 0, so a script does not retry and post the card twice. Any
+		// other response without an id fails the command, so `id=$(cc-connect
+		// send --card ...)` cannot silently capture an empty id.
+		id, err := cardSendResult(body)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 			os.Exit(1)
+		}
+		if id == "" {
+			fmt.Fprintln(os.Stderr, "Warning: card sent, but the platform returned no message id; it cannot be updated with /cards/update.")
+			return
 		}
 		fmt.Println(id)
 		return
@@ -81,16 +87,23 @@ func runSend(args []string) {
 
 var errSendUsage = errors.New("show send usage")
 
-// cardMessageID extracts the message id from a successful card send's
-// response body; a body without one is an error.
-func cardMessageID(body []byte) (string, error) {
+// cardSendResult reads a successful card send's response body. It returns
+// the card's message id, or an empty id for a "sent_without_id" answer; any
+// other body without an id is an error.
+func cardSendResult(body []byte) (string, error) {
 	var out struct {
+		Status    string `json:"status"`
 		MessageID string `json:"message_id"`
 	}
-	if err := json.Unmarshal(body, &out); err != nil || out.MessageID == "" {
-		return "", fmt.Errorf("card sent, but the response carried no message_id: %s", strings.TrimSpace(string(body)))
+	if err := json.Unmarshal(body, &out); err == nil {
+		switch {
+		case out.Status == core.CardSendStatusNoID:
+			return "", nil
+		case out.MessageID != "":
+			return out.MessageID, nil
+		}
 	}
-	return out.MessageID, nil
+	return "", fmt.Errorf("card send answered without a message_id: %s", strings.TrimSpace(string(body)))
 }
 
 func parseSendArgs(args []string) (core.SendRequest, string, error) {
@@ -214,6 +227,9 @@ func parseSendArgs(args []string) (core.SendRequest, string, error) {
 		}
 		if len(req.AtUsers) > 0 || req.AtAll {
 			return req, "", fmt.Errorf("--card does not support --at-users or --at-all; put mentions inside the card")
+		}
+		if req.WorkDir != "" {
+			return req, "", fmt.Errorf("--card cannot be combined with --cwd or --work-dir; a card is posted into the session's chat and starts no session")
 		}
 		card, err := readCardJSON(cardPath)
 		if err != nil {
@@ -463,10 +479,12 @@ Options:
       --stdin              Read message from stdin (best for long/special-char messages)
       --card <path|->      Send a card in the platform's own JSON format (e.g. a Feishu
                            card) from a file or stdin; prints the card's message id,
-                           which POST /cards/update accepts. Not combinable with a
-                           message, attachments, --at-users or --at-all
-      --uuid <key>         With --card: deduplication key (max 50 chars); a retry with
-                           the same key does not send a second card (Feishu)
+                           which POST /cards/update accepts (nothing, with a warning,
+                           if the platform reported no id). Not combinable with a
+                           message, attachments, --cwd, --at-users or --at-all
+      --uuid <key>         With --card: deduplication key (max 50 chars); Feishu posts
+                           at most one card per key within about an hour, so use a
+                           new key whenever the card changes
       --at-users <ids>     @ user IDs, comma-separated (DingTalk)
       --at-all             @ everyone (DingTalk)
   -p, --project <name>     Target project (optional if only one project)

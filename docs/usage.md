@@ -930,7 +930,7 @@ Scripts and agents can send a card in the platform's own format (currently Feish
 id=$(cc-connect send --card /tmp/build-card.json --uuid build-1234)
 ```
 
-`cc-connect send --card` prints the card's message id; `POST /cards/update` on the local API replaces the card by that id. Platforms that cannot send or update raw cards answer `501 Not Implemented`. See [Platform-Native Cards](native-cards.md) for the full request format, the `uuid` deduplication key and the update endpoint.
+`cc-connect send --card` prints the card's message id (or, if the platform reported none, warns and prints nothing, still exiting 0); `POST /cards/update` on the local API replaces the card by that id. `--uuid` is the platform's deduplication key: use a new one whenever the card changes (cc-connect answers `409` when a uuid from the last hour is reused for a different card). Platforms that cannot send or update raw cards answer `501 Not Implemented`. See [Platform-Native Cards](native-cards.md) for the full request format, the `uuid` rules and the update endpoint.
 
 ---
 
