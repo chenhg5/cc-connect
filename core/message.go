@@ -416,6 +416,7 @@ type Message struct {
 	ChatName     string // human-readable chat/group name (optional)
 	ChatType     string // source chat type, when supplied by the platform
 	Content      string
+	QueueOnly    bool                // require a distinct reply instead of mid-turn injection
 	Images       []ImageAttachment   // attached images (if any)
 	Files        []FileAttachment    // attached files (if any)
 	Audio        *AudioAttachment    // voice message (if any)
