@@ -213,6 +213,36 @@ type appServerSession struct {
 	runtimeMu sync.RWMutex
 	usage     *core.UsageReport
 	context   *core.ContextUsage
+
+	// Shared app-server mode (nil shared: the session owns its process).
+	shared        *sharedAppServer
+	sharedInbox   *sharedInbox
+	sharedGateMu  sync.Mutex
+	sharedGate    chan struct{} // non-nil while the shared process recovers
+	sharedGateGen uint64        // recovery generation owning sharedGate
+	threadEnv     []string      // per-session env, applied to the thread
+	threadMarker  string        // sharedThreadMarkerEnv value of this thread
+}
+
+// appServerSessionConfig is what a session is opened with.
+type appServerSessionConfig struct {
+	cliBin                  string
+	cliExtraArgs            []string
+	url                     string
+	workDir                 string
+	model                   string
+	effort                  string
+	mode                    string
+	resumeID                string
+	baseURL                 string
+	modelProvider           string
+	extraEnv                []string
+	codexHome               string
+	systemPrompt            string
+	appendPrompt            string
+	permissionProfile       string
+	requestUserInputTimeout time.Duration
+	workspaceDependencies   workspaceDependenciesConfig
 }
 
 const (
@@ -236,34 +266,28 @@ func (s *appServerSession) userInputTimeout() time.Duration {
 
 // newAppServerSession connects to Codex and verifies the requested permissions before returning a usable session.
 func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration, workspaceDependencies workspaceDependenciesConfig) (*appServerSession, error) {
-	sessionCtx, cancel := context.WithCancel(ctx)
-	s := &appServerSession{
+	s := newAppServerSessionState(ctx, appServerSessionConfig{
 		cliBin:                  cliBin,
-		cliExtraArgs:            append([]string(nil), cliExtraArgs...),
+		cliExtraArgs:            cliExtraArgs,
 		url:                     url,
 		workDir:                 workDir,
 		model:                   model,
 		effort:                  effort,
 		mode:                    mode,
-		permissionProfile:       permissionProfile,
+		resumeID:                resumeID,
 		baseURL:                 baseURL,
 		modelProvider:           modelProvider,
-		extraEnv:                append([]string(nil), extraEnv...),
-		codexHome:               strings.TrimSpace(codexHome),
-		promptPreamble:          buildCodexPromptPreamble(systemPrompt, appendPrompt),
+		extraEnv:                extraEnv,
+		codexHome:               codexHome,
+		systemPrompt:            systemPrompt,
+		appendPrompt:            appendPrompt,
+		permissionProfile:       permissionProfile,
 		requestUserInputTimeout: requestUserInputTimeout,
 		workspaceDependencies:   workspaceDependencies,
-		events:                  make(chan core.Event, 128),
-		ctx:                     sessionCtx,
-		cancel:                  cancel,
-		pending:                 make(map[int64]chan rpcResponseEnvelope),
-		pendingApprovals:        make(map[string]chan core.PermissionResult),
-		preambleSent:            resumeID != "" && resumeID != core.ContinueSession,
-	}
-	s.alive.Store(true)
+	})
 
 	if err := s.connect(); err != nil {
-		cancel()
+		s.cancel()
 		return nil, err
 	}
 
@@ -272,15 +296,52 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		return nil, err
 	}
 
+	if err := s.openThread(resumeID); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+func newAppServerSessionState(ctx context.Context, cfg appServerSessionConfig) *appServerSession {
+	sessionCtx, cancel := context.WithCancel(ctx)
+	s := &appServerSession{
+		cliBin:                  cfg.cliBin,
+		cliExtraArgs:            append([]string(nil), cfg.cliExtraArgs...),
+		url:                     cfg.url,
+		workDir:                 cfg.workDir,
+		model:                   cfg.model,
+		effort:                  cfg.effort,
+		mode:                    cfg.mode,
+		permissionProfile:       cfg.permissionProfile,
+		baseURL:                 cfg.baseURL,
+		modelProvider:           cfg.modelProvider,
+		extraEnv:                append([]string(nil), cfg.extraEnv...),
+		codexHome:               strings.TrimSpace(cfg.codexHome),
+		promptPreamble:          buildCodexPromptPreamble(cfg.systemPrompt, cfg.appendPrompt),
+		requestUserInputTimeout: cfg.requestUserInputTimeout,
+		workspaceDependencies:   cfg.workspaceDependencies,
+		events:                  make(chan core.Event, 128),
+		ctx:                     sessionCtx,
+		cancel:                  cancel,
+		pending:                 make(map[int64]chan rpcResponseEnvelope),
+		pendingApprovals:        make(map[string]chan core.PermissionResult),
+		preambleSent:            cfg.resumeID != "" && cfg.resumeID != core.ContinueSession,
+	}
+	s.alive.Store(true)
+	return s
+}
+
+// openThread starts or resumes the thread on a connected session; on failure
+// the session is closed.
+func (s *appServerSession) openThread(resumeID string) error {
 	if err := s.ensureThread(resumeID); err != nil {
 		_ = s.Close()
-		return nil, err
+		return err
 	}
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
-
-	return s, nil
+	return nil
 }
 
 // appServerListenURL returns the --listen value for the spawn. A stdio
@@ -297,7 +358,8 @@ func appServerListenURL(url string) string {
 	return listenURL
 }
 
-func (s *appServerSession) connect() error {
+// appServerCommand is the resolved binary and arguments of the app-server.
+func (s *appServerSession) appServerCommand() (string, []string, error) {
 	args := []string{"app-server"}
 	// With url "stdio://" the session speaks JSON-RPC over the stdio pipes.
 	// Pass no --listen flag in that case: on codex 0.152+ a --listen value
@@ -323,9 +385,16 @@ func (s *appServerSession) connect() error {
 	}
 	bin, err := resolveCodexExecutable(s.cliBin)
 	if err != nil {
-		return fmt.Errorf("codex app-server resolve CLI: %w", err)
+		return "", nil, fmt.Errorf("codex app-server resolve CLI: %w", err)
 	}
-	args = append(append([]string(nil), s.cliExtraArgs...), args...)
+	return bin, append(append([]string(nil), s.cliExtraArgs...), args...), nil
+}
+
+func (s *appServerSession) connect() error {
+	bin, args, err := s.appServerCommand()
+	if err != nil {
+		return err
+	}
 	cmd := exec.CommandContext(s.ctx, bin, args...)
 	prepareAppServerCmd(cmd)
 	cmd.Dir = s.workDir
@@ -369,7 +438,18 @@ func (s *appServerSession) connect() error {
 }
 
 func (s *appServerSession) initialize() error {
-	params := map[string]any{
+	var resp initResponse
+	if err := s.request("initialize", appServerInitializeParams(), &resp); err != nil {
+		return fmt.Errorf("codex app-server initialize: %w", err)
+	}
+	if err := s.notify("initialized", nil); err != nil {
+		return fmt.Errorf("codex app-server initialized notify: %w", err)
+	}
+	return nil
+}
+
+func appServerInitializeParams() map[string]any {
+	return map[string]any{
 		"clientInfo": map[string]any{
 			"name":    "cc-connect-codex-agent",
 			"title":   "CC Connect Codex Agent",
@@ -387,15 +467,6 @@ func (s *appServerSession) initialize() error {
 			},
 		},
 	}
-
-	var resp initResponse
-	if err := s.request("initialize", params, &resp); err != nil {
-		return fmt.Errorf("codex app-server initialize: %w", err)
-	}
-	if err := s.notify("initialized", nil); err != nil {
-		return fmt.Errorf("codex app-server initialized notify: %w", err)
-	}
-	return nil
 }
 
 // ensureThread starts or resumes a thread and checks that its configured permission profile took effect.
@@ -474,6 +545,11 @@ func (s *appServerSession) threadRequestParams() map[string]any {
 		} else if sandbox != "" {
 			params["sandbox"] = sandbox
 		}
+	}
+	if s.shared != nil {
+		// A shared process has one cwd and env: the thread carries its own.
+		params["cwd"] = s.GetWorkDir()
+		params["config"] = s.sharedThreadConfig()
 	}
 	return params
 }
@@ -555,7 +631,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	}
 
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
+		filePaths := core.SaveFilesToDisk(s.GetWorkDir(), messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
 	}
 
@@ -630,8 +706,12 @@ func (s *appServerSession) startTurn(threadID string, input []map[string]any, tu
 		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server connection closed during turn/start: %w", io.EOF)
 	}
-	s.currentTurn = resp.Turn.ID
-	s.pendingMsgs = s.pendingMsgs[:0]
+	// turn/started may already have opened this turn and its messages
+	// collected while the response waited for this goroutine.
+	if s.currentTurn != resp.Turn.ID {
+		s.currentTurn = resp.Turn.ID
+		s.pendingMsgs = s.pendingMsgs[:0]
+	}
 	s.stateMu.Unlock()
 
 	return nil
@@ -671,7 +751,7 @@ func (s *appServerSession) stageImages(prompt string, images []core.ImageAttachm
 		return prompt, nil, nil
 	}
 
-	imgDir := filepath.Join(s.workDir, ".cc-connect", "images")
+	imgDir := filepath.Join(s.GetWorkDir(), ".cc-connect", "images")
 	if err := os.MkdirAll(imgDir, 0o755); err != nil {
 		return "", nil, fmt.Errorf("codex app-server: create image dir: %w", err)
 	}
@@ -708,28 +788,40 @@ func (s *appServerSession) RespondPermission(requestID string, result core.Permi
 	return nil
 }
 
+func approvalRequestID(rawID json.RawMessage, procGen uint64) string {
+	id := string(rawID)
+	if procGen == 0 {
+		return id
+	}
+	return fmt.Sprintf("g%d:%s", procGen, id)
+}
+
 func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage) {
+	s.handleServerRequestWithGen(probe, 0)
+}
+
+func (s *appServerSession) handleServerRequestWithGen(probe map[string]json.RawMessage, procGen uint64) {
 	rawID := probe["id"]
 	var method string
 	if err := json.Unmarshal(probe["method"], &method); err != nil {
 		return
 	}
 	params := probe["params"]
-	if s.rejectForeignServerRequest(rawID, method, params) {
+	if s.rejectForeignServerRequestWithGen(rawID, method, params, procGen) {
 		return
 	}
 
 	switch method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-		s.handleApprovalRequest(rawID, method, params)
+		s.handleApprovalRequestWithGen(rawID, method, params, procGen)
 	case "item/permissions/requestApproval":
-		s.handlePermissionsApproval(rawID, params)
+		s.handlePermissionsApprovalWithGen(rawID, params, procGen)
 	case "item/tool/requestUserInput":
-		s.handleRequestUserInput(rawID, params)
+		s.handleRequestUserInputWithGen(rawID, params, procGen)
 	case "item/tool/call":
-		s.handleDynamicToolCall(rawID, params)
+		s.handleDynamicToolCallWithGen(rawID, params, procGen)
 	default:
-		_ = s.writeJSON(map[string]any{
+		_ = s.writeServerResponse(procGen, map[string]any{
 			"jsonrpc": "2.0", "id": rawID,
 			"error": map[string]any{"code": -32601, "message": "method not found"},
 		})
@@ -738,7 +830,7 @@ func (s *appServerSession) handleServerRequest(probe map[string]json.RawMessage)
 
 // rejectForeignServerRequest answers child-thread requests without forwarding
 // their permissions or questions to the parent conversation.
-func (s *appServerSession) rejectForeignServerRequest(rawID json.RawMessage, method string, paramsRaw json.RawMessage) bool {
+func (s *appServerSession) rejectForeignServerRequestWithGen(rawID json.RawMessage, method string, paramsRaw json.RawMessage, procGen uint64) bool {
 	switch method {
 	case "item/commandExecution/requestApproval", "item/fileChange/requestApproval",
 		"item/permissions/requestApproval", "item/tool/requestUserInput", "item/tool/call":
@@ -762,15 +854,15 @@ func (s *appServerSession) rejectForeignServerRequest(rawID json.RawMessage, met
 	case "item/tool/requestUserInput":
 		result = appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}}
 	case "item/tool/call":
-		s.rejectDynamicToolCall(rawID)
+		s.rejectDynamicToolCallWithGen(rawID, procGen)
 		return true
 	}
-	_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID, "result": result})
+	_ = s.writeServerResponse(procGen, map[string]any{"jsonrpc": "2.0", "id": rawID, "result": result})
 	return true
 }
 
-func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method string, paramsRaw json.RawMessage) {
-	requestID := string(rawID)
+func (s *appServerSession) handleApprovalRequestWithGen(rawID json.RawMessage, method string, paramsRaw json.RawMessage, procGen uint64) {
+	requestID := approvalRequestID(rawID, procGen)
 	var params map[string]any
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
 		return
@@ -819,22 +911,24 @@ func (s *appServerSession) handleApprovalRequest(rawID json.RawMessage, method s
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
+		if s.pendingApprovals[requestID] == ch {
+			delete(s.pendingApprovals, requestID)
+		}
 		s.approvalsMu.Unlock()
 
 		decision := "decline"
 		if strings.EqualFold(result.Behavior, "allow") {
 			decision = "accept"
 		}
-		_ = s.writeJSON(map[string]any{
+		_ = s.writeServerResponse(procGen, map[string]any{
 			"jsonrpc": "2.0", "id": rawID,
 			"result": map[string]any{"decision": decision},
 		})
 	}()
 }
 
-func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, paramsRaw json.RawMessage) {
-	requestID := string(rawID)
+func (s *appServerSession) handlePermissionsApprovalWithGen(rawID json.RawMessage, paramsRaw json.RawMessage, procGen uint64) {
+	requestID := approvalRequestID(rawID, procGen)
 	var params map[string]any
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
 		return
@@ -866,7 +960,9 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
+		if s.pendingApprovals[requestID] == ch {
+			delete(s.pendingApprovals, requestID)
+		}
 		s.approvalsMu.Unlock()
 
 		if strings.EqualFold(result.Behavior, "allow") {
@@ -874,12 +970,12 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 			if perms == nil {
 				perms = map[string]any{}
 			}
-			_ = s.writeJSON(map[string]any{
+			_ = s.writeServerResponse(procGen, map[string]any{
 				"jsonrpc": "2.0", "id": rawID,
 				"result": map[string]any{"permissions": perms, "scope": "turn"},
 			})
 		} else {
-			_ = s.writeJSON(map[string]any{
+			_ = s.writeServerResponse(procGen, map[string]any{
 				"jsonrpc": "2.0", "id": rawID,
 				"result": map[string]any{"permissions": map[string]any{}},
 			})
@@ -887,11 +983,11 @@ func (s *appServerSession) handlePermissionsApproval(rawID json.RawMessage, para
 	}()
 }
 
-func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsRaw json.RawMessage) {
-	requestID := string(rawID)
+func (s *appServerSession) handleRequestUserInputWithGen(rawID json.RawMessage, paramsRaw json.RawMessage, procGen uint64) {
+	requestID := approvalRequestID(rawID, procGen)
 	var params appServerRequestUserInputParams
 	if err := json.Unmarshal(paramsRaw, &params); err != nil {
-		_ = s.writeJSON(map[string]any{
+		_ = s.writeServerResponse(procGen, map[string]any{
 			"jsonrpc": "2.0", "id": rawID,
 			"error": map[string]any{"code": -32602, "message": "invalid params"},
 		})
@@ -900,7 +996,7 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 
 	questions := appServerRequestUserInputQuestions(params.Questions)
 	if len(questions) == 0 {
-		_ = s.writeJSON(map[string]any{
+		_ = s.writeServerResponse(procGen, map[string]any{
 			"jsonrpc": "2.0", "id": rawID,
 			"result": appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}},
 		})
@@ -935,11 +1031,13 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 			result = core.PermissionResult{Behavior: "deny"}
 		}
 		s.approvalsMu.Lock()
-		delete(s.pendingApprovals, requestID)
+		if s.pendingApprovals[requestID] == ch {
+			delete(s.pendingApprovals, requestID)
+		}
 		s.approvalsMu.Unlock()
 
 		response := appServerRequestUserInputResponseFromResult(params.Questions, result)
-		_ = s.writeJSON(map[string]any{
+		_ = s.writeServerResponse(procGen, map[string]any{
 			"jsonrpc": "2.0", "id": rawID,
 			"result": response,
 		})
@@ -1119,6 +1217,9 @@ func (s *appServerSession) Alive() bool {
 }
 
 func (s *appServerSession) Close() error {
+	if s.shared != nil {
+		return s.closeShared()
+	}
 	s.alive.Store(false)
 	s.cancel()
 
@@ -1254,11 +1355,16 @@ func (s *appServerSession) waitLoop() {
 	s.finishTransport(fmt.Errorf("codex app-server exited: %w", err))
 }
 
+func (s *appServerSession) finishTransport(err error) { s.endTransport(err, true) }
+
 // Retire the active turn once. Release RPC/approval waiters before event
-// delivery, which may be blocked behind a slow consumer.
-func (s *appServerSession) finishTransport(err error) {
+// delivery, which may be blocked behind a slow consumer. A shared session
+// stays alive: its thread is resumed on the restarted process.
+func (s *appServerSession) endTransport(err error, markDead bool) {
 	s.stateMu.Lock()
-	s.alive.Store(false)
+	if markDead {
+		s.alive.Store(false)
+	}
 	active := s.currentTurn != ""
 	if active {
 		s.currentTurn = ""
@@ -1869,7 +1975,23 @@ func (s *appServerSession) request(method string, params any, out any) error {
 }
 
 func (s *appServerSession) requestWithTimeout(method string, params any, out any, timeout time.Duration) error {
-	id := s.nextID.Add(1)
+	return s.requestWithTimeoutGate(method, params, out, timeout, true)
+}
+
+// requestWithTimeoutGate sends a request; with gate a shared session first
+// waits out a recovery of its process (recovery itself must not).
+func (s *appServerSession) requestWithTimeoutGate(method string, params any, out any, timeout time.Duration, gate bool) error {
+	if s.shared != nil && gate {
+		if err := s.waitSharedReady(timeout); err != nil {
+			return err
+		}
+	}
+	var id int64
+	if s.shared != nil {
+		id = s.shared.registerRequest(s, method)
+	} else {
+		id = s.nextID.Add(1)
+	}
 	ch := make(chan rpcResponseEnvelope, 1)
 
 	s.pendingMu.Lock()
@@ -1888,16 +2010,12 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 
 	deadline := time.Now().Add(timeout)
 	if err := s.writeJSONWithTimeout(method, payload, timeout); err != nil {
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
+		s.forgetRequest(id)
 		return err
 	}
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
+		s.forgetRequest(id)
 		return fmt.Errorf("%s timed out", method)
 	}
 
@@ -1916,19 +2034,39 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 		}
 		return nil
 	case <-ctxDone:
+		s.forgetRequest(id)
 		return s.contextErr()
 	case <-timer.C:
-		s.pendingMu.Lock()
-		delete(s.pending, id)
-		s.pendingMu.Unlock()
+		s.forgetRequest(id)
 		return fmt.Errorf("%s timed out", method)
 	}
 }
 
+func (s *appServerSession) forgetRequest(id int64) {
+	s.pendingMu.Lock()
+	delete(s.pending, id)
+	s.pendingMu.Unlock()
+	if s.shared != nil {
+		s.shared.forgetRequest(id)
+	}
+}
+
 func (s *appServerSession) writeJSONWithTimeout(method string, v any, timeout time.Duration) error {
+	return s.writeWithTimeout(method, timeout, func() error {
+		return s.writeJSON(v)
+	})
+}
+
+func (s *appServerSession) writeServerResponseWithTimeout(procGen uint64, method string, v any, timeout time.Duration) error {
+	return s.writeWithTimeout(method, timeout, func() error {
+		return s.writeServerResponse(procGen, v)
+	})
+}
+
+func (s *appServerSession) writeWithTimeout(method string, timeout time.Duration, sendFn func() error) error {
 	done := make(chan error, 1)
 	go func() {
-		done <- s.writeJSON(v)
+		done <- sendFn()
 	}()
 
 	timer := time.NewTimer(timeout)
@@ -1966,6 +2104,12 @@ func (s *appServerSession) contextErr() error {
 }
 
 func (s *appServerSession) abortTransport() {
+	if s.shared != nil {
+		// A stuck shared stdin stalls every thread: restart the process
+		// and let recovery resume them all.
+		s.shared.abort()
+		return
+	}
 	s.alive.Store(false)
 	if s.cancel != nil {
 		s.cancel()
@@ -1993,7 +2137,17 @@ func (s *appServerSession) notify(method string, params any) error {
 	return s.writeJSON(payload)
 }
 
+func (s *appServerSession) writeServerResponse(procGen uint64, v any) error {
+	if s.shared != nil {
+		return s.shared.writeServerResponse(s, procGen, v)
+	}
+	return s.writeJSON(v)
+}
+
 func (s *appServerSession) writeJSON(v any) error {
+	if s.shared != nil {
+		return s.shared.write(s, v)
+	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("codex app-server encode: %w", err)
