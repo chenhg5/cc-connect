@@ -39,8 +39,10 @@ curl --unix-socket ~/.cc-connect/run/api.sock -X POST http://unix/cards/update \
   or the target changes**. To catch that mistake, cc-connect binds each uuid
   to the session and card (ignoring whitespace) it was first sent with for
   one hour and answers `409 Conflict` to a send that reuses it for anything
-  else, even if the first send failed. This check is per project, kept in
-  memory and lost on restart.
+  else, even if the first send failed at the platform (a send that stops
+  before reaching the platform, for example while cc-connect shuts down,
+  leaves the uuid free). This check is per project, kept in memory and lost
+  on restart.
 - `POST /cards/update` takes `message_id` and `card`, plus optional `project`
   and `session_key` (needed only when a project has several card-capable
   platforms; the platform is resolved from it the same way `/send` does,
