@@ -51,9 +51,19 @@ const (
 
 // threadBackfillTimeout bounds the whole backfill (listing plus downloads),
 // which runs inline before the turn is dispatched: attachments that are not in
-// by then are reported as unavailable instead of holding the turn back. A
-// variable so tests can shorten it.
-var threadBackfillTimeout = 15 * time.Second
+// by then are reported as unavailable instead of holding the turn back.
+// threadBackfillListTimeout is the listing's share of it, so a slow listing
+// still leaves the downloads most of the window. Variables so tests can
+// shorten them.
+var (
+	threadBackfillTimeout     = 15 * time.Second
+	threadBackfillListTimeout = 5 * time.Second
+)
+
+// threadBackfillDownloadWorkers is how many backfill downloads run at once: a
+// slow file holds one slot, not the whole window, and the attachments are
+// still fetched newest first, so the newest get the bandwidth first.
+const threadBackfillDownloadWorkers = 3
 
 // threadBackfillScopeHint names the scope Feishu requires to list a group
 // thread ("need scope: im:message.group_msg"); the downloads themselves work
@@ -336,7 +346,10 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 	i18n := core.NewI18n(core.DetectLanguage(text))
 	ctx, cancel := context.WithTimeout(ctx, threadBackfillTimeout)
 	defer cancel()
-	metas, limit, err := p.listThreadAttachments(ctx, threadID, currentID, userID, currentMs, skip)
+	listCtx, cancelList := context.WithTimeout(ctx, threadBackfillListTimeout)
+	metas, limit, err := p.listThreadAttachments(listCtx, threadID, currentID, userID, currentMs, skip)
+	listTimedOut := errors.Is(listCtx.Err(), context.DeadlineExceeded)
+	cancelList()
 	if err != nil {
 		var listErr *threadListError
 		if errors.As(err, &listErr) && listErr.denied() {
@@ -355,6 +368,11 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 			return out
 		}
 		slog.Warn(p.tag()+": thread attachment backfill failed", "thread_id", threadID, "message_id", currentID, "error", err)
+		if listTimedOut {
+			out.notices = append(out.notices, fmt.Sprintf(
+				"[Earlier files in this thread could not be read: listing the thread took longer than %s.]", threadBackfillListTimeout))
+			return out
+		}
 		out.notices = append(out.notices, fmt.Sprintf("[Earlier files in this thread could not be read: %v]", clipThreadNotice(err.Error(), 300)))
 		return out
 	}
@@ -376,46 +394,123 @@ func (p *Platform) backfillThreadAttachments(ctx context.Context, rctx replyCont
 		slog.Debug(p.tag()+": no thread attachments to backfill", "thread_id", threadID, "message_id", currentID)
 		return out
 	}
-	var forwarded []string
-	for _, m := range metas {
+	// Downloaded newest first, attached in upload order (oldest first), the
+	// order the user posted them in.
+	results := p.downloadThreadAttachments(ctx, metas)
+	var forwarded, late []string
+	for i, m := range metas {
+		res := results[i]
+		label := "image"
+		if m.msgType == "file" {
+			label = m.fileName
+			if label == "" {
+				label = "attachment"
+			}
+		}
+		if res.err != nil {
+			// Files the deadline cut off are summarised in one notice below;
+			// any other failure is reported on its own, with its cause.
+			if res.outcome != threadDownloadFailed {
+				late = append(late, fmt.Sprintf("%s (message %s, %s)", label, m.messageID, res.outcome))
+				continue
+			}
+			slog.Error(p.tag()+": download thread attachment failed",
+				"thread_id", threadID, "message_id", m.messageID, "type", m.msgType, "file_name", label, "error", res.err)
+			out.notices = append(out.notices, i18n.Tf(core.MsgAttachmentUnavailable,
+				fmt.Sprintf("%s (message %s, download failed: %s)", label, m.messageID, clipThreadNotice(res.err.Error(), 200))))
+			continue
+		}
+		data := res.data
 		switch m.msgType {
 		case "file":
-			name := m.fileName
-			if name == "" {
-				name = "attachment"
-			}
-			data, err := p.downloadResourceChunked(ctx, m.messageID, m.key, "file")
-			if err != nil {
-				slog.Error(p.tag()+": download thread file failed",
-					"thread_id", threadID, "message_id", m.messageID, "file_name", name, "error", err)
-				out.notices = append(out.notices, i18n.Tf(core.MsgAttachmentUnavailable,
-					fmt.Sprintf("%s (message %s, %s)", name, m.messageID, threadDownloadFailure(ctx, err))))
-				continue
-			}
-			out.files = append(out.files, core.FileAttachment{FileName: name, Data: data, MimeType: http.DetectContentType(data)})
+			out.files = append(out.files, core.FileAttachment{FileName: label, Data: data, MimeType: http.DetectContentType(data)})
 		case "image":
-			data, err := p.downloadResourceChunked(ctx, m.messageID, m.key, "image")
-			if err != nil {
-				slog.Error(p.tag()+": download thread image failed",
-					"thread_id", threadID, "message_id", m.messageID, "error", err)
-				out.notices = append(out.notices, i18n.Tf(core.MsgAttachmentUnavailable,
-					fmt.Sprintf("image (message %s, %s)", m.messageID, threadDownloadFailure(ctx, err))))
-				continue
-			}
 			mimeType := detectMimeType(data)
 			if imagesAsFiles {
 				out.files = append(out.files, core.FileAttachment{FileName: threadImageFileName(m.messageID, mimeType), Data: data, MimeType: mimeType})
-				break
+			} else {
+				out.images = append(out.images, core.ImageAttachment{MimeType: mimeType, Data: data})
 			}
-			out.images = append(out.images, core.ImageAttachment{MimeType: mimeType, Data: data})
 		}
 		forwarded = append(forwarded, m.messageID)
+	}
+	if len(late) > 0 {
+		slog.Warn(p.tag()+": thread attachment backfill deadline reached; attachments not forwarded",
+			"thread_id", threadID, "message_id", currentID, "timeout", threadBackfillTimeout, "attachments", strings.Join(late, "; "))
+		out.notices = append(out.notices, fmt.Sprintf(
+			"[Not attached, not downloaded within the %s backfill limit: %s.]", threadBackfillTimeout, strings.Join(late, "; ")))
 	}
 	slog.Info(p.tag()+": backfilled thread attachments",
 		"thread_id", threadID, "message_id", currentID,
 		"files", len(out.files), "images", len(out.images), "failed", len(metas)-len(forwarded),
 		"source_message_ids", strings.Join(forwarded, ","))
 	return out
+}
+
+// threadDownloadOutcome tells why a backfill download produced no data.
+type threadDownloadOutcome int
+
+const (
+	threadDownloadFailed     threadDownloadOutcome = iota // failed on its own, before the deadline
+	threadDownloadTimedOut                                // started, still running at the deadline
+	threadDownloadNotStarted                              // never started: the deadline came first
+)
+
+func (o threadDownloadOutcome) String() string {
+	switch o {
+	case threadDownloadTimedOut:
+		return "download timed out"
+	case threadDownloadNotStarted:
+		return "not started"
+	}
+	return "download failed"
+}
+
+type threadDownload struct {
+	data    []byte
+	err     error
+	outcome threadDownloadOutcome // meaningful only when err != nil
+}
+
+// downloadThreadAttachments downloads metas (oldest first) with up to
+// threadBackfillDownloadWorkers downloads in flight, starting with the newest:
+// the newest attachment is usually the one the instruction refers to, so it is
+// never one left unstarted when the deadline arrives, and a slow file holds
+// only its own slot instead of the whole window. results[i] is for metas[i].
+func (p *Platform) downloadThreadAttachments(ctx context.Context, metas []threadAttachmentMeta) []threadDownload {
+	results := make([]threadDownload, len(metas))
+	slots := make(chan struct{}, threadBackfillDownloadWorkers)
+	var wg sync.WaitGroup
+	for i := len(metas) - 1; i >= 0; i-- {
+		select {
+		case slots <- struct{}{}:
+		case <-ctx.Done():
+		}
+		if err := ctx.Err(); err != nil {
+			outcome := threadDownloadFailed
+			if errors.Is(err, context.DeadlineExceeded) {
+				outcome = threadDownloadNotStarted
+			}
+			for j := i; j >= 0; j-- {
+				results[j] = threadDownload{err: err, outcome: outcome}
+			}
+			break
+		}
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			defer func() { <-slots }()
+			m := metas[i]
+			data, err := p.downloadResourceChunked(ctx, m.messageID, m.key, m.msgType)
+			res := threadDownload{data: data, err: err}
+			if err != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				res.outcome = threadDownloadTimedOut
+			}
+			results[i] = res
+		}(i)
+	}
+	wg.Wait()
+	return results
 }
 
 // forwardedAttachmentIDs lists the messages already forwarded by the quote or
@@ -439,15 +534,6 @@ func forwardedAttachmentIDs(parentID string, quoted quotedMessage, approved []qu
 		}
 	}
 	return ids
-}
-
-// threadDownloadFailure describes a failed backfill download for the notice
-// the agent sees, naming the backfill deadline when that is what stopped it.
-func threadDownloadFailure(ctx context.Context, err error) string {
-	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-		return fmt.Sprintf("not downloaded within the %s backfill limit", threadBackfillTimeout)
-	}
-	return "download failed: " + clipThreadNotice(err.Error(), 200)
 }
 
 // clipThreadNotice keeps an error short enough for a notice in the prompt.
