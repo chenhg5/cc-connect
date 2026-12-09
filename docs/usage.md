@@ -178,6 +178,32 @@ cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
 
 Then set the absolute path under `[projects.agent.options]`, for example `/Users/you/.codex-cc-connect`. To reuse one isolated home across projects, set `CODEX_HOME` in the environment that starts cc-connect instead; an explicit `codex_home` wins over the environment variable.
 
+### Codex managed workspace dependencies (experimental)
+
+Codex artifact skills that call `load_workspace_dependencies` can use a
+locally installed managed runtime, including the bundled `@oai/artifact-tool`.
+This option is off by default and requires the local stdio transport for
+the Codex `app_server` backend.
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# Optional override
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect checks the configured runtime path first, then
+`CODEX_PRIMARY_RUNTIME` from the environment that starts cc-connect, then
+`~/.cache/codex-runtimes/codex-primary-runtime`. The runtime must already be
+installed for the host OS and architecture. cc-connect validates its manifest
+and required files and directories. It uses the installed files as-is.
+
+After enabling the option, use `/new` for threads that do not already have the
+tool registered. The tool returns absolute runtime paths to the Codex session.
+Enable it only for trusted projects and users.
+
 ### Cursor Agent Modes
 
 | Mode | Config Value | Behavior |
@@ -209,6 +235,18 @@ the turn explicitly. Leave it unset to keep the existing prompt behavior.
 |------|-------------|----------|
 | Default | `default` | Standard permissions |
 | YOLO | `yolo` | Skip all checks |
+
+> **OpenCode `question` tool:** `opencode run --format json` cannot forward or
+> answer OpenCode's native interactive `question` tool, so a model calling it
+> would hang the turn forever. cc-connect therefore denies that tool for its
+> OpenCode sessions (it sets `"question": "deny"` in `OPENCODE_PERMISSION`,
+> keeping any other permissions you configured there). When resuming an existing
+> session, it also checks the session's persisted permission rules through a
+> temporary loopback `opencode serve` and appends a wildcard deny for `question`
+> if needed. That resumed-session check is best effort: if it cannot be applied,
+> cc-connect logs a warning and still sends the message, and the turn can still
+> hang if the model calls `question`. The model can still ask for clarification
+> as ordinary chat text.
 
 ### Configuration
 
@@ -273,6 +311,8 @@ model = "MiniMax-M3.1-Flash"
 name = "bedrock"
 env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_PROFILE = "bedrock" }
 ```
+
+With either direct MiniMax preset, select `MiniMax-M4` using `/model`. Claude Code and Codex offer `low`, `medium`, `high`, `xhigh`, and `max` through `/reasoning`. M4 uses `max` when a saved level is unset or unsupported.
 
 When exactly one provider applies to the agent, cc-connect selects it automatically.
 If several apply, set `provider = "name"` under `[projects.agent.options]` to choose one;
