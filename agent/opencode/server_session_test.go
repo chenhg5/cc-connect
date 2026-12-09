@@ -1467,6 +1467,31 @@ func TestServerDiagnosticsRedactThePassword(t *testing.T) {
 	}
 }
 
+// The startup-failure paths embed captured child output, and that buffer can
+// hold the generated password (echoed environment) as well as a listen URL with
+// userinfo. Neither may reach the caller-visible error.
+func TestWaitForServerURLRedactsSecretsOnStartupFailure(t *testing.T) {
+	const password = "s3cret-value"
+	tail := newTailBuffer(512)
+	tail.WriteString("opencode boot: OPENCODE_SERVER_PASSWORD=" + password + "\n")
+	tail.WriteString("listening on http://user:" + password + "@127.0.0.1:4096\n")
+
+	_, err := waitForServerURL(context.Background(), strings.NewReader(""), tail, nil, password)
+	if err == nil {
+		t.Fatal("expected a startup failure")
+	}
+	got := err.Error()
+	if strings.Contains(got, password) {
+		t.Fatalf("startup error leaked the password: %q", got)
+	}
+	if strings.Contains(got, "user:") {
+		t.Fatalf("startup error leaked URL userinfo: %q", got)
+	}
+	if !strings.Contains(got, "process exited before announcing its address") {
+		t.Fatalf("startup error lost the underlying cause: %q", got)
+	}
+}
+
 // Startup is serialized per workspace so two sessions cannot each spawn a server
 // for the same directory; unrelated workspaces keep independent locks.
 func TestStartLockIsPerWorkspace(t *testing.T) {
