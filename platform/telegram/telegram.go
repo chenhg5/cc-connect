@@ -113,6 +113,7 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient             *http.Client
 	offlineMessageMaxAge   time.Duration
@@ -213,6 +214,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
 	// no rich card UI, so "card" is normalized to "compact". Users can opt out
@@ -238,6 +240,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
 		offlineMessageMaxAge:  offlineMessageMaxAge,
@@ -308,9 +311,11 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 		tgbot.WithDefaultHandler(handler),
 		tgbot.WithNotAsyncHandlers(),
 	}
-	if httpClient != nil {
-		opts = append(opts, tgbot.WithHTTPClient(60*time.Second, httpClient))
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: time.Minute}
 	}
+	opts = append(opts, tgbot.WithHTTPClient(time.Minute, telegramReplyPollClient{client: httpClient}),
+		tgbot.WithErrorsHandler(func(err error) { logTelegramBotError(err, token) }))
 	b, err := tgbot.New(token, opts...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -324,7 +329,8 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 
 	// Start polling with Telegram's pending updates intact. A getUpdates call
 	// with offset=-1 acknowledges earlier offline messages before we see them.
-	return newRateLimitRetryBot(b), me, b.Start, nil
+	self := &models.User{ID: me.ID, IsBot: me.IsBot, FirstName: me.FirstName, Username: me.Username}
+	return newRateLimitRetryBot(b), self, b.Start, nil
 }
 
 func (p *Platform) connectLoop(ctx context.Context) {
@@ -1176,8 +1182,7 @@ type editRichMessageParams struct {
 }
 
 func (p *Platform) sendRichMessage(ctx context.Context, chatID any, threadID int, replyMsgID int, content string, markup *models.InlineKeyboardMarkup) (*models.Message, error) {
-	cleanMd := core.StripANSI(content)
-	cleanMd = core.FormatSmartTelegramRichMarkdown(cleanMd)
+	cleanMd := p.formatRichMarkdown(content)
 	isRTL := core.IsRTL(cleanMd)
 
 	var replyParams *models.ReplyParameters
@@ -1241,9 +1246,15 @@ func (p *Platform) sendRichMessage(ctx context.Context, chatID any, threadID int
 	return tgResp.Result, nil
 }
 
+func (p *Platform) formatRichMarkdown(content string) string {
+	cleanMarkdown := core.StripANSI(content)
+	return core.FormatSmartTelegramRichMarkdownWithOptions(cleanMarkdown, core.TelegramRichMarkdownOptions{
+		ExpandAutoDetails: p.expandAutoDetails,
+	})
+}
+
 func (p *Platform) editRichMessage(ctx context.Context, chatID any, messageID int, content string, markup *models.InlineKeyboardMarkup) (*models.Message, error) {
-	cleanMd := core.StripANSI(content)
-	cleanMd = core.FormatSmartTelegramRichMarkdown(cleanMd)
+	cleanMd := p.formatRichMarkdown(content)
 	isRTL := core.IsRTL(cleanMd)
 
 	payload := editRichMessageParams{
