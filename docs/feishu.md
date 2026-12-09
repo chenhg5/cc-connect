@@ -112,6 +112,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 # thread_isolation = true    # 可选：按飞书 thread/root 隔离群聊会话
 # group_reply_all_chats = ["oc_group_a", "oc_group_b"] # 可选：仅指定群无需 @机器人
 # group_chat_history_share = false  # 可选：共享未 @ 机器人的群消息作为下一次触发的上下文；消息本身不会触发回复
+# solo_chat_reply_all = false  # 可选：群里只有一个人和这个机器人时无需 @；@ 了别人的消息仍不触发
 # progress_style = "legacy"  # 可选：legacy | compact | card
 # ack_emoji = "Get"           # 可选：消息被接受处理或入队时立即添加并保留的确认表情；默认禁用
 # reaction_emoji = "OnIt"      # 可选：agent 处理期间的临时表情，结束后移除
@@ -125,6 +126,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > `group_reply_all_chats` 可使用逗号分隔字符串（如 `"oc_group_a,oc_group_b"`）或字符串数组。非空列表仅让指定群绕过 @ 过滤，并优先于全局 `group_reply_all` 和 `require_mention`；其他群保留原有提及、@all 和已参与话题的附件规则。未配置或为空时沿用原有默认行为。此设置不放宽 `allow_from`、`allow_chat` 或 `group_only`，私聊行为不变。
 > 如果开启 `thread_isolation = true`，群聊里每个根消息 / reply thread 会对应一个独立 agent session；私聊行为保持原样。
 > `group_chat_history_share = true` 时，cc-connect 只在内存中保留当前进程观察到的、允许访问的群聊 text/post 消息，并在下一次明确 @ 机器人且真正进入 agent turn 时注入；未 @ 的消息不会触发回复。`/status` 等由 cc-connect 处理的命令不会消费这段待处理上下文，`/new` 会清空对应主频道或话题的上下文。
+> `solo_chat_reply_all = true` 时，群成员恰好是一个人和这个机器人的群里，没有 @ 任何人的消息也会交给 agent；@ 了别人却没 @ 机器人的消息仍不触发。详见 [飞书单人群免 @](feishu-solo-chat.md)（[English](feishu-solo-chat.en.md) · [Русский](feishu-solo-chat.ru.md)）。
 > 在 multi-workspace 模式下，`thread_isolation = true` 也会让每个话题独立绑定 workspace；在话题内执行 `/workspace bind <name>` 不会影响同群的其他话题。已有的群级 binding 会保留为默认值，由尚未显式绑定的话题继承，因此回退到旧版本时仍可使用。
 > `progress_style = "compact"` 会把思考/工具进度合并到一条可更新消息里，减少刷屏；`legacy` 保持原有逐条发送；`card` 会使用结构化卡片（标题 + 进度块）持续更新同一条消息，观感比纯文本更清晰。
 > `compact` / `card` 模式下，同一张进度卡片的更新最多每 1.5 秒一次；密集的工具事件只会刷新出一个较新的中间状态，短回合可能看不到全部步骤，最终回复不受该节流影响。
@@ -137,6 +139,39 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > `done_emoji` 设置后，agent 每次完成回复时会在用户消息上添加指定表情（如 `"Done"` → ✅）。先清理临时处理表情（与接收确认相同的表情会保留），再添加 done 表情。在 quiet 模式下特别有用，因为飞书卡片原地更新不触发推送，done 表情可以通知用户 agent 已完成。设为 `"none"` 或不配置则禁用。
 > `image_batch_window_ms` 控制连续多张图片合并成一条 agent 消息的等待窗口（默认 500ms）。飞书手机端一次连发多张图时，每张图是独立事件；cc-connect 会在窗口内将它们合并成一条多图消息再分发给 agent。如果你的网络/设备发送间隔超过 500ms 且仍被拆成多轮回复（每张图独立处理），可调高到 800–1200ms；如果以单图为主、希望响应更快，可适当调低。设为 `0` 时回退到默认 500ms。
 > `attachment_wait` 只在 `thread_isolation = true` 的群聊话题里生效。默认 `"off"`：已经 @ 过机器人的话题里，未 @ 的图片、文件、视频会立即单独触发一轮（与之前一致）。飞书话题里文件不能和文字放在同一条消息，常见用法是先传文件、过一两分钟再 @机器人 说要做什么；设为 `"mention"` 后，这类附件会按「话题 + 发送人」暂存，等**同一发送人**在该话题**下一次 @机器人** 的文字或富文本消息一起分发。其他人的 @、同一人未 @ 的文字都不会放行；`@机器人 /new` 会清空暂存，其他命令不消费暂存。超过 `attachment_wait_secs`（默认 1800 秒，范围 1–86400）没有等到就直接丢弃，不会单独发出；同一时长也作为话题的活跃期限，超过这么久没有 @机器人 的话题，未 @ 的附件按普通未 @ 消息忽略。语音消息不暂存，保持立即分发。暂存只在内存中，进程重启后丢失。
+
+### Agent 返回 Card 2.0 / VChart
+
+启用交互卡片后，如果 agent 的整条回复是完整的飞书 Card 2.0 JSON，cc-connect 会将其作为原生卡片发送，不再包裹为 Markdown。卡片元素（包括 `chart` 的 `chart_spec`）由飞书负责解析和渲染。例如：
+
+```json
+{
+  "schema": "2.0",
+  "body": {
+    "elements": [
+      {
+        "tag": "chart",
+        "chart_spec": {
+          "type": "bar",
+          "data": [
+            {
+              "id": "sales",
+              "values": [
+                {"month": "一月", "value": 12},
+                {"month": "二月", "value": 18}
+              ]
+            }
+          ],
+          "xField": "month",
+          "yField": "value"
+        }
+      }
+    ]
+  }
+}
+```
+
+回复必须是裸 JSON：第一个非空白字符为 `{`，最后一个非空白字符为 `}`，并包含 `schema: "2.0"` 和 `body.elements`。Markdown 代码围栏、JSON 前后的说明文字以及不完整的 JSON 都不会被当作原生卡片。cc-connect 不生成或转换 `chart_spec`，只负责透传完整卡片。
 
 ---
 
@@ -179,7 +214,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 
 配置完权限后，点击「申请发布」使权限生效。
 
-如果启用了 `group_reply_all`、`group_reply_all_chats` 或 `group_chat_history_share`，必须为应用申请并发布 `im:message.group_msg`，否则飞书只会向机器人推送被 @ 的群消息，免 @ 回复及未提及消息的共享上下文无法生效。本地配置不会自动授予权限或补齐飞书未推送的事件。群上下文共享不会回溯 cc-connect 启动前的历史，也不会持久化待处理消息。
+如果启用了 `group_reply_all`、`group_reply_all_chats`、`group_chat_history_share` 或 `solo_chat_reply_all`，必须为应用申请并发布 `im:message.group_msg`，否则飞书只会向机器人推送被 @ 的群消息，免 @ 回复及未提及消息的共享上下文无法生效。本地配置不会自动授予权限或补齐飞书未推送的事件。群上下文共享不会回溯 cc-connect 启动前的历史，也不会持久化待处理消息。`solo_chat_reply_all` 还需要 `im:chat:readonly` 来读取群成员数。
 
 ---
 
