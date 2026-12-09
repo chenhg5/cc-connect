@@ -400,7 +400,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) SetReasoningEffort(effort string) {
@@ -584,11 +585,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 
 	activeIdx := a.activeIdx
 	var activeProviderName string
+	model, _ = core.ResolveModelForProvider(a.providers, activeIdx, model)
 	if activeIdx >= 0 && activeIdx < len(a.providers) {
 		activeProviderName = a.providers[activeIdx].Name
-		if m := a.providers[activeIdx].Model; m != "" {
-			model = m
-		}
 	}
 	slog.Debug("claudecode: StartSession provider state",
 		"activeIdx", activeIdx,

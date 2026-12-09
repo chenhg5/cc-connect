@@ -1235,3 +1235,18 @@ var _ core.SessionDeleter = (*Agent)(nil)
 
 // verify Agent implements core.Agent
 var _ core.Agent = (*Agent)(nil)
+
+func TestGetModel_ExplicitModelOfferedByProviderWins(t *testing.T) {
+	a := &Agent{
+		model: "aiapi/gpt-5.6-sol",
+		providers: []core.ProviderConfig{{
+			Name:   "aiapi",
+			Model:  "aiapi/deepseek-v4.1-flash",
+			Models: []core.ModelOption{{Name: "aiapi/gpt-5.6-sol"}},
+		}},
+		activeIdx: 0,
+	}
+	if got := a.GetModel(); got != "aiapi/gpt-5.6-sol" {
+		t.Fatalf("GetModel() = %q, want %q", got, "aiapi/gpt-5.6-sol")
+	}
+}
