@@ -294,9 +294,17 @@ func (s *cujAgentSession) Send(prompt string, _ string, images []ImageAttachment
 		} else {
 			ev = Event{Type: EventResult, Content: reply, Done: true}
 		}
+		// Block (with a guard) instead of dropping via `default:` — a dropped
+		// EventResult leaves the engine waiting for a turn that never
+		// completes, which deadlocks the session and flakes concurrent
+		// CUJs on slow/-race CI hosts. The events channel is buffered, so
+		// under normal flow this still returns immediately.
 		select {
 		case s.events <- ev:
-		default:
+		case <-time.After(5 * time.Second):
+			// Engine gone or stalled; stop emitting to avoid hanging the
+			// test goroutine.
+			return
 		}
 	}()
 	return nil
@@ -714,6 +722,7 @@ func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
 // ===========================================================================
 
 func TestCUJ_D7_OutgoingRateLimitThrottlesBurst(t *testing.T) {
+	t.Run("PlatformWaitCancellation", testCUJD7PlatformWaitCancellation)
 	env := newCUJEnv(t)
 
 	// Configure aggressive throttle: 5 msgs/sec, burst of 2.
@@ -753,6 +762,64 @@ func TestCUJ_D7_OutgoingRateLimitThrottlesBurst(t *testing.T) {
 	// All messages must eventually arrive (no drops).
 	if got := len(env.plat.getSent()); got != N {
 		t.Fatalf("sent count = %d, want %d (limiter must throttle, not drop)", got, N)
+	}
+}
+
+// A platform may wait for its own outbound quota after the engine limiter.
+// The user sees replies only after admission, and never sees cancelled replies.
+type cujWaitingPlatform struct {
+	stubPlatformEngine
+	admit   chan struct{}
+	waiting chan struct{}
+}
+
+func (p *cujWaitingPlatform) Reply(ctx context.Context, rc any, content string) error {
+	p.waiting <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.admit:
+		return p.stubPlatformEngine.Reply(ctx, rc, content)
+	}
+}
+
+func testCUJD7PlatformWaitCancellation(t *testing.T) {
+	p := &cujWaitingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, admit: make(chan struct{}), waiting: make(chan struct{}, 1)}
+	e := NewEngine("quota-journey", &cujAgent{}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for platform send")
+		}
+	}
+	for i, command := range []string{"/version", "/help", "/status"} {
+		done := make(chan struct{})
+		go func() {
+			e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:user", UserID: "user", MessageID: command, Content: command, ReplyCtx: "user"})
+			close(done)
+		}()
+		wait(p.waiting)
+		if got := len(p.getSent()); got != i {
+			t.Fatalf("reply visible before platform admission: %d, want %d", got, i)
+		}
+		if i < 2 {
+			p.admit <- struct{}{}
+			wait(done)
+			if got := len(p.getSent()); got != i+1 {
+				t.Fatalf("admitted reply missing: %d", got)
+			}
+		} else {
+			if err := e.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			wait(done)
+			if got := len(p.getSent()); got != 2 {
+				t.Fatalf("cancelled reply reached user: %v", p.getSent())
+			}
+		}
 	}
 }
 
@@ -1361,10 +1428,13 @@ func TestCUJ_A4_VoiceMessageWithoutSTTSurfacesClearMessage(t *testing.T) {
 
 // CUJ-A5 · User uploads file → engine routes it to the agent.
 func TestCUJ_A5_FileReachesAgent(t *testing.T) {
-	plat := &stubPlatformEngine{n: "test"}
-	agent := &cujAgent{}
+	const finalReply = "file-f1-complete"
+	replies := make(chan string, 8)
+	plat := &stubPlatformEngine{n: "test", sentNotify: replies}
+	agent := &cujAgent{nextSessionEvents: []Event{{Type: EventResult, Content: finalReply, Done: true}}}
 	dir := t.TempDir()
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	e.SetReplyFooterEnabled(false)
 	t.Cleanup(func() { _ = e.Stop() })
 
 	msg := &Message{
@@ -1378,25 +1448,24 @@ func TestCUJ_A5_FileReachesAgent(t *testing.T) {
 
 	deadline := time.After(2 * time.Second)
 	for {
-		agent.mu.Lock()
-		var session *cujAgentSession
-		if len(agent.sessions) > 0 {
-			session = agent.sessions[0]
-		}
-		agent.mu.Unlock()
-		if session != nil {
-			for _, send := range session.getSentFiles() {
-				if len(send) == 1 && send[0].FileName == "note.txt" && string(send[0].Data) == "hello world" &&
-					len(plat.getSent()) > 0 && !e.sessions.GetOrCreateActive("test:file").Busy() {
-					return
-				}
-			}
-		}
 		select {
+		case reply := <-replies:
+			if reply != finalReply {
+				continue
+			}
+			agent.mu.Lock()
+			sessions := append([]*cujAgentSession(nil), agent.sessions...)
+			agent.mu.Unlock()
+			if len(sessions) != 1 {
+				t.Fatalf("got %d agent sessions, want 1", len(sessions))
+			}
+			files := sessions[0].getSentFiles()
+			if len(files) != 1 || len(files[0]) != 1 || files[0][0].FileName != "note.txt" || files[0][0].MimeType != "text/plain" || string(files[0][0].Data) != "hello world" {
+				t.Fatalf("agent Send files = %#v, want note.txt with uploaded bytes", files)
+			}
+			return
 		case <-deadline:
-			t.Fatal("agent never received the message with file attachment")
-		default:
-			time.Sleep(10 * time.Millisecond)
+			t.Fatal("file turn's final reply was not sent")
 		}
 	}
 }
@@ -1671,6 +1740,59 @@ func TestCUJ_D2_DisabledCommandRefused(t *testing.T) {
 	// We don't pin specific text; we assert the engine did not crash and
 	// gave a reply (rejection feedback). A regression that silently
 	// drops the command would leave plat empty.
+
+	// Shared-session cards must apply the clicker's role, not the session owner.
+	t.Run("shared session card clicker", func(t *testing.T) {
+		p := &userAwareCardJourneyPlatform{stubCardPlatform: stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+		agent := &stubProviderAgent{providers: []ProviderConfig{{Name: "a"}, {Name: "b"}}, active: "a"}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		roles := NewUserRoleManager()
+		roles.Configure("", []RoleInput{
+			{Name: "admin", UserIDs: []string{"admin"}},
+			{Name: "member", UserIDs: []string{"member"}, DisabledCommands: []string{"provider"}},
+		})
+		e.SetUserRoles(roles)
+		e.onPlatformReady(p)
+		const key = "test:shared-chat"
+		// Action 1: a member opens help through the real message entrypoint.
+		e.ReceiveMessage(p, &Message{SessionKey: key, UserID: "member", Content: "/help", ReplyCtx: "ctx"})
+		if len(p.repliedCards) != 1 || p.navigation == nil {
+			t.Fatal("expected help card and registered navigation handler")
+		}
+		// Action 2: the member navigates to the agent tab and cannot see provider.
+		card := p.navigation("nav:/help agent", key, "member")
+		if _, ok := findCardAction(card, "nav:/provider"); ok {
+			t.Fatal("member can see the disabled provider action")
+		}
+		// Action 3: an admin in the same session can still open provider controls.
+		card = p.navigation("nav:/provider", key, "admin")
+		if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "a")) {
+			t.Fatalf("admin provider card = %v, want current provider a", card)
+		}
+		// Action 4: clicking that admin-opened card as a member must be refused.
+		card = p.navigation("act:/provider b", key, "member")
+		if card == nil || !strings.Contains(card.RenderText(), "Command `/provider` is disabled") {
+			t.Fatalf("member switch card = %v, want disabled notice", card)
+		}
+		// Action 5: reopening provider as admin still shows the unchanged provider.
+		card = p.navigation("nav:/provider", key, "admin")
+		if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "a")) {
+			t.Fatalf("provider changed after member click: %v", card)
+		}
+		// Action 6: the member opens another card with their own session key.
+		const memberKey = "test:shared-chat:member"
+		e.ReceiveMessage(p, &Message{SessionKey: memberKey, UserID: "member", Content: "/help", ReplyCtx: "ctx"})
+		// Action 7: an admin clicks that member-created card and gets admin controls.
+		card = p.navigation("nav:/help agent", memberKey, "admin")
+		if _, ok := findCardAction(card, "nav:/provider"); !ok {
+			t.Fatal("admin inherited member's disabled commands from the card")
+		}
+		// Action 8: the admin switches successfully while keeping that session key.
+		card = p.navigation("act:/provider b", memberKey, "admin")
+		if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "b")) {
+			t.Fatalf("admin could not switch through member-created card: %v", card)
+		}
+	})
 }
 
 // CUJ-D3 · admin_from grants privileged-command access — admin gating is
