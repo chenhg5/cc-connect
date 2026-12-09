@@ -33,10 +33,13 @@ type Session struct {
 	// Resume validation uses it to locate the session's transcript, since the
 	// agent process may run in a different directory than the configured
 	// work_dir (a custom agent command can cd anywhere).
-	AgentCwd                     string   `json:"agent_cwd,omitempty"`
-	PastAgentSessionIDs          []string `json:"past_agent_session_ids,omitempty"`
-	HistoryBootstrappedAgentType string   `json:"history_bootstrapped_agent_type,omitempty"`
-	HistoryBootstrapPending      bool     `json:"history_bootstrap_pending,omitempty"`
+	AgentCwd            string   `json:"agent_cwd,omitempty"`
+	PastAgentSessionIDs []string `json:"past_agent_session_ids,omitempty"`
+	// HiddenFromList marks a completed one-off scheduled run. Its transcript
+	// remains on disk, but it is omitted from the normal session picker.
+	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
+	HistoryBootstrappedAgentType string `json:"history_bootstrapped_agent_type,omitempty"`
+	HistoryBootstrapPending      bool   `json:"history_bootstrap_pending,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -752,6 +755,35 @@ func (sm *SessionManager) KnownAgentSessionIDs() map[string]struct{} {
 	return ids
 }
 
+// HiddenAgentSessionIDs returns transcript IDs belonging to completed
+// one-off runs. Legacy sessions have no marker and remain visible.
+func (sm *SessionManager) HiddenAgentSessionIDs() map[string]struct{} {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	ids := make(map[string]struct{})
+	visible := make(map[string]struct{})
+	for _, s := range sm.sessions {
+		s.mu.Lock()
+		target := visible
+		if s.HiddenFromList {
+			target = ids
+		}
+		if s.AgentSessionID != "" {
+			target[s.AgentSessionID] = struct{}{}
+		}
+		for _, past := range s.PastAgentSessionIDs {
+			target[past] = struct{}{}
+		}
+		s.mu.Unlock()
+	}
+	// A provider may reuse a transcript ID later in an interactive session.
+	// The visible owner wins so a completed run cannot hide that chat.
+	for id := range visible {
+		delete(ids, id)
+	}
+	return ids
+}
+
 // AgentSessionOwners maps each known agent session ID to the user key
 // (session_key) that last used it. Agent sessions created directly through the
 // CLI have no owner and are absent from the map, so callers can tell "belongs to
@@ -892,6 +924,7 @@ func (sm *SessionManager) saveLocked() {
 			AgentType:                    s.AgentType,
 			AgentCwd:                     s.AgentCwd,
 			PastAgentSessionIDs:          append([]string(nil), s.PastAgentSessionIDs...),
+			HiddenFromList:               s.HiddenFromList,
 			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
 			HistoryBootstrapPending:      s.HistoryBootstrapPending,
 			History:                      append([]HistoryEntry(nil), s.History...),
