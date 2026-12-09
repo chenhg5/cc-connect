@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -48,7 +49,8 @@ type agyACPReply struct {
 }
 
 type agyACPPrompt struct {
-	// Resolve the send only from this prompt's own reply, never from a predecessor.
+	// Resolve the send only from this prompt's own reply, never from a predecessor
+	// or session-scoped update, so late RPC rejections still return to the caller.
 	handover chan error
 }
 
@@ -61,10 +63,30 @@ func (e *agyACPRPCError) Error() string {
 	return fmt.Sprintf("%d: %s", e.Code, e.Message)
 }
 
-const (
-	agyACPDefaultTurnTimeout = 15 * time.Minute
-	agyACPSettlementTimeout  = 45 * time.Second
-)
+// agyACPCancelSettlementTimeout bounds how long CancelTurn waits for a
+// cancelled prompt to reply before fencing the wedged process.
+var agyACPCancelSettlementTimeout = 45 * time.Second
+
+// agyACPCancelWriteTimeout bounds how long CancelTurn waits to write
+// session/cancel if another write has wedged stdin/writeMu.
+var agyACPCancelWriteTimeout = 300 * time.Millisecond
+
+// agyACPPermissionWriteTimeout bounds how long RespondPermission waits to
+// acquire writeMu and write a permission reply to stdin before failing the
+// wedged transport so inbound loops (e.g. Cloud Web single-reader WS) can
+// dispatch subsequent /stop and recover cleanly.
+var agyACPPermissionWriteTimeout = 2 * time.Second
+
+// agyACPCancelReuseWait bounds how long a subsequent turn waits for an
+// already-cancelled prompt on the same ACP session to settle before retiring
+// the transport and letting the engine recycle it cleanly.
+var agyACPCancelReuseWait = 200 * time.Millisecond
+
+const agyACPAsyncReplyQueueCap = 64
+
+// agyACPReadEOFWaitGrace bounds how long readACP waits for cmd.Wait after stdout
+// closes before concluding the child closed stdout while remaining alive.
+var agyACPReadEOFWaitGrace = 200 * time.Millisecond
 
 type agyACPPermission struct {
 	id      json.RawMessage
@@ -76,29 +98,45 @@ type agyACPPermission struct {
 
 type agyACPSession struct {
 	*antigravitySession
-	effort                string
-	ctxWindowOverride     int
-	usageMu               sync.Mutex
-	lastUsage             *core.ContextUsage
-	stdin                 io.WriteCloser
-	writeMu               sync.Mutex
-	stateMu               sync.Mutex
-	nextID                int64
-	waiters               map[string]chan agyACPReply
-	prompts               map[string]*agyACPPrompt
-	permissions           map[string]agyACPPermission
-	ready                 bool
-	thought               strings.Builder
-	text                  strings.Builder
-	usage                 agyACPTokenUsage
-	turnError             error
-	turnTimer             *time.Timer
-	turnSequence          uint64
-	turnDeadline          time.Time
-	usageIncomplete       bool
-	contextPrompt         int64
-	reportedContextWindow int
+	effort                       string
+	ctxWindowOverride            int
+	usageMu                      sync.Mutex
+	lastUsage                    *core.ContextUsage
+	stdin                        io.WriteCloser
+	closeStdinOnce               sync.Once
+	asyncReplies                 chan any
+	writeMu                      sync.Mutex
+	stateMu                      sync.Mutex
+	permMu                       sync.Mutex
+	nextID                       int64
+	waiters                      map[string]chan agyACPReply
+	prompts                      map[string]*agyACPPrompt
+	promptsDrainedCh             chan struct{}
+	permissions                  map[string]agyACPPermission
+	inflightPermissions          int
+	ready                        bool
+	thought                      strings.Builder
+	text                         strings.Builder
+	usage                        agyACPTokenUsage
+	turnError                    error
+	turnTimer                    *time.Timer
+	turnSequence                 uint64
+	activeTurnSeq                atomic.Uint64
+	primaryWrittenSeq            atomic.Uint64
+	turnCancelledSeq             atomic.Uint64
+	suppressCancelledEmitSeq     atomic.Uint64
+	turnDeadline                 time.Time
+	turnTerminalPending          bool
+	transportFailed              bool
+	transportFailClaimed         atomic.Bool
+	usageIncomplete              bool
+	contextPrompt                int64
+	reportedContextWindow        int
+	testBeforePrimaryPromptWrite func()
 }
+
+var _ core.AsyncMidTurnInputSender = (*agyACPSession)(nil)
+var _ core.TurnSettlementWaiter = (*agyACPSession)(nil)
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
 	absDir, err := filepath.Abs(workDir)
@@ -107,6 +145,7 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 	}
 	s := &agyACPSession{
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
+		asyncReplies:       make(chan any, agyACPAsyncReplyQueueCap),
 		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
 	}
 	args := append(append([]string{}, extraArgs...), "acp")
@@ -137,7 +176,8 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 		s.cancel()
 		return nil, fmt.Errorf("antigravity ACP start: %w", err)
 	}
-	s.wg.Add(1)
+	s.wg.Add(2)
+	go s.writeACPReplies()
 	go s.readACP(cmd, stdout)
 	if err := s.initializeACP(resumeID); err != nil {
 		_ = s.Close()
@@ -221,10 +261,323 @@ func agyACPResponseID(raw json.RawMessage) string {
 	return strconv.FormatInt(id, 10)
 }
 
-func (s *agyACPSession) writeACP(value any) error {
+func (s *agyACPSession) closeStdin() {
+	s.closeStdinOnce.Do(func() {
+		if s.stdin != nil {
+			_ = s.stdin.Close()
+		}
+	})
+}
+
+type countWriter struct {
+	w io.Writer
+	n int
+}
+
+func (cw *countWriter) Write(p []byte) (int, error) {
+	n, err := cw.w.Write(p)
+	cw.n += n
+	return n, err
+}
+
+func (s *agyACPSession) markTurnCancelled(seq uint64) {
+	if seq == 0 {
+		return
+	}
+	for {
+		cur := s.turnCancelledSeq.Load()
+		if cur >= seq {
+			return
+		}
+		if s.turnCancelledSeq.CompareAndSwap(cur, seq) {
+			return
+		}
+	}
+}
+
+func (s *agyACPSession) hasPendingOrInflightPermission() bool {
+	s.permMu.Lock()
+	defer s.permMu.Unlock()
+	return len(s.permissions) > 0 || s.inflightPermissions > 0
+}
+
+func (s *agyACPSession) writeACPPromptWithCount(ctx context.Context, value any, midTurn bool, promptTurnSeq uint64) (int, error) {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-	return json.NewEncoder(s.stdin).Encode(value)
+	if s.stdin == nil {
+		return 0, io.ErrClosedPipe
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return 0, ctx.Err()
+	}
+	if s.ctx.Err() != nil {
+		return 0, s.ctx.Err()
+	}
+	if cancelledSeq := s.turnCancelledSeq.Load(); cancelledSeq > 0 && cancelledSeq >= promptTurnSeq {
+		return 0, fmt.Errorf("antigravity ACP active turn cancelled")
+	}
+	if midTurn {
+		if promptTurnSeq == 0 || s.activeTurnSeq.Load() != promptTurnSeq || s.primaryWrittenSeq.Load() != promptTurnSeq {
+			return 0, fmt.Errorf("antigravity ACP primary prompt not yet written")
+		}
+		if s.hasPendingOrInflightPermission() {
+			return 0, fmt.Errorf("antigravity ACP is waiting for a permission or question answer")
+		}
+	} else if s.activeTurnSeq.Load() != promptTurnSeq {
+		return 0, fmt.Errorf("antigravity ACP active turn changed")
+	}
+	cw := &countWriter{w: s.stdin}
+	err := json.NewEncoder(cw).Encode(value)
+	if !midTurn && err == nil {
+		s.primaryWrittenSeq.Store(promptTurnSeq)
+	}
+	return cw.n, err
+}
+
+func (s *agyACPSession) writeACPAbortable(value any, aborted *atomic.Bool) error {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if aborted != nil && aborted.Load() {
+		return context.Canceled
+	}
+	if s.stdin == nil {
+		return io.ErrClosedPipe
+	}
+	if s.ctx.Err() != nil {
+		return s.ctx.Err()
+	}
+	cw := &countWriter{w: s.stdin}
+	return json.NewEncoder(cw).Encode(value)
+}
+
+func (s *agyACPSession) writeACPWithCount(value any) (int, error) {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	if s.stdin == nil {
+		return 0, io.ErrClosedPipe
+	}
+	cw := &countWriter{w: s.stdin}
+	err := json.NewEncoder(cw).Encode(value)
+	return cw.n, err
+}
+
+func (s *agyACPSession) writeACP(value any) error {
+	_, err := s.writeACPWithCount(value)
+	return err
+}
+
+func (s *agyACPSession) writeACPReplies() {
+	defer s.wg.Done()
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case reply := <-s.asyncReplies:
+			if s.ctx.Err() != nil {
+				return
+			}
+			if err := s.writeACP(reply); err != nil {
+				if s.ctx.Err() == nil {
+					s.failACPTransport(fmt.Errorf("antigravity ACP reply write failed: %w", err))
+				}
+				return
+			}
+		}
+	}
+}
+
+func (s *agyACPSession) enqueueAsyncReply(reply any) {
+	if reply == nil || s.stdin == nil || s.ctx.Err() != nil {
+		return
+	}
+	if s.asyncReplies == nil {
+		go func() {
+			if err := s.writeACP(reply); err != nil && s.ctx.Err() == nil {
+				s.failACPTransport(fmt.Errorf("antigravity ACP reply write failed: %w", err))
+			}
+		}()
+		return
+	}
+	select {
+	case s.asyncReplies <- reply:
+	default:
+		s.failACPTransport(fmt.Errorf("antigravity ACP reply queue overflow"))
+	}
+}
+
+func (s *agyACPSession) ensurePromptsDrainedChLocked() <-chan struct{} {
+	if s.promptsDrainedCh == nil {
+		s.promptsDrainedCh = make(chan struct{})
+	}
+	return s.promptsDrainedCh
+}
+
+func (s *agyACPSession) notifyPromptsDrainedLocked() {
+	if len(s.prompts) == 0 && s.promptsDrainedCh != nil {
+		close(s.promptsDrainedCh)
+		s.promptsDrainedCh = nil
+	}
+}
+
+func (s *agyACPSession) retireCancelledTransport(err error) {
+	if err == nil {
+		err = context.DeadlineExceeded
+	}
+	// Fence transport first so a readACP blocked inside emitACP holding stateMu unblocks.
+	s.transportFailClaimed.Store(true)
+	s.alive.Store(false)
+	s.cancel()
+	s.closeStdin()
+
+	s.stateMu.Lock()
+	s.transportFailed = true
+	if s.turnTimer != nil {
+		s.turnTimer.Stop()
+		s.turnTimer = nil
+	}
+	s.turnDeadline = time.Time{}
+	s.turnTerminalPending = false
+	for id, ch := range s.waiters {
+		delete(s.waiters, id)
+		ch <- agyACPReply{err: err}
+	}
+	handoverErr := fmt.Errorf("%w: %w", core.ErrMidTurnDeliveryUncertain, err)
+	for _, pending := range s.prompts {
+		resolveACPPromptHandover(pending, handoverErr)
+	}
+	clear(s.prompts)
+	s.notifyPromptsDrainedLocked()
+	s.stateMu.Unlock()
+
+	s.permMu.Lock()
+	clear(s.permissions)
+	s.permMu.Unlock()
+}
+
+// WaitCancelledTurnSettled waits up to agyACPCancelReuseWait for any prompt from
+// an already-cancelled turn on this live session to finish so the next turn starts
+// with an empty s.prompts map and an unpoisoned timeout timer. If the old turn
+// stays wedged, the transport is retired so the engine spawns a fresh session.
+func (s *agyACPSession) WaitCancelledTurnSettled(ctx context.Context) error {
+	return s.waitCancelledTurnSettled(ctx)
+}
+
+func (s *agyACPSession) waitCancelledTurnSettled(ctx context.Context) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cancelledSeq := s.turnCancelledSeq.Load()
+	if cancelledSeq == 0 {
+		return nil
+	}
+	if activeSeq := s.activeTurnSeq.Load(); activeSeq > 0 && cancelledSeq < activeSeq {
+		return nil
+	}
+	if !s.Alive() || s.ctx.Err() != nil {
+		return fmt.Errorf("antigravity ACP session is closed")
+	}
+
+	stopWait := make(chan struct{})
+	done := make(chan error, 1)
+	go func() {
+		s.stateMu.Lock()
+		for len(s.prompts) > 0 && s.turnCancelledSeq.Load() > 0 && s.turnCancelledSeq.Load() >= s.turnSequence && s.ctx.Err() == nil {
+			select {
+			case <-stopWait:
+				s.stateMu.Unlock()
+				done <- fmt.Errorf("antigravity ACP previous cancelled turn did not settle")
+				return
+			default:
+			}
+			s.suppressCancelledEmitSeq.Store(s.turnSequence)
+			ch := s.ensurePromptsDrainedChLocked()
+			s.stateMu.Unlock()
+
+			select {
+			case <-ch:
+			case <-stopWait:
+				done <- fmt.Errorf("antigravity ACP previous cancelled turn did not settle")
+				return
+			case <-s.ctx.Done():
+				done <- fmt.Errorf("antigravity ACP session is closed")
+				return
+			}
+
+			s.stateMu.Lock()
+		}
+		alive := s.Alive() && s.ready && s.ctx.Err() == nil
+		s.stateMu.Unlock()
+		if !alive {
+			done <- fmt.Errorf("antigravity ACP session is closed")
+			return
+		}
+		done <- nil
+	}()
+
+	waitLimit := agyACPCancelReuseWait
+	if waitLimit <= 0 {
+		waitLimit = 200 * time.Millisecond
+	}
+	timer := time.NewTimer(waitLimit)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-ctx.Done():
+		close(stopWait)
+		return ctx.Err()
+	case <-s.ctx.Done():
+		close(stopWait)
+		return fmt.Errorf("antigravity ACP session is closed")
+	case <-timer.C:
+		close(stopWait)
+		err := fmt.Errorf("antigravity ACP previous cancelled turn did not settle")
+		s.retireCancelledTransport(err)
+		return err
+	}
+}
+
+func (s *agyACPSession) failACPTransport(err error) {
+	if err == nil {
+		err = io.ErrClosedPipe
+	}
+	if s.ctx.Err() != nil || !s.transportFailClaimed.CompareAndSwap(false, true) {
+		return
+	}
+	s.alive.Store(false)
+	s.closeStdin()
+
+	s.stateMu.Lock()
+	if s.transportFailed || s.ctx.Err() != nil {
+		s.stateMu.Unlock()
+		return
+	}
+	s.transportFailed = true
+	handoverErr := fmt.Errorf("%w: %w", core.ErrMidTurnDeliveryUncertain, err)
+	for id, ch := range s.waiters {
+		delete(s.waiters, id)
+		ch <- agyACPReply{err: err}
+	}
+	for _, pending := range s.prompts {
+		resolveACPPromptHandover(pending, handoverErr)
+	}
+	if len(s.prompts) > 0 || s.turnTerminalPending {
+		s.turnError = err
+		s.usageIncomplete = true
+		clear(s.prompts)
+		s.finishACPTurn()
+	} else {
+		if s.turnTimer != nil {
+			s.turnTimer.Stop()
+			s.turnTimer = nil
+		}
+		s.turnDeadline = time.Time{}
+		s.turnTerminalPending = false
+		clear(s.prompts)
+		s.notifyPromptsDrainedLocked()
+	}
+	s.stateMu.Unlock()
+	s.cancel()
 }
 
 func (s *agyACPSession) requestACP(method string, params any) (string, map[string]any) {
@@ -238,8 +591,8 @@ func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, err
 	id, request := s.requestACP(method, params)
 	ch := make(chan agyACPReply, 1)
 	s.waiters[id] = ch
-	err := s.writeACP(request)
 	s.stateMu.Unlock()
+	err := s.writeACP(request)
 	defer func() { s.stateMu.Lock(); delete(s.waiters, id); s.stateMu.Unlock() }()
 	if err != nil {
 		return nil, err
@@ -260,28 +613,80 @@ func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, err
 }
 
 func (s *agyACPSession) Send(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
-	return s.sendACPPrompt(prompt, messageID, images, files, false)
+	return s.SendWithContext(context.Background(), prompt, messageID, images, files)
+}
+
+func (s *agyACPSession) SendWithContext(ctx context.Context, prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	done, err := s.startACPPrompt(ctx, prompt, messageID, images, files, false)
+	if err != nil || done == nil {
+		return err
+	}
+	return s.waitACPPromptHandover(done)
 }
 
 func (s *agyACPSession) SendMidTurn(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
-	return s.sendACPPrompt(prompt, messageID, images, files, true)
+	done, err := s.startACPPrompt(context.Background(), prompt, messageID, images, files, true)
+	if err != nil {
+		return err
+	}
+	return s.waitACPPromptHandover(done)
 }
 
-func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment, midTurn bool) error {
+// StartMidTurn dispatches a prompt into an active ACP turn synchronously so
+// arrival order is preserved, while returning the request-correlated handover
+// channel for asynchronous settlement waiting without blocking caller loops.
+func (s *agyACPSession) StartMidTurn(ctx context.Context, prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (<-chan error, error) {
+	return s.startACPPrompt(ctx, prompt, messageID, images, files, true)
+}
+
+func (s *agyACPSession) startACPPrompt(ctx context.Context, prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment, midTurn bool) (<-chan error, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if !midTurn {
+		if err := s.waitCancelledTurnSettled(ctx); err != nil {
+			return nil, err
+		}
+	}
 	s.stateMu.Lock()
-	if !s.Alive() || !s.ready {
+	for !midTurn && len(s.prompts) > 0 && s.turnCancelledSeq.Load() > 0 && s.turnCancelledSeq.Load() >= s.turnSequence {
 		s.stateMu.Unlock()
-		return fmt.Errorf("antigravity ACP session is closed")
+		if err := s.waitCancelledTurnSettled(ctx); err != nil {
+			return nil, err
+		}
+		s.stateMu.Lock()
 	}
-	if midTurn && len(s.prompts) == 0 {
+	if !s.Alive() || !s.ready || s.ctx.Err() != nil {
 		s.stateMu.Unlock()
-		return fmt.Errorf("antigravity ACP active turn changed")
+		return nil, fmt.Errorf("antigravity ACP session is closed")
 	}
-	// /ps uses the normal Send entry point to supplement a live turn.
-	midTurn = len(s.prompts) > 0
-	if midTurn && len(s.permissions) > 0 {
+	if ctx != nil && ctx.Err() != nil {
 		s.stateMu.Unlock()
-		return fmt.Errorf("antigravity ACP is waiting for a permission or question answer")
+		return nil, ctx.Err()
+	}
+	if midTurn {
+		if len(s.prompts) == 0 {
+			s.stateMu.Unlock()
+			return nil, fmt.Errorf("antigravity ACP active turn changed")
+		}
+		if cancelledSeq := s.turnCancelledSeq.Load(); cancelledSeq > 0 && cancelledSeq >= s.turnSequence {
+			s.stateMu.Unlock()
+			return nil, fmt.Errorf("antigravity ACP active turn cancelled")
+		}
+	} else if len(s.prompts) > 0 && (s.turnCancelledSeq.Load() == 0 || s.turnCancelledSeq.Load() < s.turnSequence) {
+		// /ps or direct Send while a non-cancelled turn is live supplements it.
+		midTurn = true
+	}
+	if midTurn && (s.turnSequence == 0 || s.primaryWrittenSeq.Load() != s.turnSequence) {
+		s.stateMu.Unlock()
+		return nil, fmt.Errorf("antigravity ACP primary prompt not yet written")
+	}
+	if midTurn && s.hasPendingOrInflightPermission() {
+		s.stateMu.Unlock()
+		return nil, fmt.Errorf("antigravity ACP is waiting for a permission or question answer")
 	}
 	paths := core.SaveFilesToDisk(s.workDir, messageID, files)
 	prompt = core.AppendFileRefs(prompt, paths)
@@ -293,6 +698,10 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 		}
 		blocks = append(blocks, map[string]any{"type": "image", "mimeType": mime, "data": base64.StdEncoding.EncodeToString(img.Data)})
 	}
+	if ctx != nil && ctx.Err() != nil {
+		s.stateMu.Unlock()
+		return nil, ctx.Err()
+	}
 	id, request := s.requestACP("session/prompt", map[string]any{"sessionId": s.CurrentSessionID(), "prompt": blocks})
 	pending := &agyACPPrompt{}
 	if midTurn {
@@ -300,43 +709,84 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	}
 	handover := pending.handover
 	s.prompts[id] = pending
-	if err := s.writeACP(request); err != nil {
-		delete(s.prompts, id)
-		s.stateMu.Unlock()
-		return err
-	}
 	if !midTurn {
 		s.turnSequence++
-		timeout := s.timeout
-		if timeout <= 0 {
-			timeout = agyACPDefaultTurnTimeout
+		s.activeTurnSeq.Store(s.turnSequence)
+		s.turnTerminalPending = false
+		if s.turnTimer != nil {
+			s.turnTimer.Stop()
+			s.turnTimer = nil
 		}
-		s.armACPTurnTimeout(timeout)
+		s.turnDeadline = time.Time{}
+		if s.timeout > 0 {
+			s.armACPTurnTimeout(s.timeout)
+		}
 	}
+	promptTurnSeq := s.turnSequence
 	s.stateMu.Unlock()
-	if handover != nil {
+	if !midTurn && s.testBeforePrimaryPromptWrite != nil {
+		s.testBeforePrimaryPromptWrite()
+	}
+	if written, err := s.writeACPPromptWithCount(ctx, request, midTurn, promptTurnSeq); err != nil {
+		s.stateMu.Lock()
+		if s.prompts[id] == pending {
+			delete(s.prompts, id)
+			if len(s.prompts) == 0 {
+				if s.turnTerminalPending && s.ctx.Err() == nil {
+					// Preceding prompt(s) finished via dispatchACP while this mid-turn
+					// prompt was still registered, so finishACPTurn was deferred.
+					s.finishACPTurn()
+				} else {
+					if s.turnTimer != nil {
+						s.turnTimer.Stop()
+						s.turnTimer = nil
+					}
+					s.turnDeadline = time.Time{}
+					s.turnTerminalPending = false
+					s.notifyPromptsDrainedLocked()
+				}
+			}
+		}
+		s.stateMu.Unlock()
+		if midTurn && written > 0 {
+			return nil, fmt.Errorf("%w: %w", core.ErrMidTurnDeliveryUncertain, err)
+		}
+		return nil, err
+	}
+	return handover, nil
+}
+
+func (s *agyACPSession) waitACPPromptHandover(handover <-chan error) error {
+	if handover == nil {
+		return nil
+	}
+	select {
+	case err := <-handover:
+		return err
+	case <-s.ctx.Done():
+		// Timeout may have delivered the definitive outcome before
+		// stopping the process; prefer that result over context cancellation.
 		select {
 		case err := <-handover:
 			return err
-		case <-s.ctx.Done():
-			// Timeout may have delivered the definitive outcome before
-			// stopping the process; prefer that result over context cancellation.
-			select {
-			case err := <-handover:
-				return err
-			default:
-				return s.ctx.Err()
-			}
+		default:
+			return s.ctx.Err()
 		}
 	}
-	return nil
+}
+
+func resolveACPPromptHandover(p *agyACPPrompt, err error) {
+	if p.handover != nil {
+		p.handover <- err
+		p.handover = nil
+	}
 }
 
 // Called with stateMu held. Tightening a deadline never extends the turn.
 func (s *agyACPSession) armACPTurnTimeout(timeout time.Duration) {
 	deadline := time.Now().Add(timeout)
 	if s.turnTimer != nil {
-		if !deadline.Before(s.turnDeadline) {
+		if !s.turnDeadline.IsZero() && !deadline.Before(s.turnDeadline) {
 			return
 		}
 		s.turnTimer.Stop()
@@ -350,13 +800,13 @@ func (s *agyACPSession) armACPTurnTimeout(timeout time.Duration) {
 			return
 		}
 		err := errors.New("antigravity ACP prompt timed out before a terminal response")
+		handoverErr := fmt.Errorf("%w: %w", core.ErrMidTurnDeliveryUncertain, err)
 		// Fence the process: late responses or updates must not contaminate
 		// the next turn. Flush buffered text and counters before stopping it.
 		s.alive.Store(false)
+		s.closeStdin()
 		for _, pending := range s.prompts {
-			if pending.handover != nil {
-				pending.handover <- err
-			}
+			resolveACPPromptHandover(pending, handoverErr)
 		}
 		clear(s.prompts)
 		s.turnError = err
@@ -409,27 +859,68 @@ func (s *agyACPSession) readACP(cmd *exec.Cmd, stdout io.ReadCloser) {
 	for scanner.Scan() {
 		s.dispatchACP(scanner.Bytes())
 	}
-	err := cmd.Wait()
+	scanErr := scanner.Err()
+	// Mark the session dead and close stdin as soon as stdout closes so new
+	// prompts fail fast even if a child lingers after closing stdout.
+	s.alive.Store(false)
+	s.closeStdin()
+
+	waitDone := make(chan error, 1)
+	go func() {
+		waitDone <- cmd.Wait()
+	}()
+
+	var err error
+	exited := false
+	timer := time.NewTimer(agyACPReadEOFWaitGrace)
+	select {
+	case err = <-waitDone:
+		exited = true
+	case <-timer.C:
+		err = scanErr
+	case <-s.ctx.Done():
+		err = s.ctx.Err()
+	}
+	timer.Stop()
+	if !exited {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		waitErr := <-waitDone
+		if err == nil {
+			err = waitErr
+		}
+	}
+	if err == nil {
+		err = scanErr
+	}
 	if err == nil {
 		err = io.EOF
 	}
+	handoverErr := fmt.Errorf("%w: %w", core.ErrMidTurnDeliveryUncertain, err)
+
 	s.stateMu.Lock()
 	s.alive.Store(false)
-	for _, ch := range s.waiters {
+	for id, ch := range s.waiters {
+		delete(s.waiters, id)
 		ch <- agyACPReply{err: err}
 	}
 	for _, pending := range s.prompts {
-		if pending.handover != nil {
-			pending.handover <- err
-		}
+		resolveACPPromptHandover(pending, handoverErr)
 	}
-	if len(s.prompts) > 0 && s.ctx.Err() == nil {
+	if (len(s.prompts) > 0 || s.turnTerminalPending) && !s.transportFailed && s.ctx.Err() == nil {
+		s.transportFailed = true
 		s.turnError = fmt.Errorf("antigravity ACP stream closed before turn completion: %w", err)
 		s.usageIncomplete = true
 		clear(s.prompts)
 		s.finishACPTurn()
+	} else {
+		clear(s.prompts)
+		s.turnTerminalPending = false
+		s.notifyPromptsDrainedLocked()
 	}
 	s.stateMu.Unlock()
+	s.cancel()
 }
 
 func (s *agyACPSession) dispatchACP(line []byte) {
@@ -444,22 +935,29 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 		return
 	}
 	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
 	if s.ctx.Err() != nil {
+		s.stateMu.Unlock()
 		return
 	}
 	if message.Method != "" {
+		var asyncReply any
 		if message.Method == "session/update" && s.ready {
 			s.updateACP(message.Params)
 		}
 		if message.Method == "session/request_permission" {
-			s.permissionACP(message.ID, message.Params)
+			asyncReply = s.permissionACP(message.ID, message.Params)
 		}
 		if message.Method != "session/request_permission" && len(message.ID) > 0 && string(message.ID) != "null" {
-			_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": message.ID, "error": map[string]any{"code": -32601, "message": "Method not supported"}})
+			replyID := append(json.RawMessage(nil), message.ID...)
+			asyncReply = map[string]any{"jsonrpc": "2.0", "id": replyID, "error": map[string]any{"code": -32601, "message": "Method not supported"}}
+		}
+		s.stateMu.Unlock()
+		if asyncReply != nil {
+			s.enqueueAsyncReply(asyncReply)
 		}
 		return
 	}
+	defer s.stateMu.Unlock()
 	id := agyACPResponseID(message.ID)
 	if id == "" {
 		return
@@ -492,7 +990,7 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 		rpcErr = fmt.Errorf("antigravity ACP prompt returned no valid stopReason")
 	}
 	if pending.handover != nil {
-		pending.handover <- rpcErr
+		resolveACPPromptHandover(pending, rpcErr)
 		if rpcErr != nil {
 			// No prior completion can acknowledge this send. A rejected supplement
 			// never replaces the original turn's result, regardless of reply order.
@@ -523,27 +1021,38 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 	if len(s.prompts) == 0 {
 		s.finishACPTurn()
 	} else {
-		s.armACPTurnTimeout(agyACPSettlementTimeout)
+		s.turnTerminalPending = true
 	}
 }
 
 func (s *agyACPSession) finishACPTurn() {
+	s.turnTerminalPending = false
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
 		s.turnTimer = nil
 	}
-	s.flushACPThought()
-	s.flushACPText(core.EventText)
-	if s.turnError != nil {
-		s.emitACP(core.Event{Type: core.EventError, Error: s.turnError})
+	s.turnDeadline = time.Time{}
+	suppressed := s.suppressCancelledEmitSeq.Load() > 0 && s.suppressCancelledEmitSeq.Load() >= s.turnSequence
+	if suppressed {
+		s.thought.Reset()
+		s.text.Reset()
+	} else {
+		s.flushACPThought()
+		s.flushACPText(core.EventText)
+		if s.turnError != nil {
+			s.emitACP(core.Event{Type: core.EventError, Error: s.turnError})
+		}
+		event := core.Event{Type: core.EventResult, Done: true, Metadata: map[string]any{"agy_usage_incomplete": s.usageIncomplete}}
+		s.usage.Apply(&event)
+		s.emitACP(event)
 	}
-	event := core.Event{Type: core.EventResult, Done: true, Metadata: map[string]any{"agy_usage_incomplete": s.usageIncomplete}}
-	s.usage.Apply(&event)
-	s.emitACP(event)
 	s.usage = agyACPTokenUsage{}
 	s.turnError = nil
 	s.usageIncomplete = false
+	s.permMu.Lock()
 	clear(s.permissions)
+	s.permMu.Unlock()
+	s.notifyPromptsDrainedLocked()
 }
 
 type acpPlanEntry struct {
@@ -573,7 +1082,8 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 	}
 	u := notification.Update
 	// Context usage describes the session, even between prompt turns.
-	if len(s.prompts) == 0 && u.Kind != "usage_update" {
+	suppressed := s.suppressCancelledEmitSeq.Load() > 0 && s.suppressCancelledEmitSeq.Load() >= s.turnSequence
+	if (len(s.prompts) == 0 || suppressed) && u.Kind != "usage_update" {
 		return
 	}
 	switch u.Kind {
@@ -658,7 +1168,7 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 	}
 }
 
-func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage) {
+func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage) any {
 	var request struct {
 		SessionID string `json:"sessionId"`
 		Tool      struct {
@@ -671,13 +1181,17 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 			Kind string `json:"kind"`
 		} `json:"options"`
 	}
-	if json.Unmarshal(params, &request) != nil || request.SessionID != s.CurrentSessionID() {
-		_ = s.writeACP(map[string]any{"jsonrpc": "2.0", "id": id, "result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}})
-		return
+	if json.Unmarshal(params, &request) != nil || request.SessionID != s.CurrentSessionID() ||
+		(s.suppressCancelledEmitSeq.Load() > 0 && s.suppressCancelledEmitSeq.Load() >= s.turnSequence) {
+		replyID := append(json.RawMessage(nil), id...)
+		return map[string]any{"jsonrpc": "2.0", "id": replyID, "result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}}}
 	}
 	s.flushACPThought()
-	key := string(id)
-	s.permissions[key] = agyACPPermission{id: id, options: request.Options}
+	replyID := append(json.RawMessage(nil), id...)
+	key := string(replyID)
+	s.permMu.Lock()
+	s.permissions[key] = agyACPPermission{id: replyID, options: request.Options}
+	s.permMu.Unlock()
 	toolInput, rawInputMap := formatACPToolInput(request.Tool.RawInput)
 	s.emitACP(core.Event{
 		Type:         core.EventPermissionRequest,
@@ -686,6 +1200,7 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 		ToolInput:    toolInput,
 		ToolInputRaw: rawInputMap,
 	})
+	return nil
 }
 
 var acpToolInputKeys = []string{
@@ -903,11 +1418,24 @@ func formatACPPlan(entries []acpPlanEntry) string {
 }
 
 func (s *agyACPSession) RespondPermission(id string, result core.PermissionResult) error {
-	s.stateMu.Lock()
-	defer s.stateMu.Unlock()
+	s.permMu.Lock()
 	request, ok := s.permissions[id]
+	if ok {
+		delete(s.permissions, id)
+		s.inflightPermissions++
+	}
+	s.permMu.Unlock()
 	if !ok {
 		return fmt.Errorf("antigravity ACP unknown permission %q", id)
+	}
+	releaseInflight := func() {
+		s.permMu.Lock()
+		s.inflightPermissions--
+		s.permMu.Unlock()
+	}
+	if s.ctx.Err() != nil {
+		releaseInflight()
+		return s.ctx.Err()
 	}
 	kind := "reject_once"
 	if result.Behavior == "allow" {
@@ -920,20 +1448,84 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 			break
 		}
 	}
-	if err := s.writeACP(map[string]any{"jsonrpc": "2.0", "id": request.id, "result": map[string]any{"outcome": outcome}}); err != nil {
+	replyMsg := map[string]any{"jsonrpc": "2.0", "id": request.id, "result": map[string]any{"outcome": outcome}}
+	var aborted atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		defer releaseInflight()
+		done <- s.writeACPAbortable(replyMsg, &aborted)
+	}()
+	timer := time.NewTimer(agyACPPermissionWriteTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if err != nil {
+			if s.ctx.Err() == nil {
+				go s.failACPTransport(fmt.Errorf("antigravity ACP permission reply write failed: %w", err))
+			}
+			return err
+		}
+		return nil
+	case <-s.ctx.Done():
+		aborted.Store(true)
+		s.closeStdin()
+		return s.ctx.Err()
+	case <-timer.C:
+		aborted.Store(true)
+		err := fmt.Errorf("antigravity ACP permission reply write timed out")
+		s.closeStdin()
+		go s.failACPTransport(err)
 		return err
 	}
-	delete(s.permissions, id)
-	return nil
 }
 
 func (s *agyACPSession) CancelTurn() error {
-	s.stateMu.Lock()
-	if len(s.prompts) > 0 && s.ctx.Err() == nil {
-		s.armACPTurnTimeout(agyACPSettlementTimeout)
+	// Fence mid-turn prompt writes immediately before acquiring any lock.
+	if seq := s.activeTurnSeq.Load(); seq > 0 {
+		s.markTurnCancelled(seq)
 	}
-	s.stateMu.Unlock()
-	return s.writeACP(map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": s.CurrentSessionID()}})
+	var aborted atomic.Bool
+	done := make(chan error, 1)
+	go func() {
+		s.stateMu.Lock()
+		if aborted.Load() || s.ctx.Err() != nil {
+			s.stateMu.Unlock()
+			if err := s.ctx.Err(); err != nil {
+				done <- err
+			} else {
+				done <- context.Canceled
+			}
+			return
+		}
+		if s.turnSequence == 0 && len(s.prompts) > 0 {
+			s.turnSequence = 1
+			s.activeTurnSeq.Store(1)
+		}
+		if s.turnSequence > 0 {
+			s.markTurnCancelled(s.turnSequence)
+		}
+		if len(s.prompts) > 0 {
+			s.armACPTurnTimeout(agyACPCancelSettlementTimeout)
+		}
+		s.stateMu.Unlock()
+
+		cancelMsg := map[string]any{"jsonrpc": "2.0", "method": "session/cancel", "params": map[string]any{"sessionId": s.CurrentSessionID()}}
+		done <- s.writeACPAbortable(cancelMsg, &aborted)
+	}()
+	timer := time.NewTimer(agyACPCancelWriteTimeout)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		return err
+	case <-s.ctx.Done():
+		aborted.Store(true)
+		s.closeStdin()
+		return s.ctx.Err()
+	case <-timer.C:
+		aborted.Store(true)
+		s.closeStdin()
+		return fmt.Errorf("antigravity ACP cancel timed out")
+	}
 }
 
 func (s *agyACPSession) Close() error {
@@ -941,12 +1533,24 @@ func (s *agyACPSession) Close() error {
 	// state lock; the engine may have stopped consuming events already.
 	s.alive.Store(false)
 	s.cancel()
+	s.closeStdin()
+	handoverErr := fmt.Errorf("%w: %w", core.ErrMidTurnDeliveryUncertain, context.Canceled)
 	s.stateMu.Lock()
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
+		s.turnTimer = nil
 	}
+	s.turnDeadline = time.Time{}
+	s.turnTerminalPending = false
+	for _, pending := range s.prompts {
+		resolveACPPromptHandover(pending, handoverErr)
+	}
+	clear(s.prompts)
+	s.notifyPromptsDrainedLocked()
 	s.stateMu.Unlock()
-	_ = s.stdin.Close()
+	s.permMu.Lock()
+	clear(s.permissions)
+	s.permMu.Unlock()
 	return s.antigravitySession.Close()
 }
 

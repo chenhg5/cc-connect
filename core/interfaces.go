@@ -452,6 +452,32 @@ type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
 }
 
+// AsyncMidTurnInputSender is an optional interface for agent sessions whose
+// mid-turn input writes to the live process immediately while confirmation
+// or late rejection arrives asynchronously with the prompt's terminal RPC
+// (such as Antigravity ACP session/prompt). StartMidTurn validates state and
+// dispatches the prompt synchronously (preserving arrival order and fast
+// errors), and returns a channel delivering nil on settlement or an error
+// if the backend rejects or aborts the prompt. Implementations must honor ctx
+// cancellation before writing to the backend so a cancelled or finished turn
+// never receives late mid-turn input.
+type AsyncMidTurnInputSender interface {
+	StartMidTurn(ctx context.Context, prompt string, messageID string, images []ImageAttachment, files []FileAttachment) (<-chan error, error)
+}
+
+// ErrMidTurnDeliveryUncertain wraps mid-turn errors when a prompt was already
+// written to the agent process and the stream/process died or timed out before
+// a terminal RPC response arrived, so whether the agent processed it is unknown.
+var ErrMidTurnDeliveryUncertain = errors.New("mid-turn delivery uncertain")
+
+// TurnSettlementWaiter is optionally implemented by persistent agent sessions
+// whose CancelTurn returns before the backend finishes settling the cancelled
+// turn. Before reusing the session for a new turn, the engine waits for the
+// cancelled turn to settle (or recycles the session if it does not settle).
+type TurnSettlementWaiter interface {
+	WaitCancelledTurnSettled(ctx context.Context) error
+}
+
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
 type ToolAuthorizer interface {
 	AddAllowedTools(tools ...string) error
