@@ -629,6 +629,26 @@ func TestWorkspaceAgentOptions_FullSnapshot(t *testing.T) {
 	}
 }
 
+// TestWorkspaceAgentOptions_PreservesSystemPrompts verifies that project-level
+// system_prompt / append_system_prompt survive the multi-workspace agent
+// rebuild. Before the fix WorkspaceAgentOptions() omitted both fields, so
+// every per-workspace agent silently lost its role instructions.
+func TestWorkspaceAgentOptions_PreservesSystemPrompts(t *testing.T) {
+	a := &Agent{
+		mode:               "default",
+		systemPrompt:       "You are the product role.",
+		appendSystemPrompt: "Always answer in Chinese.",
+	}
+	got := a.WorkspaceAgentOptions()
+
+	if got["system_prompt"] != a.systemPrompt {
+		t.Errorf("snapshot[system_prompt] = %v, want %q", got["system_prompt"], a.systemPrompt)
+	}
+	if got["append_system_prompt"] != a.appendSystemPrompt {
+		t.Errorf("snapshot[append_system_prompt] = %v, want %q", got["append_system_prompt"], a.appendSystemPrompt)
+	}
+}
+
 func TestWorkspaceAgentOptions_OmitsZeroValues(t *testing.T) {
 	// Default agent (only mode is always emitted, plus default cmd
 	// "claude" should be skipped by snapshotCmdPath).
@@ -644,7 +664,7 @@ func TestWorkspaceAgentOptions_OmitsZeroValues(t *testing.T) {
 	for _, k := range []string{
 		"cmd", "cmd_args_flag", "model", "reasoning_effort",
 		"allowed_tools", "disallowed_tools", "max_context_tokens",
-		"router_url", "router_api_key",
+		"router_url", "router_api_key", "system_prompt", "append_system_prompt",
 	} {
 		if _, ok := got[k]; ok {
 			t.Errorf("snapshot unexpectedly includes %q = %v", k, got[k])
