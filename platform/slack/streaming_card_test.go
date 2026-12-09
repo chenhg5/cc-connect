@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/slack-go/slack"
 )
@@ -152,6 +153,58 @@ func TestStreamingCard_FinalizeDeletesOldCardWhenUpdateFails(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&postCalls); got < 3 {
 		t.Fatalf("postMessage calls = %d, want >= 3 (initial + 2 fresh chunks)", got)
+	}
+}
+
+// TestSplitSlackChunks_MixedCJKAndASCIIEnforcesByteLimit verifies that even
+// when a message starts with dense 3-byte CJK (and 4-byte emoji) followed by a
+// long ASCII tail (skewing the average bytes-per-rune ratio), EVERY emitted
+// chunk strictly respects maxBytes, remains valid UTF-8, and preserves balanced
+// code fences across chunk splits.
+func TestSplitSlackChunks_MixedCJKAndASCIIEnforcesByteLimit(t *testing.T) {
+	const budget = 3500
+
+	var b strings.Builder
+	b.WriteString("```go\n")
+	// ~3900 bytes of dense 3-byte CJK + 4-byte emoji (only ~1300 runes)
+	for i := 0; i < 42; i++ {
+		b.WriteString("// 密集中文注释测试字节上限不会被后半段纯英文拉偏🎉\n")
+	}
+	// ~5000 bytes of pure 1-byte ASCII so the overall average bytes/rune is low (~1.4)
+	for i := 0; i < 100; i++ {
+		b.WriteString("fmt.Println(\"ascii line to skew bytes per rune\")\n")
+	}
+	b.WriteString("```\n")
+	// Also append a single over-long CJK line with no newlines to test mid-line UTF-8 slicing.
+	b.WriteString(strings.Repeat("汉", 1400))
+
+	chunks := splitSlackChunks(b.String(), budget)
+	if len(chunks) < 4 {
+		t.Fatalf("expected >= 4 chunks for ~13KB mixed payload, got %d", len(chunks))
+	}
+	for i, ch := range chunks {
+		if len(ch) > budget {
+			t.Fatalf("chunk[%d] byte len = %d exceeds budget %d", i, len(ch), budget)
+		}
+		if !utf8.ValidString(ch) {
+			t.Fatalf("chunk[%d] contains invalid UTF-8", i)
+		}
+		// Every chunk that opens or continues a code block must have balanced fences.
+		fences := 0
+		for _, ln := range strings.Split(ch, "\n") {
+			if strings.HasPrefix(strings.TrimSpace(ln), "```") {
+				fences++
+			}
+		}
+		if fences%2 != 0 {
+			t.Fatalf("chunk[%d] has unbalanced code fences (%d):\n%s", i, fences, ch)
+		}
+	}
+	if !strings.HasPrefix(chunks[0], "```go\n") || !strings.HasSuffix(chunks[0], "\n```") {
+		t.Fatalf("chunk[0] lost code fence wrapping")
+	}
+	if !strings.HasPrefix(chunks[1], "```go\n") {
+		t.Fatalf("chunk[1] did not reopen ```go fence: %q", chunks[1][:min(30, len(chunks[1]))])
 	}
 }
 

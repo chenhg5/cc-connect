@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -120,24 +121,132 @@ func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 	return nil
 }
 
-// splitSlackChunks splits rendered text into code-fence-aware chunks whose
-// UTF-8 byte lengths stay safely within byteBudget (accounting for multi-byte
-// CJK runes, since SplitMessageCodeFenceAware measures runes).
-func splitSlackChunks(rendered string, byteBudget int) []string {
-	if byteBudget < 400 {
-		byteBudget = 400
+// splitSlackChunks splits text into code-fence-aware chunks where every
+// emitted chunk has UTF-8 byte length <= maxBytes.
+func splitSlackChunks(text string, maxBytes int) []string {
+	if maxBytes < 32 {
+		maxBytes = 32
 	}
-	runeBudget := byteBudget
-	if len(rendered) > byteBudget {
-		runes := utf8.RuneCountInString(rendered)
-		if scaled := runes * byteBudget / len(rendered); scaled < runeBudget {
-			runeBudget = scaled
+	if len(text) <= maxBytes {
+		return []string{text}
+	}
+
+	const closingFence = "\n```"
+	const closingFenceBytes = len(closingFence)
+
+	lines := strings.Split(text, "\n")
+	var chunks []string
+	var current []string
+	// currentBytes tracks len(strings.Join(current, "\n")) + 1 when non-empty.
+	currentBytes := 0
+	openFence := ""
+
+	effectiveLimit := func(fenceLine bool) int {
+		inCode := openFence != ""
+		if fenceLine {
+			inCode = !inCode
 		}
-		if runeBudget < 200 {
-			runeBudget = 200
+		if inCode {
+			return maxBytes - closingFenceBytes
+		}
+		return maxBytes
+	}
+
+	flush := func() {
+		if len(current) == 0 {
+			return
+		}
+		chunk := strings.Join(current, "\n")
+		if openFence != "" {
+			chunk += closingFence
+		}
+		chunks = append(chunks, chunk)
+		current = nil
+		currentBytes = 0
+		if openFence != "" {
+			current = append(current, openFence)
+			currentBytes = len(openFence) + 1
 		}
 	}
-	return core.SplitMessageCodeFenceAware(rendered, runeBudget)
+
+	for _, line := range lines {
+		isFenceLine := strings.HasPrefix(strings.TrimSpace(line), "```")
+		if isFenceLine && openFence == "" && len(line)+closingFenceBytes+1 >= maxBytes {
+			// Opening fence itself leaves no room to reopen in subsequent chunks.
+			isFenceLine = false
+		}
+		limit := effectiveLimit(isFenceLine)
+
+		if currentBytes+len(line) <= limit {
+			current = append(current, line)
+			currentBytes += len(line) + 1
+		} else {
+			flush()
+			limit = effectiveLimit(isFenceLine)
+			if currentBytes+len(line) <= limit {
+				current = append(current, line)
+				currentBytes += len(line) + 1
+			} else {
+				rem := line
+				for len(rem) > 0 {
+					limit = effectiveLimit(isFenceLine)
+					avail := limit - currentBytes
+					if avail < 4 {
+						flush()
+						limit = effectiveLimit(isFenceLine)
+						avail = limit - currentBytes
+					}
+					part := takeUTF8Prefix(rem, avail)
+					current = append(current, part)
+					currentBytes += len(part) + 1
+					rem = rem[len(part):]
+					if len(rem) > 0 {
+						flush()
+					}
+				}
+			}
+		}
+
+		if isFenceLine {
+			if openFence == "" {
+				openFence = line
+			} else {
+				openFence = ""
+			}
+		}
+	}
+
+	if len(current) > 0 {
+		if !(openFence != "" && len(current) == 1 && current[0] == openFence) {
+			chunk := strings.Join(current, "\n")
+			if openFence != "" {
+				chunk += closingFence
+			}
+			chunks = append(chunks, chunk)
+		}
+	}
+
+	return chunks
+}
+
+// takeUTF8Prefix returns the longest valid UTF-8 prefix of s whose byte length
+// is <= maxBytes (at least one rune when s is non-empty).
+func takeUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if n+size > maxBytes {
+			if n == 0 {
+				return s[:size]
+			}
+			break
+		}
+		n += size
+	}
+	return s[:n]
 }
 
 // updateAndContinue edits an already-posted card in place with chunk 0 and
