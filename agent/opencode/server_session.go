@@ -424,7 +424,7 @@ func startOpencodeServer(ctx context.Context, cfg opencodeServeConfig) (*opencod
 		return nil, fmt.Errorf("opencode server: start %s: %w", cfg.cmd, err)
 	}
 
-	baseURL, err := waitForServerURL(ctx, stdout, tail, cmd)
+	baseURL, err := waitForServerURL(ctx, stdout, tail, cmd, password)
 	if err != nil {
 		_ = forceKillCmd(cmd)
 		_, _ = cmd.Process.Wait()
@@ -459,8 +459,26 @@ func startOpencodeServer(ctx context.Context, cfg opencodeServeConfig) (*opencod
 
 var opencodeListenRe = regexp.MustCompile(`listening on (http://[^\s]+)`)
 
+// tailURLUserinfoRe matches URL userinfo, e.g. "user:pass@" in
+// "http://user:pass@host:4096". The scrape regex can capture a listen address
+// carrying the basic-auth password, and that line also lands in the stdout tail
+// appended to startup errors.
+var tailURLUserinfoRe = regexp.MustCompile(`(?i)\b([a-z][a-z0-9+.-]*://)[^/@\s]+@`)
+
+// redactServerTail trims captured server output and removes secrets before it is
+// embedded in an error. These strings reach logs and the chat platform, so a
+// scraped listen address or an echoed environment must not carry credentials.
+func redactServerTail(tail, password string) string {
+	tail = strings.TrimSpace(tail)
+	tail = tailURLUserinfoRe.ReplaceAllString(tail, `${1}***@`)
+	if password != "" {
+		tail = strings.ReplaceAll(tail, password, "***")
+	}
+	return tail
+}
+
 // waitForServerURL scans the server's stdout until it announces its address.
-func waitForServerURL(ctx context.Context, stdout io.Reader, tail *tailBuffer, cmd *exec.Cmd) (string, error) {
+func waitForServerURL(ctx context.Context, stdout io.Reader, tail *tailBuffer, cmd *exec.Cmd, password string) (string, error) {
 	type result struct {
 		url string
 		err error
@@ -497,13 +515,13 @@ func waitForServerURL(ctx context.Context, stdout io.Reader, tail *tailBuffer, c
 	case r := <-ch:
 		if r.err != nil {
 			if tail != nil && tail.String() != "" {
-				return "", fmt.Errorf("%w: %s", r.err, strings.TrimSpace(tail.String()))
+				return "", fmt.Errorf("%w: %s", r.err, redactServerTail(tail.String(), password))
 			}
 			return "", r.err
 		}
 		return r.url, nil
 	case <-timeout.C:
-		return "", fmt.Errorf("opencode server: did not start within %s: %s", opencodeServerStartTimeout, strings.TrimSpace(tail.String()))
+		return "", fmt.Errorf("opencode server: did not start within %s: %s", opencodeServerStartTimeout, redactServerTail(tail.String(), password))
 	case <-ctx.Done():
 		return "", ctx.Err()
 	}
@@ -601,11 +619,7 @@ func (srv *opencodeServer) diagnostics() string {
 	if srv.logTail == nil {
 		return ""
 	}
-	tail := strings.TrimSpace(srv.logTail.String())
-	if srv.password != "" {
-		tail = strings.ReplaceAll(tail, srv.password, "***")
-	}
-	return truncate(tail, 300)
+	return truncate(redactServerTail(srv.logTail.String(), srv.password), 300)
 }
 
 // createSession creates an OpenCode session rooted at directory.

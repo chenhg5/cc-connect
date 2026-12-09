@@ -1204,7 +1204,7 @@ func TestServerSession_UpdatedOldMessageStaysHistory(t *testing.T) {
 		},
 	})
 	f.emit(partUpdated("ses_old_update", textPartWithID("prt_old", "msg_old", "an earlier answer")))
-	f.emit(partUpdated("ses_old_update", stepFinishPart()))
+	f.emit(partUpdated("ses_old_update", stepFinishToolCallsPart()))
 
 	// The announcement itself is a live part, so it does reach the engine.
 	if got := collectText(t, s.Events(), 2*time.Second); !strings.Contains(got, "an earlier answer") {
@@ -1234,7 +1234,7 @@ func TestServerSession_UpdatedOldMessageStaysHistory(t *testing.T) {
 	if turn := waitForResyncMessage(t, s, "msg_now"); turn == 0 {
 		t.Fatalf("the running turn's own message was bound to history")
 	}
-	f.emit(partUpdated("ses_old_update", stepFinishPart()))
+	f.emit(partUpdated("ses_old_update", stepFinishToolCallsPart()))
 
 	// The running turn's own message arrives; the earlier message's tool part would
 	// have come before it.
@@ -1290,7 +1290,7 @@ func TestServerSession_MidTurnSupplementKeepsTheTurnsMessageBoundary(t *testing.
 	}
 	// Closing the step delivers the replayed text on a transport that buffers text
 	// per step; a transport that delivers it straight away has it already.
-	f.emit(partUpdated("ses_ps_boundary", stepFinishPart()))
+	f.emit(partUpdated("ses_ps_boundary", stepFinishToolCallsPart()))
 
 	if got := collectText(t, s.Events(), 3*time.Second); got != "the answer produced before the supplement" {
 		t.Fatalf("replayed text = %q, want the running turn's own message", got)
@@ -1525,6 +1525,31 @@ func TestServerDiagnosticsRedactThePassword(t *testing.T) {
 	}
 	if !strings.Contains(got, "boom") {
 		t.Fatalf("diagnostics = %q, want the useful lines kept", got)
+	}
+}
+
+// The startup-failure paths embed captured child output, and that buffer can
+// hold the generated password (echoed environment) as well as a listen URL with
+// userinfo. Neither may reach the caller-visible error.
+func TestWaitForServerURLRedactsSecretsOnStartupFailure(t *testing.T) {
+	const password = "s3cret-value"
+	tail := newTailBuffer(512)
+	tail.WriteString("opencode boot: OPENCODE_SERVER_PASSWORD=" + password + "\n")
+	tail.WriteString("listening on http://user:" + password + "@127.0.0.1:4096\n")
+
+	_, err := waitForServerURL(context.Background(), strings.NewReader(""), tail, nil, password)
+	if err == nil {
+		t.Fatal("expected a startup failure")
+	}
+	got := err.Error()
+	if strings.Contains(got, password) {
+		t.Fatalf("startup error leaked the password: %q", got)
+	}
+	if strings.Contains(got, "user:") {
+		t.Fatalf("startup error leaked URL userinfo: %q", got)
+	}
+	if !strings.Contains(got, "process exited before announcing its address") {
+		t.Fatalf("startup error lost the underlying cause: %q", got)
 	}
 }
 
@@ -1925,9 +1950,9 @@ func textPartOf(messageID, text string) map[string]any {
 	return map[string]any{"type": "text", "messageID": messageID, "text": text}
 }
 
-// stepFinishPart closes a step so the buffered step text is delivered; reason
+// stepFinishToolCallsPart closes a step so the buffered step text is delivered; reason
 // "tool-calls" marks it as an intermediate step (the answer path uses "stop").
-func stepFinishPart() map[string]any {
+func stepFinishToolCallsPart() map[string]any {
 	return map[string]any{"type": "step-finish", "reason": "tool-calls"}
 }
 
@@ -1942,7 +1967,7 @@ func TestServerSession_KeepsPartsFromUnannouncedMessage(t *testing.T) {
 	waitForSubscriber(t, f)
 
 	f.emit(partUpdated("ses_gap", textPartOf("msg_never_announced", "the answer")))
-	f.emit(partUpdated("ses_gap", stepFinishPart()))
+	f.emit(partUpdated("ses_gap", stepFinishToolCallsPart()))
 
 	evt := collectEvents(t, s.Events(), 1, 2*time.Second)[0]
 	if evt.Type != core.EventText || !strings.Contains(evt.Content, "the answer") {
@@ -1986,7 +2011,7 @@ func TestServerSession_ResyncAsksOnlyForTheTailOfALongConversation(t *testing.T)
 	// A part of a message outside the page is still accepted: an unknown message is
 	// never mistaken for the echo of the user's own prompt.
 	f.emit(partUpdated("ses_tail_only", textPartOf("msg_old_000", "text of an unfetched message")))
-	f.emit(partUpdated("ses_tail_only", stepFinishPart()))
+	f.emit(partUpdated("ses_tail_only", stepFinishToolCallsPart()))
 	if got := collectText(t, s.Events(), 2*time.Second); !strings.Contains(got, "text of an unfetched message") {
 		t.Fatalf("text = %q, want the part of an unfetched message to reach the engine", got)
 	}
@@ -2020,7 +2045,7 @@ func TestServerSession_ResyncFallsBackWhenTheServerRejectsTheLimit(t *testing.T)
 	// dropped and the assistant text still reaches the engine.
 	f.emit(partUpdated("ses_no_limit", textPartOf("msg_user_old", "my own prompt")))
 	f.emit(partUpdated("ses_no_limit", textPartOf("msg_assistant_old", "the answer")))
-	f.emit(partUpdated("ses_no_limit", stepFinishPart()))
+	f.emit(partUpdated("ses_no_limit", stepFinishToolCallsPart()))
 	evt := collectEvents(t, s.Events(), 1, 2*time.Second)[0]
 	if evt.Type != core.EventText || !strings.Contains(evt.Content, "the answer") {
 		t.Fatalf("event = %+v, want the assistant text", evt)
@@ -2065,7 +2090,7 @@ func TestServerSession_ResyncsRolesOnAttach(t *testing.T) {
 	// User echo: suppressed. Assistant text: delivered.
 	f.emit(partUpdated("ses_resync", textPartOf("msg_user_old", "my own prompt")))
 	f.emit(partUpdated("ses_resync", textPartOf("msg_assistant_old", "the answer")))
-	f.emit(partUpdated("ses_resync", stepFinishPart()))
+	f.emit(partUpdated("ses_resync", stepFinishToolCallsPart()))
 
 	evt := collectEvents(t, s.Events(), 1, 2*time.Second)[0]
 	if evt.Type != core.EventText || !strings.Contains(evt.Content, "the answer") {
@@ -2125,7 +2150,7 @@ func TestServerSession_IgnoresForeignEventsBeforeOwnID(t *testing.T) {
 	waitForSubscriber(t, f)
 
 	f.emit(partUpdated("ses_somebody_else", textPartOf("msg_other", "another user's answer")))
-	f.emit(partUpdated("ses_somebody_else", stepFinishPart()))
+	f.emit(partUpdated("ses_somebody_else", stepFinishToolCallsPart()))
 
 	select {
 	case evt := <-s.Events():
@@ -2150,7 +2175,7 @@ func TestServerSession_AbortsStalledTurn(t *testing.T) {
 	}
 	// One event, then silence.
 	f.emit(partUpdated("ses_stall", textPartOf("msg_a", "partial answer")))
-	f.emit(partUpdated("ses_stall", stepFinishPart()))
+	f.emit(partUpdated("ses_stall", stepFinishToolCallsPart()))
 
 	s.stallTimeout = 80 * time.Millisecond
 	ctx, cancel := context.WithCancel(context.Background())

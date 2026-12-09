@@ -1,9 +1,20 @@
 package core
 
 import (
+	"errors"
 	"sync"
 	"testing"
 )
+
+func TestAgentTurnReleaseResetUsesLocalizedRetryMessage(t *testing.T) {
+	for _, lang := range []Language{LangEnglish, LangChinese} {
+		e := &Engine{i18n: NewI18n(lang)}
+		got, class := e.agentErrorReply(errors.Join(ErrAgentTurnReleaseReset, errors.New("internal detail")))
+		if class != "agent_turn_release_reset" || got != e.i18n.T(MsgAgentTurnReleaseReset) {
+			t.Fatalf("lang=%s: reply=%q class=%q", lang, got, class)
+		}
+	}
+}
 
 func TestI18n_DefaultLanguage(t *testing.T) {
 	i := NewI18n(LangEnglish)
@@ -59,7 +70,7 @@ func TestI18n_AllKeysHaveEnglish(t *testing.T) {
 
 func TestDetectLanguage(t *testing.T) {
 	tests := []struct {
-		text    string
+		text     string
 		wantLang Language
 	}{
 		// Japanese Hiragana

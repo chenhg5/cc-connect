@@ -41,9 +41,20 @@ func TestSkillsMetadataProcess(t *testing.T) {
 			fmt.Printf("{\"id\":%d,\"result\":{}}\n", req.ID)
 			continue
 		}
-		cwd, _ := os.Getwd()
+		cwd, err := os.Getwd()
+		if err != nil {
+			os.Exit(4)
+		}
+		cwd, err = filepath.EvalSymlinks(cwd)
+		if err != nil {
+			os.Exit(4)
+		}
 		cwds, _ := req.Params["cwds"].([]any)
-		if len(cwds) != 1 || cwds[0] != cwd || req.Params["forceReload"] != true || os.Getenv("CODEX_HOME") != os.Getenv("CC_EXPECT_CODEX_HOME") {
+		if len(cwds) != 1 || cwds[0] != cwd {
+			fmt.Printf("{\"id\":%d,\"error\":{\"code\":-32602,\"message\":%q}}\n", req.ID, fmt.Sprintf("skills/list cwds = %v, want [%s]", cwds, cwd))
+			os.Exit(4)
+		}
+		if req.Params["forceReload"] != true || os.Getenv("CODEX_HOME") != os.Getenv("CC_EXPECT_CODEX_HOME") {
 			os.Exit(4)
 		}
 		if os.Getenv("CC_SKILLS_HANG") == "1" {
@@ -130,6 +141,71 @@ func TestListSkills_ExcludesClaudeDisabledAndCachedSkills(t *testing.T) {
 	if time.Since(start) > 3*time.Second {
 		t.Fatal("metadata process did not respect cancellation")
 	}
+}
+
+func TestListSkills_SymlinkedWorkspace(t *testing.T) {
+	tmp := t.TempDir()
+	workDir := filepath.Join(tmp, "workspace")
+	if err := os.Mkdir(workDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	physicalDir, err := filepath.EvalSymlinks(workDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	linkDir := filepath.Join(tmp, "linked-workspace")
+	if err := os.Symlink(physicalDir, linkDir); err != nil {
+		t.Skipf("symlink unsupported: %v", err)
+	}
+	skillDir := filepath.Join(physicalDir, ".agents", "skills", "onboarding")
+	if err := os.MkdirAll(skillDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	skillPath := filepath.Join(skillDir, "SKILL.md")
+	if err := os.WriteFile(skillPath, []byte("---\nname: onboarding\ndescription: Fixture\n---\nInstructions for onboarding"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	response := map[string]any{"data": []any{map[string]any{
+		"cwd": physicalDir, "skills": []any{
+			map[string]any{"name": "onboarding", "path": skillPath, "enabled": true},
+		},
+	}}}
+	data, err := json.Marshal(response)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertSkill := func(t *testing.T, skills []*core.Skill, err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(skills) != 1 || skills[0].Name != "onboarding" || !strings.Contains(skills[0].Prompt, "Instructions for onboarding") {
+			t.Fatalf("expected onboarding skill with its instructions, got %v", skills)
+		}
+	}
+
+	t.Run("RequestUsesPhysicalCwd", func(t *testing.T) {
+		bin, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		codexHome := filepath.Join(tmp, "codex")
+		a := &Agent{cmd: bin, cliExtraArgs: []string{"-test.run=^TestSkillsMetadataProcess$", "--"}, workDir: linkDir, codexHome: codexHome,
+			configEnv: []string{"CC_SKILLS_HELPER=1", "CC_EXPECT_CODEX_HOME=" + codexHome, "CC_SKILLS_RESPONSE=" + string(data)}}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		skills, err := a.ListSkills(ctx)
+		assertSkill(t, skills, err)
+	})
+
+	t.Run("ResponseMatchesSymlinkedWorkspace", func(t *testing.T) {
+		var r codexSkillsResponse
+		if err := json.Unmarshal(data, &r); err != nil {
+			t.Fatal(err)
+		}
+		skills, err := r.load(linkDir)
+		assertSkill(t, skills, err)
+	})
 }
 
 func TestListSkills_CatalogErrorsAndEmptyAreAuthoritative(t *testing.T) {
