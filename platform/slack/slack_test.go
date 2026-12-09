@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"testing"
 	"time"
 
@@ -405,5 +406,57 @@ func TestDedupKey(t *testing.T) {
 	// the empty string as a duplicate, so such events are never swallowed.
 	if got := dedupKey("C1", ""); got != "" {
 		t.Errorf("dedupKey with empty ts = %q, want empty", got)
+	}
+}
+
+func TestNew_ConfiguresTenMinuteDedupTTL(t *testing.T) {
+	raw, err := New(map[string]any{
+		"bot_token": "xoxb-test",
+		"app_token": "xapp-test",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p := raw.(*Platform)
+	if p.dedup == nil {
+		t.Fatal("dedup is nil, want initialized MessageDedup")
+	}
+	if got := p.dedup.TTL(); got != slackDedupTTL {
+		t.Fatalf("dedup.TTL() = %v, want %v", got, slackDedupTTL)
+	}
+}
+
+// Concurrent delivery of app_mention and message events (as happens when Start
+// dispatches events asynchronously) must still deduplicate to a single turn.
+func TestHandleEvent_ConcurrentDuplicateMentionDispatchesOnce(t *testing.T) {
+	p, got := newDedupTestPlatform(t)
+	var mu sync.Mutex
+	var count int
+	p.handler = func(_ core.Platform, m *core.Message) {
+		mu.Lock()
+		*got = append(*got, m)
+		count++
+		mu.Unlock()
+	}
+
+	ts := freshTS(1)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		p.handleEvent(mentionEvent("C1", "U1", ts, "<@UBOT> /list"))
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		p.handleEvent(messageEvent("C1", "U1", ts, "<@UBOT> /list"))
+	}()
+	close(start)
+	wg.Wait()
+
+	if count != 1 {
+		t.Fatalf("concurrent duplicate dispatched %d times, want 1", count)
 	}
 }

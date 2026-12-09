@@ -42,6 +42,10 @@ func (rc replyContext) reactionTS() string {
 	return rc.timestamp
 }
 
+// slackDedupTTL exceeds Slack Events API's +1m and +5m retry intervals so
+// retried deliveries are always deduplicated even after transient ACK delays.
+const slackDedupTTL = 10 * time.Minute
+
 type Platform struct {
 	botToken                     string
 	appToken                     string
@@ -65,7 +69,17 @@ type Platform struct {
 	// BOTH an app_mention event and a message event, and the two are handled
 	// independently below; without this guard each mention starts a turn and
 	// then queues a duplicate against the still-busy session.
-	dedup core.MessageDedup
+	dedupOnce sync.Once
+	dedup     *core.MessageDedup
+}
+
+func (p *Platform) isDuplicate(key string) bool {
+	p.dedupOnce.Do(func() {
+		if p.dedup == nil {
+			p.dedup = core.NewMessageDedup(slackDedupTTL)
+		}
+	})
+	return p.dedup.IsDuplicate(key)
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -119,6 +133,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		requireMention:               requireMention,
 		threadRequireExplicitMention: threadRequireExplicitMention,
 		channelNameCache:             make(map[string]string),
+		dedup:                        core.NewMessageDedup(slackDedupTTL),
 	}, nil
 }
 
@@ -273,7 +288,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			case <-ctx.Done():
 				return
 			case evt := <-p.socket.Events:
-				p.handleEvent(evt)
+				// Dispatch concurrently so slow commands (e.g. /list, /switch) or file
+				// downloads never block Socket Mode ACKs for subsequent envelopes.
+				go p.handleEvent(evt)
 			}
 		}
 	}()
@@ -337,7 +354,7 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
-				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
+				if p.isDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
 					slog.Debug("slack: duplicate message ignored", "source", "app_mention",
 						"channel", ev.Channel, "ts", ev.TimeStamp)
 					return
@@ -420,7 +437,7 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
-				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
+				if p.isDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
 					slog.Debug("slack: duplicate message ignored", "source", "message",
 						"channel", ev.Channel, "ts", ev.TimeStamp)
 					return
