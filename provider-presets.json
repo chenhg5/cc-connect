@@ -71,12 +71,12 @@
         "claudecode": {
           "base_url": "https://api.minimax.io/anthropic",
           "model": "MiniMax-M3.1-Flash",
-          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"]
         },
         "codex": {
           "base_url": "https://api.minimax.io/v1",
           "model": "MiniMax-M3.1-Flash",
-          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3"],
+          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"],
           "codex_config": { "wire_api": "responses" }
         },
         "opencode": {
@@ -99,12 +99,12 @@
         "claudecode": {
           "base_url": "https://api.minimaxi.com/anthropic",
           "model": "MiniMax-M3.1-Flash",
-          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3"]
+          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"]
         },
         "codex": {
           "base_url": "https://api.minimaxi.com/v1",
           "model": "MiniMax-M3.1-Flash",
-          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3"],
+          "models": ["MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M4"],
           "codex_config": { "wire_api": "responses" }
         },
         "opencode": {
@@ -924,6 +924,114 @@
           "base_url": "https://onomeo.com/v1",
           "model": "deepseek-v4.1-flash",
           "models": ["deepseek-v4.1-flash", "claude-sonnet-5.5", "gpt-6.2-sol", "gemini-4-neon"]
+        }
+      }
+    },
+    {
+      "name": "teamorouter",
+      "display_name": "TeamoRouter",
+      "description": "API gateway with Claude, GPT, Gemini, DeepSeek, GLM, Kimi and Qwen models behind one key, through Anthropic Messages, OpenAI Responses and Chat Completions APIs. Prepaid pay-as-you-go, no subscription.",
+      "description_zh": "API 网关，一个密钥即可通过 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口使用 Claude、GPT、Gemini、DeepSeek、GLM、Kimi、Qwen 等模型。按量预付，无订阅。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://teamorouter.com",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.teamorouter.com",
+          "model": "claude-sonnet-5-5",
+          "models": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+        },
+        "codex": {
+          "base_url": "https://api.teamorouter.com/v1",
+          "model": "gpt-6.2-sol",
+          "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.teamorouter.com/v1",
+          "model": "deepseek-v4-flash",
+          "models": ["deepseek-v4-flash", "claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-neon"]
+        }
+      }
+    },
+    {
+      "name": "straitly",
+      "display_name": "Straitly",
+      "description": "AI gateway with one key for 150+ models including Claude, GPT, Gemini, Grok and DeepSeek, through Anthropic Messages, OpenAI Responses and Chat Completions APIs. Pay per token from prepaid credits, no subscription.",
+      "description_zh": "AI 网关，一个密钥即可通过 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口使用 Claude、GPT、Gemini、Grok、DeepSeek 等 150 多个模型。按 Token 从预付额度扣费，无订阅。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "150+ Models"],
+      "tier": 3,
+      "website": "https://straitly.ai",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.straitly.ai",
+          "model": "claude-sonnet-5-5",
+          "models": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+        },
+        "codex": {
+          "base_url": "https://api.straitly.ai/v1",
+          "model": "gpt-6.1-sol",
+          "models": ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-astra"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.straitly.ai/v1",
+          "model": "deepseek/deepseek-v4-1-flash-1017",
+          "models": ["deepseek/deepseek-v4-1-flash-1017", "claude-sonnet-5-5", "gpt-6.1-sol", "gemini-4-argon"]
+        }
+      }
+    },
+    {
+      "name": "llmtr",
+      "display_name": "LLMTR",
+      "description": "Prepaid AI gateway with models from many providers behind one key, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "预付费 AI 网关，一个密钥即可通过 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口使用多家供应商的模型。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://llmtr.com",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://llmtr.com",
+          "model": "anthropic/claude-sonnet-5.5",
+          "models": ["anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "anthropic/claude-haiku-5.5"]
+        },
+        "codex": {
+          "base_url": "https://llmtr.com/v1",
+          "model": "openai/gpt-6.2-sol",
+          "models": ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-sol"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://llmtr.com/v1",
+          "model": "qwen/qwen3.8-flash",
+          "models": ["qwen/qwen3.8-flash", "anthropic/claude-sonnet-5.5", "deepseek/deepseek-v4.1-flash-1017", "google/gemini-3.6-flash"]
+        }
+      }
+    },
+    {
+      "name": "morse",
+      "display_name": "Morse",
+      "description": "Private inference for open-weight models (DeepSeek, GLM, Qwen, Kimi, Gemma) with zero data retention on every model, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "面向开源权重模型（DeepSeek、GLM、Qwen、Kimi、Gemma）的私密推理服务，所有模型均零数据保留，支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "Zero Data Retention"],
+      "tier": 3,
+      "website": "https://trymorse.ai/inference",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://inference.trymorse.ai",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
+        },
+        "codex": {
+          "base_url": "https://inference.trymorse.ai/v1",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "deepseek/deepseek-v4-pro", "qwen/qwen3-coder"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://inference.trymorse.ai/v1",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
     }

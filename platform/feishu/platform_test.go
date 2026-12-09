@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -726,6 +727,7 @@ func TestLark_ThreadIsolationUsesRootSessionKey(t *testing.T) {
 
 	messageID := "om_reply"
 	rootID := "om_root"
+	threadID := "omt_root"
 	chatID := "oc_test"
 	openID := "ou_test"
 	msgType := "text"
@@ -752,6 +754,7 @@ func TestLark_ThreadIsolationUsesRootSessionKey(t *testing.T) {
 			Message: &larkim.EventMessage{
 				MessageId:   &messageID,
 				RootId:      &rootID,
+				ThreadId:    &threadID,
 				ChatId:      &chatID,
 				ChatType:    &chatType,
 				MessageType: &msgType,
@@ -1043,9 +1046,13 @@ func TestBuildPreviewCardJSON_ProgressPayloadUsesStructuredCard(t *testing.T) {
 	if err := json.Unmarshal([]byte(cardJSON), &card); err != nil {
 		t.Fatalf("card JSON is invalid: %v", err)
 	}
-	header, ok := card["header"].(map[string]any)
-	if !ok || header == nil {
-		t.Fatalf("expected header in card json, got %#v", card["header"])
+	// The status is the first body element: a card header cannot be updated
+	// in place, and progress cards are refreshed in place.
+	elements := card["body"].(map[string]any)["elements"].([]any)
+	status, _ := elements[0].(map[string]any)
+	content, _ := status["content"].(string)
+	if status["element_id"] != progressStatusElementID || !strings.Contains(content, "Codex · Running") {
+		t.Fatalf("first body element should be the status line, got %#v", status)
 	}
 }
 
@@ -1797,6 +1804,17 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 
 			messageID := "om_test_" + tt.name
 			openID := "ou_test"
+			// Accepted messages resolve names before reaching the handler. Keep
+			// that unrelated SDK work inside the test boundary.
+			ip.userNameCache.Store(openID, "Test user")
+			ip.chatNameCache.Store(tt.chatID, "Test chat")
+			var httpCalls atomic.Int32
+			ip.client = lark.NewClient("cli_xxx", "secret", lark.WithHttpClient(&http.Client{
+				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					httpCalls.Add(1)
+					return nil, errors.New("unexpected Lark HTTP request in allow_chat test")
+				}),
+			}))
 			msgType := "text"
 			senderType := "user"
 			content := `{"text":"hello"}`
@@ -1836,9 +1854,16 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 					t.Fatal("expected message to pass allow_chat filter, but it was blocked")
 				}
 			}
+			if got := httpCalls.Load(); got != 0 {
+				t.Fatalf("unexpected Lark HTTP requests: %d", got)
+			}
 		})
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
 // --- Mention resolution tests ---
 

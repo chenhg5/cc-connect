@@ -600,6 +600,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	// that declare `variants`; a custom openai-compatible model declares none,
 	// so annotate the provider config with one variant per level.
 	extraEnv = injectReasoningVariants(extraEnv, reasoningEffort)
+	extraEnv = withHeadlessQuestionDenied(extraEnv)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		if m := a.providers[a.activeIdx].Model; m != "" {
 			model = m
@@ -625,6 +626,43 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 
 	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, reasoningEffort, mode, agentName, sessionID, extraEnv)
+}
+
+// withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the
+// native `question` tool to "deny".
+//
+// `opencode run --format json` has no way to forward a question to the user
+// or to receive an answer, so a model that calls the tool leaves the process
+// waiting forever. Any permissions the user already set through
+// OPENCODE_PERMISSION (in env, or inherited from the cc-connect process) are
+// preserved; only the "question" key is overridden.
+func withHeadlessQuestionDenied(env []string) []string {
+	const key = "OPENCODE_PERMISSION"
+
+	raw := os.Getenv(key)
+	for _, entry := range env {
+		if name, value, ok := strings.Cut(entry, "="); ok && name == key {
+			raw = value
+		}
+	}
+
+	permissions := make(map[string]any)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &permissions); err != nil {
+			slog.Warn("opencode: invalid OPENCODE_PERMISSION; keeping only the headless question deny", "err", err)
+		}
+	}
+	if permissions == nil { // JSON "null", or a failed decode
+		permissions = make(map[string]any)
+	}
+	permissions["question"] = "deny"
+
+	encoded, err := json.Marshal(permissions)
+	if err != nil {
+		// Unreachable in practice: the map holds only decoded JSON values.
+		encoded = []byte(`{"question":"deny"}`)
+	}
+	return core.MergeEnv(env, []string{key + "=" + string(encoded)})
 }
 
 // ListSessions runs `opencode session list` and parses the JSON output.
@@ -876,7 +914,7 @@ func parseStallTimeout(raw any) (time.Duration, error) {
 	}
 	d, err := time.ParseDuration(text)
 	if err != nil || d < 0 {
-		return 0, fmt.Errorf("opencode: invalid opencode_stall_timeout (length %d, use a duration such as \"10m\", or \"off\")", utf8.RuneCountInString(text))
+		return 0, fmt.Errorf("opencode: invalid opencode_stall_timeout (length %d; use a duration such as \"10m\", or \"off\")", utf8.RuneCountInString(text))
 	}
 	return d, nil
 }
@@ -897,7 +935,7 @@ func parseServerIdleTTL(raw any) (time.Duration, error) {
 	}
 	d, err := time.ParseDuration(text)
 	if err != nil || d <= 0 {
-		return 0, fmt.Errorf("opencode: invalid opencode_server_idle_ttl (length %d, use a duration such as \"10m\", or \"off\")", utf8.RuneCountInString(text))
+		return 0, fmt.Errorf("opencode: invalid opencode_server_idle_ttl (length %d; use a duration such as \"10m\", or \"off\")", utf8.RuneCountInString(text))
 	}
 	return d, nil
 }
