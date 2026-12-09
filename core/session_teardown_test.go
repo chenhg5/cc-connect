@@ -157,18 +157,46 @@ func TestUnsafeResumeIsConsumedExactlyOnce(t *testing.T) {
 	defer e.cancel()
 
 	const key = "test:chat-4:user-4"
-	if e.consumeUnsafeResume(key) {
+	if e.consumeUnsafeResume(key, "conv-a") {
 		t.Fatal("a session key with no failed teardown must not be flagged unsafe to resume")
 	}
 
-	e.markUnsafeResume(key)
-	if !e.consumeUnsafeResume(key) {
+	e.markUnsafeResume(key, newControllableSession("conv-a"))
+	if e.consumeUnsafeResume(key, "conv-b") {
+		t.Fatal("the mark belongs to the agent session whose teardown failed; " +
+			"another conversation of the same key must still resume")
+	}
+	if !e.consumeUnsafeResume(key, "conv-a") {
 		t.Fatal("after an unconfirmed teardown the next spawn must start a fresh agent " +
 			"session instead of resuming the one that may still be live")
 	}
-	if e.consumeUnsafeResume(key) {
+	if e.consumeUnsafeResume(key, "conv-a") {
 		t.Fatal("the unsafe-resume flag must be cleared once consumed; " +
 			"leaving it set would discard conversation history on every later spawn")
+	}
+}
+
+// A session that never reported an ID has nothing to resume: its mark never
+// matches a spawn, and /new takes it once to report the unconfirmed close.
+func TestUnsafeResumeWithoutAgentSessionID(t *testing.T) {
+	e := newTestEngine()
+	defer e.cancel()
+
+	const key = "test:chat-6:user-6"
+	e.markUnsafeResume(key, newControllableSession(""))
+	if e.consumeUnsafeResume(key, "") || e.consumeUnsafeResume(key, "conv-a") {
+		t.Fatal("a mark without an agent session ID must not refuse any resume")
+	}
+	if !e.takeUnsafeClose(key, "") {
+		t.Fatal("/new must still see the unconfirmed close of a session without an ID")
+	}
+	if e.takeUnsafeClose(key, "") {
+		t.Fatal("a mark without an ID must be cleared once /new has reported it")
+	}
+
+	e.markUnsafeResume(key, newControllableSession("conv-a"))
+	if !e.takeUnsafeClose(key, "conv-a") || !e.consumeUnsafeResume(key, "conv-a") {
+		t.Fatal("/new must report a mark with an ID without clearing it for a later resume")
 	}
 }
 
@@ -206,8 +234,8 @@ func TestSessionCloseGuardIgnoresEmptyKey(t *testing.T) {
 	if !e.awaitSessionClose("") {
 		t.Fatal("awaitSessionClose must not block on an empty session key")
 	}
-	e.markUnsafeResume("")
-	if e.consumeUnsafeResume("") {
+	e.markUnsafeResume("", newControllableSession("conv-a"))
+	if e.consumeUnsafeResume("", "conv-a") {
 		t.Fatal("an empty session key must never be flagged unsafe to resume")
 	}
 }

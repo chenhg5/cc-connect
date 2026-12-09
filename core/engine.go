@@ -505,9 +505,9 @@ type Engine struct {
 	// that resumes the *same* agent session ID — two live agents then share
 	// one conversation lineage, each acting on it independently.
 	closingMu          sync.Mutex
-	closingSessions    map[string]chan struct{} // sessionKey → closed when teardown finishes
-	closingSessionRefs map[string]int           // overlapping and nested teardowns for each key
-	unsafeResume       map[string]bool          // sessionKey → next spawn must start fresh, not resume
+	closingSessions    map[string]chan struct{}       // sessionKey → closed when teardown finishes
+	closingSessionRefs map[string]int                 // overlapping and nested teardowns for each key
+	unsafeResume       map[string]map[string]struct{} // sessionKey → agent session IDs that must start fresh, not resume
 
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
@@ -822,7 +822,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		interactiveStates:          make(map[string]*interactiveState),
 		closingSessions:            make(map[string]chan struct{}),
 		closingSessionRefs:         make(map[string]int),
-		unsafeResume:               make(map[string]bool),
+		unsafeResume:               make(map[string]map[string]struct{}),
 		sendWorkDirs:               make(map[string]string),
 		platformReady:              make(map[Platform]bool),
 		startedAt:                  time.Now(),
@@ -4815,7 +4815,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// (close reported a kill failure, timed out, or we gave up waiting for it).
 	// Starting fresh loses this conversation's history, but resuming would put
 	// two live agents on one transcript — both replying, both calling tools.
-	if startSessionID != "" && (!closeSettled || e.consumeUnsafeResume(sessionKey)) {
+	if startSessionID != "" && (!closeSettled || e.consumeUnsafeResume(sessionKey, startSessionID)) {
 		slog.Warn("previous agent process not confirmed dead, starting a fresh session instead of resuming",
 			"session_key", sessionKey, "abandoned_session_id", startSessionID)
 		session.SetAgentSessionID("", agent.Name())
@@ -5228,35 +5228,71 @@ func (e *Engine) awaitSessionClose(sessionKey string) bool {
 	}
 }
 
-// markUnsafeResume records that sessionKey's previous agent process could not
-// be confirmed dead, so its agent session ID must not be resumed. Resuming it
-// would attach a second live process to the same conversation — both would
-// read and write the same transcript and act on it independently.
-func (e *Engine) markUnsafeResume(sessionKey string) {
+// markUnsafeResume records that the agent session as, closed for sessionKey,
+// could not be confirmed dead, so its agent session ID must not be resumed.
+// Resuming it would attach a second live process to the same conversation —
+// both would read and write the same transcript and act on it independently.
+// The mark is bound to that agent session ID: another conversation the key
+// switches to (/new, /switch) keeps its own saved ID and resumes normally.
+// A session that never reported an ID has nothing to resume; it is recorded
+// under "" only so /new can still tell the user its close was unconfirmed.
+func (e *Engine) markUnsafeResume(sessionKey string, as AgentSession) {
 	if sessionKey == "" {
 		return
 	}
-	e.closingMu.Lock()
-	if e.unsafeResume == nil {
-		e.unsafeResume = make(map[string]bool)
+	agentSessionID := ""
+	if as != nil {
+		agentSessionID = as.CurrentSessionID()
 	}
-	e.unsafeResume[sessionKey] = true
-	e.closingMu.Unlock()
+	e.closingMu.Lock()
+	defer e.closingMu.Unlock()
+	if e.unsafeResume == nil {
+		e.unsafeResume = make(map[string]map[string]struct{})
+	}
+	ids := e.unsafeResume[sessionKey]
+	if ids == nil {
+		ids = make(map[string]struct{})
+		e.unsafeResume[sessionKey] = ids
+	}
+	ids[agentSessionID] = struct{}{}
 }
 
-// consumeUnsafeResume reports (and clears) whether the next spawn for
-// sessionKey must start a fresh agent session instead of resuming.
-func (e *Engine) consumeUnsafeResume(sessionKey string) bool {
-	if sessionKey == "" {
+// consumeUnsafeResume reports (and clears) whether a spawn for sessionKey
+// that would resume agentSessionID must start a fresh agent session instead.
+// Only the agent session whose close was unconfirmed is concerned.
+func (e *Engine) consumeUnsafeResume(sessionKey, agentSessionID string) bool {
+	if sessionKey == "" || agentSessionID == "" {
 		return false
 	}
 	e.closingMu.Lock()
 	defer e.closingMu.Unlock()
-	if !e.unsafeResume[sessionKey] {
+	ids := e.unsafeResume[sessionKey]
+	if _, ok := ids[agentSessionID]; !ok {
 		return false
 	}
-	delete(e.unsafeResume, sessionKey)
+	delete(ids, agentSessionID)
+	if len(ids) == 0 {
+		delete(e.unsafeResume, sessionKey)
+	}
 	return true
+}
+
+// takeUnsafeClose reports whether the close of agent session agentSessionID
+// for sessionKey was marked unconfirmed. A mark without an ID (nothing to
+// resume) is cleared here; a mark with an ID stays until a spawn would
+// resume that ID.
+func (e *Engine) takeUnsafeClose(sessionKey, agentSessionID string) bool {
+	e.closingMu.Lock()
+	defer e.closingMu.Unlock()
+	ids := e.unsafeResume[sessionKey]
+	_, ok := ids[agentSessionID]
+	if ok && agentSessionID == "" {
+		delete(ids, "")
+		if len(ids) == 0 {
+			delete(e.unsafeResume, sessionKey)
+		}
+	}
+	return ok
 }
 
 func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSession, platform Platform, replyCtx any) {
@@ -5312,7 +5348,7 @@ func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession,
 				"session", sessionKey, "error", closeErr)
 			// The old process may still hold this conversation open — the
 			// next turn must not resume into it.
-			e.markUnsafeResume(sessionKey)
+			e.markUnsafeResume(sessionKey, agentSession)
 			e.notifySessionCloseFailure(sessionKey, platform, replyCtx, closeErr)
 			return
 		}
@@ -5322,7 +5358,7 @@ func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession,
 	case <-time.After(closeTimeout):
 		slog.Error("agent session close timed out, abandoning",
 			"timeout", closeTimeout, "session", sessionKey)
-		e.markUnsafeResume(sessionKey)
+		e.markUnsafeResume(sessionKey, agentSession)
 		e.notifySessionCloseFailure(sessionKey, platform, replyCtx,
 			fmt.Errorf("did not respond within %s", closeTimeout))
 	}
@@ -8371,10 +8407,12 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	expected := e.interactiveStates[interactiveKey]
 	var previousBusy bool
 	var queuedDropped int
+	var oldAgentSession AgentSession
 	if expected != nil {
 		expected.mu.Lock()
 		busySession := expected.busySession
 		queuedDropped = len(expected.pendingMessages)
+		oldAgentSession = expected.agentSession
 		expected.mu.Unlock()
 		previousBusy = busySession != nil && busySession.Busy()
 	}
@@ -8392,9 +8430,12 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	slog.Info("cmdNew: cleaning up old session", "session_key", msg.SessionKey)
 	e.cleanupInteractiveStateForNew(interactiveKey, expected)
 	finishReset()
-	e.closingMu.Lock()
-	closeUnconfirmed := e.unsafeResume[interactiveKey]
-	e.closingMu.Unlock()
+	// Only the close of the process this /new just cleaned up counts; a mark
+	// left by an earlier conversation of the key does not.
+	closeUnconfirmed := false
+	if oldAgentSession != nil {
+		closeUnconfirmed = e.takeUnsafeClose(interactiveKey, oldAgentSession.CurrentSessionID())
+	}
 	slog.Info("cmdNew: cleanup done", "session_key", msg.SessionKey)
 	reply := e.i18n.T(MsgNewSessionCreated)
 	if name != "" {
