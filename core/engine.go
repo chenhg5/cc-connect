@@ -81,7 +81,7 @@ const (
 // 150s budget covers the 120s graceful phase + 5s SIGTERM + ~16s of bounded
 // SIGKILL retries/confirmation + buffer. The wait ends early if the process
 // exits sooner — this is the ceiling, not the typical duration.
-const closeTimeout = 150 * time.Second
+var closeTimeout = 150 * time.Second
 
 const (
 	replyFooterUsageTimeout  = 1500 * time.Millisecond
@@ -572,6 +572,9 @@ type queuedMessage struct {
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
 	agentSession AgentSession
+	// knownAgentSessionID is the agent session ID the engine last saved for
+	// this state's harness (see noteAgentSessionID).
+	knownAgentSessionID atomic.Value // string
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -4728,7 +4731,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		state.markStopped()
 		// Close synchronously to prevent race condition where old agent
 		// continues outputting while new agent starts (issue #327).
-		e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, state.platform, state.replyCtx)
+		_ = e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, state.knownSessionID(), state.platform, state.replyCtx)
 		delete(e.interactiveStates, sessionKey)
 		ok = false // prevent reading stale settings below
 	}
@@ -4872,7 +4875,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		}
 	}
 
+	knownID := startSessionID
 	if newID := agentSession.CurrentSessionID(); newID != "" {
+		knownID = newID
 		// Track the latest session ID Claude reports. Each --resume forks a new
 		// session_id, so the stored ID must follow the live process or a later
 		// resume (after /stop or /model) would target a stale node and lose
@@ -4899,6 +4904,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		agent:            agent,
 		eventsNeedResync: true,
 	}
+	newState.noteAgentSessionID(knownID)
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
 	e.interactiveStates[sessionKey] = state
@@ -4933,8 +4939,9 @@ func (e *Engine) cleanupInteractiveState(sessionKey string, expected ...*interac
 
 // A nil observed state is an explicit absent-state snapshot. A replacement
 // installed after that snapshot belongs to a newer turn and must survive.
-func (e *Engine) cleanupInteractiveStateForNew(sessionKey string, observed *interactiveState) {
-	e.cleanupInteractiveState(sessionKey, observed)
+// It returns the error of the close it did (nil when there was none).
+func (e *Engine) cleanupInteractiveStateForNew(sessionKey string, observed *interactiveState) error {
+	return e.cleanupInteractiveStateWithPolicy(sessionKey, false, observed)
 }
 
 // cleanupInteractiveStateForRestart preserves queued turns when a dead agent
@@ -4946,7 +4953,7 @@ func (e *Engine) cleanupInteractiveStateForRestart(sessionKey string, expected *
 	e.cleanupInteractiveStateWithPolicy(sessionKey, true, expected)
 }
 
-func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQueued bool, expected ...*interactiveState) {
+func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQueued bool, expected ...*interactiveState) (closeErr error) {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if len(expected) > 0 && state != expected[0] {
@@ -5000,7 +5007,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	// an empty map and reports "No execution in progress" while
 	// the agent session Close() is still blocking (up to 130s).
 	if agentSession != nil {
-		e.closeAgentSessionWithTimeout(sessionKey, agentSession, closePlatform, closeReplyCtx)
+		closeErr = e.closeAgentSessionWithTimeout(sessionKey, agentSession, state.knownSessionID(), closePlatform, closeReplyCtx)
 	}
 
 	// Now delete the state from the map after the session is closed.
@@ -5030,6 +5037,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	}
 	delete(e.interactiveStates, sessionKey)
 	e.interactiveMu.Unlock()
+	return closeErr
 }
 
 func (e *Engine) cancelAgentSessionIdleClose(state *interactiveState) {
@@ -5132,7 +5140,7 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 	}
 	e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 
-	e.closeAgentSessionWithTimeout(sessionKey, agentSession, closePlatform, closeReplyCtx)
+	_ = e.closeAgentSessionWithTimeout(sessionKey, agentSession, expected.knownSessionID(), closePlatform, closeReplyCtx)
 
 	e.interactiveMu.Lock()
 	if currentState, currentOk := e.interactiveStates[sessionKey]; currentOk && currentState == expected {
@@ -5228,21 +5236,19 @@ func (e *Engine) awaitSessionClose(sessionKey string) bool {
 	}
 }
 
-// markUnsafeResume records that the agent session as, closed for sessionKey,
-// could not be confirmed dead, so its agent session ID must not be resumed.
+// markUnsafeResume records that the agent session agentSessionID, closed for
+// sessionKey, could not be confirmed dead, so it must not be resumed.
 // Resuming it would attach a second live process to the same conversation —
 // both would read and write the same transcript and act on it independently.
 // The mark is bound to that agent session ID: another conversation the key
 // switches to (/new, /switch) keeps its own saved ID and resumes normally.
-// A session that never reported an ID has nothing to resume; it is recorded
-// under "" only so /new can still tell the user its close was unconfirmed.
-func (e *Engine) markUnsafeResume(sessionKey string, as AgentSession) {
-	if sessionKey == "" {
+// The ID is the one the engine saved for the harness (noteAgentSessionID),
+// not read from the session: a close that failed or timed out may be stuck
+// holding the lock CurrentSessionID needs. A harness the engine never learned
+// an ID for left nothing to resume.
+func (e *Engine) markUnsafeResume(sessionKey, agentSessionID string) {
+	if sessionKey == "" || agentSessionID == "" {
 		return
-	}
-	agentSessionID := ""
-	if as != nil {
-		agentSessionID = as.CurrentSessionID()
 	}
 	e.closingMu.Lock()
 	defer e.closingMu.Unlock()
@@ -5277,25 +5283,26 @@ func (e *Engine) consumeUnsafeResume(sessionKey, agentSessionID string) bool {
 	return true
 }
 
-// takeUnsafeClose reports whether the close of agent session agentSessionID
-// for sessionKey was marked unconfirmed. A mark without an ID (nothing to
-// resume) is cleared here; a mark with an ID stays until a spawn would
-// resume that ID.
-func (e *Engine) takeUnsafeClose(sessionKey, agentSessionID string) bool {
-	e.closingMu.Lock()
-	defer e.closingMu.Unlock()
-	ids := e.unsafeResume[sessionKey]
-	_, ok := ids[agentSessionID]
-	if ok && agentSessionID == "" {
-		delete(ids, "")
-		if len(ids) == 0 {
-			delete(e.unsafeResume, sessionKey)
-		}
+// noteAgentSessionID records id as the agent session ID the engine knows
+// this state's harness by; it is called wherever the engine saves the ID to
+// the Session. Close paths use knownSessionID instead of calling
+// CurrentSessionID, which a wedged backend may block.
+func (s *interactiveState) noteAgentSessionID(id string) {
+	if s != nil && id != "" {
+		s.knownAgentSessionID.Store(id)
 	}
-	return ok
 }
 
-func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSession, platform Platform, replyCtx any) {
+// knownSessionID returns the ID recorded by noteAgentSessionID, or "".
+func (s *interactiveState) knownSessionID() string {
+	if s == nil {
+		return ""
+	}
+	id, _ := s.knownAgentSessionID.Load().(string)
+	return id
+}
+
+func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSession, agentSessionID string, platform Platform, replyCtx any) {
 	if agentSession == nil {
 		return
 	}
@@ -5304,7 +5311,7 @@ func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSes
 	finish := e.beginSessionClose(sessionKey)
 	go func() {
 		defer finish()
-		e.closeAgentSession(sessionKey, agentSession, platform, replyCtx)
+		_ = e.closeAgentSession(sessionKey, agentSession, agentSessionID, platform, replyCtx)
 	}()
 }
 
@@ -5315,20 +5322,22 @@ func (e *Engine) closeAgentSessionAsync(sessionKey string, agentSession AgentSes
 // reports a kill failure, or because it does not return within the budget
 // at all. In both cases the process may still be running with the session's
 // original credentials, so silence here is worse than a noisy warning.
-func (e *Engine) closeAgentSessionWithTimeout(sessionKey string, agentSession AgentSession, platform Platform, replyCtx any) {
+// agentSessionID is the ID the engine saved for the session (see
+// markUnsafeResume); the error says why its exit was not confirmed.
+func (e *Engine) closeAgentSessionWithTimeout(sessionKey string, agentSession AgentSession, agentSessionID string, platform Platform, replyCtx any) error {
 	if agentSession == nil {
-		return
+		return nil
 	}
 	finish := e.beginSessionClose(sessionKey)
 	defer finish()
-	e.closeAgentSession(sessionKey, agentSession, platform, replyCtx)
+	return e.closeAgentSession(sessionKey, agentSession, agentSessionID, platform, replyCtx)
 }
 
 // closeAgentSession performs the teardown itself. Callers must have registered
 // the in-flight close (beginSessionClose) first.
-func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession, platform Platform, replyCtx any) {
+func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession, agentSessionID string, platform Platform, replyCtx any) error {
 	if agentSession == nil {
-		return
+		return nil
 	}
 
 	slog.Debug("cleanupInteractiveState: closing agent session", "session", sessionKey)
@@ -5348,9 +5357,9 @@ func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession,
 				"session", sessionKey, "error", closeErr)
 			// The old process may still hold this conversation open — the
 			// next turn must not resume into it.
-			e.markUnsafeResume(sessionKey, agentSession)
+			e.markUnsafeResume(sessionKey, agentSessionID)
 			e.notifySessionCloseFailure(sessionKey, platform, replyCtx, closeErr)
-			return
+			return closeErr
 		}
 		if elapsed := time.Since(closeStart); elapsed >= slowAgentClose {
 			slog.Warn("slow agent session close", "elapsed", elapsed, "session", sessionKey)
@@ -5358,10 +5367,12 @@ func (e *Engine) closeAgentSession(sessionKey string, agentSession AgentSession,
 	case <-time.After(closeTimeout):
 		slog.Error("agent session close timed out, abandoning",
 			"timeout", closeTimeout, "session", sessionKey)
-		e.markUnsafeResume(sessionKey, agentSession)
-		e.notifySessionCloseFailure(sessionKey, platform, replyCtx,
-			fmt.Errorf("did not respond within %s", closeTimeout))
+		e.markUnsafeResume(sessionKey, agentSessionID)
+		timeoutErr := fmt.Errorf("did not respond within %s", closeTimeout)
+		e.notifySessionCloseFailure(sessionKey, platform, replyCtx, timeoutErr)
+		return timeoutErr
 	}
+	return nil
 }
 
 // notifySessionCloseFailure alerts the chat that owned a session when its
@@ -6674,6 +6685,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 			}
 			if event.SessionID != "" {
+				state.noteAgentSessionID(event.SessionID)
 				wasEmpty := session.GetAgentSessionID() == ""
 				if session.GetAgentSessionID() != event.SessionID {
 					session.SetAgentSessionID(event.SessionID, e.agent.Name())
@@ -6835,6 +6847,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// to not be persisted to disk, breaking session resume on next startup.
 			if state != nil && state.agentSession != nil {
 				if currentID := state.agentSession.CurrentSessionID(); currentID != "" {
+					state.noteAgentSessionID(currentID)
 					wasEmpty := session.GetAgentSessionID() == ""
 					if session.GetAgentSessionID() != currentID {
 						session.SetAgentSessionID(currentID, e.agent.Name())
@@ -7492,6 +7505,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// conversation that already contains the user's original prompt.
 			if state.agentSession != nil {
 				if currentID := state.agentSession.CurrentSessionID(); currentID != "" && session.GetAgentSessionID() != currentID {
+					state.noteAgentSessionID(currentID)
 					session.SetAgentSessionID(currentID, e.agent.Name())
 					sessions.Save()
 				}
@@ -8407,12 +8421,10 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	expected := e.interactiveStates[interactiveKey]
 	var previousBusy bool
 	var queuedDropped int
-	var oldAgentSession AgentSession
 	if expected != nil {
 		expected.mu.Lock()
 		busySession := expected.busySession
 		queuedDropped = len(expected.pendingMessages)
-		oldAgentSession = expected.agentSession
 		expected.mu.Unlock()
 		previousBusy = busySession != nil && busySession.Busy()
 	}
@@ -8428,14 +8440,10 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	e.interactiveMu.Unlock()
 
 	slog.Info("cmdNew: cleaning up old session", "session_key", msg.SessionKey)
-	e.cleanupInteractiveStateForNew(interactiveKey, expected)
+	// Only the close this /new just did counts, not a mark left earlier by
+	// another conversation of the key.
+	closeUnconfirmed := e.cleanupInteractiveStateForNew(interactiveKey, expected) != nil
 	finishReset()
-	// Only the close of the process this /new just cleaned up counts; a mark
-	// left by an earlier conversation of the key does not.
-	closeUnconfirmed := false
-	if oldAgentSession != nil {
-		closeUnconfirmed = e.takeUnsafeClose(interactiveKey, oldAgentSession.CurrentSessionID())
-	}
 	slog.Info("cmdNew: cleanup done", "session_key", msg.SessionKey)
 	reply := e.i18n.T(MsgNewSessionCreated)
 	if name != "" {
@@ -11999,7 +12007,7 @@ normalCleanup:
 		state.pendingMessages = nil
 		state.mu.Unlock()
 	}
-	e.closeAgentSessionAsync(sessionKey, agentSession, closePlatform, closeReplyCtx)
+	e.closeAgentSessionAsync(sessionKey, agentSession, state.knownSessionID(), closePlatform, closeReplyCtx)
 
 	// The stopped turn can never run its own Unlock — release its busy lock
 	// so the next message starts a fresh turn instead of queueing behind a

@@ -161,7 +161,7 @@ func TestUnsafeResumeIsConsumedExactlyOnce(t *testing.T) {
 		t.Fatal("a session key with no failed teardown must not be flagged unsafe to resume")
 	}
 
-	e.markUnsafeResume(key, newControllableSession("conv-a"))
+	e.markUnsafeResume(key, "conv-a")
 	if e.consumeUnsafeResume(key, "conv-b") {
 		t.Fatal("the mark belongs to the agent session whose teardown failed; " +
 			"another conversation of the same key must still resume")
@@ -176,27 +176,15 @@ func TestUnsafeResumeIsConsumedExactlyOnce(t *testing.T) {
 	}
 }
 
-// A session that never reported an ID has nothing to resume: its mark never
-// matches a spawn, and /new takes it once to report the unconfirmed close.
+// A harness the engine never learned an ID for left nothing to resume.
 func TestUnsafeResumeWithoutAgentSessionID(t *testing.T) {
 	e := newTestEngine()
 	defer e.cancel()
 
 	const key = "test:chat-6:user-6"
-	e.markUnsafeResume(key, newControllableSession(""))
+	e.markUnsafeResume(key, "")
 	if e.consumeUnsafeResume(key, "") || e.consumeUnsafeResume(key, "conv-a") {
 		t.Fatal("a mark without an agent session ID must not refuse any resume")
-	}
-	if !e.takeUnsafeClose(key, "") {
-		t.Fatal("/new must still see the unconfirmed close of a session without an ID")
-	}
-	if e.takeUnsafeClose(key, "") {
-		t.Fatal("a mark without an ID must be cleared once /new has reported it")
-	}
-
-	e.markUnsafeResume(key, newControllableSession("conv-a"))
-	if !e.takeUnsafeClose(key, "conv-a") || !e.consumeUnsafeResume(key, "conv-a") {
-		t.Fatal("/new must report a mark with an ID without clearing it for a later resume")
 	}
 }
 
@@ -234,7 +222,7 @@ func TestSessionCloseGuardIgnoresEmptyKey(t *testing.T) {
 	if !e.awaitSessionClose("") {
 		t.Fatal("awaitSessionClose must not block on an empty session key")
 	}
-	e.markUnsafeResume("", newControllableSession("conv-a"))
+	e.markUnsafeResume("", "conv-a")
 	if e.consumeUnsafeResume("", "conv-a") {
 		t.Fatal("an empty session key must never be flagged unsafe to resume")
 	}
