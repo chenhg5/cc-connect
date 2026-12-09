@@ -1,9 +1,11 @@
 package qqbot
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,10 +15,55 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+func TestAttachmentDownloadLogsDoNotExposeSignedURL(t *testing.T) {
+	const secret = "SIGNED-URL-SENTINEL"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer server.Close()
+
+	var logs bytes.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	signedURL := server.URL + "/private-" + secret + "?sig=" + secret
+	downloadAttachmentImages([]attachment{{ContentType: "image/png", URL: signedURL}})
+	downloadAttachmentFiles([]attachment{{ContentType: "application/pdf", URL: signedURL}})
+	server.Close()
+	downloadAttachmentImages([]attachment{{ContentType: "image/png", URL: signedURL}})
+	downloadAttachmentFiles([]attachment{{ContentType: "application/pdf", URL: signedURL}})
+	if strings.Contains(logs.String(), secret) {
+		t.Fatal("attachment download log exposed signed URL")
+	}
+	if !strings.Contains(logs.String(), "status=403") {
+		t.Fatal("attachment download log lost HTTP status")
+	}
+}
+
 func TestPlatform_Name(t *testing.T) {
 	p := &Platform{}
 	if got := p.Name(); got != "qqbot" {
 		t.Errorf("Name() = %q, want %q", got, "qqbot")
+	}
+}
+
+func TestAPIRequestErrorRedactsResponse(t *testing.T) {
+	const sentinel = "SENTINEL_QQBOT_CREDENTIAL"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"message":"` + sentinel + `"}`))
+	}))
+	defer server.Close()
+	p := &Platform{token: sentinel, tokenExpiry: time.Now().Add(time.Hour)}
+	for _, request := range []func() error{
+		func() error { return p.apiRequest(http.MethodPost, server.URL+"/api?secret="+sentinel, nil) },
+		func() error { return p.apiRequestJSON(http.MethodPost, server.URL+"/api?secret="+sentinel, nil, nil) },
+	} {
+		err := request()
+		if err == nil || strings.Contains(err.Error(), sentinel) || !strings.Contains(err.Error(), "400") {
+			t.Fatalf("unsafe QQBot error: %v", err)
+		}
 	}
 }
 
@@ -1381,5 +1428,211 @@ func TestPlatformImplementsInlineButtonSender(t *testing.T) {
 	p := &Platform{}
 	if _, ok := any(p).(core.InlineButtonSender); !ok {
 		t.Error("Platform does not implement core.InlineButtonSender")
+	}
+}
+
+// A reply that takes longer than msgSeqTTL used to reset the per-event counter to
+// 1, and QQ rejected the duplicate number with 40054005 ("消息被去重") — the bot's
+// answer vanished. This is the regression test for that: it fails on the pre-fix
+// 5-minute window (the stale entry is evicted and the counter restarts at 1).
+func TestNextMsgSeqKeepsCountingPastOldTTL(t *testing.T) {
+	p := &Platform{}
+	used := &msgSeqEntry{createdAt: time.Now().Add(-10 * time.Minute)}
+	used.seq.Store(1) // the event already got one reply ten minutes ago
+	p.msgSeqMap = map[string]*msgSeqEntry{"event-msg-1": used}
+
+	if got := p.nextMsgSeq("event-msg-1"); got != 2 {
+		t.Fatalf("msg_seq after a 10-minute-old entry = %d, want 2; a reset to 1 makes QQ deduplicate the reply (40054005)", got)
+	}
+}
+
+// The 24h window must not turn into an unbounded map on a long-lived daemon.
+func TestNextMsgSeqMapStaysBounded(t *testing.T) {
+	p := &Platform{}
+	for i := 0; i < msgSeqMaxEntries+100; i++ {
+		p.nextMsgSeq(fmt.Sprintf("event-msg-%d", i))
+	}
+
+	if got := len(p.msgSeqMap); got > msgSeqMaxEntries {
+		t.Fatalf("msgSeqMap grew to %d entries, want at most %d", got, msgSeqMaxEntries)
+	}
+}
+
+func TestHandleDispatch_GroupMessageCreate(t *testing.T) {
+	now := time.Now().Format(time.RFC3339)
+
+	t.Run("mentioned via mentions.is_you delivers and strips bot tag", func(t *testing.T) {
+		p := &Platform{
+			appID:          "1020001",
+			allowFrom:      "*",
+			requireMention: true,
+			messageCache:   map[string]cachedMessage{},
+		}
+		var got *core.Message
+		p.handler = func(_ core.Platform, msg *core.Message) { got = msg }
+
+		payload, _ := json.Marshal(map[string]any{
+			"id":           "msg-gm-1",
+			"group_openid": "group-1",
+			"content":      "<@!bot-uid-9>  你好",
+			"timestamp":    now,
+			"mentions":     []map[string]any{{"id": "bot-uid-9", "is_you": true}},
+			"author":       map[string]any{"member_openid": "user-1"},
+		})
+
+		p.handleDispatch("GROUP_MESSAGE_CREATE", payload)
+
+		if got == nil {
+			t.Fatal("expected GROUP_MESSAGE_CREATE with mentions[].is_you=true to be delivered")
+		}
+		if got.Content != "你好" {
+			t.Fatalf("content = %q, want %q", got.Content, "你好")
+		}
+	})
+
+	t.Run("mentioned via app_id tag in content delivers for both <@!id> and <@id>", func(t *testing.T) {
+		for _, tc := range []struct {
+			id      string
+			content string
+			want    string
+		}{
+			{"msg-gm-2a", "<@!1020001> hello world", "hello world"},
+			{"msg-gm-2b", "<@1020001> hello world", "hello world"},
+			{"msg-gm-2c", "请看下 <@!1020001> 这个问题", "请看下 这个问题"},
+		} {
+			p := &Platform{
+				appID:          "1020001",
+				allowFrom:      "*",
+				requireMention: true,
+				messageCache:   map[string]cachedMessage{},
+			}
+			var got *core.Message
+			p.handler = func(_ core.Platform, msg *core.Message) { got = msg }
+
+			payload, _ := json.Marshal(map[string]any{
+				"id":           tc.id,
+				"group_openid": "group-1",
+				"content":      tc.content,
+				"timestamp":    now,
+				"author":       map[string]any{"member_openid": "user-1"},
+			})
+
+			p.handleDispatch("GROUP_MESSAGE_CREATE", payload)
+
+			if got == nil {
+				t.Fatalf("%s: expected message to be delivered", tc.id)
+			}
+			if got.Content != tc.want {
+				t.Fatalf("%s: content = %q, want %q", tc.id, got.Content, tc.want)
+			}
+		}
+	})
+
+	t.Run("unmentioned message ignored when require_mention is true", func(t *testing.T) {
+		p := &Platform{
+			appID:          "1020001",
+			allowFrom:      "*",
+			requireMention: true,
+			messageCache:   map[string]cachedMessage{},
+		}
+		var called bool
+		p.handler = func(_ core.Platform, _ *core.Message) { called = true }
+
+		payload, _ := json.Marshal(map[string]any{
+			"id":           "msg-gm-3",
+			"group_openid": "group-1",
+			"content":      "<@!9999999> 群里闲聊",
+			"timestamp":    now,
+			"mentions":     []map[string]any{{"id": "9999999", "is_you": false}},
+			"author":       map[string]any{"member_openid": "user-1"},
+		})
+
+		p.handleDispatch("GROUP_MESSAGE_CREATE", payload)
+
+		if called {
+			t.Fatal("expected unmentioned GROUP_MESSAGE_CREATE to be ignored when require_mention=true")
+		}
+	})
+
+	t.Run("unmentioned message delivered when require_mention is false and keeps other mentions", func(t *testing.T) {
+		p := &Platform{
+			appID:          "1020001",
+			allowFrom:      "*",
+			requireMention: false,
+			messageCache:   map[string]cachedMessage{},
+		}
+		var got *core.Message
+		p.handler = func(_ core.Platform, msg *core.Message) { got = msg }
+
+		payload, _ := json.Marshal(map[string]any{
+			"id":           "msg-gm-4",
+			"group_openid": "group-1",
+			"content":      "<@!9999999> 大家好",
+			"timestamp":    now,
+			"mentions":     []map[string]any{{"id": "9999999", "is_you": false}},
+			"author":       map[string]any{"member_openid": "user-1"},
+		})
+
+		p.handleDispatch("GROUP_MESSAGE_CREATE", payload)
+
+		if got == nil {
+			t.Fatal("expected GROUP_MESSAGE_CREATE to be delivered when require_mention=false")
+		}
+		if got.Content != "<@!9999999> 大家好" {
+			t.Fatalf("content = %q, want %q", got.Content, "<@!9999999> 大家好")
+		}
+	})
+
+	t.Run("GROUP_AT_MESSAGE_CREATE still delivers without explicit mentions or app_id tag", func(t *testing.T) {
+		p := &Platform{
+			appID:          "1020001",
+			allowFrom:      "*",
+			requireMention: true,
+			messageCache:   map[string]cachedMessage{},
+		}
+		var got *core.Message
+		p.handler = func(_ core.Platform, msg *core.Message) { got = msg }
+
+		payload, _ := json.Marshal(map[string]any{
+			"id":           "msg-at-1",
+			"group_openid": "group-1",
+			"content":      "<@!opaque-bot-id> 你好",
+			"timestamp":    now,
+			"author":       map[string]any{"member_openid": "user-1"},
+		})
+
+		p.handleDispatch("GROUP_AT_MESSAGE_CREATE", payload)
+
+		if got == nil {
+			t.Fatal("expected GROUP_AT_MESSAGE_CREATE to always be delivered")
+		}
+		if got.Content != "你好" {
+			t.Fatalf("content = %q, want %q", got.Content, "你好")
+		}
+	})
+}
+
+func TestNew_RequireMention(t *testing.T) {
+	pDefault, err := New(map[string]any{
+		"app_id":     "test-app-id",
+		"app_secret": "test-secret",
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !pDefault.(*Platform).requireMention {
+		t.Error("requireMention should default to true")
+	}
+
+	pFalse, err := New(map[string]any{
+		"app_id":          "test-app-id",
+		"app_secret":      "test-secret",
+		"require_mention": false,
+	})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if pFalse.(*Platform).requireMention {
+		t.Error("requireMention should be false when require_mention=false")
 	}
 }
