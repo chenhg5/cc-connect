@@ -906,7 +906,7 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 
 	err := executeCronRun(cs, engine, job, manual, quit, job.ExecutionTimeout())
 
-	cs.store.MarkRun(job.ID, err)
+	cs.finishRun(job.ID, err)
 
 	if err != nil {
 		slog.Error("cron: job failed", "id", job.ID, "manual", manual, "error", err)
