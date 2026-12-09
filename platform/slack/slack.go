@@ -846,7 +846,9 @@ func (p *Platform) FormattingInstructions() string {
 - Blockquote: > text
 - Lists: use bullet (•) or numbered lists normally
 - Links: <url|display text>
-- Do NOT use ## headings — Slack does not render them. Use *bold text* on its own line instead.`
+- Do NOT use ## headings — Slack does not render them. Use *bold text* on its own line instead.
+- Do NOT use Markdown tables (| col | col |) — Slack does not render them. Use bullet points (•) instead.
+- Do NOT use file:// links — Slack does not render them as clickable links. Format local file paths as inline code (` + "`path/to/file`" + `).`
 }
 
 // StartTyping adds emoji reactions to the user's message as a heartbeat
