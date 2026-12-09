@@ -469,6 +469,7 @@ cc-connect update --pre     # включая предварительные вы
 | Платформа | DingTalk | ✅ Stream — публичный IP-адрес не нужен |
 | Платформа | WPS Xiezuo | ✅ WebSocket — публичный IP-адрес не нужен |
 | Платформа | Telegram | ✅ Long Polling — публичный IP-адрес не нужен |
+| Платформа | MAX | ✅ Long Polling для тестов / HTTPS-вебхук для продакшена |
 | Платформа | Slack | ✅ Socket Mode — публичный IP-адрес не нужен |
 | Платформа | Discord | ✅ Gateway — публичный IP-адрес не нужен |
 | Платформа | Weibo | ✅ WebSocket — публичный IP-адрес не нужен |
@@ -488,6 +489,7 @@ cc-connect update --pre     # включая предварительные вы
 | DingTalk | [docs/dingtalk.md](docs/dingtalk.md) | Stream | Нет |
 | WPS Xiezuo | [docs/wps-xiezuo.md](docs/wps-xiezuo.md) | WebSocket | Нет |
 | Telegram | [docs/telegram.md](docs/telegram.md) | Long Polling | Нет |
+| MAX | [Быстрый старт](docs/max.md) · [Развёртывание](docs/max-webhook.md) | Long Polling / вебхук | Нет для опроса / публичный HTTPS-адрес для вебхука |
 | Slack | [docs/slack.md](docs/slack.md) | Socket Mode | Нет |
 | Google Chat | [docs/googlechat.md](docs/googlechat.md) | Cloud Pub/Sub | Нет |
 | Discord | [docs/discord.md](docs/discord.md) | Gateway | Нет |

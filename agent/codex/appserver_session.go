@@ -83,7 +83,8 @@ type turnNotification struct {
 		ID     string `json:"id"`
 		Status string `json:"status"`
 		Error  *struct {
-			Message string `json:"message"`
+			Message        string          `json:"message"`
+			CodexErrorInfo json.RawMessage `json:"codexErrorInfo"`
 		} `json:"error"`
 	} `json:"turn"`
 }
@@ -173,6 +174,9 @@ type appServerSession struct {
 	// <= 0 means defaultRequestUserInputTimeout.
 	requestUserInputTimeout time.Duration
 
+	workspaceDependencies workspaceDependenciesConfig
+	workspaceLookupBusy   atomic.Bool
+
 	events       chan core.Event
 	eventsMu     sync.RWMutex // publishers share the lock; Close owns channel closure
 	eventsClosed bool
@@ -231,7 +235,7 @@ func (s *appServerSession) userInputTimeout() time.Duration {
 }
 
 // newAppServerSession connects to Codex and verifies the requested permissions before returning a usable session.
-func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration) (*appServerSession, error) {
+func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration, workspaceDependencies workspaceDependenciesConfig) (*appServerSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
 		cliBin:                  cliBin,
@@ -248,6 +252,7 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		codexHome:               strings.TrimSpace(codexHome),
 		promptPreamble:          buildCodexPromptPreamble(systemPrompt, appendPrompt),
 		requestUserInputTimeout: requestUserInputTimeout,
+		workspaceDependencies:   workspaceDependencies,
 		events:                  make(chan core.Event, 128),
 		ctx:                     sessionCtx,
 		cancel:                  cancel,
@@ -322,6 +327,7 @@ func (s *appServerSession) connect() error {
 	}
 	args = append(append([]string(nil), s.cliExtraArgs...), args...)
 	cmd := exec.CommandContext(s.ctx, bin, args...)
+	prepareAppServerCmd(cmd)
 	cmd.Dir = s.workDir
 	env := append([]string(nil), s.extraEnv...)
 	if s.codexHome != "" {
@@ -419,7 +425,11 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	}
 
 	var resp threadStartResponse
-	if err := s.request("thread/start", s.threadRequestParams(), &resp); err != nil {
+	params := s.threadRequestParams()
+	if s.workspaceDependenciesEnabled() {
+		params["dynamicTools"] = workspaceDependenciesDynamicTools()
+	}
+	if err := s.request("thread/start", params, &resp); err != nil {
 		return err
 	}
 	if resp.Thread.ID == "" {
@@ -752,7 +762,7 @@ func (s *appServerSession) rejectForeignServerRequest(rawID json.RawMessage, met
 	case "item/tool/requestUserInput":
 		result = appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}}
 	case "item/tool/call":
-		s.handleDynamicToolCall(rawID, paramsRaw)
+		s.rejectDynamicToolCall(rawID)
 		return true
 	}
 	_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID, "result": result})
@@ -934,16 +944,6 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 			"result": response,
 		})
 	}()
-}
-
-func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRaw json.RawMessage) {
-	_ = s.writeJSON(map[string]any{
-		"jsonrpc": "2.0", "id": rawID,
-		"result": map[string]any{
-			"success":      false,
-			"contentItems": []map[string]any{{"type": "inputText", "text": "tool not available on this client"}},
-		},
-	})
 }
 
 func appServerRequestUserInputQuestions(input []appServerRequestUserInputQuestion) []core.UserQuestion {
@@ -1328,6 +1328,16 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 				}
 				if errMsg == "" {
 					errMsg = "turn failed (no details)"
+				}
+				// TurnError.codexErrorInfo is the app-server v2 typed error;
+				// usageLimitExceeded is a unit variant, so it decodes as a string.
+				if notif.Turn.Error != nil {
+					var code string
+					_ = json.Unmarshal(notif.Turn.Error.CodexErrorInfo, &code)
+					if code == "usageLimitExceeded" {
+						s.failTurn(quotaError{})
+						break
+					}
 				}
 				s.failTurn(fmt.Errorf("%s", errMsg))
 			} else {
@@ -1825,11 +1835,21 @@ func (s *appServerSession) emit(event core.Event) {
 	slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
 }
 
+// A structured, terminal quota refusal; raw provider messages are not retained.
+type quotaError struct{}
+
+func (quotaError) Error() string { return "quota exhausted" }
+
 func (s *appServerSession) emitError(err error) {
 	if err == nil {
 		return
 	}
-	s.emit(core.Event{Type: core.EventError, Error: err})
+	event := core.Event{Type: core.EventError, Error: err}
+	var quota quotaError
+	if errors.As(err, &quota) {
+		event.Metadata = map[string]any{"quota_exhausted": true}
+	}
+	s.emit(event)
 }
 
 func (s *appServerSession) rejectPending(err error) {
