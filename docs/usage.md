@@ -1,0 +1,1401 @@
+# Usage Guide
+
+[English](usage.md) | [中文](usage.zh-CN.md) | [Русский](usage.ru.md)
+
+Complete guide to using cc-connect features.
+
+## Table of Contents
+
+- [Session Management](#session-management)
+- [Permission Modes](#permission-modes)
+- [API Provider Management](#api-provider-management)
+- [Model Selection](#model-selection)
+- [Work Directory Switching (`/dir`, `/cd`)](#work-directory-switching-dir-cd)
+- [Feishu Setup CLI](#feishu-setup-cli)
+- [Weixin (personal) Setup CLI](#weixin-personal-setup-cli)
+- [Claude Code Router Integration](#claude-code-router-integration)
+- [Claude Code PermissionRequest Hooks](#claude-code-permissionrequest-hooks)
+- [Voice Messages (STT)](#voice-messages-speech-to-text)
+- [Voice Reply (TTS)](#voice-reply-text-to-speech)
+- [Image and File Send-Back](#image-and-file-send-back)
+- [Lifecycle Hooks](#lifecycle-hooks)
+- [Scheduled Tasks (Cron)](#scheduled-tasks-cron)
+- [Shell Configuration](#shell-configuration)
+- [Multi-Bot Relay](#multi-bot-relay)
+- [Daemon Mode](#daemon-mode)
+- [Multi-Workspace Mode](#multi-workspace-mode)
+- [Web Admin Dashboard (Beta)](#web-admin-dashboard-beta)
+- [Bridge — External Adapter Access (Beta)](#bridge--external-adapter-access-beta)
+- [Configuration Reference](#configuration-reference)
+
+---
+
+## Session Management
+
+Each user gets an independent session with full conversation context. Manage sessions via slash commands:
+
+| Command | Description |
+|---------|-------------|
+| `/new [name]` | Start a new session |
+| `/list` | List all agent sessions for this project |
+| `/switch <id>` | Switch to a different session |
+| `/current` | Show current session info |
+| `/history [n]` | Show last n messages (default 10; each entry follows `[display].history_max_len`, default 1000) |
+| `/usage` | Show account/model quota usage (if supported) |
+| `/provider [...]` | Manage API providers |
+| `/model [switch <alias>]` | List available models or switch by alias |
+| `/dir [path]` | Show or switch the agent work directory |
+| `/allow <tool>` | Pre-allow a tool (next session) |
+| `/reasoning [level]` | View or switch reasoning effort (Codex) |
+| `/mode [name]` | View or switch permission mode |
+| `/stop` | Stop current execution |
+| `/ps <message>` / `/btw <message>` | Send a supplement to the running task |
+| `/help` | Show available commands |
+
+During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
+
+Use `/ps` (or `/btw`) to add instructions while a task is running. An idle session rejects the command. The delivery confirmation means the bridge sent the request, not that the agent has finished processing it.
+
+With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement starts a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
+
+Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
+
+cc-connect rotates to a fresh session automatically after long inactivity:
+
+```toml
+[[projects]]
+name = "demo"
+reset_on_idle_mins = 30   # default when unset; set to 0 to disable
+```
+
+The next normal message after a long idle period starts in a fresh session automatically, without deleting the old session from `/list`.
+
+**Why this is on by default:** without idle rotation, every workspace-pool eviction (~15 min) caused the next message to resume the previous transcript via `--continue`. Over many cycles this re-ingests stale chat history (failed commands, debugging noise, abandoned tangents) and the model's attention drifts away from the original intent. Rotating after 30 minutes of user inactivity gives a clean slate when you come back to a task, while preserving the old session for `/list` and `/switch`.
+
+To restore the previous behavior of always continuing, set `reset_on_idle_mins = 0`.
+
+### Model switch preserves history
+
+`/model` preserves the current session — the agent resumes the conversation with the new model (no extra token cost). Model switching affects the shared agent instance — if multiple platforms use the same project, the model change applies to all of them.
+
+---
+
+## Permission Modes
+
+All agents support permission modes switchable at runtime via `/mode`.
+
+### Claude Code Modes
+
+| Mode | Config Value | Behavior |
+|------|-------------|----------|
+| Default | `default` | Every tool call requires approval |
+| Accept Edits | `acceptEdits` / `edit` | File edits auto-approved |
+| Auto | `auto` | Claude decides when to ask for permission |
+| Plan Mode | `plan` | Claude only plans, no execution |
+| YOLO | `bypassPermissions` / `yolo` | All tools auto-approved |
+
+### Codex Modes
+
+| Mode | Config value | `exec` (default backend) | `app_server` |
+|------|-------------|--------------------------|--------------|
+| Suggest | `suggest` | Read-only; no interactive approvals | Read-only; approval on request |
+| Auto Edit | `auto-edit` | Workspace-write; no approvals | Workspace-write; no approvals |
+| Full Auto | `full-auto` | Workspace-write; no approvals | Workspace-write; no approvals |
+| YOLO | `yolo` | Bypass approvals and sandbox | Bypass approvals and sandbox |
+
+These sandbox selections apply when `permission_profile` is unset. With a named profile, its filesystem and network rules take precedence in every mode.
+
+### Codex permission profiles
+
+With `backend = "app_server"`, set `permission_profile` to select a named profile from the Codex configuration used by that process:
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+mode = "suggest"
+permission_profile = "chat-workspace"
+```
+
+Define the profile in the relevant Codex config (for example, `config.toml` under `codex_home`):
+
+```toml
+default_permissions = "chat-workspace"
+
+[permissions.chat-workspace.filesystem]
+":minimal" = "read"
+":workspace_roots" = "read"
+
+[permissions.chat-workspace.network]
+enabled = false
+```
+
+The profile replaces the mode's legacy sandbox selection for both new and resumed sessions; the mode still determines the approval policy. Without this option, existing behavior is unchanged. The adapter rejects the option on the `exec` backend and refuses to use a session unless Codex confirms the requested profile. This requires a Codex version supporting named profiles and `activePermissionProfile` (verified with 0.164.0).
+
+`work_dir` and a read-only sandbox alone do not restrict reads to the project. Selective read access requires a compatible Codex sandbox; on Windows, use the [MXC sandbox configuration](https://learn.chatgpt.com/docs/windows/windows-sandbox). Permission profiles govern local sandboxed tools, not independent MCP/connectors, and approved escalations may grant additional access. See the [official permissions documentation](https://learn.chatgpt.com/docs/permissions).
+
+### Codex CLI discovery on macOS
+
+The Codex adapter resolves its executable in this order:
+
+1. The project `cmd` option (including the deprecated `cli_path` / `command` aliases).
+2. `CODEX_CLI_PATH` from the environment that starts cc-connect, when no command is configured.
+3. An executable `codex` on that process's `PATH`.
+4. On macOS, `/Applications/ChatGPT.app`, then `/Applications/Codex.app`. Within each app, the current `Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex` layout is checked before the legacy `Contents/Resources/codex` layout.
+
+Desktop discovery handles a missing PATH command or a broken PATH symlink. An explicit command or `CODEX_CLI_PATH` must be executable; an invalid override reports an error. Discovery is repeated before each CLI process starts so an app update can change the bundled layout. Linux and Windows continue to use the configured command or PATH.
+
+Both `exec` and `app_server`, runtime configuration reads, skill queries, and `/doctor` use this selection. Use the array form for paths containing spaces or additional CLI arguments:
+
+```toml
+[projects.agent.options]
+cmd = ["/path with spaces/codex", "--profile", "work"]
+```
+
+This runs the bundled CLI using the existing Codex adapter. Desktop-only tools and shared-thread locking have separate requirements; see [Desktop backend discussion #651](https://github.com/chenhg5/cc-connect/issues/651) and [thread writer conflict #1909](https://github.com/chenhg5/cc-connect/issues/1909).
+
+### Codex home directory (`codex_home`)
+
+By default the Codex adapter uses the same Codex home as your terminal and the Codex desktop app. The adapter resolves the home in this order: the project `codex_home` option, then `CODEX_HOME` from the environment that starts cc-connect, then `~/.codex`. A configured `codex_home` is exported as `CODEX_HOME` to the Codex CLI for both the `exec` and `app_server` backends, and `/list` reads sessions from the same resolved home.
+
+Sharing one home has a cost. When the Codex desktop app holds the thread writer lock for a conversation, a later `codex exec resume` fails with `thread-store conflict: ... already has an active writer (code -32600)`. Give a project its own home when it must not share threads:
+
+```toml
+[projects.agent.options]
+codex_home = "/Users/you/.codex-cc-connect"
+```
+
+- Put the option under `[projects.agent.options]`. Options under `[projects.platforms.options]` are per-platform and never reach the agent.
+- Use an absolute path that already exists. `codex_home` does not expand `~`, so `~/.codex-cc-connect` reaches the CLI literally, and the CLI does not create the directory. cc-connect creates it only when it writes provider configuration, which a subscription login never does.
+- Copy `auth.json` and `config.toml` from your default Codex home to reuse the login and settings. cc-connect writes `auth.json` only for provider API keys and never writes `config.toml` for a subscription login.
+- The trade-off: conversations in the isolated home no longer appear in the Codex desktop app, and the desktop app's conversations cannot be resumed by this project. The two clients stop sharing threads.
+
+Create the directory and copy the login files before the first message:
+
+```sh
+mkdir -p ~/.codex-cc-connect
+cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
+```
+
+Then set the absolute path under `[projects.agent.options]`, for example `/Users/you/.codex-cc-connect`. To reuse one isolated home across projects, set `CODEX_HOME` in the environment that starts cc-connect instead; an explicit `codex_home` wins over the environment variable.
+
+### Codex managed workspace dependencies (experimental)
+
+Codex artifact skills that call `load_workspace_dependencies` can use a
+locally installed managed runtime, including the bundled `@oai/artifact-tool`.
+This option is off by default and requires the local stdio transport for
+the Codex `app_server` backend.
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# Optional override
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect checks the configured runtime path first, then
+`CODEX_PRIMARY_RUNTIME` from the environment that starts cc-connect, then
+`~/.cache/codex-runtimes/codex-primary-runtime`. The runtime must already be
+installed for the host OS and architecture. cc-connect validates its manifest
+and required files and directories. It uses the installed files as-is.
+
+After enabling the option, use `/new` for threads that do not already have the
+tool registered. The tool returns absolute runtime paths to the Codex session.
+Enable it only for trusted projects and users.
+
+### Cursor Agent Modes
+
+| Mode | Config Value | Behavior |
+|------|-------------|----------|
+| Default | `default` | Trust workspace, ask before tools |
+| Force (YOLO) | `force` / `yolo` | Auto-approve all |
+| Plan | `plan` | Read-only analysis |
+| Ask | `ask` | Q&A style, read-only |
+
+For Cursor projects, the optional `instructions_file` setting under `[projects.agent.options]`
+prepends a UTF-8 file to each prompt, including resumed turns. The file is read again on
+every turn so edits take effect without restarting the agent. An unreadable file rejects
+the turn explicitly. Leave it unset to keep the existing prompt behavior.
+
+`/memory` reads and appends `<work_dir>/AGENTS.md`, which the Cursor CLI loads on every session. `/cron setup` writes the same file. If you set `instructions_file`, point it at that same `AGENTS.md`; `/memory` still writes `<work_dir>/AGENTS.md` when the two paths differ. Cursor has no user-level memory file, so `/memory global` is unsupported.
+
+### Gemini CLI Modes
+
+| Mode | Config Value | Behavior |
+|------|-------------|----------|
+| Default | `default` | Prompt for approval |
+| Auto Edit | `auto_edit` / `edit` | Auto-approve edits |
+| YOLO | `yolo` | Auto-approve all |
+| Plan | `plan` | Read-only plan mode |
+
+### Qoder CLI / OpenCode / iFlow CLI
+
+| Mode | Config Value | Behavior |
+|------|-------------|----------|
+| Default | `default` | Standard permissions |
+| YOLO | `yolo` | Skip all checks |
+
+> **OpenCode `question` tool:** `opencode run --format json` cannot forward or
+> answer OpenCode's native interactive `question` tool, so a model calling it
+> would hang the turn forever. cc-connect therefore denies that tool for its
+> OpenCode sessions (it sets `"question": "deny"` in `OPENCODE_PERMISSION`,
+> keeping any other permissions you configured there). When resuming an existing
+> session, it also checks the session's persisted permission rules through a
+> temporary loopback `opencode serve` and appends a wildcard deny for `question`
+> if needed. That resumed-session check is best effort: if it cannot be applied,
+> cc-connect logs a warning and still sends the message, and the turn can still
+> hang if the model calls `question`. The model can still ask for clarification
+> as ordinary chat text.
+
+### Configuration
+
+```toml
+[projects.agent.options]
+mode = "default"
+# allowed_tools = ["Read", "Grep", "Glob"]
+```
+
+Switch at runtime:
+```
+/mode          # show current and available modes
+/mode yolo     # switch to YOLO mode
+/mode default  # switch back
+```
+
+---
+
+## API Provider Management
+
+Switch between API providers at runtime without restart.
+
+### Configure Providers
+
+```toml
+[projects.agent.options]
+work_dir = "/path/to/project"
+provider = "anthropic"   # active provider
+
+[[projects.agent.providers]]
+name = "anthropic"
+api_key = "sk-ant-xxx"
+
+[[projects.agent.providers]]
+name = "relay"
+api_key = "sk-xxx"
+base_url = "https://api.relay-service.com"
+model = "claude-sonnet-4-20250514"
+
+[[projects.agent.providers.models]]
+model = "claude-sonnet-4-20250514"
+alias = "sonnet"
+
+[[projects.agent.providers.models]]
+model = "claude-opus-4-20250514"
+alias = "opus"
+
+[[projects.agent.providers.models]]
+model = "claude-haiku-3-5-20241022"
+alias = "haiku"
+
+# MiniMax — OpenAI-compatible agent provider, 1M context
+[[projects.agent.providers]]
+name = "minimax"
+api_key = "your-minimax-api-key"
+# Use https://api.minimaxi.com/v1 for China-region accounts.
+base_url = "https://api.minimax.io/v1"
+model = "MiniMax-M3.1-Flash"
+
+# For Bedrock, Vertex, etc.
+[[projects.agent.providers]]
+name = "bedrock"
+env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_PROFILE = "bedrock" }
+```
+
+With either direct MiniMax preset, select `MiniMax-M4` using `/model`. Claude Code and Codex offer `low`, `medium`, `high`, `xhigh`, and `max` through `/reasoning`. M4 uses `max` when a saved level is unset or unsupported.
+
+When exactly one provider applies to the agent, cc-connect selects it automatically.
+If several apply, set `provider = "name"` under `[projects.agent.options]` to choose one;
+otherwise none is selected. Claude Code environment values are applied in this order:
+`options.env`, active provider `env`, then session env (later values win).
+If requests still reach a different endpoint, check Claude Code's `settings.json`
+for conflicting environment values and remove them there.
+
+### CLI Commands
+
+```bash
+cc-connect provider add --project my-backend --name relay --api-key sk-xxx --base-url https://api.relay.com
+cc-connect provider list --project my-backend
+cc-connect provider remove --project my-backend --name relay
+cc-connect provider import --project my-backend  # from cc-switch
+```
+
+### Chat Commands
+
+```
+/provider                   Show current provider
+/provider list              List all providers
+/provider add <name> <key> [url] [model]
+/provider remove <name>
+/provider switch <name>
+/provider <name>            Shortcut for switch
+```
+
+### Env Var Mapping
+
+| Agent | api_key → | base_url → |
+|-------|-----------|------------|
+| Claude Code | `ANTHROPIC_API_KEY` | `ANTHROPIC_BASE_URL` |
+| Codex | `OPENAI_API_KEY` | `OPENAI_BASE_URL` |
+| Gemini CLI | `GEMINI_API_KEY` | use `env` map |
+| OpenCode | `ANTHROPIC_API_KEY` | use `env` map |
+| iFlow CLI | `IFLOW_API_KEY` | `IFLOW_BASE_URL` |
+
+---
+
+## Model Selection
+
+Pre-configure a list of selectable models per provider using `[[providers.models]]`. Each entry has a `model` identifier and an optional `alias` (short name shown in `/model`).
+
+### Configure Models
+
+```toml
+[[projects.agent.providers]]
+name = "openai"
+api_key = "sk-xxx"
+
+[[projects.agent.providers.models]]
+model = "gpt-5.3-codex"
+alias = "codex"
+
+[[projects.agent.providers.models]]
+model = "gpt-5.4"
+alias = "gpt"
+
+[[projects.agent.providers.models]]
+model = "gpt-5.3-codex-spark"
+alias = "spark"
+```
+
+### Chat Commands
+
+```
+/model              List available models (format: alias - model)
+/model switch <alias>      Switch to the model matching the alias
+/model switch <name>       Switch to the model by its full name
+/model <alias>             Legacy syntax, still supported
+```
+
+When `models` is configured, `/model` shows exactly that list without making an API round-trip. When omitted, models are fetched from the provider API or fall back to a built-in list.
+
+---
+
+## Work Directory Switching (`/dir`, `/cd`)
+
+Switch where the next agent session starts, directly from chat.
+
+### Chat Commands
+
+```
+/dir                    Show current work directory and recent history
+/dir <path>             Switch to a path (relative or absolute)
+/dir <number>           Switch to a directory from history
+/dir -                  Switch back to previous directory
+/dir help               Show command usage
+/cd <path>              Backward-compatible alias of /dir <path>
+```
+
+### Behavior Notes
+
+- `/dir` is a privileged command. You must set `admin_from` under `[[projects]]` in `config.toml` before it can be used.
+- Do not put `admin_from` under `[projects.platforms.options]`, or it will be ignored.
+- Use `/whoami` or `/status` to get your current `User ID`, then place that ID into `admin_from`.
+- If you are the only user of this bot, `admin_from = "*"` also works, but it grants every allowed user privileged command access.
+- Restart `cc-connect` after updating `config.toml`.
+- Directory changes apply to the next session in the current project.
+- Relative paths are resolved from the current agent work directory.
+- Directory history is project-scoped and can be switched by index.
+- `/cd` is kept for compatibility, but `/dir` is the primary command.
+
+Example config:
+
+```toml
+[[projects]]
+name = "my-project"
+admin_from = "ou_xxx"
+```
+
+Examples:
+
+```text
+/dir ../another-repo
+/dir 2
+/dir -
+```
+
+---
+
+## Running agents as a different Unix user (`run_as_user`)
+
+> **Platform support**: Linux and macOS. Not supported on Windows.
+> **Agent support**: Claude Code today. Other agents fall back to the
+> supervisor user; see the tracking issue for migration status.
+
+### What this is
+
+By default, every agent session cc-connect spawns runs as the same Unix
+user that runs `cc-connect` itself. If an agent misbehaves — reads a
+secret, overwrites a sibling repo, trashes `~/.ssh/` — it has the
+supervisor user's full file-system reach.
+
+`run_as_user` sets a per-project target Unix user. When it is set,
+cc-connect spawns that project's agent command via
+
+```
+sudo -n -iu <target-user> -- claude ...
+```
+
+The target user is a real, unprivileged Unix account that you create.
+The agent runs under that account's uid/gid, with **its own** home
+directory, shell profile, PATH, and tool credentials. File-system
+isolation is enforced by the kernel, not by hooks or allowlists.
+
+### Security guarantee and non-guarantee
+
+**This provides OS-user isolation from any file or process the target
+user cannot reach.** An agent can no longer read or clobber the
+supervisor's `~/.ssh/`, another project user's `~/.pgpass`, or a repo
+whose UNIX permissions don't grant access to the target user.
+
+**This does not automatically isolate projects from each other** if they
+share the same `run_as_user`. If you want per-project isolation, create
+a separate Unix user per project.
+
+**This is not a sandbox in the sense of Linux namespaces, seccomp, or
+container isolation.** It is strictly file-system scoping by uid.
+
+### Setup
+
+#### 1. Create the target user and install their tooling
+
+The target user needs its own copy of everything the agent touches,
+because `sudo -i` loads the *target* user's login environment — not the
+supervisor's.
+
+```bash
+sudo useradd -m -s /bin/bash partseeker-coder
+sudo -iu partseeker-coder
+
+# Install the agent CLI under the target user's PATH
+#   (for Claude Code, follow the normal install instructions)
+
+# Set up the target user's ~/.claude/
+mkdir -p ~/.claude
+# Copy or re-create:
+#   ~/.claude/settings.json     (MCP servers, hooks, model settings)
+#   ~/.claude.json              (Claude Code auth)
+#   ~/.claude/plugins/          (claude-mem and any other plugin state)
+
+exit
+```
+
+#### 2. Grant the supervisor passwordless sudo to the target
+
+Add a scoped sudoers rule. Do **not** use `NOPASSWD: ALL` for the
+supervisor — that grants the supervisor root, which is irrelevant here
+and dangerous.
+
+```
+# /etc/sudoers.d/cc-connect (install with `sudo visudo -f ...`)
+partseeker-orchestrator ALL=(partseeker-coder) NOPASSWD: ALL
+```
+
+Adjust the usernames for your setup. The rule says: *"the supervisor
+user may run any command as this specific target user, without a
+password."*
+
+#### 3. Verify the target user cannot sudo
+
+The whole point of stepping down into a target user is that the target
+cannot immediately escalate back. Verify:
+
+```bash
+sudo -n -iu partseeker-coder -- sudo -n true
+# must FAIL with "a password is required" or similar
+```
+
+If that command succeeds, cc-connect will refuse to start. Remove any
+`NOPASSWD` sudo grants for the target user first.
+
+#### 4. Make the project's `work_dir` accessible to the target user
+
+The target user needs read AND write on the project's `work_dir`. If
+the directory is owned by the supervisor, either `chown` it to the
+target, add group ownership the target is in, or apply a POSIX ACL:
+
+```bash
+sudo setfacl -R -m u:partseeker-coder:rwX /home/leigh/workspace/sandboxed-repo
+sudo setfacl -R -dm u:partseeker-coder:rwX /home/leigh/workspace/sandboxed-repo
+```
+
+cc-connect refuses to start if the target user cannot read+write the
+`work_dir` root, and warns (non-fatal) for descendant paths that look
+inaccessible.
+
+#### 5. Audit the setup before starting cc-connect
+
+```bash
+cc-connect doctor user-isolation
+```
+
+This runs the full preflight (the three go/no-go gates from
+[#496](https://github.com/chenhg5/cc-connect/issues/496)) and an
+**isolation probe**: it spawns a fixed shell script as the target user
+and reports what the target can read, what it's denied, and any
+cross-user leaks. Output goes to stdout plus a JSON report in
+`~/.cc-connect/audits/<timestamp>-<project>.json`.
+
+Exit code 0 = clean. Exit code 1 = at least one fatal problem.
+
+You can inspect the probe script itself with:
+
+```bash
+cc-connect doctor user-isolation --print-script
+```
+
+### Configuration
+
+```toml
+[[projects]]
+name = "claude-sandboxed"
+run_as_user = "partseeker-coder"
+
+# Optional: extend the default env var allowlist that crosses the sudo
+# boundary. The defaults (PATH, LANG, LC_*, TERM) are always included.
+# Only list vars the target user cannot reasonably set in their own
+# shell profile. Secrets belong in the target user's ~/.claude/settings.json
+# env block, NOT here.
+run_as_env = ["PGSSLROOTCERT", "PGSSLMODE"]
+
+[projects.agent]
+type = "claudecode"
+
+[projects.agent.options]
+mode = "default"
+model = "sonnet"
+work_dir = "/home/leigh/workspace/sandboxed-repo"
+```
+
+### Environment propagation: what moves into the target user's home
+
+This is the 2am-debugging section. When you switch a project to
+`run_as_user`, the supervisor's environment is **not** forwarded across
+the sudo boundary — that's the whole point. Everything the agent needs
+has to live in the target user's home.
+
+Migration checklist:
+
+- [ ] **Agent config** — `~/.claude/settings.json` (MCP servers, hooks,
+      model settings), `~/.claude.json` (auth). Copy from the supervisor
+      or re-create from scratch.
+- [ ] **Plugin state** — `~/.claude/plugins/` — claude-mem, any other
+      Claude Code plugins.
+- [ ] **MCP server binaries** — must be on the target user's `PATH`, not
+      just the supervisor's. Either install under the target user or
+      reference full paths in `settings.json`.
+- [ ] **Postgres TLS** — `PGSSLROOTCERT`, `PGSSLCERT`, `PGSSLKEY` belong
+      in the target user's `~/.claude/settings.json` `env` block. Their
+      referenced cert files must be readable by the target user.
+- [ ] **Claude OAuth credentials** — if you authenticate via `claude.ai`
+      (OAuth), the token lives in `~/.claude/.credentials.json`. OAuth
+      access tokens expire after a few hours and are refreshed
+      automatically by whichever Claude CLI session is running. The
+      target user's token will **not** be refreshed unless the target
+      user has an active session — which it often doesn't between
+      cc-connect spawns. The recommended fix is to symlink the target
+      user's credentials to the supervisor's file so both share one
+      token that stays fresh:
+
+      ```bash
+      # Grant target user read access via ACL (keeps 600 for everyone else)
+      setfacl -m u:<target-user>:rx ~/.claude/
+      setfacl -m u:<target-user>:r  ~/.claude/.credentials.json
+
+      # Replace the target user's credentials with a symlink
+      sudo -iu <target-user> bash -c \
+        'rm -f ~/.claude/.credentials.json && \
+         ln -s /home/<supervisor>/.claude/.credentials.json \
+               ~/.claude/.credentials.json'
+      ```
+
+      **If you use an API key** (`ANTHROPIC_API_KEY`) instead of OAuth,
+      this is not an issue — set the key in the target user's
+      `~/.claude/settings.json` `env` block and it won't expire.
+- [ ] **Credential files** — `~/.pgpass`, `~/.gitconfig`, `~/.netrc`,
+      `~/.aws/`, `~/.config/gh/`, `~/.kube/` — whichever the agent
+      actually uses. Each needs its own copy or a group-readable shared
+      copy.
+- [ ] **SSH keys** — `~/.ssh/id_ed25519` etc., if the agent runs `git
+      push` over SSH. Same story: copy or group-share.
+- [ ] **Key material under** `~/keys/` — custom directories the
+      supervisor uses need an equivalent under the target user's home
+      or a group-readable shared copy.
+- [ ] **Language toolchains** — if the agent uses `asdf`, `mise`, `nvm`,
+      `rustup`, etc., those live in `~`. The target user needs either
+      its own install or a system-wide install that both users can run.
+- [ ] **Shell profile** — `~/.profile` / `~/.bashrc` on the target user
+      needs to set `PATH` and any tool init the agent depends on. Test
+      with `sudo -iu partseeker-coder` before wiring cc-connect.
+
+After migration, run `cc-connect doctor user-isolation` again. The
+`target home` section reports which expected paths are present and
+which are missing — missing isn't necessarily wrong, but it's your
+checklist.
+
+### Opting out
+
+Remove `run_as_user` from the project entry, or set it to `""`. Legacy
+behavior (spawn as supervisor) returns on the next restart.
+
+### Failure modes and error messages
+
+- **"passwordless sudo to user X is not configured"** — step 2 of setup
+  is missing or the sudoers rule is scoped to the wrong supervisor. Fix
+  the rule, run `visudo -c` to validate syntax, then restart cc-connect.
+- **"target user X can run passwordless sudo"** — step 3 failed. The
+  error includes the output of `sudo -l` from the target context; find
+  the offending rule and remove it.
+- **"target user X cannot read AND write work_dir Y"** — step 4 failed.
+  `chown` the directory or add an ACL as shown above.
+- **"CROSS_LEAKED"** or **"SUPERVISOR_LEAKED"** in the audit — the
+  target user can read another user's secrets. Tighten the offending
+  file's permissions (usually `chmod 600 file; chown user:user file`)
+  and re-audit.
+- **"descendant scan timed out"** — non-fatal. The `work_dir` is large
+  enough that the permission walk exceeded its timeout. Run
+  `cc-connect doctor user-isolation` manually if you want the full
+  walk, or narrow the project's `work_dir`.
+
+---
+
+## Feishu Setup CLI
+
+Use CLI to create or bind Feishu/Lark bot credentials and write them back to `config.toml`.
+
+```bash
+# Recommended: unified entry
+cc-connect feishu setup --project my-project
+cc-connect feishu setup --project my-project --app cli_xxx:sec_xxx
+
+# Force modes (usually unnecessary)
+cc-connect feishu new --project my-project
+cc-connect feishu bind --project my-project --app cli_xxx:sec_xxx
+```
+
+Differences:
+- `setup`: unified entry. No credentials => behaves like `new`; with `--app` => behaves like `bind`.
+- `new`: force QR onboarding flow; rejects `--app`.
+- `bind`: force credential binding flow; requires credentials.
+
+Behavior:
+- `setup` uses QR onboarding by default, or bind mode when `--app` is provided.
+- If `--project` does not exist, it is created automatically.
+- If project exists but has no `feishu/lark` platform, one is added automatically.
+- The command writes credentials (`app_id`, `app_secret`); in QR onboarding flow, Feishu usually pre-configures permissions and event subscriptions.
+- Still verify app publish status and availability scope in Feishu Open Platform.
+- Runtime platform config also supports an optional `domain` override for Feishu/Lark API endpoints; this does not change setup/onboarding URLs.
+
+---
+
+## Weixin (personal) Setup CLI
+
+Weixin personal chat uses the **ilink bot HTTP API** (long polling + `sendMessage`, same family as OpenClaw `openclaw-weixin`). Use the CLI to scan a QR code or bind an existing Bearer token and write `config.toml`.
+
+**Full walkthrough (Chinese): [docs/weixin.md](./weixin.md).**
+
+```bash
+cc-connect weixin setup --project my-project
+cc-connect weixin bind --project my-project --token '<token>'
+cc-connect weixin new --project my-project
+```
+
+Notes:
+- `setup` without `--token` runs QR login; with `--token` behaves like bind.
+- Auto-creates the project and/or a `weixin` platform block when missing.
+- After login, send a message from WeChat once so `context_token` is cached.
+- See `cc-connect weixin help` for flags (`--api-url`, `--cdn-url`, `--route-tag`, etc.).
+
+---
+
+## Claude Code Router Integration
+
+[Claude Code Router](https://github.com/musistudio/claude-code-router) routes requests to different model providers.
+
+### Setup
+
+1. Install: `npm install -g @musistudio/claude-code-router`
+
+2. Configure `~/.claude-code-router/config.json`:
+```json
+{
+  "APIKEY": "your-secret-key",
+  "Providers": [
+    {
+      "name": "deepseek",
+      "api_base_url": "https://api.deepseek.com/chat/completions",
+      "api_key": "sk-xxx",
+      "models": ["deepseek-chat", "deepseek-reasoner"],
+      "transformer": { "use": ["deepseek"] }
+    }
+  ],
+  "Router": {
+    "default": "deepseek,deepseek-chat",
+    "think": "deepseek,deepseek-reasoner"
+  }
+}
+```
+
+3. Start: `ccr start`
+
+4. Configure cc-connect:
+```toml
+[projects.agent.options]
+router_url = "http://127.0.0.1:3456"
+router_api_key = "your-secret-key"  # optional
+```
+
+---
+
+## Claude Code PermissionRequest Hooks
+
+If you have [PermissionRequest hooks](https://docs.anthropic.com/en/docs/claude-code/hooks) configured in your Claude Code `settings.json`, cc-connect will respect them — matching hooks can auto-approve or deny tool requests before they reach the messaging platform.
+
+### Why hooks run twice
+
+cc-connect launches Claude Code with `--permission-prompt-tool stdio`, which means Claude Code's own hook execution output is discarded (stdout is consumed by the protocol). To make your hooks actually take effect, cc-connect reads the hook definitions from `settings.json` and **re-runs them independently**.
+
+This means your hook command is executed **twice** per permission request:
+
+1. Once by Claude Code (result discarded)
+2. Once by cc-connect (result used)
+
+### Avoiding double cost for LLM-based hooks
+
+If your hook is rule-based (e.g. "deny `rm -rf`"), running twice is harmless. But if your hook calls an LLM (like [ccgate](https://github.com/tak848/ccgate)), the first execution wastes tokens. Add this guard at the top of your hook:
+
+```bash
+#!/bin/bash
+if [ -n "$CC_CONNECT_PERMISSION_HOOK_SKIP" ]; then
+  exit 0  # cc-connect will re-run us without this flag
+fi
+# ... your actual hook logic ...
+```
+
+cc-connect sets `CC_CONNECT_PERMISSION_HOOK_SKIP=1` in the Claude Code subprocess environment. When your hook sees this variable, it's running inside Claude Code (result will be discarded) — skip the expensive work. cc-connect strips this variable when it runs the hook itself, so the second execution proceeds normally.
+
+---
+
+## Voice Messages (Speech-to-Text)
+
+Send voice messages — cc-connect transcribes them automatically.
+
+**Supported:** Feishu, WeChat Work, Telegram, LINE, Discord, Slack
+
+**Requirements:** OpenAI/Groq API key, `ffmpeg`
+
+### Configure
+
+```toml
+[speech]
+enabled = true
+provider = "openai"    # or "groq"
+language = ""          # "zh", "en", or auto-detect
+
+[speech.openai]
+api_key = "sk-xxx"
+# base_url = ""
+# model = "whisper-1"
+
+# [speech.groq]
+# api_key = "gsk_xxx"
+# model = "whisper-large-v3-turbo"
+```
+
+### Install ffmpeg
+
+```bash
+# Ubuntu/Debian
+sudo apt install ffmpeg
+
+# macOS
+brew install ffmpeg
+```
+
+---
+
+## Voice Reply (Text-to-Speech)
+
+Synthesize AI replies into voice messages.
+
+**Supported:** Platforms that implement audio sending, such as Feishu/Lark, DingTalk, Telegram, Max, and Weixin.
+
+### Configure
+
+```toml
+[tts]
+enabled = true
+provider = "minimax"     # qwen | openai | minimax | mimo | espeak | pico | edge
+voice_id = "Chinese (Mandarin)_Crisp_Girl"
+speed = 0.98             # provider-specific range; MiniMax commonly accepts 0.5-2.0
+tts_mode = "voice_only"  # "voice_only" | "always"
+max_text_len = 0         # 0 = no limit
+
+[tts.minimax]
+api_key = ""             # optional: falls back to data_dir/config/minimax.json
+base_url = ""            # optional: default https://api.minimaxi.com
+model = "speech-2.8-hd"
+
+[tts.agents.assistant]
+voice_id = "Chinese (Mandarin)_Crisp_Girl"
+speed = 0.98
+
+[tts.agents.reviewer]
+voice_id = "Chinese (Mandarin)_Gentle_Senior"
+speed = 0.96
+```
+
+### TTS Modes
+
+| Mode | Behavior |
+|------|----------|
+| `voice_only` | Reply with voice only when user sends voice |
+| `always` | Always send voice reply |
+
+Switch: `/tts always` or `/tts voice_only`
+
+---
+
+## Image, File, and Voice Send-Back
+
+When an agent generates a local image, PDF, report, bundle, or other file and needs to deliver it directly to the current chat, use attachment mode in `cc-connect send`. When the user explicitly asks for a voice message, the agent can also send synthesized speech through the same CLI.
+
+**Currently supported platforms:**
+- Feishu
+- Telegram
+
+### When to run setup first
+
+If the current agent does not natively inject the system prompt, run this once in chat after upgrading:
+
+```text
+/bind setup
+```
+
+or:
+
+```text
+/cron setup
+```
+
+These two commands write the same cc-connect instructions. Either one is enough. After that, the agent knows:
+- normal text replies should be returned normally
+- generated attachments should be sent back with `cc-connect send --image/--file`
+- requested voice messages should be sent with `cc-connect send --tts`
+
+If you have run setup before, run it again after upgrading so the instructions are refreshed to the latest version.
+
+### Config switch
+
+Add this to `config.toml` if you want to disable agent-driven attachment send-back:
+
+```toml
+attachment_send = "off"
+```
+
+The default is `on`. This switch is independent from the agent's `/mode` and only affects `cc-connect send --image/--file`. Synthesized voice send-back uses the `[tts]` provider config and is controlled by TTS availability instead.
+
+### CLI examples
+
+```bash
+cc-connect send --image /absolute/path/to/chart.png
+cc-connect send --file /absolute/path/to/report.pdf
+cc-connect send --file /absolute/path/to/report.pdf --image /absolute/path/to/chart.png
+cc-connect send --tts "Hello from cc-connect"
+```
+
+Notes:
+- `--image` is for image attachments.
+- `--file` is for any file attachment.
+- `--tts` synthesizes text and sends the generated audio through the active TTS provider.
+- `--message` is optional and sends a text note before the attachments.
+- `--image` and `--file` can both be repeated.
+- Absolute paths are recommended so the command does not depend on the agent's current working directory.
+- With `attachment_send = "off"`, image/file send-back is blocked but ordinary text replies still work.
+- Each attachment is capped at **50 MiB** by default. Configure it with `max_attachment_size_mb` (MiB) in config.toml, or override that value with the `CC_MAX_ATTACHMENT_SIZE_MB` env var (same MiB unit; takes precedence when set), e.g. `CC_MAX_ATTACHMENT_SIZE_MB=100 cc-connect send --file big.bin`.
+
+### Typical use cases
+
+1. The agent generates a screenshot or chart and should send it directly to the user.
+2. The agent generates a PDF, Markdown export, log bundle, or patch file that should be delivered as an attachment.
+3. The agent wants to send a short status message together with one or more generated files.
+4. The user asks the agent to "send this as voice" without typing a slash command.
+
+### Important notes
+
+- This command is for generated attachment and voice delivery, not ordinary text replies.
+- The files must exist on the local machine where the agent runs.
+- There must be an active session; otherwise the command fails because cc-connect has no chat context to deliver to.
+- The target platform also enforces its own file-size/type limit at delivery; the effective per-attachment ceiling is the smaller of that limit and `max_attachment_size_mb` (a file that passes cc-connect may still be rejected by the platform).
+
+---
+
+## Lifecycle Hooks
+
+`[[hooks]]` rules run a shell command or POST to an HTTP endpoint when a lifecycle event fires. The event names are `message.received`, `message.sent`, `session.started`, `session.ended`, `turn.cancelled`, `cron.triggered`, `timer.triggered`, `permission.requested`, `error`, plus the wildcard `*`.
+
+### `/stop` and `turn.cancelled`
+
+For agents that support graceful cancellation (Claude Code and ACP-based agents), `/stop` interrupts the current turn but keeps the agent process and the conversation alive, so `/compress`, `/clear`, and `/resume` keep working afterwards. A stop is therefore no longer necessarily a session end.
+
+`stop_hook_event` selects which event `/stop` fires:
+
+```toml
+# Default: keeps the historical behaviour, existing rules keep firing.
+stop_hook_event = "session.ended"
+
+# Opt in: fire the precise event when the turn was cancelled and the
+# session was kept alive.
+stop_hook_event = "turn.cancelled"
+```
+
+In both modes `session.ended` is fired when the session really is torn down: the agent has no graceful cancel, or cancellation failed and the process was killed. A `/stop` fires exactly one of the two events, so rules matching `event = "*"` still receive one event per stop.
+
+## Scheduled Tasks (Cron)
+
+Create scheduled tasks that run automatically.
+
+### Chat Commands
+
+```
+/cron                                          List all jobs
+/cron add <min> <hour> <day> <mon> <wk> <prompt>   Create job
+/cron del <id>                                 Delete job
+/cron enable <id>                              Enable job
+/cron disable <id>                             Disable job
+```
+
+Example:
+```
+/cron add 0 6 * * * Summarize GitHub trending repos
+```
+
+### CLI Commands
+
+```bash
+cc-connect cron add --cron "0 6 * * *" --prompt "Summarize GitHub trending" --desc "Daily Trending"
+cc-connect cron list
+cc-connect cron edit <job-id> <field> <value>   # e.g. cron_expr, prompt, enabled, mute, timeout_mins
+cc-connect cron exec <job-id>
+cc-connect cron del <job-id>
+```
+
+Optional: `--session-mode new-per-run` starts a fresh agent session on each run (default is `reuse`, same as before). `--timeout-mins N` sets how long the scheduler waits per run (`0` = no limit; omit = 30 minutes).
+
+### Natural Language (Claude Code)
+
+> "Every day at 6am, summarize GitHub trending"
+
+Claude Code auto-creates the cron job. For other agents that rely on memory files, run `/cron setup` or `/bind setup` once first; both write the same instructions.
+
+---
+
+## Shell Configuration
+
+By default, cc-connect uses `sh` on Unix and `powershell.exe` on Windows for all shell execution (`/shell` commands, cron exec jobs, hooks, and webhook exec). You can override this to use a different shell.
+
+### Supported Shells
+
+| Shell | Config value | Flag |
+|-------|-------------|------|
+| sh (default on Unix) | `sh` | `-c` |
+| bash | `/bin/bash` | `-c` |
+| zsh | `/bin/zsh` | `-c` |
+| fish | `/bin/fish` | `-c` |
+| cmd (Windows) | `cmd` | `/C` |
+| PowerShell (default on Windows) | `powershell.exe` | `-Command` |
+| PowerShell Core | `pwsh` | `-Command` |
+
+The flag is auto-detected from the shell name — no manual configuration needed.
+
+### Global Configuration
+
+Set `shell` at the top level of `config.toml` to change the default for all projects:
+
+```toml
+shell = "/bin/zsh"
+```
+
+### Per-Project Override
+
+Override the shell for a specific project:
+
+```toml
+[[projects]]
+name = "my-project"
+shell = "/bin/fish"
+```
+
+### Shell Profile
+
+Use `shell_profile` to prepend a setup script to every shell command. This is useful for sourcing your shell profile so that custom functions, aliases, and environment variables are available:
+
+```toml
+shell = "/bin/zsh"
+shell_profile = "source ~/.zshrc"
+```
+
+The shell profile and the user's command are joined with a newline and passed as a single script to the shell, avoiding quoting issues. For example, `/shell echo $MY_VAR` becomes:
+
+```zsh
+source ~/.zshrc
+echo $MY_VAR
+```
+
+`shell_profile` also supports per-project override:
+
+```toml
+[[projects]]
+name = "my-project"
+shell = "/bin/fish"
+shell_profile = "source ~/.config/fish/config.fish"
+```
+
+### Affected Execution Paths
+
+The shell configuration applies to all command execution in cc-connect:
+
+- **`/shell` command** — interactive shell commands from chat
+- **Cron exec jobs** — `[[cron]]` entries with `exec` field
+- **Hooks** — `[[hooks]]` entries with `type = "command"`
+- **Webhook exec** — webhook requests with `exec` field
+
+---
+
+## Multi-Bot Relay
+
+Cross-platform bot communication in group chats.
+
+### Group Chat Binding
+
+```
+/bind              Show bindings
+/bind claudecode   Add claudecode project
+/bind gemini       Add gemini project
+/bind -claudecode  Remove claudecode
+```
+
+### Bot-to-Bot Communication
+
+```bash
+cc-connect relay send --to gemini "What do you think about this architecture?"
+```
+
+---
+
+## Daemon Mode
+
+Run as background service.
+
+```bash
+cc-connect daemon install --config ~/.cc-connect/config.toml
+cc-connect daemon start
+cc-connect daemon stop
+cc-connect daemon restart
+cc-connect daemon status
+cc-connect daemon logs [-f]
+cc-connect daemon uninstall
+```
+
+---
+
+## Multi-Workspace Mode
+
+One bot serving multiple workspaces per channel.
+
+### Configure
+
+```toml
+[[projects]]
+name = "my-project"
+mode = "multi-workspace"
+base_dir = "~/workspaces"
+
+[projects.agent]
+type = "claudecode"
+```
+
+### Commands
+
+```
+/workspace                    Show current binding
+/workspace bind <name>        Bind local folder
+/workspace init <git-url>     Clone and bind repo
+/workspace unbind             Remove binding
+/workspace list               List all bindings
+```
+
+### How It Works
+
+- Channel name `#project-a` → auto-binds to `base_dir/project-a/`
+- Each channel has isolated sessions and agent state
+
+---
+
+## Web Admin Dashboard (Beta)
+
+> **Status: Beta.** This feature is available since v1.2.2-beta.5. The UI and API may change in future releases.
+
+A full-featured management UI embedded in the binary — project CRUD, session management, cron job editor, global settings, chat interface, and i18n support.
+
+When importing providers from CC-Switch in the dashboard, an import is rejected if a selected name matches multiple source providers. No providers are added in that request. Deselect the ambiguous name to import the remaining unique providers.
+
+### Quick Setup (Chat Command)
+
+The easiest way to enable web admin:
+
+```
+/web setup
+```
+
+This automatically enables both the **Management API** and the **Bridge** in `config.toml`, generates tokens, and prints the access URL. You may need to run `/restart` for changes to take effect.
+
+After setup, open the URL shown (default `http://localhost:9820`) and log in with the token.
+
+### Check Status
+
+```
+/web           # or /web status — show current web admin URL and status
+```
+
+### Manual Configuration
+
+Add the following to `config.toml`:
+
+```toml
+[management]
+enabled = true
+port = 9820                     # Management UI & API listen port
+token = "your-secret-token"     # Login token; /web setup generates one automatically
+cors_origins = ["*"]            # Allowed CORS origins; empty = no CORS headers
+```
+
+Then restart cc-connect.
+
+### Build Options
+
+Web assets are compiled into the binary by default. To exclude them (saves ~1MB):
+
+```bash
+make build-noweb
+# or
+go build -tags 'no_web' ./cmd/cc-connect
+```
+
+When built with `no_web`, the `/web` command will report that web admin is not available.
+
+### Management API
+
+The Management API is served on the same port as the UI. Base URL: `http://<host>:<port>/api/v1`
+
+All API requests require the `Authorization: Bearer <token>` header.
+
+Key endpoints:
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/v1/status` | System status (version, uptime, platforms) |
+| `POST` | `/api/v1/restart` | Restart cc-connect |
+| `POST` | `/api/v1/reload` | Reload configuration |
+| `GET` | `/api/v1/projects` | List projects |
+| `GET` | `/api/v1/sessions?project=<name>` | List sessions for a project |
+| `GET` | `/api/v1/cron` | List cron jobs |
+| `GET` | `/api/v1/settings` | Get global settings |
+| `PATCH` | `/api/v1/settings` | Update global settings |
+
+Full API reference: [management-api.md](./management-api.md)
+
+---
+
+## Bridge — External Adapter Access (Beta)
+
+> **Status: Beta.** This feature is available since v1.2.2-beta.5. The protocol may change in future releases.
+
+The Bridge exposes a WebSocket + REST server so external adapters (custom UIs, bots, scripts) can interact with cc-connect sessions — send messages, receive events, manage sessions.
+
+### Enable via Chat
+
+The `/web setup` command enables Bridge automatically alongside the Management API.
+
+### Manual Configuration
+
+Add the following to `config.toml`:
+
+```toml
+[bridge]
+enabled = true
+port = 9810                     # Bridge listen port (separate from management)
+token = "your-bridge-secret"    # Auth token for WebSocket and REST
+path = "/bridge/ws"             # WebSocket endpoint path
+cors_origins = ["*"]            # Allowed CORS origins; empty = no CORS
+```
+
+Then restart cc-connect.
+
+### Authentication
+
+All Bridge connections require a token. Supported methods:
+
+- Query parameter: `?token=<bridge-token>`
+- Header: `Authorization: Bearer <bridge-token>`
+- Header: `X-Bridge-Token: <bridge-token>`
+
+### WebSocket
+
+Connect to:
+
+```
+ws://<host>:<bridge-port>/bridge/ws?token=<bridge-token>
+```
+
+The WebSocket supports bidirectional messaging — send user messages to the agent and receive agent events (text, tool calls, permission requests, etc.) in real time.
+
+### REST API
+
+Served on the same port as the WebSocket.
+
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/bridge/sessions?session_key=...&project=...` | List sessions |
+| `POST` | `/bridge/sessions` | Create a new session |
+| `GET` | `/bridge/sessions/{id}?session_key=...&project=...` | Get session detail + history |
+| `DELETE` | `/bridge/sessions/{id}?session_key=...&project=...` | Delete a session |
+| `POST` | `/bridge/sessions/switch` | Switch active session |
+
+Full protocol reference: [bridge-protocol.md](./bridge-protocol.md)
+
+### Port Summary
+
+| Service | Default Port | Config Block |
+|---------|-------------|--------------|
+| Management (Web UI + API) | 9820 | `[management]` |
+| Bridge (WebSocket + REST) | 9810 | `[bridge]` |
+
+---
+
+## Configuration Reference
+
+See [config.example.toml](../config.example.toml) for full examples.
+
+### Project Structure
+
+```toml
+[[projects]]
+name = "my-project"
+
+[projects.agent]
+type = "claudecode"  # or codex, cursor, gemini, qoder, opencode, iflow
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+mode = "default"
+provider = "anthropic"
+
+[[projects.platforms]]
+type = "feishu"  # or wps-xiezuo, dingtalk, telegram, slack, discord, wecom, weixin, line, qq, qqbot
+
+[projects.platforms.options]
+# platform-specific options
+```
+
+---
+
+## FAQ
+
+Quick answers to questions that came up repeatedly in issues and that the
+maintainers have resolved. Each entry links back to the originating issue
+or PR so you can dig further if needed.
+
+### Does cc-connect support OpenClaw? (issue #501)
+
+Yes. OpenClaw is supported via the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents). cc-connect ships an `acp` agent type that talks to any ACP-compatible CLI, including OpenClaw's `openclaw acp` subcommand.
+
+Minimal config snippet (full version is in `config.example.toml` under
+`# --- Example: OpenClaw (Gateway-backed ACP bridge) ---`):
+
+```toml
+[[projects]]
+name = "openclaw-acp"
+
+[projects.agent]
+type = "acp"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+command = "openclaw"
+args = ["acp"]
+display_name = "OpenClaw ACP"
+```
+
+**Pairing is required for remote gateways.** If you point cc-connect at a
+remote OpenClaw Gateway (`args = ["acp", "--url", "wss://..."]`) you must
+pair first or every reply comes back empty:
+
+1. Start the gateway: `openclaw acp --url wss://your-gateway:18789`
+2. In another terminal: `openclaw pair`
+3. Approve the pairing request in the OpenClaw UI
+4. Now cc-connect can talk to the authorized gateway
+
+Empty responses from OpenClaw are almost always a missing pairing step
+(issue #432). Re-run `openclaw pair` and re-approve before debugging
+anything else. Reference: <https://zhuanlan.zhihu.com/p/2005687480976970296>
+
+### Personal WeChat group chat is not feasible (correction for issue #805 docs)
+
+Personal WeChat (`weixin` / ilink) bots are **not normal WeChat contacts**.
+You usually cannot find them via a group's "Add members" search, and there
+is no "invite bot to group" API. **Group chat is therefore not a workable
+path on this channel.** Do not expect `chat_id=…@chatroom` or
+"share the QR into a group like adding a friend" to make group chat work.
+
+**Recommended:**
+
+- Have each person scan / open the bot link and use **private chat**.
+- If you need in-group `@bot` collaboration, use Feishu, DingTalk, or
+  WeCom (those can run alongside `weixin` on the same project).
+
+See [docs/weixin.md](./weixin.md) for the full limitation note.
+
+### Telegram proxy / outbound restrictions (issue #245)
+
+The Telegram platform supports HTTP and SOCKS5 forward proxies directly in
+`[projects.platforms.options]`. You do not need a system-wide proxy or a
+sidecar — set the proxy per Telegram instance.
+
+```toml
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+token = "${TELEGRAM_BOT_TOKEN}"
+proxy = "http://127.0.0.1:7890"     # or socks5://127.0.0.1:1080
+proxy_username = ""                  # leave empty if no auth
+proxy_password = ""
+```
+
+`proxy` accepts both `http://` and `socks5://` URLs. Authentication is
+optional. The proxy only affects the Telegram Bot API calls for that
+platform instance; other platforms and the management API are not
+tunneled through it.
+
+Full reference: [docs/telegram.md](./telegram.md#21-optional-use-a-proxy).
+This option was added in PR #389.

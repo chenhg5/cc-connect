@@ -1,0 +1,530 @@
+package antigravity
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/chenhg5/cc-connect/core"
+)
+
+// antigravitySession manages multi-turn conversations with the Antigravity CLI (agy).
+type antigravitySession struct {
+	cmd              string
+	extraArgs        []string // extra args from cmd, prepended before agy args
+	workDir          string
+	model            string
+	effort           string
+	mode             string
+	timeout          time.Duration
+	extraEnv         []string
+	events           chan core.Event
+	closeOnce        sync.Once
+	chatID           atomic.Value // stores string
+	ctx              context.Context
+	cancel           context.CancelFunc
+	wg               sync.WaitGroup
+	alive            atomic.Bool
+	warnedModel      atomic.Bool
+	warnedEffort     atomic.Bool
+	permissionBridge *agyPermissionBridge
+}
+
+func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, workDir, model, effort, mode, resumeID string, extraEnv []string, timeout time.Duration) (*antigravitySession, error) {
+	as := newAntigravitySessionState(ctx, cmd, extraArgs, workDir, model, mode, resumeID, extraEnv, timeout)
+	as.effort = effort
+	if mode == "default" {
+		bridge, err := newAgyPermissionBridge(as.ctx, as.events)
+		if err != nil {
+			as.cancel()
+			return nil, fmt.Errorf("antigravity: initialize permission bridge: %w", err)
+		}
+		as.permissionBridge = bridge
+	}
+
+	return as, nil
+}
+
+func newAntigravitySessionState(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, resumeID string, extraEnv []string, timeout time.Duration) *antigravitySession {
+	sessionCtx, cancel := context.WithCancel(ctx)
+
+	as := &antigravitySession{
+		cmd:       cmd,
+		extraArgs: extraArgs,
+		workDir:   workDir,
+		model:     model,
+		mode:      mode,
+		timeout:   timeout,
+		extraEnv:  extraEnv,
+		events:    make(chan core.Event, 64),
+		ctx:       sessionCtx,
+		cancel:    cancel,
+	}
+	as.alive.Store(true)
+
+	if resumeID != "" && resumeID != core.ContinueSession {
+		as.chatID.Store(resumeID)
+	}
+
+	return as
+}
+
+func (as *antigravitySession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	if !as.alive.Load() {
+		return fmt.Errorf("session is closed")
+	}
+
+	// Capture existing chat logs so we can identify a new session on first turn
+	preEntries := make(map[string]bool)
+	homeDir, err := os.UserHomeDir()
+	if err == nil {
+		slug := antigravityProjectSlug(as.workDir)
+		chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
+		if entries, err := os.ReadDir(chatsDir); err == nil {
+			for _, entry := range entries {
+				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".jsonl") {
+					preEntries[entry.Name()] = true
+				}
+			}
+		}
+	}
+	preConversations := snapshotAgyConversations()
+
+	// Save images and files into the workspace
+	attachDir := filepath.Join(as.workDir, ".cc-connect", "attachments")
+	if (len(images) > 0 || len(files) > 0) && os.MkdirAll(attachDir, 0o755) != nil {
+		attachDir = os.TempDir()
+	}
+
+	var imageRefs []string
+	for i, img := range images {
+		ext := ".png"
+		switch img.MimeType {
+		case "image/jpeg":
+			ext = ".jpg"
+		case "image/gif":
+			ext = ".gif"
+		case "image/webp":
+			ext = ".webp"
+		}
+		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
+		fpath := filepath.Join(attachDir, fname)
+		if err := os.WriteFile(fpath, img.Data, 0o600); err == nil {
+			imageRefs = append(imageRefs, fpath)
+		}
+	}
+
+	// File attachments go through the shared core helper so we get
+	// messageID-scoped subdirectories, sanitized filenames, and a
+	// consistent "(Files saved locally, please read them: …)" reference
+	// wording shared with the other agents. See issue #1552 for the
+	// collision-protection guarantees this brings.
+	var filePaths []string
+	if len(files) > 0 {
+		filePaths = core.SaveFilesToDisk(as.workDir, messageID, files)
+	}
+
+	chatID := as.CurrentSessionID()
+	isResume := chatID != ""
+
+	// Attach image and file references to prompt
+	fullPrompt := prompt
+	if len(imageRefs) > 0 {
+		if fullPrompt == "" {
+			fullPrompt = "Please analyze the attached image(s)."
+		}
+		fullPrompt += "\n\n[Attached images saved at: " + strings.Join(imageRefs, ", ") + "]"
+	}
+	fullPrompt = core.AppendFileRefs(fullPrompt, filePaths)
+	agyConfigDir := ""
+	if as.permissionBridge != nil {
+		agyConfigDir = as.permissionBridge.AgyConfigDir()
+	}
+	model, effort := as.supportedModelAndEffort()
+	args := as.buildAntigravityArgs(chatID, isResume, as.mode, agyConfigDir, model, effort, fullPrompt)
+
+	var ctx context.Context
+	var cancel context.CancelFunc
+	if as.timeout > 0 {
+		ctx, cancel = context.WithTimeout(as.ctx, as.timeout)
+	} else {
+		ctx, cancel = context.WithCancel(as.ctx)
+	}
+
+	started := false
+	defer func() {
+		if !started {
+			cancel()
+		}
+	}()
+
+	slog.Debug("antigravitySession: launching", "resume", isResume, "args", core.RedactArgs(args))
+	cmd := exec.CommandContext(ctx, as.cmd, args...)
+	cmd.WaitDelay = 1 * time.Second
+	cmd.Dir = as.workDir
+	env := os.Environ()
+	if len(as.extraEnv) > 0 {
+		env = core.MergeEnv(env, as.extraEnv)
+	}
+	if as.permissionBridge != nil {
+		env = core.MergeEnv(env, as.permissionBridge.Env())
+	}
+	cmd.Env = env
+
+	// Keep stdin disconnected: agy --print consumes piped stdin to EOF before
+	// processing the prompt, so an open pipe would deadlock the turn.
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return fmt.Errorf("antigravitySession: stdout pipe: %w", err)
+	}
+
+	var stderrBuf bytes.Buffer
+	cmd.Stderr = &stderrBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("antigravitySession: start: %w", err)
+	}
+
+	started = true
+	as.wg.Add(1)
+	go func() {
+		defer cancel()
+		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, preConversations, time.Now())
+	}()
+
+	return nil
+}
+
+// supportedModelAndEffort returns the model and effort that the installed agy
+// CLI accepts. A value the CLI does not support is dropped with a warning, so
+// an older agy keeps working with its default model instead of failing the
+// turn on an unknown flag.
+func (as *antigravitySession) supportedModelAndEffort() (model, effort string) {
+	model = strings.TrimSpace(as.model)
+	effort = strings.ToLower(strings.TrimSpace(as.effort))
+	if model == "" && effort == "" {
+		return "", ""
+	}
+
+	env := os.Environ()
+	if len(as.extraEnv) > 0 {
+		env = core.MergeEnv(env, as.extraEnv)
+	}
+	caps := agyCapabilitiesFor(as.ctx, as.cmd, as.extraArgs, env)
+
+	if model != "" && !caps.model {
+		if as.warnedModel.CompareAndSwap(false, true) {
+			slog.Warn("antigravitySession: model is configured but ignored because this agy does not support --model",
+				"model", model, "probed", caps.probed)
+		}
+		model = ""
+	}
+	if effort != "" && !caps.supportsEffort(effort) {
+		if as.warnedEffort.CompareAndSwap(false, true) {
+			slog.Warn("antigravitySession: reasoning effort is configured but ignored because this agy does not support it",
+				"effort", effort, "supported", caps.supportedEfforts(), "probed", caps.probed)
+		}
+		effort = ""
+	}
+	return model, effort
+}
+
+// buildAntigravityArgs builds the agy command line. model and effort must
+// already be checked against the CLI (see supportedModelAndEffort).
+func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool, mode, agyConfigDir, model, effort, fullPrompt string) []string {
+	// Prepend extra args from cmd so wrappers like "timeout 3600 agy" work.
+	// Keep "-p <prompt>" at the very end because agy consumes the immediate next arg.
+	args := append([]string{}, as.extraArgs...)
+	if agyConfigDir != "" {
+		// Antigravity currently names this compatibility flag --gemini_dir.
+		args = append(args, "--gemini_dir="+agyConfigDir, "--print-timeout=24h")
+	}
+	if isResume {
+		args = append(args, "--conversation", chatID)
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort != "" {
+		args = append(args, "--effort", effort)
+	}
+	args = append(args, "--output-format=stream-json")
+	switch mode {
+	case "yolo":
+		args = append(args, "--dangerously-skip-permissions")
+	case "plan":
+		args = append(args, "--sandbox")
+	}
+	args = append(args, "-p", fullPrompt)
+	return args
+}
+
+func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time) {
+	defer as.wg.Done()
+	hasResponse := false
+	reportedError := false
+	parser := newAgyOutputParser()
+	defer func() {
+		for _, f := range tempFiles {
+			_ = os.Remove(f)
+		}
+
+		err := cmd.Wait()
+
+		// Detect conversation ID if this was the first turn of a fresh session.
+		// agy may flush the chat file only while the process is exiting, so wait
+		// for process reaping before scanning the chat directory.
+		if as.CurrentSessionID() == "" {
+			var sid, rejected string
+			exitedAt := time.Now()
+			for attempt := 0; attempt < 15; attempt++ {
+				sid, rejected = detectNewAgyConversation(preConversations, sendStartedAt, exitedAt)
+				if sid == "" {
+					sid = as.detectNewSessionID(preEntries, sendStartedAt)
+				}
+				if sid != "" {
+					break
+				}
+				time.Sleep(20 * time.Millisecond)
+			}
+			if sid == "" && rejected != "" {
+				slog.Debug("antigravitySession: conversation fallback did not pick a file", "reason", rejected)
+			}
+			if sid != "" {
+				as.chatID.Store(sid)
+				slog.Debug("antigravitySession: detected session ID", "session_id", sid)
+				// Emit an EventText carrying the session ID back to core.
+				select {
+				case as.events <- core.Event{Type: core.EventText, SessionID: sid}:
+				case <-as.ctx.Done():
+				}
+			}
+		}
+
+		sid := as.CurrentSessionID()
+		stderrMsg := redactAgyStderr(stderrBuf.String(), cmd.Env)
+		var processErr error
+		// Only a nonblank terminal response can override a late process error.
+		if err != nil && !reportedError && !parser.resultHasResponse {
+			if stderrMsg != "" {
+				processErr = fmt.Errorf("agy process failed (%w): %s", err, stderrMsg)
+			} else {
+				processErr = fmt.Errorf("agy process failed: %w", err)
+			}
+		} else if !hasResponse && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
+			if stderrMsg != "" {
+				processErr = fmt.Errorf("agy returned no response: %s", stderrMsg)
+			} else {
+				processErr = fmt.Errorf("agy exited successfully without producing a response")
+			}
+		}
+		if processErr != nil {
+			slog.Error("antigravitySession: process failed", "error", processErr)
+			select {
+			case as.events <- core.Event{Type: core.EventError, Error: processErr}:
+			case <-as.ctx.Done():
+			}
+		}
+
+		// Finalize turn.
+		select {
+		case as.events <- core.Event{Type: core.EventResult, SessionID: sid, Done: true}:
+		case <-as.ctx.Done():
+		}
+	}()
+
+	go func() {
+		<-ctx.Done()
+		_ = stdout.Close()
+	}()
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
+	streamFormatDetected := false
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		isStreamEvent, events := parser.parseLine(line)
+		if isStreamEvent {
+			streamFormatDetected = true
+		} else if !streamFormatDetected {
+			// Keep compatibility with wrappers or older CLIs that ignore the
+			// output-format flag and still write plain text.
+			events = []core.Event{{Type: core.EventText, Content: string(line) + "\n"}}
+		} else {
+			continue
+		}
+		for _, event := range events {
+			// agy reports the conversation ID in its stream; remember it so the
+			// next turn passes --conversation instead of starting over.
+			if event.SessionID != "" && as.CurrentSessionID() == "" {
+				as.chatID.Store(event.SessionID)
+			}
+			if event.Type == core.EventError {
+				reportedError = true
+			}
+			if event.Type == core.EventText && strings.TrimSpace(event.Content) != "" {
+				hasResponse = true
+			}
+			select {
+			case as.events <- event:
+			case <-as.ctx.Done():
+				return
+			}
+		}
+	}
+	if err := scanner.Err(); err != nil && !strings.Contains(err.Error(), "file already closed") && !parser.resultReceived {
+		reportedError = true
+		slog.Error("antigravitySession: read error", "error", err)
+		select {
+		case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
+		case <-as.ctx.Done():
+		}
+	}
+}
+
+func redactAgyStderr(stderr string, env []string) string {
+	for _, entry := range env {
+		key, value, ok := strings.Cut(entry, "=")
+		if !ok || value == "" {
+			continue
+		}
+		key = strings.ToUpper(key)
+		if strings.Contains(key, "TOKEN") || strings.Contains(key, "KEY") || strings.Contains(key, "SECRET") || strings.Contains(key, "PASSWORD") {
+			stderr = core.RedactToken(stderr, value)
+		}
+	}
+	return strings.TrimSpace(stderr)
+}
+
+func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sendStartedAt time.Time) string {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	slug := antigravityProjectSlug(as.workDir)
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
+
+	entries, err := os.ReadDir(chatsDir)
+	if err != nil {
+		return ""
+	}
+
+	type candidate struct {
+		sessionID string
+		modTime   time.Time
+		diff      time.Duration
+	}
+	var candidates []candidate
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
+			continue
+		}
+		if preEntries[entry.Name()] {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		mod := info.ModTime()
+		if !sendStartedAt.IsZero() && mod.Before(sendStartedAt.Add(-2*time.Second)) {
+			continue
+		}
+
+		fpath := filepath.Join(chatsDir, entry.Name())
+		file, err := os.Open(fpath)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(file)
+		scanner.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+		if scanner.Scan() {
+			var sf struct {
+				SessionID string `json:"sessionId"`
+			}
+			if json.Unmarshal([]byte(scanner.Text()), &sf) == nil && sf.SessionID != "" {
+				diff := time.Duration(0)
+				if !sendStartedAt.IsZero() {
+					if mod.After(sendStartedAt) {
+						diff = mod.Sub(sendStartedAt)
+					} else {
+						diff = sendStartedAt.Sub(mod)
+					}
+				}
+				candidates = append(candidates, candidate{
+					sessionID: sf.SessionID,
+					modTime:   mod,
+					diff:      diff,
+				})
+			}
+		}
+		_ = file.Close()
+	}
+	if len(candidates) == 0 {
+		return ""
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].diff == candidates[j].diff {
+			return candidates[i].modTime.After(candidates[j].modTime)
+		}
+		return candidates[i].diff < candidates[j].diff
+	})
+	return candidates[0].sessionID
+}
+
+func (as *antigravitySession) RespondPermission(requestID string, result core.PermissionResult) error {
+	if !as.alive.Load() {
+		return fmt.Errorf("session is closed")
+	}
+	if as.permissionBridge == nil {
+		return fmt.Errorf("antigravity: permission responses are only available in default mode")
+	}
+	return as.permissionBridge.RespondPermission(requestID, result)
+}
+
+func (as *antigravitySession) Events() <-chan core.Event {
+	return as.events
+}
+
+func (as *antigravitySession) CurrentSessionID() string {
+	v, _ := as.chatID.Load().(string)
+	return v
+}
+
+func (as *antigravitySession) Alive() bool {
+	return as.alive.Load()
+}
+
+func (as *antigravitySession) Close() error {
+	as.alive.Store(false)
+	as.cancel()
+	if as.permissionBridge != nil {
+		as.permissionBridge.Close()
+	}
+	done := make(chan struct{})
+	go func() {
+		as.wg.Wait()
+		as.closeOnce.Do(func() {
+			close(as.events)
+		})
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(8 * time.Second):
+		slog.Warn("antigravitySession: close timed out")
+	}
+	return nil
+}
