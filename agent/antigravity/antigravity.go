@@ -303,6 +303,10 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithOptions(ctx, sessionID, core.SessionStartOptions{})
+}
+
+func (a *Agent) StartSessionWithOptions(ctx context.Context, sessionID string, opts core.SessionStartOptions) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	effort := a.effort
@@ -321,11 +325,23 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	a.mu.Unlock()
 
+	if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
+		workDir = wd
+	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		model = m
+	}
+	if e := normalizeEffort(opts.ReasoningEffort); e != "" {
+		effort = e
+	}
+
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
 		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
 	}
 	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
 }
+
+var _ core.SessionOptionsStarter = (*Agent)(nil)
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
 	if cliDir, err := agyCLIDir(); err == nil {
