@@ -268,17 +268,21 @@ func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayRespo
 	}
 
 	// Execute relay: inject message into target engine and collect response
-	response, err := targetEngine.HandleRelay(ctx, req.From, req.SessionKey, req.Message)
+	var visibleResponse string
+	response, err := targetEngine.handleRelay(ctx, req.From, req.SessionKey, req.Message, func(text string) {
+		visibleResponse = text
+	})
 	if err != nil {
 		return nil, fmt.Errorf("relay: %w", err)
 	}
 
 	// Post the response to the group chat for visibility.
-	if targetEngine != nil && visibility != RelayVisibilityNone {
-		label := relayVisibilityResponseLabel(visibility, toName, response)
+	// A tool-only completion has no assistant reply to show in the group.
+	if targetEngine != nil && visibility != RelayVisibilityNone && visibleResponse != "" {
+		label := relayVisibilityResponseLabel(visibility, toName, visibleResponse)
 		sendCtx := ctx
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			// The relay deadline expired but HandleRelay still produced a
+			// The relay deadline expired but the turn still produced a
 			// (partial) response. Deliver the visibility receipt on a fresh,
 			// short-lived context derived from the caller's so the partial
 			// answer is still visible instead of being silently dropped.

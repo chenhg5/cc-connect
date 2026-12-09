@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"os"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -70,15 +71,37 @@ func TestNormalizeAppServerURL_EmptyDefaultsToStdio(t *testing.T) {
 	}
 }
 
-func TestWorkspaceAgentOptions_PreservesStdIOAppServerURL(t *testing.T) {
-	a := &Agent{
-		backend:      "app_server",
-		appServerURL: normalizeAppServerURL("stdio"),
+func TestWorkspaceAgentOptions_PreservesWorkspaceDependencies(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeRoot := t.TempDir()
+	original, err := New(map[string]any{
+		"cmd":                            []string{bin},
+		"backend":                        "app_server",
+		"app_server_url":                 "stdio",
+		"workspace_dependencies":         true,
+		"workspace_dependencies_runtime": runtimeRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recreated, err := New(original.(*Agent).WorkspaceAgentOptions())
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	opts := a.WorkspaceAgentOptions()
-	if got := opts["app_server_url"]; got != "stdio://" {
-		t.Fatalf("WorkspaceAgentOptions()[app_server_url] = %#v, want stdio://", got)
+	opts := recreated.(*Agent).WorkspaceAgentOptions()
+	for key, want := range map[string]any{
+		"backend":                        "app_server",
+		"app_server_url":                 "stdio://",
+		"workspace_dependencies":         true,
+		"workspace_dependencies_runtime": runtimeRoot,
+	} {
+		if got := opts[key]; got != want {
+			t.Errorf("recreated workspace option %q = %#v, want %#v", key, got, want)
+		}
 	}
 }
 
