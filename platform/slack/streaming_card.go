@@ -217,7 +217,7 @@ func splitSlackChunks(text string, maxBytes int) []string {
 	}
 
 	if len(current) > 0 {
-		if !(openFence != "" && len(current) == 1 && current[0] == openFence) {
+		if openFence == "" || len(current) != 1 || current[0] != openFence {
 			chunk := strings.Join(current, "\n")
 			if openFence != "" {
 				chunk += closingFence
