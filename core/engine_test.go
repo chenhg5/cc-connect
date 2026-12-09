@@ -18244,3 +18244,128 @@ func TestCmdCurrent_UsesNativeSummaryForCurrentAgentSession(t *testing.T) {
 		t.Fatalf("/list item count = %d, want %d\n%s", got, len(nativeSessions), p.sent[0])
 	}
 }
+
+func cardReferenceTestConfig() ReferenceRenderCfg {
+	return ReferenceRenderCfg{
+		NormalizeAgents: []string{"codex"},
+		RenderPlatforms: []string{"feishu"},
+		DisplayPath:     "relative",
+		MarkerStyle:     "emoji",
+		EnclosureStyle:  "code",
+	}
+}
+
+// Rich cards are built by the platform, so they used to skip
+// TransformLocalReferences: thinking, tool steps and the final reply kept
+// their full local paths.
+func TestProcessInteractiveEvents_RichCardRendersLocalReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	p := &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "rich", ToolMessages: true,
+		ThinkingMessages: true, ThinkingMaxLen: 300, ToolMaxLen: 500,
+	})
+	sessionKey := "feishu:user-rich-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-rich-refs")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-refs", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventText, Content: "edited /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-refs", time.Now(), nil, nil, state.replyCtx, 0)
+
+	starts, streams, updates, _ := p.snapshot()
+	all := strings.Join(append(append(starts, streams...), updates...), "\n")
+	if strings.Contains(all, "/root/code") {
+		t.Fatalf("rich card leaked the local workspace path: %q", all)
+	}
+	if last := updates[len(updates)-1]; !strings.Contains(last, "demo/src/app.ts:42") {
+		t.Fatalf("final rich card lost the rendered reference: %q", last)
+	}
+}
+
+type recordingStepsRichCardPlatform struct {
+	stubRichCardSilentPlatform
+	mu2   sync.Mutex
+	steps []ToolStep
+}
+
+func (p *recordingStepsRichCardPlatform) BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, footer string) string {
+	p.mu2.Lock()
+	p.steps = append(p.steps[:0], steps...)
+	p.mu2.Unlock()
+	return p.stubRichCardSilentPlatform.BuildRichCard(status, title, steps, markdown, streaming, footer)
+}
+
+func TestProcessInteractiveEvents_RichCardRendersToolStepReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	p := &recordingStepsRichCardPlatform{stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "rich", ToolMessages: true,
+		ThinkingMessages: true, ThinkingMaxLen: 300, ToolMaxLen: 500,
+	})
+	sessionKey := "feishu:user-rich-steps"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-rich-steps")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-steps", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventResult, Content: "done", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-steps", time.Now(), nil, nil, state.replyCtx, 0)
+
+	p.mu2.Lock()
+	defer p.mu2.Unlock()
+	if len(p.steps) == 0 {
+		t.Fatal("no tool steps reached the rich card")
+	}
+	for _, s := range p.steps {
+		if strings.Contains(s.Summary, "/root/code") {
+			t.Fatalf("tool step %q leaked the local workspace path: %q", s.Name, s.Summary)
+		}
+	}
+}
+
+func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	card := &recordingStreamCard{}
+	p := &recordingStreamCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, card: card}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{ThinkingMessages: true, ThinkingMaxLen: 300, ToolMessages: true, ToolMaxLen: 500})
+	sessionKey := "feishu:user-stream-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-stream-refs")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-stream-refs", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-stream-refs", time.Now(), nil, nil, state.replyCtx, 0)
+
+	got := card.finalContent()
+	if strings.Contains(got, "/root/code") {
+		t.Fatalf("streaming card leaked the local workspace path: %q", got)
+	}
+	if !strings.Contains(got, "demo/src/app.ts:42") {
+		t.Fatalf("streaming card lost the rendered reference: %q", got)
+	}
+}
