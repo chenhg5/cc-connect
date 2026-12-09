@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"log/slog"
 	"strings"
 )
 
@@ -16,16 +17,17 @@ import (
 // The collector owns only this state; it never touches engine cursors or the
 // silent* flags. Capturing off is a strict no-op.
 type ProcessMessageCollector struct {
-	enabled    bool
-	writer     ProcessMessageWriter
-	streamer   ProcessCardStreamer
-	turnID     string
-	title      string
-	panelTitle string
-	entries    []string
-	started    bool
-	replyCtx   any
-	ctx        context.Context
+	enabled        bool
+	writer         ProcessMessageWriter
+	streamer       ProcessCardStreamer
+	turnID         string
+	title          string
+	panelTitle     string
+	entries        []string
+	started        bool
+	streamerFailed bool // Start failed; this turn falls back to the writer
+	replyCtx       any
+	ctx            context.Context
 }
 
 // NewProcessMessageCollector creates a walled-off collector. Exactly one of
@@ -58,17 +60,31 @@ func (c *ProcessMessageCollector) Collect(segment string) {
 	if s == "" || isEllipsisOnly(s) {
 		return
 	}
-	if c.streamer != nil {
+	if c.streamer != nil && !c.streamerFailed {
 		if !c.started {
 			c.started = true // mark attempted even on failure to avoid repeat Start calls
 			if err := c.streamer.Start(c.ctx, c.replyCtx, c.turnID, c.title, c.panelTitle); err != nil {
-				return
+				// Card entity creation can fail transiently (e.g. Feishu cardkit
+				// HTTP 500). Degrade to the one-shot writer for this turn so the
+				// user still sees the folded card, and log it (previously silent,
+				// which made "cards disappeared" undiagnosable).
+				c.streamerFailed = true
+				slog.Warn("process card streamer start failed; falling back to writer",
+					"error", err, "turn", c.turnID)
 			}
 		}
-		_ = c.streamer.Append(c.ctx, s)
-		return
+		if !c.streamerFailed {
+			if err := c.streamer.Append(c.ctx, s); err != nil {
+				// A started card already exists; switching to the writer now
+				// would duplicate it, so keep streaming and just log.
+				slog.Warn("process card streamer append failed", "error", err, "turn", c.turnID)
+			}
+			return
+		}
 	}
-	c.entries = append(c.entries, s)
+	if c.writer != nil {
+		c.entries = append(c.entries, s)
+	}
 }
 
 // Bind supplies the context and reply context needed for lazy streamer Start.
@@ -85,11 +101,14 @@ func (c *ProcessMessageCollector) Finish(ctx context.Context, replyCtx any, reas
 	if !c.Captures() {
 		return nil
 	}
-	if c.streamer != nil {
+	if c.streamer != nil && !c.streamerFailed {
 		if !c.started {
 			return nil
 		}
 		return c.streamer.Finish(ctx, reason)
+	}
+	if c.writer == nil {
+		return nil
 	}
 	entries := c.entries
 	c.entries = nil

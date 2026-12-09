@@ -210,16 +210,20 @@ func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
 
 // stubProcessCardStreamer records the streamer lifecycle for tests.
 type stubProcessCardStreamer struct {
-	starts  []string // turnID per Start
-	appends []string
-	reasons []FinishReason
-	err     error
+	starts   []string // turnID per Start
+	appends  []string
+	reasons  []FinishReason
+	err      error
+	startErr error // when set, Start fails (exercises writer fallback)
 }
 
 var _ ProcessCardStreamer = (*stubProcessCardStreamer)(nil)
 
 func (s *stubProcessCardStreamer) Start(_ context.Context, _ any, turnID, _, _ string) error {
 	s.starts = append(s.starts, turnID)
+	if s.startErr != nil {
+		return s.startErr
+	}
 	return s.err
 }
 func (s *stubProcessCardStreamer) Append(_ context.Context, segment string) error {
@@ -273,5 +277,55 @@ func TestProcessMessageCollector_StreamingEmptyTurnNeverStarts(t *testing.T) {
 	}
 	if len(s.reasons) != 0 {
 		t.Fatalf("Finish called on empty turn: %#v", s.reasons)
+	}
+}
+
+// TDD (process card disappeared on cardkit 5xx): when the streaming card
+// cannot be started, the collector must FALL BACK to the writer so the turn's
+// intermediate messages still reach the user as a one-shot folded card.
+// Start must be attempted once and never retried; Append must not run.
+func TestProcessMessageCollector_StreamerStartFailureFallsBackToWriter(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	s := &stubProcessCardStreamer{startErr: errors.New("cardkit: HTTP 500")}
+	c := NewProcessMessageCollector(true, w, "title", "panel", s, "turn-1")
+	c.Collect("first")
+	c.Collect("second")
+	if len(s.starts) != 1 {
+		t.Fatalf("Start attempts = %d, want 1 (no retry)", len(s.starts))
+	}
+	if len(s.appends) != 0 {
+		t.Fatalf("Append ran after failed Start: %#v", s.appends)
+	}
+	if err := c.Finish(context.Background(), "reply", FinishCompleted); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(w.calls) != 1 {
+		t.Fatalf("writer calls = %d, want 1 (fallback)", len(w.calls))
+	}
+	if !reflect.DeepEqual(w.calls[0].entries, []string{"first", "second"}) {
+		t.Fatalf("writer entries = %#v, want [first second]", w.calls[0].entries)
+	}
+	if len(s.reasons) != 0 {
+		t.Fatalf("streamer Finish ran despite failed Start: %#v", s.reasons)
+	}
+}
+
+// TDD: after a failed Start, later segments in the SAME turn must keep going
+// to the writer buffer, not trigger another Start attempt.
+func TestProcessMessageCollector_StreamerStartFailureDoesNotRetryLater(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	s := &stubProcessCardStreamer{startErr: errors.New("cardkit: HTTP 500")}
+	c := NewProcessMessageCollector(true, w, "title", "panel", s, "turn-1")
+	c.Collect("first")
+	c.Collect("second")
+	c.Collect("third")
+	if len(s.starts) != 1 {
+		t.Fatalf("Start attempts = %d, want 1 across three segments", len(s.starts))
+	}
+	if err := c.Finish(context.Background(), "reply", FinishCompleted); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(w.calls) != 1 || !reflect.DeepEqual(w.calls[0].entries, []string{"first", "second", "third"}) {
+		t.Fatalf("writer did not receive all segments: %#v", w.calls)
 	}
 }
