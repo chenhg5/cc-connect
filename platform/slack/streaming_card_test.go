@@ -12,28 +12,28 @@ import (
 	"github.com/slack-go/slack"
 )
 
-// TestStreamingCard_FinalizeFallsBackToFreshPostOnOversize covers the
-// `msg_too_long` regression observed during v1.4.0-beta.1 QA: when an agent
-// reply grew past Slack's chat.update text limit (~4000 bytes), Finalize
-// failed with msg_too_long and the engine had to send a duplicate fallback
-// message. After the fix, Finalize detects the overflow up-front and posts
-// the full reply as a fresh message via chat.postMessage (which has a much
-// larger 40k limit), so the engine sees success and no duplicate is sent.
-func TestStreamingCard_FinalizeFallsBackToFreshPostOnOversize(t *testing.T) {
+// TestStreamingCard_FinalizeContinuesInPlaceOnOversize verifies that when a
+// streaming reply grows past slackUpdateMaxText, Finalize edits the existing
+// card in place with chunk 0 and posts ONLY the overflow continuation chunks
+// below (no duplicate full-text message), including multi-byte CJK payloads.
+func TestStreamingCard_FinalizeContinuesInPlaceOnOversize(t *testing.T) {
 	var (
 		postCalls   int32
 		updateCalls int32
-		lastPosted  string
+		updatedText string
+		tailPosts   []string
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
 		switch r.URL.Path {
 		case "/chat.postMessage":
-			atomic.AddInt32(&postCalls, 1)
-			if err := r.ParseForm(); err != nil {
-				t.Fatalf("ParseForm: %v", err)
+			n := atomic.AddInt32(&postCalls, 1)
+			if n > 1 {
+				tailPosts = append(tailPosts, r.FormValue("text"))
 			}
-			lastPosted = r.FormValue("text")
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":      true,
@@ -42,12 +42,13 @@ func TestStreamingCard_FinalizeFallsBackToFreshPostOnOversize(t *testing.T) {
 			})
 		case "/chat.update":
 			atomic.AddInt32(&updateCalls, 1)
+			updatedText = r.FormValue("text")
 			w.Header().Set("Content-Type", "application/json")
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok":      true,
 				"channel": "C1",
 				"ts":      "1700000000.0001",
-				"text":    "edited",
+				"text":    updatedText,
 			})
 		default:
 			t.Fatalf("unexpected slack API path %q", r.URL.Path)
@@ -58,35 +59,99 @@ func TestStreamingCard_FinalizeFallsBackToFreshPostOnOversize(t *testing.T) {
 	client := slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))
 	card := &slackStreamingCard{client: client, channel: "C1"}
 
-	// First (short) update posts the card via chat.postMessage.
 	if err := card.Update(context.Background(), "hello"); err != nil {
 		t.Fatalf("first Update: %v", err)
 	}
 	if got := atomic.LoadInt32(&postCalls); got != 1 {
 		t.Fatalf("postMessage calls after first update = %d, want 1", got)
 	}
-	if card.ts == "" {
-		t.Fatal("card.ts not set after first post")
-	}
 
-	// Oversized reply: bigger than slackUpdateMaxText. Finalize must NOT
-	// hit chat.update (would 413 with msg_too_long); it should fall back
-	// to a fresh postMessage with the full content.
 	huge := strings.Repeat("a", slackUpdateMaxText+1024)
 	if err := card.Finalize(context.Background(), huge); err != nil {
 		t.Fatalf("Finalize (oversized): %v", err)
 	}
-	if got := atomic.LoadInt32(&updateCalls); got != 0 {
-		t.Fatalf("chat.update calls = %d, want 0 (oversized payload should NOT touch chat.update)", got)
+	if got := atomic.LoadInt32(&updateCalls); got != 1 {
+		t.Fatalf("chat.update calls = %d, want 1 (chunk 0 edited in place)", got)
 	}
-	if got := atomic.LoadInt32(&postCalls); got != 2 {
-		t.Fatalf("postMessage calls after oversized finalize = %d, want 2 (initial + fallback)", got)
+	if len(updatedText) > slackUpdateMaxText {
+		t.Fatalf("chunk 0 len=%d exceeds slackUpdateMaxText=%d", len(updatedText), slackUpdateMaxText)
 	}
-	if !strings.HasPrefix(lastPosted, "aaaa") || len(lastPosted) < len(huge) {
-		t.Fatalf("oversized fallback postMessage text len=%d, want >= %d and prefixed with payload", len(lastPosted), len(huge))
+	if len(tailPosts) != 1 {
+		t.Fatalf("tail postMessage count = %d, want 1", len(tailPosts))
+	}
+	if combined := updatedText + tailPosts[0]; combined != huge {
+		t.Fatalf("combined len=%d, want %d (no duplicate or lost content)", len(combined), len(huge))
 	}
 	if card.failed {
-		t.Fatal("card marked failed despite successful oversized fallback")
+		t.Fatal("card marked failed despite successful chunked finalize")
+	}
+
+	// Multi-byte CJK (>3500 UTF-8 bytes, <3500 runes) must also split by byte
+	// budget so chunk 0 fits chat.update and only the tail is posted below.
+	atomic.StoreInt32(&postCalls, 0)
+	atomic.StoreInt32(&updateCalls, 0)
+	updatedText = ""
+	tailPosts = nil
+	cjkCard := &slackStreamingCard{client: client, channel: "C1"}
+	if err := cjkCard.Update(context.Background(), "预览"); err != nil {
+		t.Fatalf("CJK first Update: %v", err)
+	}
+	var lines []string
+	for i := 0; i < 45; i++ {
+		lines = append(lines, "这是中文测试行用于验证三字节多字节字符分片不会重复发送正文内容。")
+	}
+	longCJK := strings.Join(lines, "\n")
+	if err := cjkCard.Finalize(context.Background(), longCJK); err != nil {
+		t.Fatalf("CJK Finalize: %v", err)
+	}
+	if len(updatedText) > slackUpdateMaxText || len(tailPosts) == 0 {
+		t.Fatalf("CJK chunked finalize invalid: chunk0_len=%d tail_count=%d", len(updatedText), len(tailPosts))
+	}
+	reassembled := updatedText + "\n" + strings.Join(tailPosts, "\n")
+	if reassembled != longCJK {
+		t.Fatalf("CJK reassembled mismatch: got len=%d want len=%d", len(reassembled), len(longCJK))
+	}
+}
+
+// TestStreamingCard_FinalizeDeletesOldCardWhenUpdateFails ensures that if
+// chat.update still fails during oversize continuation, Finalize posts the
+// chunked reply fresh and deletes the superseded card to avoid duplicate text.
+func TestStreamingCard_FinalizeDeletesOldCardWhenUpdateFails(t *testing.T) {
+	var (
+		postCalls   int32
+		deleteCalls int32
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat.postMessage":
+			atomic.AddInt32(&postCalls, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700000000.0001"})
+		case "/chat.update":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error": "msg_too_long"})
+		case "/chat.delete":
+			atomic.AddInt32(&deleteCalls, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700000000.0001"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))
+	card := &slackStreamingCard{client: client, channel: "C1"}
+	if err := card.Update(context.Background(), "partial"); err != nil {
+		t.Fatalf("Update: %v", err)
+	}
+	huge := strings.Repeat("x", slackUpdateMaxText+500)
+	if err := card.Finalize(context.Background(), huge); err != nil {
+		t.Fatalf("Finalize fallback: %v", err)
+	}
+	if got := atomic.LoadInt32(&deleteCalls); got != 1 {
+		t.Fatalf("chat.delete calls = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(&postCalls); got < 3 {
+		t.Fatalf("postMessage calls = %d, want >= 3 (initial + 2 fresh chunks)", got)
 	}
 }
 

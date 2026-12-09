@@ -6016,6 +6016,63 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
 
+	flushHiddenStepSegment := func(p Platform, replyCtx any) {
+		if len(textParts) <= segmentStart {
+			return
+		}
+		silentBoundary = len(textParts)
+		if streamCard != nil && !streamCard.Failed() {
+			if e.display.Mode == "quiet" {
+				if cardAnswerText.Len() > 0 {
+					cardAnswerText.WriteString("\n\n")
+					textParts = append(textParts, "\n\n")
+				}
+			} else {
+				// Compact mode with streaming card: finalize the intermediate segment
+				// on its existing card (avoiding duplicate sendWorkspace posts) and
+				// rotate to a fresh lazy card so cardAnswerText stays per-segment.
+				segment := strings.TrimSpace(strings.Join(textParts[segmentStart:], ""))
+				if segment != "" {
+					_ = streamCard.Finalize(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, segment))
+					cardThinkingText = ""
+					cardToolCalls = nil
+					cardAnswerText.Reset()
+					if scp, ok := p.(StreamingCardPlatform); ok {
+						if sc, err := scp.CreateStreamingCard(e.ctx, replyCtx); err == nil {
+							streamCard = sc
+						} else {
+							streamCard = nil
+						}
+					} else {
+						streamCard = nil
+					}
+				}
+				segmentStart = len(textParts)
+			}
+			silentHold = false
+			return
+		}
+		if e.display.Mode == "quiet" {
+			if sp.canPreview() && sp.appendSeparator("\n\n") {
+				textParts = append(textParts, "\n\n")
+			}
+		} else {
+			if sp.canPreview() {
+				sp.freeze()
+				sp.detachPreview()
+			} else {
+				segment := strings.Join(textParts[segmentStart:], "")
+				if segment != "" {
+					for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
+						sendWorkspace(p, replyCtx, chunk)
+					}
+				}
+			}
+			segmentStart = len(textParts)
+		}
+		silentHold = false
+	}
+
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
 	// is only needed when the platform doesn't support cards or card creation failed.
@@ -6260,26 +6317,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
 			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
-				silentBoundary = len(textParts)
-				if e.display.Mode == "quiet" {
-					if sp.canPreview() && sp.appendSeparator("\n\n") {
-						textParts = append(textParts, "\n\n")
-					}
-				} else {
-					if sp.canPreview() {
-						sp.freeze()
-						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-				}
-				silentHold = false
+				flushHiddenStepSegment(p, replyCtx)
 			}
 			if e.display.ThinkingMessages && event.Content != "" {
 				// --- StreamingCard path ---
@@ -6347,26 +6385,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
 			if !e.display.ToolMessages && len(textParts) > segmentStart {
-				silentBoundary = len(textParts)
-				if e.display.Mode == "quiet" {
-					if sp.canPreview() && sp.appendSeparator("\n\n") {
-						textParts = append(textParts, "\n\n")
-					}
-				} else {
-					if sp.canPreview() {
-						sp.freeze()
-						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						if segment != "" {
-							for _, chunk := range SplitMessageCodeFenceAware(segment, maxPlatformMessageLen) {
-								sendWorkspace(p, replyCtx, chunk)
-							}
-						}
-					}
-					segmentStart = len(textParts)
-				}
-				silentHold = false
+				flushHiddenStepSegment(p, replyCtx)
 			}
 			if e.display.ToolMessages {
 				// --- StreamingCard path ---
@@ -7084,6 +7103,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cardBody := fullResponse
 				if isSilent {
 					cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
+				} else if segmentStart > 0 {
+					if segmentStart < len(textParts) {
+						cardBody = strings.Join(textParts[segmentStart:], "")
+						if stripped, ok := stripTrailingSilent(cardBody); ok {
+							cardBody = stripped
+						}
+						cardBody = strings.TrimSpace(cardBody)
+					} else {
+						cardBody = ""
+					}
 				}
 				finalContent := buildCardContent(cardThinkingText, cardToolCalls, cardBody)
 				if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
@@ -8581,7 +8610,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 				}
 			}
 			sb.WriteString(fmt.Sprintf("%s **%d.** %s · **%d** msgs · %s\n",
-				marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")))
+				marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Local().Format("01-02 15:04")))
 		}
 		if totalPages > 1 {
 			sb.WriteString(fmt.Sprintf(e.i18n.T(MsgListPageHint), page, totalPages))
@@ -14411,7 +14440,7 @@ func (e *Engine) renderDeleteModeSelectCard(sessionKey string, sessions *Session
 			btnType = "primary"
 		}
 		cb.ListItemBtn(
-			e.i18n.Tf(MsgListItem, marker, i+1, e.deleteSessionDisplayName(sessions, &s), s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
+			e.i18n.Tf(MsgListItem, marker, i+1, e.deleteSessionDisplayName(sessions, &s), s.MessageCount, s.ModifiedAt.Local().Format("01-02 15:04")),
 			btnText,
 			btnType,
 			action,
@@ -14982,7 +15011,7 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 			btnType = "primary"
 		}
 		cb.ListItemBtn(
-			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
+			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Local().Format("01-02 15:04")),
 			fmt.Sprintf("#%d", i+1),
 			btnType,
 			fmt.Sprintf("act:/switch %d", i+1),
