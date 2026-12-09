@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // Slack mrkdwn regex patterns (compiled once).
@@ -191,15 +192,16 @@ func convertSlackInline(s string) string {
 	s = strings.Join(lines, "\n")
 
 	// 6. Bold-italic: ***text*** → *_text_* (must precede bold)
-	s = reSlackBoldItalic.ReplaceAllString(s, "*_${1}_*")
+	s = replaceSlackDelimited(s, reSlackBoldItalic, "*_", "_*", resolvePH)
 
 	// 7. Bold: **text** → *text*
-	s = reSlackBold.ReplaceAllString(s, "*${1}*")
+	s = replaceSlackDelimited(s, reSlackBold, "*", "*", resolvePH)
 
 	// 8. Strikethrough: ~~text~~ → ~text~
-	s = reSlackStrike.ReplaceAllString(s, "~${1}~")
+	s = replaceSlackDelimited(s, reSlackStrike, "~", "~", resolvePH)
 
-	// 9. Headings & unordered lists (line-by-line).
+	// 9. Headings & unordered lists (line-by-line), plus CJK boundary spacing
+	//    for any pre-existing single-asterisk Slack bold (*中文*).
 	lines = strings.Split(s, "\n")
 	for i, line := range lines {
 		if m := reSlackHeading.FindStringSubmatch(line); m != nil {
@@ -208,8 +210,9 @@ func convertSlackInline(s string) string {
 			continue
 		}
 		if m := reSlackListBullet.FindStringSubmatch(line); m != nil {
-			lines[i] = slackBulletPrefix(m[1]) + m[2]
+			line = slackBulletPrefix(m[1]) + m[2]
 		}
+		lines[i] = padSlackSingleAsteriskCJK(line)
 	}
 	s = strings.Join(lines, "\n")
 
@@ -234,6 +237,134 @@ func unwrapInlineCode(s string) string {
 		return s[1 : len(s)-1]
 	}
 	return s
+}
+
+func isSlackBeforeDelimBoundary(r rune) bool {
+	switch r {
+	case '\n', '\r', ' ', '\t', '(', '[', '{', '"', '\'', '-', '/', '>':
+		return true
+	}
+	return false
+}
+
+func isSlackAfterDelimBoundary(r rune) bool {
+	switch r {
+	case '\n', '\r', ' ', '\t', '.', ',', ':', ';', '!', '?', ')', ']', '}', '"', '\'', '-', '/':
+		return true
+	}
+	return false
+}
+
+// replaceSlackDelimited converts Markdown delimited spans (**bold**, ***bi***,
+// ~~strike~~) into Slack mrkdwn while enforcing Slack's parser constraints:
+//   - No leading/trailing whitespace inside delimiters (* text * fails in Slack).
+//   - Space outside delimiters when adjacent to CJK/word/full-width chars.
+//   - Drop redundant *...* wrapping around a pure inline code span (*`code`*).
+func replaceSlackDelimited(s string, re *regexp.Regexp, openDelim, closeDelim string, resolvePH func(string) string) string {
+	matches := re.FindAllStringSubmatchIndex(s, -1)
+	if len(matches) == 0 {
+		return s
+	}
+
+	var b strings.Builder
+	b.Grow(len(s) + len(matches)*2)
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		inner := s[m[2]:m[3]]
+		b.WriteString(s[last:start])
+
+		trimmed := strings.Trim(inner, " \t")
+		if trimmed == "" {
+			b.WriteString(inner)
+			last = end
+			continue
+		}
+
+		// Determine preceding/following runes relative to the emitted span.
+		hasPrev := b.Len() > 0
+		var prevRune rune
+		if hasPrev {
+			prevRune, _ = utf8.DecodeLastRuneInString(b.String())
+		}
+		hasNext := end < len(s)
+		var nextRune rune
+		if hasNext {
+			nextRune, _ = utf8.DecodeRuneInString(s[end:])
+		}
+
+		// Skip redundant bold wrapper around a single inline code span (*`code`*).
+		if openDelim == "*" && closeDelim == "*" {
+			resolved := resolvePH(trimmed)
+			if unwrapInlineCode(resolved) != resolved {
+				if inner[0] == ' ' || inner[0] == '\t' {
+					if hasPrev && !isSlackBeforeDelimBoundary(prevRune) {
+						b.WriteByte(' ')
+					}
+				}
+				b.WriteString(trimmed)
+				if inner[len(inner)-1] == ' ' || inner[len(inner)-1] == '\t' {
+					if hasNext && !isSlackAfterDelimBoundary(nextRune) {
+						b.WriteByte(' ')
+					}
+				}
+				last = end
+				continue
+			}
+		}
+
+		if hasPrev && !isSlackBeforeDelimBoundary(prevRune) {
+			b.WriteByte(' ')
+		}
+		b.WriteString(openDelim)
+		b.WriteString(trimmed)
+		b.WriteString(closeDelim)
+		if hasNext && !isSlackAfterDelimBoundary(nextRune) {
+			b.WriteByte(' ')
+		}
+
+		last = end
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+// padSlackSingleAsteriskCJK adds outer boundary spaces around single-asterisk
+// *bold* spans that directly touch non-ASCII characters (CJK letters or
+// full-width punctuation), while leaving ASCII expressions (e.g. a*b*c) intact.
+func padSlackSingleAsteriskCJK(line string) string {
+	if !strings.Contains(line, "*") {
+		return line
+	}
+	matches := reSlackSingleBold.FindAllStringIndex(line, -1)
+	if len(matches) == 0 {
+		return line
+	}
+
+	var b strings.Builder
+	b.Grow(len(line) + len(matches)*2)
+	last := 0
+	for _, m := range matches {
+		start, end := m[0], m[1]
+		b.WriteString(line[last:start])
+
+		if b.Len() > 0 {
+			prevRune, _ := utf8.DecodeLastRuneInString(b.String())
+			if prevRune >= utf8.RuneSelf {
+				b.WriteByte(' ')
+			}
+		}
+		b.WriteString(line[start:end])
+		if end < len(line) {
+			nextRune, _ := utf8.DecodeRuneInString(line[end:])
+			if nextRune >= utf8.RuneSelf {
+				b.WriteByte(' ')
+			}
+		}
+		last = end
+	}
+	b.WriteString(line[last:])
+	return b.String()
 }
 
 func splitFileTarget(target string) (cleanPath, base, lineRef string) {

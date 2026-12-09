@@ -212,6 +212,26 @@ func TestMarkdownToSlackMrkdwn(t *testing.T) {
 			input: "```c++\nint x = **p;\n```\n**after**",
 			want:  "```c++\nint x = **p;\n```\n*after*",
 		},
+		{
+			name:  "bold with inner whitespace hoists spaces outside asterisks",
+			input: "Keep ** bold ** and **trimmed ** and ** lead** clean",
+			want:  "Keep *bold* and *trimmed* and *lead* clean",
+		},
+		{
+			name:  "bold and strike adjacent to CJK and full-width punctuation get outer spaces",
+			input: "把**真正赢过的地方**和**不如人家的地方**摊开；**上手门槛**：很低（~~旧方案~~）",
+			want:  "把 *真正赢过的地方* 和 *不如人家的地方* 摊开； *上手门槛* ：很低（ ~旧方案~ ）",
+		},
+		{
+			name:  "bold wrapping pure inline code or file link drops redundant asterisks",
+			input: "Check **`cc-connect`** and **[slack.go](file:///repo/slack.go#L10)** now",
+			want:  "Check `cc-connect` and `slack.go#L10` now",
+		},
+		{
+			name:  "pre-existing single-asterisk Slack bold adjacent to CJK gets outer spaces without breaking ASCII math",
+			input: "把*重点*讲清楚，*说明*：2 * 3 * 4 and foo*bar*baz",
+			want:  "把 *重点* 讲清楚， *说明* ：2 * 3 * 4 and foo*bar*baz",
+		},
 	}
 
 	for _, tt := range tests {
