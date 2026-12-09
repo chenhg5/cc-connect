@@ -231,6 +231,21 @@ topics when Telegram includes `message_thread_id`.
 
 When Telegram includes the original message, the agent receives its available text, including supported rich content, as `[Reply to NAME]: ...`. A non-empty quote selection supplied by Telegram appears as `[Quote]: ...`. Rich excerpts and quote selections are each limited to 2,000 Unicode code points, including any `[truncated]` marker. A rich excerpt can also be marked `[truncated]` if it reaches a processing limit.
 
+### 6.5 OpenCode Commentary as Separate Messages
+
+When OpenCode returns completed text parts marked as `commentary`, Telegram
+delivers each part as a separate message immediately. A later `final_answer`
+part is sent as the final message without replaying commentary that was already
+delivered. Text without phase metadata keeps the existing single-message
+aggregation behavior.
+
+The boundary is provider metadata from the current OpenCode run, not a model-
+supplied chat target. Every segment uses the Telegram chat and topic already
+bound to the incoming message. Stable OpenCode part IDs suppress replayed
+completed parts, including retries. If a commentary send fails, only its unsent
+suffix is retained for the terminal fallback; long parts are split at Telegram's
+message limit without resending successful chunks.
+
 ---
 
 ## Usage Example

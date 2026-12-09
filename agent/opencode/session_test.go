@@ -454,6 +454,76 @@ func TestExtractToolInput_PreservesStructuredParameters(t *testing.T) {
 	}
 }
 
+func TestOpencodeSessionHandleTextPreservesPhaseAndDeduplicatesPart(t *testing.T) {
+	s, err := newOpencodeSession(context.Background(), "echo", nil, "/tmp", "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	raw := map[string]any{
+		"part": map[string]any{
+			"id":   "prt_commentary",
+			"text": "first bubble",
+			"metadata": map[string]any{
+				"openai": map[string]any{
+					"itemId": "item_1",
+					"phase":  "commentary",
+				},
+			},
+		},
+	}
+	s.handleText(raw)
+	s.handleText(raw)
+
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventText || event.Content != "first bubble" {
+			t.Fatalf("event = %+v, want commentary text", event)
+		}
+		if event.PartID != "prt_commentary" || event.TextPhase != core.TextPhaseCommentary {
+			t.Fatalf("part identity = (%q, %q), want commentary part", event.PartID, event.TextPhase)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for text event")
+	}
+
+	select {
+	case event := <-s.events:
+		t.Fatalf("duplicate part emitted event: %+v", event)
+	default:
+	}
+}
+
+func TestOpenCodeTextPhaseSupportsAzureAndUnknownMetadata(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]any
+		want     string
+	}{
+		{
+			name: "azure final",
+			metadata: map[string]any{
+				"azure": map[string]any{"phase": "final_answer"},
+			},
+			want: core.TextPhaseFinalAnswer,
+		},
+		{
+			name:     "unknown phase",
+			metadata: map[string]any{"openai": map[string]any{"phase": "analysis"}},
+		},
+		{name: "missing metadata"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := opencodeTextPhase(tt.metadata); got != tt.want {
+				t.Fatalf("opencodeTextPhase() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
 // TestHandleToolUseCompletedDoesNotEmitExtraText verifies that a successfully
 // completed tool call does NOT emit an EventText (regression guard).
 func TestHandleToolUseCompletedDoesNotEmitExtraText(t *testing.T) {
