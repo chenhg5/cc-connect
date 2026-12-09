@@ -4692,6 +4692,15 @@ func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionMan
 					if !ps2.SetActiveProvider(p) {
 						slog.Warn("workspace provider override is no longer registered; keeping the project default",
 							"workspace", workspace, "provider", p)
+					} else if msw, ok := agent.(ModelSwitcher); ok {
+						// The rebuilt agent inherited the project model (or the
+						// previous provider's), and a provider without a default
+						// would then run it against this workspace's endpoint.
+						if active := ps2.GetActiveProvider(); active != nil {
+							msw.SetModel(active.Model)
+						} else {
+							msw.SetModel("")
+						}
 					}
 				}
 			}
@@ -12751,13 +12760,18 @@ func (e *Engine) applyGoto(agent Agent, sessions *SessionManager, switcher Provi
 				break
 			}
 		}
-		// Only clear when the agent's own model would actually be consulted. A
-		// provider with a model of its own wins over it in every transport, and on
-		// the agents that mirror SetModel onto the provider entry (kimi) clearing
-		// would throw away the default model restored above.
+		// Make the agent's own model follow the restored provider default too.
+		// "Provider-only" has to mean the new provider's default in every
+		// transport, not the model left behind by the previous /goto — on the
+		// agents that mirror SetModel onto the provider entry (kimi) clearing
+		// would also throw away the default model restored above.
 		active := switcher.GetActiveProvider()
-		if msw, ok := agent.(ModelSwitcher); ok && (active == nil || active.Model == "") {
-			msw.SetModel("")
+		if msw, ok := agent.(ModelSwitcher); ok {
+			if active != nil {
+				msw.SetModel(active.Model)
+			} else {
+				msw.SetModel("")
+			}
 		}
 	}
 	if setModel {
