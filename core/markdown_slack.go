@@ -497,9 +497,7 @@ func splitSlackTableRow(line string) []string {
 	if trimmed == "" || !strings.Contains(trimmed, "|") {
 		return nil
 	}
-	if strings.HasPrefix(trimmed, "|") {
-		trimmed = trimmed[1:]
-	}
+	trimmed = strings.TrimPrefix(trimmed, "|")
 	if strings.HasSuffix(trimmed, "|") && !strings.HasSuffix(trimmed, `\|`) {
 		trimmed = trimmed[:len(trimmed)-1]
 	}
