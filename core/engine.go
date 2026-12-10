@@ -2610,7 +2610,7 @@ func (e *Engine) syncSessionIndex(p Platform) {
 		return
 	}
 	go func() {
-		ctx, cancel := context.WithTimeout(e.ctx, 20*time.Second)
+		ctx, cancel := context.WithTimeout(e.ctx, 60*time.Second)
 		defer cancel()
 
 		entries := e.sessions.ActiveThreadSessions(p.Name())
@@ -2640,7 +2640,10 @@ func (e *Engine) syncSessionIndex(p Platform) {
 		}
 		var summaries map[string]string
 		if needSummary && e.agent != nil {
-			if list, err := e.agent.ListSessions(ctx); err == nil {
+			listCtx, listCancel := context.WithTimeout(ctx, 15*time.Second)
+			list, err := e.agent.ListSessions(listCtx)
+			listCancel()
+			if err == nil {
 				summaries = make(map[string]string, len(list))
 				for _, info := range list {
 					if info.Summary != "" {

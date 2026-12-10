@@ -7,6 +7,7 @@ import (
 	"os"
 	"sort"
 	"strings"
+	"sync"
 	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -14,8 +15,10 @@ import (
 )
 
 const (
-	sessionIndexHeaderPrefix = "📌 *Active Sessions*"
-	sessionIndexMaxBytes     = 3400
+	sessionIndexHeaderPrefix  = "📌 *Active Sessions*"
+	sessionIndexMaxBytes      = 3400
+	sessionIndexMaxMetaLookup = 25
+	sessionIndexMetaWorkers   = 6
 )
 
 type slackThreadMeta struct {
@@ -96,10 +99,10 @@ func (p *Platform) SyncSessionIndex(
 			return list[i].SessionKey > list[j].SessionKey
 		})
 
-		metas := make([]slackThreadMeta, len(list))
-		for i, entry := range list {
-			_, ts, _ := parseSlackThreadSessionKey(entry.SessionKey)
-			metas[i] = p.resolveThreadMetaLocked(ctx, ch, ts)
+		metas := p.resolveChannelThreadMetasLocked(ctx, ch, list)
+		if ctx.Err() != nil {
+			slog.Warn("slack: session index sync timed out", "channel", ch, "error", ctx.Err())
+			return
 		}
 
 		text := formatSlackSessionIndex(list, metas, homeDir)
@@ -132,7 +135,7 @@ func (p *Platform) SyncSessionIndex(
 			}
 			errStr := err.Error()
 			if !strings.Contains(errStr, "message_not_found") && !strings.Contains(errStr, "cant_update_message") {
-				slog.Debug("slack: pinned session index update failed", "channel", ch, "error", err)
+				slog.Warn("slack: pinned session index update failed", "channel", ch, "error", err)
 				continue
 			}
 			delete(p.pinnedVerified, ch)
@@ -140,7 +143,7 @@ func (p *Platform) SyncSessionIndex(
 
 		_, newTS, err := p.client.PostMessageContext(ctx, ch, slack.MsgOptionText(text, false))
 		if err != nil {
-			slog.Debug("slack: failed to post session index", "channel", ch, "error", err)
+			slog.Warn("slack: failed to post session index", "channel", ch, "error", err)
 			continue
 		}
 		p.lastIndexText[ch] = text
@@ -168,12 +171,43 @@ func (p *Platform) ensureSessionIndexPinnedLocked(ctx context.Context, ch, ts st
 	p.pinnedVerified[ch] = true
 }
 
-func (p *Platform) resolveThreadMetaLocked(ctx context.Context, ch, threadTS string) slackThreadMeta {
-	cacheKey := ch + ":" + threadTS
-	if m, ok := p.threadMetaCache[cacheKey]; ok {
-		return m
+func (p *Platform) resolveChannelThreadMetasLocked(ctx context.Context, ch string, list []core.ThreadSessionEntry) []slackThreadMeta {
+	metas := make([]slackThreadMeta, len(list))
+	lookupLimit := len(list)
+	if lookupLimit > sessionIndexMaxMetaLookup {
+		lookupLimit = sessionIndexMaxMetaLookup
 	}
+	var (
+		wg      sync.WaitGroup
+		missIdx []int
+	)
+	sem := make(chan struct{}, sessionIndexMetaWorkers)
+	for i := 0; i < lookupLimit; i++ {
+		_, ts, _ := parseSlackThreadSessionKey(list[i].SessionKey)
+		if m, ok := p.threadMetaCache[ch+":"+ts]; ok {
+			metas[i] = m
+			continue
+		}
+		missIdx = append(missIdx, i)
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(idx int, threadTS string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			metas[idx] = p.fetchThreadMeta(ctx, ch, threadTS)
+		}(i, ts)
+	}
+	wg.Wait()
+	for _, i := range missIdx {
+		if metas[i].trigger != "" || metas[i].permalink != "" {
+			_, ts, _ := parseSlackThreadSessionKey(list[i].SessionKey)
+			p.threadMetaCache[ch+":"+ts] = metas[i]
+		}
+	}
+	return metas
+}
 
+func (p *Platform) fetchThreadMeta(ctx context.Context, ch, threadTS string) slackThreadMeta {
 	var meta slackThreadMeta
 	hist, err := p.client.GetConversationHistoryContext(ctx, &slack.GetConversationHistoryParameters{
 		ChannelID: ch,
@@ -190,10 +224,6 @@ func (p *Platform) resolveThreadMetaLocked(ctx context.Context, ch, threadTS str
 		Ts:      threadTS,
 	}); err == nil {
 		meta.permalink = link
-	}
-
-	if meta.trigger != "" || meta.permalink != "" {
-		p.threadMetaCache[cacheKey] = meta
 	}
 	return meta
 }
