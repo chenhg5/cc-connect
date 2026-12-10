@@ -42,6 +42,7 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/current` | Show current session info |
 | `/history [n]` | Show last n messages (default 10; each entry follows `[display].history_max_len`, default 1000) |
 | `/usage` | Show account/model quota usage (if supported) |
+| `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
 | `/model [switch <alias>]` | List available models or switch by alias |
 | `/dir [path]` | Show or switch the agent work directory |
@@ -53,6 +54,8 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/help` | Show available commands |
 
 During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
+
+With Antigravity, `/usage` displays the remaining quota and reset times for each model group reported by the CLI. `/compress` runs Antigravity's native `/compact` command in the current session. Native compaction requires Antigravity CLI 1.2.15 or newer.
 
 Use `/ps` (or `/btw`) to add instructions while a task is running. An idle session rejects the command. The delivery confirmation means the bridge sent the request, not that the agent has finished processing it.
 
