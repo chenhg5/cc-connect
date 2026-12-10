@@ -8,6 +8,10 @@ import (
 
 func TestCUJ_B10_AgentSwitchBootstrapsHistory(t *testing.T) {
 	env := newCUJEnv(t)
+	replies := make(chan string, 8)
+	env.plat.sentNotify = replies
+	// Cleanup runs before the TempDir cleanup registered by newCUJEnv.
+	t.Cleanup(func() { _ = env.engine.Stop() })
 	key := "test:alice"
 	session := env.engine.sessions.GetOrCreateActive(key)
 	session.AddHistory("user", "previous user context")
@@ -42,6 +46,28 @@ func TestCUJ_B10_AgentSwitchBootstrapsHistory(t *testing.T) {
 	})
 	if second := firstSession.getSentPrompts()[1]; strings.Contains(second, "prior conversation") {
 		t.Fatalf("history injected again into same native conversation: %q", second)
+	}
+
+	// Send records a prompt before its EventResult is processed. Wait for the
+	// second result to reach the platform: the engine persists assistant history
+	// before sending it, so no session-file write is left racing TempDir cleanup.
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case <-replies:
+			completed := 0
+			for _, entry := range session.GetHistory(0) {
+				if entry.Role == "assistant" && entry.Content == "ok" {
+					completed++
+				}
+			}
+			if completed >= 2 {
+				return
+			}
+		case <-deadline.C:
+			t.Fatalf("second switched turn did not finish (history: %#v)", session.GetHistory(0))
+		}
 	}
 }
 
