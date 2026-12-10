@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -338,7 +340,15 @@ func (s *piSession) startRPC(resumeID string) error {
 		"id":   stateProbeID,
 	}); err != nil {
 		slog.Warn("piSession: failed to write get_state probe; aborting RPC start", "error", err)
+		// A child that exited while we wrote the probe may still be flushing
+		// stderr. Let the read loop reap it before taking the hard-kill path.
+		if errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) {
+			s.waitRPCExit(rpcGracePeriod)
+		}
 		s.killRPC()
+		if stderrMsg := strings.TrimSpace(s.stderrBuf.String()); stderrMsg != "" {
+			return fmt.Errorf("piSession: write get_state probe: %w; stderr: %s", err, stderrMsg)
+		}
 		return fmt.Errorf("piSession: write get_state probe: %w", err)
 	}
 
