@@ -47,6 +47,14 @@ func serializeCard(c *core.Card) map[string]any {
 				"type": "select", "placeholder": e.Placeholder,
 				"options": opts, "init_value": e.InitValue,
 			})
+		case core.CardCollapsible:
+			// Degrade: render title and nested markdown as plain content blocks.
+			elements = append(elements, map[string]any{"type": "markdown", "content": "**" + e.Title + "**"})
+			for _, el := range e.Elements {
+				if md, ok := el.(core.CardMarkdown); ok {
+					elements = append(elements, map[string]any{"type": "markdown", "content": md.Content})
+				}
+			}
 		}
 	}
 	result["elements"] = elements
