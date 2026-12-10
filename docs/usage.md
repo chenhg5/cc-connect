@@ -1253,7 +1253,7 @@ The Bridge exposes a WebSocket + REST server so external adapters (custom UIs, b
 
 The `/web setup` command enables Bridge automatically alongside the Management API.
 
-### Manual Configuration
+### Bridge Configuration
 
 Add the following to `config.toml`:
 
@@ -1266,11 +1266,30 @@ path = "/bridge/ws"             # WebSocket endpoint path
 cors_origins = ["*"]            # Allowed CORS origins; empty = no CORS
 ```
 
+A minimal configuration using Bridge as the only messaging transport omits `[[projects.platforms]]`:
+
+```toml
+[bridge]
+enabled = true
+token = "your-bridge-secret"
+
+[[projects]]
+name = "external"
+
+[projects.agent]
+type = "claudecode"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+```
+
+Static messaging platforms are optional while Bridge is enabled. External adapters can connect after cc-connect starts. Startup requires a working Bridge listener when any project has no static platform.
+
 Then restart cc-connect.
 
 ### Authentication
 
-All Bridge connections require a token. Supported methods:
+Bridge requires a token unless you explicitly set `insecure = true` and leave the token empty for local development. Supported token methods:
 
 - Query parameter: `?token=<bridge-token>`
 - Header: `Authorization: Bearer <bridge-token>`

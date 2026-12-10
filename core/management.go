@@ -434,7 +434,7 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 	platformSet := make(map[string]bool)
 	var degradedEntries []map[string]any
 	for _, e := range m.engines {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			platformSet[p.Name()] = true
 			// Issue #1618: surface per-platform degraded state in the
 			// management API so external monitors can alert on it.
@@ -598,8 +598,9 @@ func (m *ManagementServer) handleProjects(w http.ResponseWriter, r *http.Request
 
 	projects := make([]map[string]any, 0, len(m.engines))
 	for name, e := range m.engines {
-		platNames := make([]string, len(e.platforms))
-		for i, p := range e.platforms {
+		platforms := e.platformSnapshot()
+		platNames := make([]string, len(platforms))
+		for i, p := range platforms {
 			platNames[i] = p.Name()
 		}
 
@@ -687,8 +688,9 @@ func (m *ManagementServer) handleProjectRoutes(w http.ResponseWriter, r *http.Re
 
 func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Request, name string, e *Engine) {
 	if r.Method == http.MethodGet {
-		platInfos := make([]map[string]any, len(e.platforms))
-		for i, p := range e.platforms {
+		platforms := e.platformSnapshot()
+		platInfos := make([]map[string]any, len(platforms))
+		for i, p := range platforms {
 			entry := map[string]any{
 				"type":      p.Name(),
 				"connected": true,

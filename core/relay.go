@@ -283,7 +283,7 @@ func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayRespo
 
 // sendToGroup sends a message to the group chat for visibility.
 func (rm *RelayManager) sendToGroup(ctx context.Context, e *Engine, platform, sessionKey, content string) {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() != platform {
 			continue
 		}
@@ -369,7 +369,7 @@ func parseSessionKeyParts(sessionKey string) (platform, chatID string, err error
 // gives the caller's platform a chance to override via the optional
 // core.RelayGroupVisibilityTarget interface.
 //
-// Looking the platform up via sourceEngine.platforms (not targetEngine)
+// Looking the platform up on the source engine
 // matches the existing sendToGroup() resolution path — the visibility
 // echo is dispatched as the source bot, so the source engine's
 // platform impl is authoritative for the key format.
@@ -378,7 +378,7 @@ func (rm *RelayManager) resolveGroupVisibilityKey(platform, chatID, callerSessio
 	if sourceEngine == nil {
 		return defaultKey
 	}
-	for _, p := range sourceEngine.platforms {
+	for _, p := range sourceEngine.platformSnapshot() {
 		if p.Name() != platform {
 			continue
 		}

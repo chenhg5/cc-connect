@@ -817,6 +817,11 @@ Messages within a single WebSocket connection are ordered. cc-connect processes 
 
 ## Configuration Example
 
+With Bridge enabled, a project may omit `[[projects.platforms]]` and use
+external adapters as its sole messaging transport. Adapters can register
+after startup. For a minimal project configuration, see
+[Bridge setup in the usage guide](usage.md#bridge-configuration).
+
 ```toml
 [bridge]
 enabled = true
