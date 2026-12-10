@@ -254,14 +254,27 @@ func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayRespo
 	relayCtx, cancel := rm.relayContext(ctx)
 	defer cancel()
 
-	response, err := targetEngine.HandleRelay(relayCtx, req.From, req.SessionKey, req.Message)
+	var visibleResponse string
+	response, err := targetEngine.handleRelay(relayCtx, req.From, req.SessionKey, req.Message, func(text string) {
+		visibleResponse = text
+	})
 	if err != nil {
 		return nil, fmt.Errorf("relay: %w", err)
 	}
 
+	// The group echo is a delivery to the chat, so it follows the same NO_REPLY
+	// contract as direct and background replies: a bare marker echoes nothing
+	// and a trailing marker is stripped. The caller still gets the raw response.
+	if text, silent := resolveUnsolicitedReply(visibleResponse); silent {
+		visibleResponse = ""
+	} else {
+		visibleResponse = text
+	}
+
 	// Post the response to the group chat for visibility.
-	if targetEngine != nil && visibility != RelayVisibilityNone {
-		label := relayVisibilityResponseLabel(visibility, toName, response)
+	// A tool-only completion has no assistant reply to show in the group.
+	if targetEngine != nil && visibility != RelayVisibilityNone && visibleResponse != "" {
+		label := relayVisibilityResponseLabel(visibility, toName, visibleResponse)
 		rm.sendToGroup(ctx, targetEngine, platform, groupSessionKey, label)
 	}
 

@@ -81,6 +81,7 @@ token = "ilink_bot_bearer_token"       # 必填；扫码或 bind 写入
 # route_tag = ""                       # 与 CLI --route-tag 一致
 # long_poll_timeout_ms = 35000
 # proxy = ""                           # 可选 HTTP 代理
+# cdn_use_proxy = false               # 可选；图片/文件等媒体 CDN 也走 proxy（默认 CDN 始终直连）
 ```
 
 ### `allow_from`
@@ -133,6 +134,7 @@ go build -tags no_weixin ./cmd/cc-connect
 | 扫码无反应 / 超时 | 检查网络、 `--api-url`、`--timeout`；重试 `weixin setup` |
 | 写入配置后仍收不到消息 | 确认 `allow_from`、进程已重启、微信端已发消息触发 `context_token` |
 | 媒体无法解密 | 核对 `cdn_base_url`、网关返回的加密字段是否齐全 |
+| 媒体上传/下载超时（`CDN upload request failed ... Client.Timeout`） | 媒体 CDN 默认始终直连、不走 `proxy`。若主机直连不到微信 CDN（如部分海外地域），设置 `proxy` 并打开 `cdn_use_proxy = true` |
 | 返回 errcode `-14` 等 | 多为会话过期，按日志提示暂停轮询后重新登录或稍后再试 |
 | 群里「添加成员」搜不到机器人 | 正常现象；个人微信通道不支持把机器人拉进群，见下一节 |
 

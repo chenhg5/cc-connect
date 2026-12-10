@@ -131,6 +131,23 @@ enabled = false
 
 `work_dir` 和只读沙箱本身不能将读取范围限制在项目内。选择性读取需要兼容的 Codex 沙箱；Windows 请参考 [MXC 沙箱配置](https://learn.chatgpt.com/docs/windows/windows-sandbox)。权限配置约束本地沙箱工具，不约束独立 MCP 或连接器；获批的权限提升也可能允许额外访问。详见 [官方权限文档](https://learn.chatgpt.com/docs/permissions)。
 
+### 实验性 Codex Goal 自动继续
+
+对于 `type = "codex"` 且使用默认 `exec` 后端的项目，可启用对已有原生 Codex Goal 的自动继续：
+
+```toml
+[projects.agent.options]
+goal_auto_continue = true
+# 可选：省略或设为 0 表示每个用户回合的自动继续次数不限。
+goal_max_continuations = 3
+# 可选的内部提示词（Codex exec 不接受空标准输入）。
+goal_continuation_prompt = "Continue toward the active goal and stop when it is complete."
+```
+
+成功完成一个回合后，cc-connect 会从 Codex rollout 中读取最新的可识别 Goal 快照。只有 `active` 状态会触发下一回合。排队中的用户消息优先处理；内部继续提示词不会出现在 cc-connect 的用户历史中。`/stop`、回合失败、终止状态或无法读取的状态都会停止自动继续。
+
+此实验性选项依赖随 Codex 版本变化的 rollout 记录，包括原生 Goal 事件和序列化的 Goal 工具结果快照。在其他客户端修改的 Goal 可能尚未反映在快照中；rollout 中没有记录的变化无法被检测。此功能不会创建 Goal，也不添加 `/goal` 聊天命令。它仅适用于 exec 后端；app-server 的继续行为由 Codex 管理。无限继续可能持续消耗 token，直到观测到的状态改变；需要限制时请设置正数上限。
+
 ### macOS 上的 Codex CLI 查找
 
 Codex 适配器按以下顺序选择可执行文件：
@@ -176,6 +193,29 @@ cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
 
 然后在 `[projects.agent.options]` 中填写绝对路径，例如 `/Users/you/.codex-cc-connect`。如果多个项目要共用一个独立 home，也可以改用启动 cc-connect 的进程环境中的 `CODEX_HOME`；显式配置的 `codex_home` 优先于环境变量。
 
+### Codex 托管工作区依赖（实验性）
+
+调用 `load_workspace_dependencies` 的 Codex 文档和表格技能可以使用本机已安装的
+托管运行时，包括其中的 `@oai/artifact-tool`。此选项默认关闭，仅支持 Codex
+`app_server` 后端的本机 stdio 连接。
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# 可选，覆盖运行时路径
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect 依次使用配置中的运行时路径、启动 cc-connect 的进程环境变量
+`CODEX_PRIMARY_RUNTIME` 和默认路径 `~/.cache/codex-runtimes/codex-primary-runtime`。
+运行时需提前安装，并与宿主机的操作系统和架构匹配。cc-connect 会验证运行时清单及必需的
+文件和目录，并直接使用已安装的文件。
+
+启用后，如果已有会话尚未注册该工具，请用 `/new` 新建会话。该工具会把运行时的绝对路径
+返回给 Codex 会话，请仅向可信项目和用户开放。
+
 ### Cursor Agent 模式
 
 | 模式 | 配置值 | 行为 |
@@ -206,6 +246,15 @@ Cursor 项目可在 `[projects.agent.options]` 中设置可选的 `instructions_
 |------|--------|------|
 | 默认 | `default` | 标准权限 |
 | YOLO | `yolo` | 跳过所有检查 |
+
+> **OpenCode `question` 工具：** `opencode run --format json` 无法转发或回答
+> OpenCode 原生的交互式 `question` 工具，模型一旦调用，这一轮就会永远卡住。因此
+> cc-connect 会在 OpenCode 会话中禁用该工具（在 `OPENCODE_PERMISSION` 中设置
+> `"question": "deny"`，你在其中配置的其他权限保持不变）。恢复已有会话时，还会通过
+> 临时的本地回环 `opencode serve` 检查该会话持久化的权限规则，必要时追加一条针对
+> `question` 的通配 deny。这项针对已有会话的检查是尽力而为：如果无法生效，cc-connect
+> 会记录一条警告并照常发送消息，此时模型若调用 `question`，这一轮仍可能卡住。模型仍然
+> 可以用普通聊天文字向用户提问和确认。
 
 ### 配置示例
 
