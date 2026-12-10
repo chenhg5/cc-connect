@@ -172,7 +172,7 @@ func sanitizePathSegment(s string) string {
 
 // New constructs a Weixin platform. Required options: token.
 // Optional: base_url, cdn_base_url (default https://novac2c.cdn.weixin.qq.com/c2c), allow_from, route_tag, account_id, long_poll_timeout_ms,
-// state_dir (override persistence dir), proxy, cc_data_dir + cc_project (injected by main).
+// state_dir (override persistence dir), proxy, cdn_use_proxy, cc_data_dir + cc_project (injected by main).
 func New(opts map[string]any) (core.Platform, error) {
 	token, _ := opts["token"].(string)
 	if strings.TrimSpace(token) == "" {
@@ -216,6 +216,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 
 	httpClient := &http.Client{Timeout: defaultAPITimeout}
+	var proxy *url.URL
 	if proxyURL, _ := opts["proxy"].(string); proxyURL != "" {
 		u, err := url.Parse(proxyURL)
 		if err != nil {
@@ -228,12 +229,22 @@ func New(opts map[string]any) (core.Platform, error) {
 		}
 		httpClient.Transport = &http.Transport{Proxy: http.ProxyURL(u)}
 		slog.Info("weixin: using proxy", "proxy", u.Redacted())
+		proxy = u
 	}
 
 	// CDN 客户端：微信国内 CDN 必须直连，绕过环境变量中的代理（如 HTTPS_PROXY）
 	cdnHttpClient := &http.Client{
 		Timeout:   60 * time.Second,
 		Transport: &http.Transport{Proxy: nil},
+	}
+	// cdn_use_proxy: send CDN uploads/downloads through `proxy` as well, for hosts
+	// that cannot reach the mainland CDN directly (e.g. some overseas regions).
+	if pickBool(opts["cdn_use_proxy"]) {
+		if proxy == nil {
+			return nil, fmt.Errorf("weixin: cdn_use_proxy requires proxy")
+		}
+		cdnHttpClient.Transport = &http.Transport{Proxy: http.ProxyURL(proxy)}
+		slog.Info("weixin: CDN uses proxy", "proxy", proxy.Redacted())
 	}
 
 	if burstLimit <= 0 {
