@@ -142,6 +142,7 @@ func TestOpencodeStepFinishUsageWiring(t *testing.T) {
 		[]string{"-test.run=TestOpencodeStepFinishUsageWiring", "--"},
 		workDir,
 		"",
+		"",
 		"default",
 		"",
 		"",

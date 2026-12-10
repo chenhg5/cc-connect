@@ -71,7 +71,7 @@ func TestOpencodeSessionEntry_Unmarshal(t *testing.T) {
 // the ContinueSession sentinel (__continue__) is not passed as a literal
 // session ID to the CLI. This was fixed in PR #249.
 func TestNewOpencodeSession_ContinueSessionTreatedAsFresh(t *testing.T) {
-	s, err := newOpencodeSession(context.Background(), "echo", nil, "/tmp", "", "default", "", core.ContinueSession, nil)
+	s, err := newOpencodeSession(context.Background(), "echo", nil, "/tmp", "", "", "", "default", core.ContinueSession, nil)
 	if err != nil {
 		t.Fatalf("newOpencodeSession: %v", err)
 	}
@@ -129,6 +129,20 @@ func TestOpencodeSessionBuildRunArgsIncludesImagesAsFiles(t *testing.T) {
 	}
 }
 
+func TestOpencodeSessionBuildRunArgsIncludesReasoningVariant(t *testing.T) {
+	s := &opencodeSession{model: "openai/gpt-6.2-astra", reasoningEffort: "high"}
+	got := s.buildRunArgs("hi", nil, "")
+	want := []string{
+		"run", "--format", "json",
+		"--model", "openai/gpt-6.2-astra",
+		"--variant", "high",
+		"--thinking",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("args = %#v, want %#v", got, want)
+	}
+}
+
 // opencode v2's `run` rejects --dir, so the work dir must only reach opencode
 // as the process cwd (#2076).
 func TestOpencodeSessionBuildRunArgsOmitsDirFlag(t *testing.T) {
@@ -180,6 +194,7 @@ func TestOpencodeSessionSendRunsInWorkDir(t *testing.T) {
 		os.Args[0],
 		[]string{"-test.run=TestOpencodeSessionSendRunsInWorkDir", "--"},
 		workDir,
+		"",
 		"",
 		"default",
 		"",
@@ -430,6 +445,58 @@ func TestHandleToolUsePermissionDeniedEmitsEventText(t *testing.T) {
 	}
 }
 
+// TestHandleToolUsePermissionDeniedBoundsRuleset is a regression test for the
+// chat flood: opencode embeds its entire permission ruleset (tens of KB) in a
+// rejected tool's error message, and forwarding that verbatim produced a 94 KB
+// reply split into a wall of messages and polluted the model's context. The
+// surfaced text must keep the leading explanation but drop the ruleset.
+func TestHandleToolUsePermissionDeniedBoundsRuleset(t *testing.T) {
+	ruleset := strings.Repeat(`{"permission":"external_directory","pattern":"/Users/ids/.claude/skills/x/*","action":"allow"},`, 400)
+	errMsg := "The user has specified a rule which prevents you from using this specific tool call. Here are some of the relevant rules [" + ruleset + "]"
+	payload := map[string]any{
+		"type": "tool_use",
+		"part": map[string]any{
+			"tool": "glob",
+			"state": map[string]any{
+				"status": "error",
+				"error":  errMsg,
+				"input":  map[string]any{"pattern": "**/*"},
+			},
+		},
+	}
+	rawJSON, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	var raw map[string]any
+	if err := json.Unmarshal(rawJSON, &raw); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &opencodeSession{events: make(chan core.Event, 4), ctx: ctx}
+	s.handleToolUse(raw)
+
+	var events []core.Event
+	for len(s.events) > 0 {
+		events = append(events, <-s.events)
+	}
+	if len(events) < 2 || events[1].Type != core.EventText {
+		t.Fatalf("expected an EventText rejection notice, got %v", events)
+	}
+	content := events[1].Content
+	if len(content) > 400 {
+		t.Fatalf("surfaced rejection is %d bytes, want a bounded notice", len(content))
+	}
+	if strings.Contains(content, "external_directory") {
+		t.Fatalf("surfaced rejection must not embed the permission ruleset: %q", content)
+	}
+	if !strings.Contains(content, "prevents you from using") {
+		t.Fatalf("surfaced rejection lost the reason: %q", content)
+	}
+}
+
 func TestExtractToolInput_PreservesStructuredParameters(t *testing.T) {
 	input := extractToolInput(map[string]any{
 		"title": "include",
@@ -654,7 +721,7 @@ func TestOpencodeSessionDeniesQuestionOnResumedSession(t *testing.T) {
 	})
 
 	wrapperArgs := []string{"--wrapper-flag"}
-	s, err := newOpencodeSession(context.Background(), "opencode", wrapperArgs, workDir, "openai/test", "default", "", "ses_test", []string{
+	s, err := newOpencodeSession(context.Background(), "opencode", wrapperArgs, workDir, "openai/test", "", "default", "", "ses_test", []string{
 		"OPENCODE_SERVER_USERNAME=tester",
 		"OPENCODE_SERVER_PASSWORD=secret",
 	})
@@ -695,7 +762,7 @@ func TestOpencodeSessionKeepsExistingFinalQuestionDeny(t *testing.T) {
 
 	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
 
-	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "", "default", "", "ses_test", nil)
 	if err != nil {
 		t.Fatalf("newOpencodeSession: %v", err)
 	}
@@ -743,7 +810,7 @@ func newResumedTestSession(t *testing.T, start func(call int) (string, error)) (
 	stubOpenCodeServer(t, func([]string) (string, error) {
 		return start(int(starts.Add(1)))
 	})
-	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "", "default", "", "ses_test", nil)
 	if err != nil {
 		t.Fatalf("newOpencodeSession: %v", err)
 	}
@@ -777,7 +844,7 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 		return "", fmt.Errorf("serve is broken")
 	})
 
-	s, err := newOpencodeSession(context.Background(), script, nil, dir, "openai/test", "default", "", "ses_test",
+	s, err := newOpencodeSession(context.Background(), script, nil, dir, "openai/test", "", "default", "", "ses_test",
 		[]string{"FAKE_OPENCODE_RECORD=" + record})
 	if err != nil {
 		t.Fatalf("newOpencodeSession: %v", err)
@@ -1014,7 +1081,7 @@ func TestOpencodeSessionSkipsPermissionPreparationForNewSession(t *testing.T) {
 		return "", fmt.Errorf("unexpected")
 	})
 
-	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "", nil)
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "", "default", "", "", nil)
 	if err != nil {
 		t.Fatalf("newOpencodeSession: %v", err)
 	}
