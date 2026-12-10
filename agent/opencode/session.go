@@ -759,7 +759,7 @@ func (s *opencodeSession) handleToolUse(raw map[string]any) {
 			errMsg, _ := state["error"].(string)
 			if errMsg != "" {
 				slog.Info("opencodeSession: tool rejected, surfacing error as text", "tool", toolName, "error", errMsg)
-				errEvt := core.Event{Type: core.EventText, Content: errMsg}
+				errEvt := core.Event{Type: core.EventText, Content: toolRejectionNotice(toolName, errMsg)}
 				select {
 				case s.events <- errEvt:
 				case <-s.ctx.Done():
@@ -813,7 +813,7 @@ func (s *opencodeSession) handleError(raw map[string]any) {
 	errMsg := extractErrorMessage(raw)
 	slog.Error("opencodeSession: agent error", "error", errMsg)
 	s.errorSent.Store(true)
-	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
+	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg), SessionID: s.CurrentSessionID()}
 	select {
 	case s.events <- evt:
 	case <-s.ctx.Done():
@@ -884,6 +884,21 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	}
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
+
+	// "length" means the provider stopped the turn at the output cap before it
+	// could finish. Only report it when the turn has not produced an answer
+	// yet: once text has been sent, a trailing step must not turn a delivered
+	// answer into an error.
+	if reason == "length" && !s.textSent.Load() {
+		s.resultSent.Store(true)
+		err := fmt.Errorf("opencode turn truncated (finish reason: %s)", reason)
+		evt := core.Event{Type: core.EventError, Error: err, SessionID: s.CurrentSessionID()}
+		select {
+		case s.events <- evt:
+		case <-s.ctx.Done():
+		}
+		return
+	}
 
 	if reason == "stop" && s.textSent.Load() {
 		s.sendEventResult()
@@ -999,6 +1014,14 @@ func (s *opencodeSession) Alive() bool {
 }
 
 func (s *opencodeSession) Close() error {
+	s.closeInternal(true)
+	return nil
+}
+
+// closeInternal cancels the session and waits for its workers. Server transport
+// closes the shared event channel only after its own stream worker has stopped;
+// closing it here would race a server-side event sender that outlives this wait.
+func (s *opencodeSession) closeInternal(closeEvents bool) bool {
 	s.alive.Store(false)
 	s.cancel()
 	done := make(chan struct{})
@@ -1008,11 +1031,14 @@ func (s *opencodeSession) Close() error {
 	}()
 	select {
 	case <-done:
-		close(s.events)
+		if closeEvents {
+			close(s.events)
+		}
+		return true
 	case <-time.After(8 * time.Second):
 		slog.Warn("opencodeSession: close timed out, abandoning wg.Wait")
+		return false
 	}
-	return nil
 }
 
 func truncate(s string, maxRunes int) string {
@@ -1020,4 +1046,25 @@ func truncate(s string, maxRunes int) string {
 		return s
 	}
 	return string([]rune(s)[:maxRunes]) + "..."
+}
+
+// toolRejectionNotice renders a bounded, user-facing notice for a rejected
+// tool call. opencode embeds its entire permission ruleset in the error
+// message (tens of KB); forwarding that verbatim flooded the chat with huge
+// split messages and polluted the model's context, so keep only the leading
+// explanation and cap the length. The full error is still logged by the
+// callers.
+func toolRejectionNotice(toolName, errMsg string) string {
+	const rulesMarker = " Here are"
+	if i := strings.Index(errMsg, rulesMarker); i > 0 {
+		errMsg = errMsg[:i]
+	}
+	errMsg = strings.TrimSpace(errMsg)
+	if errMsg == "" {
+		errMsg = "tool call rejected by the permission policy"
+	}
+	if toolName != "" {
+		errMsg = "tool " + toolName + ": " + errMsg
+	}
+	return truncate(errMsg, 300)
 }
