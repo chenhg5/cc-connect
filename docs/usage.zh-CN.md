@@ -1029,6 +1029,8 @@ cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
 
+托管日志（`daemon logs`，以及设置了 `CC_LOG_FILE` 或 stderr 不是终端的运行）按设计只保留结构信息：每行保留时间、级别、源码 `函数:行号`、固定取值的 `startup_cause` 分类、按进程哈希的 `request_id` 和数值计数，消息正文和其余字段一律写为 `[redacted]`。需要查看完整错误信息时，请在终端前台运行 `cc-connect`。
+
 ---
 
 ## 多工作区模式

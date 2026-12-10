@@ -1133,6 +1133,8 @@ cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
 
+The managed log (`daemon logs`, or any run with `CC_LOG_FILE` set or with stderr not attached to a terminal) is structural by design: each line keeps the time, level, source `function:line`, a fixed `startup_cause` classification, a per-process hashed `request_id` and numeric counters, while message text and every other field are written as `[redacted]`. To see the full error text, run `cc-connect` in the foreground in a terminal.
+
 ---
 
 ## Multi-Workspace Mode
