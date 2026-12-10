@@ -58,15 +58,25 @@ type acpSession struct {
 	currentMode    string
 
 	// promptInFlight tracks active session/prompt RPCs. Text chunks that
-	// arrive while no prompt is in flight belong to background work (kimi
-	// acp runs /compact asynchronously and reports "Compaction completed"
-	// long after the /compact prompt's turn has ended) — they get a
-	// synthetic EventResult so the engine's unsolicited reader relays them
-	// to the platform instead of buffering them until the next turn.
-	promptInFlight atomic.Int32
+	// arrive while no prompt is in flight belong to background work (e.g.
+	// kimi acp's async /compact completion or an agent's internal scheduled
+	// task). They are closed with a debounced synthetic EventResult so
+	// multi-chunk streaming background replies coalesce into one platform
+	// message instead of emitting one message per token chunk.
+	promptInFlight      atomic.Int32
+	outOfTurnFlushDelay time.Duration // 0 uses defaultOutOfTurnFlushDelay; overridable in tests
+	outOfTurnMu         sync.Mutex
+	outOfTurnTimer      *time.Timer
+	outOfTurnGen        uint64
+	outOfTurnClosed     bool
 
 	callbacks sessionCallbacks // may be nil (tests, integration harness)
 }
+
+// defaultOutOfTurnFlushDelay coalesces streaming out-of-turn agent_message_chunk
+// bursts into a single synthetic EventResult while staying comfortably below
+// existing single-chunk background delivery expectations.
+const defaultOutOfTurnFlushDelay = 1200 * time.Millisecond
 
 type permState struct {
 	RPCID   json.RawMessage
@@ -615,14 +625,72 @@ func (s *acpSession) onNotification(method string, params json.RawMessage) {
 		}
 		s.emit(ev)
 	}
-	// Out-of-turn text (background work reporting after its turn ended —
-	// e.g. kimi acp's "Compaction completed" chunk) would otherwise sit in
-	// the events buffer until the next foreground turn drains and drops it
-	// as stale. Close it with a synthetic result so the unsolicited reader
-	// relays it immediately.
-	if hasVisible && s.promptInFlight.Load() == 0 {
-		s.emit(core.Event{Type: core.EventResult, SessionID: sid, Done: true})
+	// Out-of-turn text (background work reporting while no prompt RPC is in
+	// flight — e.g. kimi acp's "Compaction completed" or an agent's internal
+	// cron turn) would otherwise sit buffered until the next turn drops it as
+	// stale. Close it with a debounced synthetic EventResult so streaming
+	// background replies coalesce into a single platform message.
+	if s.promptInFlight.Load() == 0 {
+		if hasVisible {
+			s.scheduleOutOfTurnFlush(sid)
+		} else {
+			s.resetOutOfTurnFlushIfActive(sid)
+		}
 	}
+}
+
+func (s *acpSession) scheduleOutOfTurnFlush(sid string) {
+	s.outOfTurnMu.Lock()
+	defer s.outOfTurnMu.Unlock()
+	s.scheduleOutOfTurnFlushLocked(sid)
+}
+
+func (s *acpSession) resetOutOfTurnFlushIfActive(sid string) {
+	s.outOfTurnMu.Lock()
+	defer s.outOfTurnMu.Unlock()
+	if s.outOfTurnTimer != nil {
+		s.scheduleOutOfTurnFlushLocked(sid)
+	}
+}
+
+func (s *acpSession) scheduleOutOfTurnFlushLocked(sid string) {
+	if s.outOfTurnClosed {
+		return
+	}
+	delay := s.outOfTurnFlushDelay
+	if delay <= 0 {
+		delay = defaultOutOfTurnFlushDelay
+	}
+	s.outOfTurnGen++
+	gen := s.outOfTurnGen
+	if s.outOfTurnTimer != nil {
+		s.outOfTurnTimer.Stop()
+	}
+	s.outOfTurnTimer = time.AfterFunc(delay, func() {
+		s.outOfTurnMu.Lock()
+		defer s.outOfTurnMu.Unlock()
+		if s.outOfTurnClosed || s.outOfTurnGen != gen || s.promptInFlight.Load() != 0 {
+			return
+		}
+		s.outOfTurnTimer = nil
+		if !s.alive.Load() {
+			return
+		}
+		s.emit(core.Event{Type: core.EventResult, SessionID: sid, Done: true})
+	})
+}
+
+func (s *acpSession) cancelOutOfTurnFlush(closing bool) {
+	s.outOfTurnMu.Lock()
+	s.outOfTurnGen++
+	if closing {
+		s.outOfTurnClosed = true
+	}
+	if s.outOfTurnTimer != nil {
+		s.outOfTurnTimer.Stop()
+		s.outOfTurnTimer = nil
+	}
+	s.outOfTurnMu.Unlock()
 }
 
 // maybeAbsorbUsageUpdate watches session/update notifications for
@@ -954,6 +1022,7 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
 	s.promptInFlight.Add(1)
+	s.cancelOutOfTurnFlush(false)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
 	if err != nil {
 		s.promptInFlight.Add(-1)
@@ -1098,6 +1167,7 @@ func (s *acpSession) Alive() bool {
 func (s *acpSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()
+	s.cancelOutOfTurnFlush(true)
 	if s.cmd != nil && s.cmd.Process != nil {
 		_ = s.cmd.Process.Kill()
 	}
