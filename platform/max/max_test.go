@@ -20,7 +20,8 @@ func TestNewMAXAPIBase(t *testing.T) {
 	for _, tc := range []struct {
 		name, override, want string
 	}{
-		{"default uses current official API", "", "https://platform-api2.max.ru"},
+		{"omitted override keeps the legacy default", "", "https://platform-api.max.ru"},
+		{"current official API can be selected explicitly", "https://platform-api2.max.ru", "https://platform-api2.max.ru"},
 		{"explicit override wins", "https://max.example.test", "https://max.example.test"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
