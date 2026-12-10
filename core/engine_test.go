@@ -795,6 +795,17 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 	return false
 }
 
+type stubProviderModelAgent struct {
+	stubProviderAgent
+	model string
+}
+
+func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
+func (a *stubProviderModelAgent) GetModel() string      { return a.model }
+func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
+	return nil
+}
+
 type stubUsageAgent struct {
 	stubAgent
 	report *UsageReport
@@ -6315,6 +6326,37 @@ func TestSwitchProvider_MultiWorkspaceUsesWorkspaceSessions(t *testing.T) {
 	// providerSaveFunc must not be called when operating on a workspace agent.
 	if savedProvider != "" {
 		t.Fatalf("providerSaveFunc was called with %q in workspace mode, want no call", savedProvider)
+	}
+}
+
+// TestSwitchProvider_ResetsAgentModelToProviderDefault verifies that switching
+// provider rewrites the agent's own model to the new provider's configured
+// model. Otherwise transports that fall back to the agent model when the new
+// provider has no model of its own keep running the previous provider's model
+// against the new endpoint.
+func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubProviderModelAgent{
+		stubProviderAgent: stubProviderAgent{
+			providers: []ProviderConfig{
+				{Name: "aiapi", Model: "aiapi/deepseek-v4.1-flash"},
+				{Name: "custom"},
+			},
+			active: "aiapi",
+		},
+		model: "openai/gpt-6.2-sol",
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdProvider(p, msg, []string{"switch", "aiapi"})
+	if got := agent.model; got != "aiapi/deepseek-v4.1-flash" {
+		t.Fatalf("agent model after switching to a provider with a default = %q, want aiapi/deepseek-v4.1-flash", got)
+	}
+
+	e.cmdProvider(p, msg, []string{"switch", "custom"})
+	if got := agent.model; got != "" {
+		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
 	}
 }
 
