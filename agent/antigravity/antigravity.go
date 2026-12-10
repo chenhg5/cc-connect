@@ -42,6 +42,12 @@ type Agent struct {
 	activeIdx    int
 	sessionEnv   []string
 	mu           sync.RWMutex
+
+	// modelCache keeps the list returned by "agy models" so the /model card
+	// does not pay the CLI's multi-second account lookup on every open.
+	modelCacheMu sync.Mutex
+	modelCache   []core.ModelOption
+	modelCacheAt time.Time
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -193,15 +199,51 @@ func (a *Agent) configuredModels() []core.ModelOption {
 	return core.GetProviderModels(a.providers, a.activeIdx)
 }
 
+// modelCacheTTL is how long a successful "agy models" result is reused before
+// asking the CLI again. The list changes rarely; a stale copy is still served
+// when the refresh fails.
+const modelCacheTTL = 10 * time.Minute
+
+func (a *Agent) cachedModels() (fresh, stale []core.ModelOption) {
+	a.modelCacheMu.Lock()
+	defer a.modelCacheMu.Unlock()
+	if len(a.modelCache) == 0 {
+		return nil, nil
+	}
+	if time.Since(a.modelCacheAt) < modelCacheTTL {
+		return a.modelCache, nil
+	}
+	return nil, a.modelCache
+}
+
+func (a *Agent) storeModels(models []core.ModelOption) {
+	if len(models) == 0 {
+		return
+	}
+	a.modelCacheMu.Lock()
+	a.modelCache = models
+	a.modelCacheAt = time.Now()
+	a.modelCacheMu.Unlock()
+}
+
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
+	fresh, stale := a.cachedModels()
+	if len(fresh) > 0 {
+		return fresh
+	}
 	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		a.storeModels(models)
 		return models
 	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+		a.storeModels(models)
 		return models
+	}
+	if len(stale) > 0 {
+		return stale
 	}
 	return []core.ModelOption{
 		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},

@@ -83,6 +83,11 @@ const (
 // exits sooner — this is the ceiling, not the typical duration.
 const closeTimeout = 150 * time.Second
 
+// modelListFetchTimeout bounds model list retrieval from an agent. Some CLIs
+// (e.g. "agy models") take several seconds to query the signed-in account, so
+// callers must allow enough time before falling back to a static list.
+const modelListFetchTimeout = 20 * time.Second
+
 const (
 	replyFooterUsageTimeout  = 1500 * time.Millisecond
 	replyFooterUsageCacheTTL = 30 * time.Second
@@ -14008,7 +14013,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 	}
 	target = strings.TrimSpace(target)
 	if modelSwitchNeedsLookup(target) {
-		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListFetchTimeout)
 		models := switcher.AvailableModels(fetchCtx)
 		target = resolveModelSwitchTarget(target, models)
 		cancel()
@@ -14077,7 +14082,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if !ok {
 			return
 		}
-		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListFetchTimeout)
 		target, ok := parseModelSwitchArgs(strings.Fields(args))
 		if !ok {
 			cancel()
@@ -14873,7 +14878,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleModel), "indigo", e.i18n.T(MsgModelNotSupported))
 	}
 
-	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	fetchCtx, cancel := context.WithTimeout(e.ctx, modelListFetchTimeout)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
 	current := switcher.GetModel()
