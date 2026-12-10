@@ -194,12 +194,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		// Always cd to the workspace directory so the shell (and any init_command)
 		// starts in the right place, regardless of tmux's -c flag behaviour.
 		if workDir != "" && workDir != "." {
-			if err := sendKeys(target, "cd "+shellQuote(workDir)); err != nil {
+			if err := sendKeys("", target, "cd "+shellQuote(workDir)); err != nil {
 				slog.Warn("tmux: cd failed", "work_dir", workDir, "err", err)
 			}
 		}
 		if initCmd != "" {
-			if err := sendKeys(target, initCmd); err != nil {
+			if err := sendKeys("", target, initCmd); err != nil {
 				slog.Warn("tmux: init_command failed", "cmd", initCmd, "err", err)
 			} else {
 				slog.Info("tmux: init_command sent", "cmd", initCmd, "target", target)
@@ -214,7 +214,18 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		}
 	}
 
-	return newTmuxSession(ctx, target, sessionID, promptPat, time.Duration(pollMs)*time.Millisecond, stripInputBlock, stripPatterns, workDir)
+	sess, err := newTmuxSession(ctx, target, sessionID, promptPat, time.Duration(pollMs)*time.Millisecond, stripInputBlock, stripPatterns, workDir)
+	if err != nil {
+		return nil, err
+	}
+	// Pin the pane by id: prompts and output then stay with it whatever
+	// pane of the window becomes active later.
+	if paneID, socket, err := resolvePane("", target); err == nil {
+		sess.paneID, sess.socketPath = paneID, socket
+	} else {
+		slog.Warn("tmux: could not pin the session's pane; following the window target", "target", target, "err", err)
+	}
+	return sess, nil
 }
 
 // resolveTarget returns the tmux target string and the window name for the given workDir.
