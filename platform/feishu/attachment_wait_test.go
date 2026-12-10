@@ -274,15 +274,51 @@ func TestAttachmentWaitStaleTimerDoesNotDropNewStage(t *testing.T) {
 	p.stageAttachment(awThreadKey, "ou_a", stagedAttachment{messageID: "om_1"})
 	p.attachmentStageMu.Lock()
 	old := p.attachmentStages[key]
+	oldGen := old.gen
 	p.attachmentStageMu.Unlock()
 
 	p.takeStagedAttachments(awThreadKey, "ou_a")
 	p.stageAttachment(awThreadKey, "ou_a", stagedAttachment{messageID: "om_2"})
-	p.expireAttachmentStage(key, old) // what a stale timer would do
+	p.expireAttachmentStage(key, old, oldGen) // what a stale timer would do
 
 	items := p.takeStagedAttachments(awThreadKey, "ou_a")
 	if len(items) != 1 || items[0].messageID != "om_2" {
 		t.Fatalf("stale timer must not drop the newer stage, got %+v", items)
+	}
+}
+
+func TestAttachmentWaitStaleTimerDoesNotDropRenewedStage(t *testing.T) {
+	p := &Platform{platformName: "feishu", attachmentWait: attachmentWaitMention, attachmentWaitTTL: time.Minute}
+	key := attachmentStageKey(awThreadKey, "ou_a")
+	p.stageAttachment(awThreadKey, "ou_a", stagedAttachment{messageID: "om_1"})
+	p.attachmentStageMu.Lock()
+	stage := p.attachmentStages[key]
+	gen1 := stage.gen
+	p.attachmentStageMu.Unlock()
+
+	p.stageAttachment(awThreadKey, "ou_a", stagedAttachment{messageID: "om_2"})
+	p.attachmentStageMu.Lock()
+	gen2 := p.attachmentStages[key].gen
+	p.attachmentStageMu.Unlock()
+	p.expireAttachmentStage(key, stage, gen1)
+
+	items := p.takeStagedAttachments(awThreadKey, "ou_a")
+	if len(items) != 2 || items[0].messageID != "om_1" || items[1].messageID != "om_2" {
+		t.Fatalf("stale timer must not drop renewed stage items, got %+v", items)
+	}
+
+	// Re-stage and confirm the current generation timer expires normally.
+	p.stageAttachment(awThreadKey, "ou_a", stagedAttachment{messageID: "om_3"})
+	p.attachmentStageMu.Lock()
+	renewed := p.attachmentStages[key]
+	gen3 := renewed.gen
+	p.attachmentStageMu.Unlock()
+	if gen2 == gen1 {
+		t.Fatalf("expected generation counter to advance on renewal, stayed %d", gen2)
+	}
+	p.expireAttachmentStage(key, renewed, gen3)
+	if items := p.takeStagedAttachments(awThreadKey, "ou_a"); len(items) != 0 {
+		t.Fatalf("current generation timer should expire stage, got %+v", items)
 	}
 }
 

@@ -795,6 +795,17 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 	return false
 }
 
+type stubProviderModelAgent struct {
+	stubProviderAgent
+	model string
+}
+
+func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
+func (a *stubProviderModelAgent) GetModel() string      { return a.model }
+func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
+	return nil
+}
+
 type stubUsageAgent struct {
 	stubAgent
 	report *UsageReport
@@ -2677,6 +2688,74 @@ func TestProcessInteractiveEvents_RichCard_NoReplyAfterRejectedDraftKeepsCard(t 
 	}
 	if len(updates) == 0 || !strings.Contains(updates[len(updates)-1], "status=done") {
 		t.Fatalf("expected final Done card, got %v", updates)
+	}
+}
+
+func TestProcessInteractiveEvents_HookRejectedResetsRichCardSegmentStart(t *testing.T) {
+	p := &trackedRichPermissionPlatform{
+		stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}},
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ToolMessages: true})
+	key := "feishu:rich-hook-rejected"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("s-rich-hook-rejected")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-hook-rejected"}
+	e.interactiveStates[key] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "draft before permission"}
+	agentSession.events <- Event{Type: EventPermissionRequest, RequestID: "r1", ToolName: "Bash", ToolInput: "echo ok"}
+	agentSession.events <- Event{Type: EventHookRejected}
+	agentSession.events <- Event{Type: EventText, Content: "rewritten answer"}
+	agentSession.events <- Event{Type: EventResult, Content: "rewritten answer", Done: true}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, key, "m-rich-hook-rejected", time.Now(), nil, nil, state.replyCtx, 0)
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		state.mu.Lock()
+		pending := state.pending
+		state.mu.Unlock()
+		if pending != nil {
+			close(pending.Resolved)
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("permission request was not reached")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after hook rejection")
+	}
+
+	starts, _, updates, _ := p.snapshot()
+	if len(starts) != 2 {
+		t.Fatalf("rich card starts = %v; want two cards (pre-permission and rewritten continuation)", starts)
+	}
+	p.trackerMu.Lock()
+	handles := append([]any(nil), p.updateHandle...)
+	p.trackerMu.Unlock()
+	if len(handles) < 2 || handles[0] != "handle-1" || handles[len(handles)-1] != "handle-2" {
+		t.Fatalf("card update handles = %v; want handle-1 frozen and handle-2 finalized", handles)
+	}
+	if len(updates) == 0 || !strings.Contains(updates[len(updates)-1], `body="rewritten answer"`) {
+		t.Fatalf("final card updates = %v, want rewritten answer", updates)
+	}
+	if strings.Contains(updates[len(updates)-1], "draft before permission") {
+		t.Fatalf("final continuation card leaked rejected draft: %q", updates[len(updates)-1])
+	}
+	history := session.GetHistory(0)
+	if len(history) == 0 || history[len(history)-1].Content != "rewritten answer" {
+		t.Fatalf("history = %#v, want rewritten answer", history)
 	}
 }
 
@@ -6250,6 +6329,37 @@ func TestSwitchProvider_MultiWorkspaceUsesWorkspaceSessions(t *testing.T) {
 	}
 }
 
+// TestSwitchProvider_ResetsAgentModelToProviderDefault verifies that switching
+// provider rewrites the agent's own model to the new provider's configured
+// model. Otherwise transports that fall back to the agent model when the new
+// provider has no model of its own keep running the previous provider's model
+// against the new endpoint.
+func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubProviderModelAgent{
+		stubProviderAgent: stubProviderAgent{
+			providers: []ProviderConfig{
+				{Name: "aiapi", Model: "aiapi/deepseek-v4.1-flash"},
+				{Name: "custom"},
+			},
+			active: "aiapi",
+		},
+		model: "openai/gpt-6.2-sol",
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdProvider(p, msg, []string{"switch", "aiapi"})
+	if got := agent.model; got != "aiapi/deepseek-v4.1-flash" {
+		t.Fatalf("agent model after switching to a provider with a default = %q, want aiapi/deepseek-v4.1-flash", got)
+	}
+
+	e.cmdProvider(p, msg, []string{"switch", "custom"})
+	if got := agent.model; got != "" {
+		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
+	}
+}
+
 // TestSwitchProvider_PersistsToSession verifies that `/provider switch <name>`
 // records the choice on the Session so it survives a cc-connect process
 // restart. Without this, the agent_session_id keeps the conversation alive
@@ -8366,6 +8476,29 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 
 	waitForAgentSessionID(t, session, "result-session")
 	waitForInteractiveStateRemoved(t, e, "test:chat:user1")
+}
+
+func TestAgentSessionIdleTimeout_ClosesSessionNeedingResync(t *testing.T) {
+	e := newTestEngine()
+	e.SetAgentSessionIdleTimeout(20 * time.Millisecond)
+	key := "test:user1"
+	sess := newControllableSession("s1")
+	// The previous turn ended abnormally: the process is alive and idle, and
+	// only the next turn has to resync its events.
+	state := &interactiveState{agentSession: sess, eventsNeedResync: true}
+
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	e.scheduleAgentSessionIdleClose(key, state)
+
+	select {
+	case <-sess.closed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("agent session left alive after an abnormal turn end")
+	}
+	waitForInteractiveStateRemoved(t, e, key)
 }
 
 // TestCleanupCAS_ConcurrentUnconditionalCloseOnce verifies that two concurrent
@@ -18242,5 +18375,130 @@ func TestCmdCurrent_UsesNativeSummaryForCurrentAgentSession(t *testing.T) {
 	}
 	if got := strings.Count(p.sent[0], "msgs"); got != len(nativeSessions) {
 		t.Fatalf("/list item count = %d, want %d\n%s", got, len(nativeSessions), p.sent[0])
+	}
+}
+
+func cardReferenceTestConfig() ReferenceRenderCfg {
+	return ReferenceRenderCfg{
+		NormalizeAgents: []string{"codex"},
+		RenderPlatforms: []string{"feishu"},
+		DisplayPath:     "relative",
+		MarkerStyle:     "emoji",
+		EnclosureStyle:  "code",
+	}
+}
+
+// Rich cards are built by the platform, so they used to skip
+// TransformLocalReferences: thinking, tool steps and the final reply kept
+// their full local paths.
+func TestProcessInteractiveEvents_RichCardRendersLocalReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	p := &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "rich", ToolMessages: true,
+		ThinkingMessages: true, ThinkingMaxLen: 300, ToolMaxLen: 500,
+	})
+	sessionKey := "feishu:user-rich-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-rich-refs")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-refs", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventText, Content: "edited /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-refs", time.Now(), nil, nil, state.replyCtx, 0)
+
+	starts, streams, updates, _ := p.snapshot()
+	all := strings.Join(append(append(starts, streams...), updates...), "\n")
+	if strings.Contains(all, "/root/code") {
+		t.Fatalf("rich card leaked the local workspace path: %q", all)
+	}
+	if last := updates[len(updates)-1]; !strings.Contains(last, "demo/src/app.ts:42") {
+		t.Fatalf("final rich card lost the rendered reference: %q", last)
+	}
+}
+
+type recordingStepsRichCardPlatform struct {
+	stubRichCardSilentPlatform
+	mu2   sync.Mutex
+	steps []ToolStep
+}
+
+func (p *recordingStepsRichCardPlatform) BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, footer string) string {
+	p.mu2.Lock()
+	p.steps = append(p.steps[:0], steps...)
+	p.mu2.Unlock()
+	return p.stubRichCardSilentPlatform.BuildRichCard(status, title, steps, markdown, streaming, footer)
+}
+
+func TestProcessInteractiveEvents_RichCardRendersToolStepReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	p := &recordingStepsRichCardPlatform{stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "rich", ToolMessages: true,
+		ThinkingMessages: true, ThinkingMaxLen: 300, ToolMaxLen: 500,
+	})
+	sessionKey := "feishu:user-rich-steps"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-rich-steps")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-steps", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventResult, Content: "done", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-steps", time.Now(), nil, nil, state.replyCtx, 0)
+
+	p.mu2.Lock()
+	defer p.mu2.Unlock()
+	if len(p.steps) == 0 {
+		t.Fatal("no tool steps reached the rich card")
+	}
+	for _, s := range p.steps {
+		if strings.Contains(s.Summary, "/root/code") {
+			t.Fatalf("tool step %q leaked the local workspace path: %q", s.Name, s.Summary)
+		}
+	}
+}
+
+func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	card := &recordingStreamCard{}
+	p := &recordingStreamCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, card: card}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{ThinkingMessages: true, ThinkingMaxLen: 300, ToolMessages: true, ToolMaxLen: 500})
+	sessionKey := "feishu:user-stream-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-stream-refs")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-stream-refs", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-stream-refs", time.Now(), nil, nil, state.replyCtx, 0)
+
+	got := card.finalContent()
+	if strings.Contains(got, "/root/code") {
+		t.Fatalf("streaming card leaked the local workspace path: %q", got)
+	}
+	if !strings.Contains(got, "demo/src/app.ts:42") {
+		t.Fatalf("streaming card lost the rendered reference: %q", got)
 	}
 }

@@ -633,6 +633,7 @@ type interactiveState struct {
 	// currentTurnUserMessageTimeMs is the UserMessageTimeMs for the in-flight
 	// foreground turn (including a queued turn after EventResult).
 	currentTurnUserMessageTimeMs int64
+	goalContinuations            int
 
 	// restartAfterTurn is set by /model when it arrives while a turn is in
 	// flight: instead of killing the running agent process (and losing its
@@ -3106,6 +3107,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 	}
 
+	// Arrival logging and the message.received hook run once per platform
+	// delivery, here, so engine-internal re-dispatches (voice after
+	// transcription) don't fire them a second time.
 	slog.Info("message received",
 		"platform", msg.Platform, "msg_id", msg.MessageID,
 		"session", msg.SessionKey, "user", msg.UserName,
@@ -3130,7 +3134,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		UserName:   msg.UserName,
 		Content:    msg.Content,
 	})
+	e.processMessage(p, msg)
+}
 
+// processMessage handles an inbound message after handleMessage has applied
+// retry dedup, arrival logging and the message.received hook. Engine-internal
+// re-dispatches of the same delivery (e.g. a voice message after
+// transcription) enter here so they are neither dropped as duplicates of
+// themselves nor reported as a second arrival.
+func (e *Engine) processMessage(p Platform, msg *Message) {
 	// Voice message: transcribe to text first
 	if msg.Audio != nil {
 		// If STT is configured, use it for transcription (more accurate)
@@ -3806,7 +3818,7 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	msg.Audio = nil
 	msg.Content = text
 	msg.FromVoice = true
-	e.handleMessage(p, msg)
+	e.processMessage(p, msg)
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -4381,6 +4393,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+	state.goalContinuations = 0
 	state.deliveryLabel = msg.DeliveryLabel
 	state.mu.Unlock()
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
@@ -4504,12 +4517,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// The schedule's own state checks (agentSession nil, stopped, etc.) and
 	// cleanupInteractiveStateForIdleToken's stale-token guard make it safe to
 	// leave a scheduled timer running across drain.
+	// A turn that ended abnormally (error, cancel) leaves eventsNeedResync
+	// set on a still-live process. That only means the next turn must resync
+	// its events; the process is as idle as after a clean turn, so it gets
+	// the same idle close. Otherwise every failed turn pins its process
+	// forever.
 	state.mu.Lock()
-	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
+	live := state.agentSession != nil && state.agentSession.Alive() && !state.stopped
+	alive := live && !state.eventsNeedResync
 	state.mu.Unlock()
-	if alive {
+	if live {
 		e.scheduleAgentSessionIdleClose(interactiveKey, state)
-	} else {
+	}
+	if !alive {
 		e.scheduleUnsolicitedReaderRecovery(state, session, sessions, interactiveKey, workspaceDir)
 	}
 
@@ -5062,7 +5082,6 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 	if state.stopped ||
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
-		state.eventsNeedResync ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
@@ -5101,7 +5120,6 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
 		state.stopped ||
-		state.eventsNeedResync ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
@@ -5354,6 +5372,37 @@ type cardToolEntry struct {
 	Index int
 	Name  string
 	Input string
+}
+
+// renderCardToolReferences returns a copy of tools with local file references
+// in each tool input rewritten by render. The input slice is left alone because
+// the caller keeps appending to it across events.
+func renderCardToolReferences(tools []cardToolEntry, render func(string) string) []cardToolEntry {
+	if len(tools) == 0 {
+		return tools
+	}
+	out := make([]cardToolEntry, len(tools))
+	for i, t := range tools {
+		t.Input = render(t.Input)
+		out[i] = t
+	}
+	return out
+}
+
+// renderToolStepReferences returns a copy of steps with local file references
+// in the summary and result rewritten by render. The input slice is left alone
+// because the caller keeps the raw text for later updates.
+func renderToolStepReferences(steps []ToolStep, render func(string) string) []ToolStep {
+	if len(steps) == 0 {
+		return steps
+	}
+	out := make([]ToolStep, len(steps))
+	for i, s := range steps {
+		s.Summary = render(s.Summary)
+		s.Result = render(s.Result)
+		out[i] = s
+	}
+	return out
 }
 
 // buildCardContent constructs the full markdown for the streaming card.
@@ -6012,6 +6061,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			slog.Info("streaming card created for turn", "session", sessionKey)
 		}
 	}
+	buildStreamCardContent := func(thinking string, tools []cardToolEntry, answer string) string {
+		return buildCardContent(workspaceRenderer(thinking), renderCardToolReferences(tools, workspaceRenderer), workspaceRenderer(answer))
+	}
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
@@ -6051,7 +6103,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		var event Event
 		var ok bool
 
+		// A progress edit the platform's update interval held back is sent
+		// once the interval passes, not only with the next agent event.
+		var heldEditCh <-chan time.Time
+		if delay, held := cp.heldEditDelay(); held {
+			heldEditCh = time.After(delay)
+		}
+
 		select {
+		case <-heldEditCh:
+			cp.flushHeldEdit()
+			continue
 		case <-stopCh:
 			if e.streamPreview.StopBehavior == StopBehaviorFreeze {
 				sp.freeze()
@@ -6194,13 +6256,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
 		resolveRichCardMarkdown := func(markdown string, final bool) string {
+			markdown = workspaceRenderer(markdown)
 			if !hasRichMarkdownResolver || markdown == "" {
 				return markdown
 			}
 			return richMarkdownResolver.ResolveRichCardMarkdown(e.ctx, markdown, final)
 		}
+		renderRichSteps := func(steps []ToolStep) []ToolStep {
+			return renderToolStepReferences(steps, workspaceRenderer)
+		}
 		buildResolvedRichCard := func(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
-			return richCardSupporter.BuildRichCard(status, title, steps, resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
+			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
 		switch event.Type {
@@ -6216,6 +6282,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			silentBoundary = 0
 			silentHold = false
 			partialText = ""
+			richSegmentStart = 0
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
@@ -6285,7 +6352,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
-					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6398,7 +6465,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						Name:  event.ToolName,
 						Input: formattedInput,
 					})
-					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6547,7 +6614,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						} else {
 							cardAnswerText.WriteString(content)
 						}
-						_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					}
 					handledByStreamCard = true
 				}
@@ -7085,7 +7152,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if isSilent {
 					cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
 				}
-				finalContent := buildCardContent(cardThinkingText, cardToolCalls, cardBody)
+				finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
 				if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
 					// Fallback: send the response as a normal message — but never
@@ -7162,7 +7229,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
 				finalBody := resolveRichCardMarkdown(parts[0], true)
-				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
+				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", renderRichSteps(toolSteps), finalBody, false, richStatusFooter)
 				if cardMessageID != nil {
 					// Forced final flush via cardkit-v1 streaming text update before
 					// flipping status to Done via full-card Patch. The throttle in the
@@ -7298,9 +7365,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"dropped", droppedStale,
 				)
 			}
-			if len(state.pendingMessages) > 0 {
-				queued := state.pendingMessages[0]
-				state.pendingMessages = state.pendingMessages[1:]
+			queued, synthetic, hasNext := nextInteractiveTurnLocked(state)
+			if hasNext {
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
@@ -7308,6 +7374,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
+				if !synthetic {
+					state.goalContinuations = 0
+				}
 				state.mu.Unlock()
 
 				// Stop the previous turn's typing indicator
@@ -7333,7 +7402,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
-				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+				queuedPrompt := queued.content
+				if !synthetic {
+					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+				}
 
 				state.mu.Lock()
 				as := state.agentSession // capture under lock to avoid race with cleanup
@@ -7351,7 +7423,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				// Detect language now (deferred from queue time to avoid
 				// flipping locale while the previous turn is still running).
-				e.i18n.DetectAndSet(queued.content)
+				if !synthetic {
+					e.i18n.DetectAndSet(queued.content)
+				}
 
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
@@ -7400,7 +7474,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				// Send instant reply for queued turn if no streaming card is active.
-				if e.instantReply.Enabled && streamCard == nil {
+				if !synthetic && e.instantReply.Enabled && streamCard == nil {
 					replyContent := e.instantReply.Content
 					if replyContent == "" {
 						replyContent = e.i18n.T(MsgStarting)
@@ -7408,7 +7482,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.send(queued.platform, queued.replyCtx, replyContent)
 				}
 
-				session.AddHistory("user", queued.content)
+				if !synthetic {
+					session.AddHistory("user", queued.content)
+				}
 				// Persist queued user message immediately (mirror of the
 				// initial AddHistory("user",...) save above).
 				sessions.Save()
@@ -7429,6 +7505,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+
 			state.mu.Unlock()
 
 			if pendingSend != nil {
@@ -12515,6 +12592,18 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 	if !switcher.SetActiveProvider(name) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
 		return
+	}
+	// Switching provider means "run the new provider's default model". The
+	// agent's own model still holds the previous provider's choice, which
+	// transports fall back to when the new provider has no model of its own;
+	// reset it before the next turn so the switch cannot run model X against
+	// provider Y's endpoint.
+	if msw, ok := switcher.(ModelSwitcher); ok {
+		if active := switcher.GetActiveProvider(); active != nil {
+			msw.SetModel(active.Model)
+		} else {
+			msw.SetModel("")
+		}
 	}
 	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
 

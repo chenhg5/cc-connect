@@ -961,6 +961,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	opts := map[string]any{
 		"mode": a.mode,
 	}
+	if a.systemPrompt != "" {
+		opts["system_prompt"] = a.systemPrompt
+	}
+	if a.appendSystemPrompt != "" {
+		opts["append_system_prompt"] = a.appendSystemPrompt
+	}
 	if len(a.configEnv) > 0 {
 		envMap := make(map[string]string, len(a.configEnv))
 		for _, kv := range a.configEnv {

@@ -428,6 +428,21 @@ func TestValidateTimerJob(t *testing.T) {
 			wantErr: false,
 		},
 		{
+			name:    "explicit reuse session_mode",
+			job:     &TimerJob{SessionKey: "feishu:chat1:user1", ScheduledAt: now.Add(time.Hour), Prompt: "test", SessionMode: "reuse"},
+			wantErr: false,
+		},
+		{
+			name:    "new-per-run session_mode",
+			job:     &TimerJob{SessionKey: "feishu:chat1:user1", ScheduledAt: now.Add(time.Hour), Prompt: "test", SessionMode: "new-per-run"},
+			wantErr: false,
+		},
+		{
+			name:    "unknown session_mode",
+			job:     &TimerJob{SessionKey: "feishu:chat1:user1", ScheduledAt: now.Add(time.Hour), Prompt: "test", SessionMode: "sometimes"},
+			wantErr: true,
+		},
+		{
 			name:    "empty session_key",
 			job:     &TimerJob{ScheduledAt: now.Add(time.Hour), Prompt: "test"},
 			wantErr: true,
@@ -557,5 +572,17 @@ func TestExecuteTimerShell_UsesConfiguredShell(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("expected output to contain %q, got %q", want, out)
 		}
+	}
+}
+
+// An explicit "reuse" must override a global new_per_run default (#2514).
+func TestTimerScheduler_ExplicitReuseOverridesNewPerRunDefault(t *testing.T) {
+	ts := &TimerScheduler{}
+	ts.SetDefaultSessionMode("new_per_run")
+	if !ts.UsesNewSession(&TimerJob{}) {
+		t.Fatal("precondition: job without session_mode should follow the new_per_run default")
+	}
+	if ts.UsesNewSession(&TimerJob{SessionMode: "reuse"}) {
+		t.Fatal("explicit reuse should share the active session despite the new_per_run default")
 	}
 }
