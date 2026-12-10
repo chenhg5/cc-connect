@@ -1380,3 +1380,27 @@ func mustParseStandardForTest(t *testing.T, expr string) cron.Schedule {
 	}
 	return s
 }
+
+// cron edit <id> session_mode reuse must be accepted, like cron add (#2514).
+func TestCronScheduler_UpdateJob_AcceptsReuseSessionMode(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	job := &CronJob{ID: "r1", Project: "p", SessionKey: "test:1:1", CronExpr: "0 6 * * *", Prompt: "hi", Enabled: true, SessionMode: "new_per_run"}
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"reuse", "new-per-run", "reuse"} {
+		if err := cs.UpdateJob(job.ID, "session_mode", v); err != nil {
+			t.Fatalf("UpdateJob(session_mode=%q) error = %v", v, err)
+		}
+	}
+	if got := store.Get(job.ID); got == nil || got.UsesNewSessionPerRun() {
+		t.Fatalf("after setting reuse, job = %+v; want a reuse job", got)
+	}
+	if err := cs.UpdateJob(job.ID, "session_mode", "sometimes"); err == nil {
+		t.Fatal("UpdateJob accepted an unknown session_mode")
+	}
+}
