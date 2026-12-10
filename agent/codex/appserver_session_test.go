@@ -1464,3 +1464,37 @@ func TestAppServerListenURL(t *testing.T) {
 		}
 	}
 }
+
+func TestAppServerSession_CloseReturnsErrorOnTimeout(t *testing.T) {
+	prevWait := appServerCloseWait
+	appServerCloseWait = 20 * time.Millisecond
+	t.Cleanup(func() { appServerCloseWait = prevWait })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &appServerSession{
+		ctx:    ctx,
+		cancel: cancel,
+		events: make(chan core.Event),
+	}
+	s.alive.Store(true)
+	s.wg.Add(1)
+	released := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-released:
+		default:
+			close(released)
+			s.wg.Done()
+		}
+	})
+
+	err := s.Close()
+	if err == nil {
+		t.Fatal("Close() returned nil on timed-out worker shutdown, want error")
+	}
+	if !strings.Contains(err.Error(), "did not exit within") {
+		t.Fatalf("Close() error = %v, want timeout message", err)
+	}
+	close(released)
+	s.wg.Done()
+}

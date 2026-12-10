@@ -1118,17 +1118,24 @@ func (s *appServerSession) Alive() bool {
 	return s.alive.Load()
 }
 
+var appServerCloseWait = 2 * time.Second
+
 func (s *appServerSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()
 
+	var killErr error
+	var pid int
 	s.procMu.Lock()
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 		s.stdin = nil
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+		pid = s.cmd.Process.Pid
+		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			killErr = err
+		}
 	}
 	s.procMu.Unlock()
 
@@ -1138,9 +1145,15 @@ func (s *appServerSession) Close() error {
 		close(done)
 	}()
 
+	var closeErr error
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(appServerCloseWait):
+		if killErr != nil {
+			closeErr = fmt.Errorf("codex app-server (pid %d) did not exit within %s after kill error: %w", pid, appServerCloseWait, killErr)
+		} else {
+			closeErr = fmt.Errorf("codex app-server (pid %d) did not exit within %s", pid, appServerCloseWait)
+		}
 	}
 
 	s.closeOnce.Do(func() {
@@ -1149,7 +1162,7 @@ func (s *appServerSession) Close() error {
 		s.eventsClosed = true
 		close(s.events)
 	})
-	return nil
+	return closeErr
 }
 
 func (s *appServerSession) readLoop(r io.Reader) {
