@@ -161,7 +161,7 @@ func TestUnsafeResumeIsConsumedExactlyOnce(t *testing.T) {
 		t.Fatal("a session key with no failed teardown must not be flagged unsafe to resume")
 	}
 
-	e.markUnsafeResume(key, "conv-a")
+	e.markUnsafeResume(key, &harnessIDs{ids: []string{"conv-a"}})
 	if e.consumeUnsafeResume(key, "conv-b") {
 		t.Fatal("the mark belongs to the agent session whose teardown failed; " +
 			"another conversation of the same key must still resume")
@@ -182,7 +182,7 @@ func TestUnsafeResumeWithoutAgentSessionID(t *testing.T) {
 	defer e.cancel()
 
 	const key = "test:chat-6:user-6"
-	e.markUnsafeResume(key, "")
+	e.markUnsafeResume(key, &harnessIDs{})
 	if e.consumeUnsafeResume(key, "") || e.consumeUnsafeResume(key, "conv-a") {
 		t.Fatal("a mark without an agent session ID must not refuse any resume")
 	}
@@ -222,7 +222,7 @@ func TestSessionCloseGuardIgnoresEmptyKey(t *testing.T) {
 	if !e.awaitSessionClose("") {
 		t.Fatal("awaitSessionClose must not block on an empty session key")
 	}
-	e.markUnsafeResume("", "conv-a")
+	e.markUnsafeResume("", &harnessIDs{ids: []string{"conv-a"}})
 	if e.consumeUnsafeResume("", "conv-a") {
 		t.Fatal("an empty session key must never be flagged unsafe to resume")
 	}

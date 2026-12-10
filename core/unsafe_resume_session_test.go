@@ -52,7 +52,7 @@ func (s *unconfirmedCloseSession) Close() error { return errors.New("kill EPERM"
 func installFailingClose(e *Engine, key, agentSessionID string, busy *Session, p Platform) {
 	stuck := &unconfirmedCloseSession{newControllableSession(agentSessionID)}
 	st := &interactiveState{agentSession: stuck, busySession: busy, platform: p, replyCtx: "ctx"}
-	st.noteAgentSessionID(agentSessionID)
+	e.noteAgentSessionID(st, agentSessionID)
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = st
 	e.interactiveMu.Unlock()
@@ -176,6 +176,7 @@ func TestNewReportsOnlyItsOwnUnconfirmedClose(t *testing.T) {
 type wedgedSession struct {
 	*controllableAgentSession
 	release chan struct{}
+	entered chan struct{} // closed when Close is called, if set
 }
 
 func (s *wedgedSession) CurrentSessionID() string {
@@ -184,6 +185,9 @@ func (s *wedgedSession) CurrentSessionID() string {
 }
 
 func (s *wedgedSession) Close() error {
+	if s.entered != nil {
+		close(s.entered)
+	}
 	<-s.release
 	return nil
 }
@@ -200,10 +204,10 @@ func TestUnsafeResumeCloseTimeoutDoesNotReadTheWedgedSession(t *testing.T) {
 	defer e.cancel()
 	const key = "plain:chat:wedged-close"
 
-	wedged := &wedgedSession{newControllableSession("conv-a"), make(chan struct{})}
+	wedged := &wedgedSession{newControllableSession("conv-a"), make(chan struct{}), nil}
 	defer close(wedged.release)
 	st := &interactiveState{agentSession: wedged, platform: p, replyCtx: "ctx"}
-	st.noteAgentSessionID("conv-a")
+	e.noteAgentSessionID(st, "conv-a")
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = st
 	e.interactiveMu.Unlock()
@@ -260,5 +264,103 @@ func TestNewAfterIDlessFailureReportsCleanCloseStopped(t *testing.T) {
 	final := sent[len(sent)-1]
 	if strings.Contains(final, e.i18n.T(MsgPreviousTaskUnconfirmed)) || !strings.Contains(final, e.i18n.T(MsgPreviousTaskStopped)) {
 		t.Fatalf("/new after B's clean close must report it stopped, got %q", final)
+	}
+}
+
+// IDs the engine saves for a harness while its close is under way are
+// covered as well: those saved before the mark are marked with it, one saved
+// after the mark is marked as it is saved.
+func TestUnsafeResumeCoversIDsSavedDuringTheClose(t *testing.T) {
+	e := newTestEngine()
+	defer e.cancel()
+	const key = "test:ids-during-close"
+
+	st := &interactiveState{}
+	e.noteAgentSessionID(st, "conv-a0")
+	e.noteAgentSessionID(st, "conv-a1") // an event that passed the stop check
+	e.markUnsafeResume(key, &st.harnessIDs)
+	e.noteAgentSessionID(st, "conv-a2") // saved after the mark
+
+	for _, id := range []string{"conv-a0", "conv-a1", "conv-a2"} {
+		if !e.consumeUnsafeResume(key, id) {
+			t.Errorf("%s, saved for the harness whose close failed, was not refused", id)
+		}
+	}
+	if e.consumeUnsafeResume(key, "conv-b") {
+		t.Error("another conversation of the key was refused")
+	}
+}
+
+// The same through a real cleanup: while a wedged close is pending, the
+// event path saves a new ID for the harness (noted, then written to the
+// Session). Once the close times out, that ID must not be resumed either.
+func TestUnsafeResumeRefusesIDSavedWhileTheCloseHung(t *testing.T) {
+	oldTimeout := closeTimeout
+	closeTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { closeTimeout = oldTimeout })
+	p := &stubPlatformEngine{n: "plain"}
+	agent := newUnsafeResumeAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	const key = "plain:chat:id-saved-during-close"
+
+	a := e.sessions.GetOrCreateActive(key)
+	a.SetAgentSessionID("conv-a", agent.Name())
+	wedged := &wedgedSession{newControllableSession("conv-a"), make(chan struct{}), make(chan struct{})}
+	defer close(wedged.release)
+	st := &interactiveState{agentSession: wedged, busySession: a, platform: p, replyCtx: "ctx"}
+	e.noteAgentSessionID(st, "conv-a")
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = st
+	e.interactiveMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		e.cleanupInteractiveState(key)
+		close(done)
+	}()
+	<-wedged.entered // the close is under way
+	// The event path, in its own order: note, then write to the Session.
+	e.noteAgentSessionID(st, "conv-a2")
+	a.SetAgentSessionID("conv-a2", agent.Name())
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cleanup did not return after the close timed out")
+	}
+
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", a, e.sessions, nil, "", key)
+	if got := agent.lastStart(); got != "" {
+		t.Fatalf("resumed %q, saved while the unconfirmed close was pending; want a fresh start", got)
+	}
+	if !sentResumeUnsafe(e, p) {
+		t.Fatalf("the fresh start was not explained: %q", p.getSent())
+	}
+}
+
+// When a resume fails and the engine falls back to a fresh harness, that
+// harness is not tracked under the ID of the failed attempt: if its own
+// close then fails, the old conversation is not refused.
+func TestUnsafeResumeFreshFallbackDoesNotInheritTheFailedID(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &controllableAgent{startSessionFn: func(_ context.Context, id string) (AgentSession, error) {
+		if id != "" {
+			return nil, errors.New("resume failed")
+		}
+		return &unconfirmedCloseSession{newControllableSession("")}, nil // no ID reported yet
+	}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	const key = "plain:chat:fresh-fallback"
+
+	a := e.sessions.GetOrCreateActive(key)
+	a.SetAgentSessionID("conv-old", agent.Name())
+	st := e.getOrCreateInteractiveStateWith(key, p, "ctx", a, e.sessions, nil, "", key)
+	if st == nil || st.agentSession == nil {
+		t.Fatal("the fresh fallback did not start")
+	}
+	e.cleanupInteractiveState(key) // its close fails
+	if e.consumeUnsafeResume(key, "conv-old") {
+		t.Fatal("the failed resume attempt's ID was marked for the fresh harness's close")
 	}
 }
