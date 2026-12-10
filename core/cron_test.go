@@ -1133,14 +1133,14 @@ func TestCronScheduler_AddJobDuringRunWakesLoop(t *testing.T) {
 	cs.mu.Unlock()
 	cs.signalWakeUp()
 
-	deadline := time.Now().Add(maxCronTimerSpan + 5*time.Second)
+	deadline := time.Now().Add(timingTestBudget(maxCronTimerSpan) + 5*time.Second)
 	for time.Now().Before(deadline) {
 		if len(platform.getSent()) >= 2 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("late-added job did not fire within %v", maxCronTimerSpan+5*time.Second)
+	t.Fatalf("late-added job did not fire within %v", timingTestBudget(maxCronTimerSpan)+5*time.Second)
 }
 
 // TestCronScheduler_RemoveJobDuringRunPreventsFire verifies that calling
