@@ -77,6 +77,7 @@ type stagedAttachment struct {
 type attachmentStage struct {
 	items []stagedAttachment
 	timer *time.Timer
+	gen   uint64
 }
 
 func (p *Platform) attachmentWaitMentionEnabled() bool {
@@ -131,8 +132,10 @@ func (p *Platform) stageAttachment(sessionKey, userID string, item stagedAttachm
 		stage.items = append([]stagedAttachment(nil), stage.items[n-maxStagedAttachments:]...)
 	}
 	ref := stage
+	stage.gen++
+	gen := stage.gen
 	stage.timer = time.AfterFunc(p.attachmentWaitWindow(), func() {
-		p.expireAttachmentStage(key, ref)
+		p.expireAttachmentStage(key, ref, gen)
 	})
 	slog.Info(p.tag()+": staged attachment until next @bot message",
 		"session_key", sessionKey, "message_id", item.messageID, "msg_type", item.msgType,
@@ -140,11 +143,11 @@ func (p *Platform) stageAttachment(sessionKey, userID string, item stagedAttachm
 }
 
 // expireAttachmentStage drops the stage iff it has not been superseded,
-// taken or cleared since the timer was armed.
-func (p *Platform) expireAttachmentStage(key string, ref *attachmentStage) {
+// renewed, taken or cleared since the timer was armed.
+func (p *Platform) expireAttachmentStage(key string, ref *attachmentStage, gen uint64) {
 	p.attachmentStageMu.Lock()
 	current, ok := p.attachmentStages[key]
-	if !ok || current != ref {
+	if !ok || current != ref || current.gen != gen {
 		p.attachmentStageMu.Unlock()
 		return
 	}
