@@ -221,6 +221,9 @@ const (
 	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
 	MsgError                     MsgKey = "error"
 	MsgAttachmentUnavailable     MsgKey = "attachment_unavailable"
+	MsgAttachmentDownloadFailed  MsgKey = "attachment_download_failed"
+	MsgTelegramAttachmentTooBig  MsgKey = "telegram_attachment_too_big"
+	MsgTelegramTooBigNoDetail    MsgKey = "telegram_attachment_too_big_no_detail"
 	MsgCardRequesterOnly         MsgKey = "card_requester_only"
 	MsgSessionNotFound           MsgKey = "session_not_found"
 	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
@@ -899,6 +902,27 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "附件無法讀取：%s。訊息確實帶有附件，但本次未能取得檔案內容。",
 		LangJapanese:           "添付ファイルを読み取れません：%s。添付ファイルは送信されましたが、内容を取得できませんでした。",
 		LangSpanish:            "Archivo adjunto no disponible: %s. Se envió el archivo, pero no se pudo leer su contenido.",
+	},
+	MsgAttachmentDownloadFailed: {
+		LangEnglish:            "⚠️ Attachment download failed. Please send it again.",
+		LangChinese:            "⚠️ 附件下载失败，请重新发送。",
+		LangTraditionalChinese: "⚠️ 附件下載失敗，請重新傳送。",
+		LangJapanese:           "⚠️ 添付ファイルのダウンロードに失敗しました。再送してください。",
+		LangSpanish:            "⚠️ No se pudo descargar el archivo adjunto. Vuelve a enviarlo.",
+	},
+	MsgTelegramAttachmentTooBig: {
+		LangEnglish:            "⚠️ The file is larger than the 20 MB limit for Telegram bots and could not be downloaded: %s. Please compress it or split it into smaller parts and send it again.",
+		LangChinese:            "⚠️ 文件超过 Telegram 机器人 20 MB 的接收上限，无法下载：%s。请压缩或分卷后重新发送。",
+		LangTraditionalChinese: "⚠️ 檔案超過 Telegram 機器人 20 MB 的接收上限，無法下載：%s。請壓縮或分卷後重新傳送。",
+		LangJapanese:           "⚠️ ファイルが Telegram ボットの受信上限（20 MB）を超えているため、ダウンロードできません：%s。圧縮または分割して再送してください。",
+		LangSpanish:            "⚠️ El archivo supera el límite de 20 MB de los bots de Telegram y no se pudo descargar: %s. Comprímelo o divídelo en partes más pequeñas y vuelve a enviarlo.",
+	},
+	MsgTelegramTooBigNoDetail: {
+		LangEnglish:            "⚠️ The file is larger than the 20 MB limit for Telegram bots and could not be downloaded. Please compress it or split it into smaller parts and send it again.",
+		LangChinese:            "⚠️ 文件超过 Telegram 机器人 20 MB 的接收上限，无法下载。请压缩或分卷后重新发送。",
+		LangTraditionalChinese: "⚠️ 檔案超過 Telegram 機器人 20 MB 的接收上限，無法下載。請壓縮或分卷後重新傳送。",
+		LangJapanese:           "⚠️ ファイルが Telegram ボットの受信上限（20 MB）を超えているため、ダウンロードできません。圧縮または分割して再送してください。",
+		LangSpanish:            "⚠️ El archivo supera el límite de 20 MB de los bots de Telegram y no se pudo descargar. Comprímelo o divídelo en partes más pequeñas y vuelve a enviarlo.",
 	},
 	MsgError: {
 		LangEnglish:            "❌ Error: %v",
