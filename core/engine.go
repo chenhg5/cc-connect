@@ -3107,6 +3107,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		}
 	}
 
+	// Arrival logging and the message.received hook run once per platform
+	// delivery, here, so engine-internal re-dispatches (voice after
+	// transcription) don't fire them a second time.
 	slog.Info("message received",
 		"platform", msg.Platform, "msg_id", msg.MessageID,
 		"session", msg.SessionKey, "user", msg.UserName,
@@ -3131,7 +3134,15 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		UserName:   msg.UserName,
 		Content:    msg.Content,
 	})
+	e.processMessage(p, msg)
+}
 
+// processMessage handles an inbound message after handleMessage has applied
+// retry dedup, arrival logging and the message.received hook. Engine-internal
+// re-dispatches of the same delivery (e.g. a voice message after
+// transcription) enter here so they are neither dropped as duplicates of
+// themselves nor reported as a second arrival.
+func (e *Engine) processMessage(p Platform, msg *Message) {
 	// Voice message: transcribe to text first
 	if msg.Audio != nil {
 		// If STT is configured, use it for transcription (more accurate)
@@ -3807,7 +3818,7 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	msg.Audio = nil
 	msg.Content = text
 	msg.FromVoice = true
-	e.handleMessage(p, msg)
+	e.processMessage(p, msg)
 }
 
 // ──────────────────────────────────────────────────────────────
