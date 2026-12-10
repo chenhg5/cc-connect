@@ -6216,8 +6216,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			return richMarkdownResolver.ResolveRichCardMarkdown(e.ctx, markdown, final)
 		}
+		localizedRichCard, _ := richCardSupporter.(LocalizedRichCardSupporter)
+		buildRichCard := func(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
+			if localizedRichCard != nil {
+				return localizedRichCard.BuildRichCardWithLang(status, title, steps, markdown, streaming, statusFooter, e.i18n.CurrentLang())
+			}
+			return richCardSupporter.BuildRichCard(status, title, steps, markdown, streaming, statusFooter)
+		}
 		buildResolvedRichCard := func(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
-			return richCardSupporter.BuildRichCard(status, title, steps, resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
+			return buildRichCard(status, title, steps, resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
 		switch event.Type {
@@ -7177,10 +7184,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
 				if legacyStatusFooter != "" {
-					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
+					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n) + "\n" + legacyStatusFooter
 				}
 				finalBody := resolveRichCardMarkdown(parts[0], true)
-				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
+				finalCard := buildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
 				if cardMessageID != nil {
 					// Forced final flush via cardkit-v1 streaming text update before
 					// flipping status to Done via full-card Patch. The throttle in the
@@ -7210,7 +7217,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				for _, overflow := range parts[1:] {
 					overflowBody := resolveRichCardMarkdown(overflow, true)
-					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
+					overflowCard := buildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
 					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
 						slog.Error("failed to send overflow rich card", "error", err)
 						return
@@ -8856,7 +8863,7 @@ func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, ag
 	var lines []string
 
 	// Line 1: elapsed timer (now always the "done" form since streaming branch returned above)
-	lines = append(lines, formatElapsed(time.Since(turnStart), streaming, e.i18n.currentLang()))
+	lines = append(lines, formatElapsed(time.Since(turnStart), streaming, e.i18n))
 
 	// Line 2: model + effort + token usage detail + ctx %
 	if e.showContextIndicator {
@@ -8968,56 +8975,25 @@ func formatStatusTokenCount(n int) string {
 	}
 }
 
-// formatElapsed renders a turn elapsed duration with i18n, in the format used
-// at the top of the rich card status footer.
-//
-// Streaming = true → "⏱ 运行中 12.3 秒..." / "⏱ Running for 12.3s..."
-// Streaming = false → "⏱ 用时 1 分 23 秒"  / "⏱ Elapsed 1m 23s"
-//
-// Currently supports ZH-family (zh / zh-tw) and EN-default. Other languages
-// (ja / es) fall back to EN format. Could be promoted to full MsgKey i18n
-// later if needed.
-func formatElapsed(d time.Duration, streaming bool, lang Language) string {
-	if d < 0 {
-		d = 0
-	}
-	zh := lang == LangChinese || lang == LangTraditionalChinese
+// formatElapsed formats the elapsed line of the rich-card footer.
+func formatElapsed(d time.Duration, streaming bool, i18n *I18n) string {
+	// Resolve the language once so the units and caption match.
+	tr := NewI18n(i18n.CurrentLang())
+	d = max(d, 0)
 	totalSec := int64(d / time.Second)
 	var dur string
 	switch {
 	case d < time.Minute:
-		if zh {
-			dur = fmt.Sprintf("%.1f 秒", d.Seconds())
-		} else {
-			dur = fmt.Sprintf("%.1fs", d.Seconds())
-		}
+		dur = tr.Tf(MsgRichCardDurationSeconds, d.Seconds())
 	case d < time.Hour:
-		m := totalSec / 60
-		s := totalSec % 60
-		if zh {
-			dur = fmt.Sprintf("%d 分 %02d 秒", m, s)
-		} else {
-			dur = fmt.Sprintf("%dm %02ds", m, s)
-		}
+		dur = tr.Tf(MsgRichCardDurationMinutes, totalSec/60, totalSec%60)
 	default:
-		h := totalSec / 3600
-		m := (totalSec % 3600) / 60
-		if zh {
-			dur = fmt.Sprintf("%d 小时 %02d 分", h, m)
-		} else {
-			dur = fmt.Sprintf("%dh %02dm", h, m)
-		}
+		dur = tr.Tf(MsgRichCardDurationHours, totalSec/3600, (totalSec%3600)/60)
 	}
 	if streaming {
-		if zh {
-			return fmt.Sprintf("⏱ 运行中 %s...", dur)
-		}
-		return fmt.Sprintf("⏱ Running for %s...", dur)
+		return tr.Tf(MsgRichCardElapsedRunning, dur)
 	}
-	if zh {
-		return fmt.Sprintf("⏱ 用时 %s", dur)
-	}
-	return fmt.Sprintf("⏱ Elapsed %s", dur)
+	return tr.Tf(MsgRichCardElapsed, dur)
 }
 
 func replyFooterModel(session AgentSession, agent Agent) string {

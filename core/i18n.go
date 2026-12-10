@@ -716,7 +716,436 @@ const (
 	MsgAgentRelayToolPrompt MsgKey = "agent_relay_tool_prompt"
 )
 
+// Rich-card labels and formatting.
+const (
+	MsgRichCardDone                MsgKey = "rich_card_done"
+	MsgRichCardError               MsgKey = "rich_card_error"
+	MsgRichCardWorking             MsgKey = "rich_card_working"
+	MsgRichCardReasoning           MsgKey = "rich_card_reasoning"
+	MsgRichCardTools               MsgKey = "rich_card_tools"
+	MsgRichCardThinking            MsgKey = "rich_card_thinking"
+	MsgRichCardThinkingPlaceholder MsgKey = "rich_card_thinking_placeholder"
+	MsgRichCardHiddenSteps         MsgKey = "rich_card_hidden_steps"
+	MsgRichCardRecentActivity      MsgKey = "rich_card_recent_activity"
+	MsgRichCardToolStatus          MsgKey = "rich_card_tool_status"
+	MsgRichCardToolOK              MsgKey = "rich_card_tool_ok"
+	MsgRichCardToolCompleted       MsgKey = "rich_card_tool_completed"
+	MsgRichCardToolFailed          MsgKey = "rich_card_tool_failed"
+	MsgRichCardToolPending         MsgKey = "rich_card_tool_pending"
+	MsgRichCardToolInProgress      MsgKey = "rich_card_tool_in_progress"
+	MsgRichCardToolExit            MsgKey = "rich_card_tool_exit"
+	MsgRichCardMoreLines           MsgKey = "rich_card_more_lines"
+	MsgRichCardTruncated           MsgKey = "rich_card_truncated"
+	MsgRichCardElapsed             MsgKey = "rich_card_elapsed"
+	MsgRichCardElapsedRunning      MsgKey = "rich_card_elapsed_running"
+	MsgRichCardDurationSeconds     MsgKey = "rich_card_duration_seconds"
+	MsgRichCardDurationMinutes     MsgKey = "rich_card_duration_minutes"
+	MsgRichCardDurationHours       MsgKey = "rich_card_duration_hours"
+	MsgRichCardTool                MsgKey = "rich_card_tool"
+	MsgRichCardToolLoadSkill       MsgKey = "rich_card_tool_load_skill"
+	MsgRichCardToolRead            MsgKey = "rich_card_tool_read"
+	MsgRichCardToolSkillRead       MsgKey = "rich_card_tool_skill_read"
+	MsgRichCardToolEdit            MsgKey = "rich_card_tool_edit"
+	MsgRichCardToolSearchTools     MsgKey = "rich_card_tool_search_tools"
+	MsgRichCardToolSearchWeb       MsgKey = "rich_card_tool_search_web"
+	MsgRichCardToolFetchWeb        MsgKey = "rich_card_tool_fetch_web"
+	MsgRichCardToolSearchText      MsgKey = "rich_card_tool_search_text"
+	MsgRichCardToolSearchFiles     MsgKey = "rich_card_tool_search_files"
+	MsgRichCardToolCommandIO       MsgKey = "rich_card_tool_command_io"
+	MsgRichCardToolRunCommand      MsgKey = "rich_card_tool_run_command"
+	MsgRichCardToolBrowser         MsgKey = "rich_card_tool_browser"
+	MsgRichCardToolRunSubAgent     MsgKey = "rich_card_tool_run_sub_agent"
+	MsgRichCardToolRunTools        MsgKey = "rich_card_tool_run_tools"
+	MsgRichCardToolUpdatePlan      MsgKey = "rich_card_tool_update_plan"
+	MsgRichCardToolCheck           MsgKey = "rich_card_tool_check"
+	MsgRichCardToolAnalyze         MsgKey = "rich_card_tool_analyze"
+	MsgRichCardToolMCPTool         MsgKey = "rich_card_tool_mcp_tool"
+	MsgRichCardToolPermissions     MsgKey = "rich_card_tool_permissions"
+	MsgRichCardToolComputerUse     MsgKey = "rich_card_tool_computer_use"
+	MsgRichCardToolCodeInterpreter MsgKey = "rich_card_tool_code_interpreter"
+	MsgRichCardToolAskUser         MsgKey = "rich_card_tool_ask_user"
+	MsgRichCardToolRunTests        MsgKey = "rich_card_tool_run_tests"
+	MsgRichCardToolBuild           MsgKey = "rich_card_tool_build"
+	MsgRichCardToolInspectProcess  MsgKey = "rich_card_tool_inspect_process"
+	MsgRichCardToolInspectFiles    MsgKey = "rich_card_tool_inspect_files"
+	MsgRichCardToolNetwork         MsgKey = "rich_card_tool_network"
+	MsgRichCardToolFileOperation   MsgKey = "rich_card_tool_file_operation"
+	MsgRichCardToolWait            MsgKey = "rich_card_tool_wait"
+)
+
 var messages = map[MsgKey]map[Language]string{
+	MsgRichCardDone: {
+		LangEnglish:            "Done",
+		LangChinese:            "已完成",
+		LangTraditionalChinese: "已完成",
+		LangJapanese:           "完了",
+		LangSpanish:            "Completado",
+	},
+	MsgRichCardError: {
+		LangEnglish:            "Error",
+		LangChinese:            "出错",
+		LangTraditionalChinese: "發生錯誤",
+		LangJapanese:           "エラー",
+		LangSpanish:            "Error",
+	},
+	// English retains the renderer's rotating progress title.
+	MsgRichCardWorking: {
+		LangEnglish:            "",
+		LangChinese:            "处理中...",
+		LangTraditionalChinese: "處理中...",
+		LangJapanese:           "処理中...",
+		LangSpanish:            "Procesando...",
+	},
+	MsgRichCardReasoning: {
+		LangEnglish:            "Reasoning",
+		LangChinese:            "思考",
+		LangTraditionalChinese: "思考",
+		LangJapanese:           "推論",
+		LangSpanish:            "Razonamiento",
+	},
+	MsgRichCardTools: {
+		LangEnglish:            "Tools",
+		LangChinese:            "工具",
+		LangTraditionalChinese: "工具",
+		LangJapanese:           "ツール",
+		LangSpanish:            "Herramientas",
+	},
+	MsgRichCardThinking: {
+		LangEnglish:            "Thinking",
+		LangChinese:            "思考",
+		LangTraditionalChinese: "思考",
+		LangJapanese:           "思考",
+		LangSpanish:            "Pensamiento",
+	},
+	MsgRichCardThinkingPlaceholder: {
+		LangEnglish:            "Thinking...",
+		LangChinese:            "思考中...",
+		LangTraditionalChinese: "思考中...",
+		LangJapanese:           "思考中...",
+		LangSpanish:            "Pensando...",
+	},
+	MsgRichCardHiddenSteps: {
+		LangEnglish:            "... %d earlier steps hidden",
+		LangChinese:            "... 已隐藏前 %d 步",
+		LangTraditionalChinese: "... 已隱藏前 %d 步",
+		LangJapanese:           "... 以前の %d ステップを非表示",
+		LangSpanish:            "... pasos anteriores ocultos: %d",
+	},
+	MsgRichCardRecentActivity: {
+		LangEnglish:            "Card content is large; showing recent activity:",
+		LangChinese:            "卡片内容过长，仅显示最近的活动：",
+		LangTraditionalChinese: "卡片內容過長，僅顯示最近的活動：",
+		LangJapanese:           "カードの内容が長いため、最近のアクティビティのみ表示します：",
+		LangSpanish:            "El contenido de la tarjeta es extenso. Se muestra la actividad reciente:",
+	},
+	MsgRichCardToolStatus: {
+		LangEnglish:            "status: %s",
+		LangChinese:            "状态：%s",
+		LangTraditionalChinese: "狀態：%s",
+		LangJapanese:           "状態：%s",
+		LangSpanish:            "estado: %s",
+	},
+	MsgRichCardToolOK: {
+		LangEnglish:            "ok",
+		LangChinese:            "成功",
+		LangTraditionalChinese: "成功",
+		LangJapanese:           "成功",
+		LangSpanish:            "correcto",
+	},
+	MsgRichCardToolCompleted: {
+		LangEnglish:            "completed",
+		LangChinese:            "已完成",
+		LangTraditionalChinese: "已完成",
+		LangJapanese:           "完了",
+		LangSpanish:            "completado",
+	},
+	MsgRichCardToolFailed: {
+		LangEnglish:            "failed",
+		LangChinese:            "失败",
+		LangTraditionalChinese: "失敗",
+		LangJapanese:           "失敗",
+		LangSpanish:            "fallido",
+	},
+	MsgRichCardToolPending: {
+		LangEnglish:            "pending",
+		LangChinese:            "等待中",
+		LangTraditionalChinese: "等待中",
+		LangJapanese:           "待機中",
+		LangSpanish:            "pendiente",
+	},
+	MsgRichCardToolInProgress: {
+		LangEnglish:            "in_progress",
+		LangChinese:            "进行中",
+		LangTraditionalChinese: "進行中",
+		LangJapanese:           "実行中",
+		LangSpanish:            "en curso",
+	},
+	MsgRichCardToolExit: {
+		LangEnglish:            "exit: %d",
+		LangChinese:            "退出码：%d",
+		LangTraditionalChinese: "結束代碼：%d",
+		LangJapanese:           "終了コード：%d",
+		LangSpanish:            "código de salida: %d",
+	},
+	MsgRichCardMoreLines: {
+		LangEnglish:            "(+%d more lines)",
+		LangChinese:            "（另有 %d 行）",
+		LangTraditionalChinese: "（另有 %d 行）",
+		LangJapanese:           "（ほか %d 行）",
+		LangSpanish:            "(líneas adicionales: %d)",
+	},
+	MsgRichCardTruncated: {
+		LangEnglish:            "(truncated)",
+		LangChinese:            "（已截断）",
+		LangTraditionalChinese: "（已截斷）",
+		LangJapanese:           "（一部省略）",
+		LangSpanish:            "(truncado)",
+	},
+	MsgRichCardElapsed: {
+		LangEnglish:            "⏱ Elapsed %s",
+		LangChinese:            "⏱ 用时 %s",
+		LangTraditionalChinese: "⏱ 耗時 %s",
+		LangJapanese:           "⏱ 経過時間 %s",
+		LangSpanish:            "⏱ Tiempo transcurrido: %s",
+	},
+	MsgRichCardElapsedRunning: {
+		LangEnglish:            "⏱ Running for %s...",
+		LangChinese:            "⏱ 已运行 %s...",
+		LangTraditionalChinese: "⏱ 已執行 %s...",
+		LangJapanese:           "⏱ 実行中...（経過時間：%s）",
+		LangSpanish:            "⏱ En ejecución: %s...",
+	},
+	MsgRichCardDurationSeconds: {
+		LangEnglish:            "%.1fs",
+		LangChinese:            "%.1f 秒",
+		LangTraditionalChinese: "%.1f 秒",
+		LangJapanese:           "%.1f秒",
+		LangSpanish:            "%.1f s",
+	},
+	MsgRichCardDurationMinutes: {
+		LangEnglish:            "%dm %02ds",
+		LangChinese:            "%d 分 %02d 秒",
+		LangTraditionalChinese: "%d 分 %02d 秒",
+		LangJapanese:           "%d分%02d秒",
+		LangSpanish:            "%d min %02d s",
+	},
+	MsgRichCardDurationHours: {
+		LangEnglish:            "%dh %02dm",
+		LangChinese:            "%d 小时 %02d 分",
+		LangTraditionalChinese: "%d 小時 %02d 分",
+		LangJapanese:           "%d時間%02d分",
+		LangSpanish:            "%d h %02d min",
+	},
+	MsgRichCardTool: {
+		LangEnglish:            "Tool",
+		LangChinese:            "工具",
+		LangTraditionalChinese: "工具",
+		LangJapanese:           "ツール",
+		LangSpanish:            "Herramienta",
+	},
+	MsgRichCardToolLoadSkill: {
+		LangEnglish:            "Load skill",
+		LangChinese:            "加载 Skill",
+		LangTraditionalChinese: "載入 Skill",
+		LangJapanese:           "スキルの読み込み",
+		LangSpanish:            "Cargar Skill",
+	},
+	MsgRichCardToolRead: {
+		LangEnglish:            "Read",
+		LangChinese:            "读取",
+		LangTraditionalChinese: "讀取",
+		LangJapanese:           "読み取り",
+		LangSpanish:            "Leer",
+	},
+	MsgRichCardToolSkillRead: {
+		LangEnglish:            "Skill Read",
+		LangChinese:            "读取 Skill",
+		LangTraditionalChinese: "讀取 Skill",
+		LangJapanese:           "スキルの読み取り",
+		LangSpanish:            "Leer Skill",
+	},
+	MsgRichCardToolEdit: {
+		LangEnglish:            "Edit",
+		LangChinese:            "编辑",
+		LangTraditionalChinese: "編輯",
+		LangJapanese:           "編集",
+		LangSpanish:            "Editar",
+	},
+	MsgRichCardToolSearchTools: {
+		LangEnglish:            "Search tools",
+		LangChinese:            "搜索工具",
+		LangTraditionalChinese: "搜尋工具",
+		LangJapanese:           "ツールを検索",
+		LangSpanish:            "Buscar herramientas",
+	},
+	MsgRichCardToolSearchWeb: {
+		LangEnglish:            "Search web",
+		LangChinese:            "搜索网页",
+		LangTraditionalChinese: "搜尋網頁",
+		LangJapanese:           "ウェブを検索",
+		LangSpanish:            "Buscar en la web",
+	},
+	MsgRichCardToolFetchWeb: {
+		LangEnglish:            "Fetch web page",
+		LangChinese:            "获取网页",
+		LangTraditionalChinese: "取得網頁",
+		LangJapanese:           "ウェブページを取得",
+		LangSpanish:            "Obtener página web",
+	},
+	MsgRichCardToolSearchText: {
+		LangEnglish:            "Search text",
+		LangChinese:            "搜索文本",
+		LangTraditionalChinese: "搜尋文字",
+		LangJapanese:           "テキストを検索",
+		LangSpanish:            "Buscar texto",
+	},
+	MsgRichCardToolSearchFiles: {
+		LangEnglish:            "Search files",
+		LangChinese:            "搜索文件",
+		LangTraditionalChinese: "搜尋檔案",
+		LangJapanese:           "ファイルを検索",
+		LangSpanish:            "Buscar archivos",
+	},
+	MsgRichCardToolCommandIO: {
+		LangEnglish:            "Command I/O",
+		LangChinese:            "命令输入/输出",
+		LangTraditionalChinese: "命令輸入/輸出",
+		LangJapanese:           "コマンド入出力",
+		LangSpanish:            "E/S de comandos",
+	},
+	MsgRichCardToolRunCommand: {
+		LangEnglish:            "Run command",
+		LangChinese:            "运行命令",
+		LangTraditionalChinese: "執行命令",
+		LangJapanese:           "コマンドを実行",
+		LangSpanish:            "Ejecutar comando",
+	},
+	MsgRichCardToolBrowser: {
+		LangEnglish:            "Browser",
+		LangChinese:            "浏览器",
+		LangTraditionalChinese: "瀏覽器",
+		LangJapanese:           "ブラウザー",
+		LangSpanish:            "Navegador",
+	},
+	MsgRichCardToolRunSubAgent: {
+		LangEnglish:            "Run sub-agent",
+		LangChinese:            "运行子 Agent",
+		LangTraditionalChinese: "執行子 Agent",
+		LangJapanese:           "サブエージェントを実行",
+		LangSpanish:            "Ejecutar subagente",
+	},
+	MsgRichCardToolRunTools: {
+		LangEnglish:            "Run tools",
+		LangChinese:            "运行工具",
+		LangTraditionalChinese: "執行工具",
+		LangJapanese:           "ツールを実行",
+		LangSpanish:            "Ejecutar herramientas",
+	},
+	MsgRichCardToolUpdatePlan: {
+		LangEnglish:            "Update plan",
+		LangChinese:            "更新计划",
+		LangTraditionalChinese: "更新計畫",
+		LangJapanese:           "計画を更新",
+		LangSpanish:            "Actualizar plan",
+	},
+	MsgRichCardToolCheck: {
+		LangEnglish:            "Check",
+		LangChinese:            "检查",
+		LangTraditionalChinese: "檢查",
+		LangJapanese:           "確認",
+		LangSpanish:            "Comprobar",
+	},
+	MsgRichCardToolAnalyze: {
+		LangEnglish:            "Analyze",
+		LangChinese:            "分析",
+		LangTraditionalChinese: "分析",
+		LangJapanese:           "分析",
+		LangSpanish:            "Analizar",
+	},
+	MsgRichCardToolMCPTool: {
+		LangEnglish:            "MCP tool",
+		LangChinese:            "MCP 工具",
+		LangTraditionalChinese: "MCP 工具",
+		LangJapanese:           "MCP ツール",
+		LangSpanish:            "Herramienta MCP",
+	},
+	MsgRichCardToolPermissions: {
+		LangEnglish:            "Permissions",
+		LangChinese:            "权限",
+		LangTraditionalChinese: "權限",
+		LangJapanese:           "権限",
+		LangSpanish:            "Permisos",
+	},
+	MsgRichCardToolComputerUse: {
+		LangEnglish:            "Computer use",
+		LangChinese:            "操作电脑",
+		LangTraditionalChinese: "操作電腦",
+		LangJapanese:           "コンピューターを操作",
+		LangSpanish:            "Uso de computadora",
+	},
+	MsgRichCardToolCodeInterpreter: {
+		LangEnglish:            "Code interpreter",
+		LangChinese:            "代码解释器",
+		LangTraditionalChinese: "程式碼直譯器",
+		LangJapanese:           "コードインタープリター",
+		LangSpanish:            "Intérprete de código",
+	},
+	MsgRichCardToolAskUser: {
+		LangEnglish:            "Ask user",
+		LangChinese:            "询问用户",
+		LangTraditionalChinese: "詢問使用者",
+		LangJapanese:           "ユーザーに質問",
+		LangSpanish:            "Preguntar al usuario",
+	},
+	MsgRichCardToolRunTests: {
+		LangEnglish:            "Run tests",
+		LangChinese:            "运行测试",
+		LangTraditionalChinese: "執行測試",
+		LangJapanese:           "テストを実行",
+		LangSpanish:            "Ejecutar pruebas",
+	},
+	MsgRichCardToolBuild: {
+		LangEnglish:            "Build",
+		LangChinese:            "构建",
+		LangTraditionalChinese: "建置",
+		LangJapanese:           "ビルド",
+		LangSpanish:            "Compilar",
+	},
+	MsgRichCardToolInspectProcess: {
+		LangEnglish:            "Inspect process",
+		LangChinese:            "检查进程",
+		LangTraditionalChinese: "檢查處理程序",
+		LangJapanese:           "プロセスを確認",
+		LangSpanish:            "Inspeccionar proceso",
+	},
+	MsgRichCardToolInspectFiles: {
+		LangEnglish:            "Inspect files",
+		LangChinese:            "检查文件",
+		LangTraditionalChinese: "檢查檔案",
+		LangJapanese:           "ファイルを確認",
+		LangSpanish:            "Inspeccionar archivos",
+	},
+	MsgRichCardToolNetwork: {
+		LangEnglish:            "Network",
+		LangChinese:            "网络",
+		LangTraditionalChinese: "網路",
+		LangJapanese:           "ネットワーク",
+		LangSpanish:            "Red",
+	},
+	MsgRichCardToolFileOperation: {
+		LangEnglish:            "File operation",
+		LangChinese:            "文件操作",
+		LangTraditionalChinese: "檔案操作",
+		LangJapanese:           "ファイル操作",
+		LangSpanish:            "Operación de archivos",
+	},
+	MsgRichCardToolWait: {
+		LangEnglish:            "Wait",
+		LangChinese:            "等待",
+		LangTraditionalChinese: "等待",
+		LangJapanese:           "待機",
+		LangSpanish:            "Esperar",
+	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
 		LangChinese:            "⏳ 处理中...",
