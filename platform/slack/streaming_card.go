@@ -34,15 +34,21 @@ const slackUpdateMaxText = 3500
 // visible until the bot actually has something to show. Implements
 // core.StreamingCard.
 type slackStreamingCard struct {
-	client   *slack.Client
-	channel  string
-	threadTS string
+	client         *slack.Client
+	channel        string
+	threadTS       string
+	updateInterval time.Duration // optional override for tests; <= 0 uses cardUpdateMinInterval
 
 	mu         sync.Mutex
 	ts         string // empty until the first post
 	failed     bool
+	finalized  bool
 	lastUpdate time.Time
 	lastSent   string
+	pending    string
+	pendingCtx context.Context
+	flushTimer *time.Timer
+	flushGen   uint64
 }
 
 // CreateStreamingCard prepares a lazy streaming card; the Slack message is not
@@ -84,9 +90,69 @@ func (c *slackStreamingCard) render(ctx context.Context, rendered string) error 
 	return err
 }
 
+func (c *slackStreamingCard) minInterval() time.Duration {
+	if c.updateInterval > 0 {
+		return c.updateInterval
+	}
+	return cardUpdateMinInterval
+}
+
+// cancelPendingLocked stops any armed trailing flush and invalidates callbacks
+// already waiting on c.mu. Caller must hold c.mu.
+func (c *slackStreamingCard) cancelPendingLocked() {
+	c.flushGen++
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
+	c.pending = ""
+	c.pendingCtx = nil
+}
+
+// applyUpdateLocked renders and sends a single streaming update. Caller must hold c.mu.
+func (c *slackStreamingCard) applyUpdateLocked(ctx context.Context, content string) {
+	rendered := core.MarkdownToSlackMrkdwn(content)
+	if rendered == "" || rendered == c.lastSent {
+		return
+	}
+	if c.ts != "" && len(rendered) > slackUpdateMaxText {
+		slog.Debug("slack: streaming card update skipped: payload exceeds chat.update limit",
+			"size", len(rendered), "limit", slackUpdateMaxText)
+		return
+	}
+	if err := c.render(ctx, rendered); err != nil {
+		slog.Debug("slack: streaming card update failed (will retry on next tick / finalize)", "error", err)
+		return
+	}
+	c.lastUpdate = time.Now()
+	c.lastSent = rendered
+}
+
+func (c *slackStreamingCard) flushPending(gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flushGen != gen || c.finalized || c.failed || c.pending == "" {
+		return
+	}
+	c.flushTimer = nil
+	content := c.pending
+	ctx := c.pendingCtx
+	c.pending = ""
+	c.pendingCtx = nil
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	c.applyUpdateLocked(ctx, content)
+}
+
 // Update renders the latest aggregated content. The first post is immediate;
-// subsequent edits are coalesced to ~cardUpdateMinInterval. Transient errors are
-// swallowed (Finalize retries) so a blip doesn't abort the turn.
+// subsequent edits within cardUpdateMinInterval are coalesced and flushed via
+// a one-shot trailing timer so the final burst before a quiet pause is never
+// stranded in memory. Transient errors are swallowed (Finalize retries) so a
+// blip doesn't abort the turn.
 //
 // Once the rendered payload exceeds slackUpdateMaxText we stop attempting
 // chat.update edits (which would fail with `msg_too_long`); the existing
@@ -95,27 +161,23 @@ func (c *slackStreamingCard) render(ctx context.Context, rendered string) error 
 func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.failed || content == "" {
+	if c.failed || c.finalized || content == "" {
 		return nil
 	}
-	if c.ts != "" && time.Since(c.lastUpdate) < cardUpdateMinInterval {
-		return nil
+	if c.ts != "" {
+		if remaining := c.minInterval() - time.Since(c.lastUpdate); remaining > 0 {
+			c.pending = content
+			c.pendingCtx = ctx
+			if c.flushTimer == nil {
+				c.flushGen++
+				gen := c.flushGen
+				c.flushTimer = time.AfterFunc(remaining, func() { c.flushPending(gen) })
+			}
+			return nil
+		}
 	}
-	rendered := core.MarkdownToSlackMrkdwn(content)
-	if rendered == "" || rendered == c.lastSent {
-		return nil
-	}
-	if c.ts != "" && len(rendered) > slackUpdateMaxText {
-		slog.Debug("slack: streaming card update skipped: payload exceeds chat.update limit",
-			"size", len(rendered), "limit", slackUpdateMaxText)
-		return nil
-	}
-	if err := c.render(ctx, rendered); err != nil {
-		slog.Debug("slack: streaming card update failed (will retry on next tick / finalize)", "error", err)
-		return nil
-	}
-	c.lastUpdate = time.Now()
-	c.lastSent = rendered
+	c.cancelPendingLocked()
+	c.applyUpdateLocked(ctx, content)
 	return nil
 }
 
@@ -128,6 +190,8 @@ func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cancelPendingLocked()
+	c.finalized = true
 	if c.failed {
 		return nil
 	}
