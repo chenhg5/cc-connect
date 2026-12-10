@@ -6854,11 +6854,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					fullResponse = streamedText
 				}
 			}
-			// When tool progress is hidden, segmentStart stays 0 and textParts
-			// contains ALL text across tool boundaries. Prefer the full accumulated
-			// text over event.Content which only contains the last assistant segment.
+			// When tool progress is hidden, textParts may hold text the result
+			// does not repeat (an agent that ends with a partial EventResult).
+			// Prefer the accumulated text only when it still ends with the
+			// result: when per-step narration was buffered and the final answer
+			// arrived solely in EventResult, the accumulated text is a prefix of
+			// the answer, not a suffix, and must not replace it.
 			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
-				fullResponse = strings.Join(textParts, "")
+				accumulated := strings.Join(textParts, "")
+				if fullResponse == "" || strings.HasSuffix(strings.TrimSpace(accumulated), strings.TrimSpace(fullResponse)) {
+					fullResponse = accumulated
+				}
 			} else if fullResponse == "" && len(textParts) > 0 {
 				fullResponse = strings.Join(textParts, "")
 			}
