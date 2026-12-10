@@ -5363,6 +5363,37 @@ type cardToolEntry struct {
 	Input string
 }
 
+// renderCardToolReferences returns a copy of tools with local file references
+// in each tool input rewritten by render. The input slice is left alone because
+// the caller keeps appending to it across events.
+func renderCardToolReferences(tools []cardToolEntry, render func(string) string) []cardToolEntry {
+	if len(tools) == 0 {
+		return tools
+	}
+	out := make([]cardToolEntry, len(tools))
+	for i, t := range tools {
+		t.Input = render(t.Input)
+		out[i] = t
+	}
+	return out
+}
+
+// renderToolStepReferences returns a copy of steps with local file references
+// in the summary and result rewritten by render. The input slice is left alone
+// because the caller keeps the raw text for later updates.
+func renderToolStepReferences(steps []ToolStep, render func(string) string) []ToolStep {
+	if len(steps) == 0 {
+		return steps
+	}
+	out := make([]ToolStep, len(steps))
+	for i, s := range steps {
+		s.Summary = render(s.Summary)
+		s.Result = render(s.Result)
+		out[i] = s
+	}
+	return out
+}
+
 // buildCardContent constructs the full markdown for the streaming card.
 func buildCardContent(thinking string, tools []cardToolEntry, answer string) string {
 	var sb strings.Builder
@@ -6019,6 +6050,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			slog.Info("streaming card created for turn", "session", sessionKey)
 		}
 	}
+	buildStreamCardContent := func(thinking string, tools []cardToolEntry, answer string) string {
+		return buildCardContent(workspaceRenderer(thinking), renderCardToolReferences(tools, workspaceRenderer), workspaceRenderer(answer))
+	}
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
@@ -6211,13 +6245,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
 		resolveRichCardMarkdown := func(markdown string, final bool) string {
+			markdown = workspaceRenderer(markdown)
 			if !hasRichMarkdownResolver || markdown == "" {
 				return markdown
 			}
 			return richMarkdownResolver.ResolveRichCardMarkdown(e.ctx, markdown, final)
 		}
+		renderRichSteps := func(steps []ToolStep) []ToolStep {
+			return renderToolStepReferences(steps, workspaceRenderer)
+		}
 		buildResolvedRichCard := func(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
-			return richCardSupporter.BuildRichCard(status, title, steps, resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
+			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
 		switch event.Type {
@@ -6303,7 +6341,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
-					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6416,7 +6454,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						Name:  event.ToolName,
 						Input: formattedInput,
 					})
-					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6565,7 +6603,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						} else {
 							cardAnswerText.WriteString(content)
 						}
-						_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					}
 					handledByStreamCard = true
 				}
@@ -7103,7 +7141,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if isSilent {
 					cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
 				}
-				finalContent := buildCardContent(cardThinkingText, cardToolCalls, cardBody)
+				finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
 				if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
 					// Fallback: send the response as a normal message — but never
@@ -7180,7 +7218,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
 				finalBody := resolveRichCardMarkdown(parts[0], true)
-				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
+				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", renderRichSteps(toolSteps), finalBody, false, richStatusFooter)
 				if cardMessageID != nil {
 					// Forced final flush via cardkit-v1 streaming text update before
 					// flipping status to Done via full-card Patch. The throttle in the
