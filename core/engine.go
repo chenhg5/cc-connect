@@ -2596,6 +2596,77 @@ func (e *Engine) onPlatformReady(p Platform) {
 	}
 	slog.Info("platform ready", "project", e.name, "platform", p.Name())
 	e.initPlatformCapabilities(p)
+	e.syncSessionIndex(p)
+}
+
+// syncSessionIndex asynchronously refreshes the platform's pinned per-channel
+// active-session dashboard (when supported by p).
+func (e *Engine) syncSessionIndex(p Platform) {
+	if p == nil || e.sessions == nil {
+		return
+	}
+	sip, ok := p.(SessionIndexPlatform)
+	if !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(e.ctx, 20*time.Second)
+		defer cancel()
+
+		entries := e.sessions.ActiveThreadSessions(p.Name())
+		if len(entries) == 0 {
+			return
+		}
+
+		var defModel, defEffort, defWorkDir string
+		if e.agent != nil {
+			if ms, ok := e.agent.(ModelSwitcher); ok {
+				defModel = ms.GetModel()
+			}
+			if rs, ok := e.agent.(ReasoningEffortSwitcher); ok {
+				defEffort = rs.GetReasoningEffort()
+			}
+			if ws, ok := e.agent.(WorkDirSwitcher); ok {
+				defWorkDir = ws.GetWorkDir()
+			}
+		}
+
+		needSummary := false
+		for i := range entries {
+			if entries[i].Name == "" {
+				needSummary = true
+				break
+			}
+		}
+		var summaries map[string]string
+		if needSummary && e.agent != nil {
+			if list, err := e.agent.ListSessions(ctx); err == nil {
+				summaries = make(map[string]string, len(list))
+				for _, info := range list {
+					if info.Summary != "" {
+						summaries[info.ID] = info.Summary
+					}
+				}
+			}
+		}
+
+		for i := range entries {
+			if entries[i].Name == "" && summaries != nil {
+				entries[i].Name = summaries[entries[i].AgentSessionID]
+			}
+			if entries[i].Model == "" {
+				entries[i].Model = defModel
+			}
+			if entries[i].ReasoningEffort == "" {
+				entries[i].ReasoningEffort = defEffort
+			}
+			if entries[i].WorkDir == "" {
+				entries[i].WorkDir = defWorkDir
+			}
+		}
+
+		sip.SyncSessionIndex(ctx, entries, e.sessions.GetPinnedIndexSnapshot(), e.sessions.SetPinnedIndex)
+	}()
 }
 
 func (e *Engine) markPlatformReady(p Platform) bool {
@@ -6877,6 +6948,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 					sessions.Save()
+					if wasEmpty {
+						e.syncSessionIndex(p)
+					}
 				}
 			}
 
@@ -8746,6 +8820,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	}
 	e.reply(p, msg.ReplyCtx,
 		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount))
+	e.syncSessionIndex(p)
 }
 
 // matchSession resolves a user query to an agent session. Priority:
@@ -10219,6 +10294,7 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 		shortID = shortID[:12]
 	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgNameSet), name, shortID))
+	e.syncSessionIndex(p)
 }
 
 func (e *Engine) cmdCurrent(p Platform, msg *Message) {
@@ -11400,6 +11476,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	// --resume <id> --model <new>, which lets the CLI agent restore context
 	// natively without replaying history (no extra token cost).
 	sessions.Save()
+	e.syncSessionIndex(p)
 
 	if deferred {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeQueued, target))
@@ -11629,6 +11706,7 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 	s.SetAgentSessionID("", "")
 	s.ClearHistory()
 	sessions.Save()
+	e.syncSessionIndex(p)
 
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningChanged, target))
 }
