@@ -1774,12 +1774,40 @@ func (e *Engine) applyModelToWorkspaceAgents(model string) int {
 		ws.mu.Lock()
 		if ws.agent != nil {
 			if _, err := e.switchModelOnAgent(ws.agent, model, false); err == nil {
+				// The non-persisting switch path only sets the agent's own
+				// model field (workspace /model relies on that to stay
+				// cheap). Every provider-backed runtime resolves its model
+				// as "the active provider's model wins over the agent's own
+				// field", so the provider list has to carry the new model
+				// too — otherwise this reset tears the workspace session
+				// down and announces a switch the respawn never makes.
+				applyProviderModel(ws.agent, model)
 				switched++
 			}
 		}
 		ws.mu.Unlock()
 	}
 	return switched
+}
+
+// applyProviderModel pushes model into the agent's active provider, mirroring
+// what the persisting switch path does (SetProviders + SetActiveProvider)
+// without writing the config file.
+func applyProviderModel(agent Agent, model string) {
+	ps, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return
+	}
+	active := ps.GetActiveProvider()
+	if active == nil || active.Name == "" {
+		return
+	}
+	updated, found := SetProviderModel(ps.ListProviders(), active.Name, model)
+	if !found {
+		return
+	}
+	ps.SetProviders(updated)
+	ps.SetActiveProvider(active.Name)
 }
 
 // workspaceModelOverrideAgents returns the agents bound to cached workspaces

@@ -455,3 +455,144 @@ func (p *noticeOrderPlatform) Reply(ctx context.Context, replyCtx any, content s
 	}
 	return p.stubPlatformEngine.Reply(ctx, replyCtx, content)
 }
+
+// providerModelTestAgent implements Agent + ModelSwitcher + ProviderSwitcher
+// so the provider-backed workspace path (the common deployment shape) can be
+// tested: when the active provider carries an explicit model, the runtimes
+// resolve "provider model wins over the agent's own model field", so a switch
+// that only calls SetModel never reaches the model the session spawns with.
+type providerModelTestAgent struct {
+	mu        sync.Mutex
+	model     string
+	providers []ProviderConfig
+	activeIdx int
+}
+
+const providerModelTestAgentName = "model-switch-provider-reset-test-agent"
+
+func (a *providerModelTestAgent) Name() string { return providerModelTestAgentName }
+func (a *providerModelTestAgent) StartSession(_ context.Context, _ string) (AgentSession, error) {
+	return &stubAgentSession{}, nil
+}
+func (a *providerModelTestAgent) ListSessions(_ context.Context) ([]AgentSessionInfo, error) {
+	return nil, nil
+}
+func (a *providerModelTestAgent) Stop() error                                     { return nil }
+func (a *providerModelTestAgent) SetModel(m string)                               { a.mu.Lock(); a.model = m; a.mu.Unlock() }
+func (a *providerModelTestAgent) GetModel() string                                { a.mu.Lock(); defer a.mu.Unlock(); return a.model }
+func (a *providerModelTestAgent) AvailableModels(_ context.Context) []ModelOption { return nil }
+
+func (a *providerModelTestAgent) SetProviders(providers []ProviderConfig) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.providers = providers
+	if a.activeIdx >= len(a.providers) {
+		a.activeIdx = len(a.providers) - 1
+	}
+}
+
+func (a *providerModelTestAgent) SetActiveProvider(name string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for i := range a.providers {
+		if a.providers[i].Name == name {
+			a.activeIdx = i
+			return true
+		}
+	}
+	return false
+}
+
+func (a *providerModelTestAgent) GetActiveProvider() *ProviderConfig {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return nil
+	}
+	active := a.providers[a.activeIdx]
+	return &active
+}
+
+func (a *providerModelTestAgent) ListProviders() []ProviderConfig {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	out := make([]ProviderConfig, len(a.providers))
+	copy(out, a.providers)
+	return out
+}
+
+// runtimeModel mirrors the resolution every provider-backed runtime does when
+// it spawns a session: the active provider's model wins over the agent's own
+// model field (e.g. codex: `if m := a.providers[a.activeIdx].Model; m != ""`).
+func (a *providerModelTestAgent) runtimeModel() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return GetProviderModel(a.providers, a.activeIdx, a.model)
+}
+
+// Regression for the reviewer-reported P1: with a provider-backed workspace
+// agent (a provider carrying an explicit `model = "..."`, the documented and
+// common config shape) the non-persisting switch path only set the agent's own
+// model field and dropped the updated provider list. The reset then tore the
+// workspace session down, announced "model switched", and the respawn still
+// answered with the old model — the failure the previous round reported.
+func TestResetActiveSessionsForModelSwitch_ProviderBackedWorkspaceUsesNewModel(t *testing.T) {
+	RegisterAgent(providerModelTestAgentName, func(opts map[string]any) (Agent, error) {
+		m, _ := opts["model"].(string)
+		return &providerModelTestAgent{model: m, activeIdx: -1}, nil
+	})
+	global := &providerModelTestAgent{
+		model:     "old-model",
+		providers: []ProviderConfig{{Name: "anthropic", Model: "old-model"}},
+		activeIdx: 0,
+	}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine(providerModelTestAgentName, global, []Platform{p}, "", LangEnglish)
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	e.SetProjectStateStore(NewProjectStateStore(filepath.Join(t.TempDir(), "project.json")))
+
+	wsDir := normalizeWorkspacePath(t.TempDir())
+	wsAgent, _, err := e.getOrCreateWorkspaceAgent(wsDir)
+	if err != nil {
+		t.Fatalf("getOrCreateWorkspaceAgent: %v", err)
+	}
+	ws := wsAgent.(*providerModelTestAgent)
+	if got := ws.runtimeModel(); got != "old-model" {
+		t.Fatalf("workspace agent spawns with %q before the switch, want old-model", got)
+	}
+
+	key := "test:ws:provider:user1"
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: newQueuingSession("ws-provider"), platform: p, replyCtx: "ctx", agent: wsAgent,
+	}
+	e.interactiveMu.Unlock()
+
+	if n, completed := e.ResetActiveSessionsForModelSwitch("new-model"); n != 1 || !completed {
+		t.Fatalf("ResetActiveSessionsForModelSwitch() = (%d, %v), want (1, true)", n, completed)
+	}
+
+	// The model the respawned session would actually use must be the new one;
+	// the agent's own model field alone is not enough, since the active
+	// provider's model takes precedence in every provider-backed runtime.
+	if got := ws.runtimeModel(); got != "new-model" {
+		t.Fatalf("workspace agent respawns with %q after the reset, want new-model: the reset interrupted the turn and announced a switch that did not happen", got)
+	}
+	if active := ws.GetActiveProvider(); active == nil || active.Name != "anthropic" {
+		t.Fatalf("workspace agent active provider = %+v, want anthropic", active)
+	}
+	if got := ws.GetModel(); got != "new-model" {
+		t.Fatalf("workspace agent model field = %q, want new-model", got)
+	}
+	// The reset itself only touches workspace agents; the global one is
+	// switched by the management handler that triggers it.
+	if got := global.runtimeModel(); got != "old-model" {
+		t.Fatalf("global agent changed by the reset itself: %q", got)
+	}
+	e.interactiveMu.Lock()
+	_, stillThere := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if stillThere {
+		t.Fatal("workspace session survived the model-switch reset")
+	}
+}
