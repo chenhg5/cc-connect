@@ -428,6 +428,8 @@ type Engine struct {
 	agentSessionIdleTimeoutNanos atomic.Int64
 	agentSessionIdleSeq          atomic.Uint64
 	maxQueuedMessages            int
+	coalesceQueuedThread         bool // merge queued messages of one thread session into a single turn
+	queuedNotice                 bool // send a text receipt when a message is queued for a busy session
 	dirHistory                   *DirHistory
 	baseWorkDir                  string
 	projectState                 *ProjectStateStore
@@ -591,6 +593,8 @@ type interactiveState struct {
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
 	pendingMessages          []queuedMessage // messages queued while session was busy
+	heldReply                string          // final reply withheld because newer thread messages were queued during the turn
+	heldReplies              int             // consecutive withheld replies, capped by maxHeldRepliesInARow
 	restartQueuedOnExit      bool            // recover queued turns when the agent process dies
 	approveAll               bool            // when true, auto-approve all permission requests for this session
 	fromVoice                bool            // true if current turn originated from voice transcription
@@ -831,6 +835,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		eventIdleTimeout:           defaultEventIdleTimeout,
 		staleLockBreakAfter:        busyStaleLockMaxHeld,
 		maxQueuedMessages:          defaultMaxQueuedMessages,
+		queuedNotice:               true,
 		showContextIndicator:       true,
 		showWorkdirIndicator:       true,
 		shell:                      defaultShell(),
@@ -1527,6 +1532,23 @@ func (e *Engine) SetMaxQueuedMessages(n int) {
 	if n > 0 {
 		e.maxQueuedMessages = n
 	}
+}
+
+// SetCoalesceQueuedMessages enables merging all queued messages of the same
+// thread session into a single agent turn once the session becomes free, so
+// a busy agent answers the latest state of the thread once instead of
+// replying to each outdated message in turn. When enabled, a turn's final
+// reply is also withheld and handed to the next turn if newer messages of
+// the thread were queued while it ran.
+func (e *Engine) SetCoalesceQueuedMessages(on bool) {
+	e.coalesceQueuedThread = on
+}
+
+// SetQueuedNotice toggles the text receipt sent when a message is queued for
+// a busy session. Platform acknowledgements (e.g. an ack reaction) are not
+// affected.
+func (e *Engine) SetQueuedNotice(on bool) {
+	e.queuedNotice = on
 }
 
 func (e *Engine) SetRelayManager(rm *RelayManager) {
@@ -3667,7 +3689,9 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	if e.queuedNotice {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	}
 	return true
 }
 
@@ -7063,6 +7087,18 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			e.noteUserTurnCompleted(state)
 
+			// Newer messages of this thread arrived while the turn ran, so
+			// the reply was written against an outdated state. Withhold it
+			// and hand it to the next (coalesced) turn instead. Only done
+			// when nothing of the answer is on screen yet that would need
+			// finalizing.
+			heldForQueue := !isSilent && deliveryLabel == "" &&
+				(streamCard == nil || streamCard.Failed()) && cardMessageID == nil &&
+				e.holdReplyForQueuedThread(state, baseResponse)
+			if heldForQueue {
+				slog.Info("final reply withheld: newer thread messages queued during the turn", "session", sessionKey, "msg_id", msgID)
+			}
+
 			normalizedBaseResponse := strings.TrimSpace(baseResponse)
 			state.mu.Lock()
 			suppressDuplicate := normalizedBaseResponse != "" && normalizedBaseResponse == state.sideText
@@ -7072,7 +7108,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			replyStart := time.Now()
 
 			// --- StreamingCard path ---
-			if streamCard != nil && !streamCard.Failed() {
+			if heldForQueue {
+				sp.discard()
+			} else if streamCard != nil && !streamCard.Failed() {
 				sp.finish("", "") // cleanup preview (should be no-op if card was active)
 				// Silent reply: never render the NO_REPLY marker into the card.
 				// cardAnswerText holds only the text streamed BEFORE the marker
@@ -7233,7 +7271,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
 			}
 
-			if !isSilent {
+			if !isSilent && !heldForQueue {
 				e.hooks.Emit(HookEvent{
 					Event:      HookEventMessageSent,
 					SessionKey: sessionKey,
@@ -7242,8 +7280,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				})
 			}
 
-			// TTS: async voice reply if enabled (skipped for silent replies)
-			if !isSilent && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
+			// TTS: async voice reply if enabled (skipped for silent and withheld replies)
+			if !isSilent && !heldForQueue && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
 				state.mu.Lock()
 				fromVoice := state.fromVoice
 				state.mu.Unlock()
@@ -7299,8 +7337,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 			}
 			if len(state.pendingMessages) > 0 {
-				queued := state.pendingMessages[0]
-				state.pendingMessages = state.pendingMessages[1:]
+				turn := e.popQueuedTurnLocked(state)
+				queued := turn.msg
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
@@ -7333,7 +7371,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
-				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+				queuedPrompt := turn.prompt
+				if len(turn.batch) > 1 {
+					slog.Info("coalesced queued thread messages into one turn", "session", sessionKey, "messages", len(turn.batch), "remaining", remainingQueue)
+				}
 
 				state.mu.Lock()
 				as := state.agentSession // capture under lock to avoid race with cleanup
@@ -7605,6 +7646,135 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 	return steps
 }
 
+// maxHeldRepliesInARow bounds how many consecutive final replies of one
+// session may be withheld; the next one is posted even if more messages of
+// the thread are queued, so a steady stream of messages cannot starve it.
+const maxHeldRepliesInARow = 2
+
+// queuedTurn is the next turn taken from the head of a session's queue.
+type queuedTurn struct {
+	// msg drives the turn: reply target, message ID and create time are the
+	// newest message's when several messages were merged.
+	msg queuedMessage
+	// prompt is sent to the agent; it already carries sender headers.
+	prompt string
+	// batch holds the original queued messages, for requeueing.
+	batch []queuedMessage
+	// heldReply is the withheld reply of the previous turn, if any.
+	heldReply string
+}
+
+// popQueuedTurnLocked removes the next turn's messages from the head of
+// state.pendingMessages. The caller holds state.mu and has already dropped
+// stale messages at the head. Without coalescing, or outside a thread
+// session, exactly one message is taken. With coalescing, every queued
+// message of the head's thread session is taken (stale ones are skipped)
+// and merged into one turn. A reply withheld by holdReplyForQueuedThread is
+// prepended to the prompt.
+func (e *Engine) popQueuedTurnLocked(state *interactiveState) queuedTurn {
+	batch := e.takeQueuedBatchLocked(state)
+	var turn queuedTurn
+	if len(batch) == 1 {
+		q := batch[0]
+		turn = queuedTurn{msg: q, prompt: e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey), batch: batch}
+	} else {
+		turn = e.mergeQueuedMessages(batch)
+	}
+	if state.heldReply != "" {
+		turn.heldReply = state.heldReply
+		turn.prompt = heldReplyNote(state.heldReply) + turn.prompt
+		state.heldReply = ""
+	}
+	return turn
+}
+
+func (e *Engine) takeQueuedBatchLocked(state *interactiveState) []queuedMessage {
+	head := state.pendingMessages[0]
+	if !e.coalesceQueuedThread || !isThreadSessionKey(head.msgSessionKey) {
+		state.pendingMessages = state.pendingMessages[1:]
+		return []queuedMessage{head}
+	}
+	batch := []queuedMessage{head}
+	rest := state.pendingMessages[1:]
+	i := 0
+	for ; i < len(rest); i++ {
+		q := rest[i]
+		if q.msgSessionKey != head.msgSessionKey {
+			break
+		}
+		if e.isQueuedUserMessageStaleForDrainLocked(state, q.userMessageTimeMs) {
+			continue
+		}
+		batch = append(batch, q)
+	}
+	state.pendingMessages = rest[i:]
+	return batch
+}
+
+// mergeQueuedMessages builds one turn from several queued messages of the
+// same thread. Attachments are concatenated in order; the prompt lists each
+// message with its own sender header.
+func (e *Engine) mergeQueuedMessages(batch []queuedMessage) queuedTurn {
+	n := len(batch)
+	last := batch[n-1]
+	merged := last
+	merged.images = nil
+	merged.files = nil
+	var prompt, content strings.Builder
+	fmt.Fprintf(&prompt, "[cc-connect coalesced=%d] %d messages arrived in this thread while you were busy and are merged into this turn, oldest first. Reply once to the latest state of the thread; do not answer messages that were superseded or already answered. The reply is attached to the last message (message_id=%s).", n, n, last.messageID)
+	for i, q := range batch {
+		fmt.Fprintf(&prompt, "\n\n--- message %d/%d (message_id=%s) ---\n%s", i+1, n, q.messageID, e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey))
+		if i > 0 {
+			content.WriteString("\n\n")
+		}
+		content.WriteString(q.content)
+		merged.images = append(merged.images, q.images...)
+		merged.files = append(merged.files, q.files...)
+		if q.userMessageTimeMs > merged.userMessageTimeMs {
+			merged.userMessageTimeMs = q.userMessageTimeMs
+		}
+	}
+	merged.content = content.String()
+	return queuedTurn{msg: merged, prompt: prompt.String(), batch: batch}
+}
+
+// holdReplyForQueuedThread reports whether the final reply of the turn that
+// just finished should be withheld: coalescing is on and at least one
+// non-stale message of a thread session is queued. The withheld text is
+// handed to the next turn by popQueuedTurnLocked.
+func (e *Engine) holdReplyForQueuedThread(state *interactiveState, reply string) bool {
+	if !e.coalesceQueuedThread || strings.TrimSpace(reply) == "" {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	live := false
+	for _, q := range state.pendingMessages {
+		if isThreadSessionKey(q.msgSessionKey) && !e.isQueuedUserMessageStaleForDrainLocked(state, q.userMessageTimeMs) {
+			live = true
+			break
+		}
+	}
+	if !live || state.heldReplies >= maxHeldRepliesInARow {
+		state.heldReplies = 0
+		return false
+	}
+	state.heldReplies++
+	state.heldReply = reply
+	return true
+}
+
+func heldReplyNote(reply string) string {
+	return "[cc-connect held_reply] Your previous reply was not posted: new messages arrived in this thread while you were working, so it may be outdated. Draft:\n<<<\n" + reply + "\n>>>\nReconsider it together with the new messages below and reply once. Drop anything outdated or already answered; keep what still holds.\n\n"
+}
+
+// isThreadSessionKey reports whether sessionKey belongs to a per-thread
+// session ("platform:chatID:root:rootID").
+func isThreadSessionKey(sessionKey string) bool {
+	_, _, userOrThread := ParseSessionKey(sessionKey)
+	return strings.HasPrefix(userOrThread, "root:")
+}
+
 // notifyDroppedQueuedMessages drains pendingMessages from the state and
 // sends an error notification to each queued message's sender. Called when
 // the event loop exits abnormally (EventError, channel closed) and queued
@@ -7641,10 +7811,20 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			continue
 		}
 		if len(state.pendingMessages) == 0 {
+			// A reply withheld for a queued message whose turn never came
+			// (e.g. the message was recalled) is delivered after all.
+			held, heldPlatform, heldCtx := state.heldReply, state.platform, state.replyCtx
+			state.heldReply = ""
+			state.heldReplies = 0
 			// Start the background reader while this turn still owns the
 			// session lock. Recheck the queue afterward: a concurrent message
 			// may have arrived while the reader was starting.
 			state.mu.Unlock()
+			if held != "" && heldPlatform != nil {
+				for _, chunk := range SplitMessageCodeFenceAware(held, maxPlatformMessageLen) {
+					e.send(heldPlatform, heldCtx, chunk)
+				}
+			}
 			if len(onIdle) > 0 && onIdle[0] != nil {
 				onIdle[0]()
 			}
@@ -7674,8 +7854,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			state.mu.Unlock()
 			continue
 		}
-		queued := state.pendingMessages[0]
-		state.pendingMessages = state.pendingMessages[1:]
+		turn := e.popQueuedTurnLocked(state)
+		queued := turn.msg
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
@@ -7685,14 +7865,20 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.mu.Unlock()
 
 		e.i18n.DetectAndSet(queued.content)
-		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+		prompt := turn.prompt
+		if len(turn.batch) > 1 {
+			slog.Info("coalesced queued thread messages into one turn", "session", sessionKey, "messages", len(turn.batch))
+		}
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		state.mu.Unlock()
 		if as == nil || !as.Alive() {
 			state.mu.Lock()
-			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
+			state.pendingMessages = append(append([]queuedMessage(nil), turn.batch...), state.pendingMessages...)
+			if turn.heldReply != "" {
+				state.heldReply = turn.heldReply
+			}
 			agent := state.agent
 			workspaceDir := state.workspaceDir
 			state.mu.Unlock()

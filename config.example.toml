@@ -312,6 +312,20 @@ level = "info" # debug, info, warn, error
 # window_secs = 60          # Window size in seconds (default: 60) / 窗口时间秒数（默认 60）
 
 # =============================================================================
+# Message Queue / 消息队列
+# =============================================================================
+# Messages that arrive while a session is busy are queued and run after the
+# current turn. 会话忙时到达的消息会排队，在当前轮结束后处理。
+
+# [queue]
+# max_depth = 5             # Max queued messages per session (default: 5) / 每会话最大排队消息数（默认 5）
+# coalesce = false          # Thread sessions: merge all queued messages of the thread into one turn, and withhold a reply
+#                           # that newer queued messages made outdated, handing it to that turn (default: false)
+#                           # 话题会话：把该话题的排队消息合并为一轮处理；若处理期间有新消息排队，本轮回复暂不发出，交给下一轮重新判断（默认 false）
+# notice = true             # Send a text receipt when a message is queued; ack reactions are unaffected (default: true)
+#                           # 消息入队时发送文字提示；不影响确认表情（默认 true）
+
+# =============================================================================
 # Outgoing Rate Limit / 出站速率限制
 # Throttle how fast messages are sent TO platforms.
 # Prevents account bans on platforms with strict API rate limits (e.g. WeChat Work).
