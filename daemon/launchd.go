@@ -452,6 +452,8 @@ func buildPlist(cfg Config) string {
 	<string>%s</string>
 	<key>RunAtLoad</key>
 	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
 	<key>LimitLoadToSessionType</key>
 	<array>
 		<string>Aqua</string>
