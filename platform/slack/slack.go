@@ -64,6 +64,7 @@ type Platform struct {
 	indexMu                      sync.Mutex
 	threadMetaCache              map[string]slackThreadMeta // channel:threadTS -> cached trigger label & permalink
 	lastIndexText                map[string]string          // channel -> last rendered pinned dashboard text
+	pinnedVerified               map[string]bool            // channel -> pin verified in this process lifetime
 	// dedup drops the second delivery of a message that Slack reports through
 	// more than one subscription. A message that @-mentions the bot arrives as
 	// BOTH an app_mention event and a message event, and the two are handled

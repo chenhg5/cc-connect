@@ -224,3 +224,50 @@ func TestFormatSlackSessionIndex_StaysWithinByteBudget(t *testing.T) {
 		t.Fatalf("expected truncation footer when exceeding budget:\n%s", got)
 	}
 }
+
+func TestSyncSessionIndex_RetriesPinOnExistingCard(t *testing.T) {
+	var (
+		postCalls   int
+		updateCalls int
+		pinCalls    int
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseForm()
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/conversations.history":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "messages": []map[string]any{{"ts": "1700.1", "text": "<@UBOT> /switch 1"}}})
+		case "/chat.getPermalink":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "permalink": "https://example.slack.com/archives/C1/p17001"})
+		case "/chat.update":
+			updateCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": r.FormValue("ts")})
+		case "/pins.add":
+			pinCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true})
+		case "/chat.postMessage":
+			postCalls++
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.999"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	p := &Platform{client: slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/")), botUserID: "UBOT", pinSessionIndex: true}
+	saved := map[string]string{"C1": "1700.777"}
+	entries := []core.ThreadSessionEntry{
+		{SessionKey: "slack:C1:t:1700.1", AgentSessionID: "abcd1234", Name: "Existing", UpdatedAt: time.Now()},
+	}
+	p.SyncSessionIndex(context.Background(), entries, saved, func(ch, ts string) { saved[ch] = ts })
+	if postCalls != 0 || updateCalls != 1 || pinCalls != 1 {
+		t.Fatalf("after restart with saved ts: posts=%d updates=%d pins=%d, want 0/1/1", postCalls, updateCalls, pinCalls)
+	}
+
+	// Subsequent update in the same process should not re-call pins.add.
+	entries[0].Name = "Updated"
+	p.SyncSessionIndex(context.Background(), entries, saved, func(ch, ts string) { saved[ch] = ts })
+	if updateCalls != 2 || pinCalls != 1 {
+		t.Fatalf("second update should skip pins.add: updates=%d pins=%d, want 2/1", updateCalls, pinCalls)
+	}
+}

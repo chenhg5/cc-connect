@@ -71,6 +71,9 @@ func (p *Platform) SyncSessionIndex(
 	if p.lastIndexText == nil {
 		p.lastIndexText = make(map[string]string)
 	}
+	if p.pinnedVerified == nil {
+		p.pinnedVerified = make(map[string]bool)
+	}
 
 	homeDir, _ := os.UserHomeDir()
 	botID := p.botUserID
@@ -108,6 +111,7 @@ func (p *Platform) SyncSessionIndex(
 		if pinnedTS == "" {
 			if foundTS := p.findExistingPinnedIndex(ctx, ch, botID); foundTS != "" {
 				pinnedTS = foundTS
+				p.pinnedVerified[ch] = true
 				if savePinned != nil {
 					savePinned(ch, pinnedTS)
 				}
@@ -115,6 +119,7 @@ func (p *Platform) SyncSessionIndex(
 		}
 
 		if pinnedTS != "" && p.lastIndexText[ch] == text {
+			p.ensureSessionIndexPinnedLocked(ctx, ch, pinnedTS)
 			continue
 		}
 
@@ -122,6 +127,7 @@ func (p *Platform) SyncSessionIndex(
 			_, _, _, err := p.client.UpdateMessageContext(ctx, ch, pinnedTS, slack.MsgOptionText(text, false))
 			if err == nil {
 				p.lastIndexText[ch] = text
+				p.ensureSessionIndexPinnedLocked(ctx, ch, pinnedTS)
 				continue
 			}
 			errStr := err.Error()
@@ -129,7 +135,7 @@ func (p *Platform) SyncSessionIndex(
 				slog.Debug("slack: pinned session index update failed", "channel", ch, "error", err)
 				continue
 			}
-			pinnedTS = ""
+			delete(p.pinnedVerified, ch)
 		}
 
 		_, newTS, err := p.client.PostMessageContext(ctx, ch, slack.MsgOptionText(text, false))
@@ -138,17 +144,28 @@ func (p *Platform) SyncSessionIndex(
 			continue
 		}
 		p.lastIndexText[ch] = text
+		delete(p.pinnedVerified, ch)
 		if savePinned != nil {
 			savePinned(ch, newTS)
 		}
-		if err := p.client.AddPinContext(ctx, ch, slack.ItemRef{Channel: ch, Timestamp: newTS}); err != nil {
-			if strings.Contains(err.Error(), "already_pinned") {
-				continue
-			}
-			slog.Warn("slack: posted session index but failed to pin (add pins:write scope to auto-pin)",
-				"channel", ch, "ts", newTS, "error", err)
-		}
+		p.ensureSessionIndexPinnedLocked(ctx, ch, newTS)
 	}
+}
+
+func (p *Platform) ensureSessionIndexPinnedLocked(ctx context.Context, ch, ts string) {
+	if ts == "" || p.pinnedVerified[ch] {
+		return
+	}
+	if err := p.client.AddPinContext(ctx, ch, slack.ItemRef{Channel: ch, Timestamp: ts}); err != nil {
+		if !strings.Contains(err.Error(), "already_pinned") {
+			slog.Warn("slack: posted session index but failed to pin (add pins:write scope to auto-pin)",
+				"channel", ch, "ts", ts, "error", err)
+			return
+		}
+	} else {
+		slog.Info("slack: pinned session index", "channel", ch, "ts", ts)
+	}
+	p.pinnedVerified[ch] = true
 }
 
 func (p *Platform) resolveThreadMetaLocked(ctx context.Context, ch, threadTS string) slackThreadMeta {
@@ -309,7 +326,7 @@ func formatSlackSessionIndex(entries []core.ThreadSessionEntry, metas []slackThr
 
 		if b.Len()+len(block)+64 > sessionIndexMaxBytes && shown > 0 {
 			remaining := len(entries) - shown
-			b.WriteString(fmt.Sprintf("\n\n_… +%d older thread(s)_", remaining))
+			fmt.Fprintf(&b, "\n\n_… +%d older thread(s)_", remaining)
 			break
 		}
 		b.WriteString(block)
