@@ -66,9 +66,12 @@ type dshSession struct {
 	thinkAgg *chunkAggregator
 
 	// first-send env bootstrap (CC_PROJECT / CC_SESSION_KEY for cc-connect CLI)
-	envBlock    string
-	envInjected bool // guarded by turnOpMu
-	modeMu      sync.Mutex
+	envBlock     string
+	envInjected  bool // guarded by turnOpMu
+	server       *managedServer
+	onServerStop func(*managedServer)
+	closeErr     error
+	modeMu       sync.Mutex
 }
 
 type turnCancellation struct {
@@ -532,6 +535,7 @@ func (s *dshSession) setMode(mode string) error {
 	return nil
 }
 
+// Close stops the event stream, stops any owned managed server, and releases resources.
 func (s *dshSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.alive.Store(false)
@@ -544,11 +548,17 @@ func (s *dshSession) Close() error {
 		s.thinkAgg.Cancel()
 		// Wait for the mux reader to finish (the stream drops on cancel).
 		<-s.readerDone
+		if s.server != nil {
+			s.closeErr = s.server.stop()
+			if s.onServerStop != nil {
+				s.onServerStop(s.server)
+			}
+		}
 		s.emitMu.Lock()
 		close(s.events)
 		s.emitMu.Unlock()
 	})
-	return nil
+	return s.closeErr
 }
 
 // ── mux reader ──────────────────────────────────────────────────
@@ -692,10 +702,10 @@ func (s *dshSession) handleSessionEvent(raw json.RawMessage) {
 		})
 
 	case "tool/result":
+		callID, text, isError := toolResultInfo(data.CallID, data.Message)
 		s.turnMu.Lock()
-		name := s.toolNames[data.CallID]
+		name := s.toolNames[callID]
 		s.turnMu.Unlock()
-		text, isError := toolResultText(data.Message)
 		status := "completed"
 		if data.Error != nil || isError {
 			status = "failed"
@@ -706,11 +716,13 @@ func (s *dshSession) handleSessionEvent(raw json.RawMessage) {
 				text = data.Error.Message
 			}
 		}
+		resultText := truncate(text, 500)
 		s.emit(core.Event{
 			Type:       core.EventToolResult,
-			Metadata:   map[string]any{"tool_use_id": data.CallID},
+			Metadata:   map[string]any{"tool_use_id": callID},
 			ToolName:   name,
-			Content:    truncate(text, 500),
+			Content:    resultText,
+			ToolResult: resultText,
 			ToolStatus: status,
 		})
 
@@ -903,28 +915,46 @@ func prettyToolArgs(raw string) string {
 	return truncate(raw, 500)
 }
 
-// toolResultText extracts human-readable text and the model-facing error flag
-// from a tool-result message.
-func toolResultText(raw json.RawMessage) (string, bool) {
+// toolResultInfo extracts the call ID, human-readable text, and error flag
+// from a tool/result event across both legacy V3 and V4 DSH message layouts.
+func toolResultInfo(fallbackCallID string, raw json.RawMessage) (callID, text string, isError bool) {
+	callID = fallbackCallID
 	if len(raw) == 0 {
-		return "", false
+		return callID, "", false
 	}
 	var msg struct {
+		ToolCallID string `json:"toolCallId,omitempty"`
+		IsError    bool   `json:"isError,omitempty"`
+		Source     struct {
+			CallID string `json:"callId,omitempty"`
+		} `json:"source,omitempty"`
 		Content []struct {
-			Type    string          `json:"type"`
-			Text    string          `json:"text,omitempty"`
-			Content json.RawMessage `json:"content,omitempty"` // tool-result block
-			IsError bool            `json:"isError,omitempty"`
+			Type       string          `json:"type"`
+			ToolCallID string          `json:"toolCallId,omitempty"`
+			Text       string          `json:"text,omitempty"`
+			Content    json.RawMessage `json:"content,omitempty"` // tool-result block
+			IsError    bool            `json:"isError,omitempty"`
 		} `json:"content"`
 	}
 	if err := json.Unmarshal(raw, &msg); err != nil {
-		return "", false
+		return callID, "", false
+	}
+	if callID == "" {
+		callID = msg.ToolCallID
+	}
+	if callID == "" {
+		callID = msg.Source.CallID
 	}
 	var parts []string
-	isError := false
+	isError = msg.IsError
 	for _, block := range msg.Content {
+		if callID == "" && block.ToolCallID != "" {
+			callID = block.ToolCallID
+		}
+		if block.IsError {
+			isError = true
+		}
 		if block.Type == "tool-result" {
-			isError = isError || block.IsError
 			var inner []struct {
 				Type string `json:"type"`
 				Text string `json:"text,omitempty"`
@@ -942,7 +972,14 @@ func toolResultText(raw json.RawMessage) (string, bool) {
 			parts = append(parts, block.Text)
 		}
 	}
-	return strings.Join(parts, "\n"), isError
+	return callID, strings.Join(parts, "\n"), isError
+}
+
+// toolResultText extracts human-readable text and the model-facing error flag
+// from a tool-result message.
+func toolResultText(raw json.RawMessage) (string, bool) {
+	_, text, isError := toolResultInfo("", raw)
+	return text, isError
 }
 
 func truncate(s string, maxRunes int) string {
