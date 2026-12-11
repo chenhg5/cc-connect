@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -13,6 +14,10 @@ import (
 )
 
 const relayTimeout = 120 * time.Second
+
+// relayVisibilityGrace bounds the fresh context used to deliver a relay
+// response visibility receipt after the relay deadline has already expired.
+const relayVisibilityGrace = 5 * time.Second
 
 const (
 	RelayVisibilityFull    = "full"
@@ -194,6 +199,7 @@ type RelayRequest struct {
 	To         string `json:"to"`          // target project name
 	SessionKey string `json:"session_key"` // source session key (contains platform + chatID)
 	Message    string `json:"message"`
+	Live       bool   `json:"live,omitempty"` // show the target turn in the group as it runs
 }
 
 // RelayResponse is the result of a relay send.
@@ -203,6 +209,20 @@ type RelayResponse struct {
 
 // Send delivers a message from one bot to another and returns the response.
 func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayResponse, error) {
+	// Keep the caller's context so the response visibility receipt can still be
+	// delivered after the relay deadline fires (see below). Live relays are
+	// intentionally unbounded: their progress is visible in the target card and
+	// the user can stop the turn from the group.
+	parentCtx := ctx
+	if !req.Live {
+		// Apply the relay timeout to the whole job — visibility request, target
+		// turn, and visibility response — so a slow pre-send cannot outlive the
+		// configured bound.
+		relayCtx, cancel := rm.relayContext(ctx)
+		defer cancel()
+		ctx = relayCtx
+	}
+
 	platform, chatID, err := parseSessionKeyParts(req.SessionKey)
 	if err != nil {
 		return nil, fmt.Errorf("relay: invalid session key: %w", err)
@@ -250,14 +270,16 @@ func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayRespo
 		rm.sendToGroup(ctx, sourceEngine, platform, groupSessionKey, label)
 	}
 
-	// Execute relay: inject message into target engine and collect response
-	relayCtx, cancel := rm.relayContext(ctx)
-	defer cancel()
-
+	// Execute relay: inject message into target engine and collect response.
+	var response string
 	var visibleResponse string
-	response, err := targetEngine.handleRelay(relayCtx, req.From, req.SessionKey, req.Message, func(text string) {
-		visibleResponse = text
-	})
+	if req.Live {
+		response, err = targetEngine.HandleRelayLive(ctx, req.From, req.SessionKey, req.Message)
+	} else {
+		response, err = targetEngine.handleRelay(ctx, req.From, req.SessionKey, req.Message, func(text string) {
+			visibleResponse = text
+		})
+	}
 	if err != nil {
 		return nil, fmt.Errorf("relay: %w", err)
 	}
@@ -273,9 +295,19 @@ func (rm *RelayManager) Send(ctx context.Context, req RelayRequest) (*RelayRespo
 
 	// Post the response to the group chat for visibility.
 	// A tool-only completion has no assistant reply to show in the group.
-	if targetEngine != nil && visibility != RelayVisibilityNone && visibleResponse != "" {
+	if !req.Live && targetEngine != nil && visibility != RelayVisibilityNone && visibleResponse != "" {
 		label := relayVisibilityResponseLabel(visibility, toName, visibleResponse)
-		rm.sendToGroup(ctx, targetEngine, platform, groupSessionKey, label)
+		sendCtx := ctx
+		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			// The relay deadline expired but the turn still produced a
+			// (partial) response. Deliver the visibility receipt on a fresh,
+			// short-lived context derived from the caller's so the partial
+			// answer is still visible instead of being silently dropped.
+			var release context.CancelFunc
+			sendCtx, release = context.WithTimeout(context.WithoutCancel(parentCtx), relayVisibilityGrace)
+			defer release()
+		}
+		rm.sendToGroup(sendCtx, targetEngine, platform, groupSessionKey, label)
 	}
 
 	return &RelayResponse{Response: response}, nil
