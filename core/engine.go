@@ -1216,9 +1216,10 @@ func (e *Engine) GetSessions() *SessionManager {
 	return e.sessions
 }
 
-// AddCommand registers a custom slash command.
-func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string) {
-	e.commands.Add(name, description, prompt, exec, workDir, source)
+// AddCommand registers a custom slash command. An optional quiet flag marks an
+// exec command quiet atomically on registration (see CustomCommand.Quiet).
+func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string, quiet ...bool) {
+	e.commands.Add(name, description, prompt, exec, workDir, source, quiet...)
 }
 
 // ClearCommands removes all commands from the given source.
@@ -16584,7 +16585,67 @@ func (e *Engine) executeShellCommand(p Platform, msg *Message, cmd *CustomComman
 		workDir, _ = os.Getwd()
 	}
 
+	if cmd.Quiet {
+		_ = e.runShellQuiet(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+		return
+	}
 	_ = e.runShellWithProgress(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+}
+
+// runShellQuiet runs a quiet exec command (CustomCommand.Quiet): no progress
+// message, stdout sent as plain text and nothing at all when it is empty. A
+// failure is reported like runShellWithProgress reports it, preserving both
+// stdout and stderr; a timeout likewise.
+func (e *Engine) runShellQuiet(p Platform, replyCtx any, command, workDir string, timeout time.Duration, maxOutput int) error {
+	cmdLabel := truncateStr(command, 60)
+	ctx, cancel := context.WithTimeout(e.ctx, timeout)
+	defer cancel()
+	cmd := shellExecCommand(ctx, e.shell, e.shellFlag, e.shellProfile, command)
+	cmd.Dir = workDir
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	errOut := strings.TrimSpace(stderr.String())
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		combined := joinShellStreams(out, errOut)
+		e.send(p, replyCtx, e.formatShellTimeout(cmdLabel, combined, maxOutput))
+		return fmt.Errorf("command timed out after %s", timeout)
+	}
+	// If the command itself exited 0 and only WaitDelay expired because a
+	// background child kept stdout/stderr open, do not report a failure.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
+		err = nil
+	}
+	if err != nil {
+		detail := joinShellStreams(out, errOut)
+		if detail == "" {
+			detail = err.Error()
+		}
+		exitCode := -1
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		e.reply(p, replyCtx, fmt.Sprintf("❌ `%s` (exit code %d)\n```\n%s\n```", cmdLabel, exitCode, truncateRunes(detail, maxOutput)))
+		return err
+	}
+	if out != "" {
+		e.reply(p, replyCtx, truncateRunes(out, maxOutput))
+	}
+	return nil
+}
+
+func joinShellStreams(stdout, stderr string) string {
+	switch {
+	case stdout != "" && stderr != "":
+		return stdout + "\n" + stderr
+	case stdout != "":
+		return stdout
+	default:
+		return stderr
+	}
 }
 
 func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
