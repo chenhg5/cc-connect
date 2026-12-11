@@ -52,6 +52,11 @@ cc-connect 完整功能使用指南。
 | `/mode [名称]` | 查看或切换权限模式 |
 | `/stop` | 停止当前执行 |
 | `/ps <消息>` / `/btw <消息>` | 向正在执行的任务补充指令 |
+| `/bg` | 把运行中的任务转入后台，并立即开始新的前台会话 |
+| `/bg list` | 列出后台任务（状态、问题、运行时长） |
+| `/bg stop <序号>` | 停止后台任务（保留会话，可用 `/fg` 继续） |
+| `/bg allow\|deny <序号>` | 处理后台任务待审批的权限请求 |
+| `/fg <序号>` | 把后台任务拉回前台 |
 | `/help` | 显示可用命令 |
 
 会话中 Agent 请求工具权限时，回复 **允许** / **拒绝** / **允许所有**。
@@ -61,6 +66,89 @@ cc-connect 完整功能使用指南。
 使用 Pi 时，设置 `rpc = true` 可启用原生中途引导：补充内容会在当前助手回合的工具调用结束后、下一次模型调用前送入。如果 Pi 已经结束、桥接仍在发送最终回复，补充内容会启动后续回合。Pi 默认的 JSON 模式保留原有的一次性发送行为，无法向已经运行的进程注入消息。
 
 Codex `/ps` 中途引导要求 app-server 支持 `turn/steer`（codex-cli 0.166.0 或更新版本）。旧版 CLI 会返回方法不支持错误；使用此功能前请升级 Codex CLI。
+
+### 后台任务（`/bg`、`/fg`）
+
+任务运行时，`/bg` 会把它转入后台，并在同一个聊天里立即开始一个新的前台会话。
+后台任务拥有独立的会话、Agent 进程、消息队列和权限状态，会继续运行。可以连续把
+多个任务转入后台；`/bg list` 会显示编号、状态、运行时长和当时触发它的那个问题。
+
+后台任务**不输出**中间思考、工具调用和文本。完成时只发一条消息：
+
+```
+[后台 #1] 当时的问题：<触发该任务的问题>
+
+<最终结果>
+```
+
+`/fg <序号>` 把后台任务切回前台（原来的前台任务转入后台），之后输出恢复正常。
+`/bg stop <序号>` 停止后台任务但保留会话，之后仍可用 `/fg <序号>` 继续。后台任务
+遇到权限请求时仍会提示，并带编号；可用 `/bg allow <序号>` / `/bg deny <序号>`
+处理（或先 `/fg <序号>` 切回）。
+
+每个聊天同时运行的后台任务数量由 `background.max_tasks` 控制（默认 3）。设为 0 或
+`enabled = false` 可禁用 `/bg`；设为 `-1` 表示不限制：
+
+```toml
+[background]
+enabled = true
+max_tasks = 3
+```
+
+说明：
+
+- 企业微信、个人微信、微博等没有 thread/topic 概念的平台，只能靠
+  `[后台 #n]` 标签区分不同任务的输出。
+- Pi 的 JSON 模式（`rpc = false`）会让一次性进程在当前回合内继续运行，因此也能
+  转入后台，但无法弹出权限请求。需要交互审批的后台任务请设置 `rpc = true`。
+- daemon 重启会结束 live 进程；lane 会恢复为 `interrupted`，`/fg <序号>` 后下一条
+  消息会用保存的 agent session 继续。
+- lane 元数据保存在会话快照中（schema v2）。使用过 `/bg` 后降级到旧版本，旧版本会
+  忽略 lane 元数据；底层会话仍然保留，并回落到原始会话。
+- 命令命名：`/background`、`/foreground` 是保留的规范全名，`/bg`、`/fg` 是仅精确
+  匹配的别名，不参与前缀匹配，因此 `/f` 仍然是 `/find`、`/b` 保持原有行为。
+  如果 agent 或自定义命令里存在精确同名 `bg`/`fg`，精确命令优先于别名，此时请用
+  `/background`、`/foreground` 调用 cc-connect 的后台功能。若
+  `background.enabled = false`（或 `max_tasks = 0`），这四个名字都不再被占用，
+  会先尝试同名自定义命令，再透传给 agent，方便未来 agent 自己的同名命令继续工作。
+
+#### 新 Platform / Agent 如何接入
+
+lane 机制完全位于 `core/`，不包含任何平台或 agent 名称。新适配器只要满足以下契约：
+
+Platform：
+
+- 触发消息结束很久之后（几分钟到几小时），`Send` 仍必须能把普通消息主动发到同一个聊天。
+  如果回合开始时捕获的 replyCtx 会过期，请实现 `ReplyContextReconstructor`；core 会用
+  基础会话 key 重建上下文再重试一次，两次都失败时把 lane 标为 failed。
+- SessionKey 必须稳定、可定位到聊天，且不能以 `#bg-<数字>` 结尾（该后缀保留给 lane 桶）。
+- 可选能力在后台 lane 中会自动静音：`TypingIndicator`、`TypingIndicatorDone`、
+  `StreamingCardPlatform`、`CardSender`、`InlineButtonSender`。权限/AskUserQuestion
+  回调最好携带唯一的 request/question id；否则多个 lane 同时等待时只能用
+  `/bg allow|deny <序号>`。
+- thread/topic 的落点由 `ReconstructReplyCtx`/`Send` 对基础 key 的处理决定；没有 thread
+  的平台靠 `[后台 #n]` 标签区分。
+
+Agent：
+
+- 一个 `Agent` 实例必须能同时运行多个独立的 `AgentSession`，各自拥有事件通道和终止结果。
+  如果所有会话共用一个 server、pane 或全局 turn，请实现 `core.ConcurrentSessionAgent`
+  并返回 `false`；`/bg` 会直接拒绝，而不是破坏正在运行的任务（reasonix 和共享窗口的
+  tmux 已这样处理）。
+- 每个用户回合只应发出一个 `EventResult{Done:true}`。重复或过早的终止结果会产生多条
+  `[后台 #n]` 消息，或在任务完成前提前结束 lane。`EventError` 后紧跟 `EventResult`
+  的情况 core 只能尽力容忍，新适配器应避免。
+- 权限和用户输入事件是可选的；没有它们时，后台任务按适配器自身的审批模式非交互运行。
+- `StartSession("")` 必须新建会话；保存的 session id 在后端支持时，应能在 `/fg` 或
+  daemon 重启后恢复。
+
+仓库内置适配器的代码级结论：飞书、企业微信、Telegram、Discord 具备可靠的长时主动发送；
+钉钉、Slack、Matrix、Webex、Google Chat、LINE、微信、QQ、微博、Max、推推、WPS、元宝、
+cloud-web 可用但有投递/连接方面的限制（投递失败会出现在 `/bg list`）；QQBot 的延迟
+`Send` 依赖入站消息 id，不适合长后台任务。大多数 Coding Agent 每个会话一个进程，可直接
+使用；reasonix 和 `window_per_session = false` 的 tmux 通过 `ConcurrentSessionAgent`
+主动退出；Copilot 当前每条 assistant message 都会产生结果事件，暂不适合 lane。接入新
+适配器前请做一次真实端到端验证。
 
 也可以为项目开启“空闲后自动切换新会话”：
 

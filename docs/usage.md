@@ -50,6 +50,11 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/mode [name]` | View or switch permission mode |
 | `/stop` | Stop current execution |
 | `/ps <message>` / `/btw <message>` | Send a supplement to the running task |
+| `/bg` | Move the running task to the background and start a fresh foreground conversation |
+| `/bg list` | List background tasks (status, question, age) |
+| `/bg stop <n>` | Stop background task `n` (keeps its session for `/fg`) |
+| `/bg allow\|deny <n>` | Answer a background task's pending permission request |
+| `/fg <n>` | Bring background task `n` back to the foreground |
 | `/help` | Show available commands |
 
 During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
@@ -59,6 +64,111 @@ Use `/ps` (or `/btw`) to add instructions while a task is running. An idle sessi
 With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement starts a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
 
 Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
+
+### Background tasks (`/bg`, `/fg`)
+
+While a task is running, `/bg` moves it to the background and immediately opens
+a fresh foreground conversation in the same chat. The background task keeps
+running with its own session, agent process, queue and permissions. You can
+background several tasks in a row; `/bg list` shows lane number, status, age
+and the question that started each one.
+
+Background tasks do **not** stream intermediate thinking, tool calls or text.
+When one finishes, the bot sends one message:
+
+```
+[Background #1] Question: <the question that started the task>
+
+<final result>
+```
+
+`/fg <n>` swaps a background task back to the foreground (the previous
+foreground task moves to the background), after which its output streams
+normally. `/bg stop <n>` stops a background task but keeps its session, so
+`/fg <n>` can resume it later. Permission requests from a background task are
+still surfaced, labeled with the lane number; answer them with
+`/bg allow <n>` / `/bg deny <n>` (or switch back with `/fg <n>`).
+
+The number of concurrently running background tasks per chat is capped by
+`background.max_tasks` (default 3). Set `max_tasks = 0` or `enabled = false` to
+disable `/bg`; set `max_tasks = -1` for no limit:
+
+```toml
+[background]
+enabled = true
+max_tasks = 3
+```
+
+Notes:
+
+- Platforms without a thread/topic concept (WeCom, personal Weixin, Weibo,
+  etc.) distinguish background output only by the `[Background #n]` label.
+- Pi JSON mode (`rpc = false`) keeps the one-shot process alive for the running
+  turn and can be backgrounded, but it cannot surface permission prompts. Set
+  `rpc = true` for interactive background tasks that need approvals.
+- A daemon restart ends live processes; lanes are restored as `interrupted`
+  and `/fg <n>` resumes the saved agent session on the next message.
+- Lane metadata is stored in the session snapshot (schema v2). Downgrading to
+  a pre-`/bg` build after using the feature ignores lane metadata; the
+  underlying sessions remain and fall back to the original conversation.
+- Command naming: `/background` and `/foreground` are the reserved canonical
+  names; `/bg` and `/fg` are exact aliases that do not participate in prefix
+  matching, so `/f` still means `/find` and `/b` keeps its previous behavior.
+  An exact custom command or agent skill named `bg`/`fg` takes precedence over
+  the alias, so use `/background` or `/foreground` to reach cc-connect's
+  feature. If `background.enabled = false` (or `max_tasks = 0`), none of the
+  four names is reserved: they fall through to a same-named custom command or
+  to the agent, allowing an agent's own native commands with those names to
+  keep working.
+
+#### Adding background support to a new platform or agent
+
+The lane engine lives entirely in `core/` and does not name platforms or
+agents. A new adapter only has to honour these contracts.
+
+Platform:
+
+- `Send` must deliver a plain message proactively after the inbound request has
+  ended (minutes to hours later). If the reply context captured at turn start
+  can expire, implement `ReplyContextReconstructor`; core retries once with the
+  context rebuilt from the base chat key and marks the lane failed if both
+  sends fail.
+- Session keys must be stable and chat-addressable. They must not end in
+  `#bg-<digits>`; that suffix is reserved for lane buckets.
+- Optional capabilities are muted automatically while a lane is in the
+  background: `TypingIndicator`, `TypingIndicatorDone`,
+  `StreamingCardPlatform`, `CardSender`, `InlineButtonSender`. Permission and
+  AskUserQuestion callbacks should carry a unique request/question id; without
+  one, several waiting lanes can only be answered with `/bg allow|deny <n>`.
+- Thread/topic placement follows `ReconstructReplyCtx`/`Send` for the base key.
+  Platforms without threads rely on the `[Background #n]` label.
+
+Agent:
+
+- One `Agent` instance must run multiple independent `AgentSession`s, each with
+  its own event channel and terminal result. Agents that multiplex through one
+  server, pane or global turn must implement `core.ConcurrentSessionAgent`
+  returning `false`; `/bg` then refuses instead of corrupting the running task
+  (reasonix and shared-window tmux do this).
+- Emit exactly one `EventResult{Done:true}` per user turn. Duplicate or early
+  terminal results become extra `[Background #n]` messages or end a lane before
+  the task is done. A trailing `EventError` + `EventResult` pair is tolerated
+  best-effort but should be avoided by new adapters.
+- Permission and user-input events are optional. Without them, a background
+  task runs non-interactively under the adapter's own approval mode.
+- `StartSession("")` must start a fresh session; a saved session id must resume
+  after `/fg` or a daemon restart where the backend supports it.
+
+Code-level status of the bundled adapters: Feishu, WeCom, Telegram and Discord
+have durable proactive sends. DingTalk, Slack, Matrix, Webex, Google Chat,
+LINE, Weixin, QQ, Weibo, Max, Tuitui, WPS, Yuanbao and cloud-web work with
+delivery or connection caveats (see `/bg list` for failed deliveries). QQBot's
+late `Send` is tied to the inbound message id and is not suitable for long
+background tasks. Most coding agents launch one process per session and work;
+reasonix and tmux with `window_per_session = false` opt out via
+`ConcurrentSessionAgent`, and Copilot's current event mapping emits a result per
+assistant message, so it is not yet reliable for lanes. Run a real end-to-end
+check before relying on a new adapter.
 
 cc-connect rotates to a fresh session automatically after long inactivity:
 

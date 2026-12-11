@@ -30,7 +30,8 @@ import (
 
 const maxPlatformMessageLen = 4000
 const telegramBotCommandLimit = 100
-const defaultMaxQueuedMessages = 5 // default cap for queued messages per session
+const defaultMaxQueuedMessages = 5  // default cap for queued messages per session
+const defaultMaxBackgroundTasks = 3 // default cap for concurrently running /bg tasks
 
 // defaultPendingRestartTimeout is how long the post-restart notify
 // dispatcher waits for the target platform to reach ready before
@@ -429,6 +430,8 @@ type Engine struct {
 	agentSessionIdleTimeoutNanos atomic.Int64
 	agentSessionIdleSeq          atomic.Uint64
 	maxQueuedMessages            int
+	backgroundEnabled            bool
+	maxBackgroundTasks           int
 	dirHistory                   *DirHistory
 	baseWorkDir                  string
 	projectState                 *ProjectStateStore
@@ -571,6 +574,21 @@ type queuedMessage struct {
 	userMessageTimeMs int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
 }
 
+// typingStopHandle makes a platform typing indicator's stop function
+// idempotent. Platform stop funcs close a channel and panic on a second call,
+// while /bg may stop typing concurrently with the turn's own cleanup.
+type typingStopHandle struct {
+	once sync.Once
+	stop func()
+}
+
+func (h *typingStopHandle) Stop() {
+	if h == nil || h.stop == nil {
+		return
+	}
+	h.once.Do(h.stop)
+}
+
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
 	agentSession AgentSession
@@ -600,13 +618,23 @@ type interactiveState struct {
 	approveAll               bool            // when true, auto-approve all permission requests for this session
 	fromVoice                bool            // true if current turn originated from voice transcription
 	deliveryLabel            string          // label for this automated turn's final reply
-	sideText                 string
-	silentEmpty              bool // suppress fallback reply for an empty synthetic turn
-	deleteMode               *deleteModeState
-	modelSwitch              *modelSwitchState
-	pendingProviderAdd       *pendingProviderAddState
-	lastAutoCompressAt       time.Time
-	lastAutoCompressTokens   int
+
+	// /bg lane context. laneKey/baseSessionKey are set once per turn from the
+	// SessionManager lane bucket; background is toggled by /bg and /fg while the
+	// turn goroutine keeps running (guarded by mu).
+	laneKey                string
+	laneID                 int
+	baseSessionKey         string
+	background             atomic.Bool
+	currentQuestion        string
+	typingStop             *typingStopHandle // nil when no indicator is running
+	sideText               string
+	silentEmpty            bool // suppress fallback reply for an empty synthetic turn
+	deleteMode             *deleteModeState
+	modelSwitch            *modelSwitchState
+	pendingProviderAdd     *pendingProviderAddState
+	lastAutoCompressAt     time.Time
+	lastAutoCompressTokens int
 
 	// Unsolicited event reader: a background goroutine that consumes agent
 	// events between user-initiated turns (e.g. background task completions).
@@ -645,6 +673,86 @@ type interactiveState struct {
 	// reply), drainPendingMessages restarts the session once the session
 	// goes idle so the next turn picks up the new model.
 	restartAfterTurn bool
+}
+
+// currentQuestionSnapshot returns the user prompt that started the in-flight
+// turn (or the queued turn now being processed).
+func (s *interactiveState) currentQuestionSnapshot() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.currentQuestion
+}
+
+// laneIDSnapshot returns the lane id used in background labels.
+func (s *interactiveState) laneIDSnapshot() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.laneID
+}
+
+// laneKeySnapshot returns the SessionManager bucket for this lane.
+func (s *interactiveState) laneKeySnapshot() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.laneKey
+}
+
+// backgroundState reports whether /bg moved this lane to the background.
+func (s *interactiveState) backgroundState() bool {
+	if s == nil {
+		return false
+	}
+	return s.background.Load()
+}
+
+// wrapTypingStop stores the current typing indicator's stop function on the
+// state and returns an idempotent version for the event loop to call.
+func (s *interactiveState) wrapTypingStop(stop func()) func() {
+	if s == nil || stop == nil {
+		return stop
+	}
+	handle := &typingStopHandle{stop: stop}
+	s.mu.Lock()
+	s.typingStop = handle
+	s.mu.Unlock()
+	return handle.Stop
+}
+
+// stopTypingIndicator stops the lane's current typing indicator exactly once.
+// /bg calls it when muting a lane mid-turn; the event loop's own stop calls
+// the same once-guarded handle.
+func (s *interactiveState) stopTypingIndicator() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	handle := s.typingStop
+	s.typingStop = nil
+	s.mu.Unlock()
+	handle.Stop()
+}
+
+// setBackgroundState toggles quiet output for a lane. laneID only changes when
+// entering the background (it labels the completion message).
+func (s *interactiveState) setBackgroundState(background bool, laneID int) {
+	if s == nil {
+		return
+	}
+	s.background.Store(background)
+	if background && laneID > 0 {
+		s.mu.Lock()
+		s.laneID = laneID
+		s.mu.Unlock()
+	}
 }
 
 // latestUserMessageWatermarkLocked returns the highest UserMessageTimeMs among
@@ -841,6 +949,8 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		eventIdleTimeout:           defaultEventIdleTimeout,
 		staleLockBreakAfter:        busyStaleLockMaxHeld,
 		maxQueuedMessages:          defaultMaxQueuedMessages,
+		backgroundEnabled:          true,
+		maxBackgroundTasks:         defaultMaxBackgroundTasks,
 		showContextIndicator:       true,
 		showWorkdirIndicator:       true,
 		shell:                      defaultShell(),
@@ -1540,6 +1650,17 @@ func (e *Engine) SetMaxQueuedMessages(n int) {
 	}
 }
 
+// SetBackgroundConfig controls /bg and /fg. maxTasks caps concurrently running
+// background lanes per chat; 0 disables the feature; a negative value means
+// unlimited.
+func (e *Engine) SetBackgroundConfig(enabled bool, maxTasks int) {
+	e.backgroundEnabled = enabled
+	if maxTasks < 0 {
+		maxTasks = -1
+	}
+	e.maxBackgroundTasks = maxTasks
+}
+
 func (e *Engine) SetRelayManager(rm *RelayManager) {
 	e.relayManager = rm
 }
@@ -1672,7 +1793,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		}
 	}
 	if replyCtx == nil {
-		replyCtx, err = rc.ReconstructReplyCtx(runSessionKey)
+		replyCtx, err = rc.ReconstructReplyCtx(BaseKeyForLaneKey(runSessionKey))
 		if err != nil {
 			return fmt.Errorf("reconstruct reply context: %w", err)
 		}
@@ -1806,18 +1927,25 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		return nil
 	}
 
-	session := sessions.GetOrCreateActive(sessionKey)
+	// Reuse-mode jobs target the chat's current foreground lane after /bg;
+	// scheduled work belongs to the conversation the user is looking at.
+	lane := sessions.ForegroundLane(sessionKey)
+	laneKey := lane.Key
+	msg.LaneKey = laneKey
+	msg.LaneID = lane.ID
+	sessions.SetLaneQuestion(laneKey, content)
+	session := sessions.GetOrCreateActive(laneKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
-		return fmt.Errorf("session %q is busy", sessionKey)
+		return fmt.Errorf("session %q is busy", laneKey)
 	}
 
-	iKey := sessionKey
+	iKey := laneKey
 	if workspaceDir != "" {
-		iKey = workspaceDir + ":" + sessionKey
+		iKey = workspaceDir + ":" + laneKey
 	}
 	prevHistLen := session.HistoryLen()
-	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, sessionKey, lockGen)
+	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, laneKey, lockGen)
 	// Same empty-response detection as the useNewSession path above.
 	if !job.Mute && session.HistoryLen() < prevHistLen+2 {
 		return fmt.Errorf("cron job %q %w", job.ID, ErrCronEmptyResponse)
@@ -1891,7 +2019,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		}
 	}
 	if replyCtx == nil {
-		replyCtx, err = rc.ReconstructReplyCtx(runSessionKey)
+		replyCtx, err = rc.ReconstructReplyCtx(BaseKeyForLaneKey(runSessionKey))
 		if err != nil {
 			return fmt.Errorf("reconstruct reply context: %w", err)
 		}
@@ -2002,17 +2130,23 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		return nil
 	}
 
-	session := sessions.GetOrCreateActive(sessionKey)
+	// Reuse-mode timers target the chat's current foreground lane after /bg.
+	lane := sessions.ForegroundLane(sessionKey)
+	laneKey := lane.Key
+	msg.LaneKey = laneKey
+	msg.LaneID = lane.ID
+	sessions.SetLaneQuestion(laneKey, content)
+	session := sessions.GetOrCreateActive(laneKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
-		return fmt.Errorf("session %q is busy", sessionKey)
+		return fmt.Errorf("session %q is busy", laneKey)
 	}
 
-	iKey := sessionKey
+	iKey := laneKey
 	if workspaceDir != "" {
-		iKey = workspaceDir + ":" + sessionKey
+		iKey = workspaceDir + ":" + laneKey
 	}
-	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, sessionKey, lockGen)
+	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, laneKey, lockGen)
 	return nil
 }
 
@@ -2454,7 +2588,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 		return fmt.Errorf("platform %q does not support proactive messaging (heartbeat)", platformName)
 	}
 
-	replyCtx, err := rc.ReconstructReplyCtx(sessionKey)
+	replyCtx, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey))
 	if err != nil {
 		return fmt.Errorf("reconstruct reply context: %w", err)
 	}
@@ -2473,13 +2607,18 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 		SilentEmpty: silent,
 	}
 
-	session := e.sessions.GetOrCreateActive(sessionKey)
+	lane := e.sessions.ForegroundLane(sessionKey)
+	laneKey := lane.Key
+	msg.LaneKey = laneKey
+	msg.LaneID = lane.ID
+	session := e.sessions.GetOrCreateActive(laneKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
-		return fmt.Errorf("session %q is busy", sessionKey)
+		return fmt.Errorf("session %q is busy", laneKey)
 	}
 
-	e.processInteractiveMessage(targetPlatform, msg, session, lockGen)
+	e.processInteractiveMessageWith(targetPlatform, msg, session, e.agent, e.sessions,
+		e.interactiveKeyForMessage(msg), "", sessionKey, laneKey, lockGen)
 	return nil
 }
 
@@ -3303,6 +3442,29 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
 	}
 
+	// Resolve the chat's foreground conversation lane. Each /bg lane owns an
+	// independent Session/AgentSession/busy lock, so this message must land on
+	// the foreground lane while background lanes keep running under their own
+	// keys. msg.SessionKey deliberately stays the platform chat identity: reply
+	// context reconstruction, dedup and cron/timer storage depend on it.
+	//
+	// A voice re-dispatch reuses the same Message (and therefore LaneKey), so
+	// it keeps the lane that was foreground when the voice arrived.
+	if msg.LaneKey == "" {
+		lane := sessions.ForegroundLane(msg.SessionKey)
+		msg.LaneKey = lane.Key
+		msg.LaneID = lane.ID
+		if lane.Workspace == "" && resolvedWorkspace != "" {
+			sessions.SetLaneWorkspace(lane.Key, resolvedWorkspace)
+		}
+	}
+	laneKey := e.messageLaneKey(msg)
+	if resolvedWorkspace != "" && wsSessions != nil {
+		interactiveKey = resolvedWorkspace + ":" + laneKey
+	} else {
+		interactiveKey = laneKey
+	}
+
 	if len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
@@ -3310,7 +3472,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		// Unrecognized slash command — fall through to agent as normal message
 	}
 
-	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+	if !e.activeSessionOwned(sessions, laneKey) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 		return
 	}
@@ -3370,7 +3532,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		return
 	}
 
-	session := sessions.GetOrCreateActive(msg.SessionKey)
+	session := sessions.GetOrCreateActive(laneKey)
 	chatID := msg.ChatID
 	if chatID == "" {
 		chatID = msg.ChannelID
@@ -3467,6 +3629,11 @@ sessionLocked:
 	// reset_on_idle_mins is not defeated by heartbeats or unsolicited agent
 	// output running between user messages (#1115).
 	session.TouchUserActivity()
+	// Record the lane's current question/status before the turn goroutine
+	// starts. /bg can then capture a meaningful question even if it races the
+	// very first agent event, and /bg list shows the task as running.
+	sessions.SetLaneQuestion(laneKey, msg.Content)
+	sessions.SetLaneStatus(laneKey, LaneStatusRunning, "")
 
 	// Ensure an interactiveState entry exists before launching the async
 	// processor so messages arriving during session startup can be queued
@@ -3490,7 +3657,7 @@ sessionLocked:
 		"session", session.ID,
 	)
 
-	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, msg.SessionKey, lockGen)
+	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, laneKey, lockGen)
 }
 
 // scheduleDeadQueueRecovery covers a dead foreground turn that never releases
@@ -3628,7 +3795,7 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 	// still locked — the caller assumes the session it passed in stays
 	// locked when we return nil. Releasing first allowed concurrent turns
 	// on one session. Generation counters (#1838) are used for the unlock.
-	newSession := sessions.NewSession(msg.SessionKey, "")
+	newSession := sessions.NewSession(e.messageLaneKey(msg), "")
 	newGen, ok := newSession.TryLock()
 	if !ok {
 		slog.Error("failed to lock new session after idle auto-reset; keeping the current session locked",
@@ -3825,7 +3992,15 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
 			UserMessageTimeMs: first.userMessageTimeMs}
-		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
+		// The queue belongs to a lane, which may differ from the platform chat
+		// key after /bg. Keep the base key for CC_SESSION_KEY and platform
+		// identity, but validate/advance the lane's Session bucket.
+		ownerKey := first.msgSessionKey
+		if laneKey := state.laneKeySnapshot(); laneKey != "" {
+			ownerKey = laneKey
+			msg.LaneKey = laneKey
+		}
+		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, ownerKey, lockGen)
 		unlocked = true
 		return
 	}
@@ -3891,7 +4066,7 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 func (e *Engine) handlePendingPermission(p Platform, msg *Message, content string, interactiveKey string) bool {
 	iKey := interactiveKey
 	if iKey == "" {
-		iKey = e.interactiveKeyForSessionKey(msg.SessionKey)
+		iKey = e.interactiveKeyForMessage(msg)
 	}
 
 	state, pending := e.lookupPending(iKey)
@@ -3918,6 +4093,34 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 			state, pending = e.lookupPending(k)
 			if state != nil && pending != nil {
 				goto found
+			}
+		}
+
+		// /bg fallback: a permission click from a background lane arrives on
+		// the foreground lane's message. Permission buttons carry no request
+		// id, so route only when exactly one live state is waiting; multiple
+		// waiters are ambiguous and require /bg allow|deny <n>.
+		//
+		// Two hard safety rules keep this from hijacking ordinary chat:
+		//  1. candidates must belong to the same platform chat (msg.SessionKey),
+		//     never another user/chat that happens to be waiting;
+		//  2. only permission-shaped input may enter the fallback. Plain text
+		//     while a background lane waits is a normal foreground message.
+		_, _, isAskQuestionCallback := parseAskQuestionCallback(content)
+		permissionShaped := msg.IsPermissionResponse || isPermissionDecisionText(content) || isAskQuestionCallback
+		if permissionShaped {
+			candidates := e.pendingPermissionStates(iKey, msg.SessionKey)
+			if len(candidates) == 1 {
+				state = candidates[0]
+				state.mu.Lock()
+				pending = state.pending
+				state.mu.Unlock()
+				if pending != nil {
+					goto found
+				}
+			} else if len(candidates) > 1 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgMultiplePending))
+				return true
 			}
 		}
 
@@ -4086,6 +4289,37 @@ found:
 	return true
 }
 
+// pendingPermissionStates returns every live state (except excludeKey) in the
+// same platform chat that is waiting for a permission decision. /bg lanes need
+// this fallback because platform permission buttons carry no request id: when
+// exactly one lane is waiting we can route safely; multiple lanes require the
+// explicit /bg allow|deny form. The base-key filter is mandatory: without it a
+// pending permission in one chat would capture messages from every other chat
+// served by the same Engine.
+func (e *Engine) pendingPermissionStates(excludeKey, baseSessionKey string) []*interactiveState {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	var out []*interactiveState
+	for key, state := range e.interactiveStates {
+		if key == excludeKey || state == nil {
+			continue
+		}
+		state.mu.Lock()
+		hasPending := state.pending != nil
+		sameChat := state.baseSessionKey == baseSessionKey
+		state.mu.Unlock()
+		if hasPending && sameChat {
+			out = append(out, state)
+		}
+	}
+	return out
+}
+
+func isPermissionDecisionText(content string) bool {
+	lower := strings.ToLower(strings.TrimSpace(content))
+	return isAllowResponse(lower) || isDenyResponse(lower) || isApproveAllResponse(lower)
+}
+
 // lookupPending returns the interactive state and its pending permission for
 // the given key, or nil/nil if the state is absent or has no pending. Caller
 // must NOT hold interactiveMu.
@@ -4140,18 +4374,15 @@ func (e *Engine) askQuestionCallbackLive(sessionKey, content string) bool {
 	iKey := e.interactiveKeyForSessionKey(sessionKey)
 	_, pending := e.lookupPending(iKey)
 	if pending == nil {
-		e.interactiveMu.Lock()
-		var cronKeys []string
-		for k := range e.interactiveStates {
-			if strings.HasPrefix(k, iKey+"#cron:") {
-				cronKeys = append(cronKeys, k)
-			}
-		}
-		e.interactiveMu.Unlock()
-		for _, k := range cronKeys {
-			if _, pending = e.lookupPending(k); pending != nil {
-				break
-			}
+		candidates := e.pendingPermissionStates(iKey, BaseKeyForLaneKey(sessionKey))
+		if len(candidates) == 1 {
+			candidates[0].mu.Lock()
+			pending = candidates[0].pending
+			candidates[0].mu.Unlock()
+		} else if len(candidates) > 1 {
+			// Let the callback through so handlePendingPermission can tell the
+			// user to disambiguate with /bg allow|deny <n>.
+			return true
 		}
 	}
 	if pending == nil || len(pending.Questions) == 0 {
@@ -4420,7 +4651,8 @@ func isDenyResponse(s string) bool {
 // ──────────────────────────────────────────────────────────────
 
 func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Session, lockGen uint64) {
-	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, msg.SessionKey, "", "", msg.SessionKey, lockGen)
+	laneKey := e.messageLaneKey(msg)
+	e.processInteractiveMessageWith(p, msg, session, e.agent, e.sessions, e.interactiveKeyForMessage(msg), "", msg.SessionKey, laneKey, lockGen)
 }
 
 // processInteractiveMessageWith is the core interactive processing loop.
@@ -4460,6 +4692,25 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
 		return // /new or /cancel retired this turn before its process could start.
 	}
+
+	// Stamp the /bg lane context. Side runs (#cron:/#timer:) are not lanes even
+	// when the chat uses /bg, so they must never be muted as "background".
+	laneBackground := false
+	laneID := 0
+	if !strings.HasSuffix(interactiveKey, "#cron:"+session.ID) && !strings.HasSuffix(interactiveKey, "#timer:"+session.ID) {
+		if lane := sessions.LaneByKey(sessionOwnerKey); lane != nil {
+			laneID = lane.ID
+			laneBackground = !sessions.LaneIsForeground(sessionOwnerKey)
+		}
+	}
+	state.mu.Lock()
+	state.laneKey = sessionOwnerKey
+	state.laneID = laneID
+	state.baseSessionKey = msg.SessionKey
+	state.currentQuestion = truncateLaneQuestion(msg.Content)
+	state.mu.Unlock()
+	state.background.Store(laneBackground)
+
 	// Persist only accepted messages. A turn retired during startup must not
 	// leave an unanswered user entry in the old transcript.
 	session.AddHistory("user", msg.Content)
@@ -4528,8 +4779,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// Ownership is transferred to processInteractiveEvents which manages
 	// stopping/restarting it across queued message turns.
 	var stopTyping func()
-	if ti, ok := p.(TypingIndicator); ok {
-		stopTyping = ti.StartTyping(e.ctx, msg.ReplyCtx)
+	if ti, ok := p.(TypingIndicator); ok && !state.backgroundState() {
+		stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, msg.ReplyCtx))
 	}
 	defer func() {
 		// Stop typing if ownership was NOT transferred to processInteractiveEvents
@@ -5104,6 +5355,11 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 		e.stopUnsolicitedReader(state)
 
 		state.markStopped()
+
+		// A lane-owned turn that is being torn down can no longer complete.
+		// Without this, a crashed agent process that never emitted EventText
+		// leaves the lane "running" forever and consumes a max_tasks slot.
+		e.markLaneInterruptedForState(state, "session ended")
 
 		// Resolve any pending permission so the reader goroutine (or event
 		// loop) does not block on <-pending.Resolved forever.
@@ -5727,6 +5983,10 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 	events := agentSession.Events()
 
 	var turnActive bool // true after first event, cleared on EventResult
+	// completionDelivered tracks a background failure notice already sent for
+	// this turn. EventError can follow partial EventText; without this, the
+	// reader would send a second "task failed" message for the same turn.
+	completionDelivered := false
 	defer func() {
 		if turnActive {
 			if workspaceDir != "" && e.workspacePool != nil {
@@ -5761,6 +6021,13 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 		p := state.platform
 		replyCtx := state.replyCtx
 		state.mu.Unlock()
+		if state.backgroundState() {
+			// A background lane must stay silent; the next EventResult or
+			// channel-close path emits one labeled completion instead.
+			session.AddHistory("assistant", partial)
+			sessions.Save()
+			return
+		}
 		if p != nil && outbound != "" {
 			// Send off the reader goroutine and signal flushDone when finished.
 			// stopUnsolicitedReader waits for flushDone within its bounded
@@ -5870,7 +6137,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					"status", event.ToolStatus)
 
 			case EventModelSwitch:
-				e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
+				// Background lanes stay quiet between turns; the model switch
+				// applies silently and the next completion is still labeled.
+				if !state.backgroundState() {
+					e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
+				}
 
 			case EventResult:
 				// Prefer the full accumulated text over event.Content, which only
@@ -5901,7 +6172,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
 				outbound, silent := resolveUnsolicitedReply(fullResponse)
-				if outbound != "" {
+				if state.backgroundState() {
+					e.deliverBackgroundCompletion(state, sessions, session, outbound, silent, false, "")
+				} else if outbound != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(outbound, maxPlatformMessageLen) {
 						e.send(p, replyCtx, chunk)
 					}
@@ -5930,6 +6203,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				textParts = nil
 				toolsUsed = nil
 				turnActive = false
+				completionDelivered = false
 				if workspaceDir != "" && e.workspacePool != nil {
 					if ws := e.workspacePool.Get(workspaceDir); ws != nil {
 						ws.EndTurn()
@@ -5995,16 +6269,40 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					if toolName == "" {
 						toolName = "(unknown)"
 					}
-					e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgBackgroundAutoDenied), toolName))
+					notice := fmt.Sprintf(e.i18n.T(MsgBackgroundAutoDenied), toolName)
+					if state.backgroundState() {
+						laneID := state.laneIDSnapshot()
+						notice = e.i18n.Tf(MsgBgPermissionPrefix, laneID, laneID) + "\n\n" + notice
+					}
+					e.send(p, replyCtx, notice)
 				}
 
 			case EventError:
 				// A turn can fail while the persistent session and its background
 				// tasks keep running. Deliver buffered text before the error and
 				// keep consuming the live stream instead of abandoning its events.
+				errText := "agent reported an error"
+				userMsg := ""
+				if event.Error != nil {
+					var class string
+					userMsg, class = e.agentErrorReply(event.Error)
+					slog.Error("unsolicited agent error", "error", event.Error, "error_class", class, "session", sessionKey)
+					e.hooks.Emit(HookEvent{
+						Event:      HookEventError,
+						SessionKey: sessionKey,
+						Platform:   p.Name(),
+						Error:      event.Error.Error(),
+					})
+					errText = userMsg
+				}
 				if partial := strings.Join(textParts, ""); strings.TrimSpace(partial) != "" {
-					for _, chunk := range SplitMessageCodeFenceAware(partial, maxPlatformMessageLen) {
-						e.send(p, replyCtx, chunk)
+					if state.backgroundState() {
+						e.deliverBackgroundCompletion(state, sessions, session, partial, false, true, errText)
+						completionDelivered = true
+					} else {
+						for _, chunk := range SplitMessageCodeFenceAware(partial, maxPlatformMessageLen) {
+							e.send(p, replyCtx, chunk)
+						}
 					}
 					session.AddHistory("assistant", partial)
 					sessions.Save()
@@ -6017,9 +6315,13 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 						ws.EndTurn()
 					}
 				}
-				if event.Error != nil {
-					userMsg, class := e.agentErrorReply(event.Error)
-					slog.Error("unsolicited agent error", "error", event.Error, "error_class", class, "session", sessionKey)
+				if state.backgroundState() {
+					// Exactly one failure notice per turn: the partial-text
+					// branch above already carried the error.
+					if !completionDelivered {
+						e.finishBackgroundError(state, sessions, session, errText)
+					}
+				} else if userMsg != "" {
 					e.send(p, replyCtx, userMsg)
 				}
 				state.mu.Lock()
@@ -6029,6 +6331,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				if !alive {
 					return
 				}
+				completionDelivered = false
 				e.scheduleAgentSessionIdleClose(sessionKey, state)
 			}
 		}
@@ -6134,9 +6437,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var doneReaction func()
 	defer func() {
 		if stopTyping != nil {
-			stopTyping()
+			stopTyping() // idempotent; the initial handle
 		}
-		if doneReaction != nil {
+		// /fg may have started a fresh indicator after the local handle was
+		// replaced; stop whatever the state currently owns.
+		state.stopTypingIndicator()
+		if doneReaction != nil && !state.backgroundState() {
 			doneReaction()
 		}
 	}()
@@ -6158,7 +6464,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	workspaceRenderer := func(content string) string {
 		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
 	}
+	// sendWorkspace delivers intermediate turn output. Background lanes stay
+	// silent; final results go through sendWorkspaceWithError below, which is
+	// called only from the EventResult delivery block (skipped for background
+	// turns in favor of deliverBackgroundCompletion).
 	sendWorkspace := func(p Platform, replyCtx any, content string) {
+		if state.backgroundState() {
+			return
+		}
 		e.sendForWorkspace(p, replyCtx, content, workspaceDir)
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
@@ -6171,7 +6484,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardThinkingText string        // latest thinking text
 	var cardAnswerText strings.Builder // accumulated answer text
 
-	if scp, ok := state.platform.(StreamingCardPlatform); ok {
+	if scp, ok := state.platform.(StreamingCardPlatform); ok && !state.backgroundState() {
 		if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
 			slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
 		} else {
@@ -6183,13 +6496,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		return buildCardContent(workspaceRenderer(thinking), renderCardToolReferences(tools, workspaceRenderer), workspaceRenderer(answer))
 	}
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
+	sp.setSuppressed(&state.background)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
+	cp.setSuppressed(&state.background)
 	state.mu.Unlock()
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
 	// is only needed when the platform doesn't support cards or card creation failed.
-	if e.instantReply.Enabled && streamCard == nil {
+	if e.instantReply.Enabled && streamCard == nil && !state.backgroundState() {
 		replyContent := e.instantReply.Content
 		if replyContent == "" {
 			replyContent = e.i18n.T(MsgStarting)
@@ -6261,7 +6576,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
-				e.send(p, replyCtx, userMsg)
+				if state.backgroundState() {
+					e.finishBackgroundError(state, sessions, session, userMsg)
+				} else {
+					e.send(p, replyCtx, userMsg)
+				}
 				return
 			}
 			continue
@@ -6274,7 +6593,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = true
 			p := state.platform
 			state.mu.Unlock()
-			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgAgentIdleTimeout), e.eventIdleTimeout))
+			timeoutMsg := fmt.Sprintf(e.i18n.T(MsgAgentIdleTimeout), e.eventIdleTimeout)
+			if state.backgroundState() {
+				e.finishBackgroundError(state, sessions, session, timeoutMsg)
+			} else {
+				e.send(p, replyCtx, timeoutMsg)
+			}
 			e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgQueuedMessageTimedOut))
 			e.cleanupInteractiveState(sessionKey, state)
 			return
@@ -6287,8 +6611,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			p := state.platform
 			state.mu.Unlock()
-			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError),
-				fmt.Sprintf("agent turn exceeded maximum time (%v), stopping", e.maxTurnTime)))
+			maxTurnMsg := fmt.Sprintf(e.i18n.T(MsgError),
+				fmt.Sprintf("agent turn exceeded maximum time (%v), stopping", e.maxTurnTime))
+			if state.backgroundState() {
+				e.finishBackgroundError(state, sessions, session, maxTurnMsg)
+			} else {
+				e.send(p, replyCtx, maxTurnMsg)
+			}
 
 			// Two-phase shutdown: first try a graceful stop so the agent can
 			// write its final state before dying (preserves --resume ability).
@@ -6389,6 +6718,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		switch event.Type {
 		case EventModelSwitch:
+			if state.backgroundState() {
+				break
+			}
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
 		case EventHookRejected:
@@ -6406,7 +6738,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			lastRichCardLen = 0
 
 		case EventThinking:
-			if isEllipsisOnly(event.Content) {
+			if state.backgroundState() || isEllipsisOnly(event.Content) {
 				break
 			}
 			if hasRichCard {
@@ -6470,7 +6802,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
-					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					if !state.backgroundState() {
+						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					}
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6503,6 +6837,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			if state.backgroundState() {
+				break
+			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages {
@@ -6583,7 +6920,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						Name:  event.ToolName,
 						Input: formattedInput,
 					})
-					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					if !state.backgroundState() {
+						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					}
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6645,6 +6984,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolResult:
+			if state.backgroundState() {
+				break
+			}
 			if e.display.ToolMessages {
 				result := strings.TrimSpace(event.ToolResult)
 				if result == "" {
@@ -6685,7 +7027,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					if !cp.AppendStructured(entry, resultMsg) {
 						if progressStyleForTarget(p, replyCtx) == progressStyleLegacy && !SuppressStandaloneToolResultEvent(p) {
-							e.sendRaw(p, replyCtx, resultMsg)
+							if !state.backgroundState() {
+								e.sendRaw(p, replyCtx, resultMsg)
+							}
 						}
 					}
 				}
@@ -6695,6 +7039,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			content := event.Content
 			if e.display.HideAgentFooter {
 				content = stripAgentFooterLines(content)
+			}
+			if state.backgroundState() {
+				// Keep accumulating for history/final text, but make no platform
+				// calls (preview, rich card, streaming card or chat chunks).
+				if content != "" && !isEllipsisOnly(content) {
+					textParts = append(textParts, content)
+					partialText += content
+				}
+				break
 			}
 			if pendingSilentSegment != "" {
 				// A following text chunk proves the marker was part of
@@ -6732,7 +7085,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						} else {
 							cardAnswerText.WriteString(content)
 						}
-						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+						if !state.backgroundState() {
+							_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+						}
 					}
 					handledByStreamCard = true
 				}
@@ -6924,7 +7279,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskWaitingApproval)
 
 			if isAskQuestion {
-				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				if state.backgroundState() {
+					qs := append([]UserQuestion(nil), event.Questions...)
+					laneID := state.laneIDSnapshot()
+					if len(qs) > 0 {
+						qs[0].Question = e.i18n.Tf(MsgBgPermissionPrefix, laneID, laneID) + "\n\n" + qs[0].Question
+					}
+					e.sendAskQuestionPrompt(p, replyCtx, qs, 0)
+				} else {
+					e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				}
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
@@ -6932,7 +7296,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
-				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID)
+				if state.backgroundState() {
+					laneID := state.laneIDSnapshot()
+					prefix := e.i18n.Tf(MsgBgPermissionPrefix, laneID, laneID)
+					prompt = prefix + "\n\n" + prompt
+					e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID, prefix)
+				} else {
+					e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID)
+				}
+			}
+			if state.backgroundState() {
+				sessions.SetLaneStatus(state.laneKeySnapshot(), LaneStatusWaitingPermission, "")
 			}
 
 			// Stop idle timer while waiting for user permission response;
@@ -6945,6 +7319,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			<-pending.Resolved
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
 			slog.Info("permission resolved", "request_id", event.RequestID)
+			if state.backgroundState() {
+				sessions.SetLaneStatus(state.laneKeySnapshot(), LaneStatusRunning, "")
+			}
 
 			// The stream preview was frozen+detached when this permission
 			// request was emitted, so any subsequent EventText in this turn
@@ -7259,192 +7636,217 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.sideText = ""
 			state.mu.Unlock()
 
-			replyStart := time.Now()
-
-			// --- StreamingCard path ---
-			if streamCard != nil && !streamCard.Failed() {
-				sp.finish("", "") // cleanup preview (should be no-op if card was active)
-				// Silent reply: never render the NO_REPLY marker into the card.
-				// cardAnswerText holds only the text streamed BEFORE the marker
-				// (empty for a bare NO_REPLY, since silentHold suppresses card
-				// writes while the segment is still a NO_REPLY prefix). Finalize
-				// with that instead of fullResponse so the card resolves to Done
-				// without leaking the marker, and skip the fallback send that
-				// would otherwise post the suppressed marker verbatim.
-				cardBody := fullResponse
-				if isSilent {
-					cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
-				}
-				finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
-				if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
-					slog.Error("streaming card finalize failed, sending fallback", "error", err)
-					// Fallback: send the response as a normal message — but never
-					// for a silent reply, which has no deliverable content.
-					if !isSilent {
-						for _, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
-							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-								return
-							}
-						}
-					}
-				}
-				if isSilent {
-					slog.Info("silent reply suppressed", "session", session.ID)
-				}
-			} else if isSilent {
-				// Silent reply: drop any in-flight preview and skip all send paths.
-				// sp.discard() clears previewMsgID so sp.needsDoneReaction() also returns false,
-				// preventing a stray done_emoji push.
+			if state.backgroundState() {
+				// Background lane: deliver exactly one labeled result (question
+				// + answer) and skip streaming cards, rich cards, previews,
+				// footers and TTS. Queue draining continues below.
+				// Close any card created before /bg muted the lane so it does not
+				// remain stuck in a "working" state forever.
 				sp.discard()
-				// Rich mode: cardMessageID is tracked independently of sp.previewMsgID,
-				// so sp.discard() doesn't reach it. Without explicit handling the rich
-				// card would stay frozen in "Working" / "Thinking" header state forever
-				// (no Done flip, no Patch).
-				//
-				// Determine the visible body to finalize the card with. partialText
-				// accumulates every EventText chunk this turn, so it captures any
-				// pre-NO_REPLY content the user already saw streaming (e.g. when the
-				// agent wrote "Hello\nNO_REPLY"). Strip the trailing NO_REPLY marker
-				// before rendering. Even an empty card is finalized in place when
-				// updates are supported: deleting it leaves a "撤回了一条消息" gray bar
-				// in Lark. Platforms without updates keep the old delete fallback.
+				if streamCard != nil && !streamCard.Failed() {
+					_ = streamCard.Finalize(e.ctx, "")
+				}
 				if hasRichCard && cardMessageID != nil {
-					silentBody := richCardText()
-					if stripped, ok := stripTrailingSilent(silentBody); ok {
-						silentBody = strings.TrimRight(stripped, " \t\r\n")
-					}
-					if silentBody != "" || len(toolSteps) > 0 {
-						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
-						if updater, ok := p.(MessageUpdater); ok {
-							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
-							}
-						}
-					} else if updater, ok := p.(MessageUpdater); ok {
-						card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
-						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-							slog.Debug("rich card: failed to finalize empty card on silent reply", "platform", p.Name(), "error", err)
-						}
-					} else if cleaner, ok := p.(PreviewCleaner); ok {
-						if err := cleaner.DeletePreviewMessage(e.ctx, cardMessageID); err != nil {
-							slog.Debug("rich card: failed to delete card on silent reply", "platform", p.Name(), "error", err)
-						}
-					}
-					cardMessageID = nil
-				}
-				slog.Info("silent reply suppressed", "session", session.ID)
-			} else if hasRichCard && richSegmentStart > 0 && cardMessageID == nil && len(toolSteps) == 0 && strings.TrimPrefix(fullResponse, partialText[:richSegmentStart]) == "" {
-				// The prompt ended the turn. Its pre-permission card was already
-				// finalized, so there is no continuation card to send.
-			} else if hasRichCard {
-				// fullResponse stays complete for history and hooks. A card opened
-				// after a permission prompt renders only its own segment.
-				cardResponse := fullResponse
-				if richSegmentStart > 0 {
-					cardResponse = strings.TrimPrefix(cardResponse, partialText[:richSegmentStart])
-				}
-				parts := []string{cardResponse}
-				if splitter, ok := p.(MarkdownTableSplitter); ok {
-					parts = splitter.SplitMarkdownByTables(cardResponse)
-				}
-				richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
-				if legacyStatusFooter != "" {
-					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
-				}
-				finalBody := resolveRichCardMarkdown(parts[0], true)
-				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", renderRichSteps(toolSteps), finalBody, false, richStatusFooter)
-				if cardMessageID != nil {
-					// Forced final flush via cardkit-v1 streaming text update before
-					// flipping status to Done via full-card Patch. The throttle in the
-					// EventText path may have skipped the last <200ms / <20 chars; this
-					// catch-up keeps the typewriter rendering smooth all the way to the
-					// end. ErrNotSupported (no cardID) and any error are silent — the
-					// subsequent UpdateMessage will rewrite the body anyway.
-					if streamer, ok := p.(RichCardTextStreamer); ok {
-						if err := streamer.StreamRichCardText(e.ctx, cardMessageID, finalBody); err != nil && !errors.Is(err, ErrNotSupported) {
-							slog.Debug("rich card: final streaming flush failed (proceeding to full Patch)", "platform", p.Name(), "error", err)
-						}
-					}
 					if updater, ok := p.(MessageUpdater); ok {
-						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
-							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
-							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
-								slog.Error("failed to send rich card reply", "error", err)
-								return
+						_ = updater.UpdateMessage(e.ctx, cardMessageID, buildResolvedRichCard(CardStatusDone, "", nil, "", false, ""))
+					}
+				}
+				// Some adapters (e.g. Gemini) report a failed turn as
+				// EventResult{Done:true, Error:...} instead of EventError.
+				// Do not label such a turn as a successful completion.
+				failed := event.Error != nil
+				errText := ""
+				if failed {
+					errText, _ = e.agentErrorReply(event.Error)
+				}
+				e.deliverBackgroundCompletion(state, sessions, session, baseResponse, isSilent, failed, errText)
+			} else {
+				replyStart := time.Now()
+
+				// --- StreamingCard path ---
+				if streamCard != nil && !streamCard.Failed() {
+					sp.finish("", "") // cleanup preview (should be no-op if card was active)
+					// Silent reply: never render the NO_REPLY marker into the card.
+					// cardAnswerText holds only the text streamed BEFORE the marker
+					// (empty for a bare NO_REPLY, since silentHold suppresses card
+					// writes while the segment is still a NO_REPLY prefix). Finalize
+					// with that instead of fullResponse so the card resolves to Done
+					// without leaking the marker, and skip the fallback send that
+					// would otherwise post the suppressed marker verbatim.
+					cardBody := fullResponse
+					if isSilent {
+						cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
+					}
+					finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
+					if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
+						slog.Error("streaming card finalize failed, sending fallback", "error", err)
+						// Fallback: send the response as a normal message — but never
+						// for a silent reply, which has no deliverable content.
+						if !isSilent {
+							for _, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
+								if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+									return
+								}
 							}
 						}
 					}
-				} else {
-					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
-						slog.Error("failed to send rich card reply", "error", err)
-						return
+					if isSilent {
+						slog.Info("silent reply suppressed", "session", session.ID)
 					}
-				}
-				for _, overflow := range parts[1:] {
-					overflowBody := resolveRichCardMarkdown(overflow, true)
-					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
-					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
-						slog.Error("failed to send overflow rich card", "error", err)
-						return
+				} else if isSilent {
+					// Silent reply: drop any in-flight preview and skip all send paths.
+					// sp.discard() clears previewMsgID so sp.needsDoneReaction() also returns false,
+					// preventing a stray done_emoji push.
+					sp.discard()
+					// Rich mode: cardMessageID is tracked independently of sp.previewMsgID,
+					// so sp.discard() doesn't reach it. Without explicit handling the rich
+					// card would stay frozen in "Working" / "Thinking" header state forever
+					// (no Done flip, no Patch).
+					//
+					// Determine the visible body to finalize the card with. partialText
+					// accumulates every EventText chunk this turn, so it captures any
+					// pre-NO_REPLY content the user already saw streaming (e.g. when the
+					// agent wrote "Hello\nNO_REPLY"). Strip the trailing NO_REPLY marker
+					// before rendering. Even an empty card is finalized in place when
+					// updates are supported: deleting it leaves a "撤回了一条消息" gray bar
+					// in Lark. Platforms without updates keep the old delete fallback.
+					if hasRichCard && cardMessageID != nil {
+						silentBody := richCardText()
+						if stripped, ok := stripTrailingSilent(silentBody); ok {
+							silentBody = strings.TrimRight(stripped, " \t\r\n")
+						}
+						if silentBody != "" || len(toolSteps) > 0 {
+							card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							if updater, ok := p.(MessageUpdater); ok {
+								if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+									slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
+								}
+							}
+						} else if updater, ok := p.(MessageUpdater); ok {
+							card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+								slog.Debug("rich card: failed to finalize empty card on silent reply", "platform", p.Name(), "error", err)
+							}
+						} else if cleaner, ok := p.(PreviewCleaner); ok {
+							if err := cleaner.DeletePreviewMessage(e.ctx, cardMessageID); err != nil {
+								slog.Debug("rich card: failed to delete card on silent reply", "platform", p.Name(), "error", err)
+							}
+						}
 					}
-				}
-			} else if toolCount > 0 && segmentStart > 0 {
-				// When tool calls happened and prior text was already surfaced in segments,
-				// only send the unsent remainder. When tool progress is hidden, tool events don't surface
-				// side-channel messages and segmentStart stays 0, so keep normal finalize flow.
-				sp.discard()
-				if segmentStart < len(textParts) {
-					unsent := strings.Join(textParts[segmentStart:], "")
-					if unsent != "" {
-						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
+					slog.Info("silent reply suppressed", "session", session.ID)
+				} else if hasRichCard && richSegmentStart > 0 && cardMessageID == nil && len(toolSteps) == 0 && strings.TrimPrefix(fullResponse, partialText[:richSegmentStart]) == "" {
+					// The prompt ended the turn. Its pre-permission card was already
+					// finalized, so there is no continuation card to send.
+				} else if hasRichCard {
+					// fullResponse stays complete for history and hooks. A card opened
+					// after a permission prompt renders only its own segment.
+					cardResponse := fullResponse
+					if richSegmentStart > 0 {
+						cardResponse = strings.TrimPrefix(cardResponse, partialText[:richSegmentStart])
+					}
+					parts := []string{cardResponse}
+					if splitter, ok := p.(MarkdownTableSplitter); ok {
+						parts = splitter.SplitMarkdownByTables(cardResponse)
+					}
+					richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
+					if legacyStatusFooter != "" {
+						richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
+					}
+					finalBody := resolveRichCardMarkdown(parts[0], true)
+					finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", renderRichSteps(toolSteps), finalBody, false, richStatusFooter)
+					if cardMessageID != nil {
+						// Forced final flush via cardkit-v1 streaming text update before
+						// flipping status to Done via full-card Patch. The throttle in the
+						// EventText path may have skipped the last <200ms / <20 chars; this
+						// catch-up keeps the typewriter rendering smooth all the way to the
+						// end. ErrNotSupported (no cardID) and any error are silent — the
+						// subsequent UpdateMessage will rewrite the body anyway.
+						if streamer, ok := p.(RichCardTextStreamer); ok {
+							if err := streamer.StreamRichCardText(e.ctx, cardMessageID, finalBody); err != nil && !errors.Is(err, ErrNotSupported) {
+								slog.Debug("rich card: final streaming flush failed (proceeding to full Patch)", "platform", p.Name(), "error", err)
+							}
+						}
+						if updater, ok := p.(MessageUpdater); ok {
+							if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
+								slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
+								if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+									slog.Error("failed to send rich card reply", "error", err)
+									return
+								}
+							}
+						}
+					} else {
+						if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+							slog.Error("failed to send rich card reply", "error", err)
 							return
 						}
 					}
-				}
-			} else if suppressDuplicate {
-				sp.discard()
-				metaOnly := strings.TrimSpace(strings.TrimPrefix(fullResponse, baseResponse))
-				if metaOnly != "" || statusFooter != "" {
-					if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError) {
+					for _, overflow := range parts[1:] {
+						overflowBody := resolveRichCardMarkdown(overflow, true)
+						overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
+						if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
+							slog.Error("failed to send overflow rich card", "error", err)
+							return
+						}
+					}
+				} else if toolCount > 0 && segmentStart > 0 {
+					// When tool calls happened and prior text was already surfaced in segments,
+					// only send the unsent remainder. When tool progress is hidden, tool events don't surface
+					// side-channel messages and segmentStart stays 0, so keep normal finalize flow.
+					sp.discard()
+					if segmentStart < len(textParts) {
+						unsent := strings.Join(textParts[segmentStart:], "")
+						if unsent != "" {
+							if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
+								return
+							}
+						}
+					}
+				} else if suppressDuplicate {
+					sp.discard()
+					metaOnly := strings.TrimSpace(strings.TrimPrefix(fullResponse, baseResponse))
+					if metaOnly != "" || statusFooter != "" {
+						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError) {
+							return
+						}
+					}
+					slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
+				} else if sp.finish(fullResponse, statusFooter) {
+					slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
+				} else {
+					slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
+					if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
 						return
 					}
 				}
-				slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
-			} else if sp.finish(fullResponse, statusFooter) {
-				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-			} else {
-				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
-					return
+
+				if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
+					slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
 				}
-			}
 
-			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
-				slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
-			}
-
-			if !isSilent {
-				e.hooks.Emit(HookEvent{
-					Event:      HookEventMessageSent,
-					SessionKey: sessionKey,
-					Platform:   p.Name(),
-					Content:    baseResponse,
-				})
-			}
-
-			// TTS: async voice reply if enabled (skipped for silent replies)
-			if !isSilent && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
-				state.mu.Lock()
-				fromVoice := state.fromVoice
-				state.mu.Unlock()
-				mode := e.tts.GetTTSMode()
-				slog.Debug("tts: checking conditions", "mode", mode, "fromVoice", fromVoice, "will_send", mode == "always" || (mode == "voice_only" && fromVoice))
-				if mode == "always" || (mode == "voice_only" && fromVoice) {
-					go e.sendTTSReply(p, replyCtx, fullResponse)
+				if !isSilent {
+					e.hooks.Emit(HookEvent{
+						Event:      HookEventMessageSent,
+						SessionKey: sessionKey,
+						Platform:   p.Name(),
+						Content:    baseResponse,
+					})
 				}
-			} else {
-				slog.Debug("tts: not enabled", "tts_nil", e.tts == nil, "enabled", e.tts != nil && e.tts.Enabled, "tts_obj_nil", e.tts == nil || e.tts.TTS == nil)
-			}
+
+				// TTS: async voice reply if enabled (skipped for silent replies)
+				if !isSilent && e.tts != nil && e.tts.Enabled && e.tts.TTS != nil {
+					state.mu.Lock()
+					fromVoice := state.fromVoice
+					state.mu.Unlock()
+					mode := e.tts.GetTTSMode()
+					slog.Debug("tts: checking conditions", "mode", mode, "fromVoice", fromVoice, "will_send", mode == "always" || (mode == "voice_only" && fromVoice))
+					if mode == "always" || (mode == "voice_only" && fromVoice) {
+						go e.sendTTSReply(p, replyCtx, fullResponse)
+					}
+				} else {
+					slog.Debug("tts: not enabled", "tts_nil", e.tts == nil, "enabled", e.tts != nil && e.tts.Enabled, "tts_obj_nil", e.tts == nil || e.tts.TTS == nil)
+				}
+			} // end foreground delivery; background lanes already sent their completion
 
 			// Auto-compress after finishing a turn, before sending any queued messages.
 			if triggerAutoCompress {
@@ -7466,7 +7868,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if tokenEst > 0 {
 						compressNotice = fmt.Sprintf("%s (~%dk tokens)", compressNotice, tokenEst/1000)
 					}
-					e.send(state.platform, state.replyCtx, compressNotice)
+					if !state.backgroundState() {
+						e.send(state.platform, state.replyCtx, compressNotice)
+					}
 
 					// Run compress inline while the session is still locked.
 					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen)
@@ -7503,6 +7907,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
+				state.currentQuestion = truncateLaneQuestion(queued.content)
 				if !synthetic {
 					state.goalContinuations = 0
 				}
@@ -7516,8 +7921,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					stopTyping = nil
 				}
 				// Start a new typing indicator for the queued message's context
-				if ti, ok := queued.platform.(TypingIndicator); ok {
-					stopTyping = ti.StartTyping(e.ctx, queued.replyCtx)
+				if ti, ok := queued.platform.(TypingIndicator); ok && !state.backgroundState() {
+					stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, queued.replyCtx))
 				}
 				// Agent continues working — don't add done reaction for this turn.
 				doneReaction = nil
@@ -7587,7 +7992,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
 				sp = newStreamPreview(e.streamPreview, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
+				sp.setSuppressed(&state.background)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
+				cp.setSuppressed(&state.background)
 
 				// Reset streaming card state for the next turn
 				streamCard = nil
@@ -7596,7 +8003,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cardAnswerText.Reset()
 
 				// Try to create a new streaming card for the queued turn
-				if scp, ok := queued.platform.(StreamingCardPlatform); ok {
+				if scp, ok := queued.platform.(StreamingCardPlatform); ok && !state.backgroundState() {
 					if sc, err := scp.CreateStreamingCard(e.ctx, queued.replyCtx); err != nil {
 						slog.Warn("streaming card creation failed for queued turn", "error", err)
 					} else {
@@ -7605,7 +8012,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				// Send instant reply for queued turn if no streaming card is active.
-				if !synthetic && e.instantReply.Enabled && streamCard == nil {
+				if !synthetic && e.instantReply.Enabled && streamCard == nil && !state.backgroundState() {
 					replyContent := e.instantReply.Content
 					if replyContent == "" {
 						replyContent = e.i18n.T(MsgStarting)
@@ -7646,8 +8053,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// Add a "done" reaction after the final answer when supported. Skip
-			// silent turns and rich card mode (the card itself shows done status).
-			if !isSilent && !hasRichCard {
+			// silent turns, rich card mode, and background lanes (they must stay
+			// quiet; the completion message is their only visible output).
+			if !isSilent && !hasRichCard && !state.backgroundState() {
 				if doneTI, ok := p.(TypingIndicatorDone); ok {
 					doneReaction = func() { doneTI.AddDoneReaction(replyCtx) }
 				}
@@ -7675,7 +8083,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// is delivered rather than drained on the next user message.
 			state.eventsNeedResync = state.agentSession == nil || !state.agentSession.Alive() || state.stopped
 			state.mu.Unlock()
-			if hasRichCard && cardMessageID != nil {
+			if hasRichCard && cardMessageID != nil && !state.backgroundState() {
 				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
 				if updater, ok := p.(MessageUpdater); ok {
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
@@ -7692,7 +8100,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Platform:   p.Name(),
 					Error:      event.Error.Error(),
 				})
-				e.send(p, replyCtx, userMsg)
+				if state.backgroundState() {
+					e.finishBackgroundError(state, sessions, session, userMsg)
+				} else {
+					e.send(p, replyCtx, userMsg)
+				}
 			}
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
@@ -7724,6 +8136,14 @@ channelClosed:
 		// so deferring the save until the next foreground turn risks losing
 		// the partial assistant response if the process exits next.
 		sessions.Save()
+
+		if state.backgroundState() {
+			// One labeled failure message, including any partial answer.
+			e.deliverBackgroundCompletion(state, sessions, session, fullResponse, isSilentReply(fullResponse), true,
+				"agent process exited unexpectedly")
+			sp.discard()
+			return
+		}
 
 		// Respect NO_REPLY even on abnormal exit so silent turns stay silent.
 		if isSilentReply(fullResponse) {
@@ -7832,6 +8252,11 @@ func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, te
 	}
 	state.pendingMessages = nil
 	state.mu.Unlock()
+	if state.backgroundState() {
+		// A background lane emits only its final completion; dropped-queue
+		// notices would be intermediate noise.
+		return
+	}
 	for _, q := range remaining {
 		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
 		e.send(q.platform, q.replyCtx, text)
@@ -7987,13 +8412,14 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.interactiveMu.Unlock()
 
 		var stopTyping func()
-		if ti, ok := queued.platform.(TypingIndicator); ok {
-			stopTyping = ti.StartTyping(e.ctx, queued.replyCtx)
+		if ti, ok := queued.platform.(TypingIndicator); ok && !state.backgroundState() {
+			stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, queued.replyCtx))
 		}
 
 		slog.Info("processing queued message", "session", sessionKey)
 		state.mu.Lock()
 		state.deliveryLabel = ""
+		state.currentQuestion = truncateLaneQuestion(queued.content)
 		state.mu.Unlock()
 		e.processInteractiveEvents(state, session, sessions, sessionKey, queued.messageID, time.Now(), stopTyping, sendDone, queued.replyCtx, lockGen)
 	}
@@ -8053,6 +8479,114 @@ var builtinCommands = []struct {
 	{[]string{"web"}, "web"},
 	{[]string{"diff"}, "diff"},
 	{[]string{"ps", "btw"}, "ps"},
+	// The first name in each list is the canonical, reserved command name. The
+	// rest are convenience aliases. Canonical names always win; for these two
+	// commands only, an exact custom command or agent skill named like the
+	// short alias ("bg"/"fg") takes precedence over that alias (see
+	// resolveBuiltinCommandID), while /background and /foreground remain
+	// unconditional escape hatches.
+	{[]string{"background", "bg"}, "bg"},
+	{[]string{"foreground", "fg"}, "fg"},
+}
+
+// isCanonicalBuiltinCommand reports whether name is the canonical (first)
+// name of a builtin command. Canonical names are reserved unconditionally;
+// aliases yield to exact custom commands and agent skills.
+func isCanonicalBuiltinCommand(name string) bool {
+	for _, c := range builtinCommands {
+		if len(c.names) > 0 && c.names[0] == name {
+			return true
+		}
+	}
+	return false
+}
+
+// exactOnlyBuiltinNames are commands that only respond to their full spelling.
+// They are excluded from prefix matching so adding them cannot change existing
+// shortcuts (notably /f → /find, /b → bind/btw). /bg and /fg are deliberately
+// short, common words, and an exact custom command or agent skill with the
+// same name must remain reachable via the canonical full name.
+var exactOnlyBuiltinNames = map[string]struct{}{
+	"background": {},
+	"bg":         {},
+	"foreground": {},
+	"fg":         {},
+}
+
+// matchBuiltinCommand is matchPrefix for the builtin table with exact-only
+// names excluded from the prefix pass.
+func matchBuiltinCommand(input string) string {
+	for _, c := range builtinCommands {
+		for _, n := range c.names {
+			if input == n {
+				return c.id
+			}
+		}
+	}
+	var matched string
+	for _, c := range builtinCommands {
+		for _, n := range c.names {
+			if _, exactOnly := exactOnlyBuiltinNames[n]; exactOnly {
+				continue
+			}
+			if strings.HasPrefix(n, input) {
+				if matched != "" && matched != c.id {
+					return ""
+				}
+				matched = c.id
+				break
+			}
+		}
+	}
+	return matched
+}
+
+// resolveBuiltinCommandID maps a typed command token to a builtin id.
+//
+// Canonical builtin names always win. The short bg/fg aliases yield to an exact
+// custom command or agent skill with the same name, so a future agent's native
+// /bg or /fg stays reachable; /background and /foreground remain unconditional
+// escape hatches. Other aliases keep the historical behavior (builtin wins).
+//
+// When the background feature is disabled, none of its four names is reserved:
+// they fall through exactly as if the builtin did not exist. The caller treats
+// "" as a normal (custom/agent-bound) message.
+func (e *Engine) resolveBuiltinCommandID(p Platform, msg *Message, cmd string) string {
+	if !e.backgroundCommandsAvailable() {
+		switch cmd {
+		case "bg", "background", "fg", "foreground":
+			return ""
+		}
+	}
+	cmdID := matchBuiltinCommand(cmd)
+	if cmdID == "" || isCanonicalBuiltinCommand(cmd) {
+		return cmdID
+	}
+	if cmd != "bg" && cmd != "fg" {
+		return cmdID
+	}
+	if e.hasExactUserCommand(p, msg, cmd) {
+		return ""
+	}
+	return cmdID
+}
+
+// hasExactUserCommand reports whether a custom command or agent skill is
+// defined with exactly this name.
+func (e *Engine) hasExactUserCommand(p Platform, msg *Message, name string) bool {
+	if _, ok := e.commands.Resolve(name); ok {
+		return true
+	}
+	registry, err := e.skillsForMessage(p, msg)
+	if err != nil {
+		return false
+	}
+	return registry.Resolve(name) != nil
+}
+
+// backgroundCommandsAvailable reports whether /bg and /fg reserve their names.
+func (e *Engine) backgroundCommandsAvailable() bool {
+	return e.backgroundEnabled && e.maxBackgroundTasks != 0
 }
 
 func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
@@ -8061,7 +8595,7 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsEmpty))
 		return
 	}
-	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
+	iKey := e.interactiveKeyForMessage(msg)
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
@@ -8073,8 +8607,8 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	// When the session is idle, injecting via agentSession.Send bypasses the
 	// session lock and races with concurrent normal messages on the CLI's
 	// stdin, so reject instead.
-	agent, sessions := e.sessionContextForKey(msg.SessionKey)
-	session := sessions.GetOrCreateActive(msg.SessionKey)
+	agent, sessions := e.sessionContextForMessage(msg)
+	session := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 	if !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
 		return
@@ -8112,6 +8646,577 @@ func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKe
 	if g, ok := session.TryLock(); ok {
 		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, g)
 	}
+}
+
+// ──────────────────────────────────────────────────────────────
+// Background lanes (/bg, /fg)
+// ──────────────────────────────────────────────────────────────
+
+func (e *Engine) lookupInteractiveState(key string) *interactiveState {
+	if key == "" {
+		return nil
+	}
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	return e.interactiveStates[key]
+}
+
+// markLaneInterruptedForState converges a lane's persisted status when its
+// live turn is torn down without a normal EventResult (process crash, channel
+// close, session reset). It only transitions Active lanes, so Completed,
+// Stopped and Failed lanes keep their more precise status.
+func (e *Engine) markLaneInterruptedForState(state *interactiveState, reason string) {
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	laneKey := state.laneKey
+	state.mu.Unlock()
+	if laneKey == "" {
+		return
+	}
+	_, sessions := e.sessionContextForKey(laneKey)
+	if sessions == nil {
+		return
+	}
+	lane := sessions.LaneByKey(laneKey)
+	if lane == nil || !lane.Status.Active() {
+		return
+	}
+	sessions.SetLaneStatus(laneKey, LaneStatusInterrupted, reason)
+	slog.Info("lane: marked interrupted", "lane", lane.ID, "session", lane.BaseKey, "reason", reason)
+}
+
+// liveInteractiveKeyForLane returns the exact interactive-state key of a
+// running lane. It matches both the raw lane key and the
+// "<workspace>:<laneKey>" form, so /dir overrides and symlinked workspaces
+// cannot hide the live state from /bg, /bg stop, /bg allow and /fg.
+func (e *Engine) liveInteractiveKeyForLane(laneKey string) string {
+	if laneKey == "" {
+		return ""
+	}
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	if _, ok := e.interactiveStates[laneKey]; ok {
+		return laneKey
+	}
+	suffix := ":" + laneKey
+	for key := range e.interactiveStates {
+		if strings.HasSuffix(key, suffix) {
+			return key
+		}
+	}
+	return ""
+}
+
+// laneInteractiveKey returns the interactive-state key for a persisted lane.
+func (e *Engine) laneInteractiveKey(lane *Lane) string {
+	if lane == nil {
+		return ""
+	}
+	if key := e.liveInteractiveKeyForLane(lane.Key); key != "" {
+		return key
+	}
+	if lane.Workspace != "" {
+		return normalizeWorkspacePath(lane.Workspace) + ":" + lane.Key
+	}
+	return e.interactiveKeyForSessionKey(lane.Key)
+}
+
+func (e *Engine) laneStatusLabel(status LaneStatus) string {
+	switch status {
+	case LaneStatusRunning:
+		return e.i18n.T(MsgBgStatusRunning)
+	case LaneStatusWaitingPermission:
+		return e.i18n.T(MsgBgStatusWaitingPermission)
+	case LaneStatusCompleted:
+		return e.i18n.T(MsgBgStatusCompleted)
+	case LaneStatusFailed:
+		return e.i18n.T(MsgBgStatusFailed)
+	case LaneStatusStopped:
+		return e.i18n.T(MsgBgStatusStopped)
+	case LaneStatusInterrupted:
+		return e.i18n.T(MsgBgStatusInterrupted)
+	default:
+		return e.i18n.T(MsgBgStatusIdle)
+	}
+}
+
+func formatLaneAge(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	d := time.Since(t)
+	switch {
+	case d < time.Minute:
+		return "<1m"
+	case d < time.Hour:
+		return fmt.Sprintf("%dm", int(d.Minutes()))
+	default:
+		return fmt.Sprintf("%dh", int(d.Hours()))
+	}
+}
+
+func lastUserQuestionFromSession(session *Session) string {
+	if session == nil {
+		return ""
+	}
+	history := session.GetHistory(0)
+	for i := len(history) - 1; i >= 0; i-- {
+		if history[i].Role == "user" && strings.TrimSpace(history[i].Content) != "" {
+			return history[i].Content
+		}
+	}
+	return ""
+}
+
+// deliverBackgroundCompletion sends exactly one user-visible message for a
+// background lane: the lane label, the question that started the turn, and the
+// final answer (or failure). Intermediate output was already suppressed.
+func (e *Engine) deliverBackgroundCompletion(state *interactiveState, sessions *SessionManager, session *Session, response string, isSilent, failed bool, errText string) {
+	if state == nil {
+		return
+	}
+	state.mu.Lock()
+	laneID := state.laneID
+	question := state.currentQuestion
+	baseKey := state.baseSessionKey
+	laneKey := state.laneKey
+	p := state.platform
+	replyCtx := state.replyCtx
+	workspaceDir := state.workspaceDir
+	state.mu.Unlock()
+
+	if laneID <= 0 {
+		laneID = 1
+	}
+	q := strings.TrimSpace(question)
+	if q == "" {
+		q = lastUserQuestionFromSession(session)
+	}
+	q = truncateLaneQuestion(q)
+	if q == "" {
+		q = e.i18n.T(MsgBgUnknownQuestion)
+	}
+
+	body := strings.TrimSpace(response)
+	if isSilent {
+		body = ""
+	}
+	var text string
+	if failed {
+		if body == "" {
+			body = strings.TrimSpace(errText)
+		}
+		if body == "" {
+			body = e.i18n.T(MsgBgResultEmpty)
+		}
+		text = e.i18n.Tf(MsgBgResultFailedLabel, laneID, q) + "\n\n" + body
+	} else {
+		if body == "" {
+			body = e.i18n.T(MsgBgResultEmpty)
+		}
+		text = e.i18n.Tf(MsgBgResultLabel, laneID, q) + "\n\n" + body
+	}
+
+	delivered := true
+	if p != nil {
+		sendFn := func(pp Platform, rc any, chunk string) error {
+			return e.sendWithErrorForWorkspace(pp, rc, chunk, workspaceDir)
+		}
+		if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, text, "", sendFn) {
+			// The reply context captured at turn start may be one-shot or
+			// expired on some platforms (LINE reply tokens, WeChat context
+			// tokens, expiring webhooks). Rebuild a chat-addressed target from
+			// the stable base SessionKey and retry once.
+			delivered = false
+			if rc, ok := p.(ReplyContextReconstructor); ok {
+				baseKey := BaseKeyForLaneKey(baseKey)
+				if freshCtx, err := rc.ReconstructReplyCtx(baseKey); err == nil {
+					if sendChunksWithStatusFooter(e.ctx, p, freshCtx, text, "", sendFn) {
+						delivered = true
+					}
+				} else {
+					slog.Warn("background completion: reconstruct reply context failed",
+						"lane", laneID, "session", baseKey, "error", err)
+				}
+			}
+			if !delivered {
+				slog.Warn("background completion: send failed", "lane", laneID, "session", baseKey)
+			}
+		}
+	}
+	if delivered {
+		platformName := ""
+		if p != nil {
+			platformName = p.Name()
+		}
+		e.hooks.Emit(HookEvent{
+			Event:      HookEventMessageSent,
+			SessionKey: baseKey,
+			Platform:   platformName,
+			Content:    text,
+		})
+	}
+	if sessions != nil && laneKey != "" {
+		status := LaneStatusCompleted
+		lastErr := errText
+		if !delivered {
+			status = LaneStatusFailed
+			deliveryErr := "background completion delivery failed"
+			if lastErr != "" {
+				lastErr += "; "
+			}
+			lastErr += deliveryErr
+		} else if failed {
+			status = LaneStatusFailed
+		}
+		sessions.SetLaneStatus(laneKey, status, lastErr)
+	}
+	logStatus := "sent"
+	if !delivered {
+		logStatus = "delivery failed"
+	}
+	slog.Info("background completion "+logStatus, "lane", laneID, "session", baseKey,
+		"failed", failed, "response_len", len(body))
+}
+
+// finishBackgroundError reports a failed background turn. It is used by the
+// send-failure / idle-timeout / max-turn branches, which bypass EventResult.
+func (e *Engine) finishBackgroundError(state *interactiveState, sessions *SessionManager, session *Session, errText string) {
+	e.deliverBackgroundCompletion(state, sessions, session, "", false, true, errText)
+}
+
+func (e *Engine) cmdBg(p Platform, msg *Message, args []string) {
+	if len(args) > 0 {
+		switch strings.ToLower(strings.TrimSpace(args[0])) {
+		case "list", "ls", "status":
+			e.cmdBgList(p, msg)
+		case "stop":
+			e.cmdBgStop(p, msg, args[1:])
+		case "allow", "deny":
+			e.cmdBgPermission(p, msg, strings.ToLower(strings.TrimSpace(args[0])), args[1:])
+		default:
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgUsage))
+		}
+		return
+	}
+
+	if !e.backgroundEnabled || e.maxBackgroundTasks == 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgDisabled))
+		return
+	}
+
+	// Always operate on the platform base chat, even if an external caller
+	// synthesized a Message with a lane key in SessionKey.
+	baseKey := BaseKeyForLaneKey(msg.SessionKey)
+	agent, sessions, _, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	if sessions == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgNoRunningTask))
+		return
+	}
+	if capable, ok := agent.(ConcurrentSessionAgent); ok && !capable.SupportsConcurrentSessions() {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgAgentNoConcurrency))
+		return
+	}
+
+	laneKey := e.messageLaneKey(msg)
+	session := sessions.ActiveSession(laneKey)
+	state := e.lookupInteractiveState(e.liveInteractiveKeyForLane(laneKey))
+	var agentAlive, waitingPermission bool
+	var queued int
+	if state != nil {
+		state.mu.Lock()
+		agentAlive = state.agentSession != nil && state.agentSession.Alive()
+		waitingPermission = state.pending != nil
+		queued = len(state.pendingMessages)
+		state.mu.Unlock()
+	}
+	running := session != nil && session.Busy() && agentAlive
+	if !running {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgNoRunningTask))
+		return
+	}
+
+	question := state.currentQuestionSnapshot()
+	if question == "" {
+		question = lastUserQuestionFromSession(session)
+	}
+	status := LaneStatusRunning
+	if waitingPermission {
+		status = LaneStatusWaitingPermission
+	}
+
+	oldLane, newLane, err := sessions.RotateForeground(baseKey, laneKey, "default", status, question, workspaceDir, e.maxBackgroundTasks)
+	if err == ErrBackgroundLimit {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgLimitReached, e.maxBackgroundTasks))
+		return
+	}
+	if err == ErrForegroundChanged {
+		// A concurrent /bg already moved this lane; do not background an empty
+		// foreground lane or overwrite the winner's question/status.
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgNoRunningTask))
+		return
+	}
+	if err != nil {
+		slog.Error("bg: rotate foreground failed", "session", baseKey, "error", err)
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgNoRunningTask))
+		return
+	}
+
+	// Mute the running lane and make sure a pre-created foreground state (if
+	// any) is not muted. Stopping typing here prevents Telegram/Discord/Feishu
+	// activity indicators from continuing for the whole background task.
+	state.setBackgroundState(true, oldLane.ID)
+	state.stopTypingIndicator()
+	if st := e.lookupInteractiveState(e.laneInteractiveKey(newLane)); st != nil {
+		st.setBackgroundState(false, newLane.ID)
+	}
+	sessions.Save()
+
+	reply := e.i18n.Tf(MsgBgTransferred, oldLane.ID, question)
+	if queued > 0 {
+		reply += "\n" + e.i18n.Tf(MsgBgQueuedRetained, queued, oldLane.ID)
+	}
+	e.reply(p, msg.ReplyCtx, reply)
+	slog.Info("bg: task moved to background",
+		"session", baseKey, "lane", oldLane.ID, "new_foreground_lane", newLane.ID,
+		"question_len", len(question), "queued", queued)
+}
+
+func (e *Engine) cmdBgList(p Platform, msg *Message) {
+	_, sessions, _, _, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	if sessions == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgListEmpty))
+		return
+	}
+	baseKey := BaseKeyForLaneKey(msg.SessionKey)
+	lanes := sessions.LanesFor(baseKey)
+	foreground := sessions.ForegroundLane(baseKey)
+	var items []string
+	for _, lane := range lanes {
+		if lane == nil || lane.Key == foreground.Key || lane.Status == LaneStatusIdle {
+			continue
+		}
+		age := formatLaneAge(lane.UpdatedAt)
+		question := lane.Question
+		if question == "" {
+			question = e.i18n.T(MsgBgUnknownQuestion)
+		}
+		items = append(items, e.i18n.Tf(MsgBgListItem, lane.ID, e.laneStatusLabel(lane.Status), age, question))
+	}
+	if len(items) == 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgListEmpty))
+		return
+	}
+	var sb strings.Builder
+	sb.WriteString(e.i18n.Tf(MsgBgListTitle, len(items)))
+	for _, item := range items {
+		sb.WriteString("\n")
+		sb.WriteString(item)
+	}
+	sb.WriteString("\n\n")
+	sb.WriteString(e.i18n.T(MsgBgListHint))
+	e.reply(p, msg.ReplyCtx, sb.String())
+}
+
+func parseLaneIDArg(args []string) (int, bool) {
+	if len(args) == 0 {
+		return 0, false
+	}
+	id, err := strconv.Atoi(strings.TrimSpace(args[0]))
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
+}
+
+func (e *Engine) cmdBgStop(p Platform, msg *Message, args []string) {
+	id, ok := parseLaneIDArg(args)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgStopUsage))
+		return
+	}
+	baseKey := BaseKeyForLaneKey(msg.SessionKey)
+	_, sessions, _, _, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	lane := sessions.LaneByID(baseKey, id)
+	if lane == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNotFound, id))
+		return
+	}
+	if sessions.LaneIsForeground(lane.Key) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgStopForeground))
+		return
+	}
+	if !lane.Status.Active() {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNoLiveTask, id))
+		return
+	}
+	iKey := e.laneInteractiveKey(lane)
+	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNoLiveTask, id))
+		return
+	}
+	sessions.SetLaneStatus(lane.Key, LaneStatusStopped, "")
+	if st := e.lookupInteractiveState(iKey); st != nil {
+		st.setBackgroundState(true, lane.ID)
+	}
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgStopped, id))
+}
+
+func (e *Engine) cmdBgPermission(p Platform, msg *Message, action string, args []string) {
+	id, ok := parseLaneIDArg(args)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgAllowUsage))
+		return
+	}
+	baseKey := BaseKeyForLaneKey(msg.SessionKey)
+	_, sessions, _, _, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	lane := sessions.LaneByID(baseKey, id)
+	if lane == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNotFound, id))
+		return
+	}
+	state := e.lookupInteractiveState(e.laneInteractiveKey(lane))
+	var live bool
+	var pending *pendingPermission
+	if state != nil {
+		state.mu.Lock()
+		live = state.agentSession != nil && state.agentSession.Alive()
+		pending = state.pending
+		state.mu.Unlock()
+	}
+	if !live {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNoLiveTask, id))
+		return
+	}
+	if pending == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBgNoPendingPermission))
+		return
+	}
+	if len(pending.Questions) > 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgQuestionNeedsFg, id))
+		return
+	}
+	result := PermissionResult{Behavior: "allow", UpdatedInput: pending.ToolInput}
+	if action == "deny" {
+		result = PermissionResult{Behavior: "deny", Message: "User denied this tool use."}
+	}
+	if err := state.agentSession.RespondPermission(pending.RequestID, result); err != nil {
+		slog.Error("bg: respond permission failed", "lane", id, "error", err)
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+		return
+	}
+	state.mu.Lock()
+	state.pending = nil
+	state.mu.Unlock()
+	pending.resolve()
+	sessions.SetLaneStatus(lane.Key, LaneStatusRunning, "")
+	if action == "deny" {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgDenied, id))
+	} else {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgAllowed, id))
+	}
+}
+
+func (e *Engine) cmdFg(p Platform, msg *Message, args []string) {
+	id, ok := parseLaneIDArg(args)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFgUsage))
+		return
+	}
+	baseKey := BaseKeyForLaneKey(msg.SessionKey)
+	_, sessions, currentInteractiveKey, _, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	oldLane, target, err := sessions.SwapForeground(baseKey, id)
+	if err == ErrLaneAlreadyCurrent {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgAlreadyForeground, id))
+		return
+	}
+	if err == ErrLaneNotFound {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNotFound, id))
+		return
+	}
+	if err != nil {
+		slog.Error("fg: swap foreground failed", "session", baseKey, "lane", id, "error", err)
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgNotFound, id))
+		return
+	}
+
+	// Quiet the lane we just left if it still has a running turn.
+	oldStateKey := e.liveInteractiveKeyForLane(oldLane.Key)
+	if oldStateKey == "" {
+		oldStateKey = currentInteractiveKey
+	}
+	oldState := e.lookupInteractiveState(oldStateKey)
+	oldSession := sessions.ActiveSession(oldLane.Key)
+	oldAlive := false
+	if oldState != nil {
+		oldState.mu.Lock()
+		oldAlive = oldState.agentSession != nil && oldState.agentSession.Alive()
+		oldState.mu.Unlock()
+	}
+	if oldState != nil && oldSession != nil && oldSession.Busy() && oldAlive {
+		question := oldState.currentQuestionSnapshot()
+		sessions.SetLaneQuestion(oldLane.Key, question)
+		sessions.SetLaneStatus(oldLane.Key, LaneStatusRunning, "")
+		oldState.setBackgroundState(true, oldLane.ID)
+		oldState.stopTypingIndicator()
+	} else if oldLane.ID > 1 {
+		sessions.SetLaneStatus(oldLane.Key, LaneStatusIdle, "")
+	}
+
+	// Resume the target lane. An idle/completed lane resumes on the next
+	// message via its saved AgentSessionID; a still-running lane immediately
+	// resumes streaming and its activity indicator.
+	if st := e.lookupInteractiveState(e.laneInteractiveKey(target)); st != nil {
+		st.setBackgroundState(false, target.ID)
+		st.mu.Lock()
+		agentSession := st.agentSession
+		platform := st.platform
+		replyCtx := st.replyCtx
+		stopped := st.stopped
+		st.mu.Unlock()
+		if agentSession != nil && !stopped && agentSession.Alive() && platform != nil {
+			if ti, ok := platform.(TypingIndicator); ok {
+				st.wrapTypingStop(ti.StartTyping(e.ctx, replyCtx))
+			}
+		}
+	}
+	if s := sessions.ActiveSession(target.Key); s != nil {
+		s.MarkExplicitlyActivated()
+	}
+	sessions.Save()
+
+	reply := e.i18n.Tf(MsgFgSwitched, target.ID)
+	if target.Question != "" {
+		reply += "\n" + e.i18n.Tf(MsgFgQuestion, target.Question)
+	}
+	if target.Status == LaneStatusInterrupted || target.Status == LaneStatusCompleted || target.Status == LaneStatusFailed {
+		reply += "\n" + e.i18n.T(MsgFgResumeHint)
+	}
+	e.reply(p, msg.ReplyCtx, reply)
+	slog.Info("fg: lane switched", "session", baseKey, "foreground", target.Key,
+		"previous_foreground", oldLane.Key, "lane", target.ID)
 }
 
 // matchPrefix finds a unique command matching the given prefix.
@@ -8251,7 +9356,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
 	args := parts[1:]
 
-	cmdID := matchPrefix(cmd, builtinCommands)
+	cmdID := e.resolveBuiltinCommandID(p, msg, cmd)
 
 	if sharedSessionCommand(p, msg.SessionKey, cmdID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionCommandsShared))
@@ -8375,6 +9480,10 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdWeb(p, msg, args)
 	case "ps":
 		e.cmdPs(p, msg, args)
+	case "bg":
+		e.cmdBg(p, msg, args)
+	case "fg":
+		e.cmdFg(p, msg, args)
 	default:
 		if custom, ok := e.commands.Resolve(cmd); ok {
 			if disabledCmds[strings.ToLower(custom.Name)] {
@@ -8687,8 +9796,8 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	// Archive the old conversation intact. The new Session has no agent ID
 	// or history, so its next turn starts fresh; clearing the old object would
 	// make /search and /switch unable to recover the task the user left.
-	old := sessions.GetOrCreateActive(msg.SessionKey)
-	sessions.NewSession(msg.SessionKey, name)
+	old := sessions.GetOrCreateActive(e.messageLaneKey(msg))
+	sessions.NewSession(e.messageLaneKey(msg), name)
 	e.interactiveMu.Unlock()
 
 	slog.Info("cmdNew: cleaning up old session", "session_key", msg.SessionKey)
@@ -8799,7 +9908,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 	}
 
 	if !supportsCards(p) {
-		agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
+		agentSessions, err := e.listCommandSessions(agent, sessions, e.messageLaneKey(msg))
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgListError), err))
 			return
@@ -8829,7 +9938,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		}
 
 		agentName := agent.Name()
-		activeSession := sessions.GetOrCreateActive(msg.SessionKey)
+		activeSession := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 		activeAgentID := activeSession.GetAgentSessionID()
 
 		var sb strings.Builder
@@ -8874,7 +9983,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 			page = n
 		}
 	}
-	card, err := e.renderListCard(msg.SessionKey, page)
+	card, err := e.renderListCard(e.messageLaneKey(msg), page)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, err.Error())
 		return
@@ -8895,7 +10004,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
+	agentSessions, err := e.listCommandSessions(agent, sessions, e.messageLaneKey(msg))
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
@@ -8905,12 +10014,23 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSwitchNoMatch), query))
 		return
 	}
-
+	// Defense in depth: even if the list filter missed it, never attach the
+	// foreground lane to an agent transcript owned by another /bg lane.
+	laneKey := e.messageLaneKey(msg)
+	if owners := sessions.AgentSessionOwners(); owners != nil {
+		if owner := owners[matched.ID]; owner != "" && owner != laneKey &&
+			BaseKeyForLaneKey(owner) == BaseKeyForLaneKey(laneKey) {
+			if lane := sessions.LaneByKey(owner); lane != nil && lane.ID > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgBgSwitchOwnedByTask, lane.ID, lane.ID))
+				return
+			}
+		}
+	}
 	slog.Info("cmdSwitch: cleaning up old session", "session_key", msg.SessionKey)
 	e.cleanupInteractiveState(interactiveKey)
 	slog.Info("cmdSwitch: cleanup done", "session_key", msg.SessionKey)
 	if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
-		if _, err := sessions.SwitchSession(msg.SessionKey, localID); err != nil {
+		if _, err := sessions.SwitchSession(e.messageLaneKey(msg), localID); err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
 		}
@@ -8924,7 +10044,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	// original conversation; wiping it makes /history return empty after a
 	// /switch round-trip. When SwitchToAgentSession creates a fresh Session
 	// (no prior match), History is already nil, so preserving is a no-op.
-	switched := sessions.SwitchToAgentSession(msg.SessionKey, matched.ID, agent.Name(), matched.Summary)
+	switched := sessions.SwitchToAgentSession(e.messageLaneKey(msg), matched.ID, agent.Name(), matched.Summary)
 	if switched != nil && switched.HistoryLen() == 0 && matched.MessageCount > 0 {
 		if hp, ok := agent.(HistoryProvider); ok {
 			entries, err := hp.GetSessionHistory(e.ctx, matched.ID, 0)
@@ -10233,7 +11353,7 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 
 	if len(args) == 0 {
 		if supportsCards(p) {
-			e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(msg.SessionKey, 1))
+			e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(e.messageLaneKey(msg), 1))
 			return
 		}
 		var sb strings.Builder
@@ -10267,13 +11387,13 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 		}
 	}
 
-	errMsg, successMsg := e.dirApply(agent, sessions, interactiveKey, msg.SessionKey, args)
+	errMsg, successMsg := e.dirApply(agent, sessions, interactiveKey, e.messageLaneKey(msg), args)
 	if errMsg != "" {
 		e.reply(p, msg.ReplyCtx, errMsg)
 		return
 	}
 	if supportsCards(p) {
-		e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(msg.SessionKey, 1))
+		e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(e.messageLaneKey(msg), 1))
 		return
 	}
 	e.reply(p, msg.ReplyCtx, successMsg)
@@ -10306,7 +11426,7 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
+		agentSessions = e.applySessionFilter(agentSessions, sessions, e.messageLaneKey(msg))
 		if idx > len(agentSessions) {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSwitchNoSession), idx))
 			return
@@ -10315,11 +11435,12 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 		name = strings.Join(args[1:], " ")
 	} else {
 		// /name <name...> → current session
-		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		laneKey := e.messageLaneKey(msg)
+		if !e.activeSessionOwned(sessions, laneKey) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 			return
 		}
-		session := sessions.GetOrCreateActive(msg.SessionKey)
+		session := sessions.GetOrCreateActive(laneKey)
 		targetID = session.GetAgentSessionID()
 		if targetID == "" {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameNoSession))
@@ -10350,11 +11471,12 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
-		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		laneKey := e.messageLaneKey(msg)
+		if !e.activeSessionOwned(sessions, laneKey) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 			return
 		}
-		s := sessions.GetOrCreateActive(msg.SessionKey)
+		s := sessions.GetOrCreateActive(laneKey)
 		agentID := s.GetAgentSessionID()
 		if agentID == "" {
 			agentID = e.i18n.T(MsgSessionNotStarted)
@@ -10364,7 +11486,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 		return
 	}
 
-	e.replyWithCard(p, msg.ReplyCtx, e.renderCurrentCard(msg.SessionKey))
+	e.replyWithCard(p, msg.ReplyCtx, e.renderCurrentCard(e.messageLaneKey(msg)))
 }
 
 func (e *Engine) cmdStatus(p Platform, msg *Message) {
@@ -10374,7 +11496,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
-		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		if !e.activeSessionOwned(sessions, e.messageLaneKey(msg)) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 			return
 		}
@@ -10412,7 +11534,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		modeStr += e.i18n.Tf(MsgStatusThinkingMessages, thinkingStr)
 		modeStr += e.i18n.Tf(MsgStatusToolMessages, toolStr)
 
-		s := sessions.GetOrCreateActive(msg.SessionKey)
+		s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 		sessionDisplayName := sessions.GetSessionName(s.GetAgentSessionID())
 		if sessionDisplayName == "" {
 			sessionDisplayName = s.Name
@@ -10465,7 +11587,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		return
 	}
 
-	e.replyWithCard(p, msg.ReplyCtx, e.renderStatusCard(msg.SessionKey, msg.UserID))
+	e.replyWithCard(p, msg.ReplyCtx, e.renderStatusCard(e.messageLaneKey(msg), msg.UserID))
 }
 
 func (e *Engine) cmdUsage(p Platform, msg *Message) {
@@ -11030,7 +12152,7 @@ func formatDurationI18n(d time.Duration, lang Language) string {
 
 func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
 	if len(args) == 0 && supportsCards(p) {
-		e.replyWithCard(p, msg.ReplyCtx, e.renderHistoryCard(msg.SessionKey))
+		e.replyWithCard(p, msg.ReplyCtx, e.renderHistoryCard(e.messageLaneKey(msg)))
 		return
 	}
 	if len(args) == 0 {
@@ -11042,11 +12164,12 @@ func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+	laneKey := e.messageLaneKey(msg)
+	if !e.activeSessionOwned(sessions, laneKey) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 		return
 	}
-	s := sessions.GetOrCreateActive(msg.SessionKey)
+	s := sessions.GetOrCreateActive(laneKey)
 	n := 10
 	if v, err := strconv.Atoi(args[0]); err == nil && v > 0 {
 		n = v
@@ -11364,27 +12487,33 @@ func (e *Engine) GetAllCommands() []BotCommandInfo {
 	disabledCmds := e.disabledCmds
 	e.userRolesMu.RUnlock()
 
-	// Collect built-in  commands (use primary name, first in names list)
+	// Collect built-in commands. Advertise the canonical first name rather than
+	// an alias so a custom/agent command that shadows the alias (e.g. "bg") can
+	// still be listed alongside the builtin ("background").
 	seenCmds := make(map[string]bool)
 	for _, c := range builtinCommands {
 		if len(c.names) == 0 {
 			continue
 		}
-		// Use id as primary
-		primaryName := c.id
-		if seenCmds[primaryName] {
+		canonicalName := c.names[0]
+		if seenCmds[canonicalName] {
 			continue
 		}
-		seenCmds[primaryName] = true
+		seenCmds[canonicalName] = true
 
 		// Skip disabled commands
 		if disabledCmds[c.id] {
 			continue
 		}
+		// Do not advertise /bg and /fg when the feature is off; their names
+		// are then free for the agent.
+		if (c.id == "bg" || c.id == "fg") && !e.backgroundCommandsAvailable() {
+			continue
+		}
 
 		commands = append(commands, BotCommandInfo{
-			Command:     primaryName,
-			Description: e.i18n.T(MsgKey(primaryName)),
+			Command:     canonicalName,
+			Description: e.i18n.T(MsgKey(c.id)),
 		})
 	}
 
@@ -11570,7 +12699,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderModelCard(msg.SessionKey))
+		e.replyWithCard(p, msg.ReplyCtx, e.renderModelCard(e.messageLaneKey(msg)))
 		return
 	}
 
@@ -11593,7 +12722,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
 		return
 	}
-	e.persistWorkspaceModelOverride(interactiveKey, msg.SessionKey, agent, target)
+	e.persistWorkspaceModelOverride(interactiveKey, e.messageLaneKey(msg), agent, target)
 	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
 	if !deferred {
 		e.cleanupInteractiveState(interactiveKey)
@@ -11826,9 +12955,9 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 	}
 
 	switcher.SetReasoningEffort(target)
-	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
+	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 
-	s := sessions.GetOrCreateActive(msg.SessionKey)
+	s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 	s.SetAgentSessionID("", "")
 	s.ClearHistory()
 	sessions.Save()
@@ -11905,10 +13034,10 @@ func (e *Engine) cmdMode(p Platform, msg *Message, args []string) {
 	target := strings.ToLower(args[0])
 	switcher.SetMode(target)
 	newMode := switcher.GetMode()
-	appliedLive := e.applyLiveModeChange(msg.SessionKey, newMode)
+	appliedLive := e.applyLiveModeChange(e.messageLaneKey(msg), newMode)
 
 	if !appliedLive {
-		e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
+		e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 	}
 
 	modes := switcher.PermissionModes()
@@ -12041,12 +13170,12 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// session-tracking write-back keeps AgentSessionID pointing at Claude's
 	// latest forked session, so resuming after /stop is safe and no longer
 	// triggers the recycling loop from issue #830.
-	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
+	iKey := e.interactiveKeyForMessage(msg)
 	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
 		// Fallback: try suffix scan in case interactiveKeyForSessionKey
 		// resolved a different key than the one used to store the state
 		// (e.g. workspace binding lookup inconsistency).
-		if found := e.findInteractiveKeyForSession(msg.SessionKey); found != "" && found != iKey {
+		if found := e.findInteractiveKeyForSession(e.messageLaneKey(msg)); found != "" && found != iKey {
 			if e.stopInteractiveSession(found, p, msg.ReplyCtx) {
 				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
 				return
@@ -12089,13 +13218,13 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 	e.interactiveMu.Lock()
 	expected := e.interactiveStates[interactiveKey]
 	// Clear old session's agent session ID so it cannot be resumed
-	old := sessions.GetOrCreateActive(msg.SessionKey)
+	old := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 	old.SetAgentSessionID("", "")
 	old.ClearHistory()
 	sessions.Save()
 
 	// Create a new session (like /new)
-	sessions.NewSession(msg.SessionKey, "")
+	sessions.NewSession(e.messageLaneKey(msg), "")
 	e.interactiveMu.Unlock()
 	go func() {
 		defer finishReset()
@@ -12270,14 +13399,14 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 		return
 	}
 
-	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
+	iKey := e.interactiveKeyForMessage(msg)
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[iKey]
 	e.interactiveMu.Unlock()
 
 	if !hasState || state == nil {
 		// Fallback: suffix scan for multi-workspace key mismatch
-		if found := e.findInteractiveKeyForSession(msg.SessionKey); found != "" && found != iKey {
+		if found := e.findInteractiveKeyForSession(e.messageLaneKey(msg)); found != "" && found != iKey {
 			e.interactiveMu.Lock()
 			state, hasState = e.interactiveStates[found]
 			e.interactiveMu.Unlock()
@@ -12289,7 +13418,7 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 		return
 	}
 
-	session := sessions.GetOrCreateActive(msg.SessionKey)
+	session := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 	lockGen, locked := session.TryLock()
 	if !locked {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
@@ -12631,9 +13760,9 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 
 	case "clear", "reset", "none":
 		switcher.SetActiveProvider("")
-		e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
+		e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 		{
-			s := sessions.GetOrCreateActive(msg.SessionKey)
+			s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 			s.SetAgentSessionID("", "")
 			s.ClearHistory()
 			s.SetActiveProvider("")
@@ -12656,7 +13785,7 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitcher, args []string) {
 	if len(args) == 0 {
 		if supportsCards(p) {
-			e.replyWithCard(p, msg.ReplyCtx, e.renderProviderAddCard(msg.SessionKey))
+			e.replyWithCard(p, msg.ReplyCtx, e.renderProviderAddCard(e.messageLaneKey(msg)))
 			return
 		}
 		if _, ok := p.(InlineButtonSender); ok {
@@ -12808,9 +13937,9 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 			msw.SetModel("")
 		}
 	}
-	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
+	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 
-	s := sessions.GetOrCreateActive(msg.SessionKey)
+	s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
 	s.SetAgentSessionID("", "")
 	s.ClearHistory()
 	// Persist the provider choice so that a subsequent --resume after a
@@ -12840,7 +13969,7 @@ func (e *Engine) handlePendingProviderAdd(p Platform, msg *Message, content stri
 		return false
 	}
 	if interactiveKey == "" {
-		interactiveKey = e.interactiveKeyForSessionKey(msg.SessionKey)
+		interactiveKey = e.interactiveKeyForMessage(msg)
 	}
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[interactiveKey]
@@ -13004,7 +14133,7 @@ func (e *Engine) tryProviderAddPreset(p Platform, msg *Message, switcher Provide
 			pa.codexWireAPI = ac.CodexConfig.WireAPI
 			pa.codexHTTPHeaders = ac.CodexConfig.HTTPHeaders
 		}
-		e.setPendingProviderAdd(msg.SessionKey, pa)
+		e.setPendingProviderAdd(e.messageLaneKey(msg), pa)
 		displayName := preset.DisplayName
 		if displayName == "" {
 			displayName = preset.Name
@@ -13221,6 +14350,9 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 }
 
 func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTarget, error) {
+	// External sends address the chat's current foreground conversation, not a
+	// lane that /bg moved to the background.
+	sessionKey = e.foregroundLaneKeyForSession(sessionKey)
 	e.interactiveMu.Lock()
 
 	resolvedSessionKey := sessionKey
@@ -13287,13 +14419,14 @@ func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTar
 			if !ok {
 				return sendTarget{}, fmt.Errorf("platform %q does not support proactive messaging", targetPlatform.Name())
 			}
-			reconstructed, err := rc.ReconstructReplyCtx(strippedKey)
+			baseKey := BaseKeyForLaneKey(strippedKey)
+			reconstructed, err := rc.ReconstructReplyCtx(baseKey)
 			if err != nil {
 				return sendTarget{}, fmt.Errorf("reconstruct reply context: %w", err)
 			}
 			p = targetPlatform
 			replyCtx = reconstructed
-			resolvedSessionKey = strippedKey
+			resolvedSessionKey = baseKey
 		}
 	}
 
@@ -13505,6 +14638,8 @@ func videoFormatHint(v FileAttachment) string {
 }
 
 func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments bool) (*interactiveState, Platform, any, error) {
+	// External sends address the chat's current foreground conversation.
+	sessionKey = e.foregroundLaneKeyForSession(sessionKey)
 	e.interactiveMu.Lock()
 
 	var state *interactiveState
@@ -13575,7 +14710,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 			if !ok {
 				return nil, nil, nil, fmt.Errorf("platform %q does not support proactive messaging", targetPlatform.Name())
 			}
-			reconstructed, err := rc.ReconstructReplyCtx(strippedKey)
+			reconstructed, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(strippedKey))
 			if err != nil {
 				return nil, nil, nil, fmt.Errorf("reconstruct reply context: %w", err)
 			}
@@ -13592,13 +14727,22 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 
 // sendPermissionPrompt sends a permission prompt with interactive buttons when
 // the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string) {
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string, label ...string) {
 	e.hooks.Emit(HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
 		Content:  prompt,
 		Extra:    map[string]any{"tool_name": toolName},
 	})
+
+	prefix := ""
+	if len(label) > 0 {
+		prefix = strings.TrimSpace(label[0])
+	}
+	outboundPrompt := prompt
+	if prefix != "" && !strings.HasPrefix(outboundPrompt, prefix) {
+		outboundPrompt = prefix + "\n\n" + outboundPrompt
+	}
 
 	// Try inline buttons first (Telegram)
 	if bs, ok := p.(InlineButtonSender); ok {
@@ -13615,7 +14759,7 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 			slog.Warn("sendPermissionPrompt: outgoing wait cancelled", "platform", p.Name(), "error", err)
 			return
 		}
-		if err := bs.SendWithButtons(e.ctx, replyCtx, prompt, buttons); err == nil {
+		if err := bs.SendWithButtons(e.ctx, replyCtx, outboundPrompt, buttons); err == nil {
 			return
 		} else {
 			slog.Warn("sendPermissionPrompt: inline buttons failed, falling back", "error", err)
@@ -13625,13 +14769,23 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 	// Try card with buttons (Feishu/Lark)
 	if supportsCards(p) {
 		body := fmt.Sprintf(e.i18n.T(MsgPermCardBody), toolName, toolInput)
-		extra := map[string]string{"perm_request_id": callbackID}
+		if prefix != "" {
+			body = prefix + "\n\n" + body
+		}
+		extra := func(label, color string) map[string]string {
+			return map[string]string{
+				"perm_request_id": callbackID,
+				"perm_label":      label,
+				"perm_color":      color,
+				"perm_body":       body,
+			}
+		}
 		allowBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllow), Type: "primary", Value: "perm:allow",
-			Extra: extra}
+			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllow), "green")}
 		denyBtn := CardButton{Text: e.i18n.T(MsgPermBtnDeny), Type: "danger", Value: "perm:deny",
-			Extra: extra}
+			Extra: extra("❌ "+e.i18n.T(MsgPermBtnDeny), "red")}
 		allowAllBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllowAll), Type: "default", Value: "perm:allow_all",
-			Extra: extra}
+			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllowAll), "green")}
 
 		card := NewCard().
 			Title(e.i18n.T(MsgPermCardTitle), "orange").
@@ -13644,7 +14798,7 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 		return
 	}
 
-	e.send(p, replyCtx, prompt)
+	e.send(p, replyCtx, outboundPrompt)
 }
 
 // sendAskQuestionPrompt renders one question (by index) from the AskUserQuestion list.
@@ -14051,13 +15205,22 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 }
 
 func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
+	// Card callbacks carry the platform's base session key, but the card was
+	// rendered for the conversation lane that was foreground at the time. Act
+	// on the current foreground lane so /bg does not strand card actions on the
+	// backgrounded lane. An explicit lane key (future adapters) passes through.
+	sessionKey = e.foregroundLaneKeyForSession(BaseKeyForLaneKey(sessionKey))
+
 	return e.handleCardNavWithPlatform(e.platformForSessionKey(sessionKey), action, sessionKey, userID)
 }
 
 // Keep the actual adapter bound to callbacks; an embedded key must not choose
 // which platform's actor/shared-session policy is consulted.
 func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, userID string) *Card {
-	if !sessionActorAllowed(source, sessionKey, userID) {
+	// Identity checks belong to the platform chat key, not the lane bucket;
+	// lane suffixes must not leak into platform actor parsing.
+	policyKey := BaseKeyForLaneKey(sessionKey)
+	if !sessionActorAllowed(source, policyKey, userID) {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgCardRequesterOnly))
 	}
 	var prefix, body string
@@ -14078,7 +15241,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	// disabled command must be refused here too: the /help card links to
 	// /provider, /dir and /upgrade whatever disabled_commands says.
 	if cmdID := cardActionCommandID(cmd); cmdID != "" {
-		if sharedSessionCommand(source, sessionKey, cmdID) {
+		if sharedSessionCommand(source, policyKey, cmdID) {
 			return e.simpleCard("/"+cmdID, "red", e.i18n.T(MsgSessionCommandsShared))
 		}
 		if e.disabledCmdsFor(userID)[cmdID] {
@@ -14114,7 +15277,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	// display only, never for the checks above.
 	displayUserID := userID
 	if displayUserID == "" {
-		displayUserID = extractUserID(sessionKey)
+		displayUserID = extractUserID(policyKey)
 	}
 
 	if prefix == "act" && cmd == "/model" {
@@ -14838,7 +16001,7 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 		slog.Warn("delete mode: platform does not support proactive messaging", "platform", platformName)
 		return
 	}
-	rctx, err := rc.ReconstructReplyCtx(sessionKey)
+	rctx, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey))
 	if err != nil {
 		slog.Error("delete mode: reconstruct reply ctx failed", "error", err)
 		return
@@ -14899,7 +16062,7 @@ func (e *Engine) pushModelSwitchResultCard(sessionKey string, card *Card) {
 		slog.Warn("model switch: platform does not support proactive messaging", "platform", platformName)
 		return
 	}
-	rctx, err := rc.ReconstructReplyCtx(sessionKey)
+	rctx, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey))
 	if err != nil {
 		slog.Error("model switch: reconstruct reply ctx failed", "error", err)
 		return
@@ -16761,6 +17924,8 @@ func (e *Engine) executeCustomCommand(p Platform, msg *Message, cmd *CustomComma
 		return
 	}
 
+	// Workspace commands intentionally use their own session bucket (the
+	// workspace-prefixed interactive key), matching the pre-/bg behavior.
 	session := sessions.GetOrCreateActive(interactiveKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
@@ -17050,6 +18215,8 @@ func (e *Engine) executeSkill(p Platform, msg *Message, skill *Skill, args []str
 		return
 	}
 
+	// Workspace commands intentionally use their own session bucket (the
+	// workspace-prefixed interactive key), matching the pre-/bg behavior.
 	session := sessions.GetOrCreateActive(interactiveKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
@@ -17640,8 +18807,8 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 
 	if len(args) == 0 {
 		if supportsCards(p) {
-			_ = e.getOrCreateDeleteModeState(msg.SessionKey, p, msg.ReplyCtx)
-			e.replyWithCard(p, msg.ReplyCtx, e.renderDeleteModeCard(msg.SessionKey))
+			_ = e.getOrCreateDeleteModeState(e.messageLaneKey(msg), p, msg.ReplyCtx)
+			e.replyWithCard(p, msg.ReplyCtx, e.renderDeleteModeCard(e.messageLaneKey(msg)))
 			return
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDeleteUsage))
@@ -17657,7 +18824,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
 	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
+	agentSessions = e.applySessionFilter(agentSessions, sessions, e.messageLaneKey(msg))
 
 	prefix := strings.TrimSpace(args[0])
 	if isExplicitDeleteBatchArg(prefix) {
@@ -17787,10 +18954,11 @@ func (e *Engine) deleteSingleSessionReply(msg *Message, deleter SessionDeleter, 
 	}
 
 	// Prevent deleting the currently active session
-	if _, ok := sessions.OwnedAgentSessionIDs(msg.SessionKey)[matched.ID]; !ok {
+	laneKey := e.messageLaneKey(msg)
+	if _, ok := sessions.OwnedAgentSessionIDs(laneKey)[matched.ID]; !ok {
 		return e.i18n.T(MsgSessionOwnershipUnknown)
 	}
-	activeSession := sessions.GetOrCreateActive(msg.SessionKey)
+	activeSession := sessions.GetOrCreateActive(laneKey)
 	if activeSession.GetAgentSessionID() == matched.ID {
 		return e.i18n.T(MsgDeleteActiveDenied)
 	}
@@ -18468,6 +19636,9 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 }
 
 func extractChannelID(sessionKey string) string {
+	// /bg lane buckets append a synthetic suffix to the platform key; strip it
+	// before parsing so lane keys can never corrupt the chat identity.
+	sessionKey = BaseKeyForLaneKey(sessionKey)
 	// Format: "platform:channelID:userID" or "platform:channelID"
 	// Some platforms encode a short type tag as an extra segment, e.g.
 	// "platform:t:channelID:userID" or "platform:t:channelID" (shared session)
@@ -18484,6 +19655,7 @@ func extractChannelID(sessionKey string) string {
 }
 
 func extractUserID(sessionKey string) string {
+	sessionKey = BaseKeyForLaneKey(sessionKey)
 	// Format: "platform:channelID:userID" or "platform:type:channelID:userID"
 	// When parts[1] is a single-char type tag, the user ID is in parts[3]
 	// (4-segment form). The 3-segment form with a type tag (shared session,
@@ -18540,6 +19712,7 @@ func extractWorkspaceChannelKey(sessionKey string) string {
 // must not hardcode platform-private markers such as "root:", so platforms opt in
 // through ChannelScopedSessionKey.
 func (e *Engine) extractWorkspaceChannelKey(sessionKey string) string {
+	sessionKey = BaseKeyForLaneKey(sessionKey)
 	platformName := extractPlatformName(sessionKey)
 	if e != nil {
 		if scoped, ok := e.platformForName(platformName).(ChannelScopedSessionKey); ok {
@@ -18603,22 +19776,23 @@ func (e *Engine) commandContext(p Platform, msg *Message) (Agent, *SessionManage
 // the resolved workspace path for callers that need to forward it to
 // processInteractiveMessageWith (idle reaper bookkeeping, reply footer, etc).
 func (e *Engine) commandContextWithWorkspace(p Platform, msg *Message) (Agent, *SessionManager, string, string, error) {
+	laneKey := e.messageLaneKey(msg)
 	if !e.multiWorkspace {
-		return e.agent, e.sessions, msg.SessionKey, "", nil
+		return e.agent, e.sessions, laneKey, "", nil
 	}
 	channelID := effectiveChannelID(msg)
 	channelKey := e.effectiveWorkspaceChannelKey(msg)
 	if channelKey == "" || channelID == "" {
-		return e.agent, e.sessions, msg.SessionKey, "", nil
+		return e.agent, e.sessions, laneKey, "", nil
 	}
 	workspace, _, err := e.resolveWorkspace(p, channelID)
 	if err != nil {
 		return nil, nil, "", "", err
 	}
 	if workspace == "" {
-		return e.agent, e.sessions, msg.SessionKey, "", nil
+		return e.agent, e.sessions, laneKey, "", nil
 	}
-	agent, sessions, interactiveKey, effectiveDir, err := e.workspaceContext(workspace, msg.SessionKey)
+	agent, sessions, interactiveKey, effectiveDir, err := e.workspaceContext(workspace, laneKey)
 	if err != nil {
 		return nil, nil, "", "", err
 	}
@@ -18748,6 +19922,53 @@ func (e *Engine) interactiveKeyForSessionKey(sessionKey string) string {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	return e.interactiveKeyForSessionKeyLocked(sessionKey)
+}
+
+// messageLaneKey returns the SessionManager bucket key for a message. Before
+// the first /bg this is simply the platform chat key.
+func (e *Engine) messageLaneKey(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	if msg.LaneKey != "" {
+		return msg.LaneKey
+	}
+	return msg.SessionKey
+}
+
+// interactiveKeyForMessage resolves a message's live interactive-state key.
+// It prefers the message's lane key, which may differ from the platform chat
+// key after /bg, then falls back to the historical workspace-aware lookup.
+func (e *Engine) interactiveKeyForMessage(msg *Message) string {
+	if msg == nil {
+		return ""
+	}
+	return e.interactiveKeyForSessionKey(e.messageLaneKey(msg))
+}
+
+// sessionContextForMessage returns the agent and SessionManager that own a
+// message's foreground lane.
+func (e *Engine) sessionContextForMessage(msg *Message) (Agent, *SessionManager) {
+	if msg == nil {
+		return e.agent, e.sessions
+	}
+	return e.sessionContextForKey(e.messageLaneKey(msg))
+}
+
+// foregroundLaneKeyForSession maps a platform chat key to the chat's current
+// foreground lane bucket. Explicit lane keys pass through unchanged. Used by
+// external/scheduled entry points that never see a Message.
+func (e *Engine) foregroundLaneKeyForSession(sessionKey string) string {
+	if sessionKey == "" || IsLaneKey(sessionKey) {
+		return sessionKey
+	}
+	_, sessions := e.sessionContextForKey(sessionKey)
+	if sessions != nil {
+		if lane := sessions.ForegroundLane(sessionKey); lane != nil && lane.Key != "" {
+			return lane.Key
+		}
+	}
+	return sessionKey
 }
 
 // interactiveKeyForSessionKeyLocked is the lock-free variant of

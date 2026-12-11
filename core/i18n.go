@@ -588,6 +588,49 @@ const (
 	MsgPsEmpty           MsgKey = "ps_empty"
 	MsgPsNoSession       MsgKey = "ps_no_session"
 
+	// Background conversation lanes (/bg, /fg).
+	MsgBgDisabled                MsgKey = "bg_disabled"
+	MsgBgAgentNoConcurrency      MsgKey = "bg_agent_no_concurrency"
+	MsgBgNoRunningTask           MsgKey = "bg_no_running_task"
+	MsgBgTransferred             MsgKey = "bg_transferred"
+	MsgBgQueuedRetained          MsgKey = "bg_queued_retained"
+	MsgBgLimitReached            MsgKey = "bg_limit_reached"
+	MsgBgUsage                   MsgKey = "bg_usage"
+	MsgBgStopUsage               MsgKey = "bg_stop_usage"
+	MsgBgAllowUsage              MsgKey = "bg_allow_usage"
+	MsgBgListTitle               MsgKey = "bg_list_title"
+	MsgBgListEmpty               MsgKey = "bg_list_empty"
+	MsgBgListItem                MsgKey = "bg_list_item"
+	MsgBgListHint                MsgKey = "bg_list_hint"
+	MsgBgNotFound                MsgKey = "bg_not_found"
+	MsgBgAlreadyForeground       MsgKey = "bg_already_foreground"
+	MsgBgStopped                 MsgKey = "bg_stopped"
+	MsgBgStopForeground          MsgKey = "bg_stop_foreground"
+	MsgBgNoLiveTask              MsgKey = "bg_no_live_task"
+	MsgBgNoPendingPermission     MsgKey = "bg_no_pending_permission"
+	MsgBgQuestionNeedsFg         MsgKey = "bg_question_needs_fg"
+	MsgBgAllowed                 MsgKey = "bg_allowed"
+	MsgBgDenied                  MsgKey = "bg_denied"
+	MsgFgUsage                   MsgKey = "fg_usage"
+	MsgFgSwitched                MsgKey = "fg_switched"
+	MsgFgQuestion                MsgKey = "fg_question"
+	MsgFgResumeHint              MsgKey = "fg_resume_hint"
+	MsgBgStatusRunning           MsgKey = "bg_status_running"
+	MsgBgStatusWaitingPermission MsgKey = "bg_status_waiting_permission"
+	MsgBgStatusCompleted         MsgKey = "bg_status_completed"
+	MsgBgStatusFailed            MsgKey = "bg_status_failed"
+	MsgBgStatusStopped           MsgKey = "bg_status_stopped"
+	MsgBgStatusInterrupted       MsgKey = "bg_status_interrupted"
+	MsgBgStatusIdle              MsgKey = "bg_status_idle"
+	MsgBgUnknownQuestion         MsgKey = "bg_unknown_question"
+	MsgBgResultLabel             MsgKey = "bg_result_label"
+	MsgBgResultFailedLabel       MsgKey = "bg_result_failed_label"
+	MsgBgResultEmpty             MsgKey = "bg_result_empty"
+	MsgBgPermissionPrefix        MsgKey = "bg_permission_prefix"
+	MsgBgMultiplePending         MsgKey = "bg_multiple_pending"
+	MsgBgSwitchOwnedByTask       MsgKey = "bg_switch_owned_by_task"
+	MsgBgPiJSONHint              MsgKey = "bg_pi_json_hint"
+
 	MsgWhoamiTitle     MsgKey = "whoami_title"
 	MsgWhoamiCardTitle MsgKey = "whoami_card_title"
 	MsgWhoamiName      MsgKey = "whoami_name"
@@ -639,6 +682,8 @@ const (
 	MsgBuiltinCmdQuiet     MsgKey = "quiet"
 	MsgBuiltinCmdCompress  MsgKey = "compress"
 	MsgBuiltinCmdStop      MsgKey = "stop"
+	MsgBuiltinCmdBg        MsgKey = "bg"
+	MsgBuiltinCmdFg        MsgKey = "fg"
 	MsgBuiltinCmdCron      MsgKey = "cron"
 	MsgBuiltinCmdCommands  MsgKey = "commands"
 	MsgBuiltinCmdAlias     MsgKey = "alias"
@@ -1526,7 +1571,11 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <number>|1,2,3|3-7|1,3-5,8 — Delete session(s)\n" +
 			"/name [number] <text> — Name a session\n" +
 			"/current — Show active session\n" +
-			"/history [n] — Show last n messages",
+			"/history [n] — Show last n messages\n" +
+			"/bg — Move the running task to background\n" +
+			"/bg list — List background tasks\n" +
+			"/bg stop <n> — Stop a background task\n" +
+			"/fg <n> — Bring a background task back",
 		LangChinese: "**会话管理**\n" +
 			"/new [名称] — 创建新会话\n" +
 			"/list — 列出会话列表\n" +
@@ -1535,7 +1584,11 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <序号>|1,2,3|3-7|1,3-5,8 — 删除会话\n" +
 			"/name [序号] <名称> — 命名会话\n" +
 			"/current — 查看当前会话\n" +
-			"/history [n] — 查看最近 n 条消息",
+			"/history [n] — 查看最近 n 条消息\n" +
+			"/bg — 把运行中的任务转入后台\n" +
+			"/bg list — 查看后台任务\n" +
+			"/bg stop <序号> — 停止后台任务\n" +
+			"/fg <序号> — 把后台任务拉回前台",
 		LangTraditionalChinese: "**會話管理**\n" +
 			"/new [名稱] — 建立新會話\n" +
 			"/list — 列出會話列表\n" +
@@ -1544,7 +1597,11 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <序號>|1,2,3|3-7|1,3-5,8 — 刪除會話\n" +
 			"/name [序號] <名稱> — 命名會話\n" +
 			"/current — 查看當前會話\n" +
-			"/history [n] — 查看最近 n 條訊息",
+			"/history [n] — 查看最近 n 條訊息\n" +
+			"/bg — 把執行中的任務轉入背景\n" +
+			"/bg list — 查看背景任務\n" +
+			"/bg stop <序號> — 停止背景任務\n" +
+			"/fg <序號> — 把背景任務拉回前景",
 		LangJapanese: "**セッション管理**\n" +
 			"/new [名前] — 新しいセッションを開始\n" +
 			"/list — セッション一覧\n" +
@@ -1553,7 +1610,11 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <番号>|1,2,3|3-7|1,3-5,8 — セッション削除\n" +
 			"/name [番号] <名前> — セッションに名前を付ける\n" +
 			"/current — 現在のセッションを表示\n" +
-			"/history [n] — 直近 n 件のメッセージを表示",
+			"/history [n] — 直近 n 件のメッセージを表示\n" +
+			"/bg — 実行中のタスクをバックグラウンドへ\n" +
+			"/bg list — バックグラウンドタスク一覧\n" +
+			"/bg stop <番号> — バックグラウンドタスクを停止\n" +
+			"/fg <番号> — バックグラウンドタスクを前面に戻す",
 		LangSpanish: "**Gestión de sesiones**\n" +
 			"/new [nombre] — Iniciar nueva sesión\n" +
 			"/list — Listar sesiones\n" +
@@ -1562,7 +1623,11 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <número>|1,2,3|3-7|1,3-5,8 — Eliminar sesión(es)\n" +
 			"/name [número] <texto> — Nombrar sesión\n" +
 			"/current — Mostrar sesión activa\n" +
-			"/history [n] — Mostrar últimos n mensajes",
+			"/history [n] — Mostrar últimos n mensajes\n" +
+			"/bg — Mover la tarea en ejecución a segundo plano\n" +
+			"/bg list — Listar tareas en segundo plano\n" +
+			"/bg stop <n> — Detener una tarea en segundo plano\n" +
+			"/fg <n> — Recuperar una tarea en segundo plano",
 	},
 	MsgHelpAgentSection: {
 		LangEnglish: "**Agent Configuration**\n" +
@@ -3817,6 +3882,293 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "現在実行中のタスクはありません。",
 		LangSpanish:            "No hay ninguna tarea en ejecución.",
 	},
+	MsgBgDisabled: {
+		LangEnglish:            "Background tasks are disabled in this deployment.",
+		LangChinese:            "当前部署已禁用后台任务功能。",
+		LangTraditionalChinese: "目前部署已停用背景任務功能。",
+		LangJapanese:           "この環境ではバックグラウンドタスクが無効です。",
+		LangSpanish:            "Las tareas en segundo plano están desactivadas en esta instalación.",
+	},
+	MsgBgAgentNoConcurrency: {
+		LangEnglish:            "This agent cannot keep the running task alive while starting a new session, so /bg is unavailable. Stop the task and use /new instead.",
+		LangChinese:            "当前 agent 无法在保留运行中任务的同时再开一个新会话，因此不能使用 /bg。请先停止任务，再用 /new。",
+		LangTraditionalChinese: "目前 agent 無法在保留執行中任務的同時再開一個新會話，因此無法使用 /bg。請先停止任務，再用 /new。",
+		LangJapanese:           "この agent は実行中のタスクを維持したまま新しいセッションを開始できないため、/bg は使用できません。タスクを停止してから /new を使ってください。",
+		LangSpanish:            "Este agente no puede mantener la tarea en ejecución mientras inicia una sesión nueva, así que /bg no está disponible. Detén la tarea y usa /new.",
+	},
+	MsgBgNoRunningTask: {
+		LangEnglish:            "There is no running task to move to the background. Use /new to start a fresh conversation.",
+		LangChinese:            "当前没有正在运行的任务可以转入后台。用 /new 开一个新会话。",
+		LangTraditionalChinese: "目前沒有正在執行的任務可以轉入背景。用 /new 開一個新會話。",
+		LangJapanese:           "バックグラウンドに移動できる実行中のタスクがありません。新しい会話を始めるには /new を使ってください。",
+		LangSpanish:            "No hay ninguna tarea en ejecución para pasar a segundo plano. Usa /new para iniciar una conversación nueva.",
+	},
+	MsgBgTransferred: {
+		LangEnglish:            "[Background #%d] Task moved to the background. It keeps running and will send one result when finished.\nQuestion: %s\nA new conversation is ready — just send your next message.",
+		LangChinese:            "[后台 #%d] 任务已转入后台，会继续运行，完成时只发一条结果。\n当时的问题：%s\n新会话已就绪，直接发消息即可。",
+		LangTraditionalChinese: "[背景 #%d] 任務已轉入背景，會繼續執行，完成時只送出一條結果。\n當時的問題：%s\n新會話已就緒，直接傳訊息即可。",
+		LangJapanese:           "[バックグラウンド #%d] タスクをバックグラウンドに移動しました。実行を続け、完了時に結果を1件だけ送信します。\n質問: %s\n新しい会話の準備ができました。次のメッセージを送ってください。",
+		LangSpanish:            "[Segundo plano #%d] Tarea movida a segundo plano. Sigue ejecutándose y enviará un único resultado al terminar.\nPregunta: %s\nLa nueva conversación está lista: envía tu siguiente mensaje.",
+	},
+	MsgBgQueuedRetained: {
+		LangEnglish:            "%d queued message(s) stayed with background task #%d.",
+		LangChinese:            "%d 条排队消息保留在后台任务 #%d 中。",
+		LangTraditionalChinese: "%d 條排隊訊息保留在背景任務 #%d 中。",
+		LangJapanese:           "%d 件のキュー済みメッセージはバックグラウンドタスク #%d に残りました。",
+		LangSpanish:            "%d mensaje(s) en cola permanecen con la tarea en segundo plano #%d.",
+	},
+	MsgBgLimitReached: {
+		LangEnglish:            "Background task limit reached (%d). Bring one back with /fg <n> or stop it with /bg stop <n>.",
+		LangChinese:            "后台任务已达上限（%d）。用 /fg <序号> 拉回一个，或用 /bg stop <序号> 停止一个。",
+		LangTraditionalChinese: "背景任務已達上限（%d）。用 /fg <序號> 拉回一個，或用 /bg stop <序號> 停止一個。",
+		LangJapanese:           "バックグラウンドタスクの上限に達しました（%d）。/fg <番号> で戻すか、/bg stop <番号> で停止してください。",
+		LangSpanish:            "Se alcanzó el límite de tareas en segundo plano (%d). Recupera una con /fg <n> o deténla con /bg stop <n>.",
+	},
+	MsgBgUsage: {
+		LangEnglish:            "Usage: /bg — move the running task to the background; /bg list; /bg stop <n>; /bg allow|deny <n>; /fg <n> — bring a task back.",
+		LangChinese:            "用法：/bg — 把运行中的任务转入后台；/bg list — 列表；/bg stop <序号> — 停止；/bg allow|deny <序号> — 处理权限；/fg <序号> — 拉回前台。",
+		LangTraditionalChinese: "用法：/bg — 把執行中的任務轉入背景；/bg list — 列表；/bg stop <序號> — 停止；/bg allow|deny <序號> — 處理權限；/fg <序號> — 拉回前景。",
+		LangJapanese:           "使い方: /bg — 実行中のタスクをバックグラウンドへ; /bg list — 一覧; /bg stop <番号> — 停止; /bg allow|deny <番号> — 権限処理; /fg <番号> — 前面に戻す。",
+		LangSpanish:            "Uso: /bg — mover la tarea en ejecución a segundo plano; /bg list; /bg stop <n>; /bg allow|deny <n>; /fg <n> — recuperar una tarea.",
+	},
+	MsgBgStopUsage: {
+		LangEnglish:            "Usage: `/bg stop <n>`",
+		LangChinese:            "用法：`/bg stop <序号>`",
+		LangTraditionalChinese: "用法：`/bg stop <序號>`",
+		LangJapanese:           "使い方：`/bg stop <番号>`",
+		LangSpanish:            "Uso: `/bg stop <n>`",
+	},
+	MsgBgAllowUsage: {
+		LangEnglish:            "Usage: `/bg allow <n>` or `/bg deny <n>`",
+		LangChinese:            "用法：`/bg allow <序号>` 或 `/bg deny <序号>`",
+		LangTraditionalChinese: "用法：`/bg allow <序號>` 或 `/bg deny <序號>`",
+		LangJapanese:           "使い方：`/bg allow <番号>` または `/bg deny <番号>`",
+		LangSpanish:            "Uso: `/bg allow <n>` o `/bg deny <n>`",
+	},
+	MsgBgListTitle: {
+		LangEnglish:            "**Background tasks** (%d)",
+		LangChinese:            "**后台任务**（%d）",
+		LangTraditionalChinese: "**背景任務**（%d）",
+		LangJapanese:           "**バックグラウンドタスク**（%d）",
+		LangSpanish:            "**Tareas en segundo plano** (%d)",
+	},
+	MsgBgListEmpty: {
+		LangEnglish:            "No background tasks. Use `/bg` while a task is running to move it to the background.",
+		LangChinese:            "没有后台任务。在任务运行中使用 `/bg` 可将其转入后台。",
+		LangTraditionalChinese: "沒有背景任務。在任務執行中使用 `/bg` 可將其轉入背景。",
+		LangJapanese:           "バックグラウンドタスクはありません。実行中に `/bg` を使うとバックグラウンドへ移動できます。",
+		LangSpanish:            "No hay tareas en segundo plano. Usa `/bg` mientras una tarea se ejecuta para moverla a segundo plano.",
+	},
+	MsgBgListItem: {
+		LangEnglish:            "#%d [%s] %s ago — %s",
+		LangChinese:            "#%d [%s] %s前 — %s",
+		LangTraditionalChinese: "#%d [%s] %s前 — %s",
+		LangJapanese:           "#%d [%s] %s前 — %s",
+		LangSpanish:            "#%d [%s] hace %s — %s",
+	},
+	MsgBgListHint: {
+		LangEnglish:            "Use `/fg <n>` to bring one back; `/bg stop <n>` to stop it; `/bg allow|deny <n>` to answer a pending permission.",
+		LangChinese:            "用 `/fg <序号>` 拉回；`/bg stop <序号>` 停止；`/bg allow|deny <序号>` 处理待审批的权限。",
+		LangTraditionalChinese: "用 `/fg <序號>` 拉回；`/bg stop <序號>` 停止；`/bg allow|deny <序號>` 處理待審批的權限。",
+		LangJapanese:           "`/fg <番号>` で戻す；`/bg stop <番号>` で停止；`/bg allow|deny <番号>` で保留中の権限を処理。",
+		LangSpanish:            "Usa `/fg <n>` para recuperarla; `/bg stop <n>` para detenerla; `/bg allow|deny <n>` para responder un permiso pendiente.",
+	},
+	MsgBgNotFound: {
+		LangEnglish:            "Background task #%d not found.",
+		LangChinese:            "未找到后台任务 #%d。",
+		LangTraditionalChinese: "找不到背景任務 #%d。",
+		LangJapanese:           "バックグラウンドタスク #%d が見つかりません。",
+		LangSpanish:            "No se encontró la tarea en segundo plano #%d.",
+	},
+	MsgBgAlreadyForeground: {
+		LangEnglish:            "Task #%d is already in the foreground.",
+		LangChinese:            "任务 #%d 已经在前台。",
+		LangTraditionalChinese: "任務 #%d 已經在前景。",
+		LangJapanese:           "タスク #%d はすでに前面にあります。",
+		LangSpanish:            "La tarea #%d ya está en primer plano.",
+	},
+	MsgBgStopped: {
+		LangEnglish:            "Background task #%d stopped. Use `/fg %d` to resume the conversation later.",
+		LangChinese:            "后台任务 #%d 已停止。之后可用 `/fg %d` 继续该会话。",
+		LangTraditionalChinese: "背景任務 #%d 已停止。之後可用 `/fg %d` 繼續該會話。",
+		LangJapanese:           "バックグラウンドタスク #%d を停止しました。後で `/fg %d` で会話を再開できます。",
+		LangSpanish:            "Tarea en segundo plano #%d detenida. Usa `/fg %d` para reanudar la conversación más tarde.",
+	},
+	MsgBgStopForeground: {
+		LangEnglish:            "That task is in the foreground. Use `/stop` instead.",
+		LangChinese:            "该任务在前台，请改用 `/stop`。",
+		LangTraditionalChinese: "該任務在前景，請改用 `/stop`。",
+		LangJapanese:           "そのタスクは前面にあります。代わりに `/stop` を使ってください。",
+		LangSpanish:            "Esa tarea está en primer plano. Usa `/stop` en su lugar.",
+	},
+	MsgBgNoLiveTask: {
+		LangEnglish:            "Background task #%d has no live process.",
+		LangChinese:            "后台任务 #%d 没有正在运行的进程。",
+		LangTraditionalChinese: "背景任務 #%d 沒有正在執行的程序。",
+		LangJapanese:           "バックグラウンドタスク #%d には実行中のプロセスがありません。",
+		LangSpanish:            "La tarea en segundo plano #%d no tiene un proceso activo.",
+	},
+	MsgBgNoPendingPermission: {
+		LangEnglish:            "No permission request is waiting for that task.",
+		LangChinese:            "该任务没有待处理的权限请求。",
+		LangTraditionalChinese: "該任務沒有待處理的權限請求。",
+		LangJapanese:           "そのタスクに保留中の権限リクエストはありません。",
+		LangSpanish:            "Esa tarea no tiene ninguna solicitud de permiso pendiente.",
+	},
+	MsgBgQuestionNeedsFg: {
+		LangEnglish:            "Task #%d is waiting for an answer. Use `/fg %d` and answer there.",
+		LangChinese:            "任务 #%d 正在等待回答，用 `/fg %d` 切回后回答。",
+		LangTraditionalChinese: "任務 #%d 正在等待回答，用 `/fg %d` 切回後回答。",
+		LangJapanese:           "タスク #%d は回答待ちです。`/fg %d` で戻って回答してください。",
+		LangSpanish:            "La tarea #%d espera una respuesta. Usa `/fg %d` y responde allí.",
+	},
+	MsgBgAllowed: {
+		LangEnglish:            "✅ Allowed for background task #%d.",
+		LangChinese:            "✅ 已允许后台任务 #%d。",
+		LangTraditionalChinese: "✅ 已允許背景任務 #%d。",
+		LangJapanese:           "✅ バックグラウンドタスク #%d を許可しました。",
+		LangSpanish:            "✅ Permitido para la tarea en segundo plano #%d.",
+	},
+	MsgBgDenied: {
+		LangEnglish:            "❌ Denied for background task #%d.",
+		LangChinese:            "❌ 已拒绝后台任务 #%d。",
+		LangTraditionalChinese: "❌ 已拒絕背景任務 #%d。",
+		LangJapanese:           "❌ バックグラウンドタスク #%d を拒否しました。",
+		LangSpanish:            "❌ Denegado para la tarea en segundo plano #%d.",
+	},
+	MsgFgUsage: {
+		LangEnglish:            "Usage: `/fg <n>` (see `/bg list`)",
+		LangChinese:            "用法：`/fg <序号>`（见 `/bg list`）",
+		LangTraditionalChinese: "用法：`/fg <序號>`（見 `/bg list`）",
+		LangJapanese:           "使い方：`/fg <番号>`（`/bg list` を参照）",
+		LangSpanish:            "Uso: `/fg <n>` (ver `/bg list`)",
+	},
+	MsgFgSwitched: {
+		LangEnglish:            "Switched to task #%d.",
+		LangChinese:            "已切回任务 #%d。",
+		LangTraditionalChinese: "已切回任務 #%d。",
+		LangJapanese:           "タスク #%d に切り替えました。",
+		LangSpanish:            "Cambiado a la tarea #%d.",
+	},
+	MsgFgQuestion: {
+		LangEnglish:            "Question: %s",
+		LangChinese:            "当时的问题：%s",
+		LangTraditionalChinese: "當時的問題：%s",
+		LangJapanese:           "質問: %s",
+		LangSpanish:            "Pregunta: %s",
+	},
+	MsgFgResumeHint: {
+		LangEnglish:            "The next message will resume this conversation.",
+		LangChinese:            "下一条消息会恢复该会话。",
+		LangTraditionalChinese: "下一條訊息會恢復該會話。",
+		LangJapanese:           "次のメッセージでこの会話を再開します。",
+		LangSpanish:            "El siguiente mensaje reanudará esta conversación.",
+	},
+	MsgBgStatusRunning: {
+		LangEnglish:            "running",
+		LangChinese:            "运行中",
+		LangTraditionalChinese: "執行中",
+		LangJapanese:           "実行中",
+		LangSpanish:            "en ejecución",
+	},
+	MsgBgStatusWaitingPermission: {
+		LangEnglish:            "waiting for permission",
+		LangChinese:            "等待权限",
+		LangTraditionalChinese: "等待權限",
+		LangJapanese:           "権限待ち",
+		LangSpanish:            "esperando permiso",
+	},
+	MsgBgStatusCompleted: {
+		LangEnglish:            "completed",
+		LangChinese:            "已完成",
+		LangTraditionalChinese: "已完成",
+		LangJapanese:           "完了",
+		LangSpanish:            "completada",
+	},
+	MsgBgStatusFailed: {
+		LangEnglish:            "failed",
+		LangChinese:            "失败",
+		LangTraditionalChinese: "失敗",
+		LangJapanese:           "失敗",
+		LangSpanish:            "fallida",
+	},
+	MsgBgStatusStopped: {
+		LangEnglish:            "stopped",
+		LangChinese:            "已停止",
+		LangTraditionalChinese: "已停止",
+		LangJapanese:           "停止済み",
+		LangSpanish:            "detenida",
+	},
+	MsgBgStatusInterrupted: {
+		LangEnglish:            "interrupted",
+		LangChinese:            "已中断",
+		LangTraditionalChinese: "已中斷",
+		LangJapanese:           "中断",
+		LangSpanish:            "interrumpida",
+	},
+	MsgBgStatusIdle: {
+		LangEnglish:            "idle",
+		LangChinese:            "空闲",
+		LangTraditionalChinese: "閒置",
+		LangJapanese:           "待機中",
+		LangSpanish:            "inactiva",
+	},
+	MsgBgUnknownQuestion: {
+		LangEnglish:            "(question unavailable)",
+		LangChinese:            "（问题不可用）",
+		LangTraditionalChinese: "（問題不可用）",
+		LangJapanese:           "（質問は利用できません）",
+		LangSpanish:            "(pregunta no disponible)",
+	},
+	MsgBgResultLabel: {
+		LangEnglish:            "[Background #%d] Question: %s",
+		LangChinese:            "[后台 #%d] 当时的问题：%s",
+		LangTraditionalChinese: "[背景 #%d] 當時的問題：%s",
+		LangJapanese:           "[バックグラウンド #%d] 質問: %s",
+		LangSpanish:            "[Segundo plano #%d] Pregunta: %s",
+	},
+	MsgBgResultFailedLabel: {
+		LangEnglish:            "[Background #%d] Task failed. Question: %s",
+		LangChinese:            "[后台 #%d] 任务失败。当时的问题：%s",
+		LangTraditionalChinese: "[背景 #%d] 任務失敗。當時的問題：%s",
+		LangJapanese:           "[バックグラウンド #%d] タスク失敗。質問: %s",
+		LangSpanish:            "[Segundo plano #%d] La tarea falló. Pregunta: %s",
+	},
+	MsgBgResultEmpty: {
+		LangEnglish:            "(completed with no output)",
+		LangChinese:            "（已完成，无输出）",
+		LangTraditionalChinese: "（已完成，無輸出）",
+		LangJapanese:           "（完了しましたが出力はありません）",
+		LangSpanish:            "(completada sin salida)",
+	},
+	MsgBgPermissionPrefix: {
+		LangEnglish:            "⚠️ Background task #%d needs permission. Use /fg %d to answer.",
+		LangChinese:            "⚠️ 后台任务 #%d 需要权限，用 /fg %d 切回处理。",
+		LangTraditionalChinese: "⚠️ 背景任務 #%d 需要權限，用 /fg %d 切回處理。",
+		LangJapanese:           "⚠️ バックグラウンドタスク #%d が権限を要求しています。`/fg %d` で戻って処理してください。",
+		LangSpanish:            "⚠️ La tarea en segundo plano #%d necesita permiso. Usa /fg %d para responder.",
+	},
+	MsgBgMultiplePending: {
+		LangEnglish:            "Multiple background tasks are waiting for permission. Use `/bg allow <n>` or `/bg deny <n>`.",
+		LangChinese:            "多个后台任务在等待权限。请用 `/bg allow <序号>` 或 `/bg deny <序号>`。",
+		LangTraditionalChinese: "多個背景任務在等待權限。請用 `/bg allow <序號>` 或 `/bg deny <序號>`。",
+		LangJapanese:           "複数のバックグラウンドタスクが権限を待っています。`/bg allow <番号>` または `/bg deny <番号>` を使ってください。",
+		LangSpanish:            "Varias tareas en segundo plano esperan permiso. Usa `/bg allow <n>` o `/bg deny <n>`.",
+	},
+	MsgBgSwitchOwnedByTask: {
+		LangEnglish:            "That session belongs to background task #%d. Use `/fg %d` instead.",
+		LangChinese:            "该会话属于后台任务 #%d，请改用 `/fg %d`。",
+		LangTraditionalChinese: "該會話屬於背景任務 #%d，請改用 `/fg %d`。",
+		LangJapanese:           "そのセッションはバックグラウンドタスク #%d に属します。代わりに `/fg %d` を使ってください。",
+		LangSpanish:            "Esa sesión pertenece a la tarea en segundo plano #%d. Usa `/fg %d` en su lugar.",
+	},
+	MsgBgPiJSONHint: {
+		LangEnglish:            "Pi JSON mode cannot surface permission prompts. Set `rpc = true` for interactive background tasks.",
+		LangChinese:            "Pi JSON 模式无法弹出权限请求。需要交互审批的后台任务请设置 `rpc = true`。",
+		LangTraditionalChinese: "Pi JSON 模式無法彈出權限請求。需要互動審批的背景任務請設定 `rpc = true`。",
+		LangJapanese:           "Pi の JSON モードでは権限プロンプトを表示できません。対話的な承認が必要なバックグラウンドタスクでは `rpc = true` を設定してください。",
+		LangSpanish:            "El modo JSON de Pi no puede mostrar solicitudes de permiso. Configura `rpc = true` para tareas interactivas en segundo plano.",
+	},
 	MsgWhoamiTitle: {
 		LangEnglish:            "🪪 **Your Identity**",
 		LangChinese:            "🪪 **你的身份信息**",
@@ -4129,6 +4481,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "停止當前執行",
 		LangJapanese:           "現在の実行を停止",
 		LangSpanish:            "Detener ejecución actual",
+	},
+	MsgBuiltinCmdBg: {
+		LangEnglish:            "Move the running task to background; /bg list|stop|allow|deny",
+		LangChinese:            "把运行中的任务转入后台；/bg list|stop|allow|deny",
+		LangTraditionalChinese: "把執行中的任務轉入背景；/bg list|stop|allow|deny",
+		LangJapanese:           "実行中のタスクをバックグラウンドへ；/bg list|stop|allow|deny",
+		LangSpanish:            "Mover la tarea en ejecución a segundo plano; /bg list|stop|allow|deny",
+	},
+	MsgBuiltinCmdFg: {
+		LangEnglish:            "Bring a background task back to the foreground, arg: <n>",
+		LangChinese:            "把后台任务拉回前台，参数: <序号>",
+		LangTraditionalChinese: "把背景任務拉回前景，參數: <序號>",
+		LangJapanese:           "バックグラウンドタスクを前面に戻す、引数: <番号>",
+		LangSpanish:            "Recuperar una tarea en segundo plano, arg: <n>",
 	},
 	MsgBuiltinCmdCron: {
 		LangEnglish:            "Manage scheduled tasks, arg: [add|list|exec|del|enable|disable]",

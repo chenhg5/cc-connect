@@ -29,7 +29,44 @@ func (e *Engine) showAsyncUserInput(state *interactiveState, p Platform, replyCt
 	pending.actorID = state.currentActorID
 	state.pendingUserInput = pending
 	state.mu.Unlock()
-	e.sendAskQuestionPrompt(p, replyCtx, pending.questions, 0, pending.id)
+	displayQuestions := pending.questions
+	if state.backgroundState() {
+		laneID := state.laneIDSnapshot()
+		displayQuestions = append([]UserQuestion(nil), pending.questions...)
+		if len(displayQuestions) > 0 {
+			displayQuestions[0].Question = e.i18n.Tf(MsgBgPermissionPrefix, laneID, laneID) + "\n\n" + displayQuestions[0].Question
+		}
+	}
+	e.sendAskQuestionPrompt(p, replyCtx, displayQuestions, 0, pending.id)
+}
+
+func (e *Engine) stateHasPendingUserInputID(state *interactiveState, id string) bool {
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.pendingUserInput != nil && state.pendingUserInput.id == id
+}
+
+// findAsyncUserInputState scans live states for the exact pending question id
+// embedded in an AskUserQuestion callback. Ids are derived from the agent's
+// request id and are unique across lanes.
+func (e *Engine) findAsyncUserInputState(excludeKey, id string) *interactiveState {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	for key, state := range e.interactiveStates {
+		if key == excludeKey || state == nil {
+			continue
+		}
+		state.mu.Lock()
+		match := state.pendingUserInput != nil && state.pendingUserInput.id == id
+		state.mu.Unlock()
+		if match {
+			return state
+		}
+	}
+	return nil
 }
 
 // Unlike a permission request, an async question neither stops the event reader
@@ -40,12 +77,22 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[key]
 	e.interactiveMu.Unlock()
+
+	// /bg lanes: an AskUserQuestion card's callback carries the pending id, so
+	// it can be routed to the exact background state even when the foreground
+	// lane has no pending question.
+	if callback && !e.stateHasPendingUserInputID(state, parts[1]) {
+		if alt := e.findAsyncUserInputState(key, parts[1]); alt != nil {
+			state = alt
+		}
+	}
 	if state == nil {
 		return content, callback
 	}
 	state.mu.Lock()
 	pending := state.pendingUserInput
-	if pending == nil || (!callback && state.pending != nil) {
+	if pending == nil || (!callback && state.pending != nil) ||
+		(callback && pending.id != parts[1]) {
 		state.mu.Unlock()
 		return content, callback
 	}
@@ -92,7 +139,11 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 
 	steered := false
 	var err error
-	session := sessions.GetOrCreateActive(msg.SessionKey)
+	answerLaneKey := state.laneKeySnapshot()
+	if answerLaneKey == "" {
+		answerLaneKey = e.messageLaneKey(msg)
+	}
+	session := sessions.GetOrCreateActive(answerLaneKey)
 	if sender, ok := agentSession.(UserInputSteerer); ok {
 		steered, err = sender.SteerUserInput(prompt)
 	}
@@ -113,6 +164,17 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	if steered {
 		session.AddHistory("user", prompt)
 		sessions.Save()
+		return prompt, true
+	}
+	// The answer belongs to the lane that asked the question. When that is a
+	// background lane (the callback arrived on the foreground lane), re-dispatch
+	// the completed answer there so it queues behind the background turn instead
+	// of starting a turn in the user's current conversation.
+	if answerLaneKey != "" && answerLaneKey != e.messageLaneKey(msg) {
+		msg.LaneKey = answerLaneKey
+		msg.LaneID = state.laneIDSnapshot()
+		msg.Content = prompt
+		e.processMessage(p, msg)
 		return prompt, true
 	}
 	// A completed turn uses the ordinary message path, including its busy lock,

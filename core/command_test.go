@@ -247,6 +247,148 @@ func TestMatchPrefix(t *testing.T) {
 	}
 }
 
+// TestBuiltinCommandNames_NoCollisions locks the global command namespace:
+// every builtin name/alias must be unique, and /bg, /fg resolve as
+// abbreviations of the reserved /background, /foreground full names.
+func TestBuiltinCommandNames_NoCollisions(t *testing.T) {
+	seen := make(map[string]string)
+	for _, c := range builtinCommands {
+		for _, name := range c.names {
+			if prev, ok := seen[name]; ok && prev != c.id {
+				t.Fatalf("builtin command %q is defined by both %q and %q", name, prev, c.id)
+			}
+			seen[name] = c.id
+		}
+	}
+
+	for input, want := range map[string]string{
+		"bg":         "bg",
+		"background": "bg",
+		"fg":         "fg",
+		"foreground": "fg",
+	} {
+		if got := matchBuiltinCommand(input); got != want {
+			t.Errorf("matchBuiltinCommand(%q) = %q, want %q", input, got, want)
+		}
+	}
+	// The new exact-only commands must not perturb existing prefix shortcuts.
+	if got := matchBuiltinCommand("f"); got != "search" {
+		t.Errorf("matchBuiltinCommand(\"f\") = %q, want search (via /find)", got)
+	}
+	if got := matchBuiltinCommand("b"); got != "" {
+		t.Errorf("matchBuiltinCommand(\"b\") = %q, want ambiguous (bind/btw)", got)
+	}
+	if got := matchBuiltinCommand("bt"); got != "ps" {
+		t.Errorf("matchBuiltinCommand(\"bt\") = %q, want ps (via /btw)", got)
+	}
+	if got := matchBuiltinCommand("ba"); got != "" {
+		t.Errorf("matchBuiltinCommand(\"ba\") = %q, want no prefix match for exact-only /background", got)
+	}
+	if got := matchBuiltinCommand("fo"); got != "" {
+		t.Errorf("matchBuiltinCommand(\"fo\") = %q, want no prefix match for exact-only /foreground", got)
+	}
+}
+
+// TestResolveBuiltinCommandID_ExactUserCommandWinsOverAlias ensures an exact
+// custom command or skill named bg/fg is never silently shadowed by the
+// built-in alias, while the reserved canonical names always stay available.
+func TestResolveBuiltinCommandID_ExactUserCommandWinsOverAlias(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &resultAgent{session: &stubAgentSession{}}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.commands.Add("bg", "custom background command", "CUSTOM BG", "", "", "test")
+	e.commands.Add("new", "custom new command", "CUSTOM NEW", "", "", "test")
+
+	msg := &Message{SessionKey: "test:user", Platform: p.Name(), UserID: "user", ReplyCtx: "ctx"}
+
+	if got := e.resolveBuiltinCommandID(p, msg, "bg"); got != "" {
+		t.Fatalf("resolveBuiltinCommandID(bg) = %q, want custom command precedence", got)
+	}
+	if got := e.resolveBuiltinCommandID(p, msg, "background"); got != "bg" {
+		t.Fatalf("resolveBuiltinCommandID(background) = %q, want builtin bg", got)
+	}
+	// Exact builtins always win, even when a same-named custom command exists.
+	if got := e.resolveBuiltinCommandID(p, msg, "new"); got != "new" {
+		t.Fatalf("resolveBuiltinCommandID(new) = %q, want builtin new", got)
+	}
+	// No custom fg -> abbreviation still resolves.
+	if got := e.resolveBuiltinCommandID(p, msg, "fg"); got != "fg" {
+		t.Fatalf("resolveBuiltinCommandID(fg) = %q, want builtin fg", got)
+	}
+}
+
+// TestBackgroundCommands_DisabledFreesNames verifies that turning the feature
+// off removes all four command names from the menu and lets them fall through
+// instead of being intercepted — including to a same-named custom command.
+func TestBackgroundCommands_DisabledFreesNames(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &resultAgent{session: &stubAgentSession{}}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetBackgroundConfig(false, 3)
+
+	msg := &Message{SessionKey: "test:user", Platform: p.Name(), UserID: "user", ReplyCtx: "ctx"}
+	for _, cmd := range []string{"/bg", "/fg", "/background", "/foreground"} {
+		if e.handleCommand(p, msg, cmd) {
+			t.Fatalf("disabled %s should fall through, not be handled", cmd)
+		}
+	}
+	for _, c := range e.GetAllCommands() {
+		if c.Command == "background" || c.Command == "foreground" ||
+			c.Command == "bg" || c.Command == "fg" {
+			t.Fatalf("disabled background commands still advertised: %q", c.Command)
+		}
+	}
+
+	// A custom command with a freed name must run rather than being swallowed.
+	e.commands.Add("bg", "custom background command", "CUSTOM BG", "", "", "test")
+	if !e.handleCommand(p, msg, "/bg") {
+		t.Fatal("custom /bg should run when the builtin background feature is disabled")
+	}
+}
+
+// TestResolveBuiltinCommandID_OnlyBgFgAliasesYield locks the intentionally
+// narrow precedence change: only the new bg/fg aliases yield to exact custom
+// commands or agent skills. Long-standing aliases such as "sessions" keep
+// their historical builtin meaning, so adding this feature cannot change them.
+func TestResolveBuiltinCommandID_OnlyBgFgAliasesYield(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &resultAgent{session: &stubAgentSession{}}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.commands.Add("sessions", "custom sessions command", "CUSTOM SESSIONS", "", "", "test")
+	e.commands.Add("btw", "custom btw command", "CUSTOM BTW", "", "", "test")
+
+	msg := &Message{SessionKey: "test:user", Platform: p.Name(), UserID: "user", ReplyCtx: "ctx"}
+	if got := e.resolveBuiltinCommandID(p, msg, "sessions"); got != "list" {
+		t.Fatalf("resolveBuiltinCommandID(sessions) = %q, want builtin list", got)
+	}
+	if got := e.resolveBuiltinCommandID(p, msg, "btw"); got != "ps" {
+		t.Fatalf("resolveBuiltinCommandID(btw) = %q, want builtin ps", got)
+	}
+}
+
+// TestGetAllCommands_ShadowedAliasStillListsBoth verifies menu discoverability
+// when a custom command shadows the /bg alias: the builtin is advertised by its
+// canonical name and the custom command keeps the short name.
+func TestGetAllCommands_ShadowedAliasStillListsBoth(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &resultAgent{session: &stubAgentSession{}}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.commands.Add("bg", "custom background command", "CUSTOM BG", "", "", "test")
+
+	foundCustom, foundCanonical := false, false
+	for _, c := range e.GetAllCommands() {
+		switch c.Command {
+		case "bg":
+			foundCustom = true
+		case "background":
+			foundCanonical = true
+		}
+	}
+	if !foundCustom || !foundCanonical {
+		t.Fatalf("menu must list both custom bg and builtin background; got custom=%v canonical=%v", foundCustom, foundCanonical)
+	}
+}
+
 func TestAllowList(t *testing.T) {
 	tests := []struct {
 		allow  string

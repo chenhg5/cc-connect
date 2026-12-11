@@ -74,6 +74,11 @@ func normalizeMode(opts map[string]any) string {
 
 func (a *Agent) Name() string { return "reasonix" }
 
+// SupportsConcurrentSessions reports false: reasonix serve keeps one global
+// conversation, so starting a new lane's session would switch the server out
+// from under the running background task.
+func (a *Agent) SupportsConcurrentSessions() bool { return false }
+
 // StartSession creates a session connected to reasonix serve.
 // It establishes an SSE connection to /events and waits for it to be ready.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {

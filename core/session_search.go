@@ -81,12 +81,13 @@ func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	candidates, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
+	laneKey := e.messageLaneKey(msg)
+	candidates, err := e.listCommandSessions(agent, sessions, laneKey)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSearchError, err))
 		return
 	}
-	results := searchCommandSessions(candidates, sessions, msg.SessionKey, strings.ToLower(keyword))
+	results := searchCommandSessions(candidates, sessions, laneKey, strings.ToLower(keyword))
 	if len(results) == 0 {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSearchNoResult, keyword)+"\n"+e.i18n.T(MsgSearchScope))
 		return
