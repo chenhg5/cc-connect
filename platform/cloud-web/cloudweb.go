@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,12 @@ func init() {
 }
 
 type Platform struct {
-	name    string
-	project string
-	token   string
+	name                  string
+	project               string
+	token                 string
+	attachmentDir         string
+	inlineAttachmentLimit int64
+	maxHandleFileBytes    int64
 
 	transportKind  string
 	allowFrom      string
@@ -66,6 +70,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		name = "cloud_web"
 	}
 	project, _ := opts["cc_project"].(string)
+	dataDir, _ := opts["cc_data_dir"].(string)
 	token, _ := opts["token"].(string)
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("cloud_web: token is required")
@@ -122,17 +127,32 @@ func New(opts map[string]any) (core.Platform, error) {
 		tp = newGatewayTransport(baseURL, token, name, project, listen, webhookPath, registerURL, publicURL, sendPath)
 	}
 
-	return &Platform{
-		name:           name,
-		project:        project,
-		token:          token,
-		transportKind:  transportKind,
-		allowFrom:      allowFrom,
-		shareInChannel: shareInChannel,
-		groupReplyAll:  groupReplyAll,
-		tp:             tp,
-		replyCtxs:      make(map[string]string),
-	}, nil
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
+	if attachmentDir == "" && strings.TrimSpace(dataDir) != "" {
+		attachmentDir = filepath.Join(strings.TrimSpace(dataDir), "attachments")
+	}
+
+	p := &Platform{
+		name:                  name,
+		project:               project,
+		token:                 token,
+		attachmentDir:         attachmentDir,
+		inlineAttachmentLimit: defaultInlineAttachmentLimit,
+		maxHandleFileBytes:    defaultMaxHandleFileBytes,
+		transportKind:         transportKind,
+		allowFrom:             allowFrom,
+		shareInChannel:        shareInChannel,
+		groupReplyAll:         groupReplyAll,
+		tp:                    tp,
+		replyCtxs:             make(map[string]string),
+	}
+	if attachmentDir != "" {
+		if setter, ok := tp.(attachmentHandleSetter); ok {
+			setter.setAttachmentHandles(true)
+		}
+	}
+	return p, nil
 }
 
 func pickInt(v any) int {
@@ -301,7 +321,7 @@ func (p *Platform) handleMessage(raw []byte) {
 	}
 
 	hasContent := strings.TrimSpace(m.Content) != ""
-	hasAttachments := len(m.Images) > 0 || len(m.Files) > 0 || m.Audio != nil
+	hasAttachments := len(m.Images) > 0 || len(m.Files) > 0 || len(m.AttachmentHandles) > 0 || m.Audio != nil
 	if !hasContent && !hasAttachments {
 		return
 	}
@@ -312,6 +332,27 @@ func (p *Platform) handleMessage(raw []byte) {
 	}
 	if p.dedup.IsDuplicate(msgID) {
 		return
+	}
+
+	images := decodeImages(m.Images)
+	files := decodeFiles(m.Files)
+	if len(m.AttachmentHandles) > 0 {
+		if p.attachmentDir == "" {
+			slog.Warn("cloud_web: attachment handles require attachment_dir or cc_data_dir", "msg_id", msgID)
+			return
+		}
+		handleImages, handleFiles, err := decodeAttachmentHandles(
+			p.attachmentDir,
+			m.AttachmentHandles,
+			p.maxHandleFileBytes,
+			defaultMaxHandleTotalBytes,
+		)
+		if err != nil {
+			slog.Warn("cloud_web: rejected attachment handles", "msg_id", msgID, "error", err)
+			return
+		}
+		images = append(images, handleImages...)
+		files = append(files, handleFiles...)
 	}
 
 	sessionKey := buildSessionKey(p.name, m.ChatID, m.UserID, p.shareInChannel, m.SessionKey)
@@ -330,8 +371,8 @@ func (p *Platform) handleMessage(raw []byte) {
 		UserID:     m.UserID,
 		UserName:   firstNonEmpty(m.UserName, m.UserID),
 		Content:    m.Content,
-		Images:     decodeImages(m.Images),
-		Files:      decodeFiles(m.Files),
+		Images:     images,
+		Files:      files,
 		Audio:      decodeAudio(m.Audio),
 		ReplyCtx:   rc,
 	}
@@ -634,6 +675,27 @@ func (p *Platform) SendImage(ctx context.Context, replyCtx any, img core.ImageAt
 	if !p.hasCap(capImage) {
 		return core.ErrNotSupported
 	}
+	if p.hasCap(capAttachmentHandles) && p.attachmentDir != "" && int64(len(img.Data)) > p.inlineAttachmentLimit {
+		name := img.FileName
+		if strings.TrimSpace(name) == "" {
+			ext := core.ExtFromMime(img.MimeType)
+			if ext == "" {
+				ext = ".png"
+			}
+			name = "image" + ext
+		}
+		mime := sanitizeHandleMime(img.MimeType, "image/png")
+		handle, err := writeOutboundAttachmentHandle(p.attachmentDir, rc.ReplyCtx, "image", name, mime, img.Data, p.maxHandleFileBytes)
+		if err != nil {
+			return err
+		}
+		return p.sendWire(ctx, map[string]any{
+			"type":              "image",
+			"session_key":       rc.SessionKey,
+			"reply_ctx":         rc.ReplyCtx,
+			"attachment_handle": handle,
+		})
+	}
 	return p.sendWire(ctx, map[string]any{
 		"type":        "image",
 		"session_key": rc.SessionKey,
@@ -651,6 +713,23 @@ func (p *Platform) SendFile(ctx context.Context, replyCtx any, file core.FileAtt
 	}
 	if !p.hasCap(capFile) {
 		return core.ErrNotSupported
+	}
+	if p.hasCap(capAttachmentHandles) && p.attachmentDir != "" && int64(len(file.Data)) > p.inlineAttachmentLimit {
+		name := file.FileName
+		if strings.TrimSpace(name) == "" {
+			name = "attachment.bin"
+		}
+		mime := sanitizeHandleMime(file.MimeType, "application/octet-stream")
+		handle, err := writeOutboundAttachmentHandle(p.attachmentDir, rc.ReplyCtx, "file", name, mime, file.Data, p.maxHandleFileBytes)
+		if err != nil {
+			return err
+		}
+		return p.sendWire(ctx, map[string]any{
+			"type":              "file",
+			"session_key":       rc.SessionKey,
+			"reply_ctx":         rc.ReplyCtx,
+			"attachment_handle": handle,
+		})
 	}
 	return p.sendWire(ctx, map[string]any{
 		"type":        "file",
