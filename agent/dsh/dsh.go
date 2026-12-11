@@ -94,8 +94,9 @@ func modePreset(mode string) string {
 //	cmd                   dsh executable name or path in managed mode (default "dsh")
 //	patch                 optional --patch config file path passed to managed `dsh web`
 //	dsh_home              optional DSH_HOME override for managed processes and skills
-//	env                   optional extra environment table for managed processes
-//	startup_timeout_secs  startup timeout in seconds for managed processes (default 60)
+//	env                    optional extra environment table for managed processes
+//	shell_env_passthrough  optional list of env names preserved for managed bash calls via BASH_ENV
+//	startup_timeout_secs   startup timeout in seconds for managed processes (default 60)
 //	work_dir              project directory used as session cwd (default ".")
 //	agent_preset          optional dsh agent preset name for new sessions
 //	model                 optional "provider/model" override applied at session start
@@ -800,6 +801,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 				envCopy[k] = v
 			}
 			opts["env"] = envCopy
+		}
+		if len(a.managed.shellEnvPassthrough) > 0 {
+			opts["shell_env_passthrough"] = append([]string(nil), a.managed.shellEnvPassthrough...)
 		}
 		if a.managed.startupTimeout > 0 {
 			opts["startup_timeout_secs"] = int(a.managed.startupTimeout.Seconds())

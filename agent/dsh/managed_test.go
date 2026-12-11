@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -31,6 +32,9 @@ func TestManagedConfig_Validation(t *testing.T) {
 		{"managed": true, "work_dir": dir, "env": map[string]any{"BAD": 123}},
 		{"managed": true, "work_dir": dir, "env": "not-a-map"},
 		{"managed": true, "work_dir": dir, "startup_timeout_secs": "fast"},
+		{"managed": true, "work_dir": dir, "shell_env_passthrough": "ORBITAL_AGENT_TOKEN"},
+		{"managed": true, "work_dir": dir, "shell_env_passthrough": []any{123}},
+		{"managed": true, "work_dir": dir, "shell_env_passthrough": []string{"BAD-NAME"}},
 	} {
 		if _, err := New(conflict); err == nil {
 			t.Fatalf("expected error for invalid managed options %v", conflict)
@@ -694,5 +698,243 @@ func TestToolResultV4_MetadataAndStatus(t *testing.T) {
 	}
 	if results[2].Metadata["tool_use_id"] != "call-v4" || results[2].ToolName != "read" || results[2].ToolStatus != "failed" || results[2].ToolResult != "v4 err" || results[2].Content != "v4 err" {
 		t.Fatalf("unexpected V4 result event: %+v", results[2])
+	}
+}
+
+func TestSession_MultiStepUsageAccumulatesWithoutDoubleCount(t *testing.T) {
+	m := newMockDshServer()
+	agent := newTestAgent(t, m, t.TempDir())
+
+	s, err := agent.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	ds := s.(*dshSession)
+	id := ds.sessionID
+
+	if err := ds.Send("multi-step", "msg-1", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	m.broadcast("rpc-1", frameEvent(id, evTurnStart(1)))
+	m.broadcast("rpc-2", frameEvent(id, ev("step/start", map[string]any{"turn": 1, "step": 1})))
+	m.broadcast("rpc-3", frameEvent(id, ev("assistant/chunk", map[string]any{
+		"turn": 1, "step": 1,
+		"chunk": map[string]any{
+			"type": "usage",
+			"usage": map[string]any{
+				"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 500, "cacheWriteTokens": 10,
+			},
+		},
+	})))
+	m.broadcast("rpc-4", frameEvent(id, ev("assistant/message", map[string]any{
+		"turn": 1, "step": 1,
+		"usage": map[string]any{
+			"inputTokens": 100, "outputTokens": 20, "cacheReadTokens": 500, "cacheWriteTokens": 10,
+		},
+	})))
+	m.broadcast("rpc-5", frameEvent(id, ev("step/start", map[string]any{"turn": 1, "step": 2})))
+	m.broadcast("rpc-6", frameEvent(id, ev("assistant/chunk", map[string]any{
+		"turn": 1, "step": 2,
+		"chunk": map[string]any{
+			"type": "usage",
+			"usage": map[string]any{
+				"inputTokens": 50, "outputTokens": 15, "cacheReadTokens": 200, "cacheWriteTokens": 5,
+			},
+		},
+	})))
+	m.broadcast("rpc-7", frameEvent(id, ev("assistant/message", map[string]any{
+		"turn": 1, "step": 2,
+		"usage": map[string]any{
+			"inputTokens": 50, "outputTokens": 15, "cacheReadTokens": 200, "cacheWriteTokens": 5,
+		},
+	})))
+	m.broadcast("rpc-8", frameEvent(id, ev("step/start", map[string]any{"turn": 1, "step": 3})))
+	m.broadcast("rpc-9", frameEvent(id, ev("assistant/chunk", map[string]any{
+		"turn": 1, "step": 3,
+		"chunk": map[string]any{
+			"type": "usage",
+			"usage": map[string]any{
+				"inputTokens": 25, "outputTokens": 7, "cacheReadTokens": 100, "cacheWriteTokens": 2,
+			},
+		},
+	})))
+	m.broadcast("rpc-10", frameEvent(id, evTurnEnd(1, "completed")))
+
+	events := drainEvents(t, ds, 5*time.Second)
+	var result *core.Event
+	for i := range events {
+		if events[i].Type == core.EventResult {
+			result = &events[i]
+		}
+	}
+	if result == nil {
+		t.Fatal("missing EventResult")
+	}
+	if result.InputTokens != 175 || result.OutputTokens != 42 ||
+		result.CacheReadInputTokens != 800 || result.CacheCreationInputTokens != 17 {
+		t.Fatalf("unexpected multi-step usage: %+v", *result)
+	}
+}
+
+func TestManaged_ShellEnvBridgeRestoresAndCleansUp(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX shell env bridge test")
+	}
+	bashPath, err := exec.LookPath("bash")
+	if err != nil {
+		t.Skipf("bash not found: %v", err)
+	}
+
+	f := newRemoteFixture(t)
+	dir := t.TempDir()
+	captureDir := filepath.Join(dir, "capture")
+	if err := os.MkdirAll(captureDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fakeBin := filepath.Join(dir, "fake-dsh")
+	body := fmt.Sprintf(`#!/bin/sh
+set -eu
+seq_file="%s/.seq"
+seq=0
+if [ -f "$seq_file" ]; then
+  seq=$(cat "$seq_file")
+fi
+seq=$((seq + 1))
+echo "$seq" > "$seq_file"
+env -0 > "%s/run-$seq.env0"
+printf 'Listening on %s/?token=%s\n'
+while true; do
+  sleep 1
+done
+`, captureDir, captureDir, f.server.URL, "fixture-token")
+	if err := os.WriteFile(fakeBin, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	prevHook := filepath.Join(dir, "prev-bash-env.sh")
+	if err := os.WriteFile(prevHook, []byte("export PREV_BASH_HOOK=from-prev\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("ORBITAL_AGENT_TOKEN", "agt_secret_value")
+	t.Setenv("ORBITAL_DSH_API_KEY", "sk_dsh_never_leak")
+	t.Setenv("BASH_ENV", prevHook)
+
+	rawAgent, err := New(map[string]any{
+		"managed":               true,
+		"cmd":                   fakeBin,
+		"work_dir":              dir,
+		"shell_env_passthrough": []string{"ORBITAL_AGENT_TOKEN"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := rawAgent.(*Agent)
+	defer func() { _ = a.Stop() }()
+
+	if opts := a.WorkspaceAgentOptions(); !reflect.DeepEqual(opts["shell_env_passthrough"], []string{"ORBITAL_AGENT_TOKEN"}) {
+		t.Fatalf("WorkspaceAgentOptions shell_env_passthrough = %v", opts["shell_env_passthrough"])
+	}
+
+	a.SetSessionEnv([]string{"CC_SESSION_KEY=oc_123:topic:456"})
+	s, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	ds := s.(*dshSession)
+	bridgePath := ds.server.envBridgePath
+	if bridgePath == "" {
+		t.Fatal("expected envBridgePath to be created")
+	}
+	info, err := os.Stat(bridgePath)
+	if err != nil {
+		t.Fatalf("stat bridgePath: %v", err)
+	}
+	if mode := info.Mode().Perm(); mode != 0o600 {
+		t.Fatalf("bridge file mode = %o, want 0600", mode)
+	}
+
+	envBytes, err := os.ReadFile(filepath.Join(captureDir, "run-1.env0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scrubbedEnv []string
+	var sawBashEnv string
+	for _, line := range strings.Split(string(envBytes), "\x00") {
+		k, _, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		if k == "BASH_ENV" {
+			sawBashEnv = line
+		}
+		if scrubbedEnvPattern.MatchString(k) {
+			continue
+		}
+		scrubbedEnv = append(scrubbedEnv, line)
+	}
+	if sawBashEnv != "BASH_ENV="+bridgePath {
+		t.Fatalf("child BASH_ENV = %q, want %q", sawBashEnv, "BASH_ENV="+bridgePath)
+	}
+
+	cmd := exec.Command(bashPath, "-c", `printf '%s|%s|%s|%s|%s' "$CC_SESSION_KEY" "$ORBITAL_AGENT_TOKEN" "${ORBITAL_DSH_API_KEY:-missing}" "${BASH_ENV:-unset}" "$PREV_BASH_HOOK"`)
+	cmd.Env = scrubbedEnv
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("bash -c restore check failed: %v", err)
+	}
+	wantOut := fmt.Sprintf("oc_123:topic:456|agt_secret_value|missing|%s|from-prev", prevHook)
+	if string(out) != wantOut {
+		t.Fatalf("restored env = %q, want %q", string(out), wantOut)
+	}
+
+	overrideCmd := exec.Command(bashPath, "-c", `printf '%s' "$ORBITAL_AGENT_TOKEN"`)
+	overrideCmd.Env = append(append([]string(nil), scrubbedEnv...), "ORBITAL_AGENT_TOKEN=explicit-override")
+	overrideOut, err := overrideCmd.Output()
+	if err != nil {
+		t.Fatalf("bash -c override check failed: %v", err)
+	}
+	if string(overrideOut) != "explicit-override" {
+		t.Fatalf("override env = %q, want explicit-override", string(overrideOut))
+	}
+
+	if err := s.Close(); err != nil {
+		t.Fatalf("Close session: %v", err)
+	}
+	if _, err := os.Stat(bridgePath); !os.IsNotExist(err) {
+		t.Fatalf("expected bridge file %s removed on Close, got err=%v", bridgePath, err)
+	}
+
+	t.Setenv("BASH_ENV", "")
+	s2, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession without prior BASH_ENV: %v", err)
+	}
+	bridge2 := s2.(*dshSession).server.envBridgePath
+	t.Cleanup(func() { _ = s2.Close() })
+	unsetCmd := exec.Command(bashPath, "-c", `printf '%s|%s' "$ORBITAL_AGENT_TOKEN" "${BASH_ENV-unset}"`)
+	unsetCmd.Env = append([]string(nil), func() []string {
+		var clean []string
+		for _, entry := range scrubbedEnv {
+			if !strings.HasPrefix(entry, "BASH_ENV=") {
+				clean = append(clean, entry)
+			}
+		}
+		return append(clean, "BASH_ENV="+bridge2)
+	}()...)
+	unsetOut, err := unsetCmd.Output()
+	if err != nil {
+		t.Fatalf("bash -c unset BASH_ENV check failed: %v", err)
+	}
+	if string(unsetOut) != "agt_secret_value|unset" {
+		t.Fatalf("unset BASH_ENV output = %q, want agt_secret_value|unset", string(unsetOut))
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatalf("Close s2: %v", err)
+	}
+	if _, err := os.Stat(bridge2); !os.IsNotExist(err) {
+		t.Fatalf("expected bridge2 %s removed on Close, got err=%v", bridge2, err)
 	}
 }
