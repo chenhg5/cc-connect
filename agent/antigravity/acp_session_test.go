@@ -5,7 +5,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"testing"
 	"time"
@@ -42,6 +44,22 @@ func nextAgyACPEvent(t *testing.T, s core.AgentSession, kind core.EventType) cor
 			if event.Type == core.EventError {
 				t.Fatal(event.Error)
 			}
+			if event.Type == kind {
+				return event
+			}
+		case <-deadline.C:
+			t.Fatalf("waiting for %s", kind)
+		}
+	}
+}
+
+func nextAgyACPEventIncludingError(t *testing.T, s core.AgentSession, kind core.EventType) core.Event {
+	t.Helper()
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case event := <-s.Events():
 			if event.Type == kind {
 				return event
 			}
@@ -426,6 +444,9 @@ func TestAgyACPHelperProcess(t *testing.T) {
 	if os.Getenv("CC_AGY_ACP_FIXTURE") != "1" {
 		return
 	}
+	if os.Getenv("CC_AGY_ACP_EOF") == "1" {
+		os.Exit(0)
+	}
 	for _, arg := range os.Args {
 		if arg == "--version" {
 			version := os.Getenv("CC_AGY_ACP_VERSION")
@@ -559,6 +580,7 @@ func newUnitAgyACPSession() *agyACPSession {
 		ready:              true,
 	}
 	s.chatID.Store("unit-session")
+	s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
 	return s
 }
 
@@ -812,6 +834,7 @@ func TestAgyACPToolCompletionWithNonObjectRawOutput(t *testing.T) {
 func TestAgyACPUsageUpdateWhileIdle(t *testing.T) {
 	s := newUnitAgyACPSession()
 	defer s.cancel()
+	s.idleFlushDelay = time.Hour
 	send := func(sessionID, update string) {
 		s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"` + sessionID + `","update":` + update + `}}`))
 	}
@@ -823,14 +846,453 @@ func TestAgyACPUsageUpdateWhileIdle(t *testing.T) {
 	if got := s.GetContextUsage(); got != nil {
 		t.Fatalf("accepted usage before ready or for another session: %+v", got)
 	}
-	send("unit-session", `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"idle text"}}`)
-	send("unit-session", `{"sessionUpdate":"tool_call","toolCallId":"read","name":"read_file"}`)
 	send("unit-session", usage)
 	if got := s.GetContextUsage(); got == nil || got.UsedTokens != 1200 || got.ContextWindow != 2097152 {
 		t.Fatalf("missing idle context usage: %+v", got)
 	}
-	if s.text.Len() != 0 || len(drainACPEvents(s.events)) != 0 {
-		t.Fatal("idle turn events must remain suppressed")
+	if events := drainACPEvents(s.events); len(events) != 0 {
+		t.Fatalf("idle usage produced events: %+v", events)
+	}
+	s.stateMu.Lock()
+	idleActive, idleTimer := s.idleActive, s.idleTimer
+	s.stateMu.Unlock()
+	if idleActive || idleTimer != nil {
+		t.Fatalf("idle usage started a wakeup: active=%t timer=%v", idleActive, idleTimer)
+	}
+	send("unit-session", `{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"idle text"}}`)
+	send("unit-session", `{"sessionUpdate":"tool_call","toolCallId":"read","name":"read_file"}`)
+	events := drainACPEvents(s.events)
+	if len(events) != 2 || events[0].Type != core.EventText || events[0].Content != "idle text" || events[1].Type != core.EventToolUse {
+		t.Fatalf("idle wakeup must forward response events while usage stays internal: %+v", events)
+	}
+}
+
+func TestAgyACPIdleWakeupOnlyForwardsResponseEventsAfterReady(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.idleFlushDelay = time.Hour
+	send := func(kind, content string) {
+		update := map[string]any{"sessionUpdate": kind}
+		if content != "" {
+			update["content"] = map[string]any{"type": "text", "text": content}
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "session/update",
+			"params": map[string]any{"sessionId": "unit-session", "update": update},
+		})
+		s.dispatchACP(raw)
+	}
+
+	s.stateMu.Lock()
+	s.ready = false
+	s.stateMu.Unlock()
+	send("agent_thought_chunk", "replayed thought")
+	send("agent_message_chunk", "replayed text")
+	if events := drainACPEvents(s.events); len(events) != 0 || s.thought.Len() != 0 || s.text.Len() != 0 {
+		t.Fatalf("history replay escaped before ready: events=%+v thought=%q text=%q", events, s.thought.String(), s.text.String())
+	}
+
+	s.stateMu.Lock()
+	s.ready = true
+	s.stateMu.Unlock()
+	s.idleFlushDelay = 20 * time.Millisecond
+	send("agent_thought_chunk", "background thought")
+	send("agent_message_chunk", "background text")
+	plan, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "method": "session/update",
+		"params": map[string]any{"sessionId": "unit-session", "update": map[string]any{
+			"sessionUpdate": "plan", "entries": []any{map[string]any{"content": "background plan", "status": "in_progress"}},
+		}},
+	})
+	s.dispatchACP(plan)
+	events := []core.Event{nextAgyACPEvent(t, s, core.EventThinking)}
+	if events[0].Content != "background thought" {
+		t.Fatalf("idle thought not forwarded: %+v", events[0])
+	}
+	for {
+		event := nextAgyACPEventAny(t, s)
+		events = append(events, event)
+		if event.Type == core.EventResult {
+			break
+		}
+	}
+	if len(events) != 4 || events[1].Type != core.EventText || events[1].Content != "background text" || events[2].Type != core.EventThinking || events[2].Content != "[in_progress] background plan" || events[3].Type != core.EventResult {
+		t.Fatalf("idle text did not settle with a result: %+v", events)
+	}
+}
+
+func TestAgyACPIdleDebounceCoalescesAndResets(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.idleFlushDelay = 150 * time.Millisecond
+	send := func(kind, text string) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "session/update",
+			"params": map[string]any{"sessionId": "unit-session", "update": map[string]any{
+				"sessionUpdate": kind, "content": map[string]any{"type": "text", "text": text},
+			}},
+		})
+		s.dispatchACP(raw)
+	}
+
+	send("agent_thought_chunk", "checking ")
+	time.Sleep(60 * time.Millisecond)
+	send("agent_thought_chunk", "state")
+	send("agent_message_chunk", "settled")
+	var events []core.Event
+	select {
+	case event := <-s.events:
+		events = append(events, event)
+		if event.Type == core.EventResult {
+			t.Fatalf("debounce result fired before the reset delay: %+v", event)
+		}
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case event := <-s.events:
+			events = append(events, event)
+			if event.Type == core.EventResult {
+				goto complete
+			}
+		case <-deadline:
+			t.Fatalf("idle debounce did not settle: %+v", events)
+		}
+	}
+complete:
+	if len(events) != 3 || events[0].Type != core.EventThinking || events[0].Content != "checking state" || events[1].Type != core.EventText || events[1].Content != "settled" {
+		t.Fatalf("idle buffers were not coalesced: %+v", events)
+	}
+	result := events[2]
+	if !result.Done || result.Metadata["agy_usage_incomplete"] != true {
+		t.Fatalf("synthetic idle result = %+v", result)
+	}
+}
+
+func TestAgyACPIdleDebounceWaitsForPendingToolCalls(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.idleFlushDelay = 20 * time.Millisecond
+	send := func(update map[string]any) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "session/update",
+			"params": map[string]any{"sessionId": "unit-session", "update": update},
+		})
+		s.dispatchACP(raw)
+	}
+
+	send(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "bg-tool", "name": "run_command", "status": "in_progress"})
+	send(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "working"}})
+	time.Sleep(50 * time.Millisecond)
+	select {
+	case event := <-s.events:
+		if event.Type == core.EventResult {
+			t.Fatalf("idle result fired with a pending background tool: %+v", event)
+		}
+	default:
+	}
+
+	send(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "bg-tool", "status": "completed"})
+	send(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "done"}})
+	deadline := time.After(time.Second)
+	for {
+		select {
+		case event := <-s.events:
+			if event.Type == core.EventResult {
+				if !event.Done {
+					t.Fatalf("idle result not done: %+v", event)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("idle result did not fire after the tool completed")
+		}
+	}
+}
+
+func TestAgyACPIdleDebounceWaitsForAnonymousToolCalls(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.idleFlushDelay = 15 * time.Millisecond
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"tool_call","name":"anonymous"}}}`))
+	time.Sleep(35 * time.Millisecond)
+	select {
+	case event := <-s.events:
+		if event.Type == core.EventResult {
+			t.Fatalf("idle result fired with an anonymous pending tool: %+v", event)
+		}
+	default:
+	}
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"tool_call_update","status":"failed"}}}`))
+	select {
+	case event := <-s.events:
+		for event.Type != core.EventResult {
+			select {
+			case event = <-s.events:
+			case <-time.After(time.Second):
+				t.Fatal("anonymous tool completion did not settle")
+			}
+		}
+	case <-time.After(time.Second):
+		t.Fatal("anonymous tool completion did not settle")
+	}
+}
+
+func TestAgyACPIgnoredIdleUpdatesDoNotStartWakeup(t *testing.T) {
+	updates := map[string]map[string]any{
+		"empty thought": {
+			"sessionUpdate": "agent_thought_chunk",
+			"content":       map[string]any{"type": "text", "text": ""},
+		},
+		"blank thought": {
+			"sessionUpdate": "agent_thought_chunk",
+			"content":       map[string]any{"type": "text", "text": "  \n\t"},
+		},
+		"empty message": {
+			"sessionUpdate": "agent_message_chunk",
+			"content":       map[string]any{"type": "text", "text": ""},
+		},
+		"empty plan": {
+			"sessionUpdate": "plan",
+			"entries":       []any{map[string]any{"content": "  ", "status": "in_progress"}},
+		},
+		"lagging tool update": {
+			"sessionUpdate": "tool_call_update",
+			"toolCallId":    "previous-turn",
+			"status":        "in_progress",
+		},
+	}
+	for name, update := range updates {
+		t.Run(name, func(t *testing.T) {
+			s := newUnitAgyACPSession()
+			defer s.cancel()
+			s.idleFlushDelay = 15 * time.Millisecond
+			raw, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "method": "session/update",
+				"params": map[string]any{"sessionId": "unit-session", "update": update},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			s.dispatchACP(raw)
+			time.Sleep(50 * time.Millisecond)
+			for _, event := range drainACPEvents(s.events) {
+				if event.Type == core.EventResult {
+					t.Fatalf("ignored update started an idle wakeup: %+v", event)
+				}
+			}
+			s.stateMu.Lock()
+			active, timer := s.idleActive, s.idleTimer
+			s.stateMu.Unlock()
+			if active || timer != nil {
+				t.Fatalf("ignored update left idle state active=%t timer=%v", active, timer)
+			}
+		})
+	}
+}
+
+func TestAgyACPIdlePermissionUsesTurnTimeoutUntilResponded(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.stdin = agyACPTestWriteCloser{io.Discard}
+	s.idleFlushDelay = 15 * time.Millisecond
+	s.timeout = 200 * time.Millisecond
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","id":"permission-idle","method":"session/request_permission","params":{"sessionId":"unit-session","toolCall":{"name":"run_command","rawInput":{"CommandLine":"sleep 1"}},"options":[{"optionId":"yes","kind":"allow_once"}]}}`))
+
+	permission := nextAgyACPEvent(t, s, core.EventPermissionRequest)
+	if permission.RequestID != `"permission-idle"` {
+		t.Fatalf("unexpected permission request: %+v", permission)
+	}
+	time.Sleep(60 * time.Millisecond)
+	for _, event := range drainACPEvents(s.events) {
+		if event.Type == core.EventResult {
+			t.Fatalf("idle permission used the short debounce: %+v", event)
+		}
+	}
+
+	if err := s.RespondPermission(permission.RequestID, core.PermissionResult{Behavior: "allow"}); err != nil {
+		t.Fatal(err)
+	}
+	result := nextAgyACPEvent(t, s, core.EventResult)
+	if !result.Done {
+		t.Fatalf("permission settlement was not done: %+v", result)
+	}
+}
+
+func TestAgyACPIdleToolCompletionDoesNotUnderflow(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.idleFlushDelay = time.Hour
+	send := func(update string) {
+		s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":` + update + `}}`))
+	}
+
+	send(`{"sessionUpdate":"tool_call","toolCallId":"known","name":"run_command"}`)
+	send(`{"sessionUpdate":"tool_call_update","toolCallId":"known","status":"completed"}`)
+	send(`{"sessionUpdate":"tool_call_update","toolCallId":"known","status":"completed"}`)
+	send(`{"sessionUpdate":"tool_call_update","toolCallId":"unknown","status":"failed"}`)
+	send(`{"sessionUpdate":"tool_call_update","status":"failed"}`)
+
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if len(s.idleTools) != 0 || s.idleAnonymousTools != 0 {
+		t.Fatalf("tool completion corrupted idle tracking: tools=%v anonymous=%d", s.idleTools, s.idleAnonymousTools)
+	}
+}
+
+type agyACPTestWriteCloser struct{ io.Writer }
+
+func (agyACPTestWriteCloser) Close() error { return nil }
+
+func TestAgyACPSendDoesNotMixIdleWakeupIntoForeground(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.stdin = agyACPTestWriteCloser{Writer: io.Discard}
+	s.idleFlushDelay = 60 * time.Millisecond
+	sendUpdate := func(kind, text string) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "session/update",
+			"params": map[string]any{"sessionId": "unit-session", "update": map[string]any{
+				"sessionUpdate": kind, "content": map[string]any{"type": "text", "text": text},
+			}},
+		})
+		s.dispatchACP(raw)
+	}
+
+	sendUpdate("agent_thought_chunk", "background thought")
+	sendUpdate("agent_message_chunk", "background text")
+	background := drainACPEvents(s.events)
+	if len(background) != 2 || background[0].Type != core.EventThinking || background[0].Content != "background thought" || background[1].Type != core.EventText || background[1].Content != "background text" {
+		t.Fatalf("background reader must own idle output before the foreground claim: %+v", background)
+	}
+	if err := s.Send("foreground", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-s.events:
+		t.Fatalf("idle debounce crossed into the foreground turn: %+v", event)
+	case <-time.After(100 * time.Millisecond):
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.idleTimer != nil || s.idleActive || len(s.idleTools) != 0 || s.idleAnonymousTools != 0 {
+		t.Fatalf("idle state survived foreground claim: timer=%v active=%v tools=%v anonymous=%d", s.idleTimer, s.idleActive, s.idleTools, s.idleAnonymousTools)
+	}
+}
+
+func TestAgyACPSendMidTurnRejectionPreservesIdleWakeup(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.stdin = agyACPTestWriteCloser{Writer: io.Discard}
+	s.idleFlushDelay = time.Hour
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"background"}}}}`))
+	drainACPEvents(s.events)
+
+	if err := s.SendMidTurn("foreground", "", nil, nil); err == nil {
+		t.Fatal("idle steering must be rejected")
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if !s.idleActive || s.idleTimer == nil || s.text.Len() != 0 {
+		t.Fatalf("rejected steering disturbed idle wakeup: active=%t timer=%v text=%q", s.idleActive, s.idleTimer, s.text.String())
+	}
+}
+
+func TestAgyACPIdlePendingToolTimesOut(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.timeout = 40 * time.Millisecond
+	s.idleFlushDelay = 10 * time.Millisecond
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"tool_call","toolCallId":"stuck","name":"run_command","status":"in_progress"}}}`))
+
+	event := nextAgyACPEventIncludingError(t, s, core.EventError)
+	if event.Error == nil || !strings.Contains(event.Error.Error(), "timed out waiting for tool completion") {
+		t.Fatalf("unexpected idle tool timeout: %+v", event)
+	}
+	result := nextAgyACPEvent(t, s, core.EventResult)
+	if !result.Done || result.Metadata["agy_usage_incomplete"] != true {
+		t.Fatalf("idle tool timeout did not settle: %+v", result)
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.Alive() || s.idleActive || s.idleTimer != nil || len(s.idleTools) != 0 || s.idleAnonymousTools != 0 {
+		t.Fatalf("idle tool timeout left live state: alive=%t active=%t timer=%v tools=%v anonymous=%d", s.Alive(), s.idleActive, s.idleTimer, s.idleTools, s.idleAnonymousTools)
+	}
+}
+
+func TestAgyACPEOFEndsIdleWakeup(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.idleFlushDelay = time.Hour
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before eof"}}}}`))
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestAgyACPHelperProcess$", "--")
+	cmd.Env = append(os.Environ(), "CC_AGY_ACP_FIXTURE=1", "CC_AGY_ACP_EOF=1")
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Add(1)
+	go s.readACP(cmd, stdout)
+
+	event := nextAgyACPEventIncludingError(t, s, core.EventError)
+	if event.Error == nil || !strings.Contains(event.Error.Error(), "stream closed during idle wakeup") {
+		t.Fatalf("unexpected idle EOF error: %+v", event)
+	}
+	nextAgyACPEvent(t, s, core.EventResult)
+	s.wg.Wait()
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.idleActive || s.idleTimer != nil || s.thought.Len() != 0 || s.text.Len() != 0 {
+		t.Fatalf("idle wakeup survived EOF: active=%t timer=%v thought=%q text=%q", s.idleActive, s.idleTimer, s.thought.String(), s.text.String())
+	}
+}
+
+func TestAgyACPCloseStopsIdleWakeup(t *testing.T) {
+	s := newUnitAgyACPSession()
+	s.stdin = agyACPTestWriteCloser{Writer: io.Discard}
+	s.idleFlushDelay = 40 * time.Millisecond
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"before close"}}}}`))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(80 * time.Millisecond)
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.idleTimer != nil || s.idleActive || s.thought.Len() != 0 || s.text.Len() != 0 {
+		t.Fatalf("idle wakeup survived Close: timer=%v active=%v thought=%q text=%q", s.idleTimer, s.idleActive, s.thought.String(), s.text.String())
+	}
+}
+
+func TestAgyACPContextCancelStopsIdleWakeup(t *testing.T) {
+	s := newUnitAgyACPSession()
+	s.idleFlushDelay = time.Hour
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"unit-session","update":{"sessionUpdate":"tool_call","toolCallId":"pending","name":"run_command"}}}`))
+	s.cancel()
+
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.stateMu.Lock()
+		active, timer, tools := s.idleActive, s.idleTimer, len(s.idleTools)
+		s.stateMu.Unlock()
+		if !active && timer == nil && tools == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("idle wakeup survived context cancellation: active=%t timer=%v tools=%d", active, timer, tools)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, event := range drainACPEvents(s.events) {
+		if event.Type == core.EventResult {
+			t.Fatalf("context cancellation emitted an idle result: %+v", event)
+		}
 	}
 }
 
