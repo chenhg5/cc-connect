@@ -234,6 +234,7 @@ type appServerSession struct {
 
 	stateMu      sync.Mutex
 	pendingMsgs  []string
+	subagents    codexSubagents
 	currentTurn  string
 	turnRevision uint64 // terminal notifications can precede the turn/start response
 	preambleSent bool
@@ -1325,6 +1326,9 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 }
 
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
+	if s.handleSubagentNotification(method, paramsRaw) {
+		return
+	}
 	switch method {
 	case "turn/started":
 		var notif turnNotification
@@ -1441,6 +1445,14 @@ func (s *appServerSession) handleItemStarted(item map[string]any) {
 	}
 
 	switch itemType {
+	case "collabAgentToolCall":
+		s.flushPendingAsThinking()
+		s.subagents.collab(item, s.emit)
+		return
+	case "subAgentActivity":
+		s.flushPendingAsThinking()
+		s.subagents.activity(item, s.emit)
+		return
 	case "agentMessage", "reasoning", "userMessage", "plan", "hookPrompt", "contextCompaction":
 		return
 	}
@@ -1478,6 +1490,12 @@ func (s *appServerSession) handleItemCompleted(item map[string]any) {
 	}
 
 	switch itemType {
+	case "collabAgentToolCall":
+		s.flushPendingAsThinking()
+		s.subagents.collab(item, s.emit)
+	case "subAgentActivity":
+		s.flushPendingAsThinking()
+		s.subagents.activity(item, s.emit)
 	case "reasoning":
 		text := appServerReasoningText(item)
 		if text != "" {
@@ -1853,7 +1871,7 @@ func (s *appServerSession) emit(event core.Event) {
 		return
 	default:
 	}
-	if event.Type == core.EventResult || event.Type == core.EventError || event.Done {
+	if event.Type == core.EventResult || event.Type == core.EventError || event.Done || subagentLifecycle(event) {
 		// Preserve FIFO and terminal delivery. Close cancels this wait before
 		// taking eventsMu to close the channel.
 		select {
@@ -1863,6 +1881,14 @@ func (s *appServerSession) emit(event core.Event) {
 		return
 	}
 	slog.Warn("codex appserver: event channel full, dropping event", "type", event.Type)
+}
+
+// subagentLifecycle reports a subagent start or finish. Like a result, losing
+// one is visible to the user: without its finish a subagent's card stays
+// running forever, without its start a woken child keeps a closed card. Only
+// steps may be dropped when the queue is full.
+func subagentLifecycle(event core.Event) bool {
+	return event.Type == core.EventSubagent && event.Subagent != nil && event.Subagent.Phase != core.SubagentStep
 }
 
 // A structured, terminal quota refusal; raw provider messages are not retained.
