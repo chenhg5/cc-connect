@@ -454,8 +454,8 @@ func (s *managedServer) stop() error {
 			ro.closeRemote()
 		}
 
+		terminateCmd(s.cmd)
 		if !s.exited() {
-			terminateCmd(s.cmd)
 			select {
 			case <-s.waitDone:
 			case <-time.After(managedGracefulStopTimeout):
@@ -469,10 +469,12 @@ func (s *managedServer) stop() error {
 			}
 		}
 		// Give the drain goroutine a moment after exit to observe EOF, then
-		// close our read fd so a detached orphan outside the pgid cannot leak it.
+		// force-kill any stubborn group survivor and close our read fd so a
+		// detached orphan outside the pgid cannot leak it.
 		select {
 		case <-s.drainDone:
 		case <-time.After(200 * time.Millisecond):
+			forceKillCmd(s.cmd)
 			if s.pr != nil {
 				_ = s.pr.Close()
 			}
@@ -596,9 +598,8 @@ func startManagedServer(ctx context.Context, cfg managedConfig, workDir string, 
 		slog.Info("dsh: started managed server", "pid", srv.pidNum, "base_url", srv.launchBase)
 		return srv, nil
 	case <-srv.waitDone:
-		<-srv.drainDone
-		tail := srv.tailString()
 		_ = srv.stop()
+		tail := srv.tailString()
 		if tail != "" {
 			return nil, fmt.Errorf("dsh: managed server exited before ready (%v): %s", srv.waitErr, tail)
 		}

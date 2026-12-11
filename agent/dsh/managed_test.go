@@ -938,3 +938,119 @@ done
 		t.Fatalf("expected bridge2 %s removed on Close, got err=%v", bridge2, err)
 	}
 }
+
+func TestStartManagedServer_LeaderExitsWithOrphanedPipeChildDoesNotHang(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process group pipe test")
+	}
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "orphan.pid")
+	fakeBin := filepath.Join(dir, "fake-dsh")
+	body := fmt.Sprintf(`#!/bin/sh
+set -eu
+sleep 30 &
+echo $! > %q
+echo "leader fatal boot error"
+exit 1
+`, pidFile)
+	if err := os.WriteFile(fakeBin, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	srv, err := startManagedServer(context.Background(), managedConfig{
+		enabled:        true,
+		cmd:            fakeBin,
+		startupTimeout: 15 * time.Second,
+	}, dir, []string{"CC_SESSION_KEY=oc_1:topic:2"})
+	elapsed := time.Since(start)
+	if err == nil {
+		_ = srv.stop()
+		t.Fatal("expected startManagedServer to fail when leader exits before launch URL")
+	}
+	if elapsed >= 5*time.Second {
+		t.Fatalf("startManagedServer took %v with open pipe child (expected quick bounded exit)", elapsed)
+	}
+	if !strings.Contains(err.Error(), "leader fatal boot error") {
+		t.Fatalf("expected stderr/stdout tail in error, got: %v", err)
+	}
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read orphan pid file: %v", err)
+	}
+	var childPID int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(pidBytes)), "%d", &childPID); err != nil {
+		t.Fatalf("parse child pid %q: %v", string(pidBytes), err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && processAlive(childPID) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if processAlive(childPID) {
+		t.Fatalf("child pid %d still alive after startManagedServer early exit", childPID)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), "dsh-env-") {
+			t.Fatalf("leftover env bridge file %s after early exit", entry.Name())
+		}
+	}
+}
+
+func TestManagedServer_StopKillsProcessGroupAfterLeaderExited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX process group cleanup test")
+	}
+	f := newRemoteFixture(t)
+	dir := t.TempDir()
+	pidFile := filepath.Join(dir, "bg.pid")
+	fakeBin := filepath.Join(dir, "fake-dsh")
+	body := fmt.Sprintf(`#!/bin/sh
+set -eu
+sleep 30 >/dev/null 2>&1 &
+echo $! > %q
+printf 'Listening on %s/?token=%s\n'
+exit 0
+`, pidFile, f.server.URL, "fixture-token")
+	if err := os.WriteFile(fakeBin, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := startManagedServer(context.Background(), managedConfig{
+		enabled:        true,
+		cmd:            fakeBin,
+		startupTimeout: 10 * time.Second,
+	}, dir, nil)
+	if err != nil {
+		t.Fatalf("startManagedServer: %v", err)
+	}
+	<-srv.waitDone
+	if !srv.exited() {
+		t.Fatal("expected leader exited")
+	}
+	pidBytes, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read bg pid file: %v", err)
+	}
+	var childPID int
+	if _, err := fmt.Sscanf(strings.TrimSpace(string(pidBytes)), "%d", &childPID); err != nil {
+		t.Fatalf("parse bg pid %q: %v", string(pidBytes), err)
+	}
+	if !processAlive(childPID) {
+		t.Fatalf("expected child pid %d alive after leader exit before stop", childPID)
+	}
+
+	if err := srv.stop(); err != nil {
+		t.Fatalf("stop: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && processAlive(childPID) {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if processAlive(childPID) {
+		t.Fatalf("child pid %d survived srv.stop() after leader exit", childPID)
+	}
+}
