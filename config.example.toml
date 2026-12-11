@@ -1148,6 +1148,10 @@ app_secret = "your-feishu-app-secret"
 #                              # 允许的用户 open_id，逗号分隔；"*" 表示所有（默认）。发送 /whoami 获取你的 open_id。
 # allow_chat = "*"          # Allowed group chat_ids, comma-separated; "*" = all (default). Find chat_id in group settings.
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。
+# [projects.platforms.options.group_allow_from]  # Optional per-group allow_from overrides (falls back to allow_from for unlisted chats & P2P)
+#                                                # 可选：按群覆盖 allow_from（未列出的群和私聊回退到全局 allow_from）；值支持逗号字符串或字符串数组
+# oc_group_a = "ou_admin_open_id"
+# oc_group_b = ["ou_user_1", "ou_user_2"]
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
 # ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing; omitted/"none" disables
