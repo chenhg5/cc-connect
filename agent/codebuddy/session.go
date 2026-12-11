@@ -18,6 +18,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -82,6 +83,10 @@ type session struct {
 	lastUsage *core.ContextUsage
 	// usageSource: "event" | "transcript" | "transcript-recovered" | ""
 	usageSource string
+	// usageCompacted marks that lastUsage.UsedTokens was written by a
+	// post-compaction token count. Transcript recovery must not replace it:
+	// the transcript tail in a compaction turn is the PRE-compaction usage.
+	usageCompacted bool
 	// recoverUsageOnce guards the one-shot transcript recovery on init.
 	recoverUsageOnce sync.Once
 	// transcriptOverride is a test-only seam replacing the derived path.
@@ -423,6 +428,7 @@ func (s *session) handleAssistant(raw map[string]any) {
 				ContextWindow:            window,
 			}
 			s.usageSource = "event"
+			s.usageCompacted = false // a fresh live usage supersedes the compacted count
 			s.usageMu.Unlock()
 		}
 	}
@@ -600,13 +606,15 @@ func looksLikeCompactFailure(summary string) bool {
 		return true
 	}
 	s := strings.ToLower(summary)
+	// Only a SHORT body can be a replayed tool error. A generated summary may
+	// legitimately mention "error:", "exit code", "permission denied" or
+	// "traceback" mid-sentence, so reject on length + the narrowest markers.
+	if utf8.RuneCountInString(summary) > 300 {
+		return false
+	}
 	for _, marker := range []string{
 		"failed with exit code",
-		"exit code ",
 		"command not found",
-		"permission denied",
-		"traceback",
-		"error:",
 	} {
 		if strings.Contains(s, marker) {
 			return true
@@ -636,10 +644,15 @@ func (s *session) applyCompactContextTokens(tokens int) {
 		return
 	}
 	s.usageMu.Lock()
-	if s.lastUsage != nil {
+	if s.lastUsage == nil {
+		// A recovered session may have no usage yet; the compacted count is
+		// authoritative, so create the record instead of dropping it.
+		s.lastUsage = &core.ContextUsage{UsedTokens: tokens, TotalTokens: tokens}
+	} else {
 		s.lastUsage.UsedTokens = tokens
 		s.lastUsage.TotalTokens = tokens + s.lastUsage.OutputTokens
 	}
+	s.usageCompacted = true
 	s.usageMu.Unlock()
 }
 
@@ -652,18 +665,22 @@ func (s *session) surfaceCompactResult(payload string, tokens int) {
 		return
 	}
 	before := int(s.compactBeforeTokens.Load())
-	compressed := tokens > 0 && (before <= 0 || tokens < before)
+	// tokens == 0 means the CLI did not report the post-compaction size (older
+	// CLI). That is missing information, not a failed compaction — if a summary
+	// was generated we still show it.
+	hasTokens := tokens > 0
+	compressed := hasTokens && (before <= 0 || tokens < before)
 	display := compactDisplaySummary(payload)
 
 	var msg string
 	switch {
-	case !compressed:
+	case hasTokens && !compressed:
 		msg = "上下文压缩失败"
 	case display == "":
 		// No <summary> section at all: CodeBuddy compressed the context but
 		// skipped prose summary generation. That is a normal outcome, not an
 		// error — keep the wording friendly. Auto-compact stays silent.
-		if before <= 0 {
+		if before <= 0 && !hasTokens {
 			return
 		}
 		msg = "上下文已压缩，本次未生成摘要"
@@ -701,7 +718,9 @@ func (s *session) handleUser(raw map[string]any) {
 		if text, _ := item["text"].(string); text != "" {
 			if payload := compactSummaryFromContent(text); payload != "" {
 				s.surfaceCompactResult(payload, compactContextTokens(raw))
-				return
+				// Keep scanning: the same message may also carry tool_result
+				// items that must still be delivered.
+				break
 			}
 		}
 	}
@@ -788,8 +807,9 @@ func (s *session) handleResult(raw map[string]any) {
 
 	s.usageMu.Lock()
 	haveExact := s.lastUsage != nil && s.usageSource == "event"
+	compacted := s.usageCompacted
 	s.usageMu.Unlock()
-	if !haveExact {
+	if !haveExact && !compacted {
 		if u := recoverUsageFromTranscript(s.transcriptPath(), s.ctxWindowOverride); u != nil {
 			s.usageMu.Lock()
 			s.lastUsage = u

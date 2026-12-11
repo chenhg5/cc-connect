@@ -527,3 +527,124 @@ func TestCompactDisplaySummary_PrefersTopLevelSummary(t *testing.T) {
 		t.Errorf("compactDisplaySummary() = %q, want top-level %q", got, want)
 	}
 }
+
+// Regression (#2458 P1): in a recovered session (usageSource is a transcript
+// source, not "event"), the post-compaction token count must not be overwritten
+// by a later transcript recovery in the same turn. The transcript tail in a
+// compaction turn is always the PRE-compaction assistant usage, so an
+// unconditional replace shows the old (larger) number.
+func TestHandleResult_RecoveredSessionKeepsCompactedUsage(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.compactBeforeTokens.Store(400000)
+
+	// Transcript tail holds the pre-compaction assistant usage.
+	path := filepath.Join(t.TempDir(), "t.jsonl")
+	pre := `{"type":"assistant","message":{"usage":{"input_tokens":400000}}}`
+	if err := os.WriteFile(path, []byte(pre+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.transcriptOverride = path
+
+	// Recover session usage from the transcript (first result of the resumed turn).
+	s.handleLine(`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-1","usage":{"input_tokens":0,"output_tokens":0}}`)
+	for len(s.events) > 0 {
+		<-s.events
+	}
+	if s.lastUsage == nil || s.lastUsage.UsedTokens != 400000 {
+		t.Fatalf("recovered UsedTokens = %v, want 400000", s.lastUsage)
+	}
+
+	// Compaction message carries the post-compaction size.
+	payload := `<cb_summary><summary>compacted history</summary></cb_summary>`
+	s.handleLine(`{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":95536}}`)
+	select {
+	case <-s.events:
+	default:
+		t.Fatal("no summary event emitted")
+	}
+	if s.lastUsage.UsedTokens != 95536 {
+		t.Fatalf("after compact UsedTokens = %d, want 95536", s.lastUsage.UsedTokens)
+	}
+
+	// The turn's result arrives after compaction; transcript recovery must not
+	// replace the compacted number.
+	s.handleLine(`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-1","usage":{"input_tokens":100,"output_tokens":50}}`)
+	for len(s.events) > 0 {
+		<-s.events
+	}
+	if s.lastUsage.UsedTokens != 95536 {
+		t.Fatalf("UsedTokens = %d, want 95536 (compacted value must survive transcript recovery)", s.lastUsage.UsedTokens)
+	}
+}
+
+// Regression (#2458 P2): when the compaction message carries no contextTokens
+// (older CLI), the summary is still valid. Token info being absent must not be
+// reported as "compaction failed".
+func TestHandleUser_MissingTokenInfoStillShowsSummary(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	payload := `<cb_summary><summary>good summary</summary></cb_summary>`
+	// No providerData.contextTokens at all.
+	s.handleLine(`{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]}}`)
+
+	ev := <-s.events
+	if ev.Type != core.EventText || ev.Content != "good summary" {
+		t.Fatalf("event = %+v, want the generated summary (not a failure message)", ev)
+	}
+}
+
+// Regression (#2458 P2): a genuine summary may mention "error:" or "exit code"
+// mid-sentence. Only a short body that looks like a replayed tool error should
+// be rejected.
+func TestHandleUser_SummaryMentioningErrorIsKept(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	summary := "修复了 build 脚本 error: 找不到依赖，并把 exit code 检查补上"
+	payload := `<cb_summary><summary>` + summary + `</summary></cb_summary>`
+	s.handleLine(`{"type":"user","message":{"role":"user","content":[{"type":"input_text","text":"` + payload + `"}]},"providerData":{"contextTokens":95536}}`)
+
+	ev := <-s.events
+	if ev.Content != summary {
+		t.Fatalf("event = %q, want the generated summary kept verbatim", ev.Content)
+	}
+}
+
+// Regression (#2458 P2): a user message that carries <cb_summary> may also
+// carry a tool_result item; returning early drops the tool result.
+func TestHandleUser_SummaryMessageStillDeliversToolResult(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.lastUsage = &core.ContextUsage{UsedTokens: 400000}
+	s.compactBeforeTokens.Store(400000)
+	line := `{"type":"user","message":{"role":"user","content":[` +
+		`{"type":"input_text","text":"<cb_summary><summary>summarized</summary></cb_summary>"},` +
+		`{"type":"tool_result","content":"tool output","is_error":false}` +
+		`]},"providerData":{"contextTokens":95536}}`
+	s.handleLine(line)
+
+	var gotSummary, gotToolResult bool
+	for len(s.events) > 0 {
+		ev := <-s.events
+		switch ev.Type {
+		case core.EventText:
+			gotSummary = true
+		case core.EventToolResult:
+			gotToolResult = true
+		}
+	}
+	if !gotSummary || !gotToolResult {
+		t.Fatalf("events summary=%v tool_result=%v, want both delivered", gotSummary, gotToolResult)
+	}
+}
+
+// Regression (#2458 P2): applyCompactContextTokens must create a usage record
+// when none exists yet, otherwise a recovered session never sees the compacted
+// size in GetContextUsage().
+func TestApplyCompactContextTokens_CreatesUsageWhenNil(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.applyCompactContextTokens(95536)
+	if s.GetContextUsage() == nil || s.GetContextUsage().UsedTokens != 95536 {
+		t.Fatalf("GetContextUsage() = %+v, want UsedTokens=95536", s.GetContextUsage())
+	}
+}
