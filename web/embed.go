@@ -5,7 +5,6 @@ package web
 import (
 	"embed"
 	"io/fs"
-	"log/slog"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -16,11 +15,11 @@ var distFS embed.FS
 func init() {
 	sub, err := fs.Sub(distFS, "dist")
 	if err != nil {
-		slog.Warn("web: embedded dist directory unavailable; web admin disabled", "error", err)
+		core.RegisterWebAssetsError(err)
 		return
 	}
 	if _, err := fs.Stat(sub, "index.html"); err != nil {
-		slog.Warn("web: embedded dist assets missing index.html; web admin disabled", "error", err)
+		core.RegisterWebAssetsError(err)
 		return
 	}
 	core.RegisterWebAssets(sub)
