@@ -769,3 +769,13 @@ const (
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
 }
+
+// ConcurrentPromptSession is an optional interface for AgentSession backends
+// (such as Antigravity ACP) that accept a new prompt while an earlier turn is
+// still waiting on a long-running schedule timer or background task. Returning
+// (sendDone, true) dispatches the prompt immediately so the active RPC closes
+// cleanly and the new user message is handled without blocking until the timer
+// expires.
+type ConcurrentPromptSession interface {
+	StartConcurrentPrompt(prompt string, messageID string, images []ImageAttachment, files []FileAttachment) (<-chan error, bool)
+}
