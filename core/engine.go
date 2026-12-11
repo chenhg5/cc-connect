@@ -5630,6 +5630,24 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 	var textParts []string
 	var toolsUsed []string
+	progress := e.newUnsolicitedProgressCard(state, agentSession, workspaceDir)
+	progressBody := func() string {
+		return unsolicitedCardBody(textParts, e.display.HideAgentFooter)
+	}
+	finalOutbound := func(text string) (string, bool) {
+		if e.display.HideAgentFooter {
+			text = stripAgentFooterLines(text)
+		}
+		if cleaned := ctxSelfReportRe.ReplaceAllString(text, ""); cleaned != text {
+			text = strings.TrimRight(cleaned, "\n ")
+		}
+		return resolveUnsolicitedReply(text)
+	}
+	finalizeProgress := func(status CardStatus) {
+		if progress.finalize(context.Background(), status, progressBody()) {
+			progress.resetTurn()
+		}
+	}
 
 	// flushPartial relays text already accumulated for an unsolicited turn
 	// that will not reach its EventResult through this reader (a new
@@ -5637,22 +5655,31 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 	// Without it the text is silently discarded: e.g. the reply to a prompt
 	// whose turn was finished early by a stray result is streaming here
 	// when the user sends the next message, and would never be delivered.
-	flushPartial := func(reason string) {
+	flushPartial := func(reason string, finalStatus CardStatus) {
 		if len(textParts) == 0 {
 			return
 		}
 		partial := strings.Join(textParts, "")
+		outbound, _ := finalOutbound(unsolicitedResponseText(textParts))
+		cardBody := progressBody()
 		textParts = nil
 		if strings.TrimSpace(partial) == "" {
 			return
 		}
 		// Same NO_REPLY semantics as a completed background turn.
-		outbound, _ := resolveUnsolicitedReply(partial)
 		state.mu.Lock()
 		p := state.platform
 		replyCtx := state.replyCtx
 		state.mu.Unlock()
-		if p != nil && outbound != "" {
+		cardFinalized := false
+		if progress.active() {
+			if outbound == "" {
+				outbound = cardBody
+			}
+			cardFinalized = progress.finalize(context.Background(), finalStatus, outbound)
+			progress.resetTurn()
+		}
+		if !cardFinalized && p != nil && outbound != "" {
 			// Send off the reader goroutine and signal flushDone when finished.
 			// stopUnsolicitedReader waits for flushDone within its bounded
 			// timeout, which keeps the flushed text ahead of the next
@@ -5680,7 +5707,8 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// Context cancelled (new foreground turn or cleanup). Don't set
 			// eventsNeedResync — the caller (stopUnsolicitedReader) knows the
 			// channel state is clean because it just took ownership.
-			flushPartial("cancelled")
+			flushPartial("cancelled", CardStatusDone)
+			finalizeProgress(CardStatusDone)
 			return
 
 		case event, ok := <-events:
@@ -5693,7 +5721,8 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 						"tools_used", toolsUsed,
 						"text_fragments", len(textParts))
 				}
-				flushPartial("channel closed")
+				flushPartial("channel closed", CardStatusError)
+				finalizeProgress(CardStatusError)
 				state.mu.Lock()
 				state.eventsNeedResync = true
 				state.mu.Unlock()
@@ -5715,7 +5744,8 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				state.mu.Lock()
 				state.eventsNeedResync = true
 				state.mu.Unlock()
-				flushPartial("cancelled")
+				flushPartial("cancelled", CardStatusDone)
+				finalizeProgress(CardStatusDone)
 				return
 			default:
 			}
@@ -5723,6 +5753,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// Mark workspace active on first event.
 			if !turnActive {
 				turnActive = true
+				progress.beginTurn(time.Now())
 				if workspaceDir != "" && e.workspacePool != nil {
 					if ws := e.workspacePool.Get(workspaceDir); ws != nil {
 						ws.BeginTurn()
@@ -5743,19 +5774,29 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					textParts = append(textParts, event.Content)
 				}
 
+			case EventThinking:
+				if e.display.ThinkingMessages && !isEllipsisOnly(event.Content) {
+					progress.addThinking(event.Content, e.display.ThinkingMaxLen)
+					progress.show(ctx, CardStatusThinking, progressBody())
+				}
+
 			case EventToolUse:
-				// Record tool name so we can log or surface context if the
-				// channel closes before a clean EventResult. Output is
-				// delivered via EventResult; we intentionally do not relay
-				// per-tool progress here (no active user turn to observe it).
 				if event.ToolName != "" {
 					toolsUsed = append(toolsUsed, event.ToolName)
+				}
+				if e.display.ToolMessages {
+					progress.addTool(event, e.display.ToolMaxLen)
+					progress.show(ctx, CardStatusWorking, progressBody())
 				}
 				slog.Debug("unsolicited tool use",
 					"session", sessionKey,
 					"tool", event.ToolName)
 
 			case EventToolResult:
+				if e.display.ToolMessages {
+					progress.addToolResult(event, e.display.ToolMaxLen)
+					progress.show(ctx, CardStatusWorking, progressBody())
+				}
 				slog.Debug("unsolicited tool result",
 					"session", sessionKey,
 					"status", event.ToolStatus)
@@ -5777,22 +5818,24 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// the preceding text (Join adds no separator) and defeat
 				// silentReplyTrailingRe's boundary match, relaying the literal
 				// marker to the platform.
-				deliverParts := make([]string, 0, len(textParts))
-				for _, part := range textParts {
-					if isSilentReply(part) {
-						continue
-					}
-					deliverParts = append(deliverParts, part)
-				}
 				fullResponse := event.Content
-				if len(deliverParts) > 0 {
-					fullResponse = strings.Join(deliverParts, "")
+				if response := unsolicitedResponseText(textParts); response != "" {
+					fullResponse = response
 				}
 
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
-				outbound, silent := resolveUnsolicitedReply(fullResponse)
-				if outbound != "" {
+				outbound, silent := finalOutbound(fullResponse)
+				cardFinalized := false
+				if progress.active() {
+					cardBody := outbound
+					if cardBody == "" {
+						cardBody = progressBody()
+					}
+					cardFinalized = progress.finalize(context.Background(), CardStatusDone, cardBody)
+					progress.resetTurn()
+				}
+				if outbound != "" && !cardFinalized {
 					for _, chunk := range SplitMessageCodeFenceAware(outbound, maxPlatformMessageLen) {
 						e.send(p, replyCtx, chunk)
 					}
@@ -5821,6 +5864,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				textParts = nil
 				toolsUsed = nil
 				turnActive = false
+				progress.resetTurn()
 				if workspaceDir != "" && e.workspacePool != nil {
 					if ws := e.workspacePool.Get(workspaceDir); ws != nil {
 						ws.EndTurn()
@@ -5893,9 +5937,22 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// A turn can fail while the persistent session and its background
 				// tasks keep running. Deliver buffered text before the error and
 				// keep consuming the live stream instead of abandoning its events.
-				if partial := strings.Join(textParts, ""); strings.TrimSpace(partial) != "" {
-					for _, chunk := range SplitMessageCodeFenceAware(partial, maxPlatformMessageLen) {
-						e.send(p, replyCtx, chunk)
+				partial := strings.Join(textParts, "")
+				outbound, _ := finalOutbound(unsolicitedResponseText(textParts))
+				cardFinalized := false
+				if progress.active() {
+					cardBody := outbound
+					if cardBody == "" {
+						cardBody = progressBody()
+					}
+					cardFinalized = progress.finalize(context.Background(), CardStatusError, cardBody)
+					progress.resetTurn()
+				}
+				if strings.TrimSpace(partial) != "" {
+					if outbound != "" && !cardFinalized {
+						for _, chunk := range SplitMessageCodeFenceAware(outbound, maxPlatformMessageLen) {
+							e.send(p, replyCtx, chunk)
+						}
 					}
 					session.AddHistory("assistant", partial)
 					sessions.Save()
@@ -5903,6 +5960,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				textParts = nil
 				toolsUsed = nil
 				turnActive = false
+				progress.resetTurn()
 				if workspaceDir != "" && e.workspacePool != nil {
 					if ws := e.workspacePool.Get(workspaceDir); ws != nil {
 						ws.EndTurn()
