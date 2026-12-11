@@ -16,6 +16,18 @@
 #                 dsh web 输出的启动令牌，也可通过 DSH_TOKEN 环境变量配置
 #                 A token selects the authenticated Remote API (DSH 0.2.1-rc.2).
 #                 有令牌时使用认证 Remote API；无令牌时保留旧协议。
+#   managed       spawn an isolated per-session `dsh --profile web` process (bool)
+#                 启用按会话托管的独立 `dsh --profile web` 子进程（不可与 base_url/token 同时使用）
+#   cmd           executable name or path for managed mode (default "dsh")
+#                 托管模式下使用的 dsh 可执行文件（默认 "dsh"）
+#   patch         optional --patch config path for managed mode
+#                 托管模式下传给 dsh 的 --patch 配置文件路径（可选）
+#   dsh_home      optional DSH_HOME override for managed mode
+#                 托管模式下覆盖 DSH_HOME 的目录（可选）
+#   startup_timeout_secs  managed server startup timeout in seconds (default 60)
+#                 托管服务启动超时秒数（默认 60）
+#   env           extra environment variables passed to managed processes (optional)
+#                 传递给托管进程的额外环境变量（可选）
 #   agent_preset  dsh agent preset for new sessions (optional)
 #                 新会话使用的 dsh agent preset（可选）
 #   model         "provider/model" override applied at session start (optional)
@@ -55,6 +67,13 @@
 # base_url = "http://127.0.0.1:3080"
 # # Set DSH_TOKEN in the environment, or fill in the empty option below.
 # # token = ""
+# # Or enable managed mode (cannot combine with base_url/token):
+# # managed = true
+# # cmd = "dsh"
+# # patch = "/path/to/dsh-patch.yaml"
+# # dsh_home = "/path/to/.dsh"
+# # startup_timeout_secs = 60
+# # env = { DEEPSEEK_API_KEY = "..." }
 # # Remote handshake tokens may appear in server/proxy access logs.
 # # Use HTTPS outside loopback; plain HTTP exposes the token on the network.
 # # agent_preset = "standard"

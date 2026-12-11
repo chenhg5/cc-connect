@@ -42,19 +42,84 @@ func (c *rpcClient) sessionSnapshot(ctx context.Context, id string, limit int) (
 	return snapshot, err
 }
 
+func readOnlySessionHistory(ctx context.Context, client *rpcClient, id string, limit int) ([]remoteHistoryRecord, bool, error) {
+	var view *struct {
+		Kind    string `json:"kind"`
+		AsOfSeq int64  `json:"asOfSeq"`
+	}
+	if err := client.remoteInvoke(ctx, "session/projections", map[string]any{"request": map[string]any{"sessionId": id}}, &view); err != nil {
+		return nil, false, err
+	}
+	if view == nil || view.Kind != "sequenced" {
+		return nil, false, nil
+	}
+	if view.AsOfSeq < 0 {
+		return nil, true, nil
+	}
+
+	var records []remoteHistoryRecord
+	var beforeSeq *int64
+	for {
+		req := map[string]any{
+			"address":     map[string]any{"kind": "session", "sessionId": id},
+			"throughSeq":  view.AsOfSeq,
+			"maxMessages": limit,
+		}
+		if beforeSeq != nil {
+			req["beforeSeq"] = *beforeSeq
+		}
+		var page struct {
+			Records []remoteHistoryRecord `json:"records"`
+			HasMore bool                  `json:"hasMore"`
+		}
+		if err := client.remoteInvoke(ctx, "session/page", map[string]any{"request": req}, &page); err != nil {
+			if beforeSeq == nil {
+				return nil, false, err
+			}
+			return nil, true, err
+		}
+		if beforeSeq != nil && (len(page.Records) == 0 || page.Records[0].Event.Seq >= *beforeSeq) {
+			return nil, true, fmt.Errorf("dsh: history pagination did not advance")
+		}
+		records = append(page.Records, records...)
+		if !page.HasMore || len(records) == 0 {
+			break
+		}
+		next := records[0].Event.Seq
+		beforeSeq = &next
+	}
+	return records, true, nil
+}
+
 // GetSessionHistory reads DSH's current conversation surface, respecting native
 // replacement ranges from edits and compaction rather than showing stale text.
 func (a *Agent) GetSessionHistory(ctx context.Context, id string, limit int) ([]core.HistoryEntry, error) {
-	if a.client.token == "" {
+	if !a.managed.enabled && (a.client == nil || a.client.token == "") {
 		return nil, core.ErrNotSupported
 	}
 	if !a.ValidateSessionID(ctx, id) {
 		return nil, fmt.Errorf("dsh: session does not belong to this workspace")
 	}
+	client, err := a.catalogClient(ctx)
+	if err != nil {
+		return nil, err
+	}
 	if limit <= 0 {
 		limit = 100
 	}
-	snapshot, err := a.client.sessionSnapshot(ctx, id, limit)
+	if records, handled, roErr := readOnlySessionHistory(ctx, client, id, limit); handled {
+		if roErr != nil {
+			return nil, roErr
+		}
+		return foldHistory(records, limit), nil
+	} else if a.managed.enabled {
+		if roErr != nil {
+			return nil, roErr
+		}
+		return nil, fmt.Errorf("dsh: read-only session history unavailable")
+	}
+
+	snapshot, err := client.sessionSnapshot(ctx, id, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -65,7 +130,7 @@ func (a *Agent) GetSessionHistory(ctx context.Context, id string, limit int) ([]
 			Records []remoteHistoryRecord `json:"records"`
 			HasMore bool                  `json:"hasMore"`
 		}
-		err := a.client.remoteInvoke(ctx, "session/page", map[string]any{"request": map[string]any{"address": map[string]any{"kind": "session", "sessionId": id}, "throughSeq": snapshot.Cursor, "beforeSeq": before, "maxMessages": limit}}, &page)
+		err := client.remoteInvoke(ctx, "session/page", map[string]any{"request": map[string]any{"address": map[string]any{"kind": "session", "sessionId": id}, "throughSeq": snapshot.Cursor, "beforeSeq": before, "maxMessages": limit}}, &page)
 		if err != nil {
 			return nil, err
 		}
@@ -159,13 +224,17 @@ func eventMessageText(raw json.RawMessage) string {
 
 // DSH's native delete action archives the session, preserving its durable log.
 func (a *Agent) DeleteSession(ctx context.Context, id string) error {
-	if a.client.token == "" {
+	if !a.managed.enabled && (a.client == nil || a.client.token == "") {
 		return core.ErrNotSupported
 	}
 	if !a.ValidateSessionID(ctx, id) {
 		return fmt.Errorf("dsh: session does not belong to this workspace")
 	}
-	return a.client.remoteInvoke(ctx, "workspace/archiveSession", map[string]any{"request": map[string]any{"sessionId": id}}, nil)
+	client, err := a.catalogClient(ctx)
+	if err != nil {
+		return err
+	}
+	return client.remoteInvoke(ctx, "workspace/archiveSession", map[string]any{"request": map[string]any{"sessionId": id}}, nil)
 }
 func (a *Agent) SetPlatformPrompt(prompt string) {
 	a.mu.Lock()
@@ -174,7 +243,7 @@ func (a *Agent) SetPlatformPrompt(prompt string) {
 }
 func (a *Agent) HasSystemPromptSupport() bool { return true }
 func (a *Agent) CompressCommand() string {
-	if a.client.token != "" {
+	if a.managed.enabled || (a.client != nil && a.client.token != "") {
 		return "/compact"
 	}
 	return ""
@@ -184,7 +253,10 @@ func (a *Agent) SkillDirs() []string {
 	if err != nil {
 		return nil
 	}
-	dshHome := os.Getenv("DSH_HOME")
+	dshHome := a.managed.dshHome
+	if dshHome == "" {
+		dshHome = os.Getenv("DSH_HOME")
+	}
 	if dshHome == "" {
 		dshHome = filepath.Join(home, ".dsh")
 	}
