@@ -1,6 +1,8 @@
 package core
 
 import (
+	"context"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -195,4 +197,22 @@ func TestShellOutputTruncation(t *testing.T) {
 			t.Errorf("expected no truncation for exactly 4000 runes")
 		}
 	})
+}
+
+func TestCheckCLIAuthKeepsUTF8WhenTruncatingDetail(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs a POSIX shell")
+	}
+	// An ASCII byte then 3-byte runes: the 120-byte cut falls inside a rune.
+	res := checkCLIAuth(context.Background(), "sh",
+		[]string{"-c", `printf '%s' "$0"; exit 1`, "a" + strings.Repeat("界", 100)}, "Test")
+	if len(res) != 1 {
+		t.Fatalf("got %d results, want 1", len(res))
+	}
+	if !utf8.ValidString(res[0].Detail) {
+		t.Fatalf("detail is invalid UTF-8: %q", res[0].Detail)
+	}
+	if !strings.HasSuffix(res[0].Detail, "...") {
+		t.Fatalf("detail = %q, want truncation suffix", res[0].Detail)
+	}
 }
