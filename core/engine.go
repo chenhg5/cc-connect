@@ -3130,6 +3130,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		Event:      HookEventMessageReceived,
 		SessionKey: msg.SessionKey,
 		Platform:   msg.Platform,
+		MessageID:  msg.MessageID,
 		UserID:     msg.UserID,
 		UserName:   msg.UserName,
 		Content:    msg.Content,
