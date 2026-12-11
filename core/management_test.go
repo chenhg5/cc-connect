@@ -3258,7 +3258,7 @@ func mgmtPostStatus(t *testing.T, url string, body any) (mgmtResponse, int) {
 	if err != nil {
 		t.Fatalf("POST %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode response: %v", err)
