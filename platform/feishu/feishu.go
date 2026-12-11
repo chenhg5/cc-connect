@@ -2543,8 +2543,13 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				Data:     fileData,
 				FileName: fileBody.FileName,
 			}},
-			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			ReplyCtx: rctx,
+			// Download can finish after a newer text message has entered the
+			// engine. Its original create_time must not make this already
+			// accepted file stale at dispatch or while draining the queue.
+			// Feishu deduplicates the message ID before downloading, and the
+			// restart-age check still runs at receipt.
+			UserMessageTimeMs: 0,
 		})
 
 	case "merge_forward":
