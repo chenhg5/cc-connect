@@ -8,6 +8,7 @@ import (
 )
 
 var _ core.SessionModelStarter = (*Agent)(nil)
+var _ core.PinnedModelProviderResolver = (*Agent)(nil)
 
 func TestStartSessionWithModel_UsesServingProviderWithoutChangingDefault(t *testing.T) {
 	a := &Agent{

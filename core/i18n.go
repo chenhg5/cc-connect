@@ -340,6 +340,7 @@ const (
 
 	// Per-session model scope (model_scope = "session").
 	MsgModelSessionChanged          MsgKey = "model_session_changed"
+	MsgModelSessionPinNotOnProvider MsgKey = "model_session_pin_not_on_provider"
 	MsgModelSessionChangeQueued     MsgKey = "model_session_change_queued"
 	MsgModelSessionDefault          MsgKey = "model_session_default"
 	MsgModelSessionScopeUnsupported MsgKey = "model_session_scope_unsupported"
@@ -2362,6 +2363,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "當前會話的模型已切換為 `%s`，其他會話和新會話的預設模型不變。",
 		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。他のセッションと新規セッションのデフォルトモデルは変わりません。",
 		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Las demás sesiones y el modelo predeterminado de las sesiones nuevas no cambian.",
+	},
+	MsgModelSessionPinNotOnProvider: {
+		LangEnglish:            "Note: this session is pinned to model `%s`, which provider `%s` does not list. Use /model switch to pick one of its models, or the next turn may fail.",
+		LangChinese:            "注意：当前会话固定的模型 `%s` 不在 provider `%s` 的模型列表里，请用 /model switch 换一个它支持的模型，否则下一轮可能会报错。",
+		LangTraditionalChinese: "注意：當前會話固定的模型 `%s` 不在 provider `%s` 的模型列表裡，請用 /model switch 換一個它支援的模型，否則下一輪可能會報錯。",
+		LangJapanese:           "注意: このセッションに固定されたモデル `%s` はプロバイダー `%s` のモデル一覧にありません。/model switch で対応モデルに切り替えないと、次のターンが失敗する可能性があります。",
+		LangSpanish:            "Aviso: esta sesión tiene fijado el modelo `%s`, que el proveedor `%s` no incluye en su lista. Usa /model switch para elegir uno de sus modelos o el siguiente turno puede fallar.",
 	},
 	MsgModelSessionChangeQueued: {
 		LangEnglish:            "Model for this session switched to `%s`. A reply is still in progress; the new model takes effect once it finishes. Other sessions are unchanged.",

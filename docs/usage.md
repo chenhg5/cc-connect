@@ -382,7 +382,8 @@ With `model_scope = "session"`:
 - The pinned model is stored with the session and survives a cc-connect restart.
 - `/model` shows the current session's model plus the default model for new sessions.
 - Supported by the `claudecode`, `codex`, and `opencode` agents. With other agents `/model switch` replies that per-session switching is not supported; use the default `global` scope for them.
-- Pins are not checked against `/provider switch`: a pinned model that the newly active provider does not serve fails on the next turn; switch the session model again.
+- After `/provider switch`, if the new provider lists its models and the current session's pinned model is not among them, the reply warns you; switch the session model again, or the next turn may fail. Providers without a `models` list are not checked, and other sessions' pins are not checked. With `opencode`, which runs a pinned model on whichever configured provider serves it, the warning only appears when no configured provider serves the pin.
+- The management API `POST /api/v1/projects/{name}/model` changes the project default unless you pass `session_key`, which pins that session instead (see the management API docs).
 - Changing `model_scope` back to `global` keeps the stored pins (they apply again if you switch back to `session`); running sessions keep their pinned model until they restart.
 
 ---

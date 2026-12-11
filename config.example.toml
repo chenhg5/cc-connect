@@ -230,10 +230,13 @@ level = "info" # debug, info, warn, error
 # the model to the current chat session only: other sessions keep their own
 # model, new sessions start with the configured default model, and the pinned
 # model survives restarts. "session" is supported by claudecode, codex and opencode.
+# The management API / web console model switch changes the default model unless
+# it is given a session_key.
 # /model switch 的作用范围。"global"（默认）修改整个项目的 agent 模型，对所有会话生效
 # 并写回本配置，与原有行为一致。"session" 只把模型固定到当前聊天会话：其他会话保留各自
 # 的模型，新会话使用配置的默认模型，固定的模型重启后依然有效。
 # "session" 支持 claudecode、codex、opencode。
+# 管理 API／网页控制台切模型时，不带 session_key 改的是默认模型。
 # [[projects]]
 # model_scope = "global"   # "global" (default) or "session" / 默认 "global"，可选 "session"
 

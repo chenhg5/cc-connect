@@ -792,9 +792,12 @@ GET /api/v1/status?token=mgmt-secret
 
 ```json
 {
-  "model": "claude-3-5-sonnet-20241022"
+  "model": "claude-3-5-sonnet-20241022",
+  "session_key": "telegram:12345:67890"
 }
 ```
+
+`session_key` 可选。不带时修改项目默认模型并写回配置文件，与原来一致。`model_scope = "session"` 时，没固定模型的会话从下次启动 agent 起使用它；已经固定了模型的会话保持不变。带上时只固定那个会话的模型，效果等同在该聊天里执行 `/model switch`。`session_key` 要求 `model_scope = "session"`（否则返回 400），且会话必须已存在（否则返回 404）。如果该会话有回复正在进行，切换会在它结束后生效（`deferred: true`）。
 
 **响应：**
 
@@ -803,10 +806,13 @@ GET /api/v1/status?token=mgmt-secret
   "ok": true,
   "data": {
     "model": "claude-3-5-sonnet-20241022",
+    "scope": "global",
     "message": "model updated"
   }
 }
 ```
+
+带 `session_key` 时 `scope` 为 `"session"`，响应另外包含 `session_key`、`deferred` 和 `"message": "session model updated"`。
 
 ---
 

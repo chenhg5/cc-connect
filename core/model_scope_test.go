@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // sessionModelStubAgent is a model-switching stub that can start an agent
@@ -17,7 +18,13 @@ type sessionModelStubAgent struct {
 
 	mu      sync.Mutex
 	started []sessionModelStart
+
+	// resolvesPinnedProvider makes the stub act like opencode, which starts a
+	// pinned model on whichever configured provider serves it.
+	resolvesPinnedProvider bool
 }
+
+func (a *sessionModelStubAgent) ResolvesPinnedModelProvider() bool { return a.resolvesPinnedProvider }
 
 type sessionModelStart struct {
 	id    string
@@ -306,5 +313,160 @@ func TestSessionSetModelTrims(t *testing.T) {
 	s.SetModel("  gpt-4.1 ")
 	if got := s.GetModel(); got != "gpt-4.1" {
 		t.Fatalf("GetModel() = %q, want trimmed", got)
+	}
+}
+
+// TestModelScopeSession_AsyncCardActionPinsBeforeRestart pins the ordering of
+// the asynchronous card path: the model is pinned before the live agent
+// process is torn down, so a message arriving before the result card is
+// pushed already starts on the new model.
+func TestModelScopeSession_AsyncCardActionPinsBeforeRestart(t *testing.T) {
+	e, p, _ := newModelScopeTestEngine(ModelScopeSession)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	as := newControllableSession("live")
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Unlock()
+
+	e.executeCardAction("/model", "switch gpt", key)
+
+	// Checked right after the synchronous part returns, before the
+	// asynchronous result goroutine has necessarily run.
+	if session.GetModel() != "gpt-4.1" {
+		t.Fatalf("session model right after the card action = %q, want gpt-4.1", session.GetModel())
+	}
+	if !isClosed(as.closed) {
+		t.Fatal("card action did not restart the live agent session")
+	}
+}
+
+// TestModelScopeSession_AsyncCardActionUnsupportedKeepsProcess checks that an
+// agent without per-session model support keeps its live process and gets no
+// pin from the asynchronous card path.
+func TestModelScopeSession_AsyncCardActionUnsupportedKeepsProcess(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubModelModeAgent{model: "gpt-4.1-mini"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	key := "test:user1"
+	session := e.sessions.GetOrCreateActive(key)
+	as := newControllableSession("live")
+	live := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = live
+	e.interactiveMu.Unlock()
+
+	e.executeCardAction("/model", "switch gpt", key)
+
+	// Wait for the asynchronous result goroutine to finish: it either clears
+	// the model-switch card state (live process kept) or removes the state.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		live.mu.Lock()
+		done := live.modelSwitch == nil
+		live.mu.Unlock()
+		e.interactiveMu.Lock()
+		done = done || e.interactiveStates[key] != live
+		e.interactiveMu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("asynchronous model switch did not finish")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if session.GetModel() != "" {
+		t.Fatalf("unsupported agent got a pinned model %q", session.GetModel())
+	}
+	if isClosed(as.closed) {
+		t.Fatal("unsupported agent's live session was closed")
+	}
+	e.interactiveMu.Lock()
+	kept := e.interactiveStates[key] == live
+	e.interactiveMu.Unlock()
+	if !kept {
+		t.Fatal("unsupported agent's interactive state was removed")
+	}
+}
+
+func newProviderPinTestEngine(t *testing.T) (*Engine, *stubPlatformEngine, *sessionModelStubAgent) {
+	t.Helper()
+	e, p, agent := newModelScopeTestEngine(ModelScopeSession)
+	agent.providers = append(agent.providers, ProviderConfig{
+		Name:   "other",
+		Model:  "other-large",
+		Models: []ModelOption{{Name: "other-large"}, {Name: "other-small", Alias: "small"}},
+	})
+	agent.active = "openai"
+	return e, p, agent
+}
+
+func TestModelScopeSession_ProviderSwitchWarnsAboutUnlistedPin(t *testing.T) {
+	e, p, _ := newProviderPinTestEngine(t)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	e.sessions.GetOrCreateActive(msg.SessionKey).SetModel("gpt-4.1")
+
+	e.cmdProvider(p, msg, []string{"switch", "other"})
+
+	want := e.i18n.Tf(MsgModelSessionPinNotOnProvider, "gpt-4.1", "other")
+	if !slices.Contains(p.getSent(), want) {
+		t.Fatalf("replies = %q, want warning %q", p.getSent(), want)
+	}
+}
+
+func TestModelScopeSession_ProviderSwitchPerModelResolverWarnsOnlyWhenNoProviderServesPin(t *testing.T) {
+	for _, tc := range []struct {
+		pinned string
+		warn   bool
+	}{
+		{"gpt-4.1", false},       // served by the inactive "openai" provider
+		{"openai/custom", false}, // routed by its provider prefix
+		{"unknown-model", true},  // no configured provider serves it
+	} {
+		e, p, agent := newProviderPinTestEngine(t)
+		agent.resolvesPinnedProvider = true
+		msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+		e.sessions.GetOrCreateActive(msg.SessionKey).SetModel(tc.pinned)
+
+		e.cmdProvider(p, msg, []string{"switch", "other"})
+
+		want := e.i18n.Tf(MsgModelSessionPinNotOnProvider, tc.pinned, "other")
+		if got := slices.Contains(p.getSent(), want); got != tc.warn {
+			t.Fatalf("pin %q: warned = %v, want %v (replies %q)", tc.pinned, got, tc.warn, p.getSent())
+		}
+	}
+}
+
+func TestModelScopeSession_ProviderSwitchNoWarningWhenPinListed(t *testing.T) {
+	for _, pinned := range []string{"", "other-small", "small", "OTHER-LARGE"} {
+		e, p, _ := newProviderPinTestEngine(t)
+		msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+		e.sessions.GetOrCreateActive(msg.SessionKey).SetModel(pinned)
+
+		e.cmdProvider(p, msg, []string{"switch", "other"})
+
+		for _, sent := range p.getSent() {
+			if strings.Contains(sent, "/model switch") {
+				t.Fatalf("pin %q: unexpected warning %q", pinned, sent)
+			}
+		}
+	}
+}
+
+func TestModelScopeGlobal_ProviderSwitchNeverWarns(t *testing.T) {
+	e, p, _ := newProviderPinTestEngine(t)
+	e.SetModelScope(ModelScopeGlobal)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	e.sessions.GetOrCreateActive(msg.SessionKey).SetModel("gpt-4.1")
+
+	e.cmdProvider(p, msg, []string{"switch", "other"})
+
+	for _, sent := range p.getSent() {
+		if strings.Contains(sent, "/model switch") {
+			t.Fatalf("global scope: unexpected warning %q", sent)
+		}
 	}
 }

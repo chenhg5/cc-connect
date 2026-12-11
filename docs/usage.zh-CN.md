@@ -369,7 +369,8 @@ model_scope = "session"   # "global"（默认）或 "session"
 - 固定的模型随会话一起保存，cc-connect 重启后依然有效。
 - `/model` 会同时显示当前会话的模型和新会话的默认模型。
 - 支持 `claudecode`、`codex`、`opencode` 三种 agent。其他 agent 执行 `/model switch` 会提示不支持按会话切换，请对它们保持默认的 `global`。
-- 固定的模型不会随 `/provider switch` 校验：新的 provider 不提供这个模型时，下一轮会失败，需要重新给会话切一次模型。
+- `/provider switch` 之后，如果新 provider 配了 `models` 列表而当前会话固定的模型不在里面，回复里会提醒；请重新给会话切一次模型，否则下一轮可能失败。没配 `models` 的 provider 不检查，其他会话固定的模型也不检查。`opencode` 会把固定的模型放到提供它的那个 provider 上跑，所以只有所有已配置的 provider 都不提供它时才提醒。
+- 管理 API `POST /api/v1/projects/{name}/model` 默认改的是项目默认模型；带上 `session_key` 则只固定那个会话（见管理 API 文档）。
 - 把 `model_scope` 改回 `global` 后，已保存的固定模型会保留（再切回 `session` 时重新生效）；正在运行的会话在重启前继续用固定的模型。
 
 ---

@@ -795,6 +795,11 @@ func (a *Agent) providerEnvLocked() []string {
 	return providerEnv(a.providers[a.activeIdx])
 }
 
+// ResolvesPinnedModelProvider reports that a pinned session model runs on the
+// provider that serves it (see providerEnvForModelLocked), not only on the
+// active provider.
+func (a *Agent) ResolvesPinnedModelProvider() bool { return true }
+
 // providerEnvForModelLocked returns the env of the provider serving model:
 // the active provider when it serves it, otherwise the first provider whose
 // model or model list contains it, otherwise the provider named by the

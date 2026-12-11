@@ -3229,3 +3229,156 @@ func TestMgmt_ProjectWorkspaces_BindRejectsPathOutsideBaseDir(t *testing.T) {
 		t.Fatalf("error = %q, want escapes base_dir", r.Error)
 	}
 }
+
+func newMgmtModelScopeServer(t *testing.T, scope string) (*httptest.Server, *Engine, *sessionModelStubAgent, *string) {
+	t.Helper()
+	e, _, agent := newModelScopeTestEngine(scope)
+	saved := new(string)
+	e.SetModelSaveFunc(func(model string) error { *saved = model; return nil })
+	mgmt := NewManagementServer(0, "tok", nil)
+	mgmt.RegisterEngine("test-project", e)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/projects/", mgmt.wrap(mgmt.handleProjectRoutes))
+	ts := httptest.NewServer(mux)
+	t.Cleanup(ts.Close)
+	return ts, e, agent, saved
+}
+
+// mgmtPostStatus is mgmtPost that also returns the HTTP status code.
+func mgmtPostStatus(t *testing.T, url string, body any) (mgmtResponse, int) {
+	t.Helper()
+	var buf bytes.Buffer
+	if err := json.NewEncoder(&buf).Encode(body); err != nil {
+		t.Fatalf("encode POST body: %v", err)
+	}
+	req, _ := http.NewRequest(http.MethodPost, url, &buf)
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST %s: %v", url, err)
+	}
+	defer resp.Body.Close()
+	var r mgmtResponse
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	return r, resp.StatusCode
+}
+
+// TestMgmt_ProjectModel_SessionKeyPinsSessionUnderSessionScope checks that
+// the management API honours model_scope = "session" when a session_key is
+// given: only that session is pinned, the agent default and the config file
+// stay untouched.
+func TestMgmt_ProjectModel_SessionKeyPinsSessionUnderSessionScope(t *testing.T) {
+	ts, e, agent, saved := newMgmtModelScopeServer(t, ModelScopeSession)
+	a := e.sessions.GetOrCreateActive("test:userA")
+	b := e.sessions.GetOrCreateActive("test:userB")
+
+	r := mgmtPost(t, ts.URL+"/api/v1/projects/test-project/model", "tok",
+		map[string]string{"model": "gpt", "session_key": "test:userA"})
+	if !r.OK {
+		t.Fatalf("session model switch failed: %s", r.Error)
+	}
+	var data struct {
+		Model      string `json:"model"`
+		Scope      string `json:"scope"`
+		SessionKey string `json:"session_key"`
+		Deferred   bool   `json:"deferred"`
+	}
+	if err := json.Unmarshal(r.Data, &data); err != nil {
+		t.Fatalf("decode data: %v", err)
+	}
+	if data.Model != "gpt-4.1" || data.Scope != ModelScopeSession || data.SessionKey != "test:userA" || data.Deferred {
+		t.Fatalf("data = %+v, want gpt-4.1/session/test:userA/not deferred", data)
+	}
+	if a.GetModel() != "gpt-4.1" || b.GetModel() != "" {
+		t.Fatalf("session models A=%q B=%q, want gpt-4.1 and empty", a.GetModel(), b.GetModel())
+	}
+	if agent.GetModel() != "gpt-4.1-mini" || *saved != "" {
+		t.Fatalf("agent model = %q, saved = %q; want default unchanged and nothing saved", agent.GetModel(), *saved)
+	}
+}
+
+func TestMgmt_ProjectModel_SessionKeyRejectedUnderGlobalScope(t *testing.T) {
+	ts, e, agent, _ := newMgmtModelScopeServer(t, ModelScopeGlobal)
+	e.sessions.GetOrCreateActive("test:userA")
+
+	r, status := mgmtPostStatus(t, ts.URL+"/api/v1/projects/test-project/model",
+		map[string]string{"model": "gpt-4.1", "session_key": "test:userA"})
+	if r.OK || status != http.StatusBadRequest || !strings.Contains(r.Error, "model_scope") {
+		t.Fatalf("response = %+v (status %d), want a 400 model_scope error", r, status)
+	}
+	if agent.GetModel() != "gpt-4.1-mini" {
+		t.Fatalf("agent model changed to %q", agent.GetModel())
+	}
+}
+
+func TestMgmt_ProjectModel_SessionKeyUnknownSession(t *testing.T) {
+	ts, e, _, _ := newMgmtModelScopeServer(t, ModelScopeSession)
+
+	r, status := mgmtPostStatus(t, ts.URL+"/api/v1/projects/test-project/model",
+		map[string]string{"model": "gpt-4.1", "session_key": "test:nobody"})
+	if r.OK || status != http.StatusNotFound {
+		t.Fatalf("response = %+v (status %d), want 404 for a session key without a session", r, status)
+	}
+	if e.sessions.FindByID(e.sessions.ActiveSessionID("test:nobody")) != nil {
+		t.Fatal("unknown session key created a session")
+	}
+}
+
+// TestMgmt_ProjectModel_SessionKeyRestartsOrDefers checks the live process
+// handling of the session_key path, matching /model switch in the chat: an
+// idle live process is restarted, one running a turn is kept and the restart
+// is deferred.
+func TestMgmt_ProjectModel_SessionKeyRestartsOrDefers(t *testing.T) {
+	for _, busy := range []bool{false, true} {
+		ts, e, _, _ := newMgmtModelScopeServer(t, ModelScopeSession)
+		key := "test:userA"
+		session := e.sessions.GetOrCreateActive(key)
+		state := &interactiveState{agentSession: newControllableSession("live"), replyCtx: "ctx"}
+		if busy {
+			if _, ok := session.TryLock(); !ok {
+				t.Fatal("could not lock session")
+			}
+			state.busySession = session
+		}
+		as := state.agentSession.(*controllableAgentSession)
+		e.interactiveMu.Lock()
+		e.interactiveStates[key] = state
+		e.interactiveMu.Unlock()
+
+		r := mgmtPost(t, ts.URL+"/api/v1/projects/test-project/model", "tok",
+			map[string]string{"model": "gpt", "session_key": key})
+		if !r.OK {
+			t.Fatalf("busy=%v: session model switch failed: %s", busy, r.Error)
+		}
+		if got := strings.Contains(string(r.Data), `"deferred":true`); got != busy {
+			t.Fatalf("busy=%v: data = %s, want deferred=%v", busy, r.Data, busy)
+		}
+		if isClosed(as.closed) == busy {
+			t.Fatalf("busy=%v: live process closed = %v", busy, isClosed(as.closed))
+		}
+		if session.GetModel() != "gpt-4.1" {
+			t.Fatalf("busy=%v: session model = %q, want gpt-4.1", busy, session.GetModel())
+		}
+	}
+}
+
+// TestMgmt_ProjectModel_NoSessionKeyChangesDefaultUnderSessionScope pins the
+// documented behaviour: without a session_key the request changes the
+// project's default model even under model_scope = "session".
+func TestMgmt_ProjectModel_NoSessionKeyChangesDefaultUnderSessionScope(t *testing.T) {
+	ts, _, agent, saved := newMgmtModelScopeServer(t, ModelScopeSession)
+
+	r := mgmtPost(t, ts.URL+"/api/v1/projects/test-project/model", "tok", map[string]string{"model": "gpt-4.1"})
+	if !r.OK {
+		t.Fatalf("default model switch failed: %s", r.Error)
+	}
+	if !strings.Contains(string(r.Data), `"scope":"global"`) {
+		t.Fatalf("data = %s, want scope global", r.Data)
+	}
+	if agent.GetModel() != "gpt-4.1" || *saved != "gpt-4.1" {
+		t.Fatalf("agent model = %q, saved = %q; want gpt-4.1 for both", agent.GetModel(), *saved)
+	}
+}

@@ -511,6 +511,14 @@ type SessionModelStarter interface {
 	StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error)
 }
 
+// PinnedModelProviderResolver is an optional interface for SessionModelStarter
+// agents that start a pinned model on whichever configured provider serves it,
+// not only on the active provider. For them a provider switch only warns about
+// a pin that no configured provider serves.
+type PinnedModelProviderResolver interface {
+	ResolvesPinnedModelProvider() bool
+}
+
 // ReasoningEffortSwitcher is an optional interface for agents that support
 // runtime switching of reasoning effort.
 type ReasoningEffortSwitcher interface {
