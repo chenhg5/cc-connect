@@ -1629,7 +1629,8 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var body struct {
-		Model string `json:"model"`
+		Model      string `json:"model"`
+		SessionKey string `json:"session_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -1639,6 +1640,33 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		mgmtError(w, http.StatusBadRequest, "model is required")
 		return
 	}
+	// With a session_key the switch follows model_scope = "session" and pins
+	// the model to that session only, like /model switch in the chat. Without
+	// one the request changes the project's default model (and the config
+	// file), which is the model every session without a pin uses.
+	if sessionKey := strings.TrimSpace(body.SessionKey); sessionKey != "" {
+		if !e.sessionModelScope() {
+			mgmtError(w, http.StatusBadRequest, `session_key requires model_scope = "session"`)
+			return
+		}
+		model, deferred, err := e.switchSessionModelForKey(r.Context(), sessionKey, body.Model)
+		if errors.Is(err, errNoActiveSessionForKey) {
+			mgmtError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mgmtJSON(w, http.StatusOK, map[string]any{
+			"model":       model,
+			"scope":       ModelScopeSession,
+			"session_key": sessionKey,
+			"deferred":    deferred,
+			"message":     "session model updated",
+		})
+		return
+	}
 	model, err := e.switchModel(body.Model)
 	if err != nil {
 		mgmtError(w, http.StatusInternalServerError, err.Error())
@@ -1646,6 +1674,7 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 	}
 	mgmtJSON(w, http.StatusOK, map[string]any{
 		"model":   model,
+		"scope":   ModelScopeGlobal,
 		"message": "model updated",
 	})
 }

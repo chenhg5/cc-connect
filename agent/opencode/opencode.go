@@ -494,6 +494,18 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default.
+// When the model belongs to a configured provider, that provider's env is
+// used for this session only; the shared active provider is unchanged.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	mode := a.mode
@@ -502,10 +514,15 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	workDir := a.workDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	if modelOverride != "" {
+		model = modelOverride
+		extraEnv = append(extraEnv, a.providerEnvForModelLocked(modelOverride)...)
+	} else {
+		extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	}
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
-	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+	if modelOverride == "" && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		if m := a.providers[a.activeIdx].Model; m != "" {
 			model = m
 		}
@@ -775,7 +792,50 @@ func (a *Agent) providerEnvLocked() []string {
 	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
 		return nil
 	}
-	p := a.providers[a.activeIdx]
+	return providerEnv(a.providers[a.activeIdx])
+}
+
+// ResolvesPinnedModelProvider reports that a pinned session model runs on the
+// provider that serves it (see providerEnvForModelLocked), not only on the
+// active provider.
+func (a *Agent) ResolvesPinnedModelProvider() bool { return true }
+
+// providerEnvForModelLocked returns the env of the provider serving model:
+// the active provider when it serves it, otherwise the first provider whose
+// model or model list contains it, otherwise the provider named by the
+// "<provider>/" prefix, otherwise the active provider.
+func (a *Agent) providerEnvForModelLocked(model string) []string {
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) && providerServesModel(a.providers[a.activeIdx], model) {
+		return providerEnv(a.providers[a.activeIdx])
+	}
+	for _, p := range a.providers {
+		if providerServesModel(p, model) {
+			return providerEnv(p)
+		}
+	}
+	if providerName, _, ok := strings.Cut(model, "/"); ok {
+		for _, p := range a.providers {
+			if strings.EqualFold(p.Name, providerName) {
+				return providerEnv(p)
+			}
+		}
+	}
+	return a.providerEnvLocked()
+}
+
+func providerServesModel(p core.ProviderConfig, model string) bool {
+	if p.Model == model {
+		return true
+	}
+	for _, option := range p.Models {
+		if option.Name == model {
+			return true
+		}
+	}
+	return false
+}
+
+func providerEnv(p core.ProviderConfig) []string {
 	var env []string
 	if p.APIKey != "" {
 		env = append(env, "ANTHROPIC_API_KEY="+p.APIKey)

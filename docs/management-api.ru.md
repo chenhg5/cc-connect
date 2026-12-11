@@ -820,9 +820,12 @@ GET /api/v1/status?token=mgmt-secret
 
 ```json
 {
-  "model": "claude-3-5-sonnet-20241022"
+  "model": "claude-3-5-sonnet-20241022",
+  "session_key": "telegram:12345:67890"
 }
 ```
+
+`session_key` необязателен. Без него, как и раньше, меняется модель проекта по умолчанию и сохраняется в файл конфигурации. При `model_scope = "session"` сессии без закреплённой модели используют её со следующего запуска агента; сессии с закреплённой моделью её сохраняют. С ним закрепляется модель только этой сессии, так же как `/model switch` в этом чате. `session_key` требует `model_scope = "session"` (иначе 400) и существующую сессию (иначе 404). Если ответ ещё идёт, переключение применяется после его завершения (`deferred: true`).
 
 **Ответ:**
 
@@ -831,10 +834,13 @@ GET /api/v1/status?token=mgmt-secret
   "ok": true,
   "data": {
     "model": "claude-3-5-sonnet-20241022",
+    "scope": "global",
     "message": "model updated"
   }
 }
 ```
+
+С `session_key` поле `scope` равно `"session"`, а ответ также содержит `session_key`, `deferred` и `"message": "session model updated"`.
 
 ---
 

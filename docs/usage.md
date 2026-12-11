@@ -78,6 +78,8 @@ To restore the previous behavior of always continuing, set `reset_on_idle_mins =
 
 `/model` preserves the current session — the agent resumes the conversation with the new model (no extra token cost). Model switching affects the shared agent instance — if multiple platforms use the same project, the model change applies to all of them.
 
+To keep model choices per session instead, set `model_scope = "session"` on the project (see [Model scope](#model-scope-model_scope)).
+
 ---
 
 ## Permission Modes
@@ -404,6 +406,30 @@ alias = "spark"
 ```
 
 When `models` is configured, `/model` shows exactly that list without making an API round-trip. When omitted, models are fetched from the provider API or fall back to a built-in list.
+
+### Model scope (`model_scope`)
+
+By default `/model switch` is **global**: it changes the project's agent model, so the current session and every future session use the new model (and it is saved back to the config).
+
+Set `model_scope = "session"` to make `/model switch` apply to the **current session only**:
+
+```toml
+[[projects]]
+name = "my-project"
+model_scope = "session"   # "global" (default) or "session"
+```
+
+With `model_scope = "session"`:
+
+- `/model switch <model>` pins the model to the current cc-connect session. The agent session ID is kept, so the next turn resumes the same conversation with the new model (no history replay). If a reply is still running, the switch takes effect after it finishes (this also applies to the synchronous model card; on platforms that switch from the card asynchronously, the session restarts right away, as in the global scope).
+- Other existing sessions keep their own model, and the agent's default model and the config file are not changed.
+- New sessions (`/new`, or a session that never ran `/model switch`) start with the configured default model.
+- The pinned model is stored with the session and survives a cc-connect restart.
+- `/model` shows the current session's model plus the default model for new sessions.
+- Supported by the `claudecode`, `codex`, and `opencode` agents. With other agents `/model switch` replies that per-session switching is not supported; use the default `global` scope for them.
+- After `/provider switch`, if the new provider lists its models and the current session's pinned model is not among them, the reply warns you; switch the session model again, or the next turn may fail. Providers without a `models` list are not checked, and other sessions' pins are not checked. With `opencode`, which runs a pinned model on whichever configured provider serves it, the warning only appears when no configured provider serves the pin.
+- The management API `POST /api/v1/projects/{name}/model` changes the project default unless you pass `session_key`, which pins that session instead (see the management API docs).
+- Changing `model_scope` back to `global` keeps the stored pins (they apply again if you switch back to `session`); running sessions keep their pinned model until they restart.
 
 ---
 
