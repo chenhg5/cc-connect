@@ -4372,7 +4372,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	// Persist only accepted messages. A turn retired during startup must not
 	// leave an unanswered user entry in the old transcript.
-	session.AddHistory("user", msg.Content)
+	session.AddHistoryWithMsgID("user", msg.Content, msg.MessageID)
 	sessions.Save()
 
 	// Set workspaceDir on the state for idle reaper identification
@@ -7035,7 +7035,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   3. trailing marker with empty strip result   → fully silent
 			// History records the ORIGINAL baseResponse so the agent retains context of its own
 			// decision; only the outbound platform text gets rewritten/suppressed.
-			session.AddHistory("assistant", baseResponse)
+			session.AddHistoryWithMsgID("assistant", baseResponse, msgID)
 			sessions.Save()
 
 			isSilent := isSilentReply(baseResponse)
@@ -7483,7 +7483,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				if !synthetic {
-					session.AddHistory("user", queued.content)
+					session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 				}
 				// Persist queued user message immediately (mirror of the
 				// initial AddHistory("user",...) save above).
@@ -7586,7 +7586,7 @@ channelClosed:
 		state.mu.Unlock()
 
 		fullResponse := strings.Join(textParts, "")
-		session.AddHistory("assistant", fullResponse)
+		session.AddHistoryWithMsgID("assistant", fullResponse, msgID)
 		// Persist immediately — this path runs on abnormal channel close,
 		// so deferring the save until the next foreground turn risks losing
 		// the partial assistant response if the process exits next.
@@ -7783,7 +7783,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		drainEvents(as.Events())
 
-		session.AddHistory("user", queued.content)
+		session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 
 		sendDone := make(chan error, 1)
 		go func() {
