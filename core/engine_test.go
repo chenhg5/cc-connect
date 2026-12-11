@@ -8153,6 +8153,13 @@ func TestCmdRetryRefusals(t *testing.T) {
 			want: "used tools",
 		},
 		{
+			name: "latest turn longer than the retry window",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnTooLong}
+			},
+			want: "too long",
+		},
+		{
 			name: "agent has no user message",
 			session: func() AgentSession {
 				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrNoRetryableMessage}

@@ -59,13 +59,16 @@ var ErrMaybeDelivered = errors.New("message may have been delivered")
 // process writer. The backend invalidated its session; the user must resend.
 var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
 
-// ErrNoRetryableMessage and ErrRetryTurnHasTools are returned by
-// SessionLatestTurnReverter implementations when /retry cannot revert the
-// latest turn.
+// ErrNoRetryableMessage, ErrRetryTurnHasTools, ErrRetryTurnMismatch and
+// ErrRetryTurnTooLong are returned by SessionLatestTurnReverter
+// implementations when /retry cannot revert the latest turn.
 var (
 	ErrNoRetryableMessage = errors.New("no previous user message to retry")
 	ErrRetryTurnHasTools  = errors.New("latest turn used tools")
 	ErrRetryTurnMismatch  = errors.New("agent's latest user message does not match local history")
+	// ErrRetryTurnTooLong means the latest turn has more messages than the
+	// reverter looks at, so its user message is out of reach.
+	ErrRetryTurnTooLong = errors.New("latest turn is too long to retry")
 )
 
 // ReplyContextReconstructor is an optional interface for platforms that can

@@ -363,6 +363,7 @@ const (
 	MsgRetryNoMessage       MsgKey = "retry_no_message"
 	MsgRetryToolBlocked     MsgKey = "retry_tool_blocked"
 	MsgRetryTurnMismatch    MsgKey = "retry_turn_mismatch"
+	MsgRetryTurnTooLong     MsgKey = "retry_turn_too_long"
 	MsgRetryFailed          MsgKey = "retry_failed"
 
 	MsgMemoryNotSupported MsgKey = "memory_not_supported"
@@ -2572,6 +2573,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "Agent 那邊的最新訊息和這裡的上一條對不上（可能沒送到 Agent），沒有撤回任何內容。請直接重新傳送這則訊息。",
 		LangJapanese:           "エージェント側の最新メッセージがここの直前のメッセージと一致しません（エージェントに届いていない可能性があります）。何も取り消していません。通常のメッセージとして再送してください。",
 		LangSpanish:            "El último mensaje del agente no coincide con el último mensaje de aquí (puede que no le haya llegado), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryTurnTooLong: {
+		LangEnglish:            "The latest turn is too long for /retry to find its message (100 or more messages since you sent it), so nothing was reverted. Send the message again as a normal message.",
+		LangChinese:            "最新这一轮太长了（发出后已经有 100 条及以上消息），/retry 找不到你那条消息，没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "最新這一輪太長了（送出後已經有 100 則及以上訊息），/retry 找不到你那則訊息，沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "最新のターンが長すぎて（送信後のメッセージが 100 件以上あります）、/retry が元のメッセージを見つけられません。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último turno es demasiado largo para que /retry encuentre tu mensaje (100 mensajes o más desde que lo enviaste), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
 	},
 	MsgRetryFailed: {
 		LangEnglish:            "Failed to retry the latest message: %v",

@@ -387,6 +387,10 @@ const openCodeRevertRequestTimeout = 30 * time.Second
 // not the tools' external side effects, and resending would repeat them.
 // When expectedText is non-empty and the latest user message's text parts do
 // not contain it, it returns core.ErrRetryTurnMismatch without reverting.
+// Only the latest retryMessageWindow messages are read. When none of them is
+// a real user message, it returns core.ErrRetryTurnHasTools if any of them
+// has a tool part, core.ErrRetryTurnTooLong if the window is full, and
+// core.ErrNoRetryableMessage otherwise.
 func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 	const maxMessagesResponseBytes = 8 << 20
 
@@ -409,7 +413,10 @@ func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 	endpoint.Path = "/session/" + url.PathEscape(sessionID) + "/message"
 	query := endpoint.Query()
 	query.Set("directory", s.workDir)
-	query.Set("limit", "100")
+	// OpenCode v1 (MessageV2.page) answers limit=N with the latest N
+	// messages, ordered oldest to newest, so the search below walks the
+	// window backwards from its newest entry.
+	query.Set("limit", strconv.Itoa(retryMessageWindow))
 	endpoint.RawQuery = query.Encode()
 
 	requestCtx, cancelRequest := context.WithTimeout(s.ctx, openCodeRevertRequestTimeout)
@@ -435,17 +442,7 @@ func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 		return fmt.Errorf("opencode: list messages for retry returned %s: %s", resp.Status, truncate(strings.TrimSpace(string(responseBody)), 300))
 	}
 
-	var messages []struct {
-		Info struct {
-			ID   string `json:"id"`
-			Role string `json:"role"`
-		} `json:"info"`
-		Parts []struct {
-			Type      string `json:"type"`
-			Text      string `json:"text"`
-			Synthetic bool   `json:"synthetic"`
-		} `json:"parts"`
-	}
+	var messages []openCodeRetryMessage
 	if err := json.Unmarshal(responseBody, &messages); err != nil {
 		return fmt.Errorf("opencode: decode messages for retry: %w", err)
 	}
@@ -469,7 +466,20 @@ func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 			break
 		}
 	}
-	if latestUser < 0 || messages[latestUser].Info.ID == "" {
+	if latestUser < 0 {
+		// No real user message in the window. If the window is full, the
+		// latest turn is longer than the window: say so instead of
+		// claiming there is nothing to retry. A tool part anywhere in it
+		// still blocks the retry.
+		if windowHasToolParts(messages) {
+			return core.ErrRetryTurnHasTools
+		}
+		if len(messages) >= retryMessageWindow {
+			return core.ErrRetryTurnTooLong
+		}
+		return core.ErrNoRetryableMessage
+	}
+	if messages[latestUser].Info.ID == "" {
 		return core.ErrNoRetryableMessage
 	}
 	if want := strings.TrimSpace(expectedText); want != "" {
@@ -484,12 +494,8 @@ func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 			return core.ErrRetryTurnMismatch
 		}
 	}
-	for _, message := range messages[latestUser+1:] {
-		for _, part := range message.Parts {
-			if strings.HasPrefix(strings.ToLower(part.Type), "tool") {
-				return core.ErrRetryTurnHasTools
-			}
-		}
+	if windowHasToolParts(messages[latestUser+1:]) {
+		return core.ErrRetryTurnHasTools
 	}
 
 	body, err := json.Marshal(map[string]string{"messageID": messages[latestUser].Info.ID})
@@ -515,6 +521,35 @@ func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 		return fmt.Errorf("opencode: revert latest message returned %s: %s", resp.Status, truncate(strings.TrimSpace(string(responseBody)), 300))
 	}
 	return nil
+}
+
+// retryMessageWindow is how many of the latest messages /retry fetches when
+// looking for the turn to revert.
+const retryMessageWindow = 100
+
+// openCodeRetryMessage is the subset of an OpenCode message that /retry reads.
+type openCodeRetryMessage struct {
+	Info struct {
+		ID   string `json:"id"`
+		Role string `json:"role"`
+	} `json:"info"`
+	Parts []struct {
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		Synthetic bool   `json:"synthetic"`
+	} `json:"parts"`
+}
+
+// windowHasToolParts reports whether any message carries a tool part.
+func windowHasToolParts(messages []openCodeRetryMessage) bool {
+	for _, message := range messages {
+		for _, part := range message.Parts {
+			if strings.HasPrefix(strings.ToLower(part.Type), "tool") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func setOpenCodeServerAuth(req *http.Request, env []string) {

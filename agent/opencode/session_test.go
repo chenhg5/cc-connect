@@ -1070,6 +1070,127 @@ func TestOpencodeSessionRevertsLatestUserMessage(t *testing.T) {
 	}
 }
 
+// retryWindowServer serves a full retry window of assistant messages (no user
+// message in reach) and fails the test if /revert is ever called.
+func retryWindowServer(t *testing.T, partType string, gotLimit *string) *httptest.Server {
+	t.Helper()
+	return retryWindowServerN(t, retryMessageWindow, false, partType, gotLimit, nil)
+}
+
+// retryWindowServerN serves count messages; with leadingUser the first one is
+// the user message "msg_user", the rest are assistant messages with one part
+// of partType. reverted, when non-nil, receives the reverted message ID;
+// otherwise a /revert request fails the test.
+func retryWindowServerN(t *testing.T, count int, leadingUser bool, partType string, gotLimit, reverted *string) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reverted != nil && r.Method == http.MethodPost && r.URL.Path == "/session/ses_test/revert" {
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode revert body: %v", err)
+			}
+			mu.Lock()
+			*reverted = body["messageID"]
+			mu.Unlock()
+			_, _ = w.Write([]byte(`true`))
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/session/ses_test/message" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		*gotLimit = r.URL.Query().Get("limit")
+		mu.Unlock()
+		var b strings.Builder
+		b.WriteString("[")
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			if i == 0 && leadingUser {
+				b.WriteString(`{"info":{"id":"msg_user","role":"user"},"parts":[{"type":"text","text":"question"}]}`)
+				continue
+			}
+			fmt.Fprintf(&b, `{"info":{"id":"msg_%d","role":"assistant"},"parts":[{"type":%q}]}`, i, partType)
+		}
+		b.WriteString("]")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(b.String()))
+	}))
+}
+
+func TestOpencodeSessionRetryWindowFullWithoutUserMessage(t *testing.T) {
+	var gotLimit string
+	server := retryWindowServer(t, "text", &gotLimit)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("question"); !errors.Is(err, core.ErrRetryTurnTooLong) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnTooLong", err)
+	}
+	if gotLimit != "100" {
+		t.Fatalf("limit query = %q, want 100", gotLimit)
+	}
+}
+
+func TestOpencodeSessionRetryWindowBoundaries(t *testing.T) {
+	t.Run("one short of a full window", func(t *testing.T) {
+		var gotLimit string
+		server := retryWindowServerN(t, retryMessageWindow-1, false, "text", &gotLimit, nil)
+		defer server.Close()
+		stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+		s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+		if err != nil {
+			t.Fatalf("newOpencodeSession: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		if err := s.RevertLatestUserMessage("question"); !errors.Is(err, core.ErrNoRetryableMessage) {
+			t.Fatalf("RevertLatestUserMessage error = %v, want ErrNoRetryableMessage", err)
+		}
+	})
+	t.Run("full window with the user message first", func(t *testing.T) {
+		var gotLimit, reverted string
+		server := retryWindowServerN(t, retryMessageWindow, true, "text", &gotLimit, &reverted)
+		defer server.Close()
+		stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+		s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+		if err != nil {
+			t.Fatalf("newOpencodeSession: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		if err := s.RevertLatestUserMessage("question"); err != nil {
+			t.Fatalf("RevertLatestUserMessage: %v", err)
+		}
+		if reverted != "msg_user" {
+			t.Fatalf("reverted message = %q, want msg_user", reverted)
+		}
+	})
+}
+
+func TestOpencodeSessionRetryWindowFullWithToolsRefusesAsToolUse(t *testing.T) {
+	var gotLimit string
+	server := retryWindowServer(t, "tool", &gotLimit)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("question"); !errors.Is(err, core.ErrRetryTurnHasTools) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasTools", err)
+	}
+}
+
 func TestOpencodeSessionRefusesRetryAfterToolUse(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {

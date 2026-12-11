@@ -8184,6 +8184,8 @@ func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryToolBlocked))
 		case errors.Is(err, ErrRetryTurnMismatch):
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		case errors.Is(err, ErrRetryTurnTooLong):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnTooLong))
 		default:
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryFailed, err))
 		}
