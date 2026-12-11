@@ -49,9 +49,10 @@ func TestSyncSessionIndex_PostPinAndInPlaceUpdate(t *testing.T) {
 		case "/conversations.history":
 			ts := r.FormValue("latest")
 			text := "<@UBOT> /switch 14"
-			if ts == "1700.002" {
+			switch ts {
+			case "1700.002":
 				text = "<@UBOT> /switch 6"
-			} else if ts == "1700.003" {
+			case "1700.003":
 				text = "<@UBOT> /switch 10"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
