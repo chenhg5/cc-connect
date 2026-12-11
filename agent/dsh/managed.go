@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -30,17 +31,20 @@ const (
 )
 
 var (
-	launchURLPattern  = regexp.MustCompile(`https?://127\.0\.0\.1:\d+/?\?token=[^\s'"<>]+`)
-	tokenQueryPattern = regexp.MustCompile(`([?&]token=)[^\s'"&<>]+`)
+	launchURLPattern    = regexp.MustCompile(`https?://127\.0\.0\.1:\d+/?\?token=[^\s'"<>]+`)
+	tokenQueryPattern   = regexp.MustCompile(`([?&]token=)[^\s'"&<>]+`)
+	posixEnvNamePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
+	scrubbedEnvPattern  = regexp.MustCompile(`(?i)KEY|PASSWORD|SECRET|TOKEN`)
 )
 
 type managedConfig struct {
-	enabled        bool
-	cmd            string
-	patch          string
-	dshHome        string
-	env            map[string]string
-	startupTimeout time.Duration
+	enabled             bool
+	cmd                 string
+	patch               string
+	dshHome             string
+	env                 map[string]string
+	shellEnvPassthrough []string
+	startupTimeout      time.Duration
 }
 
 func parseManagedConfig(opts map[string]any) (managedConfig, error) {
@@ -67,6 +71,15 @@ func parseManagedConfig(opts map[string]any) (managedConfig, error) {
 	if err != nil {
 		return managedConfig{}, err
 	}
+	shellPassthrough, err := optsStringSlice(opts, "shell_env_passthrough")
+	if err != nil {
+		return managedConfig{}, err
+	}
+	for _, name := range shellPassthrough {
+		if !posixEnvNamePattern.MatchString(name) {
+			return managedConfig{}, fmt.Errorf("dsh: shell_env_passthrough contains invalid environment variable name %q", name)
+		}
+	}
 
 	startupTimeout := defaultManagedStartupTimeout
 	if secs, ok, err := optsPositiveSeconds(opts, "startup_timeout_secs"); err != nil {
@@ -76,12 +89,13 @@ func parseManagedConfig(opts map[string]any) (managedConfig, error) {
 	}
 
 	return managedConfig{
-		enabled:        true,
-		cmd:            cmd,
-		patch:          patch,
-		dshHome:        dshHome,
-		env:            envMap,
-		startupTimeout: startupTimeout,
+		enabled:             true,
+		cmd:                 cmd,
+		patch:               patch,
+		dshHome:             dshHome,
+		env:                 envMap,
+		shellEnvPassthrough: shellPassthrough,
+		startupTimeout:      startupTimeout,
 	}, nil
 }
 
@@ -159,6 +173,130 @@ func optsStringMap(opts map[string]any, key string) (map[string]string, error) {
 	}
 }
 
+func optsStringSlice(opts map[string]any, key string) ([]string, error) {
+	raw, exists := opts[key]
+	if !exists || raw == nil {
+		return nil, nil
+	}
+	var out []string
+	switch items := raw.(type) {
+	case []string:
+		out = make([]string, 0, len(items))
+		for _, item := range items {
+			out = append(out, strings.TrimSpace(item))
+		}
+	case []any:
+		out = make([]string, 0, len(items))
+		for i, val := range items {
+			s, ok := val.(string)
+			if !ok {
+				return nil, fmt.Errorf("dsh: %s[%d] must be a string", key, i)
+			}
+			out = append(out, strings.TrimSpace(s))
+		}
+	default:
+		return nil, fmt.Errorf("dsh: option %s must be a list of strings", key)
+	}
+	return out, nil
+}
+
+func envSliceToMap(env []string) map[string]string {
+	out := make(map[string]string, len(env))
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		out[k] = v
+	}
+	return out
+}
+
+func shellSingleQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", "'\\''") + "'"
+}
+
+// prepareShellEnvBridge creates a private BASH_ENV script on POSIX hosts so
+// DSH's child `bash -c` subprocesses (whose parent env is scrubbed by
+// @deepseek-ai/dsh-subprocess for /KEY|PASSWORD|SECRET|TOKEN/i) regain
+// scrubbed sessionEnv variables and explicitly allowlisted variables without
+// overriding caller-supplied env or leaking secrets via config files.
+func prepareShellEnvBridge(cfg managedConfig, cmdEnv, sessionEnv []string) (string, error) {
+	if runtime.GOOS == "windows" {
+		return "", nil
+	}
+
+	cmdMap := envSliceToMap(cmdEnv)
+	selected := make(map[string]struct{})
+
+	for _, entry := range sessionEnv {
+		k, _, ok := strings.Cut(entry, "=")
+		if !ok || k == "BASH_ENV" || !posixEnvNamePattern.MatchString(k) {
+			continue
+		}
+		if scrubbedEnvPattern.MatchString(k) {
+			if _, exists := cmdMap[k]; exists {
+				selected[k] = struct{}{}
+			}
+		}
+	}
+
+	for _, k := range cfg.shellEnvPassthrough {
+		if k == "BASH_ENV" || !posixEnvNamePattern.MatchString(k) {
+			continue
+		}
+		if _, exists := cmdMap[k]; exists {
+			selected[k] = struct{}{}
+		}
+	}
+
+	if len(selected) == 0 {
+		return "", nil
+	}
+
+	keys := make([]string, 0, len(selected))
+	for k := range selected {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+
+	var script strings.Builder
+	for _, k := range keys {
+		fmt.Fprintf(&script, "if [ -z \"${%s+x}\" ]; then export %s=%s; fi\n", k, k, shellSingleQuote(cmdMap[k]))
+	}
+	if prev := cmdMap["BASH_ENV"]; prev != "" {
+		quotedPrev := shellSingleQuote(prev)
+		fmt.Fprintf(&script, "export BASH_ENV=%s\n", quotedPrev)
+		fmt.Fprintf(&script, "if [ -r %s ]; then . %s; fi\n", quotedPrev, quotedPrev)
+	} else {
+		script.WriteString("unset BASH_ENV\n")
+	}
+
+	f, err := os.CreateTemp("", "dsh-shell-env-*.sh")
+	if err != nil {
+		return "", fmt.Errorf("dsh: create shell env bridge: %w", err)
+	}
+	path := f.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = f.Close()
+			_ = os.Remove(path)
+		}
+	}()
+	if err := os.Chmod(path, 0o600); err != nil {
+		return "", fmt.Errorf("dsh: chmod shell env bridge: %w", err)
+	}
+	if _, err := io.WriteString(f, script.String()); err != nil {
+		return "", fmt.Errorf("dsh: write shell env bridge: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return "", fmt.Errorf("dsh: close shell env bridge: %w", err)
+	}
+	cleanup = false
+	return path, nil
+}
+
 func buildManagedArgs(cfg managedConfig) []string {
 	// --patch is a root CLI flag and must appear before web app flags.
 	args := []string{"--profile", "web"}
@@ -218,10 +356,11 @@ func parseLaunchURL(line string) (baseURL, token string, ok bool) {
 }
 
 type managedServer struct {
-	cmd        *exec.Cmd
-	pidNum     int
-	launchBase string
-	launchTok  string
+	cmd           *exec.Cmd
+	pidNum        int
+	launchBase    string
+	launchTok     string
+	envBridgePath string
 
 	waitDone chan struct{}
 	waitErr  error
@@ -339,6 +478,11 @@ func (s *managedServer) stop() error {
 			}
 			<-s.drainDone
 		}
+		if s.envBridgePath != "" {
+			if err := os.Remove(s.envBridgePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+				slog.Debug("dsh: remove shell env bridge failed", "path", s.envBridgePath, "error", err)
+			}
+		}
 		slog.Info("dsh: stopped managed server", "pid", s.pidNum)
 	})
 	return s.stopErr
@@ -363,11 +507,21 @@ func startManagedServer(ctx context.Context, cfg managedConfig, workDir string, 
 		cmd.Dir = workDir
 	}
 	cmd.Env = buildManagedEnv(cfg, sessionEnv)
+	bridgePath, err := prepareShellEnvBridge(cfg, cmd.Env, sessionEnv)
+	if err != nil {
+		return nil, err
+	}
+	if bridgePath != "" {
+		cmd.Env = core.MergeEnv(cmd.Env, []string{"BASH_ENV=" + bridgePath})
+	}
 	prepareCmdForKill(cmd)
 	cmd.WaitDelay = 3 * time.Second
 
 	pr, pw, err := os.Pipe()
 	if err != nil {
+		if bridgePath != "" {
+			_ = os.Remove(bridgePath)
+		}
 		return nil, fmt.Errorf("dsh: create log pipe: %w", err)
 	}
 	cmd.Stdout = pw
@@ -376,16 +530,20 @@ func startManagedServer(ctx context.Context, cfg managedConfig, workDir string, 
 	if err := cmd.Start(); err != nil {
 		_ = pr.Close()
 		_ = pw.Close()
+		if bridgePath != "" {
+			_ = os.Remove(bridgePath)
+		}
 		return nil, fmt.Errorf("dsh: start %s: %w", cmdName, err)
 	}
 	_ = pw.Close()
 
 	srv := &managedServer{
-		cmd:       cmd,
-		pidNum:    cmd.Process.Pid,
-		waitDone:  make(chan struct{}),
-		drainDone: make(chan struct{}),
-		pr:        pr,
+		cmd:           cmd,
+		pidNum:        cmd.Process.Pid,
+		envBridgePath: bridgePath,
+		waitDone:      make(chan struct{}),
+		drainDone:     make(chan struct{}),
+		pr:            pr,
 	}
 
 	type launchResult struct {
@@ -439,8 +597,8 @@ func startManagedServer(ctx context.Context, cfg managedConfig, workDir string, 
 		return srv, nil
 	case <-srv.waitDone:
 		<-srv.drainDone
-		// One last non-blocking check in case launch URL raced with fast exit; we still fail because it exited.
 		tail := srv.tailString()
+		_ = srv.stop()
 		if tail != "" {
 			return nil, fmt.Errorf("dsh: managed server exited before ready (%v): %s", srv.waitErr, tail)
 		}
