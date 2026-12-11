@@ -5,9 +5,12 @@ package dsh
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -375,4 +378,285 @@ func smokeResult(t *testing.T, s core.AgentSession, want, answer string) {
 			t.Fatal("native turn did not complete")
 		}
 	}
+}
+
+func TestSmoke_ManagedLifecycle(t *testing.T) {
+	cli := os.Getenv("DSH_CLI")
+	if cli == "" {
+		t.Skip("DSH_CLI not set")
+	}
+
+	mockProvider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/messages") {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		var body struct {
+			Model    string `json:"model"`
+			Tools    []any  `json:"tools"`
+			Messages []struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		var textBuf strings.Builder
+		var hasToolResult bool
+		if len(body.Messages) > 0 {
+			raw := body.Messages[len(body.Messages)-1].Content
+			var asStr string
+			if json.Unmarshal(raw, &asStr) == nil {
+				textBuf.WriteString(asStr)
+			} else {
+				var parts []struct {
+					Type string `json:"type"`
+					Text string `json:"text"`
+				}
+				if json.Unmarshal(raw, &parts) == nil {
+					for _, p := range parts {
+						if p.Type == "tool_result" {
+							hasToolResult = true
+						}
+						if p.Text != "" {
+							textBuf.WriteString(p.Text)
+							textBuf.WriteByte('\n')
+						}
+					}
+				}
+			}
+		}
+
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		flusher, _ := w.(http.Flusher)
+		sendSSE := func(kind string, payload map[string]any) {
+			payload["type"] = kind
+			encoded, _ := json.Marshal(payload)
+			_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", kind, encoded)
+			if flusher != nil {
+				flusher.Flush()
+			}
+		}
+
+		sendSSE("message_start", map[string]any{
+			"message": map[string]any{
+				"id":      "msg-managed-smoke",
+				"type":    "message",
+				"role":    "assistant",
+				"content": []any{},
+				"model":   body.Model,
+				"usage":   map[string]any{"input_tokens": 10, "output_tokens": 0},
+			},
+		})
+
+		lastText := textBuf.String()
+		var readPath string
+		if !hasToolResult && len(body.Tools) > 0 {
+			if idx := strings.Index(lastText, "MANAGED_TOOL_READ "); idx >= 0 {
+				fields := strings.Fields(lastText[idx+len("MANAGED_TOOL_READ "):])
+				if len(fields) > 0 {
+					readPath = fields[0]
+				}
+			}
+		}
+
+		if readPath != "" {
+			argsJSON, _ := json.Marshal(map[string]any{"file_path": readPath})
+			sendSSE("content_block_start", map[string]any{
+				"index": 0,
+				"content_block": map[string]any{
+					"type":  "tool_use",
+					"id":    "smoke-call-1",
+					"name":  "read",
+					"input": map[string]any{},
+				},
+			})
+			sendSSE("content_block_delta", map[string]any{
+				"index": 0,
+				"delta": map[string]any{"type": "input_json_delta", "partial_json": string(argsJSON)},
+			})
+			sendSSE("content_block_stop", map[string]any{"index": 0})
+			sendSSE("message_delta", map[string]any{
+				"delta": map[string]any{"stop_reason": "tool_use"},
+				"usage": map[string]any{"output_tokens": 4},
+			})
+		} else {
+			sendSSE("content_block_start", map[string]any{
+				"index":         0,
+				"content_block": map[string]any{"type": "text", "text": ""},
+			})
+			sendSSE("content_block_delta", map[string]any{
+				"index": 0,
+				"delta": map[string]any{"type": "text_delta", "text": "MANAGED_OK"},
+			})
+			sendSSE("content_block_stop", map[string]any{"index": 0})
+			sendSSE("message_delta", map[string]any{
+				"delta": map[string]any{"stop_reason": "end_turn"},
+				"usage": map[string]any{"output_tokens": 3},
+			})
+		}
+		sendSSE("message_stop", map[string]any{})
+	}))
+	defer mockProvider.Close()
+
+	workDir := t.TempDir()
+	dshHome := filepath.Join(t.TempDir(), "dsh-home")
+	sampleFile := filepath.Join(workDir, "sample.txt")
+	if err := os.WriteFile(sampleFile, []byte("managed sample content\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	patchPath := filepath.Join(t.TempDir(), "patch.json")
+	patchBytes, err := json.Marshal([]map[string]any{
+		{"id": "llm-deepseek", "config": map[string]any{"baseURL": mockProvider.URL}},
+		{"id": "session-title-llm", "disabled": true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(patchPath, patchBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	rawAgent, err := New(map[string]any{
+		"managed":              true,
+		"cmd":                  cli,
+		"patch":                patchPath,
+		"dsh_home":             dshHome,
+		"work_dir":             workDir,
+		"mode":                 "yolo",
+		"startup_timeout_secs": 30,
+		"env": map[string]any{
+			"DEEPSEEK_API_KEY":       "local-fixture-key",
+			"DSH_TELEMETRY_DISABLED": "1",
+			"DSH_TELEMETRY_MODE":     "DISABLED",
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := rawAgent.(*Agent)
+	defer func() { _ = a.Stop() }()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+
+	for _, c := range a.DoctorChecks(ctx) {
+		if c.Status != core.DoctorPass {
+			t.Fatalf("DoctorCheck %q failed: %+v", c.Name, c)
+		}
+	}
+
+	if models := a.AvailableModels(ctx); len(models) == 0 {
+		t.Fatal("AvailableModels returned empty before first session")
+	}
+
+	s1, err := a.StartSession(ctx, "")
+	if err != nil {
+		t.Fatalf("StartSession s1: %v", err)
+	}
+	s2, err := a.StartSession(ctx, "")
+	if err != nil {
+		t.Fatalf("StartSession s2: %v", err)
+	}
+
+	pid1 := s1.(*dshSession).server.pid()
+	pid2 := s2.(*dshSession).server.pid()
+	if pid1 <= 0 || pid2 <= 0 || pid1 == pid2 {
+		t.Fatalf("expected distinct managed PIDs, got %d and %d", pid1, pid2)
+	}
+
+	if err := s1.Send("MANAGED_TOOL_READ "+sampleFile, "m1", nil, nil); err != nil {
+		t.Fatalf("s1.Send: %v", err)
+	}
+
+	var toolUseID, toolResultID, toolResultName, toolResultText string
+	var text strings.Builder
+	deadline := time.After(30 * time.Second)
+loop1:
+	for {
+		select {
+		case e, ok := <-s1.Events():
+			if !ok {
+				t.Fatal("s1 stream ended unexpectedly")
+			}
+			switch e.Type {
+			case core.EventText:
+				text.WriteString(e.Content)
+			case core.EventToolUse:
+				if id, _ := e.Metadata["tool_use_id"].(string); id != "" {
+					toolUseID = id
+				}
+			case core.EventToolResult:
+				toolResultID, _ = e.Metadata["tool_use_id"].(string)
+				toolResultName = e.ToolName
+				toolResultText = e.ToolResult
+			case core.EventError:
+				t.Fatalf("s1 event error: %v", e.Error)
+			case core.EventResult:
+				if e.Error != nil {
+					t.Fatalf("s1 result error: %v", e.Error)
+				}
+				break loop1
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for s1 tool turn")
+		}
+	}
+	if toolUseID == "" {
+		t.Fatal("expected non-empty tool_use_id metadata on EventToolUse")
+	}
+	if toolResultID != toolUseID {
+		t.Fatalf("tool_use_id mismatch: use=%q result=%q", toolUseID, toolResultID)
+	}
+	if toolResultName != "read" {
+		t.Fatalf("ToolName on EventToolResult = %q, want read", toolResultName)
+	}
+	if toolResultText == "" {
+		t.Fatal("expected non-empty ToolResult")
+	}
+	if text.String() != "MANAGED_OK" {
+		t.Fatalf("s1 text = %q, want MANAGED_OK", text.String())
+	}
+
+	if err := s2.Send("hello", "m2", nil, nil); err != nil {
+		t.Fatalf("s2.Send: %v", err)
+	}
+	smokeResult(t, s2, "MANAGED_OK", "")
+
+	id1 := s1.CurrentSessionID()
+	if err := s1.Close(); err != nil {
+		t.Fatalf("s1.Close: %v", err)
+	}
+	waitUntilProcessGone(t, pid1, 3*time.Second)
+
+	if !a.ValidateSessionID(ctx, id1) {
+		t.Fatalf("ValidateSessionID(%q) = false after Close()", id1)
+	}
+	hist, err := a.GetSessionHistory(ctx, id1, 20)
+	if err != nil || len(hist) == 0 {
+		t.Fatalf("GetSessionHistory(%q) = %+v, %v; expected non-empty history", id1, hist, err)
+	}
+
+	s1b, err := a.StartSession(ctx, id1)
+	if err != nil {
+		t.Fatalf("resume StartSession(%q) failed: %v", id1, err)
+	}
+	pid1b := s1b.(*dshSession).server.pid()
+	if pid1b <= 0 {
+		t.Fatalf("expected positive resumed PID, got %d", pid1b)
+	}
+
+	if err := s1b.Send("follow up", "m3", nil, nil); err != nil {
+		t.Fatalf("s1b.Send: %v", err)
+	}
+	smokeResult(t, s1b, "MANAGED_OK", "")
+
+	if err := a.Stop(); err != nil {
+		t.Fatalf("a.Stop: %v", err)
+	}
+	waitUntilProcessGone(t, pid2, 3*time.Second)
+	waitUntilProcessGone(t, pid1b, 3*time.Second)
 }

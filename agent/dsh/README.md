@@ -24,8 +24,29 @@ mode = "default"
 launch URL into `base_url` also works: its token is extracted and removed
 from the URL before logging. Supplying a token selects the authenticated
 Remote transport; without a token the adapter uses the legacy transport.
-Use the new launch token after restarting DSH. The adapter does not start
+Use the new launch token after restarting DSH. In external mode the adapter does not start
 or stop the shared DSH server.
+
+To let cc-connect spawn and manage an isolated `dsh web` process per session instead of
+connecting to a pre-started server:
+
+```toml
+[projects.agent]
+type = "dsh"
+
+[projects.agent.options]
+work_dir = "/absolute/project/path"
+managed = true
+# cmd = "dsh"
+# patch = "/absolute/dsh-patch.yaml"
+# dsh_home = "/absolute/dsh-home"
+# startup_timeout_secs = 60
+# env = { DEEPSEEK_API_KEY = "..." }
+```
+
+`managed = true` cannot be combined with `base_url` or `token`. When set, each session
+launches `cmd --profile web [--patch <patch>] --host 127.0.0.1 --port 0 --no-open` in
+its own process group and terminates it when the session closes.
 
 The Remote handshake sends the token in `/connect?token=...`. Server or proxy
 access logs may therefore contain it even though cc-connect removes it from
@@ -110,4 +131,7 @@ DSH_SMOKE_URL=http://127.0.0.1:3080 \
 DSH_TOKEN='<launch token>' \
 DSH_SMOKE_WORKDIR=/absolute/project/path \
 go test -tags smoke ./agent/dsh -run TestSmoke_RoundTrip -v
+
+DSH_CLI=/absolute/path/to/dsh \
+go test -tags smoke ./agent/dsh -run TestSmoke_ManagedLifecycle -v
 ```

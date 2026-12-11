@@ -8,6 +8,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -38,6 +40,18 @@ type Agent struct {
 	effort      string
 	effortCache []string // efforts of the current model, refreshed per StartSession
 	client      *rpcClient
+
+	managed         managedConfig
+	ctrlMu          sync.Mutex
+	ctrlServer      *managedServer
+	ctrlClient      *rpcClient
+	ctrlIdleTimer   *time.Timer
+	ctrlGen         uint64
+	activeServersMu sync.Mutex
+	activeServers   map[*managedServer]struct{}
+	stopped         bool
+	stopCtx         context.Context
+	stopCancel      context.CancelFunc
 }
 
 // normalizeMode maps cc-connect permission modes onto dsh permission presets.
@@ -74,20 +88,33 @@ func modePreset(mode string) string {
 //
 // Options:
 //
-//	base_url      dsh web server URL (default "http://127.0.0.1:3080")
-//	token         Remote API launch token (or DSH_TOKEN / launch URL query)
-//	work_dir      project directory used as session cwd (default ".")
-//	agent_preset  optional dsh agent preset name for new sessions
-//	model         optional "provider/model" override applied at session start
-//	timeout_mins  optional per-turn timeout in minutes (0 = unlimited)
+//	base_url              dsh web server URL (default "http://127.0.0.1:3080")
+//	token                 Remote API launch token (or DSH_TOKEN / launch URL query)
+//	managed               auto-manage one isolated `dsh web` process per session (bool)
+//	cmd                   dsh executable name or path in managed mode (default "dsh")
+//	patch                 optional --patch config file path passed to managed `dsh web`
+//	dsh_home              optional DSH_HOME override for managed processes and skills
+//	env                   optional extra environment table for managed processes
+//	startup_timeout_secs  startup timeout in seconds for managed processes (default 60)
+//	work_dir              project directory used as session cwd (default ".")
+//	agent_preset          optional dsh agent preset name for new sessions
+//	model                 optional "provider/model" override applied at session start
+//	timeout_mins          optional per-turn timeout in minutes (0 = unlimited)
 //
-// The server is NOT required to be reachable at construction time — startup
-// stays non-blocking. Sessions fail with a clear message until `dsh web` is
-// running.
+// In external mode the server is NOT required to be reachable at construction
+// time — startup stays non-blocking.
 func New(opts map[string]any) (core.Agent, error) {
-	baseURL, token, err := connectionOptions(opts)
+	managed, err := parseManagedConfig(opts)
 	if err != nil {
 		return nil, err
+	}
+
+	var baseURL, token string
+	if !managed.enabled {
+		baseURL, token, err = connectionOptions(opts)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	workDir, _ := opts["work_dir"].(string)
@@ -119,31 +146,45 @@ func New(opts map[string]any) (core.Agent, error) {
 		timeout = time.Duration(v * float64(time.Minute))
 	}
 
-	slog.Info("dsh: agent created", "base_url", baseURL, "work_dir", workDir,
-		"agent_preset", agentPreset, "model", model, "effort", effort, "timeout", timeout)
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 
-	// Soft reachability probe: warn early about a missing server without
-	// blocking project startup (the server may still be booting).
-	client := newRPCClient(baseURL)
-	client.token = token
-	probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
-	defer cancel()
-	if err := client.call(probeCtx, "session.list", map[string]any{}, nil); err != nil {
-		slog.Warn("dsh: web server is not ready",
-			"base_url", baseURL, "detail", probeFailureDetail(err))
+	var client *rpcClient
+	if managed.enabled {
+		slog.Info("dsh: agent created", "managed", true, "cmd", managed.cmd,
+			"patch", managed.patch, "dsh_home", managed.dshHome,
+			"work_dir", workDir, "agent_preset", agentPreset, "model", model,
+			"effort", effort, "timeout", timeout)
 	} else {
-		slog.Info("dsh: web server reachable", "base_url", baseURL)
+		slog.Info("dsh: agent created", "base_url", baseURL, "work_dir", workDir,
+			"agent_preset", agentPreset, "model", model, "effort", effort, "timeout", timeout)
+
+		// Soft reachability probe: warn early about a missing server without
+		// blocking project startup (the server may still be booting).
+		client = newRPCClient(baseURL)
+		client.token = token
+		probeCtx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		if err := client.call(probeCtx, "session.list", map[string]any{}, nil); err != nil {
+			slog.Warn("dsh: web server is not ready",
+				"base_url", baseURL, "detail", probeFailureDetail(err))
+		} else {
+			slog.Info("dsh: web server reachable", "base_url", baseURL)
+		}
 	}
 
 	return &Agent{
-		baseURL:     baseURL,
-		workDir:     workDir,
-		agentPreset: agentPreset,
-		model:       model,
-		effort:      effort,
-		mode:        mode,
-		timeout:     timeout,
-		client:      client,
+		baseURL:       baseURL,
+		workDir:       workDir,
+		agentPreset:   agentPreset,
+		model:         model,
+		effort:        effort,
+		mode:          mode,
+		timeout:       timeout,
+		client:        client,
+		managed:       managed,
+		activeServers: map[*managedServer]struct{}{},
+		stopCtx:       stopCtx,
+		stopCancel:    stopCancel,
 	}, nil
 }
 
@@ -156,6 +197,161 @@ func optsString(opts map[string]any, key string) string {
 
 func (a *Agent) Name() string { return "dsh" }
 
+func (a *Agent) newStartContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	startCtx, cancel := context.WithCancel(ctx)
+	if a.stopCtx == nil {
+		return startCtx, cancel
+	}
+	stopWatch := context.AfterFunc(a.stopCtx, cancel)
+	return startCtx, func() {
+		stopWatch()
+		cancel()
+	}
+}
+
+func (a *Agent) isStopped() bool {
+	a.activeServersMu.Lock()
+	defer a.activeServersMu.Unlock()
+	return a.stopped
+}
+
+func (a *Agent) registerServer(srv *managedServer) bool {
+	a.activeServersMu.Lock()
+	defer a.activeServersMu.Unlock()
+	if a.stopped {
+		return false
+	}
+	if a.activeServers == nil {
+		a.activeServers = map[*managedServer]struct{}{}
+	}
+	a.activeServers[srv] = struct{}{}
+	return true
+}
+
+func (a *Agent) unregisterServer(srv *managedServer) {
+	if srv == nil {
+		return
+	}
+	a.activeServersMu.Lock()
+	delete(a.activeServers, srv)
+	a.activeServersMu.Unlock()
+}
+
+func (a *Agent) firstLiveServer() *managedServer {
+	a.activeServersMu.Lock()
+	defer a.activeServersMu.Unlock()
+	for srv := range a.activeServers {
+		if srv != nil && !srv.exited() {
+			return srv
+		}
+	}
+	return nil
+}
+
+func (a *Agent) resetCtrlIdleLocked() {
+	if a.ctrlIdleTimer != nil {
+		a.ctrlIdleTimer.Stop()
+	}
+	a.ctrlGen++
+	gen := a.ctrlGen
+	a.ctrlIdleTimer = time.AfterFunc(managedControlIdleTimeout, func() {
+		a.stopIdleCtrl(gen)
+	})
+}
+
+func (a *Agent) stopIdleCtrl(gen uint64) {
+	a.ctrlMu.Lock()
+	if a.ctrlGen != gen {
+		a.ctrlMu.Unlock()
+		return
+	}
+	srv := a.ctrlServer
+	client := a.ctrlClient
+	a.ctrlServer = nil
+	a.ctrlClient = nil
+	a.ctrlIdleTimer = nil
+	a.ctrlMu.Unlock()
+
+	if client != nil {
+		client.closeRemote()
+	}
+	if srv != nil {
+		_ = srv.stop()
+	}
+}
+
+func (a *Agent) stopCtrlNow() error {
+	a.ctrlMu.Lock()
+	a.ctrlGen++
+	if a.ctrlIdleTimer != nil {
+		a.ctrlIdleTimer.Stop()
+		a.ctrlIdleTimer = nil
+	}
+	srv := a.ctrlServer
+	client := a.ctrlClient
+	a.ctrlServer = nil
+	a.ctrlClient = nil
+	a.ctrlMu.Unlock()
+
+	if client != nil {
+		client.closeRemote()
+	}
+	if srv != nil {
+		return srv.stop()
+	}
+	return nil
+}
+
+func (a *Agent) catalogClient(ctx context.Context) (*rpcClient, error) {
+	if !a.managed.enabled {
+		return a.client, nil
+	}
+	if a.isStopped() {
+		return nil, fmt.Errorf("dsh: agent is stopped")
+	}
+	if srv := a.firstLiveServer(); srv != nil {
+		return srv.catalogClient(), nil
+	}
+
+	a.mu.RLock()
+	cfg := a.managed
+	workDir := a.workDir
+	a.mu.RUnlock()
+
+	a.ctrlMu.Lock()
+	defer a.ctrlMu.Unlock()
+	if a.isStopped() {
+		return nil, fmt.Errorf("dsh: agent is stopped")
+	}
+	if a.ctrlServer != nil && !a.ctrlServer.exited() && a.ctrlClient != nil {
+		a.resetCtrlIdleLocked()
+		return a.ctrlClient, nil
+	}
+	if a.ctrlClient != nil {
+		a.ctrlClient.closeRemote()
+		a.ctrlClient = nil
+	}
+	if a.ctrlServer != nil {
+		_ = a.ctrlServer.stop()
+		a.ctrlServer = nil
+	}
+
+	startCtx, cancel := a.newStartContext(ctx)
+	defer cancel()
+	srv, err := startManagedServer(startCtx, cfg, workDir, nil)
+	if err != nil {
+		return nil, err
+	}
+	if a.isStopped() {
+		_ = srv.stop()
+		return nil, fmt.Errorf("dsh: agent is stopped")
+	}
+	a.ctrlServer = srv
+	a.ctrlClient = srv.readonlyClient()
+	a.resetCtrlIdleLocked()
+	return a.ctrlClient, nil
+}
+
 // StartSession creates or resumes a dsh session for this project and
 // attaches the aggregated event stream.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
@@ -164,16 +360,46 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	effort, mode := a.effort, a.mode
 	platformPrompt := a.platformPrompt
 	env := append([]string(nil), a.sessionEnv...)
-	client := a.client.sessionClient()
+	managedCfg := a.managed
+	sharedClient := a.client
 	a.mu.RUnlock()
+
+	var srv *managedServer
+	var client *rpcClient
+	if managedCfg.enabled {
+		if a.isStopped() {
+			return nil, fmt.Errorf("dsh: agent is stopped")
+		}
+		startCtx, cancel := a.newStartContext(ctx)
+		defer cancel()
+		var err error
+		srv, err = startManagedServer(startCtx, managedCfg, workDir, env)
+		if err != nil {
+			return nil, err
+		}
+		if !a.registerServer(srv) {
+			_ = srv.stop()
+			return nil, fmt.Errorf("dsh: agent is stopped")
+		}
+		client = srv.sessionClient()
+	} else {
+		client = sharedClient.sessionClient()
+	}
 
 	s, err := newDshSession(ctx, client, workDir, sessionID, preset, model, effort, timeout, env)
 	if err != nil {
 		if client.sessionOwned {
 			client.closeRemote()
 		}
+		if srv != nil {
+			_ = srv.stop()
+			a.unregisterServer(srv)
+		}
 		return nil, err
 	}
+
+	s.server = srv
+	s.onServerStop = a.unregisterServer
 
 	s.envBlock = core.AgentSystemPrompt() + "\n" + platformPrompt + "\n" + s.envBlock
 	if mode != "" {
@@ -196,9 +422,13 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 // ListSessions returns the dsh sessions persisted for this project's cwd.
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
 	a.mu.RLock()
-	client := a.client
 	workDir := a.workDir
 	a.mu.RUnlock()
+
+	client, err := a.catalogClient(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("dsh: list sessions: %w", err)
+	}
 
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
@@ -234,8 +464,32 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 	return sessions, nil
 }
 
-// Stop closes this agent's catalog connection; the shared server keeps running.
-func (a *Agent) Stop() error { a.client.closeRemote(); return nil }
+// Stop closes this agent's catalog connection and stops any managed server processes.
+func (a *Agent) Stop() error {
+	if a.stopCancel != nil {
+		a.stopCancel()
+	}
+
+	a.activeServersMu.Lock()
+	a.stopped = true
+	var servers []*managedServer
+	for srv := range a.activeServers {
+		servers = append(servers, srv)
+	}
+	a.activeServers = nil
+	a.activeServersMu.Unlock()
+
+	if a.client != nil {
+		a.client.closeRemote()
+	}
+	firstErr := a.stopCtrlNow()
+	for _, srv := range servers {
+		if err := srv.stop(); err != nil && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
 
 // ── WorkDirSwitcher ─────────────────────────────────────────────
 
@@ -244,8 +498,13 @@ func (a *Agent) SetWorkDir(dir string) {
 		dir = abs
 	}
 	a.mu.Lock()
-	defer a.mu.Unlock()
+	changed := a.workDir != dir
 	a.workDir = dir
+	managed := a.managed.enabled
+	a.mu.Unlock()
+	if changed && managed {
+		_ = a.stopCtrlNow()
+	}
 	slog.Info("dsh: work_dir changed", "work_dir", dir)
 }
 
@@ -264,9 +523,14 @@ func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
 		return false
 	}
 	a.mu.RLock()
-	client := a.client
 	workDir := a.workDir
 	a.mu.RUnlock()
+
+	client, err := a.catalogClient(ctx)
+	if err != nil {
+		slog.Warn("dsh: validate session id: connect failed", "error", err)
+		return false
+	}
 
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
@@ -339,11 +603,13 @@ func (a *Agent) GetModel() string {
 // Remote servers expose their full catalog before the first session. Legacy
 // servers need an existing project session to query their catalog.
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
-	a.mu.RLock()
-	client := a.client
-	a.mu.RUnlock()
+	client, err := a.catalogClient(ctx)
+	if err != nil {
+		slog.Warn("dsh: model discovery connect failed", "error", err)
+		return nil
+	}
 
-	if client.token != "" {
+	if a.managed.enabled || (client != nil && client.token != "") {
 		var models sessionModels
 		if err := client.call(ctx, "session.models", map[string]any{}, &models); err != nil {
 			slog.Warn("dsh: model discovery failed", "error", err)
@@ -494,7 +760,15 @@ func fetchEffortOptions(ctx context.Context, client *rpcClient, sessionID string
 
 // ── AgentDoctorInfo + DoctorChecker ─────────────────────────────
 
-func (a *Agent) CLIBinaryName() string  { return "dsh" }
+func (a *Agent) CLIBinaryName() string {
+	a.mu.RLock()
+	managed := a.managed
+	a.mu.RUnlock()
+	if managed.enabled && managed.cmd != "" {
+		return managed.cmd
+	}
+	return defaultManagedCmd
+}
 func (a *Agent) CLIDisplayName() string { return "DeepSeek Harness (dsh)" }
 
 // WorkspaceAgentOptions preserves connection and runtime settings while the
@@ -502,9 +776,43 @@ func (a *Agent) CLIDisplayName() string { return "DeepSeek Harness (dsh)" }
 func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	if a.managed.enabled {
+		opts := map[string]any{
+			"managed":          true,
+			"agent_preset":     a.agentPreset,
+			"model":            a.model,
+			"reasoning_effort": a.effort,
+			"mode":             a.mode,
+			"timeout_mins":     a.timeout.Minutes(),
+		}
+		if a.managed.cmd != "" {
+			opts["cmd"] = a.managed.cmd
+		}
+		if a.managed.patch != "" {
+			opts["patch"] = a.managed.patch
+		}
+		if a.managed.dshHome != "" {
+			opts["dsh_home"] = a.managed.dshHome
+		}
+		if len(a.managed.env) > 0 {
+			envCopy := make(map[string]string, len(a.managed.env))
+			for k, v := range a.managed.env {
+				envCopy[k] = v
+			}
+			opts["env"] = envCopy
+		}
+		if a.managed.startupTimeout > 0 {
+			opts["startup_timeout_secs"] = int(a.managed.startupTimeout.Seconds())
+		}
+		return opts
+	}
+	var token string
+	if a.client != nil {
+		token = a.client.token
+	}
 	return map[string]any{
 		"base_url":         a.baseURL,
-		"token":            a.client.token,
+		"token":            token,
 		"agent_preset":     a.agentPreset,
 		"model":            a.model,
 		"reasoning_effort": a.effort,
@@ -527,12 +835,52 @@ func probeFailureDetail(err error) string {
 	}
 }
 
-// DoctorChecks reports the dsh web server's reachability.
+// DoctorChecks reports managed binary readiness or external server reachability.
 func (a *Agent) DoctorChecks(ctx context.Context) []core.DoctorCheckResult {
 	a.mu.RLock()
+	managed := a.managed
 	client := a.client
 	baseURL := a.baseURL
 	a.mu.RUnlock()
+
+	if managed.enabled {
+		cmdName := managed.cmd
+		if cmdName == "" {
+			cmdName = defaultManagedCmd
+		}
+		start := time.Now()
+		resolved, err := exec.LookPath(cmdName)
+		latency := time.Since(start)
+		if err != nil {
+			return []core.DoctorCheckResult{{
+				Name:   "dsh binary",
+				Status: core.DoctorFail,
+				Detail: fmt.Sprintf("%q not found: %v", cmdName, err),
+			}}
+		}
+		checks := []core.DoctorCheckResult{{
+			Name:    "dsh binary",
+			Status:  core.DoctorPass,
+			Detail:  resolved,
+			Latency: latency,
+		}}
+		if managed.patch != "" {
+			if _, err := os.Stat(managed.patch); err != nil {
+				checks = append(checks, core.DoctorCheckResult{
+					Name:   "dsh patch config",
+					Status: core.DoctorFail,
+					Detail: fmt.Sprintf("%s not readable: %v", managed.patch, err),
+				})
+			} else {
+				checks = append(checks, core.DoctorCheckResult{
+					Name:   "dsh patch config",
+					Status: core.DoctorPass,
+					Detail: managed.patch,
+				})
+			}
+		}
+		return checks
+	}
 
 	start := time.Now()
 	probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
