@@ -226,6 +226,9 @@ func nameCCSwitchImports(providers []CCSwitchProviderInfo) []CCSwitchProviderInf
 }
 
 func (m *ManagementServer) Start() {
+	if webAssetsError != nil {
+		slog.Warn("web: embedded dist assets unavailable; web admin disabled", "error", webAssetsError)
+	}
 	mux := http.NewServeMux()
 	handler := m.buildHandler(mux)
 
