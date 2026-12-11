@@ -581,3 +581,26 @@ func TestUnsolicitedProgress_FinalUpdateFailureSettlesCardAndFallsBack(t *testin
 		t.Fatalf("fallback sent = %v, want plain final body", sent)
 	}
 }
+
+func TestUnsolicitedProgress_FinalUpdateFailureDeletesCardWhenSettlementFails(t *testing.T) {
+	_, p, agentSession, _ := newUnsolicitedProgressTestReader(t, "full")
+	p.updateMsgFn = func(_ context.Context, _ any, content string) error {
+		if strings.Contains(content, "status=done") {
+			return errors.New("terminal update unavailable")
+		}
+		return nil
+	}
+
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "generate"}
+	agentSession.events <- Event{Type: EventResult, Content: "oversized final answer", Done: true}
+
+	waitForUnsolicitedProgress(t, func() bool {
+		return len(p.snapshotDeleted()) == 1 && len(p.getSent()) == 1
+	})
+	if deleted := p.snapshotDeleted(); len(deleted) != 1 || deleted[0] != "card-1" {
+		t.Fatalf("deleted cards = %v, want the stale progress card", deleted)
+	}
+	if sent := p.getSent(); len(sent) != 1 || sent[0] != "oversized final answer" {
+		t.Fatalf("fallback sent = %v, want plain final body", sent)
+	}
+}
