@@ -355,6 +355,8 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
+	runtimeConfigGen      atomic.Uint64
 	name                  string
 	agent                 Agent
 	platforms             []Platform
@@ -640,6 +642,13 @@ type interactiveState struct {
 	// reply), drainPendingMessages restarts the session once the session
 	// goes idle so the next turn picks up the new model.
 	restartAfterTurn bool
+
+	// Runtime model/effort active when this state's agentSession was started;
+	// checked on reuse so POST /model recycles warm idle sessions cleanly.
+	hasRuntimeConfig bool
+	spawnedModel     string
+	spawnedEffort    string
+	spawnedConfigGen uint64
 }
 
 // latestUserMessageWatermarkLocked returns the highest UserMessageTimeMs among
@@ -4726,12 +4735,22 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// wrong conversation context.
 		wantID := session.GetAgentSessionID()
 		currentID := state.agentSession.CurrentSessionID()
+		liveAgent := state.agent
+		if liveAgent == nil {
+			liveAgent = e.agent
+		}
+		wantModel := agentRuntimeModel(liveAgent)
+		wantEffort := agentRuntimeEffort(liveAgent)
+		wantGen := e.runtimeConfigGen.Load()
+		modelOrEffortChanged := state.spawnedConfigGen != wantGen ||
+			(state.hasRuntimeConfig && (state.spawnedModel != wantModel || state.spawnedEffort != wantEffort))
 		// Reuse only when the live process matches what the Session expects:
 		// - IDs match (same Claude session), or
-		// - the process has not reported an ID yet (startup; empty want is OK).
+		// - the process has not reported an ID yet (startup; empty want is OK),
+		// - and neither model, effort, nor runtime config generation changed.
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
-		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
+		needRecycle := (currentID != "" && (wantID == "" || wantID != currentID)) || modelOrEffortChanged
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
@@ -4743,6 +4762,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			"session_key", sessionKey,
 			"want_agent_session", wantID,
 			"have_agent_session", currentID,
+			"model_or_effort_changed", modelOrEffortChanged,
 		)
 		e.stopUnsolicitedReader(state)
 		state.markStopped()
@@ -4844,6 +4864,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
+	spawnedModel := agentRuntimeModel(agent)
+	spawnedEffort := agentRuntimeEffort(agent)
+	spawnedGen := e.runtimeConfigGen.Load()
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	agentSession, err := agent.StartSession(e.ctx, startSessionID)
@@ -4918,6 +4941,10 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		replyCtx:         replyCtx,
 		agent:            agent,
 		eventsNeedResync: true,
+		hasRuntimeConfig: true,
+		spawnedModel:     spawnedModel,
+		spawnedEffort:    spawnedEffort,
+		spawnedConfigGen: spawnedGen,
 	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
@@ -11491,6 +11518,155 @@ func parseModelSwitchArgs(args []string) (string, bool) {
 // persists the change so reloads keep the selected default.
 func (e *Engine) switchModel(target string) (string, error) {
 	return e.switchModelOnAgent(e.agent, target, true)
+}
+
+// ErrInvalidModelUpdate indicates a runtime /model API call supplied an invalid
+// or unsupported model or reasoning effort.
+var ErrInvalidModelUpdate = errors.New("invalid model update")
+
+func agentRuntimeModel(agent Agent) string {
+	if ms, ok := agent.(ModelSwitcher); ok {
+		return ms.GetModel()
+	}
+	return ""
+}
+
+func agentRuntimeEffort(agent Agent) string {
+	if rs, ok := agent.(ReasoningEffortSwitcher); ok {
+		return rs.GetReasoningEffort()
+	}
+	return ""
+}
+
+// SetRuntimeModelAndEffort updates the engine's active model and/or reasoning
+// effort, persists the selection, and arranges for warm or busy sessions to
+// apply the change on their next turn without interrupting any turn in flight.
+func (e *Engine) SetRuntimeModelAndEffort(model *string, effort *string) (string, string, error) {
+	if model == nil && effort == nil {
+		return "", "", fmt.Errorf("%w: model or effort is required", ErrInvalidModelUpdate)
+	}
+
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	if model != nil {
+		if strings.TrimSpace(*model) == "" {
+			return "", "", fmt.Errorf("%w: model cannot be empty", ErrInvalidModelUpdate)
+		}
+		if _, ok := e.agent.(ModelSwitcher); !ok {
+			return "", "", fmt.Errorf("%w: agent does not support model switching", ErrInvalidModelUpdate)
+		}
+	}
+
+	prevModel := agentRuntimeModel(e.agent)
+	prevEffort := agentRuntimeEffort(e.agent)
+	var prevProvider string
+	if ps, ok := e.agent.(ProviderSwitcher); ok {
+		if active := ps.GetActiveProvider(); active != nil {
+			prevProvider = active.Name
+		}
+	}
+
+	modelChanged := false
+	if model != nil {
+		targetModel := strings.TrimSpace(*model)
+		if targetModel != prevModel {
+			if _, err := e.switchModelOnAgent(e.agent, targetModel, true); err != nil {
+				return "", "", err
+			}
+			modelChanged = true
+		}
+	}
+
+	rollbackModel := func() {
+		if !modelChanged {
+			return
+		}
+		restoreEffort := func() {
+			// Restoring model first is required because agents such as antigravity/pi
+			// may clear effort inside SetModel when targeting a non-effort model.
+			if rs, ok := e.agent.(ReasoningEffortSwitcher); ok {
+				rs.SetReasoningEffort(prevEffort)
+			}
+		}
+		if ps, ok := e.agent.(ProviderSwitcher); ok && prevProvider != "" {
+			providers := ps.ListProviders()
+			if updated, found := SetProviderModel(providers, prevProvider, prevModel); found {
+				if e.providerModelSaveFunc != nil {
+					if err := e.providerModelSaveFunc(prevProvider, prevModel); err != nil {
+						slog.Warn("rollback provider model save failed", "provider", prevProvider, "err", err)
+					}
+				}
+				ps.SetProviders(updated)
+				if ms, ok := e.agent.(ModelSwitcher); ok {
+					ms.SetModel(prevModel)
+				}
+				ps.SetActiveProvider(prevProvider)
+				restoreEffort()
+				return
+			}
+		}
+		if e.modelSaveFunc != nil {
+			if err := e.modelSaveFunc(prevModel); err != nil {
+				slog.Warn("rollback model save failed", "model", prevModel, "err", err)
+			}
+		}
+		if ms, ok := e.agent.(ModelSwitcher); ok {
+			ms.SetModel(prevModel)
+		}
+		restoreEffort()
+	}
+
+	if effort != nil {
+		rawEffort := strings.TrimSpace(*effort)
+		rs, ok := e.agent.(ReasoningEffortSwitcher)
+		if !ok {
+			if rawEffort != "" {
+				rollbackModel()
+				return "", "", fmt.Errorf("%w: agent does not support reasoning effort switching", ErrInvalidModelUpdate)
+			}
+		} else {
+			targetEffort := ""
+			if rawEffort != "" {
+				efforts := rs.AvailableReasoningEfforts()
+				target := strings.ToLower(rawEffort)
+				if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
+					target = efforts[idx-1]
+				}
+				valid := false
+				for _, avail := range efforts {
+					if avail == target {
+						valid = true
+						break
+					}
+				}
+				if !valid {
+					rollbackModel()
+					return "", "", fmt.Errorf("%w: invalid reasoning effort %q", ErrInvalidModelUpdate, *effort)
+				}
+				targetEffort = target
+			}
+			rs.SetReasoningEffort(targetEffort)
+		}
+	}
+
+	e.runtimeConfigGen.Add(1)
+
+	e.interactiveMu.Lock()
+	for _, state := range e.interactiveStates {
+		if state == nil {
+			continue
+		}
+		state.mu.Lock()
+		if !state.stopped && state.agentSession != nil && state.agentSession.Alive() &&
+			state.busySession != nil && state.busySession.Busy() {
+			state.restartAfterTurn = true
+		}
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+
+	return agentRuntimeModel(e.agent), agentRuntimeEffort(e.agent), nil
 }
 
 // switchModelOnAgent applies a runtime model selection to the provided agent.
