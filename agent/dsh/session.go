@@ -54,7 +54,9 @@ type dshSession struct {
 	watchdogEchoed    bool   // matching native echo permits completion after reordered start
 	watchdogAfterTurn int    // native turn observed before this prompt was submitted
 	turnUncertain     bool   // an unsuccessful receipt cannot prove whether its prompt ran
-	lastUsage         *tokenUsage
+	turnUsage         tokenUsage
+	hasTurnUsage      bool
+	stepUsage         *tokenUsage
 	toolNames         map[string]string   // callId → tool name (for tool/result)
 	seenCalls         map[string]struct{} // durable tool/call ids already surfaced as EventToolUse
 	turnDone          chan struct{}       // closed on completion/cancellation; fresh per Send()
@@ -634,13 +636,20 @@ func (s *dshSession) handleSessionEvent(raw json.RawMessage) {
 		if s.turnDone != nil && s.client.token == "" && !s.turnUncertain && data.Turn >= s.watchdogTurn {
 			s.watchdogTurn = data.Turn
 		}
-		s.lastUsage = nil
+		s.turnUsage = tokenUsage{}
+		s.hasTurnUsage = false
+		s.stepUsage = nil
 		s.toolNames = make(map[string]string)
 		s.seenCalls = make(map[string]struct{})
 		s.turnMu.Unlock()
 		// Deliver anything left over from a previous turn before the new one.
 		s.textAgg.Flush()
 		s.thinkAgg.Flush()
+
+	case "step/start":
+		s.turnMu.Lock()
+		s.commitStepUsageLocked()
+		s.turnMu.Unlock()
 
 	case "user/message":
 		// Native echoes carry the originating HTTP RPC id even if its receipt
@@ -675,11 +684,14 @@ func (s *dshSession) handleSessionEvent(raw json.RawMessage) {
 	case "assistant/message":
 		// The assembled message duplicates the chunk stream; only the usage
 		// accounting is new information.
+		s.turnMu.Lock()
 		if data.Usage != nil {
-			s.turnMu.Lock()
-			s.lastUsage = data.Usage
-			s.turnMu.Unlock()
+			s.addTurnUsageLocked(data.Usage)
+			s.stepUsage = nil
+		} else {
+			s.commitStepUsageLocked()
 		}
+		s.turnMu.Unlock()
 
 	case "tool/call":
 		s.turnMu.Lock()
@@ -767,12 +779,31 @@ func (s *dshSession) handleChunk(chunk *streamChunk) {
 		if chunk.Usage != nil {
 			s.turnMu.Lock()
 			u := *chunk.Usage
-			s.lastUsage = &u
+			s.stepUsage = &u
 			s.turnMu.Unlock()
 		}
 	default:
 		// block-start / block-end / finish — the deltas already carried the content.
 	}
+}
+
+func (s *dshSession) addTurnUsageLocked(u *tokenUsage) {
+	if u == nil {
+		return
+	}
+	s.turnUsage.InputTokens += u.InputTokens
+	s.turnUsage.OutputTokens += u.OutputTokens
+	s.turnUsage.CacheReadTokens += u.CacheReadTokens
+	s.turnUsage.CacheWriteTokens += u.CacheWriteTokens
+	s.hasTurnUsage = true
+}
+
+func (s *dshSession) commitStepUsageLocked() {
+	if s.stepUsage == nil {
+		return
+	}
+	s.addTurnUsageLocked(s.stepUsage)
+	s.stepUsage = nil
 }
 
 func (s *dshSession) finishTurn(data sessionEventData) {
@@ -784,8 +815,14 @@ func (s *dshSession) finishTurn(data sessionEventData) {
 	if data.Turn > s.currentTurn {
 		s.currentTurn = data.Turn
 	}
-	usage = s.lastUsage
-	s.lastUsage = nil
+	s.commitStepUsageLocked()
+	if s.hasTurnUsage {
+		u := s.turnUsage
+		usage = &u
+	}
+	s.turnUsage = tokenUsage{}
+	s.hasTurnUsage = false
+	s.stepUsage = nil
 	if data.Turn == s.watchdogTurn || (s.watchdogEchoed && data.Turn > s.watchdogTurn) {
 		s.stopWatchdogLocked()
 	}

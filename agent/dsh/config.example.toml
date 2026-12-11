@@ -74,6 +74,7 @@
 # # dsh_home = "/path/to/.dsh"
 # # startup_timeout_secs = 60
 # # env = { DEEPSEEK_API_KEY = "..." }
+# # shell_env_passthrough = ["CUSTOM_API_TOKEN"]
 # # Remote handshake tokens may appear in server/proxy access logs.
 # # Use HTTPS outside loopback; plain HTTP exposes the token on the network.
 # # agent_preset = "standard"

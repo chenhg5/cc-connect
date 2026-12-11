@@ -42,11 +42,15 @@ managed = true
 # dsh_home = "/absolute/dsh-home"
 # startup_timeout_secs = 60
 # env = { DEEPSEEK_API_KEY = "..." }
+# shell_env_passthrough = ["CUSTOM_API_TOKEN"]
 ```
 
 `managed = true` cannot be combined with `base_url` or `token`. When set, each session
 launches `cmd --profile web [--patch <patch>] --host 127.0.0.1 --port 0 --no-open` in
-its own process group and terminates it when the session closes.
+its own process group and terminates it when the session closes. On POSIX hosts,
+`shell_env_passthrough` (along with scrubbed session env variables such as `CC_SESSION_KEY`)
+is bridged via a private `0600` `BASH_ENV` file so DSH's child `bash -c` calls keep them
+despite `@deepseek-ai/dsh-subprocess`'s credential scrub.
 
 The Remote handshake sends the token in `/connect?token=...`. Server or proxy
 access logs may therefore contain it even though cc-connect removes it from
