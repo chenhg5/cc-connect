@@ -332,8 +332,13 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 		if processErr != nil {
 			slog.Error("antigravitySession: process failed", "error", processErr)
+			ev := core.Event{Type: core.EventError, Error: processErr}
+			if isAgyQuotaExhaustion(extractAgyStderrErrorLine(stderrMsg)) {
+				ev.Error = fmt.Errorf("quota exhausted")
+				ev.Metadata = map[string]any{"quota_exhausted": true}
+			}
 			select {
-			case as.events <- core.Event{Type: core.EventError, Error: processErr}:
+			case as.events <- ev:
 			case <-as.ctx.Done():
 			}
 		}
