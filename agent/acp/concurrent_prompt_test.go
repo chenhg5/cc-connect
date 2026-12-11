@@ -17,10 +17,10 @@ import (
 func TestACPSession_ConcurrentPromptSteerOrdersEvents(t *testing.T) {
 	srvIn, cliOut := io.Pipe()
 	cliIn, srvOut := io.Pipe()
-	defer srvIn.Close()
-	defer cliOut.Close()
-	defer cliIn.Close()
-	defer srvOut.Close()
+	defer func() { _ = srvIn.Close() }()
+	defer func() { _ = cliOut.Close() }()
+	defer func() { _ = cliIn.Close() }()
+	defer func() { _ = srvOut.Close() }()
 
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
