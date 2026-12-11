@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -818,7 +819,12 @@ func summarizeToolInput(tool string, input map[string]any) string {
 	}
 	s := string(b)
 	if len(s) > 200 {
-		s = s[:200] + "..."
+		// Back up to a rune boundary so a multi-byte character is not split.
+		n := 200
+		for n > 0 && !utf8.RuneStart(s[n]) {
+			n--
+		}
+		s = s[:n] + "..."
 	}
 	return s
 }

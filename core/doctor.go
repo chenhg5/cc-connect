@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 type DoctorStatus int
@@ -155,7 +156,12 @@ func checkCLIAuth(ctx context.Context, bin string, args []string, label string) 
 			detail = err.Error()
 		}
 		if len(detail) > 120 {
-			detail = detail[:120] + "..."
+			// Back up to a rune boundary so a multi-byte character is not split.
+			n := 120
+			for n > 0 && !utf8.RuneStart(detail[n]) {
+				n--
+			}
+			detail = detail[:n] + "..."
 		}
 		return []DoctorCheckResult{{
 			Name:    fmt.Sprintf("%s Auth", label),

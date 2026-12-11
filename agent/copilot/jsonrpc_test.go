@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -174,3 +175,14 @@ func TestSummarizeToolInput(t *testing.T) {
 
 // Verify interface compliance at compile time
 var _ core.ContextUsageReporter = (*copilotSession)(nil)
+
+func TestSummarizeToolInputKeepsUTF8WhenTruncating(t *testing.T) {
+	// Each CJK rune is 3 bytes, so the 200-byte cut falls inside a rune.
+	got := summarizeToolInput("test", map[string]any{"data": strings.Repeat("界", 100)})
+	if !utf8.ValidString(got) {
+		t.Fatalf("summarizeToolInput produced invalid UTF-8: %q", got)
+	}
+	if !strings.HasSuffix(got, "...") {
+		t.Fatalf("summarizeToolInput = %q, want truncation suffix", got)
+	}
+}
