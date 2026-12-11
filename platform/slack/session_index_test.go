@@ -36,7 +36,9 @@ func TestSyncSessionIndex_PostPinAndInPlaceUpdate(t *testing.T) {
 	var (
 		mu          sync.Mutex
 		postedTexts []string
+		postedAtts  []string
 		updated     []string
+		updatedAtts []string
 		pinned      []string
 	)
 
@@ -49,6 +51,8 @@ func TestSyncSessionIndex_PostPinAndInPlaceUpdate(t *testing.T) {
 			text := "<@UBOT> /switch 14"
 			if ts == "1700.002" {
 				text = "<@UBOT> /switch 6"
+			} else if ts == "1700.003" {
+				text = "<@UBOT> /switch 10"
 			}
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"ok": true,
@@ -66,11 +70,13 @@ func TestSyncSessionIndex_PostPinAndInPlaceUpdate(t *testing.T) {
 		case "/chat.postMessage":
 			mu.Lock()
 			postedTexts = append(postedTexts, r.FormValue("text"))
+			postedAtts = append(postedAtts, r.FormValue("attachments"))
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.999"})
 		case "/chat.update":
 			mu.Lock()
 			updated = append(updated, r.FormValue("text"))
+			updatedAtts = append(updatedAtts, r.FormValue("attachments"))
 			mu.Unlock()
 			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": r.FormValue("ts"), "text": r.FormValue("text")})
 		case "/pins.add":
@@ -121,10 +127,10 @@ func TestSyncSessionIndex_PostPinAndInPlaceUpdate(t *testing.T) {
 	if len(postedTexts) != 1 || len(pinned) != 1 || pinned[0] != "C1:1700.999" {
 		t.Fatalf("posts=%d pins=%v, want 1 post + 1 pin", len(postedTexts), pinned)
 	}
-	body := postedTexts[0]
+	body := postedTexts[0] + "\n" + postedAtts[0]
 	for _, want := range []string{"📌 *Active Sessions* (2)", "/switch 14", "Slack Remote Control", "6f03e0fc", "gemini-4-neon (xhigh)", "/switch 6", "5b09f4e3", "https://example.slack.com/archives/C1/p1700001"} {
 		if !strings.Contains(body, want) {
-			t.Fatalf("index body missing %q:\n%s", want, body)
+			t.Fatalf("index payload missing %q:\n%s", want, body)
 		}
 	}
 
@@ -134,15 +140,31 @@ func TestSyncSessionIndex_PostPinAndInPlaceUpdate(t *testing.T) {
 		t.Fatalf("unchanged sync should be no-op: posts=%d updates=%d", len(postedTexts), len(updated))
 	}
 
-	// Metadata change updates in place.
+	// Adding a 3rd thread + metadata change updates jump cards in place.
 	entries[0].Name = "Renamed Session"
 	entries[0].Model = "gemini-4-pro"
+	entries = append(entries, core.ThreadSessionEntry{
+		SessionKey:      "slack:C1:t:1700.003",
+		AgentSessionID:  "860f592d-1111-2222-3333-444455556666",
+		Name:            "New Thread",
+		Model:           "gemini-4-neon",
+		ReasoningEffort: "xhigh",
+		WorkDir:         "/workspace/new",
+		UpdatedAt:       now.Add(time.Minute),
+	})
 	p.SyncSessionIndex(context.Background(), entries, saved, savePinned)
 	if len(postedTexts) != 1 || len(updated) != 1 {
 		t.Fatalf("expected 1 in-place update, got posts=%d updates=%d", len(postedTexts), len(updated))
 	}
-	if !strings.Contains(updated[0], "Renamed Session") || !strings.Contains(updated[0], "gemini-4-pro (xhigh)") {
-		t.Fatalf("updated text missing new metadata:\n%s", updated[0])
+	var cards []slack.Attachment
+	if err := json.Unmarshal([]byte(updatedAtts[0]), &cards); err != nil {
+		t.Fatalf("unmarshal updated attachments: %v", err)
+	}
+	if len(cards) != 3 {
+		t.Fatalf("updated attachment cards = %d, want 3", len(cards))
+	}
+	if !strings.Contains(cards[0].Text, "/switch 10") || !strings.Contains(updatedAtts[0], "Renamed Session") || !strings.Contains(updatedAtts[0], "gemini-4-pro (xhigh)") {
+		t.Fatalf("updated cards missing new thread or metadata:\n%s", updatedAtts[0])
 	}
 }
 
@@ -216,12 +238,15 @@ func TestFormatSlackSessionIndex_StaysWithinByteBudget(t *testing.T) {
 		})
 	}
 
-	got := formatSlackSessionIndex(entries, metas, "/Users/tester")
-	if len(got) > sessionIndexMaxBytes {
-		t.Fatalf("rendered index len=%d exceeds budget %d", len(got), sessionIndexMaxBytes)
+	header, atts, sig := buildSlackSessionIndex(entries, metas, "/Users/tester")
+	if len(atts) == 0 || len(atts) > sessionIndexMaxCards {
+		t.Fatalf("cards=%d, want 1..%d", len(atts), sessionIndexMaxCards)
 	}
-	if !strings.Contains(got, "older thread(s)") {
-		t.Fatalf("expected truncation footer when exceeding budget:\n%s", got)
+	if len(sig) > sessionIndexMaxBytes+256 {
+		t.Fatalf("rendered index sig len=%d exceeds budget", len(sig))
+	}
+	if !strings.Contains(header, "older thread(s)") {
+		t.Fatalf("expected truncation note in header when exceeding budget:\n%s", header)
 	}
 }
 

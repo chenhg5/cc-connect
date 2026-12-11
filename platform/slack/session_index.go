@@ -17,6 +17,7 @@ import (
 const (
 	sessionIndexHeaderPrefix  = "📌 *Active Sessions*"
 	sessionIndexMaxBytes      = 3400
+	sessionIndexMaxCards      = 20
 	sessionIndexMaxMetaLookup = 25
 	sessionIndexMetaWorkers   = 6
 )
@@ -77,6 +78,9 @@ func (p *Platform) SyncSessionIndex(
 	if p.pinnedVerified == nil {
 		p.pinnedVerified = make(map[string]bool)
 	}
+	if p.archivedChannels == nil {
+		p.archivedChannels = make(map[string]bool)
+	}
 
 	homeDir, _ := os.UserHomeDir()
 	botID := p.botUserID
@@ -90,6 +94,9 @@ func (p *Platform) SyncSessionIndex(
 	for _, ch := range channels {
 		if ctx.Err() != nil {
 			return
+		}
+		if p.archivedChannels[ch] {
+			continue
 		}
 		list := byChannel[ch]
 		sort.Slice(list, func(i, j int) bool {
@@ -105,8 +112,8 @@ func (p *Platform) SyncSessionIndex(
 			return
 		}
 
-		text := formatSlackSessionIndex(list, metas, homeDir)
-		if text == "" {
+		header, attachments, sig := buildSlackSessionIndex(list, metas, homeDir)
+		if header == "" {
 			continue
 		}
 
@@ -121,19 +128,30 @@ func (p *Platform) SyncSessionIndex(
 			}
 		}
 
-		if pinnedTS != "" && p.lastIndexText[ch] == text {
+		if pinnedTS != "" && p.lastIndexText[ch] == sig {
 			p.ensureSessionIndexPinnedLocked(ctx, ch, pinnedTS)
 			continue
 		}
 
+		msgOpts := []slack.MsgOption{
+			slack.MsgOptionText(header, false),
+			slack.MsgOptionDisableLinkUnfurl(),
+			slack.MsgOptionAttachments(attachments...),
+		}
+
 		if pinnedTS != "" {
-			_, _, _, err := p.client.UpdateMessageContext(ctx, ch, pinnedTS, slack.MsgOptionText(text, false))
+			_, _, _, err := p.client.UpdateMessageContext(ctx, ch, pinnedTS, msgOpts...)
 			if err == nil {
-				p.lastIndexText[ch] = text
+				p.lastIndexText[ch] = sig
 				p.ensureSessionIndexPinnedLocked(ctx, ch, pinnedTS)
 				continue
 			}
 			errStr := err.Error()
+			if strings.Contains(errStr, "is_archived") || strings.Contains(errStr, "channel_not_found") {
+				p.archivedChannels[ch] = true
+				slog.Debug("slack: skipping session index for archived/missing channel", "channel", ch, "error", err)
+				continue
+			}
 			if !strings.Contains(errStr, "message_not_found") && !strings.Contains(errStr, "cant_update_message") {
 				slog.Warn("slack: pinned session index update failed", "channel", ch, "error", err)
 				continue
@@ -141,12 +159,18 @@ func (p *Platform) SyncSessionIndex(
 			delete(p.pinnedVerified, ch)
 		}
 
-		_, newTS, err := p.client.PostMessageContext(ctx, ch, slack.MsgOptionText(text, false))
+		_, newTS, err := p.client.PostMessageContext(ctx, ch, msgOpts...)
 		if err != nil {
+			errStr := err.Error()
+			if strings.Contains(errStr, "is_archived") || strings.Contains(errStr, "channel_not_found") {
+				p.archivedChannels[ch] = true
+				slog.Debug("slack: skipping session index for archived/missing channel", "channel", ch, "error", err)
+				continue
+			}
 			slog.Warn("slack: failed to post session index", "channel", ch, "error", err)
 			continue
 		}
-		p.lastIndexText[ch] = text
+		p.lastIndexText[ch] = sig
 		delete(p.pinnedVerified, ch)
 		if savePinned != nil {
 			savePinned(ch, newTS)
@@ -299,16 +323,20 @@ func shortenHomeDir(dir, homeDir string) string {
 	return dir
 }
 
-func formatSlackSessionIndex(entries []core.ThreadSessionEntry, metas []slackThreadMeta, homeDir string) string {
+// buildSlackSessionIndex renders a compact header plus one Slack attachment
+// jump-card per active session. Explicit attachments update cleanly in place
+// via chat.update (unlike Slack's auto-unfurls, which freeze on initial post
+// and omit threads opened later) while keeping links strictly in-app.
+func buildSlackSessionIndex(entries []core.ThreadSessionEntry, metas []slackThreadMeta, homeDir string) (header string, attachments []slack.Attachment, signature string) {
 	if len(entries) == 0 {
-		return ""
+		return "", nil, ""
 	}
-	header := fmt.Sprintf("%s (%d)\n", sessionIndexHeaderPrefix, len(entries))
-	var b strings.Builder
-	b.WriteString(header)
-
-	shown := 0
+	var sig strings.Builder
+	totalBytes := 0
 	for i, e := range entries {
+		if len(attachments) >= sessionIndexMaxCards {
+			break
+		}
 		meta := metas[i]
 		trigger := meta.trigger
 		if trigger == "" {
@@ -319,13 +347,12 @@ func formatSlackSessionIndex(entries []core.ThreadSessionEntry, metas []slackThr
 			label = fmt.Sprintf("<%s|%s>", meta.permalink, label)
 		}
 
-		var line1 strings.Builder
-		line1.WriteString("\n• ")
-		line1.WriteString(label)
+		var card strings.Builder
+		card.WriteString(label)
 		if name := strings.TrimSpace(e.Name); name != "" {
-			line1.WriteString(" — *")
-			line1.WriteString(escapeSlackLinkLabel(truncateRunes(name, 60)))
-			line1.WriteString("*")
+			card.WriteString(" — *")
+			card.WriteString(escapeSlackLinkLabel(truncateRunes(name, 60)))
+			card.WriteString("*")
 		}
 
 		shortID := e.AgentSessionID
@@ -348,21 +375,38 @@ func formatSlackSessionIndex(entries []core.ThreadSessionEntry, metas []slackThr
 		if wd := shortenHomeDir(e.WorkDir, homeDir); wd != "" {
 			specs = append(specs, "`"+escapeSlackMrkdwnText(wd)+"`")
 		}
-
-		block := line1.String()
+		if meta.permalink != "" {
+			specs = append(specs, fmt.Sprintf("<%s|Open thread ↗>", meta.permalink))
+		}
 		if len(specs) > 0 {
-			block += "\n  " + strings.Join(specs, " · ")
+			card.WriteString("\n")
+			card.WriteString(strings.Join(specs, " · "))
 		}
 
-		if b.Len()+len(block)+64 > sessionIndexMaxBytes && shown > 0 {
-			remaining := len(entries) - shown
-			fmt.Fprintf(&b, "\n\n_… +%d older thread(s)_", remaining)
+		cardText := card.String()
+		if totalBytes+len(cardText)+80 > sessionIndexMaxBytes && len(attachments) > 0 {
 			break
 		}
-		b.WriteString(block)
-		shown++
+		color := "#4A5568"
+		if i == 0 {
+			color = "#36C5F0"
+		}
+		attachments = append(attachments, slack.Attachment{
+			Color:      color,
+			Text:       cardText,
+			MarkdownIn: []string{"text"},
+		})
+		totalBytes += len(cardText)
+		sig.WriteString(cardText)
+		sig.WriteByte('\n')
 	}
-	return b.String()
+
+	if remaining := len(entries) - len(attachments); remaining > 0 {
+		header = fmt.Sprintf("%s (%d) · _+%d older thread(s)_", sessionIndexHeaderPrefix, len(entries), remaining)
+	} else {
+		header = fmt.Sprintf("%s (%d)", sessionIndexHeaderPrefix, len(entries))
+	}
+	return header, attachments, header + "\n" + sig.String()
 }
 
 var _ core.SessionIndexPlatform = (*Platform)(nil)
