@@ -15,8 +15,13 @@ func workspaceChoiceID(path string) string {
 }
 
 func (e *Engine) recentWorkspaces(msg *Message) []string {
-	b, _, usable := e.lookupEffectiveWorkspaceBinding(e.effectiveWorkspaceChannelKey(msg))
-	if !usable || b == nil {
+	if !e.multiWorkspace || e.workspaceBindings == nil {
+		return nil
+	}
+	// Browsing metadata must not validate/unbind the current directory: it
+	// can be missing while an earlier workspace is still a valid recovery.
+	b, _ := e.workspaceBindings.LookupEffective("project:"+e.name, e.effectiveWorkspaceChannelKey(msg))
+	if b == nil {
 		return nil
 	}
 	paths := []string{b.Workspace}

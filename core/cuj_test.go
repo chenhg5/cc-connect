@@ -3259,3 +3259,51 @@ func TestCUJ_B14_WorkspacePickerRestoresProjectSessions(t *testing.T) {
 		t.Fatalf("list after restoring project: %s", got)
 	}
 }
+
+// CUJ: a failed current workspace must not erase the earlier project's route.
+func TestCUJ_B16_MissingWorkspaceCanReturnToSavedTask(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{Platform: "test", SessionKey: "test:room:user", ChatID: "room", UserID: "user", ReplyCtx: "ctx"}
+	key := e.effectiveWorkspaceChannelKey(msg)
+	previous, current := normalizeWorkspacePath(t.TempDir()), normalizeWorkspacePath(t.TempDir())
+	e.workspaceBindings.Bind("project:test", key, "room", previous)
+	_, sessions, _, err := e.commandContext(p, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := sessions.NewSession(msg.SessionKey, "saved recovery task")
+	saved.AddHistory("user", "original task details")
+	e.workspaceBindings.Bind("project:test", key, "room", current)
+	if err := os.Remove(current); err != nil {
+		t.Fatal(err)
+	}
+	send := func(content string) string {
+		t.Helper()
+		p.clearSent()
+		next := *msg
+		next.Content = content
+		e.ReceiveMessage(p, &next)
+		return strings.Join(p.getSent(), "\n")
+	}
+	// Action 1: encountering the invalid route may show setup, but keeps history.
+	send("continue my task")
+	if e.workspaceBindings.Lookup("project:test", key) == nil {
+		t.Fatal("failed route erased the previous workspace")
+	}
+	// Action 2: browse actual recovery output and copy the previous target.
+	recent := send("/workspace recent")
+	command := "/workspace switch " + workspaceChoiceID(previous)
+	if !strings.Contains(recent, previous) || !strings.Contains(recent, command) {
+		t.Fatalf("recovery entry omitted saved project: %q", recent)
+	}
+	// Action 3: the copied action returns the original project's session list.
+	if got := send(command); !strings.Contains(got, "saved recovery task") {
+		t.Fatalf("original task unavailable after recovery: %q", got)
+	}
+	// Action 4: history is still the original record in the restored workspace.
+	if got := send("/history 10"); !strings.Contains(got, "original task details") {
+		t.Fatalf("recovery lost saved history: %q", got)
+	}
+}

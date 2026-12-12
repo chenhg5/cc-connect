@@ -3239,6 +3239,22 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 	var resolvedWorkspace string
 	if e.multiWorkspace {
 		e.migrateLegacyWorkspaceBindings(msg)
+		// Workspace management can repair an unavailable binding. Dispatch
+		// through the ordinary role/command gates before resolving or starting
+		// its current agent, which may be exactly what the user needs to fix.
+		if len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+			parts := splitCommandArgs(content)
+			cmdID := matchPrefix(strings.ToLower(strings.TrimPrefix(parts[0], "/")), builtinCommands)
+			if cmdID == "workspace" || cmdID == "ws" {
+				channelKey := e.effectiveWorkspaceChannelKey(msg)
+				e.initFlowsMu.Lock()
+				delete(e.initFlows, channelKey)
+				e.initFlowsMu.Unlock()
+				if e.handleCommand(p, msg, content) {
+					return
+				}
+			}
+		}
 	}
 	if forcedWorkDir := e.sendWorkDirForSession(msg.SessionKey); forcedWorkDir != "" {
 		e.bindSendWorkDir(msg.SessionKey, forcedWorkDir)
@@ -8588,7 +8604,7 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 		// Reuse route's directory validation and bind only this conversation.
 		// A stable ID resolves only against its own effective binding history.
 		if routeWorkspace(projectKey, []string{target}, MsgWsRouteUsage, MsgWsRouteSuccess) && !e.disabledCmdsFor(msg.UserID)["list"] {
-			e.cmdList(p, msg, nil)
+			e.handleCommand(p, msg, "/list")
 		}
 
 	case "bind":
@@ -10389,7 +10405,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 		return
 	}
 
-	e.replyWithCard(p, msg.ReplyCtx, e.renderCurrentCard(msg.SessionKey))
+	e.replyWithCard(p, msg.ReplyCtx, e.renderCurrentCard(msg.SessionKey, msg.UserID))
 }
 
 func (e *Engine) cmdStatus(p Platform, msg *Message) {
@@ -14182,7 +14198,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 		}
 		return e.renderDirCardSafe(sessionKey, page)
 	case "/current":
-		return e.renderCurrentCard(sessionKey)
+		return e.renderCurrentCard(sessionKey, userID)
 	case "/history":
 		return e.renderHistoryCard(sessionKey)
 	case "/provider":
@@ -14214,7 +14230,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	case "/version":
 		return e.renderVersionCard()
 	case "/new":
-		return e.renderCurrentCard(sessionKey)
+		return e.renderCurrentCard(sessionKey, userID)
 	case "/switch":
 		return e.renderListCardSafe(sessionKey, 1)
 	case "/delete-mode":
@@ -15455,7 +15471,7 @@ func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager
 	return displayName
 }
 
-func (e *Engine) renderCurrentCard(sessionKey string) *Card {
+func (e *Engine) renderCurrentCard(sessionKey, userID string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
 	if !e.activeSessionOwned(sessions, sessionKey) {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
@@ -15469,7 +15485,7 @@ func (e *Engine) renderCurrentCard(sessionKey string) *Card {
 	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
 	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
-		Markdown(content), "").
+		Markdown(content), userID).
 		Buttons(e.cardBackButton()).
 		Build()
 }
@@ -18886,7 +18902,8 @@ func (e *Engine) lookupEffectiveWorkspaceBinding(channelKey string) (*WorkspaceB
 		return b, bindingKey, true
 	}
 
-	if _, err := os.Stat(b.Workspace); err != nil {
+	info, err := os.Stat(b.Workspace)
+	if err != nil {
 		// Only a genuine "does not exist" justifies dropping the binding. A
 		// permission error (or any other transient stat failure) must NOT
 		// unbind: the directory may well exist but be inaccessible to the
@@ -18898,12 +18915,18 @@ func (e *Engine) lookupEffectiveWorkspaceBinding(channelKey string) (*WorkspaceB
 		}
 		slog.Warn("bound workspace directory missing",
 			"workspace", b.Workspace, "channel_key", channelKey, "binding_scope", bindingKey)
-		if bindingKey != sharedWorkspaceBindingsKey {
+		// Keep recovery history even if an ordinary message discovers the
+		// missing directory before /workspace recent is requested.
+		if bindingKey != sharedWorkspaceBindingsKey && len(b.PreviousWorkspaces) == 0 {
 			e.workspaceBindings.Unbind(bindingKey, channelKey)
 		}
 		return b, bindingKey, false
 	}
 
+	if !info.IsDir() {
+		slog.Warn("bound workspace is not a directory", "workspace", b.Workspace, "channel_key", channelKey)
+		return b, bindingKey, false
+	}
 	return b, bindingKey, true
 }
 
