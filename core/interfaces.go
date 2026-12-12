@@ -66,6 +66,12 @@ type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
 }
 
+// QuotedQuestionReplyPolicy lets a platform require an explicit quoted question
+// for text answers in contexts where unrelated messages share a conversation.
+type QuotedQuestionReplyPolicy interface {
+	RequiresQuotedQuestionReply(replyCtx any) bool
+}
+
 // RelayGroupVisibilityTarget is an optional interface for platforms that
 // want to customise the session key used when echoing relay request /
 // response messages into the group chat for visibility.  Platforms that

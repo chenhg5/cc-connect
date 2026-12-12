@@ -1667,6 +1667,7 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# require_quoted_answers = false  # Require a quoted question for group answers / 群聊需引用当前追问才能作答
 # bot_id = "your-bot-id"
 # bot_secret = "your-bot-secret"
 # ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"  # optional / 可选：私有化部署 WebSocket 地址，留空默认公有云 wss://openws.work.weixin.qq.com

@@ -765,6 +765,7 @@ type pendingPermission struct {
 	ToolName        string
 	ToolInput       map[string]any
 	InputPreview    string
+	QuestionQuoteID string
 	Questions       []UserQuestion // non-nil for AskUserQuestion
 	Answers         map[int]string // collected answers keyed by question index
 	CurrentQuestion int            // index of the question currently being asked
@@ -3938,6 +3939,9 @@ found:
 		}
 
 		curIdx := pending.CurrentQuestion
+		if !matchesQuestionReply(msg, pending.QuestionQuoteID, curIdx) {
+			return false
+		}
 		q := pending.Questions[curIdx]
 		if option, ok := selectedAskQuestionOption(q, content); ok && isCustomAnswerOption(option) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgAskQuestionCustomInput))
@@ -3959,7 +3963,7 @@ found:
 			if !msg.CardAnswerRendered {
 				e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
 			}
-			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1)
+			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1, "", pending.QuestionQuoteID)
 			return true
 		}
 
@@ -6826,20 +6830,21 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			)
 
 			pending := &pendingPermission{
-				RequestID:    event.RequestID,
-				CallbackID:   rand.Text(),
-				ToolName:     event.ToolName,
-				ToolInput:    event.ToolInputRaw,
-				InputPreview: event.ToolInput,
-				Questions:    event.Questions,
-				Resolved:     make(chan struct{}),
+				RequestID:       event.RequestID,
+				CallbackID:      rand.Text(),
+				ToolName:        event.ToolName,
+				ToolInput:       event.ToolInputRaw,
+				InputPreview:    event.ToolInput,
+				Questions:       event.Questions,
+				QuestionQuoteID: questionQuoteID(p, replyCtx),
+				Resolved:        make(chan struct{}),
 			}
 			state.mu.Lock()
 			state.pending = pending
 			state.mu.Unlock()
 
 			if isAskQuestion {
-				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0, "", pending.QuestionQuoteID)
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
@@ -13515,6 +13520,12 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 		return
 	}
 	q := questions[qIdx]
+	// The first ID scopes button callbacks. A second ID requests a
+	// quoteable text prompt for platforms whose cards cannot be quoted.
+	var quoteID string
+	if len(requestID) > 1 {
+		quoteID = requestID[1]
+	}
 	total := len(questions)
 	answerValue := func(option int) string {
 		if len(requestID) > 0 && requestID[0] != "" {
@@ -13529,7 +13540,7 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 	}
 
 	// Try card (Feishu/Lark)
-	if supportsCards(p) {
+	if quoteID == "" && supportsCards(p) {
 		cb := NewCard().Title(e.i18n.T(MsgAskQuestionTitle)+titleSuffix, "blue")
 		body := "**" + q.Question + "**"
 		if q.MultiSelect {
@@ -13593,7 +13604,7 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 
 	// A multi-select button would submit the first choice immediately. Show
 	// numbered text choices so the user can reply with several numbers.
-	if bs, ok := p.(InlineButtonSender); ok && !q.MultiSelect {
+	if bs, ok := p.(InlineButtonSender); ok && !q.MultiSelect && quoteID == "" {
 		var textBuf strings.Builder
 		textBuf.WriteString("❓ *")
 		textBuf.WriteString(q.Question)
@@ -13642,7 +13653,11 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 
 	// Plain text fallback
 	var sb strings.Builder
-	sb.WriteString("❓ **")
+	if quoteID != "" {
+		sb.WriteString(questionQuoteMarker(quoteID, qIdx) + " **")
+	} else {
+		sb.WriteString("❓ **")
+	}
 	sb.WriteString(q.Question)
 	sb.WriteString("**")
 	sb.WriteString(titleSuffix)
@@ -13663,7 +13678,9 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 		sb.WriteString("\n")
 	}
 	note := MsgAskQuestionNote
-	if q.MultiSelect {
+	if quoteID != "" {
+		note = MsgAskQuestionQuoteNote
+	} else if q.MultiSelect {
 		note = MsgAskQuestionNoteMulti
 	}
 	sb.WriteString("\n")
