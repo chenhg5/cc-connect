@@ -593,6 +593,7 @@ type interactiveState struct {
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
 	pendingMessages          []queuedMessage // messages queued while session was busy
+	queuedDispatch           *queuedMessage  // popped but not yet handed to AgentSession.Send
 	restartQueuedOnExit      bool            // recover queued turns when the agent process dies
 	approveAll               bool            // when true, auto-approve all permission requests for this session
 	fromVoice                bool            // true if current turn originated from voice transcription
@@ -3512,7 +3513,7 @@ func (e *Engine) scheduleDeadQueueRecovery(session *Session, sessions *SessionMa
 			}
 			state.mu.Lock()
 			currentGen, _ := session.busyLockSnapshot()
-			queued := len(state.pendingMessages) > 0
+			queued := len(state.pendingMessages) > 0 || state.queuedDispatch != nil
 			dead := state.agentSession != nil && !state.agentSession.Alive()
 			var broken bool
 			if queued && dead && currentGen == gen {
@@ -3776,7 +3777,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	state.mu.Lock()
 	hasAgentSession := state.agentSession != nil
 	dead := !hasAgentSession || !state.agentSession.Alive()
-	queued := len(state.pendingMessages) > 0
+	queued := len(state.pendingMessages) > 0 || state.queuedDispatch != nil
 	state.mu.Unlock()
 	if dead {
 		if !queued {
@@ -4770,8 +4771,12 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		return
 	}
 	existing.mu.Lock()
+	if existing.queuedDispatch != nil {
+		newState.pendingMessages = append(newState.pendingMessages, *existing.queuedDispatch)
+		existing.queuedDispatch = nil
+	}
 	if len(existing.pendingMessages) > 0 {
-		newState.pendingMessages = existing.pendingMessages
+		newState.pendingMessages = append(newState.pendingMessages, existing.pendingMessages...)
 		existing.pendingMessages = nil
 	}
 	existing.mu.Unlock()
@@ -5123,7 +5128,11 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	}
 	if ok && state != nil {
 		state.mu.Lock()
-		if preserveQueued && e.ctx.Err() == nil && len(state.pendingMessages) > 0 {
+		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil) {
+			if state.queuedDispatch != nil {
+				state.pendingMessages = append([]queuedMessage{*state.queuedDispatch}, state.pendingMessages...)
+				state.queuedDispatch = nil
+			}
 			placeholder := &interactiveState{platform: state.platform, replyCtx: state.replyCtx,
 				pendingMessages: state.pendingMessages, eventsNeedResync: true, busySession: state.busySession}
 			state.pendingMessages = nil
@@ -7784,10 +7793,39 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, text string) {
 	state.mu.Lock()
 	remaining := state.pendingMessages
+	if state.queuedDispatch != nil {
+		remaining = append([]queuedMessage{*state.queuedDispatch}, remaining...)
+		state.queuedDispatch = nil
+	}
 	state.pendingMessages = nil
 	state.mu.Unlock()
 	for _, q := range remaining {
 		e.send(q.platform, q.replyCtx, text)
+	}
+}
+
+// returnQueuedDispatch gives a popped, unsent message back to the state that
+// currently owns this interactive key. Holding interactiveMu across the lookup
+// and prepend makes this atomic with restart cleanup's queue migration.
+func (e *Engine) returnQueuedDispatch(state *interactiveState, sessionKey string) {
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	queued := state.queuedDispatch
+	state.queuedDispatch = nil
+	state.mu.Unlock()
+	current := e.interactiveStates[sessionKey]
+	retained := false
+	if queued != nil && current != nil {
+		current.mu.Lock()
+		if current.busySession == state.busySession && (!current.stopped || current.restartQueuedOnExit) {
+			current.pendingMessages = append([]queuedMessage{*queued}, current.pendingMessages...)
+			retained = true
+		}
+		current.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if queued != nil && !retained {
+		e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), fmt.Errorf("session reset")))
 	}
 }
 
@@ -7847,6 +7885,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		queued := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
+		state.queuedDispatch = &queued
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
@@ -7856,9 +7895,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
 		if !session.ownsBusyLock(lockGen) {
-			state.mu.Lock()
-			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
-			state.mu.Unlock()
+			e.returnQueuedDispatch(state, sessionKey)
 			return false
 		}
 
@@ -7869,8 +7906,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		state.mu.Unlock()
 		if as == nil || !as.Alive() {
+			e.returnQueuedDispatch(state, sessionKey)
 			state.mu.Lock()
-			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
 			agent := state.agent
 			workspaceDir := state.workspaceDir
 			state.mu.Unlock()
@@ -7882,17 +7919,25 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		if !session.ownsBusyLock(lockGen) {
-			state.mu.Lock()
-			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
-			state.mu.Unlock()
+			e.returnQueuedDispatch(state, sessionKey)
 			return false
 		}
 
 		drainEvents(as.Events())
-
-		session.AddHistory("user", queued.content)
-
 		sendDone := make(chan error, 1)
+		// Commit the dequeue and launch Send while restart cleanup cannot
+		// migrate the queue. If ownership changed, the reserved item is
+		// returned to the current state instead.
+		e.interactiveMu.Lock()
+		state.mu.Lock()
+		if current := e.interactiveStates[sessionKey]; (current != nil && current != state) || state.stopped || !session.ownsBusyLock(lockGen) {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
+		state.queuedDispatch = nil
+		session.AddHistory("user", queued.content)
 		go func() {
 			if as == nil {
 				sendDone <- fmt.Errorf("agent session became nil")
@@ -7900,6 +7945,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			}
 			sendDone <- as.Send(prompt, queued.messageID, queued.images, queued.files)
 		}()
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
 
 		var stopTyping func()
 		if ti, ok := queued.platform.(TypingIndicator); ok {

@@ -118,3 +118,117 @@ func TestDeadQueueRecoveryOldForegroundCannotDrainNewGeneration(t *testing.T) {
 	}
 	fresh.events <- Event{Type: EventResult, Content: "second answer", Done: true}
 }
+
+type poppedQueueAliveBarrier struct {
+	*queuingAgentSession
+	calls   atomic.Int32
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (s *poppedQueueAliveBarrier) Alive() bool {
+	if s.calls.Add(1) == 1 {
+		close(s.entered)
+		<-s.release
+		return true
+	}
+	return false
+}
+
+func (*poppedQueueAliveBarrier) Close() error { return nil }
+
+func TestPoppedQueuedMessageSurvivesGenerationTransfer(t *testing.T) {
+	for _, cleanupFirst := range []bool{true, false} {
+		name := "return-before-cleanup"
+		if cleanupFirst {
+			name = "cleanup-before-return"
+		}
+		t.Run(name, func(t *testing.T) {
+			testPoppedQueuedMessageSurvivesGenerationTransfer(t, cleanupFirst)
+		})
+	}
+}
+
+func testPoppedQueuedMessageSurvivesGenerationTransfer(t *testing.T, cleanupFirst bool) {
+	p := &stubPlatformEngine{n: "test"}
+	agent := &controllableAgent{}
+	e := NewEngine("queue-transfer", agent, []Platform{p}, "", LangEnglish)
+	old := &poppedQueueAliveBarrier{
+		queuingAgentSession: newQueuingSession("old"),
+		entered:             make(chan struct{}),
+		release:             make(chan struct{}),
+	}
+	t.Cleanup(func() {
+		select {
+		case <-old.release:
+		default:
+			close(old.release)
+		}
+		_ = e.Stop()
+	})
+	const key = "test:queue-transfer"
+	session := e.sessions.GetOrCreateActive(key)
+	gen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("lock unavailable")
+	}
+	state := &interactiveState{
+		agentSession: old, agent: agent, platform: p, busySession: session,
+		pendingMessages: []queuedMessage{
+			{messageID: "queued-1", content: "one", msgSessionKey: key, msgPlatform: "test", platform: p},
+			{messageID: "queued-2", content: "two", msgSessionKey: key, msgPlatform: "test", platform: p},
+		},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+	drained := make(chan struct{})
+	go func() {
+		e.drainPendingMessages(state, session, e.sessions, key, gen)
+		close(drained)
+	}()
+	select {
+	case <-old.entered:
+	case <-time.After(time.Second):
+		t.Fatal("drainer did not reach liveness check")
+	}
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	if old.Alive() {
+		t.Fatal("watchdog must confirm process death")
+	}
+	_, broken := session.breakStaleLockIfGeneration(time.Nanosecond, gen)
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+	if !broken {
+		t.Fatal("watchdog did not break old generation")
+	}
+	nextGen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("replacement lock unavailable")
+	}
+	defer session.Unlock(nextGen)
+	if cleanupFirst {
+		e.cleanupInteractiveStateForRestart(key, state)
+	}
+	close(old.release)
+	select {
+	case <-drained:
+	case <-time.After(time.Second):
+		t.Fatal("old drainer did not exit")
+	}
+	if !cleanupFirst {
+		e.cleanupInteractiveStateForRestart(key, state)
+	}
+	e.interactiveMu.Lock()
+	current := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if current == nil || current == state {
+		t.Fatal("replacement state was not installed")
+	}
+	current.mu.Lock()
+	defer current.mu.Unlock()
+	if len(current.pendingMessages) != 2 || current.pendingMessages[0].messageID != "queued-1" || current.pendingMessages[1].messageID != "queued-2" {
+		t.Fatalf("replacement queue lost order or message: %#v", current.pendingMessages)
+	}
+}
