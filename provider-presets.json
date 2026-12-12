@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "topxai",
+      "display_name": "TopxAI",
+      "description": "TopxAI text models (topx-pip, topx-arc, topx-orb), each with a 1M-token context, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "TopxAI 文本模型（topx-pip、topx-arc、topx-orb），均支持 100 万 token 上下文，提供 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "1M Context"],
+      "tier": 3,
+      "website": "https://api.topxai.xyz",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.topxai.xyz",
+          "model": "topx-arc",
+          "models": ["topx-arc", "topx-orb", "topx-pip"]
+        },
+        "codex": {
+          "base_url": "https://api.topxai.xyz/v1",
+          "model": "topx-arc",
+          "models": ["topx-arc", "topx-orb", "topx-pip"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.topxai.xyz/v1",
+          "model": "topx-arc",
+          "models": ["topx-arc", "topx-orb", "topx-pip"]
+        }
+      }
     }
   ]
 }
