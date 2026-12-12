@@ -11,33 +11,33 @@ import (
 	"time"
 )
 
-type compressLogBuffer struct {
+type synchronizedLogBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
 }
 
-func (b *compressLogBuffer) Write(p []byte) (int, error) {
+func (b *synchronizedLogBuffer) Write(p []byte) (int, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.Write(p)
 }
 
-func (b *compressLogBuffer) String() string {
+func (b *synchronizedLogBuffer) String() string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.buf.String()
 }
 
-func captureCompressLogs(t *testing.T) *compressLogBuffer {
+func captureCompressLogs(t *testing.T) *synchronizedLogBuffer {
 	t.Helper()
-	var buf compressLogBuffer
+	var buf synchronizedLogBuffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buf, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	return &buf
 }
 
-func compressLogRecords(t *testing.T, buf *compressLogBuffer) []map[string]any {
+func compressLogRecords(t *testing.T, buf *synchronizedLogBuffer) []map[string]any {
 	t.Helper()
 	var records []map[string]any
 	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {

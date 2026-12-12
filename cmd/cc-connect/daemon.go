@@ -33,6 +33,8 @@ func runDaemon(args []string) {
 		daemonRestart(args[1:])
 	case "status":
 		daemonStatus()
+	case "doctor":
+		daemonDoctor(args[1:])
 	case "logs":
 		daemonLogs(args[1:])
 	default:
@@ -564,6 +566,7 @@ Commands:
   stop        Stop the service
   restart     Restart the service
   status      Show service status
+  doctor      Compare terminal and daemon start environments (JSON)
   logs        View log output
 
 Install flags:

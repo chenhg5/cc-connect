@@ -114,9 +114,9 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 # group_chat_history_share = false  # 可选：共享未 @ 机器人的群消息作为下一次触发的上下文；消息本身不会触发回复
 # solo_chat_reply_all = false  # 可选：群里只有一个人和这个机器人时无需 @；@ 了别人的消息仍不触发
 # progress_style = "legacy"  # 可选：legacy | compact | card
-# ack_emoji = "Get"           # 可选：消息被接受处理或入队时立即添加并保留的确认表情；默认禁用
+# ack_emoji = "Get"           # 默认：消息被接受处理或入队时添加并保留确认表情；"none" 或空值禁用
 # reaction_emoji = "OnIt"      # 可选：agent 处理期间的临时表情，结束后移除
-# done_emoji = "none"          # 可选：agent 完成回复后添加的表情回复（如 "Done"）；设为 "none" 可禁用
+# done_emoji = "Done"          # 默认：最终回复成功后添加表情；"none" 或空值禁用
 # image_batch_window_ms = 500  # 可选：连续多图合批窗口（默认 500ms，详见下文）
 # attachment_wait = "off"      # 可选：话题内未 @ 的附件如何处理，"off" | "mention"（详见下文）
 # attachment_wait_secs = 1800  # 可选：attachment_wait = "mention" 时的暂存时长（秒）
@@ -133,10 +133,10 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > 已创建的进度卡更新失败时，会保留原卡片并暂存最新进度；短暂退避后，在后续进度事件到来时重试更新同一张卡片，不会退化为逐条工具消息。结束时会忽略进度退避，尝试写入最终状态。飞书卡片 PATCH 返回 `2200` 内部错误时，会先进行最多 3 次退避重试；持续故障仍可能导致卡片暂时停留在旧状态，最终回复会独立发送。进度卡创建失败时，工具与思考进度不再退回逐条消息，聊天里只保留最终回复。
 > `domain` 只影响运行时 API / WebSocket 请求地址；CLI `setup/new/bind` 的引导域名仍然使用内置默认值。
 > `ack_emoji = "Get"` 会在消息通过校验、被引擎接受处理或成功入队后异步添加确认表情，无需等待模型启动或前一轮结束。它表示“请求已接收”，会在完成、失败或取消后保留，不表示模型已开始执行或任务已成功。现有 `reaction_emoji`（默认 `"OnIt"`）仍表示实际处理，`done_emoji` 表示完成；若 `ack_emoji` 与 `reaction_emoji` 相同，该表情由接收确认保留，不再作为临时状态移除。
-> 确认默认关闭；不配置、空值或 `"none"` 保持原有行为。权限或 @ 过滤、重复/过时消息、满队列拒绝、已处理的命令与无用户消息的定时任务不会产生确认。确认从引擎接受消息时开始；若后续消息仍在等待已有的会话启动锁，也会等待接受决定。表情 API 采用 5 秒超时的异步尽力请求，失败不影响模型处理；发送前的附件下载、消息解析以及多图合批仍需先完成，多图批次确认在最后一条（批次的主消息）上。
-> **English:** Optional `ack_emoji = "Get"` adds a persistent receipt asynchronously once the engine accepts a message for processing or queueing, before waiting for agent startup/execution. It confirms acceptance, not execution or success, and survives completion/failure/cancellation. Omitted, empty or `"none"` keeps existing behavior. Processing (`reaction_emoji`) and completion (`done_emoji`) remain independent; if receipt and processing use the same emoji, the receipt owns it and typing cleanup does not remove it. Rejected/duplicate/stale messages, handled commands and synthetic scheduled work are not acknowledged. The receipt begins at engine acceptance; subsequent messages waiting on the existing session-startup lock still wait for admission. Receipt API calls have a five-second timeout and never block processing. Parsing/media preparation and image batching precede acceptance; a merged image batch acknowledges its newest canonical message.
+> 确认表情现在默认开启；显式设为空值或 `"none"` 可关闭。权限或 @ 过滤、重复/过时消息、满队列拒绝、已处理的命令与无用户消息的定时任务不会产生确认。确认从引擎接受消息时开始；若后续消息仍在等待已有的会话启动锁，也会等待接受决定。表情 API 采用 5 秒超时的异步尽力请求，失败不影响模型处理；发送前的附件下载、消息解析以及多图合批仍需先完成，多图批次确认在最后一条（批次的主消息）上。
+> **English:** The persistent `ack_emoji = "Get"` receipt is now enabled by default when the engine accepts a message for processing or queueing, before agent startup. Set it to empty or `"none"` to disable it. It confirms acceptance, not execution or success, and survives completion/failure/cancellation. Processing (`reaction_emoji`) and completion (`done_emoji`) remain independent; if receipt and processing use the same emoji, the receipt owns it and typing cleanup does not remove it. Rejected/duplicate/stale messages, handled commands and synthetic scheduled work are not acknowledged. Receipt API calls have a five-second timeout and never block processing. Parsing/media preparation and image batching precede acceptance; a merged image batch acknowledges its newest canonical message.
 
-> `done_emoji` 设置后，agent 每次完成回复时会在用户消息上添加指定表情（如 `"Done"` → ✅）。先清理临时处理表情（与接收确认相同的表情会保留），再添加 done 表情。在 quiet 模式下特别有用，因为飞书卡片原地更新不触发推送，done 表情可以通知用户 agent 已完成。设为 `"none"` 或不配置则禁用。
+> `done_emoji` 现在默认 `"Done"`；最终回复经飞书 API 成功发送后，在原用户消息上添加 ✅。先清理临时处理表情（与接收确认相同的表情会保留），再添加完成表情。它表示平台接受了最终回复，不能证明用户设备已收到。quiet 模式下卡片原地更新不会触发推送，完成表情可提醒用户。显式设为 `"none"` 或空值可禁用；静默任务不会添加完成表情。
 > `image_batch_window_ms` 控制连续多张图片合并成一条 agent 消息的等待窗口（默认 500ms）。飞书手机端一次连发多张图时，每张图是独立事件；cc-connect 会在窗口内将它们合并成一条多图消息再分发给 agent。如果你的网络/设备发送间隔超过 500ms 且仍被拆成多轮回复（每张图独立处理），可调高到 800–1200ms；如果以单图为主、希望响应更快，可适当调低。设为 `0` 时回退到默认 500ms。
 > `attachment_wait` 只在 `thread_isolation = true` 的群聊话题里生效。默认 `"off"`：已经 @ 过机器人的话题里，未 @ 的图片、文件、视频会立即单独触发一轮（与之前一致）。飞书话题里文件不能和文字放在同一条消息，常见用法是先传文件、过一两分钟再 @机器人 说要做什么；设为 `"mention"` 后，这类附件会按「话题 + 发送人」暂存，等**同一发送人**在该话题**下一次 @机器人** 的文字或富文本消息一起分发。其他人的 @、同一人未 @ 的文字都不会放行；`@机器人 /new` 会清空暂存，其他命令不消费暂存。超过 `attachment_wait_secs`（默认 1800 秒，范围 1–86400）没有等到就直接丢弃，不会单独发出；同一时长也作为话题的活跃期限，超过这么久没有 @机器人 的话题，未 @ 的附件按普通未 @ 消息忽略。语音消息不暂存，保持立即分发。暂存只在内存中，进程重启后丢失。
 
