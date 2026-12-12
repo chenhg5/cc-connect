@@ -608,6 +608,8 @@ const (
 	MsgSearchNoResult MsgKey = "search_no_result"
 	MsgSearchResult   MsgKey = "search_result"
 	MsgSearchHint     MsgKey = "search_hint"
+	MsgSearchScope    MsgKey = "search_scope"
+	MsgSearchMore     MsgKey = "search_more"
 
 	MsgBuiltinCmdNew       MsgKey = "new"
 	MsgBuiltinCmdList      MsgKey = "list"
@@ -1236,7 +1238,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangEnglish: "📖 Available Commands\n\n" +
 			"/new [name]\n  Start a new session\n\n" +
 			"/list\n  List agent sessions\n\n" +
-			"/search <keyword>\n  Search sessions by name or ID\n\n" +
+			"/search <keyword>\n  Search session names, IDs and saved history\n\n" +
 			"/switch <number>\n  Resume a session by its list number\n\n" +
 			"/delete <number>|1,2,3|3-7|1,3-5,8\n  Delete sessions by list number(s)\n\n" +
 			"/name [number] <text>\n  Name a session for easy identification\n\n" +
@@ -1280,7 +1282,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "📖 可用命令\n\n" +
 			"/new [名称]\n  创建新会话\n\n" +
 			"/list\n  列出 Agent 会话列表\n\n" +
-			"/search <关键词>\n  搜索会话名称或 ID\n\n" +
+			"/search <关键词>\n  搜索会话名称、ID 和已保存历史\n\n" +
 			"/switch <序号>\n  按列表序号切换会话\n\n" +
 			"/delete <序号>|1,2,3|3-7|1,3-5,8\n  按列表序号批量/单个删除会话\n\n" +
 			"/name [序号] <名称>\n  给会话命名，方便识别\n\n" +
@@ -1324,7 +1326,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📖 可用命令\n\n" +
 			"/new [名稱]\n  建立新會話\n\n" +
 			"/list\n  列出 Agent 會話列表\n\n" +
-			"/search <關鍵詞>\n  搜尋會話名稱或 ID\n\n" +
+			"/search <關鍵詞>\n  搜尋會話名稱、ID 和已儲存歷史\n\n" +
 			"/switch <序號>\n  按列表序號切換會話\n\n" +
 			"/delete <序號>|1,2,3|3-7|1,3-5,8\n  按列表序號批量/單筆刪除會話\n\n" +
 			"/name [序號] <名稱>\n  為會話命名，方便辨識\n\n" +
@@ -3880,11 +3882,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "✅ Instrucciones de cc-connect escritas en %s\nEl agente ahora puede usar relay, cron y reenvío de adjuntos.",
 	},
 	MsgSearchUsage: {
-		LangEnglish:            "Usage: /search <keyword>\nSearch sessions by name or ID.",
-		LangChinese:            "用法: /search <关键词>\n搜索会话名称或 ID。",
-		LangTraditionalChinese: "用法: /search <關鍵詞>\n搜尋會話名稱或 ID。",
-		LangJapanese:           "使い方: /search <キーワード>\nセッション名またはIDで検索。",
-		LangSpanish:            "Uso: /search <palabra_clave>\nBuscar sesiones por nombre o ID.",
+		LangEnglish:            "Usage: /search <keyword>\nSearch session names, IDs and saved history.",
+		LangChinese:            "用法: /search <关键词>\n搜索会话名称、ID 和已保存历史。",
+		LangTraditionalChinese: "用法: /search <關鍵詞>\n搜尋會話名稱、ID 和已儲存歷史。",
+		LangJapanese:           "使い方: /search <キーワード>\nセッション名・ID・保存済み履歴で検索。",
+		LangSpanish:            "Uso: /search <palabra_clave>\nBuscar nombres, IDs e historial guardado.",
 	},
 	MsgSearchError: {
 		LangEnglish:            "❌ Search error: %v",
@@ -3904,8 +3906,22 @@ var messages = map[MsgKey]map[Language]string{
 		LangEnglish:            "🔍 Found %d session(s) matching %q:",
 		LangChinese:            "🔍 找到 %d 个匹配 %q 的会话:",
 		LangTraditionalChinese: "🔍 找到 %d 個匹配 %q 的會話:",
-		LangJapanese:           "🔍 %q に一致する %d 件のセッション:",
+		LangJapanese:           "🔍 %d 件のセッションが %q に一致:",
 		LangSpanish:            "🔍 Se encontraron %d sesiones que coinciden con %q:",
+	},
+	MsgSearchScope: {
+		LangEnglish:            "History matches cover saved messages in this conversation and workspace.",
+		LangChinese:            "历史搜索范围：当前聊天和工作区内已保存的消息。",
+		LangTraditionalChinese: "歷史搜尋範圍：目前聊天與工作區內已儲存的訊息。",
+		LangJapanese:           "履歴検索はこの会話・ワークスペースの保存済みメッセージが対象です。",
+		LangSpanish:            "El historial se limita a los mensajes guardados de esta conversación y espacio de trabajo.",
+	},
+	MsgSearchMore: {
+		LangEnglish:            "Showing %d of %d matches. Refine your search to see other sessions.",
+		LangChinese:            "显示 %d/%d 个结果。请缩小搜索范围以查找其他会话。",
+		LangTraditionalChinese: "顯示 %d/%d 個結果。請縮小搜尋範圍以尋找其他會話。",
+		LangJapanese:           "%d/%d 件を表示。検索語を絞り込むと他のセッションを探せます。",
+		LangSpanish:            "Se muestran %d de %d resultados. Afina la búsqueda para encontrar otras sesiones.",
 	},
 	MsgSearchHint: {
 		LangEnglish:            "Use /switch <id> to switch to a session.",
@@ -3930,11 +3946,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Listar sesiones del agente",
 	},
 	MsgBuiltinCmdSearch: {
-		LangEnglish:            "Search sessions by name or ID, arg: <keyword>",
-		LangChinese:            "搜索会话名称或 ID，参数: <关键词>",
-		LangTraditionalChinese: "搜尋會話名稱或 ID，參數: <關鍵詞>",
-		LangJapanese:           "セッションを名前またはIDで検索、引数: <キーワード>",
-		LangSpanish:            "Buscar sesiones por nombre o ID, arg: <palabra_clave>",
+		LangEnglish:            "Search session names, IDs and saved history, arg: <keyword>",
+		LangChinese:            "搜索会话名称、ID 和已保存历史，参数: <关键词>",
+		LangTraditionalChinese: "搜尋會話名稱、ID 和已儲存歷史，參數: <關鍵詞>",
+		LangJapanese:           "セッション名・ID・保存済み履歴で検索、引数: <キーワード>",
+		LangSpanish:            "Buscar nombres, IDs e historial guardado, arg: <palabra_clave>",
 	},
 	MsgBuiltinCmdSwitch: {
 		LangEnglish:            "Resume a session by its list number, arg: <number>",
