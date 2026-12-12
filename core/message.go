@@ -79,17 +79,40 @@ func RedactToken(text, token string) string {
 // AllowList checks whether a user ID is permitted based on a comma-separated
 // allow_from string. Returns true if allowFrom is empty or "*" (allow all),
 // or if the userID is in the list. Comparison is case-insensitive.
+//
+// Entries prefixed with "!" exclude an ID and take precedence over any
+// positive match. A list that contains only exclusions (optionally with "*")
+// allows every other ID, e.g. "!oc_a,!oc_b" means "everything except a and b".
+// This lets one platform entry handle all chats except a few while a sibling
+// entry for the same app handles those chats with different rules.
 func AllowList(allowFrom, userID string) bool {
 	allowFrom = strings.TrimSpace(allowFrom)
 	if allowFrom == "" || allowFrom == "*" {
 		return true
 	}
-	for _, id := range strings.Split(allowFrom, ",") {
-		if strings.EqualFold(strings.TrimSpace(id), userID) {
-			return true
+	positives := 0
+	matched := false
+	for _, raw := range strings.Split(allowFrom, ",") {
+		id := strings.TrimSpace(raw)
+		if id == "" {
+			continue
+		}
+		if strings.HasPrefix(id, "!") {
+			if strings.EqualFold(strings.TrimSpace(id[1:]), userID) {
+				return false
+			}
+			continue
+		}
+		if id == "*" {
+			matched = true
+			continue
+		}
+		positives++
+		if strings.EqualFold(id, userID) {
+			matched = true
 		}
 	}
-	return false
+	return matched || positives == 0
 }
 
 // ImageAttachment represents an image sent by the user.

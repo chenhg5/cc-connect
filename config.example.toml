@@ -1159,6 +1159,9 @@ app_secret = "your-feishu-app-secret"
 #                              # 允许的用户 open_id，逗号分隔；"*" 表示所有（默认）。发送 /whoami 获取你的 open_id。
 # allow_chat = "*"          # Allowed group chat_ids, comma-separated; "*" = all (default). Find chat_id in group settings.
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。
+#                           # Prefix an ID with "!" to exclude it, e.g. "!oc_xxx" = every group except oc_xxx.
+#                           # Works for allow_from too; exclusions always win over positive matches.
+#                           # ID 前加 "!" 表示排除，如 "!oc_xxx" 即除 oc_xxx 外的所有群；allow_from 同样适用，排除优先。
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
 # ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing (default: "Get"); "none" or "" disables
