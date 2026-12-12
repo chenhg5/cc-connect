@@ -41,6 +41,8 @@ type opencodeSession struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
+	turnMu            sync.Mutex // held from Send through the matching readLoop exit
+	launchMu          sync.Mutex // excludes Close while cmd.Start and wg.Add run
 	alive             atomic.Bool
 	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
 	textSent          atomic.Bool // true when this turn streamed visible answer text
@@ -76,6 +78,16 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 }
 
 func (s *opencodeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	// The turn flags and event stream belong to one subprocess at a time.
+	// A later Send can otherwise reset textSent before the previous readLoop
+	// checks it, turning a successful turn into a permanent session close.
+	s.turnMu.Lock()
+	started := false
+	defer func() {
+		if !started {
+			s.turnMu.Unlock()
+		}
+	}()
 	// Best effort: a failed preparation is logged and the turn goes on.
 	chatID := s.CurrentSessionID()
 	isResume := chatID != ""
@@ -120,11 +132,19 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	cmd.Stderr = &stderrBuf
 	cmd.Stdin = strings.NewReader(prompt)
 
+	s.launchMu.Lock()
+	if !s.alive.Load() {
+		s.launchMu.Unlock()
+		return fmt.Errorf("session is closed")
+	}
 	if err := cmd.Start(); err != nil {
+		s.launchMu.Unlock()
 		return fmt.Errorf("opencodeSession: start: %w", err)
 	}
 
 	s.wg.Add(1)
+	s.launchMu.Unlock()
+	started = true
 	go s.readLoop(cmd, stdout, &stderrBuf)
 
 	return nil
@@ -541,6 +561,7 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 }
 
 func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+	defer s.turnMu.Unlock()
 	defer s.wg.Done()
 	waited := false
 	defer func() {
@@ -992,6 +1013,10 @@ func (s *opencodeSession) Alive() bool {
 func (s *opencodeSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()
+	// Wait for any in-progress Start/Add pair before waiting on the process
+	// goroutines. A Send still preparing will see alive=false before Start.
+	s.launchMu.Lock()
+	s.launchMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
