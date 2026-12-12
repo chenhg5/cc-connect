@@ -8485,6 +8485,10 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 	e := NewEngine("test", agent, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
 	e.SetAgentSessionIdleTimeout(20 * time.Millisecond)
 	session := e.sessions.GetOrCreateActive("test:chat:user1")
+	lockGen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("could not lock test session")
+	}
 
 	go e.processInteractiveMessageWith(p, &Message{
 		Platform:   "test",
@@ -8493,7 +8497,7 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 		UserName:   "User One",
 		Content:    "hello",
 		ReplyCtx:   "ctx",
-	}, session, agent, e.sessions, "test:chat:user1", "", "", "test:chat:user1", 0)
+	}, session, agent, e.sessions, "test:chat:user1", "", "", "test:chat:user1", lockGen)
 
 	waitForAgentSessionID(t, session, "result-session")
 	waitForInteractiveStateRemoved(t, e, "test:chat:user1")
@@ -10370,7 +10374,8 @@ func TestDrainOrphanedQueue_UsesWorkspaceSessionManager(t *testing.T) {
 
 	key := "ws1:test:user1"
 	session := wsSessions.GetOrCreateActive("test:user1")
-	if _, lockedNow := session.TryLock(); !lockedNow {
+	lockGen, lockedNow := session.TryLock()
+	if !lockedNow {
 		t.Fatal("expected TryLock to succeed")
 	}
 
@@ -10401,7 +10406,7 @@ func TestDrainOrphanedQueue_UsesWorkspaceSessionManager(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		e.drainOrphanedQueue(session, wsSessions, key, agent, "", 0)
+		e.drainOrphanedQueue(session, wsSessions, key, agent, "", lockGen)
 		close(done)
 	}()
 

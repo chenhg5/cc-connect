@@ -230,6 +230,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	if gen1 == gen2 {
 		t.Fatal("generation should advance after a break")
 	}
+	if s.ownsBusyLock(gen1) || !s.ownsBusyLock(gen2) {
+		t.Fatal("only the replacement turn may dispatch queued messages")
+	}
 	s.Unlock(gen1) // late unlock from the old holder
 	if !s.Busy() {
 		t.Fatal("late unlock with stale gen must be dropped; new holder's busy must survive")
@@ -237,6 +240,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	s.Unlock(gen2)
 	if s.Busy() {
 		t.Fatal("unlock with current gen should release the lock")
+	}
+	if s.ownsBusyLock(gen2) {
+		t.Fatal("released turn still appears to own the lock")
 	}
 }
 
