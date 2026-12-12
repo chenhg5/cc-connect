@@ -8828,6 +8828,14 @@ func (e *Engine) matchSession(sessions []AgentSessionInfo, manager *SessionManag
 		return &sessions[idx-1]
 	}
 
+	// A picker carries the full ID, so an identically named different session
+	// must not capture its target. Keep numeric input as the /list index.
+	for i := range sessions {
+		if strings.TrimPrefix(sessions[i].ID, localSessionPrefix) == query {
+			return &sessions[i]
+		}
+	}
+
 	queryLower := strings.ToLower(query)
 
 	// 2. Exact custom name match
@@ -15132,7 +15140,7 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
 			fmt.Sprintf("#%d", i+1),
 			btnType,
-			fmt.Sprintf("act:/switch %d", i+1),
+			"act:/switch "+strings.TrimPrefix(s.ID, localSessionPrefix),
 		)
 	}
 
