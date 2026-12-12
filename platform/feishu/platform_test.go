@@ -794,6 +794,17 @@ func TestLark_GroupReplyAllWithThreadIsolationUsesRootSessionKeyWithoutMention(t
 		t.Fatalf("newPlatform(lark) error = %v", err)
 	}
 	ip := p.(*interactivePlatform)
+	// Name resolution runs in the dispatch goroutine. Keep this routing test
+	// independent of Feishu HTTP latency and credentials.
+	ip.userNameCache.Store("ou_test", "Test user")
+	ip.chatNameCache.Store("oc_test", "Test chat")
+	var httpCalls atomic.Int32
+	ip.client = lark.NewClient("cli_xxx", "secret", lark.WithHttpClient(&http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			return nil, errors.New("unexpected Lark HTTP request in root routing test")
+		}),
+	}))
 
 	messageID := "om_root"
 	chatID := "oc_test"
@@ -849,8 +860,11 @@ func TestLark_GroupReplyAllWithThreadIsolationUsesRootSessionKeyWithoutMention(t
 		if rc.messageID != "om_root" {
 			t.Fatalf("replyContext.messageID = %q, want om_root", rc.messageID)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("expected group root message to be handled without mention")
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("unexpected Lark HTTP requests: %d", got)
 	}
 }
 
@@ -1844,14 +1858,20 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 				t.Fatalf("onMessage() error = %v", err)
 			}
 
-			select {
-			case <-msgCh:
-				if !tt.wantPass {
-					t.Fatal("expected message to be blocked by allow_chat, but it was delivered")
-				}
-			case <-time.After(2 * time.Second):
-				if tt.wantPass {
+			if tt.wantPass {
+				// The handler signals completion of asynchronous dispatch.
+				select {
+				case <-msgCh:
+				case <-time.After(10 * time.Second):
 					t.Fatal("expected message to pass allow_chat filter, but it was blocked")
+				}
+			} else {
+				// The allow_chat rejection is synchronous in onMessage, before
+				// it can start the dispatch goroutine.
+				select {
+				case <-msgCh:
+					t.Fatal("expected message to be blocked by allow_chat, but it was delivered")
+				default:
 				}
 			}
 			if got := httpCalls.Load(); got != 0 {
