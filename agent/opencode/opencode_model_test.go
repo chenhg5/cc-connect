@@ -756,6 +756,9 @@ func TestAvailableModels_BackgroundRefreshUpdatesDiskCache(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New() error = %v", err)
 	}
+	// The second AvailableModels call below can start another background
+	// refresh. Join it before t.TempDir() cleanup removes the cache dir.
+	t.Cleanup(func() { _ = agent.Stop() })
 	switcher, ok := agent.(core.ModelSwitcher)
 	if !ok {
 		t.Fatalf("New() agent does not implement core.ModelSwitcher")
@@ -775,6 +778,64 @@ func TestAvailableModels_BackgroundRefreshUpdatesDiskCache(t *testing.T) {
 	got = switcher.AvailableModels(context.Background())
 	if len(got) != 2 || got[0].Name != "fresh/model" || got[1].Name != "second/model" {
 		t.Fatalf("AvailableModels() after refresh = %v, want refreshed cache", got)
+	}
+}
+
+// TestAgentStopWaitsForBackgroundModelRefresh locks down the lifecycle
+// contract the cache tests rely on: Stop must not return while a refresh
+// goroutine can still write the persistent model cache.
+func TestAgentStopWaitsForBackgroundModelRefresh(t *testing.T) {
+	dataDir := t.TempDir()
+	cachePath := opencodeProjectModelCachePath(dataDir, "demo")
+	writePersistentModelCache(t, cachePath, []core.ModelOption{{Name: "cached/model"}}, time.Now())
+	countPath := filepath.Join(t.TempDir(), "refresh-count")
+	gatePath := filepath.Join(t.TempDir(), "refresh-ready")
+	bin := writeCountingModelsBin(t, countPath, gatePath, []string{"fresh/model"}, "", 0)
+
+	agent, err := New(map[string]any{
+		"cmd":         bin,
+		"cc_data_dir": dataDir,
+		"cc_project":  "demo",
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	a := agent.(*Agent)
+
+	a.StartInitialModelRefresh()
+	waitForFileContent(t, countPath, "1")
+
+	stopDone := make(chan error, 1)
+	go func() { stopDone <- a.Stop() }()
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Stop returned while a model refresh was still running: %v", err)
+	case <-time.After(200 * time.Millisecond):
+	}
+
+	if err := os.WriteFile(gatePath, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("os.WriteFile(%q) error = %v", gatePath, err)
+	}
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop() error = %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Stop did not return after the refresh finished")
+	}
+
+	// Refreshes started after Stop must be refused.
+	if err := os.WriteFile(countPath, []byte("0"), 0o644); err != nil {
+		t.Fatalf("reset count: %v", err)
+	}
+	a.StartInitialModelRefresh()
+	data, err := os.ReadFile(countPath)
+	if err != nil {
+		t.Fatalf("read count: %v", err)
+	}
+	if strings.TrimSpace(string(data)) != "0" {
+		t.Fatalf("refresh started after Stop: count = %q", strings.TrimSpace(string(data)))
 	}
 }
 
