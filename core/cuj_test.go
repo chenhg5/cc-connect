@@ -190,6 +190,7 @@ func (a *cujAgent) StartSession(_ context.Context, _ string) (AgentSession, erro
 	}
 	a.nextID++
 	s := newCUJAgentSession()
+	s.id = fmt.Sprintf("cuj-agent-session-%d", a.nextID)
 	a.sessions = append(a.sessions, s)
 	s.pendingEvents = a.nextSessionEvents
 	s.pendingDelayMs = a.nextSessionDelayMs
@@ -207,6 +208,7 @@ func (a *cujAgent) Stop() error { return nil }
 // Tests can set reply (and optionally toolEvent) before each Send to drive
 // scenarios like "agent calls tool", "agent returns error", "agent succeeds".
 type cujAgentSession struct {
+	id     string
 	events chan Event
 	closed atomic_bool
 	mu     sync.Mutex
@@ -311,8 +313,13 @@ func (s *cujAgentSession) Send(prompt string, _ string, images []ImageAttachment
 }
 func (s *cujAgentSession) RespondPermission(_ string, _ PermissionResult) error { return nil }
 func (s *cujAgentSession) Events() <-chan Event                                 { return s.events }
-func (s *cujAgentSession) CurrentSessionID() string                             { return "cuj-agent-session" }
-func (s *cujAgentSession) Alive() bool                                          { return !s.closed.Get() }
+func (s *cujAgentSession) CurrentSessionID() string {
+	if s.id != "" {
+		return s.id
+	}
+	return "cuj-agent-session"
+}
+func (s *cujAgentSession) Alive() bool { return !s.closed.Get() }
 func (s *cujAgentSession) Close() error {
 	s.closed.Set(true)
 	s.mu.Lock()
@@ -3035,4 +3042,76 @@ func TestCUJ_C8_RequestBoundPermissionCards(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("stale allow-all must leave the next request available to deny: %v", p.getSent())
+}
+
+// A shared conversation does not make another member the task's approver.
+func TestCUJ_H6_SharedPermissionStaysWithRequester(t *testing.T) {
+	p := &strictTeamPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, shared: true}
+	agent := &cujAgent{nextSessionEvents: []Event{
+		{Type: EventPermissionRequest, RequestID: "team-permission", ToolName: "Bash", ToolInput: "example operation"},
+		{Type: EventResult, Content: "approved task completed", Done: true},
+	}}
+	e := NewEngine("team", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(actor, content string) {
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:shared", UserID: actor, Content: content, ReplyCtx: "ctx"})
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(strings.Join(p.getSent(), "\n"), want) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("missing %q in platform replies: %v", want, p.getSent())
+	}
+	// User action 1: Alice starts a task that requires permission.
+	send("alice", "perform the example operation")
+	waitFor("Bash")
+	// User action 2: Bob's reply must visibly refuse the attempted decision.
+	send("bob", "allow")
+	waitFor(e.i18n.T(MsgCardRequesterOnly))
+	if strings.Contains(strings.Join(p.getSent(), "\n"), "approved task completed") {
+		t.Fatal("another member's response completed the protected task")
+	}
+	// User action 3: The original requester can approve and see completion.
+	send("alice", "allow")
+	waitFor("approved task completed")
+}
+
+func TestCUJ_B13_PrivateSessionCommandsNeverCrossUsers(t *testing.T) {
+	for _, platform := range []string{"feishu", "wecom"} {
+		t.Run(platform, func(t *testing.T) {
+			e, p, _, msg := newTeamSessionEnv(t, platform)
+			send := func(command string) string {
+				p.clearSent()
+				next := *msg
+				next.Content = command
+				e.ReceiveMessage(p, &next)
+				return strings.Join(p.getSent(), "\n")
+			}
+			// List/search must show a real owned record, not merely echo the query.
+			if got := send("/list"); !strings.Contains(got, "Alice private summary") || strings.Contains(got, "Bob private summary") {
+				t.Fatalf("private list: %q", got)
+			}
+			if got := send("/search Alice"); !strings.Contains(got, "Alice private summary") || !strings.Contains(got, "alice-sessio") {
+				t.Fatalf("owned search did not return the expected record: %q", got)
+			}
+			if got := send("/switch bob-session"); !strings.Contains(got, e.i18n.Tf(MsgSwitchNoMatch, "bob-session")) {
+				t.Fatalf("foreign switch was not visibly refused: %q", got)
+			}
+			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") || strings.Contains(got, "bob-session-private-history") {
+				t.Fatalf("history after refused switch: %q", got)
+			}
+			send("/new")
+			if got := send("/switch 1"); !strings.Contains(got, "alice-sessio") || !strings.Contains(got, "Alice private summary") {
+				t.Fatalf("own session did not remain resumable: %q", got)
+			}
+			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") {
+				t.Fatalf("resumed history was not restored: %q", got)
+			}
+		})
+	}
 }

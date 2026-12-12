@@ -226,6 +226,8 @@ const (
 	MsgTelegramTooBigNoDetail    MsgKey = "telegram_attachment_too_big_no_detail"
 	MsgCardRequesterOnly         MsgKey = "card_requester_only"
 	MsgSessionNotFound           MsgKey = "session_not_found"
+	MsgSessionCommandsShared     MsgKey = "session_commands_shared"
+	MsgSessionOwnershipUnknown   MsgKey = "session_ownership_unknown"
 	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse             MsgKey = "empty_response"
@@ -940,6 +942,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 後台任務請求使用工具 `%s` 的權限，但已自動拒絕（目前無活躍會話）。請發送訊息或使用 `/yolo` 授權後續請求。",
 		LangJapanese:           "⚠️ バックグラウンドタスクがツール `%s` の権限を要求しましたが、自動的に拒否されました（アクティブなユーザーターンなし）。メッセージを送信するか `/yolo` を使用して今後のリクエストを承認してください。",
 		LangSpanish:            "⚠️ Una tarea en segundo plano solicitó permiso para `%s` pero se denegó automáticamente (sin turno de usuario activo). Envía un mensaje o usa `/yolo` para aprobar solicitudes futuras.",
+	},
+	MsgSessionCommandsShared: {
+		LangEnglish:            "Session management is unavailable in shared conversations. Use a private chat to manage your own sessions.",
+		LangChinese:            "共享会话中无法管理个人会话。请在私聊中管理自己的会话。",
+		LangTraditionalChinese: "共享會話中無法管理個人會話。請在私聊中管理自己的會話。",
+		LangJapanese:           "共有会話では個人のセッションを管理できません。個別チャットで管理してください。",
+		LangSpanish:            "No se pueden gestionar sesiones personales en conversaciones compartidas. Usa un chat privado para gestionar tus sesiones.",
+	},
+	MsgSessionOwnershipUnknown: {
+		LangEnglish:            "This session's ownership cannot be verified. Use /new to start a private session.",
+		LangChinese:            "无法确认此会话的归属。请使用 /new 开始私人会话。",
+		LangTraditionalChinese: "無法確認此會話的歸屬。請使用 /new 開始私人會話。",
+		LangJapanese:           "このセッションの所有者を確認できません。/new で個人用セッションを開始してください。",
+		LangSpanish:            "No se puede verificar quién posee esta sesión. Usa /new para iniciar una sesión privada.",
 	},
 	MsgSessionNotFound: {
 		LangEnglish:            "⚠️ Session expired. Use /new to start a fresh conversation.",

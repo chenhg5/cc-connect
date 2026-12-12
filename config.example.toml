@@ -821,13 +821,16 @@ name = "my-backend"
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
-# filter_external_sessions: when true, /list /switch /delete only show sessions
-# created by cc-connect, hiding sessions from direct CLI usage in the same work_dir.
-# Default false = show all sessions from the agent.
+# Session commands only access provider IDs uniquely tracked for this conversation.
+# Unknown CLI sessions and IDs referenced by multiple conversations are hidden.
+# filter_external_sessions is retained for compatibility; false does not bypass ownership.
+# Shared Feishu channels/threads cannot manage personal sessions; use a private chat.
+# This is a bot-command boundary, not filesystem isolation between OS processes.
+# 会话命令仅操作当前会话唯一归属的 agent ID；未知或多方引用的 ID 不可见。
+# 旧 filter_external_sessions 选项不能绕过归属检查；共享话题请转私聊管理个人会话。
+# 此限制不是操作系统文件隔离；同一工作目录仍由同一 OS 用户访问。
 # filter_external_sessions = false
-# filter_external_sessions：为 true 时，/list /switch /delete 仅显示由 cc-connect 创建的会话，
-# 隐藏在相同 work_dir 下通过直接 CLI 创建的会话。默认 false = 显示 agent 的全部会话。
-#
+
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
