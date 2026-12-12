@@ -574,6 +574,7 @@ type queuedMessage struct {
 // interactiveState tracks a running interactive agent session and its permission state.
 type interactiveState struct {
 	agentSession AgentSession
+	startErr     error
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -4493,7 +4494,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 
 	if state.agentSession == nil {
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
+		message := e.i18n.T(MsgFailedToStartAgentSession)
+		var userErr UserFacingError
+		if errors.As(state.startErr, &userErr) {
+			if guidance := userErr.UserMessage(); guidance != "" {
+				message = guidance
+			}
+		}
+		e.reply(p, msg.ReplyCtx, message)
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
 		return
 	}
@@ -4979,7 +4987,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 				Platform:   p.Name(),
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
-			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
+			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, startErr: err, eventsNeedResync: true, busySession: session}
 			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
@@ -6254,9 +6262,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					stopTyping = nil
 				}
 				userMsg, _ := e.agentErrorReply(err)
-				e.notifyDroppedQueuedMessagesWithText(state, userMsg)
-				if state.agentSession == nil || !state.agentSession.Alive() {
-					e.cleanupInteractiveState(sessionKey, state)
+				// A correlated RPC Send reports an unacknowledged primary's EOF
+				// here, not as EventError. Read the session under state.mu so a
+				// concurrent restart cannot flip the decision mid-check.
+				state.mu.Lock()
+				dead := state.agentSession == nil || !state.agentSession.Alive()
+				state.mu.Unlock()
+				if dead {
+					// Recover only the unsent queue: the restart keeps the turns
+					// it can still run instead of dropping them as failed.
+					e.cleanupInteractiveStateForRestart(sessionKey, state)
+				} else {
+					// The transport survived the rejection, so no restart will
+					// replay these inputs: report the failed primary to each one.
+					e.notifyDroppedQueuedMessagesWithText(state, userMsg)
 				}
 				state.mu.Lock()
 				p := state.platform
@@ -18066,6 +18085,13 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			agentSession, err = agent.StartSession(e.ctx, "")
 		}
 		if err != nil {
+			// Surface only the safe user-facing guidance (e.g. the agent
+			// version-upgrade instruction); keep probe diagnostics in the log.
+			var userErr UserFacingError
+			if errors.As(err, &userErr) && userErr.UserMessage() != "" {
+				slog.Warn("relay: session start failed", "relay_key", relaySessionKey, "error", err)
+				return "", errors.New(userErr.UserMessage())
+			}
 			return "", fmt.Errorf("start relay session: %w", err)
 		}
 	}
