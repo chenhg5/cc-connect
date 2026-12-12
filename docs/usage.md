@@ -80,6 +80,12 @@ To restore the previous behavior of always continuing, set `reset_on_idle_mins =
 
 ---
 
+### Find a previous task
+
+Use `/list` to browse this project's sessions, or `/search postgres` to find a session by its name, ID, or messages saved by cc-connect in the current conversation and workspace. A matching history excerpt helps identify the task. Select the result's button where supported, or copy its full `/switch <id>` command, then use `/history` to read the conversation.
+
+`/new <name>` starts with an empty context and preserves the previous conversation for an explicit switch back. Search returns at most 20 results; use a more specific keyword for more matches. History search does not scan backend-only transcripts or other chats. Sessions hidden from the normal list are also excluded from search.
+
 ## Permission Modes
 
 All agents support permission modes switchable at runtime via `/mode`.

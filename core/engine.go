@@ -8523,10 +8523,10 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	// cleanup path may block before it reaches the actual agent Close call.
 	finishReset := e.beginSessionReset(interactiveKey)
 
-	// Clear old session's agent session ID so it cannot be resumed
+	// Archive the old conversation intact. The new Session has no agent ID
+	// or history, so its next turn starts fresh; clearing the old object would
+	// make /search and /switch unable to recover the task the user left.
 	old := sessions.GetOrCreateActive(msg.SessionKey)
-	old.SetAgentSessionID("", "")
-	old.ClearHistory()
 	sessions.NewSession(msg.SessionKey, name)
 	e.interactiveMu.Unlock()
 
@@ -10135,94 +10135,6 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, successMsg)
-}
-
-// cmdSearch searches sessions by name or message content.
-// Usage: /search <keyword>
-func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
-	if len(args) == 0 {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSearchUsage))
-		return
-	}
-
-	keyword := strings.ToLower(strings.Join(args, " "))
-
-	// Get all agent sessions
-	agent, sessions, _, err := e.commandContext(p, msg)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
-		return
-	}
-	agentSessions, err := agent.ListSessions(e.ctx)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSearchError), err))
-		return
-	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
-
-	type searchResult struct {
-		id           string
-		name         string
-		summary      string
-		matchType    string // "name" or "message"
-		messageCount int
-	}
-
-	var results []searchResult
-
-	for _, s := range agentSessions {
-		// Check session name (custom name or summary)
-		customName := sessions.GetSessionName(s.ID)
-		displayName := customName
-		if displayName == "" {
-			displayName = s.Summary
-		}
-
-		// Match by name/summary
-		if strings.Contains(strings.ToLower(displayName), keyword) {
-			results = append(results, searchResult{
-				id:           s.ID,
-				name:         displayName,
-				summary:      s.Summary,
-				matchType:    "name",
-				messageCount: s.MessageCount,
-			})
-			continue
-		}
-
-		// Match by session ID prefix
-		if strings.HasPrefix(strings.ToLower(s.ID), keyword) {
-			results = append(results, searchResult{
-				id:           s.ID,
-				name:         displayName,
-				summary:      s.Summary,
-				matchType:    "id",
-				messageCount: s.MessageCount,
-			})
-			continue
-		}
-	}
-
-	if len(results) == 0 {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSearchNoResult), keyword))
-		return
-	}
-
-	// Build result message
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf(e.i18n.T(MsgSearchResult), len(results), keyword))
-
-	for i, r := range results {
-		shortID := r.id
-		if len(shortID) > 12 {
-			shortID = shortID[:12]
-		}
-		sb.WriteString(fmt.Sprintf("\n%d. [%s] %s", i+1, shortID, r.name))
-	}
-
-	sb.WriteString("\n\n" + e.i18n.T(MsgSearchHint))
-
-	e.reply(p, msg.ReplyCtx, sb.String())
 }
 
 func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
@@ -14312,16 +14224,21 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		agentSessions, err := agent.ListSessions(e.ctx)
-		if err != nil || len(agentSessions) == 0 {
+		agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
+		if err != nil {
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions, sessionKey)
 		matched := e.matchSession(agentSessions, sessions, args)
 		if matched == nil {
 			return
 		}
 		e.cleanupInteractiveState(interactiveKey)
+		if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
+			if _, err := sessions.SwitchSession(sessionKey, localID); err != nil {
+				slog.Warn("card switch: local session unavailable", "session_id", localID, "error", err)
+			}
+			return
+		}
 		// Same constraint as cmdSwitch: switching to a known agent session
 		// returns the existing Session, whose History still reflects the
 		// original conversation. Clearing it makes /status and /history report

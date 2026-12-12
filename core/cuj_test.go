@@ -667,47 +667,48 @@ func TestCUJ_B6_NameRenamesCurrentSession(t *testing.T) {
 // ===========================================================================
 
 func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
-	env := newCUJEnv(t)
-
-	// 1. User chats 3 different topics.
-	env.userSends("dave", "let's discuss kubernetes")
-	env.waitFor("reply 1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
-	env.userSends("dave", "now about postgres performance")
-	env.waitFor("reply 2", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 2 })
-	env.userSends("dave", "and finally docker networking")
-	env.waitFor("reply 3", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 3 })
-
-	// 2. User searches for a keyword from turn 2.
-	env.plat.clearSent()
-	env.userSends("dave", "/search postgres")
-
-	// 3. Wait for /search reply.
-	env.waitFor("search reply", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
-
-	// 4. Reply must mention the keyword "postgres".
-	// (Engine may render results in various formats; we just want evidence
-	// the keyword surfaced.)
-	if !env.sentContains("postgres") {
-		t.Fatalf("/search postgres reply did not surface the keyword. Got: %v",
-			env.plat.getSent())
+	// Two saved tasks, with a keyword that occurs only in the old task's
+	// second message. The old test merely asserted the echoed query appeared
+	// in the reply, so a "No sessions found" response passed it.
+	p := &stubPlatformEngine{n: "test"}
+	a := &stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "old-task", Summary: "deployment", MessageCount: 2},
+		{ID: "new-task", Summary: "networking", MessageCount: 1},
+	}}
+	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:dave"
+	old := e.sessions.NewSession(key, "deployment")
+	old.SetAgentSessionID("old-task", "stub")
+	old.AddHistory("user", "deploy the service")
+	old.AddHistory("assistant", "postgres pool tuned to 12")
+	send := func(content string) string {
+		t.Helper()
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{Platform: p.Name(), SessionKey: key, UserID: "dave", Content: content})
+		return strings.Join(p.getSent(), "\n")
 	}
-
-	// 5. Negative case: searching a keyword that does not appear in history
-	// should not falsely surface it.
-	env.plat.clearSent()
-	env.userSends("dave", "/search neverMentionedKeyword12345")
-	env.waitFor("search negative reply", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
-	for _, s := range env.plat.getSent() {
-		// The string "neverMentionedKeyword12345" might appear as the
-		// echo of the query — but it should not appear as a result
-		// from history. We accept that the query is echoed; we assert
-		// no false positive from history by checking that history did
-		// not change.
-		_ = s
+	// User actions go through the real /new handler, which must archive rather
+	// than erase the earlier task before search can find it.
+	send("/new networking")
+	if text := send("/history"); !strings.Contains(text, "No conversation history") && !strings.Contains(text, "No history") {
+		t.Fatalf("new session must start empty: %s", text)
+	}
+	// List, find an earlier message, switch, read the old history.
+	if text := send("/list"); !strings.Contains(text, "deployment") || !strings.Contains(text, "networking") {
+		t.Fatalf("list: %s", text)
+	}
+	if text := send("/search postgres"); !strings.Contains(text, "/switch old-task") || !strings.Contains(text, "pool tuned to 12") {
+		t.Fatalf("search must find a result, not just echo the query: %s", text)
+	}
+	if text := send("/switch old-task"); !strings.Contains(text, "old-task") {
+		t.Fatalf("switch: %s", text)
+	}
+	if text := send("/history"); !strings.Contains(text, "pool tuned to 12") || strings.Contains(text, "docker networking") {
+		t.Fatalf("restored history: %s", text)
+	}
+	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "/switch old-task") {
+		t.Fatalf("negative search: %s", text)
 	}
 }
 
