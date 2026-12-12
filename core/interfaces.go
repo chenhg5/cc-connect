@@ -780,3 +780,21 @@ const (
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
 }
+
+// ThreadSessionEntry describes one active thread-bound agent session for a
+// platform's pinned per-channel session dashboard.
+type ThreadSessionEntry struct {
+	SessionKey      string
+	AgentSessionID  string
+	Name            string
+	Model           string
+	ReasoningEffort string
+	WorkDir         string
+	UpdatedAt       time.Time
+}
+
+// SessionIndexPlatform is an optional interface for platforms that maintain a
+// pinned, in-place-updated summary of active thread-bound sessions per channel.
+type SessionIndexPlatform interface {
+	SyncSessionIndex(ctx context.Context, entries []ThreadSessionEntry, pinnedMsgTS map[string]string, savePinned func(channel, ts string))
+}

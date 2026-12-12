@@ -460,6 +460,7 @@ type sessionSnapshot struct {
 	Counter        int64                `json:"counter"`
 	SessionNames   map[string]string    `json:"session_names,omitempty"`    // agent session ID → custom name
 	UserMeta       map[string]*UserMeta `json:"user_meta,omitempty"`        // sessionKey → display info
+	PinnedIndex    map[string]string    `json:"pinned_index,omitempty"`     // channel ID → pinned dashboard message ts
 	PastIDTracking bool                 `json:"past_id_tracking,omitempty"` // true once PastAgentSessionIDs is supported
 	LegacyData     bool                 `json:"legacy_data,omitempty"`      // true while pre-fix sessions exist
 	Version        int                  `json:"version,omitempty"`          // schema version for migration detection
@@ -475,6 +476,7 @@ type SessionManager struct {
 	userSessions  map[string][]string
 	sessionNames  map[string]string    // agent session ID → custom name
 	userMeta      map[string]*UserMeta // sessionKey → display info
+	pinnedIndex   map[string]string    // channel ID → pinned dashboard message ts
 	counter       int64
 	storePath     string // empty = no persistence
 	pickerScope   string // runtime-only picker generation; never persisted
@@ -493,6 +495,7 @@ func NewSessionManager(storePath string) *SessionManager {
 		userSessions:  make(map[string][]string),
 		sessionNames:  make(map[string]string),
 		userMeta:      make(map[string]*UserMeta),
+		pinnedIndex:   make(map[string]string),
 		storePath:     storePath,
 	}
 	if storePath != "" {
@@ -652,6 +655,80 @@ func (sm *SessionManager) GetSessionName(agentSessionID string) string {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return sm.sessionNames[agentSessionID]
+}
+
+// GetPinnedIndexSnapshot returns a shallow copy of channel -> pinned index message ts.
+func (sm *SessionManager) GetPinnedIndexSnapshot() map[string]string {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	out := make(map[string]string, len(sm.pinnedIndex))
+	for ch, ts := range sm.pinnedIndex {
+		out[ch] = ts
+	}
+	return out
+}
+
+// SetPinnedIndex records and persists the pinned dashboard message ts for a channel.
+func (sm *SessionManager) SetPinnedIndex(channel, ts string) {
+	if channel == "" {
+		return
+	}
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.pinnedIndex == nil {
+		sm.pinnedIndex = make(map[string]string)
+	}
+	if ts == "" {
+		if _, ok := sm.pinnedIndex[channel]; !ok {
+			return
+		}
+		delete(sm.pinnedIndex, channel)
+	} else {
+		if sm.pinnedIndex[channel] == ts {
+			return
+		}
+		sm.pinnedIndex[channel] = ts
+	}
+	sm.saveLocked()
+}
+
+// ActiveThreadSessions returns snapshots of all active sessions whose key belongs
+// to platformName and that are bound to a non-empty agent session ID.
+func (sm *SessionManager) ActiveThreadSessions(platformName string) []ThreadSessionEntry {
+	prefix := platformName + ":"
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	var out []ThreadSessionEntry
+	for key, sid := range sm.activeSession {
+		if !strings.HasPrefix(key, prefix) {
+			continue
+		}
+		s := sm.sessions[sid]
+		if s == nil {
+			continue
+		}
+		s.mu.Lock()
+		aid := s.AgentSessionID
+		name := s.Name
+		updated := s.UpdatedAt
+		s.mu.Unlock()
+		if aid == "" || aid == ContinueSession {
+			continue
+		}
+		if custom := sm.sessionNames[aid]; custom != "" {
+			name = custom
+		}
+		if name == "default" || name == "session" {
+			name = ""
+		}
+		out = append(out, ThreadSessionEntry{
+			SessionKey:     key,
+			AgentSessionID: aid,
+			Name:           name,
+			UpdatedAt:      updated,
+		})
+	}
+	return out
 }
 
 // UpdateUserMeta updates the human-readable metadata for a session key.
@@ -949,6 +1026,7 @@ func (sm *SessionManager) saveLocked() {
 		Counter:        sm.counter,
 		SessionNames:   sm.sessionNames,
 		UserMeta:       sm.userMeta,
+		PinnedIndex:    sm.pinnedIndex,
 		PastIDTracking: true,
 		LegacyData:     sm.legacyData,
 		Version:        snapshotVersion,
@@ -986,6 +1064,7 @@ func (sm *SessionManager) load() {
 	sm.userSessions = snap.UserSessions
 	sm.sessionNames = snap.SessionNames
 	sm.userMeta = snap.UserMeta
+	sm.pinnedIndex = snap.PinnedIndex
 	sm.counter = snap.Counter
 	if snap.Version >= snapshotVersion {
 		sm.legacyData = snap.LegacyData
@@ -1020,6 +1099,9 @@ func (sm *SessionManager) load() {
 	}
 	if sm.userMeta == nil {
 		sm.userMeta = make(map[string]*UserMeta)
+	}
+	if sm.pinnedIndex == nil {
+		sm.pinnedIndex = make(map[string]string)
 	}
 
 	for _, s := range sm.sessions {
