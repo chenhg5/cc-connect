@@ -216,6 +216,11 @@ const (
 	MsgNoToolsAllowed            MsgKey = "no_tools_allowed"
 	MsgCurrentTools              MsgKey = "current_tools"
 	MsgCurrentSession            MsgKey = "current_session"
+	MsgTurnRuntimeStatus         MsgKey = "turn_runtime_status"
+	MsgTurnProcessUnknown        MsgKey = "turn_process_unknown"
+	MsgTurnProcessStarting       MsgKey = "turn_process_starting"
+	MsgTurnProcessAlive          MsgKey = "turn_process_alive"
+	MsgTurnProcessExited         MsgKey = "turn_process_exited"
 	MsgToolAuthNotSupported      MsgKey = "tool_auth_not_supported"
 	MsgToolAllowFailed           MsgKey = "tool_allow_failed"
 	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
@@ -251,6 +256,7 @@ const (
 	MsgLangCurrent               MsgKey = "lang_current"
 	MsgUnknownCommand            MsgKey = "unknown_command"
 	MsgWelcome                   MsgKey = "welcome"
+	MsgTeamWelcomeRules          MsgKey = "team_welcome_rules"
 	MsgHelp                      MsgKey = "message_help" // change from "help", which is used now for builtin command help
 	MsgHelpTitle                 MsgKey = "help_title"
 	MsgHelpSessionSection        MsgKey = "help_session_section"
@@ -843,6 +849,25 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Sin verificar: no se recopilaron pruebas en ejecución.",
 	},
 
+	MsgTurnRuntimeStatus: {
+		LangEnglish:            "Current turn: running (lock held %s); agent process: %s; queued messages: %d",
+		LangChinese:            "当前轮次：运行中（持锁 %s）；Agent 进程：%s；排队消息：%d",
+		LangTraditionalChinese: "目前回合：執行中（鎖定 %s）；Agent 行程：%s；佇列訊息：%d",
+		LangJapanese:           "現在のターン：実行中（ロック %s）；Agent プロセス：%s；待機メッセージ：%d",
+		LangSpanish:            "Turno actual: en curso (bloqueo %s); proceso del agente: %s; mensajes en cola: %d",
+	},
+	MsgTurnProcessUnknown: {
+		LangEnglish: "unknown", LangChinese: "未知", LangTraditionalChinese: "不明", LangJapanese: "不明", LangSpanish: "desconocido",
+	},
+	MsgTurnProcessStarting: {
+		LangEnglish: "starting", LangChinese: "启动中", LangTraditionalChinese: "啟動中", LangJapanese: "起動中", LangSpanish: "iniciando",
+	},
+	MsgTurnProcessAlive: {
+		LangEnglish: "alive", LangChinese: "存活", LangTraditionalChinese: "運作中", LangJapanese: "稼働中", LangSpanish: "activo",
+	},
+	MsgTurnProcessExited: {
+		LangEnglish: "exited", LangChinese: "已退出", LangTraditionalChinese: "已結束", LangJapanese: "終了", LangSpanish: "terminado",
+	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
 		LangChinese:            "⏳ 处理中...",
@@ -1253,6 +1278,14 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "`%s` は cc-connect のコマンドではありません。エージェントに転送します...",
 		LangSpanish:            "`%s` no es un comando de cc-connect, reenviando al agente...",
 	},
+	MsgTeamWelcomeRules: {
+		LangEnglish:            "Use /help for available commands and /new for a fresh conversation. Session commands only access your own tracked sessions; shared conversations have fewer session controls. Working directories may be shared: do not send secrets or assume filesystem isolation.",
+		LangChinese:            "输入 /help 查看可用命令，/new 开始新会话。会话命令只访问归属于自己的记录，共享会话的管理功能受限。工作目录可能共用，请勿发送密钥，也不要把会话隔离当作文件隔离。",
+		LangTraditionalChinese: "輸入 /help 查看可用命令，/new 開始新會話。會話命令只存取歸屬自己的記錄，共享會話的管理功能受限。工作目錄可能共用，請勿傳送金鑰，也不要將會話隔離視為檔案隔離。",
+		LangJapanese:           "/help で使えるコマンドを確認し、/new で新しい会話を開始できます。セッション操作は自分の記録に限定され、共有会話では一部の操作を利用できません。作業ディレクトリは共有される場合があります。秘密情報を送信せず、ファイルの分離は保証されない点にご注意ください。",
+		LangSpanish:            "Usa /help para ver los comandos y /new para iniciar otra conversación. Solo puedes gestionar tus sesiones registradas; las conversaciones compartidas tienen menos controles. El directorio de trabajo puede ser compartido: no envíes secretos ni supongas que los archivos están aislados.",
+	},
+
 	MsgWelcome: {
 		LangEnglish:            "👋 Hi! I'm cc-connect, bridging you to **%s**.\n\nJust send a message to chat with the agent. Type /help to see built-in commands.",
 		LangChinese:            "👋 你好！我是 cc-connect，已为你连接到 **%s**。\n\n直接发送消息即可与 Agent 对话。输入 /help 查看内置命令。",
