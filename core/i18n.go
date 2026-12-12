@@ -503,9 +503,11 @@ const (
 	MsgConfigKeyNotFound MsgKey = "config_key_not_found"
 	MsgConfigReloaded    MsgKey = "config_reloaded"
 
-	MsgDoctorRunning MsgKey = "doctor_running"
-	MsgDoctorTitle   MsgKey = "doctor_title"
-	MsgDoctorSummary MsgKey = "doctor_summary"
+	MsgDoctorAuthUnverified     MsgKey = "doctor_auth_unverified"
+	MsgDoctorPlatformUnverified MsgKey = "doctor_platform_unverified"
+	MsgDoctorRunning            MsgKey = "doctor_running"
+	MsgDoctorTitle              MsgKey = "doctor_title"
+	MsgDoctorSummary            MsgKey = "doctor_summary"
 
 	MsgRestarting     MsgKey = "restarting"
 	MsgRestartSuccess MsgKey = "restart_success"
@@ -3145,6 +3147,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 配置已重新載入\n\n顯示設定已更新：%v\nProvider 已同步：%d 個\n自訂命令已同步：%d 個",
 		LangJapanese:           "✅ 設定をリロードしました\n\n表示設定更新: %v\nプロバイダ同期: %d 件\nコマンド同期: %d 件",
 		LangSpanish:            "✅ Configuración recargada\n\nPantalla actualizada: %v\nProveedores sincronizados: %d\nComandos sincronizados: %d",
+	},
+	MsgDoctorAuthUnverified: {
+		LangEnglish:            "Authentication not verified. Check sign-in using the agent CLI under the same user, HOME and environment as cc-connect.",
+		LangChinese:            "认证未验证。请在与 cc-connect 相同的用户、HOME 和环境下，用 agent CLI 检查登录状态。",
+		LangTraditionalChinese: "認證未驗證。請在與 cc-connect 相同的使用者、HOME 和環境下，用 agent CLI 檢查登入狀態。",
+		LangJapanese:           "認証は未確認です。cc-connect と同じユーザー、HOME、環境で agent CLI のログイン状態を確認してください。",
+		LangSpanish:            "Autenticación sin verificar. Comprueba el inicio de sesión con la CLI del agente usando el mismo usuario, HOME y entorno que cc-connect.",
+	},
+	MsgDoctorPlatformUnverified: {
+		LangEnglish:            "Connection and permissions not verified: no runtime health evidence is available. Check the platform connection and app permissions.",
+		LangChinese:            "连接和权限未验证：平台未提供运行时健康状态。请检查平台连接和应用权限。",
+		LangTraditionalChinese: "連線和權限未驗證：平台未提供執行階段健康狀態。請檢查平台連線和應用權限。",
+		LangJapanese:           "接続と権限は未確認です。実行時のヘルス情報がありません。プラットフォームの接続とアプリの権限を確認してください。",
+		LangSpanish:            "Conexión y permisos sin verificar: no hay información de salud en ejecución. Comprueba la conexión y los permisos de la aplicación.",
 	},
 	MsgDoctorRunning: {
 		LangEnglish:            "🏥 Running diagnostics...",
