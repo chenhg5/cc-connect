@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -134,4 +135,114 @@ func TestOldTimeImageWithFreshIDKeepsOrderingHint(t *testing.T) {
 	if image.UserMessageTimeMs == 0 || image.UserMessageTimeMs >= newer.UserMessageTimeMs {
 		t.Fatalf("old image bypassed ordering: image=%d newer=%d", image.UserMessageTimeMs, newer.UserMessageTimeMs)
 	}
+}
+
+func TestImageBatchDoesNotMergeAdmittedImageWithOldReplay(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitOff, 0)
+	h.p.imageBatchWindow = time.Minute
+	agent := &watermarkRecordingAgent{sent: make(chan string, 8)}
+	engine := core.NewEngine("media-watermark", agent, nil, "", core.LangEnglish)
+	engine.SetSkipGit(true)
+	engine.SetDisplayConfig(core.DisplayCfg{Mode: "quiet"})
+	t.Cleanup(func() { _ = engine.Stop() })
+	h.p.handler = func(p core.Platform, msg *core.Message) {
+		h.received <- msg
+		engine.ReceiveMessage(p, msg)
+	}
+	h.engage("ou_a")
+	if id := awaitWatermarkAgentSend(t, agent.sent); id != awRootID {
+		t.Fatalf("root turn sent %q", id)
+	}
+	h.send("ou_a", "om_valid_image", "image", awImageContent, false, true)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.p.imageBatchMu.Lock()
+		entry := h.p.imageBatch[awThreadKey]
+		buffered := entry != nil && len(entry.images) == 1
+		h.p.imageBatchMu.Unlock()
+		if buffered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("valid image was not buffered")
+		}
+		runtime.Gosched()
+	}
+	h.now -= 3 // The second image has a fresh ID but predates the valid one.
+	h.send("ou_a", "om_old_image", "image", awImageContent, false, true)
+	valid := h.expect()
+	old := h.expect()
+	if valid.MessageID != "om_valid_image" || len(valid.Images) != 1 || valid.UserMessageTimeMs != 0 {
+		t.Fatalf("valid image was not dispatched separately: %+v", valid)
+	}
+	if old.MessageID != "om_old_image" || len(old.Images) != 1 || old.UserMessageTimeMs != h.now {
+		t.Fatalf("old replay borrowed admission from valid image: %+v", old)
+	}
+	if id := awaitWatermarkAgentSend(t, agent.sent); id != "om_valid_image" {
+		t.Fatalf("valid image did not reach agent: %q", id)
+	}
+	select {
+	case id := <-agent.sent:
+		t.Fatalf("old replay reached agent: %q", id)
+	case <-time.After(100 * time.Millisecond):
+	}
+}
+
+func awaitWatermarkAgentSend(t *testing.T, sent <-chan string) string {
+	t.Helper()
+	select {
+	case id := <-sent:
+		return id
+	case <-time.After(3 * time.Second):
+		t.Fatal("agent did not receive message")
+		return ""
+	}
+}
+
+type watermarkRecordingAgent struct{ sent chan string }
+
+func (a *watermarkRecordingAgent) Name() string { return "watermark-recorder" }
+func (a *watermarkRecordingAgent) StartSession(context.Context, string) (core.AgentSession, error) {
+	return &watermarkRecordingSession{sent: a.sent, events: make(chan core.Event, 8)}, nil
+}
+func (a *watermarkRecordingAgent) ListSessions(context.Context) ([]core.AgentSessionInfo, error) {
+	return nil, nil
+}
+func (a *watermarkRecordingAgent) Stop() error { return nil }
+
+type watermarkRecordingSession struct {
+	sent   chan string
+	events chan core.Event
+	mu     sync.Mutex
+	closed bool
+}
+
+func (s *watermarkRecordingSession) Send(_ string, messageID string, _ []core.ImageAttachment, _ []core.FileAttachment) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return fmt.Errorf("recording session closed")
+	}
+	s.sent <- messageID
+	s.events <- core.Event{Type: core.EventResult, Content: "done", Done: true}
+	return nil
+}
+func (s *watermarkRecordingSession) RespondPermission(string, core.PermissionResult) error {
+	return nil
+}
+func (s *watermarkRecordingSession) Events() <-chan core.Event { return s.events }
+func (s *watermarkRecordingSession) CurrentSessionID() string  { return "watermark-test" }
+func (s *watermarkRecordingSession) Alive() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return !s.closed
+}
+func (s *watermarkRecordingSession) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed {
+		s.closed = true
+		close(s.events)
+	}
+	return nil
 }

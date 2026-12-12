@@ -1691,7 +1691,6 @@ func (p *Platform) bufferImage(sessionKey string, entry *imageBatchEntry) {
 		if entry.createTimeMs > existing.createTimeMs {
 			existing.createTimeMs = entry.createTimeMs
 		}
-		existing.admitted = existing.admitted || entry.admitted
 		ref := existing
 		existing.timer = time.AfterFunc(p.batchWindow(), func() {
 			p.flushImageBatchByRef(sessionKey, ref)
@@ -2475,7 +2474,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// We only coalesce plain image messages (no quoted context) because
 		// quoted images are usually a single image replying to a prior text.
 		if parentID == "" {
-			p.bufferImage(sessionKey, &imageBatchEntry{
+			entry := &imageBatchEntry{
 				sessionKey:   sessionKey,
 				userID:       userID,
 				userName:     userName,
@@ -2488,7 +2487,16 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				createTimeMs: createTimeMs,
 				admitted:     rctx.admittedBeforeAsync,
 				parentID:     parentID,
-			})
+			}
+			if !entry.admitted {
+				// Keep each unadmitted image separate. Otherwise a batch's
+				// admitted flag or maximum timestamp can let an older replay
+				// borrow a valid image's ordering decision.
+				p.flushImageBatchForSession(sessionKey)
+				p.dispatchImageBatchEntry(entry)
+				return
+			}
+			p.bufferImage(sessionKey, entry)
 			return
 		}
 		dispatchCore(&core.Message{
