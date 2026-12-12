@@ -3881,6 +3881,10 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	msg.Audio = nil
 	msg.Content = text
 	msg.FromVoice = true
+	// This delivery was received before STT began. A newer text can advance
+	// the session watermark while STT runs, so its original platform timestamp
+	// is no longer a valid ordering hint for the re-dispatch.
+	msg.UserMessageTimeMs = 0
 	e.processMessage(p, msg)
 }
 
