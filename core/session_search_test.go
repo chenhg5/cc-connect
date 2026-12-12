@@ -133,3 +133,17 @@ func TestCmdSearch_CardRestoresLocalDraftAndRefusesHiddenSession(t *testing.T) {
 		t.Fatal("stale callback switched to a now-hidden session")
 	}
 }
+
+func TestCmdSearch_LocalizedResultFormats(t *testing.T) {
+	for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+		t.Run(string(lang), func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			e := NewEngine("test", &stubListAgent{sessions: []AgentSessionInfo{{ID: "result-id", Summary: "needle"}}}, []Platform{p}, "", lang)
+			t.Cleanup(func() { _ = e.Stop() })
+			e.cmdSearch(p, &Message{SessionKey: "ours"}, []string{"needle"})
+			if got := strings.Join(p.getSent(), "\n"); strings.Contains(got, "%!") || !strings.Contains(got, "/switch result-id") {
+				t.Fatalf("localized results: %s", got)
+			}
+		})
+	}
+}

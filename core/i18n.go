@@ -3790,7 +3790,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangEnglish:            "🔍 Found %d session(s) matching %q:",
 		LangChinese:            "🔍 找到 %d 个匹配 %q 的会话:",
 		LangTraditionalChinese: "🔍 找到 %d 個匹配 %q 的會話:",
-		LangJapanese:           "🔍 %q に一致する %d 件のセッション:",
+		LangJapanese:           "🔍 %d 件のセッションが %q に一致:",
 		LangSpanish:            "🔍 Se encontraron %d sesiones que coinciden con %q:",
 	},
 	MsgSearchScope: {
