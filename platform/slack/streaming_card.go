@@ -37,12 +37,18 @@ type slackStreamingCard struct {
 	client   *slack.Client
 	channel  string
 	threadTS string
+	debounce time.Duration // when > 0, buffer updates behind a sliding quiet-debounce timer
 
 	mu         sync.Mutex
 	ts         string // empty until the first post
 	failed     bool
+	finalized  bool
 	lastUpdate time.Time
 	lastSent   string
+	pending    string
+	pendingCtx context.Context
+	flushTimer *time.Timer
+	flushGen   uint64
 }
 
 // CreateStreamingCard prepares a lazy streaming card; the Slack message is not
@@ -54,7 +60,12 @@ func (p *Platform) CreateStreamingCard(ctx context.Context, rctx any) (core.Stre
 	if !ok {
 		return nil, fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
-	return &slackStreamingCard{client: p.client, channel: rc.channel, threadTS: rc.timestamp}, nil
+	return &slackStreamingCard{
+		client:   p.client,
+		channel:  rc.channel,
+		threadTS: rc.timestamp,
+		debounce: p.streamingCardDebounce,
+	}, nil
 }
 
 // postFresh posts a brand-new message — the lazy first post for an unseen
@@ -84,9 +95,59 @@ func (c *slackStreamingCard) render(ctx context.Context, rendered string) error 
 	return err
 }
 
-// Update renders the latest aggregated content. The first post is immediate;
-// subsequent edits are coalesced to ~cardUpdateMinInterval. Transient errors are
-// swallowed (Finalize retries) so a blip doesn't abort the turn.
+// cancelPendingLocked stops any armed debounce flush and invalidates callbacks
+// already waiting on c.mu. Caller must hold c.mu.
+func (c *slackStreamingCard) cancelPendingLocked() {
+	c.flushGen++
+	if c.flushTimer != nil {
+		c.flushTimer.Stop()
+		c.flushTimer = nil
+	}
+	c.pending = ""
+	c.pendingCtx = nil
+}
+
+func (c *slackStreamingCard) flushPending(gen uint64) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.flushGen != gen || c.finalized || c.failed || c.pending == "" {
+		return
+	}
+	c.flushTimer = nil
+	content := c.pending
+	ctx := c.pendingCtx
+	c.pending = ""
+	c.pendingCtx = nil
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	rendered := core.MarkdownToSlackMrkdwn(content)
+	if rendered == "" || rendered == c.lastSent {
+		return
+	}
+	if len(rendered) > slackUpdateMaxText {
+		slog.Debug("slack: streaming card debounced update skipped: payload exceeds chat.update limit",
+			"size", len(rendered), "limit", slackUpdateMaxText)
+		return
+	}
+	if err := c.render(ctx, rendered); err != nil {
+		slog.Debug("slack: streaming card debounced update failed (will retry on next tick / finalize)", "error", err)
+		return
+	}
+	c.lastUpdate = time.Now()
+	c.lastSent = rendered
+}
+
+// Update renders the latest aggregated content. By default the first post is
+// immediate and subsequent edits are coalesced to ~cardUpdateMinInterval. When
+// streaming_card_debounce is configured (> 0), all updates are buffered behind
+// a sliding quiet-debounce timer so complete paragraphs are emitted once the
+// agent pauses or finalizes without flashing half-sentence notifications.
+// Transient errors are swallowed (Finalize retries) so a blip doesn't abort
+// the turn.
 //
 // Once the rendered payload exceeds slackUpdateMaxText we stop attempting
 // chat.update edits (which would fail with `msg_too_long`); the existing
@@ -95,7 +156,15 @@ func (c *slackStreamingCard) render(ctx context.Context, rendered string) error 
 func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.failed || content == "" {
+	if c.failed || c.finalized || content == "" {
+		return nil
+	}
+	if c.debounce > 0 {
+		c.cancelPendingLocked()
+		c.pending = content
+		c.pendingCtx = ctx
+		gen := c.flushGen
+		c.flushTimer = time.AfterFunc(c.debounce, func() { c.flushPending(gen) })
 		return nil
 	}
 	if c.ts != "" && time.Since(c.lastUpdate) < cardUpdateMinInterval {
@@ -128,6 +197,8 @@ func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	c.cancelPendingLocked()
+	c.finalized = true
 	if c.failed {
 		return nil
 	}
