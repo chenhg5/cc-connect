@@ -120,3 +120,51 @@ func TestRecoveryAdvertisedCommandsRemainExecutionGated(t *testing.T) {
 		}
 	}
 }
+
+func TestRecoveryTextActionsUseActualActor(t *testing.T) {
+	const key = "test:room:u_admin"
+	for _, adminFrom := range []string{"u_admin", "*"} {
+		for _, actor := range []string{"u_admin", "u_member", ""} {
+			for _, command := range []string{"/status", "/current"} {
+				t.Run(fmt.Sprintf("admin=%s/actor=%s/%s", adminFrom, actor, command), func(t *testing.T) {
+					p := &stubPlatformEngine{n: "test"}
+					e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+					t.Cleanup(func() { _ = e.Stop() })
+					e.SetAdminFrom(adminFrom)
+					s := e.sessions.NewSession(key, "kept-work")
+					s.SetAgentSessionID("kept-provider", e.agent.Name())
+					s.AddHistory("user", "kept transcript")
+					e.sessions.SetSessionName("kept-provider", "kept-work")
+					webQueried := false
+					e.SetWebStatusFunc(func() string { webQueried = true; return "fixture-only" })
+					e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, UserID: actor, Content: command, ReplyCtx: "ctx"})
+					messages := p.getSent()
+					if len(messages) != 1 {
+						t.Fatalf("expected one read-only reply, got %v", messages)
+					}
+					text := messages[0]
+					if !strings.Contains(text, "kept-provider") || !strings.Contains(text, "kept-work") {
+						t.Fatalf("lost read-only session body: %s", text)
+					}
+					if e.sessions.GetOrCreateActive(key) != s || len(s.History) != 1 || s.History[0].Content != "kept transcript" || webQueried {
+						t.Fatal("browsing altered the session/transcript or queried Web")
+					}
+					for _, entry := range []string{"/list", "/history"} {
+						if strings.Contains(text, entry) != (actor != "") {
+							t.Fatalf("%s visibility ignored actual text actor: %s", entry, text)
+						}
+					}
+					privileged := actor != "" && (actor == "u_admin" || adminFrom == "*")
+					for _, entry := range []string{"/diff", "/web"} {
+						if strings.Contains(text, entry) != privileged {
+							t.Fatalf("%s visibility ignored administrator actor: %s", entry, text)
+						}
+					}
+					if actor == "" && (strings.Contains(text, "Continue your task:") || strings.HasSuffix(text, "\n\n")) {
+						t.Fatalf("empty recovery footer was still appended: %q", text)
+					}
+				})
+			}
+		}
+	}
+}

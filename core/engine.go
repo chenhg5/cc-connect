@@ -10411,7 +10411,11 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			agentID = e.i18n.T(MsgSessionNotStarted)
 		}
 		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))+"\n\n"+e.recoveryHint(msg.UserID))
+		text := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
+		if hint := e.recoveryHint(msg.UserID); hint != "" {
+			text += "\n\n" + hint
+		}
+		e.reply(p, msg.ReplyCtx, text)
 		return
 	}
 
@@ -10512,7 +10516,9 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
 			statusText += "\n" + runtimeLine
 		}
-		statusText += "\n\n" + e.recoveryHint(msg.UserID)
+		if hint := e.recoveryHint(msg.UserID); hint != "" {
+			statusText += "\n\n" + hint
+		}
 		e.reply(p, msg.ReplyCtx, statusText)
 		return
 	}

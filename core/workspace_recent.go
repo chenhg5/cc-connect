@@ -91,6 +91,9 @@ func (e *Engine) recoveryButtons(userID string) []CardButton {
 }
 
 func (e *Engine) recoveryHint(userID string) string {
+	if userID == "" {
+		return ""
+	}
 	var commands []string
 	for _, button := range e.recoveryButtons(userID) {
 		commands = append(commands, button.Text)
