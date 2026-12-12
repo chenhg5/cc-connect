@@ -3398,7 +3398,6 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		e.interactiveMu.Lock()
 		st, hasSt := e.interactiveStates[interactiveKey]
 		agentAlive := hasSt && st != nil && st.agentSession != nil && st.agentSession.Alive()
-		establishedDead := hasSt && st != nil && st.agentSession != nil && !agentAlive
 		e.interactiveMu.Unlock()
 		if !agentAlive && e.staleLockBreakAfter > 0 {
 			if since, broken := session.BreakStaleLock(e.staleLockBreakAfter); broken {
@@ -3430,9 +3429,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 			// draining the queue so we must start a processor ourselves.
 			if g, ok := session.TryLock(); ok {
 				go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, resolvedWorkspace, g)
-			} else if establishedDead && e.staleLockBreakAfter > 0 {
-				// The foreground turn may already be gone. Wake the queue when
-				// the grace period ends if its lock is still held by this turn.
+			} else if st != nil && e.staleLockBreakAfter > 0 {
+				// The foreground process may die after this message is queued,
+				// without closing its event stream. Arm recovery while the lock
+				// is held; the timer only breaks this generation if the process
+				// is dead and the queued message is still waiting.
 				e.scheduleDeadQueueRecovery(session, sessions, st, interactiveKey, agent, resolvedWorkspace)
 			}
 			return
@@ -3497,31 +3498,41 @@ func (e *Engine) scheduleDeadQueueRecovery(session *Session, sessions *SessionMa
 	go func() {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
-		select {
-		case <-e.ctx.Done():
-			return
-		case <-timer.C:
-		}
-		e.interactiveMu.Lock()
-		state := e.interactiveStates[interactiveKey]
-		if state != expected {
+		for {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-timer.C:
+			}
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[interactiveKey]
+			if state != expected {
+				e.interactiveMu.Unlock()
+				return
+			}
+			state.mu.Lock()
+			currentGen, _ := session.busyLockSnapshot()
+			queued := len(state.pendingMessages) > 0
+			dead := state.agentSession != nil && !state.agentSession.Alive()
+			var broken bool
+			if queued && dead && currentGen == gen {
+				_, broken = session.breakStaleLockIfGeneration(e.staleLockBreakAfter, gen)
+			}
+			state.mu.Unlock()
 			e.interactiveMu.Unlock()
-			return
-		}
-		state.mu.Lock()
-		dead := state.agentSession != nil && !state.agentSession.Alive() && len(state.pendingMessages) > 0
-		var broken bool
-		if dead {
-			_, broken = session.breakStaleLockIfGeneration(e.staleLockBreakAfter, gen)
-		}
-		state.mu.Unlock()
-		e.interactiveMu.Unlock()
-		if !broken {
-			return
-		}
-		slog.Warn("dead session queue lock recovered after grace period", "session", interactiveKey)
-		if nextGen, ok := session.TryLock(); ok {
-			e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, nextGen)
+			if broken {
+				slog.Warn("dead session queue lock recovered after grace period", "session", interactiveKey)
+				if nextGen, ok := session.TryLock(); ok {
+					e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, nextGen)
+				}
+				return
+			}
+			if !queued || currentGen != gen {
+				return
+			}
+			// No dead process has been confirmed yet. It can die later
+			// without closing Events, so keep watching this lock generation.
+			timer.Reset(e.staleLockBreakAfter)
 		}
 	}()
 }
