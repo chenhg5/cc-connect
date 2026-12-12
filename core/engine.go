@@ -10852,6 +10852,12 @@ func (e *Engine) renderDirCardSafe(sessionKey string, page int) *Card {
 }
 
 func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
+	return e.renderStatusCardForActor(sessionKey, userID, userID)
+}
+
+// Display identity may come from a legacy session key; recovery actions must
+// use the authenticated clicker independently of those read-only fields.
+func (e *Engine) renderStatusCardForActor(sessionKey, displayUserID, actorID string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
 	if !e.activeSessionOwned(sessions, sessionKey) {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
@@ -10936,8 +10942,8 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 	}
 
 	userIDStr := ""
-	if userID != "" {
-		userIDStr = e.i18n.Tf(MsgStatusUserID, userID)
+	if displayUserID != "" {
+		userIDStr = e.i18n.Tf(MsgStatusUserID, displayUserID)
 	}
 
 	statusText := e.i18n.Tf(MsgStatusTitle,
@@ -10967,7 +10973,7 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 
 	return e.addRecoveryButtons(NewCard().
 		Title(title, "green").
-		Markdown(body), userID).
+		Markdown(body), actorID).
 		Buttons(e.cardBackButton()).
 		Build()
 }
@@ -14163,7 +14169,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 
 	// Legacy adapters pass no clicker. The read-only /status and /whoami views
 	// keep showing the user the session key names, as before; it is used for
-	// display only, never for the checks above.
+	// display only; action choices always receive the actual clicker separately.
 	displayUserID := userID
 	if displayUserID == "" {
 		displayUserID = extractUserID(sessionKey)
@@ -14190,7 +14196,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	case "/lang":
 		return e.renderLangCard()
 	case "/status":
-		return e.renderStatusCard(sessionKey, displayUserID)
+		return e.renderStatusCardForActor(sessionKey, displayUserID, userID)
 	case "/list":
 		page := 1
 		if args != "" {
@@ -14249,7 +14255,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 		}
 		return e.renderDeleteModeCard(sessionKey)
 	case "/stop":
-		return e.renderStatusCard(sessionKey, displayUserID)
+		return e.renderStatusCardForActor(sessionKey, displayUserID, userID)
 	case "/upgrade":
 		return e.renderUpgradeCard()
 	}

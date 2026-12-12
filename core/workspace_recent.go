@@ -99,6 +99,10 @@ func (e *Engine) recoveryHint(userID string) string {
 }
 
 func (e *Engine) addRecoveryButtons(cb *CardBuilder, userID string) *CardBuilder {
+	// A legacy session owner is display metadata, not an authenticated actor.
+	if userID == "" {
+		return cb
+	}
 	buttons := e.recoveryButtons(userID)
 	for len(buttons) > 0 {
 		n := min(3, len(buttons))
