@@ -505,12 +505,14 @@ const (
 	MsgConfigKeyNotFound MsgKey = "config_key_not_found"
 	MsgConfigReloaded    MsgKey = "config_reloaded"
 
-	MsgDaemonDoctorGuidance     MsgKey = "daemon_doctor_guidance"
-	MsgDoctorAuthUnverified     MsgKey = "doctor_auth_unverified"
-	MsgDoctorPlatformUnverified MsgKey = "doctor_platform_unverified"
-	MsgDoctorRunning            MsgKey = "doctor_running"
-	MsgDoctorTitle              MsgKey = "doctor_title"
-	MsgDoctorSummary            MsgKey = "doctor_summary"
+	MsgDaemonDoctorGuidance      MsgKey = "daemon_doctor_guidance"
+	MsgDoctorEnvironmentObserved MsgKey = "doctor_environment_observed"
+	MsgDoctorEnvironmentMismatch MsgKey = "doctor_environment_mismatch"
+	MsgDoctorAuthUnverified      MsgKey = "doctor_auth_unverified"
+	MsgDoctorPlatformUnverified  MsgKey = "doctor_platform_unverified"
+	MsgDoctorRunning             MsgKey = "doctor_running"
+	MsgDoctorTitle               MsgKey = "doctor_title"
+	MsgDoctorSummary             MsgKey = "doctor_summary"
 
 	MsgRestarting     MsgKey = "restarting"
 	MsgRestartSuccess MsgKey = "restart_success"
@@ -725,22 +727,30 @@ const (
 )
 
 const (
-	MsgDoctorCLIPlatformBuild  MsgKey = "doctor_cli_platform_build"
-	MsgDoctorCLIUsage          MsgKey = "doctor_cli_usage"
-	MsgDoctorCLIConfig         MsgKey = "doctor_cli_config"
-	MsgDoctorCLIProject        MsgKey = "doctor_cli_project"
-	MsgDoctorCLIAgent          MsgKey = "doctor_cli_agent"
-	MsgDoctorCLIPlatform       MsgKey = "doctor_cli_platform"
-	MsgDoctorCLIConfigMismatch MsgKey = "doctor_cli_configmismatch"
-	MsgDoctorCLIPermissions    MsgKey = "doctor_cli_permissions"
-	MsgDoctorCLIConnection     MsgKey = "doctor_cli_connection"
-	MsgDoctorCLIDaemon         MsgKey = "doctor_cli_daemon"
-	MsgDoctorCLIDelivery       MsgKey = "doctor_cli_delivery"
-	MsgDoctorCLIScope          MsgKey = "doctor_cli_scope"
-	MsgDoctorCLIUnverified     MsgKey = "doctor_cli_unverified"
+	MsgDoctorCLIPlatformBuild   MsgKey = "doctor_cli_platform_build"
+	MsgDoctorCLIUsage           MsgKey = "doctor_cli_usage"
+	MsgDoctorCLIConfig          MsgKey = "doctor_cli_config"
+	MsgDoctorCLIProject         MsgKey = "doctor_cli_project"
+	MsgDoctorCLIAgent           MsgKey = "doctor_cli_agent"
+	MsgDoctorCLIPlatform        MsgKey = "doctor_cli_platform"
+	MsgDoctorCLIConfigMismatch  MsgKey = "doctor_cli_configmismatch"
+	MsgDoctorCLIPermissions     MsgKey = "doctor_cli_permissions"
+	MsgDoctorCLIConnection      MsgKey = "doctor_cli_connection"
+	MsgDaemonDefinitionEvidence MsgKey = "daemon_definition_evidence"
+	MsgDoctorCLIDaemon          MsgKey = "doctor_cli_daemon"
+	MsgDoctorCLIDelivery        MsgKey = "doctor_cli_delivery"
+	MsgDoctorCLIScope           MsgKey = "doctor_cli_scope"
+	MsgDoctorCLIUnverified      MsgKey = "doctor_cli_unverified"
 )
 
 var messages = map[MsgKey]map[Language]string{
+	MsgDaemonDefinitionEvidence: {
+		LangEnglish:            "Service definitions record installation intent, not the active process or effective environment. not_recorded may be inherited. Check runtime, authentication and delivery separately as the service owner; nothing was modified.",
+		LangChinese:            "服务定义仅记录安装意图，不代表活动进程或实际环境。not_recorded 可能来自继承。请以服务所属用户另查运行时、认证和投递；未修改任何内容。",
+		LangTraditionalChinese: "服務定義僅記錄安裝意圖，不代表活動程序或實際環境。not_recorded 可能來自繼承。請以服務所屬使用者另查執行階段、認證及投遞；未修改任何內容。",
+		LangJapanese:           "サービス定義はインストール時の意図であり、実行中のプロセスや実際の環境を証明しません。not_recorded は継承される可能性があります。所有者として実行状態・認証・配信を別途確認してください。変更はしていません。",
+		LangSpanish:            "Las definiciones registran la intención de instalación, no el proceso activo ni su entorno efectivo. not_recorded puede heredarse. Comprueba ejecución, autenticación y entrega como propietario; no se modificó nada.",
+	},
 	MsgDoctorCLIPlatformBuild: {
 		LangEnglish:            "A configured platform is unavailable in this build. Install a build containing that platform before checking the connection.",
 		LangChinese:            "当前构建不包含配置的平台。请先安装包含该平台的构建，再检查连接。",
@@ -3281,6 +3291,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "本報告對照終端和橋接程序的啟動環境，不驗證 agent 認證或投遞。請核對 HOME/PATH 和 config_file 差異；變數缺失時檢查服務所屬使用者的環境和服務定義。憑證變數只比較存在性。不支援的服務管理器或程序存取權限不足均報 unknown。請以服務所屬使用者執行 daemon status，審閱修改後再手動重新啟動。本命令不作修改。",
 		LangJapanese:           "端末とブリッジプロセスの起動環境を比較します。agent の認証や配信は検証しません。HOME/PATH と config_file の差、およびサービス所有者の環境とサービス定義を確認してください。認証変数は存在のみ比較します。非対応の管理方式や権限不足は unknown です。所有者として daemon status を実行し、変更を確認してから手動で再起動してください。変更は行いません。",
 		LangSpanish:            "Compara la terminal con el entorno inicial del puente, sin verificar autenticación ni entrega. Revisa diferencias de HOME/PATH y config_file y las variables en el entorno del propietario y la definición del servicio. Para credenciales solo compara presencia. Un gestor no compatible o acceso insuficiente permanece unknown. Ejecuta daemon status como propietario; revisa los cambios antes de reiniciar manualmente. No modifica nada.",
+	},
+	MsgDoctorEnvironmentObserved: {
+		LangEnglish:            "Local service process/start-environment sample collected. A passing daemon stage verifies only these comparisons; authentication, permissions and delivery remain separate checks.",
+		LangChinese:            "已采集本机服务进程及启动环境。daemon 环节通过只验证这些比较项；认证、权限和投递仍须分别验证。",
+		LangTraditionalChinese: "已收集本機服務程序及啟動環境。daemon 環節通過只驗證這些比較項；認證、權限和投遞仍須分別驗證。",
+		LangJapanese:           "ローカルサービスと起動環境を確認しました。daemon の pass はこの比較のみを検証します。認証、権限、配信は別途確認が必要です。",
+		LangSpanish:            "Se obtuvo una muestra del servicio local y su entorno inicial. Un pass de daemon solo valida estas comparaciones; autenticación, permisos y entrega se verifican por separado.",
+	},
+	MsgDoctorEnvironmentMismatch: {
+		LangEnglish:            "Terminal and service startup environment differ. Review daemon_environment checks; this does not establish the cause of an authentication or delivery failure.",
+		LangChinese:            "终端与服务启动环境存在差异。请核对 daemon_environment 比较项；这不等于已确定认证或投递失败的原因。",
+		LangTraditionalChinese: "終端與服務啟動環境存在差異。請核對 daemon_environment 比較項；這不等於已確定認證或投遞失敗的原因。",
+		LangJapanese:           "端末とサービスの起動環境が異なります。daemon_environment を確認してください。認証や配信の失敗原因が確定したわけではありません。",
+		LangSpanish:            "El entorno inicial del servicio difiere del terminal. Revisa daemon_environment; esto no establece la causa de un fallo de autenticación o entrega.",
 	},
 	MsgDoctorAuthUnverified: {
 		LangEnglish:            "Authentication not verified. Check sign-in using the agent CLI under the same user, HOME and environment as cc-connect.",
