@@ -5094,6 +5094,73 @@ func TestCmdModel_UsesInlineButtonsOnButtonOnlyPlatform(t *testing.T) {
 	}
 }
 
+func TestCmdModel_FiltersDiscoveredModelsToActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.5",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "deepseek/deepseek-v4-pro"},
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if len(p.buttonRows) != 1 || len(p.buttonRows[0]) != 2 {
+		t.Fatalf("button rows = %#v, want only two openai models", p.buttonRows)
+	}
+	if strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model reply should not include other provider models:\n%s", p.buttonContent)
+	}
+}
+
+func TestCmdModel_NumberSwitchUsesFilteredProviderModels(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.4",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "deepseek/deepseek-v4-pro"},
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"switch", "2"})
+
+	if got := agent.GetModel(); got != "openai/gpt-5.5" {
+		t.Fatalf("model = %q, want openai/gpt-5.5", got)
+	}
+}
+
+func TestCmdModel_KeepsCrossProviderListWithoutActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "anthropic/claude-sonnet-4.6"},
+		models: []ModelOption{
+			{Name: "anthropic/claude-sonnet-4.6"},
+			{Name: "openai/gpt-5.5", Alias: "gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if !strings.Contains(p.buttonContent, "openai/gpt-5.5") {
+		t.Fatalf("/model without an active provider should keep every provider's models:\n%s", p.buttonContent)
+	}
+}
+
 func TestCmdModel_UpdatesActiveProviderModel(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubModelModeAgent{
