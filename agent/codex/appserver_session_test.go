@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -396,13 +397,29 @@ func TestAppServerSession_StderrLoopDrainsPastOverlongLine(t *testing.T) {
 	}
 }
 
-func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
+func TestAppServerSession_ResumeWorkDirAndHistoryOptions(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, tc := range []struct{ name, workDir, want string }{
+		{"absolute", dir, dir},
+		{"relative", "project", filepath.Join(dir, "project")},
+		{"default", ".", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkResumeOptions(t, tc.workDir, tc.want)
+		})
+	}
+}
+
+func checkResumeOptions(t *testing.T, workDir, wantCwd string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
 		ctx:     ctx,
+		workDir: workDir,
 		stdin:   stdin,
 		pending: make(map[int64]chan rpcResponseEnvelope),
 	}
@@ -426,6 +443,9 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 	}
 	if got := request.Params["threadId"]; got != "thread-existing" {
 		t.Fatalf("threadId = %#v, want thread-existing", got)
+	}
+	if got, ok := request.Params["cwd"]; ok != (wantCwd != "") || (ok && got != wantCwd) {
+		t.Errorf("cwd = %#v, want %q (omitted when empty)", got, wantCwd)
 	}
 	if got := request.Params["persistExtendedHistory"]; got != false {
 		t.Fatalf("persistExtendedHistory = %#v, want false", got)

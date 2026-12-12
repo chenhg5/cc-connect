@@ -431,6 +431,16 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	if resumeID != "" && resumeID != core.ContinueSession {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
+		// Without an override, Codex restores the thread's saved directory.
+		// Keep that behavior for the default work_dir. The subprocess already
+		// runs in workDir, so passing a relative path would apply it twice.
+		if dir := s.GetWorkDir(); dir != "" && dir != "." {
+			cwd, err := filepath.Abs(dir)
+			if err != nil {
+				return fmt.Errorf("codex app-server: resolve resume directory: %w", err)
+			}
+			params["cwd"] = cwd
+		}
 		// cc-connect only needs the thread metadata; without this Codex
 		// hydrates every past turn into the response, which grows with the
 		// thread and can reach tens of MB on one JSON-RPC line.
