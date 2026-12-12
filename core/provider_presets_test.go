@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"os"
+	"slices"
 	"testing"
 )
 
@@ -768,6 +769,45 @@ func TestProviderPresetsIncludesLLMTR(t *testing.T) {
 	if opencode.Model != "qwen/qwen3.8-flash" {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
+}
+
+func TestProviderPresetsIncludesBF16(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatal(err)
+	}
+
+	const (
+		glm      = "zai-org/glm-5.3-uncensored"
+		deepseek = "deepseek/deepseek-v4.1-flash-uncensored"
+	)
+	for _, p := range presets.Providers {
+		if p.Name != "bf16" {
+			continue
+		}
+		if p.Tier != 3 || p.Featured || p.InviteURL != "" || p.Website != "https://bf16.ai" {
+			t.Errorf("unexpected BF16 listing: %+v", p)
+		}
+
+		// Claude Code appends /v1/messages, while Codex appends /responses.
+		claude := p.AgentConfig("claudecode")
+		if claude == nil || claude.BaseURL != "https://api.bf16.ai" || claude.Model != glm ||
+			!slices.Equal(claude.Models, []string{glm, deepseek}) || claude.CodexConfig != nil {
+			t.Errorf("unexpected BF16 Claude Code config: %+v", claude)
+		}
+		codex := p.AgentConfig("codex")
+		if codex == nil || codex.BaseURL != "https://api.bf16.ai/v1" || codex.Model != deepseek ||
+			!slices.Equal(codex.Models, []string{deepseek, glm}) ||
+			codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+			t.Errorf("unexpected BF16 Codex config: %+v", codex)
+		}
+		return
+	}
+	t.Fatal("bf16 preset not found")
 }
 
 func TestProviderPresetsIncludesMorse(t *testing.T) {

@@ -1009,6 +1009,28 @@
       }
     },
     {
+      "name": "bf16",
+      "display_name": "BF16",
+      "description": "Use GLM-5.3 and DeepSeek V4.1 Flash via Anthropic Messages in Claude Code or OpenAI Responses in Codex.",
+      "description_zh": "在 Claude Code 中通过 Anthropic Messages，或在 Codex 中通过 OpenAI Responses 使用 GLM-5.3 和 DeepSeek V4.1 Flash。",
+      "features": ["Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://bf16.ai",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.bf16.ai",
+          "model": "zai-org/glm-5.3-uncensored",
+          "models": ["zai-org/glm-5.3-uncensored", "deepseek/deepseek-v4.1-flash-uncensored"]
+        },
+        "codex": {
+          "base_url": "https://api.bf16.ai/v1",
+          "model": "deepseek/deepseek-v4.1-flash-uncensored",
+          "models": ["deepseek/deepseek-v4.1-flash-uncensored", "zai-org/glm-5.3-uncensored"],
+          "codex_config": { "wire_api": "responses" }
+        }
+      }
+    },
+    {
       "name": "morse",
       "display_name": "Morse",
       "description": "Private inference for open-weight models (DeepSeek, GLM, Qwen, Kimi, Gemma) with zero data retention on every model, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
