@@ -98,6 +98,7 @@ type agyACPSession struct {
 	usageIncomplete       bool
 	contextPrompt         int64
 	reportedContextWindow int
+	reportedContextUsed   int
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
@@ -517,8 +518,12 @@ func (s *agyACPSession) dispatchACP(line []byte) {
 		promptID, _ := strconv.ParseInt(id, 10, 64)
 		if promptID >= s.contextPrompt {
 			s.contextPrompt = promptID
+			usedTokens := u.Input + u.Cache
+			if s.reportedContextUsed > 0 {
+				usedTokens = s.reportedContextUsed
+			}
 			s.usageMu.Lock()
-			s.lastUsage = &core.ContextUsage{UsedTokens: u.Input + u.Cache, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: s.acpContextWindow()}
+			s.lastUsage = &core.ContextUsage{UsedTokens: usedTokens, TotalTokens: u.Input + u.Cache + u.Output, InputTokens: u.Input, CachedInputTokens: u.Cache, OutputTokens: u.Output, ReasoningOutputTokens: u.Thought, ContextWindow: s.acpContextWindow()}
 			s.usageMu.Unlock()
 		}
 	} else {
@@ -642,6 +647,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.reportedContextWindow = size
 		}
 		used, hasUsed := parseACPInt(u.Used)
+		if hasUsed && used > 0 {
+			s.reportedContextUsed = used
+		}
 		ctxWin := s.acpContextWindow()
 		s.usageMu.Lock()
 		if hasUsed && used > 0 {
