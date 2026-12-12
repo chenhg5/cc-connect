@@ -251,6 +251,12 @@ func main() {
 		return
 	}
 
+	// Offline diagnostics must not inherit network or log-file side effects
+	// from normal startup, including in release builds and daemon environments.
+	if isOfflineDoctorCommand(rootOpts.args) && runTopLevelCommand(rootOpts.args) {
+		return
+	}
+
 	checkUpdateAsync()
 	// When started as a daemon (CC_LOG_FILE set), redirect logs to a rotating file.
 	// Pure CLI queries exit above before opening files or checking updates.

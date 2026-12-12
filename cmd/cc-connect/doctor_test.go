@@ -170,3 +170,51 @@ func TestDoctorOutputFailure(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorCompleteStartupHasNoSideEffects(t *testing.T) {
+	for _, logState := range []string{"unset", "new", "existing", "invalid_parent"} {
+		t.Run(logState, func(t *testing.T) {
+			path := doctorFixture(t)
+			dir := filepath.Dir(path)
+			logFile := filepath.Join(dir, "logs", "daemon.log")
+			switch logState {
+			case "unset":
+				logFile = ""
+			case "existing":
+				logFile = filepath.Join(dir, "daemon.log")
+				for _, name := range []string{logFile, logFile + ".1"} {
+					if err := os.WriteFile(name, []byte("original log\n"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+			case "invalid_parent":
+				parent := filepath.Join(dir, "not-a-directory")
+				if err := os.WriteFile(parent, []byte("original file"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				logFile = filepath.Join(parent, "daemon.log")
+			}
+			stdout, stderr, code := runOfflineDoctorProcess(t, dir, dir, logFile, "doctor", "--log-max-size=invalid", "doctor", "--config", path, "--format", "json")
+			if code != 2 || stderr != "" {
+				t.Fatalf("code=%d stderr=%s stdout=%s", code, stderr, stdout)
+			}
+			var report doctorReport
+			if err := json.Unmarshal([]byte(stdout), &report); err != nil || len(report.Stages) != 5 {
+				t.Fatalf("invalid report: %v %s", err, stdout)
+			}
+			if logState == "new" {
+				if _, err := os.Stat(filepath.Dir(logFile)); !os.IsNotExist(err) {
+					t.Fatalf("created log directory: %v", err)
+				}
+			}
+			if logState == "existing" {
+				for _, name := range []string{logFile, logFile + ".1"} {
+					data, err := os.ReadFile(name)
+					if err != nil || string(data) != "original log\n" {
+						t.Fatalf("log modified: %q %v", data, err)
+					}
+				}
+			}
+		})
+	}
+}
