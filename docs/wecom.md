@@ -72,6 +72,9 @@ allow_from = "*"
 | `bot_secret` | ✅ | 智能机器人 Secret |
 | `ws_url` | ❌ | WebSocket 端点地址（默认 `wss://openws.work.weixin.qq.com`；**私有化部署**时改为你的私有地址，如 `wss://your-wecom-host:port/im_openws?bizid=<id>`） |
 | `allow_from` | ❌ | 允许的用户 ID（默认 `"*"` 允许所有） |
+| `group_native_reply` | ❌ | 设为 `true` 时，群聊后续文字回复会引用原消息，默认关闭。仅适用于长连接模式。 |
+
+开启后，超过 20 KB 的流式回复会分段发送。如果等待企微回执超时，机器人会返回发送错误，避免重复发送。同一问题的后续消息改用主动发送，不再带引用。私聊和定时推送保持原有行为。
 
 ### 第三步：启动并验证
 

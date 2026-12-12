@@ -1669,6 +1669,7 @@ app_secret = "your-feishu-app-secret"
 # mode = "websocket"
 # bot_id = "your-bot-id"
 # bot_secret = "your-bot-secret"
+# group_native_reply = false  # Quote the original group message in follow-ups / 群聊后续回复引用原消息
 # ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"  # optional / 可选：私有化部署 WebSocket 地址，留空默认公有云 wss://openws.work.weixin.qq.com
 # allow_from = "*"  # Allowed user IDs / 允许的用户 ID
 # Optional outbound quota; disabled unless explicitly enabled / 可选出站额度，默认关闭
