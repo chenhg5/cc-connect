@@ -16562,7 +16562,10 @@ func (e *Engine) executeCustomCommand(p Platform, msg *Message, cmd *CustomComma
 		return
 	}
 
-	session := sessions.GetOrCreateActive(interactiveKey)
+	// In multi-workspace mode interactiveKey is "<workspace>:<sessionKey>".
+	// The session bucket is keyed by the plain msg.SessionKey (as in
+	// handleMessage), or the command lands in a second, hidden session.
+	session := sessions.GetOrCreateActive(msg.SessionKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
@@ -16577,7 +16580,7 @@ func (e *Engine) executeCustomCommand(p Platform, msg *Message, cmd *CustomComma
 	)
 
 	msg.Content = prompt
-	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, interactiveKey, lockGen)
+	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
 // executeShellCommand runs a shell command and sends the output to the user.
@@ -16851,7 +16854,10 @@ func (e *Engine) executeSkill(p Platform, msg *Message, skill *Skill, args []str
 		return
 	}
 
-	session := sessions.GetOrCreateActive(interactiveKey)
+	// In multi-workspace mode interactiveKey is "<workspace>:<sessionKey>".
+	// The session bucket is keyed by the plain msg.SessionKey (as in
+	// handleMessage), or the command lands in a second, hidden session.
+	session := sessions.GetOrCreateActive(msg.SessionKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
@@ -16866,7 +16872,7 @@ func (e *Engine) executeSkill(p Platform, msg *Message, skill *Skill, args []str
 	)
 
 	msg.Content = prompt
-	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, interactiveKey, lockGen)
+	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
 func (e *Engine) cmdSkills(p Platform, msg *Message) {
