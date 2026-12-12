@@ -104,7 +104,7 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
 	}
 	if steered {
-		session.AddHistory("user", prompt)
+		session.AddHistoryWithMsgID("user", prompt, msg.MessageID)
 		sessions.Save()
 		return prompt, true
 	}
