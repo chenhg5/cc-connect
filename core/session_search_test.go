@@ -59,6 +59,7 @@ func TestCmdSearch_StableButtonsAndResultLimit(t *testing.T) {
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
 	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
+	trackSessionCommandFixtures(e.sessions, "ours", a.Name(), a.sessions)
 	e.cmdSearch(p, &Message{SessionKey: "ours"}, []string{"needle"})
 	if len(p.repliedCards) != 1 {
 		t.Fatalf("cards: %d", len(p.repliedCards))
@@ -138,7 +139,9 @@ func TestCmdSearch_LocalizedResultFormats(t *testing.T) {
 	for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
 		t.Run(string(lang), func(t *testing.T) {
 			p := &stubPlatformEngine{n: "test"}
-			e := NewEngine("test", &stubListAgent{sessions: []AgentSessionInfo{{ID: "result-id", Summary: "needle"}}}, []Platform{p}, "", lang)
+			a := &stubListAgent{sessions: []AgentSessionInfo{{ID: "result-id", Summary: "needle"}}}
+			e := NewEngine("test", a, []Platform{p}, "", lang)
+			trackSessionCommandFixtures(e.sessions, "ours", a.Name(), a.sessions)
 			t.Cleanup(func() { _ = e.Stop() })
 			e.cmdSearch(p, &Message{SessionKey: "ours"}, []string{"needle"})
 			if got := strings.Join(p.getSent(), "\n"); strings.Contains(got, "%!") || !strings.Contains(got, "/switch "+sessionPickerQuery(e.sessions, "result-id")) {
@@ -154,7 +157,11 @@ func TestCmdSearch_NumericIDCannotBeMistakenForListPosition(t *testing.T) {
 	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
 	msg := &Message{SessionKey: "ours"}
+	trackSessionCommandFixtures(e.sessions, msg.SessionKey, a.Name(), a.sessions)
 	e.cmdSearch(p, msg, []string{"needle"})
+	if len(p.buttonRows) != 1 || len(p.buttonRows[0]) != 1 {
+		t.Fatalf("numeric search buttons: %+v", p.buttonRows)
+	}
 	if p.buttonRows[0][0].Data != "cmd:/switch "+sessionPickerQuery(e.sessions, "1") {
 		t.Fatalf("numeric target: %+v", p.buttonRows)
 	}

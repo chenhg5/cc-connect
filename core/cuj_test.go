@@ -3164,8 +3164,23 @@ func TestCUJ_B13_PrivateSessionCommandsNeverCrossUsers(t *testing.T) {
 			if got := send("/list"); !strings.Contains(got, "Alice private summary") || strings.Contains(got, "Bob private summary") {
 				t.Fatalf("private list: %q", got)
 			}
-			if got := send("/search Alice"); !strings.Contains(got, "Alice private summary") || !strings.Contains(got, "alice-sessio") {
-				t.Fatalf("owned search did not return the expected record: %q", got)
+			found := send("/search Alice")
+			if !strings.Contains(found, "Alice private summary") || strings.Contains(found, "Bob private summary") {
+				t.Fatalf("owned search did not return the expected record: %q", found)
+			}
+			var switchCommand string
+			for _, line := range strings.Split(found, "\n") {
+				if strings.HasPrefix(line, "/switch ") {
+					switchCommand = line
+					break
+				}
+			}
+			if switchCommand == "" {
+				t.Fatalf("owned search omitted a switch command: %q", found)
+			}
+			send("/new")
+			if got := send(switchCommand); !strings.Contains(got, "Alice private summary") {
+				t.Fatalf("copied search command did not restore the owned session: %q", got)
 			}
 			if got := send("/switch bob-session"); !strings.Contains(got, e.i18n.Tf(MsgSwitchNoMatch, "bob-session")) {
 				t.Fatalf("foreign switch was not visibly refused: %q", got)
@@ -3174,7 +3189,7 @@ func TestCUJ_B13_PrivateSessionCommandsNeverCrossUsers(t *testing.T) {
 				t.Fatalf("history after refused switch: %q", got)
 			}
 			send("/new")
-			if got := send("/switch 1"); !strings.Contains(got, "alice-sessio") || !strings.Contains(got, "Alice private summary") {
+			if got := send("/switch 1"); !strings.Contains(got, "Alice private summary") {
 				t.Fatalf("own session did not remain resumable: %q", got)
 			}
 			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") {
