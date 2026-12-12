@@ -166,6 +166,7 @@ User clicked a button or selected an option on a card.
 {
   "type": "card_action",
   "session_key": "wechat:user123:user123",
+  "user_id": "user123",
   "action": "cmd:/new",
   "reply_ctx": "conv-abc-123"
 }
@@ -177,8 +178,11 @@ User clicked a button or selected an option on a card.
 |-------|------|----------|-------------|
 | `type` | string | yes | `"card_action"` |
 | `session_key` | string | yes | Session that triggered the action. |
+| `user_id` | string | recommended | Authenticated clicker; required to answer that actor's permission or question prompts. |
 | `action` | string | yes | The callback value from the button (e.g., `"cmd:/new"`, `"nav:/model"`, `"act:/heartbeat pause"`). |
 | `reply_ctx` | string | yes | Reply context for routing the response. |
+
+Card callbacks may include `user_id` with the authenticated clicker, independently of `session_key`. Adapters must provide it when answering another message’s permission or question prompt; the engine compares it with the initiating actor. Omitting it retains the legacy `web-admin` identity for standalone card actions, which cannot answer a prompt owned by another user. Never infer the clicker from a card’s embedded session key.
 
 #### `preview_ack`
 
