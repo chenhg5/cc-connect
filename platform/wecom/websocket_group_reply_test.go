@@ -20,7 +20,7 @@ func TestWSGroupReply_FollowupsKeepOriginatingMessage(t *testing.T) {
 		if err != nil {
 			return
 		}
-		defer conn.Close()
+		defer func() { _ = conn.Close() }()
 		for {
 			var frame wsFrame
 			if err := conn.ReadJSON(&frame); err != nil {
@@ -51,7 +51,10 @@ func TestWSGroupReply_FollowupsKeepOriginatingMessage(t *testing.T) {
 			p.handleFrame(ack)
 		}
 	}()
-	t.Cleanup(func() { conn.Close(); <-readerDone })
+	t.Cleanup(func() {
+		_ = conn.Close()
+		<-readerDone
+	})
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 
@@ -126,7 +129,7 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 				if err != nil {
 					return
 				}
-				defer conn.Close()
+				defer func() { _ = conn.Close() }()
 				var first, next wsFrame
 				if err := conn.ReadJSON(&first); err != nil {
 					return
@@ -163,7 +166,10 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 					p.handleFrame(ack)
 				}
 			}()
-			t.Cleanup(func() { conn.Close(); <-readerDone })
+			t.Cleanup(func() {
+				_ = conn.Close()
+				<-readerDone
+			})
 			body := wsMsgCallbackBody{MsgID: "late-ack", ChatID: "group1", ChatType: "group", MsgType: "text"}
 			body.From.UserID, body.Text.Content = "alice", "question"
 			p.handleMsgCallback(wsCallbackFrame(t, "req-late-ack", body))
