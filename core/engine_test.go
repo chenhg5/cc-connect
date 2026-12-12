@@ -10017,6 +10017,71 @@ func TestProcessInteractiveEvents_DrainsQueuedMessages(t *testing.T) {
 	}
 }
 
+func TestProcessInteractiveEvents_SteeredPreSentMessageNotResent(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	sess := newQueuingSession("qs-steer")
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	key := "test:user-steer"
+	session := e.sessions.GetOrCreateActive(key)
+
+	preSentDone := make(chan error, 1)
+	state := &interactiveState{
+		agentSession:      sess,
+		platform:          p,
+		replyCtx:          "ctx-turn1",
+		supersededBySteer: true,
+		pendingMessages: []queuedMessage{
+			{
+				platform:    p,
+				replyCtx:    "ctx-turn2",
+				content:     "steered-msg",
+				preSentDone: preSentDone,
+			},
+		},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	// Buffer Turn 1's superseded empty EventResult AND Turn 2's already-streaming
+	// events before processInteractiveEvents runs. An inline drainEvents() or
+	// duplicate as.Send() would wipe Turn 2's events and fail this test.
+	sess.events <- Event{Type: EventResult, Done: true}
+	sess.events <- Event{Type: EventText, Content: "steered-answer"}
+	sess.events <- Event{Type: EventResult, Content: "steered-answer", Done: true}
+	preSentDone <- nil
+
+	session.AddHistory("user", "initial-msg")
+	sendDone := make(chan error, 1)
+	sendDone <- nil
+
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "msg1", time.Now(), nil, sendDone, nil, 0)
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("processInteractiveEvents hung waiting for steered turn")
+	}
+
+	sess.sendMu.Lock()
+	sendCalls := len(sess.sendCalls)
+	sess.sendMu.Unlock()
+	if sendCalls != 0 {
+		t.Fatalf("steered preSentDone message triggered %d duplicate Send() calls, want 0", sendCalls)
+	}
+
+	sent := p.getSent()
+	if len(sent) != 1 || sent[0] != "steered-answer" {
+		t.Fatalf("platform sent = %#v, want [\"steered-answer\"]", sent)
+	}
+}
+
 func TestProcessInteractiveEvents_DrainsQueuedMessagesFIFOWithCreateTimes(t *testing.T) {
 	p := &stubPlatformEngine{n: "test"}
 	sess := newQueuingSession("qs-fifo-times")

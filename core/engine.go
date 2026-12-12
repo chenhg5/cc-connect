@@ -567,8 +567,9 @@ type queuedMessage struct {
 	userName          string // sender's display name for sender injection
 	msgPlatform       string // platform name for sender injection
 	msgSessionKey     string // session key for extracting chat ID
-	channelKey        string // platform-provided channel identifier (preferred over sessionKey extraction)
-	userMessageTimeMs int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	channelKey        string       // platform-provided channel identifier (preferred over sessionKey extraction)
+	userMessageTimeMs int64        // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	preSentDone       <-chan error // non-nil when already steered concurrently into a live ACP session
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -592,6 +593,7 @@ type interactiveState struct {
 	stopCh                   chan struct{}
 	stopped                  bool
 	turnCancelled            bool // set when a graceful ACP CancelTurn aborted the live turn
+	supersededBySteer        bool // set when a concurrent follow-up prompt took over a waiting turn
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
 	pendingMessages          []queuedMessage // messages queued while session was busy
@@ -3705,7 +3707,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
 		return true // handled: queue-full reply sent
 	}
-	state.pendingMessages = append(state.pendingMessages, queuedMessage{
+	qm := queuedMessage{
 		messageID:         msg.MessageID,
 		platform:          p,
 		replyCtx:          msg.ReplyCtx,
@@ -3720,7 +3722,21 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		msgSessionKey:     msg.SessionKey,
 		channelKey:        msg.ChannelKey,
 		userMessageTimeMs: msg.UserMessageTimeMs,
-	})
+	}
+
+	steered := false
+	if len(state.pendingMessages) == 0 && !state.stopped && state.agentSession != nil && state.agentSession.Alive() {
+		if cps, ok := state.agentSession.(ConcurrentPromptSession); ok {
+			prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+			if doneCh, started := cps.StartConcurrentPrompt(prompt, msg.MessageID, msg.Images, msg.Files); started {
+				qm.preSentDone = doneCh
+				state.supersededBySteer = true
+				steered = true
+			}
+		}
+	}
+
+	state.pendingMessages = append(state.pendingMessages, qm)
 	// A queued message is still the user talking: restart the
 	// reset_on_idle_mins clock now, as the idle path does, or the next
 	// message is measured from the last one that found the session idle
@@ -3742,7 +3758,16 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		"msg_id", msg.MessageID,
 		"msg_create_time_ms", msg.UserMessageTimeMs,
 		"queue_depth", queueDepth,
+		"steered", steered,
 	)
+
+	if steered {
+		slog.Info("message steered into active session",
+			"session", msg.SessionKey,
+			"user", msg.UserName,
+		)
+		return true
+	}
 
 	slog.Info("message queued for busy session",
 		"session", msg.SessionKey,
@@ -7067,17 +7092,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				cancelled := state.turnCancelled
 				state.turnCancelled = false // read-and-clear
+				superseded := state.supersededBySteer
+				state.supersededBySteer = false // read-and-clear
 				stopped := state.stopped
 				silentEmpty := state.silentEmpty
 				state.mu.Unlock()
-				if cancelled || stopped || silentEmpty {
-					// User-aborted/cancelled mid-turn with no agent output: stay silent —
-					// the /stop ack already told the user. Reuses the NO_REPLY
-					// silent-delivery path so no "(empty response)" noise is sent.
+				if cancelled || superseded || stopped || silentEmpty {
+					// User-aborted/cancelled/steered mid-turn with no agent output: stay silent —
+					// the /stop ack or incoming steered turn handles user feedback.
 					fullResponse = "NO_REPLY"
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
 				}
+			} else {
+				state.mu.Lock()
+				state.supersededBySteer = false
+				state.mu.Unlock()
 			}
 
 			// Strip any agent-self-reported "[ctx: ~XX%]" marker so it does not
@@ -7504,7 +7534,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for the next turn instead of returning.
 			state.mu.Lock()
 			droppedStale := 0
-			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			for len(state.pendingMessages) > 0 && state.pendingMessages[0].preSentDone == nil && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				stale := state.pendingMessages[0]
 				e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 				state.pendingMessages = state.pendingMessages[1:]
@@ -7548,35 +7578,42 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Agent continues working — don't add done reaction for this turn.
 				doneReaction = nil
 
-				// Drain stale events before starting the next turn. Between
-				// EventResult and Send(), the only buffered events would be
-				// stale leftovers (e.g. a deferred EventError from cmd.Wait()).
-				drainEvents(state.agentSession.Events())
-
 				if pendingSend != nil {
 					if err := <-pendingSend; err != nil {
 						slog.Debug("async send error before queued turn", "error", err)
 					}
 				}
 
-				queuedPrompt := queued.content
-				if !synthetic {
-					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
-				}
+				if queued.preSentDone != nil {
+					// Prompt was already dispatched concurrently via StartConcurrentPrompt;
+					// preserve any events buffered for the steered turn and wait on its
+					// existing completion channel instead of calling Send a second time.
+					pendingSend = queued.preSentDone
+				} else {
+					// Drain stale events before starting the next turn. Between
+					// EventResult and Send(), the only buffered events would be
+					// stale leftovers (e.g. a deferred EventError from cmd.Wait()).
+					drainEvents(state.agentSession.Events())
 
-				state.mu.Lock()
-				as := state.agentSession // capture under lock to avoid race with cleanup
-				state.mu.Unlock()
-
-				nextSend := make(chan error, 1)
-				go func() {
-					if as == nil {
-						nextSend <- fmt.Errorf("agent session became nil")
-						return
+					queuedPrompt := queued.content
+					if !synthetic {
+						queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 					}
-					nextSend <- as.Send(queuedPrompt, queued.messageID, queued.images, queued.files)
-				}()
-				pendingSend = nextSend
+
+					state.mu.Lock()
+					as := state.agentSession // capture under lock to avoid race with cleanup
+					state.mu.Unlock()
+
+					nextSend := make(chan error, 1)
+					go func() {
+						if as == nil {
+							nextSend <- fmt.Errorf("agent session became nil")
+							return
+						}
+						nextSend <- as.Send(queuedPrompt, queued.messageID, queued.images, queued.files)
+					}()
+					pendingSend = nextSend
+				}
 
 				// Detect language now (deferred from queue time to avoid
 				// flipping locale while the previous turn is still running).
@@ -7928,7 +7965,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		droppedStale := 0
-		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+		for len(state.pendingMessages) > 0 && state.pendingMessages[0].preSentDone == nil && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 			stale := state.pendingMessages[0]
 			e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 			state.pendingMessages = state.pendingMessages[1:]
@@ -7986,8 +8023,10 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return false
 		}
 
-		drainEvents(as.Events())
-		sendDone := make(chan error, 1)
+		var sendDone <-chan error
+		if queued.preSentDone == nil {
+			drainEvents(as.Events())
+		}
 		// Commit the dequeue and launch Send while restart cleanup cannot
 		// migrate the queue. If ownership changed, the reserved item is
 		// returned to the current state instead.
@@ -8002,13 +8041,21 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.queuedDispatch = nil
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
 		session.AddHistory("user", queued.content)
-		go func() {
-			if as == nil {
-				sendDone <- fmt.Errorf("agent session became nil")
-				return
-			}
-			sendDone <- as.Send(prompt, queued.messageID, queued.images, queued.files)
-		}()
+		if queued.preSentDone != nil {
+			// Prompt was already dispatched concurrently; preserve any
+			// session/update events already buffered after the prior EventResult.
+			sendDone = queued.preSentDone
+		} else {
+			ch := make(chan error, 1)
+			go func() {
+				if as == nil {
+					ch <- fmt.Errorf("agent session became nil")
+					return
+				}
+				ch <- as.Send(prompt, queued.messageID, queued.images, queued.files)
+			}()
+			sendDone = ch
+		}
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
 
