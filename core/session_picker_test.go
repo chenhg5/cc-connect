@@ -54,7 +54,7 @@ func TestSessionPicker_PageUsesFullIDs(t *testing.T) {
 	i := 20
 	for _, element := range card.Elements {
 		if item, ok := element.(CardListItem); ok {
-			if want := fmt.Sprintf("act:/switch session-%02d", i); item.BtnValue != want {
+			if want := fmt.Sprintf("act:/switch id:session-%02d", i); item.BtnValue != want {
 				t.Fatalf("page 2 action = %q, want %q", item.BtnValue, want)
 			}
 			i++
@@ -62,5 +62,22 @@ func TestSessionPicker_PageUsesFullIDs(t *testing.T) {
 	}
 	if i != 25 {
 		t.Fatalf("page 2 ended at %d, want 25", i)
+	}
+}
+
+func TestSessionPicker_ExplicitIDNeverFallsBackToNameIndexOrPrefix(t *testing.T) {
+	e := newTestEngine()
+	candidates := []AgentSessionInfo{{ID: "other"}, {ID: "2"}, {ID: "2-longer"}, {ID: localSessionPrefix + "s1"}, {ID: "s1"}}
+	e.sessions.SetSessionName("other", "2")
+	for _, id := range []string{"2", "s1", localSessionPrefix + "s1"} {
+		if got := e.matchSession(candidates, e.sessions, "id:"+id); got == nil || got.ID != id {
+			t.Fatalf("explicit %q resolved to %+v", id, got)
+		}
+	}
+	if got := e.matchSession(candidates, e.sessions, "id:2-long"); got != nil {
+		t.Fatalf("missing exact ID fell back to a prefix: %+v", got)
+	}
+	if got := e.matchSession(candidates, e.sessions, "1"); got == nil || got.ID != "other" {
+		t.Fatalf("bare numeric index changed: %+v", got)
 	}
 }
