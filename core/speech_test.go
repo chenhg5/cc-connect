@@ -16,9 +16,9 @@ func TestOpusDurationMs(t *testing.T) {
 	// 48 kHz decode rate, so granule 48000 -> 1000ms.
 	buildOggPage := func(granule int64) []byte {
 		page := make([]byte, 0, 28)
-		page = append(page, []byte("OggS")...)   // capture pattern
-		page = append(page, 0)                   // version
-		page = append(page, 0x04)                // header type (EOS)
+		page = append(page, []byte("OggS")...) // capture pattern
+		page = append(page, 0)                 // version
+		page = append(page, 0x04)              // header type (EOS)
 		var g [8]byte
 		binary.LittleEndian.PutUint64(g[:], uint64(granule))
 		page = append(page, g[:]...)             // granule position
