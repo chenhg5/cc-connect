@@ -474,6 +474,7 @@ const (
 
 	MsgAskQuestionTitle       MsgKey = "ask_question_title"
 	MsgAskQuestionNote        MsgKey = "ask_question_note"
+	MsgAskQuestionQuoteNote   MsgKey = "ask_question_quote_note"
 	MsgAskQuestionNoteMulti   MsgKey = "ask_question_note_multi"
 	MsgAskQuestionMulti       MsgKey = "ask_question_multi"
 	MsgAskQuestionPrompt      MsgKey = "ask_question_prompt"
@@ -3086,6 +3087,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "請在聊天中輸入自訂回答；選擇此項不會直接提交。",
 		LangJapanese:           "カスタム回答をチャットに入力してください。この選択肢だけでは送信されません。",
 		LangSpanish:            "Escriba su respuesta personalizada en el chat; elegir esta opción no la envía.",
+	},
+	MsgAskQuestionQuoteNote: {
+		LangEnglish:            "Quote this question and @mention the bot to answer. You may enter an option number or your own answer.",
+		LangChinese:            "请引用本条追问并 @机器人回答，可输入选项编号或直接填写答案。",
+		LangTraditionalChinese: "請引用本則追問並 @機器人回答，可輸入選項編號或直接填寫答案。",
+		LangJapanese:           "この質問を引用し、ボットを @メンションして、選択肢の番号または回答を入力してください。",
+		LangSpanish:            "Cite esta pregunta y mencione al bot con @ para responder con un número de opción o su propia respuesta.",
 	},
 	MsgAskQuestionMulti: {
 		LangEnglish:            " (multiple selections allowed, separate with commas)",

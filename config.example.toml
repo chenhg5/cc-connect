@@ -1672,6 +1672,7 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# require_quoted_answers = false  # Require a quoted question for group answers / 群聊需引用当前追问才能作答
 # welcome_enabled = true    # WS enter_chat welcome; not application XML mode / WS 进入私聊引导，不适用于应用 XML 模式
 # welcome_message = ""      # Optional custom text / 可选自定义引导
 # bot_id = "your-bot-id"

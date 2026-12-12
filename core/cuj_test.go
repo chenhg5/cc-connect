@@ -41,6 +41,111 @@ import (
 	"time"
 )
 
+type quotedQuestionPlatform struct{ stubPlatformEngine }
+
+func (*quotedQuestionPlatform) RequiresQuotedQuestionReply(replyCtx any) bool {
+	return replyCtx == "group"
+}
+
+// Start a task, quote a different alert, answer an old question, then answer
+// the current question. Only the last action may resolve the pending question.
+func TestCUJ_A10_QuotedQuestionsDoNotHijackNewRequests(t *testing.T) {
+	p := &quotedQuestionPlatform{stubPlatformEngine: stubPlatformEngine{n: "quoted"}}
+	s := &asyncInputSession{events: make(chan Event, 16)}
+	e := NewEngine("quoted", &controllableAgent{nextSession: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangChinese)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	const key = "quoted:chat:user"
+	const question = "这条内存告警是什么时候触发的？"
+	send := func(text, quote string, count int) string {
+		t.Helper()
+		msg := &Message{SessionKey: key, Platform: p.Name(), UserID: "user", Content: text, QuotedContent: quote, ReplyCtx: "group"}
+		if quote != "" {
+			msg.ExtraContent = "[Quoted message]:\n" + quote + "\n\n"
+		}
+		e.ReceiveMessage(p, msg)
+		waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) >= count })
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.sent[count-1]
+	}
+	finish := func(text string) {
+		t.Helper()
+		s.mu.Lock()
+		s.active = false
+		s.mu.Unlock()
+		s.events <- Event{Type: EventResult, Content: text, Done: true}
+		waitAsyncInput(t, func() bool {
+			return !e.sessions.GetOrCreateActive(key).Busy() && strings.Contains(strings.Join(p.getSent(), "\n"), text)
+		})
+	}
+	ask := func(id string, count int) string {
+		t.Helper()
+		s.events <- Event{Type: EventUserInputRequest, RequestID: id, Questions: []UserQuestion{{Question: question}}}
+		var prompt string
+		waitAsyncInput(t, func() bool {
+			found := 0
+			for _, text := range p.getSent() {
+				if strings.HasPrefix(text, "❓ ") {
+					found++
+					if found == count {
+						prompt = text
+						return true
+					}
+				}
+			}
+			return false
+		})
+		return prompt
+	}
+
+	send("调查内存告警", "", 1)
+	oldQuestion := ask("old", 1)
+	finish("第一次调查完成")
+	alert := "测试服务不可用"
+	got := send("看看这个，早上6点半到7点半", alert, 2)
+	if !strings.Contains(got, alert) || strings.Contains(got, question+": ") {
+		t.Fatalf("pending question swallowed the new alert: %q", got)
+	}
+	newQuestion := ask("new", 2)
+	finish("第二次调查完成")
+	if oldQuestion == newQuestion || !strings.Contains(newQuestion, "[Q-") || !strings.Contains(newQuestion, "@机器人") {
+		t.Fatalf("question lacks its own quote marker/instructions: %q", newQuestion)
+	}
+	for i, item := range []struct{ text, quote string }{
+		{"只在正文复制标识：" + newQuestion, ""},
+		{"6点45", oldQuestion},
+	} {
+		got = send(item.text, item.quote, i+3)
+		if !strings.Contains(got, item.text) || strings.Contains(got, question+": ") {
+			t.Fatalf("unmatched message was consumed as an answer: %q", got)
+		}
+		finish(fmt.Sprintf("普通提问%d完成", i))
+	}
+	got = send("6点45", newQuestion, 5)
+	if !strings.Contains(got, question+": 6点45") {
+		t.Fatalf("explicit answer lost its question: %q", got)
+	}
+	finish("追问已回答")
+	got = send("6点50", newQuestion, 6)
+	if strings.Contains(got, question+": 6点50") {
+		t.Fatalf("answered question was accepted again: %q", got)
+	}
+	finish("普通引用完成")
+	answers := 0
+	for _, text := range p.getSent() {
+		if strings.HasPrefix(text, "✅ ") {
+			answers++
+		}
+	}
+	if answers != 1 {
+		t.Fatalf("confirmed %d question answers, want 1", answers)
+	}
+}
+
 // CUJ: submit work during slow startup, queue a follow-up while the agent is
 // working, then check status. Both messages have receipts before either answer;
 // draining the queue must preserve each receipt without adding another one.

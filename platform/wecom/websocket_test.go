@@ -398,6 +398,7 @@ func TestHandleMsgCallback_StripsBotMention(t *testing.T) {
 
 func TestHandleMsgCallback_SeparatesQuotedTextFromCurrentInstruction(t *testing.T) {
 	p, captured := newCapturedWSPlatform()
+	p.requireQuotedAnswers = true
 	p.botID = "robot01"
 
 	body := wsMsgCallbackBody{
@@ -423,6 +424,12 @@ func TestHandleMsgCallback_SeparatesQuotedTextFromCurrentInstruction(t *testing.
 	case msg := <-captured:
 		if got, want := msg.Content, "修复这个问题"; got != want {
 			t.Fatalf("Content = %q, want %q", got, want)
+		}
+		if msg.QuotedContent != "请检查这段旧代码" || !p.RequiresQuotedQuestionReply(msg.ReplyCtx) {
+			t.Fatal("missing explicit group quote for question routing")
+		}
+		if p.RequiresQuotedQuestionReply(wsReplyContext{chatType: "single"}) {
+			t.Fatal("private chats should accept free-text answers")
 		}
 		if got, want := msg.ExtraContent, "[Quoted message]:\n请检查这段旧代码\n\n"; got != want {
 			t.Fatalf("ExtraContent = %q, want %q", got, want)
