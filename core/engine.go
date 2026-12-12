@@ -10409,7 +10409,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			userIDStr = e.i18n.Tf(MsgStatusUserID, msg.UserID)
 		}
 
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgStatusTitle,
+		statusText := e.i18n.Tf(MsgStatusTitle,
 			e.name,
 			agent.Name(),
 			workDirStr,
@@ -10422,7 +10422,11 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			sessionKeyStr,
 			agentSIDStr,
 			userIDStr,
-		))
+		)
+		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
+			statusText += "\n" + runtimeLine
+		}
+		e.reply(p, msg.ReplyCtx, statusText)
 		return
 	}
 
@@ -10864,6 +10868,9 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		userIDStr,
 	)
 	title, body := splitCardTitleBody(statusText)
+	if runtimeLine := e.turnRuntimeStatus(sessionKey, s); runtimeLine != "" {
+		body += "\n\n" + runtimeLine
+	}
 
 	if len(degraded) > 0 {
 		// Issue #1618: surface per-platform degraded reasons so operators
@@ -10876,6 +10883,65 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		Markdown(body).
 		Buttons(e.cardBackButton()).
 		Build()
+}
+
+// turnRuntimeStatus reports the lock holder without guessing that a live
+// process is healthy. The session lock snapshot and interactive-state snapshot
+// are taken separately to preserve the engine's lock order.
+func (e *Engine) turnRuntimeStatus(sessionKey string, session *Session) string {
+	if session == nil {
+		return ""
+	}
+	_, since := session.busyLockSnapshot()
+	if since.IsZero() {
+		return ""
+	}
+	held := time.Since(since)
+	if held < 0 {
+		held = 0
+	}
+	process := "unknown"
+	queued := 0
+	var agentSession AgentSession
+	e.interactiveMu.Lock()
+	for key, state := range e.interactiveStates {
+		if state == nil || (key != sessionKey && !strings.HasSuffix(key, ":"+sessionKey)) {
+			continue
+		}
+		state.mu.Lock()
+		if state.busySession == session {
+			queued = len(state.pendingMessages)
+			agentSession = state.agentSession
+			process = "starting"
+			state.mu.Unlock()
+			break
+		}
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if agentSession != nil {
+		if agentSession.Alive() {
+			process = "alive"
+		} else {
+			process = "exited"
+		}
+	}
+	lang := e.i18n.CurrentLang()
+	heldText := formatRuntimeLockAge(held, lang)
+	processKey := map[string]MsgKey{
+		"unknown":  MsgTurnProcessUnknown,
+		"starting": MsgTurnProcessStarting,
+		"alive":    MsgTurnProcessAlive,
+		"exited":   MsgTurnProcessExited,
+	}[process]
+	return e.i18n.Tf(MsgTurnRuntimeStatus, heldText, e.i18n.T(processKey), queued)
+}
+
+func formatRuntimeLockAge(held time.Duration, lang Language) string {
+	if held < time.Minute {
+		return fmt.Sprintf("%ds", int(held/time.Second))
+	}
+	return formatDurationI18n(held, lang)
 }
 
 func cronTimeFormat(t, now time.Time) string {

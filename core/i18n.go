@@ -216,6 +216,11 @@ const (
 	MsgNoToolsAllowed            MsgKey = "no_tools_allowed"
 	MsgCurrentTools              MsgKey = "current_tools"
 	MsgCurrentSession            MsgKey = "current_session"
+	MsgTurnRuntimeStatus         MsgKey = "turn_runtime_status"
+	MsgTurnProcessUnknown        MsgKey = "turn_process_unknown"
+	MsgTurnProcessStarting       MsgKey = "turn_process_starting"
+	MsgTurnProcessAlive          MsgKey = "turn_process_alive"
+	MsgTurnProcessExited         MsgKey = "turn_process_exited"
 	MsgToolAuthNotSupported      MsgKey = "tool_auth_not_supported"
 	MsgToolAllowFailed           MsgKey = "tool_allow_failed"
 	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
@@ -844,6 +849,25 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Sin verificar: no se recopilaron pruebas en ejecución.",
 	},
 
+	MsgTurnRuntimeStatus: {
+		LangEnglish:            "Current turn: running (lock held %s); agent process: %s; queued messages: %d",
+		LangChinese:            "当前轮次：运行中（持锁 %s）；Agent 进程：%s；排队消息：%d",
+		LangTraditionalChinese: "目前回合：執行中（鎖定 %s）；Agent 行程：%s；佇列訊息：%d",
+		LangJapanese:           "現在のターン：実行中（ロック %s）；Agent プロセス：%s；待機メッセージ：%d",
+		LangSpanish:            "Turno actual: en curso (bloqueo %s); proceso del agente: %s; mensajes en cola: %d",
+	},
+	MsgTurnProcessUnknown: {
+		LangEnglish: "unknown", LangChinese: "未知", LangTraditionalChinese: "不明", LangJapanese: "不明", LangSpanish: "desconocido",
+	},
+	MsgTurnProcessStarting: {
+		LangEnglish: "starting", LangChinese: "启动中", LangTraditionalChinese: "啟動中", LangJapanese: "起動中", LangSpanish: "iniciando",
+	},
+	MsgTurnProcessAlive: {
+		LangEnglish: "alive", LangChinese: "存活", LangTraditionalChinese: "運作中", LangJapanese: "稼働中", LangSpanish: "activo",
+	},
+	MsgTurnProcessExited: {
+		LangEnglish: "exited", LangChinese: "已退出", LangTraditionalChinese: "已結束", LangJapanese: "終了", LangSpanish: "terminado",
+	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
 		LangChinese:            "⏳ 处理中...",
