@@ -503,6 +503,7 @@ const (
 	MsgConfigKeyNotFound MsgKey = "config_key_not_found"
 	MsgConfigReloaded    MsgKey = "config_reloaded"
 
+	MsgDaemonDoctorGuidance     MsgKey = "daemon_doctor_guidance"
 	MsgDoctorAuthUnverified     MsgKey = "doctor_auth_unverified"
 	MsgDoctorPlatformUnverified MsgKey = "doctor_platform_unverified"
 	MsgDoctorRunning            MsgKey = "doctor_running"
@@ -3147,6 +3148,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 配置已重新載入\n\n顯示設定已更新：%v\nProvider 已同步：%d 個\n自訂命令已同步：%d 個",
 		LangJapanese:           "✅ 設定をリロードしました\n\n表示設定更新: %v\nプロバイダ同期: %d 件\nコマンド同期: %d 件",
 		LangSpanish:            "✅ Configuración recargada\n\nPantalla actualizada: %v\nProveedores sincronizados: %d\nComandos sincronizados: %d",
+	},
+	MsgDaemonDoctorGuidance: {
+		LangEnglish:            "This compares the terminal with the bridge process start environment, not agent authentication or delivery. Review HOME/PATH and config_file differences; for missing variables, check the service owner's environment and service definition. Only variable presence is compared for credentials. Unsupported managers or insufficient process access remain unknown. Run daemon status as the service owner; review changes before manually restarting. Nothing is modified.",
+		LangChinese:            "本报告对照终端和桥接进程的启动环境，不验证 agent 认证或投递。请核对 HOME/PATH 和 config_file 差异；变量缺失时检查服务所属用户的环境和服务定义。凭据变量只比较存在性。不支持的服务管理器或进程访问权限不足均报 unknown。请以服务所属用户运行 daemon status，审阅修改后再手动重启。本命令不作修改。",
+		LangTraditionalChinese: "本報告對照終端和橋接程序的啟動環境，不驗證 agent 認證或投遞。請核對 HOME/PATH 和 config_file 差異；變數缺失時檢查服務所屬使用者的環境和服務定義。憑證變數只比較存在性。不支援的服務管理器或程序存取權限不足均報 unknown。請以服務所屬使用者執行 daemon status，審閱修改後再手動重新啟動。本命令不作修改。",
+		LangJapanese:           "端末とブリッジプロセスの起動環境を比較します。agent の認証や配信は検証しません。HOME/PATH と config_file の差、およびサービス所有者の環境とサービス定義を確認してください。認証変数は存在のみ比較します。非対応の管理方式や権限不足は unknown です。所有者として daemon status を実行し、変更を確認してから手動で再起動してください。変更は行いません。",
+		LangSpanish:            "Compara la terminal con el entorno inicial del puente, sin verificar autenticación ni entrega. Revisa diferencias de HOME/PATH y config_file y las variables en el entorno del propietario y la definición del servicio. Para credenciales solo compara presencia. Un gestor no compatible o acceso insuficiente permanece unknown. Ejecuta daemon status como propietario; revisa los cambios antes de reiniciar manualmente. No modifica nada.",
 	},
 	MsgDoctorAuthUnverified: {
 		LangEnglish:            "Authentication not verified. Check sign-in using the agent CLI under the same user, HOME and environment as cc-connect.",

@@ -1121,6 +1121,45 @@ cc-connect relay send --to gemini "What do you think about this architecture?"
 
 ## Daemon Mode
 
+### Compare terminal and daemon environments
+
+`cc-connect daemon doctor --config /path/to/config.toml --lang en` emits JSON
+without starting or changing a service. Add `--env NAME1,NAME2` for additional
+required environment variables; `${ENV_NAME}` references in TOML string values
+are discovered automatically (comments are ignored).
+
+Linux/systemd is currently supported. The command queries only service state and
+PID, verifies the running executable against installation metadata, and checks
+process start time before and after collecting a snapshot, then confirms the
+service still has the same active MainPID. A restart during collection remains
+unknown. Its service query has
+a five-second context deadline. It reads the process start environment, not an
+agent subprocess's environment. `run_as_user`, later environment changes and
+credential validity are outside this comparison.
+
+The report contains only names and comparison states. HOME/PATH are `same` or
+`different`; credential variables use `same_presence`, `daemon_missing`,
+`terminal_missing` or `both_missing`, without comparing or outputting their
+values. `config_file` compares current file identity rather than loaded content.
+Different contents at the same path, or a file modified after startup, require
+separate investigation. The command never prints raw service output or parser
+errors. No environment values are written to a report or to disk.
+
+Exit 0 means these comparisons match, **not that the bridge is healthy**. Exit 1
+means differences/missing prerequisites need review. Exit 2 means evidence is
+incomplete or usage is invalid. Stopped services, missing metadata, insufficient
+process access, unexpected process arguments and unsupported managers remain
+`unknown`. macOS and Windows runtime environment inspection is not yet supported;
+compilation on those platforms does not validate their daemon behavior.
+
+For HOME/PATH differences or missing variables, inspect the service definition as
+the service owner and compare it with the terminal's intended environment. Review
+the required variables before editing the service and restarting it manually.
+For `config_file` differences, verify the terminal `--config` and the installed
+`--work-dir`. This command never reinstalls or restarts a daemon automatically.
+
+
+
 Run as background service.
 
 ```bash
