@@ -83,6 +83,9 @@ func projectSettingsEdits(original []byte, cfg *Config, index int, u ProjectSett
 	if u.ShowWorkdirIndicator != nil {
 		add("projects", "show_workdir_indicator", *project.ShowWorkdirIndicator)
 	}
+	if u.ShowGitBranchIndicator != nil {
+		add("projects", "show_git_branch_indicator", *project.ShowGitBranchIndicator)
+	}
 	if u.ReplyFooter != nil {
 		add("projects", "reply_footer", *project.ReplyFooter)
 	}

@@ -559,6 +559,11 @@ type ProjectConfig struct {
 	// ShowWorkdirIndicator: nil/true = render the reply footer's second line
 	// (workspace directory); false = hide that line. Subordinate to ReplyFooter.
 	ShowWorkdirIndicator *bool `toml:"show_workdir_indicator,omitempty"`
+	// ShowGitBranchIndicator: true = append the current git branch (or @shortsha
+	// on detached HEAD) to the footer workdir line. nil/false = disabled by
+	// default to avoid leaking branch names that may carry client/ticket names.
+	// Subordinate to ReplyFooter and to ShowWorkdirIndicator.
+	ShowGitBranchIndicator *bool `toml:"show_git_branch_indicator,omitempty"`
 	// ReplyFooter: nil/true = render the reply footer; false = disable it
 	// entirely (the per-line indicator flags above become no-ops).
 	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
@@ -3497,17 +3502,18 @@ func extractLineComment(line string) string {
 
 // ProjectSettingsUpdate carries optional field updates for SaveProjectSettings.
 type ProjectSettingsUpdate struct {
-	Language             *string
-	AdminFrom            *string
-	DisabledCommands     []string
-	WorkDir              *string
-	Mode                 *string
-	AgentType            *string
-	ShowContextIndicator *bool
-	ShowWorkdirIndicator *bool
-	ReplyFooter          *bool
-	InjectSender         *bool
-	PlatformAllowFrom    map[string]string
+	Language               *string
+	AdminFrom              *string
+	DisabledCommands       []string
+	WorkDir                *string
+	Mode                   *string
+	AgentType              *string
+	ShowContextIndicator   *bool
+	ShowWorkdirIndicator   *bool
+	ShowGitBranchIndicator *bool
+	ReplyFooter            *bool
+	InjectSender           *bool
+	PlatformAllowFrom      map[string]string
 	// WorkspaceMode and WorkspaceBaseDir control the project-level
 	// multi-workspace feature (ProjectConfig.Mode/BaseDir), distinct from
 	// Mode above (which is the agent permission mode, e.g. yolo/plan).
@@ -3709,6 +3715,9 @@ func GetProjectConfigDetails(projectName string) map[string]any {
 		}
 		if p.ShowWorkdirIndicator != nil {
 			result["show_workdir_indicator"] = *p.ShowWorkdirIndicator
+		}
+		if p.ShowGitBranchIndicator != nil {
+			result["show_git_branch_indicator"] = *p.ShowGitBranchIndicator
 		}
 		if p.ReplyFooter != nil {
 			result["reply_footer"] = *p.ReplyFooter

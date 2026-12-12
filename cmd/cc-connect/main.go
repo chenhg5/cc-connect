@@ -433,6 +433,11 @@ func main() {
 			showWorkdir = *proj.ShowWorkdirIndicator
 		}
 		engine.SetShowWorkdirIndicator(showWorkdir)
+		showGitBranch := false // opt-in: branch names may contain sensitive identifiers
+		if proj.ShowGitBranchIndicator != nil {
+			showGitBranch = *proj.ShowGitBranchIndicator
+		}
+		engine.SetShowGitBranchIndicator(showGitBranch)
 		engine.SetReplyFooterEnabled(showFooter)
 		var statusFooterPlatforms []string
 		for _, p := range platforms {
@@ -1208,19 +1213,20 @@ func main() {
 		mgmtSrv.SetRemoveProject(config.RemoveProject)
 		mgmtSrv.SetSaveProjectSettings(func(name string, u core.ProjectSettingsUpdate) error {
 			return config.SaveProjectSettings(name, config.ProjectSettingsUpdate{
-				Language:             u.Language,
-				AdminFrom:            u.AdminFrom,
-				DisabledCommands:     u.DisabledCommands,
-				WorkDir:              u.WorkDir,
-				Mode:                 u.Mode,
-				AgentType:            u.AgentType,
-				ShowContextIndicator: u.ShowContextIndicator,
-				ShowWorkdirIndicator: u.ShowWorkdirIndicator,
-				ReplyFooter:          u.ReplyFooter,
-				InjectSender:         u.InjectSender,
-				PlatformAllowFrom:    u.PlatformAllowFrom,
-				WorkspaceMode:        u.WorkspaceMode,
-				WorkspaceBaseDir:     u.WorkspaceBaseDir,
+				Language:               u.Language,
+				AdminFrom:              u.AdminFrom,
+				DisabledCommands:       u.DisabledCommands,
+				WorkDir:                u.WorkDir,
+				Mode:                   u.Mode,
+				AgentType:              u.AgentType,
+				ShowContextIndicator:   u.ShowContextIndicator,
+				ShowWorkdirIndicator:   u.ShowWorkdirIndicator,
+				ShowGitBranchIndicator: u.ShowGitBranchIndicator,
+				ReplyFooter:            u.ReplyFooter,
+				InjectSender:           u.InjectSender,
+				PlatformAllowFrom:      u.PlatformAllowFrom,
+				WorkspaceMode:          u.WorkspaceMode,
+				WorkspaceBaseDir:       u.WorkspaceBaseDir,
 			})
 		})
 		mgmtSrv.SetGetProjectConfig(config.GetProjectConfigDetails)
@@ -1885,6 +1891,11 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		showWorkdir = *proj.ShowWorkdirIndicator
 	}
 	engine.SetShowWorkdirIndicator(showWorkdir)
+	showGitBranch := false // opt-in: branch names may contain sensitive identifiers
+	if proj.ShowGitBranchIndicator != nil {
+		showGitBranch = *proj.ShowGitBranchIndicator
+	}
+	engine.SetShowGitBranchIndicator(showGitBranch)
 	engine.SetReplyFooterEnabled(showFooter)
 
 	// Reload auto-compress settings

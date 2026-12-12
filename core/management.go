@@ -20,19 +20,20 @@ import (
 // ProjectSettingsUpdate is passed to SetSaveProjectSettings to persist management API PATCH fields.
 // The implementation (typically in cmd/cc-connect) maps this to config.ProjectSettingsUpdate.
 type ProjectSettingsUpdate struct {
-	Language             *string
-	AdminFrom            *string
-	DisabledCommands     []string
-	WorkDir              *string
-	Mode                 *string
-	AgentType            *string
-	ShowContextIndicator *bool
-	ShowWorkdirIndicator *bool
-	ReplyFooter          *bool
-	InjectSender         *bool
-	PlatformAllowFrom    map[string]string
-	WorkspaceMode        *string
-	WorkspaceBaseDir     *string
+	Language               *string
+	AdminFrom              *string
+	DisabledCommands       []string
+	WorkDir                *string
+	Mode                   *string
+	AgentType              *string
+	ShowContextIndicator   *bool
+	ShowWorkdirIndicator   *bool
+	ShowGitBranchIndicator *bool
+	ReplyFooter            *bool
+	InjectSender           *bool
+	PlatformAllowFrom      map[string]string
+	WorkspaceMode          *string
+	WorkspaceBaseDir       *string
 }
 
 // ManagementServer provides an HTTP REST API for external management tools
@@ -776,19 +777,20 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 
 	if r.Method == http.MethodPatch {
 		var body struct {
-			Language             *string           `json:"language"`
-			AdminFrom            *string           `json:"admin_from"`
-			DisabledCommands     []string          `json:"disabled_commands"`
-			WorkDir              *string           `json:"work_dir"`
-			Mode                 *string           `json:"mode"`
-			AgentType            *string           `json:"agent_type"`
-			ShowContextIndicator *bool             `json:"show_context_indicator"`
-			ShowWorkdirIndicator *bool             `json:"show_workdir_indicator"`
-			ReplyFooter          *bool             `json:"reply_footer"`
-			InjectSender         *bool             `json:"inject_sender"`
-			PlatformAllowFrom    map[string]string `json:"platform_allow_from"`
-			WorkspaceMode        *string           `json:"workspace_mode"`
-			WorkspaceBaseDir     *string           `json:"workspace_base_dir"`
+			Language               *string           `json:"language"`
+			AdminFrom              *string           `json:"admin_from"`
+			DisabledCommands       []string          `json:"disabled_commands"`
+			WorkDir                *string           `json:"work_dir"`
+			Mode                   *string           `json:"mode"`
+			AgentType              *string           `json:"agent_type"`
+			ShowContextIndicator   *bool             `json:"show_context_indicator"`
+			ShowWorkdirIndicator   *bool             `json:"show_workdir_indicator"`
+			ShowGitBranchIndicator *bool             `json:"show_git_branch_indicator"`
+			ReplyFooter            *bool             `json:"reply_footer"`
+			InjectSender           *bool             `json:"inject_sender"`
+			PlatformAllowFrom      map[string]string `json:"platform_allow_from"`
+			WorkspaceMode          *string           `json:"workspace_mode"`
+			WorkspaceBaseDir       *string           `json:"workspace_base_dir"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -870,6 +872,9 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 		if body.ShowWorkdirIndicator != nil {
 			e.SetShowWorkdirIndicator(*body.ShowWorkdirIndicator)
 		}
+		if body.ShowGitBranchIndicator != nil {
+			e.SetShowGitBranchIndicator(*body.ShowGitBranchIndicator)
+		}
 		if body.ReplyFooter != nil {
 			e.SetReplyFooterEnabled(*body.ReplyFooter)
 		}
@@ -899,19 +904,20 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 
 		if m.saveProjectSettings != nil {
 			patch := ProjectSettingsUpdate{
-				Language:             body.Language,
-				AdminFrom:            body.AdminFrom,
-				DisabledCommands:     body.DisabledCommands,
-				WorkDir:              body.WorkDir,
-				Mode:                 body.Mode,
-				AgentType:            body.AgentType,
-				ShowContextIndicator: body.ShowContextIndicator,
-				ShowWorkdirIndicator: body.ShowWorkdirIndicator,
-				ReplyFooter:          body.ReplyFooter,
-				InjectSender:         body.InjectSender,
-				PlatformAllowFrom:    body.PlatformAllowFrom,
-				WorkspaceMode:        body.WorkspaceMode,
-				WorkspaceBaseDir:     body.WorkspaceBaseDir,
+				Language:               body.Language,
+				AdminFrom:              body.AdminFrom,
+				DisabledCommands:       body.DisabledCommands,
+				WorkDir:                body.WorkDir,
+				Mode:                   body.Mode,
+				AgentType:              body.AgentType,
+				ShowContextIndicator:   body.ShowContextIndicator,
+				ShowWorkdirIndicator:   body.ShowWorkdirIndicator,
+				ShowGitBranchIndicator: body.ShowGitBranchIndicator,
+				ReplyFooter:            body.ReplyFooter,
+				InjectSender:           body.InjectSender,
+				PlatformAllowFrom:      body.PlatformAllowFrom,
+				WorkspaceMode:          body.WorkspaceMode,
+				WorkspaceBaseDir:       body.WorkspaceBaseDir,
 			}
 			if err := m.saveProjectSettings(name, patch); err != nil {
 				slog.Warn("management: failed to persist project settings", "project", name, "error", err)
