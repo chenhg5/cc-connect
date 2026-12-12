@@ -2,8 +2,12 @@
 
 package main
 
-import "fmt"
+import (
+	"fmt"
+	"os"
+)
 
-func runDoctor(args []string) {
-	fmt.Println("doctor command is not supported on Windows")
+func runDoctorUserIsolation(_ []string) {
+	fmt.Fprintln(os.Stderr, "doctor user-isolation: run_as_user is not supported on Windows")
+	os.Exit(1)
 }

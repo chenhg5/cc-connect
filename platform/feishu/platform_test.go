@@ -2434,7 +2434,7 @@ func TestCmdAction_WithAfterClick_SessionKeyRoutes(t *testing.T) {
 		t.Fatalf("platform type = %T, want *interactivePlatform", platformAny)
 	}
 
-	const wantSessionKey = "custom-session-abc"
+	const wantSessionKey = "feishu:oc_chat1:ou_user1"
 	msgCh := make(chan *core.Message, 1)
 	ip.handler = func(_ core.Platform, msg *core.Message) { msgCh <- msg }
 
