@@ -28,6 +28,15 @@ type tmuxSession struct {
 	alive           atomic.Bool
 	closeOnce       sync.Once
 
+	// paneID ("%3") and socketPath pin the pane this session drives, on the
+	// tmux server that hosts it, as resolved when the session started: a
+	// window target follows whichever pane is active in the window, so a
+	// split or a select-pane would send prompts to (and read output from)
+	// another pane. Empty when the pane could not be resolved: target is
+	// used then.
+	paneID     string
+	socketPath string
+
 	mu              sync.Mutex
 	pollCancel      context.CancelFunc
 	baselineCapture string // full captureScrollback output at the time of the last Send()
@@ -93,15 +102,16 @@ func (s *tmuxSession) Send(prompt string, messageID string, _ []core.ImageAttach
 	// Snapshot the full scrollback (history + visible pane) before sending.
 	// extractResponse diffs against this to find exactly what the agent added,
 	// regardless of whether the TUI rewrites lines in-place or scrolls them.
-	baseline, _ := captureScrollback(s.target)
-	visibleBase, _ := capturePane(s.target) // for poll stability comparison
+	socket, target := s.pane()
+	baseline, _ := captureScrollback(socket, target)
+	visibleBase, _ := capturePane(socket, target) // for poll stability comparison
 	s.baselineCapture = baseline
 
 	pollCtx, pollCancel := context.WithCancel(s.ctx)
 	s.pollCancel = pollCancel
 	s.mu.Unlock()
 
-	if err := sendKeys(s.target, prompt); err != nil {
+	if err := sendKeys(socket, target, prompt); err != nil {
 		pollCancel()
 		return fmt.Errorf("tmux: send-keys: %w", err)
 	}
@@ -122,7 +132,7 @@ func (s *tmuxSession) poll(ctx context.Context, baseline string) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			current, err := capturePane(s.target)
+			current, err := capturePane(s.pane())
 			if err != nil {
 				slog.Warn("tmux: capture-pane error", "target", s.target, "err", err)
 				continue
@@ -183,6 +193,15 @@ func (s *tmuxSession) CurrentSessionID() string { return s.sessionID }
 
 func (s *tmuxSession) Alive() bool { return s.alive.Load() }
 
+// pane is where the session sends its prompts and reads its output: the
+// pane pinned when it started, on its server; target when none was pinned.
+func (s *tmuxSession) pane() (socketPath, target string) {
+	if s.paneID != "" {
+		return s.socketPath, s.paneID
+	}
+	return "", s.target
+}
+
 func (s *tmuxSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.alive.Store(false)
@@ -242,22 +261,45 @@ func createTmuxWindow(session, windowName, workDir string) error {
 	return nil
 }
 
-func capturePane(target string) (string, error) {
-	out, err := exec.Command("tmux", "capture-pane", "-t", target, "-p").Output()
+// tmuxCommand is the tmux client running args on the server at socketPath
+// (the default server when empty).
+func tmuxCommand(socketPath string, args ...string) *exec.Cmd {
+	if socketPath != "" {
+		args = append([]string{"-S", socketPath}, args...)
+	}
+	return exec.Command("tmux", args...)
+}
+
+// resolvePane returns the id of the pane target names and the socket of the
+// tmux server it runs on.
+func resolvePane(socketPath, target string) (paneID, paneSocket string, err error) {
+	out, err := tmuxCommand(socketPath, "display-message", "-p", "-t", target, "#{pane_id} #{socket_path}").Output()
+	if err != nil {
+		return "", "", err
+	}
+	paneID, paneSocket, _ = strings.Cut(strings.TrimSpace(string(out)), " ")
+	if !strings.HasPrefix(paneID, "%") {
+		return "", "", fmt.Errorf("tmux: unexpected pane %q for %s", strings.TrimSpace(string(out)), target)
+	}
+	return paneID, strings.TrimSpace(paneSocket), nil
+}
+
+func capturePane(socketPath, target string) (string, error) {
+	out, err := tmuxCommand(socketPath, "capture-pane", "-t", target, "-p").Output()
 	if err != nil {
 		return "", err
 	}
 	return normalizeCapture(string(out)), nil
 }
 
-func sendKeys(target, keys string) error {
+func sendKeys(socketPath, target, keys string) error {
 	// -l (literal) prevents tmux from interpreting key names (C-c, Enter, Up, …)
 	// embedded in the user's text. Enter is sent as a separate keystroke afterwards.
-	out, err := exec.Command("tmux", "send-keys", "-t", target, "-l", keys).CombinedOutput()
+	out, err := tmuxCommand(socketPath, "send-keys", "-t", target, "-l", keys).CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
-	out, err = exec.Command("tmux", "send-keys", "-t", target, "Enter").CombinedOutput()
+	out, err = tmuxCommand(socketPath, "send-keys", "-t", target, "Enter").CombinedOutput()
 	if err != nil {
 		return fmt.Errorf("%w: %s", err, strings.TrimSpace(string(out)))
 	}
@@ -279,10 +321,10 @@ func sendKeys(target, keys string) error {
 //     first response line), so extractNew returns everything from that point —
 //     no lines are skipped.
 func (s *tmuxSession) extractResponse() string {
-	current, err := captureScrollback(s.target)
+	current, err := captureScrollback(s.pane())
 	if err != nil {
 		slog.Warn("tmux: captureScrollback failed", "err", err)
-		pane, _ := capturePane(s.target)
+		pane, _ := capturePane(s.pane())
 		return s.cleanTUIContent(pane)
 	}
 
@@ -301,8 +343,8 @@ func (s *tmuxSession) extractResponse() string {
 // Using "-S -" (start of history) instead of a fixed line count avoids the bug
 // where a long response pushes the capture window past the response start,
 // causing the first N lines of the response to be silently dropped.
-func captureScrollback(target string) (string, error) {
-	out, err := exec.Command("tmux", "capture-pane", "-t", target, "-p", "-S", "-").Output()
+func captureScrollback(socketPath, target string) (string, error) {
+	out, err := tmuxCommand(socketPath, "capture-pane", "-t", target, "-p", "-S", "-").Output()
 	if err != nil {
 		return "", err
 	}
