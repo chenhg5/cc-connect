@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"runtime"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -118,6 +119,84 @@ func TestDownloadedMediaCompletesAfterNewerTextWithoutStaleTimestamp(t *testing.
 				t.Fatal("downloaded media was not delivered")
 			}
 		})
+	}
+}
+
+func TestReverseImageDownloadsCoalesceWithFollowingText(t *testing.T) {
+	started := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	release := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	var startedOnce [2]sync.Once
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idx := 0
+		if strings.Contains(r.URL.Path, "image-two") {
+			idx = 1
+		}
+		startedOnce[idx].Do(func() { close(started[idx]) })
+		<-release[idx]
+		_, _ = fmt.Fprintf(w, "image-%d", idx+1)
+	}))
+	t.Cleanup(srv.Close)
+	for _, ch := range release {
+		ch := ch
+		t.Cleanup(func() {
+			select {
+			case <-ch:
+			default:
+				close(ch)
+			}
+		})
+	}
+	delivered := make(chan *core.Message, 1)
+	p := &Platform{
+		platformName: "feishu", domain: srv.URL,
+		resourceDownloadHTTP: srv.Client(),
+		resourceChunkSize:    1 << 20,
+		resourceMaxBytes:     defaultResourceMaxBytes,
+		fetchResourceToken:   func(context.Context) (string, error) { return "test-token", nil },
+		imageBatchWindow:     time.Minute, inboundCoalesceWindow: time.Minute,
+		handler: func(_ core.Platform, msg *core.Message) { delivered <- msg },
+	}
+	p.userNameCache.Store("ou_test", "Test user")
+	p.chatNameCache.Store("oc_test", "Test chat")
+	const sessionKey = "feishu:oc_test:root:om_parent"
+	finished := []chan struct{}{make(chan struct{}), make(chan struct{})}
+	for i, key := range []string{"image-one", "image-two"} {
+		if !p.admitInboundCreateTime(sessionKey, int64(1000+i)) {
+			t.Fatalf("image %d was not admitted", i+1)
+		}
+		i, key := i, key
+		go func() {
+			defer close(finished[i])
+			p.dispatchMessage(context.Background(), "image", fmt.Sprintf(`{"image_key":%q}`, key), nil,
+				fmt.Sprintf("om_image_%d", i+1), sessionKey, "ou_test", "oc_test",
+				replyContext{admittedBeforeAsync: true}, "", int64(1000+i))
+		}()
+	}
+	for i := range started {
+		select {
+		case <-started[i]:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("image %d download did not start", i+1)
+		}
+	}
+	close(release[1])
+	<-finished[1]
+	close(release[0])
+	<-finished[0]
+	if !p.admitInboundCreateTime(sessionKey, 1002) {
+		t.Fatal("following text was not admitted")
+	}
+	p.dispatchMessage(context.Background(), "text", `{"text":"describe both images"}`, nil,
+		"om_text", sessionKey, "ou_test", "oc_test", replyContext{}, "", 1002)
+	p.flushInboundSession(sessionKey)
+	select {
+	case msg := <-delivered:
+		if msg.MessageID != "om_text" || msg.Content != "describe both images" || len(msg.Images) != 2 ||
+			string(msg.Images[0].Data) != "image-2" || string(msg.Images[1].Data) != "image-1" {
+			t.Fatalf("reverse-completion batch and text were not merged in delivery order: %+v", msg)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("merged message was not delivered")
 	}
 }
 
