@@ -36,10 +36,14 @@ func daemonDoctorEntry(args []string, out, errOut io.Writer) int {
 		required = strings.Split(*extra, ",")
 	}
 	r := daemon.CompareEnvironment(context.Background(), resolveConfigPath(*path), required)
+	guidance := core.MsgDaemonDoctorGuidance
+	if r.Definition != nil {
+		guidance = core.MsgDaemonDefinitionEvidence
+	}
 	report := struct {
 		daemon.EnvironmentReport
 		Next string `json:"next"`
-	}{EnvironmentReport: r, Next: core.NewI18n(core.Language(*lang)).T(core.MsgDaemonDoctorGuidance)}
+	}{EnvironmentReport: r, Next: core.NewI18n(core.Language(*lang)).T(guidance)}
 	if err := json.NewEncoder(out).Encode(report); err != nil {
 		return 1
 	}

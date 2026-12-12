@@ -93,6 +93,15 @@ func (s *Session) Busy() bool {
 	return s.busy
 }
 
+// ownsBusyLock reports whether a foreground turn still owns the generation
+// that permits it to dispatch queued work. A watchdog may break a dead
+// process's lock while the old foreground goroutine is still unwinding.
+func (s *Session) ownsBusyLock(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return gen != 0 && s.busy && s.lockGen == gen
+}
+
 func (s *Session) Unlock(gen uint64) {
 	s.unlock(true, gen)
 }
@@ -444,6 +453,7 @@ const snapshotVersion = 1
 
 // sessionSnapshot is the JSON-serializable state of the SessionManager.
 type sessionSnapshot struct {
+	WelcomeSeen    map[string]bool      `json:"welcome_seen,omitempty"`
 	Sessions       map[string]*Session  `json:"sessions"`
 	ActiveSession  map[string]string    `json:"active_session"`
 	UserSessions   map[string][]string  `json:"user_sessions"`
@@ -458,6 +468,7 @@ type sessionSnapshot struct {
 // SessionManager supports multiple named sessions per user with active-session tracking.
 // It can persist state to a JSON file and reload on startup.
 type SessionManager struct {
+	welcomeSeen   map[string]bool
 	mu            sync.RWMutex
 	sessions      map[string]*Session
 	activeSession map[string]string
@@ -931,6 +942,7 @@ func (sm *SessionManager) saveLocked() {
 	}
 
 	snap := sessionSnapshot{
+		WelcomeSeen:    sm.welcomeSeen,
 		Sessions:       snapSessions,
 		ActiveSession:  sm.activeSession,
 		UserSessions:   sm.userSessions,
@@ -968,6 +980,7 @@ func (sm *SessionManager) load() {
 		slog.Error("session: failed to unmarshal", "path", sm.storePath, "error", err)
 		return
 	}
+	sm.welcomeSeen = snap.WelcomeSeen
 	sm.sessions = snap.Sessions
 	sm.activeSession = snap.ActiveSession
 	sm.userSessions = snap.UserSessions
