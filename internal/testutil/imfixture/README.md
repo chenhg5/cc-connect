@@ -4,6 +4,9 @@
 DingTalk adapter tests. Expected fragments and link destinations are written
 independently of the renderers. They cover Unicode, paragraph order, headings,
 emphasis, lists/quotes, links, inline/fenced code and tables.
+Code cases include `a*b*c`, Python `*args`/`**kwargs`, and `python3`/`c++`
+fence metadata. Telegram's HTML fallback also compares decoded code regions
+exactly, rejecting stray language-name characters inside those code regions.
 
 The adapters execute their public `Reply` and `Send` methods. Local HTTP servers
 inspect the real wire envelope and routing fields. Telegram uses the real bot SDK

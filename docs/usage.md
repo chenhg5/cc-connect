@@ -1151,6 +1151,18 @@ Different contents at the same path, or a file modified after startup, require
 separate investigation. The command never prints raw service output or parser
 errors. No environment values are written to a report or to disk.
 
+On macOS and Windows, the optional `definition` section reads installation intent
+from the current user's launchd plist or the generated Task Scheduler launcher
+script. It never executes the script. Custom or ambiguous definitions stay
+`unknown`. `recorded_same` / `recorded_different` compare selected path candidates;
+`recorded_present` records only variable presence. `not_recorded` can mean the
+value is inherited, not that it is missing at runtime. Configuration and executable
+candidates compare current file identities, not startup contents.
+
+This does not query the running launchd/Task Scheduler process or prove the
+service uses that definition. Top-level process evidence remains `unknown` and
+exit 2 on these platforms. No credentials or environment values are output.
+
 Exit 0 means these comparisons match, **not that the bridge is healthy**. Exit 1
 means differences/missing prerequisites need review. Exit 2 means evidence is
 incomplete or usage is invalid. Stopped services, missing metadata, insufficient

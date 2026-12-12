@@ -498,6 +498,7 @@ type Engine struct {
 	// Interactive agent session management
 	interactiveMu     sync.Mutex
 	interactiveStates map[string]*interactiveState // key = sessionKey
+	taskStatuses      *TaskStatusStore
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -581,6 +582,7 @@ type interactiveState struct {
 	replyCtx                 any
 	currentMessageID         string
 	currentActorID           string
+	currentTaskSessionKey    string
 	lastRecallProbeMessageID string
 	lastRecallProbeAt        time.Time
 	recallProbeInFlight      bool
@@ -593,6 +595,7 @@ type interactiveState struct {
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
 	pendingMessages          []queuedMessage // messages queued while session was busy
+	queuedDispatch           *queuedMessage  // popped but not yet handed to AgentSession.Send
 	restartQueuedOnExit      bool            // recover queued turns when the agent process dies
 	approveAll               bool            // when true, auto-approve all permission requests for this session
 	fromVoice                bool            // true if current turn originated from voice transcription
@@ -827,6 +830,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		skills:                     NewSkillRegistry(),
 		aliases:                    make(map[string]string),
 		interactiveStates:          make(map[string]*interactiveState),
+		taskStatuses:               NewTaskStatusStore(taskStatusPath(sessionStorePath)),
 		closingSessions:            make(map[string]chan struct{}),
 		closingSessionRefs:         make(map[string]int),
 		unsafeResume:               make(map[string]bool),
@@ -1488,7 +1492,7 @@ func (e *Engine) SetMaxTurnTime(d time.Duration) {
 }
 
 // SetStaleLockBreakAfter sets how long the busy lock may be held by a dead
-// agent process before the next incoming message breaks it. 0 disables.
+// agent process before recovery breaks it. 0 disables.
 func (e *Engine) SetStaleLockBreakAfter(d time.Duration) {
 	e.staleLockBreakAfter = d
 }
@@ -2531,6 +2535,7 @@ func (e *Engine) Stop() error {
 
 	// Cancel first so late lifecycle callbacks observe shutdown immediately.
 	e.cancel()
+	e.taskStatuses.Close()
 
 	if e.observeCancel != nil {
 		e.observeCancel()
@@ -2778,6 +2783,7 @@ func (e *Engine) removeQueuedMessageByID(messageID string) (string, bool) {
 		removed := false
 		for _, queued := range pending {
 			if queued.messageID == messageID {
+				e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskFailed)
 				removed = true
 				continue
 			}
@@ -3402,7 +3408,6 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		e.interactiveMu.Lock()
 		st, hasSt := e.interactiveStates[interactiveKey]
 		agentAlive := hasSt && st != nil && st.agentSession != nil && st.agentSession.Alive()
-		establishedDead := hasSt && st != nil && st.agentSession != nil && !agentAlive
 		e.interactiveMu.Unlock()
 		if !agentAlive && e.staleLockBreakAfter > 0 {
 			if since, broken := session.BreakStaleLock(e.staleLockBreakAfter); broken {
@@ -3434,9 +3439,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 			// draining the queue so we must start a processor ourselves.
 			if g, ok := session.TryLock(); ok {
 				go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, resolvedWorkspace, g)
-			} else if establishedDead && e.staleLockBreakAfter > 0 {
-				// The foreground turn may already be gone. Wake the queue when
-				// the grace period ends if its lock is still held by this turn.
+			} else if st != nil && e.staleLockBreakAfter > 0 {
+				// The foreground process may die after this message is queued,
+				// without closing its event stream. Arm recovery while the lock
+				// is held; the timer only breaks this generation if the process
+				// is dead and the queued message is still waiting.
 				e.scheduleDeadQueueRecovery(session, sessions, st, interactiveKey, agent, resolvedWorkspace)
 			}
 			return
@@ -3469,6 +3476,7 @@ sessionLocked:
 	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
 	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
+	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskReceived)
 	slog.Debug("user message accepted for processing",
 		"platform", msg.Platform,
 		"session", msg.SessionKey,
@@ -3501,31 +3509,47 @@ func (e *Engine) scheduleDeadQueueRecovery(session *Session, sessions *SessionMa
 	go func() {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
-		select {
-		case <-e.ctx.Done():
-			return
-		case <-timer.C:
-		}
-		e.interactiveMu.Lock()
-		state := e.interactiveStates[interactiveKey]
-		if state != expected {
+		for {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-timer.C:
+			}
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[interactiveKey]
+			if state != expected {
+				e.interactiveMu.Unlock()
+				return
+			}
+			state.mu.Lock()
+			currentGen, _ := session.busyLockSnapshot()
+			queued := len(state.pendingMessages) > 0 || state.queuedDispatch != nil
+			dead := state.agentSession != nil && !state.agentSession.Alive()
+			var broken bool
+			if queued && dead && currentGen == gen {
+				_, broken = session.breakStaleLockIfGeneration(e.staleLockBreakAfter, gen)
+			}
+			state.mu.Unlock()
 			e.interactiveMu.Unlock()
-			return
-		}
-		state.mu.Lock()
-		dead := state.agentSession != nil && !state.agentSession.Alive() && len(state.pendingMessages) > 0
-		var broken bool
-		if dead {
-			_, broken = session.breakStaleLockIfGeneration(e.staleLockBreakAfter, gen)
-		}
-		state.mu.Unlock()
-		e.interactiveMu.Unlock()
-		if !broken {
-			return
-		}
-		slog.Warn("dead session queue lock recovered after grace period", "session", interactiveKey)
-		if nextGen, ok := session.TryLock(); ok {
-			e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, nextGen)
+			if broken {
+				slog.Warn("dead session queue lock recovered after grace period", "session", interactiveKey)
+				if nextGen, ok := session.TryLock(); ok {
+					e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, nextGen)
+				}
+				return
+			}
+			if !queued || currentGen != gen {
+				return
+			}
+			// No dead process has been confirmed yet. It can die later
+			// without closing Events, so keep watching this lock generation.
+			// The threshold was already reached; bound detection delay to five
+			// seconds without changing the minimum time before a lock breaks.
+			recheckAfter := e.staleLockBreakAfter
+			if recheckAfter > 5*time.Second {
+				recheckAfter = 5 * time.Second
+			}
+			timer.Reset(recheckAfter)
 		}
 	}()
 }
@@ -3694,6 +3718,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		state.busySession.TouchUserActivity()
 	}
 	runMessageAccepted(msg)
+	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskReceived)
 	queueDepth := len(state.pendingMessages)
 
 	slog.Debug("user message accepted into queue",
@@ -3749,6 +3774,9 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			session.Unlock(lockGen)
 		}
 	}()
+	if !session.ownsBusyLock(lockGen) {
+		return
+	}
 
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[interactiveKey]
@@ -3760,7 +3788,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	state.mu.Lock()
 	hasAgentSession := state.agentSession != nil
 	dead := !hasAgentSession || !state.agentSession.Alive()
-	queued := len(state.pendingMessages) > 0
+	queued := len(state.pendingMessages) > 0 || state.queuedDispatch != nil
 	state.mu.Unlock()
 	if dead {
 		if !queued {
@@ -3786,6 +3814,12 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		first := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
 		state.mu.Unlock()
+		if !session.ownsBusyLock(lockGen) {
+			state.mu.Lock()
+			state.pendingMessages = append([]queuedMessage{first}, state.pendingMessages...)
+			state.mu.Unlock()
+			return
+		}
 		msg := &Message{MessageID: first.messageID, Platform: first.msgPlatform,
 			SessionKey: first.msgSessionKey, ChannelKey: first.channelKey,
 			Content: first.content, Images: first.images, Files: first.files,
@@ -4426,6 +4460,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey)
 	if state == nil {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
 		return // /new or /cancel retired this turn before its process could start.
 	}
@@ -4452,6 +4487,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
 	state.setTurnActorLocked(msg.UserID)
+	state.currentTaskSessionKey = msg.SessionKey
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
 	state.goalContinuations = 0
 	state.deliveryLabel = msg.DeliveryLabel
@@ -4460,11 +4496,13 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
 		return
 	}
 	e.cancelAgentSessionIdleClose(state)
+	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskRunning)
 
 	if workspaceDir != "" && e.workspacePool != nil {
 		ws := e.workspacePool.GetOrCreate(workspaceDir)
@@ -4551,6 +4589,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+	// A dead-process watchdog may have broken this generation and started a
+	// replacement turn while the old foreground was still unwinding. Its late
+	// completion must not drain or alter the replacement's queue.
+	if !session.ownsBusyLock(lockGen) {
+		return
+	}
 	// A dead agent's replacement inherits the session whose lock owns its
 	// queue. A /new replacement has a separate turn and drains its own queue.
 	e.interactiveMu.Lock()
@@ -4745,8 +4789,12 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		return
 	}
 	existing.mu.Lock()
+	if existing.queuedDispatch != nil {
+		newState.pendingMessages = append(newState.pendingMessages, *existing.queuedDispatch)
+		existing.queuedDispatch = nil
+	}
 	if len(existing.pendingMessages) > 0 {
-		newState.pendingMessages = existing.pendingMessages
+		newState.pendingMessages = append(newState.pendingMessages, existing.pendingMessages...)
 		existing.pendingMessages = nil
 	}
 	existing.mu.Unlock()
@@ -5098,7 +5146,11 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	}
 	if ok && state != nil {
 		state.mu.Lock()
-		if preserveQueued && e.ctx.Err() == nil && len(state.pendingMessages) > 0 {
+		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil) {
+			if state.queuedDispatch != nil {
+				state.pendingMessages = append([]queuedMessage{*state.queuedDispatch}, state.pendingMessages...)
+				state.queuedDispatch = nil
+			}
 			placeholder := &interactiveState{platform: state.platform, replyCtx: state.replyCtx,
 				pendingMessages: state.pendingMessages, eventsNeedResync: true, busySession: state.busySession}
 			state.pendingMessages = nil
@@ -6052,6 +6104,7 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
+	taskSessionKey := state.currentTaskSessionKey
 	state.mu.Unlock()
 	if msgID != "" {
 		state.mu.Lock()
@@ -6090,6 +6143,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		if doneReaction != nil {
 			doneReaction()
 		}
+	}()
+	// A turn can leave this loop without an EventResult or EventError (for
+	// example, Send failure, idle timeout, stop, or a closed engine). The
+	// terminal transitions are idempotent, so this closes only the current
+	// unfinished task. msgID and taskSessionKey follow queued turns below.
+	// Register after the UI cleanup defer so persistence runs first on exit.
+	defer func() {
+		e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 	}()
 
 	state.mu.Lock()
@@ -6865,6 +6926,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			pending.ActorID = state.currentActorID
 			state.pending = pending
 			state.mu.Unlock()
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskWaitingApproval)
 
 			if isAskQuestion {
 				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0, "", pending.QuestionQuoteID)
@@ -6886,6 +6948,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			<-pending.Resolved
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
 			slog.Info("permission resolved", "request_id", event.RequestID)
 
 			// The stream preview was frozen+detached when this permission
@@ -6918,6 +6981,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskCompleted)
 			standaloneSilentSegment := pendingSilentSegment != "" &&
 				(event.Content == "" || isSilentReply(event.Content))
 			if pendingSilentSegment != "" && !standaloneSilentSegment {
@@ -7420,6 +7484,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			droppedStale := 0
 			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+				stale := state.pendingMessages[0]
+				e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 				state.pendingMessages = state.pendingMessages[1:]
 				droppedStale++
 			}
@@ -7438,6 +7504,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if !synthetic {
 					state.setTurnActorLocked(queued.userID)
 				}
+				state.currentTaskSessionKey = queued.msgSessionKey
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
@@ -7445,6 +7512,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					state.goalContinuations = 0
 				}
 				state.mu.Unlock()
+				taskSessionKey = queued.msgSessionKey
+				e.taskStatuses.Transition(taskSessionKey, queued.messageID, TaskRunning)
 
 				// Stop the previous turn's typing indicator
 				if stopTyping != nil {
@@ -7592,6 +7661,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			// A backend can create its resumable session before a turn fails
@@ -7640,6 +7710,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 channelClosed:
+	e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
 	state.mu.Lock()
@@ -7760,10 +7831,40 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, text string) {
 	state.mu.Lock()
 	remaining := state.pendingMessages
+	if state.queuedDispatch != nil {
+		remaining = append([]queuedMessage{*state.queuedDispatch}, remaining...)
+		state.queuedDispatch = nil
+	}
 	state.pendingMessages = nil
 	state.mu.Unlock()
 	for _, q := range remaining {
+		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
 		e.send(q.platform, q.replyCtx, text)
+	}
+}
+
+// returnQueuedDispatch gives a popped, unsent message back to the state that
+// currently owns this interactive key. Holding interactiveMu across the lookup
+// and prepend makes this atomic with restart cleanup's queue migration.
+func (e *Engine) returnQueuedDispatch(state *interactiveState, sessionKey string) {
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	queued := state.queuedDispatch
+	state.queuedDispatch = nil
+	state.mu.Unlock()
+	current := e.interactiveStates[sessionKey]
+	retained := false
+	if queued != nil && current != nil {
+		current.mu.Lock()
+		if current.busySession == state.busySession && (!current.stopped || current.restartQueuedOnExit) {
+			current.pendingMessages = append([]queuedMessage{*queued}, current.pendingMessages...)
+			retained = true
+		}
+		current.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if queued != nil && !retained {
+		e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), fmt.Errorf("session reset")))
 	}
 }
 
@@ -7773,6 +7874,9 @@ func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, te
 // Returns true if the session was unlocked by this call.
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, lockGen uint64, onIdle ...func()) bool {
 	for {
+		if !session.ownsBusyLock(lockGen) {
+			return false
+		}
 		state.mu.Lock()
 		if len(state.pendingMessages) == 0 && state.restartAfterTurn {
 			// A /model switch was deferred while the turn ran. Its reply has
@@ -7804,6 +7908,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		droppedStale := 0
 		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			stale := state.pendingMessages[0]
+			e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 			state.pendingMessages = state.pendingMessages[1:]
 			droppedStale++
 		}
@@ -7820,14 +7926,20 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		queued := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
+		state.queuedDispatch = &queued
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
 		state.setTurnActorLocked(queued.userID)
+		state.currentTaskSessionKey = queued.msgSessionKey
 		state.fromVoice = queued.fromVoice
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		if !session.ownsBusyLock(lockGen) {
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
 
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
@@ -7836,8 +7948,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		state.mu.Unlock()
 		if as == nil || !as.Alive() {
+			e.returnQueuedDispatch(state, sessionKey)
 			state.mu.Lock()
-			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
 			agent := state.agent
 			workspaceDir := state.workspaceDir
 			state.mu.Unlock()
@@ -7848,12 +7960,27 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.drainOrphanedQueue(session, sessions, sessionKey, agent, workspaceDir, lockGen)
 			return true
 		}
+		if !session.ownsBusyLock(lockGen) {
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
 
 		drainEvents(as.Events())
-
-		session.AddHistory("user", queued.content)
-
 		sendDone := make(chan error, 1)
+		// Commit the dequeue and launch Send while restart cleanup cannot
+		// migrate the queue. If ownership changed, the reserved item is
+		// returned to the current state instead.
+		e.interactiveMu.Lock()
+		state.mu.Lock()
+		if current := e.interactiveStates[sessionKey]; (current != nil && current != state) || state.stopped || !session.ownsBusyLock(lockGen) {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
+		state.queuedDispatch = nil
+		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
+		session.AddHistory("user", queued.content)
 		go func() {
 			if as == nil {
 				sendDone <- fmt.Errorf("agent session became nil")
@@ -7861,6 +7988,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			}
 			sendDone <- as.Send(prompt, queued.messageID, queued.images, queued.files)
 		}()
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
 
 		var stopTyping func()
 		if ti, ok := queued.platform.(TypingIndicator); ok {
@@ -10320,7 +10449,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			userIDStr = e.i18n.Tf(MsgStatusUserID, msg.UserID)
 		}
 
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgStatusTitle,
+		statusText := e.i18n.Tf(MsgStatusTitle,
 			e.name,
 			agent.Name(),
 			workDirStr,
@@ -10333,7 +10462,11 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			sessionKeyStr,
 			agentSIDStr,
 			userIDStr,
-		))
+		)
+		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
+			statusText += "\n" + runtimeLine
+		}
+		e.reply(p, msg.ReplyCtx, statusText)
 		return
 	}
 
@@ -10775,6 +10908,9 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		userIDStr,
 	)
 	title, body := splitCardTitleBody(statusText)
+	if runtimeLine := e.turnRuntimeStatus(sessionKey, s); runtimeLine != "" {
+		body += "\n\n" + runtimeLine
+	}
 
 	if len(degraded) > 0 {
 		// Issue #1618: surface per-platform degraded reasons so operators
@@ -10787,6 +10923,65 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		Markdown(body).
 		Buttons(e.cardBackButton()).
 		Build()
+}
+
+// turnRuntimeStatus reports the lock holder without guessing that a live
+// process is healthy. The session lock snapshot and interactive-state snapshot
+// are taken separately to preserve the engine's lock order.
+func (e *Engine) turnRuntimeStatus(sessionKey string, session *Session) string {
+	if session == nil {
+		return ""
+	}
+	_, since := session.busyLockSnapshot()
+	if since.IsZero() {
+		return ""
+	}
+	held := time.Since(since)
+	if held < 0 {
+		held = 0
+	}
+	process := "unknown"
+	queued := 0
+	var agentSession AgentSession
+	e.interactiveMu.Lock()
+	for key, state := range e.interactiveStates {
+		if state == nil || (key != sessionKey && !strings.HasSuffix(key, ":"+sessionKey)) {
+			continue
+		}
+		state.mu.Lock()
+		if state.busySession == session {
+			queued = len(state.pendingMessages)
+			agentSession = state.agentSession
+			process = "starting"
+			state.mu.Unlock()
+			break
+		}
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if agentSession != nil {
+		if agentSession.Alive() {
+			process = "alive"
+		} else {
+			process = "exited"
+		}
+	}
+	lang := e.i18n.CurrentLang()
+	heldText := formatRuntimeLockAge(held, lang)
+	processKey := map[string]MsgKey{
+		"unknown":  MsgTurnProcessUnknown,
+		"starting": MsgTurnProcessStarting,
+		"alive":    MsgTurnProcessAlive,
+		"exited":   MsgTurnProcessExited,
+	}[process]
+	return e.i18n.Tf(MsgTurnRuntimeStatus, heldText, e.i18n.T(processKey), queued)
+}
+
+func formatRuntimeLockAge(held time.Duration, lang Language) string {
+	if held < time.Minute {
+		return fmt.Sprintf("%ds", int(held/time.Second))
+	}
+	return formatDurationI18n(held, lang)
 }
 
 func cronTimeFormat(t, now time.Time) string {
