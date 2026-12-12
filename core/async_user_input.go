@@ -10,6 +10,7 @@ import (
 
 type pendingUserInput struct {
 	id         string
+	actorID    string
 	quoteID    string
 	questions  []UserQuestion
 	answers    []string
@@ -28,6 +29,7 @@ func (e *Engine) showAsyncUserInput(state *interactiveState, p Platform, replyCt
 		answers:   make([]string, len(event.Questions)),
 	}
 	state.mu.Lock()
+	pending.actorID = state.currentActorID
 	state.pendingUserInput = pending
 	state.mu.Unlock()
 	e.sendAskQuestionPrompt(p, replyCtx, pending.questions, 0, pending.id, pending.quoteID)
@@ -49,6 +51,11 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 	if pending == nil || (!callback && state.pending != nil) {
 		state.mu.Unlock()
 		return content, callback
+	}
+	if !promptActorAllowed(p, pending.actorID, msg.UserID) {
+		state.mu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
+		return content, true
 	}
 	if pending.responding || strings.TrimSpace(content) == "" || len(msg.Images) > 0 || len(msg.Files) > 0 {
 		state.mu.Unlock()

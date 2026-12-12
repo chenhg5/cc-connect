@@ -444,6 +444,7 @@ const snapshotVersion = 1
 
 // sessionSnapshot is the JSON-serializable state of the SessionManager.
 type sessionSnapshot struct {
+	WelcomeSeen    map[string]bool      `json:"welcome_seen,omitempty"`
 	Sessions       map[string]*Session  `json:"sessions"`
 	ActiveSession  map[string]string    `json:"active_session"`
 	UserSessions   map[string][]string  `json:"user_sessions"`
@@ -458,6 +459,7 @@ type sessionSnapshot struct {
 // SessionManager supports multiple named sessions per user with active-session tracking.
 // It can persist state to a JSON file and reload on startup.
 type SessionManager struct {
+	welcomeSeen   map[string]bool
 	mu            sync.RWMutex
 	sessions      map[string]*Session
 	activeSession map[string]string
@@ -466,6 +468,7 @@ type SessionManager struct {
 	userMeta      map[string]*UserMeta // sessionKey → display info
 	counter       int64
 	storePath     string // empty = no persistence
+	pickerScope   string // runtime-only picker generation; never persisted
 
 	// legacyData is true when sessions were loaded from a snapshot that
 	// predates PastAgentSessionIDs tracking. In this state, many sessions
@@ -930,6 +933,7 @@ func (sm *SessionManager) saveLocked() {
 	}
 
 	snap := sessionSnapshot{
+		WelcomeSeen:    sm.welcomeSeen,
 		Sessions:       snapSessions,
 		ActiveSession:  sm.activeSession,
 		UserSessions:   sm.userSessions,
@@ -967,6 +971,7 @@ func (sm *SessionManager) load() {
 		slog.Error("session: failed to unmarshal", "path", sm.storePath, "error", err)
 		return
 	}
+	sm.welcomeSeen = snap.WelcomeSeen
 	sm.sessions = snap.Sessions
 	sm.activeSession = snap.ActiveSession
 	sm.userSessions = snap.UserSessions

@@ -27,22 +27,26 @@ const (
 type WSPlatform struct {
 	requireQuotedAnswers bool
 
-	botID       string
-	secret      string
-	allowFrom   string
-	wsURL       string // WebSocket endpoint; defaults to wsEndpoint (公有云), 可经 ws_url 覆盖为私有化部署地址
-	conn        *websocket.Conn
-	handler     core.MessageHandler
-	ctx         context.Context
-	cancel      context.CancelFunc
-	mu          sync.Mutex // protects conn writes
-	dedup       core.MessageDedup
-	reqSeq      atomic.Int64 // monotonic counter for generating unique req_id
-	missedPong  atomic.Int32 // consecutive heartbeat acks not received
-	pendingAcks sync.Map     // req_id -> chan wsAckResult, for sequential send with ack waiting
-	quota       *outboundQuota
-	stopOnce    sync.Once
-	stopErr     error
+	welcomeWorkers  atomic.Int32
+	chatWelcome     atomic.Pointer[core.ChatWelcomeProvider]
+	welcomeDisabled bool
+	welcomeMessage  string
+	botID           string
+	secret          string
+	allowFrom       string
+	wsURL           string // WebSocket endpoint; defaults to wsEndpoint (公有云), 可经 ws_url 覆盖为私有化部署地址
+	conn            *websocket.Conn
+	handler         core.MessageHandler
+	ctx             context.Context
+	cancel          context.CancelFunc
+	mu              sync.Mutex // protects conn writes
+	dedup           core.MessageDedup
+	reqSeq          atomic.Int64 // monotonic counter for generating unique req_id
+	missedPong      atomic.Int32 // consecutive heartbeat acks not received
+	pendingAcks     sync.Map     // req_id -> chan wsAckResult, for sequential send with ack waiting
+	quota           *outboundQuota
+	stopOnce        sync.Once
+	stopErr         error
 
 	// This lock only guards admission/lifecycle state, never quota or network I/O.
 	unauthorizedMu      sync.Mutex
@@ -148,14 +152,18 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 	}
 
 	requireQuotedAnswers, _ := opts["require_quoted_answers"].(bool)
+	welcomeEnabled, hasWelcomeSetting := opts["welcome_enabled"].(bool)
+	welcomeMessage, _ := opts["welcome_message"].(string)
 	return &WSPlatform{
 		requireQuotedAnswers: requireQuotedAnswers,
 
-		botID:     botID,
-		secret:    secret,
-		allowFrom: allowFrom,
-		wsURL:     wsURL,
-		quota:     quota,
+		welcomeDisabled: hasWelcomeSetting && !welcomeEnabled,
+		welcomeMessage:  welcomeMessage,
+		botID:           botID,
+		secret:          secret,
+		allowFrom:       allowFrom,
+		wsURL:           wsURL,
+		quota:           quota,
 	}, nil
 }
 
@@ -676,6 +684,7 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 
 func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 	var body struct {
+		ChatType   string `json:"chattype"`
 		MsgID      string `json:"msgid"`
 		CreateTime int64  `json:"create_time"`
 		AibotID    string `json:"aibotid"`
@@ -696,6 +705,25 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		return
 	}
 
+	if body.Event.EventType == "enter_chat" {
+		if p.welcomeEligible(frame, body.From.UserID, body.ChatID, body.ChatType, body.AibotID, body.MsgType) {
+			if p.welcomeWorkers.Add(1) > 8 {
+				p.welcomeWorkers.Add(-1)
+				return
+			}
+			base := p.ctx
+			if base == nil {
+				base = context.Background()
+			}
+			deadline, cancel := context.WithTimeout(base, 4*time.Second)
+			go func() {
+				defer cancel()
+				defer p.welcomeWorkers.Add(-1)
+				p.deliverChatWelcome(deadline, frame, body.From.UserID, body.ChatID, body.ChatType, body.AibotID, body.MsgType)
+			}()
+		}
+		return
+	}
 	if body.Event.EventType == "template_card_event" {
 		slog.Info("wecom-ws: template_card_event received", "user", body.From.UserID, "event_key", body.Event.EventKey, "task_id", body.Event.TaskID)
 		if !core.AllowList(p.allowFrom, body.From.UserID) {
