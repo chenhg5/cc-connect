@@ -187,7 +187,7 @@ func TestReverseImageDownloadsCoalesceWithFollowingText(t *testing.T) {
 		t.Fatal("following text was not admitted")
 	}
 	p.dispatchMessage(context.Background(), "text", `{"text":"describe both images"}`, nil,
-		"om_text", sessionKey, "ou_test", "oc_test", replyContext{}, "", 1002)
+		"om_text", sessionKey, "ou_test", "oc_test", replyContext{admittedBeforeAsync: true}, "", 1002)
 	p.flushInboundSession(sessionKey)
 	select {
 	case msg := <-delivered:
