@@ -804,6 +804,18 @@ func TestLark_GroupReplyAllWithThreadIsolationUsesRootSessionKeyWithoutMention(t
 	content := `{"text":"hello from group root"}`
 	createText := strconv.FormatInt(time.Now().UnixMilli(), 10)
 
+	// Dispatch resolves both names before calling the handler. Keep the
+	// delivery deadline independent of Lark API latency.
+	ip.userNameCache.Store(openID, "Test user")
+	ip.chatNameCache.Store(chatID, "Test group")
+	transport := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		err := errors.New("unexpected Lark HTTP request during group routing")
+		t.Error(err)
+		return nil, err
+	})
+	ip.client = lark.NewClient(ip.appID, ip.appSecret, lark.WithOpenBaseUrl(ip.domain),
+		lark.WithHttpClient(&http.Client{Transport: transport}))
+
 	msgCh := make(chan *core.Message, 1)
 	ip.handler = func(_ core.Platform, msg *core.Message) {
 		msgCh <- msg

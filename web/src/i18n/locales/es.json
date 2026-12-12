@@ -14,6 +14,13 @@
     "navigation": "Navegación"
   },
   "dashboard": {
+    "liveUsage": "Uso en tiempo real",
+    "usageRefresh": "Se actualiza cada 5 segundos",
+    "usageUnavailable": "Uso no disponible",
+    "activeUsers": "Usuarios activos",
+    "runningUsers": "Usuarios con solicitudes en curso",
+    "queuedUsers": "Usuarios en cola",
+    "requestCount": "Solicitudes · {{value}}",
     "title": "Panel",
     "version": "Versión",
     "uptime": "Tiempo activo",

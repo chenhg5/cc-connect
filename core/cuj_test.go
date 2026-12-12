@@ -46,10 +46,18 @@ import (
 // draining the queue must preserve each receipt without adding another one.
 func TestCUJ_A8_ImmediateReceiptsDuringStartupAndQueue(t *testing.T) {
 	env := newReceiptAckEnv(t, nil)
+	assertUsage := func(want liveUsage) {
+		t.Helper()
+		if got := collectLiveUsage([]*Engine{env.engine}); got != want {
+			t.Fatalf("dashboard usage = %+v, want %+v", got, want)
+		}
+	}
+	running := liveUsage{ActiveUsers: 1, RunningUsers: 1, RunningRequests: 1}
 
 	// User action 1: submit the first task while agent startup is blocked.
 	env.send("first", "first task", 1000)
 	env.awaitStartup()
+	assertUsage(running)
 	env.assertReceipts("first")
 	close(env.startup.release)
 	env.awaitSendCount(1)
@@ -58,6 +66,7 @@ func TestCUJ_A8_ImmediateReceiptsDuringStartupAndQueue(t *testing.T) {
 	env.send("second", "follow-up task", 2000)
 	env.assertReceipts("first", "second")
 	env.awaitVisible(env.engine.i18n.T(MsgMessageQueued))
+	assertUsage(liveUsage{ActiveUsers: 1, RunningUsers: 1, RunningRequests: 1, QueuedUsers: 1, QueuedRequests: 1})
 
 	// User action 3: check status; local commands do not claim an agent turn.
 	env.send("status", "/status", 3000)
@@ -66,9 +75,11 @@ func TestCUJ_A8_ImmediateReceiptsDuringStartupAndQueue(t *testing.T) {
 	env.startup.session.events <- Event{Type: EventResult, Content: "first answer", Done: true}
 	env.awaitVisible("first answer")
 	env.awaitSendCount(2)
+	assertUsage(running)
 	env.assertReceipts("first", "second")
 	env.startup.session.events <- Event{Type: EventResult, Content: "second answer", Done: true}
 	env.awaitVisible("second answer")
+	waitAsyncInput(t, func() bool { return collectLiveUsage([]*Engine{env.engine}) == (liveUsage{}) })
 	env.assertReceipts("first", "second")
 }
 
