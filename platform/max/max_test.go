@@ -16,6 +16,30 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+func TestNewMAXAPIBase(t *testing.T) {
+	for _, tc := range []struct {
+		name, override, want string
+	}{
+		{"omitted override keeps the legacy default", "", "https://platform-api.max.ru"},
+		{"current official API can be selected explicitly", "https://platform-api2.max.ru", "https://platform-api2.max.ru"},
+		{"explicit override wins", "https://max.example.test", "https://max.example.test"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := New(map[string]any{
+				"token":      "test-token",
+				"allow_from": "123456789",
+				"api_base":   tc.override,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := p.(*Platform).apiBase; got != tc.want {
+				t.Errorf("apiBase = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestSplitMessage(t *testing.T) {
 	cases := []struct {
 		name     string
