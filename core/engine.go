@@ -8554,7 +8554,7 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 
 	subCmd := ""
 	if len(args) > 0 {
-		subCmd = matchSubCommand(args[0], []string{"init", "bind", "route", "unbind", "list", "shared"})
+		subCmd = matchSubCommand(args[0], []string{"init", "bind", "route", "unbind", "list", "recent", "switch", "shared"})
 	}
 
 	switch subCmd {
@@ -8564,6 +8564,31 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgWsNoBinding))
 		} else {
 			replyWorkspaceInfo(b, bindingKey)
+		}
+
+	case "recent":
+		e.replyRecentWorkspaces(p, msg)
+
+	case "switch":
+		if len(args) != 2 {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgWsRecentHint))
+			return
+		}
+		target := ""
+		for _, path := range e.recentWorkspaces(msg) {
+			if workspaceChoiceID(path) == args[1] {
+				target = path
+				break
+			}
+		}
+		if target == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgWsRecentExpired))
+			return
+		}
+		// Reuse route's directory validation and bind only this conversation.
+		// A stable ID resolves only against its own effective binding history.
+		if routeWorkspace(projectKey, []string{target}, MsgWsRouteUsage, MsgWsRouteSuccess) && !e.disabledCmdsFor(msg.UserID)["list"] {
+			e.cmdList(p, msg, nil)
 		}
 
 	case "bind":
@@ -10360,7 +10385,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			agentID = e.i18n.T(MsgSessionNotStarted)
 		}
 		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History)))
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))+"\n\n"+e.recoveryHint(msg.UserID))
 		return
 	}
 
@@ -10461,6 +10486,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
 			statusText += "\n" + runtimeLine
 		}
+		statusText += "\n\n" + e.recoveryHint(msg.UserID)
 		e.reply(p, msg.ReplyCtx, statusText)
 		return
 	}
@@ -10913,9 +10939,9 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		body += "\n\n**⚠️ Degraded**\n" + strings.Join(degraded, "\n")
 	}
 
-	return NewCard().
+	return e.addRecoveryButtons(NewCard().
 		Title(title, "green").
-		Markdown(body).
+		Markdown(body), userID).
 		Buttons(e.cardBackButton()).
 		Build()
 }
@@ -15441,9 +15467,9 @@ func (e *Engine) renderCurrentCard(sessionKey string) *Card {
 	}
 	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
 	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
-	return NewCard().
+	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
-		Markdown(content).
+		Markdown(content), "").
 		Buttons(e.cardBackButton()).
 		Build()
 }

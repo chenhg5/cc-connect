@@ -686,6 +686,10 @@ const (
 	// Multi-workspace messages
 	MsgWsNotEnabled             MsgKey = "ws_not_enabled"
 	MsgWsNoBinding              MsgKey = "ws_no_binding"
+	MsgRecoveryHint             MsgKey = "recovery_hint"
+	MsgWsRecentTitle            MsgKey = "ws_recent_title"
+	MsgWsRecentHint             MsgKey = "ws_recent_hint"
+	MsgWsRecentExpired          MsgKey = "ws_recent_expired"
 	MsgWsInfo                   MsgKey = "ws_info"
 	MsgWsInfoShared             MsgKey = "ws_info_shared"
 	MsgWsUsage                  MsgKey = "ws_usage"
@@ -4433,6 +4437,34 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "このチャンネルにワークスペースがバインドされていません。",
 		LangSpanish:            "No hay workspace vinculado a este canal.",
 	},
+	MsgRecoveryHint: {
+		LangEnglish:            "Continue your task: %s",
+		LangChinese:            "继续任务：%s",
+		LangTraditionalChinese: "繼續任務：%s",
+		LangJapanese:           "タスクを続ける：%s",
+		LangSpanish:            "Continúa tu tarea: %s",
+	},
+	MsgWsRecentTitle: {
+		LangEnglish:            "Projects / workspaces for %s in this conversation",
+		LangChinese:            "%s 在当前聊天中用过的项目 / 工作区",
+		LangTraditionalChinese: "%s 在目前聊天中用過的專案 / 工作區",
+		LangJapanese:           "この会話で使った %s のプロジェクト / ワークスペース",
+		LangSpanish:            "Proyectos / espacios de %s en esta conversación",
+	},
+	MsgWsRecentHint: {
+		LangEnglish:            "Select a workspace to browse its sessions. Or use /workspace switch <id> from this list. ▶ marks the current workspace.",
+		LangChinese:            "选择工作区查看其中的会话，或使用列表中的 /workspace switch <id>。▶ 表示当前工作区。",
+		LangTraditionalChinese: "選擇工作區查看其中的會話，或使用清單中的 /workspace switch <id>。▶ 表示目前工作區。",
+		LangJapanese:           "ワークスペースを選んでセッションを表示。または一覧の /workspace switch <id> を使用。▶ は現在地です。",
+		LangSpanish:            "Elige un espacio para ver sus sesiones o usa /workspace switch <id> de esta lista. ▶ indica el espacio actual.",
+	},
+	MsgWsRecentExpired: {
+		LangEnglish:            "This workspace is no longer in this conversation's recent list. Use /workspace recent to refresh it.",
+		LangChinese:            "此工作区已不在当前聊天的最近列表中。请用 /workspace recent 刷新。",
+		LangTraditionalChinese: "此工作區已不在目前聊天的最近清單中。請用 /workspace recent 重新整理。",
+		LangJapanese:           "この会話の最近の一覧にないワークスペースです。/workspace recent で更新してください。",
+		LangSpanish:            "Este espacio ya no está en la lista reciente de esta conversación. Actualiza con /workspace recent.",
+	},
 	MsgWsInfo: {
 		LangEnglish:            "Workspace: `%s`\nBound: %s",
 		LangChinese:            "工作区: `%s`\n绑定时间: %s",
@@ -4448,11 +4480,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Workspace: `%s`\nVinculado: %s\nOrigen: shared",
 	},
 	MsgWsUsage: {
-		LangEnglish:            "Usage: `/workspace [bind <name> | route <absolute-path> | init <url> | unbind | list | shared ...]`",
-		LangChinese:            "用法: `/workspace [bind <名称> | route <绝对路径> | init <仓库地址> | unbind | list | shared ...]`",
-		LangTraditionalChinese: "用法: `/workspace [bind <名稱> | route <絕對路徑> | init <倉庫地址> | unbind | list | shared ...]`",
-		LangJapanese:           "使い方: `/workspace [bind <名前> | route <絶対パス> | init <url> | unbind | list | shared ...]`",
-		LangSpanish:            "Uso: `/workspace [bind <nombre> | route <ruta-absoluta> | init <url> | unbind | list | shared ...]`",
+		LangEnglish:            "Usage: `/workspace [bind <name> | route <absolute-path> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
+		LangChinese:            "用法: `/workspace [bind <名称> | route <绝对路径> | init <仓库地址> | unbind | list | recent | switch <id> | shared ...]`",
+		LangTraditionalChinese: "用法: `/workspace [bind <名稱> | route <絕對路徑> | init <倉庫地址> | unbind | list | recent | switch <id> | shared ...]`",
+		LangJapanese:           "使い方: `/workspace [bind <名前> | route <絶対パス> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
+		LangSpanish:            "Uso: `/workspace [bind <nombre> | route <ruta-absoluta> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
 	},
 	MsgWsInitUsage: {
 		LangEnglish:            "Usage: `/workspace init <git-url or directory-path>`",
