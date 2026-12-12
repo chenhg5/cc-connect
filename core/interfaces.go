@@ -418,6 +418,16 @@ type Agent interface {
 	Stop() error
 }
 
+// ConcurrentSessionAgent is an optional capability interface for agents that
+// can maintain multiple independent AgentSessions at once. Background lanes
+// (/bg) start a second session while the first keeps running, so an agent that
+// multiplexes all sessions through one server, pane or global turn must return
+// false. Agents that do not implement this interface are assumed to support
+// concurrent sessions (backward compatible).
+type ConcurrentSessionAgent interface {
+	SupportsConcurrentSessions() bool
+}
+
 // AgentSession represents a running interactive agent session with a persistent process.
 type AgentSession interface {
 	// Send sends a user message (with optional images and files) to the running

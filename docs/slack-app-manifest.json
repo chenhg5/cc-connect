@@ -205,6 +205,30 @@
         "description": "Manage workspaces",
         "usage_hint": "[list|switch|add|remove]",
         "should_escape": false
+      },
+      {
+        "command": "/bg",
+        "description": "Move the running task to the background",
+        "usage_hint": "[list|stop <n>|allow|deny <n>]",
+        "should_escape": false
+      },
+      {
+        "command": "/background",
+        "description": "Move the running task to the background",
+        "usage_hint": "[list|stop <n>|allow|deny <n>]",
+        "should_escape": false
+      },
+      {
+        "command": "/fg",
+        "description": "Bring a background task back to the foreground",
+        "usage_hint": "<n>",
+        "should_escape": false
+      },
+      {
+        "command": "/foreground",
+        "description": "Bring a background task back to the foreground",
+        "usage_hint": "<n>",
+        "should_escape": false
       }
     ]
   },

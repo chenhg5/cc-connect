@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -45,11 +46,12 @@ func DefaultStreamPreviewCfg() StreamPreviewCfg {
 type streamPreview struct {
 	mu sync.Mutex
 
-	cfg       StreamPreviewCfg
-	platform  Platform
-	replyCtx  any
-	ctx       context.Context
-	transform func(string) string
+	cfg        StreamPreviewCfg
+	platform   Platform
+	replyCtx   any
+	ctx        context.Context
+	transform  func(string) string
+	suppressed *atomic.Bool // /bg: true while this lane is in the background
 
 	fullText          string // accumulated full text so far
 	lastSentText      string // what was last successfully sent to the platform
@@ -167,8 +169,32 @@ func newStreamPreview(cfg StreamPreviewCfg, p Platform, replyCtx any, ctx contex
 	}
 }
 
+// setSuppressed links the preview to a lane's background flag. While the flag
+// is true the preview accumulates text but performs no platform calls, so a
+// backgrounded task stays silent and can resume after /fg.
+func (sp *streamPreview) setSuppressed(flag *atomic.Bool) {
+	sp.mu.Lock()
+	sp.suppressed = flag
+	sp.mu.Unlock()
+}
+
+func (sp *streamPreview) isSuppressed() bool {
+	sp.mu.Lock()
+	flag := sp.suppressed
+	sp.mu.Unlock()
+	return flag != nil && flag.Load()
+}
+
+// suppressedLocked is the sp.mu-held variant.
+func (sp *streamPreview) suppressedLocked() bool {
+	return sp.suppressed != nil && sp.suppressed.Load()
+}
+
 // canPreview returns true if the platform supports message updating and is not disabled.
 func (sp *streamPreview) canPreview() bool {
+	if sp.isSuppressed() {
+		return false
+	}
 	sp.mu.Lock()
 	degraded := sp.degraded
 	sp.mu.Unlock()
@@ -188,6 +214,13 @@ func (sp *streamPreview) canPreview() bool {
 
 // appendText adds new text content and triggers a throttled flush if needed.
 func (sp *streamPreview) appendText(text string) {
+	if sp.isSuppressed() {
+		// Still accumulate the text so /fg can resume with the full answer.
+		sp.mu.Lock()
+		sp.fullText += text
+		sp.mu.Unlock()
+		return
+	}
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 
@@ -251,6 +284,9 @@ func (sp *streamPreview) cancelTimerLocked() {
 
 // flushLocked sends the current preview text to the platform. Must hold sp.mu.
 func (sp *streamPreview) flushLocked(text string) {
+	if sp.suppressedLocked() {
+		return
+	}
 	if sp.transform != nil {
 		text = sp.transform(text)
 	}
@@ -311,6 +347,10 @@ func (sp *streamPreview) freeze() {
 	defer sp.mu.Unlock()
 
 	sp.cancelTimerLocked()
+	if sp.suppressedLocked() {
+		// Background lanes must not commit a partial preview to the chat.
+		return
+	}
 
 	if sp.previewMsgID != nil && !sp.degraded {
 		if updater, ok := sp.platform.(MessageUpdater); ok {
@@ -414,6 +454,10 @@ func (sp *streamPreview) discard() {
 func (sp *streamPreview) finish(finalText, statusFooter string) bool {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
+
+	if sp.suppressedLocked() {
+		return false
+	}
 
 	sp.cancelTimerLocked()
 
@@ -539,7 +583,7 @@ func (sp *streamPreview) setStatus(status CardStatus) {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
 	sp.pendingStatus = status
-	if sp.previewMsgID == nil || sp.degraded {
+	if sp.suppressedLocked() || sp.previewMsgID == nil || sp.degraded {
 		return
 	}
 	if updater, ok := sp.platform.(PreviewStatusUpdater); ok {
@@ -577,5 +621,5 @@ func (sp *streamPreview) appendSeparator(sep string) bool {
 func (sp *streamPreview) needsDoneReaction() bool {
 	sp.mu.Lock()
 	defer sp.mu.Unlock()
-	return sp.previewMsgID != nil && sp.lastSentViaUpdate
+	return !sp.suppressedLocked() && sp.previewMsgID != nil && sp.lastSentViaUpdate
 }

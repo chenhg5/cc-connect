@@ -26,14 +26,14 @@ type WebhookServer struct {
 
 // WebhookRequest is the JSON body for POST /hook.
 type WebhookRequest struct {
-	Event      string `json:"event,omitempty"`       // event name for logging (e.g. "git:commit")
-	Project    string `json:"project,omitempty"`      // target project; optional if single project
-	SessionKey string `json:"session_key"`            // target session key (required)
-	Prompt     string `json:"prompt,omitempty"`       // agent prompt (mutually exclusive with exec)
-	Exec       string `json:"exec,omitempty"`         // shell command (mutually exclusive with prompt)
-	WorkDir    string `json:"work_dir,omitempty"`     // working dir for exec
-	Silent     bool   `json:"silent,omitempty"`       // suppress notification
-	Payload    any    `json:"payload,omitempty"`      // arbitrary extra data; appended to prompt context
+	Event      string `json:"event,omitempty"`    // event name for logging (e.g. "git:commit")
+	Project    string `json:"project,omitempty"`  // target project; optional if single project
+	SessionKey string `json:"session_key"`        // target session key (required)
+	Prompt     string `json:"prompt,omitempty"`   // agent prompt (mutually exclusive with exec)
+	Exec       string `json:"exec,omitempty"`     // shell command (mutually exclusive with prompt)
+	WorkDir    string `json:"work_dir,omitempty"` // working dir for exec
+	Silent     bool   `json:"silent,omitempty"`   // suppress notification
+	Payload    any    `json:"payload,omitempty"`  // arbitrary extra data; appended to prompt context
 }
 
 func NewWebhookServer(port int, token, path string) *WebhookServer {
@@ -222,7 +222,7 @@ func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string
 		return
 	}
 
-	replyCtx, err := rc.ReconstructReplyCtx(sessionKey)
+	replyCtx, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey))
 	if err != nil {
 		slog.Error("webhook: reconstruct reply context failed", "event", event, "error", err)
 		return
@@ -232,8 +232,22 @@ func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string
 		engine.send(targetPlatform, replyCtx, fmt.Sprintf("🪝 %s", event))
 	}
 
+	baseSessionKey := BaseKeyForLaneKey(sessionKey)
+	laneKey := engine.foregroundLaneKeyForSession(baseSessionKey)
+	laneID := 1
+	agent, sessions := engine.sessionContextForKey(laneKey)
+	if sessions == nil {
+		sessions = engine.sessions
+		agent = engine.agent
+	}
+	if lane := sessions.LaneByKey(laneKey); lane != nil {
+		laneID = lane.ID
+	}
+
 	msg := &Message{
-		SessionKey: sessionKey,
+		SessionKey: baseSessionKey,
+		LaneKey:    laneKey,
+		LaneID:     laneID,
 		Platform:   platformName,
 		UserID:     "webhook",
 		UserName:   "webhook",
@@ -241,18 +255,25 @@ func (ws *WebhookServer) executePrompt(engine *Engine, sessionKey, prompt string
 		ReplyCtx:   replyCtx,
 	}
 
-	session := engine.sessions.GetOrCreateActive(sessionKey)
+	session := sessions.GetOrCreateActive(laneKey)
 	lockGen, locked := session.TryLock()
 	if !locked {
-		slog.Warn("webhook: session busy, queued prompt dropped", "event", event, "session_key", sessionKey)
+		slog.Warn("webhook: session busy, queued prompt dropped", "event", event, "session_key", laneKey)
 		if !silent {
 			engine.send(targetPlatform, replyCtx, fmt.Sprintf("🪝 ⚠️ session busy, skipped: %s", event))
 		}
 		return
 	}
 
-	engine.processInteractiveMessage(targetPlatform, msg, session, lockGen)
-	slog.Info("webhook: prompt executed", "event", event, "session_key", sessionKey)
+	sessions.SetLaneQuestion(laneKey, prompt)
+	sessions.SetLaneStatus(laneKey, LaneStatusRunning, "")
+	interactiveKey := engine.interactiveKeyForSessionKey(laneKey)
+	workspaceDir := engine.sendWorkDirForSession(laneKey)
+	if workspaceDir == "" {
+		workspaceDir = engine.sendWorkDirForSession(baseSessionKey)
+	}
+	engine.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions, interactiveKey, workspaceDir, baseSessionKey, laneKey, lockGen)
+	slog.Info("webhook: prompt executed", "event", event, "session_key", laneKey)
 }
 
 const webhookShellTimeout = 5 * time.Minute
@@ -282,7 +303,7 @@ func (ws *WebhookServer) executeShell(engine *Engine, req WebhookRequest, event 
 		return
 	}
 
-	replyCtx, err := rc.ReconstructReplyCtx(sessionKey)
+	replyCtx, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey))
 	if err != nil {
 		slog.Error("webhook: reconstruct reply context failed", "event", event, "error", err)
 		return

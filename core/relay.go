@@ -291,7 +291,7 @@ func (rm *RelayManager) sendToGroup(ctx context.Context, e *Engine, platform, se
 		if !ok {
 			continue
 		}
-		rctx, err := rc.ReconstructReplyCtx(sessionKey)
+		rctx, err := rc.ReconstructReplyCtx(BaseKeyForLaneKey(sessionKey))
 		if err != nil {
 			slog.Debug("relay: failed to reconstruct reply ctx", "error", err)
 			continue
@@ -351,6 +351,7 @@ func (rm *RelayManager) relayContext(ctx context.Context) (context.Context, cont
 }
 
 func parseSessionKeyParts(sessionKey string) (platform, chatID string, err error) {
+	sessionKey = BaseKeyForLaneKey(sessionKey)
 	// Format: "platform:chatID:userID"
 	// Relay session format: "relay:sourceProject:chatID"
 	parts := strings.SplitN(sessionKey, ":", 3)

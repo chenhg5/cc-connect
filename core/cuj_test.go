@@ -146,6 +146,61 @@ func TestCUJ_A9_PsAndBtwSupplementRunningTask(t *testing.T) {
 	}
 }
 
+// CUJ: move a running task to the background, start a second task, background
+// that too, inspect the list, then bring the first task back and continue it.
+// Asserts what the user sees: quiet background runs, one labeled result per
+// task with its original question, and a working /fg round-trip.
+func TestCUJ_BG1_BackgroundMultipleTasksAndSwitch(t *testing.T) {
+	e, ag, p, key, send := newBackgroundTestEngine(t, 3)
+
+	// User action 1: start task A and move it to the background.
+	setNextSessionEvents(ag, []Event{{Type: EventResult, Content: "A done", Done: true}}, 300)
+	send("task A")
+	waitForAgentSessionCount(t, ag, 1)
+	waitForLaneBusy(t, e, key)
+	send("/bg")
+	waitForSentContaining(t, p, "[Background #1]", 2*time.Second)
+
+	// User action 2: start task B in the fresh foreground conversation and
+	// background it as well.
+	lane2 := LaneKeyForID(key, 2)
+	setNextSessionEvents(ag, []Event{{Type: EventResult, Content: "B done", Done: true}}, 300)
+	send("task B")
+	waitForAgentSessionCount(t, ag, 2)
+	waitForLaneBusy(t, e, lane2)
+	send("/bg")
+	waitForSentContaining(t, p, "[Background #2]", 2*time.Second)
+
+	// User action 3: inspect the background task list.
+	send("/bg list")
+	list := waitForSentContaining(t, p, "Background tasks", 2*time.Second)
+	for _, want := range []string{"#1", "#2", "task A", "task B"} {
+		if !strings.Contains(list, want) {
+			t.Fatalf("/bg list = %q, missing %q", list, want)
+		}
+	}
+
+	// Both background tasks finish with their own labeled result.
+	aMsg := waitForSentContaining(t, p, "A done", 5*time.Second)
+	bMsg := waitForSentContaining(t, p, "B done", 5*time.Second)
+	if !strings.Contains(aMsg, "[Background #1]") || !strings.Contains(aMsg, "Question: task A") {
+		t.Fatalf("A completion = %q", aMsg)
+	}
+	if !strings.Contains(bMsg, "[Background #2]") || !strings.Contains(bMsg, "Question: task B") {
+		t.Fatalf("B completion = %q", bMsg)
+	}
+
+	// User action 4: bring task A back and continue its conversation.
+	send("/fg 1")
+	waitForSentContaining(t, p, "Switched to task #1", 2*time.Second)
+	setSessionReply(ag, 0, "A follow-up answer")
+	send("continue A")
+	followUp := waitForSentContaining(t, p, "A follow-up answer", 5*time.Second)
+	if strings.Contains(followUp, "[Background") {
+		t.Fatalf("foreground follow-up still labeled background: %q", followUp)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Helper types: cujAgent + cujAgentSession give per-CUJ control over what the
 // agent "replies" for each user prompt, without bringing up a real LLM.

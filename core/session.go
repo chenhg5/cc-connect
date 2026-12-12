@@ -449,7 +449,8 @@ type UserMeta struct {
 // older code that didn't persist all migration flags.
 //   - 0 (missing): original format or early PastIDTracking-only format
 //   - 1: full LegacyData persistence
-const snapshotVersion = 1
+//   - 2: background conversation lanes (/bg, /fg)
+const snapshotVersion = 2
 
 // sessionSnapshot is the JSON-serializable state of the SessionManager.
 type sessionSnapshot struct {
@@ -463,6 +464,10 @@ type sessionSnapshot struct {
 	PastIDTracking bool                 `json:"past_id_tracking,omitempty"` // true once PastAgentSessionIDs is supported
 	LegacyData     bool                 `json:"legacy_data,omitempty"`      // true while pre-fix sessions exist
 	Version        int                  `json:"version,omitempty"`          // schema version for migration detection
+	// BackgroundLanes persists /bg lane metadata. Keyed by the platform chat
+	// key; lane 1 (the original conversation) is implicit and only written
+	// once the user actually rotates the conversation.
+	BackgroundLanes map[string]*ChatLanes `json:"background_lanes,omitempty"`
 }
 
 // SessionManager supports multiple named sessions per user with active-session tracking.
@@ -479,6 +484,11 @@ type SessionManager struct {
 	storePath     string // empty = no persistence
 	pickerScope   string // runtime-only picker generation; never persisted
 
+	// chatLanes holds /bg lane metadata keyed by platform chat key.
+	// laneOwners maps a lane bucket key back to its chat for O(1) updates.
+	chatLanes  map[string]*ChatLanes
+	laneOwners map[string]string
+
 	// legacyData is true when sessions were loaded from a snapshot that
 	// predates PastAgentSessionIDs tracking. In this state, many sessions
 	// may have lost their AgentSessionID through /new or provider switches.
@@ -493,6 +503,8 @@ func NewSessionManager(storePath string) *SessionManager {
 		userSessions:  make(map[string][]string),
 		sessionNames:  make(map[string]string),
 		userMeta:      make(map[string]*UserMeta),
+		chatLanes:     make(map[string]*ChatLanes),
+		laneOwners:    make(map[string]string),
 		storePath:     storePath,
 	}
 	if storePath != "" {
@@ -523,6 +535,19 @@ func (sm *SessionManager) GetOrCreateActive(userKey string) *Session {
 	s := sm.createLocked(userKey, "default")
 	sm.saveLocked()
 	return s
+}
+
+// ActiveSession returns the active session for a bucket without creating one.
+// Commands that only inspect state (/fg, /bg list) use it to avoid materializing
+// a "default" session for a never-used lane.
+func (sm *SessionManager) ActiveSession(userKey string) *Session {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	sid, ok := sm.activeSession[userKey]
+	if !ok {
+		return nil
+	}
+	return sm.sessions[sid]
 }
 
 func (sm *SessionManager) NewSession(userKey, name string) *Session {
@@ -942,16 +967,17 @@ func (sm *SessionManager) saveLocked() {
 	}
 
 	snap := sessionSnapshot{
-		WelcomeSeen:    sm.welcomeSeen,
-		Sessions:       snapSessions,
-		ActiveSession:  sm.activeSession,
-		UserSessions:   sm.userSessions,
-		Counter:        sm.counter,
-		SessionNames:   sm.sessionNames,
-		UserMeta:       sm.userMeta,
-		PastIDTracking: true,
-		LegacyData:     sm.legacyData,
-		Version:        snapshotVersion,
+		WelcomeSeen:     sm.welcomeSeen,
+		Sessions:        snapSessions,
+		ActiveSession:   sm.activeSession,
+		UserSessions:    sm.userSessions,
+		Counter:         sm.counter,
+		SessionNames:    sm.sessionNames,
+		UserMeta:        sm.userMeta,
+		PastIDTracking:  true,
+		LegacyData:      sm.legacyData,
+		Version:         snapshotVersion,
+		BackgroundLanes: cloneChatLanesMap(sm.chatLanes),
 	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
@@ -1021,12 +1047,41 @@ func (sm *SessionManager) load() {
 	if sm.userMeta == nil {
 		sm.userMeta = make(map[string]*UserMeta)
 	}
+	sm.chatLanes = snap.BackgroundLanes
+	if sm.chatLanes == nil {
+		sm.chatLanes = make(map[string]*ChatLanes)
+	}
+	sm.laneOwners = make(map[string]string)
+	for base, cl := range sm.chatLanes {
+		if cl == nil {
+			delete(sm.chatLanes, base)
+			continue
+		}
+		if cl.Lanes == nil {
+			cl.Lanes = make(map[string]*Lane)
+		}
+		for key, lane := range cl.Lanes {
+			if lane == nil {
+				delete(cl.Lanes, key)
+				continue
+			}
+			if lane.BaseKey == "" {
+				lane.BaseKey = base
+			}
+			sm.laneOwners[key] = base
+		}
+	}
+	// Live agent processes never survive a daemon restart: any lane that was
+	// still running becomes interrupted. The saved agent session ID and
+	// question remain available for /fg resume.
+	sm.MarkLanesInterrupted()
 
 	for _, s := range sm.sessions {
 		s.stripContinueSessionSentinel()
 	}
 
-	slog.Info("session: loaded from disk", "path", sm.storePath, "sessions", len(sm.sessions))
+	slog.Info("session: loaded from disk", "path", sm.storePath, "sessions", len(sm.sessions),
+		"lane_chats", len(sm.chatLanes))
 }
 
 // InvalidateForAgent clears AgentSessionID on all sessions whose AgentType
@@ -1067,6 +1122,7 @@ func (sm *SessionManager) InvalidateForAgent(agentType string) {
 //   - "platform:chatID:root:rootID" → baseChat="platform:chatID", userOrThread="root:rootID"
 //   - "platform:chatID" → baseChat="platform:chatID", userOrThread=""
 func ParseSessionKey(sessionKey string) (platform, baseChat, userOrThread string) {
+	sessionKey = BaseKeyForLaneKey(sessionKey)
 	parts := strings.SplitN(sessionKey, ":", 4)
 	if len(parts) < 2 {
 		return sessionKey, "", ""
@@ -1113,6 +1169,12 @@ func (sm *SessionManager) PruneDuplicateSessions(mergeHistory bool) PruneResult 
 	sessionToBaseChat := make(map[string]string) // session.ID -> baseChat
 
 	for userKey, sessionIDs := range sm.userSessions {
+		// /bg lanes are independent conversations even though they share the
+		// same platform base chat. Merging them here would silently destroy a
+		// background task's transcript, so leave lane buckets untouched.
+		if IsLaneKey(userKey) {
+			continue
+		}
 		_, baseChat, _ := ParseSessionKey(userKey)
 		for _, sid := range sessionIDs {
 			s, ok := sm.sessions[sid]
@@ -1205,7 +1267,7 @@ func (sm *SessionManager) PruneDuplicateSessions(mergeHistory bool) PruneResult 
 
 	// Update activeSession: point each userKey to the kept session
 	for userKey, sessionIDs := range sm.userSessions {
-		if len(sessionIDs) == 0 {
+		if len(sessionIDs) == 0 || IsLaneKey(userKey) {
 			continue
 		}
 		_, baseChat, _ := ParseSessionKey(userKey)

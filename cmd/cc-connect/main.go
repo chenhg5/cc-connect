@@ -733,6 +733,17 @@ func main() {
 			engine.SetMaxQueuedMessages(*cfg.Queue.MaxDepth)
 		}
 
+		// Wire background conversation lanes (/bg, /fg).
+		bgEnabled := true
+		if cfg.Background.Enabled != nil {
+			bgEnabled = *cfg.Background.Enabled
+		}
+		bgMax := 3
+		if cfg.Background.MaxTasks != nil {
+			bgMax = *cfg.Background.MaxTasks
+		}
+		engine.SetBackgroundConfig(bgEnabled, bgMax)
+
 		// Wire auto-compress settings
 		if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
 			minGap := 30 * time.Minute

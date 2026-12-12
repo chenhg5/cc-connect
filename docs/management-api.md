@@ -449,6 +449,13 @@ Updates project settings. Only provided fields are updated.
 
 Sessions are conversation contexts within a project. A session is identified by a `session_key` (format: `platform:chatId:userId`) and optionally by an internal `id` for named sessions (e.g. `/new work` creates a named session).
 
+> **Background lanes:** after `/bg`, the foreground conversation lives in a
+> synthetic bucket key of the form `<session_key>#bg-<n>`. Lane keys are
+> internal conversation-lane identifiers, not platform chat keys. The management
+> API currently addresses the base `session_key` bucket; manage lanes from chat
+> with `/bg list`, `/bg allow|deny`, and `/fg`. API clients should not construct
+> `#bg-` keys themselves.
+
 #### GET /api/v1/projects/{name}/sessions
 
 Lists sessions for a project with summary info including the last message preview.

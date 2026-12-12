@@ -225,6 +225,20 @@ level = "info" # debug, info, warn, error
 # [[projects]]
 # agent_session_idle_timeout_mins = 30
 
+# Background conversation lanes (/bg, /fg).
+# While a task is running, /bg moves it to the background and starts a fresh
+# foreground conversation. Background tasks keep running with no intermediate
+# output; on completion the bot sends one message containing the original
+# question and the final result. /fg <n> brings a task back; /bg list shows
+# them. Multiple tasks may run in the background at once, up to max_tasks.
+# /bg 后台任务：任务运行时把它转入后台并立即开始新对话；后台任务不输出中间过程，
+# 完成时只发一条“当时的问题 + 结果”。/fg <n> 拉回前台，/bg list 查看。
+# 多个任务可同时后台运行，上限由 max_tasks 控制。
+# [background]
+# enabled = true    # default: true; false disables /bg
+# max_tasks = 3     # default: 3; concurrently running background tasks per chat
+#                   # 0 = disabled; -1 = unlimited / 0 表示禁用；-1 表示不限制
+
 # =============================================================================
 # OS-user isolation via run_as_user (Linux/macOS only)
 # 通过 run_as_user 实现 OS 用户隔离（仅限 Linux/macOS）

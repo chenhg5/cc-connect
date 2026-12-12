@@ -405,7 +405,15 @@ type LocationAttachment struct {
 
 // Message represents a unified incoming message from any platform.
 type Message struct {
-	SessionKey   string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
+	SessionKey string // platform chat/user identity, e.g. "feishu:{chatID}:{userID}"
+	// LaneKey is the engine-internal conversation lane resolved from the
+	// chat's foreground pointer (/bg, /fg). It is the SessionManager bucket
+	// for session/history operations and the base for the interactive key.
+	// Platform-facing code must keep using SessionKey: reply-context
+	// reconstruction, dedup, cron/timer job storage and permission callbacks
+	// all depend on the platform key format. Empty means "implicit lane 1".
+	LaneKey      string
+	LaneID       int
 	Platform     string
 	MessageID    string // platform message ID for tracing
 	Recalled     bool   // true for platform message recall/delete events targeting MessageID

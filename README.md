@@ -442,7 +442,18 @@ cc-connect update --pre     # Include pre-releases
 /switch <id>      Switch session
 /current          Show current session
 /dir [path|reset] Show, switch, or reset work directory
+/bg               Move the running task to background
+/bg list          List background tasks
+/bg stop <n>      Stop a background task
+/fg <n>           Bring a background task back
 ```
+
+`/bg` keeps the running task alive while you start a new conversation in the
+same chat. Multiple tasks can run in the background at once. Background tasks
+stay quiet while running; when one finishes, the bot sends a single result that
+includes the question that started it. `/fg <n>` swaps a background task back
+to the foreground. On platforms without threads (for example WeCom), the
+`[Background #n]` label is what distinguishes the streams.
 
 Project configs rotate to a fresh session automatically after long inactivity. This prevents "context drift" where stale chat history (failed commands, debugging noise) is repeatedly re-ingested via `--continue` and starts to dominate the model's attention. The previous session is preserved and remains accessible via `/list` and `/switch`.
 

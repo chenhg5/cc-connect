@@ -2078,6 +2078,48 @@ func TestLoadRejectsNegativeRelayTimeout(t *testing.T) {
 	}
 }
 
+func TestLoadBackgroundMaxTasks(t *testing.T) {
+	fixture := func(maxTasks int) string {
+		return fmt.Sprintf(`
+[background]
+max_tasks = %d
+
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/alpha"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`, maxTasks)
+	}
+
+	for _, maxTasks := range []int{-1, 0, 3} {
+		cfg, err := Load(writeConfigFixture(t, fixture(maxTasks)))
+		if err != nil {
+			t.Fatalf("max_tasks=%d: Load returned error: %v", maxTasks, err)
+		}
+		if cfg.Background.MaxTasks == nil || *cfg.Background.MaxTasks != maxTasks {
+			t.Fatalf("max_tasks=%d: parsed %+v", maxTasks, cfg.Background.MaxTasks)
+		}
+	}
+
+	_, err := Load(writeConfigFixture(t, fixture(-2)))
+	if err == nil {
+		t.Fatal("max_tasks=-2 should be rejected")
+	}
+	if !strings.Contains(err.Error(), "background.max_tasks must be >= -1") {
+		t.Fatalf("error = %q, want background.max_tasks validation", err.Error())
+	}
+}
+
 func TestLoadRejectsInvalidRelayVisibility(t *testing.T) {
 	configPath := writeConfigFixture(t, relayConfigInvalidVisibilityFixture)
 
