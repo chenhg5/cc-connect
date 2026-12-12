@@ -15,7 +15,17 @@ import (
 // EnvironmentReport contains comparison results only. Neither environment
 // values nor process command lines may be included in diagnostics.
 type EnvironmentReport struct {
+	Status     string                   `json:"status"`
+	Reason     string                   `json:"reason"`
+	Checks     []EnvironmentCheck       `json:"checks"`
+	Definition *ServiceDefinitionReport `json:"definition,omitempty"`
+}
+
+// ServiceDefinitionReport describes recorded installation intent only. It must
+// never be promoted to evidence of a running process or its effective secrets.
+type ServiceDefinitionReport struct {
 	Status string             `json:"status"`
+	Source string             `json:"source"`
 	Reason string             `json:"reason"`
 	Checks []EnvironmentCheck `json:"checks"`
 }
