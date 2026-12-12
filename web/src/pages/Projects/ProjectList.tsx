@@ -3,24 +3,11 @@ import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { Server, Heart, ArrowRight, FolderKanban, Plus, Smartphone, Settings2 } from 'lucide-react';
 import { Card, Badge, Button, Input, Modal, EmptyState } from '@/components/ui';
-import { listProjects, type ProjectSummary } from '@/api/projects';
+import { listProjects, listAgentTypes, type ProjectSummary } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
 import { platformMeta } from '@/lib/platformMeta';
 
-const AGENT_OPTIONS = [
-  { key: 'claudecode', label: 'Claude Code' },
-  { key: 'codex', label: 'Codex' },
-  { key: 'gemini', label: 'Gemini CLI' },
-  { key: 'antigravity', label: 'Antigravity CLI' },
-  { key: 'cursor', label: 'Cursor' },
-  { key: 'devin', label: 'Devin' },
-  { key: 'copilot', label: 'Copilot (GitHub)' },
-  { key: 'acp', label: 'ACP (Generic)' },
-  { key: 'acp:openclaw', label: 'OpenClaw (ACP)' },
-  { key: 'opencode', label: 'OpenCode' },
-  { key: 'qoder', label: 'Qoder' },
-];
 
 const PLATFORM_OPTIONS: { key: string; label: string; color: string; qr?: boolean }[] = [
   { key: 'feishu', label: 'Feishu / Lark', color: 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400', qr: true },
@@ -44,6 +31,7 @@ export default function ProjectList() {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [agentTypes, setAgentTypes] = useState<string[]>([]);
 
   // Add project wizard state
   const [showWizard, setShowWizard] = useState(false);
@@ -52,6 +40,19 @@ export default function ProjectList() {
   const [newWorkDir, setNewWorkDir] = useState('');
   const [newAgentType, setNewAgentType] = useState('claudecode');
   const [selectedPlat, setSelectedPlat] = useState('');
+
+  useEffect(function () {
+    loadAgentTypes();
+  }, []);
+
+  async function loadAgentTypes() {
+    try {
+      const res = await listAgentTypes();
+      setAgentTypes((res.agents || []).sort());
+    } catch (e) {
+      setAgentTypes([]);
+    }
+  }
 
   const fetch = useCallback(async () => {
     try {
@@ -184,8 +185,8 @@ export default function ProjectList() {
                 onChange={(e) => setNewAgentType(e.target.value)}
                 className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
               >
-                {AGENT_OPTIONS.map(a => (
-                  <option key={a.key} value={a.key}>{a.label}</option>
+                {agentTypes.map(a => (
+                  <option key={a} value={a}>{a}</option>
                 ))}
               </select>
             </div>
