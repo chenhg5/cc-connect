@@ -100,3 +100,57 @@ func TestTurnRuntimeStatusDoesNotUseOtherSessionState(t *testing.T) {
 		t.Fatalf("status borrowed another session's agent or queue: %q", line)
 	}
 }
+
+func TestTurnRuntimeStatusUsesAllFiveTranslations(t *testing.T) {
+	e := NewEngine("test", &stubAgent{}, nil, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:person"
+	session := e.sessions.GetOrCreateActive(key)
+	gen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("session lock unavailable")
+	}
+	defer session.Unlock(gen)
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		busySession: session, agentSession: &stubAgentSession{},
+		pendingMessages: []queuedMessage{{}, {}},
+	}
+	e.interactiveMu.Unlock()
+
+	for _, tc := range []struct {
+		lang Language
+		want string
+	}{
+		{LangEnglish, "Current turn: running"},
+		{LangChinese, "当前轮次：运行中"},
+		{LangTraditionalChinese, "目前回合：執行中"},
+		{LangJapanese, "現在のターン：実行中"},
+		{LangSpanish, "Turno actual: en curso"},
+	} {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			e.i18n.SetLang(tc.lang)
+			line := e.turnRuntimeStatus(key, session)
+			if !strings.Contains(line, tc.want) || !strings.Contains(line, e.i18n.T(MsgTurnProcessAlive)) {
+				t.Fatalf("runtime status in %s = %q", tc.lang, line)
+			}
+			if tc.lang == LangTraditionalChinese {
+				if !strings.Contains(line, "Agent 行程：運作中") || !strings.Contains(line, "佇列訊息：2") {
+					t.Fatalf("traditional Chinese status missing localized fields: %q", line)
+				}
+				for _, simplified := range []string{"当前", "运行", "持锁", "进程", "排队"} {
+					if strings.Contains(line, simplified) {
+						t.Fatalf("traditional Chinese status contains %q: %q", simplified, line)
+					}
+				}
+			}
+		})
+	}
+	for _, key := range []MsgKey{MsgTurnRuntimeStatus, MsgTurnProcessUnknown, MsgTurnProcessStarting, MsgTurnProcessAlive, MsgTurnProcessExited} {
+		for _, lang := range []Language{LangEnglish, LangChinese, LangTraditionalChinese, LangJapanese, LangSpanish} {
+			if _, ok := messages[key][lang]; !ok {
+				t.Errorf("missing translation %s/%s", key, lang)
+			}
+		}
+	}
+}

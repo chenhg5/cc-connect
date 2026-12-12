@@ -10830,19 +10830,13 @@ func (e *Engine) turnRuntimeStatus(sessionKey string, session *Session) string {
 	}
 	lang := e.i18n.CurrentLang()
 	heldText := formatRuntimeLockAge(held, lang)
-	switch lang {
-	case LangChinese, LangTraditionalChinese:
-		labels := map[string]string{"unknown": "未知", "starting": "启动中", "alive": "存活", "exited": "已退出"}
-		return fmt.Sprintf("当前轮次：运行中（持锁 %s）；Agent 进程：%s；排队消息：%d", heldText, labels[process], queued)
-	case LangJapanese:
-		labels := map[string]string{"unknown": "不明", "starting": "起動中", "alive": "稼働中", "exited": "終了"}
-		return fmt.Sprintf("現在のターン：実行中（ロック %s）；Agent プロセス：%s；待機メッセージ：%d", heldText, labels[process], queued)
-	case LangSpanish:
-		labels := map[string]string{"unknown": "desconocido", "starting": "iniciando", "alive": "activo", "exited": "terminado"}
-		return fmt.Sprintf("Turno actual: en curso (bloqueo %s); proceso del agente: %s; mensajes en cola: %d", heldText, labels[process], queued)
-	default:
-		return fmt.Sprintf("Current turn: running (lock held %s); agent process: %s; queued messages: %d", heldText, process, queued)
-	}
+	processKey := map[string]MsgKey{
+		"unknown":  MsgTurnProcessUnknown,
+		"starting": MsgTurnProcessStarting,
+		"alive":    MsgTurnProcessAlive,
+		"exited":   MsgTurnProcessExited,
+	}[process]
+	return e.i18n.Tf(MsgTurnRuntimeStatus, heldText, e.i18n.T(processKey), queued)
 }
 
 func formatRuntimeLockAge(held time.Duration, lang Language) string {
