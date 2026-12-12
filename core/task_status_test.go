@@ -1,11 +1,55 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
 )
+
+func TestTaskStatusClosesTurnWithoutTerminalEvent(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		sendErr error
+		idle    time.Duration
+	}{
+		{name: "send failure", sendErr: errors.New("prompt rejected before execution")},
+		{name: "idle timeout", idle: time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			e := NewEngine("task-status", &controllableAgent{}, []Platform{p}, "", LangEnglish)
+			t.Cleanup(func() { _ = e.Stop() })
+			e.eventIdleTimeout = tc.idle
+			const key, id = "test:task-status", "message"
+			session := e.sessions.GetOrCreateActive(key)
+			gen, ok := session.TryLock()
+			if !ok {
+				t.Fatal("could not lock test session")
+			}
+			defer session.Unlock(gen)
+			state := &interactiveState{
+				agentSession: newControllableSession("task-status"),
+				platform:     p, currentTaskSessionKey: key,
+				currentMessageID: id, busySession: session,
+			}
+			e.taskStatuses.Transition(key, id, TaskReceived)
+			e.taskStatuses.Transition(key, id, TaskRunning)
+			var sendDone <-chan error
+			if tc.sendErr != nil {
+				done := make(chan error, 1)
+				done <- tc.sendErr
+				sendDone = done
+			}
+			e.processInteractiveEvents(state, session, e.sessions, key, id, time.Now(), nil, sendDone, nil, gen)
+			got, _ := e.taskStatuses.Get(key, id)
+			if got.Phase != TaskFailed {
+				t.Fatalf("turn without terminal event left phase %q, want failed", got.Phase)
+			}
+		})
+	}
+}
 
 func TestTaskStatusStorePersistsMonotonicTurn(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "task-status.json")
