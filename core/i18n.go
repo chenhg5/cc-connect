@@ -256,6 +256,7 @@ const (
 	MsgLangCurrent               MsgKey = "lang_current"
 	MsgUnknownCommand            MsgKey = "unknown_command"
 	MsgWelcome                   MsgKey = "welcome"
+	MsgTeamWelcomeRules          MsgKey = "team_welcome_rules"
 	MsgHelp                      MsgKey = "message_help" // change from "help", which is used now for builtin command help
 	MsgHelpTitle                 MsgKey = "help_title"
 	MsgHelpSessionSection        MsgKey = "help_session_section"
@@ -1277,6 +1278,14 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "`%s` は cc-connect のコマンドではありません。エージェントに転送します...",
 		LangSpanish:            "`%s` no es un comando de cc-connect, reenviando al agente...",
 	},
+	MsgTeamWelcomeRules: {
+		LangEnglish:            "Use /help for available commands and /new for a fresh conversation. Session commands only access your own tracked sessions; shared conversations have fewer session controls. Working directories may be shared: do not send secrets or assume filesystem isolation.",
+		LangChinese:            "输入 /help 查看可用命令，/new 开始新会话。会话命令只访问归属于自己的记录，共享会话的管理功能受限。工作目录可能共用，请勿发送密钥，也不要把会话隔离当作文件隔离。",
+		LangTraditionalChinese: "輸入 /help 查看可用命令，/new 開始新會話。會話命令只存取歸屬自己的記錄，共享會話的管理功能受限。工作目錄可能共用，請勿傳送金鑰，也不要將會話隔離視為檔案隔離。",
+		LangJapanese:           "/help で使えるコマンドを確認し、/new で新しい会話を開始できます。セッション操作は自分の記録に限定され、共有会話では一部の操作を利用できません。作業ディレクトリは共有される場合があります。秘密情報を送信せず、ファイルの分離は保証されない点にご注意ください。",
+		LangSpanish:            "Usa /help para ver los comandos y /new para iniciar otra conversación. Solo puedes gestionar tus sesiones registradas; las conversaciones compartidas tienen menos controles. El directorio de trabajo puede ser compartido: no envíes secretos ni supongas que los archivos están aislados.",
+	},
+
 	MsgWelcome: {
 		LangEnglish:            "👋 Hi! I'm cc-connect, bridging you to **%s**.\n\nJust send a message to chat with the agent. Type /help to see built-in commands.",
 		LangChinese:            "👋 你好！我是 cc-connect，已为你连接到 **%s**。\n\n直接发送消息即可与 Agent 对话。输入 /help 查看内置命令。",
