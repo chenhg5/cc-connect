@@ -84,8 +84,10 @@ func TestRecoveryNavigation_PreservesPrivilegesAndDisabledCommands(t *testing.T)
 		if commands["cmd:/diff"] != (user == "admin") || commands["cmd:/web"] != (user == "admin") {
 			t.Fatalf("privileged navigation for %q: %v", user, commands)
 		}
-		if !commands["cmd:/list"] || !commands["cmd:/history"] {
-			t.Fatalf("missing recovery navigation: %v", commands)
+		for _, command := range []string{"cmd:/list", "cmd:/history"} {
+			if commands[command] != (user != "") {
+				t.Fatalf("recovery navigation for actor %q: %v", user, commands)
+			}
 		}
 	}
 	if webQueried {
