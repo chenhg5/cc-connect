@@ -49,22 +49,25 @@ type opencodeSession struct {
 	prepareAttempts   int  // preparation attempts made so far; guarded by prepareMu, like prepared
 	usageMu           sync.Mutex
 	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
+	textPartsMu       sync.Mutex
+	seenTextParts     map[string]struct{} // completed text part IDs already emitted, to suppress replays
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	s := &opencodeSession{
-		cmd:       cmd,
-		extraArgs: extraArgs,
-		workDir:   workDir,
-		model:     model,
-		mode:      mode,
-		agentName: agentName,
-		extraEnv:  extraEnv,
-		events:    make(chan core.Event, 64),
-		ctx:       sessionCtx,
-		cancel:    cancel,
+		cmd:           cmd,
+		extraArgs:     extraArgs,
+		workDir:       workDir,
+		model:         model,
+		mode:          mode,
+		agentName:     agentName,
+		extraEnv:      extraEnv,
+		events:        make(chan core.Event, 64),
+		seenTextParts: make(map[string]struct{}),
+		ctx:           sessionCtx,
+		cancel:        cancel,
 	}
 	s.alive.Store(true)
 
@@ -94,6 +97,11 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	}
 
 	s.textSent.Store(false)
+	// Each Send launches a fresh run whose stream only replays its own parts,
+	// so drop the previous turn's IDs instead of growing the set forever.
+	s.textPartsMu.Lock()
+	s.seenTextParts = make(map[string]struct{})
+	s.textPartsMu.Unlock()
 	s.expectingContinue.Store(false)
 
 	args := s.buildRunArgs(prompt, imagePaths, chatID)
@@ -676,6 +684,7 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 		return
 	}
 	text, _ := part["text"].(string)
+	partID, _ := part["id"].(string)
 
 	// Extract metadata and synthetic flags to identify compaction_continue
 	metadata, _ := part["metadata"].(map[string]any)
@@ -694,7 +703,27 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 	}
 
 	if text != "" {
-		evt := core.Event{Type: core.EventText, Content: text, Metadata: metadata, Synthetic: synthetic}
+		if partID != "" {
+			s.textPartsMu.Lock()
+			if s.seenTextParts == nil {
+				s.seenTextParts = make(map[string]struct{})
+			}
+			if _, seen := s.seenTextParts[partID]; seen {
+				s.textPartsMu.Unlock()
+				slog.Debug("opencodeSession: ignoring replayed text part", "part_id", partID)
+				return
+			}
+			s.seenTextParts[partID] = struct{}{}
+			s.textPartsMu.Unlock()
+		}
+		evt := core.Event{
+			Type:      core.EventText,
+			Content:   text,
+			PartID:    partID,
+			TextPhase: opencodeTextPhase(metadata),
+			Metadata:  metadata,
+			Synthetic: synthetic,
+		}
 		select {
 		case s.events <- evt:
 			if !synthetic {
@@ -707,6 +736,17 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 			return
 		}
 	}
+}
+
+func opencodeTextPhase(metadata map[string]any) string {
+	for _, provider := range []string{"openai", "azure"} {
+		providerMetadata, _ := metadata[provider].(map[string]any)
+		phase, _ := providerMetadata["phase"].(string)
+		if phase == core.TextPhaseCommentary || phase == core.TextPhaseFinalAnswer {
+			return phase
+		}
+	}
+	return ""
 }
 
 func (s *opencodeSession) handleToolUse(raw map[string]any) {

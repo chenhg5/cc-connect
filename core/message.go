@@ -519,6 +519,8 @@ const (
 type Event struct {
 	Type                     EventType
 	Content                  string
+	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
+	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string         // human-readable summary of tool input
 	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
@@ -540,6 +542,11 @@ type Event struct {
 	Synthetic                bool           // true if this is a synthetic/generated message (not from real user)
 	ModelSwitch              *ModelSwitch   // populated for EventModelSwitch
 }
+
+const (
+	TextPhaseCommentary  = "commentary"
+	TextPhaseFinalAnswer = "final_answer"
+)
 
 // HistoryEntry is one turn in a conversation.
 type HistoryEntry struct {

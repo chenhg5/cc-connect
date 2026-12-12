@@ -267,6 +267,8 @@ func (p *Platform) ProgressStyle() string {
 	return p.progressStyle
 }
 
+func (p *Platform) SupportsCommentaryFlush() bool { return true }
+
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
