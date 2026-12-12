@@ -4327,6 +4327,10 @@ func TestCmdList_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	if strings.Contains(p.sent[0], "[← 返回]") {
 		t.Fatalf("list text = %q, should not be card fallback text", p.sent[0])
 	}
+	wantLocal := sessions[0].ModifiedAt.Local().Format("01-02 15:04")
+	if !strings.Contains(p.sent[0], wantLocal) {
+		t.Fatalf("list text = %q, want local timestamp %q", p.sent[0], wantLocal)
+	}
 }
 
 func TestCmdCurrent_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
@@ -18255,6 +18259,61 @@ func TestProcessInteractiveEvents_StreamingCard_BareNoReply_Suppressed(t *testin
 	}
 	if strings.Contains(card.finalContent(), "NO_REPLY") {
 		t.Fatalf("silent reply leaked NO_REPLY into the streaming card: %q", card.finalContent())
+	}
+}
+
+type multiRecordingStreamCardPlatform struct {
+	stubPlatformEngine
+	cards []*recordingStreamCard
+}
+
+func (p *multiRecordingStreamCardPlatform) CreateStreamingCard(_ context.Context, _ any) (StreamingCard, error) {
+	c := &recordingStreamCard{}
+	p.cards = append(p.cards, c)
+	return c, nil
+}
+
+// TestProcessInteractiveEvents_StreamingCard_CompactHiddenToolNoDup verifies
+// that in compact mode with tool_messages=false on a StreamingCardPlatform,
+// intermediate narration before a tool call is finalized once on its card and
+// rotated to a fresh card for the final answer — never duplicated via Send().
+func TestProcessInteractiveEvents_StreamingCard_CompactHiddenToolNoDup(t *testing.T) {
+	p := &multiRecordingStreamCardPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "slack"},
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.display.Mode = "compact"
+	e.display.ToolMessages = false
+	e.display.ThinkingMessages = false
+
+	sessionKey := "slack:user-streamcard-compact-nodup"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-streamcard-compact-nodup")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-streamcard-compact-nodup",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "Checking logs first..."}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"}
+	agentSession.events <- Event{Type: EventText, Content: "Final verified answer."}
+	agentSession.events <- Event{Type: EventResult, Content: "Checking logs first...Final verified answer.", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-compact-nodup", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if len(p.sent) != 0 {
+		t.Fatalf("expected 0 fallback Send() messages when StreamingCard handles compact segments, got %v", p.sent)
+	}
+	if len(p.cards) != 2 {
+		t.Fatalf("expected 2 streaming cards (narration + final answer), got %d", len(p.cards))
+	}
+	if got := p.cards[0].finalContent(); got != "Checking logs first..." {
+		t.Fatalf("card[0] finalContent = %q, want narration only", got)
+	}
+	if got := p.cards[1].finalContent(); got != "Final verified answer." {
+		t.Fatalf("card[1] finalContent = %q, want final answer only", got)
 	}
 }
 

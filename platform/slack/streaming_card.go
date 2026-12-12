@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 
@@ -119,12 +121,171 @@ func (c *slackStreamingCard) Update(ctx context.Context, content string) error {
 	return nil
 }
 
+// splitSlackChunks splits text into code-fence-aware chunks where every
+// emitted chunk has UTF-8 byte length <= maxBytes.
+func splitSlackChunks(text string, maxBytes int) []string {
+	if maxBytes < 32 {
+		maxBytes = 32
+	}
+	if len(text) <= maxBytes {
+		return []string{text}
+	}
+
+	const closingFence = "\n```"
+	const closingFenceBytes = len(closingFence)
+
+	lines := strings.Split(text, "\n")
+	var chunks []string
+	var current []string
+	// currentBytes tracks len(strings.Join(current, "\n")) + 1 when non-empty.
+	currentBytes := 0
+	openFence := ""
+
+	effectiveLimit := func(fenceLine bool) int {
+		inCode := openFence != ""
+		if fenceLine {
+			inCode = !inCode
+		}
+		if inCode {
+			return maxBytes - closingFenceBytes
+		}
+		return maxBytes
+	}
+
+	flush := func() {
+		if len(current) == 0 {
+			return
+		}
+		chunk := strings.Join(current, "\n")
+		if openFence != "" {
+			chunk += closingFence
+		}
+		chunks = append(chunks, chunk)
+		current = nil
+		currentBytes = 0
+		if openFence != "" {
+			current = append(current, openFence)
+			currentBytes = len(openFence) + 1
+		}
+	}
+
+	for _, line := range lines {
+		isFenceLine := strings.HasPrefix(strings.TrimSpace(line), "```")
+		if isFenceLine && openFence == "" && len(line)+closingFenceBytes+1 >= maxBytes {
+			// Opening fence itself leaves no room to reopen in subsequent chunks.
+			isFenceLine = false
+		}
+		limit := effectiveLimit(isFenceLine)
+
+		if currentBytes+len(line) <= limit {
+			current = append(current, line)
+			currentBytes += len(line) + 1
+		} else {
+			flush()
+			limit = effectiveLimit(isFenceLine)
+			if currentBytes+len(line) <= limit {
+				current = append(current, line)
+				currentBytes += len(line) + 1
+			} else {
+				rem := line
+				for len(rem) > 0 {
+					limit = effectiveLimit(isFenceLine)
+					avail := limit - currentBytes
+					if avail < 4 {
+						flush()
+						limit = effectiveLimit(isFenceLine)
+						avail = limit - currentBytes
+					}
+					part := takeUTF8Prefix(rem, avail)
+					current = append(current, part)
+					currentBytes += len(part) + 1
+					rem = rem[len(part):]
+					if len(rem) > 0 {
+						flush()
+					}
+				}
+			}
+		}
+
+		if isFenceLine {
+			if openFence == "" {
+				openFence = line
+			} else {
+				openFence = ""
+			}
+		}
+	}
+
+	if len(current) > 0 {
+		if openFence == "" || len(current) != 1 || current[0] != openFence {
+			chunk := strings.Join(current, "\n")
+			if openFence != "" {
+				chunk += closingFence
+			}
+			chunks = append(chunks, chunk)
+		}
+	}
+
+	return chunks
+}
+
+// takeUTF8Prefix returns the longest valid UTF-8 prefix of s whose byte length
+// is <= maxBytes (at least one rune when s is non-empty).
+func takeUTF8Prefix(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := 0
+	for n < len(s) {
+		_, size := utf8.DecodeRuneInString(s[n:])
+		if n+size > maxBytes {
+			if n == 0 {
+				return s[:size]
+			}
+			break
+		}
+		n += size
+	}
+	return s[:n]
+}
+
+// updateAndContinue edits an already-posted card in place with chunk 0 and
+// posts only the overflow tail chunks below, preventing duplicate full-text
+// messages when a streaming reply crosses slackUpdateMaxText.
+// Caller must hold c.mu.
+func (c *slackStreamingCard) updateAndContinue(ctx context.Context, rendered string) error {
+	chunks := splitSlackChunks(rendered, slackUpdateMaxText)
+	if len(chunks) == 0 {
+		return nil
+	}
+	if chunks[0] != c.lastSent {
+		if _, _, _, err := c.client.UpdateMessageContext(ctx, c.channel, c.ts, slack.MsgOptionText(chunks[0], false)); err != nil {
+			oldTS := c.ts
+			for _, ch := range chunks {
+				if _, postErr := c.postFresh(ctx, ch); postErr != nil {
+					return postErr
+				}
+			}
+			_, _, _ = c.client.DeleteMessageContext(ctx, c.channel, oldTS)
+			c.lastSent = chunks[len(chunks)-1]
+			return nil
+		}
+		c.lastSent = chunks[0]
+	}
+	for _, ch := range chunks[1:] {
+		if _, err := c.postFresh(ctx, ch); err != nil {
+			return err
+		}
+		c.lastSent = ch
+	}
+	return nil
+}
+
 // Finalize writes the final content unconditionally (no throttle); it posts the
 // card if it was never posted. When the final payload exceeds the chat.update
-// size limit AND a card has already been posted, we deliver the full reply as
-// a fresh postMessage (the streaming card stays at its last fitting snapshot)
-// instead of failing with `msg_too_long`. The engine sees success, so no
-// fallback duplicate is sent.
+// size limit AND a card has already been posted, we edit the existing card in
+// place with chunk 0 and post only the remaining continuation chunks below so
+// the user never sees two copies of the same reply.
 func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -135,18 +296,27 @@ func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error
 	if rendered == "" || rendered == c.lastSent {
 		return nil
 	}
-	// Long reply + card already posted: chat.update would 413 with msg_too_long;
-	// post a fresh message with the full content instead. This is the in-house
-	// equivalent of "see full reply below" — the partial streaming card stays
-	// visible above the new full-content message.
 	if c.ts != "" && len(rendered) > slackUpdateMaxText {
-		slog.Debug("slack: streaming card finalize switching to fresh postMessage (payload exceeds chat.update limit)",
+		slog.Debug("slack: streaming card finalize continuing oversize payload in chunks",
 			"size", len(rendered), "limit", slackUpdateMaxText)
-		if _, err := c.postFresh(ctx, rendered); err != nil {
+		if err := c.updateAndContinue(ctx, rendered); err != nil {
 			c.failed = true
 			return fmt.Errorf("slack: finalize streaming card: %w", err)
 		}
-		c.lastSent = rendered
+		return nil
+	}
+	if c.ts == "" && len(rendered) > slackUpdateMaxText {
+		for _, ch := range splitSlackChunks(rendered, slackUpdateMaxText) {
+			ts, err := c.postFresh(ctx, ch)
+			if err != nil {
+				c.failed = true
+				return fmt.Errorf("slack: finalize streaming card: %w", err)
+			}
+			if c.ts == "" {
+				c.ts = ts
+			}
+			c.lastSent = ch
+		}
 		return nil
 	}
 	if err := c.render(ctx, rendered); err != nil {
