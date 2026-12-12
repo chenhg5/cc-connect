@@ -738,6 +738,12 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 			}
 			time.Sleep(10 * time.Millisecond)
 		}
+		// The next Send must not start until this turn's readLoop has ended:
+		// readLoop decides the turn had no result from the session-scoped
+		// textSent flag, which the next Send resets. Overlapping turns would
+		// make the previous one look resultless and close the session. The
+		// engine only sends the next message after EventResult too.
+		waitForTurnEnd(t, s)
 	}
 
 	if got := starts.Load(); got != maxHeadlessPrepareAttempts {
@@ -749,6 +755,24 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 	}
 	if strings.Contains(out, "could not be applied") || strings.Contains(out, "does not support") {
 		t.Fatalf("server start failure logged as a different failure: %s", out)
+	}
+}
+
+// waitForTurnEnd blocks until the turn the last Send started has finished, so
+// the next Send cannot reset the session-scoped turn flags while readLoop is
+// still deciding what the previous turn produced.
+func waitForTurnEnd(t *testing.T, s *opencodeSession) {
+	t.Helper()
+	timeout := time.After(30 * time.Second)
+	for {
+		select {
+		case evt := <-s.Events():
+			if evt.Type == core.EventResult || evt.Type == core.EventError {
+				return
+			}
+		case <-timeout:
+			t.Fatal("timeout waiting for the fake opencode process to finish the turn")
+		}
 	}
 }
 
