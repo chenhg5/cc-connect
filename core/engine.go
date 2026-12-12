@@ -3762,6 +3762,9 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			session.Unlock(lockGen)
 		}
 	}()
+	if !session.ownsBusyLock(lockGen) {
+		return
+	}
 
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[interactiveKey]
@@ -3799,6 +3802,12 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		first := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
 		state.mu.Unlock()
+		if !session.ownsBusyLock(lockGen) {
+			state.mu.Lock()
+			state.pendingMessages = append([]queuedMessage{first}, state.pendingMessages...)
+			state.mu.Unlock()
+			return
+		}
 		msg := &Message{MessageID: first.messageID, Platform: first.msgPlatform,
 			SessionKey: first.msgSessionKey, ChannelKey: first.channelKey,
 			Content: first.content, Images: first.images, Files: first.files,
@@ -4561,6 +4570,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+	// A dead-process watchdog may have broken this generation and started a
+	// replacement turn while the old foreground was still unwinding. Its late
+	// completion must not drain or alter the replacement's queue.
+	if !session.ownsBusyLock(lockGen) {
+		return
+	}
 	// A dead agent's replacement inherits the session whose lock owns its
 	// queue. A /new replacement has a separate turn and drains its own queue.
 	e.interactiveMu.Lock()
@@ -7782,6 +7797,9 @@ func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, te
 // Returns true if the session was unlocked by this call.
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, lockGen uint64, onIdle ...func()) bool {
 	for {
+		if !session.ownsBusyLock(lockGen) {
+			return false
+		}
 		state.mu.Lock()
 		if len(state.pendingMessages) == 0 && state.restartAfterTurn {
 			// A /model switch was deferred while the turn ran. Its reply has
@@ -7837,6 +7855,12 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		if !session.ownsBusyLock(lockGen) {
+			state.mu.Lock()
+			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
+			state.mu.Unlock()
+			return false
+		}
 
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
@@ -7856,6 +7880,12 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.cleanupInteractiveStateForRestart(sessionKey, state)
 			e.drainOrphanedQueue(session, sessions, sessionKey, agent, workspaceDir, lockGen)
 			return true
+		}
+		if !session.ownsBusyLock(lockGen) {
+			state.mu.Lock()
+			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
+			state.mu.Unlock()
+			return false
 		}
 
 		drainEvents(as.Events())

@@ -93,6 +93,15 @@ func (s *Session) Busy() bool {
 	return s.busy
 }
 
+// ownsBusyLock reports whether a foreground turn still owns the generation
+// that permits it to dispatch queued work. A watchdog may break a dead
+// process's lock while the old foreground goroutine is still unwinding.
+func (s *Session) ownsBusyLock(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return gen != 0 && s.busy && s.lockGen == gen
+}
+
 func (s *Session) Unlock(gen uint64) {
 	s.unlock(true, gen)
 }
