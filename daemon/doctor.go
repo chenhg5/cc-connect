@@ -15,7 +15,17 @@ import (
 // EnvironmentReport contains comparison results only. Neither environment
 // values nor process command lines may be included in diagnostics.
 type EnvironmentReport struct {
+	Status     string                   `json:"status"`
+	Reason     string                   `json:"reason"`
+	Checks     []EnvironmentCheck       `json:"checks"`
+	Definition *ServiceDefinitionReport `json:"definition,omitempty"`
+}
+
+// ServiceDefinitionReport describes recorded installation intent only. It must
+// never be promoted to evidence of a running process or its effective secrets.
+type ServiceDefinitionReport struct {
 	Status string             `json:"status"`
+	Source string             `json:"source"`
 	Reason string             `json:"reason"`
 	Checks []EnvironmentCheck `json:"checks"`
 }
@@ -36,7 +46,7 @@ var doctorEnvName = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 // CompareEnvironment compares the terminal with a verified daemon process's
 // start environment. It never refreshes credentials or modifies the service.
 // Unsupported managers, missing permissions and uncertain identity fail closed.
-func CompareEnvironment(ctx context.Context, configPath string, required []string) EnvironmentReport {
+func CompareEnvironment(ctx context.Context, configPath string, required []string) (report EnvironmentReport) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	for _, key := range required {
@@ -50,6 +60,9 @@ func CompareEnvironment(ctx context.Context, configPath string, required []strin
 	}
 	required = append(names, required...)
 	sort.Strings(required)
+	// Installation definitions are a separate evidence source. In particular,
+	// missing declarations do not prove a missing inherited runtime variable.
+	defer func() { report.Definition = inspectServiceDefinition(configPath, required) }()
 	meta, err := LoadMeta()
 	if err != nil || !filepath.IsAbs(meta.BinaryPath) {
 		return EnvironmentReport{Status: "unknown", Reason: "installation_metadata_unavailable", Checks: []EnvironmentCheck{}}

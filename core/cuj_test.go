@@ -3198,3 +3198,36 @@ func TestCUJ_B13_PrivateSessionCommandsNeverCrossUsers(t *testing.T) {
 		})
 	}
 }
+
+func TestCUJ_B16_PrivateChatEntryHelpAndNew(t *testing.T) {
+	p := &welcomeTestPlatform{strictTeamPlatform: strictTeamPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+	agent := &teamSessionAgent{}
+	e := NewEngine("team", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.initPlatformCapabilities(p)
+	key := "test:private:alice"
+	if text := p.welcome(key, "alice"); !strings.Contains(text, "/help") {
+		t.Fatalf("opening chat gave no usage guidance: %q", text)
+	}
+	send := func(command string) string {
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, UserID: "alice", Content: command, ReplyCtx: "ctx"})
+		return strings.Join(p.getSent(), "\n")
+	}
+	// Three real user command actions after the platform's private-entry event.
+	if text := send("/help"); !strings.Contains(text, "/new") {
+		t.Fatalf("help missing session guidance: %q", text)
+	}
+	if text := send("/new"); text == "" {
+		t.Fatal("new conversation had no visible acknowledgement")
+	}
+	if p.welcome(key, "alice") != "" {
+		t.Fatal("resetting the agent conversation repeated automatic onboarding")
+	}
+	if text := send("/start"); !strings.Contains(text, "team") {
+		t.Fatalf("manual welcome no longer works: %q", text)
+	}
+	if agent.starts.Load() != 0 {
+		t.Fatal("local onboarding commands started an agent")
+	}
+}
