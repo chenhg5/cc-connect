@@ -80,6 +80,12 @@ To restore the previous behavior of always continuing, set `reset_on_idle_mins =
 
 ---
 
+### Find a previous task
+
+Use `/list` to browse this project's sessions, or `/search postgres` to find a session by its name, ID, or messages saved by cc-connect in the current conversation and workspace. A matching history excerpt helps identify the task. Select the result's button where supported, or copy its full `/switch <id>` command, then use `/history` to read the conversation. Generated targets use an exact `id:` selector so numeric IDs cannot be mistaken for list positions. References expire when their session store is recreated or its working directory changes; refresh `/list` or `/search` to select again.
+
+`/new <name>` starts with an empty context and preserves the previous conversation for an explicit switch back. Search returns at most 20 results; use a more specific keyword for more matches. History search does not scan backend-only transcripts or other chats. Sessions hidden from the normal list are also excluded from search.
+
 ## Permission Modes
 
 All agents support permission modes switchable at runtime via `/mode`.
@@ -1121,6 +1127,45 @@ cc-connect relay send --to gemini "What do you think about this architecture?"
 
 ## Daemon Mode
 
+### Compare terminal and daemon environments
+
+`cc-connect daemon doctor --config /path/to/config.toml --lang en` emits JSON
+without starting or changing a service. Add `--env NAME1,NAME2` for additional
+required environment variables; `${ENV_NAME}` references in TOML string values
+are discovered automatically (comments are ignored).
+
+Linux/systemd is currently supported. The command queries only service state and
+PID, verifies the running executable against installation metadata, and checks
+process start time before and after collecting a snapshot, then confirms the
+service still has the same active MainPID. A restart during collection remains
+unknown. Its service query has
+a five-second context deadline. It reads the process start environment, not an
+agent subprocess's environment. `run_as_user`, later environment changes and
+credential validity are outside this comparison.
+
+The report contains only names and comparison states. HOME/PATH are `same` or
+`different`; credential variables use `same_presence`, `daemon_missing`,
+`terminal_missing` or `both_missing`, without comparing or outputting their
+values. `config_file` compares current file identity rather than loaded content.
+Different contents at the same path, or a file modified after startup, require
+separate investigation. The command never prints raw service output or parser
+errors. No environment values are written to a report or to disk.
+
+Exit 0 means these comparisons match, **not that the bridge is healthy**. Exit 1
+means differences/missing prerequisites need review. Exit 2 means evidence is
+incomplete or usage is invalid. Stopped services, missing metadata, insufficient
+process access, unexpected process arguments and unsupported managers remain
+`unknown`. macOS and Windows runtime environment inspection is not yet supported;
+compilation on those platforms does not validate their daemon behavior.
+
+For HOME/PATH differences or missing variables, inspect the service definition as
+the service owner and compare it with the terminal's intended environment. Review
+the required variables before editing the service and restarting it manually.
+For `config_file` differences, verify the terminal `--config` and the installed
+`--work-dir`. This command never reinstalls or restarts a daemon automatically.
+
+
+
 Run as background service.
 
 ```bash
@@ -1416,3 +1461,30 @@ tunneled through it.
 
 Full reference: [docs/telegram.md](./telegram.md#21-optional-use-a-proxy).
 This option was added in PR #389.
+
+### Offline five-stage doctor
+
+Run `cc-connect doctor --config /path/to/config.toml` before starting the bridge.
+Use `--project NAME` to limit agent/platform prerequisites, `--format json` for
+structured output, and `--lang en|zh|zh-TW|ja|es` for translated guidance.
+The five stable stage IDs are `authentication`, `permissions`, `connection`,
+`daemon`, and `delivery`. Each includes a status, evidence detail and next step.
+
+This preflight is offline and read-only: it does not construct agents/platforms,
+refresh authentication, run inference, send messages or change service settings.
+A configured token or installed CLI is not proof of authentication or delivery.
+Missing runtime evidence is `unknown`, never `pass`. Exit 1 means a failed
+prerequisite or invalid configuration; exit 2 means verification is incomplete
+(or command usage is invalid). Help exits 0. No offline result certifies that the
+bridge is healthy. Check `/doctor` in the running bridge for runtime evidence.
+
+The daemon stage also includes `daemon_environment` evidence from the same
+collector used by `cc-connect daemon doctor`. On Linux, a verified running
+process snapshot can establish whether HOME, PATH, required variable presence
+and the configuration file candidate match the terminal. A matching daemon
+stage certifies only those comparisons: authentication, permissions, connection
+and delivery still need runtime evidence, so the overall report remains incomplete.
+Missing or unsupported process evidence stays `unknown`. The command queries
+local service state with a deadline; it does not start or repair a service.
+Installation metadata remains a fallback prerequisite check and may be stale.
+Existing `doctor user-isolation` remains a separate Unix subcommand.
