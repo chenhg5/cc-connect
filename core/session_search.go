@@ -61,7 +61,7 @@ func searchCommandSessions(candidates []AgentSessionInfo, manager *SessionManage
 		}
 		if metadataMatch || snippet != "" {
 			results = append(results, sessionSearchResult{
-				id: id, name: truncateRunes(strings.Join(strings.Fields(name), " "), 80), snippet: snippet,
+				id: s.ID, name: truncateRunes(strings.Join(strings.Fields(name), " "), 80), snippet: snippet,
 			})
 		}
 	}
@@ -101,7 +101,7 @@ func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 		if name == "" {
 			name = e.i18n.T(MsgListEmptySummary)
 		}
-		command := "/switch " + r.id
+		command := "/switch id:" + r.id
 		row := fmt.Sprintf("%d. %s\n%s", i+1, name, command)
 		if r.snippet != "" {
 			row += "\n“" + r.snippet + "”"

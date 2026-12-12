@@ -698,16 +698,16 @@ func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
 	if text := send("/list"); !strings.Contains(text, "deployment") || !strings.Contains(text, "networking") {
 		t.Fatalf("list: %s", text)
 	}
-	if text := send("/search postgres"); !strings.Contains(text, "/switch old-task") || !strings.Contains(text, "pool tuned to 12") {
+	if text := send("/search postgres"); !strings.Contains(text, "/switch id:old-task") || !strings.Contains(text, "pool tuned to 12") {
 		t.Fatalf("search must find a result, not just echo the query: %s", text)
 	}
-	if text := send("/switch old-task"); !strings.Contains(text, "old-task") {
+	if text := send("/switch id:old-task"); !strings.Contains(text, "old-task") {
 		t.Fatalf("switch: %s", text)
 	}
 	if text := send("/history"); !strings.Contains(text, "pool tuned to 12") || strings.Contains(text, "docker networking") {
 		t.Fatalf("restored history: %s", text)
 	}
-	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "/switch old-task") {
+	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "/switch id:old-task") {
 		t.Fatalf("negative search: %s", text)
 	}
 }

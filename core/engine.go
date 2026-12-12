@@ -8823,6 +8823,17 @@ func (e *Engine) matchSession(sessions []AgentSessionInfo, manager *SessionManag
 		return nil
 	}
 
+	// Picker actions use an explicit ID selector. Unlike a bare query it must
+	// never become an index, custom name or prefix match after the list changes.
+	if id, explicit := strings.CutPrefix(query, "id:"); explicit {
+		for i := range sessions {
+			if sessions[i].ID == id {
+				return &sessions[i]
+			}
+		}
+		return nil
+	}
+
 	// 1. Numeric index
 	if idx, err := strconv.Atoi(query); err == nil && idx >= 1 && idx <= len(sessions) {
 		return &sessions[idx-1]
