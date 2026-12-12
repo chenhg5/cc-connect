@@ -51,6 +51,8 @@ type Platform struct {
 	dmThreads                    bool     // dm_threads: thread top-level DMs like top-level channel messages
 	requireMention               bool     // channels reply only when @-mentioned (DMs always pass)
 	threadRequireExplicitMention bool     // if true, disable thread auto-follow (require @ on every msg)
+	renderLatexImages            bool     // opt-in: render display LaTeX blocks into a dark-mode PNG equation card
+	latexRenderer                func(ctx context.Context, blocks []string) ([][]byte, error)
 	botUserID                    string   // our own user id (auth.test), for <@bot> mention detection
 	participatedThreads          sync.Map // key "channel:thread_ts"; threads the bot has replied in
 	client                       *slack.Client
@@ -109,6 +111,14 @@ func New(opts map[string]any) (core.Platform, error) {
 	// thread_require_explicit_mention (default false): disables thread auto-follow,
 	// so every channel/thread message needs an explicit @ even after the bot joins.
 	threadRequireExplicitMention, _ := opts["thread_require_explicit_mention"].(bool)
+	renderLatexImages := false
+	if v, present := opts["render_latex_images"]; present && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("slack: render_latex_images must be a boolean, got %T", v)
+		}
+		renderLatexImages = b
+	}
 	return &Platform{
 		botToken:                     botToken,
 		appToken:                     appToken,
@@ -118,6 +128,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		dmThreads:                    dmThreads,
 		requireMention:               requireMention,
 		threadRequireExplicitMention: threadRequireExplicitMention,
+		renderLatexImages:            renderLatexImages,
 		channelNameCache:             make(map[string]string),
 	}, nil
 }
@@ -633,8 +644,9 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
+	rendered, eqPNG := p.prepareSlackMathMessage(ctx, content)
 	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
+		slack.MsgOptionText(rendered, false),
 	}
 	if rc.timestamp != "" {
 		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
@@ -644,6 +656,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	if err != nil {
 		return fmt.Errorf("slack: send: %w", err)
 	}
+	p.uploadEquationSheet(ctx, rc, eqPNG)
 	return nil
 }
 
@@ -656,8 +669,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
+	rendered, eqPNG := p.prepareSlackMathMessage(ctx, content)
 	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
+		slack.MsgOptionText(rendered, false),
 	}
 	if rc.timestamp != "" {
 		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
@@ -666,6 +680,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	if err != nil {
 		return fmt.Errorf("slack: send: %w", err)
 	}
+	p.uploadEquationSheet(ctx, rc, eqPNG)
 	return nil
 }
 

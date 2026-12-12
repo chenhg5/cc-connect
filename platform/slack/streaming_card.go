@@ -34,6 +34,8 @@ const slackUpdateMaxText = 3500
 // visible until the bot actually has something to show. Implements
 // core.StreamingCard.
 type slackStreamingCard struct {
+	platform *Platform
+	rc       replyContext
 	client   *slack.Client
 	channel  string
 	threadTS string
@@ -54,7 +56,7 @@ func (p *Platform) CreateStreamingCard(ctx context.Context, rctx any) (core.Stre
 	if !ok {
 		return nil, fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
-	return &slackStreamingCard{client: p.client, channel: rc.channel, threadTS: rc.timestamp}, nil
+	return &slackStreamingCard{platform: p, rc: rc, client: p.client, channel: rc.channel, threadTS: rc.timestamp}, nil
 }
 
 // postFresh posts a brand-new message — the lazy first post for an unseen
@@ -131,8 +133,12 @@ func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error
 	if c.failed {
 		return nil
 	}
-	rendered := core.MarkdownToSlackMrkdwn(content)
-	if rendered == "" || rendered == c.lastSent {
+	rendered, eqPNG := c.platform.prepareSlackMathMessage(ctx, content)
+	if rendered == "" {
+		return nil
+	}
+	if rendered == c.lastSent {
+		c.platform.uploadEquationSheet(ctx, c.rc, eqPNG)
 		return nil
 	}
 	// Long reply + card already posted: chat.update would 413 with msg_too_long;
@@ -147,6 +153,7 @@ func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error
 			return fmt.Errorf("slack: finalize streaming card: %w", err)
 		}
 		c.lastSent = rendered
+		c.platform.uploadEquationSheet(ctx, c.rc, eqPNG)
 		return nil
 	}
 	if err := c.render(ctx, rendered); err != nil {
@@ -154,6 +161,7 @@ func (c *slackStreamingCard) Finalize(ctx context.Context, content string) error
 		return fmt.Errorf("slack: finalize streaming card: %w", err)
 	}
 	c.lastSent = rendered
+	c.platform.uploadEquationSheet(ctx, c.rc, eqPNG)
 	return nil
 }
 

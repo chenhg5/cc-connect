@@ -104,6 +104,10 @@ func convertSlackInline(s string) string {
 		return nextPH("<" + sm[2] + "|" + sm[1] + ">")
 	})
 
+	// 3b. Inline/fallback LaTeX math → readable Unicode math, protected as
+	//     placeholders so `*` or `_` inside math never trigger bold/italic.
+	s = replaceInlineLatexMath(s, nextPH)
+
 	// 4. Bold-italic: ***text*** → *_text_* (must precede bold)
 	s = reSlackBoldItalic.ReplaceAllString(s, "*_${1}_*")
 
