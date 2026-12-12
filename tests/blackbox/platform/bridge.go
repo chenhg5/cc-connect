@@ -19,7 +19,7 @@ import (
 // in-process engine. The bridge client below is the only implementation.
 type Remote interface {
 	SendMessage(msg RemoteMessage) error
-	SendCardAction(sessionKey, action string) error
+	SendCardAction(sessionKey, userID, action string) error
 }
 
 // RemoteMessage is one user message sent through a Remote.
@@ -163,9 +163,10 @@ func (c *BridgeClient) SendMessage(m RemoteMessage) error {
 }
 
 // SendCardAction implements Remote.
-func (c *BridgeClient) SendCardAction(sessionKey, action string) error {
+func (c *BridgeClient) SendCardAction(sessionKey, userID, action string) error {
 	msg := map[string]any{
 		"type":        "card_action",
+		"user_id":     userID,
 		"session_key": sessionKey,
 		"action":      action,
 		"reply_ctx":   sessionKey,

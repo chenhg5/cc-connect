@@ -821,13 +821,16 @@ name = "my-backend"
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
-# filter_external_sessions: when true, /list /switch /delete only show sessions
-# created by cc-connect, hiding sessions from direct CLI usage in the same work_dir.
-# Default false = show all sessions from the agent.
+# Session commands only access provider IDs uniquely tracked for this conversation.
+# Unknown CLI sessions and IDs referenced by multiple conversations are hidden.
+# filter_external_sessions is retained for compatibility; false does not bypass ownership.
+# Shared Feishu channels/threads cannot manage personal sessions; use a private chat.
+# This is a bot-command boundary, not filesystem isolation between OS processes.
+# 会话命令仅操作当前会话唯一归属的 agent ID；未知或多方引用的 ID 不可见。
+# 旧 filter_external_sessions 选项不能绕过归属检查；共享话题请转私聊管理个人会话。
+# 此限制不是操作系统文件隔离；同一工作目录仍由同一 OS 用户访问。
 # filter_external_sessions = false
-# filter_external_sessions：为 true 时，/list /switch /delete 仅显示由 cc-connect 创建的会话，
-# 隐藏在相同 work_dir 下通过直接 CLI 创建的会话。默认 false = 显示 agent 的全部会话。
-#
+
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
@@ -1156,14 +1159,16 @@ app_secret = "your-feishu-app-secret"
 #                              # 允许的用户 open_id，逗号分隔；"*" 表示所有（默认）。发送 /whoami 获取你的 open_id。
 # allow_chat = "*"          # Allowed group chat_ids, comma-separated; "*" = all (default). Find chat_id in group settings.
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。
+# welcome_enabled = true    # First private-chat entry: local welcome, no agent turn / 首次进入私聊发送本地引导，不调用 Agent
+# welcome_message = ""      # Optional custom introduction; empty uses project language / 自定义引导，留空使用项目语言
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
-# ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing; omitted/"none" disables
-#                           # 消息被接受处理或入队时立即添加并保留的确认表情；不配置或设为 "none" 可禁用
+# ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing (default: "Get"); "none" or "" disables
+#                           # 消息被接受处理或入队时立即添加并保留的确认表情（默认 "Get"）；设为 "none" 或空值可禁用
 # reaction_emoji = "OnIt"  # Temporary reaction while the agent is processing (default: "OnIt"); "none" disables
 #                           # Agent 处理期间的临时表情（默认 "OnIt"），结束后移除；设为 "none" 可禁用
-# done_emoji = "none"       # Emoji reaction when agent finishes a reply (e.g. "Done"); set to "none" to disable
-#                           # Agent 完成回复后添加的表情回复（如 "Done"）；设为 "none" 可禁用
+# done_emoji = "Done"       # Emoji reaction after a successful final reply (default: "Done"); "none" or "" disables
+#                           # 最终回复成功后添加表情（默认 "Done"）；设为 "none" 或空值可禁用
 # group_reply_all = false   # If true, respond to ALL group messages without requiring @mention
 #                           # 设为 true 时，群聊中无需 @机器人 也会响应所有消息（默认 false）
 # solo_chat_reply_all = false  # If true, a group whose members are one person and one bot needs no @mention (unless the message @-mentions someone else)
@@ -1667,6 +1672,8 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# welcome_enabled = true    # WS enter_chat welcome; not application XML mode / WS 进入私聊引导，不适用于应用 XML 模式
+# welcome_message = ""      # Optional custom text / 可选自定义引导
 # bot_id = "your-bot-id"
 # bot_secret = "your-bot-secret"
 # ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"  # optional / 可选：私有化部署 WebSocket 地址，留空默认公有云 wss://openws.work.weixin.qq.com

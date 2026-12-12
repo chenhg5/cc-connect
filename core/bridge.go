@@ -124,6 +124,7 @@ type bridgeMessage struct {
 }
 
 type bridgeCardAction struct {
+	UserID     string `json:"user_id,omitempty"`
 	Type       string `json:"type"`
 	SessionKey string `json:"session_key"`
 	Action     string `json:"action"`
@@ -1014,6 +1015,11 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 		return
 	}
 
+	actor := ca.UserID
+	if actor == "" {
+		actor = "web-admin"
+	} // Preserve legacy standalone card actions.
+
 	// perm: — permission response; convert to a regular message for the engine
 	if strings.HasPrefix(ca.Action, "perm:") {
 		var responseText string
@@ -1027,20 +1033,20 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 		default:
 			return
 		}
-		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, responseText)
+		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, responseText, actor)
 		return
 	}
 
 	// askq: — AskUserQuestion answer; forward as a regular message
 	if strings.HasPrefix(ca.Action, "askq:") {
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, ca.Action)
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, ca.Action, actor)
 		return
 	}
 
 	// cmd: — command shortcut from a card button; forward as a message
 	if strings.HasPrefix(ca.Action, "cmd:") {
 		cmdText := strings.TrimPrefix(ca.Action, "cmd:")
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, cmdText)
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, cmdText, actor)
 		return
 	}
 
@@ -1051,7 +1057,7 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 	var card *Card
 	if h := userAwareNav; h != nil {
 		// Match the identity used by cmd: callbacks in dispatchAsMessage.
-		card = h(ca.Action, ca.SessionKey, "web-admin")
+		card = h(ca.Action, ca.SessionKey, actor)
 	} else if h := nav; h != nil {
 		card = h(ca.Action, ca.SessionKey)
 	}
@@ -1074,15 +1080,15 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 
 // dispatchAsMessage converts a card action into a regular user message
 // and dispatches it to the engine's message handler.
-func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, replyCtx, content string) {
+func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, replyCtx, content, actor string) {
 	if ref.platform.handler == nil {
 		return
 	}
 	msg := &Message{
 		SessionKey: sessionKey,
 		Platform:   a.platform,
-		UserID:     "web-admin",
-		UserName:   "Web Admin",
+		UserID:     actor,
+		UserName:   actor,
 		Content:    content,
 		ReplyCtx:   newBridgeReplyCtx(a, sessionKey, replyCtx),
 	}
@@ -1095,15 +1101,15 @@ func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, repl
 // (e.g. user tapped an old "Allow" card after the session was reset) —
 // preventing the literal "allow"/"deny" string from reaching the agent's
 // prompt stream (issue #826).
-func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessionKey, replyCtx, content string) {
+func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessionKey, replyCtx, content, actor string) {
 	if ref.platform.handler == nil {
 		return
 	}
 	msg := &Message{
 		SessionKey:           sessionKey,
 		Platform:             a.platform,
-		UserID:               "web-admin",
-		UserName:             "Web Admin",
+		UserID:               actor,
+		UserName:             actor,
 		Content:              content,
 		ReplyCtx:             newBridgeReplyCtx(a, sessionKey, replyCtx),
 		IsPermissionResponse: true,
