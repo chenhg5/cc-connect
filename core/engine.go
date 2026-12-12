@@ -1487,7 +1487,7 @@ func (e *Engine) SetMaxTurnTime(d time.Duration) {
 }
 
 // SetStaleLockBreakAfter sets how long the busy lock may be held by a dead
-// agent process before the next incoming message breaks it. 0 disables.
+// agent process before recovery breaks it. 0 disables.
 func (e *Engine) SetStaleLockBreakAfter(d time.Duration) {
 	e.staleLockBreakAfter = d
 }
@@ -3532,7 +3532,13 @@ func (e *Engine) scheduleDeadQueueRecovery(session *Session, sessions *SessionMa
 			}
 			// No dead process has been confirmed yet. It can die later
 			// without closing Events, so keep watching this lock generation.
-			timer.Reset(e.staleLockBreakAfter)
+			// The threshold was already reached; bound detection delay to five
+			// seconds without changing the minimum time before a lock breaks.
+			recheckAfter := e.staleLockBreakAfter
+			if recheckAfter > 5*time.Second {
+				recheckAfter = 5 * time.Second
+			}
+			timer.Reset(recheckAfter)
 		}
 	}()
 }
