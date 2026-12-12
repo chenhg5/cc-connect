@@ -63,7 +63,8 @@ type acpSession struct {
 	// long after the /compact prompt's turn has ended) — they get a
 	// synthetic EventResult so the engine's unsolicited reader relays them
 	// to the platform instead of buffering them until the next turn.
-	promptInFlight atomic.Int32
+	promptInFlight           atomic.Int32
+	supportsConcurrentPrompt bool
 
 	callbacks sessionCallbacks // may be nil (tests, integration harness)
 }
@@ -241,8 +242,11 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 	}
 	listSupported := len(initOut.AgentCapabilities.SessionCapabilities.List) > 0
 	resumeSupported := len(initOut.AgentCapabilities.SessionCapabilities.Resume) > 0
+	s.supportsConcurrentPrompt = strings.Contains(strings.ToLower(initOut.AgentInfo.Name), "antigravity")
 	slog.Debug("acp: initialized",
 		"protocol", initOut.ProtocolVersion,
+		"agent_name", initOut.AgentInfo.Name,
+		"concurrent_prompt", s.supportsConcurrentPrompt,
 		"load_session", initOut.AgentCapabilities.LoadSession,
 		"resume_session", resumeSupported,
 		"list_sessions", listSupported,
@@ -926,75 +930,105 @@ func (s *acpSession) emit(ev core.Event) {
 }
 
 func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	return s.runPromptRPC(prompt, messageID, images, files)
+}
+
+// StartConcurrentPrompt implements core.ConcurrentPromptSession for backends
+// (such as Antigravity ACP) that accept a new session/prompt while an earlier
+// turn is still open waiting on a schedule timer or background task.
+func (s *acpSession) StartConcurrentPrompt(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) (<-chan error, bool) {
+	if !s.alive.Load() || !s.supportsConcurrentPrompt {
+		return nil, false
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- s.runPromptRPC(prompt, messageID, images, files)
+	}()
+	return done, true
+}
+
+func (s *acpSession) runPromptRPC(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if !s.alive.Load() {
 		return fmt.Errorf("acp: session closed")
 	}
 
 	s.sendMu.Lock()
-	defer s.sendMu.Unlock()
-
 	filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
 	prompt = core.AppendFileRefs(prompt, filePaths)
 	if len(images) > 0 {
 		prompt = s.appendImageRefs(prompt, images)
 	}
-
 	sid := s.currentACPSessionID()
+	s.sendMu.Unlock()
+
 	if sid == "" {
 		return fmt.Errorf("acp: no agent session id")
 	}
 
-	promptBlocks := []any{
-		map[string]any{"type": "text", "text": prompt},
-	}
 	params := map[string]any{
 		"sessionId": sid,
-		"prompt":    promptBlocks,
+		"prompt": []any{
+			map[string]any{"type": "text", "text": prompt},
+		},
 	}
 
 	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
 	s.promptInFlight.Add(1)
-	res, err := s.tr.call(s.ctx, "session/prompt", params)
-	if err != nil {
+
+	var completed atomic.Bool
+	onComplete := func(out rpcOutcome) {
+		if !completed.CompareAndSwap(false, true) {
+			return
+		}
+		if out.err != nil {
+			s.promptInFlight.Add(-1)
+			s.emit(core.Event{Type: core.EventError, Error: out.err})
+			return
+		}
+		slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(out.result), "response", string(out.result))
+
+		var pr struct {
+			Usage struct {
+				InputTokens      int `json:"inputTokens"`
+				OutputTokens     int `json:"outputTokens"`
+				TotalTokens      int `json:"totalTokens"`
+				CachedReadTokens int `json:"cachedReadTokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal(out.result, &pr) == nil && (pr.Usage.InputTokens > 0 || pr.Usage.TotalTokens > 0) {
+			s.usageMu.Lock()
+			if pr.Usage.CachedReadTokens > 0 {
+				s.lastUsage.CachedInputTokens = pr.Usage.CachedReadTokens
+			}
+			s.lastUsage.InputTokens = pr.Usage.InputTokens
+			s.lastUsage.OutputTokens = pr.Usage.OutputTokens
+			s.lastUsage.TotalTokens = pr.Usage.TotalTokens
+			s.haveUsage = true
+			s.usageMu.Unlock()
+		}
+
+		// Keep promptInFlight elevated until EventResult is enqueued so a text
+		// chunk racing in from readLoop is not mistaken for out-of-turn output.
+		s.emit(core.Event{
+			Type:      core.EventResult,
+			SessionID: sid,
+			Done:      true,
+		})
 		s.promptInFlight.Add(-1)
-		s.emit(core.Event{Type: core.EventError, Error: err})
+	}
+
+	_, err := s.tr.callWithHook(s.ctx, "session/prompt", params, onComplete)
+	if err != nil {
+		if completed.CompareAndSwap(false, true) {
+			s.promptInFlight.Add(-1)
+			s.emit(core.Event{Type: core.EventError, Error: err})
+		}
 		return fmt.Errorf("acp: session/prompt: %w", err)
 	}
-	slog.Debug("acp: session/prompt response", "session_id", sid, "response_len", len(res), "response", string(res))
-
-	// Absorb per-turn usage (esp. cachedReadTokens) into the context snapshot.
-	var pr struct {
-		Usage struct {
-			InputTokens      int `json:"inputTokens"`
-			OutputTokens     int `json:"outputTokens"`
-			TotalTokens      int `json:"totalTokens"`
-			CachedReadTokens int `json:"cachedReadTokens"`
-		} `json:"usage"`
-	}
-	if json.Unmarshal(res, &pr) == nil && (pr.Usage.InputTokens > 0 || pr.Usage.TotalTokens > 0) {
-		s.usageMu.Lock()
-		if pr.Usage.CachedReadTokens > 0 {
-			s.lastUsage.CachedInputTokens = pr.Usage.CachedReadTokens
-		}
-		s.lastUsage.InputTokens = pr.Usage.InputTokens
-		s.lastUsage.OutputTokens = pr.Usage.OutputTokens
-		s.lastUsage.TotalTokens = pr.Usage.TotalTokens
-		s.haveUsage = true
-		s.usageMu.Unlock()
-	}
-
-	// Text was streamed via session/update; engine aggregates EventText.
-	// Keep the in-flight mark until after EventResult is queued so a text
-	// chunk racing in from the read loop is not mistaken for out-of-turn
-	// background output.
-	s.emit(core.Event{
-		Type:      core.EventResult,
-		SessionID: sid,
-		Done:      true,
-	})
-	s.promptInFlight.Add(-1)
 	return nil
 }
+
+var _ core.ConcurrentPromptSession = (*acpSession)(nil)
 
 func (s *acpSession) appendImageRefs(prompt string, images []core.ImageAttachment) string {
 	attachDir := filepath.Join(s.workDir, ".cc-connect", "attachments")

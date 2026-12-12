@@ -41,8 +41,9 @@ type transport struct {
 
 	nextID atomic.Int64
 
-	pendingMu sync.Mutex
-	pending   map[string]chan rpcOutcome
+	pendingMu   sync.Mutex
+	pending     map[string]chan rpcOutcome
+	pendingHook map[string]func(rpcOutcome)
 
 	onNotif rpcNotifyHandler
 	onReq   rpcRequestHandler
@@ -50,12 +51,13 @@ type transport struct {
 
 func newTransport(in io.Reader, out io.Writer, onNotif rpcNotifyHandler, onReq rpcRequestHandler) *transport {
 	return &transport{
-		in:      bufio.NewReader(in),
-		out:     out,
-		enc:     json.NewEncoder(out),
-		pending: make(map[string]chan rpcOutcome),
-		onNotif: onNotif,
-		onReq:   onReq,
+		in:          bufio.NewReader(in),
+		out:         out,
+		enc:         json.NewEncoder(out),
+		pending:     make(map[string]chan rpcOutcome),
+		pendingHook: make(map[string]func(rpcOutcome)),
+		onNotif:     onNotif,
+		onReq:       onReq,
 	}
 }
 
@@ -143,37 +145,66 @@ func (t *transport) completePending(id json.RawMessage, result json.RawMessage, 
 	key := jsonIDKey(id)
 	t.pendingMu.Lock()
 	ch, ok := t.pending[key]
+	hook := t.pendingHook[key]
 	delete(t.pending, key)
+	delete(t.pendingHook, key)
 	t.pendingMu.Unlock()
 	if !ok {
 		slog.Debug("acp: unmatched rpc response", "id", key)
 		return
 	}
+	out := rpcOutcome{result: result, err: rpcErr}
+	if hook != nil {
+		// Runs synchronously on readLoop before the next stdout line so an
+		// earlier prompt's EventResult is strictly ordered before a concurrent
+		// prompt's session/update notifications.
+		hook(out)
+	}
 	select {
-	case ch <- rpcOutcome{result: result, err: rpcErr}:
+	case ch <- out:
 	default:
 	}
 }
 
 func (t *transport) cancelAll(err error) {
+	type entry struct {
+		ch   chan rpcOutcome
+		hook func(rpcOutcome)
+	}
 	t.pendingMu.Lock()
-	defer t.pendingMu.Unlock()
-	msg := err.Error()
+	entries := make([]entry, 0, len(t.pending))
 	for k, ch := range t.pending {
+		entries = append(entries, entry{ch: ch, hook: t.pendingHook[k]})
+		delete(t.pending, k)
+		delete(t.pendingHook, k)
+	}
+	t.pendingMu.Unlock()
+
+	out := rpcOutcome{err: &rpcErrPayload{Code: -32000, Message: err.Error()}}
+	for _, e := range entries {
+		if e.hook != nil {
+			e.hook(out)
+		}
 		select {
-		case ch <- rpcOutcome{err: &rpcErrPayload{Code: -32000, Message: msg}}:
+		case e.ch <- out:
 		default:
 		}
-		delete(t.pending, k)
 	}
 }
 
 func (t *transport) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	return t.callWithHook(ctx, method, params, nil)
+}
+
+func (t *transport) callWithHook(ctx context.Context, method string, params any, onComplete func(rpcOutcome)) (json.RawMessage, error) {
 	id := t.nextID.Add(1)
 	key := fmt.Sprintf("%d", id)
 	ch := make(chan rpcOutcome, 1)
 	t.pendingMu.Lock()
 	t.pending[key] = ch
+	if onComplete != nil {
+		t.pendingHook[key] = onComplete
+	}
 	t.pendingMu.Unlock()
 
 	req := map[string]any{
@@ -185,6 +216,7 @@ func (t *transport) call(ctx context.Context, method string, params any) (json.R
 	if err := t.writeJSON(req); err != nil {
 		t.pendingMu.Lock()
 		delete(t.pending, key)
+		delete(t.pendingHook, key)
 		t.pendingMu.Unlock()
 		return nil, fmt.Errorf("acp: write %s: %w", method, err)
 	}
@@ -192,6 +224,7 @@ func (t *transport) call(ctx context.Context, method string, params any) (json.R
 	case <-ctx.Done():
 		t.pendingMu.Lock()
 		delete(t.pending, key)
+		delete(t.pendingHook, key)
 		t.pendingMu.Unlock()
 		return nil, ctx.Err()
 	case out := <-ch:
