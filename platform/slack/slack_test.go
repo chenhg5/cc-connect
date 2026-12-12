@@ -1,10 +1,13 @@
 package slack
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -405,5 +408,254 @@ func TestDedupKey(t *testing.T) {
 	// the empty string as a duplicate, so such events are never swallowed.
 	if got := dedupKey("C1", ""); got != "" {
 		t.Errorf("dedupKey with empty ts = %q, want empty", got)
+	}
+}
+
+func TestNew_ConfiguresTenMinuteDedupTTL(t *testing.T) {
+	raw, err := New(map[string]any{
+		"bot_token": "xoxb-test",
+		"app_token": "xapp-test",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	p := raw.(*Platform)
+	if p.dedup == nil {
+		t.Fatal("dedup is nil, want initialized MessageDedup")
+	}
+	if got := p.dedup.TTL(); got != slackDedupTTL {
+		t.Fatalf("dedup.TTL() = %v, want %v", got, slackDedupTTL)
+	}
+}
+
+// Concurrent delivery of app_mention and message events (as happens when Start
+// dispatches events asynchronously) must still deduplicate to a single turn.
+func TestHandleEvent_ConcurrentDuplicateMentionDispatchesOnce(t *testing.T) {
+	p, got := newDedupTestPlatform(t)
+	var mu sync.Mutex
+	var count int
+	p.handler = func(_ core.Platform, m *core.Message) {
+		mu.Lock()
+		*got = append(*got, m)
+		count++
+		mu.Unlock()
+	}
+
+	ts := freshTS(1)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		<-start
+		p.handleEvent(mentionEvent("C1", "U1", ts, "<@UBOT> /list"))
+	}()
+	go func() {
+		defer wg.Done()
+		<-start
+		p.handleEvent(messageEvent("C1", "U1", ts, "<@UBOT> /list"))
+	}()
+	close(start)
+	wg.Wait()
+
+	if count != 1 {
+		t.Fatalf("concurrent duplicate dispatched %d times, want 1", count)
+	}
+}
+
+func threadMessageEvent(channel, threadTS, user, ts, text string) socketmode.Event {
+	ev := &slackevents.MessageEvent{
+		Channel:         channel,
+		ChannelType:     "im",
+		ThreadTimeStamp: threadTS,
+		User:            user,
+		TimeStamp:       ts,
+		Text:            text,
+	}
+	return socketmode.Event{
+		Type: socketmode.EventTypeEventsAPI,
+		Data: slackevents.EventsAPIEvent{
+			Type:       slackevents.CallbackEvent,
+			InnerEvent: slackevents.EventsAPIInnerEvent{Type: "message", Data: ev},
+		},
+	}
+}
+
+func TestRunEventLoop_OrderedPerConversationAndConcurrentAcross(t *testing.T) {
+	p, _ := newDedupTestPlatform(t)
+
+	// Pick two conversation keys that land on different shards so we prove both
+	// strict FIFO within a conversation and non-blocking concurrency across conversations.
+	evA0 := threadMessageEvent("C1", "100.0", "U1", freshTS(1), "a0")
+	shardA := p.eventShard(evA0)
+	channelB := "C2"
+	for i := 2; i < 100; i++ {
+		cand := fmt.Sprintf("C%d", i)
+		if p.eventShard(threadMessageEvent(cand, "200.0", "U1", freshTS(2), "b0")) != shardA {
+			channelB = cand
+			break
+		}
+	}
+	p.channelNameCache[channelB] = "other"
+
+	a0Started := make(chan struct{})
+	releaseA0 := make(chan struct{})
+	b0Done := make(chan struct{})
+
+	var (
+		mu       sync.Mutex
+		orderA   []string
+		inFlight int
+		maxConc  int
+	)
+	p.handler = func(_ core.Platform, m *core.Message) {
+		mu.Lock()
+		inFlight++
+		if inFlight > maxConc {
+			maxConc = inFlight
+		}
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			inFlight--
+			mu.Unlock()
+		}()
+
+		switch m.Content {
+		case "a0":
+			close(a0Started)
+			<-releaseA0
+		case "b0":
+			close(b0Done)
+			return
+		}
+		if strings.HasPrefix(m.Content, "a") {
+			mu.Lock()
+			orderA = append(orderA, m.Content)
+			mu.Unlock()
+		}
+	}
+
+	events := make(chan socketmode.Event, 16)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	done := make(chan struct{})
+	go func() {
+		p.runEventLoop(ctx, events)
+		close(done)
+	}()
+
+	events <- evA0
+	<-a0Started
+	events <- threadMessageEvent("C1", "100.0", "U1", freshTS(3), "a1")
+	events <- threadMessageEvent("C1", "100.0", "U1", freshTS(4), "a2")
+	events <- threadMessageEvent("C1", "100.0", "U1", freshTS(5), "a3")
+	events <- threadMessageEvent(channelB, "200.0", "U1", freshTS(6), "b0")
+
+	// b0 on another conversation must complete while a0 is still blocked.
+	select {
+	case <-b0Done:
+	case <-time.After(2 * time.Second):
+		close(releaseA0)
+		t.Fatal("conversation B blocked behind conversation A")
+	}
+
+	close(releaseA0)
+	close(events)
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("runEventLoop did not exit after events channel closed")
+	}
+
+	wantOrder := []string{"a0", "a1", "a2", "a3"}
+	mu.Lock()
+	gotOrder := append([]string(nil), orderA...)
+	observedMax := maxConc
+	mu.Unlock()
+	if strings.Join(gotOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("conversation A order = %v, want %v", gotOrder, wantOrder)
+	}
+	if observedMax < 2 || observedMax > slackEventWorkers {
+		t.Fatalf("max concurrent handlers = %d, want in [2, %d]", observedMax, slackEventWorkers)
+	}
+}
+
+func TestRunEventLoop_ShutdownWaitsForInFlightAndDropsUnstarted(t *testing.T) {
+	p, _ := newDedupTestPlatform(t)
+
+	inFlightStarted := make(chan struct{})
+	releaseInFlight := make(chan struct{})
+	var (
+		mu      sync.Mutex
+		handled []string
+		active  int
+	)
+	p.handler = func(_ core.Platform, m *core.Message) {
+		mu.Lock()
+		active++
+		mu.Unlock()
+		defer func() {
+			mu.Lock()
+			active--
+			mu.Unlock()
+		}()
+
+		if m.Content == "inflight" {
+			close(inFlightStarted)
+			<-releaseInFlight
+		}
+		mu.Lock()
+		handled = append(handled, m.Content)
+		mu.Unlock()
+	}
+
+	events := make(chan socketmode.Event, 8)
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancel = cancel
+	p.dispatchWG.Add(1)
+	go func() {
+		defer p.dispatchWG.Done()
+		p.runEventLoop(ctx, events)
+	}()
+
+	events <- threadMessageEvent("C1", "300.0", "U1", freshTS(10), "inflight")
+	<-inFlightStarted
+	// Enqueue a second event on the same conversation while the first is in-flight.
+	events <- threadMessageEvent("C1", "300.0", "U1", freshTS(11), "queued-after-stop")
+	// Give the dispatch loop a moment to place the second event into the shard queue.
+	time.Sleep(20 * time.Millisecond)
+
+	stopDone := make(chan error, 1)
+	go func() {
+		stopDone <- p.Stop()
+	}()
+
+	// Stop must wait while the in-flight handler is still running.
+	select {
+	case err := <-stopDone:
+		t.Fatalf("Stop returned early while handler was still in-flight (err=%v)", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+
+	close(releaseInFlight)
+	select {
+	case err := <-stopDone:
+		if err != nil {
+			t.Fatalf("Stop returned error: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return after in-flight handler finished")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if active != 0 {
+		t.Fatalf("active handlers after Stop = %d, want 0", active)
+	}
+	if len(handled) != 1 || handled[0] != "inflight" {
+		t.Fatalf("handled = %v, want [inflight] (unstarted queued events must be dropped on shutdown)", handled)
 	}
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"hash/fnv"
 	"io"
 	"log/slog"
 	"net/http"
@@ -42,6 +43,17 @@ func (rc replyContext) reactionTS() string {
 	return rc.timestamp
 }
 
+// slackDedupTTL exceeds Slack Events API's +1m and +5m retry intervals so
+// retried deliveries are always deduplicated even after transient ACK delays.
+const slackDedupTTL = 10 * time.Minute
+
+const (
+	// slackEventWorkers bounds concurrent Socket Mode event handlers while
+	// sharding by conversation key preserves strict per-conversation FIFO order.
+	slackEventWorkers   = 16
+	slackEventQueueSize = 64
+)
+
 type Platform struct {
 	botToken                     string
 	appToken                     string
@@ -57,6 +69,7 @@ type Platform struct {
 	socket                       *socketmode.Client
 	handler                      core.MessageHandler
 	cancel                       context.CancelFunc
+	dispatchWG                   sync.WaitGroup
 	channelNameCache             map[string]string
 	channelCacheMu               sync.RWMutex
 	userNameCache                sync.Map // userID -> display name
@@ -65,7 +78,17 @@ type Platform struct {
 	// BOTH an app_mention event and a message event, and the two are handled
 	// independently below; without this guard each mention starts a turn and
 	// then queues a duplicate against the still-busy session.
-	dedup core.MessageDedup
+	dedupOnce sync.Once
+	dedup     *core.MessageDedup
+}
+
+func (p *Platform) isDuplicate(key string) bool {
+	p.dedupOnce.Do(func() {
+		if p.dedup == nil {
+			p.dedup = core.NewMessageDedup(slackDedupTTL)
+		}
+	})
+	return p.dedup.IsDuplicate(key)
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -119,6 +142,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		requireMention:               requireMention,
 		threadRequireExplicitMention: threadRequireExplicitMention,
 		channelNameCache:             make(map[string]string),
+		dedup:                        core.NewMessageDedup(slackDedupTTL),
 	}, nil
 }
 
@@ -267,15 +291,10 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 
+	p.dispatchWG.Add(1)
 	go func() {
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case evt := <-p.socket.Events:
-				p.handleEvent(evt)
-			}
-		}
+		defer p.dispatchWG.Done()
+		p.runEventLoop(ctx, p.socket.Events)
 	}()
 
 	go func() {
@@ -286,6 +305,103 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 
 	slog.Info("slack: socket mode connected")
 	return nil
+}
+
+// runEventLoop reads Socket Mode events, ACKs envelopes immediately so slow
+// handlers never stall Slack's 3s ACK window, and routes each event to a fixed
+// sharded worker pool keyed by conversation to preserve per-conversation FIFO
+// ordering with bounded concurrency.
+//
+// On shutdown (ctx canceled), the loop stops reading new events, closes all
+// shard queues, skips any unstarted queued events, and waits for all in-flight
+// handlers to finish before returning.
+func (p *Platform) runEventLoop(ctx context.Context, events <-chan socketmode.Event) {
+	shards := make([]chan socketmode.Event, slackEventWorkers)
+	var workersWG sync.WaitGroup
+	for i := range shards {
+		ch := make(chan socketmode.Event, slackEventQueueSize)
+		shards[i] = ch
+		workersWG.Add(1)
+		go func(q <-chan socketmode.Event) {
+			defer workersWG.Done()
+			for evt := range q {
+				if ctx.Err() != nil {
+					return
+				}
+				p.handleEvent(evt)
+			}
+		}(ch)
+	}
+	defer func() {
+		for _, ch := range shards {
+			close(ch)
+		}
+		workersWG.Wait()
+	}()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case evt, ok := <-events:
+			if !ok {
+				return
+			}
+			if evt.Request != nil && p.socket != nil &&
+				(evt.Type == socketmode.EventTypeEventsAPI || evt.Type == socketmode.EventTypeSlashCommand) {
+				p.socket.Ack(*evt.Request)
+				evt.Request = nil
+			}
+			shard := p.eventShard(evt)
+			select {
+			case shards[shard] <- evt:
+			case <-ctx.Done():
+				return
+			}
+		}
+	}
+}
+
+func (p *Platform) eventOrderKey(evt socketmode.Event) string {
+	switch evt.Type {
+	case socketmode.EventTypeEventsAPI:
+		data, ok := evt.Data.(slackevents.EventsAPIEvent)
+		if !ok || data.Type != slackevents.CallbackEvent {
+			return ""
+		}
+		switch ev := data.InnerEvent.Data.(type) {
+		case *slackevents.AppMentionEvent:
+			if p.sessionScope == "channel" || ev.ThreadTimeStamp == "" {
+				return ev.Channel
+			}
+			return ev.Channel + ":" + ev.ThreadTimeStamp
+		case *slackevents.MessageEvent:
+			if p.sessionScope == "channel" || ev.ThreadTimeStamp == "" {
+				return ev.Channel
+			}
+			return ev.Channel + ":" + ev.ThreadTimeStamp
+		case *slackevents.AssistantThreadStartedEvent:
+			if p.sessionScope == "channel" || ev.AssistantThread.ThreadTimeStamp == "" {
+				return ev.AssistantThread.ChannelID
+			}
+			return ev.AssistantThread.ChannelID + ":" + ev.AssistantThread.ThreadTimeStamp
+		}
+	case socketmode.EventTypeSlashCommand:
+		if cmd, ok := evt.Data.(slack.SlashCommand); ok {
+			return cmd.ChannelID
+		}
+	}
+	return ""
+}
+
+func (p *Platform) eventShard(evt socketmode.Event) int {
+	key := p.eventOrderKey(evt)
+	if key == "" {
+		return 0
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	return int(h.Sum32() % slackEventWorkers)
 }
 
 func (p *Platform) handleEvent(evt socketmode.Event) {
@@ -337,7 +453,7 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
-				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
+				if p.isDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
 					slog.Debug("slack: duplicate message ignored", "source", "app_mention",
 						"channel", ev.Channel, "ts", ev.TimeStamp)
 					return
@@ -420,7 +536,7 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
-				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
+				if p.isDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
 					slog.Debug("slack: duplicate message ignored", "source", "message",
 						"channel", ev.Channel, "ts", ev.TimeStamp)
 					return
@@ -955,5 +1071,6 @@ func (p *Platform) Stop() error {
 	if p.cancel != nil {
 		p.cancel()
 	}
+	p.dispatchWG.Wait()
 	return nil
 }
