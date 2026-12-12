@@ -13,23 +13,25 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
-// attachment_wait (issue #2186) changes what happens to attachment-only
-// messages that #1099 admits into an active thread without @bot.
+// attachment_wait (issues #2186 and #2135) changes when attachment-only
+// messages are dispatched.
 //
 //	"off"     — default; dispatch them immediately, unchanged #1099 behaviour.
 //	"mention" — stage them per (thread, sender) and hand them over with the
 //	            same sender's next @bot message in that thread. Staged items
 //	            expire after attachment_wait_secs and are then dropped.
 //
-// "next" (release on the sender's next message of any kind) is the shape
-// proposed in #2135 and is reserved for it; it is rejected at startup until
-// implemented so a config written for it does not silently behave as "off".
+// "next" stages attachment-only messages until the same sender's next
+// ordinary content message, or dispatches them alone after a short timeout.
 const (
 	attachmentWaitOff     = "off"
 	attachmentWaitMention = "mention"
+	attachmentWaitNext    = "next"
 
 	defaultAttachmentWaitSecs = 1800
 	maxAttachmentWaitSecs     = 86400
+	defaultNextWaitSecs       = 20
+	maxNextWaitSecs           = 3600
 
 	// maxStagedAttachments bounds one (thread, sender) stage. Only metadata is
 	// kept until release, so this guards against unbounded growth in a topic
@@ -49,29 +51,41 @@ func parseAttachmentWaitOptions(name string, opts map[string]any) (string, time.
 			mode = attachmentWaitOff
 		case attachmentWaitMention:
 			mode = attachmentWaitMention
-		case "next":
-			return "", 0, fmt.Errorf(`%s: attachment_wait = "next" is not implemented yet (see #2135); use "off" or "mention"`, name)
+		case attachmentWaitNext:
+			mode = attachmentWaitNext
 		default:
-			return "", 0, fmt.Errorf(`%s: attachment_wait must be "off" or "mention", got %q`, name, s)
+			return "", 0, fmt.Errorf(`%s: attachment_wait must be "off", "mention" or "next", got %q`, name, s)
 		}
 	}
 	secs := int64(defaultAttachmentWaitSecs)
+	if mode == attachmentWaitNext {
+		secs = defaultNextWaitSecs
+	}
 	if raw, ok := opts["attachment_wait_secs"]; ok {
 		v, err := coerceMilliseconds(raw) // generic numeric coercion; the unit here is seconds
-		if err != nil || v <= 0 || v > maxAttachmentWaitSecs {
-			return "", 0, fmt.Errorf("%s: attachment_wait_secs must be an integer from 1 to %d", name, maxAttachmentWaitSecs)
+		if err != nil || v <= 0 || (mode != attachmentWaitNext && v > maxAttachmentWaitSecs) {
+			return "", 0, fmt.Errorf("%s: attachment_wait_secs must be a positive integer (at most %d in mention mode)", name, maxAttachmentWaitSecs)
 		}
 		secs = v
+	}
+	if mode == attachmentWaitNext && secs > maxNextWaitSecs {
+		secs = maxNextWaitSecs
 	}
 	return mode, time.Duration(secs) * time.Second, nil
 }
 
-// stagedAttachment is the metadata of one unmentioned attachment message.
-// The bytes are fetched only on release, so expired items cost no download.
+// stagedAttachment is the metadata of one attachment message. Media bytes are
+// fetched on release; mention-mode expiration drops metadata without IO.
 type stagedAttachment struct {
 	messageID string
 	msgType   string
 	content   string
+	// next-mode timeout needs the original dispatch destination.
+	sessionKey string
+	userID     string
+	chatID     string
+	replyCtx   replyContext
+	parentID   string
 }
 
 type attachmentStage struct {
@@ -84,15 +98,22 @@ func (p *Platform) attachmentWaitMentionEnabled() bool {
 	return p.attachmentWait == attachmentWaitMention
 }
 
+func (p *Platform) attachmentWaitNextEnabled() bool {
+	return p.attachmentWait == attachmentWaitNext
+}
+
 func (p *Platform) attachmentWaitWindow() time.Duration {
 	if p.attachmentWaitTTL > 0 {
 		return p.attachmentWaitTTL
 	}
+	if p.attachmentWaitNextEnabled() {
+		return defaultNextWaitSecs * time.Second
+	}
 	return defaultAttachmentWaitSecs * time.Second
 }
 
-// canStageAttachment reports whether an attachment type is staged in
-// "mention" mode. audio is excluded: a voice message is itself the
+// canStageAttachment reports whether an attachment type can be staged.
+// Audio is excluded: a voice message is itself the
 // instruction, and core.Message carries a single Audio field, so it keeps the
 // current #1099 dispatch.
 func canStageAttachment(msgType string) bool {
@@ -107,13 +128,15 @@ func attachmentStageKey(sessionKey, userID string) string {
 	return sessionKey + "\x00" + userID
 }
 
-// stageAttachment records an unmentioned attachment for later release. It
-// runs synchronously in onMessage so a following @bot message from the same
-// sender is guaranteed to see it.
+// stageAttachment records an attachment for later release. It runs
+// synchronously in onMessage so the same sender's next message sees it.
 func (p *Platform) stageAttachment(sessionKey, userID string, item stagedAttachment) {
 	key := attachmentStageKey(sessionKey, userID)
 	p.attachmentStageMu.Lock()
-	defer p.attachmentStageMu.Unlock()
+	if p.attachmentStageStopped {
+		p.attachmentStageMu.Unlock()
+		return
+	}
 	if p.attachmentStages == nil {
 		p.attachmentStages = make(map[string]*attachmentStage)
 	}
@@ -126,9 +149,15 @@ func (p *Platform) stageAttachment(sessionKey, userID string, item stagedAttachm
 		stage.timer.Stop()
 	}
 	stage.items = append(stage.items, item)
+	var overflow []stagedAttachment
 	if n := len(stage.items); n > maxStagedAttachments {
-		slog.Warn(p.tag()+": staged attachment limit reached, dropping oldest",
-			"session_key", sessionKey, "dropped_message_id", stage.items[0].messageID)
+		if p.attachmentWaitNextEnabled() {
+			overflow = append([]stagedAttachment(nil), stage.items[:n-maxStagedAttachments]...)
+			p.attachmentStageWG.Add(1)
+		} else {
+			slog.Warn(p.tag()+": staged attachment limit reached, dropping oldest",
+				"session_key", sessionKey, "dropped_message_id", stage.items[0].messageID)
+		}
 		stage.items = append([]stagedAttachment(nil), stage.items[n-maxStagedAttachments:]...)
 	}
 	ref := stage
@@ -137,9 +166,17 @@ func (p *Platform) stageAttachment(sessionKey, userID string, item stagedAttachm
 	stage.timer = time.AfterFunc(p.attachmentWaitWindow(), func() {
 		p.expireAttachmentStage(key, ref, gen)
 	})
-	slog.Info(p.tag()+": staged attachment until next @bot message",
+	stagedCount := len(stage.items)
+	p.attachmentStageMu.Unlock()
+	slog.Info(p.tag()+": staged attachment",
 		"session_key", sessionKey, "message_id", item.messageID, "msg_type", item.msgType,
-		"staged", len(stage.items), "wait", p.attachmentWaitWindow())
+		"mode", p.attachmentWait, "staged", stagedCount, "wait", p.attachmentWaitWindow())
+	if len(overflow) > 0 {
+		go func() {
+			defer p.attachmentStageWG.Done()
+			p.releaseNextAttachments(overflow)
+		}()
+	}
 }
 
 // expireAttachmentStage drops the stage iff it has not been superseded,
@@ -152,13 +189,50 @@ func (p *Platform) expireAttachmentStage(key string, ref *attachmentStage, gen u
 		return
 	}
 	delete(p.attachmentStages, key)
+	if p.attachmentWaitNextEnabled() {
+		p.attachmentStageWG.Add(1)
+	}
 	p.attachmentStageMu.Unlock()
+	if p.attachmentWaitNextEnabled() {
+		defer p.attachmentStageWG.Done()
+		p.releaseNextAttachments(ref.items)
+		return
+	}
 	slog.Info(p.tag()+": staged attachments expired without @bot message", "count", len(ref.items))
 }
 
+// releaseNextAttachments dispatches a timed-out batch as one attachment-only
+// message. Removing the stage under the mutex before calling this function
+// makes timeout, next-content release and Stop mutually exclusive.
+func (p *Platform) releaseNextAttachments(items []stagedAttachment) {
+	if len(items) == 0 {
+		return
+	}
+	var last stagedAttachment
+	for _, item := range items {
+		if !p.isMessageRecalled(item.messageID) {
+			last = item
+		}
+	}
+	if last.messageID == "" {
+		return
+	}
+	rctx := last.replyCtx
+	parentID := ""
+	for _, item := range items {
+		if item.replyCtx.bootstrapThread {
+			rctx.bootstrapThread = true
+			parentID = item.parentID
+			break
+		}
+	}
+	p.dispatchMessageWithHistory(context.Background(), "text", `{"text":""}`, nil,
+		last.messageID, last.sessionKey, last.userID, last.chatID, rctx, parentID, 0,
+		groupHistoryContext{}, items)
+}
+
 // takeStagedAttachments removes and returns the sender's staged attachments
-// for this thread. Called synchronously in onMessage for the releasing @bot
-// message.
+// for this session. Called synchronously in onMessage for the releasing message.
 func (p *Platform) takeStagedAttachments(sessionKey, userID string) []stagedAttachment {
 	key := attachmentStageKey(sessionKey, userID)
 	p.attachmentStageMu.Lock()
@@ -180,11 +254,11 @@ func (p *Platform) clearStagedAttachments(sessionKey, userID string) {
 	}
 }
 
-// dropAllStagedAttachments is called from Stop(). Staged items are dropped
-// rather than dispatched: they never had an instruction, and dispatching them
-// alone is exactly the behaviour "mention" mode exists to avoid.
+// dropAllStagedAttachments is called from Stop(). Mention-mode stages are
+// dropped; next-mode stages are dispatched as attachment-only messages.
 func (p *Platform) dropAllStagedAttachments() {
 	p.attachmentStageMu.Lock()
+	p.attachmentStageStopped = true
 	pending := p.attachmentStages
 	p.attachmentStages = nil
 	p.attachmentStageMu.Unlock()
@@ -192,7 +266,34 @@ func (p *Platform) dropAllStagedAttachments() {
 		if stage.timer != nil {
 			stage.timer.Stop()
 		}
+		if p.attachmentWaitNextEnabled() {
+			p.releaseNextAttachments(stage.items)
+		}
 	}
+	p.attachmentStageWG.Wait()
+}
+
+// nextContentMessage excludes commands and empty mentions. A staged batch is
+// consumed only by an actual instruction from the same sender.
+func (p *Platform) nextContentMessage(msgType, content string, mentions []*larkim.MentionEvent) bool {
+	if msgType != "text" && msgType != "post" {
+		return false
+	}
+	if p.mentionedCommand(msgType, content, mentions) != "" {
+		return false
+	}
+	if msgType == "text" {
+		var body struct {
+			Text string `json:"text"`
+		}
+		if json.Unmarshal([]byte(content), &body) != nil {
+			return false
+		}
+		text := strings.TrimSpace(stripMentions(body.Text, mentions, p.getBotOpenID()))
+		return text != "" && !strings.HasPrefix(text, "!") &&
+			!strings.HasPrefix(text, "askq:") && !strings.HasPrefix(text, "perm:") && !strings.HasPrefix(text, "cmd:")
+	}
+	return true // a rich-text post has content by definition
 }
 
 // mentionedCommand returns the lower-cased slash command of an @bot text
