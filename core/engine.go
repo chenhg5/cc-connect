@@ -84,6 +84,14 @@ const (
 // exits sooner — this is the ceiling, not the typical duration.
 const closeTimeout = 150 * time.Second
 
+// turnDrainTimeout bounds Engine.Stop's wait for in-flight turn goroutines.
+// A turn observes context cancellation in milliseconds; the bound exists only
+// so a wedged platform or agent call cannot hang daemon shutdown forever.
+// File safety does not depend on this deadline: SessionManager.Close is the
+// final persistence barrier, so even a turn that outlives the wait cannot
+// write the session store after Stop returns.
+const turnDrainTimeout = 10 * time.Second
+
 const (
 	replyFooterUsageTimeout  = 1500 * time.Millisecond
 	replyFooterUsageCacheTTL = 30 * time.Second
@@ -499,6 +507,15 @@ type Engine struct {
 	interactiveMu     sync.Mutex
 	interactiveStates map[string]*interactiveState // key = sessionKey
 	taskStatuses      *TaskStatusStore
+
+	// Turn lifecycle tracking. Every goroutine (or external caller) that can
+	// still process a turn registers through beginTurn before touching state;
+	// Stop closes admission under turnMu, then waits for this group before it
+	// tears sessions down. Keep Add and the turnClosing check under the same
+	// mutex so a turn can never be added after Stop has started waiting.
+	turnMu      sync.Mutex
+	turnWG      sync.WaitGroup
+	turnClosing bool
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -2527,7 +2544,50 @@ func (e *Engine) Start() error {
 	return nil
 }
 
+// beginTurn registers an in-flight turn with Engine.Stop. It returns false
+// once shutdown has closed admission; callers must then release any busy lock
+// they own and return without touching engine state. Add and the closing check
+// share turnMu, so a turn cannot slip in after Stop has begun waiting.
+func (e *Engine) beginTurn() bool {
+	e.turnMu.Lock()
+	defer e.turnMu.Unlock()
+	if e.turnClosing {
+		return false
+	}
+	e.turnWG.Add(1)
+	return true
+}
+
+func (e *Engine) endTurn() {
+	e.turnWG.Done()
+}
+
+// waitForTurns waits until every registered turn has returned. The wait is
+// bounded so a turn wedged in a platform/agent call cannot hang shutdown; the
+// SessionManager.Close barrier still guarantees no late store write.
+func (e *Engine) waitForTurns() {
+	done := make(chan struct{})
+	go func() {
+		e.turnWG.Wait()
+		close(done)
+	}()
+	timer := time.NewTimer(turnDrainTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+		slog.Error("engine.Stop: timed out waiting for in-flight turns; proceeding with teardown",
+			"project", e.name, "timeout", turnDrainTimeout)
+	}
+}
+
 func (e *Engine) Stop() error {
+	// Close admission first. A turn that registers after this point would not
+	// be covered by the wait below; beginTurn rejects it and releases its lock.
+	e.turnMu.Lock()
+	e.turnClosing = true
+	e.turnMu.Unlock()
+
 	e.platformLifecycleMu.Lock()
 	e.stopping = true
 	e.platformLifecycleMu.Unlock()
@@ -2540,7 +2600,8 @@ func (e *Engine) Stop() error {
 		e.observeCancel()
 	}
 
-	// Stop platforms after cancellation so they can unwind against the closed context.
+	// Stop platforms after cancellation so they can unwind against the closed
+	// context. This also unblocks turns sitting in a platform Send.
 	var errs []error
 	for _, p := range e.platforms {
 		if err := p.Stop(); err != nil {
@@ -2548,8 +2609,61 @@ func (e *Engine) Stop() error {
 		}
 	}
 
+	// Wake turns blocked on channels that do not select on e.ctx, and stop
+	// unsolicited readers that could persist flushed text. State entries stay
+	// in the map for now so a turn that is unwinding can still clean up its own
+	// agent session; Stop takes whatever is left after the wait.
 	e.interactiveMu.Lock()
 	states := make(map[string]*interactiveState, len(e.interactiveStates))
+	for k, v := range e.interactiveStates {
+		states[k] = v
+	}
+	e.interactiveMu.Unlock()
+
+	for _, state := range states {
+		state.markStopped()
+		e.stopUnsolicitedReader(state)
+
+		state.mu.Lock()
+		pending := state.pending
+		state.pending = nil
+		idleCancel := state.agentSessionIdleCancel
+		state.agentSessionIdleCancel = nil
+		state.mu.Unlock()
+		if idleCancel != nil {
+			idleCancel()
+		}
+		if pending != nil {
+			pending.resolve()
+		}
+	}
+
+	// Ordering fix: turns used to keep running (and calling sessions.Save)
+	// after Stop returned, racing t.TempDir() removal in tests. Wait for every
+	// registered turn chain - including orphan-queue drains - to unwind.
+	e.waitForTurns()
+
+	// Persistence barrier: flush once, then make every later Save a no-op.
+	// Do this immediately after the wait so the guarantee does not depend on
+	// agent/session teardown finishing. It also covers writers Stop does not
+	// own directly, such as an agent Send goroutine that returns after shutdown.
+	e.sessions.Close()
+	if e.workspacePool != nil {
+		for _, ws := range e.workspacePool.All() {
+			ws.mu.Lock()
+			sessions := ws.sessions
+			ws.mu.Unlock()
+			if sessions != nil {
+				sessions.Close()
+			}
+		}
+	}
+
+	// Tear down whatever state the turns did not clean up themselves. Detach
+	// the agent session under state.mu so a concurrent cleanup that already
+	// took it cannot make us close the same session twice.
+	e.interactiveMu.Lock()
+	states = make(map[string]*interactiveState, len(e.interactiveStates))
 	for k, v := range e.interactiveStates {
 		states[k] = v
 		delete(e.interactiveStates, k)
@@ -2557,9 +2671,17 @@ func (e *Engine) Stop() error {
 	e.interactiveMu.Unlock()
 
 	for key, state := range states {
-		if state.agentSession != nil {
+		state.markStopped()
+		e.stopUnsolicitedReader(state)
+		state.mu.Lock()
+		agentSession := state.agentSession
+		state.agentSession = nil
+		state.mu.Unlock()
+		if agentSession != nil {
 			slog.Debug("engine.Stop: closing agent session", "session", key)
-			state.agentSession.Close()
+			if err := agentSession.Close(); err != nil {
+				slog.Warn("engine.Stop: close agent session failed", "session", key, "error", err)
+			}
 		}
 	}
 
@@ -2572,9 +2694,12 @@ func (e *Engine) Stop() error {
 	}
 	e.userRolesMu.Unlock()
 
-	if err := e.agent.Stop(); err != nil {
-		errs = append(errs, fmt.Errorf("stop agent %s: %w", e.agent.Name(), err))
+	if e.agent != nil {
+		if err := e.agent.Stop(); err != nil {
+			errs = append(errs, fmt.Errorf("stop agent %s: %w", e.agent.Name(), err))
+		}
 	}
+
 	if len(errs) > 0 {
 		return fmt.Errorf("engine stop errors: %v", errs)
 	}
@@ -3768,6 +3893,15 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 // goroutine.
 func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, interactiveKey string, agent Agent, workspaceDir string, lockGen uint64, expected ...*interactiveState) {
 	unlocked := false
+
+	// A drain is a turn chain: it can send prompts and persist history, so it
+	// must be covered by Engine.Stop's wait. If admission is already closed,
+	// release the lock the caller acquired and drop the queue.
+	if !e.beginTurn() {
+		session.Unlock(lockGen)
+		return
+	}
+	defer e.endTurn()
 	defer func() {
 		if !unlocked {
 			session.Unlock(lockGen)
@@ -4445,6 +4579,18 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// between "queue is empty" and "session unlocked". A deferred fallback
 	// ensures the lock is released on early-return paths.
 	unlocked := false
+
+	// Register before touching any state. Stop closes admission under turnMu
+	// and then waits for this group; a turn rejected here only releases the
+	// busy lock and returns.
+	if !e.beginTurn() {
+		if msg != nil && msg.MessageID != "" {
+			e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
+		}
+		session.Unlock(lockGen)
+		return
+	}
+	defer e.endTurn()
 	defer func() {
 		if !unlocked {
 			session.Unlock(lockGen)
@@ -6952,7 +7098,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			<-pending.Resolved
+			select {
+			case <-pending.Resolved:
+			case <-e.ctx.Done():
+				return
+			case <-stopCh:
+				return
+			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
 			slog.Info("permission resolved", "request_id", event.RequestID)
 
@@ -7461,8 +7613,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				compressor, ok := e.agent.(ContextCompressor)
 				if ok && compressor.CompressCommand() != "" {
 					if pendingSend != nil {
-						if err := <-pendingSend; err != nil {
-							slog.Debug("async send error before compress", "error", err)
+						select {
+						case err := <-pendingSend:
+							if err != nil {
+								slog.Debug("async send error before compress", "error", err)
+							}
+						case <-e.ctx.Done():
+							return
 						}
 					}
 					state.mu.Lock()
@@ -7538,8 +7695,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				drainEvents(state.agentSession.Events())
 
 				if pendingSend != nil {
-					if err := <-pendingSend; err != nil {
-						slog.Debug("async send error before queued turn", "error", err)
+					select {
+					case err := <-pendingSend:
+						if err != nil {
+							slog.Debug("async send error before queued turn", "error", err)
+						}
+					case <-e.ctx.Done():
+						return
 					}
 				}
 
@@ -7650,8 +7812,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			if pendingSend != nil {
-				if err := <-pendingSend; err != nil {
-					slog.Debug("async send error after EventResult", "error", err)
+				select {
+				case err := <-pendingSend:
+					if err != nil {
+						slog.Debug("async send error after EventResult", "error", err)
+					}
+				case <-e.ctx.Done():
+					return
 				}
 			}
 
@@ -7881,6 +8048,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 	for {
 		if !session.ownsBusyLock(lockGen) {
 			return false
+		}
+		// Engine.Stop cancels the context and waits for registered turns. Do
+		// not start another queued turn during shutdown; release the lock so
+		// the final drain is complete from the session's perspective.
+		if e.ctx.Err() != nil {
+			session.Unlock(lockGen)
+			return true
 		}
 		state.mu.Lock()
 		if len(state.pendingMessages) == 0 && state.restartAfterTurn {
