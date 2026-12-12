@@ -1015,13 +1015,13 @@ func (s *opencodeSession) Close() error {
 	s.cancel()
 	// Wait for any in-progress Start/Add pair before waiting on the process
 	// goroutines. A Send still preparing will see alive=false before Start.
-	s.launchMu.Lock()
-	s.launchMu.Unlock()
 	done := make(chan struct{})
+	s.launchMu.Lock()
 	go func() {
 		s.wg.Wait()
 		close(done)
 	}()
+	s.launchMu.Unlock()
 	select {
 	case <-done:
 		close(s.events)
