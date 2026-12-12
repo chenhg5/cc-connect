@@ -1147,3 +1147,18 @@ func TestNewWebSocket_BlankWSEndpointFallsBack(t *testing.T) {
 		t.Fatalf("expected blank ws_url to fall back to %q, got %q", wsEndpoint, ws.wsURL)
 	}
 }
+
+func TestSplitByBytesBoundaryRuneCrossingLimit(t *testing.T) {
+	// "。" starts at byte 9 and ends at byte 12, past the 10-byte limit. Cutting
+	// after it made the first chunk 12 bytes long.
+	s := "aaaaaaaaa。bbbb"
+	parts := splitByBytes(s, 10)
+	for i, p := range parts {
+		if len(p) > 10 {
+			t.Errorf("part %d is %d bytes, over the 10-byte limit: %q", i, len(p), p)
+		}
+	}
+	if got := strings.Join(parts, ""); got != s {
+		t.Errorf("parts do not rejoin to the input: %q", got)
+	}
+}
