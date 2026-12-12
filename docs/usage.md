@@ -1478,10 +1478,13 @@ prerequisite or invalid configuration; exit 2 means verification is incomplete
 (or command usage is invalid). Help exits 0. No offline result certifies that the
 bridge is healthy. Check `/doctor` in the running bridge for runtime evidence.
 
-The daemon stage compares the selected configuration with the `config.toml` in
-its recorded installation work directory when both files can be inspected. A
-match is still unverified: metadata can be stale, the daemon may be stopped, and
-its HOME/PATH may differ. Run `cc-connect daemon status` as the service owner;
-review the actual service environment before deciding to reinstall. No automatic
-repair is attempted. Existing `doctor user-isolation` remains a separate Unix
-subcommand.
+The daemon stage also includes `daemon_environment` evidence from the same
+collector used by `cc-connect daemon doctor`. On Linux, a verified running
+process snapshot can establish whether HOME, PATH, required variable presence
+and the configuration file candidate match the terminal. A matching daemon
+stage certifies only those comparisons: authentication, permissions, connection
+and delivery still need runtime evidence, so the overall report remains incomplete.
+Missing or unsupported process evidence stays `unknown`. The command queries
+local service state with a deadline; it does not start or repair a service.
+Installation metadata remains a fallback prerequisite check and may be stale.
+Existing `doctor user-isolation` remains a separate Unix subcommand.

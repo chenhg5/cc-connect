@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -32,11 +33,16 @@ type doctorStage struct {
 }
 
 type doctorReport struct {
-	Scope  string        `json:"scope"`
-	Stages []doctorStage `json:"stages"`
+	Scope             string                    `json:"scope"`
+	Stages            []doctorStage             `json:"stages"`
+	DaemonEnvironment *daemon.EnvironmentReport `json:"daemon_environment"`
 }
 
 func doctorEntry(args []string, out, errOut io.Writer) int {
+	return doctorEntryWithEnvironment(args, out, errOut, daemon.CompareEnvironment)
+}
+
+func doctorEntryWithEnvironment(args []string, out, errOut io.Writer, inspect func(context.Context, string, []string) daemon.EnvironmentReport) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
 	fs.SetOutput(errOut)
 	path := fs.String("config", "", "config.toml")
@@ -103,6 +109,10 @@ func doctorEntry(args []string, out, errOut io.Writer) int {
 			report.Stages[3].Detail = i18n.T(core.MsgDoctorCLIConfigMismatch)
 		}
 	}
+	// This collector only queries the local service manager/process. It does
+	// not construct plugins, refresh credentials or contact remote platforms.
+	environment := inspect(context.Background(), cfgPath, nil)
+	applyDoctorEnvironment(&report, environment, i18n)
 	code := 2 // No runtime proof: distinguish incomplete verification from success.
 	for _, stage := range report.Stages {
 		if stage.Status == "fail" {
@@ -122,8 +132,60 @@ func doctorEntry(args []string, out, errOut io.Writer) int {
 				return 1
 			}
 		}
+		if _, err := fmt.Fprintf(out, "\ndaemon_environment [%s / %s]\n", environment.Status, environment.Reason); err != nil {
+			return 1
+		}
+		for _, check := range environment.Checks {
+			if _, err := fmt.Fprintf(out, "%s: %s\n", check.Name, check.Status); err != nil {
+				return 1
+			}
+		}
+		if definition := environment.Definition; definition != nil {
+			if _, err := fmt.Fprintf(out, "\nservice_definition [%s / %s / %s]\n", definition.Status, definition.Source, definition.Reason); err != nil {
+				return 1
+			}
+			for _, check := range definition.Checks {
+				if _, err := fmt.Fprintf(out, "%s: %s\n", check.Name, check.Status); err != nil {
+					return 1
+				}
+			}
+		}
 	}
 	return code
+}
+
+func applyDoctorEnvironment(report *doctorReport, environment daemon.EnvironmentReport, i18n *core.I18n) {
+	report.DaemonEnvironment = &environment
+	stage := &report.Stages[3]
+	stage.Next = i18n.T(core.MsgDaemonDoctorGuidance)
+	if environment.Definition != nil {
+		stage.Next = i18n.T(core.MsgDaemonDefinitionEvidence)
+	}
+	// Unknown or future evidence sources cannot override a known configuration
+	// prerequisite failure. Installation intent is not a running-process sample.
+	if environment.Status != "compared" || environment.Reason != "process_start_environment_only" {
+		return
+	}
+	stage.Status = "unknown"
+	stage.Detail = i18n.T(core.MsgDoctorEnvironmentObserved)
+	complete := len(environment.Checks) > 0
+	seen := map[string]bool{}
+	for _, check := range environment.Checks {
+		seen[check.Name] = true
+		switch check.Status {
+		case "same", "same_presence":
+		case "different", "daemon_missing", "terminal_missing", "both_missing":
+			stage.Status = "fail"
+			stage.Detail = i18n.T(core.MsgDoctorEnvironmentMismatch)
+		default:
+			complete = false
+		}
+	}
+	// A live sample takes precedence over stale installation metadata, but a
+	// successful sample only certifies these comparisons, not auth or delivery.
+	if stage.Status != "fail" && complete && seen["HOME"] && seen["PATH"] && seen["config_file"] {
+		stage.Status = "pass"
+	}
 }
 
 func newDoctorReport(i18n *core.I18n) doctorReport {
