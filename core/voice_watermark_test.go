@@ -11,6 +11,13 @@ type blockingVoiceTranscriber struct {
 	release chan struct{}
 }
 
+type countingVoiceTranscriber struct{ calls int }
+
+func (c *countingVoiceTranscriber) Transcribe(_ context.Context, _ []byte, _, _ string) (string, error) {
+	c.calls++
+	return "replayed voice", nil
+}
+
 func (b blockingVoiceTranscriber) Transcribe(_ context.Context, _ []byte, _, _ string) (string, error) {
 	close(b.started)
 	<-b.release
@@ -65,5 +72,28 @@ func TestTranscribedVoiceAcceptedAfterNewerText(t *testing.T) {
 	defer state.mu.Unlock()
 	if len(state.pendingMessages) != 1 || state.pendingMessages[0].messageID != "voice-1" || !state.pendingMessages[0].fromVoice {
 		t.Fatalf("transcribed voice was not queued once: %+v", state.pendingMessages)
+	}
+}
+
+func TestStaleVoiceWithFreshMessageIDRejectedBeforeTranscription(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	stt := &countingVoiceTranscriber{}
+	e.SetSpeechConfig(SpeechCfg{Enabled: true, STT: stt})
+	const sessionKey = "test:user"
+	e.handleMessage(p, &Message{
+		Platform: "test", SessionKey: sessionKey, UserID: "user", MessageID: "text-new", ReplyCtx: "ctx",
+		Content: "newer text", UserMessageTimeMs: 2_000,
+	})
+	e.handleMessage(p, &Message{
+		Platform: "test", SessionKey: sessionKey, UserID: "user", MessageID: "voice-replay-new-id", ReplyCtx: "ctx",
+		Audio: &AudioAttachment{Data: []byte("audio"), Format: "mp3"}, UserMessageTimeMs: 1_000,
+	})
+	if stt.calls != 0 {
+		t.Fatalf("stale voice reached STT %d times", stt.calls)
+	}
+	if _, ok := e.taskStatuses.Get(sessionKey, "voice-replay-new-id"); ok {
+		t.Fatal("stale voice entered task lifecycle")
 	}
 }

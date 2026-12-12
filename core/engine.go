@@ -3848,6 +3848,12 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgVoiceNotEnabled))
 		return
 	}
+	// Decide whether the original delivery is stale before asynchronous STT.
+	// A voice accepted here may be transcribed after a newer text advances the
+	// watermark, but a fresh-ID replay of an older voice must not bypass it.
+	if e.discardStaleUserMessageIfNeeded(e.interactiveKeyForSessionKey(msg.SessionKey), msg) {
+		return
+	}
 
 	audio := msg.Audio
 	if NeedsConversion(audio.Format) && !HasFFmpeg() {
