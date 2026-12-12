@@ -126,12 +126,13 @@ func init() {
 }
 
 type replyContext struct {
-	messageID        string
-	chatID           string
-	sessionKey       string
-	bootstrapThread  bool
-	receiptEmoji     string // persistent reaction owned by the accepted-message callback
-	receiptMessageID string
+	messageID           string
+	chatID              string
+	sessionKey          string
+	bootstrapThread     bool
+	admittedBeforeAsync bool   // original create_time passed ingress ordering before media download
+	receiptEmoji        string // persistent reaction owned by the accepted-message callback
+	receiptMessageID    string
 	// receiveIDType selects which Feishu ID space chatID belongs to:
 	// "" or "chat_id" (default), "open_id", "union_id".
 	receiveIDType string
@@ -238,6 +239,11 @@ type Platform struct {
 	attachmentWaitTTL time.Duration
 	attachmentStageMu sync.Mutex
 	attachmentStages  map[string]*attachmentStage
+	// Preserve the highest creation time observed at the synchronous ingress
+	// boundary. Async attachment downloads may clear a time hint only when the
+	// delivery was not already older than an observed message.
+	inboundOrderMu sync.Mutex
+	inboundOrder   map[string]int64
 
 	// pendingGroupHistory keeps text/post messages that were observed in an
 	// allowed group chat without an explicit bot trigger. It is deliberately
@@ -364,6 +370,7 @@ type imageBatchEntry struct {
 	images       []core.ImageAttachment
 	messageIDs   []string
 	createTimeMs int64
+	admitted     bool
 	parentID     string
 	timer        *time.Timer
 }
@@ -1769,9 +1776,9 @@ func (p *Platform) flushImageBatches() {
 }
 
 // dispatchImageBatchEntry emits a single core.Message carrying all images
-// that were buffered into this batch entry. The newest create_time is used
-// as UserMessageTimeMs so the merged message preserves the user's intended
-// ordering, and the newest message_id is used as the canonical id.
+// that were buffered into this batch entry. Downloads may complete after a
+// newer text has reached the engine, so the original create_time is not a
+// valid dispatch-order hint. The last image's message ID is canonical.
 func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 	if len(entry.images) == 0 {
 		return
@@ -1789,6 +1796,10 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		"image_count", len(entry.images),
 		"message_ids", entry.messageIDs,
 	)
+	orderingTimeMs := entry.createTimeMs
+	if entry.admitted {
+		orderingTimeMs = 0
+	}
 	p.dispatchCoreMessage(&core.Message{
 		SessionKey: entry.sessionKey, Platform: p.platformName,
 		MessageID: canonicalID,
@@ -1798,7 +1809,7 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		OnAccepted:        entry.onAccepted,
 		Images:            append(entry.quoted.images, entry.images...),
 		ReplyCtx:          entry.rctx,
-		UserMessageTimeMs: entry.createTimeMs,
+		UserMessageTimeMs: orderingTimeMs,
 	})
 }
 
@@ -2244,6 +2255,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
 	}
+	admittedBeforeDownload := p.admitInboundCreateTime(sessionKey, createTimeMs)
 
 	// Capture content before going async — the SDK may reuse the event object.
 	content := ""
@@ -2268,7 +2280,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		}
 	}
 
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload}
 	var groupHistoryCtx groupHistoryContext
 	if p.groupChatHistoryShare && chatType == "group" && !groupReplyAllForChat && botOpenID != "" && triggered {
 		scope := p.groupHistoryScope(msg, chatID)
@@ -2326,6 +2338,25 @@ func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string,
 	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil)
 }
 
+// admitInboundCreateTime records ordering before any attachment download.
+// The core watermark remains the final stale check; this only decides whether
+// a delayed dispatch may omit its original timestamp without hiding a replay.
+func (p *Platform) admitInboundCreateTime(sessionKey string, createTimeMs int64) bool {
+	if sessionKey == "" || createTimeMs <= 0 {
+		return false
+	}
+	p.inboundOrderMu.Lock()
+	defer p.inboundOrderMu.Unlock()
+	if p.inboundOrder == nil {
+		p.inboundOrder = make(map[string]int64)
+	}
+	if createTimeMs < p.inboundOrder[sessionKey] {
+		return false
+	}
+	p.inboundOrder[sessionKey] = createTimeMs
+	return true
+}
+
 func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
 	if p.isMessageRecalled(messageID) {
 		slog.Debug(p.tag()+": recalled message ignored in async dispatch", "message_id", messageID)
@@ -2370,6 +2401,13 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			msg.OnAccepted = groupHistoryCtx.onAccepted
 		}
 		p.dispatchCoreMessage(msg)
+	}
+	// Only an ingress-admitted delivery may omit its original timestamp after
+	// asynchronous download. Fresh-ID replays with an older create_time keep
+	// the timestamp so the core watermark can still reject them.
+	mediaTimeMs := createTimeMs
+	if rctx.admittedBeforeAsync {
+		mediaTimeMs = 0
 	}
 
 	switch msgType {
@@ -2436,7 +2474,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// We only coalesce plain image messages (no quoted context) because
 		// quoted images are usually a single image replying to a prior text.
 		if parentID == "" {
-			p.bufferImage(sessionKey, &imageBatchEntry{
+			entry := &imageBatchEntry{
 				sessionKey:   sessionKey,
 				userID:       userID,
 				userName:     userName,
@@ -2447,8 +2485,18 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				images:       []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
 				messageIDs:   []string{messageID},
 				createTimeMs: createTimeMs,
+				admitted:     rctx.admittedBeforeAsync,
 				parentID:     parentID,
-			})
+			}
+			if !entry.admitted {
+				// Keep each unadmitted image separate. Otherwise a batch's
+				// admitted flag or maximum timestamp can let an older replay
+				// borrow a valid image's ordering decision.
+				p.flushImageBatchForSession(sessionKey)
+				p.dispatchImageBatchEntry(entry)
+				return
+			}
+			p.bufferImage(sessionKey, entry)
 			return
 		}
 		dispatchCore(&core.Message{
@@ -2459,7 +2507,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			ExtraContent:      quoted.text,
 			Images:            append(quoted.images, core.ImageAttachment{MimeType: mimeType, Data: imgData}),
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "audio":
@@ -2495,7 +2543,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				Duration: audioBody.Duration / 1000,
 			},
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "post":
@@ -2556,12 +2604,10 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				FileName: fileBody.FileName,
 			}},
 			ReplyCtx: rctx,
-			// Download can finish after a newer text message has entered the
-			// engine. Its original create_time must not make this already
-			// accepted file stale at dispatch or while draining the queue.
-			// Feishu deduplicates the message ID before downloading, and the
-			// restart-age check still runs at receipt.
-			UserMessageTimeMs: 0,
+			// An ingress-admitted file stays valid if a newer text reaches
+			// the engine while the download runs. A fresh-ID replay retains
+			// its original time for the core stale check.
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "merge_forward":
@@ -2603,7 +2649,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				MessageID: messageID,
 				UserID:    userID, UserName: userName, ChatName: chatName,
 				Content: "[sticker]", ExtraContent: quoted.text, ReplyCtx: rctx,
-				UserMessageTimeMs: createTimeMs,
+				UserMessageTimeMs: mediaTimeMs,
 			})
 			return
 		}
@@ -2615,7 +2661,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Images:            []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "media":
@@ -2671,7 +2717,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quoted.text, Images: images, Files: files, ReplyCtx: rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "interactive":

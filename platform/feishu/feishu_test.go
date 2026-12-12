@@ -2353,6 +2353,11 @@ func TestDispatchMessageCoalescesImageBatch(t *testing.T) {
 			for i, key := range tc.imageKeys {
 				msgID := "om_img_" + strconv.Itoa(i)
 				content := `{"image_key":"` + key + `"}`
+				createTimeMs := int64(1710000000000 + i)
+				admitted := p.admitInboundCreateTime(sessionKey, createTimeMs)
+				if !admitted {
+					t.Fatal("sequential image was not admitted at ingress")
+				}
 				p.dispatchMessage(
 					context.Background(),
 					"image",
@@ -2362,9 +2367,9 @@ func TestDispatchMessageCoalescesImageBatch(t *testing.T) {
 					sessionKey,
 					userID,
 					chatID,
-					replyContext{messageID: msgID, chatID: chatID, sessionKey: sessionKey},
+					replyContext{messageID: msgID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admitted},
 					"", // no parentID so we exercise the batch path
-					int64(1710000000000+i),
+					createTimeMs,
 				)
 			}
 
