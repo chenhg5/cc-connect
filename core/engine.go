@@ -2655,6 +2655,9 @@ func (e *Engine) initPlatformCapabilities(p Platform) {
 	if la, ok := p.(LocalizerAware); ok {
 		la.SetLocalizer(e.i18n.T)
 	}
+	if welcome, ok := p.(ChatWelcomeAware); ok {
+		welcome.SetChatWelcomeProvider(func(key, actor string) string { return e.prepareChatWelcome(p, key, actor) })
+	}
 	if aq, ok := p.(AskQuestionStateAware); ok {
 		aq.SetAskQuestionLiveCheck(e.askQuestionCallbackLive)
 	}
@@ -7900,6 +7903,7 @@ var builtinCommands = []struct {
 	{[]string{"stop"}, "stop"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
+	{[]string{"start"}, "start"},
 	{[]string{"version"}, "version"},
 	{[]string{"commands", "command", "cmd"}, "commands"},
 	{[]string{"skills", "skill"}, "skills"},
