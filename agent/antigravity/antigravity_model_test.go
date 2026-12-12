@@ -88,20 +88,38 @@ func TestGetModel_NoProbeWithoutModel(t *testing.T) {
 	}
 }
 
-func TestParseAgyModels(t *testing.T) {
+func TestAgyModelFamilies_FollowCLIReasoningSupport(t *testing.T) {
 	out := "Fetching available models...\n" +
 		"gemini-3.8-flash-high\tGemini 3.8 Flash (High)\n" +
+		"gemini-3.8-flash-low\tGemini 3.8 Flash (Low)\n" +
+		"gemini-3.8-flash-ultra-high\tGemini 3.8 Flash (Ultra-High)\n" +
 		"claude-sonnet-4-6\tClaude Sonnet 4.6 (Thinking)\n" +
+		"gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n" +
+		"gemini-pro-orchestrator\tOrchestrator (Carbon)\n" +
+		"unrelated-high\tUnrelated High\n" +
 		"\n"
-	got := parseAgyModels(out)
-	if len(got) != 2 {
-		t.Fatalf("parseAgyModels = %+v, want 2 models", got)
+	models := parseAgyModels(out)
+	legacy := parseAgyHelp("--model <model>")
+	const current = "gemini-3.8-flash-ultra-high"
+	unchanged := collapseAgyModelVariants(models, legacy.supportedEfforts(), current)
+	if len(unchanged) != 7 || unchanged[0].Name != "gemini-3.8-flash-high" || unchanged[1].Name != "gemini-3.8-flash-low" {
+		t.Fatalf("model variants should remain selectable without --effort, got %+v", unchanged)
 	}
-	if got[0].Name != "gemini-3.8-flash-high" || got[0].Desc != "Gemini 3.8 Flash (High)" {
+
+	modern := parseAgyHelp("--model <model>\n--effort Reasoning effort (low|high|ultra-high)")
+	got := collapseAgyModelVariants(models, modern.supportedEfforts(), current)
+	if len(got) != 5 {
+		t.Fatalf("model families = %+v, want 5 models", got)
+	}
+	if got[0].Name != "gemini-3.8-flash" || got[0].Desc != "Gemini 3.8 Flash" {
 		t.Fatalf("first model = %+v", got[0])
 	}
-	if got[1].Name != "claude-sonnet-4-6" {
-		t.Fatalf("second model = %+v", got[1])
+	if got[0].CurrentVariantID != current {
+		t.Fatalf("selected variant ID = %q, want %q", got[0].CurrentVariantID, current)
+	}
+	if got[1].Name != "claude-sonnet-4-6" || got[2].Name != "gemini-pro-orchestrator-neon" ||
+		got[3].Name != "gemini-pro-orchestrator" || got[4].Name != "unrelated-high" {
+		t.Fatalf("non-effort variants were changed: %+v", got[1:])
 	}
 }
 
