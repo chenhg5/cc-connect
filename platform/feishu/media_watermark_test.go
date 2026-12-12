@@ -76,17 +76,22 @@ func TestDownloadedMediaCompletesAfterNewerTextWithoutStaleTimestamp(t *testing.
 				handler:              func(_ core.Platform, msg *core.Message) { delivered <- msg },
 			}
 			const sessionKey = "feishu:oc_test:root:om_parent"
+			admitted := p.admitInboundCreateTime(sessionKey, 1000)
+			if !admitted {
+				t.Fatal("original media was not admitted at ingress")
+			}
 			mediaDone := make(chan struct{})
 			go func() {
 				defer close(mediaDone)
 				p.dispatchMessage(context.Background(), tt.msgType, tt.content, nil,
-					"om_media", sessionKey, "", "", replyContext{}, tt.parentID, 1000)
+					"om_media", sessionKey, "", "", replyContext{admittedBeforeAsync: admitted}, tt.parentID, 1000)
 			}()
 			select {
 			case <-started:
 			case <-time.After(5 * time.Second):
 				t.Fatal("media download did not start")
 			}
+			p.admitInboundCreateTime(sessionKey, 2000)
 			p.dispatchMessage(context.Background(), "text", `{"text":"inspect the attachment"}`, nil,
 				"om_text", sessionKey, "", "", replyContext{}, "", 2000)
 			select {
@@ -112,5 +117,21 @@ func TestDownloadedMediaCompletesAfterNewerTextWithoutStaleTimestamp(t *testing.
 				t.Fatal("downloaded media was not delivered")
 			}
 		})
+	}
+}
+
+func TestOldTimeImageWithFreshIDKeepsOrderingHint(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitOff, 0)
+	h.engage("ou_a")
+	h.send("ou_a", "om_newer_text", "text", `{"text":"@_user_1 newer"}`, true, true)
+	newer := h.expect()
+	h.now -= 3 // A redelivery with a fresh ID but an older creation time.
+	h.send("ou_a", "om_old_image_new_id", "image", awImageContent, false, true)
+	image := h.expect()
+	if image.MessageID != "om_old_image_new_id" || len(image.Images) != 1 {
+		t.Fatalf("old image was not dispatched: id=%s images=%d", image.MessageID, len(image.Images))
+	}
+	if image.UserMessageTimeMs == 0 || image.UserMessageTimeMs >= newer.UserMessageTimeMs {
+		t.Fatalf("old image bypassed ordering: image=%d newer=%d", image.UserMessageTimeMs, newer.UserMessageTimeMs)
 	}
 }
