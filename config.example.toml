@@ -988,6 +988,38 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 # ANTHROPIC_DEFAULT_SONNET_MODEL = "K2.6"
 # ANTHROPIC_DEFAULT_OPUS_MODEL = "K2.6"
 
+# =============================================================================
+# CodeBuddy Agent / CodeBuddy 适配器
+# =============================================================================
+# Requires the CodeBuddy CLI installed and logged in:
+#   npm i -g @tencent-ai/codebuddy && codebuddy login
+# 需要先安装并登录 CodeBuddy CLI。
+#
+# [projects.agent]
+# type = "codebuddy"
+#
+# [projects.agent.options]
+# work_dir = "/path/to/project"
+# # cmd = "codebuddy"          # Custom binary (e.g. "cbc") / 自定义二进制
+# # model = "space-bunny"      # Default: whatever `codebuddy` reports on init / 默认用 CLI 上报值
+# # reasoning_effort = "high"  # minimal | low | medium | high | xhigh | max
+# # mode = "default"           # default | acceptEdits (edit) | plan | auto | bypassPermissions (yolo) | dontAsk (dont-ask)
+# # allowed_tools = ["Read", "Grep", "Glob"]
+# # disallowed_tools = ["WebSearch"]
+# # plugin_dir = []            # --plugin-dir, repeatable / 可传多个
+# # max_context_tokens = 0     # Optional --max-context-tokens / 可选
+# # context_window_tokens = 0  # Override the ctx% indicator window / 覆盖 ctx% 指示器的窗口
+# #
+# # Permission mode note / 模式说明:
+# # CodeBuddy may still ask for confirmation on HIGH/CRITICAL-risk tools even
+# # in bypassPermissions mode — cc-connect forwards those to the IM permission
+# # card. 即使在 bypassPermissions 模式，CodeBuddy 对高危操作仍可能询问，
+# # cc-connect 会转发到 IM 权限卡。
+#
+# # Optional env (e.g. custom config dir) / 可选环境变量
+# [projects.agent.options.env]
+# CODEBUDDY_CONFIG_DIR = "/home/user/.codebuddy"
+
 # Claude Code Router Integration / Claude Code Router 集成
 # Route Claude Code requests through Claude Code Router to use different model providers.
 # 通过 Claude Code Router 路由 Claude Code 请求，使用不同的模型提供商。
