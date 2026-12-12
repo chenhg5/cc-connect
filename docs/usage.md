@@ -1455,3 +1455,27 @@ tunneled through it.
 
 Full reference: [docs/telegram.md](./telegram.md#21-optional-use-a-proxy).
 This option was added in PR #389.
+
+### Offline five-stage doctor
+
+Run `cc-connect doctor --config /path/to/config.toml` before starting the bridge.
+Use `--project NAME` to limit agent/platform prerequisites, `--format json` for
+structured output, and `--lang en|zh|zh-TW|ja|es` for translated guidance.
+The five stable stage IDs are `authentication`, `permissions`, `connection`,
+`daemon`, and `delivery`. Each includes a status, evidence detail and next step.
+
+This preflight is offline and read-only: it does not construct agents/platforms,
+refresh authentication, run inference, send messages or change service settings.
+A configured token or installed CLI is not proof of authentication or delivery.
+Missing runtime evidence is `unknown`, never `pass`. Exit 1 means a failed
+prerequisite or invalid configuration; exit 2 means verification is incomplete
+(or command usage is invalid). Help exits 0. No offline result certifies that the
+bridge is healthy. Check `/doctor` in the running bridge for runtime evidence.
+
+The daemon stage compares the selected configuration with the `config.toml` in
+its recorded installation work directory when both files can be inspected. A
+match is still unverified: metadata can be stale, the daemon may be stopped, and
+its HOME/PATH may differ. Run `cc-connect daemon status` as the service owner;
+review the actual service environment before deciding to reinstall. No automatic
+repair is attempted. Existing `doctor user-isolation` remains a separate Unix
+subcommand.

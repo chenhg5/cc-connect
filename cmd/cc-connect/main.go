@@ -1725,6 +1725,8 @@ Flags:
   --help             Show this help message
 
 Commands:
+  doctor             Offline five-stage preflight (--config, --project, --format json)
+
   daemon             Manage cc-connect as a background service (systemd/launchd/schtasks)
     install          Install and start the daemon service
     uninstall        Remove the daemon service
