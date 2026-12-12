@@ -522,6 +522,12 @@ type stubDoneReactionPlatform struct {
 	doneCtxs  []any
 }
 
+type failedSendDoneReactionPlatform struct{ stubDoneReactionPlatform }
+
+func (p *failedSendDoneReactionPlatform) Send(context.Context, any, string) error {
+	return errors.New("platform rejected final reply")
+}
+
 func (p *stubDoneReactionPlatform) AddDoneReaction(replyCtx any) {
 	p.doneMu.Lock()
 	defer p.doneMu.Unlock()
@@ -1700,6 +1706,21 @@ func TestProcessInteractiveEvents_AddsDoneReactionAfterNormalReply(t *testing.T)
 	}
 	if len(ctxs) != 1 || ctxs[0] != "ctx-done" {
 		t.Fatalf("done reaction contexts = %#v, want [ctx-done]", ctxs)
+	}
+}
+
+func TestProcessInteractiveEvents_DoesNotMarkDoneWhenFinalSendFails(t *testing.T) {
+	p := &failedSendDoneReactionPlatform{stubDoneReactionPlatform: stubDoneReactionPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "feishu:failed-send"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("s-failed-send")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[key] = state
+	agentSession.events <- Event{Type: EventResult, Content: "final answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m-failed-send", time.Now(), nil, nil, state.replyCtx, 0)
+	if count, _ := p.doneSnapshot(); count != 0 {
+		t.Fatalf("done reactions = %d after failed final send, want 0", count)
 	}
 }
 

@@ -457,13 +457,18 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if v, ok := opts["reaction_emoji"].(string); ok && v == "none" {
 		reactionEmoji = ""
 	}
-	ackEmoji, _ := opts["ack_emoji"].(string)
-	ackEmoji = strings.TrimSpace(ackEmoji)
+	ackEmoji := "Get"
+	if configured, ok := opts["ack_emoji"].(string); ok {
+		ackEmoji = strings.TrimSpace(configured)
+	}
 	if strings.EqualFold(ackEmoji, "none") {
 		ackEmoji = ""
 	}
-	doneEmoji, _ := opts["done_emoji"].(string)
-	if doneEmoji == "none" {
+	doneEmoji := "Done"
+	if configured, ok := opts["done_emoji"].(string); ok {
+		doneEmoji = strings.TrimSpace(configured)
+	}
+	if strings.EqualFold(doneEmoji, "none") {
 		doneEmoji = ""
 	}
 	allowFrom, _ := opts["allow_from"].(string)
