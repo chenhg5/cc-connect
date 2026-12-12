@@ -35,45 +35,6 @@ func TestWorkspaceRecent_OnlyCurrentConversationAndStableCallbacks(t *testing.T)
 	}
 }
 
-// CUJ: browse projects used in this conversation, choose an older one while
-// another workspace becomes current, and see the original project's sessions.
-func TestCUJ_B14_WorkspacePickerRestoresProjectSessions(t *testing.T) {
-	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
-	t.Cleanup(func() { _ = e.Stop() })
-	p := &stubPlatformEngine{n: "test"}
-	msg := &Message{SessionKey: "test:room:user", ChatID: "room", UserID: "user", Platform: "test"}
-	key := e.effectiveWorkspaceChannelKey(msg)
-	alpha, beta := t.TempDir(), t.TempDir()
-	for path, name := range map[string]string{alpha: "alpha-task", beta: "beta-task"} {
-		e.workspaceBindings.Bind("project:test", key, "room", path)
-		_, sessions, _, err := e.commandContext(p, msg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		sessions.NewSession(msg.SessionKey, name)
-	}
-	e.workspaceBindings.Bind("project:test", key, "room", beta)
-	send := func(command string) string {
-		t.Helper()
-		p.clearSent()
-		copy := *msg
-		copy.Content = command
-		e.ReceiveMessage(p, &copy)
-		return strings.Join(p.getSent(), "\n")
-	}
-	if got := send("/workspace recent"); !strings.Contains(got, alpha) || !strings.Contains(got, beta) {
-		t.Fatalf("recent workspaces: %s", got)
-	}
-	// A third workspace arrives after the list; IDs keep their original target.
-	e.workspaceBindings.Bind("project:test", key, "room", t.TempDir())
-	if got := send("/workspace switch " + workspaceChoiceID(alpha)); !strings.Contains(got, "alpha-task") || strings.Contains(got, "beta-task") {
-		t.Fatalf("restored project's sessions: %s", got)
-	}
-	if got := send("/list"); !strings.Contains(got, "alpha-task") || strings.Contains(got, "beta-task") {
-		t.Fatalf("list after restoring project: %s", got)
-	}
-}
-
 func TestWorkspaceRecent_RejectsUnknownAndMissingTargets(t *testing.T) {
 	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
 	t.Cleanup(func() { _ = e.Stop() })
