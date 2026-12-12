@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -13,9 +12,9 @@ import (
 
 func TestStaleAskQuestionLogOmitsCallbackContent(t *testing.T) {
 	const sentinel = "SENTINEL_ASK_CALLBACK_CONTENT"
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	e := newTestEngine()
 	p := &stubPlatformEngine{n: "test"}
