@@ -15,7 +15,11 @@ func TestSessionPicker_ClickKeepsTargetAfterListReorders(t *testing.T) {
 	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
 	const key = "test:user"
+	trackSessionCommandFixtures(e.sessions, key, a.Name(), a.sessions)
 	e.ReceiveMessage(p, &Message{SessionKey: key, UserID: "user", Platform: p.Name(), Content: "/list"})
+	if len(p.repliedCards) != 1 {
+		t.Fatalf("list cards = %d, want 1", len(p.repliedCards))
+	}
 	var action string
 	for _, element := range p.repliedCards[0].Elements {
 		if item, ok := element.(CardListItem); ok && strings.Contains(item.Text, "wanted task") {
@@ -28,6 +32,7 @@ func TestSessionPicker_ClickKeepsTargetAfterListReorders(t *testing.T) {
 	// Another task arrives before the user taps the older card. Its custom
 	// name also happens to equal the original target's ID.
 	a.sessions = append([]AgentSessionInfo{{ID: "new-id", Summary: "new task"}}, a.sessions...)
+	trackSessionCommandFixtures(e.sessions, key, a.Name(), a.sessions)
 	e.sessions.SetSessionName("new-id", "target-id")
 	e.handleCardNavForUser(action, key, "user")
 	if got := e.sessions.GetOrCreateActive(key).GetAgentSessionID(); got != "target-id" {
@@ -47,6 +52,7 @@ func TestSessionPicker_PageUsesFullIDs(t *testing.T) {
 	}
 	e := NewEngine("test", a, nil, "", LangEnglish)
 	t.Cleanup(func() { _ = e.Stop() })
+	trackSessionCommandFixtures(e.sessions, "test:user", a.Name(), a.sessions)
 	card, err := e.renderListCard("test:user", 2)
 	if err != nil {
 		t.Fatal(err)
