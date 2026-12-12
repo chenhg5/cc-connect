@@ -234,10 +234,17 @@ type Platform struct {
 	// (thread, sender) and released with that sender's next @bot message;
 	// attachmentWaitTTL is also the activity TTL for the thread itself.
 	// See attachment_wait.go.
-	attachmentWait    string
-	attachmentWaitTTL time.Duration
-	attachmentStageMu sync.Mutex
-	attachmentStages  map[string]*attachmentStage
+	attachmentWait         string
+	attachmentWaitTTL      time.Duration
+	attachmentStageMu      sync.Mutex
+	attachmentStages       map[string]*attachmentStage
+	attachmentStageStopped bool
+	attachmentStageWG      sync.WaitGroup
+	// Preserve the highest creation time observed at the synchronous ingress
+	// boundary. Async attachment downloads may clear a time hint only when the
+	// releasing instruction was not already older than an observed message.
+	inboundOrderMu sync.Mutex
+	inboundOrder   map[string]int64
 
 	// pendingGroupHistory keeps text/post messages that were observed in an
 	// allowed group chat without an explicit bot trigger. It is deliberately
@@ -595,7 +602,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if err != nil {
 		return nil, err
 	}
-	if attachmentWait != attachmentWaitOff && !threadIsolation {
+	if attachmentWait == attachmentWaitMention && !threadIsolation {
 		slog.Warn(name + ": attachment_wait only applies with thread_isolation = true; ignoring")
 	}
 
@@ -2147,6 +2154,19 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			"chat_id", chatID, "message_id", messageID)
 		return nil
 	}
+	// Take a staged batch before the group history and @bot filters. A plain
+	// follow-up in an active topic is addressed to the bot only when this same
+	// sender already staged attachments. Authorization is checked before take,
+	// so an unauthorized event cannot consume another user's batch.
+	var staged []stagedAttachment
+	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
+	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
+		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFrom, userID) {
+		staged = p.takeStagedAttachments(sessionKey, userID)
+		if len(staged) > 0 {
+			triggered = true
+		}
+	}
 
 	// With history sharing enabled, observe ordinary text/post messages only
 	// after the chat-level allow list has admitted the chat. Do this before the
@@ -2179,6 +2199,8 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			// Feishu @all sends {"text":"@_all"} with 0 mentions.
 			case atEveryone:
 				slog.Debug(p.tag()+": responding to @all message", "chat_id", chatID)
+			case len(staged) > 0:
+				slog.Debug(p.tag()+": releasing staged attachments with same sender's text", "session_key", sessionKey)
 			// Once a thread has been engaged via @bot, allow follow-up
 			// attachment-only messages (image/file/audio) in the same thread
 			// through without re-mentioning the bot. Plain text and rich-text
@@ -2244,6 +2266,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
 	}
+	admittedBeforeDownload := p.admitInboundCreateTime(sessionKey, createTimeMs)
 
 	// Capture content before going async — the SDK may reuse the event object.
 	content := ""
@@ -2252,12 +2275,29 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
+	if p.attachmentWaitNextEnabled() && p.mentionedCommand(msgType, content, mentions) == "/new" {
+		p.clearStagedAttachments(sessionKey, userID)
+	}
+	if p.attachmentWaitNextEnabled() && userID != "" && canStageAttachment(msgType) && parentID == "" {
+		stageAttachmentOnly = true
+	}
 
 	if stageAttachmentOnly {
-		p.stageAttachment(sessionKey, userID, stagedAttachment{messageID: messageID, msgType: msgType, content: content})
+		bootstrap := false
+		if p.attachmentWaitNextEnabled() {
+			bootstrap = p.markThreadSessionActive(sessionKey)
+		}
+		p.stageAttachment(sessionKey, userID, stagedAttachment{
+			messageID: messageID, msgType: msgType, content: content,
+			sessionKey: sessionKey, userID: userID, chatID: chatID,
+			replyCtx: replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, bootstrapThread: bootstrap},
+			parentID: stringValue(msg.RootId),
+		})
 		return nil
 	}
-	var staged []stagedAttachment
+	if len(staged) == 0 && nextContent {
+		staged = p.takeStagedAttachments(sessionKey, userID)
+	}
 	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
 		p.threadIsolation && isThreadSessionKey(sessionKey) {
 		switch cmd := p.mentionedCommand(msgType, content, mentions); {
@@ -2269,6 +2309,15 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 
 	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+	for _, item := range staged {
+		if item.replyCtx.bootstrapThread {
+			rctx.bootstrapThread = true
+			if parentID == "" {
+				parentID = item.parentID
+			}
+			break
+		}
+	}
 	var groupHistoryCtx groupHistoryContext
 	if p.groupChatHistoryShare && chatType == "group" && !groupReplyAllForChat && botOpenID != "" && triggered {
 		scope := p.groupHistoryScope(msg, chatID)
@@ -2289,9 +2338,9 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// this is the first accepted message in an existing thread, remember that
 	// dispatch must bootstrap the agent context from the parent/root message.
 	if soloChat && holdScoped {
-		rctx.bootstrapThread = p.claimThreadQuoteBootstrap(sessionKey)
+		rctx.bootstrapThread = p.claimThreadQuoteBootstrap(sessionKey) || rctx.bootstrapThread
 	} else {
-		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey)
+		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey) || rctx.bootstrapThread
 	}
 	if rctx.bootstrapThread && parentID == "" {
 		parentID = stringValue(msg.RootId)
@@ -2301,7 +2350,14 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
+	dispatchTimeMs := createTimeMs
+	if len(staged) > 0 && admittedBeforeDownload {
+		// A later text may finish while these attachments download. The
+		// instruction was ordered at ingress, so its time is no longer a
+		// valid stale check after this asynchronous work.
+		dispatchTimeMs = 0
+	}
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, dispatchTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
@@ -2324,6 +2380,25 @@ func (p *Platform) replyUnauthorizedAccess(ctx context.Context, rctx replyContex
 // quickly and does not block the SDK event loop.
 func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64) {
 	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil)
+}
+
+// admitInboundCreateTime records ordering before any attachment download.
+// The core watermark remains the final stale check; this only decides whether
+// a delayed dispatch may omit its original timestamp without hiding a replay.
+func (p *Platform) admitInboundCreateTime(sessionKey string, createTimeMs int64) bool {
+	if sessionKey == "" || createTimeMs <= 0 {
+		return false
+	}
+	p.inboundOrderMu.Lock()
+	defer p.inboundOrderMu.Unlock()
+	if p.inboundOrder == nil {
+		p.inboundOrder = make(map[string]int64)
+	}
+	if createTimeMs < p.inboundOrder[sessionKey] {
+		return false
+	}
+	p.inboundOrder[sessionKey] = createTimeMs
+	return true
 }
 
 func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
@@ -2371,6 +2446,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		}
 		p.dispatchCoreMessage(msg)
 	}
+	orderingTimeMs := createTimeMs
 
 	switch msgType {
 	case "text":
@@ -2409,7 +2485,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quotedExtra,
 			Images: append(quoted.images, stagedImages...), Files: append(quotedFiles, stagedFiles...), ReplyCtx: rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: orderingTimeMs,
 		})
 
 	case "image":
@@ -2521,7 +2597,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quotedExtra, Images: append(quoted.images, images...), Files: files,
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: orderingTimeMs,
 		})
 
 	case "file":
@@ -6370,8 +6446,8 @@ func (p *Platform) Stop() error {
 	}
 	// Flush any pending image batches so buffered images aren't lost on shutdown.
 	p.flushImageBatches()
-	p.flushInboundCoalesced()
 	p.dropAllStagedAttachments()
+	p.flushInboundCoalesced()
 	return nil
 }
 
