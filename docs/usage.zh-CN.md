@@ -19,6 +19,7 @@ cc-connect 完整功能使用指南。
 - [语音消息（语音转文字）](#语音消息语音转文字)
 - [语音回复（文字转语音）](#语音回复文字转语音)
 - [图片与文件回传](#图片与文件回传)
+- [平台原生卡片](#平台原生卡片)
 - [生命周期钩子](#生命周期钩子)
 - [定时任务 (Cron)](#定时任务-cron)
 - [Shell 配置](#shell-配置)
@@ -866,6 +867,18 @@ cc-connect send --tts "你好"
 - 只能发送本机上 Agent 可访问到的文件。
 - 必须存在活跃会话；如果当前项目没有活动聊天上下文，命令会失败。
 - 目标平台在投递时还会校验自己的文件大小/类型上限；实际生效的是它与 `max_attachment_size_mb` 中**更小**的那个（通过了 cc-connect 的文件仍可能在投递时被平台拒绝）。
+
+---
+
+## 平台原生卡片
+
+脚本和 Agent 可以发送平台自身格式的卡片（目前为飞书/Lark 卡片 JSON），之后再原地替换它，例如把“运行中”的状态卡片改成“已完成”：
+
+```bash
+id=$(cc-connect send --card /tmp/build-card.json --uuid build-1234)
+```
+
+`cc-connect send --card` 输出卡片的 message id（若平台未返回 id，则在 stderr 给出警告、不输出 id，仍以 0 退出）；本地 API 的 `POST /cards/update` 按该 id 替换卡片。`--uuid` 是平台的去重键：卡片内容变化时必须换新的 uuid（一小时内同一 uuid 用于不同卡片时，cc-connect 返回 `409`）。不支持原生卡片发送或更新的平台返回 `501 Not Implemented`。完整的请求格式、`uuid` 规则和更新接口见 [Platform-Native Cards](native-cards.md)（英文）。
 
 ---
 

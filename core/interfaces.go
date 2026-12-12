@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"time"
 )
@@ -323,6 +324,22 @@ type InlineButtonSender interface {
 type CardSender interface {
 	SendCard(ctx context.Context, replyCtx any, card *Card) error
 	ReplyCard(ctx context.Context, replyCtx any, card *Card) error
+}
+
+// RawCardSender is an optional interface for platforms that send a card
+// authored by the caller in the platform's own format (a Feishu card JSON
+// object, for example) and report the message it became. A non-empty uuid
+// is the platform's send deduplication key (Feishu sends at most one
+// message per uuid within its window of about an hour). messageID may be
+// empty when the platform delivered the card without reporting an id.
+type RawCardSender interface {
+	SendRawCard(ctx context.Context, replyCtx any, card json.RawMessage, uuid string) (messageID string, err error)
+}
+
+// RawCardUpdater is an optional interface for platforms that replace a card
+// message they sent earlier, in place.
+type RawCardUpdater interface {
+	UpdateRawCard(ctx context.Context, messageID string, card json.RawMessage) error
 }
 
 // CardNavigationHandler is called by platforms to render a card for in-place
