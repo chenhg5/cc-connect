@@ -41,10 +41,13 @@ type Session struct {
 	// `/provider switch` (the agent_session_id survives on disk while the
 	// in-memory active provider does not). Empty means "no explicit choice
 	// — use whatever the agent's default is".
-	ActiveProvider string         `json:"active_provider,omitempty"`
-	History        []HistoryEntry `json:"history"`
-	CreatedAt      time.Time      `json:"created_at"`
-	UpdatedAt      time.Time      `json:"updated_at"`
+	ActiveProvider  string         `json:"active_provider,omitempty"`
+	Model           string         `json:"model,omitempty"`
+	ReasoningEffort string         `json:"reasoning_effort,omitempty"`
+	WorkDir         string         `json:"work_dir,omitempty"`
+	History         []HistoryEntry `json:"history"`
+	CreatedAt       time.Time      `json:"created_at"`
+	UpdatedAt       time.Time      `json:"updated_at"`
 	// LastUserActivity records when a real user message was last received.
 	// Unlike UpdatedAt (bumped by every session.Unlock including heartbeats and
 	// unsolicited agent output), this field is only updated when the engine
@@ -323,6 +326,42 @@ func (s *Session) GetActiveProvider() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ActiveProvider
+}
+
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	s.Model = strings.TrimSpace(model)
+	s.mu.Unlock()
+}
+
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
+}
+
+func (s *Session) SetReasoningEffort(effort string) {
+	s.mu.Lock()
+	s.ReasoningEffort = strings.TrimSpace(effort)
+	s.mu.Unlock()
+}
+
+func (s *Session) GetReasoningEffort() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ReasoningEffort
+}
+
+func (s *Session) SetWorkDir(dir string) {
+	s.mu.Lock()
+	s.WorkDir = strings.TrimSpace(dir)
+	s.mu.Unlock()
+}
+
+func (s *Session) GetWorkDir() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.WorkDir
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.
@@ -903,6 +942,9 @@ func (sm *SessionManager) saveLocked() {
 			HiddenFromList:               s.HiddenFromList,
 			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
 			HistoryBootstrapPending:      s.HistoryBootstrapPending,
+			Model:                        s.Model,
+			ReasoningEffort:              s.ReasoningEffort,
+			WorkDir:                      s.WorkDir,
 			History:                      append([]HistoryEntry(nil), s.History...),
 			CreatedAt:                    s.CreatedAt,
 			UpdatedAt:                    s.UpdatedAt,

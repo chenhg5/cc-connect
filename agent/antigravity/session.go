@@ -81,6 +81,10 @@ func newAntigravitySessionState(ctx context.Context, cmd string, extraArgs []str
 	return as
 }
 
+func (s *antigravitySession) GetModel() string           { return s.model }
+func (s *antigravitySession) GetReasoningEffort() string { return s.effort }
+func (s *antigravitySession) GetWorkDir() string         { return s.workDir }
+
 func (as *antigravitySession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	if !as.alive.Load() {
 		return fmt.Errorf("session is closed")

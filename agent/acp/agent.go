@@ -129,6 +129,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	// advertises one.
 	effort, _ := opts["reasoning_effort"].(string)
 	effort = strings.TrimSpace(effort)
+	model, _ := opts["model"].(string)
+	model = strings.TrimSpace(model)
 
 	return &Agent{
 		workDir:      workDir,
@@ -141,6 +143,9 @@ func New(opts map[string]any) (core.Agent, error) {
 		displayName:  displayName,
 		mode:         mode,
 
+		currentModel:         model,
+		modelOverride:        model,
+		currentThoughtLevel:  effort,
 		thoughtLevelOverride: effort,
 	}, nil
 }
@@ -261,6 +266,10 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithOptions(ctx, sessionID, core.SessionStartOptions{})
+}
+
+func (a *Agent) StartSessionWithOptions(ctx context.Context, sessionID string, opts core.SessionStartOptions) (core.AgentSession, error) {
 	a.mu.RLock()
 	command := a.cmd
 	allArgs := append(append([]string{}, a.cliExtraArgs...), a.args...)
@@ -271,13 +280,23 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extra = append(extra, a.sessionEnv...)
 	a.mu.RUnlock()
 
+	if wd := strings.TrimSpace(opts.WorkDir); wd != "" {
+		workDir = wd
+	}
+
 	a.modelsMu.RLock()
 	pendingModel := a.modelOverride
 	a.modelsMu.RUnlock()
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		pendingModel = m
+	}
 
 	a.thoughtMu.RLock()
 	pendingThought := a.thoughtLevelOverride
 	a.thoughtMu.RUnlock()
+	if e := strings.TrimSpace(opts.ReasoningEffort); e != "" {
+		pendingThought = e
+	}
 
 	return newACPSession(ctx, acpSessionConfig{
 		command:             command,
@@ -292,6 +311,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 		callbacks:           a,
 	})
 }
+
+var _ core.SessionOptionsStarter = (*Agent)(nil)
 
 func (a *Agent) Stop() error { return nil }
 
@@ -447,8 +468,9 @@ func (a *Agent) reportModels(current string, models []core.ModelOption) {
 	a.modelsMu.Lock()
 	a.modelsCache = models
 	// A server-reported current value (e.g. restored by session/load after
-	// a restart) must not clobber an explicit /model override.
-	if current != "" && a.modelOverride == "" {
+	// a restart, or a per-session live switch on one thread) must not clobber
+	// an explicit /model override or an already-known default.
+	if current != "" && a.modelOverride == "" && a.currentModel == "" {
 		a.currentModel = current
 	}
 	a.modelsMu.Unlock()
@@ -463,6 +485,9 @@ func (a *Agent) reportActiveSession(s *acpSession) {
 func (a *Agent) GetModel() string {
 	a.modelsMu.RLock()
 	defer a.modelsMu.RUnlock()
+	if a.modelOverride != "" {
+		return a.modelOverride
+	}
 	if a.currentModel != "" {
 		return a.currentModel
 	}
@@ -507,8 +532,9 @@ func (a *Agent) reportThoughtLevels(current string, levels []string) {
 	a.thoughtMu.Lock()
 	a.thoughtLevels = levels
 	// A server-reported current value (e.g. restored by session/load after
-	// a restart) must not clobber an explicit /reasoning override.
-	if current != "" && a.thoughtLevelOverride == "" {
+	// a restart, or a per-session live switch on one thread) must not clobber
+	// an explicit /reasoning override or an already-known default.
+	if current != "" && a.thoughtLevelOverride == "" && a.currentThoughtLevel == "" {
 		a.currentThoughtLevel = current
 	}
 	a.thoughtMu.Unlock()
@@ -524,6 +550,9 @@ func (a *Agent) reportThoughtLevels(current string, levels []string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.thoughtMu.RLock()
 	defer a.thoughtMu.RUnlock()
+	if a.thoughtLevelOverride != "" {
+		return a.thoughtLevelOverride
+	}
 	if a.currentThoughtLevel != "" {
 		return a.currentThoughtLevel
 	}

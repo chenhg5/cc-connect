@@ -119,6 +119,32 @@ type SessionEnvInjector interface {
 	SetSessionEnv(env []string)
 }
 
+// SessionStartOptions carries per-session overrides (workDir, model, reasoning)
+// so concurrent threads stay isolated instead of mutating shared agent state.
+type SessionStartOptions struct {
+	WorkDir         string
+	Model           string
+	ReasoningEffort string
+}
+
+// SessionOptionsStarter is an optional interface for agents that can spawn each
+// session with its own workDir, model, and reasoning effort without mutating
+// agent-wide defaults.
+type SessionOptionsStarter interface {
+	StartSessionWithOptions(ctx context.Context, sessionID string, opts SessionStartOptions) (AgentSession, error)
+}
+
+// LiveModelSetter is implemented by agent sessions that can change model live.
+type LiveModelSetter interface {
+	SetLiveModel(model string) bool
+}
+
+// LiveThoughtLevelSetter is implemented by agent sessions that can change
+// reasoning effort / thought level live without restarting the session.
+type LiveThoughtLevelSetter interface {
+	SetLiveThoughtLevel(level string) bool
+}
+
 // FormattingInstructionProvider is an optional interface for platforms that
 // provide platform-specific formatting instructions for the agent system prompt
 // (e.g., Slack mrkdwn vs standard Markdown).

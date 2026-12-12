@@ -4898,9 +4898,31 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
+	// Pin a newly started session's workDir for agents that support per-session
+	// options so later /dir changes for new threads never drift existing threads.
+	if _, perSession := agent.(SessionOptionsStarter); perSession && session.GetWorkDir() == "" {
+		if switcher, ok := agent.(WorkDirSwitcher); ok {
+			if wd := strings.TrimSpace(switcher.GetWorkDir()); wd != "" {
+				session.SetWorkDir(wd)
+				sessions.Save()
+			}
+		}
+	}
+
+	startAgentSession := func(sid string) (AgentSession, error) {
+		if starter, ok := agent.(SessionOptionsStarter); ok {
+			return starter.StartSessionWithOptions(e.ctx, sid, SessionStartOptions{
+				WorkDir:         session.GetWorkDir(),
+				Model:           session.GetModel(),
+				ReasoningEffort: session.GetReasoningEffort(),
+			})
+		}
+		return agent.StartSession(e.ctx, sid)
+	}
+
 	isResume := startSessionID != ""
 	startAt := time.Now()
-	agentSession, err := agent.StartSession(e.ctx, startSessionID)
+	agentSession, err := startAgentSession(startSessionID)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -4913,7 +4935,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
 			startAt = time.Now()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = startAgentSession("")
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -8879,7 +8901,28 @@ func (e *Engine) matchSession(sessions []AgentSessionInfo, manager *SessionManag
 	return nil
 }
 
+func activeSession(sessions *SessionManager, sessionKey string) *Session {
+	if sessions == nil || sessionKey == "" {
+		return nil
+	}
+	activeID := sessions.ActiveSessionID(sessionKey)
+	if activeID == "" {
+		return nil
+	}
+	return sessions.FindByID(activeID)
+}
+
 func (e *Engine) commandWorkDir(agent Agent, msg *Message) string {
+	if msg != nil && msg.SessionKey != "" {
+		if _, perSession := agent.(SessionOptionsStarter); perSession {
+			_, sessions := e.sessionContextForKey(msg.SessionKey)
+			if s := activeSession(sessions, msg.SessionKey); s != nil {
+				if wd := strings.TrimSpace(s.GetWorkDir()); wd != "" {
+					return normalizeWorkspacePath(wd)
+				}
+			}
+		}
+	}
 	if switcher, ok := agent.(WorkDirSwitcher); ok {
 		if wd := strings.TrimSpace(switcher.GetWorkDir()); wd != "" {
 			return normalizeWorkspacePath(wd)
@@ -9995,6 +10038,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 
 			s := sessions.GetOrCreateActive(sessionKey)
 			s.SetAgentSessionID("", "")
+			s.SetWorkDir(baseDir)
 			s.ClearHistory()
 			sessions.Save()
 
@@ -10066,6 +10110,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 
 	s := sessions.GetOrCreateActive(sessionKey)
 	s.SetAgentSessionID("", "")
+	s.SetWorkDir(newDir)
 	s.ClearHistory()
 	sessions.Save()
 
@@ -11323,6 +11368,11 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 
 			var sb strings.Builder
 			current := switcher.GetModel()
+			if _, perSession := agent.(SessionOptionsStarter); perSession {
+				if s := activeSession(sessions, msg.SessionKey); s != nil && s.GetModel() != "" {
+					current = s.GetModel()
+				}
+			}
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
@@ -11389,6 +11439,18 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		target = resolveModelSwitchTarget(target, models)
 	}
 
+	if _, perSession := agent.(SessionOptionsStarter); perSession {
+		e.applyPerSessionOption(p, msg, sessions, interactiveKey,
+			func(s *Session) { s.SetModel(target) },
+			func(as AgentSession) bool {
+				setter, ok := as.(LiveModelSetter)
+				return ok && setter.SetLiveModel(target)
+			},
+			MsgModelChangedSession, MsgModelChangeQueuedSession, target,
+		)
+		return
+	}
+
 	target, err = e.switchModelOnAgent(agent, target, agent == e.agent)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
@@ -11434,6 +11496,51 @@ func (e *Engine) deferRestartIfTurnInFlight(interactiveKey string) bool {
 	}
 	state.restartAfterTurn = true
 	return true
+}
+
+// applyLiveSessionOption applies a per-session live option mutation (model or
+// reasoning effort) to interactiveKey without holding state.mu across the RPC.
+func (e *Engine) applyLiveSessionOption(interactiveKey string, apply func(AgentSession) bool) (applied, deferred bool) {
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[interactiveKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		return false, false
+	}
+	state.mu.Lock()
+	if state.stopped || state.agentSession == nil || !state.agentSession.Alive() {
+		state.mu.Unlock()
+		return false, false
+	}
+	if state.busySession != nil && state.busySession.Busy() {
+		state.restartAfterTurn = true
+		state.mu.Unlock()
+		return false, true
+	}
+	as := state.agentSession
+	state.mu.Unlock()
+
+	return apply(as), false
+}
+
+func (e *Engine) applyPerSessionOption(
+	p Platform, msg *Message, sessions *SessionManager, interactiveKey string,
+	save func(*Session), liveApply func(AgentSession) bool,
+	changedKey, queuedKey MsgKey, target string,
+) {
+	s := sessions.GetOrCreateActive(msg.SessionKey)
+	save(s)
+	sessions.Save()
+
+	liveApplied, deferred := e.applyLiveSessionOption(interactiveKey, liveApply)
+	if !liveApplied && !deferred {
+		e.cleanupInteractiveState(interactiveKey)
+	}
+	if deferred {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(queuedKey, target))
+		return
+	}
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(changedKey, target))
 }
 
 // resolveModelAlias resolves a user-supplied string to a model name.
@@ -11549,7 +11656,7 @@ func (e *Engine) switchModelOnAgent(agent Agent, target string, persistConfig bo
 }
 
 func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
-	agent, sessions, _, err := e.commandContext(p, msg)
+	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
@@ -11570,6 +11677,11 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		if !supportsCards(p) {
 			var sb strings.Builder
 			current := switcher.GetReasoningEffort()
+			if _, perSession := agent.(SessionOptionsStarter); perSession {
+				if s := activeSession(sessions, msg.SessionKey); s != nil && s.GetReasoningEffort() != "" {
+					current = s.GetReasoningEffort()
+				}
+			}
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgReasoningDefault))
 			} else {
@@ -11605,7 +11717,7 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderReasoningCard(agent))
+		e.replyWithCard(p, msg.ReplyCtx, e.renderReasoningCardForSession(agent, msg.SessionKey))
 		return
 	}
 
@@ -11626,8 +11738,20 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	if _, perSession := agent.(SessionOptionsStarter); perSession {
+		e.applyPerSessionOption(p, msg, sessions, interactiveKey,
+			func(s *Session) { s.SetReasoningEffort(target) },
+			func(as AgentSession) bool {
+				setter, ok := as.(LiveThoughtLevelSetter)
+				return ok && setter.SetLiveThoughtLevel(target)
+			},
+			MsgReasoningChangedSession, MsgReasoningChangeQueuedSession, target,
+		)
+		return
+	}
+
 	switcher.SetReasoningEffort(target)
-	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
+	e.cleanupInteractiveState(interactiveKey)
 
 	s := sessions.GetOrCreateActive(msg.SessionKey)
 	s.SetAgentSessionID("", "")
@@ -13933,7 +14057,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 		return e.renderModelCard(sessionKey)
 	case "/reasoning":
 		agent, _ := e.sessionContextForKey(sessionKey)
-		return e.renderReasoningCard(agent)
+		return e.renderReasoningCardForSession(agent, sessionKey)
 	case "/mode":
 		return e.renderModeCard()
 	case "/lang":
@@ -14879,8 +15003,9 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	}
 
 	agent := e.agent
+	sessions := e.sessions
 	if sessionKey != "" {
-		agent, _ = e.sessionContextForKey(sessionKey)
+		agent, sessions = e.sessionContextForKey(sessionKey)
 	}
 
 	switcher, ok := agent.(ModelSwitcher)
@@ -14892,6 +15017,11 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
 	current := switcher.GetModel()
+	if _, perSession := agent.(SessionOptionsStarter); perSession {
+		if s := activeSession(sessions, sessionKey); s != nil && s.GetModel() != "" {
+			current = s.GetModel()
+		}
+	}
 
 	var sb strings.Builder
 	if current == "" {
@@ -14947,6 +15077,10 @@ func (e *Engine) renderModelSwitchResultCard(target string, err error) *Card {
 }
 
 func (e *Engine) renderReasoningCard(agent Agent) *Card {
+	return e.renderReasoningCardForSession(agent, "")
+}
+
+func (e *Engine) renderReasoningCardForSession(agent Agent, sessionKey string) *Card {
 	switcher, ok := agent.(ReasoningEffortSwitcher)
 	if !ok {
 		return e.simpleCard(e.i18n.T(MsgCardTitleReasoning), "orange", e.i18n.T(MsgReasoningNotSupported))
@@ -14957,6 +15091,14 @@ func (e *Engine) renderReasoningCard(agent Agent) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleReasoning), "orange", e.i18n.T(MsgReasoningNotSupported))
 	}
 	current := switcher.GetReasoningEffort()
+	if sessionKey != "" {
+		if _, perSession := agent.(SessionOptionsStarter); perSession {
+			_, sessions := e.sessionContextForKey(sessionKey)
+			if s := activeSession(sessions, sessionKey); s != nil && s.GetReasoningEffort() != "" {
+				current = s.GetReasoningEffort()
+			}
+		}
+	}
 
 	var sb strings.Builder
 	if current == "" {

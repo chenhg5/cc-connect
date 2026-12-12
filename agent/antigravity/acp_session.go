@@ -995,6 +995,10 @@ func (s *agyACPSession) GetUsageSource() string {
 	return "event"
 }
 
+func (s *agyACPSession) GetReasoningEffort() string {
+	return s.effort
+}
+
 func antigravityContextWindow(model string, override int) int {
 	if override > 0 {
 		return override
