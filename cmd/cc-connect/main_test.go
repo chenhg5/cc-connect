@@ -5,6 +5,7 @@ import (
 	"context"
 	"flag"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"os/exec"
@@ -654,5 +655,27 @@ func TestParseRootCLIOptionsHelp(t *testing.T) {
 func TestRunTopLevelCommandUnknown(t *testing.T) {
 	if runTopLevelCommand([]string{"bind", "--help"}) {
 		t.Fatal("runTopLevelCommand() handled unknown command")
+	}
+}
+
+func TestResetOnIdleDefaultLog(t *testing.T) {
+	level, msg := resetOnIdleDefaultLog()
+	if defaultResetOnIdleMins == 0 {
+		if level != slog.LevelDebug {
+			t.Fatalf("default 0: want debug level, got %v", level)
+		}
+		if strings.Contains(msg, "set reset_on_idle_mins = 0 to opt out") {
+			t.Fatalf("default 0: message must not tell users to set 0 to opt out: %q", msg)
+		}
+		if !strings.Contains(msg, "disabled") {
+			t.Fatalf("default 0: message should say idle reset is disabled: %q", msg)
+		}
+		return
+	}
+	if level != slog.LevelInfo {
+		t.Fatalf("default %d: want info level, got %v", defaultResetOnIdleMins, level)
+	}
+	if !strings.Contains(msg, "applying default") {
+		t.Fatalf("default %d: message should say a default is applied: %q", defaultResetOnIdleMins, msg)
 	}
 }

@@ -60,6 +60,23 @@ func resolveResetOnIdle(configured *int) (time.Duration, bool) {
 	return time.Duration(defaultResetOnIdleMins) * time.Minute, true
 }
 
+// resetOnIdleDefaultLog returns the log level and message used when a
+// project leaves reset_on_idle_mins unset. With defaultResetOnIdleMins == 0
+// nothing is being "applied": idle reset is simply off, so the note is only
+// useful at debug level and must not tell the user to set 0 to opt out of
+// something that is already off.
+func resetOnIdleDefaultLog() (slog.Level, string) {
+	if defaultResetOnIdleMins > 0 {
+		return slog.LevelInfo, "project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md"
+	}
+	return slog.LevelDebug, "project: reset_on_idle_mins not set, idle reset disabled — set reset_on_idle_mins = N to enable, see docs/usage.md"
+}
+
+func logResetOnIdleDefault(project string) {
+	level, msg := resetOnIdleDefaultLog()
+	slog.Log(context.Background(), level, msg, "project", project, "default_minutes", defaultResetOnIdleMins)
+}
+
 // logSizeSource describes where the resolved log size came from, so the
 // caller can log it and operators can audit the active setting without
 // grepping systemd/launchd definitions.
@@ -750,8 +767,7 @@ func main() {
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
 		if defaulted {
-			slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
-				"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
+			logResetOnIdleDefault(proj.Name)
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil {
 			mins := *proj.AgentSessionIdleTimeoutMins
@@ -1906,8 +1922,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
 	if defaulted {
-		slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
-			"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
+		logResetOnIdleDefault(proj.Name)
 	}
 	if proj.AgentSessionIdleTimeoutMins != nil {
 		mins := *proj.AgentSessionIdleTimeoutMins
