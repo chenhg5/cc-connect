@@ -35,6 +35,23 @@ func TestAttachmentWaitNextMergesSameSenderWithoutMention(t *testing.T) {
 	h.expectNone(100 * time.Millisecond)
 }
 
+func TestAttachmentWaitNextOldTimeFreshIDKeepsOrderingHint(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitNext, time.Minute)
+	h.engage("ou_a")
+	h.send("ou_a", "om_newer", "text", `{"text":"@_user_1 newer"}`, true, true)
+	newer := h.expect()
+	h.now -= 4 // Simulate a fresh-ID replay whose creation time predates om_newer.
+	h.send("ou_a", "om_old_file", "file", awFileContent, false, true)
+	h.send("ou_a", "om_old_instruction", "text", `{"text":"@_user_1 summarize"}`, true, true)
+	replayed := h.expect()
+	if replayed.MessageID != "om_old_instruction" || len(replayed.Files) != 1 {
+		t.Fatalf("old instruction was not assembled: id=%s files=%d", replayed.MessageID, len(replayed.Files))
+	}
+	if replayed.UserMessageTimeMs == 0 || replayed.UserMessageTimeMs >= newer.UserMessageTimeMs {
+		t.Fatalf("old instruction bypassed ordering: replay=%d newer=%d", replayed.UserMessageTimeMs, newer.UserMessageTimeMs)
+	}
+}
+
 func TestAttachmentWaitNextFirstThreadAttachmentKeepsBootstrap(t *testing.T) {
 	h := newAttachmentWaitHarness(t, attachmentWaitNext, time.Minute)
 	h.send("ou_a", "om_image", "image", awImageContent, true, true)

@@ -240,6 +240,11 @@ type Platform struct {
 	attachmentStages       map[string]*attachmentStage
 	attachmentStageStopped bool
 	attachmentStageWG      sync.WaitGroup
+	// Preserve the highest creation time observed at the synchronous ingress
+	// boundary. Async attachment downloads may clear a time hint only when the
+	// releasing instruction was not already older than an observed message.
+	inboundOrderMu sync.Mutex
+	inboundOrder   map[string]int64
 
 	// pendingGroupHistory keeps text/post messages that were observed in an
 	// allowed group chat without an explicit bot trigger. It is deliberately
@@ -2261,6 +2266,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
 	}
+	admittedBeforeDownload := p.admitInboundCreateTime(sessionKey, createTimeMs)
 
 	// Capture content before going async — the SDK may reuse the event object.
 	content := ""
@@ -2344,7 +2350,14 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
+	dispatchTimeMs := createTimeMs
+	if len(staged) > 0 && admittedBeforeDownload {
+		// A later text may finish while these attachments download. The
+		// instruction was ordered at ingress, so its time is no longer a
+		// valid stale check after this asynchronous work.
+		dispatchTimeMs = 0
+	}
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, dispatchTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
@@ -2367,6 +2380,25 @@ func (p *Platform) replyUnauthorizedAccess(ctx context.Context, rctx replyContex
 // quickly and does not block the SDK event loop.
 func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64) {
 	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil)
+}
+
+// admitInboundCreateTime records ordering before any attachment download.
+// The core watermark remains the final stale check; this only decides whether
+// a delayed dispatch may omit its original timestamp without hiding a replay.
+func (p *Platform) admitInboundCreateTime(sessionKey string, createTimeMs int64) bool {
+	if sessionKey == "" || createTimeMs <= 0 {
+		return false
+	}
+	p.inboundOrderMu.Lock()
+	defer p.inboundOrderMu.Unlock()
+	if p.inboundOrder == nil {
+		p.inboundOrder = make(map[string]int64)
+	}
+	if createTimeMs < p.inboundOrder[sessionKey] {
+		return false
+	}
+	p.inboundOrder[sessionKey] = createTimeMs
+	return true
 }
 
 func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
@@ -2415,10 +2447,6 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.dispatchCoreMessage(msg)
 	}
 	orderingTimeMs := createTimeMs
-	if len(staged) > 0 {
-		// Fetching staged media may finish after a later text was accepted.
-		orderingTimeMs = 0
-	}
 
 	switch msgType {
 	case "text":
