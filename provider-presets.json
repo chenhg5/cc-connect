@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "synap",
+      "display_name": "Synap",
+      "description": "Pay-per-token inference for open-weight models (Qwen3 Coder, gpt-oss, Muse Glimmer) on dedicated GPUs, with zero data retention, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "开源权重模型（Qwen3 Coder、gpt-oss、Muse Glimmer）按 Token 计费的推理服务，运行在专用 GPU 上，零数据保留，支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "Zero Data Retention"],
+      "tier": 3,
+      "website": "https://synap402.com",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://synap402.com",
+          "model": "qwen3-coder-30b",
+          "models": ["qwen3-coder-30b", "gpt-oss-20b", "meta/muse-glimmer-30b"]
+        },
+        "codex": {
+          "base_url": "https://synap402.com/v1",
+          "model": "qwen3-coder-30b",
+          "models": ["qwen3-coder-30b", "gpt-oss-20b", "meta/muse-glimmer-30b"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://synap402.com/v1",
+          "model": "qwen3-coder-30b",
+          "models": ["qwen3-coder-30b", "gpt-oss-20b", "meta/muse-glimmer-30b"]
+        }
+      }
     }
   ]
 }
