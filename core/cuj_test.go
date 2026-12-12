@@ -3220,3 +3220,90 @@ func TestCUJ_B16_PrivateChatEntryHelpAndNew(t *testing.T) {
 		t.Fatal("local onboarding commands started an agent")
 	}
 }
+
+// CUJ: browse projects used in this conversation, choose an older one while
+// another workspace becomes current, and see the original project's sessions.
+func TestCUJ_B14_WorkspacePickerRestoresProjectSessions(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{SessionKey: "test:room:user", ChatID: "room", UserID: "user", Platform: "test"}
+	key := e.effectiveWorkspaceChannelKey(msg)
+	alpha, beta := t.TempDir(), t.TempDir()
+	for path, name := range map[string]string{alpha: "alpha-task", beta: "beta-task"} {
+		e.workspaceBindings.Bind("project:test", key, "room", path)
+		_, sessions, _, err := e.commandContext(p, msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions.NewSession(msg.SessionKey, name)
+	}
+	e.workspaceBindings.Bind("project:test", key, "room", beta)
+	send := func(command string) string {
+		t.Helper()
+		p.clearSent()
+		copy := *msg
+		copy.Content = command
+		e.ReceiveMessage(p, &copy)
+		return strings.Join(p.getSent(), "\n")
+	}
+	if got := send("/workspace recent"); !strings.Contains(got, alpha) || !strings.Contains(got, beta) {
+		t.Fatalf("recent workspaces: %s", got)
+	}
+	// A third workspace arrives after the list; IDs keep their original target.
+	e.workspaceBindings.Bind("project:test", key, "room", t.TempDir())
+	if got := send("/workspace switch " + workspaceChoiceID(alpha)); !strings.Contains(got, "alpha-task") || strings.Contains(got, "beta-task") {
+		t.Fatalf("restored project's sessions: %s", got)
+	}
+	if got := send("/list"); !strings.Contains(got, "alpha-task") || strings.Contains(got, "beta-task") {
+		t.Fatalf("list after restoring project: %s", got)
+	}
+}
+
+// CUJ: a failed current workspace must not erase the earlier project's route.
+func TestCUJ_B16_MissingWorkspaceCanReturnToSavedTask(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{Platform: "test", SessionKey: "test:room:user", ChatID: "room", UserID: "user", ReplyCtx: "ctx"}
+	key := e.effectiveWorkspaceChannelKey(msg)
+	previous, current := normalizeWorkspacePath(t.TempDir()), normalizeWorkspacePath(t.TempDir())
+	e.workspaceBindings.Bind("project:test", key, "room", previous)
+	_, sessions, _, err := e.commandContext(p, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := sessions.NewSession(msg.SessionKey, "saved recovery task")
+	saved.AddHistory("user", "original task details")
+	e.workspaceBindings.Bind("project:test", key, "room", current)
+	if err := os.Remove(current); err != nil {
+		t.Fatal(err)
+	}
+	send := func(content string) string {
+		t.Helper()
+		p.clearSent()
+		next := *msg
+		next.Content = content
+		e.ReceiveMessage(p, &next)
+		return strings.Join(p.getSent(), "\n")
+	}
+	// Action 1: encountering the invalid route may show setup, but keeps history.
+	send("continue my task")
+	if e.workspaceBindings.Lookup("project:test", key) == nil {
+		t.Fatal("failed route erased the previous workspace")
+	}
+	// Action 2: browse actual recovery output and copy the previous target.
+	recent := send("/workspace recent")
+	command := "/workspace switch " + workspaceChoiceID(previous)
+	if !strings.Contains(recent, previous) || !strings.Contains(recent, command) {
+		t.Fatalf("recovery entry omitted saved project: %q", recent)
+	}
+	// Action 3: the copied action returns the original project's session list.
+	if got := send(command); !strings.Contains(got, "saved recovery task") {
+		t.Fatalf("original task unavailable after recovery: %q", got)
+	}
+	// Action 4: history is still the original record in the restored workspace.
+	if got := send("/history 10"); !strings.Contains(got, "original task details") {
+		t.Fatalf("recovery lost saved history: %q", got)
+	}
+}
