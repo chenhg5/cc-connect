@@ -752,6 +752,90 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 	}
 }
 
+// A later Send must not reset session-wide turn flags while the previous
+// process is still finishing. Otherwise its readLoop can falsely conclude
+// that OpenCode produced no result and permanently close the session.
+func TestOpencodeSessionSerializesOverlappingSends(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the fake opencode binary")
+	}
+	dir := t.TempDir()
+	firstStarted := filepath.Join(dir, "first-started")
+	firstRelease := filepath.Join(dir, "first-release")
+	secondStarted := filepath.Join(dir, "second-started")
+	script := filepath.Join(dir, "fake-opencode")
+	body := "#!/bin/sh\nprompt=$(cat)\n" +
+		"case \"$prompt\" in\n" +
+		"  first) touch \"$FIRST_STARTED\";;\n" +
+		"  second) touch \"$SECOND_STARTED\";;\n" +
+		"esac\n" +
+		"echo '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n" +
+		"echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n" +
+		"if [ \"$prompt\" = first ]; then\n" +
+		"  while [ ! -e \"$FIRST_RELEASE\" ]; do sleep 0.01; done\n" +
+		"fi\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubOpenCodeServer(t, func([]string) (string, error) { return "", errors.New("serve is broken") })
+	s, err := newOpencodeSession(context.Background(), script, nil, dir, "openai/test", "default", "", "ses_test",
+		[]string{"FIRST_STARTED=" + firstStarted, "FIRST_RELEASE=" + firstRelease, "SECOND_STARTED=" + secondStarted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(firstRelease, nil, 0o600); _ = s.Close() })
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(firstStarted); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first process did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- s.Send("second", "", nil, nil) }()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second Send returned before the first process exited: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.WriteFile(firstRelease, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second Send failed after first turn: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Send did not start after first process exited")
+	}
+	for results := 0; results < 2; {
+		select {
+		case evt := <-s.Events():
+			if evt.Type == core.EventError {
+				t.Fatalf("overlapping Send closed session: %v", evt.Error)
+			}
+			if evt.Type == core.EventResult {
+				results++
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("received %d of 2 turn results", results)
+		}
+	}
+	if _, err := os.Stat(secondStarted); err != nil {
+		t.Fatalf("second process did not start: %v", err)
+	}
+	if !s.Alive() {
+		t.Fatal("session closed after two successful turns")
+	}
+}
+
 func TestOpencodeSessionRetriesPermissionPreparationOnce(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
