@@ -1,12 +1,21 @@
 package helper
 
-import "testing"
+import (
+	"fmt"
+	"net"
+	"testing"
+)
 
-func TestFreePortPairKeepsBridgeAndGatewayDistinct(t *testing.T) {
-	for i := 0; i < 20; i++ {
-		bridge, gateway := freePortPair(t)
-		if bridge <= 0 || gateway <= 0 || bridge == gateway {
-			t.Fatalf("bridge port %d and gateway port %d must be distinct", bridge, gateway)
-		}
+func TestFreeBridgePortReleasesReservation(t *testing.T) {
+	port := freeBridgePort(t)
+	if port <= 0 {
+		t.Fatalf("expected an ephemeral port, got %d", port)
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
 	}
 }

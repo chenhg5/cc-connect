@@ -459,6 +459,8 @@ level = "info" # debug, info, warn, error
 # =============================================================================
 # Allow external adapters written in any language to connect at runtime.
 # 允许使用任何语言编写的外部适配器在运行时动态接入。
+# When enabled, projects may omit [[projects.platforms]] and use Bridge alone.
+# 启用后，项目可省略 [[projects.platforms]]，仅通过 Bridge 收发消息。
 # See docs/bridge-protocol.md for the full protocol specification.
 # 完整协议规范请参阅 docs/bridge-protocol.md。
 #

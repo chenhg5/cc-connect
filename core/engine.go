@@ -358,6 +358,7 @@ type RateLimitCfg struct {
 type Engine struct {
 	name                  string
 	agent                 Agent
+	platformsMu           sync.RWMutex
 	platforms             []Platform
 	sessions              *SessionManager
 	ctx                   context.Context
@@ -1131,7 +1132,7 @@ func (e *Engine) SetLanguageSaveFunc(fn func(Language) error) {
 // findObserverTarget returns the first platform that implements ObserverTarget,
 // or nil if none do.
 func (e *Engine) findObserverTarget() ObserverTarget {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if ot, ok := p.(ObserverTarget); ok {
 			return ot
 		}
@@ -1167,11 +1168,19 @@ func (e *Engine) SetModelSaveFunc(fn func(model string) error) {
 	e.modelSaveFunc = fn
 }
 
-// AddPlatform appends a platform to the engine after construction.
-// The platform is started and wired during the next Engine.Start call,
-// or if the engine is already running, it is started immediately.
+// AddPlatform appends an already configured platform to the engine.
 func (e *Engine) AddPlatform(p Platform) {
+	e.platformsMu.Lock()
+	defer e.platformsMu.Unlock()
 	e.platforms = append(e.platforms, p)
+}
+
+// platformSnapshot returns a read-only view. AddPlatform only appends, so
+// concurrent readers can continue to use the existing elements.
+func (e *Engine) platformSnapshot() []Platform {
+	e.platformsMu.RLock()
+	defer e.platformsMu.RUnlock()
+	return e.platforms
 }
 
 func (e *Engine) SetCronScheduler(cs *CronScheduler) {
@@ -1616,7 +1625,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 	}
 
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -1626,7 +1635,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
 	// Search for a known platform name within the key and strip the prefix.
 	if targetPlatform == nil {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			needle := ":" + p.Name() + ":"
 			if idx := strings.Index(sessionKey, needle); idx >= 0 {
 				targetPlatform = p
@@ -1837,7 +1846,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	}
 
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -1845,7 +1854,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	}
 	// Multi-workspace fallback: strip workspace prefix from session key.
 	if targetPlatform == nil {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			needle := ":" + p.Name() + ":"
 			if idx := strings.Index(sessionKey, needle); idx >= 0 {
 				targetPlatform = p
@@ -2419,7 +2428,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	}
 
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -2429,7 +2438,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
 	// Search for a known platform name within the key and strip the prefix.
 	if targetPlatform == nil {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			needle := ":" + p.Name() + ":"
 			if idx := strings.Index(sessionKey, needle); idx >= 0 {
 				targetPlatform = p
@@ -2478,10 +2487,11 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	platforms := e.platformSnapshot()
 	var startErrs []error
 	readyCount := 0
 	pendingCount := 0
-	for _, p := range e.platforms {
+	for _, p := range platforms {
 		_, isAsync := p.(AsyncRecoverablePlatform)
 		if async, ok := p.(AsyncRecoverablePlatform); ok {
 			async.SetLifecycleHandler(e)
@@ -2509,11 +2519,11 @@ func (e *Engine) Start() error {
 			"pending", pendingCount,
 			"failed", len(startErrs))
 	} else {
-		slog.Info("engine started", "project", e.name, "agent", e.agent.Name(), "platforms", len(e.platforms))
+		slog.Info("engine started", "project", e.name, "agent", e.agent.Name(), "platforms", len(platforms))
 	}
 
 	// Only return error if ALL platforms failed
-	if len(startErrs) == len(e.platforms) && len(e.platforms) > 0 {
+	if len(startErrs) == len(platforms) && len(platforms) > 0 {
 		return startErrs[0] // Return first error
 	}
 
@@ -2535,7 +2545,7 @@ func (e *Engine) Stop() error {
 
 	// Stop platforms after cancellation so they can unwind against the closed context.
 	var errs []error
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if err := p.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("stop platform %s: %w", p.Name(), err))
 		}
@@ -10312,8 +10322,9 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
-		platNames := make([]string, len(e.platforms))
-		for i, pl := range e.platforms {
+		platforms := e.platformSnapshot()
+		platNames := make([]string, len(platforms))
+		for i, pl := range platforms {
 			platNames[i] = pl.Name()
 		}
 		platformStr := strings.Join(platNames, ", ")
@@ -10731,9 +10742,10 @@ func (e *Engine) renderDirCardSafe(sessionKey string, page int) *Card {
 
 func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
-	platNames := make([]string, len(e.platforms))
+	platforms := e.platformSnapshot()
+	platNames := make([]string, len(platforms))
 	var degraded []string
-	for i, pl := range e.platforms {
+	for i, pl := range platforms {
 		name := pl.Name()
 		// Issue #1618: surface per-platform degraded state (e.g. Lark
 		// bot open_id unresolved) inline in the platform list and as
@@ -13127,14 +13139,14 @@ func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTar
 			platformName = strippedKey[:idx]
 		}
 		var targetPlatform Platform
-		for _, candidate := range e.platforms {
+		for _, candidate := range e.platformSnapshot() {
 			if candidate.Name() == platformName {
 				targetPlatform = candidate
 				break
 			}
 		}
 		if targetPlatform == nil {
-			for _, candidate := range e.platforms {
+			for _, candidate := range e.platformSnapshot() {
 				needle := ":" + candidate.Name() + ":"
 				if idx := strings.Index(strippedKey, needle); idx >= 0 {
 					targetPlatform = candidate
@@ -13413,7 +13425,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 			platformName = strippedKey[:idx]
 		}
 		var targetPlatform Platform
-		for _, candidate := range e.platforms {
+		for _, candidate := range e.platformSnapshot() {
 			if candidate.Name() == platformName {
 				targetPlatform = candidate
 				break
@@ -13422,7 +13434,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 		// Fallback: multi-workspace mode may prefix the session key with the
 		// workspace path (same heuristic as ExecuteCronJob / ExecuteHeartbeat).
 		if targetPlatform == nil {
-			for _, candidate := range e.platforms {
+			for _, candidate := range e.platformSnapshot() {
 				needle := ":" + candidate.Name() + ":"
 				if idx := strings.Index(strippedKey, needle); idx >= 0 {
 					targetPlatform = candidate
@@ -14656,7 +14668,7 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 
 	platformName := extractPlatformName(sessionKey)
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -14719,7 +14731,7 @@ func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveSt
 func (e *Engine) pushModelSwitchResultCard(sessionKey string, card *Card) {
 	platformName := extractPlatformName(sessionKey)
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -15746,7 +15758,7 @@ func (e *Engine) renderSkillsCard(registry *SkillRegistry) *Card {
 }
 
 func (e *Engine) renderDoctorCard() *Card {
-	results := RunDoctorChecks(e.ctx, e.agent, e.platforms, e.dataDir)
+	results := RunDoctorChecks(e.ctx, e.agent, e.platformSnapshot(), e.dataDir)
 	report := FormatDoctorResults(results, e.i18n)
 	return NewCard().
 		Title(e.i18n.T(MsgCardTitleDoctor), "orange").
@@ -17258,7 +17270,7 @@ func (e *Engine) renderWhoamiCard(msg *Message) *Card {
 // ── /doctor command ─────────────────────────────────────────
 
 func (e *Engine) cmdDoctor(p Platform, msg *Message) {
-	results := RunDoctorChecks(e.ctx, e.agent, e.platforms, e.dataDir)
+	results := RunDoctorChecks(e.ctx, e.agent, e.platformSnapshot(), e.dataDir)
 	report := FormatDoctorResults(results, e.i18n)
 	e.reply(p, msg.ReplyCtx, report)
 }
@@ -17818,7 +17830,7 @@ func relayConversationKey(fromProject, platformName, chatID string) string {
 }
 
 func (e *Engine) platformForName(name string) Platform {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if strings.EqualFold(p.Name(), name) {
 			return p
 		}

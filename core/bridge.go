@@ -32,10 +32,13 @@ type BridgeServer struct {
 	insecure    bool // allow running without token (local dev only)
 	stateMu     sync.RWMutex
 	server      *http.Server
+	serveDone   chan struct{}
 	listening   bool
 	lastError   string
 
 	mu       sync.RWMutex
+	stopping bool
+	conns    map[*websocket.Conn]struct{}
 	adapters map[string]*bridgeAdapter // platform name → adapter
 
 	enginesMu sync.RWMutex
@@ -194,6 +197,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		corsOrigins: corsOrigins,
 		insecure:    insecure,
 		adapters:    make(map[string]*bridgeAdapter),
+		conns:       make(map[*websocket.Conn]struct{}),
 		engines:     make(map[string]*bridgeEngineRef),
 	}
 }
@@ -214,33 +218,50 @@ func (bs *BridgeServer) RegisterEngine(projectName string, engine *Engine, bp *B
 	bs.engines[projectName] = &bridgeEngineRef{engine: engine, platform: bp}
 }
 
-// Start binds the HTTP/WebSocket endpoint before reporting success.
-func (bs *BridgeServer) Start() error {
-	mux := http.NewServeMux()
+// bridgeMux returns invalid or conflicting ServeMux patterns as startup errors.
+func (bs *BridgeServer) bridgeMux() (mux *http.ServeMux, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("bridge: invalid WebSocket path %q: %v", bs.path, recovered)
+		}
+	}()
+	mux = http.NewServeMux()
 	mux.HandleFunc(bs.path, bs.handleWS)
-
-	// Session management REST endpoints (with CORS support)
 	mux.HandleFunc("/bridge/sessions", bs.corsHTTP(bs.authHTTP(bs.handleSessions)))
 	mux.HandleFunc("/bridge/sessions/", bs.corsHTTP(bs.authHTTP(bs.handleSessionRoutes)))
+	return mux, nil
+}
+
+// Start binds the HTTP/WebSocket endpoint before reporting success.
+func (bs *BridgeServer) Start() error {
+	mux, err := bs.bridgeMux()
+	if err != nil {
+		bs.recordStartError(err)
+		return err
+	}
 
 	addr := fmt.Sprintf(":%d", bs.port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		bs.stateMu.Lock()
-		bs.listening = false
-		bs.lastError = err.Error()
-		bs.stateMu.Unlock()
-		return fmt.Errorf("bridge: listen on %s: %w", addr, err)
+		err = fmt.Errorf("bridge: listen on %s: %w", addr, err)
+		bs.recordStartError(err)
+		return err
 	}
 	server := &http.Server{Addr: addr, Handler: mux}
+	bs.mu.Lock()
+	bs.stopping = false
+	bs.mu.Unlock()
+	done := make(chan struct{})
 	bs.stateMu.Lock()
 	bs.server = server
+	bs.serveDone = done
 	bs.listening = true
 	bs.lastError = ""
 	bs.stateMu.Unlock()
 
 	go func() {
-		slog.Info("bridge: server started", "addr", addr, "path", bs.path)
+		defer close(done)
+		slog.Info("bridge: server started", "addr", ln.Addr(), "path", bs.path)
 		serveErr := server.Serve(ln)
 		bs.stateMu.Lock()
 		bs.listening = false
@@ -253,6 +274,13 @@ func (bs *BridgeServer) Start() error {
 		}
 	}()
 	return nil
+}
+
+func (bs *BridgeServer) recordStartError(err error) {
+	bs.stateMu.Lock()
+	defer bs.stateMu.Unlock()
+	bs.listening = false
+	bs.lastError = err.Error()
 }
 
 // Listening reports whether the bridge endpoint is accepting connections.
@@ -301,14 +329,16 @@ func (bs *BridgeServer) setCORS(w http.ResponseWriter, r *http.Request) {
 // Stop shuts down the server and closes all adapter connections.
 func (bs *BridgeServer) Stop() {
 	bs.mu.Lock()
-	for _, a := range bs.adapters {
-		a.conn.Close()
+	bs.stopping = true
+	for conn := range bs.conns {
+		_ = conn.Close()
 	}
-	bs.adapters = make(map[string]*bridgeAdapter)
+	clear(bs.conns)
+	clear(bs.adapters)
 	bs.mu.Unlock()
 
 	bs.stateMu.RLock()
-	server := bs.server
+	server, done := bs.server, bs.serveDone
 	bs.stateMu.RUnlock()
 	if server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -316,9 +346,7 @@ func (bs *BridgeServer) Stop() {
 		if err := server.Shutdown(ctx); err != nil && err != http.ErrServerClosed {
 			slog.Debug("bridge: server shutdown failed", "error", err)
 		}
-		bs.stateMu.Lock()
-		bs.listening = false
-		bs.stateMu.Unlock()
+		<-done
 	}
 }
 
@@ -814,6 +842,19 @@ func (bs *BridgeServer) handleWS(w http.ResponseWriter, r *http.Request) {
 func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	defer conn.Close()
 
+	bs.mu.Lock()
+	if bs.stopping {
+		bs.mu.Unlock()
+		return
+	}
+	bs.conns[conn] = struct{}{}
+	bs.mu.Unlock()
+	defer func() {
+		bs.mu.Lock()
+		delete(bs.conns, conn)
+		bs.mu.Unlock()
+	}()
+
 	if err := conn.SetReadDeadline(time.Now().Add(90 * time.Second)); err != nil {
 		slog.Debug("bridge: set read deadline failed", "error", err)
 		return
@@ -860,12 +901,25 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	}
 
 	bs.mu.Lock()
+	if _, tracked := bs.conns[conn]; !tracked {
+		bs.mu.Unlock()
+		return
+	}
 	if old, exists := bs.adapters[reg.Platform]; exists {
 		old.conn.Close()
 		slog.Info("bridge: replaced existing adapter", "platform", reg.Platform)
 	}
 	bs.adapters[reg.Platform] = adapter
 	bs.mu.Unlock()
+
+	defer func() {
+		bs.mu.Lock()
+		if bs.adapters[reg.Platform] == adapter {
+			delete(bs.adapters, reg.Platform)
+		}
+		bs.mu.Unlock()
+		slog.Info("bridge: adapter disconnected", "platform", reg.Platform)
+	}()
 
 	if err := writeJSON(conn, &adapter.writeMu, map[string]any{"type": "register_ack", "ok": true}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -880,15 +934,6 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	}
 
 	slog.Info("bridge: adapter registered", "platform", reg.Platform, "capabilities", reg.Capabilities)
-
-	defer func() {
-		bs.mu.Lock()
-		if bs.adapters[reg.Platform] == adapter {
-			delete(bs.adapters, reg.Platform)
-		}
-		bs.mu.Unlock()
-		slog.Info("bridge: adapter disconnected", "platform", reg.Platform)
-	}()
 
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(90 * time.Second)); err != nil {

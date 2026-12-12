@@ -1162,11 +1162,30 @@ path = "/bridge/ws"             # WebSocket 端点路径
 cors_origins = ["*"]            # 允许的 CORS 来源；留空则不设置 CORS
 ```
 
+以下最小配置只使用 Bridge 收发消息，可以省略 `[[projects.platforms]]`：
+
+```toml
+[bridge]
+enabled = true
+token = "your-bridge-secret"
+
+[[projects]]
+name = "external"
+
+[projects.agent]
+type = "claudecode"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+```
+
+启用 Bridge 后，静态消息平台可选。外部适配器可以在 cc-connect 启动后连接。只要有项目未配置静态平台，Bridge 监听失败就会导致启动失败。
+
 然后重启 cc-connect。
 
 ### 认证方式
 
-所有 Bridge 连接需要 token 认证，支持三种方式：
+Bridge 需要 token 认证。仅在本地开发时，可以显式设置 `insecure = true` 并留空 token。提供 token 的方式有三种：
 
 - URL 参数：`?token=<bridge-token>`
 - 请求头：`Authorization: Bearer <bridge-token>`

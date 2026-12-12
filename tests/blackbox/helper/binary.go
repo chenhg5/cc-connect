@@ -96,21 +96,14 @@ func moduleRoot() (string, error) {
 	return filepath.Dir(mod), nil
 }
 
-// freePortPair keeps both listeners open while selecting ports so the bridge
-// and gateway in one binary test cannot receive the same ephemeral port.
-func freePortPair(t *testing.T) (int, int) {
+func freeBridgePort(t *testing.T) int {
 	t.Helper()
 	bridge, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("blackbox: free bridge port: %v", err)
 	}
 	defer func() { _ = bridge.Close() }()
-	gateway, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("blackbox: free gateway port: %v", err)
-	}
-	defer func() { _ = gateway.Close() }()
-	return bridge.Addr().(*net.TCPAddr).Port, gateway.Addr().(*net.TCPAddr).Port
+	return bridge.Addr().(*net.TCPAddr).Port
 }
 
 // binaryConfig is the config.toml written for one Env. Only the fields the
@@ -124,20 +117,14 @@ type binaryConfig struct {
 }
 
 type binaryProjectSection struct {
-	Name      string                  `toml:"name"`
-	Agent     binaryAgentSection      `toml:"agent"`
-	Platforms []binaryPlatformSection `toml:"platforms"`
+	Name  string             `toml:"name"`
+	Agent binaryAgentSection `toml:"agent"`
 }
 
 type binaryAgentSection struct {
 	Type      string           `toml:"type"`
 	Options   map[string]any   `toml:"options"`
 	Providers []map[string]any `toml:"providers,omitempty"`
-}
-
-type binaryPlatformSection struct {
-	Type    string         `toml:"type"`
-	Options map[string]any `toml:"options"`
 }
 
 // binaryProcess is a running cc-connect started for one Env.
@@ -175,7 +162,7 @@ func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, prof
 	home := t.TempDir()
 	dataDir := filepath.Join(home, ".cc-connect")
 	workDir, _ := agentOpts["work_dir"].(string)
-	bridgePort, gatewayPort := freePortPair(t)
+	bridgePort := freeBridgePort(t)
 	token := randomToken(t)
 
 	opts := make(map[string]any, len(agentOpts)+1)
@@ -200,19 +187,6 @@ func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, prof
 		Projects: []binaryProjectSection{{
 			Name:  binaryProject,
 			Agent: agent,
-			// A project must declare at least one platform. A cloud_web
-			// gateway that listens on loopback and never registers anywhere
-			// satisfies that without any outbound traffic; the test talks to
-			// the project only through the bridge.
-			Platforms: []binaryPlatformSection{{
-				Type: "cloud_web",
-				Options: map[string]any{
-					"transport": "gateway",
-					"token":     token,
-					"base_url":  "http://127.0.0.1:9",
-					"listen":    fmt.Sprintf("127.0.0.1:%d", gatewayPort),
-				},
-			}},
 		}},
 	}
 

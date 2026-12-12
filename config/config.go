@@ -179,6 +179,11 @@ type BridgeConfig struct {
 	Insecure    *bool    `toml:"insecure,omitempty"`     // allow running without token (local dev only); default false
 }
 
+// IsEnabled reports whether the global Bridge transport is explicitly enabled.
+func (c BridgeConfig) IsEnabled() bool {
+	return c.Enabled != nil && *c.Enabled
+}
+
 // HookConfig is a single event hook rule.
 type HookConfig struct {
 	Event   string `toml:"event"`             // event name or "*"
@@ -711,7 +716,7 @@ func load(path string) (*Config, error) {
 }
 
 // LoadPermissive loads the config file and performs all validation except the
-// "at least one platform per project" check. Use this for commands (like
+// messaging transport requirement. Use this for commands (like
 // `cc-connect web`) that should work even before platforms are configured.
 func LoadPermissive(path string) (*Config, error) {
 	cfg, err := load(path)
@@ -1092,7 +1097,7 @@ func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
 	return "legacy"
 }
 
-// validatePermissive is like validate but skips the "at least one platform"
+// validatePermissive is like validate but skips the messaging transport
 // requirement so that commands like `cc-connect web` can operate on agent-only
 // configs before platforms have been set up.
 func (c *Config) validatePermissive() error {
@@ -1136,8 +1141,8 @@ func (c *Config) validateInternal(permissive bool) error {
 		if proj.Agent.Type == "" {
 			return fmt.Errorf("config: %s.agent.type is required", prefix)
 		}
-		if len(proj.Platforms) == 0 && !permissive {
-			return fmt.Errorf("config: %s needs at least one [[projects.platforms]]", prefix)
+		if len(proj.Platforms) == 0 && !c.Bridge.IsEnabled() && !permissive {
+			return fmt.Errorf("config: %s needs at least one [[projects.platforms]] or [bridge] enabled", prefix)
 		}
 		for j, p := range proj.Platforms {
 			if p.Type == "" {
@@ -4097,7 +4102,7 @@ func EnableWebAdmin(mgmtToken, bridgeToken string) (*WebSetupResult, error) {
 	}
 
 	mgmtEnabled := cfg.Management.Enabled != nil && *cfg.Management.Enabled
-	bridgeEnabled := cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled
+	bridgeEnabled := cfg.Bridge.IsEnabled()
 
 	if mgmtEnabled && bridgeEnabled {
 		return &WebSetupResult{
