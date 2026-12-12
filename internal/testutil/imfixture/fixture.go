@@ -16,7 +16,11 @@ type Case struct {
 	Body      string
 	Fragments []string
 	Links     []string
-	Exact     bool
+	// Code is the literal content of inline/fenced code regions, without
+	// delimiters, their separator newline, or fence language metadata. Rich adapters can check the
+	// decoded regions independently of surrounding presentation.
+	Code  []string
+	Exact bool
 }
 
 // Cases returns fresh values so one adapter cannot change another's contract.
@@ -28,6 +32,9 @@ func Cases() []Case {
 		{Name: "list_quote", Body: "- First task\n- Second task\n\n> Keep this warning", Fragments: []string{"First task", "Second task", "Keep this warning"}},
 		{Name: "link_destination", Body: "See [差异](https://example.invalid/diff?from=one&to=two) before continuing.", Fragments: []string{"See", "差异", "before continuing."}, Links: []string{"https://example.invalid/diff?from=one&to=two"}},
 		{Name: "inline_code", Body: "Keep `user_id` and `a*b` exactly.", Fragments: []string{"Keep", "user_id", "a*b", "exactly."}},
+		{Name: "inline_code_operators", Body: "Keep `a*b*c` and `fn(*args, **kwargs)` unchanged.", Fragments: []string{"Keep", "a*b*c", "fn(*args, **kwargs)", "unchanged."}, Code: []string{"a*b*c", "fn(*args, **kwargs)"}},
+		{Name: "fenced_python3", Body: "```python3\nfn(*args, **kwargs)\nproduct = a*b*c\n```", Fragments: []string{"fn(*args, **kwargs)", "product = a*b*c"}, Code: []string{"fn(*args, **kwargs)\nproduct = a*b*c"}},
+		{Name: "fenced_cpp", Body: "```c++\nauto product = a*b*c;\nstd::cout << \"**literal**\";\n```", Fragments: []string{"auto product = a*b*c;", "std::cout << \"**literal**\";"}, Code: []string{"auto product = a*b*c;\nstd::cout << \"**literal**\";"}},
 		{Name: "fenced_code", Body: "```go\nresult := a * b * c\nfmt.Println(\"<tag> & **literal** [x](y)\")\n```", Fragments: []string{"result := a * b * c", "fmt.Println(\"<tag> & **literal** [x](y)\")"}},
 		{Name: "table", Body: "| Name | State |\n| --- | --- |\n| alpha | ready |\n| beta | held |", Fragments: []string{"Name", "State", "alpha", "ready", "beta", "held"}},
 	}
