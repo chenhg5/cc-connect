@@ -179,6 +179,11 @@ func testPoppedQueuedMessageSurvivesGenerationTransfer(t *testing.T, cleanupFirs
 			{messageID: "queued-2", content: "two", msgSessionKey: key, msgPlatform: "test", platform: p},
 		},
 	}
+	for _, id := range []string{"queued-1", "queued-2"} {
+		if !e.taskStatuses.Transition(key, id, TaskReceived) {
+			t.Fatalf("could not record receipt for %s", id)
+		}
+	}
 	e.interactiveMu.Lock()
 	e.interactiveStates[key] = state
 	e.interactiveMu.Unlock()
@@ -230,5 +235,11 @@ func testPoppedQueuedMessageSurvivesGenerationTransfer(t *testing.T, cleanupFirs
 	defer current.mu.Unlock()
 	if len(current.pendingMessages) != 2 || current.pendingMessages[0].messageID != "queued-1" || current.pendingMessages[1].messageID != "queued-2" {
 		t.Fatalf("replacement queue lost order or message: %#v", current.pendingMessages)
+	}
+	for _, id := range []string{"queued-1", "queued-2"} {
+		status, ok := e.taskStatuses.Get(key, id)
+		if !ok || status.Phase != TaskReceived {
+			t.Fatalf("unsent message %s status = %+v, found=%v", id, status, ok)
+		}
 	}
 }

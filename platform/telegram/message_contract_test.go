@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"regexp"
+	"slices"
 	"testing"
 	"time"
 
@@ -142,6 +143,15 @@ func TestSharedMessageContract(t *testing.T) {
 					visible := final.body
 					if final.mode == "HTML" {
 						visible = html.UnescapeString(regexp.MustCompile(`<[^>]*>`).ReplaceAllString(visible, ""))
+						if fixture.Code != nil {
+							var code []string
+							for _, match := range regexp.MustCompile(`(?s)<code(?:\s[^>]*)?>(.*?)</code>`).FindAllStringSubmatch(final.body, -1) {
+								code = append(code, html.UnescapeString(match[1]))
+							}
+							if !slices.Equal(code, fixture.Code) {
+								t.Errorf("literal code changed or fence language leaked: got %q, want %q", code, fixture.Code)
+							}
+						}
 					}
 					fixture.Check(t, visible, html.UnescapeString(final.body))
 					if path == "plain_fallback" && final.body != fixture.Body {
