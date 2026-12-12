@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,9 +15,9 @@ import (
 )
 
 func TestIssue1959_MutedCronDeliveryIsAuditedWithoutContent(t *testing.T) {
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	defer slog.SetDefault(previous)
 
 	inner := &stubPlatformEngine{n: "test"}

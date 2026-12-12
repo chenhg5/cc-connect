@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -16,9 +15,9 @@ func TestConfiguredURLsDoNotExposeSecretsInLogs(t *testing.T) {
 	}))
 	defer server.Close()
 
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	url := server.URL + "/private-" + secret + "?access_token=" + secret + "#" + secret
