@@ -10804,16 +10804,19 @@ func (e *Engine) turnRuntimeStatus(sessionKey string, session *Session) string {
 	}
 	process := "unknown"
 	queued := 0
-	iKey := e.interactiveKeyForSessionKey(sessionKey)
 	var agentSession AgentSession
 	e.interactiveMu.Lock()
-	state := e.interactiveStates[iKey]
-	if state != nil {
+	for key, state := range e.interactiveStates {
+		if state == nil || (key != sessionKey && !strings.HasSuffix(key, ":"+sessionKey)) {
+			continue
+		}
 		state.mu.Lock()
 		if state.busySession == session {
 			queued = len(state.pendingMessages)
 			agentSession = state.agentSession
 			process = "starting"
+			state.mu.Unlock()
+			break
 		}
 		state.mu.Unlock()
 	}

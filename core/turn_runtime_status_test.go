@@ -1,6 +1,7 @@
 package core
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -44,6 +45,40 @@ func TestCmdStatusShowsLiveTurnAndQueueWithoutClaimingHealth(t *testing.T) {
 	state.mu.Unlock()
 	if line := e.turnRuntimeStatus(key, session); !strings.Contains(line, "agent process: exited") {
 		t.Fatalf("dead agent reported as healthy: %q", line)
+	}
+}
+
+func TestTurnRuntimeStatusFollowsDirOverrideInTextAndCard(t *testing.T) {
+	e, reply, _, shared := newScopedEngine(t)
+	bindScopedTopic(e, "om_root_a", shared)
+	override := normalizeWorkspacePath(filepath.Join(filepath.Dir(shared), "repo-other"))
+	e.projectState.SetWorkspaceDirOverride(shared+":"+topicKeyA, override)
+	e.projectState.Save()
+
+	_, sessions := e.sessionContextForKey(topicKeyA)
+	session := sessions.GetOrCreateActive(topicKeyA)
+	gen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("session lock unavailable")
+	}
+	defer session.Unlock(gen)
+	// /dir keeps the channel binding at shared, while inbound messages
+	// actually run under the override's interactive state key.
+	state := &interactiveState{
+		busySession: session, agentSession: &stubAgentSession{},
+		pendingMessages: []queuedMessage{{}, {}},
+	}
+	e.interactiveMu.Lock()
+	e.interactiveStates[override+":"+topicKeyA] = state
+	e.interactiveMu.Unlock()
+
+	msg := &Message{Platform: "feishu", ChannelKey: "oc_chat:topic:om_root_a", SessionKey: topicKeyA, ReplyCtx: "ctx", UserID: "person"}
+	e.cmdStatus(reply, msg)
+	if got := strings.Join(reply.getSent(), "\n"); !strings.Contains(got, "agent process: alive") || !strings.Contains(got, "queued messages: 2") {
+		t.Fatalf("text status lost /dir runtime state: %q", got)
+	}
+	if got := e.renderStatusCard(topicKeyA, "person").RenderText(); !strings.Contains(got, "agent process: alive") || !strings.Contains(got, "queued messages: 2") {
+		t.Fatalf("card status lost /dir runtime state: %q", got)
 	}
 }
 
