@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"context"
+	"runtime"
 	"testing"
 	"time"
 
@@ -23,8 +24,24 @@ func TestReviewOldImageCannotBorrowTextCoalescingTimestamp(t *testing.T) {
 	h.p.inboundCoalesceWindow = time.Minute
 	t.Cleanup(h.p.flushInboundCoalesced)
 	h.send("ou_a", "om_accepted_new_text", "text", `{"text":"@_user_1 newer"}`, true, true)
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.p.inboundCoalesceMu.Lock()
+		batch := h.p.inboundCoalesce[awThreadKey]
+		buffered := batch != nil && len(batch.messages) == 1 && batch.messages[0].MessageID == "om_accepted_new_text"
+		h.p.inboundCoalesceMu.Unlock()
+		if buffered {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("newer text was not buffered before old image arrived")
+		}
+		runtime.Gosched()
+	}
 	h.now -= 4
-	h.send("ou_a", "om_old_new_id", "image", awImageContent, false, true)
+	// Address the bot explicitly so this test does not depend on the
+	// independently asynchronous thread-engagement callback.
+	h.send("ou_a", "om_old_new_id", "image", awImageContent, true, true)
 	first, second := h.expect(), h.expect()
 	if first.MessageID != "om_accepted_new_text" || second.MessageID != "om_old_new_id" {
 		t.Fatalf("expected text then isolated replay, got %s then %s", first.MessageID, second.MessageID)
