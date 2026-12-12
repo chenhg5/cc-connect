@@ -138,8 +138,14 @@ type replyContext struct {
 }
 
 type Platform struct {
+	welcomeCtx                 context.Context
+	welcomeCancel              context.CancelFunc
+	welcomeWorkers             atomic.Int32
 	mu                         sync.RWMutex
 	localizer                  atomic.Pointer[core.Localizer]
+	chatWelcome                atomic.Pointer[core.ChatWelcomeProvider]
+	welcomeDisabled            bool
+	welcomeMessage             string
 	askqLiveCheck              atomic.Pointer[core.AskQuestionLiveCheck]
 	platformName               string
 	domain                     string
@@ -471,6 +477,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if strings.EqualFold(doneEmoji, "none") {
 		doneEmoji = ""
 	}
+	welcomeEnabled, hasWelcomeSetting := opts["welcome_enabled"].(bool)
+	welcomeMessage, _ := opts["welcome_message"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
 	allowChat, _ := opts["allow_chat"].(string)
@@ -637,7 +645,12 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		clientOpts = append(clientOpts, lark.WithOpenBaseUrl(domain))
 	}
 
+	welcomeCtx, welcomeCancel := context.WithCancel(context.Background())
 	base := &Platform{
+		welcomeCtx:                 welcomeCtx,
+		welcomeCancel:              welcomeCancel,
+		welcomeDisabled:            hasWelcomeSetting && !welcomeEnabled,
+		welcomeMessage:             welcomeMessage,
 		platformName:               name,
 		domain:                     domain,
 		appID:                      appID,
@@ -785,6 +798,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.inboundCoalesceMu.Unlock()
 	p.mu.Lock()
 	p.handler = handler
+	if p.welcomeCtx == nil || p.welcomeCtx.Err() != nil {
+		p.welcomeCtx, p.welcomeCancel = context.WithCancel(context.Background())
+	}
 	p.lifecycleStopping = false
 	p.lifecycleReady = false
 	p.mu.Unlock()
@@ -856,7 +872,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			return nil // ignore read receipts
 		}).
 		OnP2ChatAccessEventBotP2pChatEnteredV1(func(ctx context.Context, event *larkim.P2ChatAccessEventBotP2pChatEnteredV1) error {
-			slog.Debug(p.platformName+": user opened bot chat", "app_id", p.appID)
+			for _, sibling := range p.sharedGroup.allPlatforms() {
+				sibling.queueChatEntered(event)
+			}
 			return nil
 		}).
 		OnP1P2PChatCreatedV1(func(ctx context.Context, event *larkim.P1P2PChatCreatedV1) error {
@@ -6318,6 +6336,9 @@ func (p *Platform) updateCardEntity(ctx context.Context, h *feishuPreviewHandle,
 func (p *Platform) Stop() error {
 	p.mu.Lock()
 	p.lifecycleStopping = true
+	if p.welcomeCancel != nil {
+		p.welcomeCancel()
+	}
 	p.mu.Unlock()
 	if p.isWSPrimary && p.sharedGroup != nil {
 		p.sharedGroup.stopLifecycle(fmt.Errorf("feishu: primary connection stopped"))
