@@ -8823,15 +8823,8 @@ func (e *Engine) matchSession(sessions []AgentSessionInfo, manager *SessionManag
 		return nil
 	}
 
-	// Picker actions use an explicit ID selector. Unlike a bare query it must
-	// never become an index, custom name or prefix match after the list changes.
-	if id, explicit := strings.CutPrefix(query, "id:"); explicit {
-		for i := range sessions {
-			if sessions[i].ID == id {
-				return &sessions[i]
-			}
-		}
-		return nil
+	if selected, explicit := matchSessionPicker(sessions, manager, query); explicit {
+		return selected
 	}
 
 	// 1. Numeric index
@@ -9995,6 +9988,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 				switcher.SetWorkDir(baseDir)
 			}
 			e.cleanupInteractiveState(interactiveKey)
+			sessions.invalidatePickerScope()
 
 			s := sessions.GetOrCreateActive(sessionKey)
 			s.SetAgentSessionID("", "")
@@ -10065,6 +10059,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 		switcher.SetWorkDir(newDir)
 	}
 	e.cleanupInteractiveState(interactiveKey)
+	sessions.invalidatePickerScope()
 
 	s := sessions.GetOrCreateActive(sessionKey)
 	s.SetAgentSessionID("", "")
@@ -15143,7 +15138,7 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
 			fmt.Sprintf("#%d", i+1),
 			btnType,
-			"act:/switch id:"+s.ID,
+			"act:/switch "+sessionPickerQuery(sessions, s.ID),
 		)
 	}
 

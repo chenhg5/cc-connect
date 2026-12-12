@@ -7055,7 +7055,7 @@ func TestRenderListCard_MakesEveryVisibleSessionClickable(t *testing.T) {
 		t.Fatalf("switch action count = %d, want %d", got, len(sessions))
 	}
 
-	btn, ok := findCardAction(card, "act:/switch id:agent-session-F")
+	btn, ok := findCardAction(card, "act:/switch "+sessionPickerQuery(e.sessions, "agent-session-F"))
 	if !ok {
 		t.Fatal("expected active session switch action to exist")
 	}
