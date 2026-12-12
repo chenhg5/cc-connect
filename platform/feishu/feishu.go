@@ -4916,6 +4916,89 @@ func (p *Platform) shouldUseThreadOrReplyAPI(rc replyContext) bool {
 	return !p.noReplyToTrigger
 }
 
+// SendEphemeral implements core.EphemeralSender: sends a message and recalls it
+// after ttl, so transient hints (e.g. "steered into the running turn") do not
+// pile up in the chat. Returns core.ErrNotSupported when the reply context
+// requires the threaded reply API, letting the engine fall back to a plain send.
+func (p *Platform) SendEphemeral(ctx context.Context, rctx any, content string, ttl time.Duration) error {
+	rc, ok := rctx.(replyContext)
+	if !ok {
+		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
+	}
+	if rc.chatID == "" {
+		return fmt.Errorf("%s: chatID is empty, cannot send ephemeral message", p.tag())
+	}
+	if p.shouldUseThreadOrReplyAPI(rc) {
+		return core.ErrNotSupported
+	}
+
+	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
+	msgType, msgBody := buildReplyContent(content)
+	messageID, err := p.createMessageReturningID(ctx, rc.chatID, rc.receiveIDType, msgType, msgBody, "send ephemeral")
+	if err != nil {
+		return err
+	}
+	if messageID != "" && ttl > 0 {
+		time.AfterFunc(ttl, func() {
+			dctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			if derr := p.deleteMessageByID(dctx, messageID); derr != nil {
+				slog.Debug(p.tag()+": recall ephemeral message failed", "message_id", messageID, "error", derr)
+			}
+		})
+	}
+	return nil
+}
+
+// createMessageReturningID mirrors createMessage but surfaces the Feishu
+// message id so the caller can recall the message later.
+func (p *Platform) createMessageReturningID(ctx context.Context, chatID, receiveIDType, msgType, content, op string) (string, error) {
+	req := larkim.NewCreateMessageReqBuilder().
+		ReceiveIdType(createMessageReceiveIDType(receiveIDType)).
+		Body(larkim.NewCreateMessageReqBodyBuilder().
+			ReceiveId(chatID).
+			MsgType(msgType).
+			Content(content).
+			Build()).
+		Build()
+	var messageID string
+	err := p.withTransientRetry(ctx, op, func() error {
+		return p.withFreshTenantAccessTokenRetry(ctx, op, func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
+			resp, err := client.Im.Message.Create(ctx, req, options...)
+			if err != nil {
+				return fmt.Errorf("%s: %s api call: %w", p.tag(), op, err)
+			}
+			if !resp.Success() {
+				return fmt.Errorf("%s: %s failed code=%d msg=%s", p.tag(), op, resp.Code, resp.Msg)
+			}
+			if resp.Data != nil && resp.Data.MessageId != nil {
+				messageID = *resp.Data.MessageId
+			}
+			return nil
+		})
+	})
+	return messageID, err
+}
+
+// deleteMessageByID recalls a message the bot sent (im/v1/messages/{id} delete).
+func (p *Platform) deleteMessageByID(ctx context.Context, messageID string) error {
+	req := larkim.NewDeleteMessageReqBuilder().
+		MessageId(messageID).
+		Build()
+	return p.withTransientRetry(ctx, "recall message", func() error {
+		return p.withFreshTenantAccessTokenRetry(ctx, "recall message", func(client *lark.Client, options ...larkcore.RequestOptionFunc) error {
+			resp, err := client.Im.Message.Delete(ctx, req, options...)
+			if err != nil {
+				return fmt.Errorf("%s: recall message: %w", p.tag(), err)
+			}
+			if !resp.Success() {
+				return fmt.Errorf("%s: recall message code=%d msg=%s", p.tag(), resp.Code, resp.Msg)
+			}
+			return nil
+		})
+	})
+}
+
 func (p *Platform) sendNewMessageToChat(ctx context.Context, rc replyContext, msgType, content string) error {
 	if rc.chatID == "" {
 		return fmt.Errorf("%s: chatID is empty, cannot send new message", p.tag())
