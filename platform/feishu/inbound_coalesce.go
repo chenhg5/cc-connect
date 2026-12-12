@@ -18,6 +18,12 @@ type inboundBatch struct {
 // AskUserQuestion answers, quoted context and other attachment types preserve
 // immediate dispatch.
 func canCoalesceInbound(msg *core.Message) bool {
+	// Ingress rejected this delivery's original create_time. Keep it
+	// separate so a newer text cannot lend its timestamp to stale media.
+	// Core still makes the final watermark decision on the original message.
+	if rctx, ok := msg.ReplyCtx.(replyContext); ok && !rctx.admittedBeforeAsync && msg.UserMessageTimeMs > 0 {
+		return false
+	}
 	content := strings.TrimSpace(msg.Content)
 	return msg.SessionKey != "" && msg.UserID != "" &&
 		!msg.IsPermissionResponse && !msg.FromVoice && msg.ModeOverride == "" &&
