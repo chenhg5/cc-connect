@@ -129,6 +129,7 @@ type Platform struct {
 	cancel              context.CancelFunc
 	stopping            bool
 	generation          uint64
+	albums              map[albumKey]*telegramAlbum
 	unavailableNotified bool
 	everConnected       bool
 	newBot              botFactory
@@ -422,8 +423,10 @@ func (p *Platform) runConnection(ctx context.Context) error {
 		}
 	}()
 
-	// Start polling — blocks until ctx is cancelled or connection drops.
-	startPoll(ctx)
+	// Album downloads can outlive the update handler, but not its connection.
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	startPoll(pollCtx)
+	cancelPoll()
 	close(stopSummary)
 	<-summaryDone
 
@@ -483,6 +486,14 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	chatName := ""
 	if isGroup {
 		chatName = msg.Chat.Title
+	}
+
+	if msg.MediaGroupID != "" && (len(msg.Photo) > 0 || msg.Document != nil) {
+		p.bufferAlbum(ctx, msg, core.Message{
+			SessionKey: sessionKey, Platform: "telegram",
+			UserID: userID, UserName: userName, ChatName: chatName, ChannelKey: channelKey,
+		}, threadID, !isGroup || p.groupReplyAll || p.isDirectedAtBot(msg))
+		return
 	}
 
 	if isGroup && !p.groupReplyAll {
@@ -832,6 +843,7 @@ func (p *Platform) clearBot(gen uint64, b telegramBot) {
 	notify := false
 	p.mu.Lock()
 	if p.bot == b && p.generation == gen {
+		p.discardAlbumsLocked()
 		p.bot = nil
 		p.selfUser = nil
 		notify = !p.stopping
@@ -1957,6 +1969,7 @@ func (p *Platform) Stop() error {
 		return nil
 	}
 	p.stopping = true
+	p.discardAlbumsLocked()
 	cancel := p.cancel
 	p.cancel = nil
 	p.bot = nil
@@ -2030,6 +2043,11 @@ func extractEntityText(text string, offsetUTF16, lengthUTF16 int) string {
 // agent receives the full hyperlink. Plain "url" entities (bare URLs in the
 // text) are left unchanged — they are already visible. (#1207)
 func enrichTextLinks(text string, entities []models.MessageEntity) string {
+	return rewriteTextEntities(text, entities, "")
+}
+
+// Both link labels and bot mentions must be read from the original offsets.
+func rewriteTextEntities(text string, entities []models.MessageEntity, botName string) string {
 	if len(entities) == 0 || text == "" {
 		return text
 	}
@@ -2037,22 +2055,28 @@ func enrichTextLinks(text string, entities []models.MessageEntity) string {
 	runes := []rune(text)
 	utf16Encoded := utf16.Encode(runes)
 
-	// Collect text_link replacements sorted by descending offset so we can
+	// Collect replacements sorted by descending offset so we can
 	// safely apply them right-to-left without shifting earlier offsets.
 	type replacement struct {
 		start, end int // UTF-16 code unit offsets
-		url        string
+		text       string
 	}
 	var repls []replacement
 	for _, e := range entities {
-		if e.Type != models.MessageEntityTypeTextLink || e.URL == "" {
+		if e.Offset < 0 || e.Length <= 0 || e.Length > len(utf16Encoded)-e.Offset {
 			continue
 		}
 		end := e.Offset + e.Length
-		if e.Offset < 0 || e.Length <= 0 || end > len(utf16Encoded) {
-			continue
+		switch {
+		case e.Type == models.MessageEntityTypeTextLink && e.URL != "":
+			label := string(utf16.Decode(utf16Encoded[e.Offset:end]))
+			repls = append(repls, replacement{e.Offset, end, fmt.Sprintf("[%s](%s)", label, e.URL)})
+		case e.Type == models.MessageEntityTypeMention && botName != "":
+			mention := string(utf16.Decode(utf16Encoded[e.Offset:end]))
+			if strings.EqualFold(mention, "@"+botName) {
+				repls = append(repls, replacement{e.Offset, end, ""})
+			}
 		}
-		repls = append(repls, replacement{e.Offset, end, e.URL})
 	}
 	if len(repls) == 0 {
 		return text
@@ -2067,9 +2091,7 @@ func enrichTextLinks(text string, entities []models.MessageEntity) string {
 	}
 	// Apply substitutions on the UTF-16 slice and rebuild.
 	for _, r := range repls {
-		label := string(utf16.Decode(utf16Encoded[r.start:r.end]))
-		markdown := fmt.Sprintf("[%s](%s)", label, r.url)
-		replacement16 := utf16.Encode([]rune(markdown))
+		replacement16 := utf16.Encode([]rune(r.text))
 		utf16Encoded = append(utf16Encoded[:r.start], append(replacement16, utf16Encoded[r.end:]...)...)
 	}
 	return string(utf16.Decode(utf16Encoded))

@@ -65,6 +65,9 @@ func (p *Platform) downloadAttachment(ctx context.Context, rc replyContext, kind
 	if err == nil {
 		return data, nil
 	}
+	if ctx.Err() != nil {
+		return nil, err
+	}
 
 	var notice string
 	if errors.Is(err, errTelegramAttachmentTooBig) {
