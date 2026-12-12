@@ -17,9 +17,21 @@ func readDaemonEnvironment(ctx context.Context, meta *Meta, required []string) (
 	if os.Getuid() != 0 {
 		args = append([]string{"--user"}, args...)
 	}
-	cmd := exec.CommandContext(ctx, "systemctl", args...)
-	cmd.WaitDelay = 250 * time.Millisecond
-	out, err := cmd.Output()
+
+	query := func() ([]byte, error) {
+		cmd := exec.CommandContext(ctx, "systemctl", args...)
+		cmd.WaitDelay = 250 * time.Millisecond
+		return cmd.Output()
+	}
+	return stableServiceEnvironment(query, func(pid int) (*environmentSnapshot, string) {
+		return readProcessEnvironment(filepath.Join("/proc", strconv.Itoa(pid)), meta, required)
+	})
+}
+
+// A stable process snapshot must also remain the service's main process. A
+// service restart can replace MainPID while its old process is still alive.
+func stableServiceEnvironment(query func() ([]byte, error), read func(int) (*environmentSnapshot, string)) (*environmentSnapshot, string) {
+	out, err := query()
 	if err != nil {
 		return nil, "service_query_unavailable"
 	}
@@ -27,7 +39,15 @@ func readDaemonEnvironment(ctx context.Context, meta *Meta, required []string) (
 	if pid <= 0 {
 		return nil, "service_not_running"
 	}
-	return readProcessEnvironment(filepath.Join("/proc", strconv.Itoa(pid)), meta, required)
+	snapshot, reason := read(pid)
+	if snapshot == nil {
+		return nil, reason
+	}
+	after, err := query()
+	if err != nil || doctorServicePID(string(after)) != pid {
+		return nil, "service_identity_changed"
+	}
+	return snapshot, ""
 }
 
 func readProcessEnvironment(root string, meta *Meta, required []string) (*environmentSnapshot, string) {

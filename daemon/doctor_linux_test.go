@@ -131,3 +131,29 @@ func TestDoctorServicePID(t *testing.T) {
 		}
 	}
 }
+
+func TestDoctorRejectsServiceRestartDuringSnapshot(t *testing.T) {
+	for _, after := range []string{"MainPID=456\nActiveState=active", "MainPID=123\nActiveState=inactive", "unavailable"} {
+		calls := 0
+		query := func() ([]byte, error) {
+			calls++
+			if calls == 1 {
+				return []byte("MainPID=123\nActiveState=active"), nil
+			}
+			return []byte(after), nil
+		}
+		read := func(pid int) (*environmentSnapshot, string) {
+			if pid != 123 {
+				t.Fatalf("pid=%d", pid)
+			}
+			return &environmentSnapshot{}, ""
+		}
+		if snapshot, reason := stableServiceEnvironment(query, read); snapshot != nil || reason != "service_identity_changed" {
+			t.Fatalf("restart accepted: reason=%s", reason)
+		}
+	}
+	query := func() ([]byte, error) { return []byte("MainPID=123\nActiveState=active"), nil }
+	if snapshot, reason := stableServiceEnvironment(query, func(int) (*environmentSnapshot, string) { return &environmentSnapshot{}, "" }); snapshot == nil || reason != "" {
+		t.Fatalf("stable service rejected: %s", reason)
+	}
+}

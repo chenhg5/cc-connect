@@ -1130,7 +1130,9 @@ are discovered automatically (comments are ignored).
 
 Linux/systemd is currently supported. The command queries only service state and
 PID, verifies the running executable against installation metadata, and checks
-process start time before and after collecting a snapshot. Its service query has
+process start time before and after collecting a snapshot, then confirms the
+service still has the same active MainPID. A restart during collection remains
+unknown. Its service query has
 a five-second context deadline. It reads the process start environment, not an
 agent subprocess's environment. `run_as_user`, later environment changes and
 credential validity are outside this comparison.
