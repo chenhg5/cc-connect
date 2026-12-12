@@ -2,6 +2,7 @@ package opencode
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -287,7 +288,9 @@ func TestOpencodeSessionCloseAndSendStartupInterleave(t *testing.T) {
 		s.launchMu.Unlock()
 		select {
 		case err := <-sent:
-			if err != nil && !strings.Contains(err.Error(), "session is closed") {
+			// Close may cancel the session after Send's alive check but
+			// before cmd.Start. Both outcomes mean startup was stopped.
+			if err != nil && !errors.Is(err, context.Canceled) && !strings.Contains(err.Error(), "session is closed") {
 				t.Fatalf("Send during Close: %v", err)
 			}
 		case <-time.After(5 * time.Second):
