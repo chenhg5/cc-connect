@@ -14,6 +14,13 @@
     "navigation": "Навигация"
   },
   "dashboard": {
+    "liveUsage": "Активность",
+    "usageRefresh": "Обновление каждые 5 секунд",
+    "usageUnavailable": "Данные недоступны",
+    "activeUsers": "Активные пользователи",
+    "runningUsers": "Пользователи с активными запросами",
+    "queuedUsers": "Пользователи в очереди",
+    "requestCount": "Запросов · {{value}}",
     "title": "Панель",
     "version": "Версия",
     "uptime": "Время работы",

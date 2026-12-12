@@ -14,6 +14,13 @@
     "navigation": "내비게이션"
   },
   "dashboard": {
+    "liveUsage": "실시간 사용 현황",
+    "usageRefresh": "5초마다 갱신",
+    "usageUnavailable": "사용 현황을 가져올 수 없습니다",
+    "activeUsers": "활성 사용자",
+    "runningUsers": "실행 중인 사용자",
+    "queuedUsers": "대기 중인 사용자",
+    "requestCount": "요청 {{value}}건",
     "title": "대시보드",
     "version": "버전",
     "uptime": "가동 시간",

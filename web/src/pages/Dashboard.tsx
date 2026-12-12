@@ -9,6 +9,7 @@ import { getStatus, type SystemStatus } from '@/api/status';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 import { formatUptime, formatTime } from '@/lib/utils';
+import LiveUsagePanel from '@/components/LiveUsage';
 
 const MAX_ITEMS = 4;
 
@@ -73,6 +74,8 @@ export default function Dashboard() {
         <StatCard label={t('dashboard.platforms')} value={status?.connected_platforms?.length ?? 0} />
         <StatCard label={t('dashboard.projects')} value={status?.projects_count ?? 0} />
       </div>
+
+      <LiveUsagePanel />
 
       {/* Projects */}
       <section>
