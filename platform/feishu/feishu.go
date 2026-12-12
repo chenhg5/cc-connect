@@ -1769,9 +1769,9 @@ func (p *Platform) flushImageBatches() {
 }
 
 // dispatchImageBatchEntry emits a single core.Message carrying all images
-// that were buffered into this batch entry. The newest create_time is used
-// as UserMessageTimeMs so the merged message preserves the user's intended
-// ordering, and the newest message_id is used as the canonical id.
+// that were buffered into this batch entry. Downloads may complete after a
+// newer text has reached the engine, so the original create_time is not a
+// valid dispatch-order hint. The last image's message ID is canonical.
 func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 	if len(entry.images) == 0 {
 		return
@@ -1798,7 +1798,7 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		OnAccepted:        entry.onAccepted,
 		Images:            append(entry.quoted.images, entry.images...),
 		ReplyCtx:          entry.rctx,
-		UserMessageTimeMs: entry.createTimeMs,
+		UserMessageTimeMs: 0,
 	})
 }
 
@@ -2371,6 +2371,9 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		}
 		p.dispatchCoreMessage(msg)
 	}
+	// Standalone media downloads below can finish after a newer text has entered
+	// the engine. Their create_time was checked for restart age in onMessage,
+	// but cannot be used as a dispatch-order watermark after async IO.
 
 	switch msgType {
 	case "text":
@@ -2459,7 +2462,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			ExtraContent:      quoted.text,
 			Images:            append(quoted.images, core.ImageAttachment{MimeType: mimeType, Data: imgData}),
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: 0,
 		})
 
 	case "audio":
@@ -2495,7 +2498,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				Duration: audioBody.Duration / 1000,
 			},
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: 0,
 		})
 
 	case "post":
@@ -2603,7 +2606,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				MessageID: messageID,
 				UserID:    userID, UserName: userName, ChatName: chatName,
 				Content: "[sticker]", ExtraContent: quoted.text, ReplyCtx: rctx,
-				UserMessageTimeMs: createTimeMs,
+				UserMessageTimeMs: 0,
 			})
 			return
 		}
@@ -2615,7 +2618,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Images:            []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: 0,
 		})
 
 	case "media":
@@ -2671,7 +2674,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quoted.text, Images: images, Files: files, ReplyCtx: rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: 0,
 		})
 
 	case "interactive":
