@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -42,6 +43,11 @@ func (rc replyContext) reactionTS() string {
 	return rc.timestamp
 }
 
+// defaultSlackReconnectMaxBackoff caps slack-go's internal exponential
+// reconnect backoff (slack-go@v0.16.0's internal/backoff omits clamping to Max,
+// causing 2^n multi-hour sleep intervals after prolonged network outages).
+const defaultSlackReconnectMaxBackoff = 30 * time.Minute
+
 type Platform struct {
 	botToken                     string
 	appToken                     string
@@ -57,6 +63,12 @@ type Platform struct {
 	socket                       *socketmode.Client
 	handler                      core.MessageHandler
 	cancel                       context.CancelFunc
+	reconnectMaxBackoff          time.Duration
+	socketRunWG                  sync.WaitGroup
+	socketRunMu                  sync.Mutex
+	socketRunCancel              context.CancelFunc
+	socketCapTimer               *time.Timer
+	socketRunGen                 uint64
 	channelNameCache             map[string]string
 	channelCacheMu               sync.RWMutex
 	userNameCache                sync.Map // userID -> display name
@@ -78,6 +90,10 @@ func New(opts map[string]any) (core.Platform, error) {
 		return nil, fmt.Errorf("slack: bot_token and app_token are required")
 	}
 	apiURL, err := apiURLOption(opts)
+	if err != nil {
+		return nil, err
+	}
+	reconnectMaxBackoff, err := parseReconnectMaxBackoff(opts["reconnect_max_backoff"])
 	if err != nil {
 		return nil, err
 	}
@@ -115,6 +131,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		allowFrom:                    allowFrom,
 		sessionScope:                 scope,
 		apiURL:                       apiURL,
+		reconnectMaxBackoff:          reconnectMaxBackoff,
 		dmThreads:                    dmThreads,
 		requireMention:               requireMention,
 		threadRequireExplicitMention: threadRequireExplicitMention,
@@ -278,14 +295,137 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 		}
 	}()
 
+	p.socketRunWG.Add(1)
 	go func() {
-		if err := p.socket.RunContext(ctx); err != nil {
-			slog.Error("slack: socket mode error", "error", err)
-		}
+		defer p.socketRunWG.Done()
+		p.runSocketMode(ctx, p.socket.RunContext)
 	}()
 
-	slog.Info("slack: socket mode connected")
+	slog.Info("slack: socket mode connected", "reconnect_max_backoff", p.effectiveReconnectMaxBackoff())
 	return nil
+}
+
+// parseReconnectMaxBackoff resolves the optional reconnect_max_backoff setting.
+// Accepts a Go duration string (e.g. "30m", "5m", "45s") or positive seconds
+// as an integer/float. Defaults to defaultSlackReconnectMaxBackoff (30m).
+func parseReconnectMaxBackoff(raw any) (time.Duration, error) {
+	if raw == nil {
+		return defaultSlackReconnectMaxBackoff, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" {
+			return defaultSlackReconnectMaxBackoff, nil
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil || d <= 0 {
+			return 0, fmt.Errorf("slack: invalid reconnect_max_backoff %q (expected positive duration like \"30m\" or \"60s\")", v)
+		}
+		return d, nil
+	case int:
+		if v <= 0 {
+			return 0, fmt.Errorf("slack: invalid reconnect_max_backoff %d (must be positive seconds)", v)
+		}
+		return time.Duration(v) * time.Second, nil
+	case int64:
+		if v <= 0 {
+			return 0, fmt.Errorf("slack: invalid reconnect_max_backoff %d (must be positive seconds)", v)
+		}
+		return time.Duration(v) * time.Second, nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v <= 0 {
+			return 0, fmt.Errorf("slack: invalid reconnect_max_backoff %v (must be positive seconds)", v)
+		}
+		return time.Duration(v * float64(time.Second)), nil
+	default:
+		return 0, fmt.Errorf("slack: invalid reconnect_max_backoff type %T (expected duration string or seconds)", raw)
+	}
+}
+
+func (p *Platform) effectiveReconnectMaxBackoff() time.Duration {
+	if p.reconnectMaxBackoff > 0 {
+		return p.reconnectMaxBackoff
+	}
+	return defaultSlackReconnectMaxBackoff
+}
+
+// runSocketMode supervises Socket Mode's RunContext loop. Because slack-go's
+// internal backoff omits clamping to Max, prolonged outages can stall reconnect
+// attempts for hours. When capReconnectBackoff cancels runCtx after
+// reconnectMaxBackoff, RunContext restarts immediately with a fresh backoff.
+func (p *Platform) runSocketMode(ctx context.Context, runner func(context.Context) error) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		runCtx, runCancel := context.WithCancel(ctx)
+		p.socketRunMu.Lock()
+		p.socketRunGen++
+		p.socketRunCancel = runCancel
+		p.stopSocketCapTimerLocked()
+		p.socketRunMu.Unlock()
+
+		err := runner(runCtx)
+
+		p.socketRunMu.Lock()
+		p.stopSocketCapTimerLocked()
+		p.socketRunCancel = nil
+		p.socketRunMu.Unlock()
+		runCancel()
+
+		if ctx.Err() != nil {
+			return
+		}
+		if runCtx.Err() != nil {
+			slog.Info("slack: restarting socket mode to cap reconnect backoff",
+				"max_backoff", p.effectiveReconnectMaxBackoff())
+			continue
+		}
+		if err != nil {
+			slog.Error("slack: socket mode error", "error", err)
+		}
+		return
+	}
+}
+
+func (p *Platform) capReconnectBackoff(reported time.Duration) {
+	maxBackoff := p.effectiveReconnectMaxBackoff()
+	if reported <= maxBackoff {
+		return
+	}
+	p.socketRunMu.Lock()
+	defer p.socketRunMu.Unlock()
+	if p.socketRunCancel == nil {
+		return
+	}
+	p.stopSocketCapTimerLocked()
+	gen := p.socketRunGen
+	cancel := p.socketRunCancel
+	slog.Info("slack: capping socket mode reconnect backoff",
+		"reported_backoff", reported, "capped_backoff", maxBackoff)
+	p.socketCapTimer = time.AfterFunc(maxBackoff, func() {
+		p.socketRunMu.Lock()
+		defer p.socketRunMu.Unlock()
+		if p.socketRunGen != gen || p.socketRunCancel == nil {
+			return
+		}
+		p.socketCapTimer = nil
+		cancel()
+	})
+}
+
+func (p *Platform) clearReconnectCapTimer() {
+	p.socketRunMu.Lock()
+	p.stopSocketCapTimerLocked()
+	p.socketRunMu.Unlock()
+}
+
+func (p *Platform) stopSocketCapTimerLocked() {
+	if p.socketCapTimer != nil {
+		p.socketCapTimer.Stop()
+		p.socketCapTimer = nil
+	}
 }
 
 func (p *Platform) handleEvent(evt socketmode.Event) {
@@ -499,8 +639,15 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 		slog.Debug("slack: connecting...")
 	case socketmode.EventTypeConnected:
 		slog.Info("slack: connected")
+		p.clearReconnectCapTimer()
 	case socketmode.EventTypeConnectionError:
-		slog.Error("slack: connection error")
+		if ce, ok := evt.Data.(*slack.ConnectionErrorEvent); ok && ce != nil {
+			slog.Error("slack: connection error",
+				"attempt", ce.Attempt, "backoff", ce.Backoff, "error", ce.ErrorObj)
+			p.capReconnectBackoff(ce.Backoff)
+		} else {
+			slog.Error("slack: connection error")
+		}
 	}
 }
 
@@ -955,5 +1102,6 @@ func (p *Platform) Stop() error {
 	if p.cancel != nil {
 		p.cancel()
 	}
+	p.socketRunWG.Wait()
 	return nil
 }
