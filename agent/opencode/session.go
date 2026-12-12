@@ -43,6 +43,7 @@ type opencodeSession struct {
 	wg                sync.WaitGroup
 	turnMu            sync.Mutex // held from Send through the matching readLoop exit
 	launchMu          sync.Mutex // excludes Close while cmd.Start and wg.Add run
+	closeOnce         sync.Once  // concurrent Close calls share one shutdown
 	alive             atomic.Bool
 	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
 	textSent          atomic.Bool // true when this turn streamed visible answer text
@@ -1011,23 +1012,27 @@ func (s *opencodeSession) Alive() bool {
 }
 
 func (s *opencodeSession) Close() error {
-	s.alive.Store(false)
-	s.cancel()
-	// Wait for any in-progress Start/Add pair before waiting on the process
-	// goroutines. A Send still preparing will see alive=false before Start.
-	done := make(chan struct{})
-	s.launchMu.Lock()
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	s.launchMu.Unlock()
-	select {
-	case <-done:
-		close(s.events)
-	case <-time.After(8 * time.Second):
-		slog.Warn("opencodeSession: close timed out, abandoning wg.Wait")
-	}
+	s.closeOnce.Do(func() {
+		s.alive.Store(false)
+		s.cancel()
+		// Wait for any in-progress Start/Add pair before waiting on the
+		// process goroutines. A Send still preparing will see alive=false
+		// before Start. Only this waiter closes events, after every readLoop
+		// has stopped sending, even if Close reaches its timeout first.
+		done := make(chan struct{})
+		s.launchMu.Lock()
+		go func() {
+			s.wg.Wait()
+			close(s.events)
+			close(done)
+		}()
+		s.launchMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			slog.Warn("opencodeSession: close timed out, waiting for readLoop in background")
+		}
+	})
 	return nil
 }
 

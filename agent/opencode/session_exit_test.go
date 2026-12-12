@@ -209,6 +209,103 @@ func TestOpencodeSessionCloseDoesNotReportExitError(t *testing.T) {
 	}
 }
 
+func TestOpencodeSessionCloseIsIdempotent(t *testing.T) {
+	s, err := newOpencodeSession(context.Background(), "", nil, t.TempDir(), "", "", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, open := <-s.Events(); open {
+		t.Fatal("events remained open after Close")
+	}
+}
+
+func TestOpencodeSessionConcurrentCloseWaitsForReaders(t *testing.T) {
+	s, err := newOpencodeSession(context.Background(), "", nil, t.TempDir(), "", "", "", "", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.wg.Add(1)
+	start := make(chan struct{})
+	closed := make(chan error, 2)
+	for i := 0; i < 2; i++ {
+		go func() {
+			<-start
+			closed <- s.Close()
+		}()
+	}
+	close(start)
+	<-s.ctx.Done()
+	select {
+	case _, open := <-s.Events():
+		if !open {
+			t.Fatal("events closed before the reader finished")
+		}
+	default:
+	}
+	s.wg.Done()
+	for i := 0; i < 2; i++ {
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("concurrent Close did not finish")
+		}
+	}
+	if _, open := <-s.Events(); open {
+		t.Fatal("events remained open after both Close calls")
+	}
+}
+
+func TestOpencodeSessionCloseAndSendStartupInterleave(t *testing.T) {
+	if os.Getenv("GO_WANT_OPENCODE_CLOSE_SEND_HELPER") == "1" {
+		_, _ = os.Stdout.WriteString("{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}\n")
+		_, _ = os.Stdout.WriteString("{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}\n")
+		os.Exit(0)
+	}
+	for i := 0; i < 12; i++ {
+		s, err := newOpencodeSession(context.Background(), os.Args[0],
+			[]string{"-test.run=^TestOpencodeSessionCloseAndSendStartupInterleave$", "--"},
+			t.TempDir(), "", "", "", "", []string{"GO_WANT_OPENCODE_CLOSE_SEND_HELPER=1"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.launchMu.Lock()
+		start := make(chan struct{})
+		sent := make(chan error, 1)
+		closed := make(chan error, 1)
+		go func() { <-start; sent <- s.Send("hello", "", nil, nil) }()
+		go func() { <-start; closed <- s.Close() }()
+		close(start)
+		s.launchMu.Unlock()
+		select {
+		case err := <-sent:
+			if err != nil && !strings.Contains(err.Error(), "session is closed") {
+				t.Fatalf("Send during Close: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Send blocked during Close")
+		}
+		select {
+		case err := <-closed:
+			if err != nil {
+				t.Fatal(err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Close blocked during Send startup")
+		}
+		for range s.Events() {
+		}
+	}
+}
+
 // A terminal step is not a process exit. Core may start queued input as soon
 // as it receives a result or error, so neither may overtake streamed output
 // that the current process produces before it exits.
