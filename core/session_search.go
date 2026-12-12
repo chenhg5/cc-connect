@@ -101,7 +101,7 @@ func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 		if name == "" {
 			name = e.i18n.T(MsgListEmptySummary)
 		}
-		command := "/switch id:" + r.id
+		command := "/switch " + sessionPickerQuery(sessions, r.id)
 		row := fmt.Sprintf("%d. %s\n%s", i+1, name, command)
 		if r.snippet != "" {
 			row += "\n“" + r.snippet + "”"

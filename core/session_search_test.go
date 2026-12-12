@@ -41,7 +41,7 @@ func TestCmdSearch_LocalAndHiddenSessions(t *testing.T) {
 	local := e.sessions.NewSession("ours", "draft needle")
 	e.cmdSearch(p, &Message{SessionKey: "ours"}, []string{"needle"})
 	text := strings.Join(p.getSent(), "\n")
-	if !strings.Contains(text, "/switch id:"+localSessionPrefix+local.ID) || strings.Contains(text, "/switch id:hidden") {
+	if !strings.Contains(text, "/switch "+sessionPickerQuery(e.sessions, localSessionPrefix+local.ID)) || strings.Contains(text, "/switch "+sessionPickerQuery(e.sessions, "hidden")) {
 		t.Fatalf("visible search results: %s", text)
 	}
 	p.clearSent()
@@ -66,7 +66,7 @@ func TestCmdSearch_StableButtonsAndResultLimit(t *testing.T) {
 	items := 0
 	for _, element := range p.repliedCards[0].Elements {
 		if item, ok := element.(CardListItem); ok {
-			if item.BtnValue != fmt.Sprintf("act:/switch id:session-%02d", items) {
+			if item.BtnValue != "act:/switch "+sessionPickerQuery(e.sessions, fmt.Sprintf("session-%02d", items)) {
 				t.Fatalf("unstable search action: %s", item.BtnValue)
 			}
 			items++
@@ -78,7 +78,7 @@ func TestCmdSearch_StableButtonsAndResultLimit(t *testing.T) {
 
 	inline := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline"}}
 	e.cmdSearch(inline, &Message{SessionKey: "ours"}, []string{"session-01"})
-	if len(inline.buttonRows) != 1 || inline.buttonRows[0][0].Data != "cmd:/switch id:session-01" {
+	if len(inline.buttonRows) != 1 || inline.buttonRows[0][0].Data != "cmd:/switch "+sessionPickerQuery(e.sessions, "session-01") {
 		t.Fatalf("inline results: %+v", inline.buttonRows)
 	}
 }
@@ -117,18 +117,18 @@ func TestCmdSearch_CardRestoresLocalDraftAndRefusesHiddenSession(t *testing.T) {
 	e.sessions.NewSession("ours", "other draft")
 	e.cmdSearch(p, &Message{SessionKey: "ours"}, []string{"needle"})
 	item := p.repliedCards[0].Elements[0].(CardListItem)
-	if item.BtnValue != "act:/switch id:"+localSessionPrefix+first.ID {
+	if item.BtnValue != "act:/switch "+sessionPickerQuery(e.sessions, localSessionPrefix+first.ID) {
 		t.Fatalf("local callback: %s", item.BtnValue)
 	}
 	// A new item arriving after the result must not change the target.
 	e.sessions.NewSession("ours", "later draft")
-	e.executeCardAction("/switch", "id:"+localSessionPrefix+first.ID, "ours")
+	e.executeCardAction("/switch", sessionPickerQuery(e.sessions, localSessionPrefix+first.ID), "ours")
 	if got := e.sessions.GetOrCreateActive("ours"); got != first || got.HistoryLen() != 1 {
 		t.Fatal("card did not restore the original local draft")
 	}
 	first.HiddenFromList = true
 	current := e.sessions.NewSession("ours", "current")
-	e.executeCardAction("/switch", "id:"+localSessionPrefix+first.ID, "ours")
+	e.executeCardAction("/switch", sessionPickerQuery(e.sessions, localSessionPrefix+first.ID), "ours")
 	if e.sessions.GetOrCreateActive("ours") != current {
 		t.Fatal("stale callback switched to a now-hidden session")
 	}
@@ -141,7 +141,7 @@ func TestCmdSearch_LocalizedResultFormats(t *testing.T) {
 			e := NewEngine("test", &stubListAgent{sessions: []AgentSessionInfo{{ID: "result-id", Summary: "needle"}}}, []Platform{p}, "", lang)
 			t.Cleanup(func() { _ = e.Stop() })
 			e.cmdSearch(p, &Message{SessionKey: "ours"}, []string{"needle"})
-			if got := strings.Join(p.getSent(), "\n"); strings.Contains(got, "%!") || !strings.Contains(got, "/switch id:result-id") {
+			if got := strings.Join(p.getSent(), "\n"); strings.Contains(got, "%!") || !strings.Contains(got, "/switch "+sessionPickerQuery(e.sessions, "result-id")) {
 				t.Fatalf("localized results: %s", got)
 			}
 		})
@@ -155,10 +155,10 @@ func TestCmdSearch_NumericIDCannotBeMistakenForListPosition(t *testing.T) {
 	t.Cleanup(func() { _ = e.Stop() })
 	msg := &Message{SessionKey: "ours"}
 	e.cmdSearch(p, msg, []string{"needle"})
-	if p.buttonRows[0][0].Data != "cmd:/switch id:1" {
+	if p.buttonRows[0][0].Data != "cmd:/switch "+sessionPickerQuery(e.sessions, "1") {
 		t.Fatalf("numeric target: %+v", p.buttonRows)
 	}
-	e.cmdSwitch(p, msg, []string{"id:1"})
+	e.cmdSwitch(p, msg, []string{sessionPickerQuery(e.sessions, "1")})
 	if got := e.sessions.GetOrCreateActive("ours").GetAgentSessionID(); got != "1" {
 		t.Fatalf("numeric search target activated %q", got)
 	}

@@ -698,17 +698,73 @@ func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
 	if text := send("/list"); !strings.Contains(text, "deployment") || !strings.Contains(text, "networking") {
 		t.Fatalf("list: %s", text)
 	}
-	if text := send("/search postgres"); !strings.Contains(text, "/switch id:old-task") || !strings.Contains(text, "pool tuned to 12") {
-		t.Fatalf("search must find a result, not just echo the query: %s", text)
+	result := send("/search postgres")
+	var command string
+	for _, line := range strings.Split(result, "\n") {
+		if strings.HasPrefix(line, "/switch ") {
+			command = line
+			break
+		}
 	}
-	if text := send("/switch id:old-task"); !strings.Contains(text, "old-task") {
+	if command == "" || !strings.Contains(result, "pool tuned to 12") {
+		t.Fatalf("search must find a result, not just echo the query: %s", result)
+	}
+	if text := send(command); !strings.Contains(text, "old-task") {
 		t.Fatalf("switch: %s", text)
 	}
 	if text := send("/history"); !strings.Contains(text, "pool tuned to 12") || strings.Contains(text, "docker networking") {
 		t.Fatalf("restored history: %s", text)
 	}
-	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "/switch id:old-task") {
+	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "\n/switch ") {
 		t.Fatalf("negative search: %s", text)
+	}
+}
+
+// CUJ: copy a search result in project A, move to project B (which also has
+// local session s1), then use the old result. B must keep its current task.
+func TestCUJ_B15_StaleSearchCannotSelectDraftInAnotherWorkspace(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{SessionKey: "test:room:user", ChatID: "room", UserID: "user", Platform: "test"}
+	alpha, beta := t.TempDir(), t.TempDir()
+	e.workspaceBindings.Bind("project:test", e.effectiveWorkspaceChannelKey(msg), "room", alpha)
+	_, a, _, err := e.commandContext(p, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDraft := a.NewSession(msg.SessionKey, "needle draft")
+	_, b, err := e.getOrCreateWorkspaceAgent(beta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDraft := b.NewSession(msg.SessionKey, "unrelated B draft")
+	otherDraft.AddHistory("user", "do not select this B draft")
+	if oldDraft.ID != otherDraft.ID {
+		t.Fatal("fixture must reproduce local ID reuse across workspaces")
+	}
+	b.NewSession(msg.SessionKey, "current B task").AddHistory("user", "stay on the current B task")
+	send := func(command string) string {
+		t.Helper()
+		p.clearSent()
+		copy := *msg
+		copy.Content = command
+		e.ReceiveMessage(p, &copy)
+		return strings.Join(p.getSent(), "\n")
+	}
+	var command string
+	for _, line := range strings.Split(send("/search needle"), "\n") {
+		if strings.HasPrefix(line, "/switch ") {
+			command = line
+		}
+	}
+	if command == "" {
+		t.Fatal("search did not return a usable switch command")
+	}
+	send("/workspace route " + beta)
+	send(command)
+	if text := send("/history"); !strings.Contains(text, "stay on the current B task") || strings.Contains(text, "do not select") {
+		t.Fatalf("old A result selected the wrong task in B: %s", text)
 	}
 }
 
