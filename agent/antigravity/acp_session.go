@@ -64,6 +64,7 @@ func (e *agyACPRPCError) Error() string {
 const (
 	agyACPDefaultTurnTimeout = 15 * time.Minute
 	agyACPSettlementTimeout  = 45 * time.Second
+	agyACPIdleFlushDelay     = 1500 * time.Millisecond
 )
 
 type agyACPPermission struct {
@@ -98,6 +99,13 @@ type agyACPSession struct {
 	usageIncomplete       bool
 	contextPrompt         int64
 	reportedContextWindow int
+	idleFlushDelay        time.Duration
+	idleTimer             *time.Timer
+	idleTimerGen          uint64
+	idleActive            bool
+	idleTools             map[string]struct{}
+	idleAnonymousTools    int
+	idleContextStop       func() bool
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
@@ -108,6 +116,7 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 	s := &agyACPSession{
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
 		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
+		idleTools: make(map[string]struct{}),
 	}
 	args := append(append([]string{}, extraArgs...), "acp")
 	switch mode {
@@ -146,6 +155,7 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 	s.stateMu.Lock()
 	s.ready = true
 	s.stateMu.Unlock()
+	s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
 	return s, nil
 }
 
@@ -283,6 +293,11 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 		s.stateMu.Unlock()
 		return fmt.Errorf("antigravity ACP active turn changed")
 	}
+	if len(s.prompts) == 0 {
+		// A foreground prompt claims the event stream. Cancel idle settlement
+		// without emitting buffered output into the foreground turn.
+		s.cancelIdleWakeLocked()
+	}
 	// /ps uses the normal Send entry point to supplement a live turn.
 	midTurn = len(s.prompts) > 0
 	if midTurn && len(s.permissions) > 0 {
@@ -398,6 +413,87 @@ func (s *agyACPSession) flushACPText(kind core.EventType) {
 	s.text.Reset()
 }
 
+func (s *agyACPSession) idleFlushDelayValue() time.Duration {
+	if s.idleFlushDelay > 0 {
+		return s.idleFlushDelay
+	}
+	return agyACPIdleFlushDelay
+}
+
+func (s *agyACPSession) cancelIdleWakeOnContext() {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	s.cancelIdleWakeLocked()
+}
+
+func (s *agyACPSession) stopIdleTimerLocked() {
+	s.idleTimerGen++
+	if s.idleTimer != nil {
+		s.idleTimer.Stop()
+		s.idleTimer = nil
+	}
+}
+
+func (s *agyACPSession) cancelIdleWakeLocked() {
+	s.stopIdleTimerLocked()
+	s.thought.Reset()
+	s.text.Reset()
+	s.idleActive = false
+	clear(s.idleTools)
+	s.idleAnonymousTools = 0
+	s.usageIncomplete = false
+}
+
+func (s *agyACPSession) hasPendingIdleWorkLocked() bool {
+	return len(s.idleTools) > 0 || s.idleAnonymousTools > 0 || len(s.permissions) > 0
+}
+
+func (s *agyACPSession) noteIdleActivityLocked() {
+	s.idleActive = true
+	delay := s.idleFlushDelayValue()
+	if s.hasPendingIdleWorkLocked() {
+		delay = s.timeout
+		if delay <= 0 {
+			delay = agyACPDefaultTurnTimeout
+		}
+	}
+	s.stopIdleTimerLocked()
+	gen := s.idleTimerGen
+	s.idleTimer = time.AfterFunc(delay, func() {
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		if gen != s.idleTimerGen || s.ctx.Err() != nil || len(s.prompts) != 0 ||
+			!s.idleActive {
+			return
+		}
+		s.idleTimer = nil
+		if s.hasPendingIdleWorkLocked() {
+			s.alive.Store(false)
+			s.finishACPIdleWakeLocked(errors.New("antigravity ACP idle wakeup timed out waiting for tool completion"))
+			s.cancel()
+			return
+		}
+		s.finishACPIdleWakeLocked(nil)
+	})
+}
+
+func (s *agyACPSession) finishACPIdleWakeLocked(turnErr error) {
+	s.idleTimer = nil
+	s.flushACPThought()
+	s.flushACPText(core.EventText)
+	if turnErr != nil {
+		s.emitACP(core.Event{Type: core.EventError, Error: turnErr})
+	}
+	s.emitACP(core.Event{
+		Type: core.EventResult, Done: true,
+		Metadata: map[string]any{"agy_usage_incomplete": true},
+	})
+	s.idleActive = false
+	clear(s.idleTools)
+	s.idleAnonymousTools = 0
+	s.usageIncomplete = false
+}
+
 func (s *agyACPSession) acpContextWindow() int {
 	if s.ctxWindowOverride > 0 {
 		return s.ctxWindowOverride
@@ -434,6 +530,14 @@ func (s *agyACPSession) readACP(cmd *exec.Cmd, stdout io.ReadCloser) {
 		s.usageIncomplete = true
 		clear(s.prompts)
 		s.finishACPTurn()
+	}
+	if len(s.prompts) == 0 {
+		if s.idleActive && s.ctx.Err() == nil {
+			s.stopIdleTimerLocked()
+			s.finishACPIdleWakeLocked(fmt.Errorf("antigravity ACP stream closed during idle wakeup: %w", err))
+		} else {
+			s.cancelIdleWakeLocked()
+		}
 	}
 	s.stateMu.Unlock()
 }
@@ -583,19 +687,33 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		return
 	}
 	u := notification.Update
-	// Context usage describes the session, even between prompt turns.
-	if len(s.prompts) == 0 && u.Kind != "usage_update" {
-		return
+	idle := len(s.prompts) == 0
+	idleActivity := false
+	if idle {
+		switch u.Kind {
+		case "agent_thought_chunk", "agent_message_chunk", "tool_call", "tool_call_update", "plan":
+		case "usage_update":
+		default:
+			return
+		}
 	}
 	switch u.Kind {
 	case "agent_thought_chunk":
 		if text, ok := extractACPTextBlock(u.Content); ok {
 			s.thought.WriteString(text)
+			idleActivity = idle && text != "" && (strings.TrimSpace(text) != "" || s.idleActive)
 		}
 	case "agent_message_chunk":
 		s.flushACPThought()
 		if text, ok := extractACPTextBlock(u.Content); ok {
-			s.text.WriteString(text)
+			if idle {
+				// The background reader must own text before a foreground claim
+				// cancels it; only the settlement result waits for the debounce.
+				s.emitACP(core.Event{Type: core.EventText, Content: text})
+			} else {
+				s.text.WriteString(text)
+			}
+			idleActivity = idle && text != ""
 		}
 	case "tool_call":
 		s.flushACPThought()
@@ -611,8 +729,25 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			ToolInput:    toolInput,
 			ToolInputRaw: rawInputMap,
 		})
+		if idle {
+			if u.ID == "" {
+				s.idleAnonymousTools++
+			} else {
+				if s.idleTools == nil {
+					s.idleTools = make(map[string]struct{})
+				}
+				s.idleTools[u.ID] = struct{}{}
+			}
+		}
+		idleActivity = idle
 	case "tool_call_update":
 		if u.Status != "completed" && u.Status != "failed" {
+			if idle {
+				if !s.idleActive {
+					return
+				}
+				s.noteIdleActivityLocked()
+			}
 			return
 		}
 		s.flushACPThought()
@@ -628,12 +763,23 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			ToolExitCode: exitCode,
 			ToolSuccess:  &success,
 		})
+		if idle {
+			if u.ID == "" {
+				if s.idleAnonymousTools > 0 {
+					s.idleAnonymousTools--
+				}
+			} else {
+				delete(s.idleTools, u.ID)
+			}
+		}
+		idleActivity = idle
 	case "plan":
 		var entries []acpPlanEntry
 		if json.Unmarshal(u.Entries, &entries) == nil {
 			if formatted := formatACPPlan(entries); formatted != "" {
 				s.flushACPThought()
 				s.emitACP(core.Event{Type: core.EventThinking, Content: formatted})
+				idleActivity = idle
 			}
 		}
 	case "usage_update":
@@ -667,6 +813,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		}
 		s.usageMu.Unlock()
 	}
+	if idleActivity {
+		s.noteIdleActivityLocked()
+	}
 }
 
 func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage) {
@@ -697,6 +846,9 @@ func (s *agyACPSession) permissionACP(id json.RawMessage, params json.RawMessage
 		ToolInput:    toolInput,
 		ToolInputRaw: rawInputMap,
 	})
+	if len(s.prompts) == 0 && s.ready {
+		s.noteIdleActivityLocked()
+	}
 }
 
 var acpToolInputKeys = []string{
@@ -935,6 +1087,9 @@ func (s *agyACPSession) RespondPermission(id string, result core.PermissionResul
 		return err
 	}
 	delete(s.permissions, id)
+	if len(s.prompts) == 0 && s.idleActive {
+		s.noteIdleActivityLocked()
+	}
 	return nil
 }
 
@@ -951,11 +1106,15 @@ func (s *agyACPSession) Close() error {
 	// Unblock a reader emitting into a full event buffer before taking its
 	// state lock; the engine may have stopped consuming events already.
 	s.alive.Store(false)
+	if s.idleContextStop != nil {
+		s.idleContextStop()
+	}
 	s.cancel()
 	s.stateMu.Lock()
 	if s.turnTimer != nil {
 		s.turnTimer.Stop()
 	}
+	s.cancelIdleWakeLocked()
 	s.stateMu.Unlock()
 	_ = s.stdin.Close()
 	return s.antigravitySession.Close()
