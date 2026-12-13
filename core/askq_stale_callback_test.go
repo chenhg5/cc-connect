@@ -104,6 +104,10 @@ func TestCUJ_C7_StaleAskQuestionClickNotSentToAgent(t *testing.T) {
 	// tap would be drained first and sent to the agent before this one.
 	session.events <- Event{Type: EventResult, Content: "task done", Done: true}
 	env.waitFor("turn result", 3*time.Second, func() bool { return env.sentContains("task done") })
+	// The result reply is sent before the worker releases the session lock.
+	// Wait for that worker to finish before starting the next user turn.
+	active := e.sessions.GetOrCreateActive("test:asker")
+	env.waitFor("completed turn idle", 3*time.Second, func() bool { return !active.Busy() })
 	send("next task")
 	env.waitFor("next task sent", 3*time.Second, func() bool { return len(session.prompts()) >= 2 })
 	if got, want := fmt.Sprint(session.prompts()), fmt.Sprint([]string{"do the task", "next task"}); got != want {
