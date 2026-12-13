@@ -457,6 +457,7 @@ type Message struct {
 	// explicit provenance.
 	ProviderTimestampAbsent bool
 	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
+	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
 	// forwards the answer and replaces the original card with the rendered
 	// result in the callback response (e.g. Feishu askq: option clicks and

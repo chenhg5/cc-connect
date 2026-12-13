@@ -1,6 +1,10 @@
 package feishu
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/chenhg5/cc-connect/core"
+)
 
 // SessionIsShared treats root/thread keys as shared even after configuration
 // changes, so an old card cannot turn a shared key into a private identity.
@@ -12,6 +16,9 @@ func (p *Platform) SessionIsShared(key string) bool {
 func (p *Platform) SessionActorAllowed(key, actor string) bool {
 	parts := strings.SplitN(key, ":", 3)
 	if actor == "" || len(parts) < 2 || parts[0] != p.Name() || parts[1] == "" {
+		return false
+	}
+	if p.strictInbound && !core.AllowList(p.allowFrom, actor) {
 		return false
 	}
 	if len(parts) == 2 {
