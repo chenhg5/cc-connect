@@ -84,7 +84,6 @@ type InboundCommittedReceipt struct {
 	owner  *inboundAdmissions
 	id     string
 	tokens []*InboundAdmission
-	used   bool
 }
 
 type inboundAdmissions struct {
