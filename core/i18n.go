@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Language represents a supported language
@@ -221,6 +222,9 @@ const (
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
 	MsgTurnProcessAlive            MsgKey = "turn_process_alive"
 	MsgTurnProcessExited           MsgKey = "turn_process_exited"
+	MsgDurationMinutes             MsgKey = "duration_minutes"
+	MsgDurationHoursMinutes        MsgKey = "duration_hours_minutes"
+	MsgDurationDaysHoursMinutes    MsgKey = "duration_days_hours_minutes"
 	MsgToolAuthNotSupported        MsgKey = "tool_auth_not_supported"
 	MsgToolAllowFailed             MsgKey = "tool_allow_failed"
 	MsgToolAllowedNew              MsgKey = "tool_allowed_new"
@@ -884,6 +888,15 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTurnProcessExited: {
 		LangEnglish: "exited", LangChinese: "已退出", LangTraditionalChinese: "已結束", LangJapanese: "終了", LangSpanish: "terminado",
+	},
+	MsgDurationMinutes: {
+		LangEnglish: "%dm", LangChinese: "%d分钟", LangTraditionalChinese: "%d分鐘", LangJapanese: "%d分", LangSpanish: "%dm",
+	},
+	MsgDurationHoursMinutes: {
+		LangEnglish: "%dh %dm", LangChinese: "%d小时 %d分钟", LangTraditionalChinese: "%d小時 %d分鐘", LangJapanese: "%d時間 %d分", LangSpanish: "%dh %dm",
+	},
+	MsgDurationDaysHoursMinutes: {
+		LangEnglish: "%dd %dh %dm", LangChinese: "%d天 %d小时 %d分钟", LangTraditionalChinese: "%d天 %d小時 %d分鐘", LangJapanese: "%d日 %d時間 %d分", LangSpanish: "%d días %dh %dm",
 	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
@@ -5008,4 +5021,19 @@ func (i *I18n) T(key MsgKey) string {
 func (i *I18n) Tf(key MsgKey, args ...interface{}) string {
 	template := i.T(key)
 	return fmt.Sprintf(template, args...)
+}
+
+func formatDurationI18n(d time.Duration, lang Language) string {
+	d = d.Round(time.Second)
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+	i := NewI18n(lang)
+	if days > 0 {
+		return i.Tf(MsgDurationDaysHoursMinutes, days, hours, minutes)
+	}
+	if hours > 0 {
+		return i.Tf(MsgDurationHoursMinutes, hours, minutes)
+	}
+	return i.Tf(MsgDurationMinutes, minutes)
 }

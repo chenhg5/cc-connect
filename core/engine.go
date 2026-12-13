@@ -11165,48 +11165,6 @@ func cronTimeFormat(t, now time.Time) string {
 	return "01-02 15:04"
 }
 
-func formatDurationI18n(d time.Duration, lang Language) string {
-	d = d.Round(time.Second)
-	days := int(d.Hours()) / 24
-	hours := int(d.Hours()) % 24
-	minutes := int(d.Minutes()) % 60
-
-	switch lang {
-	case LangChinese, LangTraditionalChinese:
-		if days > 0 {
-			return fmt.Sprintf("%d天 %d小时 %d分钟", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%d小时 %d分钟", hours, minutes)
-		}
-		return fmt.Sprintf("%d分钟", minutes)
-	case LangJapanese:
-		if days > 0 {
-			return fmt.Sprintf("%d日 %d時間 %d分", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%d時間 %d分", hours, minutes)
-		}
-		return fmt.Sprintf("%d分", minutes)
-	case LangSpanish:
-		if days > 0 {
-			return fmt.Sprintf("%d días %dh %dm", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%dh %dm", hours, minutes)
-		}
-		return fmt.Sprintf("%dm", minutes)
-	default:
-		if days > 0 {
-			return fmt.Sprintf("%dd %dh %dm", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%dh %dm", hours, minutes)
-		}
-		return fmt.Sprintf("%dm", minutes)
-	}
-}
-
 func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
 	if len(args) == 0 && supportsCards(p) {
 		e.replyWithCard(p, msg.ReplyCtx, e.renderHistoryCard(msg.SessionKey))
