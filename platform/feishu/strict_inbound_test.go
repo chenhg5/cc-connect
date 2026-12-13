@@ -3,9 +3,11 @@ package feishu
 import (
 	"context"
 	"errors"
+	"net/http"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -237,6 +239,79 @@ func TestStrictFeishuRevokedActorCannotCommitBufferedMessage(t *testing.T) {
 	select {
 	case id := <-agent.sent:
 		t.Fatalf("revoked actor reached Agent: %s", id)
+	default:
+	}
+}
+
+func TestStrictFeishuStageRollbackAfterNewKeepsOnlyNewMembers(t *testing.T) {
+	h, _, agent := strictFeishuHarness(t, attachmentWaitMention)
+	h.send("ou_a", "root", "text", `{"text":"@_user_1 first"}`, true, true)
+	if id := awaitWatermarkAgentSend(t, agent.sent); id != "root" {
+		t.Fatalf("first send = %q", id)
+	}
+	<-agent.files
+	<-agent.images
+	<-agent.texts
+
+	base := h.p.resourceDownloadHTTP.Transport
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce, releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+	h.p.resourceDownloadHTTP = &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if strings.Contains(req.URL.Path, "/resources/"+awFileKey) {
+			enteredOnce.Do(func() { close(entered) })
+			<-release
+		}
+		return base.RoundTrip(req)
+	})}
+	h.send("ou_a", "old-file", "file", awFileContent, false, true)
+	h.send("ou_a", "old-trigger", "text", `{"text":"@_user_1 summarize"}`, true, true)
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("old trigger did not reach staged media download")
+	}
+	h.send("ou_a", "reset", "text", `{"text":"@_user_1 /NEW"}`, true, true)
+	key := attachmentStageKey(awThreadKey, "ou_a")
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		h.p.attachmentStageMu.Lock()
+		epoch := h.p.attachmentStageEpochs[key]
+		cleared := epoch != nil && epoch.value > 0
+		h.p.attachmentStageMu.Unlock()
+		if cleared {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("authorized /NEW did not clear reserved stage")
+		}
+		runtime.Gosched()
+	}
+	h.send("ou_a", "new-file", "file", awFileContent, false, true)
+	releaseOnce.Do(func() { close(release) })
+	for {
+		h.p.attachmentStageMu.Lock()
+		_, pending := h.p.attachmentStageEpochs[key]
+		stage := h.p.attachmentStages[key]
+		clean := stage != nil && len(stage.items) == 1 && stage.items[0].messageID == "new-file"
+		h.p.attachmentStageMu.Unlock()
+		if !pending {
+			if !clean {
+				t.Fatal("old async trigger contaminated stage after reset")
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old async stage lease did not settle")
+		}
+		runtime.Gosched()
+	}
+	select {
+	case id := <-agent.sent:
+		t.Fatalf("old trigger reached Agent after reset: %s", id)
 	default:
 	}
 }

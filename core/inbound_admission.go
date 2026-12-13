@@ -545,6 +545,13 @@ func (a *inboundAdmissions) abandonInbound(receipt *InboundCommittedReceipt) {
 // session. A migrated /new path calls it only after its trigger was durably
 // claimed; it never runs for a stale or failed trigger.
 func (a *inboundAdmissions) resetGeneration(sessionKey string) {
+	a.resetGenerationWith(sessionKey, nil)
+}
+
+// resetGenerationWith keeps an adapter's stage clear in the same admission
+// transaction. The callback may only take the adapter's stage mutex and must
+// not perform I/O or call back into Core.
+func (a *inboundAdmissions) resetGenerationWith(sessionKey string, clearStage func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, t := range a.records {
@@ -561,6 +568,9 @@ func (a *inboundAdmissions) resetGeneration(sessionKey string) {
 			t.voicePending = false
 			t.inboundPending = false
 		}
+	}
+	if clearStage != nil {
+		clearStage()
 	}
 	a.reclaimGenerationsLocked()
 }

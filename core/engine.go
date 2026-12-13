@@ -7725,7 +7725,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for the next turn instead of returning.
 			state.mu.Lock()
 			droppedStale := 0
-			for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && state.pendingMessages[0].committedInboundReceipt == nil && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				stale := state.pendingMessages[0]
 				e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 				state.pendingMessages = state.pendingMessages[1:]
@@ -8949,6 +8949,16 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
+	}
+	// The command dispatcher has already applied its canonical command, actor,
+	// role and shared-session gates. A committed reset invalidates earlier
+	// qualifications and clears Feishu stage in the same admission gate.
+	if msg.committedInboundReceipt != nil && e.admissions != nil {
+		var clearStage func()
+		if resetter, ok := p.(StrictInboundStageResetter); ok {
+			clearStage = func() { resetter.ClearStrictInboundStage(msg.SessionKey, msg.UserID) }
+		}
+		e.admissions.resetGenerationWith(msg.SessionKey, clearStage)
 	}
 
 	name := strings.Join(args, " ")

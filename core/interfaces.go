@@ -60,6 +60,13 @@ type StrictInboundAdmissionBinder interface {
 	BindStrictInboundEngine(*Engine)
 }
 
+// StrictInboundStageResetter clears adapter-local staged members when an
+// authorized committed /new actually executes. Core calls it while holding
+// the admission gate; implementations may only take a short local stage lock.
+type StrictInboundStageResetter interface {
+	ClearStrictInboundStage(sessionKey, actorID string)
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
