@@ -1,0 +1,181 @@
+package core
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+)
+
+var (
+	ErrReplayDuplicate     = errors.New("provider delivery already claimed")
+	ErrReplayIndeterminate = errors.New("replay claim persistence is indeterminate")
+)
+
+// validateStrict requires an actual writable file-backed ledger. The normal
+// replay path deliberately permits an empty path for legacy in-memory use;
+// strict inbound admission must never inherit that fallback.
+func (s *replayStore) validateStrict() error {
+	if s == nil || s.path == "" {
+		return errors.New("strict inbound admission requires a persistent replay ledger")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return errors.New("replay store closed")
+	}
+	if s.loadErr != nil {
+		return s.loadErr
+	}
+	dir := filepath.Dir(s.path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("prepare replay ledger directory: %w", err)
+	}
+	f, err := os.CreateTemp(dir, ".replay-check-*")
+	if err != nil {
+		return fmt.Errorf("replay ledger is not writable: %w", err)
+	}
+	name := f.Name()
+	closeErr := f.Close()
+	removeErr := os.Remove(name)
+	if closeErr != nil {
+		return closeErr
+	}
+	return removeErr
+}
+
+// claimBatchUnknown atomically writes every original member claim together
+// with its initial UNKNOWN receipt. A successful return is the durable final
+// acceptance point. It never uses AtomicWriteFile's cross-filesystem fallback.
+func (s *replayStore) claimBatchUnknown(platform, namespace, legacySessionKey, actor string, ids []string) (string, error) {
+	if err := s.validateStrict(); err != nil {
+		return "", err
+	}
+	if platform == "" || namespace == "" || actor == "" || len(ids) == 0 || len(ids) > 64 {
+		return "", errors.New("invalid strict replay claim scope or member count")
+	}
+	unique := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if id == "" {
+			return "", errors.New("empty provider message ID")
+		}
+		if _, exists := unique[id]; exists {
+			return "", errors.New("duplicate provider message ID in batch")
+		}
+		unique[id] = struct{}{}
+	}
+	var nonce [16]byte
+	if _, err := rand.Read(nonce[:]); err != nil {
+		return "", fmt.Errorf("create replay receipt: %w", err)
+	}
+	receiptID := hex.EncodeToString(nonce[:])
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return "", errors.New("replay store closed")
+	}
+	if s.loadErr != nil {
+		return "", s.loadErr
+	}
+	now := time.Now().UTC()
+	next := make(map[string]replayClaim, len(s.claims)+len(unique))
+	for k, claim := range s.claims {
+		if now.Sub(claim.ReceivedAt) <= replayClaimTTL {
+			next[k] = claim
+		}
+	}
+	for id := range unique {
+		if _, exists := next[replayHash(platform, namespace, id)]; exists {
+			return "", ErrReplayDuplicate
+		}
+		if legacySessionKey != "" && legacySessionKey != namespace {
+			if _, exists := next[replayHash(platform, legacySessionKey, id)]; exists {
+				return "", ErrReplayDuplicate
+			}
+		}
+	}
+	scope := replayHash(platform, namespace, actor)
+	perScope := 0
+	for _, claim := range next {
+		if claim.Scope == scope {
+			perScope++
+		}
+	}
+	if len(next)+len(unique) > maxReplayClaims || perScope+len(unique) > maxReplayClaimsPerScope {
+		return "", errors.New("replay claim capacity reached")
+	}
+	for id := range unique {
+		next[replayHash(platform, namespace, id)] = replayClaim{
+			Scope: scope, Actor: replayHash(actor), ReceivedAt: now,
+			ReceiptID: receiptID, Delivery: DeliveryUnknown,
+		}
+	}
+	if err := s.persistStrictLocked(next); err != nil {
+		if errors.Is(err, ErrReplayIndeterminate) {
+			s.loadErr = err // quarantine until a fresh store reloads the file
+		}
+		return "", err
+	}
+	s.claims = next
+	return receiptID, nil
+}
+
+// persistStrictLocked writes a complete snapshot beside the target, then
+// renames it. Errors before rename are definitive no-write failures; errors
+// after rename are indeterminate and require ledger reload/reconciliation.
+func (s *replayStore) persistStrictLocked(next map[string]replayClaim) error {
+	data, err := json.Marshal(next)
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(s.path)
+	tmp, err := os.CreateTemp(dir, ".replay-claim-*")
+	if err != nil {
+		return err
+	}
+	name := tmp.Name()
+	defer os.Remove(name)
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if s.strictWriteHook != nil {
+		if err := s.strictWriteHook("before_rename"); err != nil {
+			return err
+		}
+	}
+	if err := os.Rename(name, s.path); err != nil {
+		return err
+	}
+	if s.strictWriteHook != nil {
+		if err := s.strictWriteHook("after_rename"); err != nil {
+			return fmt.Errorf("%w: %v", ErrReplayIndeterminate, err)
+		}
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return fmt.Errorf("%w: open ledger directory: %v", ErrReplayIndeterminate, err)
+	}
+	err = d.Sync()
+	closeErr := d.Close()
+	if err != nil || closeErr != nil {
+		return fmt.Errorf("%w: sync ledger directory: %v, close: %v", ErrReplayIndeterminate, err, closeErr)
+	}
+	return nil
+}

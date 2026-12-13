@@ -501,6 +501,7 @@ type Engine struct {
 	interactiveStates map[string]*interactiveState // key = sessionKey
 	taskStatuses      *TaskStatusStore
 	replayClaims      *replayStore
+	admissions        *inboundAdmissions // opt-in; nil keeps the existing inbound path
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -515,6 +516,7 @@ type Engine struct {
 
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
+	platformStarted     bool
 	stopping            bool
 	replyFooterMu       sync.Mutex
 	replyFooterUsage    replyFooterUsageCache
@@ -2489,6 +2491,9 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	e.platformLifecycleMu.Lock()
+	e.platformStarted = true
+	e.platformLifecycleMu.Unlock()
 	var startErrs []error
 	readyCount := 0
 	pendingCount := 0
@@ -2535,10 +2540,14 @@ func (e *Engine) Start() error {
 func (e *Engine) Stop() error {
 	e.platformLifecycleMu.Lock()
 	e.stopping = true
+	admissions := e.admissions
 	e.platformLifecycleMu.Unlock()
 
 	// Cancel first so late lifecycle callbacks observe shutdown immediately.
 	e.cancel()
+	if admissions != nil {
+		admissions.close()
+	}
 	e.taskStatuses.Close()
 	e.replayClaims.Close()
 

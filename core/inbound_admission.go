@@ -1,0 +1,416 @@
+package core
+
+import (
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"reflect"
+	"sync"
+	"time"
+)
+
+const (
+	inboundMinTTL       = 12 * time.Minute
+	inboundMaxTTL       = 25 * time.Hour
+	inboundLeaseTTL     = time.Minute
+	inboundTombstoneTTL = 30 * 24 * time.Hour
+	inboundMaxPending   = 256
+	inboundMaxPerScope  = 2000
+	inboundMaxTotal     = 10000
+	inboundMaxBatch     = 64
+	inboundMaxBytes     = 32 << 20
+)
+
+var (
+	ErrInboundUnavailable = errors.New("strict inbound admission unavailable")
+	ErrInboundDuplicate   = errors.New("inbound provider message already admitted")
+	ErrInboundStale       = errors.New("inbound provider message is stale")
+	ErrInboundExpired     = errors.New("inbound admission expired")
+	ErrInboundCapacity    = errors.New("inbound admission capacity reached")
+	ErrInboundLease       = errors.New("inbound admission lease unavailable")
+)
+
+// InboundAdmissionRequest is supplied only by a trusted platform adapter.
+// Namespace is the stable provider chat/channel ID, independent of the
+// logical SessionKey or shared-session setting. ActorID is the actual sender.
+type InboundAdmissionRequest struct {
+	Platform     Platform
+	Namespace    string
+	SessionKey   string
+	ActorID      string
+	MessageID    string
+	CreateTimeMs int64
+	TTL          time.Duration
+}
+
+type inboundAdmissionState uint8
+
+const (
+	inboundPending inboundAdmissionState = iota
+	inboundReserved
+	inboundClaiming
+	inboundConsumed
+	inboundCancelled
+	inboundExpired
+	inboundUncertain
+)
+
+// InboundAdmission is an opaque, process-local eligibility reservation. It
+// is not a durable claim. Its pointer and nonce must match the Engine record.
+type InboundAdmission struct {
+	owner      *inboundAdmissions
+	request    InboundAdmissionRequest
+	key        string
+	scope      string
+	generation uint64
+	nonce      [16]byte
+	expiresAt  time.Time
+	terminalAt time.Time
+	state      inboundAdmissionState
+	lease      *inboundBatchLease
+}
+
+type inboundBatchLease struct {
+	owner     *inboundAdmissions
+	tokens    []*InboundAdmission
+	id        [16]byte
+	expiresAt time.Time
+	active    bool
+}
+
+// InboundCommittedReceipt can only be made by a successful Core claim. Later
+// adapter migrations will use this to enter the internal committed route once.
+type InboundCommittedReceipt struct {
+	owner  *inboundAdmissions
+	id     string
+	tokens []*InboundAdmission
+	used   bool
+}
+
+type inboundAdmissions struct {
+	mu         sync.Mutex // outermost: then interactiveMu, then state.mu; never reverse
+	engine     *Engine
+	allowed    []Platform // snapshot: strict mode is fixed before Engine.Start
+	records    map[string]*InboundAdmission
+	generation map[string]uint64
+	now        func() time.Time
+	bytes      int
+	closed     bool
+}
+
+// EnableStrictInboundAdmission opts this Engine into the new path. Existing
+// message handlers remain unchanged until a platform explicitly migrates.
+// In-memory/disabled/unreadable replay ledgers cannot enter strict mode.
+func (e *Engine) EnableStrictInboundAdmission() error {
+	e.platformLifecycleMu.Lock()
+	defer e.platformLifecycleMu.Unlock()
+	if e.platformStarted || e.stopping {
+		return errors.New("strict inbound admission must be configured before Engine.Start")
+	}
+	e.dedupMu.RLock()
+	enabled := e.replayEnabled
+	e.dedupMu.RUnlock()
+	if !enabled {
+		return fmt.Errorf("%w: durable replay disabled", ErrInboundUnavailable)
+	}
+	if err := e.replayClaims.validateStrict(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInboundUnavailable, err)
+	}
+	if e.admissions != nil {
+		return errors.New("strict inbound admission already enabled")
+	}
+	e.replayClaims.mu.Lock()
+	e.replayClaims.strict = true
+	e.replayClaims.mu.Unlock()
+	e.admissions = &inboundAdmissions{
+		engine: e, records: make(map[string]*InboundAdmission),
+		generation: make(map[string]uint64), now: time.Now,
+		allowed: append([]Platform(nil), e.platforms...),
+	}
+	return nil
+}
+
+// AdmitInbound reserves one original provider delivery before any asynchronous
+// download or staging. A duplicate ID never receives a second token in this
+// Engine lifetime, even after cancellation or expiry.
+func (e *Engine) AdmitInbound(req InboundAdmissionRequest) (*InboundAdmission, error) {
+	e.platformLifecycleMu.Lock()
+	a := e.admissions
+	e.platformLifecycleMu.Unlock()
+	if a == nil {
+		return nil, ErrInboundUnavailable
+	}
+	e.dedupMu.RLock()
+	enabled := e.replayEnabled
+	e.dedupMu.RUnlock()
+	if !enabled {
+		return nil, ErrInboundUnavailable
+	}
+	if err := e.replayClaims.validateStrict(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrInboundUnavailable, err)
+	}
+	return a.admit(req)
+}
+
+func sameInboundPlatformInstance(a, b Platform) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	av, bv := reflect.ValueOf(a), reflect.ValueOf(b)
+	return av.Kind() == reflect.Pointer && bv.Kind() == reflect.Pointer && av.Type() == bv.Type() && av.Pointer() == bv.Pointer()
+}
+
+func (a *inboundAdmissions) admit(req InboundAdmissionRequest) (*InboundAdmission, error) {
+	registered := false
+	for _, p := range a.allowed {
+		if sameInboundPlatformInstance(p, req.Platform) {
+			registered = true
+			break
+		}
+	}
+	if !registered {
+		return nil, ErrInboundUnavailable
+	}
+	if req.Platform == nil || req.Namespace == "" || req.SessionKey == "" || req.ActorID == "" || req.MessageID == "" || req.CreateTimeMs <= 0 ||
+		len(req.Namespace) > 256 || len(req.SessionKey) > 256 || len(req.ActorID) > 256 || len(req.MessageID) > 256 || len(req.Platform.Name()) > 256 {
+		return nil, errors.New("invalid inbound admission identity or time")
+	}
+	if req.TTL < inboundMinTTL || req.TTL > inboundMaxTTL {
+		return nil, errors.New("inbound admission TTL outside configured bounds")
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.engine.ctx.Err() != nil {
+		return nil, ErrInboundUnavailable
+	}
+	now := a.now()
+	a.expireLocked(now)
+	key := replayHash(req.Platform.Name(), req.Namespace, req.MessageID)
+	if _, found := a.records[key]; found {
+		return nil, ErrInboundDuplicate
+	}
+	// The Engine's existing accepted/queued watermark and this Engine's pending
+	// reservations share the same admission gate. No main-path lock takes a.mu.
+	interactiveKey := a.engine.interactiveKeyForSessionKey(req.SessionKey)
+	wm := a.engine.acceptedWatermarkForInbound(interactiveKey)
+	for _, record := range a.records {
+		if record.request.SessionKey == req.SessionKey && (record.state == inboundPending || record.state == inboundReserved || record.state == inboundClaiming) && record.request.CreateTimeMs > wm {
+			wm = record.request.CreateTimeMs
+		}
+	}
+	if req.CreateTimeMs < wm {
+		return nil, ErrInboundStale
+	}
+	scope := replayHash(req.Platform.Name(), req.Namespace, req.ActorID)
+	pending, perScope, total := 0, 0, len(a.records)
+	for _, record := range a.records {
+		if record.scope == scope {
+			perScope++
+			if record.state == inboundPending || record.state == inboundReserved || record.state == inboundClaiming {
+				pending++
+			}
+		}
+	}
+	if pending >= inboundMaxPending || perScope >= inboundMaxPerScope || total >= inboundMaxTotal || a.bytes+inboundRecordBytes(req) > inboundMaxBytes {
+		return nil, ErrInboundCapacity
+	}
+	t := &InboundAdmission{owner: a, request: req, key: key, scope: scope,
+		generation: a.generation[req.SessionKey], expiresAt: now.Add(req.TTL), state: inboundPending}
+	if _, err := rand.Read(t.nonce[:]); err != nil {
+		return nil, err
+	}
+	a.records[key] = t
+	a.bytes += inboundRecordBytes(req)
+	return t, nil
+}
+
+// A deliberately conservative upper bound includes map/string and token
+// overhead, so the metadata budget is enforced before any media is retained.
+func inboundRecordBytes(req InboundAdmissionRequest) int {
+	return 2048 + len(req.Platform.Name()) + len(req.Namespace) + len(req.SessionKey) + len(req.ActorID) + len(req.MessageID)
+}
+
+// acceptedWatermarkForInbound is only called under admission.mu. The lock
+// order is admission.mu -> interactiveMu -> state.mu.
+func (e *Engine) acceptedWatermarkForInbound(interactiveKey string) int64 {
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[interactiveKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		return 0
+	}
+	state.mu.Lock()
+	wm := latestUserMessageWatermarkLocked(state)
+	state.mu.Unlock()
+	return wm
+}
+
+func (a *inboundAdmissions) expireLocked(now time.Time) {
+	for key, t := range a.records {
+		if t.state == inboundClaiming || t.state == inboundUncertain {
+			continue // a prepared durable write pins its validity
+		}
+		if t.state == inboundReserved && t.lease != nil && !now.Before(t.lease.expiresAt) {
+			a.releaseLocked(t.lease)
+		}
+		if t.state == inboundPending || t.state == inboundReserved {
+			if !now.Before(t.expiresAt) {
+				t.state, t.terminalAt = inboundExpired, now
+				if t.lease != nil {
+					a.releaseLocked(t.lease)
+				}
+			}
+		} else if now.Sub(t.terminalAt) >= inboundTombstoneTTL {
+			delete(a.records, key)
+			a.bytes -= inboundRecordBytes(t.request)
+		}
+	}
+}
+
+// cancel is called when an admitted delivery is withdrawn or its preparation
+// fails. It retains the ID tombstone and releases any unclaimed lease.
+func (a *inboundAdmissions) cancel(t *InboundAdmission) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.validLocked(t) || t.state != inboundPending && t.state != inboundReserved {
+		return ErrInboundUnavailable
+	}
+	if t.lease != nil {
+		a.releaseLocked(t.lease)
+	}
+	t.state, t.terminalAt = inboundCancelled, a.now()
+	return nil
+}
+
+func (a *inboundAdmissions) validLocked(t *InboundAdmission) bool {
+	return t != nil && t.owner == a && a.records[t.key] == t && t.generation == a.generation[t.request.SessionKey]
+}
+
+func (a *inboundAdmissions) reserve(tokens []*InboundAdmission) (*inboundBatchLease, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.now()
+	a.expireLocked(now)
+	if a.closed || len(tokens) == 0 || len(tokens) > inboundMaxBatch {
+		return nil, ErrInboundLease
+	}
+	first := tokens[0]
+	seen := make(map[*InboundAdmission]bool, len(tokens))
+	deadline := now.Add(inboundLeaseTTL)
+	for _, t := range tokens {
+		if !a.validLocked(t) || seen[t] || t.state != inboundPending ||
+			t.request.Platform != first.request.Platform || t.request.Namespace != first.request.Namespace ||
+			t.request.SessionKey != first.request.SessionKey || t.request.ActorID != first.request.ActorID {
+			return nil, ErrInboundLease
+		}
+		seen[t] = true
+		if t.expiresAt.Before(deadline) {
+			deadline = t.expiresAt
+		}
+	}
+	lease := &inboundBatchLease{owner: a, tokens: append([]*InboundAdmission(nil), tokens...), expiresAt: deadline, active: true}
+	if _, err := rand.Read(lease.id[:]); err != nil {
+		return nil, err
+	}
+	for _, t := range tokens {
+		t.state, t.lease = inboundReserved, lease
+	}
+	return lease, nil
+}
+
+func (a *inboundAdmissions) releaseLocked(lease *inboundBatchLease) {
+	if lease == nil || lease.owner != a || !lease.active {
+		return
+	}
+	lease.active = false
+	for _, t := range lease.tokens {
+		if t.lease == lease {
+			t.lease = nil
+			if t.state == inboundReserved {
+				t.state = inboundPending
+			}
+		}
+	}
+}
+
+func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedReceipt, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.engine.dedupMu.RLock()
+	enabled := a.engine.replayEnabled
+	a.engine.dedupMu.RUnlock()
+	if !enabled {
+		return nil, ErrInboundUnavailable
+	}
+	now := a.now()
+	a.expireLocked(now)
+	if a.closed || lease == nil || lease.owner != a || !lease.active || !now.Before(lease.expiresAt) {
+		return nil, ErrInboundLease
+	}
+	first := lease.tokens[0]
+	ids := make([]string, 0, len(lease.tokens))
+	for _, t := range lease.tokens {
+		if !a.validLocked(t) || t.lease != lease || t.state != inboundReserved || !now.Before(t.expiresAt) {
+			return nil, ErrInboundExpired
+		}
+		ids = append(ids, t.request.MessageID)
+	}
+	for _, t := range lease.tokens {
+		t.state = inboundClaiming // pin eligibility across the durable write
+	}
+	receiptID, err := a.engine.replayClaims.claimBatchUnknown(first.request.Platform.Name(), first.request.Namespace, first.request.SessionKey, first.request.ActorID, ids)
+	if err != nil {
+		if errors.Is(err, ErrReplayIndeterminate) {
+			for _, t := range lease.tokens {
+				t.state = inboundUncertain
+			}
+			return nil, err // quarantine: do not make the stage lease reusable
+		}
+		if errors.Is(err, ErrReplayDuplicate) {
+			a.releaseLocked(lease)
+			for _, t := range lease.tokens {
+				t.state, t.terminalAt = inboundCancelled, a.now()
+			}
+			return nil, err
+		}
+		for _, t := range lease.tokens {
+			t.state = inboundReserved
+		}
+		a.releaseLocked(lease)
+		a.expireLocked(a.now())
+		return nil, err
+	}
+	lease.active = false
+	for _, t := range lease.tokens {
+		t.lease, t.state, t.terminalAt = nil, inboundConsumed, a.now()
+	}
+	return &InboundCommittedReceipt{owner: a, id: receiptID, tokens: lease.tokens}, nil
+}
+
+// resetGeneration invalidates all uncommitted tokens for this logical
+// session. A migrated /new path calls it only after its trigger was durably
+// claimed; it never runs for a stale or failed trigger.
+func (a *inboundAdmissions) resetGeneration(sessionKey string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.generation[sessionKey]++
+	for _, t := range a.records {
+		if t.request.SessionKey == sessionKey && (t.state == inboundPending || t.state == inboundReserved) {
+			if t.lease != nil {
+				a.releaseLocked(t.lease)
+			}
+			t.state, t.terminalAt = inboundCancelled, a.now()
+		}
+	}
+}
+
+func (a *inboundAdmissions) close() {
+	a.mu.Lock()
+	a.closed = true
+	for _, t := range a.records {
+		if t.lease != nil {
+			a.releaseLocked(t.lease)
+		}
+	}
+	a.mu.Unlock()
+}
