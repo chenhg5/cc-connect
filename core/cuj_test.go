@@ -2118,12 +2118,16 @@ func TestCUJ_F2_ModelSwitchLinkedToAgent(t *testing.T) {
 func TestCUJ_F3_LangSwitchChangesReplyLanguage(t *testing.T) {
 	env := newCUJEnv(t)
 	env.userSends("f3", "hi")
-	env.waitFor("turn1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	env.waitFor("turn1 result", 2*time.Second, func() bool { return env.sentContains("ok") })
+	active := env.engine.sessions.GetOrCreateActive("test:f3")
+	env.waitFor("turn1 idle", 2*time.Second, func() bool { return !active.Busy() })
 
 	// Switch to Chinese.
 	env.plat.clearSent()
 	env.userSends("f3", "/lang zh")
-	env.waitFor("lang reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	if !env.sentContains(env.engine.i18n.Tf(MsgLangChanged, "中文")) {
+		t.Fatalf("missing Chinese /lang reply: %v", env.plat.getSent())
+	}
 
 	// Verify the i18n state changed.
 	if got := env.engine.i18n.CurrentLang(); got != LangChinese {
