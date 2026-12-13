@@ -417,6 +417,7 @@ type Engine struct {
 	outgoingRL          *OutgoingRateLimiter
 	dedupMu             sync.RWMutex
 	dedup               *MessageDedup
+	replayEnabled       bool
 	streamPreview       StreamPreviewCfg
 	instantReply        InstantReplyCfg
 	references          ReferenceRenderCfg
@@ -832,6 +833,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		interactiveStates:          make(map[string]*interactiveState),
 		taskStatuses:               NewTaskStatusStore(taskStatusPath(sessionStorePath)),
 		replayClaims:               newReplayStore(replayStorePath(sessionStorePath)),
+		replayEnabled:              true,
 		closingSessions:            make(map[string]chan struct{}),
 		closingSessionRefs:         make(map[string]int),
 		unsafeResume:               make(map[string]bool),
@@ -1430,6 +1432,7 @@ func (e *Engine) SetDedupConfig(enabled bool, window time.Duration) {
 	}
 	e.dedupMu.Lock()
 	defer e.dedupMu.Unlock()
+	e.replayEnabled = enabled
 	if !enabled {
 		e.dedup = nil
 		return
@@ -3123,13 +3126,14 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	if msg.MessageID != "" {
 		e.dedupMu.RLock()
 		dedup := e.dedup
+		replayEnabled := e.replayEnabled
 		e.dedupMu.RUnlock()
 		key := p.Name() + "\x00" + msg.SessionKey + "\x00" + msg.MessageID
 		if dedup.IsDuplicate(key) {
 			slog.Info("duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
 			return
 		}
-		if dedup != nil {
+		if replayEnabled {
 			// Records written by earlier versions must also suppress a replay
 			// after restart; new deliveries use the dedicated durable claim below.
 			if prior, ok := e.taskStatuses.Get(msg.SessionKey, msg.MessageID); ok {
@@ -3140,6 +3144,12 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			claimed, err := e.replayClaims.Claim(p.Name(), msg.SessionKey, msg.UserID, msg.MessageID)
 			if err != nil {
 				slog.Error("message admission failed closed", "platform", p.Name(), "session", msg.SessionKey, "error", err)
+				// Keep the read-only recovery view available when the replay ledger
+				// is unavailable. It cannot create a task or enqueue work.
+				if strings.TrimSpace(msg.Content) == "/status" {
+					e.cmdStatus(p, msg)
+					return
+				}
 				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
 				return
 			}

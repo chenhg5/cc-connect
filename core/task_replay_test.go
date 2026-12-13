@@ -1,10 +1,32 @@
 package core
 
 import (
+	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
+
+func TestStatusRemainsAvailableWhenReplayLedgerCannotLoad(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	if err := os.WriteFile(replayStorePath(storePath), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, storePath, LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:user"
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "user", MessageID: "new-task", Content: "start work", ReplyCtx: "ctx"})
+	if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "could not safely record") {
+		t.Fatalf("new work was not rejected: %s", sent)
+	}
+	p.clearSent()
+	e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "user", MessageID: "status-query", Content: "/status", ReplyCtx: "ctx"})
+	if sent := strings.Join(p.getSent(), "\n"); sent == "" || strings.Contains(sent, "could not safely record") {
+		t.Fatalf("read-only status unavailable after ledger failure: %s", sent)
+	}
+}
 
 func TestAcceptedMessageIsNotRerunAfterEngineRestart(t *testing.T) {
 	storePath := filepath.Join(t.TempDir(), "sessions.json")
