@@ -940,6 +940,15 @@ func TestPlainTextForWeixin(t *testing.T) {
 		{"unclosed fence marker is dropped", "x\n```\na\nb", "x\n\na\n\nb"},
 		{"rule only strips to empty", "---", ""},
 		{"plain text unchanged", "hello", "hello"},
+		{"inline code keeps asterisks", "`a*b*c`", "a*b*c"},
+		{"inline code keeps spaced asterisks", "`5 * 3 * 2`", "5 * 3 * 2"},
+		{"inline code keeps args and kwargs", "`*args, **kwargs`", "*args, **kwargs"},
+		{"fenced code keeps asterisks", "```python\nresult = a*b*c\n```", "result = a*b*c"},
+		{"fenced code keeps link syntax", "```\n[x](y)\n```", "[x](y)"},
+		{"info string with digit is dropped", "```python3\nprint(a*b*c)\n```", "print(a*b*c)"},
+		{"info string with symbols is dropped", "```c++\nint x = a*b*c;\n```", "int x = a*b*c;"},
+		{"prose around code is still stripped", "**bold** then `**raw**`", "bold then **raw**"},
+		{"unclosed fence keeps asterisks", "x\n```py\na*b*c", "x\n\na*b*c"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

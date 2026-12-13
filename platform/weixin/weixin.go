@@ -11,6 +11,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -829,15 +831,84 @@ func (p *Platform) checkSendQuota(ctx context.Context, path sendPath) error {
 // Markdown markers literally and renders with paragraph semantics (a lone "\n"
 // is folded into a space, only a blank line starts a new line).
 //
-// Every single line break is doubled, inside code fences too, so pasted code
-// keeps one line per line instead of being folded into one long line. An
-// unclosed fence is closed first so StripMarkdown removes its marker. Then the
-// Markdown markers are stripped.
+// Code is set aside before core.StripMarkdown runs and put back afterwards, so
+// its emphasis and link patterns don't touch code ("a*b*c", "*args") and
+// only the fence and backtick markers go away. Every single line break is
+// doubled, inside code fences too, so pasted code keeps one line per line
+// instead of being folded into one long line.
 func plainTextForWeixin(s string) string {
-	if strings.Count(s, "```")%2 == 1 {
-		s += "\n```"
+	var codes []string
+	slot := func(code string) string {
+		codes = append(codes, code)
+		return codeSlotOpen + strconv.Itoa(len(codes)-1) + codeSlotClose
 	}
-	return core.StripMarkdown(promoteSingleLineBreaks(s))
+	s = protectCodeFences(s, slot)
+	s = reWeixinInlineCode.ReplaceAllStringFunc(s, func(m string) string {
+		return slot(m[1 : len(m)-1])
+	})
+	s = core.StripMarkdown(promoteSingleLineBreaks(s))
+	if len(codes) == 0 {
+		return s
+	}
+	s = reCodeSlot.ReplaceAllStringFunc(s, func(m string) string {
+		i, err := strconv.Atoi(m[len(codeSlotOpen) : len(m)-len(codeSlotClose)])
+		if err != nil || i >= len(codes) {
+			return m
+		}
+		return codes[i]
+	})
+	return strings.Trim(s, "\n")
+}
+
+// Code slots use Unicode private-use characters, which none of
+// core.StripMarkdown's patterns match.
+const (
+	codeSlotOpen  = "\uE000"
+	codeSlotClose = "\uE001"
+)
+
+var (
+	reCodeSlot         = regexp.MustCompile(codeSlotOpen + `[0-9]+` + codeSlotClose)
+	reWeixinInlineCode = regexp.MustCompile("`([^`]+)`")
+)
+
+// protectCodeFences swaps each fenced code block, fence lines included, for a
+// slot holding its content. Fences are found line by line, so the whole info
+// string ("python3", "c++") goes away with the opening line. An unclosed fence
+// runs to the end of the text.
+func protectCodeFences(s string, slot func(string) string) string {
+	if !strings.Contains(s, "```") {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for i := 0; i < len(lines); i++ {
+		if !isOpeningFence(lines[i]) {
+			out = append(out, lines[i])
+			continue
+		}
+		j := i + 1
+		for j < len(lines) && !isClosingFence(lines[j]) {
+			j++
+		}
+		out = append(out, slot(promoteSingleLineBreaks(strings.Join(lines[i+1:j], "\n"))))
+		i = j // skip the closing fence
+	}
+	return strings.Join(out, "\n")
+}
+
+// isOpeningFence reports whether line opens a code fence: three or more
+// backticks, then an info string that has no backticks of its own.
+func isOpeningFence(line string) bool {
+	t := strings.TrimLeft(line, " \t")
+	return strings.HasPrefix(t, "```") && !strings.Contains(strings.TrimLeft(t, "`"), "`")
+}
+
+// isClosingFence reports whether line closes a code fence: only backticks,
+// at least three, with optional surrounding whitespace.
+func isClosingFence(line string) bool {
+	t := strings.TrimSpace(line)
+	return strings.HasPrefix(t, "```") && strings.Trim(t, "`") == ""
 }
 
 // promoteSingleLineBreaks turns every lone "\n" into "\n\n". Runs of two or
