@@ -559,22 +559,23 @@ type workspaceInitFlow struct {
 // The message is NOT sent to agent stdin at queue time; the event loop
 // sends it after the current turn completes to avoid mid-turn interference.
 type queuedMessage struct {
-	messageID             string
-	platform              Platform
-	replyCtx              any
-	content               string
-	images                []ImageAttachment
-	files                 []FileAttachment
-	fromVoice             bool
-	committedVoice        bool // Core claimed the original delivery before STT
-	committedVoiceReceipt *InboundCommittedReceipt
-	silentEmpty           bool
-	userID                string
-	userName              string // sender's display name for sender injection
-	msgPlatform           string // platform name for sender injection
-	msgSessionKey         string // session key for extracting chat ID
-	channelKey            string // platform-provided channel identifier (preferred over sessionKey extraction)
-	userMessageTimeMs     int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	messageID               string
+	platform                Platform
+	replyCtx                any
+	content                 string
+	images                  []ImageAttachment
+	files                   []FileAttachment
+	fromVoice               bool
+	committedVoice          bool // Core claimed the original delivery before STT
+	committedVoiceReceipt   *InboundCommittedReceipt
+	committedInboundReceipt *InboundCommittedReceipt
+	silentEmpty             bool
+	userID                  string
+	userName                string // sender's display name for sender injection
+	msgPlatform             string // platform name for sender injection
+	msgSessionKey           string // session key for extracting chat ID
+	channelKey              string // platform-provided channel identifier (preferred over sessionKey extraction)
+	userMessageTimeMs       int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -2517,6 +2518,18 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	for _, p := range e.platforms {
+		if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() {
+			if e.admissions == nil {
+				if err := e.EnableStrictInboundAdmission(); err != nil {
+					return fmt.Errorf("start strict inbound platform %s: %w", p.Name(), err)
+				}
+			}
+			if binder, ok := p.(StrictInboundAdmissionBinder); ok {
+				binder.BindStrictInboundEngine(e)
+			}
+		}
+	}
 	e.platformLifecycleMu.Lock()
 	e.platformStarted = true
 	e.platformLifecycleMu.Unlock()
@@ -3154,7 +3167,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		e.handleMessageRecall(p, msg)
 		return
 	}
-	if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() {
+	if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() && msg.committedInboundReceipt == nil {
 		if e.admissions == nil || !msg.ProviderTimestampAbsent || msg.UserMessageTimeMs != 0 || msg.MessageID == "" || len(msg.ReplayIDs) != 0 {
 			slog.Error("strict inbound platform used legacy message handler without timestamp-free original", "platform", p.Name())
 			return
@@ -3164,7 +3177,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return
 	}
-	if msg.MessageID != "" || len(msg.ReplayIDs) != 0 {
+	if msg.committedInboundReceipt == nil && (msg.MessageID != "" || len(msg.ReplayIDs) != 0) {
 		e.dedupMu.RLock()
 		dedup := e.dedup
 		replayEnabled := e.replayEnabled
@@ -3472,7 +3485,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		return
 	}
 
-	if msg.committedVoiceReceipt == nil && e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
+	if msg.committedVoiceReceipt == nil && msg.committedInboundReceipt == nil && e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
 		return
 	}
 
@@ -3603,6 +3616,9 @@ sessionLocked:
 
 	if msg.committedVoiceReceipt != nil {
 		msg.committedVoiceReceipt.voiceTransferred = true
+	}
+	if msg.committedInboundReceipt != nil {
+		msg.committedInboundReceipt.inboundTransferred = true
 	}
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, msg.SessionKey, lockGen)
 }
@@ -3793,7 +3809,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 	// current turn, causing the event loop to hang waiting for a second
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
-	if msg.committedVoiceReceipt == nil && e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
+	if msg.committedVoiceReceipt == nil && msg.committedInboundReceipt == nil && e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
 		return true
@@ -3801,6 +3817,11 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 	reserved := len(state.committedVoiceSlots)
 	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
 		if _, own := state.committedVoiceSlots[msg.committedVoiceReceipt.tokens[0].key]; own {
+			reserved--
+		}
+	}
+	if msg.committedInboundReceipt != nil && len(msg.committedInboundReceipt.tokens) > 0 {
+		if _, own := state.committedVoiceSlots[msg.committedInboundReceipt.tokens[0].key]; own {
 			reserved--
 		}
 	}
@@ -3813,26 +3834,30 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		return true // an already accepted delivery must not enter the queue twice
 	}
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
-		messageID:             msg.MessageID,
-		platform:              p,
-		replyCtx:              msg.ReplyCtx,
-		content:               msg.Content,
-		images:                msg.Images,
-		files:                 msg.Files,
-		fromVoice:             msg.FromVoice,
-		committedVoice:        msg.committedVoiceReceipt != nil,
-		committedVoiceReceipt: msg.committedVoiceReceipt,
-		silentEmpty:           msg.SilentEmpty,
-		userID:                msg.UserID,
-		userName:              msg.UserName,
-		msgPlatform:           msg.Platform,
-		msgSessionKey:         msg.SessionKey,
-		channelKey:            msg.ChannelKey,
-		userMessageTimeMs:     msg.UserMessageTimeMs,
+		messageID:               msg.MessageID,
+		platform:                p,
+		replyCtx:                msg.ReplyCtx,
+		content:                 msg.Content,
+		images:                  msg.Images,
+		files:                   msg.Files,
+		fromVoice:               msg.FromVoice,
+		committedVoice:          msg.committedVoiceReceipt != nil,
+		committedVoiceReceipt:   msg.committedVoiceReceipt,
+		committedInboundReceipt: msg.committedInboundReceipt,
+		silentEmpty:             msg.SilentEmpty,
+		userID:                  msg.UserID,
+		userName:                msg.UserName,
+		msgPlatform:             msg.Platform,
+		msgSessionKey:           msg.SessionKey,
+		channelKey:              msg.ChannelKey,
+		userMessageTimeMs:       msg.UserMessageTimeMs,
 	})
 	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
 		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
 		msg.committedVoiceReceipt.voiceTransferred = true
+	}
+	if msg.committedInboundReceipt != nil {
+		msg.committedInboundReceipt.inboundTransferred = true
 	}
 	// A queued message is still the user talking: restart the
 	// reset_on_idle_mins clock now, as the idle path does, or the next
@@ -3953,6 +3978,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
 			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt}
+		msg.committedInboundReceipt = first.committedInboundReceipt
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
 		return
@@ -4598,6 +4624,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	if msg.committedVoiceReceipt != nil {
 		defer e.admissions.abandonVoice(msg.committedVoiceReceipt)
 	}
+	if msg.committedInboundReceipt != nil {
+		defer e.admissions.abandonInbound(msg.committedInboundReceipt)
+	}
 	// session.Unlock() is NOT deferred here — it is called explicitly in
 	// the drain loop below while holding state.mu to close the race window
 	// between "queue is empty" and "session unlocked". A deferred fallback
@@ -4737,7 +4766,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	sendDone := make(chan error, 1)
 	go func() {
 		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
-			msg.committedVoiceReceipt, p, msg.SessionKey, msg.UserID)
+			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
@@ -7687,7 +7716,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.send(state.platform, state.replyCtx, compressNotice)
 
 					// Run compress inline while the session is still locked.
-					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen)
+					e.runCompress(state, session, sessions, sessionKey, state.platform, state.replyCtx, true, lockGen, nil, "", "")
 					return
 				}
 			}
@@ -7763,7 +7792,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				nextSend := make(chan error, 1)
 				go func() {
 					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
-						queued.committedVoiceReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 				}()
 				pendingSend = nextSend
 
@@ -8053,6 +8082,9 @@ func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, te
 		if q.committedVoiceReceipt != nil {
 			e.admissions.abandonVoice(q.committedVoiceReceipt)
 		}
+		if q.committedInboundReceipt != nil {
+			e.admissions.abandonInbound(q.committedInboundReceipt)
+		}
 		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
 		e.send(q.platform, q.replyCtx, text)
 	}
@@ -8081,6 +8113,9 @@ func (e *Engine) returnQueuedDispatch(state *interactiveState, sessionKey string
 	if queued != nil && !retained {
 		if queued.committedVoiceReceipt != nil {
 			e.admissions.abandonVoice(queued.committedVoiceReceipt)
+		}
+		if queued.committedInboundReceipt != nil {
+			e.admissions.abandonInbound(queued.committedInboundReceipt)
 		}
 		e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), fmt.Errorf("session reset")))
 	}
@@ -8125,7 +8160,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		droppedStale := 0
-		for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+		for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && state.pendingMessages[0].committedInboundReceipt == nil && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 			stale := state.pendingMessages[0]
 			e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 			state.pendingMessages = state.pendingMessages[1:]
@@ -8201,7 +8236,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		session.AddHistory("user", queued.content)
 		go func() {
 			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
-				queued.committedVoiceReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 		}()
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
@@ -8307,6 +8342,12 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		state.mu.Unlock()
 		e.queuePsAsNextTurn(p, msg, text, iKey, workspaceDir, session, sessions, agent)
 		return
+	}
+	if msg.committedInboundReceipt != nil {
+		if err := e.admissions.handoffInbound(msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID); err != nil {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+			return
+		}
 	}
 	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
 		slog.Error("ps: send failed", "error", err)
@@ -12537,12 +12578,18 @@ func (e *Engine) cmdCompress(p Platform, msg *Message) {
 
 	e.send(p, msg.ReplyCtx, e.i18n.T(MsgCompressing))
 
-	go e.runCompress(state, session, sessions, iKey, p, msg.ReplyCtx, false, lockGen)
+	if msg.committedInboundReceipt != nil {
+		msg.committedInboundReceipt.inboundTransferred = true
+	}
+	go e.runCompress(state, session, sessions, iKey, p, msg.ReplyCtx, false, lockGen, msg.committedInboundReceipt, msg.SessionKey, msg.UserID)
 }
 
 // runCompress sends the agent's compress command and handles results.
 // If autoTriggered is true, suppress user-visible "compressing" and completion messages.
-func (e *Engine) runCompress(state *interactiveState, session *Session, sessions *SessionManager, iKey string, p Platform, replyCtx any, auto bool, lockGen uint64) {
+func (e *Engine) runCompress(state *interactiveState, session *Session, sessions *SessionManager, iKey string, p Platform, replyCtx any, auto bool, lockGen uint64, inboundReceipt *InboundCommittedReceipt, receiptSessionKey, receiptActor string) {
+	if inboundReceipt != nil {
+		defer e.admissions.abandonInbound(inboundReceipt)
+	}
 	// session.Unlock() is called inside drainQueuedMessagesAfterCompress
 	// while holding state.mu to close the race window. Deferred fallback
 	// ensures the lock is released on early-return paths.
@@ -12572,6 +12619,14 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 	}
 
 	cmd := compressor.CompressCommand()
+	if inboundReceipt != nil {
+		if err := e.admissions.handoffInbound(inboundReceipt, p, receiptSessionKey, receiptActor); err != nil {
+			if !auto {
+				e.reply(p, replyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+			}
+			return
+		}
+	}
 	if err := state.agentSession.Send(cmd, "", nil, nil); err != nil {
 		if !auto {
 			e.reply(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))

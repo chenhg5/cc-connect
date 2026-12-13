@@ -77,9 +77,11 @@ func parseAttachmentWaitOptions(name string, opts map[string]any) (string, time.
 // stagedAttachment is the metadata of one attachment message. Media bytes are
 // fetched on release; mention-mode expiration drops metadata without IO.
 type stagedAttachment struct {
-	messageID string
-	msgType   string
-	content   string
+	messageID    string
+	strictToken  *core.InboundAdmission
+	createTimeMs int64
+	msgType      string
+	content      string
 	// next-mode timeout needs the original dispatch destination.
 	sessionKey string
 	userID     string
@@ -92,6 +94,62 @@ type attachmentStage struct {
 	items []stagedAttachment
 	timer *time.Timer
 	gen   uint64
+}
+
+// A strict trigger borrows staged metadata until Core publishes the entire
+// provider-member claim. Detaching under stageMu prevents a timer or another
+// trigger from dispatching those same members while the claim is in flight.
+type strictStageLease struct {
+	p     *Platform
+	key   string
+	items []stagedAttachment
+	done  bool
+}
+
+func (p *Platform) reserveStrictStage(sessionKey, userID string) *strictStageLease {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	stage := p.attachmentStages[key]
+	if stage == nil || len(stage.items) == 0 {
+		return nil
+	}
+	delete(p.attachmentStages, key)
+	if stage.timer != nil {
+		stage.timer.Stop()
+	}
+	return &strictStageLease{p: p, key: key, items: stage.items}
+}
+
+func (lease *strictStageLease) finish(claimed bool) {
+	if lease == nil {
+		return
+	}
+	p := lease.p
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	if lease.done {
+		return
+	}
+	lease.done = true
+	if claimed || p.attachmentStageStopped {
+		return
+	}
+	if p.attachmentStages == nil {
+		p.attachmentStages = make(map[string]*attachmentStage)
+	}
+	stage := p.attachmentStages[lease.key]
+	if stage == nil {
+		stage = &attachmentStage{}
+		p.attachmentStages[lease.key] = stage
+	}
+	if stage.timer != nil {
+		stage.timer.Stop()
+	}
+	stage.items = append(append([]stagedAttachment(nil), lease.items...), stage.items...)
+	stage.gen++
+	ref, gen := stage, stage.gen
+	stage.timer = time.AfterFunc(p.attachmentWaitWindow(), func() { p.expireAttachmentStage(lease.key, ref, gen) })
 }
 
 func (p *Platform) attachmentWaitMentionEnabled() bool {
@@ -227,7 +285,7 @@ func (p *Platform) releaseNextAttachments(items []stagedAttachment) {
 		}
 	}
 	p.dispatchMessageWithHistory(context.Background(), "text", `{"text":""}`, nil,
-		last.messageID, last.sessionKey, last.userID, last.chatID, rctx, parentID, 0,
+		last.messageID, last.sessionKey, last.userID, last.chatID, rctx, parentID, last.createTimeMs,
 		groupHistoryContext{}, items)
 }
 

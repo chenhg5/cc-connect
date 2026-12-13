@@ -54,6 +54,12 @@ type StrictInboundAdmissionPlatform interface {
 	RequiresStrictInboundAdmission() bool
 }
 
+// StrictInboundAdmissionBinder is called before Start, after Core has opened
+// the durable strict ledger. It is an optional adapter capability.
+type StrictInboundAdmissionBinder interface {
+	BindStrictInboundEngine(*Engine)
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
