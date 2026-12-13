@@ -58,16 +58,17 @@ const (
 // InboundAdmission is an opaque, process-local eligibility reservation. It
 // is not a durable claim. Its pointer and nonce must match the Engine record.
 type InboundAdmission struct {
-	owner      *inboundAdmissions
-	request    InboundAdmissionRequest
-	key        string
-	scope      string
-	generation uint64
-	nonce      [16]byte
-	expiresAt  time.Time
-	terminalAt time.Time
-	state      inboundAdmissionState
-	lease      *inboundBatchLease
+	owner        *inboundAdmissions
+	request      InboundAdmissionRequest
+	key          string
+	scope        string
+	generation   uint64
+	nonce        [16]byte
+	expiresAt    time.Time
+	terminalAt   time.Time
+	state        inboundAdmissionState
+	lease        *inboundBatchLease
+	voicePending bool // committed voice awaiting its one internal STT continuation
 }
 
 type inboundBatchLease struct {
@@ -81,9 +82,10 @@ type inboundBatchLease struct {
 // InboundCommittedReceipt can only be made by a successful Core claim. Later
 // adapter migrations will use this to enter the internal committed route once.
 type InboundCommittedReceipt struct {
-	owner  *inboundAdmissions
-	id     string
-	tokens []*InboundAdmission
+	owner          *inboundAdmissions
+	id             string
+	tokens         []*InboundAdmission
+	voiceContinued bool
 }
 
 type inboundAdmissions struct {
@@ -295,7 +297,7 @@ func (a *inboundAdmissions) expireLocked(now time.Time) {
 func (a *inboundAdmissions) reclaimGenerationsLocked() {
 	active := make(map[string]bool)
 	for _, t := range a.records {
-		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain {
+		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain || t.voicePending {
 			active[t.request.SessionKey] = true
 		}
 	}
@@ -375,6 +377,17 @@ func (a *inboundAdmissions) releaseLocked(lease *inboundBatchLease) {
 }
 
 func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedReceipt, error) {
+	return a.claimPrepared(lease, nil, false)
+}
+
+func (a *inboundAdmissions) claimVoice(lease *inboundBatchLease, prepare func() (func(), error)) (*InboundCommittedReceipt, error) {
+	return a.claimPrepared(lease, prepare, true)
+}
+
+// prepare runs under the admission gate after all token checks and before
+// persistence. It may reserve a queue slot using the documented lock order.
+// Its rollback runs on every unsuccessful persistence outcome.
+func (a *inboundAdmissions) claimPrepared(lease *inboundBatchLease, prepare func() (func(), error), voice bool) (*InboundCommittedReceipt, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.engine.dedupMu.RLock()
@@ -396,11 +409,23 @@ func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedRe
 		}
 		ids = append(ids, t.request.MessageID)
 	}
+	var rollback func()
+	if prepare != nil {
+		var err error
+		rollback, err = prepare()
+		if err != nil {
+			a.releaseLocked(lease)
+			return nil, err
+		}
+	}
 	for _, t := range lease.tokens {
 		t.state = inboundClaiming // pin eligibility across the durable write
 	}
 	receiptID, err := a.engine.replayClaims.claimBatchUnknown(first.request.Platform.Name(), first.request.Namespace, first.request.SessionKey, first.request.ActorID, ids)
 	if err != nil {
+		if rollback != nil {
+			rollback()
+		}
 		if errors.Is(err, ErrReplayIndeterminate) {
 			for _, t := range lease.tokens {
 				t.state = inboundUncertain
@@ -424,10 +449,38 @@ func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedRe
 	}
 	lease.active = false
 	for _, t := range lease.tokens {
-		t.lease, t.state, t.terminalAt = nil, inboundConsumed, a.now()
+		t.lease, t.state, t.terminalAt, t.voicePending = nil, inboundConsumed, a.now(), voice
 	}
 	a.reclaimGenerationsLocked()
 	return &InboundCommittedReceipt{owner: a, id: receiptID, tokens: lease.tokens}, nil
+}
+
+// continueVoice is the only transition from a claimed voice into transcript
+// processing. Reset, Stop, or a duplicate callback cannot reuse the receipt.
+func (a *inboundAdmissions) continueVoice(receipt *InboundCommittedReceipt) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || receipt == nil || receipt.owner != a || receipt.voiceContinued || len(receipt.tokens) != 1 {
+		return ErrInboundUnavailable
+	}
+	t := receipt.tokens[0]
+	if !a.validLocked(t) || t.state != inboundConsumed || !t.voicePending || t.request.Platform == nil {
+		return ErrInboundUnavailable
+	}
+	receipt.voiceContinued = true
+	t.voicePending = false
+	a.reclaimGenerationsLocked()
+	return nil
+}
+
+func (a *inboundAdmissions) abandonVoice(receipt *InboundCommittedReceipt) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if receipt == nil || receipt.owner != a || len(receipt.tokens) != 1 {
+		return
+	}
+	receipt.tokens[0].voicePending = false
+	a.reclaimGenerationsLocked()
 }
 
 // resetGeneration invalidates all uncommitted tokens for this logical
@@ -442,6 +495,12 @@ func (a *inboundAdmissions) resetGeneration(sessionKey string) {
 				a.releaseLocked(t.lease)
 			}
 			t.state, t.terminalAt = inboundCancelled, a.now()
+		}
+		if t.request.SessionKey == sessionKey {
+			if t.voicePending {
+				a.engine.releaseCommittedVoiceSlot(a.engine.interactiveKeyForSessionKey(sessionKey), t.key)
+			}
+			t.voicePending = false
 		}
 	}
 	a.reclaimGenerationsLocked()

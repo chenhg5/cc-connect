@@ -566,6 +566,7 @@ type queuedMessage struct {
 	images            []ImageAttachment
 	files             []FileAttachment
 	fromVoice         bool
+	committedVoice    bool // Core claimed the original delivery before STT
 	silentEmpty       bool
 	userID            string
 	userName          string // sender's display name for sender injection
@@ -598,12 +599,13 @@ type interactiveState struct {
 	turnCancelled            bool // set when a graceful ACP CancelTurn aborted the live turn
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
-	pendingMessages          []queuedMessage // messages queued while session was busy
-	queuedDispatch           *queuedMessage  // popped but not yet handed to AgentSession.Send
-	restartQueuedOnExit      bool            // recover queued turns when the agent process dies
-	approveAll               bool            // when true, auto-approve all permission requests for this session
-	fromVoice                bool            // true if current turn originated from voice transcription
-	deliveryLabel            string          // label for this automated turn's final reply
+	pendingMessages          []queuedMessage  // messages queued while session was busy
+	committedVoiceSlots      map[string]int64 // claimed voices still transcribing
+	queuedDispatch           *queuedMessage   // popped but not yet handed to AgentSession.Send
+	restartQueuedOnExit      bool             // recover queued turns when the agent process dies
+	approveAll               bool             // when true, auto-approve all permission requests for this session
+	fromVoice                bool             // true if current turn originated from voice transcription
+	deliveryLabel            string           // label for this automated turn's final reply
 	sideText                 string
 	silentEmpty              bool // suppress fallback reply for an empty synthetic turn
 	deleteMode               *deleteModeState
@@ -667,14 +669,20 @@ func latestUserMessageWatermarkLocked(state *interactiveState) int64 {
 			wm = q.userMessageTimeMs
 		}
 	}
+	for _, ms := range state.committedVoiceSlots {
+		if ms > wm {
+			wm = ms
+		}
+	}
 	return wm
 }
 
 type userMessageWatermarkSnapshot struct {
-	maxMs       int64
-	completedMs int64
-	inFlightMs  int64
-	queuedMaxMs int64
+	maxMs            int64
+	completedMs      int64
+	inFlightMs       int64
+	queuedMaxMs      int64
+	committedVoiceMs int64
 }
 
 // userMessageWatermarkSnapshotLocked captures the per-source watermark values.
@@ -692,6 +700,11 @@ func userMessageWatermarkSnapshotLocked(state *interactiveState) userMessageWate
 			snap.queuedMaxMs = q.userMessageTimeMs
 		}
 	}
+	for _, ms := range state.committedVoiceSlots {
+		if ms > snap.committedVoiceMs {
+			snap.committedVoiceMs = ms
+		}
+	}
 	snap.maxMs = latestUserMessageWatermarkLocked(state)
 	return snap
 }
@@ -707,6 +720,9 @@ func (s userMessageWatermarkSnapshot) acceptReason() string {
 	}
 	if s.queuedMaxMs == s.maxMs && s.queuedMaxMs > 0 {
 		return "queued"
+	}
+	if s.committedVoiceMs == s.maxMs && s.committedVoiceMs > 0 {
+		return "transcribing"
 	}
 	if s.completedMs == s.maxMs && s.completedMs > 0 {
 		return "completed"
@@ -729,6 +745,7 @@ func (e *Engine) logStaleUserMessageDropped(action string, msg *Message, interac
 		"watermark_reason", snap.acceptReason(),
 		"watermark_processing_ms", snap.inFlightMs,
 		"watermark_queued_max_ms", snap.queuedMaxMs,
+		"watermark_transcribing_ms", snap.committedVoiceMs,
 		"watermark_completed_ms", snap.completedMs,
 	)
 	slog.Debug("stale user message dropped detail",
@@ -3444,7 +3461,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		return
 	}
 
-	if e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
+	if msg.committedVoiceReceipt == nil && e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
 		return
 	}
 
@@ -3762,12 +3779,18 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 	// current turn, causing the event loop to hang waiting for a second
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
-	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
+	if msg.committedVoiceReceipt == nil && e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
 		return true
 	}
-	if len(state.pendingMessages) >= e.maxQueuedMessages {
+	reserved := len(state.committedVoiceSlots)
+	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
+		if _, own := state.committedVoiceSlots[msg.committedVoiceReceipt.tokens[0].key]; own {
+			reserved--
+		}
+	}
+	if len(state.pendingMessages)+reserved >= e.maxQueuedMessages {
 		depth := len(state.pendingMessages)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
 		return true // handled: queue-full reply sent
@@ -3783,6 +3806,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		images:            msg.Images,
 		files:             msg.Files,
 		fromVoice:         msg.FromVoice,
+		committedVoice:    msg.committedVoiceReceipt != nil,
 		silentEmpty:       msg.SilentEmpty,
 		userID:            msg.UserID,
 		userName:          msg.UserName,
@@ -3791,6 +3815,9 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		channelKey:        msg.ChannelKey,
 		userMessageTimeMs: msg.UserMessageTimeMs,
 	})
+	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
+		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
+	}
 	// A queued message is still the user talking: restart the
 	// reset_on_idle_mins clock now, as the idle path does, or the next
 	// message is measured from the last one that found the session idle
@@ -3936,7 +3963,7 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	// Decide whether the original delivery is stale before asynchronous STT.
 	// A voice accepted here may be transcribed after a newer text advances the
 	// watermark, but a fresh-ID replay of an older voice must not bypass it.
-	if e.discardStaleUserMessageIfNeeded(e.interactiveKeyForSessionKey(msg.SessionKey), msg) {
+	if msg.committedVoiceReceipt == nil && e.discardStaleUserMessageIfNeeded(e.interactiveKeyForSessionKey(msg.SessionKey), msg) {
 		return
 	}
 
@@ -3954,6 +3981,11 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 
 	text, err := TranscribeAudio(e.ctx, e.speech.STT, audio, e.speech.Language)
 	if err != nil {
+		if msg.committedVoiceReceipt != nil {
+			if completionErr := e.replayClaims.finishStrictReceipt(msg.committedVoiceReceipt.id, DeliveryFailed); completionErr != nil {
+				slog.Error("strict voice failure receipt update failed", "error", completionErr)
+			}
+		}
 		slog.Error("speech transcription failed", "error", err)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgVoiceTranscribeFailed), err))
 		return
@@ -3961,8 +3993,26 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 
 	text = strings.TrimSpace(text)
 	if text == "" {
+		if msg.committedVoiceReceipt != nil {
+			if completionErr := e.replayClaims.finishStrictReceipt(msg.committedVoiceReceipt.id, DeliveryFailed); completionErr != nil {
+				slog.Error("strict voice empty receipt update failed", "error", completionErr)
+			}
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgVoiceEmpty))
 		return
+	}
+	if msg.committedVoiceReceipt != nil {
+		// A token only covers the original ordering decision. Access can change
+		// while STT runs and must be checked again before transcript dispatch.
+		if !e.strictVoiceCurrentAccess(p, msg) {
+			if err := e.replayClaims.finishStrictReceipt(msg.committedVoiceReceipt.id, DeliveryNotApplicable); err != nil {
+				slog.Error("strict voice access receipt update failed", "error", err)
+			}
+			return
+		}
+		if err := e.admissions.continueVoice(msg.committedVoiceReceipt); err != nil {
+			return
+		}
 	}
 
 	slog.Info("voice transcribed", "text_len", len(text))
@@ -3972,6 +4022,10 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	msg.Audio = nil
 	msg.Content = text
 	msg.FromVoice = true
+	if msg.committedVoiceReceipt != nil {
+		e.processMessage(p, msg)
+		return
+	}
 	// This delivery was received before STT began. A newer text can advance
 	// the session watermark while STT runs, so its original platform timestamp
 	// is no longer a valid ordering hint for the re-dispatch.
@@ -4887,6 +4941,15 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	if len(existing.pendingMessages) > 0 {
 		newState.pendingMessages = append(newState.pendingMessages, existing.pendingMessages...)
 		existing.pendingMessages = nil
+	}
+	if len(existing.committedVoiceSlots) > 0 {
+		if newState.committedVoiceSlots == nil {
+			newState.committedVoiceSlots = make(map[string]int64)
+		}
+		for key, ms := range existing.committedVoiceSlots {
+			newState.committedVoiceSlots[key] = ms
+		}
+		existing.committedVoiceSlots = nil
 	}
 	existing.mu.Unlock()
 }
@@ -7617,7 +7680,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for the next turn instead of returning.
 			state.mu.Lock()
 			droppedStale := 0
-			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 				stale := state.pendingMessages[0]
 				e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 				state.pendingMessages = state.pendingMessages[1:]
@@ -8043,7 +8106,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		droppedStale := 0
-		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+		for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
 			stale := state.pendingMessages[0]
 			e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 			state.pendingMessages = state.pendingMessages[1:]
