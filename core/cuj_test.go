@@ -37,6 +37,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -386,6 +387,7 @@ type cujEnv struct {
 	plat    *stubPlatformEngine
 	agent   *cujAgent
 	tempDir string
+	msgSeq  atomic.Uint64
 }
 
 func newCUJEnv(t *testing.T) *cujEnv {
@@ -412,7 +414,7 @@ func (env *cujEnv) userSends(userID, content string) string {
 	msg := &Message{
 		SessionKey: sessionKey,
 		Platform:   "test",
-		MessageID:  "msg-" + content[:min(8, len(content))],
+		MessageID:  fmt.Sprintf("msg-%d", env.msgSeq.Add(1)),
 		UserID:     userID,
 		UserName:   userID,
 		Content:    content,
@@ -1384,8 +1386,9 @@ func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
 	env := newCUJEnv(t)
 	env.userSends("alex", "my name is alex")
 	env.waitFor("turn1 reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	env.waitFor("turn1 released", 2*time.Second, func() bool { return !env.activeSession("test:alex").Busy() })
 	env.userSends("alex", "what is my name")
-	env.waitFor("turn2 reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 2 })
+	env.waitFor("turn2 released", 2*time.Second, func() bool { return !env.activeSession("test:alex").Busy() })
 
 	// Verify the agent has stored at least 2 user prompts; this guards
 	// against any regression that drops history from the agent's input.
@@ -2245,6 +2248,7 @@ func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	// Establish a session.
 	env.userSends("g5", "hello")
 	env.waitFor("turn1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	env.waitFor("turn1 released", 2*time.Second, func() bool { return !env.activeSession("test:g5").Busy() })
 	env.plat.clearSent()
 
 	// On the NEXT user turn, make the agent emit an EventError instead of
@@ -2267,9 +2271,7 @@ func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	sess.mu.Unlock()
 
 	env.userSends("g5", "run a tool that will fail")
-	env.waitFor("error reply visible", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
+	env.waitFor("error reply visible", 2*time.Second, func() bool { return env.sentContains("permission denied") || env.sentContains("bash tool exited") })
 
 	if !env.sentContains("permission denied") && !env.sentContains("bash tool exited") {
 		t.Fatalf("user did not see the underlying tool error in reply; got: %v", env.plat.getSent())
@@ -2620,7 +2622,7 @@ func (env *cujEnv) sendStreaming(userID, content string) string {
 	msg := &Message{
 		SessionKey: sessionKey,
 		Platform:   "test",
-		MessageID:  "msg-" + content[:min(8, len(content))],
+		MessageID:  fmt.Sprintf("msg-%d", env.msgSeq.Add(1)),
 		UserID:     userID,
 		UserName:   userID,
 		Content:    content,
@@ -2841,11 +2843,13 @@ func TestCUJ_H4_FeishuTopicsKeepWorkspaceBindingsIsolated(t *testing.T) {
 		defaultWorkspace,
 	)
 
+	var messageSeq uint64
 	sendTopicCommand := func(rootID, command string) {
+		messageSeq++
 		engine.ReceiveMessage(platform, &Message{
 			SessionKey:       "feishu:oc_chat:root:" + rootID,
 			Platform:         "feishu",
-			MessageID:        "msg-" + rootID,
+			MessageID:        fmt.Sprintf("msg-%s-%d", rootID, messageSeq),
 			UserID:           "user",
 			UserName:         "user",
 			Content:          command,

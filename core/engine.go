@@ -499,6 +499,7 @@ type Engine struct {
 	interactiveMu     sync.Mutex
 	interactiveStates map[string]*interactiveState // key = sessionKey
 	taskStatuses      *TaskStatusStore
+	replayClaims      *replayStore
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -830,6 +831,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		aliases:                    make(map[string]string),
 		interactiveStates:          make(map[string]*interactiveState),
 		taskStatuses:               NewTaskStatusStore(taskStatusPath(sessionStorePath)),
+		replayClaims:               newReplayStore(replayStorePath(sessionStorePath)),
 		closingSessions:            make(map[string]chan struct{}),
 		closingSessionRefs:         make(map[string]int),
 		unsafeResume:               make(map[string]bool),
@@ -2535,6 +2537,7 @@ func (e *Engine) Stop() error {
 	// Cancel first so late lifecycle callbacks observe shutdown immediately.
 	e.cancel()
 	e.taskStatuses.Close()
+	e.replayClaims.Close()
 
 	if e.observeCancel != nil {
 		e.observeCancel()
@@ -3126,6 +3129,25 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			slog.Info("duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
 			return
 		}
+		if dedup != nil {
+			// Records written by earlier versions must also suppress a replay
+			// after restart; new deliveries use the dedicated durable claim below.
+			if prior, ok := e.taskStatuses.Get(msg.SessionKey, msg.MessageID); ok {
+				slog.Info("accepted task replay dropped", "platform", p.Name(), "session", msg.SessionKey,
+					"msg_id", msg.MessageID, "phase", prior.Phase)
+				return
+			}
+			claimed, err := e.replayClaims.Claim(p.Name(), msg.SessionKey, msg.UserID, msg.MessageID)
+			if err != nil {
+				slog.Error("message admission failed closed", "platform", p.Name(), "session", msg.SessionKey, "error", err)
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+				return
+			}
+			if !claimed {
+				slog.Info("durable duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
+				return
+			}
+		}
 	}
 
 	// Arrival logging and the message.received hook run once per platform
@@ -3474,6 +3496,12 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 	}
 
 sessionLocked:
+	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
+		// A concurrent delivery may have passed the early replay check before
+		// its peer recorded the accepted task. Only one can start a turn.
+		session.Unlock(lockGen)
+		return
+	}
 	if rotated, rgen := e.maybeAutoResetSessionOnIdle(p, msg, sessions, interactiveKey, session, lockGen); rotated != nil {
 		session = rotated
 		lockGen = rgen
@@ -3491,7 +3519,6 @@ sessionLocked:
 	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
 	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
-	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskReceived)
 	slog.Debug("user message accepted for processing",
 		"platform", msg.Platform,
 		"session", msg.SessionKey,
@@ -3705,6 +3732,9 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
 		return true // handled: queue-full reply sent
 	}
+	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
+		return true // an already accepted delivery must not enter the queue twice
+	}
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
 		messageID:         msg.MessageID,
 		platform:          p,
@@ -3733,7 +3763,6 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		state.busySession.TouchUserActivity()
 	}
 	runMessageAccepted(msg)
-	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskReceived)
 	queueDepth := len(state.pendingMessages)
 
 	slog.Debug("user message accepted into queue",
@@ -6287,7 +6316,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
-				e.send(p, replyCtx, userMsg)
+				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
+					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
+				}
 				return
 			}
 			continue
@@ -7003,6 +7034,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskCompleted)
+			recordDelivery := func(outcome TaskDelivery) {
+				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, outcome); err != nil {
+					slog.Warn("task delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
+				}
+			}
+			deliveryOutcome := DeliveryDelivered
 			standaloneSilentSegment := pendingSilentSegment != "" &&
 				(event.Content == "" || isSilentReply(event.Content))
 			if pendingSilentSegment != "" && !standaloneSilentSegment {
@@ -7303,21 +7340,33 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
 				if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
+					if errors.Is(err, ErrMaybeDelivered) {
+						recordDelivery(DeliveryUnknown)
+						return
+					}
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
 					// Fallback: send the response as a normal message — but never
 					// for a silent reply, which has no deliverable content.
 					if !isSilent {
-						for _, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
+						for i, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
 							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+								if i > 0 {
+									recordDelivery(DeliveryUnknown)
+								} else {
+									recordDelivery(deliveryOutcomeForSend(err))
+								}
 								return
 							}
 						}
+					} else {
+						deliveryOutcome = DeliveryUnknown
 					}
 				}
 				if isSilent {
 					slog.Info("silent reply suppressed", "session", session.ID)
 				}
 			} else if isSilent {
+				deliveryOutcome = DeliveryNotApplicable
 				// Silent reply: drop any in-flight preview and skip all send paths.
 				// sp.discard() clears previewMsgID so sp.needsDoneReaction() also returns false,
 				// preventing a stray done_emoji push.
@@ -7362,6 +7411,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if hasRichCard && richSegmentStart > 0 && cardMessageID == nil && len(toolSteps) == 0 && strings.TrimPrefix(fullResponse, partialText[:richSegmentStart]) == "" {
 				// The prompt ended the turn. Its pre-permission card was already
 				// finalized, so there is no continuation card to send.
+				deliveryOutcome = DeliveryUnknown
 			} else if hasRichCard {
 				// fullResponse stays complete for history and hooks. A card opened
 				// after a permission prompt renders only its own segment.
@@ -7393,9 +7443,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
+							if errors.Is(err, ErrMaybeDelivered) {
+								recordDelivery(DeliveryUnknown)
+								return
+							}
 							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
 							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
 								slog.Error("failed to send rich card reply", "error", err)
+								recordDelivery(deliveryOutcomeForSend(err))
 								return
 							}
 						}
@@ -7403,6 +7458,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				} else {
 					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
 						slog.Error("failed to send rich card reply", "error", err)
+						recordDelivery(deliveryOutcomeForSend(err))
 						return
 					}
 				}
@@ -7411,10 +7467,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
 					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
 						slog.Error("failed to send overflow rich card", "error", err)
+						recordDelivery(deliveryOutcomeForSend(err))
 						return
 					}
 				}
 			} else if toolCount > 0 && segmentStart > 0 {
+				// Earlier tool segments may already have been sent separately; this
+				// final send alone cannot prove the whole answer was delivered.
+				deliveryOutcome = DeliveryUnknown
 				// When tool calls happened and prior text was already surfaced in segments,
 				// only send the unsent remainder. When tool progress is hidden, tool events don't surface
 				// side-channel messages and segmentStart stays 0, so keep normal finalize flow.
@@ -7422,16 +7482,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if segmentStart < len(textParts) {
 					unsent := strings.Join(textParts[segmentStart:], "")
 					if unsent != "" {
-						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
+						if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError); err != nil {
+							recordDelivery(deliveryOutcomeForSend(err))
 							return
 						}
 					}
 				}
 			} else if suppressDuplicate {
+				deliveryOutcome = DeliveryUnknown
 				sp.discard()
 				metaOnly := strings.TrimSpace(strings.TrimPrefix(fullResponse, baseResponse))
 				if metaOnly != "" || statusFooter != "" {
-					if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError) {
+					if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError); err != nil {
+						recordDelivery(deliveryOutcomeForSend(err))
 						return
 					}
 				}
@@ -7440,10 +7503,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
 				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
+				if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError); err != nil {
+					recordDelivery(deliveryOutcomeForSend(err))
 					return
 				}
 			}
+			if isSilent && deliveryOutcome != DeliveryUnknown {
+				deliveryOutcome = DeliveryNotApplicable
+			}
+			recordDelivery(deliveryOutcome)
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
 				slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
@@ -7718,7 +7786,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Platform:   p.Name(),
 					Error:      event.Error.Error(),
 				})
-				e.send(p, replyCtx, userMsg)
+				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
+					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
+				}
 			}
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
@@ -9624,7 +9694,21 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 // appendReplyFooter. Returns true on success, false if any send failed (in
 // which case caller should bail). sendFn is the workspace-aware send closure
 // (so the helper picks up workspace transforms like path remapping).
+func deliveryOutcomeForSend(err error) TaskDelivery {
+	if err == nil {
+		return DeliveryDelivered
+	}
+	if errors.Is(err, ErrMaybeDelivered) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return DeliveryUnknown
+	}
+	return DeliveryFailed
+}
+
 func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) bool {
+	return sendChunksWithStatusFooterErr(ctx, p, replyCtx, body, statusFooter, sendFn) == nil
+}
+
+func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) error {
 	chunks := SplitMessageCodeFenceAware(body, maxPlatformMessageLen)
 	for i, chunk := range chunks {
 		isLast := i == len(chunks)-1
@@ -9639,7 +9723,7 @@ func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, b
 					// report the failure and let the caller bail.
 					slog.Error("platform send failed (may have been delivered)",
 						"platform", p.Name(), "error", err, "content_len", len(chunk))
-					return false
+					return err
 				} else {
 					slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 				}
@@ -9647,10 +9731,13 @@ func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, b
 			chunk = appendReplyFooter(chunk, statusFooter)
 		}
 		if err := sendFn(p, replyCtx, chunk); err != nil {
-			return false
+			if i > 0 {
+				return fmt.Errorf("reply partially delivered: %w; send error: %v", ErrMaybeDelivered, err)
+			}
+			return err
 		}
 	}
-	return true
+	return nil
 }
 
 func appendReplyFooter(content, footer string) string {
@@ -10516,6 +10603,9 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
 			statusText += "\n" + runtimeLine
 		}
+		if taskLine := e.latestTaskStatusLine(msg.SessionKey, msg.UserID); taskLine != "" {
+			statusText += "\n" + taskLine
+		}
 		if hint := e.recoveryHint(msg.UserID); hint != "" {
 			statusText += "\n\n" + hint
 		}
@@ -10969,6 +11059,9 @@ func (e *Engine) renderStatusCardForActor(sessionKey, displayUserID, actorID str
 	title, body := splitCardTitleBody(statusText)
 	if runtimeLine := e.turnRuntimeStatus(sessionKey, s); runtimeLine != "" {
 		body += "\n\n" + runtimeLine
+	}
+	if taskLine := e.latestTaskStatusLine(sessionKey, actorID); taskLine != "" {
+		body += "\n\n" + taskLine
 	}
 
 	if len(degraded) > 0 {
