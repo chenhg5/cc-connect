@@ -7044,12 +7044,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskCompleted)
+			deliveryOutcome := DeliveryDelivered
 			recordDelivery := func(outcome TaskDelivery) {
+				if deliveryOutcome == DeliveryUnknown {
+					outcome = DeliveryUnknown
+				}
 				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, outcome); err != nil {
 					slog.Warn("task delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
 				}
 			}
-			deliveryOutcome := DeliveryDelivered
 			standaloneSilentSegment := pendingSilentSegment != "" &&
 				(event.Content == "" || isSilentReply(event.Content))
 			if pendingSilentSegment != "" && !standaloneSilentSegment {
@@ -7355,6 +7358,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						return
 					}
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
+					deliveryOutcome = DeliveryUnknown
 					// Fallback: send the response as a normal message — but never
 					// for a silent reply, which has no deliverable content.
 					if !isSilent {
@@ -7458,6 +7462,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								return
 							}
 							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
+							deliveryOutcome = DeliveryUnknown
 							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
 								slog.Error("failed to send rich card reply", "error", err)
 								recordDelivery(deliveryOutcomeForSend(err))
@@ -7477,7 +7482,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
 					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
 						slog.Error("failed to send overflow rich card", "error", err)
-						recordDelivery(deliveryOutcomeForSend(err))
+						recordDelivery(DeliveryUnknown) // earlier card parts were already accepted
 						return
 					}
 				}
