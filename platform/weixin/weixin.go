@@ -878,6 +878,9 @@ func (p *Platform) sendChunks(ctx context.Context, replyCtx any, content string,
 					slog.Warn("weixin: failed to send incomplete-delivery notice", "peer", rc.peerUserID, "error", nerr)
 				}
 			}
+			if i > 0 {
+				return fmt.Errorf("weixin: send chunk %d/%d after accepted prefix: %w: %w", i+1, total, core.ErrMaybeDelivered, err)
+			}
 			return fmt.Errorf("weixin: send chunk %d/%d: %w", i+1, total, err)
 		}
 	}
