@@ -462,6 +462,24 @@ func (env *cujEnv) waitFor(reason string, timeout time.Duration, cond func() boo
 	env.t.Fatalf("timed out waiting for: %s (sent so far: %v)", reason, env.plat.getSent())
 }
 
+// waitForSessionIdle waits for the foreground turn to finish its final
+// persistence and release its busy lock. A visible platform reply alone does
+// not prove those final writes have completed before TempDir cleanup.
+func (env *cujEnv) waitForSessionIdle(session *Session) {
+	env.t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for session.Busy() {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			env.t.Fatalf("session %s still busy after its reply", session.ID)
+		}
+	}
+}
+
 // lastSent returns the last message sent to the user.
 func (env *cujEnv) lastSent() string {
 	got := env.plat.getSent()
@@ -618,6 +636,13 @@ func TestCUJ_C4_CancelStopsAndStartsFreshSession(t *testing.T) {
 	if env.activeSession(key).ID != newSession.ID {
 		t.Fatalf("next message went to %s, want new session %s",
 			env.activeSession(key).ID, newSession.ID)
+	}
+	// The reply can be emitted before the foreground goroutine finishes its
+	// final status work and releases the session. Do not let t.TempDir remove
+	// the session store while that goroutine can still persist it.
+	env.waitForSessionIdle(newSession)
+	if err := env.engine.Stop(); err != nil {
+		t.Fatalf("stop CUJ engine: %v", err)
 	}
 }
 
