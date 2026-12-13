@@ -50,12 +50,14 @@ type acpSession struct {
 	// populated on handshake (session/new or session/load response) and
 	// updated whenever SetLiveMode succeeds or the server announces a
 	// mode change via session/update.
-	modesMu        sync.RWMutex
-	usageMu        sync.RWMutex
-	lastUsage      core.ContextUsage
-	haveUsage      bool
-	availableModes []acpModeInfo
-	currentMode    string
+	modesMu             sync.RWMutex
+	usageMu             sync.RWMutex
+	lastUsage           core.ContextUsage
+	haveUsage           bool
+	availableModes      []acpModeInfo
+	currentMode         string
+	currentModel        string
+	currentThoughtLevel string
 
 	// promptInFlight tracks active session/prompt RPCs. Text chunks that
 	// arrive while no prompt is in flight belong to background work (kimi
@@ -420,6 +422,11 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 					Desc:  o.Description,
 				})
 			}
+			if opt.CurrentValue != "" {
+				s.modesMu.Lock()
+				s.currentModel = opt.CurrentValue
+				s.modesMu.Unlock()
+			}
 			if s.callbacks != nil {
 				s.callbacks.reportModels(opt.CurrentValue, models)
 			}
@@ -430,6 +437,11 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 				if o.Value != "" {
 					levels = append(levels, o.Value)
 				}
+			}
+			if opt.CurrentValue != "" {
+				s.modesMu.Lock()
+				s.currentThoughtLevel = opt.CurrentValue
+				s.modesMu.Unlock()
 			}
 			if s.callbacks != nil {
 				s.callbacks.reportThoughtLevels(opt.CurrentValue, levels)
@@ -462,6 +474,9 @@ func (s *acpSession) SetLiveModel(model string) bool {
 	if json.Unmarshal(res, &resp) == nil && len(resp.ConfigOptions) > 0 {
 		s.absorbConfigOptions(resp.ConfigOptions)
 	}
+	s.modesMu.Lock()
+	s.currentModel = model
+	s.modesMu.Unlock()
 	slog.Info("acp: live model applied", "model", model, "session_id", sid)
 	return true
 }
@@ -493,9 +508,33 @@ func (s *acpSession) SetLiveThoughtLevel(level string) bool {
 	if json.Unmarshal(res, &resp) == nil && len(resp.ConfigOptions) > 0 {
 		s.absorbConfigOptions(resp.ConfigOptions)
 	}
+	s.modesMu.Lock()
+	s.currentThoughtLevel = level
+	s.modesMu.Unlock()
 	slog.Info("acp: live thought level applied", "thought_level", level, "session_id", sid)
 	return true
 }
+
+func (s *acpSession) GetModel() string {
+	s.modesMu.RLock()
+	defer s.modesMu.RUnlock()
+	return s.currentModel
+}
+
+func (s *acpSession) GetReasoningEffort() string {
+	s.modesMu.RLock()
+	defer s.modesMu.RUnlock()
+	return s.currentThoughtLevel
+}
+
+func (s *acpSession) GetWorkDir() string {
+	return s.workDir
+}
+
+var (
+	_ core.LiveModelSetter        = (*acpSession)(nil)
+	_ core.LiveThoughtLevelSetter = (*acpSession)(nil)
+)
 
 func (s *acpSession) setACPSessionID(id string) {
 	s.acpSessMu.Lock()
