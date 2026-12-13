@@ -82,10 +82,11 @@ type inboundBatchLease struct {
 // InboundCommittedReceipt can only be made by a successful Core claim. Later
 // adapter migrations will use this to enter the internal committed route once.
 type InboundCommittedReceipt struct {
-	owner          *inboundAdmissions
-	id             string
-	tokens         []*InboundAdmission
-	voiceContinued bool
+	owner            *inboundAdmissions
+	id               string
+	tokens           []*InboundAdmission
+	voiceContinued   bool
+	voiceTransferred bool // processMessage handed the continuation to foreground or queue
 }
 
 type inboundAdmissions struct {
@@ -468,6 +469,24 @@ func (a *inboundAdmissions) continueVoice(receipt *InboundCommittedReceipt) erro
 		return ErrInboundUnavailable
 	}
 	receipt.voiceContinued = true
+	return nil
+}
+
+// handoffVoice is the last Core authorization point before AgentSession.Send.
+// Recall/network checks have already completed outside this gate. Reset and
+// handoff are ordered by a.mu; neither can revive a consumed provider claim.
+func (a *inboundAdmissions) handoffVoice(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || receipt == nil || receipt.owner != a || !receipt.voiceContinued || len(receipt.tokens) != 1 {
+		return ErrInboundUnavailable
+	}
+	t := receipt.tokens[0]
+	if !a.validLocked(t) || t.state != inboundConsumed || !t.voicePending ||
+		!sameInboundPlatformInstance(p, t.request.Platform) || t.request.SessionKey != sessionKey || t.request.ActorID != actorID ||
+		!sessionActorAllowed(p, sessionKey, actorID) || !a.engine.activeSessionOwned(a.engine.sessions, sessionKey) {
+		return ErrInboundUnavailable
+	}
 	t.voicePending = false
 	a.reclaimGenerationsLocked()
 	return nil
