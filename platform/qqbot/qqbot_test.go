@@ -1,7 +1,6 @@
 package qqbot
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestAttachmentDownloadLogsDoNotExposeSignedURL(t *testing.T) {
@@ -22,7 +22,7 @@ func TestAttachmentDownloadLogsDoNotExposeSignedURL(t *testing.T) {
 	}))
 	defer server.Close()
 
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
