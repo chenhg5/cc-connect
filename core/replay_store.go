@@ -77,10 +77,35 @@ func replayHash(parts ...string) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-// Claim atomically records an inbound delivery before it can affect a task or
-// command. false means the same platform delivery was already seen.
+// Claim is the single-delivery form of ClaimBatch. The session-key fallback
+// strips Telegram's actor suffix for callers that have not supplied its stable
+// ChannelKey; production ingress passes the provider channel directly.
 func (s *replayStore) Claim(platform, sessionKey, actor, messageID string) (bool, error) {
-	if s == nil || messageID == "" {
+	if platform == "telegram" && actor != "" && strings.HasSuffix(sessionKey, ":"+actor) {
+		sessionKey = strings.TrimSuffix(sessionKey, ":"+actor)
+	}
+	return s.ClaimBatch(platform, sessionKey, actor, []string{messageID})
+}
+
+// ClaimBatch records every provider delivery represented by an aggregate in
+// one durable write. If any member has already been claimed, none are added.
+func (s *replayStore) ClaimBatch(platform, namespace, actor string, messageIDs []string) (bool, error) {
+	return s.claimBatch(platform, namespace, "", actor, messageIDs)
+}
+
+// claimBatch also recognizes claims written with the old logical session key
+// when that same session is still in use after an upgrade.
+func (s *replayStore) claimBatch(platform, namespace, legacySessionKey, actor string, messageIDs []string) (bool, error) {
+	if s == nil {
+		return true, nil
+	}
+	unique := make(map[string]struct{}, len(messageIDs))
+	for _, id := range messageIDs {
+		if id != "" {
+			unique[id] = struct{}{}
+		}
+	}
+	if len(unique) == 0 {
 		return true, nil
 	}
 	s.mu.Lock()
@@ -97,23 +122,33 @@ func (s *replayStore) Claim(platform, sessionKey, actor, messageID string) (bool
 			delete(s.claims, k)
 		}
 	}
-	key := replayHash(platform, sessionKey, messageID)
-	if _, exists := s.claims[key]; exists {
-		return false, nil
+	for id := range unique {
+		if _, exists := s.claims[replayHash(platform, namespace, id)]; exists {
+			return false, nil
+		}
+		if legacySessionKey != "" && legacySessionKey != namespace {
+			if _, exists := s.claims[replayHash(platform, legacySessionKey, id)]; exists {
+				return false, nil
+			}
+		}
 	}
-	scope := replayHash(platform, sessionKey, actor)
+	scope := replayHash(platform, namespace, actor)
 	perScope := 0
 	for _, claim := range s.claims {
 		if claim.Scope == scope {
 			perScope++
 		}
 	}
-	if len(s.claims) >= maxReplayClaims || perScope >= maxReplayClaimsPerScope {
+	if len(s.claims)+len(unique) > maxReplayClaims || perScope+len(unique) > maxReplayClaimsPerScope {
 		return false, errors.New("replay claim capacity reached")
 	}
-	s.claims[key] = replayClaim{Scope: scope, Actor: replayHash(actor), ReceivedAt: now}
+	for id := range unique {
+		s.claims[replayHash(platform, namespace, id)] = replayClaim{Scope: scope, Actor: replayHash(actor), ReceivedAt: now}
+	}
 	if err := s.saveLocked(); err != nil {
-		delete(s.claims, key)
+		for id := range unique {
+			delete(s.claims, replayHash(platform, namespace, id))
+		}
 		return false, fmt.Errorf("persist replay claim: %w", err)
 	}
 	return true, nil

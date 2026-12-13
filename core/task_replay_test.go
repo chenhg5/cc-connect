@@ -68,6 +68,47 @@ func TestAcceptedMessageIsNotRerunAfterEngineRestart(t *testing.T) {
 	}
 }
 
+func TestReplayNamespaceSurvivesSharedSessionModeChange(t *testing.T) {
+	storePath := filepath.Join(t.TempDir(), "sessions.json")
+	firstKey := "telegram:1234:77"
+	firstPlatform := &stubPlatformEngine{n: "telegram"}
+	firstAgent := &cujAgent{}
+	first := NewEngine("test", firstAgent, []Platform{firstPlatform}, storePath, LangEnglish)
+	first.ReceiveMessage(firstPlatform, &Message{
+		SessionKey: firstKey, Platform: "telegram", ChannelKey: "1234",
+		UserID: "77", MessageID: "42", Content: "run once", ReplyCtx: "ctx",
+	})
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		status, ok := first.taskStatuses.Get(firstKey, "42")
+		if ok && status.Phase == TaskCompleted && !first.sessions.GetOrCreateActive(firstKey).Busy() {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("initial turn did not finish: %+v, found=%v", status, ok)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if err := first.Stop(); err != nil {
+		t.Fatal(err)
+	}
+
+	secondPlatform := &stubPlatformEngine{n: "telegram"}
+	secondAgent := &cujAgent{}
+	second := NewEngine("test", secondAgent, []Platform{secondPlatform}, storePath, LangEnglish)
+	t.Cleanup(func() { _ = second.Stop() })
+	second.ReceiveMessage(secondPlatform, &Message{
+		SessionKey: "telegram:1234", Platform: "telegram", ChannelKey: "1234",
+		UserID: "77", MessageID: "42", Content: "run once", ReplyCtx: "ctx",
+	})
+	secondAgent.mu.Lock()
+	started := len(secondAgent.sessions)
+	secondAgent.mu.Unlock()
+	if started != 0 || len(secondPlatform.getSent()) != 0 {
+		t.Fatalf("mode-switch replay started %d sessions and sent %d replies", started, len(secondPlatform.getSent()))
+	}
+}
+
 func TestPersistedTaskIsNotRerunAfterRestart(t *testing.T) {
 	for _, phase := range []TaskPhase{TaskCompleted, TaskUnknown} {
 		t.Run(string(phase), func(t *testing.T) {

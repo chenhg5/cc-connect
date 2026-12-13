@@ -3123,13 +3123,20 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return
 	}
-	if msg.MessageID != "" {
+	if msg.MessageID != "" || len(msg.ReplayIDs) != 0 {
 		e.dedupMu.RLock()
 		dedup := e.dedup
 		replayEnabled := e.replayEnabled
 		e.dedupMu.RUnlock()
-		key := p.Name() + "\x00" + msg.SessionKey + "\x00" + msg.MessageID
-		if dedup.IsDuplicate(key) {
+		namespace := msg.SessionKey
+		if msg.ChatID != "" {
+			namespace = msg.ChatID
+		} else if msg.ChannelKey != "" {
+			namespace = msg.ChannelKey
+		}
+		ids := append(append([]string(nil), msg.ReplayIDs...), msg.MessageID)
+		key := p.Name() + "\x00" + namespace + "\x00" + msg.MessageID
+		if msg.MessageID != "" && dedup.IsDuplicate(key) {
 			slog.Info("duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
 			return
 		}
@@ -3141,7 +3148,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 					"msg_id", msg.MessageID, "phase", prior.Phase)
 				return
 			}
-			claimed, err := e.replayClaims.Claim(p.Name(), msg.SessionKey, msg.UserID, msg.MessageID)
+			claimed, err := e.replayClaims.claimBatch(p.Name(), namespace, msg.SessionKey, msg.UserID, ids)
 			if err != nil {
 				slog.Error("message admission failed closed", "platform", p.Name(), "session", msg.SessionKey, "error", err)
 				// Keep the read-only recovery view available when the replay ledger

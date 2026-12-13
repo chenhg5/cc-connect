@@ -88,6 +88,7 @@ func (p *Platform) coalesceInboundMessage(msg *core.Message) {
 	}
 	copy := *msg
 	copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
+	copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 	batch.messages = append(batch.messages, &copy)
 	batch.sequence++
 	sequence := batch.sequence
@@ -146,15 +147,20 @@ func (p *Platform) deliverInboundBatch(batch *inboundBatch) {
 		if merged == nil {
 			copy := *msg
 			copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
+			copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 			merged = &copy
 		} else {
 			merged.Content = joinFeishuExtraContent(merged.Content, msg.Content)
 			merged.Images = append(merged.Images, msg.Images...)
+			merged.ReplayIDs = append(merged.ReplayIDs, msg.ReplayIDs...)
 			if msg.UserMessageTimeMs >= merged.UserMessageTimeMs {
 				merged.MessageID = msg.MessageID
 				merged.UserMessageTimeMs = msg.UserMessageTimeMs
 				merged.ReplyCtx = msg.ReplyCtx
 			}
+		}
+		if msg.MessageID != "" {
+			merged.ReplayIDs = append(merged.ReplayIDs, msg.MessageID)
 		}
 		if msg.OnAccepted != nil {
 			callbacks = append(callbacks, msg.OnAccepted)

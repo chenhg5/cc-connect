@@ -1809,6 +1809,8 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 	p.dispatchCoreMessage(&core.Message{
 		SessionKey: entry.sessionKey, Platform: p.platformName,
 		MessageID: canonicalID,
+		ReplayIDs: append([]string(nil), entry.messageIDs...),
+		ChatID:    entry.rctx.chatID,
 		UserID:    entry.userID, UserName: entry.userName, ChatName: entry.chatName,
 		Content:           "",
 		ExtraContent:      entry.quoted.text,
@@ -2464,6 +2466,12 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		quotedExtra = joinFeishuExtraContent(quotedExtra, strings.Join(stagedNotes, "\n"))
 	}
 	dispatchCore := func(msg *core.Message) {
+		msg.ChatID = chatID
+		for _, item := range staged {
+			if item.messageID != "" {
+				msg.ReplayIDs = append(msg.ReplayIDs, item.messageID)
+			}
+		}
 		if historyText != "" {
 			msg.ExtraContent = joinFeishuExtraContent(historyText, msg.ExtraContent)
 			msg.OnAccepted = groupHistoryCtx.onAccepted

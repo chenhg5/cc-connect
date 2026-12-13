@@ -52,6 +52,25 @@ func TestReplayStoreConcurrentClaimHasOneWinner(t *testing.T) {
 	}
 }
 
+func TestReplayStoreClaimsAggregateAtomically(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "replay.json")
+	store := newReplayStore(path)
+	if ok, err := store.ClaimBatch("feishu", "oc_chat", "alice", []string{"image", "text", "text"}); err != nil || !ok {
+		t.Fatalf("aggregate claim = %v, %v", ok, err)
+	}
+	store.Close()
+	restarted := newReplayStore(path)
+	if ok, err := restarted.ClaimBatch("feishu", "oc_chat", "alice", []string{"image", "new"}); err != nil || ok {
+		t.Fatalf("aggregate with claimed member = %v, %v", ok, err)
+	}
+	if ok, err := restarted.Claim("feishu", "oc_chat", "alice", "new"); err != nil || !ok {
+		t.Fatalf("rejected aggregate persisted an unclaimed member = %v, %v", ok, err)
+	}
+	if ok, err := restarted.Claim("feishu", "other_chat", "alice", "image"); err != nil || !ok {
+		t.Fatalf("same ID in a different chat = %v, %v", ok, err)
+	}
+}
+
 func TestReplayStoreFailsClosedOnUnreadableOrUnwritableState(t *testing.T) {
 	base := t.TempDir()
 	corrupt := filepath.Join(base, "corrupt.json")
