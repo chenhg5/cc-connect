@@ -1429,6 +1429,14 @@ func (e *Engine) SetOutgoingRateLimitCfg(defaults OutgoingRateLimitCfg, override
 // SetDedupConfig configures the engine-level retry window. A disabled cache
 // accepts every delivery; a non-positive window uses the package default.
 func (e *Engine) SetDedupConfig(enabled bool, window time.Duration) {
+	e.platformLifecycleMu.Lock()
+	defer e.platformLifecycleMu.Unlock()
+	if !enabled && e.admissions != nil {
+		// An active strict ledger is shared with unconverted adapters. Turning
+		// replay off here would let their legacy route bypass durable claims.
+		slog.Warn("cannot disable durable replay while strict inbound admission is enabled")
+		return
+	}
 	if window <= 0 {
 		window = DefaultDedupTTL
 	}

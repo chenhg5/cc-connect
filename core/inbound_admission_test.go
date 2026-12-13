@@ -457,8 +457,11 @@ func TestInboundStrictModeCannotTurnOnAfterStartOrUseUnregisteredPlatform(t *tes
 		t.Fatalf("unregistered Platform instance = %v", err)
 	}
 	e.SetDedupConfig(false, time.Minute)
-	if _, err := e.AdmitInbound(inboundTestRequest(e.platforms[0], "id", 1000)); !errors.Is(err, ErrInboundUnavailable) {
-		t.Fatalf("disabled ledger admitted a message: %v", err)
+	if !e.replayEnabled {
+		t.Fatal("strict mode let legacy adapters disable durable replay")
+	}
+	if _, err := e.AdmitInbound(inboundTestRequest(e.platforms[0], "id", 1000)); err != nil {
+		t.Fatalf("strict mode became unavailable after rejected disable: %v", err)
 	}
 	standalone := NewEngine("x", nil, nil, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
 	standalone.platformLifecycleMu.Lock()
