@@ -332,7 +332,7 @@ func (e *Env) startBinary() {
 // Only listener collisions from this child qualify. Authentication, config,
 // model failures and collisions after registration must remain test failures.
 func startupPortCollision(log string) bool {
-	collision := false
+	collision, gatewayCollision := false, false
 	for _, line := range strings.Split(log, "\n") {
 		line = strings.ToLower(line)
 		// A restarted fixture may have persisted scheduled work. Never replay
@@ -342,9 +342,27 @@ func startupPortCollision(log string) bool {
 				return false
 			}
 		}
-		listener := strings.Contains(line, "bridge: failed to start server") || strings.Contains(line, "cloud_web: gateway listen:")
+		// A bind failure must not hide a separate crash in the same attempt,
+		// regardless of which one was logged first.
+		if strings.Contains(line, "panic:") || strings.Contains(line, "fatal error:") || strings.Contains(line, "fatal:") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=panic") {
+			return false
+		}
+		gateway := strings.Contains(line, "cloud_web: gateway listen:")
+		listener := strings.Contains(line, "bridge: failed to start server") || gateway
 		if listener && (strings.Contains(line, "address already in use") || strings.Contains(line, "only one usage of each socket address")) {
 			collision = true
+			gatewayCollision = gatewayCollision || gateway
+			continue
+		}
+		// The gateway bind failure causes this one expected ERROR summary.
+		// Other ERROR records, or an error before the bind failure, are
+		// independent evidence and must retain the original failed attempt.
+		// A later nonfatal WARN (e.g. an unavailable optional API socket)
+		// does not explain a crash or invalidate the known bind failure.
+		errorField := strings.Contains(line, "error=") || strings.Contains(line, `"error":`)
+		expectedExit := gatewayCollision && strings.Contains(line, `msg="all engines failed to start, exiting"`) && !errorField
+		if !expectedExit && ((!collision && errorField) || strings.Contains(line, "level=error") || strings.HasPrefix(strings.TrimSpace(line), "error:")) {
+			return false
 		}
 	}
 	return collision
