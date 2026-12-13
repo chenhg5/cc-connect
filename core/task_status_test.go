@@ -94,6 +94,7 @@ func TestTaskStatusTracksQueuedMessagesSeparately(t *testing.T) {
 	close(env.startup.release)
 	env.awaitSendCount(1)
 	assertPhase("first", TaskRunning)
+	session := env.engine.sessions.GetOrCreateActive(key)
 
 	env.send("second", "follow-up task", 2000)
 	assertPhase("second", TaskReceived)
@@ -103,6 +104,12 @@ func TestTaskStatusTracksQueuedMessagesSeparately(t *testing.T) {
 	assertPhase("second", TaskRunning)
 	env.startup.session.events <- Event{Type: EventResult, Content: "second answer", Done: true}
 	assertPhase("second", TaskCompleted)
+	// TaskCompleted is recorded before processInteractiveEvents persists the
+	// assistant turn. Wait for the foreground owner to finish rather than
+	// letting TempDir cleanup race with its final sessions.Save().
+	env.waitFor("queued turn idle", 3*time.Second, func() bool {
+		return !session.Busy()
+	})
 
 	// A new process can read the same statuses after a platform reconnect.
 	path := taskStatusPath(env.engine.sessions.StorePath())
