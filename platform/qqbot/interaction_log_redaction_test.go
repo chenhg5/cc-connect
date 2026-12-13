@@ -1,16 +1,17 @@
 package qqbot
 
 import (
-	"bytes"
 	"encoding/json"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestInvalidInteractionLogOmitsButtonData(t *testing.T) {
 	const secret = "QQBOT-BUTTON-SENTINEL"
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })
