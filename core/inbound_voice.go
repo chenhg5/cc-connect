@@ -1,5 +1,25 @@
 package core
 
+import "errors"
+
+// sendInteractiveAgent is the sole AgentSession.Send handoff for an accepted
+// interactive message. A committed voice retains its generation while it is
+// queued; every send path must consume or abandon that receipt here.
+func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	if receipt != nil {
+		defer e.admissions.abandonVoice(receipt)
+	}
+	if as == nil {
+		return errors.New("agent session became nil")
+	}
+	if receipt != nil {
+		if err := e.admissions.handoffVoice(receipt, p, sessionKey, actorID); err != nil {
+			return err
+		}
+	}
+	return as.Send(prompt, messageID, images, files)
+}
+
 // ReceiveAdmittedVoice is the opt-in strict STT entry. A platform must have
 // admitted the original provider delivery before downloading its audio. Core
 // validates that token against the unchanged original message and durably

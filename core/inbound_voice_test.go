@@ -460,3 +460,29 @@ func TestStrictVoiceQueuedHandoffRechecksResetAndActor(t *testing.T) {
 		})
 	}
 }
+
+func TestStrictVoiceTranscriptUsesAuthorizedPromptRoute(t *testing.T) {
+	for _, transcript := range []string{"/ps status", "!whoami"} {
+		t.Run(transcript, func(t *testing.T) {
+			stt := &strictVoiceTranscriber{text: transcript}
+			e, p, agent := newStrictVoiceTestEngine(t, filepath.Join(t.TempDir(), "sessions.json"), stt)
+			t.Cleanup(func() { _ = e.Stop() })
+			token, err := e.AdmitInbound(strictVoiceRequest(p, "voice", 1000))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.ReceiveAdmittedVoice(p, strictVoiceMessage("voice", 1000), token); err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case prompt := <-agent.session.sent:
+				if !strings.Contains(prompt, transcript) {
+					t.Fatalf("Agent prompt %q omits transcript %q", prompt, transcript)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("strict transcript bypassed authorized prompt handoff")
+			}
+			waitStrictVoiceTurn(t, e, "voice")
+		})
+	}
+}
