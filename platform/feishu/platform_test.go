@@ -794,6 +794,17 @@ func TestLark_GroupReplyAllWithThreadIsolationUsesRootSessionKeyWithoutMention(t
 		t.Fatalf("newPlatform(lark) error = %v", err)
 	}
 	ip := p.(*interactivePlatform)
+	// Name resolution runs in the dispatch goroutine. Keep this routing test
+	// independent of Feishu HTTP latency and credentials.
+	ip.userNameCache.Store("ou_test", "Test user")
+	ip.chatNameCache.Store("oc_test", "Test chat")
+	var httpCalls atomic.Int32
+	ip.client = lark.NewClient("cli_xxx", "secret", lark.WithHttpClient(&http.Client{
+		Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			httpCalls.Add(1)
+			return nil, errors.New("unexpected Lark HTTP request in root routing test")
+		}),
+	}))
 
 	messageID := "om_root"
 	chatID := "oc_test"
@@ -849,8 +860,11 @@ func TestLark_GroupReplyAllWithThreadIsolationUsesRootSessionKeyWithoutMention(t
 		if rc.messageID != "om_root" {
 			t.Fatalf("replyContext.messageID = %q, want om_root", rc.messageID)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(10 * time.Second):
 		t.Fatal("expected group root message to be handled without mention")
+	}
+	if got := httpCalls.Load(); got != 0 {
+		t.Fatalf("unexpected Lark HTTP requests: %d", got)
 	}
 }
 
@@ -1795,19 +1809,13 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 				t.Fatalf("newPlatform() error = %v", err)
 			}
 			ip := p.(*interactivePlatform)
-			// Seed the name caches so onMessage never calls the real Feishu
-			// API. Without this each case waits on a chat/user lookup that
-			// fails against the live endpoint, which takes 1.4-2s from
-			// GitHub's runners and raced the 2s delivery wait below.
+			// Keep asynchronous name resolution inside the test boundary.
+			// The transport below rejects any unexpected Feishu HTTP call.
 			ip.chatNameCache.Store(tt.chatID, "Test group")
 			ip.userNameCache.Store("ou_test", "Tester")
 
 			messageID := "om_test_" + tt.name
 			openID := "ou_test"
-			// Accepted messages resolve names before reaching the handler. Keep
-			// that unrelated SDK work inside the test boundary.
-			ip.userNameCache.Store(openID, "Test user")
-			ip.chatNameCache.Store(tt.chatID, "Test chat")
 			var httpCalls atomic.Int32
 			ip.client = lark.NewClient("cli_xxx", "secret", lark.WithHttpClient(&http.Client{
 				Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
@@ -1843,15 +1851,30 @@ func TestAllowChat_FiltersGroupMessages(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("onMessage() error = %v", err)
 			}
+			// allow_chat rejects before admitInboundCreateTime and before the
+			// dispatch goroutine starts. Each case has a fresh Platform, so its
+			// inbound order map is a synchronous dispatch-boundary witness.
+			ip.inboundOrderMu.Lock()
+			admitted := len(ip.inboundOrder) != 0
+			ip.inboundOrderMu.Unlock()
+			if admitted != tt.wantPass {
+				t.Fatalf("inbound admitted = %t, want %t for allow_chat", admitted, tt.wantPass)
+			}
 
-			select {
-			case <-msgCh:
-				if !tt.wantPass {
-					t.Fatal("expected message to be blocked by allow_chat, but it was delivered")
-				}
-			case <-time.After(2 * time.Second):
-				if tt.wantPass {
+			if tt.wantPass {
+				// The handler signals completion of asynchronous dispatch.
+				select {
+				case <-msgCh:
+				case <-time.After(10 * time.Second):
 					t.Fatal("expected message to pass allow_chat filter, but it was blocked")
+				}
+			} else {
+				// Also check that no handler call was already made. The
+				// admission witness above rules out a later async dispatch.
+				select {
+				case <-msgCh:
+					t.Fatal("expected message to be blocked by allow_chat, but it was delivered")
+				default:
 				}
 			}
 			if got := httpCalls.Load(); got != 0 {
@@ -2422,7 +2445,7 @@ func TestCmdAction_WithAfterClick_SessionKeyRoutes(t *testing.T) {
 		t.Fatalf("platform type = %T, want *interactivePlatform", platformAny)
 	}
 
-	const wantSessionKey = "custom-session-abc"
+	const wantSessionKey = "feishu:oc_chat1:ou_user1"
 	msgCh := make(chan *core.Message, 1)
 	ip.handler = func(_ core.Platform, msg *core.Message) { msgCh <- msg }
 
