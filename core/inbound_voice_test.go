@@ -402,3 +402,61 @@ func TestStrictVoiceQueuedAfterNewerWatermarkKeepsOriginalTime(t *testing.T) {
 		t.Fatal("busy session sent voice before drain")
 	}
 }
+
+func TestStrictVoiceQueuedHandoffRechecksResetAndActor(t *testing.T) {
+	for _, change := range []string{"reset", "revoke"} {
+		t.Run(change, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "sessions.json")
+			p := &accessControlledStrictVoicePlatform{strictLegacyTestPlatform: &strictLegacyTestPlatform{&stubPlatformEngine{n: "test"}}}
+			p.allowed.Store(true)
+			agent := &strictVoiceAgent{session: &strictVoiceSession{cujAgentSession: newCUJAgentSession(), sent: make(chan string, 2)}}
+			e := NewEngine("strict-voice-test", agent, []Platform{p}, path, LangEnglish)
+			t.Cleanup(func() { _ = e.Stop() })
+			if err := e.EnableStrictInboundAdmission(); err != nil {
+				t.Fatal(err)
+			}
+			e.SetSpeechConfig(SpeechCfg{Enabled: true, STT: &strictVoiceTranscriber{text: "voice task"}})
+			const key = "test:room:alice"
+			e.ensureInteractiveStateForQueueing(key, p, "ctx")
+			session := e.sessions.GetOrCreateActive(key)
+			gen, locked := session.TryLock()
+			if !locked {
+				t.Fatal("could not hold busy session")
+			}
+			token, err := e.AdmitInbound(strictVoiceRequest(p, "voice", 1000))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := e.ReceiveAdmittedVoice(p, strictVoiceMessage("voice", 1000), token); err != nil {
+				t.Fatal(err)
+			}
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[key]
+			e.interactiveMu.Unlock()
+			state.mu.Lock()
+			queued := len(state.pendingMessages)
+			state.mu.Unlock()
+			if queued != 1 {
+				t.Fatalf("queued messages = %d", queued)
+			}
+			if change == "reset" {
+				e.admissions.resetGeneration(key)
+			} else {
+				p.allowed.Store(false)
+			}
+			session.Unlock(gen)
+			nextGen, locked := session.TryLock()
+			if !locked {
+				t.Fatal("could not start queued drain")
+			}
+			e.drainOrphanedQueue(session, e.sessions, key, agent, "", nextGen)
+			if len(agent.session.sent) != 0 {
+				t.Fatalf("%s queued voice reached Agent.Send", change)
+			}
+			claim := newReplayStore(replayStorePath(path)).claims[replayHash("test", "room", "voice")]
+			if claim.Delivery != DeliveryUnknown {
+				t.Fatalf("%s changed durable claim status to %q", change, claim.Delivery)
+			}
+		})
+	}
+}

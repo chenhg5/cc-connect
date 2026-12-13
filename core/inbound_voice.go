@@ -40,7 +40,11 @@ func (e *Engine) ReceiveAdmittedVoice(p Platform, msg *Message, token *InboundAd
 		return err
 	}
 	defer e.releaseCommittedVoiceSlot(interactiveKey, token.key)
-	defer a.abandonVoice(receipt)
+	defer func() {
+		if !receipt.voiceTransferred {
+			a.abandonVoice(receipt)
+		}
+	}()
 	continued := *msg // never mutate the adapter's original message
 	continued.committedVoiceReceipt = receipt
 	e.processMessage(p, &continued)
@@ -48,14 +52,15 @@ func (e *Engine) ReceiveAdmittedVoice(p Platform, msg *Message, token *InboundAd
 }
 
 func (e *Engine) strictVoiceCurrentAccess(p Platform, msg *Message) bool {
-	if !sessionActorAllowed(p, msg.SessionKey, msg.UserID) || !e.activeSessionOwned(e.sessions, msg.SessionKey) {
-		return false
-	}
 	if detector, ok := p.(MessageRecallDetector); ok {
 		recalled, err := detector.IsMessageRecalled(e.ctx, msg.ReplyCtx)
-		return err == nil && !recalled
+		if err != nil || recalled {
+			return false
+		}
 	}
-	return true
+	// A recall lookup can block on provider HTTP. Read mutable actor and
+	// ownership policy after it returns, never before that I/O.
+	return sessionActorAllowed(p, msg.SessionKey, msg.UserID) && e.activeSessionOwned(e.sessions, msg.SessionKey)
 }
 
 // Called under admission.mu. State locks are acquired only in the permitted
