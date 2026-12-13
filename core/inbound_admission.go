@@ -92,9 +92,12 @@ type inboundAdmissions struct {
 	allowed    []Platform // snapshot: strict mode is fixed before Engine.Start
 	records    map[string]*InboundAdmission
 	generation map[string]uint64
-	now        func() time.Time
-	bytes      int
-	closed     bool
+	// Epochs are allocated globally, so reclaiming an inactive session key
+	// cannot make a later token match an old generation.
+	nextGeneration uint64
+	now            func() time.Time
+	bytes          int
+	closed         bool
 }
 
 // EnableStrictInboundAdmission opts this Engine into the new path. Existing
@@ -210,12 +213,28 @@ func (a *inboundAdmissions) admit(req InboundAdmissionRequest) (*InboundAdmissio
 			}
 		}
 	}
-	if pending >= inboundMaxPending || perScope >= inboundMaxPerScope || total >= inboundMaxTotal || a.bytes+inboundRecordBytes(req) > inboundMaxBytes {
+	_, hasGeneration := a.generation[req.SessionKey]
+	extraBytes := inboundRecordBytes(req)
+	if !hasGeneration {
+		extraBytes += inboundGenerationBytes(req.SessionKey)
+	}
+	if pending >= inboundMaxPending || perScope >= inboundMaxPerScope || total >= inboundMaxTotal || a.bytes+extraBytes > inboundMaxBytes || (!hasGeneration && a.nextGeneration == ^uint64(0)) {
 		return nil, ErrInboundCapacity
 	}
+	generation := a.generation[req.SessionKey]
+	if !hasGeneration {
+		a.nextGeneration++
+		generation = a.nextGeneration
+		a.generation[req.SessionKey] = generation
+		a.bytes += inboundGenerationBytes(req.SessionKey)
+	}
 	t := &InboundAdmission{owner: a, request: req, key: key, scope: scope,
-		generation: a.generation[req.SessionKey], expiresAt: now.Add(req.TTL), state: inboundPending}
+		generation: generation, expiresAt: now.Add(req.TTL), state: inboundPending}
 	if _, err := rand.Read(t.nonce[:]); err != nil {
+		if !hasGeneration {
+			delete(a.generation, req.SessionKey)
+			a.bytes -= inboundGenerationBytes(req.SessionKey)
+		}
 		return nil, err
 	}
 	a.records[key] = t
@@ -227,6 +246,10 @@ func (a *inboundAdmissions) admit(req InboundAdmissionRequest) (*InboundAdmissio
 // overhead, so the metadata budget is enforced before any media is retained.
 func inboundRecordBytes(req InboundAdmissionRequest) int {
 	return 2048 + len(req.Platform.Name()) + len(req.Namespace) + len(req.SessionKey) + len(req.ActorID) + len(req.MessageID)
+}
+
+func inboundGenerationBytes(sessionKey string) int {
+	return 512 + len(sessionKey)
 }
 
 // acceptedWatermarkForInbound is only called under admission.mu. The lock
@@ -264,6 +287,24 @@ func (a *inboundAdmissions) expireLocked(now time.Time) {
 			a.bytes -= inboundRecordBytes(t.request)
 		}
 	}
+	a.reclaimGenerationsLocked()
+}
+
+// Only sessions with live, uncommitted qualifications retain a generation
+// entry. The Engine-wide counter never decrements, even after reclamation.
+func (a *inboundAdmissions) reclaimGenerationsLocked() {
+	active := make(map[string]bool)
+	for _, t := range a.records {
+		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain {
+			active[t.request.SessionKey] = true
+		}
+	}
+	for key := range a.generation {
+		if !active[key] {
+			delete(a.generation, key)
+			a.bytes -= inboundGenerationBytes(key)
+		}
+	}
 }
 
 // cancel is called when an admitted delivery is withdrawn or its preparation
@@ -278,6 +319,7 @@ func (a *inboundAdmissions) cancel(t *InboundAdmission) error {
 		a.releaseLocked(t.lease)
 	}
 	t.state, t.terminalAt = inboundCancelled, a.now()
+	a.reclaimGenerationsLocked()
 	return nil
 }
 
@@ -370,6 +412,7 @@ func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedRe
 			for _, t := range lease.tokens {
 				t.state, t.terminalAt = inboundCancelled, a.now()
 			}
+			a.reclaimGenerationsLocked()
 			return nil, err
 		}
 		for _, t := range lease.tokens {
@@ -383,6 +426,7 @@ func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedRe
 	for _, t := range lease.tokens {
 		t.lease, t.state, t.terminalAt = nil, inboundConsumed, a.now()
 	}
+	a.reclaimGenerationsLocked()
 	return &InboundCommittedReceipt{owner: a, id: receiptID, tokens: lease.tokens}, nil
 }
 
@@ -392,7 +436,6 @@ func (a *inboundAdmissions) claim(lease *inboundBatchLease) (*InboundCommittedRe
 func (a *inboundAdmissions) resetGeneration(sessionKey string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	a.generation[sessionKey]++
 	for _, t := range a.records {
 		if t.request.SessionKey == sessionKey && (t.state == inboundPending || t.state == inboundReserved) {
 			if t.lease != nil {
@@ -401,6 +444,7 @@ func (a *inboundAdmissions) resetGeneration(sessionKey string) {
 			t.state, t.terminalAt = inboundCancelled, a.now()
 		}
 	}
+	a.reclaimGenerationsLocked()
 }
 
 func (a *inboundAdmissions) close() {
@@ -411,5 +455,8 @@ func (a *inboundAdmissions) close() {
 			a.releaseLocked(t.lease)
 		}
 	}
+	a.records = nil
+	a.generation = nil
+	a.bytes = 0 // Stop ends the process-local reservation and tombstone lifetime.
 	a.mu.Unlock()
 }

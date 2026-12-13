@@ -1,7 +1,9 @@
 package core
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sync"
@@ -351,8 +353,193 @@ func TestInboundBlockedClaimSerializesReset(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("reset deadlocked with claim")
 	}
-	if token.state != inboundConsumed || e.admissions.generation[token.request.SessionKey] != 1 {
-		t.Fatalf("claim/reset order: state=%v generation=%d", token.state, e.admissions.generation[token.request.SessionKey])
+	if token.state != inboundConsumed || len(e.admissions.generation) != 0 {
+		t.Fatalf("claim/reset order: state=%v generations=%d", token.state, len(e.admissions.generation))
+	}
+}
+
+func TestStrictInboundLedgerRejectsMalformedRecordsOnRestart(t *testing.T) {
+	mutations := map[string]func(map[string]any){
+		"missing_receipt":  func(c map[string]any) { delete(c, "receipt_id") },
+		"missing_delivery": func(c map[string]any) { delete(c, "delivery") },
+		"bad_receipt":      func(c map[string]any) { c["receipt_id"] = "not-a-receipt" },
+		"unknown_delivery": func(c map[string]any) { c["delivery"] = "accepted" },
+		"pending_delivery": func(c map[string]any) { c["delivery"] = "pending" },
+		"bad_scope":        func(c map[string]any) { c["scope"] = "wrong" },
+		"bad_actor":        func(c map[string]any) { c["actor"] = "wrong" },
+		"missing_time":     func(c map[string]any) { delete(c, "received_at") },
+	}
+	for name, mutate := range mutations {
+		t.Run(name, func(t *testing.T) {
+			e, p := newStrictInboundTestEngine(t)
+			if _, err := e.replayClaims.claimBatchUnknown(p.Name(), "oc_chat", "session", "alice", []string{"image", "text"}); err != nil {
+				t.Fatal(err)
+			}
+			var claims map[string]map[string]any
+			path := e.replayClaims.path
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(raw, &claims); err != nil {
+				t.Fatal(err)
+			}
+			for _, claim := range claims {
+				mutate(claim)
+				break
+			}
+			raw, err = json.Marshal(claims)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, raw, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			restarted := NewEngine("restart", nil, []Platform{p}, e.sessions.storePath, LangEnglish)
+			if err := restarted.EnableStrictInboundAdmission(); err == nil {
+				t.Fatal("strict mode accepted a semantically malformed replay ledger")
+			}
+			if _, err := restarted.AdmitInbound(inboundTestRequest(p, "new", 1000)); !errors.Is(err, ErrInboundUnavailable) {
+				t.Fatalf("failed startup admitted new work: %v", err)
+			}
+		})
+	}
+	t.Run("bad_claim_hash", func(t *testing.T) {
+		e, p := newStrictInboundTestEngine(t)
+		if _, err := e.replayClaims.claimBatchUnknown(p.Name(), "oc_chat", "session", "alice", []string{"image"}); err != nil {
+			t.Fatal(err)
+		}
+		path := e.replayClaims.path
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var claims map[string]replayClaim
+		if err := json.Unmarshal(raw, &claims); err != nil {
+			t.Fatal(err)
+		}
+		for _, claim := range claims {
+			claims = map[string]replayClaim{"bad-key": claim}
+			break
+		}
+		raw, err = json.Marshal(claims)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		restarted := NewEngine("restart", nil, []Platform{p}, e.sessions.storePath, LangEnglish)
+		if err := restarted.EnableStrictInboundAdmission(); err == nil {
+			t.Fatal("strict mode accepted invalid claim hash")
+		}
+	})
+	t.Run("legacy_claim", func(t *testing.T) {
+		p := &stubPlatformEngine{n: "feishu"}
+		path := filepath.Join(t.TempDir(), "sessions.json")
+		legacy := newReplayStore(replayStorePath(path))
+		if ok, err := legacy.ClaimBatch("feishu", "oc_chat", "alice", []string{"old"}); err != nil || !ok {
+			t.Fatalf("legacy claim: %v %v", ok, err)
+		}
+		e := NewEngine("restart", nil, []Platform{p}, path, LangEnglish)
+		if err := e.EnableStrictInboundAdmission(); err != nil {
+			t.Fatalf("supported legacy claim rejected: %v", err)
+		}
+	})
+}
+
+func TestInboundGenerationMetadataReclaimedWithoutReuse(t *testing.T) {
+	e, p := newStrictInboundTestEngine(t)
+	a := e.admissions
+	for i := range inboundMaxTotal + 1 {
+		a.resetGeneration(fmt.Sprintf("unused-%d", i))
+	}
+	if len(a.generation) != 0 || a.bytes != 0 {
+		t.Fatalf("unused reset retained generation state: entries=%d bytes=%d", len(a.generation), a.bytes)
+	}
+	first, err := e.AdmitInbound(inboundTestRequest(p, "one", 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstGeneration := first.generation
+	if a.bytes < inboundRecordBytes(first.request)+inboundGenerationBytes(first.request.SessionKey) {
+		t.Fatal("live generation excluded from metadata budget")
+	}
+	a.resetGeneration(first.request.SessionKey)
+	if len(a.generation) != 0 || a.bytes != inboundRecordBytes(first.request) {
+		t.Fatalf("reset did not reclaim auxiliary state: generations=%d bytes=%d", len(a.generation), a.bytes)
+	}
+	second, err := e.AdmitInbound(inboundTestRequest(p, "two", 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.generation <= firstGeneration {
+		t.Fatal("reclaimed session generation was reused")
+	}
+	if _, err := a.reserve([]*InboundAdmission{first}); !errors.Is(err, ErrInboundLease) {
+		t.Fatalf("old token revived: %v", err)
+	}
+	if err := a.cancel(second); err != nil {
+		t.Fatal(err)
+	}
+	if len(a.generation) != 0 {
+		t.Fatal("terminal token retained generation entry")
+	}
+}
+
+func TestInboundGenerationBudgetConcurrentBoundary(t *testing.T) {
+	e, p := newStrictInboundTestEngine(t)
+	a := e.admissions
+	req := inboundTestRequest(p, "id-00", 1000)
+	a.mu.Lock()
+	a.bytes = inboundMaxBytes - inboundRecordBytes(req) - inboundGenerationBytes(req.SessionKey)
+	a.mu.Unlock()
+	var wg sync.WaitGroup
+	var wins atomic.Int32
+	for i := range 12 {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			r := req
+			r.MessageID = fmt.Sprintf("id-%02d", i)
+			if _, err := e.AdmitInbound(r); err == nil {
+				wins.Add(1)
+			} else if !errors.Is(err, ErrInboundCapacity) {
+				t.Errorf("admit: %v", err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	if wins.Load() != 1 || len(a.generation) != 1 || a.bytes > inboundMaxBytes {
+		t.Fatalf("generation budget: wins=%d entries=%d bytes=%d", wins.Load(), len(a.generation), a.bytes)
+	}
+}
+
+func TestInboundGenerationRepeatedResetAndExpiryReclaimsMetadata(t *testing.T) {
+	e, p := newStrictInboundTestEngine(t)
+	a := e.admissions
+	var clock atomic.Value
+	start := time.Now()
+	clock.Store(start)
+	a.now = func() time.Time { return clock.Load().(time.Time) }
+	for i := range 512 {
+		req := inboundTestRequest(p, fmt.Sprintf("id-%d", i), 1000)
+		req.SessionKey = fmt.Sprintf("session-%d", i)
+		if _, err := e.AdmitInbound(req); err != nil {
+			t.Fatal(err)
+		}
+		a.resetGeneration(req.SessionKey)
+		if len(a.generation) != 0 {
+			t.Fatalf("reset %d retained an inactive generation", i)
+		}
+	}
+	clock.Store(start.Add(inboundTombstoneTTL + time.Second))
+	a.mu.Lock()
+	a.expireLocked(a.now())
+	records, generations, charged := len(a.records), len(a.generation), a.bytes
+	a.mu.Unlock()
+	if records != 0 || generations != 0 || charged != 0 {
+		t.Fatalf("expired metadata remains: records=%d generations=%d bytes=%d", records, generations, charged)
 	}
 }
 

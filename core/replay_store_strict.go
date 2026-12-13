@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -31,6 +32,9 @@ func (s *replayStore) validateStrict() error {
 	if s.loadErr != nil {
 		return s.loadErr
 	}
+	if err := validateStrictReplayClaims(s.claims); err != nil {
+		return fmt.Errorf("invalid strict replay ledger: %w", err)
+	}
 	dir := filepath.Dir(s.path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("prepare replay ledger directory: %w", err)
@@ -46,6 +50,42 @@ func (s *replayStore) validateStrict() error {
 		return closeErr
 	}
 	return removeErr
+}
+
+// Legacy claims have neither receipt field. Strict claims must have both a
+// receipt identity and a known final-delivery state, starting at UNKNOWN.
+// Validate on every strict reload, including after an indeterminate rename.
+func validateStrictReplayClaims(claims map[string]replayClaim) error {
+	for key, claim := range claims {
+		if !validReplayHash(key) || !validReplayHash(claim.Scope) || !validReplayHash(claim.Actor) || claim.ReceivedAt.IsZero() {
+			return fmt.Errorf("claim %q has invalid identity or timestamp", key)
+		}
+		if claim.ReceiptID == "" && claim.Delivery == "" {
+			continue // supported pre-strict claim
+		}
+		if len(claim.ReceiptID) != 32 || !validHex(claim.ReceiptID) {
+			return fmt.Errorf("claim %q has invalid receipt identity", key)
+		}
+		switch claim.Delivery {
+		case DeliveryUnknown, DeliveryDelivered, DeliveryFailed, DeliveryNotApplicable:
+		default:
+			return fmt.Errorf("claim %q has invalid delivery %q", key, claim.Delivery)
+		}
+	}
+	return nil
+}
+
+func validReplayHash(value string) bool {
+	return len(value) == 64 && validHex(value)
+}
+
+func validHex(value string) bool {
+	for _, c := range value {
+		if !strings.ContainsRune("0123456789abcdef", c) {
+			return false
+		}
+	}
+	return true
 }
 
 // claimBatchUnknown atomically writes every original member claim together
@@ -148,25 +188,35 @@ func (s *replayStore) persistStrictLocked(next map[string]replayClaim) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := s.strictWriteStage("after_temp_write", false); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := s.strictWriteStage("after_temp_sync", false); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if s.strictWriteHook != nil {
-		if err := s.strictWriteHook("before_rename"); err != nil {
-			return err
-		}
+	if err := s.strictWriteStage("after_temp_close", false); err != nil {
+		return err
+	}
+	if err := s.strictWriteStage("before_rename", false); err != nil {
+		return err
 	}
 	if err := os.Rename(name, s.path); err != nil {
 		return err
 	}
-	if s.strictWriteHook != nil {
-		if err := s.strictWriteHook("after_rename"); err != nil {
-			return fmt.Errorf("%w: %v", ErrReplayIndeterminate, err)
-		}
+	if err := s.strictWriteStage("after_rename", true); err != nil {
+		return err
+	}
+	if err := s.strictWriteStage("before_dir_sync", true); err != nil {
+		return err
 	}
 	d, err := os.Open(dir)
 	if err != nil {
@@ -177,5 +227,19 @@ func (s *replayStore) persistStrictLocked(next map[string]replayClaim) error {
 	if err != nil || closeErr != nil {
 		return fmt.Errorf("%w: sync ledger directory: %v, close: %v", ErrReplayIndeterminate, err, closeErr)
 	}
+	if err := s.strictWriteStage("after_dir_sync", true); err != nil {
+		return err
+	}
 	return nil
+}
+
+func (s *replayStore) strictWriteStage(stage string, published bool) error {
+	if s.strictWriteHook == nil {
+		return nil
+	}
+	err := s.strictWriteHook(stage)
+	if err != nil && published {
+		return fmt.Errorf("%w: %v", ErrReplayIndeterminate, err)
+	}
+	return err
 }
