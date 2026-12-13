@@ -818,6 +818,8 @@ name = "my-backend"
 #                                   # 隐藏 footer 第一行：model · [effort ·] out/in/cw/cr · ctx %（默认 true 显示）
 # show_workdir_indicator = false   # Hide the footer's second line: workspace directory (default: true)
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
+# show_git_branch_indicator = true  # Append current git branch to the workdir line, e.g. ~/project (main) (default: false)
+#                                   # 在 footer 工作区行追加当前 git 分支，如 ~/project (main)（默认 false，分支名可能含敏感信息）
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
