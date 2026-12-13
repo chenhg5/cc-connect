@@ -2,7 +2,6 @@ package core
 
 import (
 	"errors"
-	"strings"
 )
 
 // ReceiveAdmittedMessage is the committed entry for an ordinary provider
@@ -69,9 +68,6 @@ func (e *Engine) ReceiveAdmittedMessage(p Platform, msg *Message, tokens []*Inbo
 	if !sessionActorAllowed(p, copy.SessionKey, copy.UserID) || !e.activeSessionOwned(e.sessions, copy.SessionKey) {
 		_ = e.replayClaims.finishStrictReceipt(receipt.id, DeliveryNotApplicable)
 		return ErrInboundUnavailable
-	}
-	if strings.TrimSpace(copy.Content) == "/new" {
-		a.resetGeneration(copy.SessionKey)
 	}
 	// The claim remains UNKNOWN if processing is interrupted after this point.
 	// It must never be released for a retry that could duplicate a side effect.

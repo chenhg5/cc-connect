@@ -243,6 +243,7 @@ type Platform struct {
 	attachmentWaitTTL      time.Duration
 	attachmentStageMu      sync.Mutex
 	attachmentStages       map[string]*attachmentStage
+	attachmentStageEpochs  map[string]*stageClearEpoch
 	attachmentStageStopped bool
 	attachmentStageWG      sync.WaitGroup
 	// Serialize ingress admission with attachment stage mutations. Otherwise
@@ -734,6 +735,10 @@ func (p *Platform) Name() string { return p.platformName }
 func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
 
 func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) ClearStrictInboundStage(sessionKey, actorID string) {
+	p.clearStagedAttachmentsState(sessionKey, actorID)
+}
 
 func (p *Platform) ProgressStyle() string { return p.progressStyle }
 
@@ -1694,9 +1699,6 @@ func (p *Platform) deliverCoreMessage(msg *core.Message) {
 			}
 			if err != nil {
 				slog.Warn(p.tag()+": strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
-			}
-			if err == nil && strings.TrimSpace(msg.Content) == "/new" {
-				p.clearStagedAttachments(msg.SessionKey, msg.UserID)
 			}
 			return
 		}
