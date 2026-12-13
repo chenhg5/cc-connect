@@ -390,6 +390,43 @@ type cujEnv struct {
 	msgSeq  atomic.Uint64
 }
 
+// The final user-visible reply can precede the foreground turn's last
+// persistence write. Wait for every CUJ session to release its busy lock
+// before stopping the engine or letting t.TempDir remove the store.
+func registerCUJEngineCleanup(t *testing.T, e *Engine) {
+	t.Helper()
+	t.Cleanup(func() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for {
+			busy := false
+			for _, session := range e.sessions.AllSessions() {
+				if session.Busy() {
+					busy = true
+					break
+				}
+			}
+			if !busy {
+				break
+			}
+			select {
+			case <-ticker.C:
+			case <-deadline.C:
+				t.Error("CUJ engine still has a busy session during cleanup")
+				if err := e.Stop(); err != nil {
+					t.Errorf("stop CUJ engine: %v", err)
+				}
+				return
+			}
+		}
+		if err := e.Stop(); err != nil {
+			t.Errorf("stop CUJ engine: %v", err)
+		}
+	})
+}
+
 func newCUJEnv(t *testing.T) *cujEnv {
 	t.Helper()
 	dir := t.TempDir()
@@ -397,6 +434,7 @@ func newCUJEnv(t *testing.T) *cujEnv {
 	agent := &cujAgent{}
 	storePath := dir + "/sessions.json"
 	e := NewEngine("test", agent, []Platform{plat}, storePath, LangEnglish)
+	registerCUJEngineCleanup(t, e)
 	return &cujEnv{
 		t:       t,
 		engine:  e,
@@ -1332,6 +1370,7 @@ func TestCUJ_G3_PlatformReconnectReinitializesAndDelivers(t *testing.T) {
 	}
 	agent := &cujAgent{}
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	registerCUJEngineCleanup(t, e)
 
 	// 1. Initial connect.
 	e.OnPlatformReady(plat)
@@ -2626,6 +2665,7 @@ func newCUJStreamingEnv(t *testing.T) *cujEnv {
 	agent := &cujAgent{}
 	storePath := dir + "/sessions.json"
 	e := NewEngine("test", agent, []Platform{plat}, storePath, LangEnglish)
+	registerCUJEngineCleanup(t, e)
 	// env.plat is typed *stubPlatformEngine so that userSends (which
 	// calls plat(env.plat) to bridge into a Platform interface) works.
 	// We point it at the same embedded instance the engine holds, so
