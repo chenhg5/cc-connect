@@ -57,7 +57,7 @@ func TestCronDisplay_UsesScheduleTimezone(t *testing.T) {
 		t.Fatal(err)
 	}
 	expr := "CRON_TZ=" + zoneName + " 0 15 * * *"
-	if err := store.Add(&CronJob{ID: "display", Project: "test", SessionKey: "test:ch1", CronExpr: expr, Prompt: "task", Enabled: true, LastRun: last}); err != nil {
+	if err := store.Add(&CronJob{ID: "display", Project: "test", SessionKey: "test:ch1", CronExpr: expr, Prompt: "task", Enabled: true, LastRun: last.In(time.Local)}); err != nil {
 		t.Fatal(err)
 	}
 	e := NewEngine("test", &stubAgent{}, nil, "", LangChinese)
