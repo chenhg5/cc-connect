@@ -405,10 +405,13 @@ type LocationAttachment struct {
 
 // Message represents a unified incoming message from any platform.
 type Message struct {
-	SessionKey   string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
-	Platform     string
-	MessageID    string // platform message ID for tracing
-	Recalled     bool   // true for platform message recall/delete events targeting MessageID
+	SessionKey string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
+	Platform   string
+	MessageID  string // platform message ID for tracing
+	// ReplayIDs are the original provider IDs represented by an aggregated
+	// delivery. The engine claims them together before executing the turn.
+	ReplayIDs    []string
+	Recalled     bool // true for platform message recall/delete events targeting MessageID
 	ChannelID    string
 	UserID       string
 	UserName     string
