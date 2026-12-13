@@ -626,6 +626,9 @@ type interactiveState struct {
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
 	// cleared after EventResult or a turn error on a still-live session.
 	eventsNeedResync bool
+	// sessionIndexNeedsSync tracks a newly bound session ID so EventResult
+	// refreshes the pinned index after Turn 1 finishes (picking up auto-titles).
+	sessionIndexNeedsSync bool
 
 	// lastCompletedUserMessageTimeMs is the max platform user-message create time
 	// (ms) for which an agent turn has finished with EventResult.
@@ -4966,6 +4969,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		}
 	}
 
+	newlyBound := false
 	if newID := agentSession.CurrentSessionID(); newID != "" {
 		// Track the latest session ID Claude reports. Each --resume forks a new
 		// session_id, so the stored ID must follow the live process or a later
@@ -4976,6 +4980,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		if session.GetAgentSessionID() != newID {
 			session.SetAgentSessionID(newID, agent.Name())
 			if wasEmpty {
+				newlyBound = true
 				pendingName := session.GetName()
 				if pendingName != "" && pendingName != "session" && pendingName != "default" {
 					sessions.SetSessionName(newID, pendingName)
@@ -4986,12 +4991,13 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 
 	newState := &interactiveState{
-		agentSession:     agentSession,
-		busySession:      session,
-		platform:         p,
-		replyCtx:         replyCtx,
-		agent:            agent,
-		eventsNeedResync: true,
+		agentSession:          agentSession,
+		busySession:           session,
+		platform:              p,
+		replyCtx:              replyCtx,
+		agent:                 agent,
+		eventsNeedResync:      true,
+		sessionIndexNeedsSync: newlyBound,
 	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
@@ -5008,6 +5014,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			"is_resume":        isResume,
 		},
 	})
+	if newlyBound {
+		e.syncSessionIndex(p)
+	}
 
 	return state
 }
@@ -6789,6 +6798,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 					sessions.Save()
+					if wasEmpty {
+						state.mu.Lock()
+						state.sessionIndexNeedsSync = true
+						state.mu.Unlock()
+						e.syncSessionIndex(p)
+					}
 				}
 			}
 
@@ -6951,7 +6966,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 					sessions.Save()
-					if wasEmpty {
+					state.mu.Lock()
+					needsIndexSync := wasEmpty || state.sessionIndexNeedsSync
+					state.sessionIndexNeedsSync = false
+					state.mu.Unlock()
+					if needsIndexSync {
 						e.syncSessionIndex(p)
 					}
 				}
@@ -8569,6 +8588,7 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 			"close_unconfirmed", closeUnconfirmed, "queued_dropped", queuedDropped)
 	}
 	e.reply(p, msg.ReplyCtx, reply)
+	e.syncSessionIndex(p)
 }
 
 // applySessionFilter narrows agent sessions to those the given sessionKey may
@@ -10146,9 +10166,11 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 	}
 	if supportsCards(p) {
 		e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(msg.SessionKey, 1))
+		e.syncSessionIndex(p)
 		return
 	}
 	e.reply(p, msg.ReplyCtx, successMsg)
+	e.syncSessionIndex(p)
 }
 
 // cmdSearch searches sessions by name or message content.

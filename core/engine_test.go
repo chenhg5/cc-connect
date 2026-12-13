@@ -9992,6 +9992,62 @@ func TestProcessInteractiveEvents_DrainsQueuedMessages(t *testing.T) {
 	}
 }
 
+type stubSessionIndexPlatform struct {
+	stubPlatformEngine
+	syncCh chan []ThreadSessionEntry
+}
+
+func (p *stubSessionIndexPlatform) SyncSessionIndex(_ context.Context, entries []ThreadSessionEntry, _ map[string]string, _ func(channel, ts string)) {
+	cp := make([]ThreadSessionEntry, len(entries))
+	copy(cp, entries)
+	p.syncCh <- cp
+}
+
+func TestSessionIndexSyncedOnFreshSpawnAndFirstTurnResult(t *testing.T) {
+	p := &stubSessionIndexPlatform{
+		stubPlatformEngine: stubPlatformEngine{n: "slack"},
+		syncCh:             make(chan []ThreadSessionEntry, 4),
+	}
+	sess := newQueuingSession("acp-fresh-123")
+	agent := &controllableAgent{nextSession: sess}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	key := "slack:C1:t:1700.001"
+	session := e.sessions.GetOrCreateActive(key)
+	if session.GetAgentSessionID() != "" {
+		t.Fatalf("expected empty initial agent session id, got %q", session.GetAgentSessionID())
+	}
+
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx-1", session, e.sessions, agent, "", "")
+	if state == nil {
+		t.Fatal("expected non-nil interactiveState")
+	}
+
+	select {
+	case entries := <-p.syncCh:
+		if len(entries) != 1 || entries[0].AgentSessionID != "acp-fresh-123" {
+			t.Fatalf("spawn sync entries = %#v, want 1 entry for acp-fresh-123", entries)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SyncSessionIndex after fresh spawn")
+	}
+
+	sess.events <- Event{Type: EventText, Content: "hello"}
+	sess.events <- Event{Type: EventResult, Content: "hello", Done: true}
+	sendDone := make(chan error, 1)
+	sendDone <- nil
+	e.processInteractiveEvents(state, session, e.sessions, key, "msg1", time.Now(), nil, sendDone, "ctx-1", 0)
+
+	select {
+	case entries := <-p.syncCh:
+		if len(entries) != 1 || entries[0].AgentSessionID != "acp-fresh-123" {
+			t.Fatalf("post-turn sync entries = %#v, want 1 entry for acp-fresh-123", entries)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for SyncSessionIndex after Turn 1 EventResult")
+	}
+}
+
 func TestProcessInteractiveEvents_DrainsQueuedMessagesFIFOWithCreateTimes(t *testing.T) {
 	p := &stubPlatformEngine{n: "test"}
 	sess := newQueuingSession("qs-fifo-times")
