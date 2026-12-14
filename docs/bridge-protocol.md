@@ -73,6 +73,15 @@ The adapter must authenticate on connection using one of:
 
 Unauthenticated connections are rejected with HTTP 401.
 
+### Migration from `?token=` URL authentication
+
+Query-parameter `?token=` authentication (and URL userinfo credentials) is **removed and rejected with HTTP 401**, even when a valid header is also present; each server emits a one-time `WARN` log when rejecting a URL credential:
+
+- **Bridge REST & non-browser WebSocket**: Remove `?token=...` from the URL and send `Authorization: Bearer <token>` or `X-Bridge-Token: <token>`.
+- **Browser WebSocket**: Replace `?token=...` with WebSocket subprotocols `cc-connect` and `cc-connect-token.<base64url-utf8-token>` (unpadded base64url; the server selects only `cc-connect`).
+- **Webhook & Management API**: Replace `?token=...` with `Authorization: Bearer <token>` (or `X-Webhook-Token: <token>` for webhooks).
+- **`cc-connect web` login**: `cc-connect web` now opens `/login` without `?token=...` and prints the token in the terminal for manual entry; legacy `/login?token=...` URLs no longer auto-authenticate.
+
 ### Connection Lifecycle
 
 ```

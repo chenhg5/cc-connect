@@ -73,6 +73,8 @@ type ManagementServer struct {
 
 	// cc-switch migration callback
 	listCCSwitchProviders func() ([]CCSwitchProviderInfo, error)
+
+	urlTokenRejectWarnOnce sync.Once
 }
 
 // NewManagementServer creates a new management API server.
@@ -357,6 +359,11 @@ func (m *ManagementServer) wrap(handler http.HandlerFunc) http.HandlerFunc {
 
 func (m *ManagementServer) authenticate(r *http.Request) bool {
 	if r.URL.Query().Has("token") || r.URL.User != nil {
+		m.urlTokenRejectWarnOnce.Do(func() {
+			slog.Warn("management: rejected request using URL credentials (?token= or userinfo); use Authorization: Bearer header",
+				"path", r.URL.Path,
+			)
+		})
 		return false
 	}
 	if m.token == "" {

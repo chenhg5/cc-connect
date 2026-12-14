@@ -1206,6 +1206,16 @@ WebSocket 支持双向通信 —— 向 Agent 发送消息，并实时接收 Age
 
 完整协议参考：[bridge-protocol.md](./bridge-protocol.md)（[中文版](./bridge-protocol.zh-CN.md)）
 
+### 从 `?token=` URL 认证迁移
+
+所有服务端点均已**移除 URL `?token=` 查询参数认证**（以及 URL userinfo 凭据）并返回 HTTP 401，即使同时提供了有效请求头也会被拒绝；各服务在首次拒绝此类请求时会记录一次 `WARN` 日志：
+
+- **Webhook（`/hook`）**：移除 URL 中的 `?token=...`，改用 `Authorization: Bearer <token>` 或 `X-Webhook-Token: <token>` 请求头。
+- **Management API（`/api/v1/*`）**：移除 URL 中的 `?token=...`，改用 `Authorization: Bearer <token>` 请求头。
+- **Bridge REST（`/bridge/sessions*`）与非浏览器 WebSocket（`/bridge/ws`）**：移除 URL 中的 `?token=...`，改用 `Authorization: Bearer <token>` 或 `X-Bridge-Token: <token>` 请求头。
+- **Bridge 浏览器 WebSocket（`/bridge/ws`）**：改用 WebSocket 子协议 `["cc-connect", "cc-connect-token.<base64url-utf8-token>"]`（无填充的 base64url 编码；服务端仅协商 `cc-connect`）。
+- **`cc-connect web` / 管理后台登录**：`cc-connect web` 改为打开不含 `?token=...` 的 `<base-url>/login` 页面并在终端单独输出 token 供登录表单填写；旧版 `/login?token=...` 链接不再自动登录，且会从地址栏移除 `token` 参数。
+
 ### 端口汇总
 
 | 服务 | 默认端口 | 配置块 |

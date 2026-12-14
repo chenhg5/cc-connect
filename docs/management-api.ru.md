@@ -114,6 +114,15 @@ curl -H "Authorization: Bearer $CC_CONNECT_MANAGEMENT_TOKEN" http://localhost:98
 }
 ```
 
+### 3.3 Миграция с аутентификации через `?token=` в URL
+
+Передача `?token=` в URL (или учётных данных userinfo в URL) **удалена и отклоняется со статусом HTTP 401**, даже если одновременно передан действительный заголовок `Authorization`; при первом таком отклонении сервер записывает однократное предупреждение `WARN`:
+
+- **Management API (`/api/v1/*`)**: удалите `?token=...` из URL и передавайте заголовок `Authorization: Bearer <token>`.
+- **`cc-connect web` / вход в панель управления**: `cc-connect web` теперь открывает `<base-url>/login` без `?token=...` и выводит токен отдельно в терминале для ввода в форму входа; сохранённые ссылки `/login?token=...` больше не выполняют автовход и удаляют `token` из адресной строки браузера.
+- **Webhook (`/hook`)**: удалите `?token=...` и передавайте `Authorization: Bearer <token>` или `X-Webhook-Token: <token>`.
+- **Bridge (`/bridge/sessions*`, `/bridge/ws`)**: для REST и небраузерных WebSocket-клиентов используйте `Authorization: Bearer <token>` или `X-Bridge-Token: <token>`; браузерные WebSocket-клиенты должны передавать подпротоколы `cc-connect` и `cc-connect-token.<base64url-utf8-token>`.
+
 ---
 
 ## 4. Формат ответа

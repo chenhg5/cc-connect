@@ -1162,6 +1162,16 @@ WebSocket поддерживает двусторонний обмен сооб�
 
 Полный справочник протокола: [bridge-protocol.md](./bridge-protocol.md)
 
+### Миграция с аутентификации через `?token=` в URL
+
+Аутентификация через параметр запроса `?token=` (а также через userinfo в URL) **удалена и отклоняется со статусом HTTP 401** на всех сервисных конечных точках, даже при наличии действительного заголовка; при первом таком отклонении сервер записывает однократное предупреждение `WARN`:
+
+- **Webhook (`/hook`)**: удалите `?token=...` из URL и передавайте заголовок `Authorization: Bearer <token>` или `X-Webhook-Token: <token>`.
+- **Management API (`/api/v1/*`)**: удалите `?token=...` из URL и передавайте заголовок `Authorization: Bearer <token>`.
+- **Bridge REST (`/bridge/sessions*`) и небраузерный WebSocket (`/bridge/ws`)**: удалите `?token=...` из URL и передавайте заголовок `Authorization: Bearer <token>` или `X-Bridge-Token: <token>`.
+- **Браузерный WebSocket Bridge (`/bridge/ws`)**: используйте подпротоколы WebSocket `["cc-connect", "cc-connect-token.<base64url-utf8-token>"]` (base64url без заполнения; сервер согласовывает только `cc-connect`).
+- **`cc-connect web` / вход в веб-панель**: `cc-connect web` теперь открывает `<base-url>/login` без `?token=...` и выводит токен отдельно в терминале для ввода в форму входа; прежние ссылки `/login?token=...` больше не выполняют автовход и удаляют `token` из адресной строки.
+
 ### Сводка портов
 
 | Сервис | Порт по умолчанию | Блок конфигурации |

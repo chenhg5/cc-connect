@@ -42,11 +42,12 @@ type BridgeServer struct {
 	enginesMu sync.RWMutex
 	engines   map[string]*bridgeEngineRef // project name → engine ref
 
-	lifecycleMu       sync.Mutex // serializes binding and shutdown
-	activeConnections atomic.Int32
-	connections       map[*websocket.Conn]struct{}
-	stopping          bool
-	serveDone         <-chan struct{} // guarded by lifecycleMu
+	lifecycleMu            sync.Mutex // serializes binding and shutdown
+	activeConnections      atomic.Int32
+	connections            map[*websocket.Conn]struct{}
+	stopping               bool
+	serveDone              <-chan struct{} // guarded by lifecycleMu
+	urlTokenRejectWarnOnce sync.Once
 }
 
 type bridgeEngineRef struct {
@@ -1421,6 +1422,11 @@ func (bs *BridgeServer) handleSessionSwitch(w http.ResponseWriter, r *http.Reque
 
 func (bs *BridgeServer) authenticate(r *http.Request) bool {
 	if r.URL.Query().Has("token") || r.URL.User != nil {
+		bs.urlTokenRejectWarnOnce.Do(func() {
+			slog.Warn("bridge: rejected request using URL credentials (?token= or userinfo); use Authorization: Bearer, X-Bridge-Token, or Sec-WebSocket-Protocol cc-connect-token.<base64url>",
+				"path", r.URL.Path,
+			)
+		})
 		return false
 	}
 	if bs.insecure {

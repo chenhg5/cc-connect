@@ -1,11 +1,15 @@
 package core
 
 import (
-	"github.com/gorilla/websocket"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 func TestServiceURLCredentialsRejected(t *testing.T) {
@@ -124,5 +128,134 @@ func TestBridgeStopRejectsNewSockets(t *testing.T) {
 	}
 	if response == nil || response.StatusCode != http.StatusServiceUnavailable {
 		t.Fatalf("response=%v error=%v", response, err)
+	}
+}
+
+func TestServiceURLCredentialsWarnOnceAndNoSecretLeak(t *testing.T) {
+	const sentinel = "super-secret-value"
+	buf, restore := captureSlog(t)
+	defer restore()
+
+	ws := NewWebhookServer(0, "secret", "/hook")
+	mgmt := NewManagementServer(0, "secret", nil)
+	bridge := NewBridgeServer(0, "secret", "/bridge/ws", nil)
+
+	cases := []struct {
+		name          string
+		handler       http.Handler
+		method        string
+		target        string
+		wantPath      string
+		wantMsgPrefix string
+	}{
+		{
+			name:          "webhook",
+			handler:       http.HandlerFunc(ws.handleHook),
+			method:        http.MethodPost,
+			target:        "/hook?token=" + sentinel,
+			wantPath:      "/hook",
+			wantMsgPrefix: "webhook: rejected request using URL credentials",
+		},
+		{
+			name:          "management",
+			handler:       mgmt.wrap(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }),
+			method:        http.MethodGet,
+			target:        "/api/v1/status?token=" + sentinel,
+			wantPath:      "/api/v1/status",
+			wantMsgPrefix: "management: rejected request using URL credentials",
+		},
+		{
+			name:          "bridge",
+			handler:       http.HandlerFunc(bridge.handleWS),
+			method:        http.MethodGet,
+			target:        "/bridge/ws?token=" + sentinel,
+			wantPath:      "/bridge/ws",
+			wantMsgPrefix: "bridge: rejected request using URL credentials",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var wg sync.WaitGroup
+			for i := 0; i < 4; i++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					req := httptest.NewRequest(tc.method, tc.target, nil)
+					rec := httptest.NewRecorder()
+					tc.handler.ServeHTTP(rec, req)
+					if rec.Code != http.StatusUnauthorized {
+						t.Errorf("status = %d, want %d", rec.Code, http.StatusUnauthorized)
+					}
+				}()
+			}
+			wg.Wait()
+
+			// Also verify userinfo rejection on the same server does not emit a second warning.
+			userReq := httptest.NewRequest(tc.method, "https://user:"+sentinel+"@example.com"+tc.wantPath, nil)
+			userRec := httptest.NewRecorder()
+			tc.handler.ServeHTTP(userRec, userReq)
+			if userRec.Code != http.StatusUnauthorized {
+				t.Fatalf("userinfo status = %d, want %d", userRec.Code, http.StatusUnauthorized)
+			}
+
+			rawLogs := buf.String()
+			if strings.Contains(rawLogs, sentinel) {
+				t.Fatalf("secret leaked into logs: %s", rawLogs)
+			}
+
+			var matches int
+			for _, line := range strings.Split(strings.TrimSpace(rawLogs), "\n") {
+				if line == "" {
+					continue
+				}
+				var rec struct {
+					Level string `json:"level"`
+					Msg   string `json:"msg"`
+					Path  string `json:"path"`
+				}
+				if err := json.Unmarshal([]byte(line), &rec); err != nil {
+					t.Fatalf("invalid json log line %q: %v", line, err)
+				}
+				if strings.HasPrefix(rec.Msg, tc.wantMsgPrefix) {
+					matches++
+					if rec.Level != "WARN" {
+						t.Errorf("level = %q, want WARN", rec.Level)
+					}
+					if rec.Path != tc.wantPath {
+						t.Errorf("path = %q, want %q", rec.Path, tc.wantPath)
+					}
+				}
+			}
+			if matches != 1 {
+				t.Fatalf("warning count for %s = %d, want 1; logs:\n%s", tc.name, matches, rawLogs)
+			}
+		})
+	}
+
+	// Verify Bridge REST authHTTP shares urlTokenRejectWarnOnce with handleWS.
+	restReq := httptest.NewRequest(http.MethodGet, "/bridge/sessions?token="+sentinel, nil)
+	restRec := httptest.NewRecorder()
+	bridge.authHTTP(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) })(restRec, restReq)
+	if restRec.Code != http.StatusUnauthorized {
+		t.Fatalf("bridge REST status = %d, want %d", restRec.Code, http.StatusUnauthorized)
+	}
+	if strings.Contains(buf.String(), sentinel) {
+		t.Fatalf("secret leaked into logs after REST check: %s", buf.String())
+	}
+	var bridgeWarnCount int
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var rec struct {
+			Msg string `json:"msg"`
+		}
+		if err := json.Unmarshal([]byte(line), &rec); err == nil && strings.HasPrefix(rec.Msg, "bridge: rejected request using URL credentials") {
+			bridgeWarnCount++
+		}
+	}
+	if bridgeWarnCount != 1 {
+		t.Fatalf("bridge warning count across WS+REST = %d, want 1", bridgeWarnCount)
 	}
 }

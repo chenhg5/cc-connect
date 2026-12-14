@@ -118,6 +118,15 @@ If the token is missing or invalid:
 }
 ```
 
+### 3.4 Migration from `?token=` URL authentication
+
+Passing `?token=` in the URL (or URL userinfo) is **removed and rejected with HTTP 401**, even if a valid `Authorization` header is also sent; each server emits a one-time `WARN` log on the first rejected request:
+
+- **Management API (`/api/v1/*`)**: Remove `?token=...` from the URL and send `Authorization: Bearer <token>`.
+- **`cc-connect web` / Dashboard login**: `cc-connect web` now opens `<base-url>/login` without `?token=...` and prints the token separately in the terminal for manual form entry. Saved `/login?token=...` URLs no longer auto-authenticate and strip `token` from the browser URL.
+- **Webhook (`/hook`)**: Remove `?token=...` and send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`.
+- **Bridge (`/bridge/sessions*`, `/bridge/ws`)**: Remove `?token=...` and send `Authorization: Bearer <token>` or `X-Bridge-Token: <token>` for REST and non-browser WebSockets, or offer WebSocket subprotocols `cc-connect` and `cc-connect-token.<base64url-utf8-token>` in browsers.
+
 ---
 
 ## 4. Response Format

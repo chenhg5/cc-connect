@@ -1361,6 +1361,16 @@ Served on the same port as the WebSocket.
 
 Full protocol reference: [bridge-protocol.md](./bridge-protocol.md)
 
+### Migration from `?token=` URL authentication
+
+URL query-parameter `?token=` authentication (and URL userinfo credentials) is **removed and rejected with HTTP 401** across all service endpoints, even if a valid header is also present. Each server logs a one-time `WARN` diagnostic on the first rejected request:
+
+- **Webhook (`/hook`)**: Replace `?token=...` with `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`.
+- **Management API (`/api/v1/*`)**: Replace `?token=...` with `Authorization: Bearer <token>`.
+- **Bridge REST (`/bridge/sessions*`) & non-browser WebSocket (`/bridge/ws`)**: Replace `?token=...` with `Authorization: Bearer <token>` or `X-Bridge-Token: <token>`.
+- **Bridge browser WebSocket (`/bridge/ws`)**: Use WebSocket subprotocols `["cc-connect", "cc-connect-token.<base64url-utf8-token>"]` (unpadded base64url; the server selects only `cc-connect`).
+- **`cc-connect web` / Dashboard login**: `cc-connect web` now opens `<base-url>/login` without `?token=...` and prints the token separately in the terminal for manual entry. Legacy `/login?token=...` URLs no longer auto-authenticate and strip `token` from the address bar.
+
 ### Port Summary
 
 | Service | Default Port | Config Block |

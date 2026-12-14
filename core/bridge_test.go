@@ -186,11 +186,11 @@ func TestBridge_RegisterSendsCapabilitiesSnapshotWhenAdapterSupportsIt(t *testin
 	CurrentVersion = "v2.0.0"
 	CurrentCommit = "deadbeef"
 	CurrentBuildTime = "2026-04-11T00:00:00Z"
-	defer func() {
+	t.Cleanup(func() {
 		CurrentVersion = prevVersion
 		CurrentCommit = prevCommit
 		CurrentBuildTime = prevBuildTime
-	}()
+	})
 
 	bs, wsURL := startTestBridge(t, "")
 	bp := bs.NewPlatform("test-proj")
@@ -198,6 +198,14 @@ func TestBridge_RegisterSendsCapabilitiesSnapshotWhenAdapterSupportsIt(t *testin
 	e.AddCommand("deploy", "Deploy app", "ship it", "", "", "config")
 	bs.RegisterEngine("test-proj", e, bp)
 
+	// Wait for the server connection goroutine to finish unregistering after
+	// conn.Close() so CurrentVersion/Commit/BuildTime aren't restored mid-read.
+	t.Cleanup(func() {
+		deadline := time.Now().Add(2 * time.Second)
+		for len(bs.ConnectedAdapters()) > 0 && time.Now().Before(deadline) {
+			time.Sleep(time.Millisecond)
+		}
+	})
 	conn := dialWS(t, wsURL, nil)
 	registerWithMetadata(t, conn, "bridge", []string{"text"}, map[string]any{
 		"control_plane": []string{bridgeCapabilitiesSnapshotProto},
