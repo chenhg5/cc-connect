@@ -47,4 +47,12 @@ func TestSaveProjectSettings_FooterQuotaRoundTrip(t *testing.T) {
 			t.Fatalf("config details = %#v", details)
 		}
 	}
+	// A partial settings patch must preserve the previously enabled weekly quota.
+	if err := SaveProjectSettings("alpha", ProjectSettingsUpdate{ShowUsage5h: &show}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := readConfigFixture(t, path)
+	if five, week := EffectiveFooterUsage(cfg, &cfg.Projects[0]); !five || !week {
+		t.Fatalf("after updating only 5h, saved quotas = %v/%v, want true/true", five, week)
+	}
 }

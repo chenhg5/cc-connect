@@ -83,6 +83,12 @@ func projectSettingsEdits(original []byte, cfg *Config, index int, u ProjectSett
 	if u.ShowWorkdirIndicator != nil {
 		add("projects", "show_workdir_indicator", *project.ShowWorkdirIndicator)
 	}
+	if u.ShowUsage5h != nil {
+		add("projects", "show_usage_5h", *project.ShowUsage5h)
+	}
+	if u.ShowUsageWeek != nil {
+		add("projects", "show_usage_week", *project.ShowUsageWeek)
+	}
 	if u.ReplyFooter != nil {
 		add("projects", "reply_footer", *project.ReplyFooter)
 	}
