@@ -4712,8 +4712,19 @@ func TestCmdDelete_RefusesAnotherChatsActiveSession(t *testing.T) {
 	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-1" {
 		t.Fatalf("other chat's session = %+v, want it untouched", got)
 	}
-	if len(p.sent) != 1 || !strings.Contains(p.sent[0], "Cannot delete One: it is the active session of another chat") {
-		t.Fatalf("sent = %v, want in-use refusal", p.sent)
+	if len(p.sent) != 1 || p.sent[0] != e.i18n.Tf(MsgSwitchNoMatch, "1") || strings.Contains(p.sent[0], "One") {
+		t.Fatalf("sent = %v, want isolated miss without disclosing foreign summary", p.sent)
+	}
+	if reply := e.deleteSingleSessionReply(msg, agent, &agent.sessions[0], e.sessions); reply != e.i18n.T(MsgSessionOwnershipUnknown) {
+		t.Fatalf("direct reply = %q, want ownership refusal", reply)
+	}
+	if err := e.sessions.DeleteAgentSessionIfInactive("session-1", msg.SessionKey, func() error {
+		return agent.DeleteSession(e.ctx, "session-1")
+	}); !errors.Is(err, ErrAgentSessionActiveElsewhere) {
+		t.Fatalf("DeleteAgentSessionIfInactive err = %v, want ErrAgentSessionActiveElsewhere", err)
+	}
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
 }
 
@@ -4724,11 +4735,11 @@ func TestCmdDelete_UnsupportedDeletionShowsLocalizedMessage(t *testing.T) {
 		errByID:       map[string]error{"session-1": fmt.Errorf("copilot: session.delete: %w", ErrSessionDeletionNotSupported)},
 	}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
-	victim := e.sessions.NewSession("test:user2", "victim")
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	victim := e.sessions.NewSideSession(msg.SessionKey, "victim")
 	victim.SetAgentSessionID("session-1", "stub")
-	e.sessions.NewSession("test:user2", "current")
 
-	e.cmdDelete(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"1"})
+	e.cmdDelete(p, msg, []string{"1"})
 
 	if want := e.i18n.T(MsgDeleteNotSupported); len(p.sent) != 1 || p.sent[0] != want {
 		t.Fatalf("sent = %q, want %q", p.sent, want)
@@ -4738,25 +4749,30 @@ func TestCmdDelete_UnsupportedDeletionShowsLocalizedMessage(t *testing.T) {
 	}
 }
 
-func TestCmdDelete_BatchSkipsAnotherChatsActiveSession(t *testing.T) {
+func TestCmdDelete_BatchSkipsOwnActiveAndIsolatesAnotherChatsSession(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
 		{ID: "session-1", Summary: "One"},
 		{ID: "session-2", Summary: "Two"},
+		{ID: "session-3", Summary: "Three"},
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
-	old := e.sessions.GetOrCreateActive("test:user2")
-	old.SetAgentSessionID("session-2", "stub")
-	e.sessions.NewSession("test:user2", "current").SetAgentSessionID("session-1", "stub")
+	e.sessions.GetOrCreateActive(msg.SessionKey).SetAgentSessionID("session-1", "stub")
+	e.sessions.NewSideSession(msg.SessionKey, "inactive").SetAgentSessionID("session-2", "stub")
+	other := e.sessions.GetOrCreateActive("test:user2")
+	other.SetAgentSessionID("session-3", "stub")
 
 	e.cmdDelete(p, msg, []string{"1,2"})
 
 	if got, want := strings.Join(agent.deleted, ","), "session-2"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	if len(p.sent) != 1 || !strings.Contains(p.sent[0], "Cannot delete One") || !strings.Contains(p.sent[0], "Session deleted: Two") {
-		t.Fatalf("sent = %v, want refusal for One and deletion of Two", p.sent)
+	if len(p.sent) != 1 || !strings.Contains(p.sent[0], e.i18n.T(MsgDeleteActiveDenied)) || !strings.Contains(p.sent[0], "Session deleted: Two") {
+		t.Fatalf("sent = %v, want refusal for active One and deletion of Two", p.sent)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-3" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
 	}
 }
 
@@ -5007,7 +5023,8 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
-	e.sessions.GetOrCreateActive("feishu:user2").SetAgentSessionID("session-2", "test")
+	other := e.sessions.GetOrCreateActive("feishu:user2")
+	other.SetAgentSessionID("session-2", "test")
 
 	e.cmdDelete(p, msg, nil)
 	_ = e.handleCardNav("act:/delete-mode toggle session-2", msg.SessionKey)
@@ -5018,12 +5035,15 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
 	refreshed := p.getRefreshedCards()
 	if len(refreshed) == 0 {
 		t.Fatal("expected refreshed result card via RefreshCard")
 	}
-	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, "active session of another chat") {
-		t.Fatalf("result text = %q, want in-use refusal", text)
+	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
+		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
 	}
 }
 

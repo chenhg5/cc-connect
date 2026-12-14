@@ -16,6 +16,7 @@ func TestFailedSwitchPreservesRunningStateAndReportsMiss(t *testing.T) {
 				e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
 				key := "test:user"
 				current := e.sessions.SwitchToAgentSession(key, "old", "stub", "Old")
+				trackSessionCommandFixtures(e.sessions, key, "stub", a.sessions)
 				live := newControllableSession("old")
 				state := &interactiveState{agentSession: live, platform: p, replyCtx: "ctx", busySession: current}
 				e.interactiveStates[key] = state
@@ -72,6 +73,7 @@ func TestSuccessfulSwitchRetiresCurrentInteraction(t *testing.T) {
 			e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
 			key := "test:user"
 			current := e.sessions.SwitchToAgentSession(key, "old", "stub", "Old")
+			trackSessionCommandFixtures(e.sessions, key, "stub", a.sessions)
 			live := newControllableSession("old")
 			e.interactiveStates[key] = &interactiveState{agentSession: live, platform: p, replyCtx: "ctx", busySession: current}
 			if card {

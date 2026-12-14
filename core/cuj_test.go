@@ -1769,16 +1769,18 @@ func TestCUJ_B7_DeleteRemovesFromList(t *testing.T) {
 			}
 		}
 
+		trackSessionCommandFixtures(e.sessions, "test:owner", "stub", agent.sessions)
+
 		// User actions 1 and 2: select the target, then leave it for /new.
-		send("other", "/switch target")
+		send("owner", "/switch target")
 		waitForReply(e.i18n.Tf(MsgSwitchSuccess, "Target", "target", 0))
 		p.clearSent()
-		send("other", "/new")
+		send("owner", "/new")
 		waitForReply(e.i18n.T(MsgNewSessionCreated))
 		p.clearSent()
 
-		// User action 3: another chat deletes it, blocked after the active check.
-		go send("caller", "/delete target")
+		// User action 3: delete the inactive session, blocked after the active check.
+		go send("owner", "/delete target")
 		select {
 		case <-d.entered:
 		case <-time.After(2 * time.Second):
@@ -1788,7 +1790,7 @@ func TestCUJ_B7_DeleteRemovesFromList(t *testing.T) {
 		// User action 4: switch from a list obtained before deletion finished.
 		switchDone := make(chan struct{})
 		go func() {
-			send("other", "/switch target")
+			send("owner", "/switch target")
 			close(switchDone)
 		}()
 		select {

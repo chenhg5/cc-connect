@@ -41,13 +41,14 @@ func TestDeleteSingleSessionReply_BlocksConcurrentCardSwitch(t *testing.T) {
 			}
 			a := &blockingDeleteListAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{{ID: "target", Summary: "Target"}}}, blockingSessionDeleter: d}
 			e := NewEngine("test", a, nil, "", LangEnglish)
-			e.sessions.GetOrCreateActive("test:other")
+			e.sessions.NewSideSession("test:caller", "target").SetAgentSessionID("target", "stub")
+			e.sessions.GetOrCreateActive("test:caller")
 			var once sync.Once
 			release := func() { once.Do(func() { close(d.release) }) }
 			t.Cleanup(release)
 			deleted := make(chan string, 1)
 			go func() {
-				deleted <- e.deleteSingleSessionReply(&Message{SessionKey: "test:caller"}, d, &AgentSessionInfo{ID: "target"})
+				deleted <- e.deleteSingleSessionReply(&Message{SessionKey: "test:caller"}, d, &AgentSessionInfo{ID: "target"}, e.sessions)
 			}()
 			select {
 			case <-d.entered:
@@ -55,7 +56,7 @@ func TestDeleteSingleSessionReply_BlocksConcurrentCardSwitch(t *testing.T) {
 				t.Fatal("deletion did not start")
 			}
 			switched := make(chan struct{})
-			go func() { e.executeCardAction("/switch", "target", "test:other"); close(switched) }()
+			go func() { e.executeCardAction("/switch", "target", "test:caller"); close(switched) }()
 			select {
 			case <-switched:
 				t.Fatal("card activation did not wait for deletion")
@@ -72,7 +73,7 @@ func TestDeleteSingleSessionReply_BlocksConcurrentCardSwitch(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				t.Fatal("card activation remained blocked")
 			}
-			got := e.sessions.GetOrCreateActive("test:other").GetAgentSessionID()
+			got := e.sessions.GetOrCreateActive("test:caller").GetAgentSessionID()
 			if (got == "target") != fails {
 				t.Fatalf("card target = %q after deletion failure=%v", got, fails)
 			}
@@ -87,14 +88,14 @@ func TestDeleteSingleSessionReply_BlocksConcurrentSwitch(t *testing.T) {
 		activate func(*SessionManager, *Session, *Session) string
 	}{
 		{"SwitchSession", func(sm *SessionManager, victim, current *Session) string {
-			s, err := sm.SwitchSession("test:other", victim.ID)
+			s, err := sm.SwitchSession("test:caller", victim.ID)
 			if err != nil {
 				return ""
 			}
 			return s.GetAgentSessionID()
 		}},
 		{"SwitchToAgentSessionExisting", func(sm *SessionManager, victim, current *Session) string {
-			s := sm.SwitchToAgentSession("test:other", targetID, "stub", "target")
+			s := sm.SwitchToAgentSession("test:caller", targetID, "stub", "target")
 			if s == nil {
 				return ""
 			}
@@ -120,7 +121,7 @@ func TestDeleteSingleSessionReply_BlocksConcurrentSwitch(t *testing.T) {
 			return current.GetAgentSessionID()
 		}},
 		{"NewSession", func(sm *SessionManager, victim, current *Session) string {
-			s := sm.NewSession("test:other", "target")
+			s := sm.NewSession("test:caller", "target")
 			s.SetAgentSessionID(targetID, "stub")
 			return s.GetAgentSessionID()
 		}},
@@ -130,13 +131,13 @@ func TestDeleteSingleSessionReply_BlocksConcurrentSwitch(t *testing.T) {
 			return s.GetAgentSessionID()
 		}},
 		{"NewSideSession", func(sm *SessionManager, victim, current *Session) string {
-			s := sm.NewSideSession("test:other", "target")
+			s := sm.NewSideSession("test:caller", "target")
 			s.SetAgentSessionID(targetID, "stub")
 			return s.GetAgentSessionID()
 		}},
 		{"PruneDuplicateSessions", func(sm *SessionManager, victim, current *Session) string {
 			sm.PruneDuplicateSessions(true)
-			return sm.GetOrCreateActive("test:other").GetAgentSessionID()
+			return sm.GetOrCreateActive("test:caller").GetAgentSessionID()
 		}},
 	}
 	for _, deletionFails := range []bool{false, true} {
@@ -147,10 +148,10 @@ func TestDeleteSingleSessionReply_BlocksConcurrentSwitch(t *testing.T) {
 		for _, path := range activationPaths {
 			t.Run(outcome+"/"+path.name, func(t *testing.T) {
 				e := NewEngine("test", &stubListAgent{}, nil, "", LangEnglish)
-				victim := e.sessions.NewSideSession("test:other", "target")
+				victim := e.sessions.NewSideSession("test:caller", "target")
 				victim.SetAgentSessionID(targetID, "stub")
 				victim.AddHistory("user", "preserve this conversation")
-				current := e.sessions.GetOrCreateActive("test:other")
+				current := e.sessions.GetOrCreateActive("test:caller")
 				e.sessions.SetSessionName(targetID, "Target")
 				deleter := &blockingSessionDeleter{entered: make(chan struct{}), release: make(chan struct{})}
 				if deletionFails {
@@ -162,7 +163,7 @@ func TestDeleteSingleSessionReply_BlocksConcurrentSwitch(t *testing.T) {
 				deleted := make(chan string, 1)
 				go func() {
 					deleted <- e.deleteSingleSessionReply(&Message{SessionKey: "test:caller"}, deleter,
-						&AgentSessionInfo{ID: targetID, Summary: "target"})
+						&AgentSessionInfo{ID: targetID, Summary: "target"}, e.sessions)
 				}()
 				select {
 				case <-deleter.entered:
