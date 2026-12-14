@@ -805,10 +805,9 @@ type pendingPermission struct {
 	CurrentQuestion int            // index of the question currently being asked
 	Resolved        chan struct{}  // closed when user responds
 	resolveOnce     sync.Once
-	respondMu       sync.Mutex // serializes callbacks and multi-question answers
-	responding      bool       // guarded by interactiveState.mu
-	retryable       bool       // failed receipt; guarded by interactiveState.mu
-	retryContent    string     // last attempted answer; guarded by respondMu
+	responding      bool   // guarded by interactiveState.mu
+	retryable       bool   // failed receipt; guarded by interactiveState.mu
+	retryContent    string // last attempted answer; guarded by respondMu
 }
 
 func (s *interactiveState) stopSignal() <-chan struct{} {
