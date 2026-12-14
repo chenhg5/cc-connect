@@ -535,6 +535,11 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// AutoNameSessions names new sessions after the chat and sender of their
+	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
+	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
+	// names always win. Default false.
+	AutoNameSessions bool `toml:"auto_name_sessions,omitempty"`
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`

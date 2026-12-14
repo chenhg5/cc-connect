@@ -840,6 +840,74 @@ func TestCUJ_B6_NameRenamesCurrentSession(t *testing.T) {
 }
 
 // ===========================================================================
+// CUJ-B17 · auto_name_sessions names sessions after chat/sender identity
+// (issue #2030), and an explicit /name still wins.
+// ===========================================================================
+
+func TestCUJ_B17_AutoNameSessionsFromIdentity(t *testing.T) {
+	env := newCUJEnv(t)
+	env.engine.SetAutoNameSessions(true)
+	key := "test:oc_release:ou_alice"
+	groupSends := func(userID, userName, content string) {
+		env.t.Helper()
+		env.engine.ReceiveMessage(plat(env.plat), &Message{
+			SessionKey: key,
+			Platform:   "test",
+			MessageID:  fmt.Sprintf("msg-%d", env.msgSeq.Add(1)),
+			UserID:     userID,
+			UserName:   userName,
+			ChatID:     "oc_release",
+			ChatName:   "Release team",
+			Content:    content,
+			ReplyCtx:   "ctx-group",
+		})
+	}
+
+	// 1. Alice's first message in the group starts a session named after
+	// the group and its sender.
+	groupSends("ou_alice", "Alice", "hello")
+	env.waitFor("first reply", 2*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 1
+	})
+	session := env.activeSession(key)
+	env.waitForSessionIdle(session)
+	if got := session.GetName(); got != "Release team · Alice" {
+		t.Fatalf("auto-named session = %q, want %q", got, "Release team · Alice")
+	}
+
+	// 2. A later sender in the same session does not rename it, and /status
+	// shows the user the generated name.
+	env.plat.clearSent()
+	groupSends("ou_bob", "Bob", "/status")
+	env.waitFor("/status reply", 2*time.Second, func() bool {
+		return env.sentContains("Release team · Alice")
+	})
+
+	// 3. An explicit /name replaces the generated name everywhere.
+	env.plat.clearSent()
+	groupSends("ou_alice", "Alice", "/name deploy fix")
+	env.waitFor("rename ack", 2*time.Second, func() bool {
+		return env.sentContains("deploy fix")
+	})
+	if got := env.activeSession(key).GetName(); got != "deploy fix" {
+		t.Fatalf("after /name, session name = %q, want %q", got, "deploy fix")
+	}
+}
+
+func TestEngine_AutoNameSessionsDisabledLeavesNameEmpty(t *testing.T) {
+	env := newCUJEnv(t)
+	key := env.userSends("dave", "hello")
+	env.waitFor("first reply", 2*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 1
+	})
+	session := env.activeSession(key)
+	env.waitForSessionIdle(session)
+	if got := session.GetName(); got != "" {
+		t.Fatalf("session name = %q with auto_name_sessions off, want empty", got)
+	}
+}
+
+// ===========================================================================
 // CUJ-B9 · /search finds keyword in history across past turns
 // ===========================================================================
 

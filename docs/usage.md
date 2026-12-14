@@ -74,6 +74,18 @@ The next normal message after a long idle period starts in a fresh session autom
 
 To restore the previous behavior of always continuing, set `reset_on_idle_mins = 0`.
 
+### Automatic session names
+
+Sessions created by an incoming message have no name until you set one with `/new <name>` or `/name <name>`; the Web UI then shows the sender or the session ID. To name them after who started them, enable `auto_name_sessions`:
+
+```toml
+[[projects]]
+name = "demo"
+auto_name_sessions = true   # default false
+```
+
+A session started in a group chat is named `<chat> · <sender>` (for example `Release team · Alice`); one started in a direct chat is named after the sender. Names that are only a raw platform ID (such as a Feishu `ou_…` open_id when the bot lacks contact permission) are skipped, and if nothing readable is known the session stays unnamed. An explicit `/new <name>` or `/name <name>` always replaces the generated name.
+
 ### Model switch preserves history
 
 `/model` preserves the current session — the agent resumes the conversation with the new model (no extra token cost). Model switching affects the shared agent instance — if multiple platforms use the same project, the model change applies to all of them.

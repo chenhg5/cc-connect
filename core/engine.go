@@ -459,6 +459,9 @@ type Engine struct {
 	// processInteractiveEvents.
 	autoCompressAllowHeuristic bool
 	resetOnIdle                time.Duration
+	// autoNameSessions names new sessions after the chat/sender identity of
+	// their first message (config: auto_name_sessions).
+	autoNameSessions bool
 
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
@@ -1068,6 +1071,12 @@ func (e *Engine) SetAutoCompressOverheadTokens(tokens int) {
 
 // SetResetOnIdle configures automatic session rotation after prolonged inactivity.
 // A zero or negative duration disables the behavior.
+// SetAutoNameSessions enables naming new sessions after the chat and sender
+// identity of their first message instead of leaving them unnamed.
+func (e *Engine) SetAutoNameSessions(enabled bool) {
+	e.autoNameSessions = enabled
+}
+
 func (e *Engine) SetResetOnIdle(d time.Duration) {
 	if d <= 0 {
 		e.resetOnIdle = 0
@@ -3522,6 +3531,9 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		UserID: msg.UserID, UserName: msg.UserName, ChatID: chatID,
 		ChatName: msg.ChatName, ChatType: msg.ChatType,
 	})
+	if e.autoNameSessions {
+		sessions.ApplyAutoName(session, sessionAutoName(msg))
+	}
 	// Ensure an interactiveState entry exists before taking the session lock.
 	// Without this, concurrent messages can observe the session as busy during
 	// startup but still find no state to queue into.
@@ -5241,8 +5253,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		if session.GetAgentSessionID() != newID {
 			session.SetAgentSessionID(newID, agent.Name())
 			if wasEmpty {
-				pendingName := session.GetName()
-				if pendingName != "" && pendingName != "session" && pendingName != "default" {
+				if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 					sessions.SetSessionName(newID, pendingName)
 				}
 			}
@@ -7180,8 +7191,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if session.GetAgentSessionID() != event.SessionID {
 					session.SetAgentSessionID(event.SessionID, e.agent.Name())
 					if wasEmpty {
-						pendingName := session.GetName()
-						if pendingName != "" && pendingName != "session" && pendingName != "default" {
+						if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 							sessions.SetSessionName(event.SessionID, pendingName)
 						}
 					}
@@ -7357,8 +7367,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if session.GetAgentSessionID() != currentID {
 						session.SetAgentSessionID(currentID, e.agent.Name())
 						if wasEmpty {
-							pendingName := session.GetName()
-							if pendingName != "" && pendingName != "session" && pendingName != "default" {
+							if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 								sessions.SetSessionName(currentID, pendingName)
 							}
 						}
@@ -9233,10 +9242,11 @@ func (e *Engine) listCommandSessions(agent Agent, sessions *SessionManager, sess
 		local.mu.Lock()
 		id, name, agentID := local.ID, local.Name, local.AgentSessionID
 		hide := local.HiddenFromList
+		placeholder := local.isPlaceholderLocked()
 		hadTranscript := len(local.PastAgentSessionIDs) > 0
 		count, modified := len(local.History), local.UpdatedAt
 		local.mu.Unlock()
-		if hide || agentID != "" || hadTranscript || (name == "default" && count == 0) {
+		if hide || agentID != "" || hadTranscript || (placeholder && count == 0) {
 			continue
 		}
 		agentSessions = append(agentSessions, AgentSessionInfo{
@@ -18617,8 +18627,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		if !changed {
 			return
 		}
-		pendingName := session.GetName()
-		if pendingName != "" && pendingName != "session" && pendingName != "default" {
+		if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 			sessions.SetSessionName(id, pendingName)
 		}
 		sessions.Save()
