@@ -18,7 +18,7 @@ async function loadSettings(signal: AbortSignal): Promise<Settings> {
     log_level: s.log_level || 'info',
     idle_timeout_mins: s.idle_timeout_mins ?? 120,
     thinking_messages: s.thinking_messages ?? true,
-    commentary_messages: s.commentary_messages ?? true,
+    commentary_messages: s.commentary_messages ?? false,
     thinking_max_len: s.thinking_max_len ?? 300,
     tool_messages: s.tool_messages ?? true,
     tool_max_len: s.tool_max_len ?? 500,

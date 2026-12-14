@@ -375,7 +375,7 @@ type DisplayCfg struct {
 	Mode               string // "full" (default), "compact", or "quiet" — thinking/tool visibility
 	CardMode           string // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	ThinkingMessages   bool
-	CommentaryMessages *bool // nil defaults to true, independently of display mode
+	CommentaryMessages *bool // nil defaults to false (opt-in), independently of display mode
 	ThinkingMaxLen     int   // max runes for thinking preview; 0 = no truncation
 	ToolMaxLen         int   // max runes for tool use preview; 0 = no truncation
 	ToolMessages       bool
@@ -7460,7 +7460,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			replyCtx := state.replyCtx
 			state.mu.Unlock()
 
-			switch event.Type {
+			switch e.commentaryEventType(event.Type) {
 			case EventCommentary:
 				e.relayCommentary(p, replyCtx, event.Content, workspaceDir)
 
@@ -8175,7 +8175,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
-		switch event.Type {
+		switch e.commentaryEventType(event.Type) {
 		case EventModelSwitch:
 			if state.backgroundState() {
 				break
@@ -16322,7 +16322,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			idleTimer.Reset(e.eventIdleTimeout)
 		}
 
-		switch event.Type {
+		switch e.commentaryEventType(event.Type) {
 		case EventCommentary:
 			if !auto {
 				e.relayCommentary(p, replyCtx, event.Content, "")
@@ -22610,7 +22610,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	for event := range agentSession.Events() {
 		canRetry := firstEvent && event.ResumeFailure != nil
 		firstEvent = false
-		switch event.Type {
+		switch e.commentaryEventType(event.Type) {
 		case EventCommentary:
 			// Relay returns one final answer to the calling agent; progress
 			// must not be accumulated into that answer or its history.
@@ -22738,7 +22738,7 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				session.SetAgentSessionID(ev.SessionID, agentName)
 				sessions.Save()
 			}
-			switch ev.Type {
+			switch e.commentaryEventType(ev.Type) {
 			case EventCommentary:
 				// The relay caller has already timed out; there is no recipient.
 

@@ -69,7 +69,7 @@ for (const initial of [undefined, false, true]) {
     });
     const { page, sent, main } = await open('/settings', {}, { prepare });
     const toggle = main.getByRole('switch', { name: /Commentary messages/ });
-    const expected = initial ?? true;
+    const expected = initial ?? false;
     assert.equal(await toggle.getAttribute('aria-checked'), String(expected));
     await toggle.click();
     await bar(page).getByRole('button', { name: 'Save' }).click();
