@@ -50,7 +50,7 @@ for (const initial of [undefined, false, true]) {
     try {
       const toggle = () => view.root.findByProps({ role: 'switch', 'aria-label': 'Commentary messages' });
       const save = () => view.root.findAllByType('button').find((b) => b.children.includes('common.save'));
-      const expected = initial ?? true;
+      const expected = initial ?? false;
       assert.equal(toggle().props['aria-checked'], expected);
       await act(async () => toggle().props.onClick());
       await act(async () => save().props.onClick());

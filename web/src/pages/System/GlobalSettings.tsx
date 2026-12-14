@@ -79,7 +79,7 @@ export default function GlobalSettings() {
   const [logLevel, setLogLevel] = useState('info');
   const [idleTimeout, setIdleTimeout] = useState(120);
   const [thinkingMessages, setThinkingMessages] = useState(true);
-  const [commentaryMessages, setCommentaryMessages] = useState(true);
+  const [commentaryMessages, setCommentaryMessages] = useState(false);
   const [thinkingMaxLen, setThinkingMaxLen] = useState(300);
   const [toolMessages, setToolMessages] = useState(true);
   const [toolMaxLen, setToolMaxLen] = useState(500);
@@ -97,7 +97,7 @@ export default function GlobalSettings() {
       setLogLevel(s.log_level || 'info');
       setIdleTimeout(s.idle_timeout_mins ?? 120);
       setThinkingMessages(s.thinking_messages ?? true);
-      setCommentaryMessages(s.commentary_messages ?? true);
+      setCommentaryMessages(s.commentary_messages ?? false);
       setThinkingMaxLen(s.thinking_max_len ?? 300);
       setToolMessages(s.tool_messages ?? true);
       setToolMaxLen(s.tool_max_len ?? 500);

@@ -20,7 +20,14 @@ func TestProcessInteractiveEvents_CommentaryBypassesProgressCards(t *testing.T) 
 					p, getSent = stream, stream.getSent
 				}
 				e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
-				e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: cardMode, ThinkingMessages: thinking, ToolMessages: true})
+				enabled := true
+				e.SetDisplayConfig(DisplayCfg{
+					Mode:               "full",
+					CardMode:           cardMode,
+					ThinkingMessages:   thinking,
+					CommentaryMessages: &enabled,
+					ToolMessages:       true,
+				})
 				session := e.sessions.GetOrCreateActive("test:commentary")
 				s := newControllableSession("commentary")
 				state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
@@ -72,6 +79,8 @@ func TestUnsolicitedReader_RelaysCommentaryBeforeCompletion(t *testing.T) {
 	p := &stubPlatformEngine{n: "test"}
 	s := newControllableSession("commentary")
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	enabled := true
+	e.SetDisplayConfig(DisplayCfg{CommentaryMessages: &enabled})
 	t.Cleanup(func() { _ = e.Stop() })
 	const key = "test:background-commentary"
 	session := e.sessions.GetOrCreateActive(key)
@@ -88,13 +97,54 @@ func TestUnsolicitedReader_RelaysCommentaryBeforeCompletion(t *testing.T) {
 	}
 }
 
+func TestUnsolicitedReader_CommentaryDisabledSuppressesStandalone(t *testing.T) {
+	disabled := false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+	}{
+		{name: "default_nil", setting: nil},
+		{name: "explicit_false", setting: &disabled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			s := newControllableSession("commentary-disabled")
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{CommentaryMessages: tc.setting})
+			t.Cleanup(func() { _ = e.Stop() })
+			const key = "test:background-commentary-disabled"
+			session := e.sessions.GetOrCreateActive(key)
+			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
+			e.interactiveStates[key] = state
+			e.startUnsolicitedReader(state, session, e.sessions, key, "")
+			defer e.stopUnsolicitedReader(state)
+
+			s.events <- Event{Type: EventCommentary, Content: "Background progress"}
+			s.events <- Event{Type: EventResult, Content: "Final answer", Done: true}
+			sent := waitForPlatformSend(p, 1, 2*time.Second)
+			if len(sent) != 1 || sent[0] != "Final answer" {
+				t.Fatalf("got sent=%v, want only [\"Final answer\"]", sent)
+			}
+		})
+	}
+}
+
 func TestProcessInteractiveEvents_QuietCommentaryOptOut(t *testing.T) {
-	for _, enabled := range []bool{true, false} {
-		t.Run(map[bool]string{true: "enabled", false: "disabled"}[enabled], func(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+		want    int
+	}{
+		{name: "default_nil", setting: nil, want: 0},
+		{name: "disabled", setting: &no, want: 0},
+		{name: "enabled", setting: &yes, want: 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			p := &stubPlatformEngine{n: "test"}
 			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 			defer func() { _ = e.Stop() }()
-			e.SetDisplayConfig(DisplayCfg{Mode: "quiet", CommentaryMessages: &enabled})
+			e.SetDisplayConfig(DisplayCfg{Mode: "quiet", CommentaryMessages: tc.setting})
 			session := e.sessions.GetOrCreateActive("test:quiet-commentary")
 			s := newControllableSession("quiet-commentary")
 			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
@@ -115,12 +165,8 @@ func TestProcessInteractiveEvents_QuietCommentaryOptOut(t *testing.T) {
 				t.Fatal("turn did not complete")
 			}
 			sent := strings.Join(p.getSent(), "\n")
-			want := 0
-			if enabled {
-				want = 3
-			}
-			if got := strings.Count(sent, "Progress update"); got != want {
-				t.Fatalf("progress count = %d, want %d; sent=%q", got, want, sent)
+			if got := strings.Count(sent, "Progress update"); got != tc.want {
+				t.Fatalf("progress count = %d, want %d; sent=%q", got, tc.want, sent)
 			}
 			if strings.Count(sent, "Final answer") != 1 {
 				t.Fatalf("final answer missing/duplicated: %q", sent)
@@ -129,11 +175,97 @@ func TestProcessInteractiveEvents_QuietCommentaryOptOut(t *testing.T) {
 	}
 }
 
+func TestProcessInteractiveEvents_CommentaryDisabledMatchesLegacyThinking(t *testing.T) {
+	disabled := false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+	}{
+		{name: "default_nil", setting: nil},
+		{name: "explicit_false", setting: &disabled},
+	} {
+		t.Run(tc.name+"/full_legacy", func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			defer func() { _ = e.Stop() }()
+			e.SetDisplayConfig(DisplayCfg{
+				Mode:               "full",
+				CardMode:           "legacy",
+				ThinkingMessages:   true,
+				CommentaryMessages: tc.setting,
+				ToolMessages:       true,
+			})
+			session := e.sessions.GetOrCreateActive("test:legacy-commentary")
+			s := newControllableSession("legacy-commentary")
+			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
+			s.events <- Event{Type: EventCommentary, Content: "Checking repo"}
+			s.events <- Event{Type: EventText, Content: "Final answer"}
+			s.events <- Event{Type: EventResult, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, "test:legacy-commentary", "m", time.Now(), nil, nil, "ctx", 0)
+			sent := p.getSent()
+			if len(sent) < 2 {
+				t.Fatalf("expected thinking message and final answer, got %v", sent)
+			}
+			wantThinking := "💭 Checking repo"
+			if sent[0] == "Checking repo" || !strings.Contains(sent[0], wantThinking) {
+				t.Fatalf("first message = %q, want formatted thinking %q (not raw commentary)", sent[0], wantThinking)
+			}
+			if sent[len(sent)-1] != "Final answer" {
+				t.Fatalf("last message = %q, want Final answer", sent[len(sent)-1])
+			}
+			history := session.GetHistory(0)
+			if len(history) == 0 || history[len(history)-1].Content != "Final answer" {
+				t.Fatalf("history = %+v, want Final answer only", history)
+			}
+		})
+
+		t.Run(tc.name+"/full_rich", func(t *testing.T) {
+			p := &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			defer func() { _ = e.Stop() }()
+			e.SetDisplayConfig(DisplayCfg{
+				Mode:               "full",
+				CardMode:           "rich",
+				ThinkingMessages:   true,
+				CommentaryMessages: tc.setting,
+				ToolMessages:       true,
+			})
+			session := e.sessions.GetOrCreateActive("test:rich-legacy-commentary")
+			s := newControllableSession("rich-legacy-commentary")
+			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
+			s.events <- Event{Type: EventCommentary, Content: "Checking repo"}
+			s.events <- Event{Type: EventText, Content: "Final answer"}
+			s.events <- Event{Type: EventResult, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, "test:rich-legacy-commentary", "m", time.Now(), nil, nil, "ctx", 0)
+			if len(p.getSent()) != 0 {
+				t.Fatalf("disabled commentary sent standalone message(s): %v", p.getSent())
+			}
+			starts, _, updates, _ := p.snapshot()
+			if len(starts) == 0 || !strings.Contains(starts[0], "status=thinking steps=1") {
+				t.Fatalf("expected commentary to feed rich thinking card, got starts=%v updates=%v", starts, updates)
+			}
+		})
+	}
+}
+
 func TestProcessCompressEvents_CommentaryOnlyForManualCompression(t *testing.T) {
-	for _, auto := range []bool{false, true} {
-		t.Run(map[bool]string{false: "manual", true: "auto"}[auto], func(t *testing.T) {
+	enabled := true
+	disabled := false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+		auto    bool
+		want    int
+	}{
+		{name: "manual_enabled", setting: &enabled, auto: false, want: 1},
+		{name: "auto_enabled", setting: &enabled, auto: true, want: 0},
+		{name: "manual_default_nil", setting: nil, auto: false, want: 0},
+		{name: "manual_disabled", setting: &disabled, auto: false, want: 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			e := newTestEngine()
 			defer e.cancel()
+			e.SetDisplayConfig(DisplayCfg{CommentaryMessages: tc.setting})
 			p := &stubPlatformEngine{n: "test"}
 			agentSession := newQueuingSession("compress")
 			state := &interactiveState{agentSession: agentSession, platform: p}
@@ -143,14 +275,10 @@ func TestProcessCompressEvents_CommentaryOnlyForManualCompression(t *testing.T) 
 			agentSession.events <- Event{Type: EventCommentary, Content: "Compressing progress"}
 			agentSession.events <- Event{Type: EventResult, Done: true}
 			unlocked := false
-			e.processCompressEvents(state, session, e.sessions, "test:compress-commentary", p, nil, &unlocked, auto, lockGen)
+			e.processCompressEvents(state, session, e.sessions, "test:compress-commentary", p, nil, &unlocked, tc.auto, lockGen)
 			got := strings.Count(strings.Join(p.getSent(), "\n"), "Compressing progress")
-			want := 1
-			if auto {
-				want = 0
-			}
-			if got != want {
-				t.Fatalf("progress count = %d, want %d", got, want)
+			if got != tc.want {
+				t.Fatalf("progress count = %d, want %d", got, tc.want)
 			}
 		})
 	}

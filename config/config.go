@@ -206,7 +206,7 @@ const (
 
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
-	CommentaryMessages   *bool   `toml:"commentary_messages"`    // user-facing progress messages; default true
+	CommentaryMessages   *bool   `toml:"commentary_messages"`    // user-facing progress messages; default false (opt-in)
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
 	CardMode             *string `toml:"card_mode"`              // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	ThinkingMessages     *bool   `toml:"thinking_messages"`      // whether thinking messages are shown; default true
@@ -912,7 +912,7 @@ func EffectiveCommentaryMessages(cfg *Config, proj *ProjectConfig) bool {
 	if proj != nil && proj.Display != nil && proj.Display.CommentaryMessages != nil {
 		return *proj.Display.CommentaryMessages
 	}
-	return cfg.Display.CommentaryMessages == nil || *cfg.Display.CommentaryMessages
+	return cfg != nil && cfg.Display.CommentaryMessages != nil && *cfg.Display.CommentaryMessages
 }
 
 // EffectiveDisplay resolves the per-project [projects.display] override on top
