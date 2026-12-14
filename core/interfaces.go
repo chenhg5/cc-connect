@@ -656,7 +656,15 @@ type SkillCatalogProvider interface {
 	ListSkills(ctx context.Context) ([]*Skill, error)
 }
 
+// ErrSessionDeletionUncertain means an adapter could not confirm whether a
+// timed-out deletion stopped or committed. The ID must remain quarantined;
+// callers must not treat this as a safe rollback and reactivate it.
+var ErrSessionDeletionUncertain = errors.New("session deletion outcome is uncertain; verify the agent process and session before restarting")
+
 // SessionDeleter is an optional interface for agents that support deleting sessions.
+// For a nonempty ID, a nil error confirms deletion. Unsupported operations and
+// failures must return an error so callers do not discard state for a session
+// that still exists.
 type SessionDeleter interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 }
