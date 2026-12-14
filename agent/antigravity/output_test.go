@@ -1,10 +1,7 @@
 package antigravity
 
 import (
-<<<<<<< HEAD
-=======
 	"encoding/json"
->>>>>>> 64b4076d (fix(antigravity): deliver pre-tool narration as standalone commentary)
 	"strings"
 	"testing"
 
@@ -25,8 +22,8 @@ func TestAgyOutputParser_MapsResponseAndToolSteps(t *testing.T) {
 	}
 
 	_, events = parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command","tool_info":{"name":"run_command","parameters":{"CommandLine":"pwd"}}}}`))
-	if len(events) != 2 || events[0].Type != core.EventCommentary || events[0].Content != "Working" || events[1].Type != core.EventToolUse {
-		t.Fatalf("tool start events = %+v, want commentary then tool-use", events)
+	if len(events) != 2 || events[0].Type != core.EventCommentary || events[0].FallbackType != core.EventText || events[0].Content != "Working" || events[1].Type != core.EventToolUse {
+		t.Fatalf("tool start events = %+v, want commentary (fallback text) then tool-use", events)
 	}
 	if events[1].ToolName != "run_command" || events[1].ToolInput != "pwd" {
 		t.Fatalf("tool event = %+v, want run_command with pwd input", events[1])
@@ -118,8 +115,8 @@ func TestAgyOutputParser_CommentaryBeforeToolDoesNotEnterFinalAnswer(t *testing.
 		}
 	}
 	_, events := p.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}`))
-	if len(events) != 2 || events[0].Type != core.EventCommentary || events[0].Content != "Checking the build" || events[1].Type != core.EventToolUse {
-		t.Fatalf("tool boundary = %+v, want coalesced commentary before tool", events)
+	if len(events) != 2 || events[0].Type != core.EventCommentary || events[0].FallbackType != core.EventText || events[0].Content != "Checking the build" || events[1].Type != core.EventToolUse {
+		t.Fatalf("tool boundary = %+v, want coalesced commentary (fallback text) before tool", events)
 	}
 	_, events = p.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":2,"state":"DONE","step_type":"agent_response","text_delta":"Build passed"}}`))
 	if len(events) != 0 {

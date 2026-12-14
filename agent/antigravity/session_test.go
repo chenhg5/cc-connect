@@ -641,6 +641,9 @@ func TestAntigravitySession_StreamResponseDiagnostics(t *testing.T) {
 					case core.EventText:
 						response.WriteString(event.Content)
 					case core.EventCommentary:
+						if event.FallbackType != core.EventText {
+							t.Fatalf("commentary fallback type = %q, want %q", event.FallbackType, core.EventText)
+						}
 						commentary.WriteString(event.Content)
 					case core.EventError:
 						responseErr = event.Error

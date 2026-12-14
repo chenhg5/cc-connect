@@ -129,8 +129,9 @@ func TestAntigravityCommentary_ReachesChatBeforeTurnCompletion(t *testing.T) {
 }
 
 // Use the same non-nil, config-resolved display value as startup/reload.
-// Standalone commentary is enabled by default (opt-out) and can be overridden
-// globally or per project; the final answer never duplicates commentary.
+// Standalone commentary is opt-in (default false) and can be enabled globally
+// or per project; when disabled, Antigravity preserves legacy EventText output
+// without extra standalone notifications or dropped text.
 func TestAntigravityCommentary_ProductionConfigResolution(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	for _, mode := range []string{"full", "quiet"} {
@@ -141,7 +142,7 @@ func TestAntigravityCommentary_ProductionConfigResolution(t *testing.T) {
 				project string
 				enabled bool
 			}{
-				{name: "absent", enabled: true},
+				{name: "absent", enabled: false},
 				{name: "false", global: "false", enabled: false},
 				{name: "true", global: "true", enabled: true},
 				{name: "project-enable", global: "false", project: "true", enabled: true},
@@ -200,6 +201,26 @@ func TestAntigravityCommentary_ProductionConfigResolution(t *testing.T) {
 						case <-time.After(5 * time.Second):
 							t.Fatal("pre-tool narration disappeared before completion")
 						}
+					} else if mode == "quiet" {
+						// Quiet mode must NOT send pre-tool narration as an extra standalone
+						// message before completion when commentary_messages is disabled.
+						select {
+						case <-time.After(150 * time.Millisecond):
+						case text := <-p.sent:
+							t.Fatalf("unexpected standalone message while disabled in quiet mode: %q", text)
+						}
+					} else {
+						// Legacy full mode flushes EventText before tool use; wait for it
+						// before releasing the final step so both messages arrive in order.
+						select {
+						case text := <-p.sent:
+							if text != "Checking the build" {
+								t.Fatalf("legacy full-mode pre-tool text = %q", text)
+							}
+							messages = append(messages, text)
+						case <-time.After(5 * time.Second):
+							t.Fatal("legacy full-mode pre-tool text missing")
+						}
 					}
 					if err := os.WriteFile(release, []byte("release"), 0600); err != nil {
 						t.Fatal(err)
@@ -210,18 +231,17 @@ func TestAntigravityCommentary_ProductionConfigResolution(t *testing.T) {
 							t.Fatalf("expected final answer, got %q", text)
 						}
 						messages = append(messages, text)
-						if strings.Contains(text, "Checking the build") {
-							t.Fatalf("final answer must not include commentary: %q", text)
+						if commentary && strings.Contains(text, "Checking the build") {
+							t.Fatalf("final answer must not include commentary when enabled: %q", text)
+						}
+						if !commentary && mode == "quiet" && !strings.Contains(text, "Checking the build") {
+							t.Fatalf("quiet mode must preserve pre-tool text in legacy reply: %q", text)
 						}
 					case <-time.After(5 * time.Second):
 						t.Fatal("final answer missing")
 					}
-					wantNarrationCount := 0
-					if commentary {
-						wantNarrationCount = 1
-					}
-					if strings.Count(strings.Join(messages, "\n"), "Checking the build") != wantNarrationCount {
-						t.Fatalf("narration count mismatch: %q, want %d", messages, wantNarrationCount)
+					if strings.Count(strings.Join(messages, "\n"), "Checking the build") != 1 {
+						t.Fatalf("narration count mismatch: %q, want 1", messages)
 					}
 				})
 			}
@@ -231,8 +251,9 @@ func TestAntigravityCommentary_ProductionConfigResolution(t *testing.T) {
 
 // A tool-only turn whose only assistant text is the pre-tool narration: AGY
 // echoes that narration in the result envelope. Through the real adapter and
-// Engine the user sees it exactly once by default (absent/true), or suppressed
-// when explicitly opted out (false), with neither the adapter's "no response"
+// Engine the user sees it exactly once in all states: via FallbackType=EventText
+// when commentary_messages is absent/false (not dropped even in quiet mode),
+// or as standalone commentary when true, with neither the adapter's "no response"
 // error nor the engine's empty-response fallback.
 func TestAntigravityCommentary_ToolOnlyTurnDeliversNarrationOnce(t *testing.T) {
 	if os.Getenv("CC_AGY_TOOL_ONLY_HELPER") == "1" {
@@ -245,54 +266,60 @@ func TestAntigravityCommentary_ToolOnlyTurnDeliversNarrationOnce(t *testing.T) {
 		os.Exit(0)
 	}
 	t.Setenv("HOME", t.TempDir())
-	for _, tc := range []struct {
-		name       string
-		commentary *bool
-		wantCount  int
-	}{
-		{name: "absent", wantCount: 1},
-		{name: "false", commentary: new(bool), wantCount: 0},
-		{name: "true", commentary: func() *bool { v := true; return &v }(), wantCount: 1},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			workDir := t.TempDir()
-			a := &Agent{workDir: workDir, mode: "yolo", cmd: os.Args[0], activeIdx: -1,
-				cliExtraArgs: []string{"-test.run=^TestAntigravityCommentary_ToolOnlyTurnDeliversNarrationOnce$", "--"},
-				configEnv:    []string{"CC_AGY_TOOL_ONLY_HELPER=1"}}
-			p := &commentaryPlatform{sent: make(chan string, 32), cards: make(chan struct{}, 8)}
-			e := core.NewEngine("tool-only", a, []core.Platform{p}, "", core.LangEnglish)
-			t.Cleanup(func() { _ = e.Stop() })
-			e.SetDisplayConfig(core.DisplayCfg{Mode: "full", CardMode: "legacy", ToolMessages: true, CommentaryMessages: tc.commentary})
-			e.SetReplyFooterEnabled(false)
-			e.SetShowContextIndicator(false)
-			e.SetStreamPreviewCfg(core.StreamPreviewCfg{Enabled: false})
-			e.ReceiveMessage(p, &core.Message{SessionKey: "test:tool-only:user", Platform: "test", UserID: "user", Content: "Run it", ReplyCtx: "ctx"})
+	for _, mode := range []string{"full", "quiet"} {
+		for _, tc := range []struct {
+			name       string
+			commentary *bool
+		}{
+			{name: "absent"},
+			{name: "false", commentary: new(bool)},
+			{name: "true", commentary: func() *bool { v := true; return &v }()},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				workDir := t.TempDir()
+				a := &Agent{workDir: workDir, mode: "yolo", cmd: os.Args[0], activeIdx: -1,
+					cliExtraArgs: []string{"-test.run=^TestAntigravityCommentary_ToolOnlyTurnDeliversNarrationOnce$", "--"},
+					configEnv:    []string{"CC_AGY_TOOL_ONLY_HELPER=1"}}
+				p := &commentaryPlatform{sent: make(chan string, 32), cards: make(chan struct{}, 8)}
+				e := core.NewEngine("tool-only", a, []core.Platform{p}, "", core.LangEnglish)
+				t.Cleanup(func() { _ = e.Stop() })
+				e.SetDisplayConfig(core.DisplayCfg{
+					Mode:               mode,
+					CardMode:           "legacy",
+					ToolMessages:       mode == "full",
+					CommentaryMessages: tc.commentary,
+				})
+				e.SetReplyFooterEnabled(false)
+				e.SetShowContextIndicator(false)
+				e.SetStreamPreviewCfg(core.StreamPreviewCfg{Enabled: false})
+				e.ReceiveMessage(p, &core.Message{SessionKey: "test:tool-only:user", Platform: "test", UserID: "user", Content: "Run it", ReplyCtx: "ctx"})
 
-			var messages []string
-			timeout := time.After(5 * time.Second)
-		collect:
-			for {
-				wait := time.Second
-				if len(messages) == 0 && tc.wantCount > 0 {
-					wait = 5 * time.Second
+				var messages []string
+				timeout := time.After(5 * time.Second)
+			collect:
+				for {
+					wait := time.Second
+					if len(messages) == 0 {
+						wait = 5 * time.Second
+					}
+					select {
+					case text := <-p.sent:
+						messages = append(messages, text)
+					case <-time.After(wait):
+						break collect
+					case <-timeout:
+						break collect
+					}
 				}
-				select {
-				case text := <-p.sent:
-					messages = append(messages, text)
-				case <-time.After(wait):
-					break collect
-				case <-timeout:
-					break collect
+				t.Logf("delivered messages: %q", messages)
+				all := strings.Join(messages, "\n")
+				if strings.Count(all, "Working") != 1 {
+					t.Fatalf("narration delivered %d times, want 1: %q", strings.Count(all, "Working"), messages)
 				}
-			}
-			t.Logf("delivered messages: %q", messages)
-			all := strings.Join(messages, "\n")
-			if strings.Count(all, "Working") != tc.wantCount {
-				t.Fatalf("narration delivered %d times, want %d: %q", strings.Count(all, "Working"), tc.wantCount, messages)
-			}
-			if strings.Contains(all, "without producing a response") || strings.Contains(all, "(empty response)") {
-				t.Fatalf("delivered narration was misreported as no response: %q", messages)
-			}
-		})
+				if strings.Contains(all, "without producing a response") || strings.Contains(all, "(empty response)") {
+					t.Fatalf("delivered narration was misreported as no response: %q", messages)
+				}
+			})
+		}
 	}
 }

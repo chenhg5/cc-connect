@@ -202,6 +202,7 @@ func (p *agyOutputParser) flushResponse(kind core.EventType) []core.Event {
 		}
 	case core.EventCommentary:
 		p.commentary = append(p.commentary, text)
+		return []core.Event{{Type: kind, FallbackType: core.EventText, Content: text}}
 	}
 	return []core.Event{{Type: kind, Content: text}}
 }

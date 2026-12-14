@@ -6209,7 +6209,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			replyCtx := state.replyCtx
 			state.mu.Unlock()
 
-			switch e.commentaryEventType(event.Type) {
+			switch e.commentaryEventType(event) {
 			case EventCommentary:
 				e.relayCommentary(p, replyCtx, event.Content, workspaceDir)
 
@@ -6791,7 +6791,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
-		switch e.commentaryEventType(event.Type) {
+		switch e.commentaryEventType(event) {
 		case EventModelSwitch:
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
@@ -13060,7 +13060,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			idleTimer.Reset(e.eventIdleTimeout)
 		}
 
-		switch e.commentaryEventType(event.Type) {
+		switch e.commentaryEventType(event) {
 		case EventCommentary:
 			if !auto {
 				e.relayCommentary(p, replyCtx, event.Content, "")
@@ -18824,7 +18824,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	for event := range agentSession.Events() {
 		canRetry := firstEvent && event.ResumeFailure != nil
 		firstEvent = false
-		switch e.commentaryEventType(event.Type) {
+		switch e.commentaryEventType(event) {
 		case EventCommentary:
 			// Relay returns one final answer to the calling agent; progress
 			// must not be accumulated into that answer or its history.
@@ -18954,7 +18954,7 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				session.SetAgentSessionID(ev.SessionID, agentName)
 				sessions.Save()
 			}
-			switch e.commentaryEventType(ev.Type) {
+			switch e.commentaryEventType(ev) {
 			case EventCommentary:
 				// The relay caller has already timed out; there is no recipient.
 
