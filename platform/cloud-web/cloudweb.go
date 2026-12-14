@@ -182,7 +182,7 @@ func (p *Platform) SetUserAwareCardNavigationHandler(h core.UserAwareCardNavigat
 	p.navHandler = nil
 }
 
-func (p *Platform) Start(handler core.MessageHandler) error {
+func (p *Platform) Start(handler core.MessageHandler) (retErr error) {
 	p.mu.Lock()
 	if p.stopping {
 		p.mu.Unlock()
@@ -192,6 +192,21 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 	p.mu.Unlock()
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		cancel()
+		p.mu.Lock()
+		p.handler = nil
+		p.cancel = nil
+		if !p.degraded {
+			p.degradedSince = time.Now()
+		}
+		p.degraded = true
+		p.degradedReason = retErr.Error()
+		p.mu.Unlock()
+	}()
 
 	if ws, ok := p.tp.(*wsTransport); ok {
 		ws.onConnected = p.notifyReady
@@ -400,6 +415,11 @@ func (p *Platform) handleCardAction(raw []byte) {
 		return
 	}
 	if ca.SessionKey == "" {
+		return
+	}
+	allowUserID := strings.TrimSpace(ca.UserID)
+	if !core.AllowList(p.allowFrom, allowUserID) {
+		slog.Debug("cloud_web: unauthorized card_action user", "user", allowUserID, "action", ca.Action)
 		return
 	}
 	replyCtx := ca.ReplyCtx

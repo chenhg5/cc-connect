@@ -163,3 +163,64 @@ func TestCardAction_UserAttribution(t *testing.T) {
 		t.Fatal("timeout waiting for perm dispatch")
 	}
 }
+
+func TestCardAction_AllowFromEnforcement(t *testing.T) {
+	p := mustNew(t, map[string]any{
+		"token": "t", "transport": "long_poll", "base_url": "http://127.0.0.1", "allow_from": "user-9",
+	})
+
+	dispatched := make(chan *core.Message, 4)
+	p.handler = func(_ core.Platform, m *core.Message) { dispatched <- m }
+	navCalls := make(chan string, 4)
+	p.SetUserAwareCardNavigationHandler(func(action, sessionKey, userID string) *core.Card {
+		navCalls <- action + "|" + userID
+		return nil
+	})
+
+	for _, action := range []string{"perm:allow", "askq:0:1", "cmd:/help", "nav:/help", "act:/mode yolo"} {
+		for _, uid := range []string{"", "intruder"} {
+			raw, _ := json.Marshal(wireCardAction{
+				Type: "card_action", SessionKey: "cloud_web:c:u", Action: action, UserID: uid,
+			})
+			p.handleCardAction(raw)
+		}
+	}
+
+	select {
+	case m := <-dispatched:
+		t.Fatalf("expected unauthorized card_action to be blocked, got dispatch %+v", m)
+	case nav := <-navCalls:
+		t.Fatalf("expected unauthorized card_action to be blocked, got nav %q", nav)
+	case <-time.After(60 * time.Millisecond):
+	}
+
+	rawAllowed, _ := json.Marshal(wireCardAction{
+		Type: "card_action", SessionKey: "cloud_web:c:u", Action: "nav:/status", UserID: "user-9",
+	})
+	p.handleCardAction(rawAllowed)
+	select {
+	case nav := <-navCalls:
+		if nav != "nav:/status|user-9" {
+			t.Fatalf("got nav %q, want nav:/status|user-9", nav)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timeout waiting for allowed nav action")
+	}
+}
+
+func TestStartFailureResetsHandlerAndMarksDegraded(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	badURL := srv.URL
+	srv.Close()
+
+	p := mustNew(t, map[string]any{
+		"token": "t", "transport": "long_poll", "base_url": badURL,
+	})
+	if err := p.Start(func(core.Platform, *core.Message) {}); err == nil {
+		t.Fatal("expected Start against closed server to fail")
+	}
+	h := p.PlatformHealth()
+	if h.Connected || !h.Degraded || h.DegradedReason == "" || h.DegradedSince.IsZero() {
+		t.Fatalf("expected degraded health after Start failure, got %+v", h)
+	}
+}
