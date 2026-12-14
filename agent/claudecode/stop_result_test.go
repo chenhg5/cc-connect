@@ -17,26 +17,47 @@ import (
 // CLI uses for an interrupted turn.
 type interruptingStdin struct {
 	parser *claudeSession
-	once   sync.Once
+	mu     sync.Mutex
+	closed bool
+	sent   bool
+	wg     sync.WaitGroup
 }
 
 func (s *interruptingStdin) Write(p []byte) (int, error) {
 	if strings.Contains(string(p), `"interrupt"`) {
-		s.once.Do(func() {
+		s.mu.Lock()
+		if !s.sent && !s.closed {
+			s.sent = true
 			data, _ := json.Marshal(map[string]any{
 				"type": "result", "subtype": "error_during_execution", "is_error": true,
 				"session_id": "sdk-result-fixture",
 			})
-			go s.parser.handleReadLoopLine(string(data))
-		})
+			s.wg.Add(1)
+			s.mu.Unlock()
+			go func() {
+				defer s.wg.Done()
+				s.parser.handleReadLoopLine(string(data))
+			}()
+		} else {
+			s.mu.Unlock()
+		}
 	}
 	return len(p), nil
 }
 
-func (*interruptingStdin) Close() error { return nil }
+func (s *interruptingStdin) Close() error {
+	s.mu.Lock()
+	s.closed = true
+	s.mu.Unlock()
+	s.wg.Wait()
+	return nil
+}
 
 // stoppableSDKSession starts a turn that stays active (thinking) until /stop.
-type stoppableSDKSession struct{ sdkReplySession }
+type stoppableSDKSession struct {
+	sdkReplySession
+	stdin *interruptingStdin
+}
 
 func (s *stoppableSDKSession) Send(string, string, []core.ImageAttachment, []core.FileAttachment) error {
 	s.parser.turnActive.Store(true)
@@ -45,6 +66,15 @@ func (s *stoppableSDKSession) Send(string, string, []core.ImageAttachment, []cor
 }
 
 func (s *stoppableSDKSession) CancelTurn() error { return s.parser.CancelTurn() }
+
+func (s *stoppableSDKSession) Close() error {
+	s.parser.alive.Store(false)
+	s.parser.cancel()
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	return s.sdkReplySession.Close()
+}
 
 type stoppableSDKAgent struct{ session *stoppableSDKSession }
 
@@ -83,10 +113,11 @@ func (p *richCardPlatform) UpdateMessage(_ context.Context, _ any, content strin
 // so no error message also means no HookEventError.)
 func TestStopDoesNotReportInterruptAsError(t *testing.T) {
 	parser := newSDKResultSession(t)
-	parser.stdin = &interruptingStdin{parser: parser}
+	stdin := &interruptingStdin{parser: parser}
+	parser.stdin = stdin
 	parser.done = make(chan struct{})
 	parser.cancelConfirmTimeout = 5 * time.Second
-	s := &stoppableSDKSession{sdkReplySession{parser: parser}}
+	s := &stoppableSDKSession{sdkReplySession: sdkReplySession{parser: parser}, stdin: stdin}
 	p := &richCardPlatform{sdkReplyPlatform: sdkReplyPlatform{sent: make(chan string, 16)}, cards: make(chan core.CardStatus, 16)}
 	e := core.NewEngine("sdk-stop", &stoppableSDKAgent{session: s}, []core.Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), core.LangEnglish)
 	e.SetDisplayConfig(core.DisplayCfg{Mode: "full", CardMode: "rich", ThinkingMessages: true, ToolMessages: true})
