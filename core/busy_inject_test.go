@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -145,8 +146,10 @@ func TestBusyMessage_ConsecutiveMessagesAllInject(t *testing.T) {
 	sess := newMidTurnSession("busy-inject-many")
 	e, p, state, _ := setupBusySession(t, sess)
 
-	for _, text := range []string{"first", "second", "third"} {
-		e.ReceiveMessage(p, busyMessage(text))
+	for i, text := range []string{"first", "second", "third"} {
+		msg := busyMessage(text)
+		msg.MessageID = fmt.Sprintf("msg-busy-%d", i+1)
+		e.ReceiveMessage(p, msg)
 	}
 
 	sess.sendMu.Lock()
@@ -404,4 +407,158 @@ func TestBusyActionConcurrentReload(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+type perTurnMidTurnSession struct {
+	*midTurnAgentSession
+}
+
+func (s *perTurnMidTurnSession) SpawnsProcessPerTurn() bool { return true }
+
+func TestBusyMessage_PerTurnProcessSessionQueues(t *testing.T) {
+	sess := &perTurnMidTurnSession{midTurnAgentSession: newMidTurnSession("per-turn")}
+	e, p, state, _ := setupBusySession(t, sess)
+
+	e.ReceiveMessage(p, busyMessage("do not spawn a second process"))
+
+	if sess.midTurns != 0 {
+		t.Fatalf("SendMidTurn calls = %d, want 0 for PerTurnProcessSession", sess.midTurns)
+	}
+	if n := pendingCount(state); n != 1 {
+		t.Fatalf("pending messages = %d, want 1 queued", n)
+	}
+	if !sentContains(p.getSent(), e.i18n.T(MsgMessageQueued)) {
+		t.Fatalf("sent = %v, want MsgMessageQueued", p.getSent())
+	}
+}
+
+func TestBusyMessage_InjectedRecordsTaskLifecycle(t *testing.T) {
+	sess := newMidTurnSession("busy-lifecycle")
+	e, p, _, _ := setupBusySession(t, sess)
+	msg := busyMessage("track injection lifecycle")
+	msg.UserID = "user1"
+	msg.MessageID = "msg-inject-status"
+
+	e.ReceiveMessage(p, msg)
+
+	status, ok := e.taskStatuses.Get(msg.SessionKey, msg.MessageID)
+	if !ok || status.Phase != TaskCompleted || status.Delivery != DeliveryDelivered || status.ActorID != "user1" {
+		t.Fatalf("task status = (%+v, %v), want completed/delivered for user1", status, ok)
+	}
+}
+
+func TestBusyMessage_CommittedInbound(t *testing.T) {
+	setup := func(t *testing.T, as AgentSession) (*Engine, *strictLegacyTestPlatform, *interactiveState, *Session) {
+		t.Helper()
+		e, p := newCommittedInboundEngine(t)
+		e.SetBusyAction(BusyActionInject)
+		const key = "test:room:alice"
+		session := e.sessions.GetOrCreateActive(key)
+		state := &interactiveState{
+			agentSession:                 as,
+			platform:                     p,
+			replyCtx:                     "turn-ctx",
+			busySession:                  session,
+			currentTurnUserMessageTimeMs: 1000,
+		}
+		e.interactiveMu.Lock()
+		e.interactiveStates[key] = state
+		e.interactiveMu.Unlock()
+		if _, ok := session.TryLock(); !ok {
+			t.Fatal("expected to lock session for busy setup")
+		}
+		t.Cleanup(func() { session.Unlock(0) })
+		return e, p, state, session
+	}
+
+	t.Run("injects and consumes receipt", func(t *testing.T) {
+		sess := newMidTurnSession("committed-inject")
+		e, p, state, _ := setup(t, sess)
+		tok, err := e.AdmitInbound(committedRequest(p, "msg-inject", 2000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Advance the turn watermark after admission so timestamp alone would
+		// look stale; committed admission must still inject.
+		state.mu.Lock()
+		state.currentTurnUserMessageTimeMs = 5000
+		state.mu.Unlock()
+		msg := committedMessage("msg-inject", 2000)
+		msg.Content = "follow-up"
+		msg.ReplyCtx = "ctx"
+		if err := e.ReceiveAdmittedMessage(p, msg, []*InboundAdmission{tok}); err != nil {
+			t.Fatal(err)
+		}
+		if sess.midTurns != 1 || pendingCount(state) != 0 {
+			t.Fatalf("midTurns=%d pending=%d, want 1 and 0", sess.midTurns, pendingCount(state))
+		}
+		if tok.inboundPending {
+			t.Fatal("committed inbound token still pending after injection")
+		}
+		if !sentContains(p.getSent(), e.i18n.T(MsgMessageInjected)) {
+			t.Fatalf("sent = %v, want MsgMessageInjected", p.getSent())
+		}
+		status, ok := e.taskStatuses.Get(msg.SessionKey, msg.MessageID)
+		if !ok || status.Phase != TaskCompleted || status.Delivery != DeliveryDelivered {
+			t.Fatalf("task status = (%+v, %v), want completed/delivered", status, ok)
+		}
+	})
+
+	t.Run("falls back to queue preserving receipt", func(t *testing.T) {
+		sess := &busySteeringSession{queuingAgentSession: newQueuingSession("committed-fallback"), steerOK: false}
+		e, p, state, _ := setup(t, sess)
+		tok, err := e.AdmitInbound(committedRequest(p, "msg-fallback", 2000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := committedMessage("msg-fallback", 2000)
+		msg.Content = "queued supplement"
+		msg.ReplyCtx = "ctx"
+		if err := e.ReceiveAdmittedMessage(p, msg, []*InboundAdmission{tok}); err != nil {
+			t.Fatal(err)
+		}
+		if pendingCount(state) != 1 || !tok.inboundPending {
+			t.Fatalf("pending=%d inboundPending=%v, want 1 and true", pendingCount(state), tok.inboundPending)
+		}
+		state.mu.Lock()
+		receipt := state.pendingMessages[0].committedInboundReceipt
+		state.mu.Unlock()
+		if err := e.admissions.handoffInbound(receipt, p, msg.SessionKey, msg.UserID); err != nil {
+			t.Fatalf("handoffInbound after fallback failed: %v", err)
+		}
+		if tok.inboundPending {
+			t.Fatal("committed inbound token still pending after queued handoff")
+		}
+	})
+
+	t.Run("rejects reset generation without queueing or sending", func(t *testing.T) {
+		sess := newMidTurnSession("committed-reset")
+		e, p, state, session := setup(t, sess)
+		tok, err := e.AdmitInbound(committedRequest(p, "msg-reset", 2000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		lease, err := e.admissions.reserve([]*InboundAdmission{tok})
+		if err != nil {
+			t.Fatal(err)
+		}
+		receipt, err := e.admissions.claim(lease)
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.admissions.resetGeneration("test:room:alice")
+		msg := committedMessage("msg-reset", 2000)
+		msg.Content = "stale after reset"
+		msg.ReplyCtx = "ctx"
+		msg.committedInboundReceipt = receipt
+		if !e.injectMessageIntoBusyTurn(p, msg, "test:room:alice", session, e.sessions) {
+			t.Fatal("reset generation should be handled without falling back to queue")
+		}
+		if sess.midTurns != 0 || pendingCount(state) != 0 {
+			t.Fatalf("midTurns=%d pending=%d, want 0 and 0", sess.midTurns, pendingCount(state))
+		}
+		if !sentContains(p.getSent(), e.i18n.T(MsgMessageAdmissionUnavailable)) {
+			t.Fatalf("sent = %v, want MsgMessageAdmissionUnavailable", p.getSent())
+		}
+	})
 }

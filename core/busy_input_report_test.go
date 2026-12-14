@@ -65,7 +65,7 @@ func TestStopAndOverflowAccountForQueuedInputs(t *testing.T) {
 	if p.dropped["overflow"] != "rejected" {
 		t.Fatalf("overflow receipt=%v", p.dropped)
 	}
-	status := e.stopInteractiveSessionWithOptions("test:user1", false)
+	status := e.stopInteractiveSessionWithOptions("test:user1", false, nil)
 	if !status || pendingCount(state) != 0 || p.dropped["supplement"] != "cancelled" {
 		t.Fatalf("stop=%v queue=%d receipts=%v", status, pendingCount(state), p.dropped)
 	}
@@ -102,6 +102,7 @@ func TestQueuedStaleInputReceiptsOnDrain(t *testing.T) {
 			const key = "test:user1"
 			as := newResultAgentSession("fresh input complete")
 			e, base, state, session := setupBusySession(t, as)
+			lockGen, _ := session.busyLockSnapshot()
 			p := &staleDrainReportingPlatform{
 				stubPlatformEngine: base, t: t, state: state, drops: make(map[any][]string),
 			}
@@ -127,11 +128,11 @@ func TestQueuedStaleInputReceiptsOnDrain(t *testing.T) {
 			state.mu.Unlock()
 			if tc.completed {
 				as.events <- Event{Type: EventResult, Done: true, Content: "turn complete"}
-				e.processInteractiveEvents(state, session, e.sessions, key, "current", time.Now(), nil, nil, nil, 0)
+				e.processInteractiveEvents(state, session, e.sessions, key, "current", time.Now(), nil, nil, nil, lockGen)
 			}
 			// In the completed-turn case, the explicit drain has no items left
 			// and must not report another receipt.
-			if !e.drainPendingMessages(state, session, e.sessions, key, 0) {
+			if !e.drainPendingMessages(state, session, e.sessions, key, lockGen) {
 				t.Fatal("drain must release the empty session")
 			}
 			for _, id := range []string{"old-first", "old-second"} {
