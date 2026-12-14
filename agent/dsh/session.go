@@ -1012,13 +1012,6 @@ func toolResultInfo(fallbackCallID string, raw json.RawMessage) (callID, text st
 	return callID, strings.Join(parts, "\n"), isError
 }
 
-// toolResultText extracts human-readable text and the model-facing error flag
-// from a tool-result message.
-func toolResultText(raw json.RawMessage) (string, bool) {
-	_, text, isError := toolResultInfo("", raw)
-	return text, isError
-}
-
 func truncate(s string, maxRunes int) string {
 	if len(s) <= maxRunes {
 		return s

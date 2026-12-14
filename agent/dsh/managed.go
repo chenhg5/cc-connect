@@ -400,9 +400,7 @@ func (s *managedServer) tailString() string {
 	return strings.TrimSpace(string(s.tailBuf))
 }
 
-func (s *managedServer) baseURL() string { return s.launchBase }
-func (s *managedServer) token() string   { return s.launchTok }
-func (s *managedServer) pid() int        { return s.pidNum }
+func (s *managedServer) pid() int { return s.pidNum }
 
 func (s *managedServer) exited() bool {
 	if s == nil {
