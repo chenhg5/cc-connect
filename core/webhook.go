@@ -152,6 +152,9 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (ws *WebhookServer) authenticate(r *http.Request) bool {
+	if r.URL.Query().Has("token") || r.URL.User != nil {
+		return false
+	}
 	if ws.token == "" {
 		return true
 	}
@@ -166,11 +169,6 @@ func (ws *WebhookServer) authenticate(r *http.Request) bool {
 
 	// Check X-Webhook-Token header
 	if tok := r.Header.Get("X-Webhook-Token"); tok != "" {
-		return subtle.ConstantTimeCompare([]byte(tok), []byte(ws.token)) == 1
-	}
-
-	// Check query parameter as fallback
-	if tok := r.URL.Query().Get("token"); tok != "" {
 		return subtle.ConstantTimeCompare([]byte(tok), []byte(ws.token)) == 1
 	}
 
