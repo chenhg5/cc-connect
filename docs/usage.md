@@ -976,6 +976,13 @@ Notes:
 
 `[[hooks]]` rules run a shell command or POST to an HTTP endpoint when a lifecycle event fires. The event names are `message.received`, `message.sent`, `session.started`, `session.ended`, `turn.cancelled`, `cron.triggered`, `timer.triggered`, `permission.requested`, `error`, plus the wildcard `*`.
 
+### `message.received` fields
+
+When an inbound message carries a platform message ID, `message.received` hooks include it (omitted when empty; not set on other events):
+
+- **HTTP hooks (`type = "http"`)**: sent as the optional `message_id` string field in the JSON payload. Consumers validating payloads against a strict JSON schema should allow the optional `message_id` field.
+- **Command hooks (`type = "command"`)**: exported in the `CC_HOOK_MESSAGE_ID` environment variable.
+
 ### `/stop` and `turn.cancelled`
 
 For agents that support graceful cancellation (Claude Code and ACP-based agents), `/stop` interrupts the current turn but keeps the agent process and the conversation alive, so `/compress`, `/clear`, and `/resume` keep working afterwards. A stop is therefore no longer necessarily a session end.
