@@ -6,16 +6,16 @@ func (e *Engine) commentaryMessagesEnabled() bool {
 	return e.display.CommentaryMessages != nil && *e.display.CommentaryMessages
 }
 
-func (e *Engine) commentaryEventType(kind EventType) EventType {
-	if kind == EventCommentary && !e.commentaryMessagesEnabled() {
+func (e *Engine) commentaryEventType(ev Event) EventType {
+	if ev.Type == EventCommentary && !e.commentaryMessagesEnabled() {
+		if ev.FallbackType != "" {
+			return ev.FallbackType
+		}
 		return EventThinking
 	}
-	return kind
+	return ev.Type
 }
 
-// relayCommentary sends a complete user-facing update as a new message. Card
-// edits do not notify users, so these updates must bypass progress aggregation
-// and remain separate from the final answer, even when thinking is hidden.
 // relayCommentary sends a complete user-facing update as a new message. Card
 // edits do not notify users, so these updates must bypass progress aggregation
 // and remain separate from the final answer, even when thinking is hidden.

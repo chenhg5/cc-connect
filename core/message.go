@@ -568,6 +568,7 @@ type Event struct {
 	PermissionRequiresReview bool
 	Goal                     *Goal // EventGoal; nil means cleared
 	Type                     EventType
+	FallbackType             EventType // used when Type is EventCommentary and commentary_messages is disabled; empty defaults to EventThinking.
 	Content                  string
 	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
 	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"

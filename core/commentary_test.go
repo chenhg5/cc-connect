@@ -287,18 +287,29 @@ func TestProcessCompressEvents_CommentaryOnlyForManualCompression(t *testing.T) 
 func TestProcessInteractiveEvents_CommentaryOnlyTurnIsNotEmpty(t *testing.T) {
 	yes, no := true, false
 	for _, tc := range []struct {
-		name       string
-		commentary *bool
-		wantCount  int
+		name         string
+		mode         string
+		commentary   *bool
+		fallbackType EventType
+		wantCount    int
+		wantEmpty    bool
 	}{
-		{"absent", nil, 1},
-		{"enabled", &yes, 1},
-		{"disabled", &no, 0},
+		{name: "default_fallback_thinking_enabled", mode: "full", commentary: &yes, wantCount: 1},
+		{name: "fallback_text_absent_full", mode: "full", commentary: nil, fallbackType: EventText, wantCount: 1},
+		{name: "fallback_text_disabled_full", mode: "full", commentary: &no, fallbackType: EventText, wantCount: 1},
+		{name: "fallback_text_absent_quiet", mode: "quiet", commentary: nil, fallbackType: EventText, wantCount: 1},
+		{name: "fallback_text_disabled_quiet", mode: "quiet", commentary: &no, fallbackType: EventText, wantCount: 1},
+		{name: "fallback_text_enabled_quiet", mode: "quiet", commentary: &yes, fallbackType: EventText, wantCount: 1},
+		{name: "default_disabled_quiet_no_text", mode: "quiet", commentary: &no, wantCount: 0, wantEmpty: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &stubPlatformEngine{n: "test"}
 			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
-			e.SetDisplayConfig(DisplayCfg{Mode: "full", ToolMessages: true, CommentaryMessages: tc.commentary})
+			e.SetDisplayConfig(DisplayCfg{
+				Mode:               tc.mode,
+				ToolMessages:       tc.mode == "full",
+				CommentaryMessages: tc.commentary,
+			})
 			session := e.sessions.GetOrCreateActive("test:commentary-only")
 			s := newControllableSession("commentary-only")
 			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
@@ -311,7 +322,7 @@ func TestProcessInteractiveEvents_CommentaryOnlyTurnIsNotEmpty(t *testing.T) {
 				e.cancel()
 				<-done
 			})
-			s.events <- Event{Type: EventCommentary, Content: "Working"}
+			s.events <- Event{Type: EventCommentary, FallbackType: tc.fallbackType, Content: "Working"}
 			s.events <- Event{Type: EventResult, Done: true}
 			select {
 			case <-done:
@@ -319,8 +330,51 @@ func TestProcessInteractiveEvents_CommentaryOnlyTurnIsNotEmpty(t *testing.T) {
 				t.Fatal("turn did not complete")
 			}
 			sent := strings.Join(p.getSent(), "\n")
-			if strings.Count(sent, "Working") != tc.wantCount || strings.Contains(sent, e.i18n.T(MsgEmptyResponse)) {
-				t.Fatalf("commentary-only turn sent %q, want %d narration(s) and no empty-response fallback", sent, tc.wantCount)
+			if strings.Count(sent, "Working") != tc.wantCount {
+				t.Fatalf("commentary-only turn sent %q, want %d narration(s)", sent, tc.wantCount)
+			}
+			hasEmpty := strings.Contains(sent, e.i18n.T(MsgEmptyResponse))
+			if hasEmpty != tc.wantEmpty {
+				t.Fatalf("commentary-only turn empty-response = %v, want %v; sent=%q", hasEmpty, tc.wantEmpty, sent)
+			}
+		})
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFallbackTextPreservesRichAndQuietLegacy(t *testing.T) {
+	no := false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+	}{
+		{name: "absent", setting: nil},
+		{name: "false", setting: &no},
+	} {
+		t.Run(tc.name+"/rich_card", func(t *testing.T) {
+			p := &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			defer func() { _ = e.Stop() }()
+			e.SetDisplayConfig(DisplayCfg{
+				Mode:               "full",
+				CardMode:           "rich",
+				ThinkingMessages:   false,
+				CommentaryMessages: tc.setting,
+				ToolMessages:       true,
+			})
+			session := e.sessions.GetOrCreateActive("test:rich-fallback-text")
+			s := newControllableSession("rich-fallback-text")
+			state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx"}
+			s.events <- Event{Type: EventCommentary, FallbackType: EventText, Content: "Working"}
+			s.events <- Event{Type: EventToolUse, ToolName: "run_command"}
+			s.events <- Event{Type: EventText, Content: "Done"}
+			s.events <- Event{Type: EventResult, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, "test:rich-fallback-text", "m", time.Now(), nil, nil, "ctx", 0)
+			if len(p.getSent()) != 0 {
+				t.Fatalf("disabled commentary sent standalone message(s): %v", p.getSent())
+			}
+			_, _, updates, _ := p.snapshot()
+			if len(updates) == 0 || !strings.Contains(updates[len(updates)-1], "Working") || !strings.Contains(updates[len(updates)-1], "Done") {
+				t.Fatalf("expected rich card to preserve pre-tool text and final answer, got updates=%v", updates)
 			}
 		})
 	}
