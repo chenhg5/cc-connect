@@ -37,6 +37,7 @@ func (e *Engine) discardQueuedInputs(state *interactiveState, reason string) {
 		if q.committedInboundReceipt != nil {
 			e.admissions.abandonInbound(q.committedInboundReceipt)
 		}
+		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
 		reportDroppedInput(e.ctx, q.platform, q.replyCtx, reason)
 	}
 }

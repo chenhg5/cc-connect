@@ -3856,7 +3856,7 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 	state.mu.Lock()
 	agentSession := state.agentSession
 	queued := len(state.pendingMessages)
-	stale := e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs)
+	stale := msg.committedVoiceReceipt == nil && msg.committedInboundReceipt == nil && e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs)
 	targetMessageID := state.currentMessageID
 	// A stopped state's turn is being torn down, and a turn owned by another
 	// Session (one /new or /cancel retired) is not this message's turn. The
@@ -3866,22 +3866,40 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 	state.mu.Unlock()
 	// A voice message keeps the queue, as in upstream #523: its turn is the
 	// one that answers by voice (state.fromVoice), which an injection is not.
-	if agentSession == nil || !agentSession.Alive() || stopped || foreignTurn || queued > 0 || stale || msg.FromVoice {
+	if agentSession == nil || !agentSession.Alive() || stopped || foreignTurn || queued > 0 || stale || msg.FromVoice || msg.committedVoiceReceipt != nil {
+		return false
+	}
+	if perTurn, ok := agentSession.(PerTurnProcessSession); ok && perTurn.SpawnsProcessPerTurn() {
 		return false
 	}
 
 	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	hasAttachments := len(msg.Images) > 0 || len(msg.Files) > 0
-	delivered := false
-	var err error
-	if steerer, ok := agentSession.(UserInputSteerer); ok {
+	steerer, isSteerer := agentSession.(UserInputSteerer)
+	var sender MidTurnInputSender
+	var isSender bool
+	if isSteerer {
 		if hasAttachments {
 			return false
 		}
-		reportQueuedInput(e.ctx, p, msg.ReplyCtx)
+	} else {
+		sender, isSender = agentSession.(MidTurnInputSender)
+		if !isSender {
+			return false
+		}
+	}
+	if msg.committedInboundReceipt != nil {
+		if err := e.admissions.canHandoffInbound(msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID); err != nil {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+			return true
+		}
+	}
+	delivered := false
+	var err error
+	reportQueuedInput(e.ctx, p, msg.ReplyCtx)
+	if isSteerer {
 		delivered, err = steerer.SteerUserInput(prompt)
-	} else if sender, ok := agentSession.(MidTurnInputSender); ok {
-		reportQueuedInput(e.ctx, p, msg.ReplyCtx)
+	} else {
 		err = sender.SendMidTurn(prompt, msg.MessageID, msg.Images, msg.Files)
 		delivered = err == nil
 	}
@@ -3893,7 +3911,19 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 	if !delivered {
 		return false
 	}
+	if msg.committedInboundReceipt != nil {
+		if err := e.admissions.handoffInbound(msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID); err != nil {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+			return true
+		}
+		msg.committedInboundReceipt.inboundTransferred = true
+	}
 
+	if msg.MessageID != "" {
+		e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived)
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskRunning)
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskCompleted)
+	}
 	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
 	session.TouchUserActivity()
 	session.AddHistory("user", msg.Content)
@@ -3909,7 +3939,10 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 		"user", msg.UserName,
 		"msg_id", msg.MessageID,
 	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageInjected))
+	replyErr := e.replyWithError(p, msg.ReplyCtx, e.i18n.T(MsgMessageInjected))
+	if msg.MessageID != "" {
+		_ = e.taskStatuses.MarkDelivery(msg.SessionKey, msg.MessageID, deliveryOutcomeForSend(replyErr))
+	}
 	return true
 }
 
@@ -8177,7 +8210,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				nextSend := make(chan error, 1)
 				go func() {
 					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
-						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID, queued.replyCtx, true)
+						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID, queued.replyCtx, !synthetic)
 				}()
 				pendingSend = nextSend
 
@@ -13399,7 +13432,7 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 	raw = strings.TrimSpace(raw)
 
 	if strings.HasPrefix(raw, "{") {
-		// JSON format: /provider add {"name":"relay","api_key":"<provider API key>",...}
+		// JSON format: /provider add {"name":"relay","api_key":"sk-xxx",...}
 		var jp struct {
 			Name    string            `json:"name"`
 			APIKey  string            `json:"api_key"`
