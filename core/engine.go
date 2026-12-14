@@ -7537,12 +7537,65 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	events := as.Events()
 	stopCh := state.stopSignal()
+	finalizeOpenRichCardSilent := func(p Platform) {
+		if e.display.CardMode != "rich" || cardMessageID == nil || p == nil {
+			return
+		}
+		richCardSupporter, hasRichCard := p.(RichCardSupporter)
+		if !hasRichCard {
+			return
+		}
+		state.mu.Lock()
+		agentSess := state.agentSession
+		wsDir := state.workspaceDir
+		state.mu.Unlock()
+		renderForPlatform := func(content string) string {
+			return e.renderOutgoingContentForWorkspace(p, content, wsDir)
+		}
+		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
+		resolveMarkdown := func(markdown string) string {
+			markdown = renderForPlatform(markdown)
+			if !hasRichMarkdownResolver || markdown == "" {
+				return markdown
+			}
+			return richMarkdownResolver.ResolveRichCardMarkdown(e.ctx, markdown, true)
+		}
+		statusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, agentSess, wsDir)
+		silentBody := richCardText()
+		if stripped, ok := stripTrailingSilent(silentBody); ok {
+			silentBody = strings.TrimRight(stripped, " \t\r\n")
+		}
+		if silentBody != "" || len(toolSteps) > 0 {
+			card := richCardSupporter.BuildRichCard(CardStatusDone, "", renderToolStepReferences(toolSteps, renderForPlatform), resolveMarkdown(silentBody), false, statusFooter)
+			if updater, ok := p.(MessageUpdater); ok {
+				if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+					slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
+				}
+			}
+		} else if updater, ok := p.(MessageUpdater); ok {
+			card := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, "", false, statusFooter)
+			if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
+				slog.Debug("rich card: failed to finalize empty card on silent reply", "platform", p.Name(), "error", err)
+			}
+		} else if cleaner, ok := p.(PreviewCleaner); ok {
+			if err := cleaner.DeletePreviewMessage(e.ctx, cardMessageID); err != nil {
+				slog.Debug("rich card: failed to delete card on silent reply", "platform", p.Name(), "error", err)
+			}
+		}
+		cardMessageID = nil
+	}
 	cleanupPreviewOnExit := func() {
 		if e.streamPreview.StopBehavior == StopBehaviorFreeze {
 			sp.freeze()
 			sp.detachPreview()
 		} else {
 			sp.discard()
+		}
+		if e.ctx.Err() == nil {
+			state.mu.Lock()
+			p := state.platform
+			state.mu.Unlock()
+			finalizeOpenRichCardSilent(p)
 		}
 	}
 	for {
@@ -7690,8 +7743,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		if state.isStopped() {
 			sp.discard()
 			state.mu.Lock()
+			p := state.platform
 			state.eventsNeedResync = true
 			state.mu.Unlock()
+			if e.ctx.Err() == nil {
+				finalizeOpenRichCardSilent(p)
+			}
 			return
 		}
 
@@ -8790,30 +8847,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// before rendering. Even an empty card is finalized in place when
 				// updates are supported: deleting it leaves a "撤回了一条消息" gray bar
 				// in Lark. Platforms without updates keep the old delete fallback.
-				if hasRichCard && cardMessageID != nil {
-					silentBody := richCardText()
-					if stripped, ok := stripTrailingSilent(silentBody); ok {
-						silentBody = strings.TrimRight(stripped, " \t\r\n")
-					}
-					if silentBody != "" || len(toolSteps) > 0 {
-						card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
-						if updater, ok := p.(MessageUpdater); ok {
-							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-								slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
-							}
-						}
-					} else if updater, ok := p.(MessageUpdater); ok {
-						card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
-						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
-							slog.Debug("rich card: failed to finalize empty card on silent reply", "platform", p.Name(), "error", err)
-						}
-					} else if cleaner, ok := p.(PreviewCleaner); ok {
-						if err := cleaner.DeletePreviewMessage(e.ctx, cardMessageID); err != nil {
-							slog.Debug("rich card: failed to delete card on silent reply", "platform", p.Name(), "error", err)
-						}
-					}
-					cardMessageID = nil
-				}
+				finalizeOpenRichCardSilent(p)
 				slog.Info("silent reply suppressed", "session", session.ID)
 			} else if hasRichCard && richSegmentStart > 0 && cardMessageID == nil && len(toolSteps) == 0 && strings.TrimPrefix(fullResponse, partialText[:richSegmentStart]) == "" {
 				// The prompt ended the turn. Its pre-permission card was already
