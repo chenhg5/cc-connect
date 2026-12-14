@@ -16,12 +16,13 @@ import (
 // WebhookServer exposes an HTTP endpoint for external systems
 // (git hooks, CI/CD, file watchers, etc.) to trigger agent or shell actions.
 type WebhookServer struct {
-	port    int
-	token   string
-	path    string
-	server  *http.Server
-	engines map[string]*Engine
-	mu      sync.RWMutex
+	port                   int
+	token                  string
+	path                   string
+	server                 *http.Server
+	engines                map[string]*Engine
+	mu                     sync.RWMutex
+	urlTokenRejectWarnOnce sync.Once
 }
 
 // WebhookRequest is the JSON body for POST /hook.
@@ -153,6 +154,11 @@ func (ws *WebhookServer) handleHook(w http.ResponseWriter, r *http.Request) {
 
 func (ws *WebhookServer) authenticate(r *http.Request) bool {
 	if r.URL.Query().Has("token") || r.URL.User != nil {
+		ws.urlTokenRejectWarnOnce.Do(func() {
+			slog.Warn("webhook: rejected request using URL credentials (?token= or userinfo); use Authorization: Bearer or X-Webhook-Token header",
+				"path", r.URL.Path,
+			)
+		})
 		return false
 	}
 	if ws.token == "" {

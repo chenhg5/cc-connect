@@ -22,3 +22,13 @@ loopback or a controlled private network.
 `cc-connect web` opens a clean login URL and displays its token separately.
 Paste it into the login form; saved credential-bearing query URLs no longer
 authenticate automatically and are removed from the displayed browser address.
+
+## Migration from `?token=` URL authentication
+
+Passing `?token=<secret>` in the URL (or embedding credentials in URL userinfo) is **removed and rejected with HTTP 401**, even if a valid header is also sent. Each server emits a one-time `WARN` log on the first rejected request. Update existing scripts, bookmarks, and integrations as follows:
+
+- **Webhook (`/hook`)**: Remove `?token=...` from the URL and send `Authorization: Bearer <token>` or `X-Webhook-Token: <token>`.
+- **Management API (`/api/v1/*`)**: Remove `?token=...` from the URL and send `Authorization: Bearer <token>`.
+- **Bridge REST (`/bridge/sessions*`) & non-browser WebSocket (`/bridge/ws`)**: Remove `?token=...` from the URL and send `Authorization: Bearer <token>` or `X-Bridge-Token: <token>`.
+- **Bridge browser WebSocket (`/bridge/ws`)**: Replace `?token=...` with WebSocket subprotocols `["cc-connect", "cc-connect-token.<base64url-utf8-token>"]` (unpadded base64url). The server negotiates only `cc-connect` and never echoes the credential.
+- **`cc-connect web` / Dashboard login**: `cc-connect web` now opens `<base-url>/login` without `?token=...` and prints the token separately in the terminal for form entry. Saved `/login?token=...` URLs no longer auto-authenticate and strip `token` from the browser address bar.

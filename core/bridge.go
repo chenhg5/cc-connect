@@ -46,9 +46,10 @@ type BridgeServer struct {
 	enginesMu sync.RWMutex
 	engines   map[string]*bridgeEngineRef // project name → engine ref
 
-	lifecycleMu       sync.Mutex // serializes binding and shutdown
-	activeConnections atomic.Int32
-	serveDone         <-chan struct{} // guarded by lifecycleMu
+	lifecycleMu            sync.Mutex // serializes binding and shutdown
+	activeConnections      atomic.Int32
+	serveDone              <-chan struct{} // guarded by lifecycleMu
+	urlTokenRejectWarnOnce sync.Once
 }
 
 type bridgeEngineRef struct {
@@ -851,7 +852,7 @@ func (bs *BridgeServer) checkOrigin(r *http.Request) bool {
 }
 
 func (bs *BridgeServer) handleWS(w http.ResponseWriter, r *http.Request) {
-	if hasURLCredentials(r) || (!bs.authenticate(r) && !bs.consumeWebTicket(r.URL.Query().Get("ticket"))) {
+	if bs.rejectURLCredentials(r) || (!bs.authenticate(r) && !bs.consumeWebTicket(r.URL.Query().Get("ticket"))) {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -1471,12 +1472,20 @@ func (bs *BridgeServer) handleSessionSwitch(w http.ResponseWriter, r *http.Reque
 // Internal helpers (on BridgeServer)
 // ---------------------------------------------------------------------------
 
-func hasURLCredentials(r *http.Request) bool {
-	return r.URL.Query().Has("token") || r.URL.User != nil
+func (bs *BridgeServer) rejectURLCredentials(r *http.Request) bool {
+	if r.URL.Query().Has("token") || r.URL.User != nil {
+		bs.urlTokenRejectWarnOnce.Do(func() {
+			slog.Warn("bridge: rejected request using URL credentials (?token= or userinfo); use Authorization: Bearer, X-Bridge-Token, or Sec-WebSocket-Protocol cc-connect-token.<base64url>",
+				"path", r.URL.Path,
+			)
+		})
+		return true
+	}
+	return false
 }
 
 func (bs *BridgeServer) authenticate(r *http.Request) bool {
-	if hasURLCredentials(r) {
+	if bs.rejectURLCredentials(r) {
 		return false
 	}
 	if bs.insecure {
