@@ -2551,7 +2551,11 @@ func (e *Engine) Start() error {
 			async.SetLifecycleHandler(e)
 		}
 		if err := p.Start(e.handleMessage); err != nil {
-			slog.Warn("platform start failed", "project", e.name, "platform", p.Name(), "error", err)
+			if IsAddrInUseError(err) {
+				slog.Warn("platform start failed", "startup_cause", "listener_addr_in_use", "project", e.name, "platform", p.Name(), "error", err)
+			} else {
+				slog.Warn("platform start failed", "project", e.name, "platform", p.Name(), "error", err)
+			}
 			startErrs = append(startErrs, fmt.Errorf("[%s] start platform %s: %w", e.name, p.Name(), err))
 			continue
 		}

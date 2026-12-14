@@ -5,11 +5,27 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strconv"
+	"strings"
 	"sync"
+	"syscall"
 )
+
+// IsAddrInUseError reports whether err is a socket address-in-use bind failure.
+func IsAddrInUseError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EADDRINUSE) {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "address already in use") ||
+		strings.Contains(lower, "only one usage of each socket address")
+}
 
 // Use an ephemeral secret so even low-entropy vendor IDs cannot be recovered by
 // guessing from a saved log. Retain correlation within one process only.
@@ -61,7 +77,8 @@ func OperationalLogAttr(groups []string, attr slog.Attr) slog.Attr {
 		if attr.Value.Kind() == slog.KindString {
 			switch attr.Value.String() {
 			case "config_not_found", "config_permission_denied", "config_parse_error", "config_read_error", "config_invalid",
-				"lock_held", "lock_permission_denied", "lock_unavailable":
+				"lock_held", "lock_permission_denied", "lock_unavailable",
+				"bridge_started", "bridge_addr_in_use", "listener_addr_in_use", "all_engines_failed":
 				return attr
 			}
 		}

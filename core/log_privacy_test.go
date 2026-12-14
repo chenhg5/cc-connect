@@ -79,6 +79,10 @@ func TestOperationalLogStartupCauseRejectsArbitraryText(t *testing.T) {
 	for _, test := range []struct{ value, want string }{
 		{"config_parse_error", "config_parse_error"},
 		{"lock_held", "lock_held"},
+		{"bridge_started", "bridge_started"},
+		{"bridge_addr_in_use", "bridge_addr_in_use"},
+		{"listener_addr_in_use", "listener_addr_in_use"},
+		{"all_engines_failed", "all_engines_failed"},
 		{private, "[redacted]"},
 	} {
 		got := OperationalLogAttr(nil, slog.String("startup_cause", test.value))

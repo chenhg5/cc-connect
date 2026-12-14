@@ -1076,7 +1076,7 @@ func main() {
 	}
 	// Only exit if ALL engines failed to start
 	if len(startErrors) > 0 && len(startErrors) == len(engines) {
-		slog.Error("all engines failed to start, exiting")
+		slog.Error("all engines failed to start, exiting", "startup_cause", "all_engines_failed")
 		os.Exit(1)
 	}
 
@@ -1122,7 +1122,11 @@ func main() {
 			e.AddPlatform(bp)
 		}
 		if err := bridgeSrv.Start(); err != nil {
-			slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
+			if core.IsAddrInUseError(err) {
+				slog.Error("bridge: failed to start server", "startup_cause", "bridge_addr_in_use", "addr", fmt.Sprintf(":%d", port), "error", err)
+			} else {
+				slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
+			}
 		}
 	}
 
