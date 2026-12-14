@@ -1007,14 +1007,16 @@ func TestManagedServer_StopKillsProcessGroupAfterLeaderExited(t *testing.T) {
 	f := newRemoteFixture(t)
 	dir := t.TempDir()
 	pidFile := filepath.Join(dir, "bg.pid")
+	exitTrigger := filepath.Join(dir, "exit-leader")
 	fakeBin := filepath.Join(dir, "fake-dsh")
 	body := fmt.Sprintf(`#!/bin/sh
 set -eu
 sleep 30 >/dev/null 2>&1 &
 echo $! > %q
 printf 'Listening on %s/?token=%s\n'
+while [ ! -f %q ]; do sleep 0.02; done
 exit 0
-`, pidFile, f.server.URL, "fixture-token")
+`, pidFile, f.server.URL, "fixture-token", exitTrigger)
 	if err := os.WriteFile(fakeBin, []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -1026,6 +1028,9 @@ exit 0
 	}, dir, nil)
 	if err != nil {
 		t.Fatalf("startManagedServer: %v", err)
+	}
+	if err := os.WriteFile(exitTrigger, []byte("go"), 0o600); err != nil {
+		t.Fatal(err)
 	}
 	<-srv.waitDone
 	if !srv.exited() {
