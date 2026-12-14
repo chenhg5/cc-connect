@@ -188,3 +188,60 @@ func TestEmptyMessageIgnored(t *testing.T) {
 		t.Fatal("expected empty message to be ignored")
 	}
 }
+
+func TestCardActionPreservesUserIDAndSystemFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		userID       string
+		wantUserID   string
+		wantUserName string
+	}{
+		{name: "explicit_user_id", userID: "alice", wantUserID: "alice", wantUserName: "alice"},
+		{name: "omitted_fallback", userID: "", wantUserID: "system", wantUserName: "System"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := mustNew(t, map[string]any{
+				"token": "t", "transport": "long_poll", "base_url": "http://127.0.0.1",
+			})
+			done := make(chan *core.Message, 2)
+			p.handler = func(_ core.Platform, msg *core.Message) { done <- msg }
+
+			var navUser string
+			p.SetUserAwareCardNavigationHandler(func(_ string, _ string, userID string) *core.Card {
+				navUser = userID
+				return nil
+			})
+
+			for _, action := range []string{"perm:allow", "cmd:/status"} {
+				raw, _ := json.Marshal(wireCardAction{
+					UserID:     tc.userID,
+					Type:       "card_action",
+					SessionKey: "cloud_web:c:u",
+					Action:     action,
+					ReplyCtx:   "ctx",
+				})
+				p.handleCardAction(raw)
+				select {
+				case msg := <-done:
+					if msg.UserID != tc.wantUserID || msg.UserName != tc.wantUserName {
+						t.Fatalf("action %s: got (%q, %q), want (%q, %q)", action, msg.UserID, msg.UserName, tc.wantUserID, tc.wantUserName)
+					}
+				case <-time.After(time.Second):
+					t.Fatalf("timeout waiting for %s dispatch", action)
+				}
+			}
+
+			raw, _ := json.Marshal(wireCardAction{
+				UserID:     tc.userID,
+				Type:       "card_action",
+				SessionKey: "cloud_web:c:u",
+				Action:     "nav:page2",
+				ReplyCtx:   "ctx",
+			})
+			p.handleCardAction(raw)
+			if navUser != tc.wantUserID {
+				t.Fatalf("nav user = %q, want %q", navUser, tc.wantUserID)
+			}
+		})
+	}
+}

@@ -2356,6 +2356,7 @@ func TestAgyACPCloudWebSameConnPsHandoverPermissionApproval(t *testing.T) {
 			} else {
 				h.send(map[string]any{
 					"type":        "card_action",
+					"user_id":     "user1",
 					"session_key": h.sessionKey,
 					"action":      "perm:allow",
 					"reply_ctx":   "turn-ctx",
