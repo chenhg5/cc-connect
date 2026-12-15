@@ -168,9 +168,13 @@ func TestStrictWeiboFailsClosedOnClaimWriteFailure(t *testing.T) {
 }
 
 func TestStrictWeiboRejectsOldFirstDelivery(t *testing.T) {
-	p, _, agent := strictWeiboHarness(t, filepath.Join(t.TempDir(), "sessions.json"))
+	dir := t.TempDir()
+	p, _, agent := strictWeiboHarness(t, filepath.Join(dir, "sessions.json"))
 	sendStrictWeibo(t, p, "old-first", "alice", time.Now().Add(-time.Minute).Unix())
 	expectNoStrictWeiboSend(t, agent)
+	if _, err := os.Stat(filepath.Join(dir, "sessions-replay-claims.json")); !os.IsNotExist(err) {
+		t.Fatalf("old first delivery reached durable claim: stat error %v", err)
+	}
 	select {
 	case <-agent.started:
 		t.Fatal("old first delivery started an Agent session")

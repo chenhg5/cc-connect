@@ -446,8 +446,9 @@ func (p *Platform) handleInbound(raw json.RawMessage) {
 		if messageTimeMs > 0 && messageTimeMs < 1_000_000_000_000 {
 			messageTimeMs *= 1000
 		}
-		if p.strictEngine == nil || payload.MessageID == "" || messageTimeMs <= 0 {
-			slog.Info(p.tag()+": strict inbound delivery missing provider identity", "message_id", payload.MessageID)
+		if p.strictEngine == nil || payload.MessageID == "" || messageTimeMs <= 0 ||
+			core.IsOldMessage(time.UnixMilli(messageTimeMs)) {
+			slog.Info(p.tag()+": strict inbound delivery missing or stale provider identity", "message_id", payload.MessageID)
 			return
 		}
 		var err error
