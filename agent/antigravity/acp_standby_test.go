@@ -54,6 +54,32 @@ func TestAgyACPStandbyHelperProcess(t *testing.T) {
 	}
 
 	supportsClose := os.Getenv("CC_AGY_SUPPORTS_CLOSE") == "1"
+	burstNotifs := os.Getenv("CC_AGY_BURST_NOTIFS") == "1"
+	stopBurst := make(chan struct{})
+	defer close(stopBurst)
+	var burstOnce sync.Once
+	startBurst := func() {
+		if !burstNotifs {
+			return
+		}
+		burstOnce.Do(func() {
+			go func() {
+				for {
+					select {
+					case <-stopBurst:
+						return
+					default:
+					}
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params":  map[string]any{"update": map[string]any{"sessionUpdate": "heartbeat"}},
+					})
+					time.Sleep(100 * time.Microsecond)
+				}
+			}()
+		})
+	}
 	nextSess := 0
 	var activeSess string
 	scanner := bufio.NewScanner(os.Stdin)
@@ -76,6 +102,7 @@ func TestAgyACPStandbyHelperProcess(t *testing.T) {
 		})
 		switch req.Method {
 		case "initialize":
+			startBurst()
 			caps := map[string]any{}
 			if supportsClose {
 				caps["sessionCapabilities"] = map[string]any{"close": map[string]any{}, "resume": map[string]any{}}
@@ -104,6 +131,15 @@ func TestAgyACPStandbyHelperProcess(t *testing.T) {
 			respond(req.ID, map[string]any{"sessionId": activeSess})
 		case "session/close":
 			respond(req.ID, map[string]any{"closed": true})
+			if burstNotifs {
+				for i := 0; i < 32; i++ {
+					write(map[string]any{
+						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params":  map[string]any{"update": map[string]any{"sessionUpdate": "burst", "seq": i}},
+					})
+				}
+			}
 		case "session/set_model", "session/set_config_option", "session/set_mode":
 			respond(req.ID, map[string]any{})
 		case "session/prompt":
@@ -511,4 +547,91 @@ func TestAgyACPStandby_OptionValidationAndTTLClamp(t *testing.T) {
 	if got := parseWarmStandbyTTL(9999); got != maxAgyWarmStandbyTTL {
 		t.Fatalf("max clamp ttl = %v, want %v", got, maxAgyWarmStandbyTTL)
 	}
+}
+
+func TestAgyACPStandbySlot_WarmConcurrentStdoutBurstNoClosePanic(t *testing.T) {
+	workDir := t.TempDir()
+	spec := buildAgyACPStandbySpec(
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPStandbyHelperProcess$", "--"},
+		workDir,
+		[]string{
+			"CC_AGY_STANDBY_FIXTURE=1",
+			"CC_AGY_SUPPORTS_CLOSE=1",
+			"CC_AGY_BURST_NOTIFS=1",
+			"GORACE=atexit_sleep_ms=0",
+		},
+	)
+	for iter := 0; iter < 5; iter++ {
+		slot, err := newAgyACPStandbySlot(spec, nil)
+		if err != nil {
+			t.Fatalf("iter %d start: %v", iter, err)
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err = slot.warm(ctx)
+		cancel()
+		if err != nil {
+			slot.stop()
+			t.Fatalf("iter %d warm: %v", iter, err)
+		}
+		if _, ok := slot.attach(); !ok {
+			slot.stop()
+			t.Fatalf("iter %d attach failed after warm", iter)
+		}
+		slot.stop()
+	}
+}
+
+func TestAgyACPStandbyPool_ConcurrentDrainAndScheduleWarm(t *testing.T) {
+	pool := newAgyACPStandbyPool(time.Minute)
+	spec := buildAgyACPStandbySpec(
+		os.Args[0],
+		[]string{"-test.run=^TestAgyACPStandbyHelperProcess$", "--"},
+		t.TempDir(),
+		[]string{
+			"CC_AGY_STANDBY_FIXTURE=1",
+			"CC_AGY_SUPPORTS_CLOSE=1",
+			"GORACE=atexit_sleep_ms=0",
+		},
+	)
+
+	// Pre-canceled context must exit runWarm cleanly without attempting exec.
+	canceledCtx, cancelFn := context.WithCancel(context.Background())
+	cancelFn()
+	warmDone := make(chan struct{})
+	pool.mu.Lock()
+	pool.gen++
+	gen := pool.gen
+	pool.nextWarmID++
+	warmID := pool.nextWarmID
+	pool.activeWarms[warmID] = warmDone
+	pool.warmingCancel = cancelFn
+	pool.warmingSpecKey = spec.Key
+	pool.mu.Unlock()
+	badSpec := spec
+	badSpec.Bin = "/nonexistent-acp-standby-binary-for-cancel-check"
+	pool.runWarm(gen, warmID, warmDone, canceledCtx, cancelFn, badSpec)
+	select {
+	case <-warmDone:
+	default:
+		t.Fatal("expected pre-canceled runWarm to close warmDone immediately")
+	}
+
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := 0; i < 12; i++ {
+				if (id+i)%2 == 0 {
+					pool.scheduleWarm(spec)
+				} else {
+					pool.drain()
+				}
+				time.Sleep(2 * time.Millisecond)
+			}
+		}(g)
+	}
+	wg.Wait()
+	pool.close()
 }

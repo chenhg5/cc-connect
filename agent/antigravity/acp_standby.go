@@ -139,6 +139,8 @@ type agyACPStandbySlot struct {
 	mu             sync.Mutex
 	state          agyACPStandbyState
 	warmLines      chan []byte
+	warmDone       chan struct{}
+	warmDoneOnce   sync.Once
 	claimedLines   chan []byte
 	waitErr        error
 	scanErr        error
@@ -180,6 +182,7 @@ func newAgyACPStandbySlot(spec agyACPStandbySpec, onUnexpectedExit func(*agyACPS
 		stopCh:    make(chan struct{}),
 		state:     standbySlotWarming,
 		warmLines: make(chan []byte, 64),
+		warmDone:  make(chan struct{}),
 	}
 	go slot.readLoop(stdout, onUnexpectedExit)
 	return slot, nil
@@ -292,6 +295,7 @@ func (s *agyACPStandbySlot) readLoop(stdout io.ReadCloser, onUnexpectedExit func
 			if warmCh != nil {
 				select {
 				case warmCh <- line:
+				case <-s.warmDone:
 				case <-s.stopCh:
 				}
 			}
@@ -395,10 +399,15 @@ func (s *agyACPStandbySlot) warm(ctx context.Context) error {
 		return s.exitError()
 	}
 	s.state = standbySlotReady
-	if s.warmLines != nil {
-		close(s.warmLines)
-		s.warmLines = nil
-	}
+	// Transfer ownership cleanly without closing s.warmLines here: readLoop is the
+	// sole sender and only it closes warmLines on exit, while warmDone unblocks any
+	// concurrent send immediately.
+	s.warmLines = nil
+	s.warmDoneOnce.Do(func() {
+		if s.warmDone != nil {
+			close(s.warmDone)
+		}
+	})
 	s.mu.Unlock()
 	return nil
 }
@@ -537,14 +546,18 @@ type agyACPStandbyPool struct {
 	hits           uint64
 	misses         uint64
 	lastPoolKey    string
-	warmWG         sync.WaitGroup
+	nextWarmID     uint64
+	activeWarms    map[uint64]chan struct{}
 }
 
 func newAgyACPStandbyPool(ttl time.Duration) *agyACPStandbyPool {
 	if ttl <= 0 {
 		ttl = defaultAgyWarmStandbyTTL
 	}
-	return &agyACPStandbyPool{ttl: ttl}
+	return &agyACPStandbyPool{
+		ttl:         ttl,
+		activeWarms: make(map[uint64]chan struct{}),
+	}
 }
 
 func (p *agyACPStandbyPool) claim(spec agyACPStandbySpec) *agyACPStandbySlot {
@@ -605,7 +618,13 @@ func (p *agyACPStandbyPool) scheduleWarm(spec agyACPStandbySpec) {
 	p.warmingCancel = warmCancel
 	p.warmingSpecKey = spec.Key
 	p.lastPoolKey = spec.Key
-	p.warmWG.Add(1)
+	p.nextWarmID++
+	warmID := p.nextWarmID
+	warmDone := make(chan struct{})
+	if p.activeWarms == nil {
+		p.activeWarms = make(map[uint64]chan struct{})
+	}
+	p.activeWarms[warmID] = warmDone
 	p.mu.Unlock()
 
 	if oldCancel != nil {
@@ -615,12 +634,21 @@ func (p *agyACPStandbyPool) scheduleWarm(spec agyACPStandbySpec) {
 		oldSlot.stop()
 	}
 
-	go p.runWarm(gen, warmCtx, warmCancel, spec)
+	go p.runWarm(gen, warmID, warmDone, warmCtx, warmCancel, spec)
 }
 
-func (p *agyACPStandbyPool) runWarm(gen uint64, warmCtx context.Context, warmCancel context.CancelFunc, spec agyACPStandbySpec) {
-	defer p.warmWG.Done()
+func (p *agyACPStandbyPool) runWarm(gen, warmID uint64, warmDone chan struct{}, warmCtx context.Context, warmCancel context.CancelFunc, spec agyACPStandbySpec) {
+	defer func() {
+		p.mu.Lock()
+		delete(p.activeWarms, warmID)
+		p.mu.Unlock()
+		close(warmDone)
+	}()
 	defer warmCancel()
+	if warmCtx.Err() != nil {
+		p.clearWarmingIfCurrent(gen)
+		return
+	}
 
 	slot, err := newAgyACPStandbySlot(spec, p.evictSlot)
 	if err != nil {
@@ -710,6 +738,10 @@ func (p *agyACPStandbyPool) drainWithClose(markClosed bool) {
 	warmCancel := p.warmingCancel
 	p.warmingCancel = nil
 	p.warmingSpecKey = ""
+	var waitWarms []chan struct{}
+	for _, ch := range p.activeWarms {
+		waitWarms = append(waitWarms, ch)
+	}
 	p.mu.Unlock()
 
 	if warmCancel != nil {
@@ -718,7 +750,9 @@ func (p *agyACPStandbyPool) drainWithClose(markClosed bool) {
 	if slot != nil {
 		slot.stop()
 	}
-	p.warmWG.Wait()
+	for _, ch := range waitWarms {
+		<-ch
+	}
 }
 
 func (p *agyACPStandbyPool) drain() {
