@@ -51,6 +51,7 @@ type Platform struct {
 	dmThreads                    bool     // dm_threads: thread top-level DMs like top-level channel messages
 	requireMention               bool     // channels reply only when @-mentioned (DMs always pass)
 	threadRequireExplicitMention bool     // if true, disable thread auto-follow (require @ on every msg)
+	pinSessionIndex              bool     // opt-in: maintain a pinned per-channel active thread session dashboard
 	botUserID                    string   // our own user id (auth.test), for <@bot> mention detection
 	participatedThreads          sync.Map // key "channel:thread_ts"; threads the bot has replied in
 	client                       *slack.Client
@@ -60,6 +61,11 @@ type Platform struct {
 	channelNameCache             map[string]string
 	channelCacheMu               sync.RWMutex
 	userNameCache                sync.Map // userID -> display name
+	indexMu                      sync.Mutex
+	threadMetaCache              map[string]slackThreadMeta // channel:threadTS -> cached trigger label & permalink
+	lastIndexText                map[string]string          // channel -> last rendered pinned dashboard signature
+	pinnedVerified               map[string]bool            // channel -> pin verified in this process lifetime
+	archivedChannels             map[string]bool            // channel -> permanently archived/missing, skip index sync
 	// dedup drops the second delivery of a message that Slack reports through
 	// more than one subscription. A message that @-mentions the bot arrives as
 	// BOTH an app_mention event and a message event, and the two are handled
@@ -109,6 +115,14 @@ func New(opts map[string]any) (core.Platform, error) {
 	// thread_require_explicit_mention (default false): disables thread auto-follow,
 	// so every channel/thread message needs an explicit @ even after the bot joins.
 	threadRequireExplicitMention, _ := opts["thread_require_explicit_mention"].(bool)
+	pinSessionIndex := false
+	if v, present := opts["pin_session_index"]; present && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("slack: pin_session_index must be a boolean, got %T", v)
+		}
+		pinSessionIndex = b
+	}
 	return &Platform{
 		botToken:                     botToken,
 		appToken:                     appToken,
@@ -118,6 +132,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		dmThreads:                    dmThreads,
 		requireMention:               requireMention,
 		threadRequireExplicitMention: threadRequireExplicitMention,
+		pinSessionIndex:              pinSessionIndex,
 		channelNameCache:             make(map[string]string),
 	}, nil
 }

@@ -635,6 +635,9 @@ type interactiveState struct {
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
 	// cleared after EventResult or a turn error on a still-live session.
 	eventsNeedResync bool
+	// sessionIndexNeedsSync tracks a newly bound session ID so EventResult
+	// refreshes the pinned index after Turn 1 finishes (picking up auto-titles).
+	sessionIndexNeedsSync bool
 
 	// lastCompletedUserMessageTimeMs is the max platform user-message create time
 	// (ms) for which an agent turn has finished with EventResult.
@@ -2630,6 +2633,80 @@ func (e *Engine) onPlatformReady(p Platform) {
 	}
 	slog.Info("platform ready", "project", e.name, "platform", p.Name())
 	e.initPlatformCapabilities(p)
+	e.syncSessionIndex(p)
+}
+
+// syncSessionIndex asynchronously refreshes the platform's pinned per-channel
+// active-session dashboard (when supported by p).
+func (e *Engine) syncSessionIndex(p Platform) {
+	if p == nil || e.sessions == nil {
+		return
+	}
+	sip, ok := p.(SessionIndexPlatform)
+	if !ok {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(e.ctx, 60*time.Second)
+		defer cancel()
+
+		entries := e.sessions.ActiveThreadSessions(p.Name())
+		if len(entries) == 0 {
+			return
+		}
+
+		var defModel, defEffort, defWorkDir string
+		if e.agent != nil {
+			if ms, ok := e.agent.(ModelSwitcher); ok {
+				defModel = ms.GetModel()
+			}
+			if rs, ok := e.agent.(ReasoningEffortSwitcher); ok {
+				defEffort = rs.GetReasoningEffort()
+			}
+			if ws, ok := e.agent.(WorkDirSwitcher); ok {
+				defWorkDir = ws.GetWorkDir()
+			}
+		}
+
+		needSummary := false
+		for i := range entries {
+			if entries[i].Name == "" {
+				needSummary = true
+				break
+			}
+		}
+		var summaries map[string]string
+		if needSummary && e.agent != nil {
+			listCtx, listCancel := context.WithTimeout(ctx, 15*time.Second)
+			list, err := e.agent.ListSessions(listCtx)
+			listCancel()
+			if err == nil {
+				summaries = make(map[string]string, len(list))
+				for _, info := range list {
+					if info.Summary != "" {
+						summaries[info.ID] = info.Summary
+					}
+				}
+			}
+		}
+
+		for i := range entries {
+			if entries[i].Name == "" && summaries != nil {
+				entries[i].Name = summaries[entries[i].AgentSessionID]
+			}
+			if entries[i].Model == "" {
+				entries[i].Model = defModel
+			}
+			if entries[i].ReasoningEffort == "" {
+				entries[i].ReasoningEffort = defEffort
+			}
+			if entries[i].WorkDir == "" {
+				entries[i].WorkDir = defWorkDir
+			}
+		}
+
+		sip.SyncSessionIndex(ctx, entries, e.sessions.GetPinnedIndexSnapshot(), e.sessions.SetPinnedIndex)
+	}()
 }
 
 func (e *Engine) markPlatformReady(p Platform) bool {
@@ -5092,6 +5169,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		}
 	}
 
+	newlyBound := false
 	if newID := agentSession.CurrentSessionID(); newID != "" {
 		// Track the latest session ID Claude reports. Each --resume forks a new
 		// session_id, so the stored ID must follow the live process or a later
@@ -5102,6 +5180,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		if session.GetAgentSessionID() != newID {
 			session.SetAgentSessionID(newID, agent.Name())
 			if wasEmpty {
+				newlyBound = true
 				pendingName := session.GetName()
 				if pendingName != "" && pendingName != "session" && pendingName != "default" {
 					sessions.SetSessionName(newID, pendingName)
@@ -5112,12 +5191,13 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 
 	newState := &interactiveState{
-		agentSession:     agentSession,
-		busySession:      session,
-		platform:         p,
-		replyCtx:         replyCtx,
-		agent:            agent,
-		eventsNeedResync: true,
+		agentSession:          agentSession,
+		busySession:           session,
+		platform:              p,
+		replyCtx:              replyCtx,
+		agent:                 agent,
+		eventsNeedResync:      true,
+		sessionIndexNeedsSync: newlyBound,
 	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
@@ -5134,6 +5214,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			"is_resume":        isResume,
 		},
 	})
+	if newlyBound {
+		e.syncSessionIndex(p)
+	}
 
 	return state
 }
@@ -6930,6 +7013,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 					sessions.Save()
+					if wasEmpty {
+						state.mu.Lock()
+						state.sessionIndexNeedsSync = true
+						state.mu.Unlock()
+						e.syncSessionIndex(p)
+					}
 				}
 			}
 
@@ -7106,6 +7195,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 					sessions.Save()
+					state.mu.Lock()
+					needsIndexSync := wasEmpty || state.sessionIndexNeedsSync
+					state.sessionIndexNeedsSync = false
+					state.mu.Unlock()
+					if needsIndexSync {
+						e.syncSessionIndex(p)
+					}
 				}
 			}
 
@@ -8883,6 +8979,7 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 			"close_unconfirmed", closeUnconfirmed, "queued_dropped", queuedDropped)
 	}
 	e.reply(p, msg.ReplyCtx, reply)
+	e.syncSessionIndex(p)
 }
 
 // applySessionFilter is the fail-closed boundary for provider session lists.
@@ -9112,6 +9209,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 	}
 	e.reply(p, msg.ReplyCtx,
 		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount))
+	e.syncSessionIndex(p)
 }
 
 // matchSession resolves a user query to an agent session. Priority:
@@ -10457,9 +10555,11 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 	}
 	if supportsCards(p) {
 		e.replyWithCard(p, msg.ReplyCtx, e.renderDirCardSafe(msg.SessionKey, 1))
+		e.syncSessionIndex(p)
 		return
 	}
 	e.reply(p, msg.ReplyCtx, successMsg)
+	e.syncSessionIndex(p)
 }
 
 func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
@@ -10524,6 +10624,7 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 		shortID = shortID[:12]
 	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgNameSet), name, shortID))
+	e.syncSessionIndex(p)
 }
 
 func (e *Engine) cmdCurrent(p Platform, msg *Message) {
@@ -11763,6 +11864,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	// --resume <id> --model <new>, which lets the CLI agent restore context
 	// natively without replaying history (no extra token cost).
 	sessions.Save()
+	e.syncSessionIndex(p)
 
 	if deferred {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeQueued, target))
@@ -11992,6 +12094,7 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 	s.SetAgentSessionID("", "")
 	s.ClearHistory()
 	sessions.Save()
+	e.syncSessionIndex(p)
 
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningChanged, target))
 }
