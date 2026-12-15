@@ -8,7 +8,10 @@
     "cron": "定时任务",
     "bridge": "桥接",
     "skills": "技能",
-    "system": "系统"
+    "system": "系统",
+    "openMenu": "打开菜单",
+    "closeMenu": "关闭菜单",
+    "navigation": "导航菜单"
   },
   "dashboard": {
     "title": "概览",
@@ -56,13 +59,41 @@
       "overview": "概览",
       "providers": "服务商",
       "heartbeat": "心跳",
-      "settings": "设置"
-    }
+      "settings": "设置",
+      "workspaces": "工作区"
+    },
+    "workspaceMode": "多工作区模式",
+    "workspaceModeHint": "在共享的基础目录下，将不同的聊天频道路由到不同的工作目录。",
+    "workspaceModeEnable": "启用多工作区模式",
+    "workspaceModeWarning": "切换模式需要重启服务。多工作区模式开启后，单一的 work_dir 将不再使用。",
+    "workspaceBaseDir": "基础目录",
+    "workspaceBaseDirRequired": "启用多工作区模式需要设置基础目录。",
+    "workspaceModeConfirm": "修改工作区模式需要重启服务，确定继续吗？",
+    "workspaceBindings": "频道绑定",
+    "workspaceNoBindings": "尚无频道绑定到工作区。",
+    "workspaceActive": "运行中",
+    "workspaceIdle": "空闲",
+    "workspaceAddBinding": "绑定频道",
+    "workspaceChannelKey": "频道 Key",
+    "workspaceChannelName": "频道名称（可选）",
+    "workspacePath": "工作区路径",
+    "workspaceSuggestions": "base_dir 中未绑定的目录：",
+    "workspaceBind": "绑定"
   },
   "sessions": {
     "title": "会话",
     "id": "编号",
     "sessionKey": "会话键",
+    "userName": "用户名称",
+    "userId": "用户 ID",
+    "chatName": "聊天名称",
+    "chatId": "聊天 ID",
+    "chatType": "聊天类型",
+    "chatTypeGroup": "群聊",
+    "chatTypeSingle": "单聊",
+    "sessionId": "会话 ID",
+    "agentSessionId": "Agent 会话 ID",
+    "copy": "复制",
     "name": "名称",
     "platform": "平台",
     "active": "活跃",
@@ -82,7 +113,9 @@
     "bridgeConnected": "已连接",
     "bridgeConnecting": "连接中...",
     "bridgeDisconnected": "未连接",
-    "bridgeNotAvailable": "Bridge 未启用。请在 config.toml 中启用 [bridge] 以支持网页聊天。"
+    "bridgeNotAvailable": "Bridge 未启用。请在 config.toml 中启用 [bridge] 以支持网页聊天。",
+    "managementUnavailable": "无法连接管理 API，或鉴权失败。请检查 API 连接和令牌。",
+    "bridgeStartFailed": "Bridge 启动失败{{detail}}。请检查服务端日志。"
   },
   "providers": {
     "title": "模型提供方",

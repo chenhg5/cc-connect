@@ -3,6 +3,7 @@ package codex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,6 +87,24 @@ func TestBuildExecArgs_IncludesReasoningEffort(t *testing.T) {
 		if args[i] != want[i] {
 			t.Fatalf("args[%d] = %q, want %q, args=%v", i, args[i], want[i], args)
 		}
+	}
+}
+
+func TestBuildExecArgs_GPT61SolHighNewAndResume(t *testing.T) {
+	for _, sessionID := range []string{"", "existing-thread"} {
+		t.Run("session="+sessionID, func(t *testing.T) {
+			cs, err := newCodexSession(context.Background(), "codex", nil, "/tmp/project", "gpt-6.1-sol", "high", "full-auto", sessionID, "", nil, "", "", "")
+			if err != nil {
+				t.Fatalf("newCodexSession: %v", err)
+			}
+			args := cs.buildExecArgs("hello", nil)
+			if !containsSequence(args, []string{"--model", "gpt-6.1-sol"}) {
+				t.Fatalf("model was not passed to Codex: %v", args)
+			}
+			if !containsSequence(args, []string{"-c", `model_reasoning_effort="high"`}) {
+				t.Fatalf("reasoning effort was not passed to Codex: %v", args)
+			}
+		})
 	}
 }
 
@@ -338,7 +357,7 @@ while (($line = [Console]::In.ReadLine()) -ne $null) {
 	if err != nil {
 		t.Fatalf("newCodexSession: %v", err)
 	}
-	defer cs.Close()
+	defer func() { _ = cs.Close() }()
 
 	if got := cs.GetModel(); got != "gpt-5.4" {
 		t.Fatalf("GetModel() = %q, want gpt-5.4", got)
@@ -394,6 +413,22 @@ func TestRefreshContextUsageFromRollout_UsesLastTokenCount(t *testing.T) {
 	}
 	if usage.ContextWindow != 258400 {
 		t.Fatalf("context window = %d, want 258400", usage.ContextWindow)
+	}
+}
+
+func TestParseGoalStatusRecord_GetGoalToolOutput(t *testing.T) {
+	payload := json.RawMessage(`{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"{\"goal\":{\"status\":\"blocked\"}}"}]}`)
+	status, known, cleared := parseGoalStatusRecord("response_item", payload)
+	if status != "blocked" || !known || cleared {
+		t.Fatalf("got status=%q known=%v cleared=%v, want blocked/true/false", status, known, cleared)
+	}
+}
+
+func TestParseGoalStatusRecord_UnrelatedStatusDoesNotMatch(t *testing.T) {
+	payload := json.RawMessage(`{"type":"custom_tool_call_output","output":[{"type":"input_text","text":"{\"status\":\"active\"}"}]}`)
+	status, known, cleared := parseGoalStatusRecord("response_item", payload)
+	if status != "" || known || cleared {
+		t.Fatalf("got status=%q known=%v cleared=%v, want unknown", status, known, cleared)
 	}
 }
 
@@ -646,6 +681,90 @@ while (-not (Test-Path $env:CODEX_RELEASE_FILE)) { Start-Sleep -Milliseconds 10 
 		t.Fatalf("Send after first process exited: %v", err)
 	}
 	waitForFileLines(t, startsFile, 2)
+}
+
+func TestBeginTurn_CompletedProcessReleaseHasDeadline(t *testing.T) {
+	cs, err := newCodexSession(context.Background(), "codex", nil, t.TempDir(), "", "", "", "thread-stuck", "", nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cs.cancel()
+	cs.turnInFlight.Store(true)
+	cs.turnCompleted = true
+	cs.turnDone = make(chan struct{})
+
+	oldTimeout := codexTurnReleaseTimeout
+	codexTurnReleaseTimeout = 30 * time.Millisecond
+	defer func() { codexTurnReleaseTimeout = oldTimeout }()
+	start := time.Now()
+	err = cs.Send("retry", "", nil, nil)
+	if !errors.Is(err, core.ErrAgentTurnReleaseReset) {
+		t.Fatalf("Send error = %v, want reset sentinel", err)
+	}
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("beginTurn took %v after deadline", elapsed)
+	}
+	if cs.Alive() {
+		t.Fatal("timed-out session still reports alive")
+	}
+	start = time.Now()
+	if err := cs.beginTurn(); err == nil || time.Since(start) > time.Second {
+		t.Fatalf("next beginTurn = %v; dead session should fail immediately", err)
+	}
+}
+
+func TestIssue2470_CompletedTurnExitingAfterTwoSecondsKeepsOutput(t *testing.T) {
+	workDir := t.TempDir()
+	binDir := filepath.Join(workDir, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	startsFile := filepath.Join(workDir, "starts.txt")
+	finishedFile := filepath.Join(workDir, "finished.txt")
+	script := `#!/bin/sh
+prompt=$(cat)
+printf '%s\n' "$prompt" >> "$CODEX_STARTS_FILE"
+printf '%s\n' '{"type":"turn.completed"}'
+if [ "$prompt" = first ]; then
+  sleep 2
+  printf 'complete\n' > "$CODEX_FINISHED_FILE"
+fi
+`
+	powershellScript := `
+$prompt = [Console]::In.ReadToEnd()
+[IO.File]::AppendAllText($env:CODEX_STARTS_FILE, "$prompt` + "`n" + `")
+[Console]::Out.WriteLine('{"type":"turn.completed"}')
+if ($prompt -eq 'first') {
+  Start-Sleep -Seconds 2
+  [IO.File]::WriteAllText($env:CODEX_FINISHED_FILE, "complete")
+}
+`
+	writeFakeCodexScript(t, binDir, script, powershellScript)
+	t.Setenv("CODEX_STARTS_FILE", startsFile)
+	t.Setenv("CODEX_FINISHED_FILE", finishedFile)
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cs, err := newCodexSession(context.Background(), "codex", nil, workDir, "", "", "", "thread-slow-exit", "", nil, "", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	if err := cs.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	waitForDoneResult(t, cs.Events())
+	followup := make(chan error, 1)
+	go func() { followup <- cs.Send("second", "", nil, nil) }()
+	select {
+	case err := <-followup:
+		if err != nil {
+			t.Fatalf("second Send: %v", err)
+		}
+	case <-time.After(6 * time.Second):
+		t.Fatal("second Send did not resume after slow but healthy exit")
+	}
+	waitForFileContains(t, finishedFile, "complete")
+	waitForFileLines(t, startsFile, 2)
+	waitForDoneResult(t, cs.Events())
 }
 
 func TestSend_PrependsProjectPromptOnFreshSession(t *testing.T) {
@@ -1074,8 +1193,12 @@ func TestClose_ForceKillsProcessStillRunningAfterTurnCompleted(t *testing.T) {
 	waitForThreadID(t, cs, "thread-overlap")
 	waitForDoneResult(t, cs.Events())
 
-	if err := cs.Send("second", "", nil, nil); err == nil || !strings.Contains(err.Error(), "turn already in progress") {
-		t.Fatalf("Send(second) error = %v, want turn already in progress", err)
+	followup := make(chan error, 1)
+	go func() { followup <- cs.Send("second", "", nil, nil) }()
+	select {
+	case err := <-followup:
+		t.Fatalf("Send(second) returned before the first process exited: %v", err)
+	case <-time.After(50 * time.Millisecond):
 	}
 	waitForFileLines(t, startsFile, 1)
 
@@ -1085,6 +1208,14 @@ func TestClose_ForceKillsProcessStillRunningAfterTurnCompleted(t *testing.T) {
 	}
 	if elapsed := time.Since(closeStarted); elapsed > time.Second {
 		t.Fatalf("Close took too long after force killing tracked process: %v", elapsed)
+	}
+	select {
+	case err := <-followup:
+		if err != context.Canceled {
+			t.Fatalf("Send(second) after Close = %v, want context.Canceled", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("Close did not unblock the waiting follow-up")
 	}
 
 	select {
@@ -1153,4 +1284,87 @@ func waitForFileLines(t *testing.T, path string, want int) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %d lines in %s", want, path)
+}
+
+func TestGoalRolloutTerminalSnapshotOverridesActive(t *testing.T) {
+	for _, status := range []string{"blocked", "paused", "complete", "stalled", "usageLimited", "budgetLimited"} {
+		t.Run(status, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rollout.jsonl")
+			latest := map[string]any{"type": "response_item", "payload": map[string]any{"type": "custom_tool_call_output", "output": []any{map[string]any{"type": "input_text", "text": `{"goal":{"status":"` + status + `"}}`}}}}
+			line, _ := json.Marshal(latest)
+			data := `{"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"status":"active"}}}` + "\n" + string(line) + "\n"
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, known, err := readGoalStatusFromRollout(path)
+			if err != nil || !known || got != status {
+				t.Fatalf("got %q %v %v", got, known, err)
+			}
+		})
+	}
+}
+func TestGoalParserIgnoresChatAndToolInputs(t *testing.T) {
+	for _, payload := range []string{
+		`{"type":"message","goal":{"status":"active"}}`,
+		`{"type":"custom_tool_call","input":"{\"goal\":{\"status\":\"active\"}}"}`,
+	} {
+		if _, known, _ := parseGoalStatusRecord("response_item", json.RawMessage(payload)); known {
+			t.Fatal("non-output record matched")
+		}
+	}
+}
+func TestGoalNullClearsSnapshot(t *testing.T) {
+	_, known, cleared := parseGoalStatusRecord("response_item", json.RawMessage(`{"type":"function_call_output","output":"{\"goal\":null}"}`))
+	if known || !cleared {
+		t.Fatal("null must clear previous active state")
+	}
+}
+
+func TestGoalContinuationResultAllowsImmediateNextSend(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "bin")
+	if err := os.MkdirAll(bin, 0755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\nprintf '%s\\n' '{\"type\":\"turn.completed\"}'\nsleep 0.1\n"
+	ps := `[Console]::Out.WriteLine('{"type":"turn.completed"}'); Start-Sleep -Milliseconds 100`
+	writeFakeCodexScript(t, bin, script, ps)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	cs, err := newCodexSession(context.Background(), "codex", nil, dir, "", "", "", "thread-goal", "", nil, "", "", "", goalContinuationOptions{Enabled: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = cs.Close() }()
+	if err := cs.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-cs.Events():
+		if event.Type != core.EventResult {
+			t.Fatalf("event=%v", event)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("no completion")
+	}
+	if err := cs.Send("next", "", nil, nil); err != nil {
+		t.Fatalf("immediate continuation: %v", err)
+	}
+}
+
+func TestGoalRolloutReadsPastLineLargerThanTwoMiB(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout.jsonl")
+	active := `{"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"status":"active"}}}`
+	large := `{"type":"response_item","payload":{"type":"message","text":"` + strings.Repeat("x", 3*1024*1024) + `"}}`
+	for _, status := range []string{"active", "complete"} {
+		t.Run(status, func(t *testing.T) {
+			latest := `{"type":"event_msg","payload":{"type":"thread_goal_updated","goal":{"status":"` + status + `"}}}`
+			if err := os.WriteFile(path, []byte(active+"\n"+large+"\n"+latest+"\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			got, known, err := readGoalStatusFromRollout(path)
+			if err != nil || !known || got != status {
+				t.Fatalf("got %q %v %v, want %q", got, known, err, status)
+			}
+		})
+	}
 }

@@ -3,6 +3,8 @@ package engine_matrix
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -105,10 +107,13 @@ type matrixSession struct {
 
 func (s *matrixSession) Send(prompt string, _ string, _ []core.ImageAttachment, _ []core.FileAttachment) error {
 	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.alive {
+		return fmt.Errorf("matrix session is closed")
+	}
 	id := s.id
 	s.counter++
 	count := s.counter
-	s.mu.Unlock()
 
 	s.agent.addRecord(id, prompt)
 	s.events <- core.Event{Type: core.EventResult, Content: "matrix response " + id + " #" + strconv.Itoa(count), Done: true}
@@ -140,9 +145,58 @@ func (s *matrixSession) Close() error {
 	return nil
 }
 
+func TestMatrixSessionSendAfterCloseReturnsError(t *testing.T) {
+	agent := newMatrixAgent()
+	started, err := agent.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	session := started.(*matrixSession)
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := session.Send("late prompt", "late", nil, nil); err == nil {
+		t.Fatal("closed session accepted a late Send")
+	}
+	if got := agent.recordCount(); got != 0 {
+		t.Fatalf("closed session recorded %d late prompts", got)
+	}
+}
+
+func TestMatrixSessionCloseConcurrentSend(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		agent := newMatrixAgent()
+		started, err := agent.StartSession(context.Background(), "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		session := started.(*matrixSession)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Add(2)
+		var sendErr error
+		go func() {
+			defer wg.Done()
+			<-start
+			sendErr = session.Send("prompt", "id", nil, nil)
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			_ = session.Close()
+		}()
+		close(start)
+		wg.Wait()
+		if got := agent.recordCount(); (sendErr == nil && got != 1) || (sendErr != nil && got != 0) {
+			t.Fatalf("send error = %v, recorded prompts = %d", sendErr, got)
+		}
+	}
+}
+
 type matrixPlatform struct {
-	mu    sync.Mutex
-	texts []string
+	mu         sync.Mutex
+	texts      []string
+	sentNotify chan string // optional observer set before ReceiveMessage
 }
 
 func (p *matrixPlatform) Name() string { return "matrix" }
@@ -157,6 +211,9 @@ func (p *matrixPlatform) Send(_ context.Context, _ any, content string) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.texts = append(p.texts, content)
+	if p.sentNotify != nil {
+		p.sentNotify <- content
+	}
 	return nil
 }
 func (p *matrixPlatform) clear() {
@@ -188,12 +245,45 @@ func newMatrixEngine(t *testing.T) (*core.Engine, *matrixAgent, *matrixPlatform)
 	t.Helper()
 	agent := newMatrixAgent()
 	platform := &matrixPlatform{}
-	engine := core.NewEngine("release-core", agent, []core.Platform{platform}, t.TempDir()+"/sessions.json", core.LangEnglish)
+	dir := t.TempDir()
+	storePath := filepath.Join(dir, "sessions.json")
+	engine := core.NewEngine("release-core", agent, []core.Platform{platform}, storePath, core.LangEnglish)
 	t.Cleanup(func() {
 		engine.Stop()
 		_ = agent.Stop()
+		// Engine message handling is async (processInteractiveMessageWith):
+		// a session-store AtomicWriteFile may still be in flight after the
+		// last assertion passes. Wait for the store dir to settle so Go's
+		// TempDir RemoveAll cleanup does not race a concurrent writer and
+		// fail the test with "directory not empty".
+		waitStoreQuiescent(dir)
 	})
 	return engine, agent, platform
+}
+
+// waitStoreQuiescent polls the session store dir until no .tmp-* files
+// remain and sessions.json size is stable across 3 consecutive polls.
+// Bounded (~5s); a no-op for tests that never touched the store.
+func waitStoreQuiescent(dir string) {
+	deadline := time.Now().Add(5 * time.Second)
+	var lastSize int64 = -2
+	stable := 0
+	for time.Now().Before(deadline) {
+		tmp, _ := filepath.Glob(filepath.Join(dir, ".tmp-*"))
+		var size int64 = -1
+		if fi, err := os.Stat(filepath.Join(dir, "sessions.json")); err == nil {
+			size = fi.Size()
+		}
+		if len(tmp) == 0 && size == lastSize {
+			if stable++; stable >= 3 {
+				return
+			}
+		} else {
+			stable = 0
+			lastSize = size
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
 }
 
 func matrixMessage(content string) *core.Message {
@@ -291,6 +381,10 @@ func TestCustomPromptCommandThroughReceiveMessage(t *testing.T) {
 
 func TestUnknownSlashCommandNotifiesThenFallsThroughToAgent(t *testing.T) {
 	engine, agent, platform := newMatrixEngine(t)
+	const finalReply = "matrix response agent-session-1 #1"
+	replies := make(chan string, 8)
+	platform.sentNotify = replies
+	engine.SetReplyFooterEnabled(false)
 
 	receive(engine, platform, "/not-a-command keep this request")
 
@@ -298,5 +392,16 @@ func TestUnknownSlashCommandNotifiesThenFallsThroughToAgent(t *testing.T) {
 	records := agent.waitRecords(t, 1)
 	if !strings.Contains(records[0].prompt, "/not-a-command keep this request") {
 		t.Fatalf("unknown slash command should fall through to agent, got prompt %q", records[0].prompt)
+	}
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case reply := <-replies:
+			if reply == finalReply {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("final reply %q not observed; sent=%v", finalReply, platform.snapshot())
+		}
 	}
 }

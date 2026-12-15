@@ -33,10 +33,11 @@ func (s DoctorStatus) Icon() string {
 }
 
 type DoctorCheckResult struct {
-	Name    string
-	Status  DoctorStatus
-	Detail  string
-	Latency time.Duration
+	Name      string
+	Status    DoctorStatus
+	Detail    string
+	Latency   time.Duration
+	detailKey MsgKey // Optional localized detail; Detail remains the English fallback.
 }
 
 // DoctorChecker is an optional interface for agents to provide specific health checks.
@@ -67,13 +68,14 @@ type PlatformHealthInfo struct {
 
 // PlatformHealth is an optional interface that platforms can implement
 // to report runtime degradation. Platforms that do not implement it
-// are assumed to be healthy whenever they have started.
+// have unverified connection state in doctor reports.
 type PlatformHealth interface {
 	PlatformHealth() PlatformHealthInfo
 }
 
-// RunDoctorChecks performs all diagnostic checks.
-func RunDoctorChecks(ctx context.Context, agent Agent, platforms []Platform) []DoctorCheckResult {
+// RunDoctorChecks performs all diagnostic checks. dataDir is the configured
+// data directory; empty means the default ~/.cc-connect.
+func RunDoctorChecks(ctx context.Context, agent Agent, platforms []Platform, dataDir string) []DoctorCheckResult {
 	var results []DoctorCheckResult
 
 	results = append(results, checkAgentBinary(ctx, agent)...)
@@ -82,6 +84,7 @@ func RunDoctorChecks(ctx context.Context, agent Agent, platforms []Platform) []D
 	results = append(results, checkSystem(ctx)...)
 	results = append(results, checkDependencies()...)
 	results = append(results, checkNetwork(ctx)...)
+	results = append(results, checkDataDir(dataDir)...)
 
 	if dc, ok := agent.(DoctorChecker); ok {
 		results = append(results, dc.DoctorChecks(ctx)...)
@@ -133,40 +136,14 @@ func checkAgentBinary(ctx context.Context, agent Agent) []DoctorCheckResult {
 	}}
 }
 
-func checkAgentAuth(ctx context.Context, agent Agent) []DoctorCheckResult {
-	bin, label := agentCLIInfo(agent)
-	return checkCLIAuth(ctx, bin, []string{"--version"}, label)
-}
-
-func checkCLIAuth(ctx context.Context, bin string, args []string, label string) []DoctorCheckResult {
-	tctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-
-	start := time.Now()
-	cmd := exec.CommandContext(tctx, bin, args...)
-	out, err := cmd.CombinedOutput()
-	latency := time.Since(start)
-
-	if err != nil {
-		detail := strings.TrimSpace(string(out))
-		if detail == "" {
-			detail = err.Error()
-		}
-		if len(detail) > 120 {
-			detail = detail[:120] + "..."
-		}
-		return []DoctorCheckResult{{
-			Name:    fmt.Sprintf("%s Auth", label),
-			Status:  DoctorWarn,
-			Detail:  detail,
-			Latency: latency,
-		}}
-	}
+// A CLI version check is installation evidence, not authentication evidence.
+// Never run inference, refresh credentials or expose raw CLI diagnostics here.
+func checkAgentAuth(_ context.Context, agent Agent) []DoctorCheckResult {
+	_, label := agentCLIInfo(agent)
 	return []DoctorCheckResult{{
-		Name:    fmt.Sprintf("%s Auth", label),
-		Status:  DoctorPass,
-		Detail:  "OK",
-		Latency: latency,
+		Name: fmt.Sprintf("%s Auth", label), Status: DoctorWarn,
+		Detail:    NewI18n(LangEnglish).T(MsgDoctorAuthUnverified),
+		detailKey: MsgDoctorAuthUnverified,
 	}}
 }
 
@@ -174,15 +151,19 @@ func checkPlatforms(platforms []Platform) []DoctorCheckResult {
 	var results []DoctorCheckResult
 	for _, p := range platforms {
 		check := DoctorCheckResult{
-			Name:   fmt.Sprintf("Platform (%s)", p.Name()),
-			Status: DoctorPass,
-			Detail: "connected",
+			Name:      fmt.Sprintf("Platform (%s)", p.Name()),
+			Status:    DoctorWarn,
+			Detail:    NewI18n(LangEnglish).T(MsgDoctorPlatformUnverified),
+			detailKey: MsgDoctorPlatformUnverified,
 		}
 		// Issue #1618: platforms may implement PlatformHealth to flag
 		// degraded runtime state (e.g. Feishu/Lark bot open_id
 		// unresolved). Surface it as a Warn so operators can notice.
 		if ph, ok := p.(PlatformHealth); ok {
 			info := ph.PlatformHealth()
+			check.Status = DoctorPass
+			check.Detail = "connected"
+			check.detailKey = ""
 			if info.Degraded {
 				check.Status = DoctorWarn
 				check.Detail = "degraded: " + info.DegradedReason
@@ -426,31 +407,25 @@ func checkNetwork(ctx context.Context) []DoctorCheckResult {
 		}
 	}
 
-	// Check data directory
-	if home, err := os.UserHomeDir(); err == nil {
-		dataDir := filepath.Join(home, ".cc-connect")
-		if info, err := os.Stat(dataDir); err != nil {
-			results = append(results, DoctorCheckResult{
-				Name:   "Data Directory",
-				Status: DoctorWarn,
-				Detail: dataDir + " does not exist",
-			})
-		} else if !info.IsDir() {
-			results = append(results, DoctorCheckResult{
-				Name:   "Data Directory",
-				Status: DoctorFail,
-				Detail: dataDir + " is not a directory",
-			})
-		} else {
-			results = append(results, DoctorCheckResult{
-				Name:   "Data Directory",
-				Status: DoctorPass,
-				Detail: dataDir,
-			})
-		}
-	}
-
 	return results
+}
+
+// checkDataDir reports on the effective data directory: the configured
+// data_dir, or ~/.cc-connect when none is configured.
+func checkDataDir(dataDir string) []DoctorCheckResult {
+	if dataDir == "" {
+		home, err := os.UserHomeDir()
+		if err != nil {
+			return nil
+		}
+		dataDir = filepath.Join(home, ".cc-connect")
+	}
+	if info, err := os.Stat(dataDir); err != nil {
+		return []DoctorCheckResult{{Name: "Data Directory", Status: DoctorWarn, Detail: dataDir + " does not exist"}}
+	} else if !info.IsDir() {
+		return []DoctorCheckResult{{Name: "Data Directory", Status: DoctorFail, Detail: dataDir + " is not a directory"}}
+	}
+	return []DoctorCheckResult{{Name: "Data Directory", Status: DoctorPass, Detail: dataDir}}
 }
 
 // checkNameZh provides Chinese translations for common check names.
@@ -537,7 +512,11 @@ func FormatDoctorResults(results []DoctorCheckResult, i18n *I18n) string {
 		if r.Latency > 0 {
 			latStr = fmt.Sprintf(" (%s)", r.Latency.Round(time.Millisecond))
 		}
-		sb.WriteString(fmt.Sprintf("%s %s%s\n   %s\n\n", r.Status.Icon(), displayName, latStr, r.Detail))
+		detail := r.Detail
+		if r.detailKey != "" {
+			detail = i18n.T(r.detailKey)
+		}
+		fmt.Fprintf(&sb, "%s %s%s\n   %s\n\n", r.Status.Icon(), displayName, latStr, detail)
 	}
 
 	sb.WriteString(i18n.Tf(MsgDoctorSummary, passCount, warnCount, failCount))

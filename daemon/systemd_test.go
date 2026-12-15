@@ -18,6 +18,11 @@ func TestEscapeSystemdEnvValue(t *testing.T) {
 		{"new\nline", `new\nline`},
 		{"tab\there", `tab\there`},
 		{"return\rback", `return\rback`},
+		// systemd expands specifiers in Environment= values, so a literal %
+		// has to be doubled or the unit breaks / silently rewrites.
+		{`100%`, `100%%`},
+		{`/home/a%Q`, `/home/a%%Q`},
+		{`/home/a%n`, `/home/a%%n`},
 	}
 	for _, c := range cases {
 		if got := escapeSystemdEnvValue(c.in); got != c.want {
@@ -39,6 +44,40 @@ func TestBuildUnit_EscapesEnvValue(t *testing.T) {
 	out := mgr.buildUnit(cfg)
 	if !strings.Contains(out, `Environment="TRICKY=a\"b\\c"`) {
 		t.Errorf("expected escaped Environment line; got:\n%s", out)
+	}
+}
+
+// systemd expands specifiers in Environment= values, so a HOME containing a
+// literal % has to be doubled: %Q makes the unit invalid, and %n silently
+// expands to the unit name — pointing HOME at a directory that does not exist.
+func TestBuildUnit_EscapesPercentSpecifiersInHOME(t *testing.T) {
+	cases := []struct {
+		name string
+		home string
+		want string
+	}{
+		{"unknown specifier", `/home/a%Q`, `Environment="HOME=/home/a%%Q"`},
+		{"unit-name specifier", `/home/a%n`, `Environment="HOME=/home/a%%n"`},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			mgr := &systemdManager{system: true}
+			cfg := Config{
+				BinaryPath: "/bin/true",
+				WorkDir:    "/tmp",
+				LogFile:    "/tmp/log",
+				LogMaxSize: 1024,
+				EnvPATH:    "/usr/bin",
+				HomeDir:    c.home,
+			}
+			out := mgr.buildUnit(cfg)
+			if !strings.Contains(out, c.want) {
+				t.Fatalf("unit should render %s; got:\n%s", c.want, out)
+			}
+			if strings.Contains(out, c.home) {
+				t.Fatalf("unescaped %q leaked into the unit:\n%s", c.home, out)
+			}
+		})
 	}
 }
 
@@ -69,6 +108,66 @@ func TestBuildUnit_DropsEmptyValue(t *testing.T) {
 	}
 	if !strings.Contains(out, `Environment="OK=ok"`) {
 		t.Errorf("OK missing: %s", out)
+	}
+}
+
+// TestBuildUnit_IncludesHOME regresses the "Append system prompt file not
+// found" bug: systemd does not inherit HOME from the user's shell for
+// system units, so the daemon (and any subprocess it spawns) would fail
+// os.UserHomeDir() and config.Load would fall back to a relative
+// data_dir that resolves against work_dir instead of the user home.
+// The install-time capture of HomeDir is now baked into the unit as an
+// Environment= line to guarantee the daemon sees the correct home.
+func TestBuildUnit_IncludesHOME(t *testing.T) {
+	mgr := &systemdManager{system: false}
+	cfg := Config{
+		BinaryPath: "/bin/true",
+		WorkDir:    "/tmp",
+		LogFile:    "/tmp/log",
+		LogMaxSize: 1024,
+		EnvPATH:    "/usr/bin",
+		HomeDir:    "/home/app",
+	}
+	out := mgr.buildUnit(cfg)
+	if !strings.Contains(out, `Environment="HOME=/home/app"`) {
+		t.Fatalf("unit should include HOME=/home/app when HomeDir is set; got:\n%s", out)
+	}
+}
+
+// TestBuildUnit_OmitsHOMEWhenEmpty ensures the unit does not emit an
+// empty HOME= line when the caller could not determine one.
+func TestBuildUnit_OmitsHOMEWhenEmpty(t *testing.T) {
+	mgr := &systemdManager{system: false}
+	cfg := Config{
+		BinaryPath: "/bin/true",
+		WorkDir:    "/tmp",
+		LogFile:    "/tmp/log",
+		LogMaxSize: 1024,
+		EnvPATH:    "/usr/bin",
+	}
+	out := mgr.buildUnit(cfg)
+	if strings.Contains(out, `Environment="HOME=`) {
+		t.Fatalf("unit should omit HOME= when HomeDir empty; got:\n%s", out)
+	}
+}
+
+func TestBuildUnit_EnvExtraHOMEDoesNotOverrideTemplateHOME(t *testing.T) {
+	mgr := &systemdManager{system: false}
+	cfg := Config{
+		BinaryPath: "/bin/true",
+		WorkDir:    "/tmp",
+		LogFile:    "/tmp/log",
+		LogMaxSize: 1024,
+		EnvPATH:    "/usr/bin",
+		HomeDir:    "/home/app",
+		EnvExtra:   map[string]string{"HOME": "/should-not-override"},
+	}
+	out := mgr.buildUnit(cfg)
+	if strings.Contains(out, "/should-not-override") {
+		t.Fatalf("EnvExtra HOME leaked past template ownership: %s", out)
+	}
+	if !strings.Contains(out, `Environment="HOME=/home/app"`) {
+		t.Fatalf("expected template HOME /home/app to survive; got:\n%s", out)
 	}
 }
 

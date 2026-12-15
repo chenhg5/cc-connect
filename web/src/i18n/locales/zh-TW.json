@@ -8,7 +8,10 @@
     "cron": "排程工作",
     "bridge": "橋接",
     "skills": "技能",
-    "system": "系統"
+    "system": "系統",
+    "openMenu": "開啟選單",
+    "closeMenu": "關閉選單",
+    "navigation": "導覽選單"
   },
   "dashboard": {
     "title": "總覽",
@@ -56,13 +59,41 @@
       "overview": "總覽",
       "providers": "供應商",
       "heartbeat": "心跳",
-      "settings": "設定"
-    }
+      "settings": "設定",
+      "workspaces": "工作區"
+    },
+    "workspaceMode": "多工作區模式",
+    "workspaceModeHint": "在共享的基礎目錄下，將不同的聊天頻道路由到不同的工作目錄。",
+    "workspaceModeEnable": "啟用多工作區模式",
+    "workspaceModeWarning": "切換模式需要重新啟動服務。多工作區模式開啟後，單一的 work_dir 將不再使用。",
+    "workspaceBaseDir": "基礎目錄",
+    "workspaceBaseDirRequired": "啟用多工作區模式需要設定基礎目錄。",
+    "workspaceModeConfirm": "修改工作區模式需要重新啟動服務，確定繼續嗎？",
+    "workspaceBindings": "頻道綁定",
+    "workspaceNoBindings": "尚無頻道綁定到工作區。",
+    "workspaceActive": "運行中",
+    "workspaceIdle": "閒置",
+    "workspaceAddBinding": "綁定頻道",
+    "workspaceChannelKey": "頻道 Key",
+    "workspaceChannelName": "頻道名稱（可選）",
+    "workspacePath": "工作區路徑",
+    "workspaceSuggestions": "base_dir 中未綁定的目錄：",
+    "workspaceBind": "綁定"
   },
   "sessions": {
     "title": "工作階段",
     "id": "編號",
     "sessionKey": "工作階段金鑰",
+    "userName": "使用者名稱",
+    "userId": "使用者 ID",
+    "chatName": "聊天名稱",
+    "chatId": "聊天 ID",
+    "chatType": "聊天類型",
+    "chatTypeGroup": "群聊",
+    "chatTypeSingle": "單聊",
+    "sessionId": "會話 ID",
+    "agentSessionId": "Agent 會話 ID",
+    "copy": "複製",
     "name": "名稱",
     "platform": "平台",
     "active": "使用中",
@@ -82,7 +113,9 @@
     "bridgeConnected": "已連線",
     "bridgeConnecting": "連線中...",
     "bridgeDisconnected": "未連線",
-    "bridgeNotAvailable": "Bridge 未啟用。請在 config.toml 中啟用 [bridge] 以支援網頁聊天。"
+    "bridgeNotAvailable": "Bridge 未啟用。請在 config.toml 中啟用 [bridge] 以支援網頁聊天。",
+    "managementUnavailable": "無法連線管理 API，或驗證失敗。請檢查 API 連線和權杖。",
+    "bridgeStartFailed": "Bridge 啟動失敗{{detail}}。請檢查伺服器日誌。"
   },
   "providers": {
     "title": "模型供應商",

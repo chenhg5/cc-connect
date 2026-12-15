@@ -1,6 +1,7 @@
 package codex
 
 import (
+	"os"
 	"testing"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -70,15 +71,37 @@ func TestNormalizeAppServerURL_EmptyDefaultsToStdio(t *testing.T) {
 	}
 }
 
-func TestWorkspaceAgentOptions_PreservesStdIOAppServerURL(t *testing.T) {
-	a := &Agent{
-		backend:      "app_server",
-		appServerURL: normalizeAppServerURL("stdio"),
+func TestWorkspaceAgentOptions_PreservesWorkspaceDependencies(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtimeRoot := t.TempDir()
+	original, err := New(map[string]any{
+		"cmd":                            []string{bin},
+		"backend":                        "app_server",
+		"app_server_url":                 "stdio",
+		"workspace_dependencies":         true,
+		"workspace_dependencies_runtime": runtimeRoot,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	recreated, err := New(original.(*Agent).WorkspaceAgentOptions())
+	if err != nil {
+		t.Fatal(err)
 	}
 
-	opts := a.WorkspaceAgentOptions()
-	if got := opts["app_server_url"]; got != "stdio://" {
-		t.Fatalf("WorkspaceAgentOptions()[app_server_url] = %#v, want stdio://", got)
+	opts := recreated.(*Agent).WorkspaceAgentOptions()
+	for key, want := range map[string]any{
+		"backend":                        "app_server",
+		"app_server_url":                 "stdio://",
+		"workspace_dependencies":         true,
+		"workspace_dependencies_runtime": runtimeRoot,
+	} {
+		if got := opts[key]; got != want {
+			t.Errorf("recreated workspace option %q = %#v, want %#v", key, got, want)
+		}
 	}
 }
 
@@ -118,6 +141,12 @@ func TestIsCodexChatModel(t *testing.T) {
 		{"gpt-5.6-terra", true},
 		{"gpt-5.6-luna", true},
 
+		// GPT-6 and GPT-6.1 remain discoverable via /v1/models.
+		{"gpt-6-astra", true},
+		{"gpt-6-sol", true},
+		{"gpt-6-luna", true},
+		{"gpt-6.1-sol", true},
+
 		// Case insensitivity (defensive; ids from /v1/models are usually lower).
 		{"GPT-5.6", true},
 		{"Codex-Mini-Latest", true},
@@ -153,5 +182,28 @@ func TestIsCodexChatModel(t *testing.T) {
 				t.Fatalf("isCodexChatModel(%q) = %v, want %v", tc.id, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestGoalContinuationOptionsRoundTrip(t *testing.T) {
+	original := &Agent{goalAutoContinue: true, goalContinuationPrompt: "carry on", goalContinuationLimit: 7, cmd: "true"}
+	a, err := New(original.WorkspaceAgentOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := a.(*Agent)
+	if !got.goalAutoContinue || got.goalContinuationPrompt != "carry on" || got.goalContinuationLimit != 7 {
+		t.Fatal("workspace snapshot lost goal options")
+	}
+	for _, value := range []any{nil, 0, int64(0)} {
+		n, err := parseGoalContinuationLimit(value)
+		if err != nil || n != 0 {
+			t.Fatal("zero/unset should be unlimited")
+		}
+	}
+	for _, value := range []any{-1, "3", 1.5} {
+		if _, err := parseGoalContinuationLimit(value); err == nil {
+			t.Fatalf("accepted invalid cap %v", value)
+		}
 	}
 }
