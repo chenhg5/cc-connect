@@ -216,7 +216,7 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 		events:    make(chan core.Event, 64),
 		ctx:       ctx,
 		cancel:    cancel,
-		modelsCW:  loadModelsContextWindows(),
+		modelsCW:  loadModelsContextWindowsFromEnv(extraEnv),
 	}
 	s.alive.Store(true)
 

@@ -37,6 +37,12 @@ var _ core.SkillCatalogProvider = (*Agent)(nil)
 // are skipped by directory name before any file read, so their instructions
 // are never injected into the agent prompt.
 func (a *Agent) ListSkills(ctx context.Context) ([]*core.Skill, error) {
+	return a.ListSkillsWithEnv(ctx, nil)
+}
+
+// ListSkillsWithEnv returns the authoritative enabled skill catalog using
+// optional per-session env overrides without mutating shared Agent state.
+func (a *Agent) ListSkillsWithEnv(ctx context.Context, sessionEnv []string) ([]*core.Skill, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -44,7 +50,7 @@ func (a *Agent) ListSkills(ctx context.Context) ([]*core.Skill, error) {
 	workDir := a.workDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.sessionEnv...)
+	extraEnv = append(extraEnv, a.effectiveSessionEnvLocked(sessionEnv)...)
 	a.mu.RUnlock()
 
 	absDir, err := filepath.Abs(workDir)
@@ -256,11 +262,26 @@ func opencodeEnvTruthy(env opencodeEnvFunc, key string) bool {
 }
 
 func opencodeSkillDirsFiltered(workDir string, env opencodeEnvFunc) []string {
-	dirs := opencodeSkillDirs(workDir)
-	if env != nil && opencodeEnvTruthy(env, "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS") {
+	var opencodeConfigDir, claudeConfigDir string
+	disableClaude := false
+	if env != nil {
+		if v, ok := env("OPENCODE_CONFIG_DIR"); ok {
+			opencodeConfigDir = strings.TrimSpace(v)
+		}
+		if v, ok := env("CLAUDE_CONFIG_DIR"); ok {
+			claudeConfigDir = strings.TrimSpace(v)
+		}
+		disableClaude = opencodeEnvTruthy(env, "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS")
+	}
+	dirs := opencodeSkillDirsWithEnv(workDir, opencodeConfigDir, claudeConfigDir)
+	if disableClaude {
+		var cleanClaudeOverride string
+		if claudeConfigDir != "" {
+			cleanClaudeOverride = filepath.Clean(filepath.Join(filepath.Clean(claudeConfigDir), "skills"))
+		}
 		filtered := dirs[:0]
 		for _, d := range dirs {
-			if isClaudeCompatSkillDir(d) {
+			if isClaudeCompatSkillDir(d) || (cleanClaudeOverride != "" && filepath.Clean(d) == cleanClaudeOverride) {
 				continue
 			}
 			filtered = append(filtered, d)
@@ -283,9 +304,15 @@ func resolveOpencodeSkillPolicy(workDir, agentName string, env opencodeEnvFunc) 
 	home, _ := os.UserHomeDir()
 
 	sources := make([]json.RawMessage, 0, 4)
-	if home != "" {
+	globalConfigDir := ""
+	if cfgDir, ok := env("OPENCODE_CONFIG_DIR"); ok && strings.TrimSpace(cfgDir) != "" {
+		globalConfigDir = filepath.Clean(strings.TrimSpace(cfgDir))
+	} else if home != "" {
+		globalConfigDir = filepath.Join(home, ".config", "opencode")
+	}
+	if globalConfigDir != "" {
 		for _, name := range []string{"opencode.json", "opencode.jsonc"} {
-			data, err := readOpencodeConfigFile(filepath.Join(home, ".config", "opencode", name))
+			data, err := readOpencodeConfigFile(filepath.Join(globalConfigDir, name))
 			if err != nil {
 				return policy, err
 			}

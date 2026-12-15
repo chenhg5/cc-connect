@@ -60,6 +60,8 @@ type opencodeModelDiscoverySnapshot struct {
 	cmd         string
 	workDir     string
 	providerEnv []string
+	extraEnv    []string
+	isolated    bool
 	providerKey string
 	cachePath   string
 }
@@ -357,12 +359,19 @@ func (a *Agent) activeProviderKey() string {
 }
 
 func (a *Agent) modelDiscoverySnapshot() opencodeModelDiscoverySnapshot {
+	return a.modelDiscoverySnapshotForEnv(nil)
+}
+
+func (a *Agent) modelDiscoverySnapshotForEnv(sessionEnv []string) opencodeModelDiscoverySnapshot {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
+	activeSessionEnv := a.effectiveSessionEnvLocked(sessionEnv)
 	return opencodeModelDiscoverySnapshot{
 		cmd:         a.cmd,
 		workDir:     a.workDir,
 		providerEnv: append([]string(nil), a.providerEnvLocked()...),
+		extraEnv:    a.effectiveEnvLocked(sessionEnv),
+		isolated:    len(activeSessionEnv) > 0,
 		providerKey: a.activeProviderKeyLocked(),
 		cachePath:   a.modelCachePath,
 	}
@@ -474,8 +483,12 @@ func (a *Agent) storePersistentModelCache(snapshot opencodeModelDiscoverySnapsho
 func (a *Agent) discoverModelsWithSnapshot(ctx context.Context, snapshot opencodeModelDiscoverySnapshot) []core.ModelOption {
 	c := exec.CommandContext(ctx, snapshot.cmd, "models")
 	c.Dir = snapshot.workDir
-	if len(snapshot.providerEnv) > 0 {
-		c.Env = append(os.Environ(), snapshot.providerEnv...)
+	env := snapshot.extraEnv
+	if len(env) == 0 {
+		env = snapshot.providerEnv
+	}
+	if len(env) > 0 {
+		c.Env = core.MergeEnv(os.Environ(), env)
 	}
 	out, err := c.Output()
 	if err != nil {
@@ -497,20 +510,31 @@ func (a *Agent) discoverModelsWithSnapshot(ctx context.Context, snapshot opencod
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	return a.AvailableModelsWithEnv(ctx, nil)
+}
+
+// AvailableModelsWithEnv discovers available models using optional per-session
+// env overrides without reading from or polluting the shared persistent cache
+// when session-scoped overrides are present.
+func (a *Agent) AvailableModelsWithEnv(ctx context.Context, sessionEnv []string) []core.ModelOption {
 	a.mu.RLock()
 	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx)
 	a.mu.RUnlock()
 	if len(minimaxModels) > 0 {
 		return minimaxModels
 	}
-	snapshot := a.modelDiscoverySnapshot()
-	if models := a.persistentModelsForSnapshot(snapshot); len(models) > 0 {
-		a.startPersistentModelRefresh(snapshot, false)
-		return models
+	snapshot := a.modelDiscoverySnapshotForEnv(sessionEnv)
+	if !snapshot.isolated {
+		if models := a.persistentModelsForSnapshot(snapshot); len(models) > 0 {
+			a.startPersistentModelRefresh(snapshot, false)
+			return models
+		}
 	}
 	if models := a.discoverModelsWithSnapshot(ctx, snapshot); len(models) > 0 {
-		if err := a.storePersistentModelCache(snapshot, models); err != nil {
-			slog.Warn("opencode: persist discovered model cache failed", "path", a.modelCachePath, "err", err)
+		if !snapshot.isolated {
+			if err := a.storePersistentModelCache(snapshot, models); err != nil {
+				slog.Warn("opencode: persist discovered model cache failed", "path", a.modelCachePath, "err", err)
+			}
 		}
 		return models
 	}
@@ -525,6 +549,20 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	}
 }
 
+func (a *Agent) effectiveSessionEnvLocked(sessionEnv []string) []string {
+	if sessionEnv != nil {
+		return append([]string(nil), sessionEnv...)
+	}
+	return append([]string(nil), a.sessionEnv...)
+}
+
+func (a *Agent) effectiveEnvLocked(sessionEnv []string) []string {
+	env := append([]string(nil), a.configEnv...)
+	env = append(env, a.providerEnvLocked()...)
+	env = append(env, a.effectiveSessionEnvLocked(sessionEnv)...)
+	return env
+}
+
 func (a *Agent) SetSessionEnv(env []string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -532,7 +570,7 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, "", "")
+	return a.startSession(ctx, sessionID, "", "", nil)
 }
 
 // StartSessionWithModel starts or resumes a session with a per-session model
@@ -540,17 +578,37 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 // When the model belongs to a configured provider, that provider's env is
 // used for this session only; the shared active provider is unchanged.
 func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "", nil)
 }
 
 // StartSessionWithReasoningEffort starts or resumes a session with a
 // per-session model and reasoning effort (passed as --variant) without
 // changing the agent defaults. An empty model or effort uses the default.
 func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort))
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort), nil)
 }
 
-func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, variantOverride string) (core.AgentSession, error) {
+// StartSessionWithEnv starts an opencode session using explicit per-session env
+// overrides without mutating shared Agent state.
+func (a *Agent) StartSessionWithEnv(ctx context.Context, sessionID string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "", "", sessionEnv)
+}
+
+// StartSessionWithModelAndEnv starts or resumes a session with both a
+// per-session model override and explicit per-session env overrides without
+// mutating shared Agent state.
+func (a *Agent) StartSessionWithModelAndEnv(ctx context.Context, sessionID, model string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "", sessionEnv)
+}
+
+// StartSessionWithReasoningEffortAndEnv starts or resumes a session with
+// per-session model, reasoning effort, and env overrides without mutating
+// shared Agent state.
+func (a *Agent) StartSessionWithReasoningEffortAndEnv(ctx context.Context, sessionID, model, effort string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort), sessionEnv)
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, variantOverride string, sessionEnv []string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	variant := a.variant
@@ -569,7 +627,7 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, vari
 	} else {
 		extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	}
-	extraEnv = append(extraEnv, a.sessionEnv...)
+	extraEnv = append(extraEnv, a.effectiveSessionEnvLocked(sessionEnv)...)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
 	if modelOverride == "" && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
@@ -622,12 +680,19 @@ func withHeadlessQuestionDenied(env []string) []string {
 }
 
 // ListSessions runs `opencode session list` and parses the JSON output.
-func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	return a.ListSessionsWithEnv(ctx, nil)
+}
+
+// ListSessionsWithEnv runs `opencode session list` with optional per-session
+// env overrides without mutating shared Agent state.
+func (a *Agent) ListSessionsWithEnv(_ context.Context, sessionEnv []string) ([]core.AgentSessionInfo, error) {
 	a.mu.RLock()
 	cmd := a.cmd
 	workDir := a.workDir
+	extraEnv := a.effectiveEnvLocked(sessionEnv)
 	a.mu.RUnlock()
-	return listOpencodeSessions(cmd, workDir)
+	return listOpencodeSessionsWithEnv(cmd, workDir, extraEnv)
 }
 
 // Stop closes refresh admission and joins background model-cache refreshes.
@@ -647,15 +712,25 @@ const deleteSessionTimeout = 30 * time.Second
 const deleteSessionWaitDelay = time.Second
 
 func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	return a.DeleteSessionWithEnv(ctx, sessionID, nil)
+}
+
+// DeleteSessionWithEnv removes an OpenCode session using optional per-session
+// env overrides without mutating shared Agent state.
+func (a *Agent) DeleteSessionWithEnv(ctx context.Context, sessionID string, sessionEnv []string) error {
 	a.mu.RLock()
 	cmd := a.cmd
 	workDir := a.workDir
+	extraEnv := a.effectiveEnvLocked(sessionEnv)
 	a.mu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(ctx, deleteSessionTimeout)
 	defer cancel()
 	c := exec.CommandContext(ctx, cmd, "session", "delete", sessionID)
 	c.Dir = workDir
+	if len(extraEnv) > 0 {
+		c.Env = core.MergeEnv(os.Environ(), extraEnv)
+	}
 	c.WaitDelay = deleteSessionWaitDelay
 	cleanup := configureDeleteProcess(c)
 	// Never return from a timeout select while deletion is still running:
@@ -754,10 +829,16 @@ func (a *Agent) GlobalMemoryFile() string {
 // up to the repository root, plus the global OpenCode/Claude/agents locations.
 // See https://opencode.ai/docs/skills/.
 func (a *Agent) SkillDirs() []string {
+	return a.SkillDirsWithEnv(nil)
+}
+
+// SkillDirsWithEnv resolves OpenCode skill directories using optional
+// per-session env overrides.
+func (a *Agent) SkillDirsWithEnv(sessionEnv []string) []string {
 	a.mu.RLock()
 	workDir := a.workDir
 	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.sessionEnv...)
+	extraEnv = append(extraEnv, a.effectiveSessionEnvLocked(sessionEnv)...)
 	a.mu.RUnlock()
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
@@ -767,16 +848,26 @@ func (a *Agent) SkillDirs() []string {
 }
 
 func opencodeSkillDirs(workDir string) []string {
+	return opencodeSkillDirsWithEnv(workDir, "", "")
+}
+
+func opencodeSkillDirsWithEnv(workDir, opencodeConfigDir, claudeConfigDir string) []string {
 	homeDir, _ := os.UserHomeDir()
 	projectDirs := walkUpOpencodeProjectSkillDirs(workDir, homeDir)
 	userDirs := make([]string, 0, 3)
+	if cfgDir := strings.TrimSpace(opencodeConfigDir); cfgDir != "" {
+		userDirs = append(userDirs, filepath.Join(filepath.Clean(cfgDir), "skills"))
+	} else if homeDir != "" {
+		userDirs = append(userDirs, filepath.Join(homeDir, ".config", "opencode", "skills"))
+	}
+	if cfgDir := strings.TrimSpace(claudeConfigDir); cfgDir != "" {
+		userDirs = append(userDirs, filepath.Join(filepath.Clean(cfgDir), "skills"))
+	} else if homeDir != "" {
+		// OpenCode shares the Claude- and agents-format SKILL.md layouts.
+		userDirs = append(userDirs, filepath.Join(homeDir, ".claude", "skills"))
+	}
 	if homeDir != "" {
-		userDirs = append(userDirs,
-			filepath.Join(homeDir, ".config", "opencode", "skills"),
-			// OpenCode shares the Claude- and agents-format SKILL.md layouts.
-			filepath.Join(homeDir, ".claude", "skills"),
-			filepath.Join(homeDir, ".agents", "skills"),
-		)
+		userDirs = append(userDirs, filepath.Join(homeDir, ".agents", "skills"))
 	}
 	return uniqueOpencodeSkillDirs(append(projectDirs, userDirs...))
 }
@@ -963,8 +1054,15 @@ type opencodeSessionEntry struct {
 }
 
 func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) {
+	return listOpencodeSessionsWithEnv(cmd, workDir, nil)
+}
+
+func listOpencodeSessionsWithEnv(cmd, workDir string, extraEnv []string) ([]core.AgentSessionInfo, error) {
 	c := exec.Command(cmd, "session", "list", "--format", "json")
 	c.Dir = workDir
+	if len(extraEnv) > 0 {
+		c.Env = core.MergeEnv(os.Environ(), extraEnv)
+	}
 
 	out, err := c.Output()
 	if err != nil {
@@ -976,7 +1074,7 @@ func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) 
 		return nil, fmt.Errorf("opencode: parse session list: %w", err)
 	}
 
-	msgCounts := querySessionMessageCounts()
+	msgCounts := querySessionMessageCountsWithEnv(extraEnv)
 
 	var sessions []core.AgentSessionInfo
 	for _, e := range entries {
@@ -1023,7 +1121,11 @@ func sameResolvedOpencodeDir(a, b string) bool {
 // querySessionMessageCounts uses the sqlite3 CLI to read message counts from
 // OpenCode's local database. Returns an empty map on any failure.
 func querySessionMessageCounts() map[string]int {
-	dbPath := opencodeDBPath()
+	return querySessionMessageCountsWithEnv(nil)
+}
+
+func querySessionMessageCountsWithEnv(extraEnv []string) map[string]int {
+	dbPath := opencodeDBPathForEnv(extraEnv)
 	if dbPath == "" {
 		return nil
 	}
@@ -1058,16 +1160,50 @@ func querySessionMessageCounts() map[string]int {
 }
 
 func opencodeDBPath() string {
-	if dbPath := os.Getenv("OPENCODE_DB"); dbPath != "" {
+	return opencodeDBPathForEnv(nil)
+}
+
+func envLookupValue(env []string, key string) (string, bool) {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(env[i], prefix); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				return trimmed, true
+			}
+			return "", false
+		}
+	}
+	return "", false
+}
+
+func opencodeDBPathForEnv(extraEnv []string) string {
+	if dbPath, ok := envLookupValue(extraEnv, "OPENCODE_DB"); ok {
 		if dbPath == ":memory:" || filepath.IsAbs(dbPath) {
 			return dbPath
 		}
-		return filepath.Join(opencodeDataDir(), dbPath)
+		return filepath.Join(opencodeDataDirForEnv(extraEnv), dbPath)
 	}
-	return filepath.Join(opencodeDataDir(), "opencode.db")
+	// If the session overrides XDG_DATA_HOME without specifying OPENCODE_DB,
+	// keep it isolated from any ambient process-level OPENCODE_DB.
+	if _, hasXDGOverride := envLookupValue(extraEnv, "XDG_DATA_HOME"); !hasXDGOverride {
+		if dbPath := os.Getenv("OPENCODE_DB"); dbPath != "" {
+			if dbPath == ":memory:" || filepath.IsAbs(dbPath) {
+				return dbPath
+			}
+			return filepath.Join(opencodeDataDirForEnv(extraEnv), dbPath)
+		}
+	}
+	return filepath.Join(opencodeDataDirForEnv(extraEnv), "opencode.db")
 }
 
 func opencodeDataDir() string {
+	return opencodeDataDirForEnv(nil)
+}
+
+func opencodeDataDirForEnv(extraEnv []string) string {
+	if xdg, ok := envLookupValue(extraEnv, "XDG_DATA_HOME"); ok {
+		return filepath.Join(xdg, "opencode")
+	}
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
 		return filepath.Join(xdg, "opencode")
 	}

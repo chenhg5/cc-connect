@@ -87,6 +87,21 @@ func (r *CommandRegistry) SetAgentDirs(dirs []string) {
 	r.agentDirs = append([]string(nil), dirs...)
 }
 
+// WithAgentDirs returns a lightweight session-local view sharing a snapshot of
+// registered custom commands while substituting agentDirs.
+func (r *CommandRegistry) WithAgentDirs(dirs []string) *CommandRegistry {
+	r.mu.RLock()
+	cmds := make(map[string]*CustomCommand, len(r.commands))
+	for k, v := range r.commands {
+		cmds[k] = v
+	}
+	r.mu.RUnlock()
+	return &CommandRegistry{
+		commands:  cmds,
+		agentDirs: append([]string(nil), dirs...),
+	}
+}
+
 // Resolve looks up a command by name. Config commands take priority, then
 // agent command directories are scanned for a matching .md file.
 // Hyphens and underscores are treated as equivalent so that Telegram-sanitized

@@ -414,7 +414,8 @@ func queuedBusyInput(p Platform, msg *Message) queuedMessage {
 		silentEmpty:             msg.SilentEmpty,
 		userID:                  msg.UserID, userName: msg.UserName, msgPlatform: msg.Platform,
 		msgSessionKey: msg.SessionKey, channelKey: msg.ChannelKey, userMessageTimeMs: msg.UserMessageTimeMs,
-		sentAtMs: msg.sentAtForPrompt(),
+		sentAtMs:   msg.sentAtForPrompt(),
+		sessionEnv: SanitizeSessionEnv(msg.SessionEnv),
 	}
 }
 

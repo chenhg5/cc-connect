@@ -82,7 +82,7 @@ func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 		return
 	}
 	laneKey := e.messageLaneKey(msg)
-	candidates, err := e.listCommandSessions(agent, sessions, laneKey)
+	candidates, err := e.listCommandSessionsForMessage(agent, sessions, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSearchError, err))
 		return

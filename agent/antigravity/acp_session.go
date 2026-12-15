@@ -127,8 +127,12 @@ type agyACPSession struct {
 	supportsClose         bool
 }
 
-func buildAgyACPArgs(extraArgs []string, mode string) []string {
+func buildAgyACPArgs(extraArgs []string, mode string, env []string) []string {
 	args := append(append([]string{}, extraArgs...), "acp")
+	if geminiDir := resolveAgyGeminiDir(env); geminiDir != "" {
+		// Antigravity currently names this compatibility flag --gemini_dir.
+		args = append(args, "--gemini_dir="+geminiDir)
+	}
 	switch mode {
 	case "yolo":
 		args = append(args, "--dangerously-skip-permissions")
@@ -147,7 +151,7 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 	if err != nil {
 		return nil, err
 	}
-	args := buildAgyACPArgs(extraArgs, mode)
+	args := buildAgyACPArgs(extraArgs, mode, env)
 	s := &agyACPSession{
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
 		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
