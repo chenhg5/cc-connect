@@ -77,9 +77,11 @@ func parseAttachmentWaitOptions(name string, opts map[string]any) (string, time.
 // stagedAttachment is the metadata of one attachment message. Media bytes are
 // fetched on release; mention-mode expiration drops metadata without IO.
 type stagedAttachment struct {
-	messageID string
-	msgType   string
-	content   string
+	messageID    string
+	strictToken  *core.InboundAdmission
+	createTimeMs int64
+	msgType      string
+	content      string
 	// next-mode timeout needs the original dispatch destination.
 	sessionKey string
 	userID     string
@@ -92,6 +94,87 @@ type attachmentStage struct {
 	items []stagedAttachment
 	timer *time.Timer
 	gen   uint64
+}
+
+// Epochs exist only while a strict stage lease is in flight. A clear advances
+// that key's epoch, so a late failed claim cannot restore pre-clear members.
+type stageClearEpoch struct {
+	value  uint64
+	leases int
+}
+
+// A strict trigger borrows staged metadata until Core publishes the entire
+// provider-member claim. Detaching under stageMu prevents a timer or another
+// trigger from dispatching those same members while the claim is in flight.
+type strictStageLease struct {
+	p     *Platform
+	key   string
+	items []stagedAttachment
+	epoch uint64
+	done  bool
+}
+
+func (p *Platform) reserveStrictStage(sessionKey, userID string) *strictStageLease {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	stage := p.attachmentStages[key]
+	if stage == nil || len(stage.items) == 0 {
+		return nil
+	}
+	delete(p.attachmentStages, key)
+	if stage.timer != nil {
+		stage.timer.Stop()
+	}
+	if p.attachmentStageEpochs == nil {
+		p.attachmentStageEpochs = make(map[string]*stageClearEpoch)
+	}
+	clear := p.attachmentStageEpochs[key]
+	if clear == nil {
+		clear = &stageClearEpoch{}
+		p.attachmentStageEpochs[key] = clear
+	}
+	clear.leases++
+	return &strictStageLease{p: p, key: key, items: stage.items, epoch: clear.value}
+}
+
+func (lease *strictStageLease) finish(claimed bool) {
+	if lease == nil {
+		return
+	}
+	p := lease.p
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	if lease.done {
+		return
+	}
+	lease.done = true
+	clear := p.attachmentStageEpochs[lease.key]
+	validEpoch := clear != nil && clear.value == lease.epoch
+	if clear != nil {
+		clear.leases--
+		if clear.leases == 0 {
+			delete(p.attachmentStageEpochs, lease.key)
+		}
+	}
+	if claimed || p.attachmentStageStopped || !validEpoch {
+		return
+	}
+	if p.attachmentStages == nil {
+		p.attachmentStages = make(map[string]*attachmentStage)
+	}
+	stage := p.attachmentStages[lease.key]
+	if stage == nil {
+		stage = &attachmentStage{}
+		p.attachmentStages[lease.key] = stage
+	}
+	if stage.timer != nil {
+		stage.timer.Stop()
+	}
+	stage.items = append(append([]stagedAttachment(nil), lease.items...), stage.items...)
+	stage.gen++
+	ref, gen := stage, stage.gen
+	stage.timer = time.AfterFunc(p.attachmentWaitWindow(), func() { p.expireAttachmentStage(lease.key, ref, gen) })
 }
 
 func (p *Platform) attachmentWaitMentionEnabled() bool {
@@ -227,7 +310,7 @@ func (p *Platform) releaseNextAttachments(items []stagedAttachment) {
 		}
 	}
 	p.dispatchMessageWithHistory(context.Background(), "text", `{"text":""}`, nil,
-		last.messageID, last.sessionKey, last.userID, last.chatID, rctx, parentID, 0,
+		last.messageID, last.sessionKey, last.userID, last.chatID, rctx, parentID, last.createTimeMs,
 		groupHistoryContext{}, items)
 }
 
@@ -257,9 +340,30 @@ func (p *Platform) hasStagedAttachments(sessionKey, userID string) bool {
 }
 
 func (p *Platform) clearStagedAttachments(sessionKey, userID string) {
-	if items := p.takeStagedAttachments(sessionKey, userID); len(items) > 0 {
-		slog.Info(p.tag()+": staged attachments cleared by /new", "session_key", sessionKey, "count", len(items))
+	count := p.clearStagedAttachmentsState(sessionKey, userID)
+	if count > 0 {
+		slog.Info(p.tag()+": staged attachments cleared by /new", "session_key", sessionKey, "count", count)
 	}
+}
+
+// clearStagedAttachmentsState is safe to call from the Core admission gate:
+// it only takes the stage mutex and never logs, downloads or calls Core.
+func (p *Platform) clearStagedAttachmentsState(sessionKey, userID string) int {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	stage := p.attachmentStages[key]
+	delete(p.attachmentStages, key)
+	if stage != nil && stage.timer != nil {
+		stage.timer.Stop()
+	}
+	if clear := p.attachmentStageEpochs[key]; clear != nil {
+		clear.value++
+	}
+	p.attachmentStageMu.Unlock()
+	if stage != nil && len(stage.items) > 0 {
+		return len(stage.items)
+	}
+	return 0
 }
 
 // dropAllStagedAttachments is called from Stop(). Mention-mode stages are

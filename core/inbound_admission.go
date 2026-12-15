@@ -58,17 +58,18 @@ const (
 // InboundAdmission is an opaque, process-local eligibility reservation. It
 // is not a durable claim. Its pointer and nonce must match the Engine record.
 type InboundAdmission struct {
-	owner        *inboundAdmissions
-	request      InboundAdmissionRequest
-	key          string
-	scope        string
-	generation   uint64
-	nonce        [16]byte
-	expiresAt    time.Time
-	terminalAt   time.Time
-	state        inboundAdmissionState
-	lease        *inboundBatchLease
-	voicePending bool // committed voice awaiting its one internal STT continuation
+	owner          *inboundAdmissions
+	request        InboundAdmissionRequest
+	key            string
+	scope          string
+	generation     uint64
+	nonce          [16]byte
+	expiresAt      time.Time
+	terminalAt     time.Time
+	state          inboundAdmissionState
+	lease          *inboundBatchLease
+	voicePending   bool // committed voice awaiting its one internal STT continuation
+	inboundPending bool // committed ordinary delivery awaiting Agent handoff
 }
 
 type inboundBatchLease struct {
@@ -82,11 +83,12 @@ type inboundBatchLease struct {
 // InboundCommittedReceipt can only be made by a successful Core claim. Later
 // adapter migrations will use this to enter the internal committed route once.
 type InboundCommittedReceipt struct {
-	owner            *inboundAdmissions
-	id               string
-	tokens           []*InboundAdmission
-	voiceContinued   bool
-	voiceTransferred bool // processMessage handed the continuation to foreground or queue
+	owner              *inboundAdmissions
+	id                 string
+	tokens             []*InboundAdmission
+	voiceContinued     bool
+	voiceTransferred   bool // processMessage handed the continuation to foreground or queue
+	inboundTransferred bool
 }
 
 type inboundAdmissions struct {
@@ -298,7 +300,7 @@ func (a *inboundAdmissions) expireLocked(now time.Time) {
 func (a *inboundAdmissions) reclaimGenerationsLocked() {
 	active := make(map[string]bool)
 	for _, t := range a.records {
-		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain || t.voicePending {
+		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain || t.voicePending || t.inboundPending {
 			active[t.request.SessionKey] = true
 		}
 	}
@@ -450,7 +452,7 @@ func (a *inboundAdmissions) claimPrepared(lease *inboundBatchLease, prepare func
 	}
 	lease.active = false
 	for _, t := range lease.tokens {
-		t.lease, t.state, t.terminalAt, t.voicePending = nil, inboundConsumed, a.now(), voice
+		t.lease, t.state, t.terminalAt, t.voicePending, t.inboundPending = nil, inboundConsumed, a.now(), voice, !voice
 	}
 	a.reclaimGenerationsLocked()
 	return &InboundCommittedReceipt{owner: a, id: receiptID, tokens: lease.tokens}, nil
@@ -502,10 +504,54 @@ func (a *inboundAdmissions) abandonVoice(receipt *InboundCommittedReceipt) {
 	a.reclaimGenerationsLocked()
 }
 
+// handoffInbound closes the permission and reset window immediately before
+// AgentSession.Send. All batch members must still belong to this actor and
+// generation; consumed provider claims are never released on failure.
+func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || receipt == nil || receipt.owner != a || len(receipt.tokens) == 0 {
+		return ErrInboundUnavailable
+	}
+	for _, t := range receipt.tokens {
+		if !a.validLocked(t) || t.state != inboundConsumed || !t.inboundPending ||
+			!sameInboundPlatformInstance(p, t.request.Platform) || t.request.SessionKey != sessionKey || t.request.ActorID != actorID {
+			return ErrInboundUnavailable
+		}
+	}
+	if !sessionActorAllowed(p, sessionKey, actorID) || !a.engine.activeSessionOwned(a.engine.sessions, sessionKey) {
+		return ErrInboundUnavailable
+	}
+	for _, t := range receipt.tokens {
+		t.inboundPending = false
+	}
+	a.reclaimGenerationsLocked()
+	return nil
+}
+
+func (a *inboundAdmissions) abandonInbound(receipt *InboundCommittedReceipt) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if receipt == nil || receipt.owner != a {
+		return
+	}
+	for _, t := range receipt.tokens {
+		t.inboundPending = false
+	}
+	a.reclaimGenerationsLocked()
+}
+
 // resetGeneration invalidates all uncommitted tokens for this logical
 // session. A migrated /new path calls it only after its trigger was durably
 // claimed; it never runs for a stale or failed trigger.
 func (a *inboundAdmissions) resetGeneration(sessionKey string) {
+	a.resetGenerationWith(sessionKey, nil)
+}
+
+// resetGenerationWith keeps an adapter's stage clear in the same admission
+// transaction. The callback may only take the adapter's stage mutex and must
+// not perform I/O or call back into Core.
+func (a *inboundAdmissions) resetGenerationWith(sessionKey string, clearStage func()) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	for _, t := range a.records {
@@ -520,7 +566,11 @@ func (a *inboundAdmissions) resetGeneration(sessionKey string) {
 				a.engine.releaseCommittedVoiceSlot(a.engine.interactiveKeyForSessionKey(sessionKey), t.key)
 			}
 			t.voicePending = false
+			t.inboundPending = false
 		}
+	}
+	if clearStage != nil {
+		clearStage()
 	}
 	a.reclaimGenerationsLocked()
 }
