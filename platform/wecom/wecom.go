@@ -6,8 +6,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -50,6 +52,7 @@ type xmlMessage struct {
 	Event        string   `xml:"Event"`
 	EventKey     string   `xml:"EventKey"`
 	TaskId       string   `xml:"TaskId"`
+	ResponseCode string   `xml:"ResponseCode"`
 	Content      string   `xml:"Content"`
 	PicUrl       string   `xml:"PicUrl"`
 	MediaId      string   `xml:"MediaId"`
@@ -382,6 +385,18 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 	}
 
 	sessionKey := fmt.Sprintf("wecom:%s", msg.FromUserName)
+	messageID := strconv.FormatInt(msg.MsgId, 10)
+	if p.strictInbound && msg.MsgType == "event" && msg.Event == "template_card_event" {
+		// The authenticated HTTP card callback has no MsgId. ResponseCode is
+		// issued for this click and is single-use; TaskId identifies its card.
+		// Hash both so the response credential never enters the replay ledger.
+		if msg.TaskId == "" || msg.ResponseCode == "" {
+			slog.Warn("wecom: strict card event missing provider click identity")
+			return
+		}
+		fingerprint := sha256.Sum256([]byte(msg.TaskId + "\x00" + msg.ResponseCode))
+		messageID = "card:" + hex.EncodeToString(fingerprint[:])
+	}
 	rctx := replyContext{userID: msg.FromUserName}
 	var admission *core.InboundAdmission
 	transferred := false
@@ -390,7 +405,7 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 			return
 		}
 		var err error
-		admission, err = admitWeComInbound(p, p.strictEngine, msg.FromUserName, sessionKey, msg.FromUserName, strconv.FormatInt(msg.MsgId, 10), msg.CreateTime)
+		admission, err = admitWeComInbound(p, p.strictEngine, msg.FromUserName, sessionKey, msg.FromUserName, messageID, msg.CreateTime)
 		if err != nil {
 			return
 		}
@@ -501,7 +516,7 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 			go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey:           sessionKey,
 				Platform:             "wecom",
-				MessageID:            strconv.FormatInt(msg.MsgId, 10),
+				MessageID:            messageID,
 				UserID:               msg.FromUserName,
 				UserName:             p.resolveUserName(msg.FromUserName),
 				Content:              responseText,

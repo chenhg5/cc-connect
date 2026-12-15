@@ -263,13 +263,22 @@ func strictWeComHTTP(t *testing.T, store string) (*Platform, *core.Engine, *stri
 }
 
 // Use the same authenticated encrypted callback envelope as the HTTP entry.
-func strictHTTPCallback(t *testing.T, p *Platform, id, created int64, actor, kind string) (*http.Request, string) {
+func strictHTTPCallback(t *testing.T, p *Platform, id, created int64, actor, kind string, eventOverride ...string) (*http.Request, string) {
 	t.Helper()
 	eventFields := ""
 	if kind == "event" {
-		eventFields = "<Event>template_card_event</Event><EventKey>perm:deny</EventKey>"
+		// Real HTTP card callbacks have TaskId and a single-use ResponseCode,
+		// but no MsgId (unlike ordinary messages).
+		eventFields = fmt.Sprintf("<Event>template_card_event</Event><EventKey>perm:deny</EventKey><TaskId>task-1</TaskId><ResponseCode>response-%d</ResponseCode>", id)
 	}
-	plainXML := fmt.Sprintf("<xml><FromUserName>%s</FromUserName><CreateTime>%d</CreateTime><MsgType>%s</MsgType>%s<Content>do work</Content><MediaId>media-1</MediaId><MsgId>%d</MsgId></xml>", actor, created, kind, eventFields, id)
+	if len(eventOverride) != 0 {
+		eventFields = eventOverride[0]
+	}
+	msgIDField := fmt.Sprintf("<MsgId>%d</MsgId>", id)
+	if kind == "event" {
+		msgIDField = ""
+	}
+	plainXML := fmt.Sprintf("<xml><FromUserName>%s</FromUserName><CreateTime>%d</CreateTime><MsgType>%s</MsgType>%s<Content>do work</Content><MediaId>media-1</MediaId>%s</xml>", actor, created, kind, eventFields, msgIDField)
 	plain := append(make([]byte, 16), make([]byte, 4)...)
 	binary.BigEndian.PutUint32(plain[16:20], uint32(len(plainXML)))
 	plain = append(plain, []byte(plainXML)...)
@@ -385,6 +394,13 @@ func TestStrictWeComHTTPCardEventClaimsOriginalClick(t *testing.T) {
 	p.handleMessage(httptest.NewRecorder(), req, sig, "100", "nonce")
 	path := filepath.Join(filepath.Dir(store), "sessions-replay-claims.json")
 	before := waitStrictWeComLedger(t, path)
+	// Provider retry of the same card click must not publish another claim.
+	req, sig = strictHTTPCallback(t, p, 301, time.Now().Unix(), "U1", "event")
+	p.handleMessage(httptest.NewRecorder(), req, sig, "100", "nonce")
+	replayed, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, replayed) {
+		t.Fatalf("HTTP card retry changed durable claim: %v", err)
+	}
 	req, sig = strictHTTPCallback(t, p, 302, time.Now().Unix(), "U2", "event")
 	p.handleMessage(httptest.NewRecorder(), req, sig, "100", "nonce")
 	after, err := os.ReadFile(path)
@@ -392,6 +408,34 @@ func TestStrictWeComHTTPCardEventClaimsOriginalClick(t *testing.T) {
 		t.Fatalf("unauthorized card click changed claim: %v", err)
 	}
 	noStrictWeComSend(t, a)
+}
+
+func TestStrictWeComHTTPCardEventClaimFailure(t *testing.T) {
+	dir := t.TempDir()
+	p, _, a := strictWeComHTTP(t, filepath.Join(dir, "sessions.json"))
+	if err := os.Mkdir(filepath.Join(dir, "sessions-replay-claims.json"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	req, sig := strictHTTPCallback(t, p, 303, time.Now().Unix(), "U1", "event")
+	p.handleMessage(httptest.NewRecorder(), req, sig, "100", "nonce")
+	noStrictWeComSend(t, a)
+}
+
+func TestStrictWeComHTTPCardEventRequiresProviderIdentity(t *testing.T) {
+	for _, fields := range []string{
+		"<Event>template_card_event</Event><EventKey>perm:deny</EventKey><TaskId>task-1</TaskId>",
+		"<Event>template_card_event</Event><EventKey>perm:deny</EventKey><ResponseCode>response-1</ResponseCode>",
+	} {
+		t.Run(fields, func(t *testing.T) {
+			dir := t.TempDir()
+			p, _, _ := strictWeComHTTP(t, filepath.Join(dir, "sessions.json"))
+			req, sig := strictHTTPCallback(t, p, 304, time.Now().Unix(), "U1", "event", fields)
+			p.handleMessage(httptest.NewRecorder(), req, sig, "100", "nonce")
+			if _, err := os.Stat(filepath.Join(dir, "sessions-replay-claims.json")); !os.IsNotExist(err) {
+				t.Fatalf("card with missing provider identity reached durable claim: %v", err)
+			}
+		})
+	}
 }
 
 func TestStrictWeComPolicyAndDefaultOff(t *testing.T) {
