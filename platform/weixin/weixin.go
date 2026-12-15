@@ -97,14 +97,16 @@ type replyContext struct {
 // Platform implements core.Platform for Weixin personal chat via the ilink bot HTTP API
 // (same backend as the OpenClaw openclaw-weixin plugin: long-poll getUpdates + sendMessage).
 type Platform struct {
-	token        string
-	baseURL      string
-	cdnBaseURL   string
-	allowFrom    string
-	routeTag     string
-	stateDir     string
-	longPollMS   int
-	accountLabel string
+	token         string
+	baseURL       string
+	cdnBaseURL    string
+	allowFrom     string
+	strictInbound bool
+	strictEngine  *core.Engine
+	routeTag      string
+	stateDir      string
+	longPollMS    int
+	accountLabel  string
 
 	httpClient    *http.Client
 	cdnHttpClient *http.Client // 专用于 CDN 上传/下载，不走代理
@@ -180,6 +182,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		return nil, fmt.Errorf("weixin: token is required (ilink bot Bearer token)")
 	}
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound := pickBool(opts["strict_inbound_admission"])
 	core.CheckAllowFrom("weixin", allowFrom)
 
 	baseURL, _ := opts["base_url"].(string)
@@ -272,6 +275,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		baseURL:         baseURL,
 		cdnBaseURL:      cdnBaseURL,
 		allowFrom:       allowFrom,
+		strictInbound:   strictInbound,
 		routeTag:        routeTag,
 		stateDir:        stateDir,
 		longPollMS:      lp,
@@ -334,6 +338,16 @@ func pickBool(v any) bool {
 }
 
 func (p *Platform) Name() string { return "weixin" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (*Platform) SessionIsShared(string) bool              { return false }
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	return actor != "" && key == sessionKeyPrefix+actor && core.AllowList(p.allowFrom, actor)
+}
 
 func (p *Platform) loadSyncBuf() {
 	if p.syncBufPath == "" {
@@ -582,12 +596,35 @@ func (p *Platform) dispatchInbound(ctx context.Context, m *weixinMessage, h core
 	// dedup_window_seconds; the cache is a thin wrapper over core.MessageDedup
 	// (see issue #1667).
 	dedupKey := fmt.Sprintf("%s|%d|%d|%d|%s", from, m.MessageID, m.Seq, m.CreateTimeMs, strings.TrimSpace(m.ClientID))
-	if p.dedupEnabled && p.dedup != nil && p.dedup.IsDuplicate(dedupKey) {
+	if !p.strictInbound && p.dedupEnabled && p.dedup != nil && p.dedup.IsDuplicate(dedupKey) {
 		slog.Debug("weixin: dropping duplicate message", "from", from, "message_id", m.MessageID, "seq", m.Seq)
 		return
 	}
+	var admission *core.InboundAdmission
+	committed := false
+	if p.strictInbound {
+		if p.strictEngine == nil || h == nil || m.MessageID == 0 || m.CreateTimeMs <= 0 {
+			return
+		}
+		var err error
+		admission, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: p.accountLabel + ":" + from,
+			SessionKey: sessionKeyPrefix + from, ActorID: from,
+			MessageID: fmt.Sprintf("%d", m.MessageID), CreateTimeMs: m.CreateTimeMs,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("weixin: strict inbound admission rejected", "message_id", m.MessageID, "error", err)
+			return
+		}
+		defer func() {
+			if !committed {
+				_ = p.strictEngine.CancelInbound(admission)
+			}
+		}()
+	}
 
-	if tok := strings.TrimSpace(m.ContextToken); tok != "" {
+	if tok := strings.TrimSpace(m.ContextToken); tok != "" && admission == nil {
 		p.setContextToken(from, tok)
 		p.refreshTypingTicket(ctx, from, tok)
 	}
@@ -607,7 +644,7 @@ func (p *Platform) dispatchInbound(ctx context.Context, m *weixinMessage, h core
 		msgID = randomHex(8)
 	}
 
-	h(p, &core.Message{
+	msg := &core.Message{
 		SessionKey: sessionKeyPrefix + from,
 		Platform:   p.Name(),
 		MessageID:  msgID,
@@ -618,7 +655,28 @@ func (p *Platform) dispatchInbound(ctx context.Context, m *weixinMessage, h core
 		Files:      files,
 		Audio:      audio,
 		ReplyCtx:   rc,
-	})
+	}
+	if admission == nil {
+		h(p, msg)
+		return
+	}
+	msg.ChatID = p.accountLabel + ":" + from
+	msg.UserMessageTimeMs = m.CreateTimeMs
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, admission)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{admission})
+	}
+	if err != nil {
+		slog.Warn("weixin: strict inbound claim rejected", "message_id", m.MessageID, "error", err)
+		return
+	}
+	committed = true
+	if tok := strings.TrimSpace(m.ContextToken); tok != "" {
+		p.setContextToken(from, tok)
+		p.refreshTypingTicket(ctx, from, tok)
+	}
 }
 
 func mediaOnlyItems(items []messageItem) bool {
