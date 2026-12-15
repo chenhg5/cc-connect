@@ -111,6 +111,8 @@ type botFactory func(token string, onUpdate func(context.Context, *models.Update
 type Platform struct {
 	token                  string
 	allowFrom              string
+	strictInbound          bool
+	strictEngine           *core.Engine
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
@@ -215,6 +217,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
@@ -239,6 +242,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
+		strictInbound:         strictInbound,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
@@ -250,6 +254,42 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "telegram" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	if !p.shareSessionInChannel {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	return (len(parts) == 2 || len(parts) == 3) && parts[0] == p.Name() && parts[1] != "" && (len(parts) == 2 || parts[2] != "")
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) < 2 || len(parts) > 4 || parts[0] != p.Name() {
+		return false
+	}
+	for _, part := range parts[1:] {
+		if part == "" {
+			return false
+		}
+	}
+	if p.shareSessionInChannel {
+		return len(parts) == 2 || len(parts) == 3
+	}
+	return (len(parts) == 3 || len(parts) == 4) && parts[len(parts)-1] == actor
+}
+
+type strictTelegramDelivery struct {
+	token     *core.InboundAdmission
+	committed bool
+}
 
 // ProgressStyle reports the streaming-progress style for this platform.
 //
@@ -491,9 +531,33 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			return
 		}
 	}
+	var delivery *strictTelegramDelivery
+	if p.strictInbound {
+		if p.strictEngine == nil || p.messageHandler() == nil || msg.ID <= 0 || msg.Date <= 0 || core.IsOldMessage(time.Unix(int64(msg.Date), 0)) {
+			return
+		}
+		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: channelKey, SessionKey: sessionKey,
+			ActorID: userID, MessageID: strconv.Itoa(msg.ID),
+			CreateTimeMs: int64(msg.Date) * 1000, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("telegram: strict inbound admission rejected", "message_id", msg.ID, "error", err)
+			return
+		}
+		delivery = &strictTelegramDelivery{token: token}
+		defer func() {
+			if !delivery.committed {
+				_ = p.strictEngine.CancelInbound(delivery.token)
+			} else if p.enableReactions {
+				// A strict delivery must be durably claimed before this outbound effect.
+				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
+			}
+		}()
+	}
 
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
-	if p.enableReactions {
+	if p.enableReactions && delivery == nil {
 		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
 	}
 	botName := p.botUsername()
@@ -506,7 +570,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			MessageID:  strconv.Itoa(msg.ID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -525,7 +589,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			ChannelKey: channelKey,
 			Images:     []core.ImageAttachment{{MimeType: "image/jpeg", Data: imgData}},
 			ReplyCtx:   rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -547,7 +611,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				Duration: msg.Voice.Duration,
 			},
 			ReplyCtx: rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -576,7 +640,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				Duration: msg.Audio.Duration,
 			},
 			ReplyCtx: rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -595,7 +659,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			ChannelKey: channelKey,
 			Files:      []core.FileAttachment{{MimeType: msg.Document.MimeType, Data: fileData, FileName: msg.Document.FileName}},
 			ReplyCtx:   rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -615,7 +679,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				ProximityAlertRadius: msg.Location.ProximityAlertRadius,
 			},
 			ReplyCtx: rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 	if msg.Text == "" {
@@ -631,7 +695,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		MessageID:  strconv.Itoa(msg.ID),
 		ChannelKey: channelKey,
 		ReplyCtx:   rctx,
-	}, msg)
+	}, msg, delivery)
 }
 
 func (p *Platform) logSkippedOfflineMessages() {
@@ -640,7 +704,7 @@ func (p *Platform) logSkippedOfflineMessages() {
 	}
 }
 
-func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message) {
+func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, delivery *strictTelegramDelivery) {
 	// Enrich with platform-specific context (reply quotes, location text, etc.)
 	var extras []string
 	if replyText := enrichReplyContent(tgMsg); replyText != "" {
@@ -663,7 +727,25 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message) {
 	if handler == nil {
 		return
 	}
-	handler(p, msg)
+	if delivery == nil {
+		handler(p, msg)
+		return
+	}
+	// The caller's session key may intentionally ignore a non-forum group
+	// thread ID. Bind the namespace to that same channel key.
+	msg.ChatID = msg.ChannelKey
+	msg.UserMessageTimeMs = int64(tgMsg.Date) * 1000
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, delivery.token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{delivery.token})
+	}
+	if err != nil {
+		slog.Warn("telegram: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return
+	}
+	delivery.committed = true
 }
 
 func (p *Platform) messageHandler() core.MessageHandler {
@@ -944,6 +1026,9 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	}
 	sessionKey := p.buildSessionKey(chatID, threadID, cb.From.ID)
 	channelKey := buildChannelKey(chatID, threadID)
+	if p.strictInbound && (cb.ID == "" || !p.SessionActorAllowed(sessionKey, userID)) {
+		return
+	}
 
 	isGroup := isGroupChat
 	chatName := ""
@@ -971,7 +1056,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			slog.Debug("telegram: callback edit failed", "error", err)
 		}
 
-		p.handler(p, &core.Message{
+		p.dispatchCallbackMessage(&core.Message{
 			SessionKey: sessionKey,
 			Platform:   "telegram",
 			UserID:     userID,
@@ -981,7 +1066,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			MessageID:  strconv.Itoa(msgID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
-		})
+		}, cb.ID, channelKey)
 		return
 	}
 
@@ -1014,7 +1099,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			slog.Debug("telegram: callback edit failed", "error", err)
 		}
 
-		p.handler(p, &core.Message{
+		p.dispatchCallbackMessage(&core.Message{
 			SessionKey: sessionKey,
 			Platform:   "telegram",
 			UserID:     userID,
@@ -1024,7 +1109,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			MessageID:  strconv.Itoa(msgID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
-		})
+		}, cb.ID, channelKey)
 		return
 	}
 
@@ -1065,7 +1150,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		slog.Debug("telegram: permission callback edit failed", "error", err)
 	}
 
-	p.handler(p, &core.Message{
+	p.dispatchCallbackMessage(&core.Message{
 		SessionKey:           sessionKey,
 		Platform:             "telegram",
 		UserID:               userID,
@@ -1076,7 +1161,18 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		ChannelKey:           channelKey,
 		ReplyCtx:             rctx,
 		IsPermissionResponse: true,
-	})
+	}, cb.ID, channelKey)
+}
+
+func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channelKey string) {
+	if p.strictInbound {
+		// Telegram's callback query has a unique provider ID and actual
+		// clicker but no click timestamp. The bot card's date is not the click.
+		msg.MessageID = callbackID
+		msg.ChatID = channelKey
+		msg.ProviderTimestampAbsent = true
+	}
+	p.handler(p, msg)
 }
 
 // isDirectedAtBot checks whether a group message is directed at this bot:
