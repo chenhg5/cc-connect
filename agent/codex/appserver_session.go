@@ -36,6 +36,34 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcError) Error() string {
+	return strings.TrimSpace(e.Message)
+}
+
+func isStaleSteerTurnError(err error) bool {
+	var rpcErr *rpcError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	if rpcErr.Code != -32602 && rpcErr.Code != -32600 {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
+	for _, needle := range []string{
+		"no active turn",
+		"expected active turn",
+		"expectedturnid",
+		"turn not found",
+		"turn is not active",
+		"inactive turn",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 type initResponse struct {
 	ProtocolVersion string `json:"protocolVersion"`
 }
@@ -646,15 +674,17 @@ func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []ma
 
 	var resp turnSteerResponse
 	if err := s.request("turn/steer", params, &resp); err != nil {
-		s.stateMu.Lock()
-		if s.currentTurn == expectedTurnID {
-			// A turn can finish before its delayed turn/start response is
-			// installed. Do not strand every later message on a stale ID;
-			// the next user message gets a normal turn/start instead.
-			s.currentTurn = ""
-			s.turnRevision++
+		if isStaleSteerTurnError(err) {
+			s.stateMu.Lock()
+			if s.currentTurn == expectedTurnID {
+				// A turn can finish before its delayed turn/start response is
+				// installed. Do not strand every later message on a stale ID;
+				// the next user message gets a normal turn/start instead.
+				s.currentTurn = ""
+				s.turnRevision++
+			}
+			s.stateMu.Unlock()
 		}
-		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server turn/steer: %w", err)
 	}
 	if resp.TurnID == "" {
@@ -1907,7 +1937,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return resp.Error
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {

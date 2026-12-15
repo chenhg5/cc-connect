@@ -44,6 +44,16 @@ type Platform interface {
 	Stop() error
 }
 
+// StrictInboundAdmissionPlatform marks an adapter instance whose ordinary
+// MessageHandler deliveries must use the committed inbound continuation.
+// The adapter must choose this mode before Start; it cannot mix legacy and
+// strict deliveries on the same instance. The legacy handler fails closed
+// when this capability is true, except for explicitly marked, genuinely
+// timestamp-free original messages. A misconfigured Engine always rejects.
+type StrictInboundAdmissionPlatform interface {
+	RequiresStrictInboundAdmission() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
@@ -452,6 +462,17 @@ type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
 }
 
+// PerTurnProcessSession is an optional interface for agent sessions whose
+// Send starts a new CLI process for every turn. A Send while a turn is still
+// running would start a second process on the same agent conversation; the
+// two processes then overwrite each other's steps in the conversation store
+// (losing one side from the agent's memory), and before the conversation ID
+// is known the second one opens a separate conversation. /ps therefore queues
+// the text as the next turn for these sessions instead of sending it.
+type PerTurnProcessSession interface {
+	SpawnsProcessPerTurn() bool
+}
+
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
 type ToolAuthorizer interface {
 	AddAllowedTools(tools ...string) error
@@ -572,6 +593,16 @@ type ContextUsageReporter interface {
 // the on-disk transcript ("transcript-recovered") in logs and diagnostics.
 type UsageSourceReporter interface {
 	GetUsageSource() string
+}
+
+// GoalContinuationProvider is an optional capability for sessions that can
+// observe a persisted goal and request an internal continuation.
+// Unknown status must be reported as known=false. A zero limit is unlimited.
+type GoalContinuationProvider interface {
+	GoalContinuationEnabled() bool
+	GoalStatus() (status string, known bool)
+	GoalContinuationPrompt() string
+	GoalContinuationLimit() int
 }
 
 // ContextUsage describes runtime context consumption for the active session.

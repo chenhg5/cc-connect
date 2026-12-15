@@ -633,18 +633,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
-	}
-	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
-	}
-
-	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
-	if err != nil {
-		return fmt.Errorf("slack: send: %w", err)
-	}
-	return nil
+	return p.sendText(ctx, rc, content)
 }
 
 // Send sends a new message (or threaded reply if rctx has timestamp).
@@ -656,17 +645,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
-	}
-	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
-	}
-	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
-	if err != nil {
-		return fmt.Errorf("slack: send: %w", err)
-	}
-	return nil
+	return p.sendText(ctx, rc, content)
 }
 
 // SendImage uploads and sends an image to the channel.

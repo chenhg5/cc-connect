@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -417,6 +418,7 @@ type Engine struct {
 	outgoingRL          *OutgoingRateLimiter
 	dedupMu             sync.RWMutex
 	dedup               *MessageDedup
+	replayEnabled       bool
 	streamPreview       StreamPreviewCfg
 	instantReply        InstantReplyCfg
 	references          ReferenceRenderCfg
@@ -498,6 +500,9 @@ type Engine struct {
 	// Interactive agent session management
 	interactiveMu     sync.Mutex
 	interactiveStates map[string]*interactiveState // key = sessionKey
+	taskStatuses      *TaskStatusStore
+	replayClaims      *replayStore
+	admissions        *inboundAdmissions // opt-in; nil keeps the existing inbound path
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -512,6 +517,7 @@ type Engine struct {
 
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
+	platformStarted     bool
 	stopping            bool
 	replyFooterMu       sync.Mutex
 	replyFooterUsage    replyFooterUsageCache
@@ -554,20 +560,22 @@ type workspaceInitFlow struct {
 // The message is NOT sent to agent stdin at queue time; the event loop
 // sends it after the current turn completes to avoid mid-turn interference.
 type queuedMessage struct {
-	messageID         string
-	platform          Platform
-	replyCtx          any
-	content           string
-	images            []ImageAttachment
-	files             []FileAttachment
-	fromVoice         bool
-	silentEmpty       bool
-	userID            string
-	userName          string // sender's display name for sender injection
-	msgPlatform       string // platform name for sender injection
-	msgSessionKey     string // session key for extracting chat ID
-	channelKey        string // platform-provided channel identifier (preferred over sessionKey extraction)
-	userMessageTimeMs int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	messageID             string
+	platform              Platform
+	replyCtx              any
+	content               string
+	images                []ImageAttachment
+	files                 []FileAttachment
+	fromVoice             bool
+	committedVoice        bool // Core claimed the original delivery before STT
+	committedVoiceReceipt *InboundCommittedReceipt
+	silentEmpty           bool
+	userID                string
+	userName              string // sender's display name for sender injection
+	msgPlatform           string // platform name for sender injection
+	msgSessionKey         string // session key for extracting chat ID
+	channelKey            string // platform-provided channel identifier (preferred over sessionKey extraction)
+	userMessageTimeMs     int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -583,6 +591,8 @@ type interactiveState struct {
 	platform                 Platform
 	replyCtx                 any
 	currentMessageID         string
+	currentActorID           string
+	currentTaskSessionKey    string
 	lastRecallProbeMessageID string
 	lastRecallProbeAt        time.Time
 	recallProbeInFlight      bool
@@ -594,11 +604,13 @@ type interactiveState struct {
 	turnCancelled            bool // set when a graceful ACP CancelTurn aborted the live turn
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
-	pendingMessages          []queuedMessage // messages queued while session was busy
-	restartQueuedOnExit      bool            // recover queued turns when the agent process dies
-	approveAll               bool            // when true, auto-approve all permission requests for this session
-	fromVoice                bool            // true if current turn originated from voice transcription
-	deliveryLabel            string          // label for this automated turn's final reply
+	pendingMessages          []queuedMessage  // messages queued while session was busy
+	committedVoiceSlots      map[string]int64 // claimed voices still transcribing
+	queuedDispatch           *queuedMessage   // popped but not yet handed to AgentSession.Send
+	restartQueuedOnExit      bool             // recover queued turns when the agent process dies
+	approveAll               bool             // when true, auto-approve all permission requests for this session
+	fromVoice                bool             // true if current turn originated from voice transcription
+	deliveryLabel            string           // label for this automated turn's final reply
 	sideText                 string
 	silentEmpty              bool // suppress fallback reply for an empty synthetic turn
 	deleteMode               *deleteModeState
@@ -637,6 +649,7 @@ type interactiveState struct {
 	// currentTurnUserMessageTimeMs is the UserMessageTimeMs for the in-flight
 	// foreground turn (including a queued turn after EventResult).
 	currentTurnUserMessageTimeMs int64
+	goalContinuations            int
 
 	// restartAfterTurn is set by /model when it arrives while a turn is in
 	// flight: instead of killing the running agent process (and losing its
@@ -661,14 +674,20 @@ func latestUserMessageWatermarkLocked(state *interactiveState) int64 {
 			wm = q.userMessageTimeMs
 		}
 	}
+	for _, ms := range state.committedVoiceSlots {
+		if ms > wm {
+			wm = ms
+		}
+	}
 	return wm
 }
 
 type userMessageWatermarkSnapshot struct {
-	maxMs       int64
-	completedMs int64
-	inFlightMs  int64
-	queuedMaxMs int64
+	maxMs            int64
+	completedMs      int64
+	inFlightMs       int64
+	queuedMaxMs      int64
+	committedVoiceMs int64
 }
 
 // userMessageWatermarkSnapshotLocked captures the per-source watermark values.
@@ -686,6 +705,11 @@ func userMessageWatermarkSnapshotLocked(state *interactiveState) userMessageWate
 			snap.queuedMaxMs = q.userMessageTimeMs
 		}
 	}
+	for _, ms := range state.committedVoiceSlots {
+		if ms > snap.committedVoiceMs {
+			snap.committedVoiceMs = ms
+		}
+	}
 	snap.maxMs = latestUserMessageWatermarkLocked(state)
 	return snap
 }
@@ -701,6 +725,9 @@ func (s userMessageWatermarkSnapshot) acceptReason() string {
 	}
 	if s.queuedMaxMs == s.maxMs && s.queuedMaxMs > 0 {
 		return "queued"
+	}
+	if s.committedVoiceMs == s.maxMs && s.committedVoiceMs > 0 {
+		return "transcribing"
 	}
 	if s.completedMs == s.maxMs && s.completedMs > 0 {
 		return "completed"
@@ -723,6 +750,7 @@ func (e *Engine) logStaleUserMessageDropped(action string, msg *Message, interac
 		"watermark_reason", snap.acceptReason(),
 		"watermark_processing_ms", snap.inFlightMs,
 		"watermark_queued_max_ms", snap.queuedMaxMs,
+		"watermark_transcribing_ms", snap.committedVoiceMs,
 		"watermark_completed_ms", snap.completedMs,
 	)
 	slog.Debug("stale user message dropped detail",
@@ -762,6 +790,9 @@ type modelSwitchState struct {
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
 	RequestID       string
+	ActorID         string     // authenticated sender captured for this prompt
+	CallbackID      string     // unique per prompt, including across agent restarts
+	respondMu       sync.Mutex // serializes decisions for this prompt
 	ToolName        string
 	ToolInput       map[string]any
 	InputPreview    string
@@ -824,6 +855,9 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		skills:                     NewSkillRegistry(),
 		aliases:                    make(map[string]string),
 		interactiveStates:          make(map[string]*interactiveState),
+		taskStatuses:               NewTaskStatusStore(taskStatusPath(sessionStorePath)),
+		replayClaims:               newReplayStore(replayStorePath(sessionStorePath)),
+		replayEnabled:              true,
 		closingSessions:            make(map[string]chan struct{}),
 		closingSessionRefs:         make(map[string]int),
 		unsafeResume:               make(map[string]map[string]struct{}),
@@ -1084,9 +1118,9 @@ func (e *Engine) SetReplyFooterEnabled(show bool) {
 	e.replyFooterEnabled = show
 }
 
-// SetFilterExternalSessions controls whether /list, /switch, /delete, etc.
-// hide sessions created by direct CLI usage in the same work_dir.
-// Default false = show all sessions from the agent.
+// SetFilterExternalSessions retains the legacy configuration setting.
+// Session commands now always require unambiguous conversation ownership;
+// disabling this legacy option cannot grant access to unknown or foreign IDs.
 func (e *Engine) SetFilterExternalSessions(v bool) {
 	e.filterExternalSessions = v
 }
@@ -1219,9 +1253,10 @@ func (e *Engine) GetSessions() *SessionManager {
 	return e.sessions
 }
 
-// AddCommand registers a custom slash command.
-func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string) {
-	e.commands.Add(name, description, prompt, exec, workDir, source)
+// AddCommand registers a custom slash command. An optional quiet flag marks an
+// exec command quiet atomically on registration (see CustomCommand.Quiet).
+func (e *Engine) AddCommand(name, description, prompt, exec, workDir, source string, quiet ...bool) {
+	e.commands.Add(name, description, prompt, exec, workDir, source, quiet...)
 }
 
 // ClearCommands removes all commands from the given source.
@@ -1416,11 +1451,20 @@ func (e *Engine) SetOutgoingRateLimitCfg(defaults OutgoingRateLimitCfg, override
 // SetDedupConfig configures the engine-level retry window. A disabled cache
 // accepts every delivery; a non-positive window uses the package default.
 func (e *Engine) SetDedupConfig(enabled bool, window time.Duration) {
+	e.platformLifecycleMu.Lock()
+	defer e.platformLifecycleMu.Unlock()
+	if !enabled && e.admissions != nil {
+		// An active strict ledger is shared with unconverted adapters. Turning
+		// replay off here would let their legacy route bypass durable claims.
+		slog.Warn("cannot disable durable replay while strict inbound admission is enabled")
+		return
+	}
 	if window <= 0 {
 		window = DefaultDedupTTL
 	}
 	e.dedupMu.Lock()
 	defer e.dedupMu.Unlock()
+	e.replayEnabled = enabled
 	if !enabled {
 		e.dedup = nil
 		return
@@ -1484,7 +1528,7 @@ func (e *Engine) SetMaxTurnTime(d time.Duration) {
 }
 
 // SetStaleLockBreakAfter sets how long the busy lock may be held by a dead
-// agent process before the next incoming message breaks it. 0 disables.
+// agent process before recovery breaks it. 0 disables.
 func (e *Engine) SetStaleLockBreakAfter(d time.Duration) {
 	e.staleLockBreakAfter = d
 }
@@ -2477,6 +2521,9 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	e.platformLifecycleMu.Lock()
+	e.platformStarted = true
+	e.platformLifecycleMu.Unlock()
 	var startErrs []error
 	readyCount := 0
 	pendingCount := 0
@@ -2523,10 +2570,16 @@ func (e *Engine) Start() error {
 func (e *Engine) Stop() error {
 	e.platformLifecycleMu.Lock()
 	e.stopping = true
+	admissions := e.admissions
 	e.platformLifecycleMu.Unlock()
 
 	// Cancel first so late lifecycle callbacks observe shutdown immediately.
 	e.cancel()
+	if admissions != nil {
+		admissions.close()
+	}
+	e.taskStatuses.Close()
+	e.replayClaims.Close()
 
 	if e.observeCancel != nil {
 		e.observeCancel()
@@ -2643,12 +2696,17 @@ func (e *Engine) initPlatformCapabilities(p Platform) {
 	}
 
 	if nav, ok := p.(UserAwareCardNavigable); ok {
-		nav.SetUserAwareCardNavigationHandler(e.handleCardNavForUser)
+		nav.SetUserAwareCardNavigationHandler(func(action, key, actor string) *Card {
+			return e.handleCardNavWithPlatform(p, action, key, actor)
+		})
 	} else if nav, ok := p.(CardNavigable); ok {
 		nav.SetCardNavigationHandler(e.handleCardNav)
 	}
 	if la, ok := p.(LocalizerAware); ok {
 		la.SetLocalizer(e.i18n.T)
+	}
+	if welcome, ok := p.(ChatWelcomeAware); ok {
+		welcome.SetChatWelcomeProvider(func(key, actor string) string { return e.prepareChatWelcome(p, key, actor) })
 	}
 	if aq, ok := p.(AskQuestionStateAware); ok {
 		aq.SetAskQuestionLiveCheck(e.askQuestionCallbackLive)
@@ -2769,6 +2827,7 @@ func (e *Engine) removeQueuedMessageByID(messageID string) (string, bool) {
 		removed := false
 		for _, queued := range pending {
 			if queued.messageID == messageID {
+				e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskFailed)
 				removed = true
 				continue
 			}
@@ -3099,17 +3158,63 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		e.handleMessageRecall(p, msg)
 		return
 	}
-	if msg.MessageID != "" {
-		e.dedupMu.RLock()
-		dedup := e.dedup
-		e.dedupMu.RUnlock()
-		key := p.Name() + "\x00" + msg.SessionKey + "\x00" + msg.MessageID
-		if dedup.IsDuplicate(key) {
-			slog.Info("duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
+	if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() {
+		if e.admissions == nil || !msg.ProviderTimestampAbsent || msg.UserMessageTimeMs != 0 || msg.MessageID == "" || len(msg.ReplayIDs) != 0 {
+			slog.Error("strict inbound platform used legacy message handler without timestamp-free original", "platform", p.Name())
 			return
 		}
 	}
+	if !sessionActorAllowed(p, msg.SessionKey, msg.UserID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
+		return
+	}
+	if msg.MessageID != "" || len(msg.ReplayIDs) != 0 {
+		e.dedupMu.RLock()
+		dedup := e.dedup
+		replayEnabled := e.replayEnabled
+		e.dedupMu.RUnlock()
+		namespace := msg.SessionKey
+		if msg.ChatID != "" {
+			namespace = msg.ChatID
+		} else if msg.ChannelKey != "" {
+			namespace = msg.ChannelKey
+		}
+		ids := append(append([]string(nil), msg.ReplayIDs...), msg.MessageID)
+		key := p.Name() + "\x00" + namespace + "\x00" + msg.MessageID
+		if msg.MessageID != "" && dedup.IsDuplicate(key) {
+			slog.Info("duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
+			return
+		}
+		if replayEnabled {
+			// Records written by earlier versions must also suppress a replay
+			// after restart; new deliveries use the dedicated durable claim below.
+			if prior, ok := e.taskStatuses.Get(msg.SessionKey, msg.MessageID); ok {
+				slog.Info("accepted task replay dropped", "platform", p.Name(), "session", msg.SessionKey,
+					"msg_id", msg.MessageID, "phase", prior.Phase)
+				return
+			}
+			claimed, err := e.replayClaims.claimBatch(p.Name(), namespace, msg.SessionKey, msg.UserID, ids)
+			if err != nil {
+				slog.Error("message admission failed closed", "platform", p.Name(), "session", msg.SessionKey, "error", err)
+				// Keep the read-only recovery view available when the replay ledger
+				// is unavailable. It cannot create a task or enqueue work.
+				if strings.TrimSpace(msg.Content) == "/status" {
+					e.cmdStatus(p, msg)
+					return
+				}
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+				return
+			}
+			if !claimed {
+				slog.Info("durable duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
+				return
+			}
+		}
+	}
 
+	// Arrival logging and the message.received hook run once per platform
+	// delivery, here, so engine-internal re-dispatches (voice after
+	// transcription) don't fire them a second time.
 	slog.Info("message received",
 		"platform", msg.Platform, "msg_id", msg.MessageID,
 		"session", msg.SessionKey, "user", msg.UserName,
@@ -3133,8 +3238,19 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		UserID:     msg.UserID,
 		UserName:   msg.UserName,
 		Content:    msg.Content,
+		// Not yet merged into Content (below): a reply that only
+		// mentions the bot carries its whole request here.
+		ExtraContent: msg.ExtraContent,
 	})
+	e.processMessage(p, msg)
+}
 
+// processMessage handles an inbound message after handleMessage has applied
+// retry dedup, arrival logging and the message.received hook. Engine-internal
+// re-dispatches of the same delivery (e.g. a voice message after
+// transcription) enter here so they are neither dropped as duplicates of
+// themselves nor reported as a second arrival.
+func (e *Engine) processMessage(p Platform, msg *Message) {
 	// Voice message: transcribe to text first
 	if msg.Audio != nil {
 		// If STT is configured, use it for transcription (more accurate)
@@ -3167,6 +3283,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 	content := strings.TrimSpace(msg.Content)
+	// A claimed STT continuation is a prompt. Command and control flows can
+	// send directly to an agent before the receipt's final handoff check.
+	strictVoicePrompt := msg.committedVoiceReceipt != nil
 	if content == "" && msg.ExtraContent == "" && len(msg.Images) == 0 && len(msg.Files) == 0 && msg.Location == nil {
 		return
 	}
@@ -3193,7 +3312,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 	// Banned words check (skip for slash commands and ! shell shortcut)
-	if !strings.HasPrefix(content, "/") && !strings.HasPrefix(content, "!") {
+	if strictVoicePrompt || (!strings.HasPrefix(content, "/") && !strings.HasPrefix(content, "!")) {
 		if word := e.matchBannedWord(content); word != "" {
 			slog.Info("message blocked by banned word", "word", word, "user", msg.UserName)
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
@@ -3206,7 +3325,25 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	var wsSessions *SessionManager
 	var resolvedWorkspace string
 	if e.multiWorkspace {
-		e.migrateLegacyWorkspaceBindings(msg)
+		if !strictVoicePrompt {
+			e.migrateLegacyWorkspaceBindings(msg)
+		}
+		// Workspace management can repair an unavailable binding. Dispatch
+		// through the ordinary role/command gates before resolving or starting
+		// its current agent, which may be exactly what the user needs to fix.
+		if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+			parts := splitCommandArgs(content)
+			cmdID := matchPrefix(strings.ToLower(strings.TrimPrefix(parts[0], "/")), builtinCommands)
+			if cmdID == "workspace" || cmdID == "ws" {
+				channelKey := e.effectiveWorkspaceChannelKey(msg)
+				e.initFlowsMu.Lock()
+				delete(e.initFlows, channelKey)
+				e.initFlowsMu.Unlock()
+				if e.handleCommand(p, msg, content) {
+					return
+				}
+			}
+		}
 	}
 	if forcedWorkDir := e.sendWorkDirForSession(msg.SessionKey); forcedWorkDir != "" {
 		e.bindSendWorkDir(msg.SessionKey, forcedWorkDir)
@@ -3228,6 +3365,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			return
 		}
 		if workspace == "" {
+			if strictVoicePrompt {
+				return // a committed transcript cannot run workspace init before Agent handoff
+			}
 			// No workspace — handle init flow (unless it's a /workspace command)
 			if !strings.HasPrefix(content, "/workspace") && !strings.HasPrefix(content, "/ws ") {
 				if e.handleWorkspaceInitFlow(p, msg, channelName) {
@@ -3271,31 +3411,38 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
 	}
 
-	if len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+	if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
 		}
 		// Unrecognized slash command — fall through to agent as normal message
 	}
 
+	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+		return
+	}
+
 	// Permission responses bypass the session lock.
 	// Must be after workspace resolution so interactiveKey is correct.
 	var userInputHandled bool
 	questionContent := content
-	content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
+	if !strictVoicePrompt {
+		content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
+	}
 	if userInputHandled {
 		return
 	}
 	if content != questionContent {
 		msg.Content = content
 	}
-	if e.handlePendingPermission(p, msg, content, interactiveKey) {
+	if !strictVoicePrompt && e.handlePendingPermission(p, msg, content, interactiveKey) {
 		return
 	}
 
 	// "!" prefix: treat as shell command (same as /shell)
 	// Placed after permission handling so "!yes" doesn't hijack permission responses.
-	if len(msg.Images) == 0 && strings.HasPrefix(content, "!") {
+	if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "!") {
 		shellCmd := strings.TrimSpace(content[1:])
 		if shellCmd != "" {
 			// Check disabled / admin just like handleCommand does for "shell"
@@ -3325,11 +3472,11 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 	// Pending provider add (card-driven multi-step flow)
-	if e.handlePendingProviderAdd(p, msg, content, interactiveKey) {
+	if !strictVoicePrompt && e.handlePendingProviderAdd(p, msg, content, interactiveKey) {
 		return
 	}
 
-	if e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
+	if msg.committedVoiceReceipt == nil && e.discardStaleUserMessageIfNeeded(interactiveKey, msg) {
 		return
 	}
 
@@ -3370,7 +3517,6 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		e.interactiveMu.Lock()
 		st, hasSt := e.interactiveStates[interactiveKey]
 		agentAlive := hasSt && st != nil && st.agentSession != nil && st.agentSession.Alive()
-		establishedDead := hasSt && st != nil && st.agentSession != nil && !agentAlive
 		e.interactiveMu.Unlock()
 		if !agentAlive && e.staleLockBreakAfter > 0 {
 			if since, broken := session.BreakStaleLock(e.staleLockBreakAfter); broken {
@@ -3402,9 +3548,11 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			// draining the queue so we must start a processor ourselves.
 			if g, ok := session.TryLock(); ok {
 				go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, resolvedWorkspace, g)
-			} else if establishedDead && e.staleLockBreakAfter > 0 {
-				// The foreground turn may already be gone. Wake the queue when
-				// the grace period ends if its lock is still held by this turn.
+			} else if st != nil && e.staleLockBreakAfter > 0 {
+				// The foreground process may die after this message is queued,
+				// without closing its event stream. Arm recovery while the lock
+				// is held; the timer only breaks this generation if the process
+				// is dead and the queued message is still waiting.
 				e.scheduleDeadQueueRecovery(session, sessions, st, interactiveKey, agent, resolvedWorkspace)
 			}
 			return
@@ -3420,6 +3568,12 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 	}
 
 sessionLocked:
+	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
+		// A concurrent delivery may have passed the early replay check before
+		// its peer recorded the accepted task. Only one can start a turn.
+		session.Unlock(lockGen)
+		return
+	}
 	if rotated, rgen := e.maybeAutoResetSessionOnIdle(p, msg, sessions, interactiveKey, session, lockGen); rotated != nil {
 		session = rotated
 		lockGen = rgen
@@ -3451,6 +3605,9 @@ sessionLocked:
 		"session", session.ID,
 	)
 
+	if msg.committedVoiceReceipt != nil {
+		msg.committedVoiceReceipt.voiceTransferred = true
+	}
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
@@ -3469,31 +3626,47 @@ func (e *Engine) scheduleDeadQueueRecovery(session *Session, sessions *SessionMa
 	go func() {
 		timer := time.NewTimer(wait)
 		defer timer.Stop()
-		select {
-		case <-e.ctx.Done():
-			return
-		case <-timer.C:
-		}
-		e.interactiveMu.Lock()
-		state := e.interactiveStates[interactiveKey]
-		if state != expected {
+		for {
+			select {
+			case <-e.ctx.Done():
+				return
+			case <-timer.C:
+			}
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[interactiveKey]
+			if state != expected {
+				e.interactiveMu.Unlock()
+				return
+			}
+			state.mu.Lock()
+			currentGen, _ := session.busyLockSnapshot()
+			queued := len(state.pendingMessages) > 0 || state.queuedDispatch != nil
+			dead := state.agentSession != nil && !state.agentSession.Alive()
+			var broken bool
+			if queued && dead && currentGen == gen {
+				_, broken = session.breakStaleLockIfGeneration(e.staleLockBreakAfter, gen)
+			}
+			state.mu.Unlock()
 			e.interactiveMu.Unlock()
-			return
-		}
-		state.mu.Lock()
-		dead := state.agentSession != nil && !state.agentSession.Alive() && len(state.pendingMessages) > 0
-		var broken bool
-		if dead {
-			_, broken = session.breakStaleLockIfGeneration(e.staleLockBreakAfter, gen)
-		}
-		state.mu.Unlock()
-		e.interactiveMu.Unlock()
-		if !broken {
-			return
-		}
-		slog.Warn("dead session queue lock recovered after grace period", "session", interactiveKey)
-		if nextGen, ok := session.TryLock(); ok {
-			e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, nextGen)
+			if broken {
+				slog.Warn("dead session queue lock recovered after grace period", "session", interactiveKey)
+				if nextGen, ok := session.TryLock(); ok {
+					e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, nextGen)
+				}
+				return
+			}
+			if !queued || currentGen != gen {
+				return
+			}
+			// No dead process has been confirmed yet. It can die later
+			// without closing Events, so keep watching this lock generation.
+			// The threshold was already reached; bound detection delay to five
+			// seconds without changing the minimum time before a lock breaks.
+			recheckAfter := e.staleLockBreakAfter
+			if recheckAfter > 5*time.Second {
+				recheckAfter = 5 * time.Second
+			}
+			timer.Reset(recheckAfter)
 		}
 	}()
 }
@@ -3594,6 +3767,12 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 // the event loop sends it after the current turn's EventResult is received.
 // Returns true if the message was successfully queued, false otherwise.
 func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiveKey string) bool {
+	return e.queueBusySessionMessage(p, msg, interactiveKey, MsgMessageQueued)
+}
+
+// queueBusySessionMessage is queueMessageForBusySession with the reply sent
+// once the message is queued.
+func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKey string, notice MsgKey) bool {
 	e.interactiveMu.Lock()
 	state, hasState := e.interactiveStates[interactiveKey]
 	if !hasState || state == nil {
@@ -3618,32 +3797,47 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 	// current turn, causing the event loop to hang waiting for a second
 	// EventResult that never arrives. Instead, the event loop sends the
 	// message after the current turn's EventResult is received.
-	if e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
+	if msg.committedVoiceReceipt == nil && e.isStaleUserMessageLocked(state, msg.UserMessageTimeMs) {
 		snap := userMessageWatermarkSnapshotLocked(state)
 		e.logStaleUserMessageDropped("reject_before_queue", msg, interactiveKey, snap)
 		return true
 	}
-	if len(state.pendingMessages) >= e.maxQueuedMessages {
+	reserved := len(state.committedVoiceSlots)
+	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
+		if _, own := state.committedVoiceSlots[msg.committedVoiceReceipt.tokens[0].key]; own {
+			reserved--
+		}
+	}
+	if len(state.pendingMessages)+reserved >= e.maxQueuedMessages {
 		depth := len(state.pendingMessages)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgQueueFull), depth))
 		return true // handled: queue-full reply sent
 	}
+	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
+		return true // an already accepted delivery must not enter the queue twice
+	}
 	state.pendingMessages = append(state.pendingMessages, queuedMessage{
-		messageID:         msg.MessageID,
-		platform:          p,
-		replyCtx:          msg.ReplyCtx,
-		content:           msg.Content,
-		images:            msg.Images,
-		files:             msg.Files,
-		fromVoice:         msg.FromVoice,
-		silentEmpty:       msg.SilentEmpty,
-		userID:            msg.UserID,
-		userName:          msg.UserName,
-		msgPlatform:       msg.Platform,
-		msgSessionKey:     msg.SessionKey,
-		channelKey:        msg.ChannelKey,
-		userMessageTimeMs: msg.UserMessageTimeMs,
+		messageID:             msg.MessageID,
+		platform:              p,
+		replyCtx:              msg.ReplyCtx,
+		content:               msg.Content,
+		images:                msg.Images,
+		files:                 msg.Files,
+		fromVoice:             msg.FromVoice,
+		committedVoice:        msg.committedVoiceReceipt != nil,
+		committedVoiceReceipt: msg.committedVoiceReceipt,
+		silentEmpty:           msg.SilentEmpty,
+		userID:                msg.UserID,
+		userName:              msg.UserName,
+		msgPlatform:           msg.Platform,
+		msgSessionKey:         msg.SessionKey,
+		channelKey:            msg.ChannelKey,
+		userMessageTimeMs:     msg.UserMessageTimeMs,
 	})
+	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
+		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
+		msg.committedVoiceReceipt.voiceTransferred = true
+	}
 	// A queued message is still the user talking: restart the
 	// reset_on_idle_mins clock now, as the idle path does, or the next
 	// message is measured from the last one that found the session idle
@@ -3671,7 +3865,7 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
-	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageQueued))
+	e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
 	return true
 }
 
@@ -3711,6 +3905,9 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			session.Unlock(lockGen)
 		}
 	}()
+	if !session.ownsBusyLock(lockGen) {
+		return
+	}
 
 	e.interactiveMu.Lock()
 	state := e.interactiveStates[interactiveKey]
@@ -3722,7 +3919,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 	state.mu.Lock()
 	hasAgentSession := state.agentSession != nil
 	dead := !hasAgentSession || !state.agentSession.Alive()
-	queued := len(state.pendingMessages) > 0
+	queued := len(state.pendingMessages) > 0 || state.queuedDispatch != nil
 	state.mu.Unlock()
 	if dead {
 		if !queued {
@@ -3748,12 +3945,18 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 		first := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
 		state.mu.Unlock()
+		if !session.ownsBusyLock(lockGen) {
+			state.mu.Lock()
+			state.pendingMessages = append([]queuedMessage{first}, state.pendingMessages...)
+			state.mu.Unlock()
+			return
+		}
 		msg := &Message{MessageID: first.messageID, Platform: first.msgPlatform,
 			SessionKey: first.msgSessionKey, ChannelKey: first.channelKey,
 			Content: first.content, Images: first.images, Files: first.files,
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
-			UserMessageTimeMs: first.userMessageTimeMs}
+			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt}
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
 		return
@@ -3777,6 +3980,12 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgVoiceNotEnabled))
 		return
 	}
+	// Decide whether the original delivery is stale before asynchronous STT.
+	// A voice accepted here may be transcribed after a newer text advances the
+	// watermark, but a fresh-ID replay of an older voice must not bypass it.
+	if msg.committedVoiceReceipt == nil && e.discardStaleUserMessageIfNeeded(e.interactiveKeyForSessionKey(msg.SessionKey), msg) {
+		return
+	}
 
 	audio := msg.Audio
 	if NeedsConversion(audio.Format) && !HasFFmpeg() {
@@ -3792,6 +4001,11 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 
 	text, err := TranscribeAudio(e.ctx, e.speech.STT, audio, e.speech.Language)
 	if err != nil {
+		if msg.committedVoiceReceipt != nil {
+			if completionErr := e.replayClaims.finishStrictReceipt(msg.committedVoiceReceipt.id, DeliveryFailed); completionErr != nil {
+				slog.Error("strict voice failure receipt update failed", "error", completionErr)
+			}
+		}
 		slog.Error("speech transcription failed", "error", err)
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgVoiceTranscribeFailed), err))
 		return
@@ -3799,8 +4013,26 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 
 	text = strings.TrimSpace(text)
 	if text == "" {
+		if msg.committedVoiceReceipt != nil {
+			if completionErr := e.replayClaims.finishStrictReceipt(msg.committedVoiceReceipt.id, DeliveryFailed); completionErr != nil {
+				slog.Error("strict voice empty receipt update failed", "error", completionErr)
+			}
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgVoiceEmpty))
 		return
+	}
+	if msg.committedVoiceReceipt != nil {
+		// A token only covers the original ordering decision. Access can change
+		// while STT runs and must be checked again before transcript dispatch.
+		if !e.strictVoiceCurrentAccess(p, msg) {
+			if err := e.replayClaims.finishStrictReceipt(msg.committedVoiceReceipt.id, DeliveryNotApplicable); err != nil {
+				slog.Error("strict voice access receipt update failed", "error", err)
+			}
+			return
+		}
+		if err := e.admissions.continueVoice(msg.committedVoiceReceipt); err != nil {
+			return
+		}
 	}
 
 	slog.Info("voice transcribed", "text_len", len(text))
@@ -3810,7 +4042,15 @@ func (e *Engine) handleVoiceMessage(p Platform, msg *Message) {
 	msg.Audio = nil
 	msg.Content = text
 	msg.FromVoice = true
-	e.handleMessage(p, msg)
+	if msg.committedVoiceReceipt != nil {
+		e.processMessage(p, msg)
+		return
+	}
+	// This delivery was received before STT began. A newer text can advance
+	// the session watermark while STT runs, so its original platform timestamp
+	// is no longer a valid ordering hint for the re-dispatch.
+	msg.UserMessageTimeMs = 0
+	e.processMessage(p, msg)
 }
 
 // ──────────────────────────────────────────────────────────────
@@ -3873,6 +4113,32 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		return false
 	}
 found:
+	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
+		return true
+	}
+	pending.respondMu.Lock()
+	defer pending.respondMu.Unlock()
+	state.mu.Lock()
+	current := state.pending == pending && !state.stopped
+	state.mu.Unlock()
+	if !current {
+		return true
+	}
+	if msg.IsPermissionResponse && strings.HasPrefix(content, "perm:") {
+		parts := strings.SplitN(content, ":", 3)
+		if len(parts) != 3 || pending.CallbackID == "" || parts[1] != pending.CallbackID || len(pending.Questions) > 0 {
+			return true
+		}
+		switch parts[2] {
+		case "allow", "deny":
+			content = parts[2]
+		case "allow_all":
+			content = "allow all"
+		default:
+			return true
+		}
+	}
 
 	// An option click from an AskUserQuestion card is never a permission
 	// decision, and a click on an earlier question's card must not answer
@@ -4333,6 +4599,9 @@ func (e *Engine) processInteractiveMessage(p Platform, msg *Message, session *Se
 // lockGen is the generation returned by the TryLock that acquired this turn's
 // busy lock; it must be passed to every session.Unlock of this turn (custom 2026-09-12).
 func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session *Session, agent Agent, sessions *SessionManager, interactiveKey string, workspaceDir string, ccSessionKey string, sessionOwnerKey string, lockGen uint64) {
+	if msg.committedVoiceReceipt != nil {
+		defer e.admissions.abandonVoice(msg.committedVoiceReceipt)
+	}
 	// session.Unlock() is NOT deferred here — it is called explicitly in
 	// the drain loop below while holding state.mu to close the race window
 	// between "queue is empty" and "session unlocked". A deferred fallback
@@ -4359,6 +4628,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey)
 	if state == nil {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
 		return // /new or /cancel retired this turn before its process could start.
 	}
@@ -4384,18 +4654,23 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.platform = p
 	state.replyCtx = msg.ReplyCtx
 	state.currentMessageID = msg.MessageID
+	state.setTurnActorLocked(msg.UserID)
+	state.currentTaskSessionKey = msg.SessionKey
 	state.currentTurnUserMessageTimeMs = msg.UserMessageTimeMs
+	state.goalContinuations = 0
 	state.deliveryLabel = msg.DeliveryLabel
 	state.mu.Unlock()
 	stopRecallMonitor := e.startMessageRecallMonitor(interactiveKey)
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgFailedToStartAgentSession))
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
 		return
 	}
 	e.cancelAgentSessionIdleClose(state)
+	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskRunning)
 
 	if workspaceDir != "" && e.workspacePool != nil {
 		ws := e.workspacePool.GetOrCreate(workspaceDir)
@@ -4453,6 +4728,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	sendStart := time.Now()
 	state.mu.Lock()
 	state.currentMessageID = msg.MessageID
+	state.setTurnActorLocked(msg.UserID)
 	state.fromVoice = msg.FromVoice
 	state.silentEmpty = msg.SilentEmpty
 	state.sideText = ""
@@ -4464,11 +4740,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
-		if as == nil {
-			sendDone <- fmt.Errorf("agent session became nil")
-			return
-		}
-		err := as.Send(promptContent, msg.MessageID, msg.Images, msg.Files)
+		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
+			msg.committedVoiceReceipt, p, msg.SessionKey, msg.UserID)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
@@ -4481,6 +4754,12 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		slog.Warn("slow agent send", "elapsed", elapsed, "session", msg.SessionKey, "content_len", len(msg.Content))
 	}
 	stopTyping = nil // ownership transferred; prevent defer from double-stopping
+	// A dead-process watchdog may have broken this generation and started a
+	// replacement turn while the old foreground was still unwinding. Its late
+	// completion must not drain or alter the replacement's queue.
+	if !session.ownsBusyLock(lockGen) {
+		return
+	}
 	// A dead agent's replacement inherits the session whose lock owns its
 	// queue. A /new replacement has a separate turn and drains its own queue.
 	e.interactiveMu.Lock()
@@ -4508,12 +4787,19 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// The schedule's own state checks (agentSession nil, stopped, etc.) and
 	// cleanupInteractiveStateForIdleToken's stale-token guard make it safe to
 	// leave a scheduled timer running across drain.
+	// A turn that ended abnormally (error, cancel) leaves eventsNeedResync
+	// set on a still-live process. That only means the next turn must resync
+	// its events; the process is as idle as after a clean turn, so it gets
+	// the same idle close. Otherwise every failed turn pins its process
+	// forever.
 	state.mu.Lock()
-	alive := state.agentSession != nil && state.agentSession.Alive() && !state.stopped && !state.eventsNeedResync
+	live := state.agentSession != nil && state.agentSession.Alive() && !state.stopped
+	alive := live && !state.eventsNeedResync
 	state.mu.Unlock()
-	if alive {
+	if live {
 		e.scheduleAgentSessionIdleClose(interactiveKey, state)
-	} else {
+	}
+	if !alive {
 		e.scheduleUnsolicitedReaderRecovery(state, session, sessions, interactiveKey, workspaceDir)
 	}
 
@@ -4668,9 +4954,22 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		return
 	}
 	existing.mu.Lock()
+	if existing.queuedDispatch != nil {
+		newState.pendingMessages = append(newState.pendingMessages, *existing.queuedDispatch)
+		existing.queuedDispatch = nil
+	}
 	if len(existing.pendingMessages) > 0 {
-		newState.pendingMessages = existing.pendingMessages
+		newState.pendingMessages = append(newState.pendingMessages, existing.pendingMessages...)
 		existing.pendingMessages = nil
+	}
+	if len(existing.committedVoiceSlots) > 0 {
+		if newState.committedVoiceSlots == nil {
+			newState.committedVoiceSlots = make(map[string]int64)
+		}
+		for key, ms := range existing.committedVoiceSlots {
+			newState.committedVoiceSlots[key] = ms
+		}
+		existing.committedVoiceSlots = nil
 	}
 	existing.mu.Unlock()
 }
@@ -5027,7 +5326,11 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	}
 	if ok && state != nil {
 		state.mu.Lock()
-		if preserveQueued && e.ctx.Err() == nil && len(state.pendingMessages) > 0 {
+		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil) {
+			if state.queuedDispatch != nil {
+				state.pendingMessages = append([]queuedMessage{*state.queuedDispatch}, state.pendingMessages...)
+				state.queuedDispatch = nil
+			}
 			placeholder := &interactiveState{platform: state.platform, replyCtx: state.replyCtx,
 				pendingMessages: state.pendingMessages, eventsNeedResync: true, busySession: state.busySession}
 			state.pendingMessages = nil
@@ -5073,7 +5376,6 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 	if state.stopped ||
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
-		state.eventsNeedResync ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
@@ -5112,7 +5414,6 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		state.agentSession == nil ||
 		!state.agentSession.Alive() ||
 		state.stopped ||
-		state.eventsNeedResync ||
 		state.pending != nil ||
 		state.pendingUserInput != nil ||
 		len(state.pendingMessages) > 0 {
@@ -5429,6 +5730,37 @@ type cardToolEntry struct {
 	Index int
 	Name  string
 	Input string
+}
+
+// renderCardToolReferences returns a copy of tools with local file references
+// in each tool input rewritten by render. The input slice is left alone because
+// the caller keeps appending to it across events.
+func renderCardToolReferences(tools []cardToolEntry, render func(string) string) []cardToolEntry {
+	if len(tools) == 0 {
+		return tools
+	}
+	out := make([]cardToolEntry, len(tools))
+	for i, t := range tools {
+		t.Input = render(t.Input)
+		out[i] = t
+	}
+	return out
+}
+
+// renderToolStepReferences returns a copy of steps with local file references
+// in the summary and result rewritten by render. The input slice is left alone
+// because the caller keeps the raw text for later updates.
+func renderToolStepReferences(steps []ToolStep, render func(string) string) []ToolStep {
+	if len(steps) == 0 {
+		return steps
+	}
+	out := make([]ToolStep, len(steps))
+	for i, s := range steps {
+		s.Summary = render(s.Summary)
+		s.Result = render(s.Result)
+		out[i] = s
+	}
+	return out
 }
 
 // buildCardContent constructs the full markdown for the streaming card.
@@ -6017,6 +6349,7 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
+	taskSessionKey := state.currentTaskSessionKey
 	state.mu.Unlock()
 	if msgID != "" {
 		state.mu.Lock()
@@ -6056,6 +6389,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			doneReaction()
 		}
 	}()
+	// A turn can leave this loop without an EventResult or EventError (for
+	// example, Send failure, idle timeout, stop, or a closed engine). The
+	// terminal transitions are idempotent, so this closes only the current
+	// unfinished task. msgID and taskSessionKey follow queued turns below.
+	// Register after the UI cleanup defer so persistence runs first on exit.
+	defer func() {
+		e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
+	}()
 
 	state.mu.Lock()
 	workspaceDir := state.workspaceDir
@@ -6086,6 +6427,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			streamCard = sc
 			slog.Info("streaming card created for turn", "session", sessionKey)
 		}
+	}
+	buildStreamCardContent := func(thinking string, tools []cardToolEntry, answer string) string {
+		return buildCardContent(workspaceRenderer(thinking), renderCardToolReferences(tools, workspaceRenderer), workspaceRenderer(answer))
 	}
 	sp := newStreamPreview(e.streamPreview, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
@@ -6126,7 +6470,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		var event Event
 		var ok bool
 
+		// A progress edit the platform's update interval held back is sent
+		// once the interval passes, not only with the next agent event.
+		var heldEditCh <-chan time.Time
+		if delay, held := cp.heldEditDelay(); held {
+			heldEditCh = time.After(delay)
+		}
+
 		select {
+		case <-heldEditCh:
+			cp.flushHeldEdit()
+			continue
 		case <-stopCh:
 			if e.streamPreview.StopBehavior == StopBehaviorFreeze {
 				sp.freeze()
@@ -6156,7 +6510,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Lock()
 				p := state.platform
 				state.mu.Unlock()
-				e.send(p, replyCtx, userMsg)
+				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
+					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
+				}
 				return
 			}
 			continue
@@ -6269,13 +6625,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
 		resolveRichCardMarkdown := func(markdown string, final bool) string {
+			markdown = workspaceRenderer(markdown)
 			if !hasRichMarkdownResolver || markdown == "" {
 				return markdown
 			}
 			return richMarkdownResolver.ResolveRichCardMarkdown(e.ctx, markdown, final)
 		}
+		renderRichSteps := func(steps []ToolStep) []ToolStep {
+			return renderToolStepReferences(steps, workspaceRenderer)
+		}
 		buildResolvedRichCard := func(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
-			return richCardSupporter.BuildRichCard(status, title, steps, resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
+			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
 		switch event.Type {
@@ -6291,6 +6651,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			silentBoundary = 0
 			silentHold = false
 			partialText = ""
+			richSegmentStart = 0
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
@@ -6360,7 +6721,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
-					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6473,7 +6834,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						Name:  event.ToolName,
 						Input: formattedInput,
 					})
-					_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+					_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					continue // skip original independent message sending
 				}
 				// --- Original path (fallback) ---
@@ -6622,7 +6983,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						} else {
 							cardAnswerText.WriteString(content)
 						}
-						_ = streamCard.Update(e.ctx, buildCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
+						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					}
 					handledByStreamCard = true
 				}
@@ -6801,6 +7162,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			pending := &pendingPermission{
 				RequestID:    event.RequestID,
+				CallbackID:   rand.Text(),
 				ToolName:     event.ToolName,
 				ToolInput:    event.ToolInputRaw,
 				InputPreview: event.ToolInput,
@@ -6808,8 +7170,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				Resolved:     make(chan struct{}),
 			}
 			state.mu.Lock()
+			pending.ActorID = state.currentActorID
 			state.pending = pending
 			state.mu.Unlock()
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskWaitingApproval)
 
 			if isAskQuestion {
 				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
@@ -6820,7 +7184,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
 				prompt := fmt.Sprintf(e.i18n.T(MsgPermissionPrompt), event.ToolName, toolInput)
-				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput)
+				e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID)
 			}
 
 			// Stop idle timer while waiting for user permission response;
@@ -6831,6 +7195,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			<-pending.Resolved
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
 			slog.Info("permission resolved", "request_id", event.RequestID)
 
 			// The stream preview was frozen+detached when this permission
@@ -6862,6 +7227,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"metadata", event.Metadata,
 				)
 				continue
+			}
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskCompleted)
+			deliveryOutcome := DeliveryDelivered
+			recordDelivery := func(outcome TaskDelivery) {
+				if deliveryOutcome == DeliveryUnknown {
+					outcome = DeliveryUnknown
+				}
+				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, outcome); err != nil {
+					slog.Warn("task delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
+				}
 			}
 			standaloneSilentSegment := pendingSilentSegment != "" &&
 				(event.Content == "" || isSilentReply(event.Content))
@@ -7162,23 +7537,36 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if isSilent {
 					cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
 				}
-				finalContent := buildCardContent(cardThinkingText, cardToolCalls, cardBody)
+				finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
 				if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
+					if errors.Is(err, ErrMaybeDelivered) {
+						recordDelivery(DeliveryUnknown)
+						return
+					}
 					slog.Error("streaming card finalize failed, sending fallback", "error", err)
+					deliveryOutcome = DeliveryUnknown
 					// Fallback: send the response as a normal message — but never
 					// for a silent reply, which has no deliverable content.
 					if !isSilent {
-						for _, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
+						for i, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
 							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+								if i > 0 {
+									recordDelivery(DeliveryUnknown)
+								} else {
+									recordDelivery(deliveryOutcomeForSend(err))
+								}
 								return
 							}
 						}
+					} else {
+						deliveryOutcome = DeliveryUnknown
 					}
 				}
 				if isSilent {
 					slog.Info("silent reply suppressed", "session", session.ID)
 				}
 			} else if isSilent {
+				deliveryOutcome = DeliveryNotApplicable
 				// Silent reply: drop any in-flight preview and skip all send paths.
 				// sp.discard() clears previewMsgID so sp.needsDoneReaction() also returns false,
 				// preventing a stray done_emoji push.
@@ -7223,6 +7611,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			} else if hasRichCard && richSegmentStart > 0 && cardMessageID == nil && len(toolSteps) == 0 && strings.TrimPrefix(fullResponse, partialText[:richSegmentStart]) == "" {
 				// The prompt ended the turn. Its pre-permission card was already
 				// finalized, so there is no continuation card to send.
+				deliveryOutcome = DeliveryUnknown
 			} else if hasRichCard {
 				// fullResponse stays complete for history and hooks. A card opened
 				// after a permission prompt renders only its own segment.
@@ -7239,7 +7628,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 				}
 				finalBody := resolveRichCardMarkdown(parts[0], true)
-				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", toolSteps, finalBody, false, richStatusFooter)
+				finalCard := richCardSupporter.BuildRichCard(CardStatusDone, "", renderRichSteps(toolSteps), finalBody, false, richStatusFooter)
 				if cardMessageID != nil {
 					// Forced final flush via cardkit-v1 streaming text update before
 					// flipping status to Done via full-card Patch. The throttle in the
@@ -7254,9 +7643,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, finalCard); err != nil {
+							if errors.Is(err, ErrMaybeDelivered) {
+								recordDelivery(DeliveryUnknown)
+								return
+							}
 							slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
+							deliveryOutcome = DeliveryUnknown
 							if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
 								slog.Error("failed to send rich card reply", "error", err)
+								recordDelivery(deliveryOutcomeForSend(err))
 								return
 							}
 						}
@@ -7264,6 +7659,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				} else {
 					if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
 						slog.Error("failed to send rich card reply", "error", err)
+						recordDelivery(deliveryOutcomeForSend(err))
 						return
 					}
 				}
@@ -7272,10 +7668,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
 					if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
 						slog.Error("failed to send overflow rich card", "error", err)
+						recordDelivery(DeliveryUnknown) // earlier card parts were already accepted
 						return
 					}
 				}
 			} else if toolCount > 0 && segmentStart > 0 {
+				// Earlier tool segments may already have been sent separately; this
+				// final send alone cannot prove the whole answer was delivered.
+				deliveryOutcome = DeliveryUnknown
 				// When tool calls happened and prior text was already surfaced in segments,
 				// only send the unsent remainder. When tool progress is hidden, tool events don't surface
 				// side-channel messages and segmentStart stays 0, so keep normal finalize flow.
@@ -7283,16 +7683,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if segmentStart < len(textParts) {
 					unsent := strings.Join(textParts[segmentStart:], "")
 					if unsent != "" {
-						if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError) {
+						if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError); err != nil {
+							recordDelivery(deliveryOutcomeForSend(err))
 							return
 						}
 					}
 				}
 			} else if suppressDuplicate {
+				deliveryOutcome = DeliveryUnknown
 				sp.discard()
 				metaOnly := strings.TrimSpace(strings.TrimPrefix(fullResponse, baseResponse))
 				if metaOnly != "" || statusFooter != "" {
-					if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError) {
+					if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, metaOnly, statusFooter, sendWorkspaceWithError); err != nil {
+						recordDelivery(deliveryOutcomeForSend(err))
 						return
 					}
 				}
@@ -7301,10 +7704,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Debug("EventResult: finalized via stream preview", "response_len", len(fullResponse), "footer_len", len(statusFooter))
 			} else {
 				slog.Debug("EventResult: sending via p.Send (preview inactive or failed)", "response_len", len(fullResponse), "footer_len", len(statusFooter))
-				if !sendChunksWithStatusFooter(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError) {
+				if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError); err != nil {
+					recordDelivery(deliveryOutcomeForSend(err))
 					return
 				}
 			}
+			if isSilent && deliveryOutcome != DeliveryUnknown {
+				deliveryOutcome = DeliveryNotApplicable
+			}
+			recordDelivery(deliveryOutcome)
 
 			if elapsed := time.Since(replyStart); elapsed >= slowPlatformSend {
 				slog.Warn("slow final reply send", "platform", p.Name(), "elapsed", elapsed, "response_len", len(fullResponse))
@@ -7365,7 +7773,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// for the next turn instead of returning.
 			state.mu.Lock()
 			droppedStale := 0
-			for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+				stale := state.pendingMessages[0]
+				e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 				state.pendingMessages = state.pendingMessages[1:]
 				droppedStale++
 			}
@@ -7375,17 +7785,25 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"dropped", droppedStale,
 				)
 			}
-			if len(state.pendingMessages) > 0 {
-				queued := state.pendingMessages[0]
-				state.pendingMessages = state.pendingMessages[1:]
+			queued, synthetic, hasNext := nextInteractiveTurnLocked(state)
+			if hasNext {
 				remainingQueue := len(state.pendingMessages)
 				state.platform = queued.platform
 				state.replyCtx = queued.replyCtx
 				state.currentMessageID = queued.messageID
+				if !synthetic {
+					state.setTurnActorLocked(queued.userID)
+				}
+				state.currentTaskSessionKey = queued.msgSessionKey
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
+				if !synthetic {
+					state.goalContinuations = 0
+				}
 				state.mu.Unlock()
+				taskSessionKey = queued.msgSessionKey
+				e.taskStatuses.Transition(taskSessionKey, queued.messageID, TaskRunning)
 
 				// Stop the previous turn's typing indicator
 				if stopTyping != nil {
@@ -7410,7 +7828,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					}
 				}
 
-				queuedPrompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+				queuedPrompt := queued.content
+				if !synthetic {
+					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+				}
 
 				state.mu.Lock()
 				as := state.agentSession // capture under lock to avoid race with cleanup
@@ -7418,17 +7839,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
-					if as == nil {
-						nextSend <- fmt.Errorf("agent session became nil")
-						return
-					}
-					nextSend <- as.Send(queuedPrompt, queued.messageID, queued.images, queued.files)
+					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
+						queued.committedVoiceReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 				}()
 				pendingSend = nextSend
 
 				// Detect language now (deferred from queue time to avoid
 				// flipping locale while the previous turn is still running).
-				e.i18n.DetectAndSet(queued.content)
+				if !synthetic {
+					e.i18n.DetectAndSet(queued.content)
+				}
 
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
@@ -7477,7 +7897,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				// Send instant reply for queued turn if no streaming card is active.
-				if e.instantReply.Enabled && streamCard == nil {
+				if !synthetic && e.instantReply.Enabled && streamCard == nil {
 					replyContent := e.instantReply.Content
 					if replyContent == "" {
 						replyContent = e.i18n.T(MsgStarting)
@@ -7485,7 +7905,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					e.send(queued.platform, queued.replyCtx, replyContent)
 				}
 
-				session.AddHistory("user", queued.content)
+				if !synthetic {
+					session.AddHistory("user", queued.content)
+				}
 				// Persist queued user message immediately (mirror of the
 				// initial AddHistory("user",...) save above).
 				sessions.Save()
@@ -7506,6 +7928,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+
 			state.mu.Unlock()
 
 			if pendingSend != nil {
@@ -7525,6 +7948,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
 			// A backend can create its resumable session before a turn fails
@@ -7561,7 +7985,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					Platform:   p.Name(),
 					Error:      event.Error.Error(),
 				})
-				e.send(p, replyCtx, userMsg)
+				if err := e.taskStatuses.MarkDelivery(taskSessionKey, msgID, deliveryOutcomeForSend(e.sendWithError(p, replyCtx, userMsg))); err != nil {
+					slog.Warn("task error delivery outcome could not be persisted", "session", taskSessionKey, "msg_id", msgID, "error", err)
+				}
 			}
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
@@ -7574,6 +8000,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 
 channelClosed:
+	e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
 	state.mu.Lock()
@@ -7694,10 +8121,46 @@ func (e *Engine) notifyDroppedQueuedMessages(state *interactiveState, reason err
 func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, text string) {
 	state.mu.Lock()
 	remaining := state.pendingMessages
+	if state.queuedDispatch != nil {
+		remaining = append([]queuedMessage{*state.queuedDispatch}, remaining...)
+		state.queuedDispatch = nil
+	}
 	state.pendingMessages = nil
 	state.mu.Unlock()
 	for _, q := range remaining {
+		if q.committedVoiceReceipt != nil {
+			e.admissions.abandonVoice(q.committedVoiceReceipt)
+		}
+		e.taskStatuses.Transition(q.msgSessionKey, q.messageID, TaskFailed)
 		e.send(q.platform, q.replyCtx, text)
+	}
+}
+
+// returnQueuedDispatch gives a popped, unsent message back to the state that
+// currently owns this interactive key. Holding interactiveMu across the lookup
+// and prepend makes this atomic with restart cleanup's queue migration.
+func (e *Engine) returnQueuedDispatch(state *interactiveState, sessionKey string) {
+	e.interactiveMu.Lock()
+	state.mu.Lock()
+	queued := state.queuedDispatch
+	state.queuedDispatch = nil
+	state.mu.Unlock()
+	current := e.interactiveStates[sessionKey]
+	retained := false
+	if queued != nil && current != nil {
+		current.mu.Lock()
+		if current.busySession == state.busySession && (!current.stopped || current.restartQueuedOnExit) {
+			current.pendingMessages = append([]queuedMessage{*queued}, current.pendingMessages...)
+			retained = true
+		}
+		current.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if queued != nil && !retained {
+		if queued.committedVoiceReceipt != nil {
+			e.admissions.abandonVoice(queued.committedVoiceReceipt)
+		}
+		e.send(queued.platform, queued.replyCtx, fmt.Sprintf(e.i18n.T(MsgError), fmt.Errorf("session reset")))
 	}
 }
 
@@ -7707,6 +8170,9 @@ func (e *Engine) notifyDroppedQueuedMessagesWithText(state *interactiveState, te
 // Returns true if the session was unlocked by this call.
 func (e *Engine) drainPendingMessages(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, lockGen uint64, onIdle ...func()) bool {
 	for {
+		if !session.ownsBusyLock(lockGen) {
+			return false
+		}
 		state.mu.Lock()
 		if len(state.pendingMessages) == 0 && state.restartAfterTurn {
 			// A /model switch was deferred while the turn ran. Its reply has
@@ -7737,7 +8203,9 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return true
 		}
 		droppedStale := 0
-		for len(state.pendingMessages) > 0 && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+		for len(state.pendingMessages) > 0 && !state.pendingMessages[0].committedVoice && e.isQueuedUserMessageStaleForDrainLocked(state, state.pendingMessages[0].userMessageTimeMs) {
+			stale := state.pendingMessages[0]
+			e.taskStatuses.Transition(stale.msgSessionKey, stale.messageID, TaskFailed)
 			state.pendingMessages = state.pendingMessages[1:]
 			droppedStale++
 		}
@@ -7754,13 +8222,20 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		queued := state.pendingMessages[0]
 		state.pendingMessages = state.pendingMessages[1:]
+		state.queuedDispatch = &queued
 		state.platform = queued.platform
 		state.replyCtx = queued.replyCtx
 		state.currentMessageID = queued.messageID
+		state.setTurnActorLocked(queued.userID)
+		state.currentTaskSessionKey = queued.msgSessionKey
 		state.fromVoice = queued.fromVoice
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
 		state.mu.Unlock()
+		if !session.ownsBusyLock(lockGen) {
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
 
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
@@ -7769,8 +8244,8 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
 		state.mu.Unlock()
 		if as == nil || !as.Alive() {
+			e.returnQueuedDispatch(state, sessionKey)
 			state.mu.Lock()
-			state.pendingMessages = append([]queuedMessage{queued}, state.pendingMessages...)
 			agent := state.agent
 			workspaceDir := state.workspaceDir
 			state.mu.Unlock()
@@ -7781,19 +8256,33 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			e.drainOrphanedQueue(session, sessions, sessionKey, agent, workspaceDir, lockGen)
 			return true
 		}
+		if !session.ownsBusyLock(lockGen) {
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
 
 		drainEvents(as.Events())
-
-		session.AddHistory("user", queued.content)
-
 		sendDone := make(chan error, 1)
+		// Commit the dequeue and launch Send while restart cleanup cannot
+		// migrate the queue. If ownership changed, the reserved item is
+		// returned to the current state instead.
+		e.interactiveMu.Lock()
+		state.mu.Lock()
+		if current := e.interactiveStates[sessionKey]; (current != nil && current != state) || state.stopped || !session.ownsBusyLock(lockGen) {
+			state.mu.Unlock()
+			e.interactiveMu.Unlock()
+			e.returnQueuedDispatch(state, sessionKey)
+			return false
+		}
+		state.queuedDispatch = nil
+		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
+		session.AddHistory("user", queued.content)
 		go func() {
-			if as == nil {
-				sendDone <- fmt.Errorf("agent session became nil")
-				return
-			}
-			sendDone <- as.Send(prompt, queued.messageID, queued.images, queued.files)
+			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
+				queued.committedVoiceReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 		}()
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
 
 		var stopTyping func()
 		if ti, ok := queued.platform.(TypingIndicator); ok {
@@ -7841,6 +8330,7 @@ var builtinCommands = []struct {
 	{[]string{"stop"}, "stop"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
+	{[]string{"start"}, "start"},
 	{[]string{"version"}, "version"},
 	{[]string{"commands", "command", "cmd"}, "commands"},
 	{[]string{"skills", "skill"}, "skills"},
@@ -7881,9 +8371,19 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 	// When the session is idle, injecting via agentSession.Send bypasses the
 	// session lock and races with concurrent normal messages on the CLI's
 	// stdin, so reject instead.
-	_, sessions := e.sessionContextForKey(msg.SessionKey)
-	if session := sessions.GetOrCreateActive(msg.SessionKey); !session.Busy() {
+	agent, sessions := e.sessionContextForKey(msg.SessionKey)
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	if !session.Busy() {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsNoSession))
+		return
+	}
+	if perTurn, ok := state.agentSession.(PerTurnProcessSession); ok && perTurn.SpawnsProcessPerTurn() {
+		// Send would start a second agent process on the same conversation
+		// (see PerTurnProcessSession): run the P.S. as the next turn instead.
+		state.mu.Lock()
+		workspaceDir := state.workspaceDir
+		state.mu.Unlock()
+		e.queuePsAsNextTurn(p, msg, text, iKey, workspaceDir, session, sessions, agent)
 		return
 	}
 	if err := state.agentSession.Send(text, "", nil, nil); err != nil {
@@ -7892,6 +8392,24 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSent))
+}
+
+// queuePsAsNextTurn queues a /ps text like a message sent while the session
+// is busy, telling the user it runs after the current turn rather than in it.
+// workspaceDir is the running turn's workspace (interactiveState.workspaceDir).
+func (e *Engine) queuePsAsNextTurn(p Platform, msg *Message, text, interactiveKey, workspaceDir string, session *Session, sessions *SessionManager, agent Agent) {
+	queued := *msg
+	queued.Content = text
+	queued.Images, queued.Files = nil, nil
+	if !e.queueBusySessionMessage(p, &queued, interactiveKey, MsgPsQueued) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPsSendFailed))
+		return
+	}
+	// As for a queued message: the turn may have ended between the Busy
+	// check and the append, leaving no event loop to drain the queue.
+	if g, ok := session.TryLock(); ok {
+		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, workspaceDir, g)
+	}
 }
 
 // matchPrefix finds a unique command matching the given prefix.
@@ -8033,6 +8551,10 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 
 	cmdID := matchPrefix(cmd, builtinCommands)
 
+	if sharedSessionCommand(p, msg.SessionKey, cmdID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionCommandsShared))
+		return true
+	}
 	disabledCmds := e.disabledCmdsFor(msg.UserID)
 
 	if cmdID != "" && disabledCmds[cmdID] {
@@ -8330,7 +8852,7 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 
 	subCmd := ""
 	if len(args) > 0 {
-		subCmd = matchSubCommand(args[0], []string{"init", "bind", "route", "unbind", "list", "shared"})
+		subCmd = matchSubCommand(args[0], []string{"init", "bind", "route", "unbind", "list", "recent", "switch", "shared"})
 	}
 
 	switch subCmd {
@@ -8340,6 +8862,31 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgWsNoBinding))
 		} else {
 			replyWorkspaceInfo(b, bindingKey)
+		}
+
+	case "recent":
+		e.replyRecentWorkspaces(p, msg)
+
+	case "switch":
+		if len(args) != 2 {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgWsRecentHint))
+			return
+		}
+		target := ""
+		for _, path := range e.recentWorkspaces(msg) {
+			if workspaceChoiceID(path) == args[1] {
+				target = path
+				break
+			}
+		}
+		if target == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgWsRecentExpired))
+			return
+		}
+		// Reuse route's directory validation and bind only this conversation.
+		// A stable ID resolves only against its own effective binding history.
+		if routeWorkspace(projectKey, []string{target}, MsgWsRouteUsage, MsgWsRouteSuccess) && !e.disabledCmdsFor(msg.UserID)["list"] {
+			e.handleCommand(p, msg, "/list")
 		}
 
 	case "bind":
@@ -8460,10 +9007,10 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	// cleanup path may block before it reaches the actual agent Close call.
 	finishReset := e.beginSessionReset(interactiveKey)
 
-	// Clear old session's agent session ID so it cannot be resumed
+	// Archive the old conversation intact. The new Session has no agent ID
+	// or history, so its next turn starts fresh; clearing the old object would
+	// make /search and /switch unable to recover the task the user left.
 	old := sessions.GetOrCreateActive(msg.SessionKey)
-	old.SetAgentSessionID("", "")
-	old.ClearHistory()
 	sessions.NewSession(msg.SessionKey, name)
 	e.interactiveMu.Unlock()
 
@@ -8494,40 +9041,15 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx, reply)
 }
 
-// applySessionFilter narrows agent sessions to those the given sessionKey may
-// see and switch to.
-//
-// filter_external_sessions governs whether sessions created by direct CLI use
-// are shown at all; when enabled only sessions cc-connect tracks remain.
-//
-// In multi-workspace mode several topics can share one workspace, and the
-// SessionManager is per-workspace (getOrCreateWorkspaceAgent), so the agent
-// reports every session in that directory. Without narrowing by sessionKey a
-// topic would list — and /switch or /delete — sessions belonging to another
-// topic. filterOwnedSessions cannot do this: it takes the union of all session
-// IDs, and its "empty means pass through" escape hatch keeps the filter inert
-// until every session has a tracked ID.
-//
-// Outside multi-workspace mode the agent's list is returned unchanged.
+// applySessionFilter is the fail-closed boundary for provider session lists.
+// Only IDs uniquely tracked under this conversation may reach commands/cards.
+// filter_external_sessions never grants access to unknown or foreign IDs.
 func (e *Engine) applySessionFilter(sessions []AgentSessionInfo, sm *SessionManager, sessionKey string) []AgentSessionInfo {
-	if e.filterExternalSessions {
-		sessions = filterOwnedSessions(sessions, sm.KnownAgentSessionIDs())
-	}
-	if !e.multiWorkspace || sm == nil || sessionKey == "" {
-		return sessions
-	}
-	// A nil map means the store predates ID tracking, so ownership cannot be
-	// established and passing everything through is the only safe answer.
-	owners := sm.AgentSessionOwners()
-	if owners == nil {
-		return sessions
-	}
+	owned := sm.OwnedAgentSessionIDs(sessionKey)
 	filtered := make([]AgentSessionInfo, 0, len(sessions))
-	for _, s := range sessions {
-		// Drop sessions another conversation owns; keep our own and unowned
-		// ones (created directly through the CLI, which records no owner).
-		if owner, taken := owners[s.ID]; !taken || owner == sessionKey {
-			filtered = append(filtered, s)
+	for _, session := range sessions {
+		if _, ok := owned[session.ID]; ok {
+			filtered = append(filtered, session)
 		}
 	}
 	return filtered
@@ -8757,6 +9279,10 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 func (e *Engine) matchSession(sessions []AgentSessionInfo, manager *SessionManager, query string) *AgentSessionInfo {
 	if len(sessions) == 0 {
 		return nil
+	}
+
+	if selected, explicit := matchSessionPicker(sessions, manager, query); explicit {
+		return selected
 	}
 
 	// 1. Numeric index
@@ -9369,7 +9895,21 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 // appendReplyFooter. Returns true on success, false if any send failed (in
 // which case caller should bail). sendFn is the workspace-aware send closure
 // (so the helper picks up workspace transforms like path remapping).
+func deliveryOutcomeForSend(err error) TaskDelivery {
+	if err == nil {
+		return DeliveryDelivered
+	}
+	if errors.Is(err, ErrMaybeDelivered) || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return DeliveryUnknown
+	}
+	return DeliveryFailed
+}
+
 func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) bool {
+	return sendChunksWithStatusFooterErr(ctx, p, replyCtx, body, statusFooter, sendFn) == nil
+}
+
+func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) error {
 	chunks := SplitMessageCodeFenceAware(body, maxPlatformMessageLen)
 	for i, chunk := range chunks {
 		isLast := i == len(chunks)-1
@@ -9384,7 +9924,7 @@ func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, b
 					// report the failure and let the caller bail.
 					slog.Error("platform send failed (may have been delivered)",
 						"platform", p.Name(), "error", err, "content_len", len(chunk))
-					return false
+					return err
 				} else {
 					slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 				}
@@ -9392,10 +9932,13 @@ func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, b
 			chunk = appendReplyFooter(chunk, statusFooter)
 		}
 		if err := sendFn(p, replyCtx, chunk); err != nil {
-			return false
+			if i > 0 {
+				return fmt.Errorf("reply partially delivered: %w; send error: %v", ErrMaybeDelivered, err)
+			}
+			return err
 		}
 	}
-	return true
+	return nil
 }
 
 func appendReplyFooter(content, footer string) string {
@@ -9920,6 +10463,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 				switcher.SetWorkDir(baseDir)
 			}
 			e.cleanupInteractiveState(interactiveKey)
+			sessions.invalidatePickerScope()
 
 			s := sessions.GetOrCreateActive(sessionKey)
 			s.SetAgentSessionID("", "")
@@ -9990,6 +10534,7 @@ func (e *Engine) dirApply(agent Agent, sessions *SessionManager, interactiveKey,
 		switcher.SetWorkDir(newDir)
 	}
 	e.cleanupInteractiveState(interactiveKey)
+	sessions.invalidatePickerScope()
 
 	s := sessions.GetOrCreateActive(sessionKey)
 	s.SetAgentSessionID("", "")
@@ -10073,94 +10618,6 @@ func (e *Engine) cmdDir(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx, successMsg)
 }
 
-// cmdSearch searches sessions by name or message content.
-// Usage: /search <keyword>
-func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
-	if len(args) == 0 {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSearchUsage))
-		return
-	}
-
-	keyword := strings.ToLower(strings.Join(args, " "))
-
-	// Get all agent sessions
-	agent, sessions, _, err := e.commandContext(p, msg)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
-		return
-	}
-	agentSessions, err := agent.ListSessions(e.ctx)
-	if err != nil {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSearchError), err))
-		return
-	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
-
-	type searchResult struct {
-		id           string
-		name         string
-		summary      string
-		matchType    string // "name" or "message"
-		messageCount int
-	}
-
-	var results []searchResult
-
-	for _, s := range agentSessions {
-		// Check session name (custom name or summary)
-		customName := sessions.GetSessionName(s.ID)
-		displayName := customName
-		if displayName == "" {
-			displayName = s.Summary
-		}
-
-		// Match by name/summary
-		if strings.Contains(strings.ToLower(displayName), keyword) {
-			results = append(results, searchResult{
-				id:           s.ID,
-				name:         displayName,
-				summary:      s.Summary,
-				matchType:    "name",
-				messageCount: s.MessageCount,
-			})
-			continue
-		}
-
-		// Match by session ID prefix
-		if strings.HasPrefix(strings.ToLower(s.ID), keyword) {
-			results = append(results, searchResult{
-				id:           s.ID,
-				name:         displayName,
-				summary:      s.Summary,
-				matchType:    "id",
-				messageCount: s.MessageCount,
-			})
-			continue
-		}
-	}
-
-	if len(results) == 0 {
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSearchNoResult), keyword))
-		return
-	}
-
-	// Build result message
-	var sb strings.Builder
-	sb.WriteString(fmt.Sprintf(e.i18n.T(MsgSearchResult), len(results), keyword))
-
-	for i, r := range results {
-		shortID := r.id
-		if len(shortID) > 12 {
-			shortID = shortID[:12]
-		}
-		sb.WriteString(fmt.Sprintf("\n%d. [%s] %s", i+1, shortID, r.name))
-	}
-
-	sb.WriteString("\n\n" + e.i18n.T(MsgSearchHint))
-
-	e.reply(p, msg.ReplyCtx, sb.String())
-}
-
 func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 	if len(args) == 0 {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameUsage))
@@ -10197,6 +10654,10 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 		name = strings.Join(args[1:], " ")
 	} else {
 		// /name <name...> → current session
+		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+			return
+		}
 		session := sessions.GetOrCreateActive(msg.SessionKey)
 		targetID = session.GetAgentSessionID()
 		if targetID == "" {
@@ -10228,17 +10689,25 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 			return
 		}
+		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+			return
+		}
 		s := sessions.GetOrCreateActive(msg.SessionKey)
 		agentID := s.GetAgentSessionID()
 		if agentID == "" {
 			agentID = e.i18n.T(MsgSessionNotStarted)
 		}
 		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History)))
+		text := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
+		if hint := e.recoveryHint(msg.UserID); hint != "" {
+			text += "\n\n" + hint
+		}
+		e.reply(p, msg.ReplyCtx, text)
 		return
 	}
 
-	e.replyWithCard(p, msg.ReplyCtx, e.renderCurrentCard(msg.SessionKey))
+	e.replyWithCard(p, msg.ReplyCtx, e.renderCurrentCard(msg.SessionKey, msg.UserID))
 }
 
 func (e *Engine) cmdStatus(p Platform, msg *Message) {
@@ -10246,6 +10715,10 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 		agent, sessions, _, err := e.commandContext(p, msg)
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+			return
+		}
+		if !e.activeSessionOwned(sessions, msg.SessionKey) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 			return
 		}
 		platNames := make([]string, len(e.platforms))
@@ -10314,7 +10787,7 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			userIDStr = e.i18n.Tf(MsgStatusUserID, msg.UserID)
 		}
 
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgStatusTitle,
+		statusText := e.i18n.Tf(MsgStatusTitle,
 			e.name,
 			agent.Name(),
 			workDirStr,
@@ -10327,7 +10800,17 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			sessionKeyStr,
 			agentSIDStr,
 			userIDStr,
-		))
+		)
+		if runtimeLine := e.turnRuntimeStatus(msg.SessionKey, s); runtimeLine != "" {
+			statusText += "\n" + runtimeLine
+		}
+		if taskLine := e.latestTaskStatusLine(msg.SessionKey, msg.UserID); taskLine != "" {
+			statusText += "\n" + taskLine
+		}
+		if hint := e.recoveryHint(msg.UserID); hint != "" {
+			statusText += "\n\n" + hint
+		}
+		e.reply(p, msg.ReplyCtx, statusText)
 		return
 	}
 
@@ -10666,7 +11149,16 @@ func (e *Engine) renderDirCardSafe(sessionKey string, page int) *Card {
 }
 
 func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
+	return e.renderStatusCardForActor(sessionKey, userID, userID)
+}
+
+// Display identity may come from a legacy session key; recovery actions must
+// use the authenticated clicker independently of those read-only fields.
+func (e *Engine) renderStatusCardForActor(sessionKey, displayUserID, actorID string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
+	if !e.activeSessionOwned(sessions, sessionKey) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
+	}
 	platNames := make([]string, len(e.platforms))
 	var degraded []string
 	for i, pl := range e.platforms {
@@ -10747,8 +11239,8 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 	}
 
 	userIDStr := ""
-	if userID != "" {
-		userIDStr = e.i18n.Tf(MsgStatusUserID, userID)
+	if displayUserID != "" {
+		userIDStr = e.i18n.Tf(MsgStatusUserID, displayUserID)
 	}
 
 	statusText := e.i18n.Tf(MsgStatusTitle,
@@ -10766,6 +11258,12 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		userIDStr,
 	)
 	title, body := splitCardTitleBody(statusText)
+	if runtimeLine := e.turnRuntimeStatus(sessionKey, s); runtimeLine != "" {
+		body += "\n\n" + runtimeLine
+	}
+	if taskLine := e.latestTaskStatusLine(sessionKey, actorID); taskLine != "" {
+		body += "\n\n" + taskLine
+	}
 
 	if len(degraded) > 0 {
 		// Issue #1618: surface per-platform degraded reasons so operators
@@ -10773,11 +11271,70 @@ func (e *Engine) renderStatusCard(sessionKey string, userID string) *Card {
 		body += "\n\n**⚠️ Degraded**\n" + strings.Join(degraded, "\n")
 	}
 
-	return NewCard().
+	return e.addRecoveryButtons(NewCard().
 		Title(title, "green").
-		Markdown(body).
+		Markdown(body), actorID).
 		Buttons(e.cardBackButton()).
 		Build()
+}
+
+// turnRuntimeStatus reports the lock holder without guessing that a live
+// process is healthy. The session lock snapshot and interactive-state snapshot
+// are taken separately to preserve the engine's lock order.
+func (e *Engine) turnRuntimeStatus(sessionKey string, session *Session) string {
+	if session == nil {
+		return ""
+	}
+	_, since := session.busyLockSnapshot()
+	if since.IsZero() {
+		return ""
+	}
+	held := time.Since(since)
+	if held < 0 {
+		held = 0
+	}
+	process := "unknown"
+	queued := 0
+	var agentSession AgentSession
+	e.interactiveMu.Lock()
+	for key, state := range e.interactiveStates {
+		if state == nil || (key != sessionKey && !strings.HasSuffix(key, ":"+sessionKey)) {
+			continue
+		}
+		state.mu.Lock()
+		if state.busySession == session {
+			queued = len(state.pendingMessages)
+			agentSession = state.agentSession
+			process = "starting"
+			state.mu.Unlock()
+			break
+		}
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if agentSession != nil {
+		if agentSession.Alive() {
+			process = "alive"
+		} else {
+			process = "exited"
+		}
+	}
+	lang := e.i18n.CurrentLang()
+	heldText := formatRuntimeLockAge(held, lang)
+	processKey := map[string]MsgKey{
+		"unknown":  MsgTurnProcessUnknown,
+		"starting": MsgTurnProcessStarting,
+		"alive":    MsgTurnProcessAlive,
+		"exited":   MsgTurnProcessExited,
+	}[process]
+	return e.i18n.Tf(MsgTurnRuntimeStatus, heldText, e.i18n.T(processKey), queued)
+}
+
+func formatRuntimeLockAge(held time.Duration, lang Language) string {
+	if held < time.Minute {
+		return fmt.Sprintf("%ds", int(held/time.Second))
+	}
+	return formatDurationI18n(held, lang)
 }
 
 func cronTimeFormat(t, now time.Time) string {
@@ -10785,48 +11342,6 @@ func cronTimeFormat(t, now time.Time) string {
 		return "2006-01-02 15:04"
 	}
 	return "01-02 15:04"
-}
-
-func formatDurationI18n(d time.Duration, lang Language) string {
-	d = d.Round(time.Second)
-	days := int(d.Hours()) / 24
-	hours := int(d.Hours()) % 24
-	minutes := int(d.Minutes()) % 60
-
-	switch lang {
-	case LangChinese, LangTraditionalChinese:
-		if days > 0 {
-			return fmt.Sprintf("%d天 %d小时 %d分钟", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%d小时 %d分钟", hours, minutes)
-		}
-		return fmt.Sprintf("%d分钟", minutes)
-	case LangJapanese:
-		if days > 0 {
-			return fmt.Sprintf("%d日 %d時間 %d分", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%d時間 %d分", hours, minutes)
-		}
-		return fmt.Sprintf("%d分", minutes)
-	case LangSpanish:
-		if days > 0 {
-			return fmt.Sprintf("%d días %dh %dm", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%dh %dm", hours, minutes)
-		}
-		return fmt.Sprintf("%dm", minutes)
-	default:
-		if days > 0 {
-			return fmt.Sprintf("%dd %dh %dm", days, hours, minutes)
-		}
-		if hours > 0 {
-			return fmt.Sprintf("%dh %dm", hours, minutes)
-		}
-		return fmt.Sprintf("%dm", minutes)
-	}
 }
 
 func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
@@ -10841,6 +11356,10 @@ func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
 	agent, sessions, _, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 		return
 	}
 	s := sessions.GetOrCreateActive(msg.SessionKey)
@@ -12593,6 +13112,18 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
 		return
 	}
+	// Switching provider means "run the new provider's default model". The
+	// agent's own model still holds the previous provider's choice, which
+	// transports fall back to when the new provider has no model of its own;
+	// reset it before the next turn so the switch cannot run model X against
+	// provider Y's endpoint.
+	if msw, ok := switcher.(ModelSwitcher); ok {
+		if active := switcher.GetActiveProvider(); active != nil {
+			msw.SetModel(active.Model)
+		} else {
+			msw.SetModel("")
+		}
+	}
 	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
 
 	s := sessions.GetOrCreateActive(msg.SessionKey)
@@ -13377,7 +13908,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 
 // sendPermissionPrompt sends a permission prompt with interactive buttons when
 // the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput string) {
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string) {
 	e.hooks.Emit(HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
@@ -13410,19 +13941,13 @@ func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName
 	// Try card with buttons (Feishu/Lark)
 	if supportsCards(p) {
 		body := fmt.Sprintf(e.i18n.T(MsgPermCardBody), toolName, toolInput)
-		extra := func(label, color string) map[string]string {
-			return map[string]string{
-				"perm_label": label,
-				"perm_color": color,
-				"perm_body":  body,
-			}
-		}
+		extra := map[string]string{"perm_request_id": callbackID}
 		allowBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllow), Type: "primary", Value: "perm:allow",
-			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllow), "green")}
+			Extra: extra}
 		denyBtn := CardButton{Text: e.i18n.T(MsgPermBtnDeny), Type: "danger", Value: "perm:deny",
-			Extra: extra("❌ "+e.i18n.T(MsgPermBtnDeny), "red")}
+			Extra: extra}
 		allowAllBtn := CardButton{Text: e.i18n.T(MsgPermBtnAllowAll), Type: "default", Value: "perm:allow_all",
-			Extra: extra("✅ "+e.i18n.T(MsgPermBtnAllowAll), "green")}
+			Extra: extra}
 
 		card := NewCard().
 			Title(e.i18n.T(MsgPermCardTitle), "orange").
@@ -13842,6 +14367,15 @@ func (e *Engine) handleCardNav(action string, sessionKey string) *Card {
 }
 
 func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
+	return e.handleCardNavWithPlatform(e.platformForSessionKey(sessionKey), action, sessionKey, userID)
+}
+
+// Keep the actual adapter bound to callbacks; an embedded key must not choose
+// which platform's actor/shared-session policy is consulted.
+func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, userID string) *Card {
+	if !sessionActorAllowed(source, sessionKey, userID) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgCardRequesterOnly))
+	}
 	var prefix, body string
 	if i := strings.Index(action, ":"); i >= 0 {
 		prefix = action[:i]
@@ -13860,6 +14394,9 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 	// disabled command must be refused here too: the /help card links to
 	// /provider, /dir and /upgrade whatever disabled_commands says.
 	if cmdID := cardActionCommandID(cmd); cmdID != "" {
+		if sharedSessionCommand(source, sessionKey, cmdID) {
+			return e.simpleCard("/"+cmdID, "red", e.i18n.T(MsgSessionCommandsShared))
+		}
 		if e.disabledCmdsFor(userID)[cmdID] {
 			slog.Info("audit: command_blocked",
 				"user_id", userID, "project", e.name,
@@ -13890,7 +14427,7 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 
 	// Legacy adapters pass no clicker. The read-only /status and /whoami views
 	// keep showing the user the session key names, as before; it is used for
-	// display only, never for the checks above.
+	// display only; action choices always receive the actual clicker separately.
 	displayUserID := userID
 	if displayUserID == "" {
 		displayUserID = extractUserID(sessionKey)
@@ -13917,7 +14454,7 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 	case "/lang":
 		return e.renderLangCard()
 	case "/status":
-		return e.renderStatusCard(sessionKey, displayUserID)
+		return e.renderStatusCardForActor(sessionKey, displayUserID, userID)
 	case "/list":
 		page := 1
 		if args != "" {
@@ -13935,7 +14472,7 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 		}
 		return e.renderDirCardSafe(sessionKey, page)
 	case "/current":
-		return e.renderCurrentCard(sessionKey)
+		return e.renderCurrentCard(sessionKey, userID)
 	case "/history":
 		return e.renderHistoryCard(sessionKey)
 	case "/provider":
@@ -13967,7 +14504,7 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 	case "/version":
 		return e.renderVersionCard()
 	case "/new":
-		return e.renderCurrentCard(sessionKey)
+		return e.renderCurrentCard(sessionKey, userID)
 	case "/switch":
 		return e.renderListCardSafe(sessionKey, 1)
 	case "/delete-mode":
@@ -13976,7 +14513,7 @@ func (e *Engine) handleCardNavForUser(action, sessionKey, userID string) *Card {
 		}
 		return e.renderDeleteModeCard(sessionKey)
 	case "/stop":
-		return e.renderStatusCard(sessionKey, displayUserID)
+		return e.renderStatusCardForActor(sessionKey, displayUserID, userID)
 	case "/upgrade":
 		return e.renderUpgradeCard()
 	}
@@ -14242,16 +14779,21 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		agentSessions, err := agent.ListSessions(e.ctx)
-		if err != nil || len(agentSessions) == 0 {
+		agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
+		if err != nil {
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions, sessionKey)
 		matched := e.matchSession(agentSessions, sessions, args)
 		if matched == nil {
 			return
 		}
 		e.cleanupInteractiveState(interactiveKey)
+		if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
+			if _, err := sessions.SwitchSession(sessionKey, localID); err != nil {
+				slog.Warn("card switch: local session unavailable", "session_id", localID, "error", err)
+			}
+			return
+		}
 		// Same constraint as cmdSwitch: switching to a known agent session
 		// returns the existing Session, whose History still reflects the
 		// original conversation. Clearing it makes /status and /history report
@@ -14800,7 +15342,7 @@ func (e *Engine) submitDeleteModeSelection(sessionKey string, selectedIDs map[st
 		if _, ok := selectedIDs[agentSessions[i].ID]; !ok {
 			continue
 		}
-		if line := e.deleteSingleSessionReply(&Message{SessionKey: sessionKey}, deleter, &agentSessions[i]); line != "" {
+		if line := e.deleteSingleSessionReply(&Message{SessionKey: sessionKey}, deleter, &agentSessions[i], sessions); line != "" {
 			lines = append(lines, line)
 		}
 	}
@@ -15062,7 +15604,7 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 			e.i18n.Tf(MsgListItem, marker, i+1, displayName, s.MessageCount, s.ModifiedAt.Format("01-02 15:04")),
 			fmt.Sprintf("#%d", i+1),
 			btnType,
-			fmt.Sprintf("act:/switch %d", i+1),
+			"act:/switch "+sessionPickerQuery(sessions, s.ID),
 		)
 	}
 
@@ -15203,8 +15745,11 @@ func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager
 	return displayName
 }
 
-func (e *Engine) renderCurrentCard(sessionKey string) *Card {
+func (e *Engine) renderCurrentCard(sessionKey, userID string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
+	if !e.activeSessionOwned(sessions, sessionKey) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
+	}
 	s := sessions.GetOrCreateActive(sessionKey)
 	agentID := s.GetAgentSessionID()
 	if agentID == "" {
@@ -15212,15 +15757,18 @@ func (e *Engine) renderCurrentCard(sessionKey string) *Card {
 	}
 	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
 	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
-	return NewCard().
+	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
-		Markdown(content).
+		Markdown(content), userID).
 		Buttons(e.cardBackButton()).
 		Build()
 }
 
 func (e *Engine) renderHistoryCard(sessionKey string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
+	if !e.activeSessionOwned(sessions, sessionKey) {
+		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
+	}
 	s := sessions.GetOrCreateActive(sessionKey)
 	entries := s.GetHistory(10)
 
@@ -16572,7 +17120,67 @@ func (e *Engine) executeShellCommand(p Platform, msg *Message, cmd *CustomComman
 		workDir, _ = os.Getwd()
 	}
 
+	if cmd.Quiet {
+		_ = e.runShellQuiet(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+		return
+	}
 	_ = e.runShellWithProgress(p, msg.ReplyCtx, execCmd, workDir, 60*time.Second, 4000)
+}
+
+// runShellQuiet runs a quiet exec command (CustomCommand.Quiet): no progress
+// message, stdout sent as plain text and nothing at all when it is empty. A
+// failure is reported like runShellWithProgress reports it, preserving both
+// stdout and stderr; a timeout likewise.
+func (e *Engine) runShellQuiet(p Platform, replyCtx any, command, workDir string, timeout time.Duration, maxOutput int) error {
+	cmdLabel := truncateStr(command, 60)
+	ctx, cancel := context.WithTimeout(e.ctx, timeout)
+	defer cancel()
+	cmd := shellExecCommand(ctx, e.shell, e.shellFlag, e.shellProfile, command)
+	cmd.Dir = workDir
+	cmd.WaitDelay = time.Second
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err := cmd.Run()
+	out := strings.TrimSpace(stdout.String())
+	errOut := strings.TrimSpace(stderr.String())
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		combined := joinShellStreams(out, errOut)
+		e.send(p, replyCtx, e.formatShellTimeout(cmdLabel, combined, maxOutput))
+		return fmt.Errorf("command timed out after %s", timeout)
+	}
+	// If the command itself exited 0 and only WaitDelay expired because a
+	// background child kept stdout/stderr open, do not report a failure.
+	if errors.Is(err, exec.ErrWaitDelay) && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() == 0 {
+		err = nil
+	}
+	if err != nil {
+		detail := joinShellStreams(out, errOut)
+		if detail == "" {
+			detail = err.Error()
+		}
+		exitCode := -1
+		if cmd.ProcessState != nil {
+			exitCode = cmd.ProcessState.ExitCode()
+		}
+		e.reply(p, replyCtx, fmt.Sprintf("❌ `%s` (exit code %d)\n```\n%s\n```", cmdLabel, exitCode, truncateRunes(detail, maxOutput)))
+		return err
+	}
+	if out != "" {
+		e.reply(p, replyCtx, truncateRunes(out, maxOutput))
+	}
+	return nil
+}
+
+func joinShellStreams(stdout, stderr string) string {
+	switch {
+	case stdout != "" && stderr != "":
+		return stdout + "\n" + stderr
+	case stdout != "":
+		return stdout
+	default:
+		return stderr
+	}
 }
 
 func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
@@ -17374,7 +17982,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDeleteUsage))
 			return
 		}
-		e.cmdDeleteBatch(p, msg, deleter, agentSessions, indices)
+		e.cmdDeleteBatch(p, msg, deleter, agentSessions, indices, sessions)
 		return
 	}
 	var matched *AgentSessionInfo
@@ -17395,7 +18003,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	e.deleteSingleSession(p, msg, deleter, matched)
+	e.deleteSingleSession(p, msg, deleter, matched, sessions)
 }
 
 func isExplicitDeleteBatchArg(arg string) bool {
@@ -17470,11 +18078,11 @@ func parseDeleteBatchIndices(spec string, max int) ([]int, error) {
 	return indices, nil
 }
 
-func (e *Engine) cmdDeleteBatch(p Platform, msg *Message, deleter SessionDeleter, sessions []AgentSessionInfo, indices []int) {
+func (e *Engine) cmdDeleteBatch(p Platform, msg *Message, deleter SessionDeleter, sessions []AgentSessionInfo, indices []int, owner *SessionManager) {
 	lines := make([]string, 0, len(indices))
 	for _, idx := range indices {
 		matched := &sessions[idx-1]
-		if line := e.deleteSingleSessionReply(msg, deleter, matched); line != "" {
+		if line := e.deleteSingleSessionReply(msg, deleter, matched, owner); line != "" {
 			lines = append(lines, line)
 		}
 	}
@@ -17485,17 +18093,19 @@ func (e *Engine) cmdDeleteBatch(p Platform, msg *Message, deleter SessionDeleter
 	e.reply(p, msg.ReplyCtx, strings.Join(lines, "\n"))
 }
 
-func (e *Engine) deleteSingleSession(p Platform, msg *Message, deleter SessionDeleter, matched *AgentSessionInfo) {
-	e.reply(p, msg.ReplyCtx, e.deleteSingleSessionReply(msg, deleter, matched))
+func (e *Engine) deleteSingleSession(p Platform, msg *Message, deleter SessionDeleter, matched *AgentSessionInfo, owner *SessionManager) {
+	e.reply(p, msg.ReplyCtx, e.deleteSingleSessionReply(msg, deleter, matched, owner))
 }
 
-func (e *Engine) deleteSingleSessionReply(msg *Message, deleter SessionDeleter, matched *AgentSessionInfo) string {
+func (e *Engine) deleteSingleSessionReply(msg *Message, deleter SessionDeleter, matched *AgentSessionInfo, sessions *SessionManager) string {
 	if matched == nil {
 		return ""
 	}
 
 	// Prevent deleting the currently active session
-	_, sessions := e.sessionContextForKey(msg.SessionKey)
+	if _, ok := sessions.OwnedAgentSessionIDs(msg.SessionKey)[matched.ID]; !ok {
+		return e.i18n.T(MsgSessionOwnershipUnknown)
+	}
 	activeSession := sessions.GetOrCreateActive(msg.SessionKey)
 	if activeSession.GetAgentSessionID() == matched.ID {
 		return e.i18n.T(MsgDeleteActiveDenied)
@@ -18566,7 +19176,8 @@ func (e *Engine) lookupEffectiveWorkspaceBinding(channelKey string) (*WorkspaceB
 		return b, bindingKey, true
 	}
 
-	if _, err := os.Stat(b.Workspace); err != nil {
+	info, err := os.Stat(b.Workspace)
+	if err != nil {
 		// Only a genuine "does not exist" justifies dropping the binding. A
 		// permission error (or any other transient stat failure) must NOT
 		// unbind: the directory may well exist but be inaccessible to the
@@ -18578,12 +19189,18 @@ func (e *Engine) lookupEffectiveWorkspaceBinding(channelKey string) (*WorkspaceB
 		}
 		slog.Warn("bound workspace directory missing",
 			"workspace", b.Workspace, "channel_key", channelKey, "binding_scope", bindingKey)
-		if bindingKey != sharedWorkspaceBindingsKey {
+		// Keep recovery history even if an ordinary message discovers the
+		// missing directory before /workspace recent is requested.
+		if bindingKey != sharedWorkspaceBindingsKey && len(b.PreviousWorkspaces) == 0 {
 			e.workspaceBindings.Unbind(bindingKey, channelKey)
 		}
 		return b, bindingKey, false
 	}
 
+	if !info.IsDir() {
+		slog.Warn("bound workspace is not a directory", "workspace", b.Workspace, "channel_key", channelKey)
+		return b, bindingKey, false
+	}
 	return b, bindingKey, true
 }
 
