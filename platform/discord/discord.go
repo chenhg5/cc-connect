@@ -54,6 +54,8 @@ type Platform struct {
 	threadIsolation            bool
 	respondToAtEveryoneAndHere bool
 	proxyURL                   *url.URL
+	strictInbound              bool
+	strictEngine               *core.Engine
 	handler                    core.MessageHandler
 	botID                      string
 	appID                      string
@@ -97,6 +99,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	threadIsolation, _ := opts["thread_isolation"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
+	if strictInbound && threadIsolation {
+		return nil, fmt.Errorf("discord: strict inbound admission does not support thread_isolation")
+	}
 	respondToAtEveryoneAndHere, _ := opts["respond_to_at_everyone_and_here"].(bool)
 	// Default to "compact" so streaming edits work out of the box (Discord
 	// supports MessageUpdater.UpdateMessage). Users can opt back into the old
@@ -139,6 +145,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		threadIsolation:            threadIsolation,
 		respondToAtEveryoneAndHere: respondToAtEveryoneAndHere,
 		proxyURL:                   proxyU,
+		strictInbound:              strictInbound,
 	}
 	if progressStyle == "compact" || progressStyle == "card" {
 		wrapped := &progressPlatform{Platform: base}
@@ -150,6 +157,25 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "discord" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	return p.shareSessionInChannel && strings.HasPrefix(key, "discord:")
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if p.shareSessionInChannel {
+		return len(parts) == 2 && parts[0] == "discord" && parts[1] != ""
+	}
+	return len(parts) == 3 && parts[0] == "discord" && parts[1] != "" && parts[2] == actor
+}
 
 func (p *Platform) selfPlatform() core.Platform {
 	if p != nil && p.self != nil {
@@ -163,6 +189,29 @@ func (p *Platform) dispatchMessage(msg *core.Message) {
 		return
 	}
 	p.handler(p.selfPlatform(), msg)
+}
+
+func (p *Platform) admitDiscord(id, channelID, actor, sessionKey string, created time.Time) (*core.InboundAdmission, error) {
+	if p.strictEngine == nil || id == "" || channelID == "" || actor == "" || created.IsZero() || core.IsOldMessage(created) {
+		return nil, core.ErrInboundUnavailable
+	}
+	return p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+		Platform: p.selfPlatform(), Namespace: channelID, SessionKey: sessionKey,
+		ActorID: actor, MessageID: id, CreateTimeMs: created.UnixMilli(), TTL: 25 * time.Hour,
+	})
+}
+
+func (p *Platform) dispatchAdmittedDiscord(msg *core.Message, token *core.InboundAdmission, created time.Time) error {
+	if p.handler == nil {
+		_ = p.strictEngine.CancelInbound(token)
+		return core.ErrInboundUnavailable
+	}
+	msg.ChatID = msg.ChannelID
+	msg.UserMessageTimeMs = created.UnixMilli()
+	if msg.Audio != nil {
+		return p.strictEngine.ReceiveAdmittedVoice(p.selfPlatform(), msg, token)
+	}
+	return p.strictEngine.ReceiveAdmittedMessage(p.selfPlatform(), msg, []*core.InboundAdmission{token})
 }
 
 func (p *progressPlatform) ProgressStyle() string {
@@ -646,102 +695,120 @@ func (p *Platform) buildSession() (*discordgo.Session, error) {
 		p.cacheBotRoleIDForGuild(s, g.ID, g.Roles)
 	})
 
-	session.AddHandler(func(s *discordgo.Session, m *discordgo.MessageCreate) {
-		// Snapshot botID/session under the read lock. The Ready handler
-		// writes botID concurrently with this handler, and the connect
-		// loop swaps p.session on reconnect; reading without the lock
-		// races on both fields under -race.
-		p.mu.RLock()
-		botID := p.botID
-		connSession := p.session
-		p.mu.RUnlock()
-
-		// Deduplicate: Discord gateway may deliver the same event twice
-		if !rememberDedupID(&p.seenMsgs, m.ID) {
-			slog.Debug("discord: ignoring duplicate message", "msg_id", m.ID)
-			return
-		}
-
-		if m.Author.Bot || m.Author.ID == botID {
-			return
-		}
-		if core.IsOldMessage(m.Timestamp) {
-			slog.Debug("discord: ignoring old message after restart", "timestamp", m.Timestamp)
-			return
-		}
-		if !core.AllowList(p.allowFrom, m.Author.ID) {
-			slog.Debug("discord: message from unauthorized user", "user", m.Author.ID)
-			return
-		}
-
-		// In guild channels, only respond when the bot is @mentioned (unless group_reply_all).
-		// Check both user mentions and role mentions (Discord auto-creates a managed role
-		// for each bot; users may @ the role instead of the user).
-		botRoleID := p.botRoleIDForGuild(m.GuildID)
-		if botRoleID == "" && m.GuildID != "" {
-			p.cacheBotRoleIDForGuild(s, m.GuildID, nil)
-			botRoleID = p.botRoleIDForGuild(m.GuildID)
-		}
-		if m.GuildID != "" && !p.isGroupReplyAllGuild(m.GuildID) {
-			if !isDiscordBotMention(m, botID, botRoleID, p.respondToAtEveryoneAndHere) {
-				slog.Debug("discord: ignoring guild message without bot mention", "channel", m.ChannelID)
-				return
-			}
-			m.Content = stripDiscordMentionWithRole(m.Content, botID, botRoleID)
-			if m.MentionEveryone {
-				m.Content = stripEveryoneHere(m.Content)
-			}
-		}
-
-		slog.Debug("discord: message received", "user", m.Author.Username, "channel", m.ChannelID)
-
-		sessionKey := p.makeSessionKey(m.ChannelID, m.Author.ID)
-		rctx := replyContext{channelID: m.ChannelID, messageID: m.ID}
-		// channelKey pins workspace binding to the parent channel even when
-		// thread_isolation rewrites SessionKey to a thread ID. Without it,
-		// effectiveChannelID() would extract the thread ID from SessionKey
-		// and multi-workspace auto-bind would try to match `<base_dir>/<thread-name>`,
-		// which never exists. Empty value falls back to SessionKey extraction
-		// (the historical, non-isolated behavior).
-		channelKey := ""
-		if p.threadIsolation && m.GuildID != "" {
-			threadSessionKey, threadCtx, parentChannelID, err := resolveThreadReplyContext(m, botID, sessionThreadOps{session: connSession})
-			if err != nil {
-				slog.Warn("discord: thread isolation setup failed, falling back", "message", m.ID, "channel", m.ChannelID, "error", err)
-			} else {
-				sessionKey = threadSessionKey
-				rctx = threadCtx
-				channelKey = parentChannelID
-			}
-		}
-
-		images, files, audio := classifyAttachments(m.Attachments, downloadURL)
-
-		if m.Content == "" && len(images) == 0 && len(files) == 0 && audio == nil && m.ReferencedMessage == nil {
-			return
-		}
-
-		// Prepend the replied-to message's content and images so the agent has context.
-		if m.ReferencedMessage != nil {
-			m.Content, images = applyReferencedMessage(m.ReferencedMessage, m.Content, images, downloadURL)
-		}
-
-		msg := &core.Message{
-			SessionKey: sessionKey, ChannelKey: channelKey, Platform: "discord",
-			ChannelID: m.ChannelID,
-			MessageID: m.ID,
-			UserID:    m.Author.ID, UserName: m.Author.Username,
-			Content: m.Content, Images: images, Files: files, Audio: audio, ReplyCtx: rctx,
-		}
-		msg.ChatName, _ = p.ResolveChannelName(m.ChannelID)
-		p.dispatchMessage(msg)
-	})
+	session.AddHandler(p.handleMessageCreate)
 
 	session.AddHandler(func(s *discordgo.Session, i *discordgo.InteractionCreate) {
 		p.handleInteraction(s, i)
 	})
 
 	return session, nil
+}
+
+func (p *Platform) handleMessageCreate(s *discordgo.Session, m *discordgo.MessageCreate) {
+	// Snapshot botID/session under the read lock. The Ready handler
+	// writes botID concurrently with this handler, and the connect
+	// loop swaps p.session on reconnect; reading without the lock
+	// races on both fields under -race.
+	p.mu.RLock()
+	botID := p.botID
+	connSession := p.session
+	p.mu.RUnlock()
+
+	// Deduplicate: Discord gateway may deliver the same event twice
+	if !rememberDedupID(&p.seenMsgs, m.ID) {
+		slog.Debug("discord: ignoring duplicate message", "msg_id", m.ID)
+		return
+	}
+
+	if m.Author.Bot || m.Author.ID == botID {
+		return
+	}
+	if core.IsOldMessage(m.Timestamp) {
+		slog.Debug("discord: ignoring old message after restart", "timestamp", m.Timestamp)
+		return
+	}
+	if !core.AllowList(p.allowFrom, m.Author.ID) {
+		slog.Debug("discord: message from unauthorized user", "user", m.Author.ID)
+		return
+	}
+
+	// In guild channels, only respond when the bot is @mentioned (unless group_reply_all).
+	// Check both user mentions and role mentions (Discord auto-creates a managed role
+	// for each bot; users may @ the role instead of the user).
+	botRoleID := p.botRoleIDForGuild(m.GuildID)
+	if botRoleID == "" && m.GuildID != "" {
+		p.cacheBotRoleIDForGuild(s, m.GuildID, nil)
+		botRoleID = p.botRoleIDForGuild(m.GuildID)
+	}
+	if m.GuildID != "" && !p.isGroupReplyAllGuild(m.GuildID) {
+		if !isDiscordBotMention(m, botID, botRoleID, p.respondToAtEveryoneAndHere) {
+			slog.Debug("discord: ignoring guild message without bot mention", "channel", m.ChannelID)
+			return
+		}
+		m.Content = stripDiscordMentionWithRole(m.Content, botID, botRoleID)
+		if m.MentionEveryone {
+			m.Content = stripEveryoneHere(m.Content)
+		}
+	}
+
+	slog.Debug("discord: message received", "user", m.Author.Username, "channel", m.ChannelID)
+
+	sessionKey := p.makeSessionKey(m.ChannelID, m.Author.ID)
+	rctx := replyContext{channelID: m.ChannelID, messageID: m.ID}
+	// channelKey pins workspace binding to the parent channel even when
+	// thread_isolation rewrites SessionKey to a thread ID. Without it,
+	// effectiveChannelID() would extract the thread ID from SessionKey
+	// and multi-workspace auto-bind would try to match `<base_dir>/<thread-name>`,
+	// which never exists. Empty value falls back to SessionKey extraction
+	// (the historical, non-isolated behavior).
+	channelKey := ""
+	if p.threadIsolation && m.GuildID != "" {
+		threadSessionKey, threadCtx, parentChannelID, err := resolveThreadReplyContext(m, botID, sessionThreadOps{session: connSession})
+		if err != nil {
+			slog.Warn("discord: thread isolation setup failed, falling back", "message", m.ID, "channel", m.ChannelID, "error", err)
+		} else {
+			sessionKey = threadSessionKey
+			rctx = threadCtx
+			channelKey = parentChannelID
+		}
+	}
+	var token *core.InboundAdmission
+	if p.strictInbound {
+		var err error
+		token, err = p.admitDiscord(m.ID, m.ChannelID, m.Author.ID, sessionKey, m.Timestamp)
+		if err != nil {
+			slog.Info("discord: strict message admission rejected", "message_id", m.ID, "error", err)
+			return
+		}
+	}
+
+	images, files, audio := classifyAttachments(m.Attachments, downloadURL)
+
+	if m.Content == "" && len(images) == 0 && len(files) == 0 && audio == nil && m.ReferencedMessage == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
+		return
+	}
+
+	// Prepend the replied-to message's content and images so the agent has context.
+	if m.ReferencedMessage != nil {
+		m.Content, images = applyReferencedMessage(m.ReferencedMessage, m.Content, images, downloadURL)
+	}
+
+	msg := &core.Message{
+		SessionKey: sessionKey, ChannelKey: channelKey, Platform: "discord",
+		ChannelID: m.ChannelID,
+		MessageID: m.ID,
+		UserID:    m.Author.ID, UserName: m.Author.Username,
+		Content: m.Content, Images: images, Files: files, Audio: audio, ReplyCtx: rctx,
+	}
+	msg.ChatName, _ = p.ResolveChannelName(m.ChannelID)
+	if token == nil {
+		p.dispatchMessage(msg)
+	} else if err := p.dispatchAdmittedDiscord(msg, token, m.Timestamp); err != nil {
+		slog.Warn("discord: strict message claim rejected", "message_id", m.ID, "error", err)
+	}
 }
 
 // connectLoop drives the Discord gateway connection with exponential-backoff
@@ -859,6 +926,22 @@ func (p *Platform) handleInteraction(s *discordgo.Session, i *discordgo.Interact
 	default:
 		return
 	}
+	var token *core.InboundAdmission
+	var eventTime time.Time
+	var sessionKey string
+	if p.strictInbound {
+		var err error
+		eventTime, err = discordgo.SnowflakeTimestamp(i.ID)
+		if err != nil {
+			return
+		}
+		sessionKey = p.makeSessionKey(i.ChannelID, userID)
+		token, err = p.admitDiscord(i.ID, i.ChannelID, userID, sessionKey, eventTime)
+		if err != nil {
+			slog.Info("discord: strict slash admission rejected", "interaction_id", i.ID, "error", err)
+			return
+		}
+	}
 
 	var rctx any
 	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
@@ -891,7 +974,9 @@ func (p *Platform) handleInteraction(s *discordgo.Session, i *discordgo.Interact
 	slog.Debug("discord: slash command", "user", userName, "command", cmdText, "channel", channelID)
 
 	ops := sessionThreadOps{session: p.session}
-	sessionKey := resolveSessionKeyForChannel(channelID, userID, p.shareSessionInChannel, p.threadIsolation, ops)
+	if !p.strictInbound {
+		sessionKey = resolveSessionKeyForChannel(channelID, userID, p.shareSessionInChannel, p.threadIsolation, ops)
+	}
 	channelKey := ""
 	if p.threadIsolation {
 		channelKey = resolveParentChannelID(channelID, ops)
@@ -905,7 +990,11 @@ func (p *Platform) handleInteraction(s *discordgo.Session, i *discordgo.Interact
 		Content: cmdText, ReplyCtx: rctx,
 	}
 	msg.ChatName, _ = p.ResolveChannelName(channelID)
-	p.dispatchMessage(msg)
+	if token == nil {
+		p.dispatchMessage(msg)
+	} else if err := p.dispatchAdmittedDiscord(msg, token, eventTime); err != nil {
+		slog.Warn("discord: strict slash claim rejected", "interaction_id", i.ID, "error", err)
+	}
 }
 
 // replyContextForDeferredInteractionFallback builds a replyContext for slash commands
@@ -947,6 +1036,22 @@ func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo
 		slog.Debug("discord: unknown component interaction", "custom_id", data.CustomID)
 		return
 	}
+	var token *core.InboundAdmission
+	var eventTime time.Time
+	var sessionKey string
+	if p.strictInbound {
+		var err error
+		eventTime, err = discordgo.SnowflakeTimestamp(i.ID)
+		if err != nil {
+			return
+		}
+		sessionKey = p.makeSessionKey(i.ChannelID, userID)
+		token, err = p.admitDiscord(i.ID, i.ChannelID, userID, sessionKey, eventTime)
+		if err != nil {
+			slog.Info("discord: strict component admission rejected", "interaction_id", i.ID, "error", err)
+			return
+		}
+	}
 
 	origText := ""
 	echo := "> " + command
@@ -959,19 +1064,23 @@ func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo
 		}
 	}
 	emptyComponents := []discordgo.MessageComponent{}
-	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
-		Type: discordgo.InteractionResponseUpdateMessage,
-		Data: &discordgo.InteractionResponseData{
-			Content:    origText + "\n\n" + echo,
-			Components: emptyComponents,
-		},
-	}); err != nil {
-		slog.Debug("discord: command component update failed", "error", err)
+	if !p.strictInbound {
+		if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+			Type: discordgo.InteractionResponseUpdateMessage,
+			Data: &discordgo.InteractionResponseData{
+				Content:    origText + "\n\n" + echo,
+				Components: emptyComponents,
+			},
+		}); err != nil {
+			slog.Debug("discord: command component update failed", "error", err)
+		}
 	}
 
 	channelID := i.ChannelID
 	ops := sessionThreadOps{session: p.session}
-	sessionKey := resolveSessionKeyForChannel(channelID, userID, p.shareSessionInChannel, p.threadIsolation, ops)
+	if !p.strictInbound {
+		sessionKey = resolveSessionKeyForChannel(channelID, userID, p.shareSessionInChannel, p.threadIsolation, ops)
+	}
 	channelKey := ""
 	if p.threadIsolation {
 		channelKey = resolveParentChannelID(channelID, ops)
@@ -981,7 +1090,7 @@ func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo
 		rc.messageID = i.Message.ID
 	}
 	chatName, _ := p.ResolveChannelName(channelID)
-	p.dispatchMessage(&core.Message{
+	msg := &core.Message{
 		SessionKey:           sessionKey,
 		ChannelKey:           channelKey,
 		Platform:             "discord",
@@ -992,7 +1101,25 @@ func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo
 		ChatName:             chatName,
 		ReplyCtx:             rc,
 		IsPermissionResponse: isPermissionResponse,
-	})
+	}
+	if token == nil {
+		p.dispatchMessage(msg)
+		return
+	}
+	msg.ChannelID = channelID
+	if err := p.dispatchAdmittedDiscord(msg, token, eventTime); err != nil {
+		slog.Warn("discord: strict component claim rejected", "interaction_id", i.ID, "error", err)
+		return
+	}
+	if err := s.InteractionRespond(i.Interaction, &discordgo.InteractionResponse{
+		Type: discordgo.InteractionResponseUpdateMessage,
+		Data: &discordgo.InteractionResponseData{
+			Content:    origText + "\n\n" + echo,
+			Components: emptyComponents,
+		},
+	}); err != nil {
+		slog.Debug("discord: strict command component update failed", "error", err)
+	}
 }
 
 func discordComponentCommand(customID string) (command string, isPermissionResponse bool, ok bool) {
