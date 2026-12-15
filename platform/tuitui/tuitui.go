@@ -62,6 +62,8 @@ type Platform struct {
 	receiveReaction       string
 	requireMention        bool
 	shareSessionInChannel bool
+	strictInbound         bool
+	strictEngine          *core.Engine
 	pendingHistoryLimit   int
 
 	mu             sync.RWMutex
@@ -139,6 +141,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		receiveReaction = strings.TrimSpace(v)
 	}
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	pendingHistoryLimit := defaultHistoryLimit
 	if v, ok := intOption(opts["history_limit"]); ok {
 		if v < 0 {
@@ -159,12 +162,49 @@ func New(opts map[string]any) (core.Platform, error) {
 		receiveReaction:       receiveReaction,
 		requireMention:        requireMention,
 		shareSessionInChannel: shareSessionInChannel,
+		strictInbound:         strictInbound,
 		pendingHistoryLimit:   pendingHistoryLimit,
 		client:                &http.Client{Timeout: httpTimeout},
 	}, nil
 }
 
 func (p *Platform) Name() string { return "tuitui" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	if !p.strictInbound {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	return len(parts) == 3 && parts[0] == "tuitui" &&
+		(parts[1] == "c" || (parts[1] == "g" && p.shareSessionInChannel))
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	parts := strings.Split(key, ":")
+	if actor == "" || len(parts) < 3 || parts[0] != "tuitui" || parts[2] == "" {
+		return false
+	}
+	env := inboundEnvelope{senderID: actor, chatID: parts[2]}
+	switch parts[1] {
+	case "d":
+		env.chatType = chatTypeDirect
+		return len(parts) == 3 && parts[2] == actor && p.isAllowedIgnoringMention(env)
+	case "g":
+		env.chatType = chatTypeGroup
+		return ((len(parts) == 3 && p.shareSessionInChannel) ||
+			(len(parts) == 4 && !p.shareSessionInChannel && parts[3] == actor)) && p.isAllowedIgnoringMention(env)
+	case "c":
+		env.chatType = chatTypeChannel
+		parsed := teamsParseChatID(env.chatID)
+		env.teamID, env.channelID = parsed["team_id"], parsed["channel_id"]
+		return len(parts) == 3 && p.isAllowedIgnoringMention(env)
+	}
+	return false
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
@@ -264,6 +304,25 @@ func (p *Platform) SendFile(ctx context.Context, replyCtx any, file core.FileAtt
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
+	if p.strictInbound {
+		parts := strings.Split(sessionKey, ":")
+		if len(parts) >= 3 && parts[0] == "tuitui" && parts[2] != "" {
+			switch parts[1] {
+			case "d":
+				if len(parts) == 3 {
+					return replyContext{chatID: parts[2], chatType: chatTypeDirect}, nil
+				}
+			case "g":
+				if len(parts) == 3 || len(parts) == 4 {
+					return replyContext{chatID: parts[2], chatType: chatTypeGroup}, nil
+				}
+			case "c":
+				if len(parts) == 3 {
+					return replyContext{chatID: parts[2], chatType: chatTypeChannel}, nil
+				}
+			}
+		}
+	}
 	parts := strings.SplitN(sessionKey, ":", 3)
 	if len(parts) < 2 || parts[0] != "tuitui" {
 		return nil, fmt.Errorf("tuitui: invalid session key %q", sessionKey)
@@ -408,12 +467,43 @@ func (p *Platform) handleEvent(ctx context.Context, frame *tuituiFrame) {
 		return
 	}
 	if p.requiresMention(env) && !env.atMe {
-		p.rememberPendingHistory(env)
+		// The local history buffer has no durable per-member claim. Strict
+		// mode cannot carry unadmitted content into a later Agent turn.
+		if !p.strictInbound {
+			p.rememberPendingHistory(env)
+		}
 		return
 	}
 
 	rctx := replyContext{chatID: env.chatID, chatType: env.chatType, messageID: env.messageID}
-	p.reactOnReceive(rctx)
+	if !p.strictInbound {
+		p.reactOnReceive(rctx)
+	}
+	sessionKey := p.sessionKey(env)
+	var token *core.InboundAdmission
+	var createdMs int64
+	if p.strictInbound {
+		// buildEnvelope may synthesize an ID for legacy messages. A strict
+		// receipt needs an actual provider ID and original provider time.
+		if env.data.MsgID == "" && env.data.PostID == "" {
+			return
+		}
+		created := env.messageTime()
+		if p.strictEngine == nil || created.IsZero() || env.senderID == "" {
+			return
+		}
+		createdMs = created.UnixMilli()
+		sessionKey = p.strictSessionKey(env)
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: env.chatType + ":" + env.chatID, SessionKey: sessionKey,
+			ActorID: env.senderID, MessageID: env.messageID, CreateTimeMs: createdMs, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("tuitui: strict inbound delivery rejected", "message_id", env.messageID, "error", err)
+			return
+		}
+	}
 
 	images, files, audio := p.fetchInboundMedia(ctx, env)
 	text := env.text
@@ -428,13 +518,19 @@ func (p *Platform) handleEvent(ctx context.Context, frame *tuituiFrame) {
 		}
 	}
 
-	sessionKey := p.sessionKey(env)
 	handler := p.getHandler()
 	if handler == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
+		return
+	}
+	if p.strictInbound && text == "" && len(images) == 0 && len(files) == 0 && audio == nil {
+		_ = p.strictEngine.CancelInbound(token)
 		return
 	}
 	extraContent, onAccepted := p.pendingHistoryContext(env)
-	handler(p, &core.Message{
+	msg := &core.Message{
 		SessionKey:   sessionKey,
 		Platform:     "tuitui",
 		MessageID:    env.messageID,
@@ -449,7 +545,24 @@ func (p *Platform) handleEvent(ctx context.Context, frame *tuituiFrame) {
 		Audio:        audio,
 		ChannelKey:   env.chatID,
 		ReplyCtx:     rctx,
-	})
+	}
+	if !p.strictInbound {
+		handler(p, msg)
+		return
+	}
+	msg.ChatID = env.chatType + ":" + env.chatID
+	msg.UserMessageTimeMs = createdMs
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token})
+	}
+	if err != nil {
+		slog.Warn("tuitui: strict inbound claim rejected", "message_id", env.messageID, "error", err)
+		return
+	}
+	p.reactOnReceive(rctx)
 }
 
 func (p *Platform) getHandler() core.MessageHandler {
@@ -574,6 +687,21 @@ func (p *Platform) sessionKey(env inboundEnvelope) string {
 		return "tuitui:" + env.chatID
 	}
 	return "tuitui:" + env.chatID + ":" + env.senderID
+}
+
+func (p *Platform) strictSessionKey(env inboundEnvelope) string {
+	switch env.chatType {
+	case chatTypeDirect:
+		return "tuitui:d:" + env.senderID
+	case chatTypeChannel:
+		return "tuitui:c:" + env.chatID
+	case chatTypeGroup:
+		if p.shareSessionInChannel {
+			return "tuitui:g:" + env.chatID
+		}
+		return "tuitui:g:" + env.chatID + ":" + env.senderID
+	}
+	return ""
 }
 
 func requireReplyContext(replyCtx any) (replyContext, error) {
