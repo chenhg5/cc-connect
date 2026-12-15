@@ -665,7 +665,7 @@
       "description_zh": "Atlas Cloud OpenAI 兼容 LLM API，提供适用于编码智能体的大上下文文本模型。",
       "features": ["OpenAI Compatible", "1M Context", "Text Models"],
       "tier": 3,
-      "website": "https://atlascloud.ai",
+      "website": "https://atlascloud.ai?utm_source=github&utm_medium=link&utm_campaign=cc-connect",
       "agents": {
         "codex": {
           "base_url": "https://api.atlascloud.ai/v1",
