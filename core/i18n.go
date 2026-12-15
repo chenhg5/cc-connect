@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Language represents a supported language
@@ -192,112 +193,116 @@ func (i *I18n) SetLang(lang Language) {
 type MsgKey string
 
 const (
-	MsgStarting                  MsgKey = "starting"
-	MsgThinking                  MsgKey = "thinking"
-	MsgTool                      MsgKey = "tool"
-	MsgToolResult                MsgKey = "tool_result"
-	MsgToolResultFmtStatus       MsgKey = "tool_result_fmt_status"
-	MsgToolResultFmtExit         MsgKey = "tool_result_fmt_exit"
-	MsgToolResultFmtNoOutput     MsgKey = "tool_result_fmt_no_output"
-	MsgToolResultFmtOk           MsgKey = "tool_result_fmt_ok"
-	MsgToolResultFmtFailed       MsgKey = "tool_result_fmt_failed"
-	MsgExecutionStopped          MsgKey = "execution_stopped"
-	MsgSessionCloseFailed        MsgKey = "session_close_failed"
-	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
-	MsgSessionCancelled          MsgKey = "session_cancelled"
-	MsgThreadWriterConflict      MsgKey = "thread_writer_conflict"
-	MsgAgentTurnReleaseReset     MsgKey = "agent_turn_release_reset"
-	MsgNoExecution               MsgKey = "no_execution"
-	MsgPreviousProcessing        MsgKey = "previous_processing"
-	MsgQueueFull                 MsgKey = "queue_full"
-	MsgMessageQueued             MsgKey = "message_queued"
-	MsgAgentIdleTimeout          MsgKey = "agent_idle_timeout"
-	MsgQueuedMessageTimedOut     MsgKey = "queued_message_timed_out"
-	MsgNoToolsAllowed            MsgKey = "no_tools_allowed"
-	MsgCurrentTools              MsgKey = "current_tools"
-	MsgCurrentSession            MsgKey = "current_session"
-	MsgTurnRuntimeStatus         MsgKey = "turn_runtime_status"
-	MsgTurnProcessUnknown        MsgKey = "turn_process_unknown"
-	MsgTurnProcessStarting       MsgKey = "turn_process_starting"
-	MsgTurnProcessAlive          MsgKey = "turn_process_alive"
-	MsgTurnProcessExited         MsgKey = "turn_process_exited"
-	MsgToolAuthNotSupported      MsgKey = "tool_auth_not_supported"
-	MsgToolAllowFailed           MsgKey = "tool_allow_failed"
-	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
-	MsgError                     MsgKey = "error"
-	MsgAttachmentUnavailable     MsgKey = "attachment_unavailable"
-	MsgAttachmentDownloadFailed  MsgKey = "attachment_download_failed"
-	MsgTelegramAttachmentTooBig  MsgKey = "telegram_attachment_too_big"
-	MsgTelegramTooBigNoDetail    MsgKey = "telegram_attachment_too_big_no_detail"
-	MsgCardRequesterOnly         MsgKey = "card_requester_only"
-	MsgSessionNotFound           MsgKey = "session_not_found"
-	MsgSessionCommandsShared     MsgKey = "session_commands_shared"
-	MsgSessionOwnershipUnknown   MsgKey = "session_ownership_unknown"
-	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
-	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
-	MsgEmptyResponse             MsgKey = "empty_response"
-	MsgPermissionPrompt          MsgKey = "permission_prompt"
-	MsgPermissionAllowed         MsgKey = "permission_allowed"
-	MsgPermissionApproveAll      MsgKey = "permission_approve_all"
-	MsgPermissionDenied          MsgKey = "permission_denied_msg"
-	MsgPermissionHint            MsgKey = "permission_hint"
-	MsgQuietOn                   MsgKey = "quiet_on"
-	MsgQuietOff                  MsgKey = "quiet_off"
-	MsgDisplayModeCompact        MsgKey = "display_mode_compact"
-	MsgQuietGlobalOn             MsgKey = "quiet_global_on"
-	MsgQuietGlobalOff            MsgKey = "quiet_global_off"
-	MsgModeChanged               MsgKey = "mode_changed"
-	MsgModeNotSupported          MsgKey = "mode_not_supported"
-	MsgSessionRestarting         MsgKey = "session_restarting"
-	MsgSessionNotStarted         MsgKey = "session_not_started"
-	MsgUntitled                  MsgKey = "untitled"
-	MsgLangChanged               MsgKey = "lang_changed"
-	MsgLangInvalid               MsgKey = "lang_invalid"
-	MsgLangCurrent               MsgKey = "lang_current"
-	MsgUnknownCommand            MsgKey = "unknown_command"
-	MsgWelcome                   MsgKey = "welcome"
-	MsgTeamWelcomeRules          MsgKey = "team_welcome_rules"
-	MsgHelp                      MsgKey = "message_help" // change from "help", which is used now for builtin command help
-	MsgHelpTitle                 MsgKey = "help_title"
-	MsgHelpSessionSection        MsgKey = "help_session_section"
-	MsgHelpAgentSection          MsgKey = "help_agent_section"
-	MsgHelpToolsSection          MsgKey = "help_tools_section"
-	MsgHelpSystemSection         MsgKey = "help_system_section"
-	MsgHelpTip                   MsgKey = "help_tip"
-	MsgListTitle                 MsgKey = "list_title"
-	MsgListTitlePaged            MsgKey = "list_title_paged"
-	MsgListEmpty                 MsgKey = "list_empty"
-	MsgListMore                  MsgKey = "list_more"
-	MsgListPageHint              MsgKey = "list_page_hint"
-	MsgListSwitchHint            MsgKey = "list_switch_hint"
-	MsgListError                 MsgKey = "list_error"
-	MsgHistoryEmpty              MsgKey = "history_empty"
-	MsgHistoryReadFailed         MsgKey = "history_read_failed"
-	MsgNameUsage                 MsgKey = "name_usage"
-	MsgNameSet                   MsgKey = "name_set"
-	MsgNameNoSession             MsgKey = "name_no_session"
-	MsgCCSwitchAmbiguousProvider MsgKey = "cc_switch_ambiguous_provider"
-	MsgProviderNotSupported      MsgKey = "provider_not_supported"
-	MsgProviderNone              MsgKey = "provider_none"
-	MsgProviderCurrent           MsgKey = "provider_current"
-	MsgProviderListTitle         MsgKey = "provider_list_title"
-	MsgProviderListEmpty         MsgKey = "provider_list_empty"
-	MsgProviderSwitchHint        MsgKey = "provider_switch_hint"
-	MsgProviderNotFound          MsgKey = "provider_not_found"
-	MsgProviderSwitched          MsgKey = "provider_switched"
-	MsgProviderCleared           MsgKey = "provider_cleared"
-	MsgProviderAdded             MsgKey = "provider_added"
-	MsgProviderAddUsage          MsgKey = "provider_add_usage"
-	MsgProviderAddFailed         MsgKey = "provider_add_failed"
-	MsgProviderRemoved           MsgKey = "provider_removed"
-	MsgProviderRemoveFailed      MsgKey = "provider_remove_failed"
-	MsgCardTitleProviderAdd      MsgKey = "card_title_provider_add"
-	MsgProviderAddPickHint       MsgKey = "provider_add_pick_hint"
-	MsgProviderAddOther          MsgKey = "provider_add_other"
-	MsgProviderAddApiKeyPrompt   MsgKey = "provider_add_api_key_prompt"
-	MsgProviderAddInviteHint     MsgKey = "provider_add_invite_hint"
-	MsgProviderLinkGlobal        MsgKey = "provider_link_global"
-	MsgProviderLinked            MsgKey = "provider_linked"
+	MsgStarting                    MsgKey = "starting"
+	MsgThinking                    MsgKey = "thinking"
+	MsgTool                        MsgKey = "tool"
+	MsgToolResult                  MsgKey = "tool_result"
+	MsgToolResultFmtStatus         MsgKey = "tool_result_fmt_status"
+	MsgToolResultFmtExit           MsgKey = "tool_result_fmt_exit"
+	MsgToolResultFmtNoOutput       MsgKey = "tool_result_fmt_no_output"
+	MsgToolResultFmtOk             MsgKey = "tool_result_fmt_ok"
+	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
+	MsgExecutionStopped            MsgKey = "execution_stopped"
+	MsgSessionCloseFailed          MsgKey = "session_close_failed"
+	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
+	MsgSessionCancelled            MsgKey = "session_cancelled"
+	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
+	MsgAgentTurnReleaseReset       MsgKey = "agent_turn_release_reset"
+	MsgNoExecution                 MsgKey = "no_execution"
+	MsgPreviousProcessing          MsgKey = "previous_processing"
+	MsgQueueFull                   MsgKey = "queue_full"
+	MsgMessageQueued               MsgKey = "message_queued"
+	MsgAgentIdleTimeout            MsgKey = "agent_idle_timeout"
+	MsgQueuedMessageTimedOut       MsgKey = "queued_message_timed_out"
+	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
+	MsgCurrentTools                MsgKey = "current_tools"
+	MsgCurrentSession              MsgKey = "current_session"
+	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
+	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
+	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
+	MsgTurnProcessAlive            MsgKey = "turn_process_alive"
+	MsgTurnProcessExited           MsgKey = "turn_process_exited"
+	MsgDurationMinutes             MsgKey = "duration_minutes"
+	MsgDurationHoursMinutes        MsgKey = "duration_hours_minutes"
+	MsgDurationDaysHoursMinutes    MsgKey = "duration_days_hours_minutes"
+	MsgToolAuthNotSupported        MsgKey = "tool_auth_not_supported"
+	MsgToolAllowFailed             MsgKey = "tool_allow_failed"
+	MsgToolAllowedNew              MsgKey = "tool_allowed_new"
+	MsgError                       MsgKey = "error"
+	MsgMessageAdmissionUnavailable MsgKey = "message_admission_unavailable"
+	MsgAttachmentUnavailable       MsgKey = "attachment_unavailable"
+	MsgAttachmentDownloadFailed    MsgKey = "attachment_download_failed"
+	MsgTelegramAttachmentTooBig    MsgKey = "telegram_attachment_too_big"
+	MsgTelegramTooBigNoDetail      MsgKey = "telegram_attachment_too_big_no_detail"
+	MsgCardRequesterOnly           MsgKey = "card_requester_only"
+	MsgSessionNotFound             MsgKey = "session_not_found"
+	MsgSessionCommandsShared       MsgKey = "session_commands_shared"
+	MsgSessionOwnershipUnknown     MsgKey = "session_ownership_unknown"
+	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
+	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
+	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionPrompt            MsgKey = "permission_prompt"
+	MsgPermissionAllowed           MsgKey = "permission_allowed"
+	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
+	MsgPermissionDenied            MsgKey = "permission_denied_msg"
+	MsgPermissionHint              MsgKey = "permission_hint"
+	MsgQuietOn                     MsgKey = "quiet_on"
+	MsgQuietOff                    MsgKey = "quiet_off"
+	MsgDisplayModeCompact          MsgKey = "display_mode_compact"
+	MsgQuietGlobalOn               MsgKey = "quiet_global_on"
+	MsgQuietGlobalOff              MsgKey = "quiet_global_off"
+	MsgModeChanged                 MsgKey = "mode_changed"
+	MsgModeNotSupported            MsgKey = "mode_not_supported"
+	MsgSessionRestarting           MsgKey = "session_restarting"
+	MsgSessionNotStarted           MsgKey = "session_not_started"
+	MsgUntitled                    MsgKey = "untitled"
+	MsgLangChanged                 MsgKey = "lang_changed"
+	MsgLangInvalid                 MsgKey = "lang_invalid"
+	MsgLangCurrent                 MsgKey = "lang_current"
+	MsgUnknownCommand              MsgKey = "unknown_command"
+	MsgWelcome                     MsgKey = "welcome"
+	MsgTeamWelcomeRules            MsgKey = "team_welcome_rules"
+	MsgHelp                        MsgKey = "message_help" // change from "help", which is used now for builtin command help
+	MsgHelpTitle                   MsgKey = "help_title"
+	MsgHelpSessionSection          MsgKey = "help_session_section"
+	MsgHelpAgentSection            MsgKey = "help_agent_section"
+	MsgHelpToolsSection            MsgKey = "help_tools_section"
+	MsgHelpSystemSection           MsgKey = "help_system_section"
+	MsgHelpTip                     MsgKey = "help_tip"
+	MsgListTitle                   MsgKey = "list_title"
+	MsgListTitlePaged              MsgKey = "list_title_paged"
+	MsgListEmpty                   MsgKey = "list_empty"
+	MsgListMore                    MsgKey = "list_more"
+	MsgListPageHint                MsgKey = "list_page_hint"
+	MsgListSwitchHint              MsgKey = "list_switch_hint"
+	MsgListError                   MsgKey = "list_error"
+	MsgHistoryEmpty                MsgKey = "history_empty"
+	MsgHistoryReadFailed           MsgKey = "history_read_failed"
+	MsgNameUsage                   MsgKey = "name_usage"
+	MsgNameSet                     MsgKey = "name_set"
+	MsgNameNoSession               MsgKey = "name_no_session"
+	MsgCCSwitchAmbiguousProvider   MsgKey = "cc_switch_ambiguous_provider"
+	MsgProviderNotSupported        MsgKey = "provider_not_supported"
+	MsgProviderNone                MsgKey = "provider_none"
+	MsgProviderCurrent             MsgKey = "provider_current"
+	MsgProviderListTitle           MsgKey = "provider_list_title"
+	MsgProviderListEmpty           MsgKey = "provider_list_empty"
+	MsgProviderSwitchHint          MsgKey = "provider_switch_hint"
+	MsgProviderNotFound            MsgKey = "provider_not_found"
+	MsgProviderSwitched            MsgKey = "provider_switched"
+	MsgProviderCleared             MsgKey = "provider_cleared"
+	MsgProviderAdded               MsgKey = "provider_added"
+	MsgProviderAddUsage            MsgKey = "provider_add_usage"
+	MsgProviderAddFailed           MsgKey = "provider_add_failed"
+	MsgProviderRemoved             MsgKey = "provider_removed"
+	MsgProviderRemoveFailed        MsgKey = "provider_remove_failed"
+	MsgCardTitleProviderAdd        MsgKey = "card_title_provider_add"
+	MsgProviderAddPickHint         MsgKey = "provider_add_pick_hint"
+	MsgProviderAddOther            MsgKey = "provider_add_other"
+	MsgProviderAddApiKeyPrompt     MsgKey = "provider_add_api_key_prompt"
+	MsgProviderAddInviteHint       MsgKey = "provider_add_invite_hint"
+	MsgProviderLinkGlobal          MsgKey = "provider_link_global"
+	MsgProviderLinked              MsgKey = "provider_linked"
 
 	MsgVoiceNotEnabled               MsgKey = "voice_not_enabled"
 	MsgVoiceUsingPlatformRecognition MsgKey = "voice_using_platform_recognition"
@@ -389,6 +394,18 @@ const (
 	MsgStatusSessionKey       MsgKey = "status_session_key"
 	MsgStatusAgentSID         MsgKey = "status_agent_sid"
 	MsgStatusUserID           MsgKey = "status_user_id"
+	MsgStatusTaskOutcome      MsgKey = "status_task_outcome"
+	MsgTaskReceived           MsgKey = "task_received"
+	MsgTaskRunning            MsgKey = "task_running"
+	MsgTaskWaitingApproval    MsgKey = "task_waiting_approval"
+	MsgTaskCompleted          MsgKey = "task_completed"
+	MsgTaskFailed             MsgKey = "task_failed"
+	MsgTaskUnknown            MsgKey = "task_unknown"
+	MsgDeliveryPending        MsgKey = "delivery_pending"
+	MsgDeliveryDelivered      MsgKey = "delivery_delivered"
+	MsgDeliveryFailed         MsgKey = "delivery_failed"
+	MsgDeliveryUnknown        MsgKey = "delivery_unknown"
+	MsgDeliveryNotApplicable  MsgKey = "delivery_not_applicable"
 	MsgEnabledShort           MsgKey = "enabled_short"
 	MsgDisabledShort          MsgKey = "disabled_short"
 
@@ -687,6 +704,10 @@ const (
 	// Multi-workspace messages
 	MsgWsNotEnabled             MsgKey = "ws_not_enabled"
 	MsgWsNoBinding              MsgKey = "ws_no_binding"
+	MsgRecoveryHint             MsgKey = "recovery_hint"
+	MsgWsRecentTitle            MsgKey = "ws_recent_title"
+	MsgWsRecentHint             MsgKey = "ws_recent_hint"
+	MsgWsRecentExpired          MsgKey = "ws_recent_expired"
 	MsgWsInfo                   MsgKey = "ws_info"
 	MsgWsInfoShared             MsgKey = "ws_info_shared"
 	MsgWsUsage                  MsgKey = "ws_usage"
@@ -868,6 +889,15 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTurnProcessExited: {
 		LangEnglish: "exited", LangChinese: "已退出", LangTraditionalChinese: "已結束", LangJapanese: "終了", LangSpanish: "terminado",
+	},
+	MsgDurationMinutes: {
+		LangEnglish: "%dm", LangChinese: "%d分钟", LangTraditionalChinese: "%d分鐘", LangJapanese: "%d分", LangSpanish: "%dm",
+	},
+	MsgDurationHoursMinutes: {
+		LangEnglish: "%dh %dm", LangChinese: "%d小时 %d分钟", LangTraditionalChinese: "%d小時 %d分鐘", LangJapanese: "%d時間 %d分", LangSpanish: "%dh %dm",
+	},
+	MsgDurationDaysHoursMinutes: {
+		LangEnglish: "%dd %dh %dm", LangChinese: "%d天 %d小时 %d分钟", LangTraditionalChinese: "%d天 %d小時 %d分鐘", LangJapanese: "%d日 %d時間 %d分", LangSpanish: "%d días %dh %dm",
 	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
@@ -1082,6 +1112,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "❌ 錯誤: %v",
 		LangJapanese:           "❌ エラー: %v",
 		LangSpanish:            "❌ Error: %v",
+	},
+	MsgMessageAdmissionUnavailable: {
+		LangEnglish:            "⚠️ I could not safely record this message. Check /status before sending a new message.",
+		LangChinese:            "⚠️ 无法安全记录这条消息。发送新消息前请先用 /status 核对。",
+		LangTraditionalChinese: "⚠️ 無法安全記錄這則訊息。傳送新訊息前請先用 /status 核對。",
+		LangJapanese:           "⚠️ このメッセージを安全に記録できませんでした。新しいメッセージを送る前に /status で確認してください。",
+		LangSpanish:            "⚠️ No pude registrar este mensaje de forma segura. Consulta /status antes de enviar uno nuevo.",
 	},
 	MsgBackgroundAutoDenied: {
 		LangEnglish:            "⚠️ Background task requested permission for `%s` but was auto-denied (no active user turn). Send a message or use `/yolo` to approve future requests.",
@@ -2787,6 +2824,24 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "ユーザーID: `%s`\n",
 		LangSpanish:            "ID de usuario: `%s`\n",
 	},
+	MsgStatusTaskOutcome: {
+		LangEnglish:            "Latest task `%s`: %s; delivery: %s",
+		LangChinese:            "最近任务 `%s`：%s；送达：%s",
+		LangTraditionalChinese: "最近任務 `%s`：%s；送達：%s",
+		LangJapanese:           "最新のタスク `%s`: %s、配信: %s",
+		LangSpanish:            "Última tarea `%s`: %s; entrega: %s",
+	},
+	MsgTaskReceived:          {LangEnglish: "received", LangChinese: "已收到", LangTraditionalChinese: "已收到", LangJapanese: "受信済み", LangSpanish: "recibida"},
+	MsgTaskRunning:           {LangEnglish: "running", LangChinese: "运行中", LangTraditionalChinese: "執行中", LangJapanese: "実行中", LangSpanish: "en curso"},
+	MsgTaskWaitingApproval:   {LangEnglish: "waiting for approval", LangChinese: "待审批", LangTraditionalChinese: "待審批", LangJapanese: "承認待ち", LangSpanish: "esperando aprobación"},
+	MsgTaskCompleted:         {LangEnglish: "completed", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "completada"},
+	MsgTaskFailed:            {LangEnglish: "failed", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "失敗", LangSpanish: "fallida"},
+	MsgTaskUnknown:           {LangEnglish: "unknown after restart", LangChinese: "重启后结果未知", LangTraditionalChinese: "重啟後結果未知", LangJapanese: "再起動後は結果不明", LangSpanish: "resultado desconocido tras reiniciar"},
+	MsgDeliveryPending:       {LangEnglish: "pending", LangChinese: "待发送", LangTraditionalChinese: "待傳送", LangJapanese: "保留中", LangSpanish: "pendiente"},
+	MsgDeliveryDelivered:     {LangEnglish: "platform accepted", LangChinese: "平台已接受", LangTraditionalChinese: "平台已接受", LangJapanese: "プラットフォーム受理済み", LangSpanish: "aceptada por la plataforma"},
+	MsgDeliveryFailed:        {LangEnglish: "failed", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "失敗", LangSpanish: "fallida"},
+	MsgDeliveryUnknown:       {LangEnglish: "unknown; check chat before retrying", LangChinese: "未知，请核对后再重发", LangTraditionalChinese: "未知，請核對後再重發", LangJapanese: "不明。再送前にチャットを確認してください", LangSpanish: "desconocida; comprueba el chat antes de reenviar"},
+	MsgDeliveryNotApplicable: {LangEnglish: "no reply intended", LangChinese: "无需回复", LangTraditionalChinese: "無需回覆", LangJapanese: "返信なし", LangSpanish: "sin respuesta prevista"},
 	MsgEnabledShort: {
 		LangEnglish:            "ON",
 		LangChinese:            "开启",
@@ -4441,6 +4496,34 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "このチャンネルにワークスペースがバインドされていません。",
 		LangSpanish:            "No hay workspace vinculado a este canal.",
 	},
+	MsgRecoveryHint: {
+		LangEnglish:            "Continue your task: %s",
+		LangChinese:            "继续任务：%s",
+		LangTraditionalChinese: "繼續任務：%s",
+		LangJapanese:           "タスクを続ける：%s",
+		LangSpanish:            "Continúa tu tarea: %s",
+	},
+	MsgWsRecentTitle: {
+		LangEnglish:            "Projects / workspaces for %s in this conversation",
+		LangChinese:            "%s 在当前聊天中用过的项目 / 工作区",
+		LangTraditionalChinese: "%s 在目前聊天中用過的專案 / 工作區",
+		LangJapanese:           "この会話で使った %s のプロジェクト / ワークスペース",
+		LangSpanish:            "Proyectos / espacios de %s en esta conversación",
+	},
+	MsgWsRecentHint: {
+		LangEnglish:            "Select a workspace to browse its sessions. Or use /workspace switch <id> from this list. ▶ marks the current workspace.",
+		LangChinese:            "选择工作区查看其中的会话，或使用列表中的 /workspace switch <id>。▶ 表示当前工作区。",
+		LangTraditionalChinese: "選擇工作區查看其中的會話，或使用清單中的 /workspace switch <id>。▶ 表示目前工作區。",
+		LangJapanese:           "ワークスペースを選んでセッションを表示。または一覧の /workspace switch <id> を使用。▶ は現在地です。",
+		LangSpanish:            "Elige un espacio para ver sus sesiones o usa /workspace switch <id> de esta lista. ▶ indica el espacio actual.",
+	},
+	MsgWsRecentExpired: {
+		LangEnglish:            "This workspace is no longer in this conversation's recent list. Use /workspace recent to refresh it.",
+		LangChinese:            "此工作区已不在当前聊天的最近列表中。请用 /workspace recent 刷新。",
+		LangTraditionalChinese: "此工作區已不在目前聊天的最近清單中。請用 /workspace recent 重新整理。",
+		LangJapanese:           "この会話の最近の一覧にないワークスペースです。/workspace recent で更新してください。",
+		LangSpanish:            "Este espacio ya no está en la lista reciente de esta conversación. Actualiza con /workspace recent.",
+	},
 	MsgWsInfo: {
 		LangEnglish:            "Workspace: `%s`\nBound: %s",
 		LangChinese:            "工作区: `%s`\n绑定时间: %s",
@@ -4456,11 +4539,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Workspace: `%s`\nVinculado: %s\nOrigen: shared",
 	},
 	MsgWsUsage: {
-		LangEnglish:            "Usage: `/workspace [bind <name> | route <absolute-path> | init <url> | unbind | list | shared ...]`",
-		LangChinese:            "用法: `/workspace [bind <名称> | route <绝对路径> | init <仓库地址> | unbind | list | shared ...]`",
-		LangTraditionalChinese: "用法: `/workspace [bind <名稱> | route <絕對路徑> | init <倉庫地址> | unbind | list | shared ...]`",
-		LangJapanese:           "使い方: `/workspace [bind <名前> | route <絶対パス> | init <url> | unbind | list | shared ...]`",
-		LangSpanish:            "Uso: `/workspace [bind <nombre> | route <ruta-absoluta> | init <url> | unbind | list | shared ...]`",
+		LangEnglish:            "Usage: `/workspace [bind <name> | route <absolute-path> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
+		LangChinese:            "用法: `/workspace [bind <名称> | route <绝对路径> | init <仓库地址> | unbind | list | recent | switch <id> | shared ...]`",
+		LangTraditionalChinese: "用法: `/workspace [bind <名稱> | route <絕對路徑> | init <倉庫地址> | unbind | list | recent | switch <id> | shared ...]`",
+		LangJapanese:           "使い方: `/workspace [bind <名前> | route <絶対パス> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
+		LangSpanish:            "Uso: `/workspace [bind <nombre> | route <ruta-absoluta> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
 	},
 	MsgWsInitUsage: {
 		LangEnglish:            "Usage: `/workspace init <git-url or directory-path>`",
@@ -4946,4 +5029,19 @@ func (i *I18n) T(key MsgKey) string {
 func (i *I18n) Tf(key MsgKey, args ...interface{}) string {
 	template := i.T(key)
 	return fmt.Sprintf(template, args...)
+}
+
+func formatDurationI18n(d time.Duration, lang Language) string {
+	d = d.Round(time.Second)
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+	i := NewI18n(lang)
+	if days > 0 {
+		return i.Tf(MsgDurationDaysHoursMinutes, days, hours, minutes)
+	}
+	if hours > 0 {
+		return i.Tf(MsgDurationHoursMinutes, hours, minutes)
+	}
+	return i.Tf(MsgDurationMinutes, minutes)
 }

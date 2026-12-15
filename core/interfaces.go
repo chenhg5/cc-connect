@@ -44,6 +44,16 @@ type Platform interface {
 	Stop() error
 }
 
+// StrictInboundAdmissionPlatform marks an adapter instance whose ordinary
+// MessageHandler deliveries must use the committed inbound continuation.
+// The adapter must choose this mode before Start; it cannot mix legacy and
+// strict deliveries on the same instance. The legacy handler fails closed
+// when this capability is true, except for explicitly marked, genuinely
+// timestamp-free original messages. A misconfigured Engine always rejects.
+type StrictInboundAdmissionPlatform interface {
+	RequiresStrictInboundAdmission() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 

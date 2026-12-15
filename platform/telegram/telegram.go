@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"math"
@@ -1352,13 +1353,14 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "Reply",
 				"html_len", len(html),
 			)
-			return p.sendChunked(ctx, bot, rc, html)
+			return p.sendChunked(ctx, bot, rc, content, rc.messageID, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: send: %w", err)
@@ -1407,13 +1409,14 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "Send",
 				"html_len", len(html),
 			)
-			return p.sendChunked(ctx, bot, rc, html)
+			return p.sendChunked(ctx, bot, rc, content, 0, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: send: %w", err)
@@ -1612,13 +1615,14 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long: first chunk with buttons, rest without
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "SendWithButtons",
 				"html_len", len(html),
 			)
-			return p.sendChunkedWithButtons(ctx, bot, rc, html, rows)
+			return p.sendChunked(ctx, bot, rc, content, 0, rows)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: sendWithButtons: %w", err)
@@ -1814,54 +1818,47 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 // Telegram's limit is 4096 characters for text messages.
 const telegramMaxMessageLen = 4096
 
-// sendChunked splits a message that's too long and sends it as multiple messages.
-// It uses SplitMessageCodeFenceAware to respect code block boundaries.
-func (p *Platform) sendChunked(ctx context.Context, bot telegramBot, rc replyContext, html string) error {
-	chunks := core.SplitMessageCodeFenceAware(html, telegramMaxMessageLen)
-	for i, chunk := range chunks {
-		params := &tgbot.SendMessageParams{
-			ChatID:          rc.chatID,
-			MessageThreadID: rc.threadID,
-			Text:            chunk,
-			ParseMode:       models.ParseModeHTML,
-		}
-		if i == 0 && rc.messageID != 0 {
-			params.ReplyParameters = &models.ReplyParameters{MessageID: rc.messageID}
-		}
-		if _, err := bot.SendMessage(ctx, params); err != nil {
-			// If HTML fails, try plain text
-			if strings.Contains(err.Error(), "can't parse") {
-				params.Text = chunk
-				params.ParseMode = ""
-				if _, err2 := bot.SendMessage(ctx, params); err2 != nil {
-					return fmt.Errorf("telegram: send chunk %d: %w", i, err2)
-				}
-			} else {
-				return fmt.Errorf("telegram: send chunk %d: %w", i, err)
-			}
+// sendChunked splits the source before rendering so each HTML request is
+// independently formatted. If a chunk cannot be rendered or is still too long
+// after formatting, its plain fallback retains the original source characters.
+// Reply targets and keyboards belong only to the first logical chunk.
+func (p *Platform) sendChunked(ctx context.Context, bot telegramBot, rc replyContext, content string, replyID int, rows [][]models.InlineKeyboardButton) error {
+	// Parsing the middle of an overlong prose line as new Markdown can turn
+	// a literal '#' or '-' into a heading/list. Prefer literal text for that
+	// fallback; the splitter already closes and reopens code fences safely.
+	literalFragments, inCode := false, false
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+		} else if !inCode && utf8.RuneCountInString(line) > telegramMaxMessageLen {
+			literalFragments = true
+			break
 		}
 	}
-	return nil
-}
-
-// sendChunkedWithButtons splits a message that's too long and sends it as multiple messages.
-// The first chunk includes the inline keyboard buttons.
-func (p *Platform) sendChunkedWithButtons(ctx context.Context, bot telegramBot, rc replyContext, html string, rows [][]models.InlineKeyboardButton) error {
-	chunks := core.SplitMessageCodeFenceAware(html, telegramMaxMessageLen)
+	chunks := core.SplitMessageCodeFenceAware(content, telegramMaxMessageLen)
 	for i, chunk := range chunks {
+		// Smart folding trims fragment edges; basic HTML preserves spaces
+		// that became boundaries only because this message was split.
+		text := core.MarkdownToSimpleHTML(chunk)
+		if literalFragments {
+			text = html.EscapeString(chunk)
+		}
 		params := &tgbot.SendMessageParams{
 			ChatID:          rc.chatID,
 			MessageThreadID: rc.threadID,
-			Text:            chunk,
+			Text:            text,
 			ParseMode:       models.ParseModeHTML,
 		}
-		// Only first chunk gets the buttons
-		if i == 0 {
+		if i == 0 && replyID != 0 {
+			params.ReplyParameters = &models.ReplyParameters{MessageID: replyID}
+		}
+		if i == 0 && len(rows) > 0 {
 			params.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 		}
 		if _, err := bot.SendMessage(ctx, params); err != nil {
-			// If HTML fails, try plain text
-			if strings.Contains(err.Error(), "can't parse") {
+			// A table or other formatting may expand a source chunk past the
+			// limit. Both formatting failures fall back to the source chunk.
+			if strings.Contains(err.Error(), "can't parse") || strings.Contains(err.Error(), "message is too long") {
 				params.Text = chunk
 				params.ParseMode = ""
 				if _, err2 := bot.SendMessage(ctx, params); err2 != nil {
