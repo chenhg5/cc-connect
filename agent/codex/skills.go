@@ -16,20 +16,25 @@ import (
 // No thread or model turn is created. In particular, cached plugin packages
 // and skill repositories are not evidence that their skills are enabled.
 func (a *Agent) ListSkills(ctx context.Context) ([]*core.Skill, error) {
+	return a.ListSkillsWithEnv(ctx, nil)
+}
+
+// ListSkillsWithEnv asks the Codex CLI for its enabled skill catalog using
+// optional per-session env overrides without mutating shared Agent state.
+func (a *Agent) ListSkillsWithEnv(ctx context.Context, sessionEnv []string) ([]*core.Skill, error) {
 	a.mu.RLock()
-	bin, workDir, codexHome := a.cmd, a.workDir, a.codexHome
+	bin, workDir := a.cmd, a.workDir
 	args := append([]string(nil), a.cliExtraArgs...)
 	env := append([]string(nil), a.configEnv...)
 	env = append(env, a.providerEnvLocked()...)
-	env = append(env, a.sessionEnv...)
+	env = append(env, a.effectiveSessionEnvLocked(sessionEnv)...)
+	codexHome := a.effectiveCodexHomeLocked(sessionEnv)
 	a.mu.RUnlock()
 	bin, err := resolveCodexExecutable(bin)
 	if err != nil {
 		return nil, fmt.Errorf("codex: skills resolve CLI: %w", err)
 	}
-	if codexHome != "" {
-		env = append(env, "CODEX_HOME="+codexHome)
-	}
+	env = applyExplicitCodexHome(env, codexHome)
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
 		return nil, fmt.Errorf("codex: skills work directory: %w", err)

@@ -33,6 +33,7 @@ const (
 	capDeleteMessage    = "delete_message"
 	capReconstructReply = "reconstruct_reply"
 	capVideo            = "video"
+	capSessionEnv       = "session_env_v1"
 )
 
 var allCapabilities = []string{
@@ -116,19 +117,20 @@ type wireAudio struct {
 }
 
 type wireInboundMessage struct {
-	Type       string      `json:"type"`
-	MsgID      string      `json:"msg_id"`
-	SessionKey string      `json:"session_key"`
-	ChatID     string      `json:"chat_id,omitempty"`
-	UserID     string      `json:"user_id"`
-	UserName   string      `json:"user_name,omitempty"`
-	Content    string      `json:"content"`
-	ReplyCtx   string      `json:"reply_ctx"`
-	ChatType   string      `json:"chat_type,omitempty"`
-	Mentioned  *bool       `json:"mentioned,omitempty"`
-	Images     []wireImage `json:"images,omitempty"`
-	Files      []wireFile  `json:"files,omitempty"`
-	Audio      *wireAudio  `json:"audio,omitempty"`
+	Type       string            `json:"type"`
+	MsgID      string            `json:"msg_id"`
+	SessionKey string            `json:"session_key"`
+	ChatID     string            `json:"chat_id,omitempty"`
+	UserID     string            `json:"user_id"`
+	UserName   string            `json:"user_name,omitempty"`
+	Content    string            `json:"content"`
+	ReplyCtx   string            `json:"reply_ctx"`
+	ChatType   string            `json:"chat_type,omitempty"`
+	Mentioned  *bool             `json:"mentioned,omitempty"`
+	Images     []wireImage       `json:"images,omitempty"`
+	Files      []wireFile        `json:"files,omitempty"`
+	Audio      *wireAudio        `json:"audio,omitempty"`
+	SessionEnv map[string]string `json:"session_env,omitempty"`
 }
 
 type wireCardAction struct {
@@ -190,6 +192,7 @@ func buildRegisterPayload(name, project, transport string) wireRegister {
 		Transport: transport,
 		Metadata: map[string]any{
 			"protocol_version": protocolVersion,
+			capSessionEnv:      true,
 		},
 	}
 }

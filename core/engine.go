@@ -16,6 +16,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"runtime"
 	"slices"
@@ -500,6 +501,8 @@ type Engine struct {
 	// Interactive agent session management
 	interactiveMu     sync.Mutex
 	interactiveStates map[string]*interactiveState // key = sessionKey
+	agentSpawnMus     sync.Map                     // uintptr -> *sync.Mutex (serializes fallback SetSessionEnv + StartSession)
+	fallbackSpawnMu   sync.Mutex                   // fallback lock for non-pointer Agent values
 	taskStatuses      *TaskStatusStore
 	replayClaims      *replayStore
 	admissions        *inboundAdmissions // opt-in; nil keeps the existing inbound path
@@ -573,11 +576,12 @@ type queuedMessage struct {
 	committedInboundReceipt *InboundCommittedReceipt
 	silentEmpty             bool
 	userID                  string
-	userName                string // sender's display name for sender injection
-	msgPlatform             string // platform name for sender injection
-	msgSessionKey           string // session key for extracting chat ID
-	channelKey              string // platform-provided channel identifier (preferred over sessionKey extraction)
-	userMessageTimeMs       int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	userName                string            // sender's display name for sender injection
+	msgPlatform             string            // platform name for sender injection
+	msgSessionKey           string            // session key for extracting chat ID
+	channelKey              string            // platform-provided channel identifier (preferred over sessionKey extraction)
+	userMessageTimeMs       int64             // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	sessionEnv              map[string]string // sanitized per-session env snapshot for queued turn 1
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -1798,23 +1802,27 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		}
 	}
 
-	if strings.HasPrefix(content, "/") {
-		parts := strings.Fields(content)
-		if len(parts) > 0 {
-			cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
-			if skill := e.skillsForAgent(agent).Resolve(cmd); skill != nil {
-				content = BuildSkillInvocationPrompt(skill, parts[1:])
-			}
-		}
-	}
-	msg.Content = content
-
 	useNewSession := false
 	if e.cronScheduler != nil {
 		useNewSession = e.cronScheduler.UsesNewSession(job)
 	} else {
 		useNewSession = job.UsesNewSessionPerRun()
 	}
+
+	if strings.HasPrefix(content, "/") {
+		parts := strings.Fields(content)
+		if len(parts) > 0 {
+			cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
+			skillEnv := []string{}
+			if !useNewSession {
+				skillEnv = sessionEnvForMessage(sessions, sessionKey, nil)
+			}
+			if skill := e.skillsForAgentWithEnv(agent, skillEnv).Resolve(cmd); skill != nil {
+				content = BuildSkillInvocationPrompt(skill, parts[1:])
+			}
+		}
+	}
+	msg.Content = content
 
 	if useNewSession {
 		msg.SessionKey = runSessionKey
@@ -2009,23 +2017,27 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		}
 	}
 
-	if strings.HasPrefix(content, "/") {
-		parts := strings.Fields(content)
-		if len(parts) > 0 {
-			cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
-			if skill := e.skillsForAgent(agent).Resolve(cmd); skill != nil {
-				content = BuildSkillInvocationPrompt(skill, parts[1:])
-			}
-		}
-	}
-	msg.Content = content
-
 	useNewSession := false
 	if e.timerScheduler != nil {
 		useNewSession = e.timerScheduler.UsesNewSession(job)
 	} else {
 		useNewSession = job.UsesNewSessionPerRun()
 	}
+
+	if strings.HasPrefix(content, "/") {
+		parts := strings.Fields(content)
+		if len(parts) > 0 {
+			cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
+			skillEnv := []string{}
+			if !useNewSession {
+				skillEnv = sessionEnvForMessage(sessions, sessionKey, nil)
+			}
+			if skill := e.skillsForAgentWithEnv(agent, skillEnv).Resolve(cmd); skill != nil {
+				content = BuildSkillInvocationPrompt(skill, parts[1:])
+			}
+		}
+	}
+	msg.Content = content
 
 	if useNewSession {
 		msg.SessionKey = runSessionKey
@@ -3612,6 +3624,9 @@ sessionLocked:
 		session = rotated
 		lockGen = rgen
 	}
+	if session.LockSessionEnv(msg.SessionEnv) {
+		sessions.Save()
+	}
 	// Record that a real user message is being processed. This keeps
 	// LastUserActivity separate from UpdatedAt (bumped by every Unlock), so
 	// reset_on_idle_mins is not defeated by heartbeats or unsolicited agent
@@ -3876,6 +3891,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		msgSessionKey:           msg.SessionKey,
 		channelKey:              msg.ChannelKey,
 		userMessageTimeMs:       msg.UserMessageTimeMs,
+		sessionEnv:              SanitizeSessionEnv(msg.SessionEnv),
 	})
 	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
 		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
@@ -4002,8 +4018,11 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			Content: first.content, Images: first.images, Files: first.files,
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
-			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt}
+			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt, SessionEnv: first.sessionEnv}
 		msg.committedInboundReceipt = first.committedInboundReceipt
+		if session.LockSessionEnv(msg.SessionEnv) {
+			sessions.Save()
+		}
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
 		return
@@ -5005,6 +5024,223 @@ func (e *Engine) workspaceContext(workspace, sessionKey string) (Agent, *Session
 	return wsAgent, wsSessions, interactiveKey, effectiveDir, nil
 }
 
+func (e *Engine) agentSpawnMutex(agent any) *sync.Mutex {
+	v := reflect.ValueOf(agent)
+	if !v.IsValid() || v.Kind() != reflect.Ptr {
+		return &e.fallbackSpawnMu
+	}
+	key := v.Pointer()
+	if existing, ok := e.agentSpawnMus.Load(key); ok {
+		return existing.(*sync.Mutex)
+	}
+	mu := &sync.Mutex{}
+	actual, _ := e.agentSpawnMus.LoadOrStore(key, mu)
+	return actual.(*sync.Mutex)
+}
+
+func (e *Engine) buildSessionEnvVars(ccKey string, session *Session, includeDataDir bool, includeEmptyPath bool) []string {
+	envVars := []string{
+		"CC_PROJECT=" + e.name,
+		"CC_SESSION_KEY=" + ccKey,
+	}
+	if includeDataDir && e.dataDir != "" {
+		envVars = append(envVars, "CC_DATA_DIR="+e.dataDir)
+	}
+	if exePath, err := os.Executable(); err == nil {
+		binDir := filepath.Dir(exePath)
+		if curPath := os.Getenv("PATH"); curPath != "" {
+			envVars = append(envVars, "PATH="+binDir+string(filepath.ListSeparator)+curPath)
+		} else if includeEmptyPath {
+			envVars = append(envVars, "PATH="+binDir)
+		}
+	}
+	if session != nil {
+		envVars = append(envVars, session.SortedSessionEnvEntries()...)
+	}
+	return envVars
+}
+
+func (e *Engine) validateSessionIDWithEnv(agent Agent, sessionID, cwd string, envVars []string) bool {
+	if envValidator, ok := agent.(SessionEnvValidator); ok {
+		return envValidator.ValidateSessionIDWithEnv(e.ctx, sessionID, cwd, envVars)
+	}
+	validator, ok := agent.(SessionIDValidator)
+	if !ok {
+		return true
+	}
+	mu := e.agentSpawnMutex(agent)
+	mu.Lock()
+	defer mu.Unlock()
+	if inj, ok := agent.(SessionEnvInjector); ok {
+		inj.SetSessionEnv(envVars)
+	}
+	return validator.ValidateSessionID(e.ctx, sessionID, cwd)
+}
+
+// sessionEnvForMessage resolves the effective session-env entries for a session
+// without creating an empty Session record on read-only queries.
+func sessionEnvForMessage(sessions *SessionManager, sessionKey string, msgEnv map[string]string) []string {
+	if s := sessions.ActiveSession(sessionKey); s != nil {
+		entries, locked := s.sessionEnvLookup()
+		if locked || len(entries) > 0 {
+			if len(entries) == 0 {
+				return []string{}
+			}
+			return entries
+		}
+	}
+	if len(msgEnv) > 0 {
+		if entries := SortedSessionEnv(msgEnv); len(entries) > 0 {
+			return entries
+		}
+	}
+	return []string{}
+}
+
+func sessionEnvOverridesMap(envVars []string) map[string]string {
+	if len(envVars) == 0 {
+		return nil
+	}
+	raw := make(map[string]string, len(envVars))
+	for _, entry := range envVars {
+		if k, v, ok := strings.Cut(entry, "="); ok {
+			raw[k] = v
+		}
+	}
+	return SanitizeSessionEnv(raw)
+}
+
+func (e *Engine) commandsForAgentWithEnv(agent Agent, envVars []string) *CommandRegistry {
+	if cp, ok := agent.(SessionEnvCommandDirProvider); ok {
+		return e.commands.WithAgentDirs(cp.CommandDirsWithEnv(envVars))
+	}
+	if cp, ok := agent.(CommandProvider); ok {
+		if inj, ok := agent.(SessionEnvInjector); ok {
+			mu := e.agentSpawnMutex(agent)
+			mu.Lock()
+			inj.SetSessionEnv(envVars)
+			dirs := cp.CommandDirs()
+			mu.Unlock()
+			return e.commands.WithAgentDirs(dirs)
+		}
+		if agent != e.agent {
+			return e.commands.WithAgentDirs(cp.CommandDirs())
+		}
+	}
+	return e.commands
+}
+
+func (e *Engine) commandsForMessage(p Platform, msg *Message) *CommandRegistry {
+	agent, sessions, _, err := e.commandContext(p, msg)
+	if err != nil {
+		return e.commands
+	}
+	var sessionKey string
+	var msgEnv map[string]string
+	if msg != nil {
+		sessionKey = msg.SessionKey
+		msgEnv = msg.SessionEnv
+	}
+	return e.commandsForAgentWithEnv(agent, sessionEnvForMessage(sessions, sessionKey, msgEnv))
+}
+
+func (e *Engine) commandsForSession(sessionKey string) *CommandRegistry {
+	agent, sessions := e.sessionContextForKey(sessionKey)
+	return e.commandsForAgentWithEnv(agent, sessionEnvForMessage(sessions, sessionKey, nil))
+}
+
+func (e *Engine) listAgentSessionsWithEnv(agent Agent, envVars []string) ([]AgentSessionInfo, error) {
+	if lister, ok := agent.(SessionEnvSessionLister); ok {
+		return lister.ListSessionsWithEnv(e.ctx, envVars)
+	}
+	if inj, ok := agent.(SessionEnvInjector); ok {
+		mu := e.agentSpawnMutex(agent)
+		mu.Lock()
+		defer mu.Unlock()
+		inj.SetSessionEnv(envVars)
+		return agent.ListSessions(e.ctx)
+	}
+	return agent.ListSessions(e.ctx)
+}
+
+func (e *Engine) deleteAgentSessionWithEnv(deleter SessionDeleter, sessionID string, envVars []string) error {
+	if envDeleter, ok := deleter.(SessionEnvSessionDeleter); ok {
+		return envDeleter.DeleteSessionWithEnv(e.ctx, sessionID, envVars)
+	}
+	if inj, ok := deleter.(SessionEnvInjector); ok {
+		mu := e.agentSpawnMutex(deleter)
+		mu.Lock()
+		defer mu.Unlock()
+		inj.SetSessionEnv(envVars)
+		return deleter.DeleteSession(e.ctx, sessionID)
+	}
+	return deleter.DeleteSession(e.ctx, sessionID)
+}
+
+func (e *Engine) supportsSessionHistory(agent Agent) bool {
+	if _, ok := agent.(SessionEnvHistoryProvider); ok {
+		return true
+	}
+	_, ok := agent.(HistoryProvider)
+	return ok
+}
+
+func (e *Engine) getSessionHistoryWithEnv(agent Agent, sessionID string, limit int, envVars []string) ([]HistoryEntry, error) {
+	if hp, ok := agent.(SessionEnvHistoryProvider); ok {
+		return hp.GetSessionHistoryWithEnv(e.ctx, sessionID, limit, envVars)
+	}
+	hp, ok := agent.(HistoryProvider)
+	if !ok {
+		return nil, nil
+	}
+	if inj, ok := agent.(SessionEnvInjector); ok {
+		mu := e.agentSpawnMutex(agent)
+		mu.Lock()
+		defer mu.Unlock()
+		inj.SetSessionEnv(envVars)
+		return hp.GetSessionHistory(e.ctx, sessionID, limit)
+	}
+	return hp.GetSessionHistory(e.ctx, sessionID, limit)
+}
+
+func (e *Engine) availableModelsWithEnv(ctx context.Context, agent Agent, envVars []string) []ModelOption {
+	if mp, ok := agent.(SessionEnvModelProvider); ok {
+		return mp.AvailableModelsWithEnv(ctx, envVars)
+	}
+	switcher, ok := agent.(ModelSwitcher)
+	if !ok {
+		return nil
+	}
+	if inj, ok := agent.(SessionEnvInjector); ok {
+		mu := e.agentSpawnMutex(agent)
+		mu.Lock()
+		defer mu.Unlock()
+		inj.SetSessionEnv(envVars)
+		return switcher.AvailableModels(ctx)
+	}
+	return switcher.AvailableModels(ctx)
+}
+
+func canDeleteSession(agent Agent) (SessionDeleter, bool) {
+	if deleter, ok := agent.(SessionDeleter); ok {
+		return deleter, true
+	}
+	return nil, false
+}
+
+func (e *Engine) startAgentSessionWithEnv(ctx context.Context, agent Agent, sessionID string, envVars []string) (AgentSession, error) {
+	if starter, ok := agent.(SessionEnvStarter); ok {
+		return starter.StartSessionWithEnv(ctx, sessionID, envVars)
+	}
+	mu := e.agentSpawnMutex(agent)
+	mu.Lock()
+	defer mu.Unlock()
+	if inj, ok := agent.(SessionEnvInjector); ok {
+		inj.SetSessionEnv(envVars)
+	}
+	return agent.StartSession(ctx, sessionID)
+}
+
 // getOrCreateInteractiveStateWith accepts an optional agent override for multi-workspace mode.
 // adoptPendingFromPlaceholder copies pendingMessages from an existing placeholder
 // state to newState so queued messages are not lost when the map entry is replaced.
@@ -5107,24 +5343,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 
 	// Inject per-session env vars so the agent subprocess can call `cc-connect cron add` etc.
-	if inj, ok := agent.(SessionEnvInjector); ok {
-		envVars := []string{
-			"CC_PROJECT=" + e.name,
-			"CC_SESSION_KEY=" + ccKey,
-		}
-		if e.dataDir != "" {
-			envVars = append(envVars, "CC_DATA_DIR="+e.dataDir)
-		}
-		if exePath, err := os.Executable(); err == nil {
-			binDir := filepath.Dir(exePath)
-			if curPath := os.Getenv("PATH"); curPath != "" {
-				envVars = append(envVars, "PATH="+binDir+string(filepath.ListSeparator)+curPath)
-			} else {
-				envVars = append(envVars, "PATH="+binDir)
-			}
-		}
-		inj.SetSessionEnv(envVars)
-	}
+	envVars := e.buildSessionEnvVars(ccKey, session, true, true)
 
 	// Inject platform-specific formatting instructions into the agent's system prompt.
 	// Clear the prompt first so instructions from a previous platform don't leak
@@ -5166,7 +5385,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
 	if startSessionID != "" {
-		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID, session.GetAgentCwd()) {
+		if !e.validateSessionIDWithEnv(agent, startSessionID, session.GetAgentCwd(), envVars) {
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
 			session.SetAgentSessionID("", agent.Name())
@@ -5194,7 +5413,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	startedWith := startSessionID // the ID the harness that runs was started on
-	agentSession, err := agent.StartSession(sessionCtx, startSessionID)
+	agentSession, err := e.startAgentSessionWithEnv(sessionCtx, agent, startSessionID, envVars)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -5208,7 +5427,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			sessions.Save()
 			startAt = time.Now()
 			startedWith = ""
-			agentSession, err = agent.StartSession(sessionCtx, "")
+			agentSession, err = e.startAgentSessionWithEnv(sessionCtx, agent, "", envVars)
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				slog.Info("fresh session started after resume failure",
@@ -8477,6 +8696,9 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		e.i18n.DetectAndSet(queued.content)
+		if session.LockSessionEnv(queued.sessionEnv) {
+			sessions.Save()
+		}
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 		state.mu.Lock()
@@ -8919,7 +9141,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	case "ps":
 		e.cmdPs(p, msg, args)
 	default:
-		if custom, ok := e.commands.Resolve(cmd); ok {
+		if custom, ok := e.commandsForMessage(p, msg).Resolve(cmd); ok {
 			if disabledCmds[strings.ToLower(custom.Name)] {
 				slog.Info("audit: command_blocked",
 					"user_id", msg.UserID, "platform", msg.Platform,
@@ -9338,7 +9560,21 @@ const localSessionPrefix = "local-session:"
 // listCommandSessions includes named sessions created by /new before the agent
 // has produced a transcript. The agent cannot list those sessions yet.
 func (e *Engine) listCommandSessions(agent Agent, sessions *SessionManager, sessionKey string) ([]AgentSessionInfo, error) {
-	agentSessions, err := agent.ListSessions(e.ctx)
+	return e.listCommandSessionsWithEnv(agent, sessions, sessionKey, sessionEnvForMessage(sessions, sessionKey, nil))
+}
+
+func (e *Engine) listCommandSessionsForMessage(agent Agent, sessions *SessionManager, msg *Message) ([]AgentSessionInfo, error) {
+	var sessionKey string
+	var msgEnv map[string]string
+	if msg != nil {
+		sessionKey = msg.SessionKey
+		msgEnv = msg.SessionEnv
+	}
+	return e.listCommandSessionsWithEnv(agent, sessions, sessionKey, sessionEnvForMessage(sessions, sessionKey, msgEnv))
+}
+
+func (e *Engine) listCommandSessionsWithEnv(agent Agent, sessions *SessionManager, sessionKey string, envVars []string) ([]AgentSessionInfo, error) {
+	agentSessions, err := e.listAgentSessionsWithEnv(agent, envVars)
 	if err != nil {
 		return nil, err
 	}
@@ -9380,7 +9616,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 	}
 
 	if !supportsCards(p) {
-		agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
+		agentSessions, err := e.listCommandSessionsForMessage(agent, sessions, msg)
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgListError), err))
 			return
@@ -9476,7 +9712,8 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
+	envVars := sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv)
+	agentSessions, err := e.listCommandSessionsWithEnv(agent, sessions, msg.SessionKey, envVars)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
@@ -9510,12 +9747,17 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.switchFailureText(sessions, matched.ID, query))
 		return
 	}
+	if len(envVars) > 0 {
+		if switched.LockSessionEnv(sessionEnvOverridesMap(envVars)) {
+			sessions.Save()
+		}
+	}
 	// Resolve the live interaction after the switch commits, not before a
 	// potentially blocking deletion wait. Preserve replacements during Close.
 	e.cleanupInteractiveStateAfterSwitch(interactiveKey)
 	if switched.HistoryLen() == 0 && matched.MessageCount > 0 {
-		if hp, ok := agent.(HistoryProvider); ok {
-			entries, err := hp.GetSessionHistory(e.ctx, matched.ID, 0)
+		if e.supportsSessionHistory(agent) {
+			entries, err := e.getSessionHistoryWithEnv(agent, matched.ID, 0, envVars)
 			if err != nil {
 				slog.Warn("switch: agent transcript read failed", "session_id", matched.ID, "error", err)
 			} else if switched.SeedHistoryIfEmpty(entries) {
@@ -10906,7 +11148,7 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameUsage))
 			return
 		}
-		agentSessions, err := agent.ListSessions(e.ctx)
+		agentSessions, err := e.listAgentSessionsWithEnv(agent, sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv))
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
@@ -10964,7 +11206,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 		if agentID == "" {
 			agentID = e.i18n.T(MsgSessionNotStarted)
 		}
-		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
+		displayName := e.currentSessionDisplayNameWithEnv(agent, sessions, agentID, sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv))
 		text := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
 		if hint := e.recoveryHint(msg.UserID); hint != "" {
 			text += "\n\n" + hint
@@ -11637,8 +11879,8 @@ func (e *Engine) cmdHistory(p Platform, msg *Message, args []string) {
 	entries := s.GetHistory(n)
 	agentSID := s.GetAgentSessionID()
 	if len(entries) == 0 && agentSID != "" {
-		if hp, ok := agent.(HistoryProvider); ok {
-			agentEntries, err := hp.GetSessionHistory(e.ctx, agentSID, n)
+		if e.supportsSessionHistory(agent) {
+			agentEntries, err := e.getSessionHistoryWithEnv(agent, agentSID, n, sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv))
 			if err != nil {
 				slog.Warn("history: agent transcript read failed", "session_id", agentSID, "error", err)
 				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgHistoryReadFailed))
@@ -12100,7 +12342,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		if !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
-			models := switcher.AvailableModels(fetchCtx)
+			models := e.availableModelsWithEnv(fetchCtx, agent, sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv))
 
 			var sb strings.Builder
 			current := switcher.GetModel()
@@ -12166,7 +12408,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := switcher.AvailableModels(fetchCtx)
+		models := e.availableModelsWithEnv(fetchCtx, agent, sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv))
 		target = resolveModelSwitchTarget(target, models)
 	}
 
@@ -14785,7 +15027,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	case "/heartbeat":
 		return e.renderHeartbeatCard()
 	case "/commands":
-		return e.renderCommandsCard()
+		return e.renderCommandsCard(sessionKey)
 	case "/alias":
 		return e.renderAliasCard()
 	case "/config":
@@ -14821,8 +15063,7 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 
 func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
-	switcher, ok := agent.(ModelSwitcher)
-	if !ok {
+	if _, ok := agent.(ModelSwitcher); !ok {
 		return e.simpleCard(e.i18n.T(MsgCardTitleModel), "indigo", e.i18n.T(MsgModelNotSupported))
 	}
 
@@ -14833,7 +15074,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 	target = strings.TrimSpace(target)
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
-		models := switcher.AvailableModels(fetchCtx)
+		models := e.availableModelsWithEnv(fetchCtx, agent, sessionEnvForMessage(sessions, sessionKey, nil))
 		target = resolveModelSwitchTarget(target, models)
 		cancel()
 	}
@@ -14923,8 +15164,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		switcher, ok := agent.(ModelSwitcher)
-		if !ok {
+		if _, ok := agent.(ModelSwitcher); !ok {
 			return
 		}
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
@@ -14935,7 +15175,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		}
 		target = strings.TrimSpace(target)
 		if modelSwitchNeedsLookup(target) {
-			models := switcher.AvailableModels(fetchCtx)
+			models := e.availableModelsWithEnv(fetchCtx, agent, sessionEnvForMessage(sessions, sessionKey, nil))
 			target = resolveModelSwitchTarget(target, models)
 		}
 		cancel()
@@ -15104,7 +15344,8 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
+		envVars := sessionEnvForMessage(sessions, sessionKey, nil)
+		agentSessions, err := e.listCommandSessionsWithEnv(agent, sessions, sessionKey, envVars)
 		if err != nil {
 			e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgError, err))
 			return
@@ -15128,9 +15369,15 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		// original conversation. Clearing it makes /status and /history report
 		// zero messages right after a successful card switch. A fresh Session
 		// already has nil History, so leaving it alone is a no-op there.
-		if sessions.SwitchToAgentSession(sessionKey, matched.ID, agent.Name(), matched.Summary) == nil {
+		switched := sessions.SwitchToAgentSession(sessionKey, matched.ID, agent.Name(), matched.Summary)
+		if switched == nil {
 			e.notifyCardSwitchFailure(sessionKey, e.switchFailureText(sessions, matched.ID, args))
 			return
+		}
+		if len(envVars) > 0 {
+			if switched.LockSessionEnv(sessionEnvOverridesMap(envVars)) {
+				sessions.Save()
+			}
 		}
 		e.cleanupInteractiveStateAfterSwitch(interactiveKey)
 
@@ -15294,7 +15541,7 @@ func (e *Engine) getModelSwitchState(sessionKey string) *modelSwitchState {
 
 func (e *Engine) renderDeleteModeCard(sessionKey string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.listAgentSessionsWithEnv(agent, sessionEnvForMessage(sessions, sessionKey, nil))
 	if err != nil {
 		return e.simpleCard(e.i18n.T(MsgDeleteModeTitle), "red", err.Error())
 	}
@@ -15659,11 +15906,12 @@ func parseDeleteModeSelectedIDs(args []string) map[string]struct{} {
 
 func (e *Engine) submitDeleteModeSelection(sessionKey string, selectedIDs map[string]struct{}) []string {
 	agent, sessions := e.sessionContextForKey(sessionKey)
-	deleter, ok := agent.(SessionDeleter)
+	deleter, ok := canDeleteSession(agent)
 	if !ok {
 		return []string{e.i18n.T(MsgDeleteNotSupported)}
 	}
-	agentSessions, err := agent.ListSessions(e.ctx)
+	envVars := sessionEnvForMessage(sessions, sessionKey, nil)
+	agentSessions, err := e.listAgentSessionsWithEnv(agent, envVars)
 	if err != nil {
 		return []string{e.i18n.Tf(MsgError, err)}
 	}
@@ -15726,9 +15974,9 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 		return e.renderModelSwitchingCard(ms.target)
 	}
 
-	agent := e.agent
+	agent, sessions := e.agent, e.sessions
 	if sessionKey != "" {
-		agent, _ = e.sessionContextForKey(sessionKey)
+		agent, sessions = e.sessionContextForKey(sessionKey)
 	}
 
 	switcher, ok := agent.(ModelSwitcher)
@@ -15738,7 +15986,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
-	models := switcher.AvailableModels(fetchCtx)
+	models := e.availableModelsWithEnv(fetchCtx, agent, sessionEnvForMessage(sessions, sessionKey, nil))
 	current := switcher.GetModel()
 
 	var sb strings.Builder
@@ -16050,6 +16298,10 @@ func (e *Engine) renderDirCard(sessionKey string, page int) (*Card, error) {
 // ──────────────────────────────────────────────────────────────
 
 func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager, agentID string) string {
+	return e.currentSessionDisplayNameWithEnv(agent, sessions, agentID, nil)
+}
+
+func (e *Engine) currentSessionDisplayNameWithEnv(agent Agent, sessions *SessionManager, agentID string, envVars []string) string {
 	if agentID == "" || agentID == e.i18n.T(MsgSessionNotStarted) {
 		return e.i18n.T(MsgUntitled)
 	}
@@ -16057,7 +16309,7 @@ func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager
 	if displayName != "" {
 		return displayName
 	}
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.listAgentSessionsWithEnv(agent, envVars)
 	if err == nil {
 		for _, as := range agentSessions {
 			if as.ID == agentID {
@@ -16088,7 +16340,7 @@ func (e *Engine) renderCurrentCard(sessionKey, userID string) *Card {
 	if agentID == "" {
 		agentID = e.i18n.T(MsgSessionNotStarted)
 	}
-	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
+	displayName := e.currentSessionDisplayNameWithEnv(agent, sessions, agentID, sessionEnvForMessage(sessions, sessionKey, nil))
 	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
 	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
@@ -16107,8 +16359,8 @@ func (e *Engine) renderHistoryCard(sessionKey string) *Card {
 
 	agentSID := s.GetAgentSessionID()
 	if len(entries) == 0 && agentSID != "" {
-		if hp, ok := agent.(HistoryProvider); ok {
-			agentEntries, err := hp.GetSessionHistory(e.ctx, agentSID, 10)
+		if e.supportsSessionHistory(agent) {
+			agentEntries, err := e.getSessionHistoryWithEnv(agent, agentSID, 10, sessionEnvForMessage(sessions, sessionKey, nil))
 			if err != nil {
 				slog.Warn("history: agent transcript read failed", "session_id", agentSID, "error", err)
 				return e.simpleCard(e.i18n.T(MsgCardTitleHistory), "turquoise", e.i18n.T(MsgHistoryReadFailed))
@@ -16460,8 +16712,8 @@ func (e *Engine) renderTimerCard(sessionKey string, userID string) *Card {
 	return cb.Build()
 }
 
-func (e *Engine) renderCommandsCard() *Card {
-	cmds := e.commands.ListAll()
+func (e *Engine) renderCommandsCard(sessionKey string) *Card {
+	cmds := e.commandsForSession(sessionKey).ListAll()
 	if len(cmds) == 0 {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCommands), "purple", e.i18n.T(MsgCommandsEmpty))
 	}
@@ -17419,6 +17671,9 @@ func (e *Engine) executeCustomCommand(p Platform, msg *Message, cmd *CustomComma
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
 	}
+	if session.LockSessionEnv(msg.SessionEnv) {
+		sessions.Save()
+	}
 
 	slog.Info("executing custom command",
 		"command", cmd.Name,
@@ -17525,7 +17780,7 @@ func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
 			e.cmdCommandsList(p, msg)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderCommandsCard())
+		e.replyWithCard(p, msg.ReplyCtx, e.renderCommandsCard(msg.SessionKey))
 		return
 	}
 
@@ -17547,7 +17802,7 @@ func (e *Engine) cmdCommands(p Platform, msg *Message, args []string) {
 }
 
 func (e *Engine) cmdCommandsList(p Platform, msg *Message) {
-	cmds := e.commands.ListAll()
+	cmds := e.commandsForMessage(p, msg).ListAll()
 	if len(cmds) == 0 {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCommandsEmpty))
 		return
@@ -17710,6 +17965,9 @@ func (e *Engine) executeSkill(p Platform, msg *Message, skill *Skill, args []str
 	if !locked {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
+	}
+	if session.LockSessionEnv(msg.SessionEnv) {
+		sessions.Save()
 	}
 
 	slog.Info("executing skill",
@@ -18287,7 +18545,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	deleter, ok := agent.(SessionDeleter)
+	deleter, ok := canDeleteSession(agent)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDeleteNotSupported))
 		return
@@ -18307,7 +18565,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.listAgentSessionsWithEnv(agent, sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv))
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
@@ -18445,8 +18703,9 @@ func (e *Engine) deleteSingleSessionReply(msg *Message, deleter SessionDeleter, 
 		return e.i18n.T(MsgSessionOwnershipUnknown)
 	}
 	displayName := e.deleteSessionDisplayName(sessions, matched)
+	envVars := sessionEnvForMessage(sessions, msg.SessionKey, msg.SessionEnv)
 	err := sessions.DeleteAgentSessionIfInactive(matched.ID, msg.SessionKey, func() error {
-		return deleter.DeleteSession(e.ctx, matched.ID)
+		return e.deleteAgentSessionWithEnv(deleter, matched.ID, envVars)
 	})
 	switch {
 	case errors.Is(err, ErrAgentSessionActive):
@@ -18692,24 +18951,12 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	}
 	session := sessions.GetOrCreateActive(relaySessionKey)
 
-	if inj, ok := agent.(SessionEnvInjector); ok {
-		envVars := []string{
-			"CC_PROJECT=" + e.name,
-			"CC_SESSION_KEY=" + sourceSessionKey,
-		}
-		if exePath, err := os.Executable(); err == nil {
-			binDir := filepath.Dir(exePath)
-			if curPath := os.Getenv("PATH"); curPath != "" {
-				envVars = append(envVars, "PATH="+binDir+string(filepath.ListSeparator)+curPath)
-			}
-		}
-		inj.SetSessionEnv(envVars)
-	}
+	envVars := e.buildSessionEnvVars(sourceSessionKey, session, false, false)
 
 	// Use the engine context (not the relay timeout context) so that the
 	// agent process is not killed when the relay deadline fires. The relay
 	// timeout only controls how long we *wait* for the response.
-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	agentSession, err := e.startAgentSessionWithEnv(e.ctx, agent, session.GetAgentSessionID(), envVars)
 	if err != nil {
 		// Resume failed — fall back to a fresh session so the relay is not
 		// permanently broken by a corrupted/stale session ID.
@@ -18718,7 +18965,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 				"relay_key", relaySessionKey, "error", err)
 			session.SetAgentSessionID("", agent.Name())
 			sessions.Save()
-			agentSession, err = agent.StartSession(e.ctx, "")
+			agentSession, err = e.startAgentSessionWithEnv(e.ctx, agent, "", envVars)
 		}
 		if err != nil {
 			// Surface only the safe user-facing guidance (e.g. the agent

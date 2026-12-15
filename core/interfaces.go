@@ -154,6 +154,64 @@ type SessionEnvInjector interface {
 	SetSessionEnv(env []string)
 }
 
+// SessionEnvStarter is an optional interface for agents that accept
+// per-session environment variables atomically per StartSession call instead
+// of relying on mutable agent-level state from SetSessionEnv.
+type SessionEnvStarter interface {
+	StartSessionWithEnv(ctx context.Context, sessionID string, env []string) (AgentSession, error)
+}
+
+// SessionEnvValidator is an optional interface for agents that validate a
+// persisted session ID using the session's effective environment (for example
+// a per-session CLAUDE_CONFIG_DIR).
+type SessionEnvValidator interface {
+	ValidateSessionIDWithEnv(ctx context.Context, sessionID, cwd string, env []string) bool
+}
+
+// SessionEnvSkillProvider is an optional interface for agents that resolve
+// skill directories using a session's effective environment overrides.
+type SessionEnvSkillProvider interface {
+	SkillDirsWithEnv(env []string) []string
+}
+
+// SessionEnvSkillCatalogProvider is an optional interface for agents that
+// return an authoritative enabled skill catalog using a session's effective
+// environment overrides.
+type SessionEnvSkillCatalogProvider interface {
+	ListSkillsWithEnv(ctx context.Context, env []string) ([]*Skill, error)
+}
+
+// SessionEnvCommandDirProvider is an optional interface for agents that
+// resolve custom command directories using a session's effective environment
+// overrides.
+type SessionEnvCommandDirProvider interface {
+	CommandDirsWithEnv(env []string) []string
+}
+
+// SessionEnvSessionLister is an optional interface for agents that list
+// backend sessions using a session's effective environment overrides.
+type SessionEnvSessionLister interface {
+	ListSessionsWithEnv(ctx context.Context, env []string) ([]AgentSessionInfo, error)
+}
+
+// SessionEnvSessionDeleter is an optional interface for agents that delete a
+// backend session using a session's effective environment overrides.
+type SessionEnvSessionDeleter interface {
+	DeleteSessionWithEnv(ctx context.Context, sessionID string, env []string) error
+}
+
+// SessionEnvHistoryProvider is an optional interface for agents that read
+// backend session history using a session's effective environment overrides.
+type SessionEnvHistoryProvider interface {
+	GetSessionHistoryWithEnv(ctx context.Context, sessionID string, limit int, env []string) ([]HistoryEntry, error)
+}
+
+// SessionEnvModelProvider is an optional interface for agents that list
+// available models using a session's effective environment overrides.
+type SessionEnvModelProvider interface {
+	AvailableModelsWithEnv(ctx context.Context, env []string) []ModelOption
+}
+
 // FormattingInstructionProvider is an optional interface for platforms that
 // provide platform-specific formatting instructions for the agent system prompt
 // (e.g., Slack mrkdwn vs standard Markdown).

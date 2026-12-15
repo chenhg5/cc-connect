@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 )
@@ -468,6 +469,82 @@ type Message struct {
 	// see in the card. Plain-text answers and platforms without in-place card
 	// updates leave it false and keep the echo.
 	CardAnswerRendered bool
+	// SessionEnv holds per-session harness isolation overrides supplied on an
+	// inbound control message (e.g. CLAUDE_CONFIG_DIR, CODEX_HOME). Core
+	// validates it against a strict allowlist and locks it on the first user
+	// turn of the session.
+	SessionEnv map[string]string
+}
+
+var allowedSessionEnvKeys = map[string]bool{
+	"CLAUDE_CONFIG_DIR":                   true,
+	"CODEX_HOME":                          true,
+	"AGY_GEMINI_DIR":                      true,
+	"OPENCODE_CONFIG_DIR":                 true,
+	"OPENCODE_DISABLE_CLAUDE_CODE_SKILLS": true,
+	"PI_CODING_AGENT_DIR":                 true,
+}
+
+// SanitizeSessionEnv filters raw per-session environment overrides against the
+// strict allowlist of harness config-directory isolation variables. Unknown
+// keys, empty values, NUL bytes, and relative directory paths are rejected.
+func SanitizeSessionEnv(raw map[string]string) map[string]string {
+	if len(raw) == 0 {
+		return nil
+	}
+	var out map[string]string
+	for k, v := range raw {
+		if !allowedSessionEnvKeys[k] {
+			continue
+		}
+		if strings.ContainsRune(k, '\x00') || strings.ContainsRune(v, '\x00') {
+			continue
+		}
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			continue
+		}
+		if k == "OPENCODE_DISABLE_CLAUDE_CODE_SKILLS" {
+			switch trimmed {
+			case "1", "0", "true", "false":
+			default:
+				continue
+			}
+			if out == nil {
+				out = make(map[string]string, len(raw))
+			}
+			out[k] = trimmed
+			continue
+		}
+		clean := filepath.Clean(trimmed)
+		if !filepath.IsAbs(clean) {
+			continue
+		}
+		if out == nil {
+			out = make(map[string]string, len(raw))
+		}
+		out[k] = clean
+	}
+	return out
+}
+
+// SortedSessionEnv formats sanitized per-session environment overrides as
+// deterministically sorted KEY=VALUE entries.
+func SortedSessionEnv(raw map[string]string) []string {
+	clean := SanitizeSessionEnv(raw)
+	if len(clean) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(clean))
+	for k := range clean {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	out := make([]string, 0, len(keys))
+	for _, k := range keys {
+		out = append(out, k+"="+clean[k])
+	}
+	return out
 }
 
 // EventType distinguishes different kinds of agent output.

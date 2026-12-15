@@ -119,6 +119,10 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 		idleTools: make(map[string]struct{}),
 	}
 	args := append(append([]string{}, extraArgs...), "acp")
+	if geminiDir := resolveAgyGeminiDir(env); geminiDir != "" {
+		// Antigravity currently names this compatibility flag --gemini_dir.
+		args = append(args, "--gemini_dir="+geminiDir)
+	}
 	switch mode {
 	case "yolo":
 		args = append(args, "--dangerously-skip-permissions")

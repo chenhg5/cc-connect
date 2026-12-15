@@ -55,9 +55,12 @@ func New(opts map[string]any) (core.Agent, error) {
 		return nil, fmt.Errorf("pi: '%s' not found in PATH, install with: npm install -g @earendil-works/pi-coding-agent@latest", cmd)
 	}
 
+	configEnv := core.ParseConfigEnv(opts)
+	settingsDir := piSettingsDirFromEnv(configEnv)
+
 	// If model not specified in opts, try defaultModel from settings.json
 	if model == "" {
-		if def, err := readDefaultModel(); err == nil && def != "" {
+		if def, err := readDefaultModelFromDir(settingsDir); err == nil && def != "" {
 			model = def
 		}
 	}
@@ -68,7 +71,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	// A ":<thinking>" suffix on the reference (e.g. "provider/id:high") is
 	// carried into the thinking level instead of being dropped; an explicitly
 	// configured thinking option takes precedence over the suffix.
-	model, suffixThinking := resolveModelRef(model)
+	model, suffixThinking := resolveModelRefFromDir(model, settingsDir)
 	if strings.TrimSpace(thinking) == "" {
 		thinking = suffixThinking
 	}
@@ -76,7 +79,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	return &Agent{
 		cmd:          cmd,
 		cliExtraArgs: extraArgs,
-		configEnv:    core.ParseConfigEnv(opts),
+		configEnv:    configEnv,
 		workDir:      workDir,
 		model:        model,
 		mode:         mode,
@@ -157,8 +160,15 @@ func (a *Agent) GetModel() string {
 	return a.model
 }
 
-func (a *Agent) AvailableModels(_ context.Context) []core.ModelOption {
-	models, err := readSettingsModels()
+func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	return a.AvailableModelsWithEnv(ctx, nil)
+}
+
+// AvailableModelsWithEnv lists available pi models from the agent directory
+// resolved using optional per-session env overrides.
+func (a *Agent) AvailableModelsWithEnv(_ context.Context, sessionEnv []string) []core.ModelOption {
+	dir := a.settingsDirForEnv(sessionEnv)
+	models, err := readSettingsModelsFromDir(dir)
 	if err != nil {
 		slog.Debug("pi: AvailableModels: read settings", "error", err)
 	}
@@ -169,10 +179,27 @@ func (a *Agent) AvailableModels(_ context.Context) []core.ModelOption {
 	// models-store.json 内置目录），否则 /model 卡片只会显示当前模型、无法列出可
 	// 切换的模型列表。此前这里只读 models-store.json，会把用户在 models.json 里
 	// 配置的自定义 provider（如 workbuddy/chunfeng）全部漏掉。
-	if catalog := readModelCatalog(); len(catalog) > 0 {
-		return unambiguousModelOptions(catalogOptions(catalog))
+	if catalog := readModelCatalogFromDir(dir); len(catalog) > 0 {
+		return unambiguousModelOptionsFromDir(catalogOptions(catalog), dir)
 	}
 	return nil
+}
+
+func (a *Agent) effectiveEnvLocked(sessionEnv []string) []string {
+	env := append([]string(nil), a.configEnv...)
+	if sessionEnv != nil {
+		env = append(env, sessionEnv...)
+	} else {
+		env = append(env, a.sessionEnv...)
+	}
+	return env
+}
+
+func (a *Agent) settingsDirForEnv(sessionEnv []string) string {
+	a.mu.Lock()
+	env := a.effectiveEnvLocked(sessionEnv)
+	a.mu.Unlock()
+	return piSettingsDirFromEnv(env)
 }
 
 func (a *Agent) SetSessionEnv(env []string) {
@@ -182,19 +209,21 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithEnv(ctx, sessionID, nil)
+}
+
+// StartSessionWithEnv launches a pi session with explicit per-session env
+// overrides without mutating shared Agent state.
+func (a *Agent) StartSessionWithEnv(ctx context.Context, sessionID string, sessionEnv []string) (core.AgentSession, error) {
 	a.mu.Lock()
 	cmd, workDir, i18n := a.cmd, a.workDir, a.i18n
 	mode := a.mode
 	model := a.model
 	thinking := a.thinking
 	extraArgs := append([]string{}, a.cliExtraArgs...)
-	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.sessionEnv...)
-	// 注入权限模式环境变量，供 permission-gate 扩展读取：yolo（全自动）时扩展
-	// 自动放行所有工具，不再弹出权限确认卡片。模式切换会触发会话重建（pi 未实现
-	// LiveModeSwitcher），新进程拿到新值。core.InjectedAgentEnv 追加在
-	// configEnv/sessionEnv 之后，因此用户显式设置的 CC_PERMISSION_MODE 排在前、
-	// 优先生效（getenv 返回第一个匹配项）。
+	extraEnv := a.effectiveEnvLocked(sessionEnv)
+	// Inject mode env var so extensions can switch tool approval automatically.
+	// configEnv/sessionEnv entries take precedence because getenv matches first/last per MergeEnv.
 	extraEnv = append(extraEnv, core.InjectedAgentEnv(mode)...)
 	rpc := a.rpc
 	a.mu.Unlock()
@@ -206,8 +235,18 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	return newPiSession(ctx, cmd, extraArgs, workDir, model, mode, thinking, rpc, sessionID, extraEnv)
 }
 
-func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
-	sessDir := piSessionDir(a.workDir)
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	return a.ListSessionsWithEnv(ctx, nil)
+}
+
+// ListSessionsWithEnv lists pi sessions under the agent directory resolved with
+// optional per-session env overrides.
+func (a *Agent) ListSessionsWithEnv(_ context.Context, sessionEnv []string) ([]core.AgentSessionInfo, error) {
+	a.mu.Lock()
+	workDir := a.workDir
+	settingsDir := piSettingsDirFromEnv(a.effectiveEnvLocked(sessionEnv))
+	a.mu.Unlock()
+	sessDir := piSessionDirIn(settingsDir, workDir)
 	if sessDir == "" {
 		return nil, nil
 	}
@@ -252,8 +291,18 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return sessions, nil
 }
 
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
-	sessDir := piSessionDir(a.workDir)
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	return a.DeleteSessionWithEnv(ctx, sessionID, nil)
+}
+
+// DeleteSessionWithEnv deletes a pi session file under the agent directory
+// resolved with optional per-session env overrides.
+func (a *Agent) DeleteSessionWithEnv(_ context.Context, sessionID string, sessionEnv []string) error {
+	a.mu.Lock()
+	workDir := a.workDir
+	settingsDir := piSettingsDirFromEnv(a.effectiveEnvLocked(sessionEnv))
+	a.mu.Unlock()
+	sessDir := piSessionDirIn(settingsDir, workDir)
 	if sessDir == "" {
 		return fmt.Errorf("pi: cannot determine session directory")
 	}
@@ -460,8 +509,18 @@ func (a *Agent) GetWorkDir() string { return a.workDir }
 
 // ── HistoryProvider ──────────────────────────────────────────
 
-func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
-	sessDir := piSessionDir(a.workDir)
+func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
+	return a.GetSessionHistoryWithEnv(ctx, sessionID, limit, nil)
+}
+
+// GetSessionHistoryWithEnv reads a pi session transcript under the agent
+// directory resolved with optional per-session env overrides.
+func (a *Agent) GetSessionHistoryWithEnv(_ context.Context, sessionID string, limit int, sessionEnv []string) ([]core.HistoryEntry, error) {
+	a.mu.Lock()
+	workDir := a.workDir
+	settingsDir := piSettingsDirFromEnv(a.effectiveEnvLocked(sessionEnv))
+	a.mu.Unlock()
+	sessDir := piSessionDirIn(settingsDir, workDir)
 	if sessDir == "" {
 		return nil, nil
 	}
@@ -477,8 +536,16 @@ func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int
 // ── SkillProvider ────────────────────────────────────────────
 
 func (a *Agent) SkillDirs() []string {
+	return a.SkillDirsWithEnv(nil)
+}
+
+// SkillDirsWithEnv resolves pi skill directories using optional per-session
+// env overrides. When PI_CODING_AGENT_DIR is overridden, <PI_CODING_AGENT_DIR>/skills
+// replaces ~/.pi/agent/skills.
+func (a *Agent) SkillDirsWithEnv(sessionEnv []string) []string {
 	a.mu.Lock()
 	workDir := a.workDir
+	env := a.effectiveEnvLocked(sessionEnv)
 	a.mu.Unlock()
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
@@ -493,21 +560,17 @@ func (a *Agent) SkillDirs() []string {
 		filepath.Join(absDir, ".pi", "agent", "skills"),
 	}
 
-	homeDir, err := os.UserHomeDir()
-	if err == nil {
-		// Default pi agent skill directory.
-		dirs = append(dirs, filepath.Join(homeDir, ".pi", "agent", "skills"))
+	homeDir, homeErr := os.UserHomeDir()
+	agentDir := piSettingsDirFromEnv(env)
+	if agentDir != "" {
+		if !filepath.IsAbs(agentDir) && homeErr == nil {
+			agentDir = filepath.Join(homeDir, agentDir)
+		}
+		dirs = append(dirs, filepath.Join(agentDir, "skills"))
+	}
+	if homeErr == nil {
 		// Common shared skill directory used by lark-cli and other agent tools.
 		dirs = append(dirs, filepath.Join(homeDir, ".agents", "skills"))
-
-		// If PI_CODING_AGENT_DIR is set, also scan skills under that directory.
-		if agentDir := os.Getenv("PI_CODING_AGENT_DIR"); agentDir != "" {
-			if filepath.IsAbs(agentDir) {
-				dirs = append(dirs, filepath.Join(agentDir, "skills"))
-			} else {
-				dirs = append(dirs, filepath.Join(homeDir, agentDir, "skills"))
-			}
-		}
 	}
 	return dirs
 }
@@ -533,8 +596,12 @@ type modelsJSON struct {
 // previously only models.json was consulted, which left every catalog model
 // (e.g. deepseek-flash at 1M) on the 200K fallback.
 func loadModelsContextWindows() map[string]int {
+	return loadModelsContextWindowsFromEnv(nil)
+}
+
+func loadModelsContextWindowsFromEnv(env []string) map[string]int {
 	m := make(map[string]int)
-	for _, c := range readModelCatalog() {
+	for _, c := range readModelCatalogFromDir(piSettingsDirFromEnv(env)) {
 		if c.ContextWindow <= 0 {
 			continue
 		}
@@ -548,6 +615,17 @@ func loadModelsContextWindows() map[string]int {
 }
 
 // ── Settings helpers ─────────────────────────────────────────
+
+// piSettingsDirFromEnv returns the pi agent config directory, preferring
+// PI_CODING_AGENT_DIR in env before falling back to piSettingsDir.
+func piSettingsDirFromEnv(env []string) string {
+	for i := len(env) - 1; i >= 0; i-- {
+		if d, ok := strings.CutPrefix(env[i], "PI_CODING_AGENT_DIR="); ok && strings.TrimSpace(d) != "" {
+			return strings.TrimSpace(d)
+		}
+	}
+	return piSettingsDir()
+}
 
 // piSettingsDir returns the pi agent config directory.
 // Respects PI_CODING_AGENT_DIR env var; defaults to ~/.pi/agent.
@@ -580,10 +658,14 @@ type piSettings struct {
 
 // readSettings reads and parses pi's settings.json.
 func readSettings() (*piSettings, error) {
-	path := settingsPath()
-	if path == "" {
+	return readSettingsFromDir(piSettingsDir())
+}
+
+func readSettingsFromDir(dir string) (*piSettings, error) {
+	if dir == "" {
 		return nil, fmt.Errorf("pi: cannot determine settings path")
 	}
+	path := filepath.Join(dir, "settings.json")
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("pi: read settings: %w", err)
@@ -608,14 +690,18 @@ func readSettings() (*piSettings, error) {
 // they configured (and so a typo'd custom model remains selectable), which also
 // keeps the previous behaviour of returning len(enabledModels) entries.
 func readSettingsModels() ([]core.ModelOption, error) {
-	s, err := readSettings()
+	return readSettingsModelsFromDir(piSettingsDir())
+}
+
+func readSettingsModelsFromDir(dir string) ([]core.ModelOption, error) {
+	s, err := readSettingsFromDir(dir)
 	if err != nil {
 		return nil, err
 	}
 	if len(s.EnabledModels) == 0 {
 		return nil, nil
 	}
-	catalog := readModelCatalog()
+	catalog := readModelCatalogFromDir(dir)
 	models := make([]core.ModelOption, 0, len(s.EnabledModels))
 	seen := make(map[string]bool, len(s.EnabledModels))
 	add := func(opt core.ModelOption) {
@@ -645,19 +731,23 @@ func readSettingsModels() ([]core.ModelOption, error) {
 			add(c)
 		}
 	}
-	return unambiguousModelOptions(models), nil
+	return unambiguousModelOptionsFromDir(models, dir), nil
 }
 
 // unambiguousModelOptions keeps one option per qualified name. Shared aliases
 // belong only to the configured default provider; without a matching default,
 // users must select the qualified name instead of an arbitrary provider.
 func unambiguousModelOptions(models []core.ModelOption) []core.ModelOption {
+	return unambiguousModelOptionsFromDir(models, piSettingsDir())
+}
+
+func unambiguousModelOptionsFromDir(models []core.ModelOption, dir string) []core.ModelOption {
 	unique := make([]core.ModelOption, 0, len(models))
 	seen := map[string]bool{}
 	counts := map[string]int{}
 	preferredCounts := map[string]int{}
 	defaultProvider := ""
-	if settings, err := readSettings(); err == nil {
+	if settings, err := readSettingsFromDir(dir); err == nil {
 		defaultProvider = settings.DefaultProvider
 	}
 	for _, m := range models {
@@ -717,6 +807,10 @@ type piModel struct {
 // models.json wins on a provider/id collision. The result is sorted by
 // provider then ID so the /model card is stable across calls.
 func readModelCatalog() []piModel {
+	return readModelCatalogFromDir(piSettingsDir())
+}
+
+func readModelCatalogFromDir(dir string) []piModel {
 	byKey := make(map[string]piModel)
 	add := func(provider string, model piModel) {
 		if strings.TrimSpace(provider) == "" || strings.TrimSpace(model.ID) == "" {
@@ -727,7 +821,7 @@ func readModelCatalog() []piModel {
 	}
 
 	// Bundled catalog first so models.json can override it.
-	if dir := piSettingsDir(); dir != "" {
+	if dir != "" {
 		if data, err := os.ReadFile(filepath.Join(dir, "models-store.json")); err == nil {
 			var store modelsStoreJSON
 			if err := json.Unmarshal(data, &store); err != nil {
@@ -744,7 +838,7 @@ func readModelCatalog() []piModel {
 		}
 	}
 
-	if dir := piSettingsDir(); dir != "" {
+	if dir != "" {
 		if data, err := os.ReadFile(filepath.Join(dir, "models.json")); err == nil {
 			var cfg modelsJSON
 			if err := json.Unmarshal(data, &cfg); err != nil {
@@ -1005,11 +1099,15 @@ func matchModelPattern(pattern string, catalog []piModel) []piModel {
 // the suffix. An unresolvable reference is returned unchanged (suffix included)
 // so that pi's own custom-model-id fallback and suffix parsing keep working.
 func resolveModelRef(model string) (ref, thinking string) {
+	return resolveModelRefFromDir(model, piSettingsDir())
+}
+
+func resolveModelRefFromDir(model, dir string) (ref, thinking string) {
 	model = strings.TrimSpace(model)
 	if model == "" || hasGlobMeta(model) {
 		return model, ""
 	}
-	catalog := readModelCatalog()
+	catalog := readModelCatalogFromDir(dir)
 	// A colon can be part of a real model ID: an exact match on the whole
 	// reference wins and carries no suffix.
 	if provider, def, ok := lookupCatalogRef(catalog, model); ok {
@@ -1033,7 +1131,11 @@ func resolveModelRef(model string) (ref, thinking string) {
 
 // readDefaultModel returns the defaultModel from settings.json.
 func readDefaultModel() (string, error) {
-	s, err := readSettings()
+	return readDefaultModelFromDir(piSettingsDir())
+}
+
+func readDefaultModelFromDir(dir string) (string, error) {
+	s, err := readSettingsFromDir(dir)
 	if err != nil {
 		return "", err
 	}
@@ -1075,8 +1177,11 @@ func findSessionFile(sessDir, sessionID string) string {
 // e.g. /home/user/project → --home-user-project--
 // e.g. D:\project         → --D-project--
 func piSessionDir(workDir string) string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
+	return piSessionDirIn(piSettingsDir(), workDir)
+}
+
+func piSessionDirIn(settingsDir, workDir string) string {
+	if settingsDir == "" {
 		return ""
 	}
 	absDir, err := filepath.Abs(workDir)
@@ -1089,7 +1194,7 @@ func piSessionDir(workDir string) string {
 	safe = strings.ReplaceAll(safe, "\\", "-")
 	safe = strings.ReplaceAll(safe, ":", "-")
 	encoded := "--" + strings.TrimPrefix(safe, "-") + "--"
-	return filepath.Join(homeDir, ".pi", "agent", "sessions", encoded)
+	return filepath.Join(settingsDir, "sessions", encoded)
 }
 
 // scanPiSession reads a pi session .jsonl file and extracts the session ID,

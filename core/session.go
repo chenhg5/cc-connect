@@ -66,6 +66,12 @@ type Session struct {
 	// ExplicitActivationTTL caps how long this exemption lasts so abandoned
 	// sessions cannot permanently occupy the active slot.
 	ExplicitActivatedAt time.Time `json:"explicit_activated_at,omitempty"`
+	// SessionEnvOverrides persists allowlisted per-session harness isolation
+	// env vars (e.g. CLAUDE_CONFIG_DIR, CODEX_HOME) captured on the first turn.
+	SessionEnvOverrides map[string]string `json:"session_env_overrides,omitempty"`
+	// SessionEnvLocked freezes SessionEnvOverrides once the first real user turn
+	// begins (even when empty), preventing subsequent turns from mutating env.
+	SessionEnvLocked bool `json:"session_env_locked,omitempty"`
 
 	// manager is set before publication and never changed. Agent-ID mutations
 	// take manager.mu before s.mu and wait for any deletion of the target ID.
@@ -101,6 +107,55 @@ func (s *Session) Busy() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.busy
+}
+
+// LockSessionEnv captures sanitized per-session harness environment overrides on
+// the first real user turn and locks the session so subsequent turns cannot mutate
+// overrides mid-turn. Returns true when state changed (including transitioning an
+// empty session to locked) so callers persist it before spawning the harness.
+func (s *Session) LockSessionEnv(raw map[string]string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.SessionEnvLocked {
+		return false
+	}
+	s.SessionEnvOverrides = SanitizeSessionEnv(raw)
+	s.SessionEnvLocked = true
+	return true
+}
+
+// GetSessionEnvOverrides returns a sanitized defensive copy of persisted
+// per-session environment overrides.
+func (s *Session) GetSessionEnvOverrides() map[string]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SanitizeSessionEnv(s.SessionEnvOverrides)
+}
+
+// SortedSessionEnvEntries returns deterministic KEY=VALUE entries for the
+// session's locked environment overrides.
+func (s *Session) SortedSessionEnvEntries() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SortedSessionEnv(s.SessionEnvOverrides)
+}
+
+func (s *Session) sessionEnvLookup() (entries []string, locked bool) {
+	if s == nil {
+		return nil, false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SortedSessionEnv(s.SessionEnvOverrides), s.SessionEnvLocked
 }
 
 // ownsBusyLock reports whether a foreground turn still owns the generation
@@ -585,6 +640,19 @@ func (sm *SessionManager) StorePath() string {
 func (sm *SessionManager) nextID() string {
 	sm.counter++
 	return fmt.Sprintf("s%d", sm.counter)
+}
+
+// ActiveSession returns the active session for userKey without creating one.
+func (sm *SessionManager) ActiveSession(userKey string) *Session {
+	if sm == nil || userKey == "" {
+		return nil
+	}
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	if sid, ok := sm.activeSession[userKey]; ok {
+		return sm.sessions[sid]
+	}
+	return nil
 }
 
 func (sm *SessionManager) GetOrCreateActive(userKey string) *Session {
@@ -1180,6 +1248,8 @@ func (sm *SessionManager) saveLocked() {
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
 			ExplicitActivatedAt: s.ExplicitActivatedAt,
+			SessionEnvOverrides: SanitizeSessionEnv(s.SessionEnvOverrides),
+			SessionEnvLocked:    s.SessionEnvLocked,
 		}
 		s.mu.Unlock()
 	}

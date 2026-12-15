@@ -49,6 +49,10 @@ type agyPermissionBridge struct {
 }
 
 func newAgyPermissionBridge(ctx context.Context, events chan<- core.Event) (*agyPermissionBridge, error) {
+	return newAgyPermissionBridgeWithBaseDir(ctx, events, "")
+}
+
+func newAgyPermissionBridgeWithBaseDir(ctx context.Context, events chan<- core.Event, baseConfigRoot string) (*agyPermissionBridge, error) {
 	bridgeCtx, cancel := context.WithCancel(ctx)
 	rootDir, err := os.MkdirTemp("", "cc-connect-agy-permission-")
 	if err != nil {
@@ -56,7 +60,7 @@ func newAgyPermissionBridge(ctx context.Context, events chan<- core.Event) (*agy
 		return nil, fmt.Errorf("create permission bridge directory: %w", err)
 	}
 
-	configDir, err := createAgyConfigOverlay(rootDir)
+	configDir, err := createAgyConfigOverlayFrom(rootDir, baseConfigRoot)
 	if err != nil {
 		cancel()
 		_ = os.RemoveAll(rootDir)
@@ -95,13 +99,30 @@ func newAgyPermissionBridge(ctx context.Context, events chan<- core.Event) (*agy
 }
 
 func createAgyConfigOverlay(rootDir string) (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("resolve home directory for Agy permission bridge: %w", err)
-	}
+	return createAgyConfigOverlayFrom(rootDir, "")
+}
+
+func createAgyConfigOverlayFrom(rootDir, baseConfigRoot string) (string, error) {
 	// Antigravity currently stores its CLI state under .gemini and exposes it
 	// through the --gemini_dir compatibility flag.
-	realConfigRoot := filepath.Join(homeDir, ".gemini")
+	realConfigRoot := strings.TrimSpace(baseConfigRoot)
+	if realConfigRoot != "" {
+		realConfigRoot = filepath.Clean(realConfigRoot)
+		// Ensure isolated per-session state subdirectories exist before mirroring
+		// entries so agy writes conversation DBs and tmp chats through symlinks
+		// back into the persistent isolated directory instead of the ephemeral overlay.
+		for _, subdir := range []string{"antigravity-cli", "tmp"} {
+			if err := os.MkdirAll(filepath.Join(realConfigRoot, subdir), 0o700); err != nil {
+				return "", fmt.Errorf("prepare isolated Agy state directory %s: %w", realConfigRoot, err)
+			}
+		}
+	} else {
+		homeDir, err := os.UserHomeDir()
+		if err != nil {
+			return "", fmt.Errorf("resolve home directory for Agy permission bridge: %w", err)
+		}
+		realConfigRoot = filepath.Join(homeDir, ".gemini")
+	}
 	overlayConfigRoot := filepath.Join(rootDir, "agy-config")
 	overlayConfigDir := filepath.Join(overlayConfigRoot, "config")
 	if err := os.MkdirAll(overlayConfigDir, 0o700); err != nil {
