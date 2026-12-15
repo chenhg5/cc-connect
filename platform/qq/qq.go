@@ -30,7 +30,9 @@ type Platform struct {
 	wsURL                 string // e.g. "ws://127.0.0.1:3001"
 	token                 string // optional access_token
 	allowFrom             string // comma-separated user IDs or "*"
-	requireMention        bool   // group chats: only react when the bot is @-mentioned (default true)
+	strictInbound         bool
+	strictEngine          *core.Engine
+	requireMention        bool // group chats: only react when the bot is @-mentioned (default true)
 	shareSessionInChannel bool
 	handler               core.MessageHandler
 	conn                  *websocket.Conn
@@ -52,6 +54,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	token, _ := opts["token"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 
 	// require_mention: in group chats only react when the bot is @-mentioned.
@@ -80,6 +83,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		wsURL:                 wsURL,
 		token:                 token,
 		allowFrom:             allowFrom,
+		strictInbound:         strictInbound,
 		requireMention:        requireMention,
 		shareSessionInChannel: shareSessionInChannel,
 		httpURL:               httpURL,
@@ -88,6 +92,29 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "qq" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	return p.strictInbound && p.shareSessionInChannel && strings.HasPrefix(key, "qq:g:")
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	userID, err := strconv.ParseInt(actor, 10, 64)
+	if err != nil || userID <= 0 || !p.isAllowed(userID) {
+		return false
+	}
+	if p.SessionIsShared(key) {
+		return strings.TrimPrefix(key, "qq:g:") != ""
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) == 2 && parts[0] == "qq" {
+		return parts[1] == actor
+	}
+	return len(parts) == 3 && parts[0] == "qq" && parts[1] != "" && parts[2] == actor
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
@@ -222,6 +249,43 @@ func (p *Platform) handleMessage(payload map[string]any) {
 		return
 	}
 
+	var sessionKey string
+	if msgType == "group" {
+		if p.shareSessionInChannel {
+			sessionKey = fmt.Sprintf("qq:g:%d", groupID)
+		} else {
+			sessionKey = fmt.Sprintf("qq:%d:%d", groupID, userID)
+		}
+	} else {
+		sessionKey = fmt.Sprintf("qq:%d", userID)
+	}
+	var token *core.InboundAdmission
+	var inboundTimeMs int64
+	var namespace string
+	if p.strictInbound {
+		if msgType == "group" {
+			namespace = fmt.Sprintf("group:%d", groupID)
+		} else {
+			namespace = fmt.Sprintf("user:%d", userID)
+		}
+		ts, ok := payload["time"].(float64)
+		if p.strictEngine == nil || !ok || ts <= 0 || messageID <= 0 || userID <= 0 || (msgType == "group" && groupID <= 0) || (msgType != "group" && msgType != "private") {
+			slog.Info("qq: strict inbound missing provider identity", "message_id", messageID)
+			return
+		}
+		inboundTimeMs = time.Unix(int64(ts), 0).UnixMilli()
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: namespace, SessionKey: sessionKey,
+			ActorID: strconv.FormatInt(userID, 10), MessageID: msgIDStr,
+			CreateTimeMs: inboundTimeMs, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("qq: strict inbound delivery rejected", "message_id", messageID, "error", err)
+			return
+		}
+	}
+
 	// Extract sender info
 	var userName string
 	if sender, ok := payload["sender"].(map[string]any); ok {
@@ -237,18 +301,10 @@ func (p *Platform) handleMessage(payload map[string]any) {
 	// Parse message content from CQ message array or raw_message
 	text, images, files, audio := p.parseMessage(payload, msgType, groupID)
 	if text == "" && len(images) == 0 && len(files) == 0 && audio == nil {
-		return
-	}
-
-	var sessionKey string
-	if msgType == "group" {
-		if p.shareSessionInChannel {
-			sessionKey = fmt.Sprintf("qq:g:%d", groupID)
-		} else {
-			sessionKey = fmt.Sprintf("qq:%d:%d", groupID, userID)
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
 		}
-	} else {
-		sessionKey = fmt.Sprintf("qq:%d", userID)
+		return
 	}
 
 	rctx := &replyContext{
@@ -278,7 +334,21 @@ func (p *Platform) handleMessage(payload map[string]any) {
 	}
 
 	slog.Debug("qq: message received", "type", msgType, "user", userID, "text_len", len(text))
-	p.handler(p, msg)
+	if !p.strictInbound {
+		p.handler(p, msg)
+		return
+	}
+	msg.ChatID = namespace
+	msg.UserMessageTimeMs = inboundTimeMs
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token})
+	}
+	if err != nil {
+		slog.Warn("qq: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+	}
 }
 
 func (p *Platform) parseMessage(payload map[string]any, msgType string, groupID int64) (string, []core.ImageAttachment, []core.FileAttachment, *core.AudioAttachment) {
