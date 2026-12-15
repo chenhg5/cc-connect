@@ -52,6 +52,17 @@ func TestTelegramCallbackReplayDoesNotEditAgain(t *testing.T) {
 		t.Fatalf("callback replay edited card %d times, want 1", count)
 	}
 }
+
+func TestTelegramTimestampFreeClaimResultClearsOnMessageReuse(t *testing.T) {
+	p, e, _ := strictTelegramHarness(t, filepath.Join(t.TempDir(), "sessions.json"))
+	msg := &core.Message{Platform: "telegram", SessionKey: "telegram:123:123", ChatID: "123", UserID: "123", MessageID: "reused-click", Content: "/help", ProviderTimestampAbsent: true}
+	if !e.ReceiveTimestampFreeOriginal(p, msg) {
+		t.Fatal("first original was not claimed")
+	}
+	if e.ReceiveTimestampFreeOriginal(p, msg) {
+		t.Fatal("replayed message pointer retained its first claim result")
+	}
+}
 func TestReviewTelegramCallbackNewInvalidatesToken(t *testing.T) {
 	for _, cmd := range []string{"/new", "/NEW", "/new named"} {
 		t.Run(cmd, func(t *testing.T) {

@@ -2667,6 +2667,7 @@ func (e *Engine) ReceiveTimestampFreeOriginal(p Platform, msg *Message) bool {
 	if msg == nil || !msg.ProviderTimestampAbsent || !ok || !strict.RequiresStrictInboundAdmission() {
 		return false
 	}
+	msg.strictLegacyClaimed = false
 	e.handleMessage(p, msg)
 	return msg.strictLegacyClaimed
 }
