@@ -71,6 +71,8 @@ type Platform struct {
 	tokenSource     oauth2.TokenSource
 	allowFrom       string
 	sessionScope    string // "space" (default) | "thread" | "user"
+	strictInbound   bool
+	strictEngine    *core.Engine
 
 	botClient *http.Client // service-account authed client for sending
 	psClient  *pubsub.Client
@@ -108,6 +110,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	botClient := conf.Client(context.Background())
 
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 
 	core.CheckAllowFrom("googlechat", allowFrom)
 
@@ -118,6 +121,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		tokenSource:     conf.TokenSource(context.Background()),
 		allowFrom:       allowFrom,
 		sessionScope:    normalizeSessionScope(opts["session_scope"]),
+		strictInbound:   strictInbound,
 		botClient:       botClient,
 	}, nil
 }
@@ -150,6 +154,40 @@ func normalizeSessionScope(raw any) string {
 }
 
 func (p *Platform) Name() string { return "googlechat" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
+
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) SessionIsShared(key string) bool {
+	if !p.strictInbound || !strings.HasPrefix(key, sessionKeyPrefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(key, sessionKeyPrefix)
+	_, scope, hasScope := strings.Cut(suffix, ":")
+	return !hasScope || strings.HasPrefix(scope, "t:")
+}
+
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) || !strings.HasPrefix(key, sessionKeyPrefix) {
+		return false
+	}
+	suffix := strings.TrimPrefix(key, sessionKeyPrefix)
+	space, scope, hasScope := strings.Cut(suffix, ":")
+	if space == "" {
+		return false
+	}
+	if !hasScope {
+		return true
+	}
+	if strings.HasPrefix(scope, "t:") {
+		return len(scope) > len("t:")
+	}
+	return scope == actor
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
@@ -222,6 +260,25 @@ func (p *Platform) dispatchMessage(m ackable, data []byte) {
 		}
 		m.Ack()
 	}()
+	if p.strictInbound {
+		if p.strictEngine == nil {
+			slog.Error("googlechat: strict inbound engine is unavailable")
+			return
+		}
+		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: msg.ChatID, SessionKey: msg.SessionKey,
+			ActorID: msg.UserID, MessageID: msg.MessageID, CreateTimeMs: msg.UserMessageTimeMs,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("googlechat: strict inbound delivery rejected", "message_id", msg.MessageID, "error", err)
+			return
+		}
+		if err := p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token}); err != nil {
+			slog.Warn("googlechat: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		}
+		return
+	}
 	p.handler(p, msg)
 }
 
@@ -274,7 +331,12 @@ func (p *Platform) parseEvent(data []byte) (*core.Message, bool) {
 		return nil, false
 	}
 	// Drop messages predating startup so a restart does not replay backlog.
-	if t, err := time.Parse(time.RFC3339, m.CreateTime); err == nil && core.IsOldMessage(t) {
+	createTime, timeErr := time.Parse(time.RFC3339, m.CreateTime)
+	if p.strictInbound && (timeErr != nil || createTime.IsZero() || m.Name == "" || m.Space.Name == "" || m.Sender.Name == "") {
+		slog.Debug("googlechat: strict inbound missing provider identity or time")
+		return nil, false
+	}
+	if timeErr == nil && core.IsOldMessage(createTime) {
 		slog.Debug("googlechat: ignoring old message after restart", "create_time", m.CreateTime)
 		return nil, false
 	}
@@ -286,7 +348,7 @@ func (p *Platform) parseEvent(data []byte) (*core.Message, bool) {
 
 	space := m.Space.Name
 	thread := m.Thread.Name
-	return &core.Message{
+	msg := &core.Message{
 		SessionKey: p.buildSessionKey(space, m.Sender.Name, thread),
 		Platform:   "googlechat",
 		MessageID:  m.Name,
@@ -295,7 +357,12 @@ func (p *Platform) parseEvent(data []byte) (*core.Message, bool) {
 		ChatName:   space,
 		Content:    content,
 		ReplyCtx:   replyContext{space: space, thread: thread},
-	}, true
+	}
+	if p.strictInbound {
+		msg.ChatID = space
+		msg.UserMessageTimeMs = createTime.UnixMilli()
+	}
+	return msg, true
 }
 
 // extractContent returns the prompt text for a message. argumentText is used
