@@ -88,9 +88,11 @@ var permPayloads = map[string]permDecision{
 
 // Platform implements core.Platform for the MAX messenger bot API.
 type Platform struct {
-	token     string
-	apiBase   string
-	allowFrom string
+	token         string
+	apiBase       string
+	allowFrom     string
+	strictInbound bool
+	strictEngine  *core.Engine
 
 	// Webhook mode: if webhookURL is set, the platform registers a
 	// subscription with MAX, listens on webhookListen for incoming updates
@@ -160,6 +162,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		apiBase = defaultAPIBase
 	}
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	core.CheckAllowFrom("max", allowFrom)
 
 	webhookURL, _ := opts["webhook_url"].(string)
@@ -207,6 +210,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		token:               token,
 		apiBase:             apiBase,
 		allowFrom:           allowFrom,
+		strictInbound:       strictInbound,
 		webhookURL:          webhookURL,
 		webhookListen:       webhookListen,
 		webhookPath:         webhookPath,
@@ -219,6 +223,17 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "max" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(string) bool            { return false }
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	return actor != "" && core.AllowList(p.allowFrom, actor) &&
+		strings.HasPrefix(key, "max:") && strings.HasSuffix(key, ":"+actor)
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
@@ -1038,7 +1053,7 @@ func (p *Platform) handleUpdate(ctx context.Context, upd *maxUpdate) {
 		}
 	case "message_callback":
 		if upd.Callback != nil {
-			p.handleCallback(ctx, upd.Callback)
+			p.handleCallbackAt(ctx, upd.Callback, upd.Timestamp)
 		}
 	}
 }
@@ -1083,20 +1098,34 @@ func (p *Platform) handleMessage(ctx context.Context, msg *maxMessage) {
 	}
 
 	chatID := strconv.FormatInt(msg.Recipient.ChatID, 10)
-	// Remember the private dialog so callbacks (which arrive without
-	// recipient.chat_id) can be routed to the same session instead of spawning
-	// "max:0:<user>". Group and channel chats must not be cached: a group post
-	// would overwrite the dialog chat_id and a later button press in the DM
-	// would be answered in the group session instead.
-	if chatID != "0" && chatID != "" && !isGroupChatType(msg.Recipient.ChatType) {
-		p.chatOfUser.Store(userID, chatID)
-	}
 	sessionKey := fmt.Sprintf("max:%s:%s", chatID, userID)
 	rctx := replyContext{chatID: chatID, userID: userID, messageID: msg.Body.Mid}
+	var token *core.InboundAdmission
+	if p.strictInbound {
+		if p.strictEngine == nil || msg.Body.Mid == "" || msg.Timestamp <= 0 || msg.Sender.UserID <= 0 || msg.Recipient.ChatID <= 0 {
+			return
+		}
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: chatID, SessionKey: sessionKey, ActorID: userID,
+			MessageID: msg.Body.Mid, CreateTimeMs: msg.Timestamp, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("max: strict inbound delivery rejected", "message_id", msg.Body.Mid, "error", err)
+			return
+		}
+	}
+	// Legacy routing remembers the private dialog before asynchronous work.
+	// Strict routing only remembers it after the durable claim below.
+	if !p.strictInbound && chatID != "0" && chatID != "" && !isGroupChatType(msg.Recipient.ChatType) {
+		p.chatOfUser.Store(userID, chatID)
+	}
 
 	// Acknowledge the message so the user gets a "read" tick in MAX.
 	// Fire-and-forget — must never block the routing flow.
-	go func() { _ = p.sendChatAction(ctx, chatID, "mark_seen") }()
+	if !p.strictInbound {
+		go func() { _ = p.sendChatAction(ctx, chatID, "mark_seen") }()
+	}
 
 	images, files, audio := p.fetchAttachments(ctx, atts)
 
@@ -1110,6 +1139,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *maxMessage) {
 			text = "Please look at the attached files."
 		}
 	}
+	if p.strictInbound && text == "" && len(images) == 0 && len(files) == 0 && audio == nil {
+		_ = p.strictEngine.CancelInbound(token)
+		return
+	}
 
 	slog.Debug("max: message received",
 		"user", msg.Sender.Name, "chat", chatID,
@@ -1117,9 +1150,12 @@ func (p *Platform) handleMessage(ctx context.Context, msg *maxMessage) {
 
 	handler := p.getHandler()
 	if handler == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
 		return
 	}
-	handler(p, &core.Message{
+	cm := &core.Message{
 		SessionKey: sessionKey,
 		Platform:   "max",
 		MessageID:  msg.Body.Mid,
@@ -1130,7 +1166,27 @@ func (p *Platform) handleMessage(ctx context.Context, msg *maxMessage) {
 		Files:      files,
 		Audio:      audio,
 		ReplyCtx:   rctx,
-	})
+	}
+	if !p.strictInbound {
+		handler(p, cm)
+		return
+	}
+	cm.ChatID = chatID
+	cm.UserMessageTimeMs = msg.Timestamp
+	var err error
+	if cm.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, cm, token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, cm, []*core.InboundAdmission{token})
+	}
+	if err != nil {
+		slog.Warn("max: strict inbound claim rejected", "message_id", msg.Body.Mid, "error", err)
+		return
+	}
+	if !isGroupChatType(msg.Recipient.ChatType) {
+		p.chatOfUser.Store(userID, chatID)
+	}
+	go func() { _ = p.sendChatAction(ctx, chatID, "mark_seen") }()
 }
 
 // fetchAttachments downloads every supported attachment from a MAX message
@@ -1373,6 +1429,10 @@ func sniffImageMime(data []byte) string {
 }
 
 func (p *Platform) handleCallback(ctx context.Context, cb *maxCallback) {
+	p.handleCallbackAt(ctx, cb, 0)
+}
+
+func (p *Platform) handleCallbackAt(ctx context.Context, cb *maxCallback, eventTimeMs int64) {
 	if p.dedup.IsDuplicate(cb.CallbackID) {
 		slog.Debug("max: duplicate callback ignored", "callback_id", cb.CallbackID)
 		return
@@ -1395,6 +1455,24 @@ func (p *Platform) handleCallback(ctx context.Context, cb *maxCallback) {
 	}
 	sessionKey := fmt.Sprintf("max:%s:%s", chatID, userID)
 	rctx := replyContext{chatID: chatID, userID: userID, messageID: cb.Message.Body.Mid}
+	var token *core.InboundAdmission
+	if p.strictInbound {
+		if p.strictEngine == nil || cb.CallbackID == "" || eventTimeMs <= 0 || cb.User.UserID <= 0 || chatID == "0" || chatID == "" {
+			return
+		}
+		if core.IsOldMessage(time.UnixMilli(eventTimeMs)) {
+			return
+		}
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: chatID, SessionKey: sessionKey, ActorID: userID,
+			MessageID: cb.CallbackID, CreateTimeMs: eventTimeMs, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("max: strict callback rejected", "callback_id", cb.CallbackID, "error", err)
+			return
+		}
+	}
 
 	slog.Debug("max: callback received", "user", cb.User.Name, "payload_len", len(cb.Payload))
 
@@ -1410,12 +1488,15 @@ func (p *Platform) handleCallback(ctx context.Context, cb *maxCallback) {
 
 	handler := p.getHandler()
 	if handler == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
 		return
 	}
 
 	// Best-effort: mark the original card so the user sees which button won and
 	// cannot press it twice. Failure here must not block the decision itself.
-	if choice != "" && rctx.messageID != "" {
+	if !p.strictInbound && choice != "" && rctx.messageID != "" {
 		origText := cb.Message.Body.Text
 		if origText == "" {
 			origText = "(permission request)"
@@ -1432,7 +1513,7 @@ func (p *Platform) handleCallback(ctx context.Context, cb *maxCallback) {
 		}
 	}
 
-	handler(p, &core.Message{
+	cm := &core.Message{
 		SessionKey:           sessionKey,
 		Platform:             "max",
 		MessageID:            cb.CallbackID,
@@ -1441,7 +1522,26 @@ func (p *Platform) handleCallback(ctx context.Context, cb *maxCallback) {
 		Content:              content,
 		ReplyCtx:             rctx,
 		IsPermissionResponse: isPerm,
-	})
+	}
+	if !p.strictInbound {
+		handler(p, cm)
+		return
+	}
+	cm.ChatID = chatID
+	cm.UserMessageTimeMs = eventTimeMs
+	if err := p.strictEngine.ReceiveAdmittedMessage(p, cm, []*core.InboundAdmission{token}); err != nil {
+		slog.Warn("max: strict callback claim rejected", "callback_id", cb.CallbackID, "error", err)
+		return
+	}
+	if choice != "" && rctx.messageID != "" {
+		origText := cb.Message.Body.Text
+		if origText == "" {
+			origText = "(permission request)"
+		}
+		if err := p.UpdateMessage(ctx, rctx, origText+"\n\n"+choice); err != nil {
+			slog.Debug("max: strict permission callback edit failed", "error", err)
+		}
+	}
 }
 
 // --- HTTP helpers ---
