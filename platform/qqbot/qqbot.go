@@ -71,6 +71,8 @@ type Platform struct {
 	appSecret             string
 	sandbox               bool
 	allowFrom             string
+	strictInbound         bool
+	strictEngine          *core.Engine
 	shareSessionInChannel bool
 	requireMention        bool
 	intents               int
@@ -164,6 +166,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	sandbox, _ := opts["sandbox"].(bool)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	requireMention := true
 	if v, ok := opts["require_mention"].(bool); ok {
@@ -185,6 +188,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		appSecret:             appSecret,
 		sandbox:               sandbox,
 		allowFrom:             allowFrom,
+		strictInbound:         strictInbound,
 		shareSessionInChannel: shareSessionInChannel,
 		requireMention:        requireMention,
 		intents:               intents,
@@ -194,6 +198,56 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "qqbot" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	parts := strings.Split(key, ":")
+	return p.shareSessionInChannel && len(parts) == 3 && parts[0] == p.Name() && parts[1] == "g" && parts[2] != ""
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) == 2 {
+		return parts[0] == p.Name() && parts[1] == actor
+	}
+	if len(parts) != 3 || parts[0] != p.Name() || parts[1] == "" || parts[2] == "" {
+		return false
+	}
+	if p.shareSessionInChannel {
+		return parts[1] == "g"
+	}
+	return parts[2] == actor
+}
+
+func (p *Platform) admitQQBot(id, namespace, sessionKey, actor string, when time.Time) (*core.InboundAdmission, error) {
+	if p.strictEngine == nil || p.handler == nil || id == "" || namespace == "" || actor == "" || when.IsZero() || core.IsOldMessage(when) {
+		return nil, core.ErrInboundUnavailable
+	}
+	return p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+		Platform: p, Namespace: namespace, SessionKey: sessionKey,
+		ActorID: actor, MessageID: id, CreateTimeMs: when.UnixMilli(), TTL: 25 * time.Hour,
+	})
+}
+
+func (p *Platform) dispatchQQBot(msg *core.Message, token *core.InboundAdmission, namespace string, when time.Time) bool {
+	if token == nil {
+		p.handler(p, msg)
+		return true
+	}
+	msg.ChatID = namespace
+	msg.UserMessageTimeMs = when.UnixMilli()
+	if err := p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token}); err != nil {
+		slog.Warn("qqbot: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return false
+	}
+	return true
+}
 
 // Start connects to the QQ Bot gateway and begins receiving events.
 func (p *Platform) Start(handler core.MessageHandler) error {
@@ -1152,6 +1206,15 @@ func (p *Platform) handleInteractionCreate(data json.RawMessage) {
 		ReplyCtx:             rctx,
 		IsPermissionResponse: true,
 	}
+	if p.strictInbound {
+		// INTERACTION_CREATE has a provider interaction ID and authenticated
+		// clicking actor, but no original click time. The Core legacy path only
+		// accepts this explicitly marked timestamp-free original event.
+		if !p.SessionActorAllowed(sessionKey, userID) {
+			return
+		}
+		msg.ProviderTimestampAbsent = true
+	}
 
 	slog.Debug("qqbot: forwarding button click as permission response",
 		"decision", decision, "session_key", sessionKey, "chat_type", d.ChatType)
@@ -1200,15 +1263,16 @@ func (p *Platform) handleGroupMessageEvent(data json.RawMessage, isAtEvent bool)
 		return
 	}
 
-	// Check timestamp for old messages
-	if ts, err := time.Parse(time.RFC3339, d.Timestamp); err == nil {
-		if core.IsOldMessage(ts) {
+	// Check the original provider time before attachment downloads.
+	messageTime, timeErr := time.Parse(time.RFC3339, d.Timestamp)
+	if timeErr == nil {
+		if core.IsOldMessage(messageTime) {
 			slog.Debug("qqbot: ignoring old group message", "id", d.ID)
 			return
 		}
 	}
 
-	if p.dedup.IsDuplicate(d.ID) {
+	if !p.strictInbound && p.dedup.IsDuplicate(d.ID) {
 		slog.Debug("qqbot: duplicate group message ignored", "id", d.ID)
 		return
 	}
@@ -1220,6 +1284,30 @@ func (p *Platform) handleGroupMessageEvent(data json.RawMessage, isAtEvent bool)
 
 	if !core.AllowList(p.allowFrom, d.Author.MemberOpenID) {
 		return
+	}
+	var sessionKey string
+	if p.shareSessionInChannel {
+		sessionKey = fmt.Sprintf("qqbot:g:%s", d.GroupOpenID)
+	} else {
+		sessionKey = fmt.Sprintf("qqbot:%s:%s", d.GroupOpenID, d.Author.MemberOpenID)
+	}
+	namespace := "g:" + d.GroupOpenID
+	var admission *core.InboundAdmission
+	committed := false
+	if p.strictInbound {
+		if timeErr != nil {
+			return
+		}
+		var err error
+		admission, err = p.admitQQBot(d.ID, namespace, sessionKey, d.Author.MemberOpenID, messageTime)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if !committed {
+				_ = p.strictEngine.CancelInbound(admission)
+			}
+		}()
 	}
 
 	// Strip @bot mention tag. GROUP_AT_MESSAGE_CREATE prefixes a leading
@@ -1238,17 +1326,12 @@ func (p *Platform) handleGroupMessageEvent(data json.RawMessage, isAtEvent bool)
 	content = prependQuotedMessage(quotedText, content)
 	images := downloadAttachmentImages(messageImageAttachments(d.Attachments, d.MessageReference, d.MessageType, d.MsgElements))
 	files := downloadAttachmentFiles(d.Attachments)
-	p.cacheMessage(d.ID, contentOrAttachmentSummary(content, d.Attachments))
+	if admission == nil {
+		p.cacheMessage(d.ID, contentOrAttachmentSummary(content, d.Attachments))
+	}
 
 	if content == "" && len(images) == 0 && len(files) == 0 {
 		return
-	}
-
-	var sessionKey string
-	if p.shareSessionInChannel {
-		sessionKey = fmt.Sprintf("qqbot:g:%s", d.GroupOpenID)
-	} else {
-		sessionKey = fmt.Sprintf("qqbot:%s:%s", d.GroupOpenID, d.Author.MemberOpenID)
 	}
 
 	rctx := &replyContext{
@@ -1273,7 +1356,12 @@ func (p *Platform) handleGroupMessageEvent(data json.RawMessage, isAtEvent bool)
 	}
 
 	slog.Debug("qqbot: group message received", "group", d.GroupOpenID, "user", d.Author.MemberOpenID, "len", len(content), "images", len(images), "files", len(files))
-	p.handler(p, msg)
+	if p.dispatchQQBot(msg, admission, namespace, messageTime) {
+		committed = true
+		if admission != nil {
+			p.cacheMessage(d.ID, contentOrAttachmentSummary(content, d.Attachments))
+		}
+	}
 }
 
 func (p *Platform) handleC2CMessage(data json.RawMessage) {
@@ -1298,21 +1386,40 @@ func (p *Platform) handleC2CMessage(data json.RawMessage) {
 		return
 	}
 
-	// Check timestamp for old messages
-	if ts, err := time.Parse(time.RFC3339, d.Timestamp); err == nil {
-		if core.IsOldMessage(ts) {
+	messageTime, timeErr := time.Parse(time.RFC3339, d.Timestamp)
+	if timeErr == nil {
+		if core.IsOldMessage(messageTime) {
 			slog.Debug("qqbot: ignoring old c2c message", "id", d.ID)
 			return
 		}
 	}
 
-	if p.dedup.IsDuplicate(d.ID) {
+	if !p.strictInbound && p.dedup.IsDuplicate(d.ID) {
 		slog.Debug("qqbot: duplicate c2c message ignored", "id", d.ID)
 		return
 	}
 
 	if !core.AllowList(p.allowFrom, d.Author.UserOpenID) {
 		return
+	}
+	sessionKey := fmt.Sprintf("qqbot:%s", d.Author.UserOpenID)
+	namespace := "c:" + d.Author.UserOpenID
+	var admission *core.InboundAdmission
+	committed := false
+	if p.strictInbound {
+		if timeErr != nil {
+			return
+		}
+		var err error
+		admission, err = p.admitQQBot(d.ID, namespace, sessionKey, d.Author.UserOpenID, messageTime)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if !committed {
+				_ = p.strictEngine.CancelInbound(admission)
+			}
+		}()
 	}
 
 	content := strings.TrimSpace(d.Content)
@@ -1325,13 +1432,13 @@ func (p *Platform) handleC2CMessage(data json.RawMessage) {
 	// Download image and file attachments
 	images := downloadAttachmentImages(messageImageAttachments(d.Attachments, d.MessageReference, d.MessageType, d.MsgElements))
 	files := downloadAttachmentFiles(d.Attachments)
-	p.cacheMessage(d.ID, contentOrAttachmentSummary(content, d.Attachments))
+	if admission == nil {
+		p.cacheMessage(d.ID, contentOrAttachmentSummary(content, d.Attachments))
+	}
 
 	if content == "" && len(images) == 0 && len(files) == 0 {
 		return
 	}
-
-	sessionKey := fmt.Sprintf("qqbot:%s", d.Author.UserOpenID)
 
 	rctx := &replyContext{
 		messageType: "c2c",
@@ -1353,7 +1460,12 @@ func (p *Platform) handleC2CMessage(data json.RawMessage) {
 	}
 
 	slog.Debug("qqbot: c2c message received", "user", d.Author.UserOpenID, "len", len(content), "images", len(images), "files", len(files))
-	p.handler(p, msg)
+	if p.dispatchQQBot(msg, admission, namespace, messageTime) {
+		committed = true
+		if admission != nil {
+			p.cacheMessage(d.ID, contentOrAttachmentSummary(content, d.Attachments))
+		}
+	}
 }
 
 // ---------------------------------------------------------------------------
