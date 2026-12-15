@@ -13,10 +13,89 @@ import (
 
 type dyingQueueSession struct {
 	*queuingAgentSession
-	dead atomic.Bool
+	dead        atomic.Bool
+	aliveChecks atomic.Int32
 }
 
-func (s *dyingQueueSession) Alive() bool { return !s.dead.Load() }
+func (s *dyingQueueSession) Alive() bool {
+	s.aliveChecks.Add(1)
+	return !s.dead.Load()
+}
+
+// A turn can die after a message is queued. Recovery must already be armed at
+// admission time: the dead process may never close its Events channel.
+func TestLiveSessionDiesAfterQueueingEventuallyDrains(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	old := &dyingQueueSession{queuingAgentSession: newQueuingSession("old-live")}
+	fresh := newQueuingSession("fresh-after-death")
+	agent := &controllableAgent{nextSession: fresh}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.staleLockBreakAfter = 40 * time.Millisecond
+	key := "test:dies-after-queue"
+	session := e.sessions.GetOrCreateActive(key)
+	if _, ok := session.TryLock(); !ok {
+		t.Fatal("failed to lock old session")
+	}
+	state := &interactiveState{agentSession: old, platform: p, busySession: session}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	e.handleMessage(p, &Message{SessionKey: key, Platform: "test", UserID: "user", Content: "queued", MessageID: "queued-after-live", ReplyCtx: "reply"})
+	state.mu.Lock()
+	queued := len(state.pendingMessages)
+	state.mu.Unlock()
+	if queued != 1 {
+		t.Fatalf("queued messages = %d, want 1", queued)
+	}
+	deadline := time.After(2 * time.Second)
+	// Prove the first watchdog check saw a live process. The death occurs
+	// afterward, so a one-shot timer cannot satisfy this test.
+	checks := old.aliveChecks.Load()
+	for old.aliveChecks.Load() <= checks {
+		select {
+		case <-deadline:
+			t.Fatal("watchdog never checked the live process")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	old.dead.Store(true)
+	for {
+		fresh.sendMu.Lock()
+		sends := append([]string(nil), fresh.sendCalls...)
+		fresh.sendMu.Unlock()
+		if len(sends) != 0 {
+			if len(sends) != 1 || !strings.Contains(sends[0], "queued") {
+				t.Fatalf("fresh session sends = %v, want queued exactly once", sends)
+			}
+			fresh.events <- Event{Type: EventResult, Content: "answer", Done: true}
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("message queued before process death was never drained")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for {
+		if !session.Busy() {
+			for _, sent := range p.getSent() {
+				if sent == "answer" {
+					return
+				}
+			}
+		}
+		select {
+		case <-deadline:
+			t.Fatal("recovered message did not finish")
+		default:
+			time.Sleep(time.Millisecond)
+		}
+	}
+}
 
 // Issue #1920: if a process is already dead but the old busy lock is still
 // inside the grace window, queueing must arrange a later drain. No foreground

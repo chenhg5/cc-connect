@@ -263,6 +263,12 @@ func (s *agyACPSession) Send(prompt, messageID string, images []core.ImageAttach
 	return s.sendACPPrompt(prompt, messageID, images, files, false)
 }
 
+// SpawnsProcessPerTurn overrides the embedded print-mode session: every
+// prompt goes to the one long-lived `agy acp` process.
+func (s *agyACPSession) SpawnsProcessPerTurn() bool {
+	return false
+}
+
 func (s *agyACPSession) SendMidTurn(prompt, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	return s.sendACPPrompt(prompt, messageID, images, files, true)
 }
@@ -535,7 +541,12 @@ func (s *agyACPSession) finishACPTurn() {
 	s.flushACPThought()
 	s.flushACPText(core.EventText)
 	if s.turnError != nil {
-		s.emitACP(core.Event{Type: core.EventError, Error: s.turnError})
+		ev := core.Event{Type: core.EventError, Error: s.turnError}
+		if isAgyQuotaExhaustion(s.turnError.Error()) {
+			ev.Error = fmt.Errorf("quota exhausted")
+			ev.Metadata = map[string]any{"quota_exhausted": true}
+		}
+		s.emitACP(ev)
 	}
 	event := core.Event{Type: core.EventResult, Done: true, Metadata: map[string]any{"agy_usage_incomplete": s.usageIncomplete}}
 	s.usage.Apply(&event)
