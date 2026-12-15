@@ -64,7 +64,7 @@ func TestReviewSlackFeatureOffListJourney(t *testing.T) {
 	p := &reviewOffSlack{Platform: &Platform{sessionScope: "channel"}, replies: make(chan string, 8)}
 	a := &strictSlackAgent{sent: make(chan string, 8)}
 	e := core.NewEngine("off", a, []core.Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), core.LangEnglish)
-	defer e.Stop()
+	defer func() { _ = e.Stop() }()
 	e.ReceiveMessage(p, &core.Message{Platform: "slack", SessionKey: "slack:C1", UserID: "U1", MessageID: "off-list", Content: "/list"})
 	select {
 	case got := <-p.replies:
