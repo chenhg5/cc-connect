@@ -56,6 +56,9 @@ type Platform struct {
 	baseURL            string
 	cleanReply         bool
 	allowFrom          string
+	strictInbound      bool
+	strictEngine       *core.Engine
+	strictWorkers      sync.WaitGroup
 	handler            core.MessageHandler
 	cancel             context.CancelFunc
 	conn               *websocket.Conn
@@ -320,6 +323,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	cleanReply, _ := opts["clean_reply"].(bool)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	maxAttachmentBytes, err := parseWPSAttachmentLimit(opts["max_attachment_bytes"])
 	if err != nil {
 		return nil, fmt.Errorf("wps-xiezuo: max_attachment_bytes: %w", err)
@@ -333,12 +337,55 @@ func New(opts map[string]any) (core.Platform, error) {
 		baseURL:            baseURL,
 		cleanReply:         cleanReply,
 		allowFrom:          allowFrom,
+		strictInbound:      strictInbound,
 		httpClient:         &http.Client{Timeout: resourceDownloadTimeout},
 		maxAttachmentBytes: maxAttachmentBytes,
 	}, nil
 }
 
 func (p *Platform) Name() string { return "wps-xiezuo" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	parts := strings.Split(key, ":")
+	return len(parts) == 3 && parts[0] == p.Name() && parts[1] != "" && parts[2] != ""
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) < 3 || parts[0] != p.Name() || parts[1] == "" || parts[2] == "" {
+		return false
+	}
+	return len(parts) == 3 || (len(parts) == 4 && parts[3] == actor)
+}
+
+type strictWPSDelivery struct {
+	token     *core.InboundAdmission
+	committed bool
+}
+
+func (p *Platform) runAcceptedWPSMessage(delivery *strictWPSDelivery, run func()) {
+	if delivery != nil {
+		p.strictWorkers.Add(1)
+	}
+	go func() {
+		if delivery != nil {
+			defer p.strictWorkers.Done()
+			defer func() {
+				if !delivery.committed {
+					_ = p.strictEngine.CancelInbound(delivery.token)
+				}
+			}()
+		}
+		run()
+	}()
+}
 
 // Start begins the WebSocket connection loop.
 func (p *Platform) Start(handler core.MessageHandler) error {
@@ -779,7 +826,7 @@ func (p *Platform) handleChatMessage(plain []byte) {
 		return
 	}
 
-	if p.dedup.IsDuplicate(msgData.Message.ID) {
+	if !p.strictInbound && p.dedup.IsDuplicate(msgData.Message.ID) {
 		slog.Debug("wps-xiezuo: skipping duplicate message", "msg_id", msgData.Message.ID)
 		return
 	}
@@ -788,25 +835,56 @@ func (p *Platform) handleChatMessage(plain []byte) {
 		slog.Debug("wps-xiezuo: message from unauthorized user", "user", msgData.Sender.ID)
 		return
 	}
+	var delivery *strictWPSDelivery
+	if p.strictInbound {
+		// WPS documents send_time in seconds. Reject missing or malformed source
+		// time rather than replacing it with the local receive clock.
+		if p.strictEngine == nil || p.handler == nil || msgData.SendTime <= 0 ||
+			msgData.SendTime > 253402300799 || msgData.Message.ID == "" ||
+			msgData.CompanyID == "" || msgData.Chat.ID == "" || msgData.Sender.ID == "" {
+			return
+		}
+		if core.IsOldMessage(time.Unix(msgData.SendTime, 0)) {
+			return
+		}
+		sessionKey := fmt.Sprintf("wps-xiezuo:%s:%s", msgData.CompanyID, msgData.Chat.ID)
+		if isP2P(msgData.Chat.Type) {
+			sessionKey += ":" + msgData.Sender.ID
+		}
+		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: msgData.CompanyID + ":" + msgData.Chat.ID,
+			SessionKey: sessionKey, ActorID: msgData.Sender.ID,
+			MessageID: msgData.Message.ID, CreateTimeMs: msgData.SendTime * 1000,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("wps-xiezuo: strict inbound admission rejected", "message_id", msgData.Message.ID, "error", err)
+			return
+		}
+		delivery = &strictWPSDelivery{token: token}
+	}
 
 	if strings.EqualFold(msgData.Message.Type, "image") || strings.EqualFold(msgData.Message.Type, "file") {
-		go p.handleMediaMessage(msgData)
+		p.runAcceptedWPSMessage(delivery, func() { p.handleMediaMessage(msgData, delivery) })
 		return
 	}
 	if strings.EqualFold(msgData.Message.Type, "rich_text") {
-		go p.handleRichTextMessage(msgData)
+		p.runAcceptedWPSMessage(delivery, func() { p.handleRichTextMessage(msgData, delivery) })
 		return
 	}
 
 	text := extractText(msgData.Message.Content)
 	if text == "" {
+		if delivery != nil {
+			_ = p.strictEngine.CancelInbound(delivery.token)
+		}
 		slog.Debug("wps-xiezuo: no supported content in message", "msg_id", msgData.Message.ID, "type", msgData.Message.Type)
 		return
 	}
-	go p.dispatchChatMessage(msgData, text, nil, nil)
+	p.runAcceptedWPSMessage(delivery, func() { p.dispatchChatMessage(msgData, text, nil, nil, delivery) })
 }
 
-func (p *Platform) handleMediaMessage(msgData wpsMessageData) {
+func (p *Platform) handleMediaMessage(msgData wpsMessageData, delivery *strictWPSDelivery) {
 	var content wpsMessageContent
 	if err := json.Unmarshal(msgData.Message.Content, &content); err != nil {
 		slog.Warn("wps-xiezuo: parse media content failed", "error", err, "msg_id", msgData.Message.ID, "type", msgData.Message.Type)
@@ -885,10 +963,10 @@ func (p *Platform) handleMediaMessage(msgData wpsMessageData) {
 		}
 	}
 
-	p.dispatchChatMessage(msgData, text, images, files)
+	p.dispatchChatMessage(msgData, text, images, files, delivery)
 }
 
-func (p *Platform) handleRichTextMessage(msgData wpsMessageData) {
+func (p *Platform) handleRichTextMessage(msgData wpsMessageData, delivery *strictWPSDelivery) {
 	text, richImages, richDocuments, err := parseWPSRichText(msgData.Message.Content)
 	if err != nil {
 		slog.Warn("wps-xiezuo: parse rich text failed", "error", err, "msg_id", msgData.Message.ID)
@@ -928,10 +1006,10 @@ func (p *Platform) handleRichTextMessage(msgData wpsMessageData) {
 		slog.Debug("wps-xiezuo: rich text contains no supported content", "msg_id", msgData.Message.ID)
 		return
 	}
-	p.dispatchChatMessage(msgData, text, images, nil)
+	p.dispatchChatMessage(msgData, text, images, nil, delivery)
 }
 
-func (p *Platform) dispatchChatMessage(msgData wpsMessageData, text string, images []core.ImageAttachment, files []core.FileAttachment) {
+func (p *Platform) dispatchChatMessage(msgData wpsMessageData, text string, images []core.ImageAttachment, files []core.FileAttachment, delivery *strictWPSDelivery) {
 	if p.handler == nil {
 		slog.Warn("wps-xiezuo: message handler is not configured", "msg_id", msgData.Message.ID)
 		return
@@ -952,7 +1030,7 @@ func (p *Platform) dispatchChatMessage(msgData wpsMessageData, text string, imag
 		SenderID:  msgData.Sender.ID,
 	}
 
-	p.handler(p, &core.Message{
+	msg := &core.Message{
 		SessionKey: sessionKey,
 		Platform:   "wps-xiezuo",
 		MessageID:  msgData.Message.ID,
@@ -963,7 +1041,18 @@ func (p *Platform) dispatchChatMessage(msgData wpsMessageData, text string, imag
 		Files:      files,
 		ChannelKey: msgData.Chat.ID, // needed for per-group session isolation (#1217)
 		ReplyCtx:   rctx,
-	})
+	}
+	if delivery == nil {
+		p.handler(p, msg)
+		return
+	}
+	msg.ChatID = msgData.CompanyID + ":" + msgData.Chat.ID
+	msg.UserMessageTimeMs = msgData.SendTime * 1000
+	if err := p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{delivery.token}); err != nil {
+		slog.Warn("wps-xiezuo: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return
+	}
+	delivery.committed = true
 }
 
 func (p *Platform) handleChatMessageRecall(plain []byte) {
