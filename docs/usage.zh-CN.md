@@ -78,6 +78,12 @@ reset_on_idle_mins = 60
 
 ---
 
+### 找回之前的任务
+
+用 `/list` 浏览当前项目的会话，或用 `/search 数据库` 按名称、ID、当前聊天和工作区中 cc-connect 已保存的消息搜索。结果会显示匹配的历史片段。支持按钮的平台可直接选择，其他平台复制完整的 `/switch <id>` 命令，再用 `/history` 查看原来的对话。自动生成的目标带 `id:` 精确选择前缀，数字 ID 不会被当作列表序号。会话存储重新创建或工作目录变化后，旧引用会失效；刷新 `/list` 或 `/search` 即可重新选择。
+
+`/new <名称>` 从空上下文开始，原对话会保留，方便之后主动切回。搜索最多展示 20 个结果，结果过多时请缩小关键词范围。历史搜索不扫描仅存在于 agent 后端的记录或其他聊天；正常列表中隐藏的会话也不会进入搜索结果。
+
 ## 权限模式
 
 所有 Agent 支持运行时切换权限模式，通过 `/mode` 命令。
@@ -131,6 +137,23 @@ enabled = false
 
 `work_dir` 和只读沙箱本身不能将读取范围限制在项目内。选择性读取需要兼容的 Codex 沙箱；Windows 请参考 [MXC 沙箱配置](https://learn.chatgpt.com/docs/windows/windows-sandbox)。权限配置约束本地沙箱工具，不约束独立 MCP 或连接器；获批的权限提升也可能允许额外访问。详见 [官方权限文档](https://learn.chatgpt.com/docs/permissions)。
 
+### 实验性 Codex Goal 自动继续
+
+对于 `type = "codex"` 且使用默认 `exec` 后端的项目，可启用对已有原生 Codex Goal 的自动继续：
+
+```toml
+[projects.agent.options]
+goal_auto_continue = true
+# 可选：省略或设为 0 表示每个用户回合的自动继续次数不限。
+goal_max_continuations = 3
+# 可选的内部提示词（Codex exec 不接受空标准输入）。
+goal_continuation_prompt = "Continue toward the active goal and stop when it is complete."
+```
+
+成功完成一个回合后，cc-connect 会从 Codex rollout 中读取最新的可识别 Goal 快照。只有 `active` 状态会触发下一回合。排队中的用户消息优先处理；内部继续提示词不会出现在 cc-connect 的用户历史中。`/stop`、回合失败、终止状态或无法读取的状态都会停止自动继续。
+
+此实验性选项依赖随 Codex 版本变化的 rollout 记录，包括原生 Goal 事件和序列化的 Goal 工具结果快照。在其他客户端修改的 Goal 可能尚未反映在快照中；rollout 中没有记录的变化无法被检测。此功能不会创建 Goal，也不添加 `/goal` 聊天命令。它仅适用于 exec 后端；app-server 的继续行为由 Codex 管理。无限继续可能持续消耗 token，直到观测到的状态改变；需要限制时请设置正数上限。
+
 ### macOS 上的 Codex CLI 查找
 
 Codex 适配器按以下顺序选择可执行文件：
@@ -175,6 +198,29 @@ cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
 ```
 
 然后在 `[projects.agent.options]` 中填写绝对路径，例如 `/Users/you/.codex-cc-connect`。如果多个项目要共用一个独立 home，也可以改用启动 cc-connect 的进程环境中的 `CODEX_HOME`；显式配置的 `codex_home` 优先于环境变量。
+
+### Codex 托管工作区依赖（实验性）
+
+调用 `load_workspace_dependencies` 的 Codex 文档和表格技能可以使用本机已安装的
+托管运行时，包括其中的 `@oai/artifact-tool`。此选项默认关闭，仅支持 Codex
+`app_server` 后端的本机 stdio 连接。
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# 可选，覆盖运行时路径
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect 依次使用配置中的运行时路径、启动 cc-connect 的进程环境变量
+`CODEX_PRIMARY_RUNTIME` 和默认路径 `~/.cache/codex-runtimes/codex-primary-runtime`。
+运行时需提前安装，并与宿主机的操作系统和架构匹配。cc-connect 会验证运行时清单及必需的
+文件和目录，并直接使用已安装的文件。
+
+启用后，如果已有会话尚未注册该工具，请用 `/new` 新建会话。该工具会把运行时的绝对路径
+返回给 Codex 会话，请仅向可信项目和用户开放。
 
 ### Cursor Agent 模式
 
@@ -1015,6 +1061,8 @@ type = "claudecode"
 /workspace init <git-url>     克隆仓库并绑定
 /workspace unbind             解除绑定
 /workspace list               列出所有绑定
+/workspace recent             当前聊天用过的项目 / 工作区
+/workspace switch <id>        返回最近列表中的工作区
 ```
 
 ### 工作原理
@@ -1271,3 +1319,9 @@ proxy_password = ""
 
 完整说明见 [docs/telegram.md](./telegram.md#21-optional-use-a-proxy)（英文原文，
 `docs/telegram.md` 目前只有英文版）。该配置由 PR #389 引入。
+
+### 从 IM 返回之前的项目
+
+多工作区模式下，`/workspace recent` 展示当前聊天的绑定和最多五个之前用过的工作区。选择一行或复制该行的 `/workspace switch <id>`，即可返回并列出其中的会话。列表顺序变化不会改变引用目标；选择时会重新校验当前聊天的最近记录，目录不存在则拒绝切换。列表不包含其他频道的绑定；原 `/workspace list` 仍用于查看绑定总览。
+
+`/current` 和 `/status` 提供会话及历史入口。管理员在状态页还能选择 `/diff` 和 `/web`，仍受原来的权限和 Web 登录约束。`/diff` 复用 HTML 附件或文字回退，`/web` 返回已配置的 Web 地址；不会自动把本地服务开放给手机，也不会在链接中加入 token。

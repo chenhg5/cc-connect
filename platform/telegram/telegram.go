@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"math"
@@ -113,10 +114,12 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient             *http.Client
 	offlineMessageMaxAge   time.Duration
 	skippedOfflineMessages atomic.Int64
+	localizer              atomic.Pointer[core.Localizer]
 
 	mu                  sync.RWMutex
 	bot                 telegramBot
@@ -213,6 +216,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
 	// no rich card UI, so "card" is normalized to "compact". Users can opt out
@@ -238,6 +242,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
 		offlineMessageMaxAge:  offlineMessageMaxAge,
@@ -308,9 +313,11 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 		tgbot.WithDefaultHandler(handler),
 		tgbot.WithNotAsyncHandlers(),
 	}
-	if httpClient != nil {
-		opts = append(opts, tgbot.WithHTTPClient(60*time.Second, httpClient))
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: time.Minute}
 	}
+	opts = append(opts, tgbot.WithHTTPClient(time.Minute, telegramReplyPollClient{client: httpClient}),
+		tgbot.WithErrorsHandler(func(err error) { logTelegramBotError(err, token) }))
 	b, err := tgbot.New(token, opts...)
 	if err != nil {
 		return nil, nil, nil, err
@@ -324,7 +331,8 @@ func defaultNewBot(token string, onUpdate func(context.Context, *models.Update),
 
 	// Start polling with Telegram's pending updates intact. A getUpdates call
 	// with offset=-1 acknowledges earlier offline messages before we see them.
-	return newRateLimitRetryBot(b), me, b.Start, nil
+	self := &models.User{ID: me.ID, IsBot: me.IsBot, FirstName: me.FirstName, Username: me.Username}
+	return newRateLimitRetryBot(b), self, b.Start, nil
 }
 
 func (p *Platform) connectLoop(ctx context.Context) {
@@ -504,9 +512,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if len(msg.Photo) > 0 {
 		best := msg.Photo[len(msg.Photo)-1]
-		imgData, err := p.downloadFile(best.FileID)
+		imgData, err := p.downloadAttachment(ctx, rctx, "photo", best.FileID, "", int64(best.FileSize))
 		if err != nil {
-			slog.Error("telegram: download photo failed", "error", err)
 			return
 		}
 		caption := stripBotMention(msg.Caption, botName)
@@ -524,9 +531,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if msg.Voice != nil {
 		slog.Debug("telegram: voice received", "user", userName, "duration", msg.Voice.Duration)
-		audioData, err := p.downloadFile(msg.Voice.FileID)
+		audioData, err := p.downloadAttachment(ctx, rctx, "voice", msg.Voice.FileID, "", msg.Voice.FileSize)
 		if err != nil {
-			slog.Error("telegram: download voice failed", "error", err)
 			return
 		}
 		p.dispatchMessage(&core.Message{
@@ -547,9 +553,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if msg.Audio != nil {
 		slog.Debug("telegram: audio file received", "user", userName)
-		audioData, err := p.downloadFile(msg.Audio.FileID)
+		audioData, err := p.downloadAttachment(ctx, rctx, "audio", msg.Audio.FileID, msg.Audio.FileName, msg.Audio.FileSize)
 		if err != nil {
-			slog.Error("telegram: download audio failed", "error", err)
 			return
 		}
 		format := "mp3"
@@ -577,9 +582,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 
 	if msg.Document != nil {
 		slog.Info("telegram: document received", "user", userName, "file_name", msg.Document.FileName, "mime", msg.Document.MimeType, "file_id", msg.Document.FileID)
-		fileData, err := p.downloadFile(msg.Document.FileID)
+		fileData, err := p.downloadAttachment(ctx, rctx, "document", msg.Document.FileID, msg.Document.FileName, msg.Document.FileSize)
 		if err != nil {
-			slog.Error("telegram: download document failed", "error", err)
 			return
 		}
 		caption := stripBotMention(msg.Caption, botName)
@@ -1176,8 +1180,7 @@ type editRichMessageParams struct {
 }
 
 func (p *Platform) sendRichMessage(ctx context.Context, chatID any, threadID int, replyMsgID int, content string, markup *models.InlineKeyboardMarkup) (*models.Message, error) {
-	cleanMd := core.StripANSI(content)
-	cleanMd = core.FormatSmartTelegramRichMarkdown(cleanMd)
+	cleanMd := p.formatRichMarkdown(content)
 	isRTL := core.IsRTL(cleanMd)
 
 	var replyParams *models.ReplyParameters
@@ -1241,9 +1244,15 @@ func (p *Platform) sendRichMessage(ctx context.Context, chatID any, threadID int
 	return tgResp.Result, nil
 }
 
+func (p *Platform) formatRichMarkdown(content string) string {
+	cleanMarkdown := core.StripANSI(content)
+	return core.FormatSmartTelegramRichMarkdownWithOptions(cleanMarkdown, core.TelegramRichMarkdownOptions{
+		ExpandAutoDetails: p.expandAutoDetails,
+	})
+}
+
 func (p *Platform) editRichMessage(ctx context.Context, chatID any, messageID int, content string, markup *models.InlineKeyboardMarkup) (*models.Message, error) {
-	cleanMd := core.StripANSI(content)
-	cleanMd = core.FormatSmartTelegramRichMarkdown(cleanMd)
+	cleanMd := p.formatRichMarkdown(content)
 	isRTL := core.IsRTL(cleanMd)
 
 	payload := editRichMessageParams{
@@ -1344,13 +1353,14 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "Reply",
 				"html_len", len(html),
 			)
-			return p.sendChunked(ctx, bot, rc, html)
+			return p.sendChunked(ctx, bot, rc, content, rc.messageID, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: send: %w", err)
@@ -1399,13 +1409,14 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "Send",
 				"html_len", len(html),
 			)
-			return p.sendChunked(ctx, bot, rc, html)
+			return p.sendChunked(ctx, bot, rc, content, 0, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: send: %w", err)
@@ -1604,13 +1615,14 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long: first chunk with buttons, rest without
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "SendWithButtons",
 				"html_len", len(html),
 			)
-			return p.sendChunkedWithButtons(ctx, bot, rc, html, rows)
+			return p.sendChunked(ctx, bot, rc, content, 0, rows)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: sendWithButtons: %w", err)
@@ -1634,32 +1646,6 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 		slog.Debug("telegram: delete preview message failed", "error", err)
 	}
 	return err
-}
-
-func (p *Platform) downloadFile(fileID string) ([]byte, error) {
-	bot, err := p.connectedBot("download file")
-	if err != nil {
-		return nil, err
-	}
-	ctx := context.Background()
-	f, err := bot.GetFile(ctx, &tgbot.GetFileParams{FileID: fileID})
-	if err != nil {
-		return nil, fmt.Errorf("get file: %w", err)
-	}
-	if f.FilePath == "" {
-		return nil, fmt.Errorf("get file: empty file_path returned for file_id %s", fileID)
-	}
-	link := bot.FileDownloadLink(f)
-
-	resp, err := p.httpClient.Get(link)
-	if err != nil {
-		return nil, fmt.Errorf("download file %s: %w", fileID, err)
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("download file %s: status %d", fileID, resp.StatusCode)
-	}
-	return io.ReadAll(resp.Body)
 }
 
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
@@ -1832,54 +1818,47 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 // Telegram's limit is 4096 characters for text messages.
 const telegramMaxMessageLen = 4096
 
-// sendChunked splits a message that's too long and sends it as multiple messages.
-// It uses SplitMessageCodeFenceAware to respect code block boundaries.
-func (p *Platform) sendChunked(ctx context.Context, bot telegramBot, rc replyContext, html string) error {
-	chunks := core.SplitMessageCodeFenceAware(html, telegramMaxMessageLen)
-	for i, chunk := range chunks {
-		params := &tgbot.SendMessageParams{
-			ChatID:          rc.chatID,
-			MessageThreadID: rc.threadID,
-			Text:            chunk,
-			ParseMode:       models.ParseModeHTML,
-		}
-		if i == 0 && rc.messageID != 0 {
-			params.ReplyParameters = &models.ReplyParameters{MessageID: rc.messageID}
-		}
-		if _, err := bot.SendMessage(ctx, params); err != nil {
-			// If HTML fails, try plain text
-			if strings.Contains(err.Error(), "can't parse") {
-				params.Text = chunk
-				params.ParseMode = ""
-				if _, err2 := bot.SendMessage(ctx, params); err2 != nil {
-					return fmt.Errorf("telegram: send chunk %d: %w", i, err2)
-				}
-			} else {
-				return fmt.Errorf("telegram: send chunk %d: %w", i, err)
-			}
+// sendChunked splits the source before rendering so each HTML request is
+// independently formatted. If a chunk cannot be rendered or is still too long
+// after formatting, its plain fallback retains the original source characters.
+// Reply targets and keyboards belong only to the first logical chunk.
+func (p *Platform) sendChunked(ctx context.Context, bot telegramBot, rc replyContext, content string, replyID int, rows [][]models.InlineKeyboardButton) error {
+	// Parsing the middle of an overlong prose line as new Markdown can turn
+	// a literal '#' or '-' into a heading/list. Prefer literal text for that
+	// fallback; the splitter already closes and reopens code fences safely.
+	literalFragments, inCode := false, false
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+		} else if !inCode && utf8.RuneCountInString(line) > telegramMaxMessageLen {
+			literalFragments = true
+			break
 		}
 	}
-	return nil
-}
-
-// sendChunkedWithButtons splits a message that's too long and sends it as multiple messages.
-// The first chunk includes the inline keyboard buttons.
-func (p *Platform) sendChunkedWithButtons(ctx context.Context, bot telegramBot, rc replyContext, html string, rows [][]models.InlineKeyboardButton) error {
-	chunks := core.SplitMessageCodeFenceAware(html, telegramMaxMessageLen)
+	chunks := core.SplitMessageCodeFenceAware(content, telegramMaxMessageLen)
 	for i, chunk := range chunks {
+		// Smart folding trims fragment edges; basic HTML preserves spaces
+		// that became boundaries only because this message was split.
+		text := core.MarkdownToSimpleHTML(chunk)
+		if literalFragments {
+			text = html.EscapeString(chunk)
+		}
 		params := &tgbot.SendMessageParams{
 			ChatID:          rc.chatID,
 			MessageThreadID: rc.threadID,
-			Text:            chunk,
+			Text:            text,
 			ParseMode:       models.ParseModeHTML,
 		}
-		// Only first chunk gets the buttons
-		if i == 0 {
+		if i == 0 && replyID != 0 {
+			params.ReplyParameters = &models.ReplyParameters{MessageID: replyID}
+		}
+		if i == 0 && len(rows) > 0 {
 			params.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 		}
 		if _, err := bot.SendMessage(ctx, params); err != nil {
-			// If HTML fails, try plain text
-			if strings.Contains(err.Error(), "can't parse") {
+			// A table or other formatting may expand a source chunk past the
+			// limit. Both formatting failures fall back to the source chunk.
+			if strings.Contains(err.Error(), "can't parse") || strings.Contains(err.Error(), "message is too long") {
 				params.Text = chunk
 				params.ParseMode = ""
 				if _, err2 := bot.SendMessage(ctx, params); err2 != nil {

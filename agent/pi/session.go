@@ -226,6 +226,20 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 		// Wait for first JSON line (indicates RPC loop is live)
 		select {
 		case <-s.rpcReady:
+		case <-s.rpcExited:
+			// Check rpcReady in case both channels closed concurrently before
+			// the select ran (e.g. process emitted state and exited immediately).
+			select {
+			case <-s.rpcReady:
+			default:
+				cancel()
+				s.wg.Wait()
+				stderrMsg := strings.TrimSpace(s.stderrBuf.String())
+				if stderrMsg != "" {
+					return nil, fmt.Errorf("pi: rpc process exited before becoming ready: %s", stderrMsg)
+				}
+				return nil, fmt.Errorf("pi: rpc process exited before becoming ready")
+			}
 		case <-time.After(30 * time.Second):
 			s.killRPC()
 			cancel()
@@ -245,17 +259,26 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 
 // ── RPC process helpers (rpc=true) ──────────────────────────
 
-func (s *piSession) startRPC(resumeID string) error {
-	args := append(append([]string{}, s.extraArgs...), "--mode", "rpc")
+func buildRPCArgs(extraArgs []string, resumeID, model, thinking string) []string {
+	args := append(append([]string{}, extraArgs...), "--mode", "rpc")
 	if resumeID != "" {
-		args = append(args, "--session-id", resumeID)
+		if resumeID == core.ContinueSession {
+			args = append(args, "--continue")
+		} else {
+			args = append(args, "--session", resumeID)
+		}
 	}
-	if s.model != "" {
-		args = append(args, "--model", s.model)
+	if model != "" {
+		args = append(args, "--model", model)
 	}
-	if s.thinking != "" {
-		args = append(args, "--thinking", s.thinking)
+	if thinking != "" {
+		args = append(args, "--thinking", thinking)
 	}
+	return args
+}
+
+func (s *piSession) startRPC(resumeID string) error {
+	args := buildRPCArgs(s.extraArgs, resumeID, s.model, s.thinking)
 
 	slog.Debug("piSession: starting RPC", "cmd", s.cmd, "args", args)
 
@@ -315,7 +338,15 @@ func (s *piSession) startRPC(resumeID string) error {
 		"id":   stateProbeID,
 	}); err != nil {
 		slog.Warn("piSession: failed to write get_state probe; aborting RPC start", "error", err)
+		// A child that exited while we wrote the probe may still be flushing
+		// stderr. Let the read loop reap it before taking the hard-kill path.
+		if isBrokenPipe(err) {
+			s.waitRPCExit(rpcGracePeriod)
+		}
 		s.killRPC()
+		if stderrMsg := strings.TrimSpace(s.stderrBuf.String()); stderrMsg != "" {
+			return fmt.Errorf("piSession: write get_state probe: %w; stderr: %s", err, stderrMsg)
+		}
 		return fmt.Errorf("piSession: write get_state probe: %w", err)
 	}
 
@@ -1437,6 +1468,15 @@ func (s *piSession) CurrentSessionID() string {
 	return v
 }
 
+// SpawnsProcessPerTurn reports whether each Send runs its own one-shot
+// `pi --mode json`. RPC mode keeps one process and steers the running turn
+// (streamingBehavior "steer"), so /ps reaches that turn directly.
+func (s *piSession) SpawnsProcessPerTurn() bool {
+	return !s.rpc
+}
+
+var _ core.PerTurnProcessSession = (*piSession)(nil)
+
 func (s *piSession) Alive() bool {
 	return s.alive.Load()
 }
@@ -1517,7 +1557,11 @@ func (s *piSession) GetContextUsage() *core.ContextUsage {
 func buildJSONArgs(extraArgs []string, prompt, sessionID, model, thinking string, atFiles []string) []string {
 	args := append(append([]string{}, extraArgs...), "--mode", "json", "-p", prompt)
 	if sessionID != "" {
-		args = append(args, "--session-id", sessionID)
+		if sessionID == core.ContinueSession {
+			args = append(args, "--continue")
+		} else {
+			args = append(args, "--session", sessionID)
+		}
 	}
 	if model != "" {
 		args = append(args, "--model", model)

@@ -126,20 +126,27 @@ func init() {
 }
 
 type replyContext struct {
-	messageID        string
-	chatID           string
-	sessionKey       string
-	bootstrapThread  bool
-	receiptEmoji     string // persistent reaction owned by the accepted-message callback
-	receiptMessageID string
+	messageID           string
+	chatID              string
+	sessionKey          string
+	bootstrapThread     bool
+	admittedBeforeAsync bool   // original create_time passed ingress ordering before media download
+	receiptEmoji        string // persistent reaction owned by the accepted-message callback
+	receiptMessageID    string
 	// receiveIDType selects which Feishu ID space chatID belongs to:
 	// "" or "chat_id" (default), "open_id", "union_id".
 	receiveIDType string
 }
 
 type Platform struct {
+	welcomeCtx                 context.Context
+	welcomeCancel              context.CancelFunc
+	welcomeWorkers             atomic.Int32
 	mu                         sync.RWMutex
 	localizer                  atomic.Pointer[core.Localizer]
+	chatWelcome                atomic.Pointer[core.ChatWelcomeProvider]
+	welcomeDisabled            bool
+	welcomeMessage             string
 	askqLiveCheck              atomic.Pointer[core.AskQuestionLiveCheck]
 	platformName               string
 	domain                     string
@@ -228,10 +235,21 @@ type Platform struct {
 	// (thread, sender) and released with that sender's next @bot message;
 	// attachmentWaitTTL is also the activity TTL for the thread itself.
 	// See attachment_wait.go.
-	attachmentWait    string
-	attachmentWaitTTL time.Duration
-	attachmentStageMu sync.Mutex
-	attachmentStages  map[string]*attachmentStage
+	attachmentWait         string
+	attachmentWaitTTL      time.Duration
+	attachmentStageMu      sync.Mutex
+	attachmentStages       map[string]*attachmentStage
+	attachmentStageStopped bool
+	attachmentStageWG      sync.WaitGroup
+	// Serialize ingress admission with attachment stage mutations. Otherwise
+	// a newer attachment can enter the stage between an older instruction's
+	// admission check and take (or /new clear).
+	attachmentIngressMu sync.Mutex
+	// Preserve the highest creation time observed at the synchronous ingress
+	// boundary. Async attachment downloads may clear a time hint only when the
+	// delivery was not already older than an observed message.
+	inboundOrderMu sync.Mutex
+	inboundOrder   map[string]int64
 
 	// pendingGroupHistory keeps text/post messages that were observed in an
 	// allowed group chat without an explicit bot trigger. It is deliberately
@@ -358,6 +376,7 @@ type imageBatchEntry struct {
 	images       []core.ImageAttachment
 	messageIDs   []string
 	createTimeMs int64
+	admitted     bool
 	parentID     string
 	timer        *time.Timer
 }
@@ -457,15 +476,22 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if v, ok := opts["reaction_emoji"].(string); ok && v == "none" {
 		reactionEmoji = ""
 	}
-	ackEmoji, _ := opts["ack_emoji"].(string)
-	ackEmoji = strings.TrimSpace(ackEmoji)
+	ackEmoji := "Get"
+	if configured, ok := opts["ack_emoji"].(string); ok {
+		ackEmoji = strings.TrimSpace(configured)
+	}
 	if strings.EqualFold(ackEmoji, "none") {
 		ackEmoji = ""
 	}
-	doneEmoji, _ := opts["done_emoji"].(string)
-	if doneEmoji == "none" {
+	doneEmoji := "Done"
+	if configured, ok := opts["done_emoji"].(string); ok {
+		doneEmoji = strings.TrimSpace(configured)
+	}
+	if strings.EqualFold(doneEmoji, "none") {
 		doneEmoji = ""
 	}
+	welcomeEnabled, hasWelcomeSetting := opts["welcome_enabled"].(bool)
+	welcomeMessage, _ := opts["welcome_message"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
 	allowChat, _ := opts["allow_chat"].(string)
@@ -582,7 +608,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if err != nil {
 		return nil, err
 	}
-	if attachmentWait != attachmentWaitOff && !threadIsolation {
+	if attachmentWait == attachmentWaitMention && !threadIsolation {
 		slog.Warn(name + ": attachment_wait only applies with thread_isolation = true; ignoring")
 	}
 
@@ -632,7 +658,12 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		clientOpts = append(clientOpts, lark.WithOpenBaseUrl(domain))
 	}
 
+	welcomeCtx, welcomeCancel := context.WithCancel(context.Background())
 	base := &Platform{
+		welcomeCtx:                 welcomeCtx,
+		welcomeCancel:              welcomeCancel,
+		welcomeDisabled:            hasWelcomeSetting && !welcomeEnabled,
+		welcomeMessage:             welcomeMessage,
 		platformName:               name,
 		domain:                     domain,
 		appID:                      appID,
@@ -780,6 +811,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.inboundCoalesceMu.Unlock()
 	p.mu.Lock()
 	p.handler = handler
+	if p.welcomeCtx == nil || p.welcomeCtx.Err() != nil {
+		p.welcomeCtx, p.welcomeCancel = context.WithCancel(context.Background())
+	}
 	p.lifecycleStopping = false
 	p.lifecycleReady = false
 	p.mu.Unlock()
@@ -851,7 +885,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			return nil // ignore read receipts
 		}).
 		OnP2ChatAccessEventBotP2pChatEnteredV1(func(ctx context.Context, event *larkim.P2ChatAccessEventBotP2pChatEnteredV1) error {
-			slog.Debug(p.platformName+": user opened bot chat", "app_id", p.appID)
+			for _, sibling := range p.sharedGroup.allPlatforms() {
+				sibling.queueChatEntered(event)
+			}
 			return nil
 		}).
 		OnP1P2PChatCreatedV1(func(ctx context.Context, event *larkim.P1P2PChatCreatedV1) error {
@@ -1107,6 +1143,11 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		chatID = userID
 	}
 	sessionKey := p.sessionKeyFromCardAction(chatID, userID, event.Event.Action.Value)
+	if !sessionKeyInChat(sessionKey, p.Name(), chatID) || !p.SessionActorAllowed(sessionKey, userID) {
+		return &callback.CardActionTriggerResponse{Toast: &callback.Toast{
+			Type: "info", Content: p.localize(core.MsgCardRequesterOnly, requesterOnlyFallback),
+		}}, nil
+	}
 
 	// nav: / act: — synchronous card update
 	if strings.HasPrefix(actionVal, "nav:") || strings.HasPrefix(actionVal, "act:") {
@@ -1189,17 +1230,16 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		}
 	}
 
-	// perm: — permission response with in-place card update
+	// Permission decisions are bound to the prompt that produced the button.
+	// The engine confirms successful submission; a callback alone is not approval.
 	if strings.HasPrefix(actionVal, "perm:") {
-		var responseText string
 		switch actionVal {
-		case "perm:allow":
-			responseText = "allow"
-		case "perm:deny":
-			responseText = "deny"
-		case "perm:allow_all":
-			responseText = "allow all"
+		case "perm:allow", "perm:deny", "perm:allow_all":
 		default:
+			return nil, nil
+		}
+		requestID, _ := event.Event.Action.Value["perm_request_id"].(string)
+		if requestID == "" || strings.Contains(requestID, ":") {
 			return nil, nil
 		}
 
@@ -1208,27 +1248,12 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			SessionKey:           sessionKey,
 			Platform:             p.platformName,
 			UserID:               userID,
-			Content:              responseText,
+			Content:              "perm:" + requestID + ":" + strings.TrimPrefix(actionVal, "perm:"),
 			ReplyCtx:             rctx,
 			IsPermissionResponse: true,
 		})
 
-		permLabel, _ := event.Event.Action.Value["perm_label"].(string)
-		permColor, _ := event.Event.Action.Value["perm_color"].(string)
-		permBody, _ := event.Event.Action.Value["perm_body"].(string)
-		if permColor == "" {
-			permColor = "green"
-		}
-		cb := core.NewCard().Title(permLabel, permColor)
-		if permBody != "" {
-			cb.Markdown(permBody)
-		}
-		return &callback.CardActionTriggerResponse{
-			Card: &callback.Card{
-				Type: "raw",
-				Data: renderCardMap(cb.Build(), sessionKey),
-			},
-		}, nil
+		return nil, nil
 	}
 
 	// askq: — AskUserQuestion option selected, forward as user message
@@ -1757,9 +1782,9 @@ func (p *Platform) flushImageBatches() {
 }
 
 // dispatchImageBatchEntry emits a single core.Message carrying all images
-// that were buffered into this batch entry. The newest create_time is used
-// as UserMessageTimeMs so the merged message preserves the user's intended
-// ordering, and the newest message_id is used as the canonical id.
+// that were buffered into this batch entry. Downloads may complete after a
+// newer text has reached the engine, so the original create_time is not a
+// valid dispatch-order hint. The last image's message ID is canonical.
 func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 	if len(entry.images) == 0 {
 		return
@@ -1777,16 +1802,22 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		"image_count", len(entry.images),
 		"message_ids", entry.messageIDs,
 	)
+	orderingTimeMs := entry.createTimeMs
+	if entry.admitted {
+		orderingTimeMs = 0
+	}
 	p.dispatchCoreMessage(&core.Message{
 		SessionKey: entry.sessionKey, Platform: p.platformName,
 		MessageID: canonicalID,
+		ReplayIDs: append([]string(nil), entry.messageIDs...),
+		ChatID:    entry.rctx.chatID,
 		UserID:    entry.userID, UserName: entry.userName, ChatName: entry.chatName,
 		Content:           "",
 		ExtraContent:      entry.quoted.text,
 		OnAccepted:        entry.onAccepted,
 		Images:            append(entry.quoted.images, entry.images...),
 		ReplyCtx:          entry.rctx,
-		UserMessageTimeMs: entry.createTimeMs,
+		UserMessageTimeMs: orderingTimeMs,
 	})
 }
 
@@ -2135,6 +2166,20 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			"chat_id", chatID, "message_id", messageID)
 		return nil
 	}
+	// A plain follow-up in an active topic is addressed to the bot only when
+	// this same sender already staged attachments. Do not take them until the
+	// follow-up has passed the ingress ordering check: an old replay must not
+	// consume a valid staged batch.
+	var staged []stagedAttachment
+	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
+	stagedCandidate := false
+	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
+		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFrom, userID) {
+		stagedCandidate = p.hasStagedAttachments(sessionKey, userID)
+		if stagedCandidate {
+			triggered = true
+		}
+	}
 
 	// With history sharing enabled, observe ordinary text/post messages only
 	// after the chat-level allow list has admitted the chat. Do this before the
@@ -2167,6 +2212,8 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			// Feishu @all sends {"text":"@_all"} with 0 mentions.
 			case atEveryone:
 				slog.Debug(p.tag()+": responding to @all message", "chat_id", chatID)
+			case stagedCandidate:
+				slog.Debug(p.tag()+": releasing staged attachments with same sender's text", "session_key", sessionKey)
 			// Once a thread has been engaged via @bot, allow follow-up
 			// attachment-only messages (image/file/audio) in the same thread
 			// through without re-mentioning the bot. Plain text and rich-text
@@ -2232,6 +2279,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		slog.Debug(p.tag()+": message content is nil", "message_id", messageID, "type", msgType)
 		return nil
 	}
+	if p.attachmentWait != attachmentWaitOff {
+		p.attachmentIngressMu.Lock()
+		defer p.attachmentIngressMu.Unlock()
+	}
+	admittedBeforeDownload := p.admitInboundCreateTime(sessionKey, createTimeMs)
 
 	// Capture content before going async — the SDK may reuse the event object.
 	content := ""
@@ -2240,23 +2292,58 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
+	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && p.mentionedCommand(msgType, content, mentions) == "/new" {
+		p.clearStagedAttachments(sessionKey, userID)
+	}
+	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && userID != "" && canStageAttachment(msgType) && parentID == "" {
+		stageAttachmentOnly = true
+	}
+	if !admittedBeforeDownload {
+		stageAttachmentOnly = false
+	}
 
 	if stageAttachmentOnly {
-		p.stageAttachment(sessionKey, userID, stagedAttachment{messageID: messageID, msgType: msgType, content: content})
+		bootstrap := false
+		if p.attachmentWaitNextEnabled() {
+			bootstrap = p.markThreadSessionActive(sessionKey)
+		}
+		p.stageAttachment(sessionKey, userID, stagedAttachment{
+			messageID: messageID, msgType: msgType, content: content,
+			sessionKey: sessionKey, userID: userID, chatID: chatID,
+			replyCtx: replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, bootstrapThread: bootstrap},
+			parentID: stringValue(msg.RootId),
+		})
 		return nil
 	}
-	var staged []stagedAttachment
+	if nextContent && admittedBeforeDownload {
+		staged = p.takeStagedAttachments(sessionKey, userID)
+		if stagedCandidate && len(staged) == 0 && chatType == "group" &&
+			!botMentioned && !atEveryone && !soloChat && !groupReplyAllForChat {
+			// The stage expired after the group filter observed it. The
+			// unmentioned text is no longer an addressed instruction.
+			return nil
+		}
+	}
 	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
 		p.threadIsolation && isThreadSessionKey(sessionKey) {
 		switch cmd := p.mentionedCommand(msgType, content, mentions); {
-		case cmd == "/new":
+		case admittedBeforeDownload && cmd == "/new":
 			p.clearStagedAttachments(sessionKey, userID)
-		case cmd == "" && (msgType == "text" || msgType == "post"):
+		case admittedBeforeDownload && cmd == "" && (msgType == "text" || msgType == "post"):
 			staged = p.takeStagedAttachments(sessionKey, userID)
 		}
 	}
 
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload}
+	for _, item := range staged {
+		if item.replyCtx.bootstrapThread {
+			rctx.bootstrapThread = true
+			if parentID == "" {
+				parentID = item.parentID
+			}
+			break
+		}
+	}
 	var groupHistoryCtx groupHistoryContext
 	if p.groupChatHistoryShare && chatType == "group" && !groupReplyAllForChat && botOpenID != "" && triggered {
 		scope := p.groupHistoryScope(msg, chatID)
@@ -2277,9 +2364,9 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// this is the first accepted message in an existing thread, remember that
 	// dispatch must bootstrap the agent context from the parent/root message.
 	if soloChat && holdScoped {
-		rctx.bootstrapThread = p.claimThreadQuoteBootstrap(sessionKey)
+		rctx.bootstrapThread = p.claimThreadQuoteBootstrap(sessionKey) || rctx.bootstrapThread
 	} else {
-		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey)
+		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey) || rctx.bootstrapThread
 	}
 	if rctx.bootstrapThread && parentID == "" {
 		parentID = stringValue(msg.RootId)
@@ -2289,7 +2376,14 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
+	dispatchTimeMs := createTimeMs
+	if len(staged) > 0 && admittedBeforeDownload {
+		// A later text may finish while these attachments download. The
+		// instruction was ordered at ingress, so its time is no longer a
+		// valid stale check after this asynchronous work.
+		dispatchTimeMs = 0
+	}
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, dispatchTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
@@ -2312,6 +2406,25 @@ func (p *Platform) replyUnauthorizedAccess(ctx context.Context, rctx replyContex
 // quickly and does not block the SDK event loop.
 func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64) {
 	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil)
+}
+
+// admitInboundCreateTime records ordering before any attachment download.
+// The core watermark remains the final stale check; this only decides whether
+// a delayed dispatch may omit its original timestamp without hiding a replay.
+func (p *Platform) admitInboundCreateTime(sessionKey string, createTimeMs int64) bool {
+	if sessionKey == "" || createTimeMs <= 0 {
+		return false
+	}
+	p.inboundOrderMu.Lock()
+	defer p.inboundOrderMu.Unlock()
+	if p.inboundOrder == nil {
+		p.inboundOrder = make(map[string]int64)
+	}
+	if createTimeMs < p.inboundOrder[sessionKey] {
+		return false
+	}
+	p.inboundOrder[sessionKey] = createTimeMs
+	return true
 }
 
 func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
@@ -2353,11 +2466,29 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		quotedExtra = joinFeishuExtraContent(quotedExtra, strings.Join(stagedNotes, "\n"))
 	}
 	dispatchCore := func(msg *core.Message) {
+		msg.ChatID = chatID
+		for _, item := range staged {
+			if item.messageID != "" {
+				msg.ReplayIDs = append(msg.ReplayIDs, item.messageID)
+			}
+		}
 		if historyText != "" {
 			msg.ExtraContent = joinFeishuExtraContent(historyText, msg.ExtraContent)
 			msg.OnAccepted = groupHistoryCtx.onAccepted
 		}
 		p.dispatchCoreMessage(msg)
+	}
+	// Only an ingress-admitted delivery may omit its original timestamp after
+	// asynchronous download. Fresh-ID replays with an older create_time keep
+	// the timestamp so the core watermark can still reject them.
+	mediaTimeMs := createTimeMs
+	if rctx.admittedBeforeAsync {
+		mediaTimeMs = 0
+	}
+	orderingTimeMs := createTimeMs
+	if len(staged) > 0 && rctx.admittedBeforeAsync {
+		// Fetching staged media may finish after a later text was accepted.
+		orderingTimeMs = 0
 	}
 
 	switch msgType {
@@ -2397,7 +2528,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quotedExtra,
 			Images: append(quoted.images, stagedImages...), Files: append(quotedFiles, stagedFiles...), ReplyCtx: rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: orderingTimeMs,
 		})
 
 	case "image":
@@ -2424,7 +2555,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// We only coalesce plain image messages (no quoted context) because
 		// quoted images are usually a single image replying to a prior text.
 		if parentID == "" {
-			p.bufferImage(sessionKey, &imageBatchEntry{
+			entry := &imageBatchEntry{
 				sessionKey:   sessionKey,
 				userID:       userID,
 				userName:     userName,
@@ -2435,8 +2566,18 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				images:       []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
 				messageIDs:   []string{messageID},
 				createTimeMs: createTimeMs,
+				admitted:     rctx.admittedBeforeAsync,
 				parentID:     parentID,
-			})
+			}
+			if !entry.admitted {
+				// Keep each unadmitted image separate. Otherwise a batch's
+				// admitted flag or maximum timestamp can let an older replay
+				// borrow a valid image's ordering decision.
+				p.flushImageBatchForSession(sessionKey)
+				p.dispatchImageBatchEntry(entry)
+				return
+			}
+			p.bufferImage(sessionKey, entry)
 			return
 		}
 		dispatchCore(&core.Message{
@@ -2447,7 +2588,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			ExtraContent:      quoted.text,
 			Images:            append(quoted.images, core.ImageAttachment{MimeType: mimeType, Data: imgData}),
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "audio":
@@ -2483,7 +2624,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				Duration: audioBody.Duration / 1000,
 			},
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "post":
@@ -2509,7 +2650,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quotedExtra, Images: append(quoted.images, images...), Files: files,
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: orderingTimeMs,
 		})
 
 	case "file":
@@ -2543,8 +2684,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				Data:     fileData,
 				FileName: fileBody.FileName,
 			}},
-			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			ReplyCtx: rctx,
+			// An ingress-admitted file stays valid if a newer text reaches
+			// the engine while the download runs. A fresh-ID replay retains
+			// its original time for the core stale check.
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "merge_forward":
@@ -2586,7 +2730,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				MessageID: messageID,
 				UserID:    userID, UserName: userName, ChatName: chatName,
 				Content: "[sticker]", ExtraContent: quoted.text, ReplyCtx: rctx,
-				UserMessageTimeMs: createTimeMs,
+				UserMessageTimeMs: mediaTimeMs,
 			})
 			return
 		}
@@ -2598,7 +2742,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Images:            []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "media":
@@ -2654,7 +2798,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quoted.text, Images: images, Files: files, ReplyCtx: rctx,
-			UserMessageTimeMs: createTimeMs,
+			UserMessageTimeMs: mediaTimeMs,
 		})
 
 	case "interactive":
@@ -4030,8 +4174,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
 	}
 
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
+	msgType, msgBody := p.buildReplyContent(ctx, rc.chatID, content)
 
 	if !p.shouldUseThreadOrReplyAPI(rc) {
 		return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
@@ -4052,8 +4195,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return p.Reply(ctx, rctx, content)
 	}
 
-	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	msgType, msgBody := buildReplyContent(content)
+	msgType, msgBody := p.buildReplyContent(ctx, rc.chatID, content)
 	return p.sendNewMessageToChat(ctx, rc, msgType, msgBody)
 }
 
@@ -4067,6 +4209,12 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
+	}
+	if cardJSON, ok := normalizeCardJSON(content); ok && p.useInteractiveCard {
+		if p.shouldUseThreadOrReplyAPI(rc) {
+			return p.replyMessage(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
+		}
+		return p.sendNewMessageToChat(ctx, rc, larkim.MsgTypeInteractive, cardJSON)
 	}
 	// Resolve mentions first so we can detect whether a real @mention is
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
@@ -4300,6 +4448,13 @@ func buildReplyContent(content string) (msgType string, body string) {
 	// Card 2.0 lays out ordinary Markdown tables as rows or native table
 	// components. Post md does not render overflow tables reliably.
 	return larkim.MsgTypeInteractive, buildCardJSON(sanitizeMarkdownURLs(preprocessFeishuMarkdown(content)))
+}
+
+func (p *Platform) buildReplyContent(ctx context.Context, chatID, content string) (msgType string, body string) {
+	if cardJSON, ok := normalizeCardJSON(content); ok && p.useInteractiveCard {
+		return larkim.MsgTypeInteractive, cardJSON
+	}
+	return buildReplyContent(p.resolveMentionsInContent(ctx, chatID, content))
 }
 
 // hasComplexMarkdown detects code blocks or tables that require card rendering.
@@ -5894,6 +6049,9 @@ func buildPreviewCardJSON(content string) string {
 	if payload, ok := core.ParseProgressCardPayload(content); ok {
 		return buildProgressCardJSONFromPayload(payload)
 	}
+	if isIncompleteJSONObject(content) {
+		return buildCardJSON(" ")
+	}
 	return buildCardJSON(sanitizeMarkdownURLs(content))
 }
 
@@ -5901,17 +6059,15 @@ func buildPreviewCardJSON(content string) string {
 // Using card (interactive) type for both preview and final message so updates
 // are in-place without needing to delete and resend.
 //
-// Card 2.0 + cardkit-v1 path (when content is a rich card JSON and we're NOT
-// in thread/reply mode): runs a two-step flow that captures a card_id usable
-// for streaming text updates:
+// Card 2.0 + cardkit-v1 path (when content is a rich card JSON): runs a
+// two-step flow that captures a card_id usable for streaming text updates:
 //
 //  1. POST /open-apis/cardkit/v1/cards with {type:"card_json", data:<cardJSON>}
 //     → returns card_id (numeric string, 14-day TTL).
 //  2. Im.Message.Create with content {"type":"card","data":{"card_id":"..."}}
 //     → returns message_id; both ids are stored on feishuPreviewHandle.
 //
-// If step (1) fails OR we're in thread/reply mode (Reply API doesn't accept
-// card_id reference), we fall back to the inline-card-JSON path. The handle's
+// If step (1) fails, we fall back to the inline-card-JSON path. The handle's
 // cardID stays empty in that case and the engine routes EventText through the
 // full-card Patch path (= original #657 behavior, no typewriter).
 func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content string) (any, error) {
@@ -5934,8 +6090,8 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 	var sendContent string // what goes into the Im.Message.Create / Reply content field
 	var cardID string      // cardkit-v1 entity id (empty = no streaming text path)
 	var progress *progressCardModel
-	if isCardJSON(content) {
-		cardJSON = content
+	if normalized, ok := normalizeCardJSON(content); ok {
+		cardJSON = normalized
 		// Try cardkit-v1 two-step flow regardless of Reply vs Create. Both
 		// Im.Message.Reply and Im.Message.Create accept the {type:card,data:{card_id}}
 		// content schema (verified by direct API call); skipping Reply mode would
@@ -6094,6 +6250,16 @@ func (p *Platform) StreamRichCardText(ctx context.Context, previewHandle any, fu
 	if h.cardID == "" {
 		return core.ErrNotSupported
 	}
+	if isCardJSON(fullText) {
+		// A complete Card 2.0 payload must replace the whole entity; putting it
+		// into the streaming markdown element would display the JSON as text.
+		return core.ErrNotSupported
+	}
+	if isIncompleteJSONObject(fullText) {
+		// Agent output may arrive in chunks. Keep the existing card unchanged
+		// until the complete Card 2.0 object can be applied atomically.
+		return nil
+	}
 
 	h.sequence++
 	apiPath := fmt.Sprintf("/open-apis/cardkit/v1/cards/%s/elements/%s/content",
@@ -6144,8 +6310,12 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 		return fmt.Errorf("%s: invalid preview handle type %T", p.tag(), previewHandle)
 	}
 
+	normalized, isCard := normalizeCardJSON(content)
+	if !isCard && isIncompleteJSONObject(content) {
+		return nil
+	}
 	payload, isProgress := core.ParseProgressCardPayload(content)
-	if isProgress && !isCardJSON(content) {
+	if isProgress && !isCard {
 		if handled, err := p.updateProgressCardEntity(ctx, h, payload); handled {
 			return err
 		}
@@ -6158,11 +6328,11 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 	}
 
 	cardJSON := ""
-	if isCardJSON(content) {
+	if isCard {
 		// Card 2.0: engine passes full card JSON directly, skip all processing.
-		cardJSON = content
+		cardJSON = normalized
 		h.mu.Lock()
-		h.lastContent = content
+		h.lastContent = normalized
 		h.mu.Unlock()
 	} else if isProgress {
 		cardJSON = buildProgressCardJSONFromPayload(payload)
@@ -6192,6 +6362,9 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 func (p *Platform) UpdateMessageWithStatusFooter(ctx context.Context, previewHandle any, content, footer string) error {
 	if !p.useInteractiveCard {
 		return core.ErrNotSupported
+	}
+	if isCardJSON(content) {
+		return p.UpdateMessage(ctx, previewHandle, content)
 	}
 	if strings.TrimSpace(footer) == "" {
 		return p.UpdateMessage(ctx, previewHandle, content)
@@ -6290,6 +6463,9 @@ func (p *Platform) updateCardEntity(ctx context.Context, h *feishuPreviewHandle,
 func (p *Platform) Stop() error {
 	p.mu.Lock()
 	p.lifecycleStopping = true
+	if p.welcomeCancel != nil {
+		p.welcomeCancel()
+	}
 	p.mu.Unlock()
 	if p.isWSPrimary && p.sharedGroup != nil {
 		p.sharedGroup.stopLifecycle(fmt.Errorf("feishu: primary connection stopped"))
@@ -6321,8 +6497,8 @@ func (p *Platform) Stop() error {
 	}
 	// Flush any pending image batches so buffered images aren't lost on shutdown.
 	p.flushImageBatches()
-	p.flushInboundCoalesced()
 	p.dropAllStagedAttachments()
+	p.flushInboundCoalesced()
 	return nil
 }
 
@@ -7450,6 +7626,9 @@ var blockedRichCardImagePrefixes = []netip.Prefix{
 // Streaming frames start uploads and strip unresolved images; final frames wait
 // briefly so resolved images can be embedded before the Done update.
 func (p *Platform) ResolveRichCardMarkdown(ctx context.Context, markdown string, final bool) string {
+	if cardJSON, ok := normalizeCardJSON(markdown); ok {
+		return cardJSON
+	}
 	if !strings.Contains(markdown, "![") {
 		return markdown
 	}
@@ -7949,13 +8128,47 @@ func richStepBody(step core.ToolStep) string {
 	return strings.Join(lines, "\n")
 }
 
-// isCardJSON returns true if content looks like a complete Feishu card JSON
-// (has "schema" and "body"). Used to avoid double-wrapping rich card output.
+// normalizeCardJSON validates and trims a complete Feishu Card 2.0 payload.
+// Agent-provided cards are otherwise opaque: their body elements, including
+// native chart/chart_spec elements, are passed to Feishu unchanged.
+func normalizeCardJSON(content string) (string, bool) {
+	trimmed := strings.TrimSpace(content)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return "", false
+	}
+	var card struct {
+		Schema string `json:"schema"`
+		Body   struct {
+			Elements json.RawMessage `json:"elements"`
+		} `json:"body"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &card); err != nil || card.Schema != "2.0" || len(card.Body.Elements) == 0 {
+		return "", false
+	}
+	var elements []json.RawMessage
+	if err := json.Unmarshal(card.Body.Elements, &elements); err != nil || elements == nil {
+		return "", false
+	}
+	return trimmed, true
+}
+
+// isCardJSON reports whether content is a complete Feishu Card 2.0 payload.
 func isCardJSON(content string) bool {
-	if len(content) < 10 || content[0] != '{' {
+	_, ok := normalizeCardJSON(content)
+	return ok
+}
+
+// isIncompleteJSONObject identifies a streamed JSON object that has not
+// reached its closing tokens yet. Feishu preview paths use this to avoid
+// exposing partial Card 2.0 JSON as user-visible markdown.
+func isIncompleteJSONObject(content string) bool {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == "" || trimmed[0] != '{' || json.Valid([]byte(trimmed)) {
 		return false
 	}
-	return strings.Contains(content, `"schema"`) && strings.Contains(content, `"body"`)
+	var value any
+	err := json.Unmarshal([]byte(trimmed), &value)
+	return err != nil && strings.Contains(err.Error(), "unexpected end of JSON input")
 }
 
 // buildCardJSONWithStatus builds a Feishu card JSON with a colored header
@@ -8101,6 +8314,12 @@ type richCardOptions struct {
 // reasoning/tool panels, streaming markdown body, status-colored header, and a
 // pre-composed multi-line statusFooter (engine-owned, includes elapsed).
 func buildRichCard(status core.CardStatus, _ string, steps []core.ToolStep, markdown string, streaming bool, statusFooter string, options ...richCardOptions) string {
+	if cardJSON, ok := normalizeCardJSON(markdown); ok {
+		return cardJSON
+	}
+	if isIncompleteJSONObject(markdown) {
+		markdown = ""
+	}
 	b, err := buildRichCardJSONBytes(status, steps, markdown, streaming, statusFooter, options...)
 	if err != nil {
 		slog.Debug("feishu: build rich card marshal failed, fallback to basic card", "error", err)
@@ -8341,6 +8560,11 @@ func (p *Platform) SetPreviewStatus(previewHandle any, status core.CardStatus) {
 	h.mu.Unlock()
 
 	if lastContent == "" {
+		return
+	}
+	if isCardJSON(lastContent) {
+		// Agent-provided Card 2.0 payloads own their header and visual status.
+		// Rebuilding them as markdown here would discard native chart elements.
 		return
 	}
 	cardJSON := buildCardJSONWithStatus(lastContent, status)

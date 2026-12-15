@@ -712,6 +712,14 @@ level = "info" # debug, info, warn, error
 # exec = "npm run build"
 # work_dir = "/path/to/project"  # Optional: override working directory / 可选：指定工作目录
 
+# [[commands]]
+# name = "deploy"
+# description = "Deploy and report on its own / 部署并自行回报结果"
+# exec = "./scripts/deploy.sh {{args}}"
+# quiet = true  # Optional: no progress message; stdout sent as plain text, nothing when empty;
+#               # failures are still reported
+#               # 可选：不发进度消息；stdout 原样作为文本发送，为空时什么都不发；失败仍会报告
+
 #
 # You can also add/remove commands at runtime via chat:
 # 也可以在聊天中动态添加/删除命令：
@@ -795,6 +803,8 @@ level = "info" # debug, info, warn, error
 # [projects.platforms.options]
 # bot_token = "xoxb-..."
 # app_token = "xapp-..."
+# require_mention = true                   # channels reply only when @-mentioned (DMs always); default true
+# thread_require_explicit_mention = false  # require @ on every msg even in joined threads; default false (auto-follow)
 
 # =============================================================================
 # Project 1 / 项目 1
@@ -811,13 +821,16 @@ name = "my-backend"
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
-# filter_external_sessions: when true, /list /switch /delete only show sessions
-# created by cc-connect, hiding sessions from direct CLI usage in the same work_dir.
-# Default false = show all sessions from the agent.
+# Session commands only access provider IDs uniquely tracked for this conversation.
+# Unknown CLI sessions and IDs referenced by multiple conversations are hidden.
+# filter_external_sessions is retained for compatibility; false does not bypass ownership.
+# Shared Feishu channels/threads cannot manage personal sessions; use a private chat.
+# This is a bot-command boundary, not filesystem isolation between OS processes.
+# 会话命令仅操作当前会话唯一归属的 agent ID；未知或多方引用的 ID 不可见。
+# 旧 filter_external_sessions 选项不能绕过归属检查；共享话题请转私聊管理个人会话。
+# 此限制不是操作系统文件隔离；同一工作目录仍由同一 OS 用户访问。
 # filter_external_sessions = false
-# filter_external_sessions：为 true 时，/list /switch /delete 仅显示由 cc-connect 创建的会话，
-# 隐藏在相同 work_dir 下通过直接 CLI 创建的会话。默认 false = 显示 agent 的全部会话。
-#
+
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
@@ -1052,7 +1065,7 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 #
 # # MiniMax — OpenAI-compatible agent provider with 1M context window
 # # MiniMax — 兼容 OpenAI 接口的大模型 Agent provider，支持 1M 超长上下文
-# # Models: MiniMax-M3.1-Flash (default), MiniMax-M3
+# # Models: MiniMax-M3.1-Flash (default), MiniMax-M4, MiniMax-M3
 # # Docs: https://platform.minimaxi.com
 # # China-region accounts may use https://api.minimaxi.com/v1 / 中国区账号可使用 https://api.minimaxi.com/v1
 # [[projects.agent.providers]]
@@ -1063,6 +1076,9 @@ mode = "default" # "default" | "acceptEdits" (edit) | "plan" | "auto" | "bypassP
 # [[projects.agent.providers.models]]
 # model = "MiniMax-M3.1-Flash"
 # alias = "m31flash"
+# [[projects.agent.providers.models]]
+# model = "MiniMax-M4"
+# alias = "m4"
 # [[projects.agent.providers.models]]
 # model = "MiniMax-M3"
 # alias = "m3"
@@ -1143,14 +1159,16 @@ app_secret = "your-feishu-app-secret"
 #                              # 允许的用户 open_id，逗号分隔；"*" 表示所有（默认）。发送 /whoami 获取你的 open_id。
 # allow_chat = "*"          # Allowed group chat_ids, comma-separated; "*" = all (default). Find chat_id in group settings.
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。
+# welcome_enabled = true    # First private-chat entry: local welcome, no agent turn / 首次进入私聊发送本地引导，不调用 Agent
+# welcome_message = ""      # Optional custom introduction; empty uses project language / 自定义引导，留空使用项目语言
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
-# ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing; omitted/"none" disables
-#                           # 消息被接受处理或入队时立即添加并保留的确认表情；不配置或设为 "none" 可禁用
+# ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing (default: "Get"); "none" or "" disables
+#                           # 消息被接受处理或入队时立即添加并保留的确认表情（默认 "Get"）；设为 "none" 或空值可禁用
 # reaction_emoji = "OnIt"  # Temporary reaction while the agent is processing (default: "OnIt"); "none" disables
 #                           # Agent 处理期间的临时表情（默认 "OnIt"），结束后移除；设为 "none" 可禁用
-# done_emoji = "none"       # Emoji reaction when agent finishes a reply (e.g. "Done"); set to "none" to disable
-#                           # Agent 完成回复后添加的表情回复（如 "Done"）；设为 "none" 可禁用
+# done_emoji = "Done"       # Emoji reaction after a successful final reply (default: "Done"); "none" or "" disables
+#                           # 最终回复成功后添加表情（默认 "Done"）；设为 "none" 或空值可禁用
 # group_reply_all = false   # If true, respond to ALL group messages without requiring @mention
 #                           # 设为 true 时，群聊中无需 @机器人 也会响应所有消息（默认 false）
 # solo_chat_reply_all = false  # If true, a group whose members are one person and one bot needs no @mention (unless the message @-mentions someone else)
@@ -1201,16 +1219,19 @@ app_secret = "your-feishu-app-secret"
 #                               # Applies after image batching; include image_batch_window_ms when considering total delay.
 #                               # 普通文字和图片的可选合批窗口，默认关闭；开启后普通文字也会等待，图片另计上面的合批延迟。
 #                               # 命令、权限回复及引用消息不等待此窗口。
-# attachment_wait = "off"   # With thread_isolation, how unmentioned attachments (image/file/video) in an
-#                           # active topic are handled. "off" (default): dispatch at once, as today.
+# attachment_wait = "off"   # "off" (default): dispatch attachments at once, as today.
 #                           # "mention": hold them per topic and sender; the same sender's next @bot message
-#                           # in that topic is dispatched with them attached. Unmentioned text never releases them.
+#                           # in an active thread_isolation topic is dispatched with them attached.
 #                           # 开启 thread_isolation 时，已活跃话题里未 @ 的附件（图片/文件/视频）怎么处理。
 #                           # "off"（默认）：立即分发，与现在一致；"mention"：按话题 + 发送人暂存，等同一发送人
 #                           # 在该话题下一次 @机器人 时一起分发。未 @ 的文字不会放行。
-# attachment_wait_secs = 1800 # "mention" only: staged attachments are dropped after this many seconds (1–86400),
-#                             # and a topic stops counting as active after this long without an @bot message.
-#                             # 仅 "mention" 生效：暂存超过该秒数即丢弃；话题超过该时长没有 @机器人 也不再算活跃。
+#                           # "next": hold a pure image/file/video message until the same sender's next ordinary
+#                           # text/post in this conversation, then dispatch both as one turn. The next text is not delayed.
+#                           # In a group topic, a staged attachment also admits that sender's next unmentioned text.
+#                           # "next"：纯附件等同一发送人在同一会话的下一条普通文字/富文本，一起触发一轮；文字不额外等待。
+# attachment_wait_secs = 20   # Optional for "next": dispatch attachments alone on timeout (default 20 seconds, capped at 3600).
+# attachment_wait_secs = 1800 # Optional for "mention": drop after timeout (default 1800 seconds, range 1–86400).
+#                             # "next" 超时单独分发；"mention" 超时丢弃。只启用与所选模式对应的一行。
 
 # Lark (International Version) / Lark 国际版
 # Lark now supports WebSocket long-connection too; webhook mode is only needed
@@ -1320,6 +1341,8 @@ app_secret = "your-feishu-app-secret"
 #                             # so "card" is normalized to "compact". Set "legacy" to disable streaming edits.
 #                             # 进度展示：legacy | compact（默认）。Telegram 不支持富卡片，"card" 会被规整为 "compact"。
 #                             # 设为 "legacy" 可关闭流式 edit。
+# expand_auto_details = false # Set true to start generated Details blocks expanded in new and edited rich messages.
+#                             # 设为 true 时，新消息和编辑后的富文本消息中，自动生成的 Details 区块初始展开。
 
 # Matrix (uncomment to enable / 取消注释以启用)
 # 1. Create an account on your Matrix homeserver (matrix.org or self-hosted)
@@ -1364,8 +1387,8 @@ app_secret = "your-feishu-app-secret"
 # allow_from = "you@cisco.com"            # comma-separated email allowlist / 逗号分隔的邮箱白名单
 
 # MAX messenger (uncomment to enable / 取消注释以启用)
-# 1. Create a bot via @MasterBot in MAX, get the access token
-#    在 MAX 中通过 @MasterBot 创建机器人，获取 access token
+# 1. Create a bot in the MAX partner portal: https://dev.max.ru/docs/chatbots/bots-coding/prepare
+#    在 MAX 合作伙伴平台创建机器人并获取令牌，见 docs/max.md
 # 2. Paste the token below / 填入下方 token
 # Connection: long-poll by default; webhook supported (see docs/max-webhook.md)
 # 默认长轮询；如需 webhook 模式见 docs/max-webhook.md
@@ -1422,9 +1445,17 @@ app_secret = "your-feishu-app-secret"
 #                         # "thread" (one session per Slack thread — a new top-level channel message
 #                         #  starts a fresh session, replies in the same thread continue it; top-level
 #                         #  DMs are not split: they stay one continuous per-user session; only
-#                         #  replies inside a DM thread get a per-thread session).
+#                         #  replies inside a DM thread get a per-thread session — unless dm_threads = true).
 #                         # 会话粒度："user"(默认) | "channel"(整个频道一个会话) | "thread"(每个 Slack 话题串一个会话；
-#                         #  私信里的顶层消息不拆分，仍是同一个连续会话，只有在私信的话题串里回复才单独成会话)
+#                         #  私信里的顶层消息不拆分，仍是同一个连续会话，只有在私信的话题串里回复才单独成会话；dm_threads = true 时除外)
+# dm_threads = false  # If true, a top-level DM is treated like a top-level channel message: the reply goes
+#                     # into that message's thread, and with session_scope = "thread" each top-level DM starts
+#                     # its own session. Trade-off: the DM is no longer one continuous conversation, and
+#                     # every top-level DM keeps its own session; agent_session_idle_timeout_mins can close
+#                     # the idle agent processes those sessions leave behind.
+#                     # 私信顶层消息按频道顶层消息处理：回复进该消息的话题串；配合 session_scope = "thread"
+#                     # 每条顶层私信各开一个会话。代价：私信不再是一段连续的对话，且每条顶层私信都留下一个会话；
+#                     # 空闲的 agent 进程可用 agent_session_idle_timeout_mins 回收。
 
 # Google Chat (uncomment to enable / 取消注释以启用)
 # Uses a registered Google Chat app whose Cloud Pub/Sub connection publishes
@@ -1644,6 +1675,8 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# welcome_enabled = true    # WS enter_chat welcome; not application XML mode / WS 进入私聊引导，不适用于应用 XML 模式
+# welcome_message = ""      # Optional custom text / 可选自定义引导
 # bot_id = "your-bot-id"
 # bot_secret = "your-bot-secret"
 # ws_url = "wss://your-wecom-host:port/im_openws?bizid=10001"  # optional / 可选：私有化部署 WebSocket 地址，留空默认公有云 wss://openws.work.weixin.qq.com
@@ -1694,6 +1727,7 @@ app_secret = "your-feishu-app-secret"
 # proxy = ""                                   # optional HTTP proxy / 可选代理
 # proxy_username = ""
 # proxy_password = ""
+# cdn_use_proxy = false                        # also send CDN media through proxy (default: CDN is always direct) / 媒体 CDN 也走 proxy（默认 CDN 始终直连）
 #
 # Send-volume quota vs ilink's burst throttle (sendMessage ret=-2 "prepare failed"):
 # the gateway throttles the bot after roughly 5-6 separate messages within a short
@@ -1853,6 +1887,13 @@ app_secret = "your-feishu-app-secret"
 # [projects.agent.options]
 # work_dir = "/path/to/project"
 # mode = "suggest"  # "suggest" | "auto-edit" | "full-auto" | "yolo"
+# Experimental (exec backend only, disabled by default): continue an active Codex Goal after exec --json exits a turn.
+# This reads Goal status from the Codex rollout and starts an internal
+# continuation only when the incoming-message queue is empty.
+# goal_auto_continue = false
+# goal_continuation_prompt = "Continue toward the active goal and stop when it is complete."
+# goal_max_continuations = 3  # omit or set to 0 for unlimited continuation
+#
 # Optional: app_server supports interactive approvals and named permissions.
 # 可选：app_server 支持交互审批及命名权限配置。
 # backend = "app_server"
@@ -1860,6 +1901,17 @@ app_secret = "your-feishu-app-secret"
 #                                      # 在 Codex 配置中定义；替代旧式沙箱选项，不改变审批策略。
 # Requires a Codex version that confirms activePermissionProfile; see docs/usage.md.
 # 需要支持 activePermissionProfile 的 Codex 版本；详见 docs/usage.zh-CN.md。
+#
+# Optional: allow Codex artifact skills to discover an installed managed
+# workspace runtime. Disabled by default. Requires app_server over local stdio.
+# 可选：让 Codex 文档和表格技能找到本机已安装的托管运行时。默认关闭，
+# 仅支持 app_server 的本机 stdio 连接。
+# app_server_url = "stdio://"
+# workspace_dependencies = true
+# Optional override: defaults to CODEX_PRIMARY_RUNTIME or
+# ~/.cache/codex-runtimes/codex-primary-runtime.
+# 可选路径：默认使用 CODEX_PRIMARY_RUNTIME 或上述缓存目录。
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
 #
 # Optional (app_server only): minutes to wait for an AskUserQuestion answer
 # before declining it. Default 5; values <= 0 or invalid fall back to 5.
@@ -2018,6 +2070,7 @@ app_secret = "your-feishu-app-secret"
 # allow_from = "*"      # Allowed user openids, e.g. "OPEN_ID_1,OPEN_ID_2"; "*" = all
 #                       # 允许的用户 openid，如 "OPEN_ID_1,OPEN_ID_2"；"*" 表示所有
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
+# require_mention = true            # For GROUP_MESSAGE_CREATE (full group receive mode): only reply when @mentioned (default true) / 群全量接收模式下是否仅响应 @机器人（默认 true）
 # markdown_support = false  # Enable Markdown messages (msg_type: 2). Requires bot permission. / 启用 Markdown 消息（msg_type: 2）。需要机器人具备该权限。
 # intents = 100663296  # WebSocket identify intents. Default: (1<<25)|(1<<26) = 100663296
 #                       #   bit 25 (33554432): GROUP_AT_MESSAGE_CREATE — 群聊 @ 消息
