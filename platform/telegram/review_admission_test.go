@@ -105,7 +105,7 @@ func TestReviewTelegramFeatureOffListJourney(t *testing.T) {
 	p := &reviewOffTelegram{Platform: &Platform{shareSessionInChannel: true}, replies: make(chan string, 8)}
 	a := &strictTelegramAgent{sent: make(chan string, 8)}
 	e := core.NewEngine("off", a, []core.Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), core.LangEnglish)
-	defer e.Stop()
+	defer func() { _ = e.Stop() }()
 	e.ReceiveMessage(p, &core.Message{Platform: "telegram", SessionKey: "telegram:-100", UserID: "123", MessageID: "off-list", Content: "/list"})
 	select {
 	case got := <-p.replies:
