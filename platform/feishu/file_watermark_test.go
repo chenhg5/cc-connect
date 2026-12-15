@@ -38,11 +38,15 @@ func TestFileDownloadCompletesAfterNewerTextWithoutStaleTimestamp(t *testing.T) 
 		fetchResourceToken:   func(context.Context) (string, error) { return "test-token", nil },
 		handler:              func(_ core.Platform, msg *core.Message) { delivered <- msg },
 	}
+	admitted := p.admitInboundCreateTime("session", 1000)
+	if !admitted {
+		t.Fatal("file was not admitted at ingress")
+	}
 	fileDone := make(chan struct{})
 	go func() {
 		defer close(fileDone)
 		p.dispatchMessage(context.Background(), "file", `{"file_key":"fk","file_name":"a.txt"}`, nil,
-			"om_file", "session", "", "", replyContext{}, "", 1000)
+			"om_file", "session", "", "", replyContext{admittedBeforeAsync: admitted}, "", 1000)
 	}()
 	select {
 	case <-started:

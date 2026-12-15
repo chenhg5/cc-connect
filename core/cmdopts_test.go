@@ -6,14 +6,16 @@ import (
 	"log/slog"
 	"sort"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 // captureSlog redirects the default slog logger to a buffer for the duration
 // of a test, and returns the buffer plus a restore func.
-func captureSlog(t *testing.T) (*bytes.Buffer, func()) {
+func captureSlog(t *testing.T) (*logbuf.Buffer, func()) {
 	t.Helper()
 	prev := slog.Default()
-	buf := &bytes.Buffer{}
+	buf := &logbuf.Buffer{}
 	handler := slog.NewJSONHandler(buf, &slog.HandlerOptions{Level: slog.LevelWarn})
 	slog.SetDefault(slog.New(handler))
 	return buf, func() { slog.SetDefault(prev) }

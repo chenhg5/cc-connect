@@ -30,17 +30,34 @@ func TestCronExprToHuman_TimezonePrefix(t *testing.T) {
 // host. Both the card and the plain-text list must format in the schedule's
 // own zone and say which zone that is.
 func TestCronDisplay_UsesScheduleTimezone(t *testing.T) {
-	prev := time.Local
-	time.Local = time.FixedZone("UTC-4", -4*3600)
-	defer func() { time.Local = prev }()
+	// Pick a schedule zone whose offset differs from this process's local zone
+	// without changing time.Local while other tests still have timers running.
+	var zoneName string
+	var loc *time.Location
+	var last time.Time
+	for _, candidate := range []string{"Asia/Shanghai", "UTC"} {
+		candidateLoc, err := time.LoadLocation(candidate)
+		if err != nil {
+			t.Fatal(err)
+		}
+		candidateLast := time.Date(2026, 9, 19, 15, 0, 0, 0, candidateLoc)
+		_, scheduleOffset := candidateLast.Zone()
+		_, localOffset := candidateLast.In(time.Local).Zone()
+		if scheduleOffset != localOffset {
+			zoneName, loc, last = candidate, candidateLoc, candidateLast
+			break
+		}
+	}
+	if loc == nil {
+		t.Fatal("no schedule zone differs from local time")
+	}
 
 	store, err := NewCronStore(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	expr := "CRON_TZ=Asia/Shanghai 0 15 * * *"
-	last, _ := time.Parse(time.RFC3339, "2026-09-19T03:00:00-04:00") // 15:00 in Asia/Shanghai
-	if err := store.Add(&CronJob{ID: "display", Project: "test", SessionKey: "test:ch1", CronExpr: expr, Prompt: "task", Enabled: true, LastRun: last}); err != nil {
+	expr := "CRON_TZ=" + zoneName + " 0 15 * * *"
+	if err := store.Add(&CronJob{ID: "display", Project: "test", SessionKey: "test:ch1", CronExpr: expr, Prompt: "task", Enabled: true, LastRun: last.In(time.Local)}); err != nil {
 		t.Fatal(err)
 	}
 	e := NewEngine("test", &stubAgent{}, nil, "", LangChinese)
@@ -48,35 +65,39 @@ func TestCronDisplay_UsesScheduleTimezone(t *testing.T) {
 	if err := e.cronScheduler.AddJob(&CronJob{ID: "next", Project: "test", SessionKey: "test:ch1", CronExpr: expr, Prompt: "next", Enabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	loc := cronDisplayLocation(expr)
-	if loc.String() != "Asia/Shanghai" {
+	if loc := cronDisplayLocation(expr); loc.String() != zoneName {
 		t.Fatalf("cronDisplayLocation = %v", loc)
 	}
 	next := e.cronScheduler.NextRun("next").In(loc)
 	if next.Hour() != 15 || next.Minute() != 0 {
 		t.Fatalf("next run in schedule zone = %v, want 15:00", next)
 	}
-	wantNext := "下次执行: " + next.Format(cronTimeFormat(next, time.Now().In(loc)))
+	now := time.Now()
+	wantNext := "下次执行: " + next.Format(cronTimeFormat(next, now.In(loc)))
+	wantLast := last.Format(cronTimeFormat(last, now.In(loc)))
+	localLast := last.In(time.Local)
+	wrongLast := localLast.Format(cronTimeFormat(localLast, now.In(time.Local)))
+	wantSchedule := "每天 15:00 (" + zoneName + ")"
 
 	text := e.renderCronCard("test:ch1", "").RenderText()
-	for _, want := range []string{"每天 15:00 (Asia/Shanghai)", "09-19 15:00", wantNext} {
+	for _, want := range []string{wantSchedule, wantLast, wantNext} {
 		if !strings.Contains(text, want) {
 			t.Errorf("card missing %q:\n%s", want, text)
 		}
 	}
-	if strings.Contains(text, "09-19 03:00") {
+	if strings.Contains(text, wrongLast) {
 		t.Errorf("card rendered last run in local zone:\n%s", text)
 	}
 
 	p := &stubPlatformEngine{n: "test"}
 	e.cmdCronList(p, &Message{SessionKey: "test:ch1"})
 	plain := strings.Join(p.getSent(), "\n")
-	for _, want := range []string{"每天 15:00 (Asia/Shanghai)", "09-19 15:00", wantNext} {
+	for _, want := range []string{wantSchedule, wantLast, wantNext} {
 		if !strings.Contains(plain, want) {
 			t.Errorf("list missing %q:\n%s", want, plain)
 		}
 	}
-	if strings.Contains(plain, "09-19 03:00") {
+	if strings.Contains(plain, wrongLast) {
 		t.Errorf("list rendered last run in local zone:\n%s", plain)
 	}
 }

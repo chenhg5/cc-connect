@@ -18,6 +18,12 @@ type inboundBatch struct {
 // AskUserQuestion answers, quoted context and other attachment types preserve
 // immediate dispatch.
 func canCoalesceInbound(msg *core.Message) bool {
+	// Ingress rejected this delivery's original create_time. Keep it
+	// separate so a newer text cannot lend its timestamp to stale media.
+	// Core still makes the final watermark decision on the original message.
+	if rctx, ok := msg.ReplyCtx.(replyContext); ok && !rctx.admittedBeforeAsync && msg.UserMessageTimeMs > 0 {
+		return false
+	}
 	content := strings.TrimSpace(msg.Content)
 	return msg.SessionKey != "" && msg.UserID != "" &&
 		!msg.IsPermissionResponse && !msg.FromVoice && msg.ModeOverride == "" &&
@@ -82,6 +88,7 @@ func (p *Platform) coalesceInboundMessage(msg *core.Message) {
 	}
 	copy := *msg
 	copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
+	copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 	batch.messages = append(batch.messages, &copy)
 	batch.sequence++
 	sequence := batch.sequence
@@ -140,15 +147,20 @@ func (p *Platform) deliverInboundBatch(batch *inboundBatch) {
 		if merged == nil {
 			copy := *msg
 			copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
+			copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 			merged = &copy
 		} else {
 			merged.Content = joinFeishuExtraContent(merged.Content, msg.Content)
 			merged.Images = append(merged.Images, msg.Images...)
+			merged.ReplayIDs = append(merged.ReplayIDs, msg.ReplayIDs...)
 			if msg.UserMessageTimeMs >= merged.UserMessageTimeMs {
 				merged.MessageID = msg.MessageID
 				merged.UserMessageTimeMs = msg.UserMessageTimeMs
 				merged.ReplyCtx = msg.ReplyCtx
 			}
+		}
+		if msg.MessageID != "" {
+			merged.ReplayIDs = append(merged.ReplayIDs, msg.MessageID)
 		}
 		if msg.OnAccepted != nil {
 			callbacks = append(callbacks, msg.OnAccepted)
