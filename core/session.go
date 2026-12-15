@@ -30,6 +30,11 @@ type Session struct {
 	AgentSessionID      string   `json:"agent_session_id"`
 	AgentType           string   `json:"agent_type,omitempty"`
 	PastAgentSessionIDs []string `json:"past_agent_session_ids,omitempty"`
+	// HiddenFromList marks a completed one-off scheduled run. Its transcript
+	// remains on disk, but it is omitted from the normal session picker.
+	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
+	HistoryBootstrappedAgentType string `json:"history_bootstrapped_agent_type,omitempty"`
+	HistoryBootstrapPending      bool   `json:"history_bootstrap_pending,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -88,6 +93,15 @@ func (s *Session) Busy() bool {
 	return s.busy
 }
 
+// ownsBusyLock reports whether a foreground turn still owns the generation
+// that permits it to dispatch queued work. A watchdog may break a dead
+// process's lock while the old foreground goroutine is still unwinding.
+func (s *Session) ownsBusyLock(gen uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return gen != 0 && s.busy && s.lockGen == gen
+}
+
 func (s *Session) Unlock(gen uint64) {
 	s.unlock(true, gen)
 }
@@ -123,9 +137,24 @@ func (s *Session) unlock(update bool, gen uint64) {
 // deliberately above the 120s stop-hook wait cap so a graceful stop can
 // never collide with it. (custom 2026-09-12: busy stale-lock self-heal)
 func (s *Session) BreakStaleLock(maxHeld time.Duration) (time.Time, bool) {
+	return s.breakStaleLockIfGeneration(maxHeld, 0)
+}
+
+// busyLockSnapshot identifies the current holder so a delayed recovery cannot
+// break a different turn that acquired the lock while the timer was waiting.
+func (s *Session) busyLockSnapshot() (uint64, time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if !s.busy || s.busySince.IsZero() {
+	if !s.busy {
+		return 0, time.Time{}
+	}
+	return s.lockGen, s.busySince
+}
+
+func (s *Session) breakStaleLockIfGeneration(maxHeld time.Duration, expected uint64) (time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.busy || s.busySince.IsZero() || (expected != 0 && s.lockGen != expected) {
 		return time.Time{}, false
 	}
 	if time.Since(s.busySince) > maxHeld {
@@ -171,6 +200,18 @@ func (s *Session) AddHistory(role, content string) {
 	})
 }
 
+// SeedHistoryIfEmpty imports a backend transcript without duplicating history
+// already recorded by the bridge or by another concurrent switch.
+func (s *Session) SeedHistoryIfEmpty(entries []HistoryEntry) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.History) != 0 || len(entries) == 0 {
+		return false
+	}
+	s.History = append([]HistoryEntry(nil), entries...)
+	return true
+}
+
 // recordPastAgentSessionID saves the current AgentSessionID to PastAgentSessionIDs
 // so it remains visible in KnownAgentSessionIDs after the ID is replaced or cleared.
 // Must be called with s.mu held.
@@ -195,6 +236,10 @@ func (s *Session) SetAgentInfo(agentSessionID, agentType, name string) {
 	defer s.mu.Unlock()
 	if s.AgentSessionID != agentSessionID {
 		s.recordPastAgentSessionID()
+	}
+	if s.AgentType != "" && s.AgentType != agentType {
+		s.HistoryBootstrappedAgentType = ""
+		s.HistoryBootstrapPending = true
 	}
 	s.AgentSessionID = agentSessionID
 	s.AgentType = agentType
@@ -303,6 +348,10 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	if s.AgentSessionID != id {
 		s.recordPastAgentSessionID()
 	}
+	if s.AgentType != "" && s.AgentType != agentType {
+		s.HistoryBootstrappedAgentType = ""
+		s.HistoryBootstrapPending = true
+	}
 	s.AgentSessionID = id
 	s.AgentType = agentType
 }
@@ -318,6 +367,10 @@ func (s *Session) CompareAndSetAgentSessionID(id, agentType string) bool {
 	defer s.mu.Unlock()
 	if s.AgentSessionID != "" && s.AgentSessionID != ContinueSession {
 		return false
+	}
+	if s.AgentType != "" && s.AgentType != agentType {
+		s.HistoryBootstrappedAgentType = ""
+		s.HistoryBootstrapPending = true
 	}
 	s.AgentSessionID = id
 	s.AgentType = agentType
@@ -336,6 +389,7 @@ func (s *Session) ClearHistory() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.History = nil
+	s.HistoryBootstrapPending = false
 }
 
 // HistoryLen returns the current number of history entries.
@@ -358,10 +412,37 @@ func (s *Session) GetHistory(n int) []HistoryEntry {
 	return out
 }
 
-// UserMeta stores human-readable display info for a session key.
+// HistoryForAgentSwitch returns earlier entries when this session has moved
+// from another agent type and the new agent has not received them yet. The
+// current user message is already the final history entry at this call site.
+func (s *Session) HistoryForAgentSwitch(agentType string) []HistoryEntry {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if agentType == "" || !s.HistoryBootstrapPending || s.HistoryBootstrappedAgentType == agentType {
+		return nil
+	}
+	if len(s.History) < 2 {
+		s.HistoryBootstrapPending = false
+		s.HistoryBootstrappedAgentType = agentType
+		return nil
+	}
+	return append([]HistoryEntry(nil), s.History[:len(s.History)-1]...)
+}
+
+func (s *Session) MarkHistoryBootstrapped(agentType string) {
+	s.mu.Lock()
+	s.HistoryBootstrappedAgentType = agentType
+	s.HistoryBootstrapPending = false
+	s.mu.Unlock()
+}
+
+// UserMeta stores the identity and display info for a session key.
 type UserMeta struct {
+	UserID   string `json:"user_id,omitempty"`
 	UserName string `json:"user_name,omitempty"`
+	ChatID   string `json:"chat_id,omitempty"`
 	ChatName string `json:"chat_name,omitempty"`
+	ChatType string `json:"chat_type,omitempty"`
 }
 
 // snapshotVersion tracks the schema version so we can detect data saved by
@@ -372,6 +453,7 @@ const snapshotVersion = 1
 
 // sessionSnapshot is the JSON-serializable state of the SessionManager.
 type sessionSnapshot struct {
+	WelcomeSeen    map[string]bool      `json:"welcome_seen,omitempty"`
 	Sessions       map[string]*Session  `json:"sessions"`
 	ActiveSession  map[string]string    `json:"active_session"`
 	UserSessions   map[string][]string  `json:"user_sessions"`
@@ -386,6 +468,7 @@ type sessionSnapshot struct {
 // SessionManager supports multiple named sessions per user with active-session tracking.
 // It can persist state to a JSON file and reload on startup.
 type SessionManager struct {
+	welcomeSeen   map[string]bool
 	mu            sync.RWMutex
 	sessions      map[string]*Session
 	activeSession map[string]string
@@ -394,6 +477,7 @@ type SessionManager struct {
 	userMeta      map[string]*UserMeta // sessionKey → display info
 	counter       int64
 	storePath     string // empty = no persistence
+	pickerScope   string // runtime-only picker generation; never persisted
 
 	// legacyData is true when sessions were loaded from a snapshot that
 	// predates PastAgentSessionIDs tracking. In this state, many sessions
@@ -573,7 +657,12 @@ func (sm *SessionManager) GetSessionName(agentSessionID string) string {
 // UpdateUserMeta updates the human-readable metadata for a session key.
 // Only non-empty fields are applied (merge behavior).
 func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) {
-	if userName == "" && chatName == "" {
+	sm.UpdateUserIdentity(sessionKey, UserMeta{UserName: userName, ChatName: chatName})
+}
+
+// UpdateUserIdentity merges non-empty identity fields from an incoming message.
+func (sm *SessionManager) UpdateUserIdentity(sessionKey string, incoming UserMeta) {
+	if incoming == (UserMeta{}) {
 		return
 	}
 	sm.mu.Lock()
@@ -583,11 +672,20 @@ func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) 
 		meta = &UserMeta{}
 		sm.userMeta[sessionKey] = meta
 	}
-	if userName != "" {
-		meta.UserName = userName
+	if incoming.UserID != "" {
+		meta.UserID = incoming.UserID
 	}
-	if chatName != "" {
-		meta.ChatName = chatName
+	if incoming.UserName != "" {
+		meta.UserName = incoming.UserName
+	}
+	if incoming.ChatID != "" {
+		meta.ChatID = incoming.ChatID
+	}
+	if incoming.ChatName != "" {
+		meta.ChatName = incoming.ChatName
+	}
+	if incoming.ChatType != "" {
+		meta.ChatType = incoming.ChatType
 	}
 }
 
@@ -641,6 +739,35 @@ func (sm *SessionManager) KnownAgentSessionIDs() map[string]struct{} {
 			ids[past] = struct{}{}
 		}
 		s.mu.Unlock()
+	}
+	return ids
+}
+
+// HiddenAgentSessionIDs returns transcript IDs belonging to completed
+// one-off runs. Legacy sessions have no marker and remain visible.
+func (sm *SessionManager) HiddenAgentSessionIDs() map[string]struct{} {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	ids := make(map[string]struct{})
+	visible := make(map[string]struct{})
+	for _, s := range sm.sessions {
+		s.mu.Lock()
+		target := visible
+		if s.HiddenFromList {
+			target = ids
+		}
+		if s.AgentSessionID != "" {
+			target[s.AgentSessionID] = struct{}{}
+		}
+		for _, past := range s.PastAgentSessionIDs {
+			target[past] = struct{}{}
+		}
+		s.mu.Unlock()
+	}
+	// A provider may reuse a transcript ID later in an interactive session.
+	// The visible owner wins so a completed run cannot hide that chat.
+	for id := range visible {
+		delete(ids, id)
 	}
 	return ids
 }
@@ -779,15 +906,18 @@ func (sm *SessionManager) saveLocked() {
 			s.AgentSessionID = ""
 		}
 		snapSessions[id] = &Session{
-			ID:                  s.ID,
-			Name:                s.Name,
-			AgentSessionID:      agentSID,
-			AgentType:           s.AgentType,
-			PastAgentSessionIDs: append([]string(nil), s.PastAgentSessionIDs...),
-			History:             append([]HistoryEntry(nil), s.History...),
-			CreatedAt:           s.CreatedAt,
-			UpdatedAt:           s.UpdatedAt,
-			LastUserActivity:    s.LastUserActivity,
+			ID:                           s.ID,
+			Name:                         s.Name,
+			AgentSessionID:               agentSID,
+			AgentType:                    s.AgentType,
+			PastAgentSessionIDs:          append([]string(nil), s.PastAgentSessionIDs...),
+			HiddenFromList:               s.HiddenFromList,
+			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
+			HistoryBootstrapPending:      s.HistoryBootstrapPending,
+			History:                      append([]HistoryEntry(nil), s.History...),
+			CreatedAt:                    s.CreatedAt,
+			UpdatedAt:                    s.UpdatedAt,
+			LastUserActivity:             s.LastUserActivity,
 			// #1731: explicit-activation timestamp must survive a process
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
@@ -812,6 +942,7 @@ func (sm *SessionManager) saveLocked() {
 	}
 
 	snap := sessionSnapshot{
+		WelcomeSeen:    sm.welcomeSeen,
 		Sessions:       snapSessions,
 		ActiveSession:  sm.activeSession,
 		UserSessions:   sm.userSessions,
@@ -849,6 +980,7 @@ func (sm *SessionManager) load() {
 		slog.Error("session: failed to unmarshal", "path", sm.storePath, "error", err)
 		return
 	}
+	sm.welcomeSeen = snap.WelcomeSeen
 	sm.sessions = snap.Sessions
 	sm.activeSession = snap.ActiveSession
 	sm.userSessions = snap.UserSessions
@@ -918,6 +1050,8 @@ func (sm *SessionManager) InvalidateForAgent(agentType string) {
 			s.recordPastAgentSessionID()
 			s.AgentSessionID = ""
 			s.AgentType = agentType
+			s.HistoryBootstrappedAgentType = ""
+			s.HistoryBootstrapPending = true
 			invalidated++
 		}
 		s.mu.Unlock()

@@ -32,8 +32,10 @@ type aiCard struct {
 	// 节流控制（single-flight + latest-wins 语义）
 	throttleMs     int
 	pendingContent string
+	pendingCtx     context.Context
 	timer          *time.Timer
 	inFlight       bool
+	inFlightCancel context.CancelFunc
 	done           chan struct{} // closed when finalized or failed
 }
 
@@ -133,21 +135,21 @@ func (p *Platform) createAICard(ctx context.Context, rc replyContext) (*aiCard, 
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 
 	slog.Debug("dingtalk: createAndDeliver response",
 		"status", resp.StatusCode,
-		"body", string(respBody))
+		"body_bytes", len(respBody))
 
 	if resp.StatusCode != http.StatusOK {
+		failure := core.HTTPError("create AI card", resp.StatusCode, respBody, token, p.clientSecret)
 		slog.Error("dingtalk: create AI card failed",
-			"status", resp.StatusCode,
-			"body", string(respBody))
+			"error", failure)
 		// Check if we should trigger degrade
 		if resp.StatusCode == 403 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			p.activateCardDegrade(fmt.Sprintf("card.create:%d", resp.StatusCode))
 		}
-		return nil, fmt.Errorf("create AI card: status=%d, body=%s", resp.StatusCode, string(respBody))
+		return nil, failure
 	}
 
 	// Parse response to get cardInstanceId
@@ -161,7 +163,7 @@ func (p *Platform) createAICard(ctx context.Context, rc replyContext) (*aiCard, 
 		OutTrackId     string `json:"outTrackId"`
 	}
 	if err := json.Unmarshal(respBody, &result); err != nil {
-		slog.Warn("dingtalk: failed to parse createAndDeliver response", "error", err, "body", string(respBody))
+		slog.Warn("dingtalk: failed to parse createAndDeliver response", "error", err, "body_bytes", len(respBody))
 	}
 
 	cardInstanceId := result.Result.CardInstanceId
@@ -192,11 +194,15 @@ func (p *Platform) createAICard(ctx context.Context, rc replyContext) (*aiCard, 
 	if err := json.Unmarshal(respBody, &deliverCheck); err == nil {
 		for _, dr := range deliverCheck.Result.DeliverResults {
 			if !dr.Success {
+				message := core.HTTPErrorMessage(dr.ErrorMsg, token, p.clientSecret)
 				slog.Warn("dingtalk: AI card delivery failed",
-					"errorMsg", dr.ErrorMsg,
 					"outTrackId", outTrackId,
-					"isGroup", isGroup)
-				return nil, fmt.Errorf("AI card delivery failed: %s", dr.ErrorMsg)
+					"isGroup", isGroup,
+					"errmsg", message)
+				if message != "" {
+					return nil, fmt.Errorf("AI card delivery failed: %s", message)
+				}
+				return nil, fmt.Errorf("AI card delivery failed")
 			}
 		}
 	}
@@ -223,30 +229,33 @@ func (p *Platform) createAICard(ctx context.Context, rc replyContext) (*aiCard, 
 // Implements throttling using single-flight + latest-wins semantics.
 func (c *aiCard) Update(ctx context.Context, content string) error {
 	c.mu.Lock()
-
-	// If already finished or failed, skip
 	if c.state == "finished" || c.state == "failed" {
 		c.mu.Unlock()
 		return nil
 	}
-
-	c.pendingContent = content
-
-	// If there's an in-flight request, schedule a timer
+	if err := ctx.Err(); err != nil {
+		c.finishLocked("failed")
+		c.mu.Unlock()
+		return err
+	}
+	if c.pendingCtx != nil {
+		if err := c.pendingCtx.Err(); err != nil {
+			c.finishLocked("failed")
+			c.mu.Unlock()
+			return err
+		}
+	}
+	c.pendingContent, c.pendingCtx = content, ctx
 	if c.inFlight {
 		c.scheduleFlushLocked()
 		c.mu.Unlock()
 		return nil
 	}
-
-	// If enough time has passed since last send, flush immediately
 	if c.timer == nil && time.Since(c.lastSentAt) >= time.Duration(c.throttleMs)*time.Millisecond {
 		c.mu.Unlock()
 		c.flush(ctx)
 		return nil
 	}
-
-	// Otherwise, schedule a timer
 	c.scheduleFlushLocked()
 	c.mu.Unlock()
 	return nil
@@ -264,19 +273,28 @@ func (c *aiCard) scheduleFlushLocked() {
 	c.timer = time.AfterFunc(delay, func() {
 		c.mu.Lock()
 		c.timer = nil
+		ctx := c.pendingCtx
 		c.mu.Unlock()
-		c.flush(context.Background())
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		c.flush(ctx)
 	})
 }
 
 // flush sends the pending content to the DingTalk streaming API.
 func (c *aiCard) flush(ctx context.Context) {
 	c.mu.Lock()
-	if c.state == "finished" || c.state == "failed" {
+	if c.state == "finished" || c.state == "failed" || c.pendingContent == "" {
 		c.mu.Unlock()
 		return
 	}
-	if c.pendingContent == "" {
+	// Consume content and its caller context together, including timer flushes.
+	if c.pendingCtx != nil {
+		ctx = c.pendingCtx
+	}
+	if ctx.Err() != nil {
+		c.finishLocked("failed")
 		c.mu.Unlock()
 		return
 	}
@@ -284,38 +302,77 @@ func (c *aiCard) flush(ctx context.Context) {
 		c.mu.Unlock()
 		return
 	}
-
 	content := c.pendingContent
-	c.pendingContent = ""
+	c.pendingContent, c.pendingCtx = "", nil
 	c.inFlight = true
+	requestCtx, cancel := context.WithCancel(ctx)
+	c.inFlightCancel = cancel
 	c.mu.Unlock()
 
-	err := c.doStream(ctx, content, false)
-
+	err := c.doStream(requestCtx, content, false)
+	cancel()
 	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.inFlight = false
+	c.inFlightCancel = nil
+	if c.state == "finished" || c.state == "failed" {
+		return
+	}
+	if ctx.Err() != nil {
+		c.finishLocked("failed")
+		return
+	}
 	if err != nil {
 		slog.Error("dingtalk: AI card stream update failed", "error", err)
-		// Check pending content that arrived during in-flight
-		if c.pendingContent != "" {
-			c.scheduleFlushLocked()
-		}
 	} else {
-		c.lastSentContent = content
-		c.lastSentAt = time.Now()
-		// Check if new content arrived during in-flight
-		if c.pendingContent != "" {
-			c.scheduleFlushLocked()
+		c.lastSentContent, c.lastSentAt = content, time.Now()
+	}
+	if c.pendingContent != "" {
+		c.scheduleFlushLocked()
+	}
+}
+
+// clearPendingLocked drops drafts and timers superseded by cancellation/finalization.
+// The caller must hold mu; an already-running timer rechecks terminal state.
+func (c *aiCard) clearPendingLocked() {
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	c.pendingContent, c.pendingCtx = "", nil
+}
+
+func (c *aiCard) finishLocked(state string) {
+	if c.state == "finished" || c.state == "failed" {
+		return
+	}
+	c.state = state
+	c.clearPendingLocked()
+	if c.inFlightCancel != nil {
+		c.inFlightCancel()
+	}
+	if c.done != nil {
+		select {
+		case <-c.done:
+		default:
+			close(c.done)
 		}
 	}
-	c.mu.Unlock()
 }
 
 // doStream sends content to the DingTalk streaming API.
 func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	token, err := c.platform.getAccessToken()
 	if err != nil {
 		return fmt.Errorf("get access token: %w", err)
+	}
+	// Token acquisition can outlive the card. Terminal transitions cancel the
+	// entire reserved operation, including work that has not reached HTTP yet.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	payload := map[string]any{
@@ -357,26 +414,25 @@ func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) 
 	}
 	defer resp.Body.Close()
 
-	respBody, _ := io.ReadAll(resp.Body)
+	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 
 	slog.Debug("dingtalk: streaming response",
 		"status", resp.StatusCode,
-		"body", string(respBody),
+		"body_bytes", len(respBody),
 		"isFinalize", isFinalize)
 
 	if resp.StatusCode != http.StatusOK {
+		failure := core.HTTPError("stream AI card", resp.StatusCode, respBody, token, c.platform.clientSecret, content)
 		slog.Error("dingtalk: stream AI card failed",
-			"status", resp.StatusCode,
-			"body", string(respBody))
+			"error", failure)
 		// Check if we should trigger degrade
 		if resp.StatusCode == 403 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
 			c.platform.activateCardDegrade(fmt.Sprintf("card.stream:%d", resp.StatusCode))
 			c.mu.Lock()
-			c.state = "failed"
-			close(c.done)
+			c.finishLocked("failed")
 			c.mu.Unlock()
 		}
-		return fmt.Errorf("stream AI card: status=%d, body=%s", resp.StatusCode, string(respBody))
+		return failure
 	}
 
 	slog.Debug("dingtalk: AI card streamed successfully", "isFinalize", isFinalize)
@@ -386,57 +442,87 @@ func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) 
 // Finalize sends the final content and marks the card as complete.
 func (c *aiCard) Finalize(ctx context.Context, content string) error {
 	c.mu.Lock()
-
-	// Stop any pending timer
-	if c.timer != nil {
-		c.timer.Stop()
-		c.timer = nil
-	}
-
-	// If already finished or failed, skip
 	if c.state == "finished" || c.state == "failed" {
 		c.mu.Unlock()
 		return nil
 	}
-
-	// Wait for in-flight to complete
+	if err := ctx.Err(); err != nil {
+		c.finishLocked("failed")
+		c.mu.Unlock()
+		return err
+	}
+	if c.pendingCtx != nil {
+		if err := c.pendingCtx.Err(); err != nil {
+			c.finishLocked("failed")
+			c.mu.Unlock()
+			return err
+		}
+	}
+	c.clearPendingLocked()
 	for c.inFlight {
 		c.mu.Unlock()
 		select {
 		case <-c.done:
-			return nil
+			return ctx.Err()
+		case <-ctx.Done():
+			c.mu.Lock()
+			c.finishLocked("failed")
+			c.mu.Unlock()
+			return ctx.Err()
 		case <-time.After(100 * time.Millisecond):
 		}
 		c.mu.Lock()
 	}
-
+	// An in-flight update may have failed or been canceled while we waited.
+	if c.state == "finished" || c.state == "failed" {
+		c.mu.Unlock()
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		c.finishLocked("failed")
+		c.mu.Unlock()
+		return err
+	}
+	c.clearPendingLocked()
 	c.inFlight = true
+	requestCtx, cancel := context.WithCancel(ctx)
+	c.inFlightCancel = cancel
 	c.mu.Unlock()
 
-	err := c.doStream(ctx, content, true)
-
+	err := c.doStream(requestCtx, content, true)
+	if err == nil {
+		err = ctx.Err()
+	}
+	cancel()
 	c.mu.Lock()
 	c.inFlight = false
-	if err != nil {
-		c.state = "failed"
-	} else {
-		c.state = "finished"
-		c.lastSentContent = content
-		c.lastSentAt = time.Now()
+	c.inFlightCancel = nil
+	if c.state == "finished" || c.state == "failed" {
+		state := c.state
+		c.mu.Unlock()
+		if err != nil {
+			return err
+		}
+		if state == "failed" {
+			return context.Canceled
+		}
+		return nil
 	}
-	select {
-	case <-c.done:
-	default:
-		close(c.done)
+	if err != nil {
+		c.finishLocked("failed")
+	} else {
+		c.lastSentContent, c.lastSentAt = content, time.Now()
+		c.finishLocked("finished")
 	}
 	c.mu.Unlock()
-
 	if err != nil {
 		return err
 	}
-	// DingTalk does not refresh the conversation-list preview when an AI Card
-	// is finalized. Opt-in to a separate normal message to refresh it.
+	// The optional preview is part of the same caller operation.
 	if c.platform.cardFinalPreviewMessage {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if sendErr := c.platform.Reply(ctx, c.replyCtx, content); sendErr != nil {
 			slog.Warn("dingtalk: final preview message failed", "error", sendErr, "outTrackId", c.outTrackId)
 		} else {

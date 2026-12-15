@@ -1,5 +1,7 @@
 # Usage Guide
 
+[English](usage.md) | [中文](usage.zh-CN.md) | [Русский](usage.ru.md)
+
 Complete guide to using cc-connect features.
 
 ## Table of Contents
@@ -16,6 +18,7 @@ Complete guide to using cc-connect features.
 - [Voice Messages (STT)](#voice-messages-speech-to-text)
 - [Voice Reply (TTS)](#voice-reply-text-to-speech)
 - [Image and File Send-Back](#image-and-file-send-back)
+- [Lifecycle Hooks](#lifecycle-hooks)
 - [Scheduled Tasks (Cron)](#scheduled-tasks-cron)
 - [Shell Configuration](#shell-configuration)
 - [Multi-Bot Relay](#multi-bot-relay)
@@ -55,6 +58,8 @@ Use `/ps` (or `/btw`) to add instructions while a task is running. An idle sessi
 
 With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement starts a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
 
+Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
+
 cc-connect rotates to a fresh session automatically after long inactivity:
 
 ```toml
@@ -75,6 +80,12 @@ To restore the previous behavior of always continuing, set `reset_on_idle_mins =
 
 ---
 
+### Find a previous task
+
+Use `/list` to browse this project's sessions, or `/search postgres` to find a session by its name, ID, or messages saved by cc-connect in the current conversation and workspace. A matching history excerpt helps identify the task. Select the result's button where supported, or copy its full `/switch <id>` command, then use `/history` to read the conversation. Generated targets use an exact `id:` selector so numeric IDs cannot be mistaken for list positions. References expire when their session store is recreated or its working directory changes; refresh `/list` or `/search` to select again.
+
+`/new <name>` starts with an empty context and preserves the previous conversation for an explicit switch back. Search returns at most 20 results; use a more specific keyword for more matches. History search does not scan backend-only transcripts or other chats. Sessions hidden from the normal list are also excluded from search.
+
 ## Permission Modes
 
 All agents support permission modes switchable at runtime via `/mode`.
@@ -91,12 +102,59 @@ All agents support permission modes switchable at runtime via `/mode`.
 
 ### Codex Modes
 
-| Mode | Config Value | Behavior |
-|------|-------------|----------|
-| Suggest | `suggest` | Only trusted commands run without approval |
-| Auto Edit | `auto-edit` | Model decides when to ask |
-| Full Auto | `full-auto` | Auto-approve with sandbox |
-| YOLO | `yolo` | Bypass all approvals and sandbox |
+| Mode | Config value | `exec` (default backend) | `app_server` |
+|------|-------------|--------------------------|--------------|
+| Suggest | `suggest` | Read-only; no interactive approvals | Read-only; approval on request |
+| Auto Edit | `auto-edit` | Workspace-write; no approvals | Workspace-write; no approvals |
+| Full Auto | `full-auto` | Workspace-write; no approvals | Workspace-write; no approvals |
+| YOLO | `yolo` | Bypass approvals and sandbox | Bypass approvals and sandbox |
+
+These sandbox selections apply when `permission_profile` is unset. With a named profile, its filesystem and network rules take precedence in every mode.
+
+### Codex permission profiles
+
+With `backend = "app_server"`, set `permission_profile` to select a named profile from the Codex configuration used by that process:
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+mode = "suggest"
+permission_profile = "chat-workspace"
+```
+
+Define the profile in the relevant Codex config (for example, `config.toml` under `codex_home`):
+
+```toml
+default_permissions = "chat-workspace"
+
+[permissions.chat-workspace.filesystem]
+":minimal" = "read"
+":workspace_roots" = "read"
+
+[permissions.chat-workspace.network]
+enabled = false
+```
+
+The profile replaces the mode's legacy sandbox selection for both new and resumed sessions; the mode still determines the approval policy. Without this option, existing behavior is unchanged. The adapter rejects the option on the `exec` backend and refuses to use a session unless Codex confirms the requested profile. This requires a Codex version supporting named profiles and `activePermissionProfile` (verified with 0.164.0).
+
+`work_dir` and a read-only sandbox alone do not restrict reads to the project. Selective read access requires a compatible Codex sandbox; on Windows, use the [MXC sandbox configuration](https://learn.chatgpt.com/docs/windows/windows-sandbox). Permission profiles govern local sandboxed tools, not independent MCP/connectors, and approved escalations may grant additional access. See the [official permissions documentation](https://learn.chatgpt.com/docs/permissions).
+
+### Experimental Codex Goal continuation
+
+For `type = "codex"` with the default `exec` backend, enable automatic continuation of an existing native Codex Goal:
+
+```toml
+[projects.agent.options]
+goal_auto_continue = true
+# Optional: omit or use 0 for unlimited continuations per user turn.
+goal_max_continuations = 3
+# Optional internal prompt (Codex exec rejects empty stdin).
+goal_continuation_prompt = "Continue toward the active goal and stop when it is complete."
+```
+
+After a successful turn, cc-connect reads the latest recognized Goal snapshot from the Codex rollout. Only `active` starts another turn. Queued user messages take priority; internal continuation prompts do not appear in cc-connect user history. `/stop`, failed turns, terminal statuses, and unreadable state stop continuation.
+
+This experimental option uses version-sensitive rollout records, including native Goal events and serialized Goal tool-result snapshots. A snapshot can lag a Goal changed in another client; changes absent from the rollout cannot be detected. It creates no Goals and adds no `/goal` chat command. It applies only to the exec backend; app-server continuation is owned by Codex. Unlimited continuation can consume tokens until the observed status changes, so configure a positive cap when desired.
 
 ### Codex CLI discovery on macOS
 
@@ -118,6 +176,57 @@ cmd = ["/path with spaces/codex", "--profile", "work"]
 
 This runs the bundled CLI using the existing Codex adapter. Desktop-only tools and shared-thread locking have separate requirements; see [Desktop backend discussion #651](https://github.com/chenhg5/cc-connect/issues/651) and [thread writer conflict #1909](https://github.com/chenhg5/cc-connect/issues/1909).
 
+### Codex home directory (`codex_home`)
+
+By default the Codex adapter uses the same Codex home as your terminal and the Codex desktop app. The adapter resolves the home in this order: the project `codex_home` option, then `CODEX_HOME` from the environment that starts cc-connect, then `~/.codex`. A configured `codex_home` is exported as `CODEX_HOME` to the Codex CLI for both the `exec` and `app_server` backends, and `/list` reads sessions from the same resolved home.
+
+Sharing one home has a cost. When the Codex desktop app holds the thread writer lock for a conversation, a later `codex exec resume` fails with `thread-store conflict: ... already has an active writer (code -32600)`. Give a project its own home when it must not share threads:
+
+```toml
+[projects.agent.options]
+codex_home = "/Users/you/.codex-cc-connect"
+```
+
+- Put the option under `[projects.agent.options]`. Options under `[projects.platforms.options]` are per-platform and never reach the agent.
+- Use an absolute path that already exists. `codex_home` does not expand `~`, so `~/.codex-cc-connect` reaches the CLI literally, and the CLI does not create the directory. cc-connect creates it only when it writes provider configuration, which a subscription login never does.
+- Copy `auth.json` and `config.toml` from your default Codex home to reuse the login and settings. cc-connect writes `auth.json` only for provider API keys and never writes `config.toml` for a subscription login.
+- The trade-off: conversations in the isolated home no longer appear in the Codex desktop app, and the desktop app's conversations cannot be resumed by this project. The two clients stop sharing threads.
+
+Create the directory and copy the login files before the first message:
+
+```sh
+mkdir -p ~/.codex-cc-connect
+cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
+```
+
+Then set the absolute path under `[projects.agent.options]`, for example `/Users/you/.codex-cc-connect`. To reuse one isolated home across projects, set `CODEX_HOME` in the environment that starts cc-connect instead; an explicit `codex_home` wins over the environment variable.
+
+### Codex managed workspace dependencies (experimental)
+
+Codex artifact skills that call `load_workspace_dependencies` can use a
+locally installed managed runtime, including the bundled `@oai/artifact-tool`.
+This option is off by default and requires the local stdio transport for
+the Codex `app_server` backend.
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# Optional override
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect checks the configured runtime path first, then
+`CODEX_PRIMARY_RUNTIME` from the environment that starts cc-connect, then
+`~/.cache/codex-runtimes/codex-primary-runtime`. The runtime must already be
+installed for the host OS and architecture. cc-connect validates its manifest
+and required files and directories. It uses the installed files as-is.
+
+After enabling the option, use `/new` for threads that do not already have the
+tool registered. The tool returns absolute runtime paths to the Codex session.
+Enable it only for trusted projects and users.
+
 ### Cursor Agent Modes
 
 | Mode | Config Value | Behavior |
@@ -126,6 +235,13 @@ This runs the bundled CLI using the existing Codex adapter. Desktop-only tools a
 | Force (YOLO) | `force` / `yolo` | Auto-approve all |
 | Plan | `plan` | Read-only analysis |
 | Ask | `ask` | Q&A style, read-only |
+
+For Cursor projects, the optional `instructions_file` setting under `[projects.agent.options]`
+prepends a UTF-8 file to each prompt, including resumed turns. The file is read again on
+every turn so edits take effect without restarting the agent. An unreadable file rejects
+the turn explicitly. Leave it unset to keep the existing prompt behavior.
+
+`/memory` reads and appends `<work_dir>/AGENTS.md`, which the Cursor CLI loads on every session. `/cron setup` writes the same file. If you set `instructions_file`, point it at that same `AGENTS.md`; `/memory` still writes `<work_dir>/AGENTS.md` when the two paths differ. Cursor has no user-level memory file, so `/memory global` is unsupported.
 
 ### Gemini CLI Modes
 
@@ -142,6 +258,18 @@ This runs the bundled CLI using the existing Codex adapter. Desktop-only tools a
 |------|-------------|----------|
 | Default | `default` | Standard permissions |
 | YOLO | `yolo` | Skip all checks |
+
+> **OpenCode `question` tool:** `opencode run --format json` cannot forward or
+> answer OpenCode's native interactive `question` tool, so a model calling it
+> would hang the turn forever. cc-connect therefore denies that tool for its
+> OpenCode sessions (it sets `"question": "deny"` in `OPENCODE_PERMISSION`,
+> keeping any other permissions you configured there). When resuming an existing
+> session, it also checks the session's persisted permission rules through a
+> temporary loopback `opencode serve` and appends a wildcard deny for `question`
+> if needed. That resumed-session check is best effort: if it cannot be applied,
+> cc-connect logs a warning and still sends the message, and the turn can still
+> hang if the model calls `question`. The model can still ask for clarification
+> as ordinary chat text.
 
 ### Configuration
 
@@ -199,13 +327,22 @@ name = "minimax"
 api_key = "your-minimax-api-key"
 # Use https://api.minimaxi.com/v1 for China-region accounts.
 base_url = "https://api.minimax.io/v1"
-model = "MiniMax-M2.7"
+model = "MiniMax-M3.1-Flash"
 
 # For Bedrock, Vertex, etc.
 [[projects.agent.providers]]
 name = "bedrock"
 env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_PROFILE = "bedrock" }
 ```
+
+With either direct MiniMax preset, select `MiniMax-M4` using `/model`. Claude Code and Codex offer `low`, `medium`, `high`, `xhigh`, and `max` through `/reasoning`. M4 uses `max` when a saved level is unset or unsupported.
+
+When exactly one provider applies to the agent, cc-connect selects it automatically.
+If several apply, set `provider = "name"` under `[projects.agent.options]` to choose one;
+otherwise none is selected. Claude Code environment values are applied in this order:
+`options.env`, active provider `env`, then session env (later values win).
+If requests still reach a different endpoint, check Claude Code's `settings.json`
+for conflicting environment values and remove them there.
 
 ### CLI Commands
 
@@ -835,6 +972,27 @@ Notes:
 
 ---
 
+## Lifecycle Hooks
+
+`[[hooks]]` rules run a shell command or POST to an HTTP endpoint when a lifecycle event fires. The event names are `message.received`, `message.sent`, `session.started`, `session.ended`, `turn.cancelled`, `cron.triggered`, `timer.triggered`, `permission.requested`, `error`, plus the wildcard `*`.
+
+### `/stop` and `turn.cancelled`
+
+For agents that support graceful cancellation (Claude Code and ACP-based agents), `/stop` interrupts the current turn but keeps the agent process and the conversation alive, so `/compress`, `/clear`, and `/resume` keep working afterwards. A stop is therefore no longer necessarily a session end.
+
+`stop_hook_event` selects which event `/stop` fires:
+
+```toml
+# Default: keeps the historical behaviour, existing rules keep firing.
+stop_hook_event = "session.ended"
+
+# Opt in: fire the precise event when the turn was cancelled and the
+# session was kept alive.
+stop_hook_event = "turn.cancelled"
+```
+
+In both modes `session.ended` is fired when the session really is torn down: the agent has no graceful cancel, or cancellation failed and the process was killed. A `/stop` fires exactly one of the two events, so rules matching `event = "*"` still receive one event per stop.
+
 ## Scheduled Tasks (Cron)
 
 Create scheduled tasks that run automatically.
@@ -969,6 +1127,57 @@ cc-connect relay send --to gemini "What do you think about this architecture?"
 
 ## Daemon Mode
 
+### Compare terminal and daemon environments
+
+`cc-connect daemon doctor --config /path/to/config.toml --lang en` emits JSON
+without starting or changing a service. Add `--env NAME1,NAME2` for additional
+required environment variables; `${ENV_NAME}` references in TOML string values
+are discovered automatically (comments are ignored).
+
+Linux/systemd is currently supported. The command queries only service state and
+PID, verifies the running executable against installation metadata, and checks
+process start time before and after collecting a snapshot, then confirms the
+service still has the same active MainPID. A restart during collection remains
+unknown. Its service query has
+a five-second context deadline. It reads the process start environment, not an
+agent subprocess's environment. `run_as_user`, later environment changes and
+credential validity are outside this comparison.
+
+The report contains only names and comparison states. HOME/PATH are `same` or
+`different`; credential variables use `same_presence`, `daemon_missing`,
+`terminal_missing` or `both_missing`, without comparing or outputting their
+values. `config_file` compares current file identity rather than loaded content.
+Different contents at the same path, or a file modified after startup, require
+separate investigation. The command never prints raw service output or parser
+errors. No environment values are written to a report or to disk.
+
+On macOS and Windows, the optional `definition` section reads installation intent
+from the current user's launchd plist or the generated Task Scheduler launcher
+script. It never executes the script. Custom or ambiguous definitions stay
+`unknown`. `recorded_same` / `recorded_different` compare selected path candidates;
+`recorded_present` records only variable presence. `not_recorded` can mean the
+value is inherited, not that it is missing at runtime. Configuration and executable
+candidates compare current file identities, not startup contents.
+
+This does not query the running launchd/Task Scheduler process or prove the
+service uses that definition. Top-level process evidence remains `unknown` and
+exit 2 on these platforms. No credentials or environment values are output.
+
+Exit 0 means these comparisons match, **not that the bridge is healthy**. Exit 1
+means differences/missing prerequisites need review. Exit 2 means evidence is
+incomplete or usage is invalid. Stopped services, missing metadata, insufficient
+process access, unexpected process arguments and unsupported managers remain
+`unknown`. macOS and Windows runtime environment inspection is not yet supported;
+compilation on those platforms does not validate their daemon behavior.
+
+For HOME/PATH differences or missing variables, inspect the service definition as
+the service owner and compare it with the terminal's intended environment. Review
+the required variables before editing the service and restarting it manually.
+For `config_file` differences, verify the terminal `--config` and the installed
+`--work-dir`. This command never reinstalls or restarts a daemon automatically.
+
+
+
 Run as background service.
 
 ```bash
@@ -1007,6 +1216,8 @@ type = "claudecode"
 /workspace init <git-url>     Clone and bind repo
 /workspace unbind             Remove binding
 /workspace list               List all bindings
+/workspace recent             Projects/workspaces used in this conversation
+/workspace switch <id>        Return to a workspace from the recent list
 ```
 
 ### How It Works
@@ -1224,51 +1435,21 @@ Empty responses from OpenClaw are almost always a missing pairing step
 (issue #432). Re-run `openclaw pair` and re-approve before debugging
 anything else. Reference: <https://zhuanlan.zhihu.com/p/2005687480976970296>
 
-### Personal WeChat group chat — finding the right `chat_id` (issue #805)
+### Personal WeChat group chat is not feasible (correction for issue #805 docs)
 
-Personal WeChat (the `weixin` platform) supports group chats. To bind the
-bot to a specific group, set `chat_id` in `[[projects.platforms.options]]`
-to the **group chat ID**, not an individual user ID. Group chat IDs always
-end with `@chatroom`, for example:
+Personal WeChat (`weixin` / ilink) bots are **not normal WeChat contacts**.
+You usually cannot find them via a group's "Add members" search, and there
+is no "invite bot to group" API. **Group chat is therefore not a workable
+path on this channel.** Do not expect `chat_id=…@chatroom` or
+"share the QR into a group like adding a friend" to make group chat work.
 
-```toml
-[[projects.platforms]]
-type = "weixin"
+**Recommended:**
 
-[projects.platforms.options]
-token = "ilink_bot_bearer_token"
-chat_id = "your_group_chat_id@chatroom"   # group chats end with @chatroom
-```
+- Have each person scan / open the bot link and use **private chat**.
+- If you need in-group `@bot` collaboration, use Feishu, DingTalk, or
+  WeCom (those can run alongside `weixin` on the same project).
 
-**How to find the group chat ID:**
-
-1. Start cc-connect and let the bot be in the target group.
-2. Send any message in the group from a known allowed account.
-3. Check the cc-connect logs — the incoming `chat_id` (ending in
-   `@chatroom`) is logged at the moment the message is received. Copy
-   that value into `chat_id`.
-
-Leave `chat_id` empty (or omit the key) to respond to every chat the bot
-is in. Set it to a specific value to restrict the bot to that group or
-user only.
-
-Common pitfalls:
-
-- **"How do I add the bot to a group?"** Personal WeChat bots are added
-  by scanning the QR code *inside* the group with the linked WeChat
-  account, or by sharing the QR via the personal chat and then opening
-  it inside the target group. There is no API-side "invite bot to group"
-  call; the bot becomes a group member the same way any other WeChat
-  contact does.
-- **Bot never receives group messages** — make sure the group is bound
-  to your cc-connect instance. If `allow_from` is set, the first user
-  to message in the group is recorded; if the binding is to a
-  different user, the bot stays silent.
-- **Bot replies in private but ignores the group (or vice versa)** —
-  duplicate the `[[projects.platforms]]` block, one with `chat_id` set
-  to the group and one without, to cover both surfaces.
-
-For more on the `weixin` platform, see [docs/weixin.md](./weixin.md).
+See [docs/weixin.md](./weixin.md) for the full limitation note.
 
 ### Telegram proxy / outbound restrictions (issue #245)
 
@@ -1294,3 +1475,36 @@ tunneled through it.
 
 Full reference: [docs/telegram.md](./telegram.md#21-optional-use-a-proxy).
 This option was added in PR #389.
+
+### Offline five-stage doctor
+
+Run `cc-connect doctor --config /path/to/config.toml` before starting the bridge.
+Use `--project NAME` to limit agent/platform prerequisites, `--format json` for
+structured output, and `--lang en|zh|zh-TW|ja|es` for translated guidance.
+The five stable stage IDs are `authentication`, `permissions`, `connection`,
+`daemon`, and `delivery`. Each includes a status, evidence detail and next step.
+
+This preflight is offline and read-only: it does not construct agents/platforms,
+refresh authentication, run inference, send messages or change service settings.
+A configured token or installed CLI is not proof of authentication or delivery.
+Missing runtime evidence is `unknown`, never `pass`. Exit 1 means a failed
+prerequisite or invalid configuration; exit 2 means verification is incomplete
+(or command usage is invalid). Help exits 0. No offline result certifies that the
+bridge is healthy. Check `/doctor` in the running bridge for runtime evidence.
+
+The daemon stage also includes `daemon_environment` evidence from the same
+collector used by `cc-connect daemon doctor`. On Linux, a verified running
+process snapshot can establish whether HOME, PATH, required variable presence
+and the configuration file candidate match the terminal. A matching daemon
+stage certifies only those comparisons: authentication, permissions, connection
+and delivery still need runtime evidence, so the overall report remains incomplete.
+Missing or unsupported process evidence stays `unknown`. The command queries
+local service state with a deadline; it does not start or repair a service.
+Installation metadata remains a fallback prerequisite check and may be stale.
+Existing `doctor user-isolation` remains a separate Unix subcommand.
+
+### Return to a project from IM
+
+In multi-workspace mode, `/workspace recent` shows the current binding and up to five earlier workspaces for this conversation. Select a row or copy its `/workspace switch <id>` command to return and list that workspace's sessions. The reference remains stable when the list order changes; it is resolved again against this conversation's recent history, and a missing directory is rejected. Other channels' bindings are not included. Existing `/workspace list` remains the administrative binding overview.
+
+`/current` and `/status` include navigation to sessions and history. Administrators also get `/diff` and `/web` entries from status; the commands keep their existing authorization and Web login requirements. `/diff` uses the existing HTML attachment or text fallback. `/web` reports the configured Web address; it does not automatically expose a local service to the phone or add a token to a link.

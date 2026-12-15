@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -172,7 +173,7 @@ func sanitizePathSegment(s string) string {
 
 // New constructs a Weixin platform. Required options: token.
 // Optional: base_url, cdn_base_url (default https://novac2c.cdn.weixin.qq.com/c2c), allow_from, route_tag, account_id, long_poll_timeout_ms,
-// state_dir (override persistence dir), proxy, cc_data_dir + cc_project (injected by main).
+// state_dir (override persistence dir), proxy, cdn_use_proxy, cc_data_dir + cc_project (injected by main).
 func New(opts map[string]any) (core.Platform, error) {
 	token, _ := opts["token"].(string)
 	if strings.TrimSpace(token) == "" {
@@ -216,6 +217,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 
 	httpClient := &http.Client{Timeout: defaultAPITimeout}
+	var proxy *url.URL
 	if proxyURL, _ := opts["proxy"].(string); proxyURL != "" {
 		u, err := url.Parse(proxyURL)
 		if err != nil {
@@ -228,12 +230,22 @@ func New(opts map[string]any) (core.Platform, error) {
 		}
 		httpClient.Transport = &http.Transport{Proxy: http.ProxyURL(u)}
 		slog.Info("weixin: using proxy", "proxy", u.Redacted())
+		proxy = u
 	}
 
 	// CDN 客户端：微信国内 CDN 必须直连，绕过环境变量中的代理（如 HTTPS_PROXY）
 	cdnHttpClient := &http.Client{
 		Timeout:   60 * time.Second,
 		Transport: &http.Transport{Proxy: nil},
+	}
+	// cdn_use_proxy: send CDN uploads/downloads through `proxy` as well, for hosts
+	// that cannot reach the mainland CDN directly (e.g. some overseas regions).
+	if pickBool(opts["cdn_use_proxy"]) {
+		if proxy == nil {
+			return nil, fmt.Errorf("weixin: cdn_use_proxy requires proxy")
+		}
+		cdnHttpClient.Transport = &http.Transport{Proxy: http.ProxyURL(proxy)}
+		slog.Info("weixin: CDN uses proxy", "proxy", proxy.Redacted())
 	}
 
 	if burstLimit <= 0 {
@@ -836,6 +848,10 @@ func (p *Platform) sendChunks(ctx context.Context, replyCtx any, content string,
 		return nil
 	}
 	chunks := core.SplitMessageCodeFenceAware(content, maxWeixinChunk)
+	// Standalone blank text has no ilink item. Skip those transport fragments
+	// instead of falsely reporting an incomplete message. Code wrappers keep
+	// whitespace-only code fragments nonblank, so their spacing is preserved.
+	chunks = slices.DeleteFunc(chunks, func(chunk string) bool { return strings.TrimSpace(chunk) == "" })
 	total := len(chunks)
 	for i, chunk := range chunks {
 		// Add delay between chunks to avoid rate limiting (except for first chunk)
@@ -861,6 +877,9 @@ func (p *Platform) sendChunks(ctx context.Context, replyCtx any, content string,
 				if nerr := p.api.sendText(ctx, rc.peerUserID, notice, rc.contextToken, noticeID); nerr != nil {
 					slog.Warn("weixin: failed to send incomplete-delivery notice", "peer", rc.peerUserID, "error", nerr)
 				}
+			}
+			if i > 0 {
+				return fmt.Errorf("weixin: send chunk %d/%d after accepted prefix: %w: %w", i+1, total, core.ErrMaybeDelivered, err)
 			}
 			return fmt.Errorf("weixin: send chunk %d/%d: %w", i+1, total, err)
 		}
@@ -893,10 +912,11 @@ func (p *Platform) sendChunk(ctx context.Context, rc *replyContext, chunk string
 }
 
 func truncatePreview(s string, max int) string {
-	if len(s) <= max {
+	runes := []rune(s)
+	if len(runes) <= max {
 		return s
 	}
-	return s[:max] + "..."
+	return string(runes[:max]) + "..."
 }
 
 // ReconstructReplyCtx implements core.ReplyContextReconstructor for cron / proactive sends.

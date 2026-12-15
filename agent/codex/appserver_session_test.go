@@ -1,12 +1,14 @@
 package codex
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"sync"
@@ -327,6 +329,10 @@ func TestAppServerSession_ReadLoopHandlesLargeResponseLine(t *testing.T) {
 	s.wg.Add(1)
 	go s.readLoop(&input)
 
+	// readLoop parses the 11 MiB line twice (probe envelope + full
+	// response). Under -race on a loaded CI runner that takes well over
+	// the previous 2s budget; give it generous headroom so the test stays
+	// green while still catching genuine hangs.
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
@@ -339,11 +345,55 @@ func TestAppServerSession_ReadLoopHandlesLargeResponseLine(t *testing.T) {
 		if decoded.Thread.ID != "thread-large" {
 			t.Fatalf("thread id = %q, want thread-large", decoded.Thread.ID)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(30 * time.Second):
+		// The budget is for a hung read loop, not for machine speed: what this
+		// asserts is that readJSONLines has no 64 KB scanner cap, and decoding
+		// 11 MB on a loaded CI runner can take far longer than the 2 s it used
+		// to allow (2026-10-29: it timed out there while green on every local
+		// run and on the CI re-run of the same commit).
 		t.Fatal("timed out waiting for large response")
 	}
 
 	s.wg.Wait()
+}
+
+func TestAppServerSession_StderrLoopDrainsPastOverlongLine(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	s := &appServerSession{ctx: ctx}
+	r, w := io.Pipe()
+	s.wg.Add(1)
+	go s.stderrLoop(r)
+
+	// io.Pipe is unbuffered, so every write below only returns once the loop
+	// has consumed it; a loop that stopped reading would block the writer.
+	written := make(chan error, 1)
+	writerDone := make(chan struct{})
+	t.Cleanup(func() {
+		_ = r.Close()
+		_ = w.Close()
+		<-writerDone
+		s.wg.Wait()
+	})
+	go func() {
+		defer close(writerDone)
+		if _, err := w.Write([]byte(strings.Repeat("x", 2*1024*1024) + "\n")); err != nil {
+			written <- err
+			return
+		}
+		_, err := w.Write([]byte("after overlong line\n"))
+		written <- err
+	}()
+
+	select {
+	case err := <-written:
+		if err != nil {
+			t.Fatalf("write stderr: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("stderrLoop stopped draining after an over-long line")
+	}
 }
 
 func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
@@ -380,6 +430,9 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 	if got := request.Params["persistExtendedHistory"]; got != false {
 		t.Fatalf("persistExtendedHistory = %#v, want false", got)
 	}
+	if got := request.Params["excludeTurns"]; got != true {
+		t.Fatalf("excludeTurns = %#v, want true", got)
+	}
 
 	s.handleResponse(rpcResponseEnvelope{
 		ID: request.ID,
@@ -395,6 +448,365 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for thread resume")
+	}
+}
+
+func TestAppServerSession_SendSteersActiveTurn(t *testing.T) {
+	s, stdin := newSendTestSession(t, "turn-1", "buffered answer")
+	request, err := sendAndRespond(t, s, stdin, "focus on the requested fix", map[string]any{"turnId": "turn-1"})
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if request.Method != "turn/steer" {
+		t.Fatalf("method = %q, want turn/steer", request.Method)
+	}
+	if got := request.Params["threadId"]; got != "thread-1" {
+		t.Fatalf("threadId = %v, want thread-1", got)
+	}
+	if got := request.Params["expectedTurnId"]; got != "turn-1" {
+		t.Fatalf("expectedTurnId = %v, want turn-1", got)
+	}
+	if got := request.Params["input"]; got == nil {
+		t.Fatal("input = nil, want structured steering input")
+	}
+
+	currentTurn, pendingMsgs := sendTestState(s)
+	if currentTurn != "turn-1" {
+		t.Fatalf("current turn = %q, want turn-1", currentTurn)
+	}
+	if len(pendingMsgs) != 1 || pendingMsgs[0] != "buffered answer" {
+		t.Fatalf("pending messages = %v, want buffered answer", pendingMsgs)
+	}
+
+	completedItem, err := json.Marshal(map[string]any{
+		"threadId": "thread-1",
+		"turnId":   "turn-1",
+		"item":     map[string]any{"type": "agentMessage", "text": "complete final answer"},
+	})
+	if err != nil {
+		t.Fatalf("marshal completed item: %v", err)
+	}
+	s.handleNotification("item/completed", completedItem)
+	completedTurn, err := json.Marshal(map[string]any{
+		"threadId": "thread-1",
+		"turn":     map[string]any{"id": "turn-1", "status": "completed"},
+	})
+	if err != nil {
+		t.Fatalf("marshal completed turn: %v", err)
+	}
+	s.handleNotification("turn/completed", completedTurn)
+
+	firstText := waitForEvent(t, s.events)
+	finalText := waitForEvent(t, s.events)
+	resultEvent := waitForEvent(t, s.events)
+	if firstText.Type != core.EventText || firstText.Content != "buffered answer" {
+		t.Fatalf("first text event = %#v, want buffered answer", firstText)
+	}
+	if finalText.Type != core.EventText || finalText.Content != "complete final answer" {
+		t.Fatalf("final text event = %#v, want complete final answer", finalText)
+	}
+	if resultEvent.Type != core.EventResult || !resultEvent.Done {
+		t.Fatalf("result event = %#v, want one completed result", resultEvent)
+	}
+}
+
+func TestAppServerSession_SendStartsIdleTurn(t *testing.T) {
+	s, stdin := newSendTestSession(t, "", "stale message")
+	request, err := sendAndRespond(t, s, stdin, "start new work", map[string]any{"turn": map[string]any{"id": "turn-2"}})
+	if err != nil {
+		t.Fatalf("Send() error = %v", err)
+	}
+	if request.Method != "turn/start" {
+		t.Fatalf("method = %q, want turn/start", request.Method)
+	}
+	currentTurn, pendingMsgs := sendTestState(s)
+	if currentTurn != "turn-2" {
+		t.Fatalf("current turn = %q, want turn-2", currentTurn)
+	}
+	if len(pendingMsgs) != 0 {
+		t.Fatalf("pending messages = %v, want none", pendingMsgs)
+	}
+}
+
+func TestAppServerSession_SendRejectsMismatchedSteeringTurn(t *testing.T) {
+	s, stdin := newSendTestSession(t, "turn-1", "buffered answer")
+	_, err := sendAndRespond(t, s, stdin, "steer current work", map[string]any{"turnId": "turn-other"})
+	if err == nil || !strings.Contains(err.Error(), "turn/steer") || !strings.Contains(err.Error(), "turn-other") {
+		t.Fatalf("Send() error = %v, want mismatched turn/steer error", err)
+	}
+	currentTurn, pendingMsgs := sendTestState(s)
+	if currentTurn != "turn-1" {
+		t.Fatalf("current turn = %q, want turn-1", currentTurn)
+	}
+	if len(pendingMsgs) != 1 || pendingMsgs[0] != "buffered answer" {
+		t.Fatalf("pending messages = %v, want buffered answer", pendingMsgs)
+	}
+}
+
+func TestAppServerSession_SteerFailureReleasesStaleTurnForNextSend(t *testing.T) {
+	s, _ := newSendTestSession(t, "turn-stale", "buffered answer")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	s.stdin = nil
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			var request clientRequestProbe
+			if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+				return
+			}
+			response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+			if request.Method == "turn/steer" {
+				response["error"] = map[string]any{"code": -32602, "message": "expectedTurnId does not match active turn"}
+			} else {
+				response["result"] = map[string]any{"turn": map[string]any{"id": "turn-fresh"}}
+			}
+			if err := json.NewEncoder(conn).Encode(response); err != nil {
+				return
+			}
+		}
+	}()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin = conn
+	t.Cleanup(func() { _ = conn.Close() })
+	s.wg.Add(1)
+	go s.readLoop(conn)
+	err = s.Send("guide stale work", "", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "turn/steer") {
+		t.Fatalf("steer error = %v, want turn/steer failure", err)
+	}
+	currentTurn, pendingMsgs := sendTestState(s)
+	if currentTurn != "" {
+		t.Fatalf("current turn = %q, want stale turn cleared", currentTurn)
+	}
+	if len(pendingMsgs) != 1 || pendingMsgs[0] != "buffered answer" {
+		t.Fatalf("pending messages = %v, want buffered answer preserved", pendingMsgs)
+	}
+
+	err = s.Send("start fresh work", "", nil, nil)
+	if err != nil {
+		t.Fatalf("next Send() error = %v", err)
+	}
+	currentTurn, _ = sendTestState(s)
+	if currentTurn != "turn-fresh" {
+		t.Fatalf("current turn after recovery = %q, want turn-fresh via turn/start", currentTurn)
+	}
+}
+
+func TestAppServerSession_SteerFailureDoesNotClearDifferentActiveTurn(t *testing.T) {
+	s, _ := newSendTestSession(t, "turn-old", "buffered answer")
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = listener.Close() })
+	go func() {
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		t.Cleanup(func() { _ = conn.Close() })
+		scanner := bufio.NewScanner(conn)
+		for scanner.Scan() {
+			var request clientRequestProbe
+			if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+				return
+			}
+			s.stateMu.Lock()
+			s.currentTurn = "turn-new"
+			s.stateMu.Unlock()
+			if err := json.NewEncoder(conn).Encode(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32602, "message": "expectedTurnId does not match active turn"}}); err != nil {
+				return
+			}
+		}
+	}()
+	conn, err := net.Dial("tcp", listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.stdin = conn
+	t.Cleanup(func() { _ = conn.Close() })
+	s.wg.Add(1)
+	go s.readLoop(conn)
+	err = s.steerTurn("thread-1", "turn-old", nil)
+	if err == nil || !strings.Contains(err.Error(), "expectedTurnId") {
+		t.Fatalf("steer error = %v, want expectedTurnId failure without clearing the new turn", err)
+	}
+	if currentTurn, _ := sendTestState(s); currentTurn != "turn-new" {
+		t.Fatalf("current turn = %q, want newer turn retained", currentTurn)
+	}
+}
+
+func TestAppServerSession_SendSteerTransientFailureKeepsRunningTurn(t *testing.T) {
+	cases := []struct {
+		name    string
+		rpcCode int
+		rpcMsg  string
+	}{
+		{
+			name:    "internal_transient_error",
+			rpcCode: -32603,
+			rpcMsg:  "steer temporarily unavailable",
+		},
+		{
+			name:    "method_not_found",
+			rpcCode: -32601,
+			rpcMsg:  "Method not found",
+		},
+		{
+			name:    "unrelated_invalid_params",
+			rpcCode: -32602,
+			rpcMsg:  "input must not be empty",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newSendTestSession(t, "turn-running", "buffered answer")
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					var request clientRequestProbe
+					if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+						return
+					}
+					if err := json.NewEncoder(conn).Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      request.ID,
+						"error":   map[string]any{"code": tc.rpcCode, "message": tc.rpcMsg},
+					}); err != nil {
+						return
+					}
+				}
+			}()
+			conn, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.stdin = conn
+			t.Cleanup(func() { _ = conn.Close() })
+			s.wg.Add(1)
+			go s.readLoop(conn)
+
+			err = s.Send("follow up guidance", "", nil, nil)
+			if err == nil || !strings.Contains(err.Error(), "turn/steer") {
+				t.Fatalf("Send() error = %v, want turn/steer failure", err)
+			}
+			currentTurn, pendingMsgs := sendTestState(s)
+			if currentTurn != "turn-running" {
+				t.Fatalf("current turn = %q, want turn-running preserved after non-stale steer failure", currentTurn)
+			}
+			if len(pendingMsgs) != 1 || pendingMsgs[0] != "buffered answer" {
+				t.Fatalf("pending messages = %v, want buffered answer preserved", pendingMsgs)
+			}
+
+			s.handleNotification("turn/completed", notificationProbe(t, map[string]any{
+				"threadId": "thread-1",
+				"turn":     map[string]any{"id": "turn-running", "status": "completed"},
+			}))
+
+			firstText := waitForEvent(t, s.events)
+			resultEvent := waitForEvent(t, s.events)
+			if firstText.Type != core.EventText || firstText.Content != "buffered answer" {
+				t.Fatalf("first text event = %#v, want buffered answer", firstText)
+			}
+			if resultEvent.Type != core.EventResult || !resultEvent.Done {
+				t.Fatalf("result event = %#v, want completed EventResult", resultEvent)
+			}
+		})
+	}
+
+	staleCases := []struct {
+		name    string
+		rpcCode int
+		rpcMsg  string
+	}{
+		{
+			name:    "no_active_turn",
+			rpcCode: -32602,
+			rpcMsg:  "thread-1: no active turn",
+		},
+		{
+			name:    "expected_active_turn_id_mismatch",
+			rpcCode: -32602,
+			rpcMsg:  "expected active turn id `turn-2`, got `turn-stale`",
+		},
+	}
+
+	for _, tc := range staleCases {
+		t.Run("stale_"+tc.name, func(t *testing.T) {
+			s, _ := newSendTestSession(t, "turn-stale", "buffered answer")
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					var request clientRequestProbe
+					if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+						return
+					}
+					response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+					if request.Method == "turn/steer" {
+						response["error"] = map[string]any{"code": tc.rpcCode, "message": tc.rpcMsg}
+					} else {
+						response["result"] = map[string]any{"turn": map[string]any{"id": "turn-fresh"}}
+					}
+					if err := json.NewEncoder(conn).Encode(response); err != nil {
+						return
+					}
+				}
+			}()
+			conn, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.stdin = conn
+			t.Cleanup(func() { _ = conn.Close() })
+			s.wg.Add(1)
+			go s.readLoop(conn)
+
+			if err := s.Send("guide stale work", "", nil, nil); err == nil {
+				t.Fatal("Send() error = nil, want turn/steer failure")
+			}
+			if currentTurn, _ := sendTestState(s); currentTurn != "" {
+				t.Fatalf("current turn = %q, want stale turn cleared", currentTurn)
+			}
+			if err := s.Send("start fresh work", "", nil, nil); err != nil {
+				t.Fatalf("recovery Send() error = %v", err)
+			}
+			if currentTurn, _ := sendTestState(s); currentTurn != "turn-fresh" {
+				t.Fatalf("current turn = %q, want turn-fresh", currentTurn)
+			}
+		})
 	}
 }
 
@@ -492,6 +904,75 @@ func TestAppServerSession_HandleRequestUserInputEmitsAskQuestion(t *testing.T) {
 	}
 	if stdin.String() != "" {
 		t.Fatalf("request_user_input should not write before the answer, got %q", stdin.String())
+	}
+}
+
+func TestAppServerSession_ApprovalRequiresDecisionAndPreservesRPCID(t *testing.T) {
+	for _, method := range []string{"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"} {
+		for _, behavior := range []string{"allow", "deny"} {
+			t.Run(method+"/"+behavior, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				stdin := &lockedWriteCloser{}
+				s := &appServerSession{ctx: ctx, stdin: stdin, events: make(chan core.Event, 4), pendingApprovals: make(map[string]chan core.PermissionResult)}
+				s.handleServerRequest(serverRequestProbe(t, `42`, method, map[string]any{
+					"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1",
+					"command": "echo approval-test", "cwd": "/workspace", "reason": "approval-test",
+					"permissions": map[string]any{"network": map[string]any{"enabled": true}},
+				}))
+				var event core.Event
+				select {
+				case event = <-s.events:
+				case <-time.After(time.Second):
+					t.Fatal("approval event was not emitted")
+				}
+				if event.Type != core.EventPermissionRequest || event.RequestID != "42" || event.ToolName == "AskUserQuestion" || len(event.Questions) != 0 {
+					t.Fatalf("approval was misclassified: %+v", event)
+				}
+				if stdin.String() != "" {
+					t.Fatal("approval was answered before a user decision")
+				}
+				if err := s.RespondPermission("not-pending", core.PermissionResult{Behavior: "allow"}); err == nil {
+					t.Fatal("unknown approval ID was accepted")
+				}
+				if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: behavior}); err != nil {
+					t.Fatal(err)
+				}
+				var response struct {
+					ID     int `json:"id"`
+					Result struct {
+						Decision    string         `json:"decision"`
+						Permissions map[string]any `json:"permissions"`
+						Scope       string         `json:"scope"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal([]byte(waitForWrittenJSONLine(t, stdin)), &response); err != nil {
+					t.Fatal(err)
+				}
+				if response.ID != 42 {
+					t.Fatalf("RPC ID = %d, want 42", response.ID)
+				}
+				if method == "item/permissions/requestApproval" {
+					if behavior == "allow" && (len(response.Result.Permissions) != 1 || response.Result.Scope != "turn") {
+						t.Fatalf("unexpected permission grant: %+v", response.Result)
+					}
+					if behavior == "deny" && len(response.Result.Permissions) != 0 {
+						t.Fatalf("denied permissions were granted: %+v", response.Result)
+					}
+				} else {
+					want := "decline"
+					if behavior == "allow" {
+						want = "accept"
+					}
+					if response.Result.Decision != want {
+						t.Fatalf("decision = %q, want %q", response.Result.Decision, want)
+					}
+				}
+				if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: "allow"}); err == nil {
+					t.Fatal("completed approval accepted a second decision")
+				}
+			})
+		}
 	}
 }
 
@@ -1093,6 +1574,85 @@ func appServerPendingMessages(s *appServerSession) []string {
 	s.stateMu.Lock()
 	defer s.stateMu.Unlock()
 	return append([]string(nil), s.pendingMsgs...)
+}
+
+type clientRequestProbe struct {
+	ID     any            `json:"id"`
+	Method string         `json:"method"`
+	Params map[string]any `json:"params"`
+}
+
+func newSendTestSession(t *testing.T, currentTurn string, pendingMsgs ...string) (*appServerSession, *lockedWriteCloser) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	stdin := &lockedWriteCloser{}
+	s := &appServerSession{
+		ctx:          ctx,
+		cancel:       cancel,
+		events:       make(chan core.Event, 8),
+		stdin:        stdin,
+		pending:      make(map[int64]chan rpcResponseEnvelope),
+		preambleSent: true,
+		currentTurn:  currentTurn,
+		pendingMsgs:  append([]string(nil), pendingMsgs...),
+	}
+	s.alive.Store(true)
+	s.threadID.Store("thread-1")
+	return s, stdin
+}
+
+func sendAndRespond(t *testing.T, s *appServerSession, stdin *lockedWriteCloser, prompt string, result any) (clientRequestProbe, error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() {
+		done <- s.Send(prompt, "", nil, nil)
+	}()
+	request := waitForClientRequest(t, stdin)
+	response, ok := result.(rpcResponseEnvelope)
+	if !ok {
+		resultJSON, err := json.Marshal(result)
+		if err != nil {
+			t.Fatalf("marshal response: %v", err)
+		}
+		response = rpcResponseEnvelope{Result: resultJSON}
+	}
+	response.ID = request.ID
+	s.handleResponse(response)
+	select {
+	case err := <-done:
+		return request, err
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for Send")
+		return clientRequestProbe{}, nil
+	}
+}
+
+func sendTestState(s *appServerSession) (string, []string) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	return s.currentTurn, append([]string(nil), s.pendingMsgs...)
+}
+
+func waitForEvent(t *testing.T, events <-chan core.Event) core.Event {
+	t.Helper()
+	select {
+	case event := <-events:
+		return event
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for app-server event")
+		return core.Event{}
+	}
+}
+
+func waitForClientRequest(t *testing.T, w *lockedWriteCloser) clientRequestProbe {
+	t.Helper()
+	line := waitForWrittenJSONLine(t, w)
+	var request clientRequestProbe
+	if err := json.Unmarshal([]byte(line), &request); err != nil {
+		t.Fatalf("decode JSON-RPC request %q: %v", line, err)
+	}
+	return request
 }
 
 func waitForWrittenJSONLine(t *testing.T, w *lockedWriteCloser) string {

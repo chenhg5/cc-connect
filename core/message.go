@@ -405,14 +405,19 @@ type LocationAttachment struct {
 
 // Message represents a unified incoming message from any platform.
 type Message struct {
-	SessionKey   string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
-	Platform     string
-	MessageID    string // platform message ID for tracing
-	Recalled     bool   // true for platform message recall/delete events targeting MessageID
+	SessionKey string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
+	Platform   string
+	MessageID  string // platform message ID for tracing
+	// ReplayIDs are the original provider IDs represented by an aggregated
+	// delivery. The engine claims them together before executing the turn.
+	ReplayIDs    []string
+	Recalled     bool // true for platform message recall/delete events targeting MessageID
 	ChannelID    string
 	UserID       string
 	UserName     string
+	ChatID       string // source chat ID, when distinct from ChannelID
 	ChatName     string // human-readable chat/group name (optional)
+	ChatType     string // source chat type, when supplied by the platform
 	Content      string
 	Images       []ImageAttachment   // attached images (if any)
 	Files        []FileAttachment    // attached files (if any)
@@ -427,7 +432,9 @@ type Message struct {
 	LegacyChannelKey string
 	ReplyCtx         any    // platform-specific context needed for replying
 	FromVoice        bool   // true if message originated from voice transcription
+	SilentEmpty      bool   // suppress fallback reply for an empty synthetic turn
 	ModeOverride     string // if set, temporarily override agent permission mode for this message
+	DeliveryLabel    string // displayed on an automated final reply; not sent to the agent
 	// IsPermissionResponse is set by inline-button / card-action paths in
 	// platforms when a synthesized message is forwarded as a permission
 	// decision (e.g. Telegram handleCallbackQuery for perm:allow/deny,
@@ -443,6 +450,20 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+	// ProviderTimestampAbsent is set only by a trusted provider parser when
+	// the original delivery truly has no creation timestamp. A zero time from
+	// an asynchronous continuation must leave this false. Strict adapters may
+	// use the legacy entry only for an unaggregated original delivery with this
+	// explicit provenance.
+	ProviderTimestampAbsent bool
+	// CardAnswerRendered is set by platforms whose card/button callback both
+	// forwards the answer and replaces the original card with the rendered
+	// result in the callback response (e.g. Feishu askq: option clicks and
+	// askq_text form submits). The engine then skips the "✅ question: answer"
+	// chat echo, which would otherwise duplicate a result the user can already
+	// see in the card. Plain-text answers and platforms without in-place card
+	// updates leave it false and keep the echo.
+	CardAnswerRendered bool
 }
 
 // EventType distinguishes different kinds of agent output.
@@ -493,6 +514,16 @@ type UserQuestionOption struct {
 	Description string `json:"description"`
 }
 
+// ResultStatus is explicit terminal outcome evidence from an agent protocol.
+// The zero value means the protocol did not establish success or failure.
+type ResultStatus string
+
+const (
+	ResultStatusUnknown ResultStatus = ""
+	ResultStatusSuccess ResultStatus = "success"
+	ResultStatusError   ResultStatus = "error"
+)
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
 	Type                     EventType
@@ -508,6 +539,7 @@ type Event struct {
 	RequestID                string         // unique request ID for EventPermissionRequest
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
 	Done                     bool
+	ResultStatus             ResultStatus // terminal evidence; absent is unknown, not success
 	Error                    error
 	InputTokens              int // token usage from agent result events
 	OutputTokens             int

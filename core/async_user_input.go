@@ -9,6 +9,7 @@ import (
 
 type pendingUserInput struct {
 	id         string
+	actorID    string
 	questions  []UserQuestion
 	answers    []string
 	current    int
@@ -25,6 +26,7 @@ func (e *Engine) showAsyncUserInput(state *interactiveState, p Platform, replyCt
 		answers:   make([]string, len(event.Questions)),
 	}
 	state.mu.Lock()
+	pending.actorID = state.currentActorID
 	state.pendingUserInput = pending
 	state.mu.Unlock()
 	e.sendAskQuestionPrompt(p, replyCtx, pending.questions, 0, pending.id)
@@ -47,6 +49,11 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		state.mu.Unlock()
 		return content, callback
 	}
+	if !promptActorAllowed(p, pending.actorID, msg.UserID) {
+		state.mu.Unlock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
+		return content, true
+	}
 	if pending.responding || strings.TrimSpace(content) == "" || len(msg.Images) > 0 || len(msg.Files) > 0 {
 		state.mu.Unlock()
 		return content, callback
@@ -68,7 +75,9 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		pending.current++
 		next := pending.current
 		state.mu.Unlock()
-		e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
+		if !msg.CardAnswerRendered {
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
+		}
 		e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.questions, next, pending.id)
 		return content, true
 	}
@@ -98,7 +107,9 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
 		return content, true
 	}
-	e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
+	if !msg.CardAnswerRendered {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
+	}
 	if steered {
 		session.AddHistory("user", prompt)
 		sessions.Save()
