@@ -35,12 +35,14 @@ type replyContext struct {
 }
 
 type Platform struct {
-	appKey    string
-	appSecret string
-	allowFrom string
-	apiDomain string
-	wsURL     string
-	routeEnv  string
+	appKey        string
+	appSecret     string
+	allowFrom     string
+	strictInbound bool
+	strictEngine  *core.Engine
+	apiDomain     string
+	wsURL         string
+	routeEnv      string
 
 	mu      sync.Mutex
 	ws      *websocket.Conn
@@ -66,6 +68,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	botToken, _ := opts["bot_token"].(string)
 	appKey, appSecret := splitBotToken(botToken)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	if appKey == "" || appSecret == "" {
 		return nil, fmt.Errorf("yuanbao: bot_token is required (format: app_key:app_secret)")
 	}
@@ -80,7 +83,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	core.CheckAllowFrom("yuanbao", allowFrom)
 	return &Platform{
-		appKey: appKey, appSecret: appSecret, allowFrom: allowFrom,
+		appKey: appKey, appSecret: appSecret, allowFrom: allowFrom, strictInbound: strictInbound,
 		apiDomain: apiDomain, wsURL: wsURL, routeEnv: routeEnv,
 		tokens:        newTokenManager(),
 		dedupSet:      make(map[string]time.Time),
@@ -92,6 +95,27 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "yuanbao" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
+
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) SessionIsShared(key string) bool {
+	return p.strictInbound && strings.HasPrefix(key, "yuanbao:group:")
+}
+
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	if strings.HasPrefix(key, "yuanbao:group:") {
+		return len(key) > len("yuanbao:group:")
+	}
+	return key == "yuanbao:dm:"+actor
+}
 
 // splitBotToken splits a "app_key:app_secret" string. An empty input yields
 // empty outputs so callers can detect the missing-config case with a simple
@@ -327,8 +351,32 @@ func (p *Platform) handleInboundPush(data []byte) {
 	if userName == "" {
 		userName = push.fromAccount
 	}
-	p.handler(p, &core.Message{
-		SessionKey: fmt.Sprintf("yuanbao:%s", chatID),
+	sessionKey := fmt.Sprintf("yuanbao:%s", chatID)
+	var token *core.InboundAdmission
+	var messageTimeMs int64
+	if p.strictInbound {
+		messageTimeMs = int64(push.msgTime)
+		if messageTimeMs > 0 && messageTimeMs < 1_000_000_000_000 {
+			messageTimeMs *= 1000
+		}
+		if p.strictEngine == nil || push.msgID == "" || messageTimeMs <= 0 || push.fromAccount == "" ||
+			core.IsOldMessage(time.UnixMilli(messageTimeMs)) {
+			slog.Info("yuanbao: strict inbound missing or stale provider identity", "message_id", push.msgID)
+			return
+		}
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: chatID, SessionKey: sessionKey,
+			ActorID: push.fromAccount, MessageID: push.msgID, CreateTimeMs: messageTimeMs,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("yuanbao: strict inbound delivery rejected", "message_id", push.msgID, "error", err)
+			return
+		}
+	}
+	msg := &core.Message{
+		SessionKey: sessionKey,
 		Platform:   "yuanbao",
 		MessageID:  push.msgID,
 		UserID:     push.fromAccount,
@@ -340,7 +388,16 @@ func (p *Platform) handleInboundPush(data []byte) {
 			chatID:   chatID,
 			targetID: targetID,
 		},
-	})
+	}
+	if p.strictInbound {
+		msg.ChatID = chatID
+		msg.UserMessageTimeMs = messageTimeMs
+		if err := p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token}); err != nil {
+			slog.Warn("yuanbao: strict inbound claim rejected", "message_id", push.msgID, "error", err)
+		}
+		return
+	}
+	p.handler(p, msg)
 }
 
 func (p *Platform) decodePush(data []byte) *inboundPush {
