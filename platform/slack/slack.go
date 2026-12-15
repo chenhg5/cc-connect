@@ -130,6 +130,9 @@ func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbo
 func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
 
 func (p *Platform) SessionIsShared(key string) bool {
+	if !p.strictInbound {
+		return false
+	}
 	parts := strings.Split(key, ":")
 	if len(parts) < 2 || parts[0] != "slack" || parts[1] == "" {
 		return false
