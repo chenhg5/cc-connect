@@ -105,6 +105,9 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	s.mux.HandleFunc("/relay/send", s.handleRelaySend)
 	s.mux.HandleFunc("/relay/bind", s.handleRelayBind)
 	s.mux.HandleFunc("/relay/binding", s.handleRelayBinding)
+	s.mux.HandleFunc("/processes/diagnostics", s.handleProcessDiagnostics)
+	s.mux.HandleFunc("/processes/signal", s.handleProcessSignal)
+	s.mux.HandleFunc("/processes/cleanup-orphans", s.handleCleanupOrphans)
 
 	return s, nil
 }

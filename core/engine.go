@@ -435,6 +435,12 @@ type Engine struct {
 	baseWorkDir                  string
 	projectState                 *ProjectStateStore
 
+	// Cross-crash ownership ledger & transient scope coordinator (opt-in).
+	coordMu                 sync.Mutex
+	processIsolationEnabled bool
+	coord                   *runtimeCoord
+	coordUnreg              func()
+
 	// Auto-compress settings
 	autoCompressEnabled        bool
 	autoCompressMaxTokens      int
@@ -1602,7 +1608,68 @@ func (e *Engine) SetProjectStateStore(store *ProjectStateStore) {
 }
 
 func (e *Engine) SetDataDir(dir string) {
+	e.coordMu.Lock()
 	e.dataDir = dir
+	enabled := e.processIsolationEnabled
+	e.coordMu.Unlock()
+	if enabled {
+		e.ensureRuntimeCoord(true, false)
+	}
+}
+
+func (e *Engine) ensureRuntimeCoord(enableOSIsolation, delegatedCg bool) *runtimeCoord {
+	if e == nil {
+		return nil
+	}
+	e.coordMu.Lock()
+	defer e.coordMu.Unlock()
+	if strings.TrimSpace(e.dataDir) == "" {
+		return nil
+	}
+	canon := canonicalDataDir(e.dataDir)
+	if e.coord != nil && e.coord.dataDir == canon && e.coord.project == e.name {
+		if enableOSIsolation {
+			e.coord.upgradeIsolation(delegatedCg)
+		}
+		return e.coord
+	}
+	if e.coordUnreg != nil {
+		e.coordUnreg()
+		e.coordUnreg = nil
+	}
+	if e.coord != nil {
+		e.coord.currentScope().Close()
+		if e.coord.ledger != nil {
+			e.coord.ledger.Close()
+		}
+	}
+	rc := newRuntimeCoord(e.name, e.dataDir, enableOSIsolation, delegatedCg)
+	e.coord = rc
+	e.coordUnreg = registerRuntimeCoord(e.name, rc)
+	return rc
+}
+
+// EnableProcessIsolation opts this Engine into cross-crash process ledger
+// tracking, startup orphan reaping, and OS-level transient scope / Windows Job
+// Object isolation for spawned child commands when supported.
+func (e *Engine) EnableProcessIsolation() {
+	if e == nil {
+		return
+	}
+	e.coordMu.Lock()
+	e.processIsolationEnabled = true
+	e.coordMu.Unlock()
+	e.ensureRuntimeCoord(true, false)
+}
+
+func (e *Engine) runtimeCoord() *runtimeCoord {
+	if e == nil {
+		return nil
+	}
+	e.coordMu.Lock()
+	rc := e.coord
+	e.coordMu.Unlock()
+	return rc
 }
 
 // RemoveCommand removes a custom command by name. Returns false if not found.
@@ -2527,6 +2594,13 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	e.coordMu.Lock()
+	isolationEnabled := e.processIsolationEnabled
+	rc := e.coord
+	e.coordMu.Unlock()
+	if isolationEnabled && rc != nil {
+		rc.startupReap(e.ctx)
+	}
 	for _, p := range e.platforms {
 		if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() {
 			if e.admissions == nil {
@@ -2637,6 +2711,21 @@ func (e *Engine) Stop() error {
 
 	if err := e.agent.Stop(); err != nil {
 		errs = append(errs, fmt.Errorf("stop agent %s: %w", e.agent.Name(), err))
+	}
+	e.coordMu.Lock()
+	rc := e.coord
+	unreg := e.coordUnreg
+	e.coord = nil
+	e.coordUnreg = nil
+	e.coordMu.Unlock()
+	if unreg != nil {
+		unreg()
+	}
+	if rc != nil {
+		rc.currentScope().Close()
+		if rc.ledger != nil {
+			rc.ledger.Close()
+		}
 	}
 	if len(errs) > 0 {
 		return fmt.Errorf("engine stop errors: %v", errs)
