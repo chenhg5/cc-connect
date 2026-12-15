@@ -1047,11 +1047,12 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if origText == "" {
 			origText = ""
 		}
-		if !p.dispatchCallbackMessage(&core.Message{
+		callbackMsg := &core.Message{
 			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
 			UserName: userName, ChatName: chatName, Content: command,
 			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
-		}, cb.ID, channelKey) {
+		}
+		if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
 			return
 		}
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
@@ -1061,6 +1062,9 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			ReplyMarkup: emptyMarkup,
 		}); err != nil {
 			slog.Debug("telegram: callback edit failed", "error", err)
+		}
+		if !p.strictInbound {
+			p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
 		}
 
 		return
@@ -1086,11 +1090,12 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if origText == "" {
 			origText = "(question)"
 		}
-		if !p.dispatchCallbackMessage(&core.Message{
+		callbackMsg := &core.Message{
 			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
 			UserName: userName, ChatName: chatName, Content: data,
 			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
-		}, cb.ID, channelKey) {
+		}
+		if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
 			return
 		}
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
@@ -1100,6 +1105,9 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			ReplyMarkup: emptyMarkup,
 		}); err != nil {
 			slog.Debug("telegram: callback edit failed", "error", err)
+		}
+		if !p.strictInbound {
+			p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
 		}
 
 		return
@@ -1133,12 +1141,13 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	if origText == "" {
 		origText = "(permission request)"
 	}
-	if !p.dispatchCallbackMessage(&core.Message{
+	callbackMsg := &core.Message{
 		SessionKey: sessionKey, Platform: "telegram", UserID: userID,
 		UserName: userName, ChatName: chatName, Content: responseText,
 		MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
 		IsPermissionResponse: true,
-	}, cb.ID, channelKey) {
+	}
+	if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
 		return
 	}
 	if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
@@ -1148,6 +1157,9 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		ReplyMarkup: emptyMarkup,
 	}); err != nil {
 		slog.Debug("telegram: permission callback edit failed", "error", err)
+	}
+	if !p.strictInbound {
+		p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
 	}
 
 }
