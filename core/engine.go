@@ -2635,6 +2635,9 @@ func (e *Engine) Stop() error {
 	}
 	e.userRolesMu.Unlock()
 
+	if wp, ok := e.agent.(WarmStandbyProvider); ok {
+		wp.DrainWarmStandby()
+	}
 	if err := e.agent.Stop(); err != nil {
 		errs = append(errs, fmt.Errorf("stop agent %s: %w", e.agent.Name(), err))
 	}

@@ -2603,6 +2603,10 @@ app_secret = "your-feishu-app-secret"
 # - "yolo":      Auto-approve all tool calls (--dangerously-skip-permissions) / 自动批准所有工具调用
 # - "plan":      Read-only plan mode with terminal sandbox constraints (--sandbox) / 只读沙箱规划模式
 #
+# Optional: keep at most 1 pre-warmed `agy acp` standby process per agent for fast session recycling
+# agy_warm_standby = true
+# agy_warm_standby_ttl_secs = 90
+#
 # Optional: specify a model / 可选：指定模型
 # model = "gemini-3.1-pro-preview"
 #
