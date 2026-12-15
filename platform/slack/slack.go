@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -46,13 +47,14 @@ type Platform struct {
 	botToken                     string
 	appToken                     string
 	allowFrom                    string
-	sessionScope                 string   // "user" (default) | "channel" | "thread"
-	apiURL                       string   // Web API root override (base_url); "" = SDK default
-	dmThreads                    bool     // dm_threads: thread top-level DMs like top-level channel messages
-	requireMention               bool     // channels reply only when @-mentioned (DMs always pass)
-	threadRequireExplicitMention bool     // if true, disable thread auto-follow (require @ on every msg)
-	botUserID                    string   // our own user id (auth.test), for <@bot> mention detection
-	participatedThreads          sync.Map // key "channel:thread_ts"; threads the bot has replied in
+	sessionScope                 string        // "user" (default) | "channel" | "thread"
+	apiURL                       string        // Web API root override (base_url); "" = SDK default
+	dmThreads                    bool          // dm_threads: thread top-level DMs like top-level channel messages
+	requireMention               bool          // channels reply only when @-mentioned (DMs always pass)
+	threadRequireExplicitMention bool          // if true, disable thread auto-follow (require @ on every msg)
+	streamingCardDebounce        time.Duration // optional quiet-debounce before emitting streaming card updates (0 = immediate)
+	botUserID                    string        // our own user id (auth.test), for <@bot> mention detection
+	participatedThreads          sync.Map      // key "channel:thread_ts"; threads the bot has replied in
 	client                       *slack.Client
 	socket                       *socketmode.Client
 	handler                      core.MessageHandler
@@ -109,6 +111,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	// thread_require_explicit_mention (default false): disables thread auto-follow,
 	// so every channel/thread message needs an explicit @ even after the bot joins.
 	threadRequireExplicitMention, _ := opts["thread_require_explicit_mention"].(bool)
+	streamingCardDebounce, err := parseStreamingCardDebounce(opts["streaming_card_debounce"])
+	if err != nil {
+		return nil, err
+	}
 	return &Platform{
 		botToken:                     botToken,
 		appToken:                     appToken,
@@ -118,8 +124,48 @@ func New(opts map[string]any) (core.Platform, error) {
 		dmThreads:                    dmThreads,
 		requireMention:               requireMention,
 		threadRequireExplicitMention: threadRequireExplicitMention,
+		streamingCardDebounce:        streamingCardDebounce,
 		channelNameCache:             make(map[string]string),
 	}, nil
+}
+
+// parseStreamingCardDebounce resolves the optional streaming_card_debounce
+// option. Unset, empty, or "0" disables quiet-debouncing (keeping the default
+// immediate streaming behavior). Positive durations (e.g. "1.2s") buffer
+// streaming chunks until the agent pauses or finalizes.
+func parseStreamingCardDebounce(raw any) (time.Duration, error) {
+	if raw == nil {
+		return 0, nil
+	}
+	switch v := raw.(type) {
+	case string:
+		s := strings.TrimSpace(v)
+		if s == "" || s == "0" {
+			return 0, nil
+		}
+		d, err := time.ParseDuration(s)
+		if err != nil || d < 0 {
+			return 0, fmt.Errorf("slack: invalid streaming_card_debounce %q (expected non-negative duration like \"1.2s\" or \"0s\")", v)
+		}
+		return d, nil
+	case int:
+		if v < 0 {
+			return 0, fmt.Errorf("slack: invalid streaming_card_debounce %d (must be non-negative seconds)", v)
+		}
+		return time.Duration(v) * time.Second, nil
+	case int64:
+		if v < 0 {
+			return 0, fmt.Errorf("slack: invalid streaming_card_debounce %d (must be non-negative seconds)", v)
+		}
+		return time.Duration(v) * time.Second, nil
+	case float64:
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 {
+			return 0, fmt.Errorf("slack: invalid streaming_card_debounce %v (must be non-negative seconds)", v)
+		}
+		return time.Duration(v * float64(time.Second)), nil
+	default:
+		return 0, fmt.Errorf("slack: invalid streaming_card_debounce type %T (expected duration string or seconds)", raw)
+	}
 }
 
 // normalizeSessionScope resolves the configured session_scope option to one of
