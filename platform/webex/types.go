@@ -16,6 +16,7 @@ type device struct {
 // message is the subset of GET /v1/messages/{id} we use.
 type message struct {
 	ID              string   `json:"id"`
+	Created         string   `json:"created"` // original provider message time
 	RoomID          string   `json:"roomId"`
 	RoomType        string   `json:"roomType"` // "direct" | "group"
 	Text            string   `json:"text"`
