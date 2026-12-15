@@ -29,22 +29,26 @@ type replyContext struct {
 }
 
 type Platform struct {
-	channelSecret string
-	channelToken  string
-	allowFrom     string
-	port          string
-	callbackPath  string
-	bot           *messaging_api.MessagingApiAPI
-	server        *http.Server
-	handler       core.MessageHandler
-	userNameCache sync.Map // userID -> display name
-	groupNameCache sync.Map // groupID -> group name
+	channelSecret       string
+	channelToken        string
+	allowFrom           string
+	strictInbound       bool
+	strictEngine        *core.Engine
+	port                string
+	callbackPath        string
+	bot                 *messaging_api.MessagingApiAPI
+	server              *http.Server
+	handler             core.MessageHandler
+	userNameCache       sync.Map                     // userID -> display name
+	groupNameCache      sync.Map                     // groupID -> group name
+	downloadContentFunc func(string) ([]byte, error) // test media transport override
 }
 
 func New(opts map[string]any) (core.Platform, error) {
 	secret, _ := opts["channel_secret"].(string)
 	token, _ := opts["channel_token"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	if secret == "" || token == "" {
 		return nil, fmt.Errorf("line: channel_secret and channel_token are required")
 	}
@@ -63,12 +67,31 @@ func New(opts map[string]any) (core.Platform, error) {
 		channelSecret: secret,
 		channelToken:  token,
 		allowFrom:     allowFrom,
+		strictInbound: strictInbound,
 		port:          port,
 		callbackPath:  path,
 	}, nil
 }
 
 func (p *Platform) Name() string { return "line" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	return p.strictInbound && (strings.HasPrefix(key, "line:group:") || strings.HasPrefix(key, "line:room:"))
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	if strings.HasPrefix(key, "line:user:") {
+		return strings.TrimPrefix(key, "line:user:") == actor
+	}
+	return p.SessionIsShared(key)
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
@@ -112,83 +135,148 @@ func (p *Platform) webhookHandler(w http.ResponseWriter, r *http.Request) {
 		if !ok {
 			continue
 		}
+		p.handleMessageEvent(e)
+	}
+}
 
-		if e.Timestamp > 0 {
-			msgTime := time.Unix(e.Timestamp/1000, (e.Timestamp%1000)*int64(time.Millisecond))
-			if core.IsOldMessage(msgTime) {
-				slog.Debug("line: ignoring old message after restart", "timestamp", e.Timestamp)
-				continue
-			}
+func (p *Platform) handleMessageEvent(e webhook.MessageEvent) {
+
+	if e.Timestamp > 0 {
+		msgTime := time.Unix(e.Timestamp/1000, (e.Timestamp%1000)*int64(time.Millisecond))
+		if core.IsOldMessage(msgTime) {
+			slog.Debug("line: ignoring old message after restart", "timestamp", e.Timestamp)
+			return
 		}
+	}
 
-		targetID, targetType, userID := extractSource(e.Source)
-		if !core.AllowList(p.allowFrom, userID) {
-			slog.Debug("line: message from unauthorized user", "user", userID)
-			continue
-		}
-		sessionKey := fmt.Sprintf("line:%s", targetID)
-		rctx := replyContext{targetID: targetID, targetType: targetType}
-
-		chatName := ""
-		if targetType == "group" {
-			chatName = p.resolveGroupName(targetID)
-		}
-
+	targetID, targetType, userID := extractSource(e.Source)
+	if !core.AllowList(p.allowFrom, userID) {
+		slog.Debug("line: message from unauthorized user", "user", userID)
+		return
+	}
+	sessionKey := fmt.Sprintf("line:%s", targetID)
+	if p.strictInbound {
+		sessionKey = fmt.Sprintf("line:%s:%s", targetType, targetID)
+	}
+	rctx := replyContext{targetID: targetID, targetType: targetType}
+	var token *core.InboundAdmission
+	if p.strictInbound {
+		messageID := ""
 		switch m := e.Message.(type) {
 		case webhook.TextMessageContent:
-			slog.Debug("line: message received", "user", userID, "text_len", len(m.Text))
-			p.handler(p, &core.Message{
-				SessionKey: sessionKey, Platform: "line",
-				MessageID: m.Id,
-				UserID: userID, UserName: p.resolveUserName(userID),
-				ChatName: chatName,
-				Content: m.Text, ReplyCtx: rctx,
-			})
-
+			messageID = m.Id
 		case webhook.ImageMessageContent:
-			slog.Debug("line: image received", "user", userID)
-			imgData, err := p.downloadContent(m.Id)
-			if err != nil {
-				slog.Error("line: download image failed", "error", err)
-				continue
-			}
-			p.handler(p, &core.Message{
-				SessionKey: sessionKey, Platform: "line",
-				MessageID: m.Id,
-				UserID: userID, UserName: p.resolveUserName(userID),
-				ChatName: chatName,
-				Images:  []core.ImageAttachment{{MimeType: "image/jpeg", Data: imgData}},
-				ReplyCtx: rctx,
-			})
-
+			messageID = m.Id
 		case webhook.AudioMessageContent:
-			slog.Debug("line: audio received", "user", userID)
-			audioData, err := p.downloadContent(m.Id)
-			if err != nil {
-				slog.Error("line: download audio failed", "error", err)
-				continue
-			}
-			dur := 0
-			if m.Duration > 0 {
-				dur = int(m.Duration / 1000)
-			}
-			p.handler(p, &core.Message{
-				SessionKey: sessionKey, Platform: "line",
-				MessageID: m.Id,
-				UserID: userID, UserName: p.resolveUserName(userID),
-				ChatName: chatName,
-				Audio: &core.AudioAttachment{
-					MimeType: "audio/m4a",
-					Data:     audioData,
-					Format:   "m4a",
-					Duration: dur,
-				},
-				ReplyCtx: rctx,
-			})
-
+			messageID = m.Id
 		default:
-			slog.Debug("line: ignoring unsupported message type")
+			return
 		}
+		if p.strictEngine == nil || messageID == "" || e.Timestamp <= 0 || userID == "" || targetID == "" || targetType == "unknown" {
+			slog.Info("line: strict inbound missing provider identity", "message_id", messageID)
+			return
+		}
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: targetType + ":" + targetID, SessionKey: sessionKey,
+			ActorID: userID, MessageID: messageID, CreateTimeMs: e.Timestamp, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("line: strict inbound delivery rejected", "message_id", messageID, "error", err)
+			return
+		}
+	}
+
+	chatName := ""
+	if targetType == "group" {
+		chatName = p.resolveGroupName(targetID)
+	}
+
+	switch m := e.Message.(type) {
+	case webhook.TextMessageContent:
+		slog.Debug("line: message received", "user", userID, "text_len", len(m.Text))
+		p.dispatchInbound(&core.Message{
+			SessionKey: sessionKey, Platform: "line",
+			MessageID: m.Id,
+			UserID:    userID, UserName: p.resolveUserName(userID),
+			ChatName: chatName,
+			Content:  m.Text, ReplyCtx: rctx,
+		}, token, e.Timestamp)
+
+	case webhook.ImageMessageContent:
+		slog.Debug("line: image received", "user", userID)
+		imgData, err := p.loadContent(m.Id)
+		if err != nil {
+			slog.Error("line: download image failed", "error", err)
+			if token != nil {
+				_ = p.strictEngine.CancelInbound(token)
+			}
+			return
+		}
+		p.dispatchInbound(&core.Message{
+			SessionKey: sessionKey, Platform: "line",
+			MessageID: m.Id,
+			UserID:    userID, UserName: p.resolveUserName(userID),
+			ChatName: chatName,
+			Images:   []core.ImageAttachment{{MimeType: "image/jpeg", Data: imgData}},
+			ReplyCtx: rctx,
+		}, token, e.Timestamp)
+
+	case webhook.AudioMessageContent:
+		slog.Debug("line: audio received", "user", userID)
+		audioData, err := p.loadContent(m.Id)
+		if err != nil {
+			slog.Error("line: download audio failed", "error", err)
+			if token != nil {
+				_ = p.strictEngine.CancelInbound(token)
+			}
+			return
+		}
+		dur := 0
+		if m.Duration > 0 {
+			dur = int(m.Duration / 1000)
+		}
+		p.dispatchInbound(&core.Message{
+			SessionKey: sessionKey, Platform: "line",
+			MessageID: m.Id,
+			UserID:    userID, UserName: p.resolveUserName(userID),
+			ChatName: chatName,
+			Audio: &core.AudioAttachment{
+				MimeType: "audio/m4a",
+				Data:     audioData,
+				Format:   "m4a",
+				Duration: dur,
+			},
+			ReplyCtx: rctx,
+		}, token, e.Timestamp)
+
+	default:
+		slog.Debug("line: ignoring unsupported message type")
+	}
+}
+
+func (p *Platform) dispatchInbound(msg *core.Message, token *core.InboundAdmission, timestamp int64) {
+	if p.handler == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
+		return
+	}
+	if !p.strictInbound {
+		p.handler(p, msg)
+		return
+	}
+	rctx := msg.ReplyCtx.(replyContext)
+	msg.ChatID = rctx.targetType + ":" + rctx.targetID
+	msg.UserMessageTimeMs = timestamp
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token})
+	}
+	if err != nil {
+		slog.Warn("line: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
 	}
 }
 
@@ -251,6 +339,13 @@ func (p *Platform) downloadContent(messageID string) ([]byte, error) {
 	return io.ReadAll(resp.Body)
 }
 
+func (p *Platform) loadContent(messageID string) ([]byte, error) {
+	if p.downloadContentFunc != nil {
+		return p.downloadContentFunc(messageID)
+	}
+	return p.downloadContent(messageID)
+}
+
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
@@ -310,6 +405,13 @@ func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	parts := strings.SplitN(sessionKey, ":", 2)
 	if len(parts) < 2 || parts[0] != "line" {
 		return nil, fmt.Errorf("line: invalid session key %q", sessionKey)
+	}
+	if p.strictInbound {
+		for _, kind := range []string{"user", "group", "room"} {
+			if strings.HasPrefix(parts[1], kind+":") {
+				return replyContext{targetID: strings.TrimPrefix(parts[1], kind+":"), targetType: kind}, nil
+			}
+		}
 	}
 	return replyContext{targetID: parts[1], targetType: "user"}, nil
 }
