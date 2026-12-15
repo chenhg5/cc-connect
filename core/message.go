@@ -450,6 +450,14 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+	// ProviderTimestampAbsent is set only by a trusted provider parser when
+	// the original delivery truly has no creation timestamp. A zero time from
+	// an asynchronous continuation must leave this false. Strict adapters may
+	// use the legacy entry only for an unaggregated original delivery with this
+	// explicit provenance.
+	ProviderTimestampAbsent bool
+	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
+	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
 	// forwards the answer and replaces the original card with the rendered
 	// result in the callback response (e.g. Feishu askq: option clicks and

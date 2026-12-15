@@ -9,9 +9,10 @@ import (
 )
 
 type inboundBatch struct {
-	messages []*core.Message
-	timer    *time.Timer
-	sequence uint64
+	messages    []*core.Message
+	memberCount int
+	timer       *time.Timer
+	sequence    uint64
 }
 
 // Only plain text and images participate. Commands, permission decisions,
@@ -69,9 +70,16 @@ func (p *Platform) coalesceInboundMessage(msg *core.Message) {
 		p.inboundCoalesce = make(map[string]*inboundBatch)
 	}
 	batch := p.inboundCoalesce[msg.SessionKey]
+	members := 1
+	if p.strictInbound {
+		if rc, ok := msg.ReplyCtx.(replyContext); ok {
+			members = len(rc.strictTokens)
+		}
+	}
 	if batch != nil {
 		first := batch.messages[0]
-		if first.UserID != msg.UserID || first.ChannelKey != msg.ChannelKey || first.LegacyChannelKey != msg.LegacyChannelKey {
+		if first.UserID != msg.UserID || first.ChannelKey != msg.ChannelKey || first.LegacyChannelKey != msg.LegacyChannelKey ||
+			(p.strictInbound && batch.memberCount+members > 64) {
 			delete(p.inboundCoalesce, msg.SessionKey)
 			batch.timer.Stop()
 			p.inboundCoalesceMu.Unlock()
@@ -90,6 +98,7 @@ func (p *Platform) coalesceInboundMessage(msg *core.Message) {
 	copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
 	copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 	batch.messages = append(batch.messages, &copy)
+	batch.memberCount += members
 	batch.sequence++
 	sequence := batch.sequence
 	sessionKey := msg.SessionKey
@@ -140,9 +149,20 @@ func (p *Platform) flushInboundCoalesced() {
 func (p *Platform) deliverInboundBatch(batch *inboundBatch) {
 	var merged *core.Message
 	var callbacks []func()
+	var strictTokens []*core.InboundAdmission
 	for _, msg := range batch.messages {
 		if p.isMessageRecalled(msg.MessageID) {
+			if rc, ok := msg.ReplyCtx.(replyContext); ok && p.strictEngine != nil {
+				for _, token := range rc.strictTokens {
+					_ = p.strictEngine.CancelInbound(token)
+				}
+			}
 			continue
+		}
+		if p.strictInbound {
+			if rc, ok := msg.ReplyCtx.(replyContext); ok {
+				strictTokens = append(strictTokens, rc.strictTokens...)
+			}
 		}
 		if merged == nil {
 			copy := *msg
@@ -168,6 +188,14 @@ func (p *Platform) deliverInboundBatch(batch *inboundBatch) {
 	}
 	if merged == nil {
 		return
+	}
+	if p.strictInbound {
+		rc, ok := merged.ReplyCtx.(replyContext)
+		if !ok {
+			return
+		}
+		rc.strictTokens = strictTokens
+		merged.ReplyCtx = rc
 	}
 	var once sync.Once
 	merged.OnAccepted = func() {
