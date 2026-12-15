@@ -455,6 +455,11 @@ func (qs *qoderSession) Alive() bool {
 	return qs.alive.Load()
 }
 
+// SupportsNativeResume reports true because Qoder CLI supports `--resume`.
+func (qs *qoderSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*qoderSession)(nil)
+
 func (qs *qoderSession) Close() error {
 	qs.alive.Store(false)
 	qs.cancel()

@@ -148,6 +148,11 @@ func (a *Agent) Name() string { return "tmux" }
 // pane and read each other's scrollback.
 func (a *Agent) SupportsConcurrentSessions() bool { return a.windowPerSession }
 
+// SupportsNativeResume reports false because closing a tmux session loses its terminal state unless kept attached.
+func (a *Agent) SupportsNativeResume() bool { return false }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.RLock()
 	sessionName := a.sessionName

@@ -206,6 +206,11 @@ func (a *Agent) DrainWarmStandby() {
 	}
 }
 
+// SupportsNativeResume reports true because Antigravity supports native ACP/conversation resume.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
