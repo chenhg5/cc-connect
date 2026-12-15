@@ -46,6 +46,8 @@ type Platform struct {
 	botToken                     string
 	appToken                     string
 	allowFrom                    string
+	strictInbound                bool
+	strictEngine                 *core.Engine
 	sessionScope                 string   // "user" (default) | "channel" | "thread"
 	apiURL                       string   // Web API root override (base_url); "" = SDK default
 	dmThreads                    bool     // dm_threads: thread top-level DMs like top-level channel messages
@@ -74,6 +76,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("slack", allowFrom)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	if botToken == "" || appToken == "" {
 		return nil, fmt.Errorf("slack: bot_token and app_token are required")
 	}
@@ -113,6 +116,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		botToken:                     botToken,
 		appToken:                     appToken,
 		allowFrom:                    allowFrom,
+		strictInbound:                strictInbound,
 		sessionScope:                 scope,
 		apiURL:                       apiURL,
 		dmThreads:                    dmThreads,
@@ -120,6 +124,95 @@ func New(opts map[string]any) (core.Platform, error) {
 		threadRequireExplicitMention: threadRequireExplicitMention,
 		channelNameCache:             make(map[string]string),
 	}, nil
+}
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) SessionIsShared(key string) bool {
+	if !p.strictInbound {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) < 2 || parts[0] != "slack" || parts[1] == "" {
+		return false
+	}
+	switch p.sessionScope {
+	case "channel":
+		return len(parts) == 2
+	case "thread":
+		return len(parts) == 4 && parts[2] == "t" && parts[3] != ""
+	default:
+		return false
+	}
+}
+
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	if p.SessionIsShared(key) {
+		return true
+	}
+	parts := strings.Split(key, ":")
+	return len(parts) == 3 && parts[0] == "slack" && parts[1] != "" && parts[2] == actor && p.sessionScope != "channel"
+}
+
+// Slack message ts is seconds with six decimal digits. Keep the original ts
+// as provider ID and convert only its time component for Core's watermark.
+func slackMessageTimeMs(ts string) (int64, bool) {
+	parts := strings.Split(ts, ".")
+	if len(parts) != 2 || len(parts[1]) != 6 {
+		return 0, false
+	}
+	sec, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || sec <= 0 {
+		return 0, false
+	}
+	micro, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || micro < 0 || micro >= 1_000_000 {
+		return 0, false
+	}
+	return sec*1000 + micro/1000, true
+}
+
+func (p *Platform) admitSlackMessage(channel, session, actor, ts string) (*core.InboundAdmission, int64, error) {
+	if p.strictEngine == nil || p.handler == nil || channel == "" || actor == "" || ts == "" {
+		return nil, 0, core.ErrInboundUnavailable
+	}
+	created, ok := slackMessageTimeMs(ts)
+	if !ok || core.IsOldMessage(time.UnixMilli(created)) {
+		return nil, 0, core.ErrInboundUnavailable
+	}
+	token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+		Platform: p, Namespace: channel, SessionKey: session, ActorID: actor,
+		MessageID: ts, CreateTimeMs: created, TTL: 25 * time.Hour,
+	})
+	return token, created, err
+}
+
+func (p *Platform) deliverSlackMessage(msg *core.Message, token *core.InboundAdmission, created int64, channel string) bool {
+	if !p.strictInbound {
+		p.handler(p, msg)
+		return true
+	}
+	msg.ChatID = channel
+	msg.ChannelKey = channel
+	msg.UserMessageTimeMs = created
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token})
+	}
+	if err != nil {
+		slog.Warn("slack: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return false
+	}
+	return true
 }
 
 // normalizeSessionScope resolves the configured session_scope option to one of
@@ -344,9 +437,25 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				}
 
 				threadTS := threadRootTS(ev.ThreadTimeStamp, ev.TimeStamp)
-				// Engaged in this thread now → later non-mention follow-ups auto-follow.
-				p.markThreadParticipated(ev.Channel, threadTS)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
+				var token *core.InboundAdmission
+				var created int64
+				var committed bool
+				if p.strictInbound {
+					var err error
+					token, created, err = p.admitSlackMessage(ev.Channel, sessionKey, ev.User, ev.TimeStamp)
+					if err != nil {
+						return
+					}
+					defer func() {
+						if !committed {
+							_ = p.strictEngine.CancelInbound(token)
+						}
+					}()
+				} else {
+					// Existing auto-follow behavior is unchanged when strict mode is off.
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 
 				var shareFiles []slackevents.File
 				var richExtra string
@@ -370,7 +479,10 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					MessageID: ev.TimeStamp,
 					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp},
 				}
-				p.handler(p, msg)
+				committed = p.deliverSlackMessage(msg, token, created, ev.Channel)
+				if p.strictInbound && committed {
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 
 			case *slackevents.AssistantThreadStartedEvent:
 				// User opened a Slack Assistant Chat thread for this app.
@@ -432,10 +544,25 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				// so DMs fall back to the user-scoped key and stay continuous,
 				// unless dm_threads is set, in which case they are threaded too.
 				threadTS := assistantOrThreadTS(ev, p.dmThreads)
-				// Engaged in this thread now → later non-mention follow-ups auto-follow.
-				p.markThreadParticipated(ev.Channel, threadTS)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
 				ts := ev.TimeStamp
+				var token *core.InboundAdmission
+				var created int64
+				var committed bool
+				if p.strictInbound {
+					var err error
+					token, created, err = p.admitSlackMessage(ev.Channel, sessionKey, ev.User, ts)
+					if err != nil {
+						return
+					}
+					defer func() {
+						if !committed {
+							_ = p.strictEngine.CancelInbound(token)
+						}
+					}()
+				} else {
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 
 				images, audio, docFiles := p.processSlackFileShares(ev.Files)
 
@@ -457,7 +584,10 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					MessageID: ts,
 					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ts},
 				}
-				p.handler(p, msg)
+				committed = p.deliverSlackMessage(msg, token, created, ev.Channel)
+				if p.strictInbound && committed {
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 			}
 		}
 
@@ -473,6 +603,9 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 
 		if !core.AllowList(p.allowFrom, cmd.UserID) {
 			slog.Debug("slack: slash command from unauthorized user", "user", cmd.UserID)
+			return
+		}
+		if p.strictInbound && (cmd.TriggerID == "" || p.handler == nil) {
 			return
 		}
 
@@ -491,6 +624,15 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 			UserID: cmd.UserID, UserName: cmd.UserName,
 			Content:  content,
 			ReplyCtx: replyContext{channel: cmd.ChannelID},
+		}
+		if p.strictInbound {
+			// Slash commands have a unique provider trigger ID but no original
+			// user-message timestamp. Core's trusted single-entry path enforces
+			// actor binding and durable replay protection before the command.
+			msg.MessageID = cmd.TriggerID
+			msg.ChatID = cmd.ChannelID
+			msg.ChannelKey = cmd.ChannelID
+			msg.ProviderTimestampAbsent = true
 		}
 		slog.Debug("slack: slash command", "command", cmd.Command, "text_len", len(cmd.Text), "user", cmd.UserID)
 		p.handler(p, msg)
