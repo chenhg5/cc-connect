@@ -34,6 +34,8 @@ type Platform struct {
 	accessToken           string
 	userID                string
 	allowFrom             string
+	strictInbound         bool
+	strictEngine          *core.Engine
 	shareSessionInChannel bool
 	groupReplyAll         bool
 	autoJoin              bool
@@ -73,6 +75,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	userID, _ := opts["user_id"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	core.CheckAllowFrom("matrix", allowFrom)
 
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
@@ -112,6 +115,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		accessToken:           accessToken,
 		userID:                userID,
 		allowFrom:             allowFrom,
+		strictInbound:         strictInbound,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSession,
 		autoJoin:              autoJoin,
@@ -124,6 +128,27 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "matrix" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
+
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) SessionIsShared(key string) bool {
+	return p.strictInbound && strings.HasPrefix(key, "matrix:!") && !strings.Contains(key, ":@")
+}
+
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) || !strings.HasPrefix(key, "matrix:!") {
+		return false
+	}
+	if idx := strings.LastIndex(key, ":@"); idx != -1 {
+		return key[idx+1:] == actor
+	}
+	return true // room-scoped session; Core restricts shared-session actions
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
@@ -292,60 +317,89 @@ func (p *Platform) handleMessage(ctx context.Context, evt *event.Event) {
 	channelKey := roomID.String()
 
 	rctx := replyContext{roomID: roomID, messageID: evt.ID}
+	var token *core.InboundAdmission
+	if p.strictInbound {
+		if p.strictEngine == nil || evt.ID == "" || evt.Timestamp <= 0 || senderStr == "" || roomID == "" {
+			slog.Info("matrix: strict inbound missing provider identity", "event_id", evt.ID)
+			return
+		}
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: channelKey, SessionKey: sessionKey,
+			ActorID: senderStr, MessageID: evt.ID.String(), CreateTimeMs: evt.Timestamp,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("matrix: strict inbound delivery rejected", "event_id", evt.ID, "error", err)
+			return
+		}
+	}
 
 	// Handle different message types
 	msgType := content.MsgType
 	switch msgType {
 	case event.MsgText, event.MsgNotice, event.MsgEmote:
 		text := stripBotMention(content.Body, selfID)
-		p.dispatch(&core.Message{
+		p.dispatchInbound(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			Content: text, MessageID: evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
-		})
+		}, token, evt.Timestamp)
 	case event.MsgImage:
 		img, err := p.downloadMedia(ctx, content)
 		if err != nil {
 			slog.Error("matrix: download image failed", "error", err)
+			if token != nil {
+				_ = p.strictEngine.CancelInbound(token)
+			}
 			return
 		}
 		caption := stripBotMention(content.Body, selfID)
-		p.dispatch(&core.Message{
+		p.dispatchInbound(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			Content: caption, MessageID: evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
 			Images: []core.ImageAttachment{*img},
-		})
+		}, token, evt.Timestamp)
 	case event.MsgFile:
 		file, err := p.downloadFileMedia(ctx, content)
 		if err != nil {
 			slog.Error("matrix: download file failed", "error", err)
+			if token != nil {
+				_ = p.strictEngine.CancelInbound(token)
+			}
 			return
 		}
 		caption := stripBotMention(content.Body, selfID)
-		p.dispatch(&core.Message{
+		p.dispatchInbound(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			Content: caption, MessageID: evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
 			Files: []core.FileAttachment{*file},
-		})
+		}, token, evt.Timestamp)
 	case event.MsgAudio:
 		audio, err := p.downloadAudioMedia(ctx, content)
 		if err != nil {
 			slog.Error("matrix: download audio failed", "error", err)
+			if token != nil {
+				_ = p.strictEngine.CancelInbound(token)
+			}
 			return
 		}
-		p.dispatch(&core.Message{
+		p.dispatchInbound(&core.Message{
 			SessionKey: sessionKey, Platform: "matrix",
 			UserID: senderStr, UserName: userName,
 			MessageID:  evt.ID.String(),
 			ChannelKey: channelKey, ReplyCtx: rctx,
 			Audio: audio,
-		})
+		}, token, evt.Timestamp)
 	default:
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
 		slog.Debug("matrix: ignoring unsupported message type", "type", msgType)
 	}
 }
@@ -373,9 +427,26 @@ func (p *Platform) handleMemberState(ctx context.Context, evt *event.Event) {
 	}
 }
 
-func (p *Platform) dispatch(msg *core.Message) {
+func (p *Platform) dispatchInbound(msg *core.Message, token *core.InboundAdmission, timestamp int64) {
 	handler := p.getHandler()
 	if handler == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
+		return
+	}
+	if p.strictInbound {
+		msg.ChatID = msg.ChannelKey
+		msg.UserMessageTimeMs = timestamp
+		var err error
+		if msg.Audio != nil {
+			err = p.strictEngine.ReceiveAdmittedVoice(p, msg, token)
+		} else {
+			err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token})
+		}
+		if err != nil {
+			slog.Warn("matrix: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		}
 		return
 	}
 	handler(p, msg)
