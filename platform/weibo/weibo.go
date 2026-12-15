@@ -47,6 +47,8 @@ type Platform struct {
 	tokenEndpoint string
 	wsEndpoint    string
 	allowFrom     string
+	strictInbound bool
+	strictEngine  *core.Engine
 
 	handler core.MessageHandler
 
@@ -88,6 +90,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 
 	return &Platform{
 		name:          name,
@@ -96,11 +99,24 @@ func New(opts map[string]any) (core.Platform, error) {
 		tokenEndpoint: tokenEndpoint,
 		wsEndpoint:    wsEndpoint,
 		allowFrom:     allowFrom,
+		strictInbound: strictInbound,
 		seen:          make(map[string]struct{}),
 	}, nil
 }
 
 func (p *Platform) Name() string { return p.name }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
+
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) SessionActorAllowed(sessionKey, actorID string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	return actorID != "" && sessionKey == p.name+":"+actorID+":"+actorID &&
+		core.AllowList(p.allowFrom, actorID)
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
@@ -392,12 +408,17 @@ func (p *Platform) handleInbound(raw json.RawMessage) {
 		return
 	}
 
-	text, images, files := normalizeInboundInput(payload)
-	hasText := strings.TrimSpace(text) != ""
-	hasAttachments := len(images) > 0 || len(files) > 0
-
-	if payload.FromUserID == "" || (!hasText && !hasAttachments) {
+	if payload.FromUserID == "" {
 		return
+	}
+	var text string
+	var images []core.ImageAttachment
+	var files []core.FileAttachment
+	if !p.strictInbound {
+		text, images, files = normalizeInboundInput(payload)
+		if strings.TrimSpace(text) == "" && len(images) == 0 && len(files) == 0 {
+			return
+		}
 	}
 
 	msgID := payload.MessageID
@@ -416,6 +437,38 @@ func (p *Platform) handleInbound(raw json.RawMessage) {
 	}
 
 	sessionKey := p.name + ":" + userID + ":" + userID
+	var token *core.InboundAdmission
+	var messageTimeMs int64
+	if p.strictInbound {
+		// Weibo sends Unix seconds; accept millisecond timestamps as well.
+		// Missing provider identity/time cannot be promoted into a Core receipt.
+		messageTimeMs = payload.Timestamp
+		if messageTimeMs > 0 && messageTimeMs < 1_000_000_000_000 {
+			messageTimeMs *= 1000
+		}
+		if p.strictEngine == nil || payload.MessageID == "" || messageTimeMs <= 0 ||
+			core.IsOldMessage(time.UnixMilli(messageTimeMs)) {
+			slog.Info(p.tag()+": strict inbound delivery missing or stale provider identity", "message_id", payload.MessageID)
+			return
+		}
+		var err error
+		token, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: userID, SessionKey: sessionKey,
+			ActorID: userID, MessageID: payload.MessageID, CreateTimeMs: messageTimeMs,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info(p.tag()+": strict inbound delivery rejected", "message_id", payload.MessageID, "error", err)
+			return
+		}
+		// Embedded media can be sizable; only decode it after the original
+		// provider delivery has passed Core's admission gate.
+		text, images, files = normalizeInboundInput(payload)
+		if strings.TrimSpace(text) == "" && len(images) == 0 && len(files) == 0 {
+			_ = p.strictEngine.CancelInbound(token)
+			return
+		}
+	}
 	rctx := replyContext{
 		fromUserID: userID,
 		sessionKey: sessionKey,
@@ -432,12 +485,22 @@ func (p *Platform) handleInbound(raw json.RawMessage) {
 		Files:      files,
 		ReplyCtx:   rctx,
 	}
+	if p.strictInbound {
+		msg.ChatID = userID
+		msg.UserMessageTimeMs = messageTimeMs
+	}
 
-	if hasAttachments {
+	if len(images) > 0 || len(files) > 0 {
 		slog.Debug(p.tag()+": inbound with attachments",
 			"user", userID, "images", len(images), "files", len(files))
 	}
 
+	if p.strictInbound {
+		if err := p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token}); err != nil {
+			slog.Warn(p.tag()+": strict inbound claim rejected", "message_id", payload.MessageID, "error", err)
+		}
+		return
+	}
 	p.handler(p, msg)
 }
 
