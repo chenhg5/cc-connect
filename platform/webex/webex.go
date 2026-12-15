@@ -29,8 +29,10 @@ type replyContext struct {
 
 // Platform is the Webex adapter implementing core.Platform.
 type Platform struct {
-	token     string
-	allowFrom []string // lowercased email allowlist; empty = allow all
+	token         string
+	allowFrom     []string // lowercased email allowlist; empty = allow all
+	strictInbound bool
+	strictEngine  *core.Engine
 
 	client webexClient
 
@@ -51,16 +53,29 @@ func New(opts map[string]any) (core.Platform, error) {
 		return nil, fmt.Errorf("webex: token is required")
 	}
 	rawAllow, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	core.CheckAllowFrom("webex", rawAllow)
 
 	return &Platform{
-		token:     token,
-		allowFrom: parseAllowFrom(rawAllow),
-		client:    newHTTPClient(token),
+		token:         token,
+		allowFrom:     parseAllowFrom(rawAllow),
+		strictInbound: strictInbound,
+		client:        newHTTPClient(token),
 	}, nil
 }
 
 func (p *Platform) Name() string { return "webex" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(string) bool            { return false }
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	return actor != "" && p.isAllowed(actor) && strings.HasPrefix(key, "webex:") &&
+		strings.HasSuffix(key, ":"+strings.ToLower(actor))
+}
 
 // self returns the bot's own personId under lock.
 func (p *Platform) self() string {
@@ -152,8 +167,11 @@ func (p *Platform) buildMessage(ctx context.Context, m *message) *core.Message {
 		UserID:     m.PersonEmail,
 		// Webex message API exposes no display name; use email. A /people lookup could enrich this later.
 		UserName: m.PersonEmail,
-		Content:    content,
-		ReplyCtx:   replyContext{roomID: m.RoomID, messageID: m.ID, personID: m.PersonID},
+		Content:  content,
+		ReplyCtx: replyContext{roomID: m.RoomID, messageID: m.ID, personID: m.PersonID},
+	}
+	if p.strictInbound {
+		cm.SessionKey += ":" + strings.ToLower(m.PersonEmail)
 	}
 
 	for _, url := range m.Files {
@@ -384,11 +402,49 @@ func (p *Platform) handleFrame(ctx context.Context, data []byte) {
 		slog.Debug("webex: message gated out", "room_type", m.RoomType, "from", m.PersonEmail)
 		return
 	}
+	var token *core.InboundAdmission
+	var createdMs int64
+	if p.strictInbound {
+		created, err := time.Parse(time.RFC3339Nano, m.Created)
+		if err != nil || m.ID == "" || m.RoomID == "" || m.PersonID == "" || m.PersonEmail == "" || p.strictEngine == nil {
+			slog.Info("webex: strict inbound missing provider identity", "message_id", m.ID)
+			return
+		}
+		if core.IsOldMessage(created) {
+			return
+		}
+		createdMs = created.UnixMilli()
+		var admitErr error
+		token, admitErr = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: m.RoomID, SessionKey: fmt.Sprintf("webex:%s:%s:%s", m.RoomID, m.PersonID, strings.ToLower(m.PersonEmail)),
+			ActorID: m.PersonEmail, MessageID: m.ID, CreateTimeMs: createdMs, TTL: 25 * time.Hour,
+		})
+		if admitErr != nil {
+			slog.Info("webex: strict inbound delivery rejected", "message_id", m.ID, "error", admitErr)
+			return
+		}
+	}
 	handler := p.messageHandler()
 	if handler == nil {
+		if token != nil {
+			_ = p.strictEngine.CancelInbound(token)
+		}
 		return
 	}
-	handler(p, p.buildMessage(ctx, m))
+	msg := p.buildMessage(ctx, m)
+	if !p.strictInbound {
+		handler(p, msg)
+		return
+	}
+	if msg.Content == "" && len(msg.Images) == 0 && len(msg.Files) == 0 {
+		_ = p.strictEngine.CancelInbound(token)
+		return
+	}
+	msg.ChatID = m.RoomID
+	msg.UserMessageTimeMs = createdMs
+	if err := p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token}); err != nil {
+		slog.Warn("webex: strict inbound claim rejected", "message_id", m.ID, "error", err)
+	}
 }
 
 // activityIDToMessageID converts a Mercury activity UUID into the public Webex
