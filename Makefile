@@ -163,7 +163,7 @@ test-blackbox-smoke:
 # artifact itself instead of building the current tree.
 RELEASE_SMOKE_AGENTS ?= claudecode,codex
 test-release-smoke:
-	CC_BLACKBOX_REQUIRE_AGENTS=$(RELEASE_SMOKE_AGENTS) go test -tags blackbox,no_web -count=1 -race -timeout=30m ./tests/blackbox/fakemodel/ ./tests/blackbox/smoke/
+	CC_BLACKBOX_REQUIRE_AGENTS=$(RELEASE_SMOKE_AGENTS) go test -tags blackbox,no_web -count=1 -race -timeout=30m ./tests/blackbox/fakemodel/ ./tests/blackbox/helper/ ./tests/blackbox/smoke/
 
 # Legacy: runs unit tests only
 test:

@@ -1026,6 +1026,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	// DingTalk). Fall back to the original markdown path on any failure.
 	if p.atGroups && rc.isGroup && rc.senderStaffId != "" {
 		if err := p.ReplyWithAt(ctx, rctx, mentionText(content, rc.senderStaffId, rc.senderNick), []string{rc.senderStaffId}, false); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			slog.Warn("dingtalk: group text @-reply failed, falling back to markdown", "error", err)
 		} else {
 			return nil
