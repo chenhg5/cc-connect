@@ -501,6 +501,7 @@ type Engine struct {
 	interactiveStates map[string]*interactiveState // key = sessionKey
 	taskStatuses      *TaskStatusStore
 	replayClaims      *replayStore
+	admissions        *inboundAdmissions // opt-in; nil keeps the existing inbound path
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -515,6 +516,7 @@ type Engine struct {
 
 	platformLifecycleMu sync.Mutex
 	platformReady       map[Platform]bool
+	platformStarted     bool
 	stopping            bool
 	replyFooterMu       sync.Mutex
 	replyFooterUsage    replyFooterUsageCache
@@ -1427,6 +1429,14 @@ func (e *Engine) SetOutgoingRateLimitCfg(defaults OutgoingRateLimitCfg, override
 // SetDedupConfig configures the engine-level retry window. A disabled cache
 // accepts every delivery; a non-positive window uses the package default.
 func (e *Engine) SetDedupConfig(enabled bool, window time.Duration) {
+	e.platformLifecycleMu.Lock()
+	defer e.platformLifecycleMu.Unlock()
+	if !enabled && e.admissions != nil {
+		// An active strict ledger is shared with unconverted adapters. Turning
+		// replay off here would let their legacy route bypass durable claims.
+		slog.Warn("cannot disable durable replay while strict inbound admission is enabled")
+		return
+	}
 	if window <= 0 {
 		window = DefaultDedupTTL
 	}
@@ -2489,6 +2499,9 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	e.platformLifecycleMu.Lock()
+	e.platformStarted = true
+	e.platformLifecycleMu.Unlock()
 	var startErrs []error
 	readyCount := 0
 	pendingCount := 0
@@ -2535,10 +2548,14 @@ func (e *Engine) Start() error {
 func (e *Engine) Stop() error {
 	e.platformLifecycleMu.Lock()
 	e.stopping = true
+	admissions := e.admissions
 	e.platformLifecycleMu.Unlock()
 
 	// Cancel first so late lifecycle callbacks observe shutdown immediately.
 	e.cancel()
+	if admissions != nil {
+		admissions.close()
+	}
 	e.taskStatuses.Close()
 	e.replayClaims.Close()
 
