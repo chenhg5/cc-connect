@@ -1216,6 +1216,8 @@ type = "claudecode"
 /workspace init <git-url>     Clone and bind repo
 /workspace unbind             Remove binding
 /workspace list               List all bindings
+/workspace recent             Projects/workspaces used in this conversation
+/workspace switch <id>        Return to a workspace from the recent list
 ```
 
 ### How It Works
@@ -1500,3 +1502,9 @@ Missing or unsupported process evidence stays `unknown`. The command queries
 local service state with a deadline; it does not start or repair a service.
 Installation metadata remains a fallback prerequisite check and may be stale.
 Existing `doctor user-isolation` remains a separate Unix subcommand.
+
+### Return to a project from IM
+
+In multi-workspace mode, `/workspace recent` shows the current binding and up to five earlier workspaces for this conversation. Select a row or copy its `/workspace switch <id>` command to return and list that workspace's sessions. The reference remains stable when the list order changes; it is resolved again against this conversation's recent history, and a missing directory is rejected. Other channels' bindings are not included. Existing `/workspace list` remains the administrative binding overview.
+
+`/current` and `/status` include navigation to sessions and history. Administrators also get `/diff` and `/web` entries from status; the commands keep their existing authorization and Web login requirements. `/diff` uses the existing HTML attachment or text fallback. `/web` reports the configured Web address; it does not automatically expose a local service to the phone or add a token to a link.
