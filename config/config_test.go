@@ -3693,3 +3693,33 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 		t.Errorf("proj2 provider_refs: want [], got %v", refs2)
 	}
 }
+
+// Regression (#2497 P1): SaveProjectSettings must persist
+// show_git_branch_indicator without panicking when the project config has no
+// such key yet, and must write changes back when the key already exists.
+func TestSaveProjectSettings_GitBranchIndicatorPersists(t *testing.T) {
+	configPath := writeConfigFixture(t, feishuConfigFixture)
+	patchConfigPath(t, configPath)
+
+	enable := true
+	if err := SaveProjectSettings("alpha", ProjectSettingsUpdate{
+		ShowGitBranchIndicator: &enable,
+	}); err != nil {
+		t.Fatalf("SaveProjectSettings(enable): %v", err)
+	}
+	cfg := readConfigFixture(t, configPath)
+	if p := cfg.Projects[0].ShowGitBranchIndicator; p == nil || !*p {
+		t.Fatalf("ShowGitBranchIndicator = %v, want true", p)
+	}
+
+	disable := false
+	if err := SaveProjectSettings("alpha", ProjectSettingsUpdate{
+		ShowGitBranchIndicator: &disable,
+	}); err != nil {
+		t.Fatalf("SaveProjectSettings(disable): %v", err)
+	}
+	cfg = readConfigFixture(t, configPath)
+	if p := cfg.Projects[0].ShowGitBranchIndicator; p == nil || *p {
+		t.Fatalf("ShowGitBranchIndicator = %v, want false after update", p)
+	}
+}

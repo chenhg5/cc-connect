@@ -3596,6 +3596,10 @@ func SaveProjectSettings(projectName string, update ProjectSettingsUpdate) error
 			v := *update.ShowWorkdirIndicator
 			proj.ShowWorkdirIndicator = &v
 		}
+		if update.ShowGitBranchIndicator != nil {
+			v := *update.ShowGitBranchIndicator
+			proj.ShowGitBranchIndicator = &v
+		}
 		if update.ReplyFooter != nil {
 			v := *update.ReplyFooter
 			proj.ReplyFooter = &v
