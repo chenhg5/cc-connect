@@ -78,6 +78,11 @@ func (a *Agent) Name() string           { return "copilot" }
 func (a *Agent) CLIBinaryName() string  { return a.cmd }
 func (a *Agent) CLIDisplayName() string { return "GitHub Copilot" }
 
+// SupportsNativeResume reports true because Copilot CLI supports `--resume`.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 // SkillDirs exposes Copilot's project and user skill roots to cc-connect's
 // SkillRegistry. Project roots are searched from the working directory upward,
 // with the nearest root taking precedence; personal roots are appended last.

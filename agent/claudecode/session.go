@@ -1899,6 +1899,11 @@ func (cs *claudeSession) Alive() bool {
 	return cs.alive.Load()
 }
 
+// SupportsNativeResume reports true because Claude Code supports `--resume <id>`.
+func (cs *claudeSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*claudeSession)(nil)
+
 // CancelTurn implements core.AgentSessionCanceller. Asks Claude Code
 // to interrupt the current generation over the existing stream-json
 // stdin channel — `{"type":"control_request","request":{"subtype":

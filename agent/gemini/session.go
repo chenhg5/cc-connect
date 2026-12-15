@@ -463,6 +463,11 @@ func (gs *geminiSession) Alive() bool {
 	return gs.alive.Load()
 }
 
+// SupportsNativeResume reports true because Gemini CLI supports `--resume`.
+func (gs *geminiSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*geminiSession)(nil)
+
 func (gs *geminiSession) Close() error {
 	gs.alive.Store(false)
 	gs.cancel()

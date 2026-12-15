@@ -1042,6 +1042,11 @@ func (cs *codexSession) Alive() bool {
 	return cs.alive.Load()
 }
 
+// SupportsNativeResume reports true because Codex supports native thread resume.
+func (cs *codexSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*codexSession)(nil)
+
 func (cs *codexSession) GetContextUsage() *core.ContextUsage {
 	cs.contextMu.RLock()
 	defer cs.contextMu.RUnlock()

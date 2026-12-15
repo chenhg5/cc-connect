@@ -47,6 +47,8 @@ type Agent struct {
 // session store keys, and audit logging.
 func (a *Agent) Name() string { return "devin" }
 
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 // New builds a Devin agent from project options.
 //
 // Option handling:

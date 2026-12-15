@@ -202,6 +202,11 @@ func (s *tmuxSession) pane() (socketPath, target string) {
 	return "", s.target
 }
 
+// SupportsNativeResume reports false because tmux panes are live terminal sessions without native transcript resume.
+func (s *tmuxSession) SupportsNativeResume() bool { return false }
+
+var _ core.NativeResumeCapable = (*tmuxSession)(nil)
+
 func (s *tmuxSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.alive.Store(false)

@@ -143,6 +143,11 @@ func New(opts map[string]any) (core.Agent, error) {
 
 func (a *Agent) Name() string { return "tmux" }
 
+// SupportsNativeResume reports false because closing a tmux session loses its terminal state unless kept attached.
+func (a *Agent) SupportsNativeResume() bool { return false }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.RLock()
 	sessionName := a.sessionName

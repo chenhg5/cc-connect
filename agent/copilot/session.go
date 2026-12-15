@@ -951,6 +951,11 @@ func (cs *copilotSession) Alive() bool {
 	return cs.alive.Load()
 }
 
+// SupportsNativeResume reports true because Copilot CLI supports `--resume`.
+func (cs *copilotSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*copilotSession)(nil)
+
 // GetContextUsage implements core.ContextUsageReporter.
 func (cs *copilotSession) GetContextUsage() *core.ContextUsage {
 	cs.contextMu.RLock()

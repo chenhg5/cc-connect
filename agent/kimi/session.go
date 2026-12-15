@@ -535,6 +535,11 @@ func (ks *kimiSession) Alive() bool {
 	return ks.alive.Load()
 }
 
+// SupportsNativeResume reports true because Kimi CLI supports session resume.
+func (ks *kimiSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*kimiSession)(nil)
+
 func (ks *kimiSession) Close() error {
 	ks.alive.Store(false)
 	ks.cancel()

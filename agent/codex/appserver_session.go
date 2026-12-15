@@ -1174,6 +1174,11 @@ func (s *appServerSession) Alive() bool {
 
 var appServerCloseWait = 2 * time.Second
 
+// SupportsNativeResume reports true because Codex app-server supports thread/resume.
+func (s *appServerSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*appServerSession)(nil)
+
 func (s *appServerSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()

@@ -91,6 +91,7 @@ func NewAPIServer(dataDir string) (*APIServer, error) {
 	}
 	s.mux.HandleFunc("/send", s.handleSend)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
+	s.mux.HandleFunc("/sessions/pin", s.handleSessionPin)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
 	s.mux.HandleFunc("/cron/list", s.handleCronList)
 	s.mux.HandleFunc("/cron/info", s.handleCronInfo)
@@ -283,25 +284,44 @@ func (s *APIServer) handleSend(w http.ResponseWriter, r *http.Request) {
 	apiJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 }
 
+// ViewerPinRequest is the JSON body for POST /sessions/pin.
+type ViewerPinRequest struct {
+	Project    string  `json:"project"`
+	SessionKey string  `json:"session_key"`
+	TTLSeconds float64 `json:"ttl_seconds,omitempty"`
+	Unpin      bool    `json:"unpin,omitempty"`
+}
+
 func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 
 	type sessionInfo struct {
-		Project    string `json:"project"`
-		SessionKey string `json:"session_key"`
-		Platform   string `json:"platform"`
+		Project        string `json:"project"`
+		SessionKey     string `json:"session_key"`
+		Platform       string `json:"platform"`
+		SupportsResume bool   `json:"supports_resume"`
+		ViewerPinned   bool   `json:"viewer_pinned"`
 	}
 
 	var result []sessionInfo
 	for name, e := range s.engines {
+		now := e.now()
+		maxPinDur := e.maxViewerPinDuration()
 		e.interactiveMu.Lock()
 		for key, state := range e.interactiveStates {
-			if state.platform != nil {
+			state.mu.Lock()
+			plat := state.platform
+			supportsResume := sessionSupportsNativeResume(e.agent, state.agentSession)
+			viewerPinned, _ := state.viewerPinRemainingLocked(now, maxPinDur)
+			state.mu.Unlock()
+			if plat != nil {
 				result = append(result, sessionInfo{
-					Project:    name,
-					SessionKey: key,
-					Platform:   state.platform.Name(),
+					Project:        name,
+					SessionKey:     key,
+					Platform:       plat.Name(),
+					SupportsResume: supportsResume,
+					ViewerPinned:   viewerPinned,
 				})
 			}
 		}
@@ -309,6 +329,66 @@ func (s *APIServer) handleSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	apiJSON(w, http.StatusOK, result)
+}
+
+func (s *APIServer) handleSessionPin(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "POST only", http.StatusMethodNotAllowed)
+		return
+	}
+	var req ViewerPinRequest
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20)).Decode(&req); err != nil {
+		http.Error(w, "invalid JSON: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	sessionKey := strings.TrimSpace(req.SessionKey)
+	if sessionKey == "" {
+		http.Error(w, "session_key is required", http.StatusBadRequest)
+		return
+	}
+	if req.TTLSeconds < 0 {
+		http.Error(w, "ttl_seconds must be >= 0", http.StatusBadRequest)
+		return
+	}
+
+	s.mu.RLock()
+	var targets []*Engine
+	if req.Project != "" {
+		if e, ok := s.engines[req.Project]; ok {
+			targets = []*Engine{e}
+		}
+	} else {
+		targets = make([]*Engine, 0, len(s.engines))
+		for _, e := range s.engines {
+			targets = append(targets, e)
+		}
+	}
+	s.mu.RUnlock()
+
+	if len(targets) == 0 {
+		http.Error(w, "project not found", http.StatusNotFound)
+		return
+	}
+
+	if req.Unpin {
+		for _, e := range targets {
+			if e.UnpinSession(sessionKey) {
+				apiJSON(w, http.StatusOK, ViewerPinStatus{Pinned: false})
+				return
+			}
+		}
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+
+	ttl := time.Duration(req.TTLSeconds * float64(time.Second))
+	for _, e := range targets {
+		if status, ok := e.PinSession(sessionKey, ttl); ok {
+			apiJSON(w, http.StatusOK, status)
+			return
+		}
+	}
+	http.Error(w, "session not found", http.StatusNotFound)
 }
 
 // ── Cron API ───────────────────────────────────────────────────

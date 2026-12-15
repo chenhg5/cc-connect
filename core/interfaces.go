@@ -854,3 +854,12 @@ const (
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
 }
+
+// NativeResumeCapable marks agents or sessions whose conversation history is
+// persisted by the underlying backend so closing an idle process can be
+// transparently resumed later. Non-resume-capable backends (such as tmux or
+// ACP servers without session/resume or session/load) should keep a longer
+// idle timeout.
+type NativeResumeCapable interface {
+	SupportsNativeResume() bool
+}
