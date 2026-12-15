@@ -2659,6 +2659,18 @@ func (e *Engine) ReceiveMessage(p Platform, msg *Message) {
 	e.handleMessage(p, msg)
 }
 
+// ReceiveTimestampFreeOriginal synchronously accepts a trusted original with
+// no provider timestamp. The result is true only after its durable claim, so
+// adapters can defer irreversible callback UI changes until admission succeeds.
+func (e *Engine) ReceiveTimestampFreeOriginal(p Platform, msg *Message) bool {
+	strict, ok := p.(StrictInboundAdmissionPlatform)
+	if msg == nil || !msg.ProviderTimestampAbsent || !ok || !strict.RequiresStrictInboundAdmission() {
+		return false
+	}
+	e.handleMessage(p, msg)
+	return msg.strictLegacyClaimed
+}
+
 func (e *Engine) onPlatformReady(p Platform) {
 	if !e.markPlatformReady(p) {
 		return
@@ -3221,6 +3233,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 			if !claimed {
 				slog.Info("durable duplicate message dropped", "platform", p.Name(), "session", msg.SessionKey, "msg_id", msg.MessageID)
 				return
+			}
+			if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() && msg.ProviderTimestampAbsent {
+				msg.strictLegacyClaimed = true
 			}
 		}
 	}
@@ -9031,7 +9046,7 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 	// The command dispatcher has already applied its canonical command, actor,
 	// role and shared-session gates. A committed reset invalidates earlier
 	// qualifications and clears Feishu stage in the same admission gate.
-	if msg.committedInboundReceipt != nil && e.admissions != nil {
+	if (msg.committedInboundReceipt != nil || msg.strictLegacyClaimed) && e.admissions != nil {
 		var clearStage func()
 		if resetter, ok := p.(StrictInboundStageResetter); ok {
 			clearStage = func() { resetter.ClearStrictInboundStage(msg.SessionKey, msg.UserID) }

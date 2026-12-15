@@ -258,7 +258,7 @@ func (p *Platform) Name() string { return "telegram" }
 func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
 func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
 func (p *Platform) SessionIsShared(key string) bool {
-	if !p.shareSessionInChannel {
+	if !p.strictInbound || !p.shareSessionInChannel {
 		return false
 	}
 	parts := strings.Split(key, ":")
@@ -1047,6 +1047,13 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if origText == "" {
 			origText = ""
 		}
+		if !p.dispatchCallbackMessage(&core.Message{
+			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
+			UserName: userName, ChatName: chatName, Content: command,
+			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+		}, cb.ID, channelKey) {
+			return
+		}
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 			ChatID:      chatID,
 			MessageID:   msgID,
@@ -1056,17 +1063,6 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			slog.Debug("telegram: callback edit failed", "error", err)
 		}
 
-		p.dispatchCallbackMessage(&core.Message{
-			SessionKey: sessionKey,
-			Platform:   "telegram",
-			UserID:     userID,
-			UserName:   userName,
-			ChatName:   chatName,
-			Content:    command,
-			MessageID:  strconv.Itoa(msgID),
-			ChannelKey: channelKey,
-			ReplyCtx:   rctx,
-		}, cb.ID, channelKey)
 		return
 	}
 
@@ -1090,6 +1086,13 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if origText == "" {
 			origText = "(question)"
 		}
+		if !p.dispatchCallbackMessage(&core.Message{
+			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
+			UserName: userName, ChatName: chatName, Content: data,
+			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+		}, cb.ID, channelKey) {
+			return
+		}
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 			ChatID:      chatID,
 			MessageID:   msgID,
@@ -1099,17 +1102,6 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 			slog.Debug("telegram: callback edit failed", "error", err)
 		}
 
-		p.dispatchCallbackMessage(&core.Message{
-			SessionKey: sessionKey,
-			Platform:   "telegram",
-			UserID:     userID,
-			UserName:   userName,
-			ChatName:   chatName,
-			Content:    data,
-			MessageID:  strconv.Itoa(msgID),
-			ChannelKey: channelKey,
-			ReplyCtx:   rctx,
-		}, cb.ID, channelKey)
 		return
 	}
 
@@ -1141,6 +1133,14 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	if origText == "" {
 		origText = "(permission request)"
 	}
+	if !p.dispatchCallbackMessage(&core.Message{
+		SessionKey: sessionKey, Platform: "telegram", UserID: userID,
+		UserName: userName, ChatName: chatName, Content: responseText,
+		MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+		IsPermissionResponse: true,
+	}, cb.ID, channelKey) {
+		return
+	}
 	if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 		ChatID:      chatID,
 		MessageID:   msgID,
@@ -1150,29 +1150,22 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		slog.Debug("telegram: permission callback edit failed", "error", err)
 	}
 
-	p.dispatchCallbackMessage(&core.Message{
-		SessionKey:           sessionKey,
-		Platform:             "telegram",
-		UserID:               userID,
-		UserName:             userName,
-		ChatName:             chatName,
-		Content:              responseText,
-		MessageID:            strconv.Itoa(msgID),
-		ChannelKey:           channelKey,
-		ReplyCtx:             rctx,
-		IsPermissionResponse: true,
-	}, cb.ID, channelKey)
 }
 
-func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channelKey string) {
+func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channelKey string) bool {
 	if p.strictInbound {
 		// Telegram's callback query has a unique provider ID and actual
 		// clicker but no click timestamp. The bot card's date is not the click.
 		msg.MessageID = callbackID
 		msg.ChatID = channelKey
 		msg.ProviderTimestampAbsent = true
+		if p.strictEngine == nil {
+			return false
+		}
+		return p.strictEngine.ReceiveTimestampFreeOriginal(p, msg)
 	}
 	p.handler(p, msg)
+	return true
 }
 
 // isDirectedAtBot checks whether a group message is directed at this bot:
