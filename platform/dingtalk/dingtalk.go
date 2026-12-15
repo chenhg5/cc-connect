@@ -78,6 +78,8 @@ type Platform struct {
 	agentID               int64 // Agent ID for work notifications API (numeric)
 	allowFrom             string
 	shareSessionInChannel bool
+	strictInbound         bool
+	strictEngine          *core.Engine
 	streamClient          *dingtalkClient.StreamClient
 	streamCtxCancel       context.CancelFunc
 	handler               core.MessageHandler
@@ -112,6 +114,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("dingtalk", allowFrom)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	if clientID == "" || clientSecret == "" {
 		return nil, fmt.Errorf("dingtalk: client_id and client_secret are required")
 	}
@@ -175,6 +178,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		agentID:                 agentID,
 		allowFrom:               allowFrom,
 		shareSessionInChannel:   shareSessionInChannel,
+		strictInbound:           strictInbound,
 		httpClient:              &http.Client{Timeout: 30 * time.Second},
 		reactionEmoji:           reactionEmoji,
 		doneEmoji:               doneEmoji,
@@ -187,6 +191,52 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "dingtalk" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	return p.shareSessionInChannel && strings.HasPrefix(key, "dingtalk:")
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if p.shareSessionInChannel {
+		return len(parts) == 3 && parts[0] == "dingtalk" && (parts[1] == "d" || parts[1] == "g") && parts[2] != ""
+	}
+	return len(parts) == 4 && parts[0] == "dingtalk" && (parts[1] == "d" || parts[1] == "g") && parts[2] != "" && parts[3] == actor
+}
+
+type strictDingTalkDelivery struct {
+	token     *core.InboundAdmission
+	committed bool
+}
+
+func (p *Platform) dispatchDingTalk(msg *core.Message, delivery *strictDingTalkDelivery, createdMs int64, conversationID string) {
+	if delivery == nil {
+		p.handler(p, msg)
+		return
+	}
+	msg.ChatID = conversationID
+	msg.UserMessageTimeMs = createdMs
+	var err error
+	if msg.Audio != nil {
+		// This is the original provider voice, not a trusted STT continuation.
+		msg.FromVoice = false
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, delivery.token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{delivery.token})
+	}
+	if err != nil {
+		slog.Warn("dingtalk: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return
+	}
+	delivery.committed = true
+}
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.handler = handler
@@ -302,10 +352,32 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 	} else {
 		sessionKey = fmt.Sprintf("dingtalk:%s:%s:%s", convType, data.ConversationId, data.SenderStaffId)
 	}
+	var delivery *strictDingTalkDelivery
+	if p.strictInbound {
+		if p.strictEngine == nil || p.handler == nil || data.MsgId == "" || data.CreateAt <= 0 ||
+			data.ConversationId == "" || data.SenderStaffId == "" {
+			return
+		}
+		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: data.ConversationId, SessionKey: sessionKey,
+			ActorID: data.SenderStaffId, MessageID: data.MsgId, CreateTimeMs: data.CreateAt,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("dingtalk: strict inbound admission rejected", "message_id", data.MsgId, "error", err)
+			return
+		}
+		delivery = &strictDingTalkDelivery{token: token}
+		defer func() {
+			if !delivery.committed {
+				_ = p.strictEngine.CancelInbound(delivery.token)
+			}
+		}()
+	}
 
 	// Handle audio messages
 	if data.Msgtype == "audio" {
-		p.handleAudioMessage(data, sessionKey)
+		p.handleAudioMessage(data, sessionKey, delivery)
 		return
 	}
 
@@ -356,7 +428,7 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 			},
 			Images: images,
 		}
-		p.handler(p, msg)
+		p.dispatchDingTalk(msg, delivery, data.CreateAt, data.ConversationId)
 		return
 	}
 
@@ -364,7 +436,7 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 	// DingTalk delivers image messages as either "image" or "picture" depending
 	// on the client and robot type. Both carry the same downloadCode field.
 	if data.Msgtype == "image" || data.Msgtype == "picture" {
-		p.handleImageMessage(data, sessionKey)
+		p.handleImageMessage(data, sessionKey, delivery)
 		return
 	}
 
@@ -372,7 +444,7 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 	// images, but the payload also carries fileName / fileSize that we surface
 	// to the agent via core.FileAttachment.FileName.
 	if data.Msgtype == "file" {
-		p.handleFileMessage(data, sessionKey)
+		p.handleFileMessage(data, sessionKey, delivery)
 		return
 	}
 
@@ -404,7 +476,7 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 		},
 	}
 
-	p.handler(p, msg)
+	p.dispatchDingTalk(msg, delivery, data.CreateAt, data.ConversationId)
 }
 
 func (p *Platform) replyUnauthorized(data *chatbot.BotCallbackDataModel) {
@@ -473,7 +545,7 @@ func extractRichText(content interface{}) (string, []richTextImageDownload) {
 	return strings.TrimSpace(b.String()), pictureDownloads
 }
 
-func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessionKey string) {
+func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessionKey string, delivery *strictDingTalkDelivery) {
 	slog.Debug("dingtalk: audio message received", "user", data.SenderNick)
 
 	// Parse audio content from the raw content
@@ -490,6 +562,34 @@ func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessio
 		slog.Error("dingtalk: audio message missing downloadCode")
 		return
 	}
+	useRecognition := func() {
+		msg := &core.Message{
+			SessionKey: sessionKey,
+			Platform:   "dingtalk",
+			UserID:     data.SenderStaffId,
+			UserName:   data.SenderNick,
+			Content:    recognition,
+			MessageID:  data.MsgId,
+			ChannelKey: data.ConversationId,
+			ReplyCtx: replyContext{
+				sessionWebhook:            data.SessionWebhook,
+				sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+				conversationId:            data.ConversationId,
+				senderStaffId:             data.SenderStaffId,
+				senderNick:                data.SenderNick,
+				messageID:                 data.MsgId,
+				isGroup:                   data.ConversationType == "2",
+			},
+			FromVoice: true,
+		}
+		p.dispatchDingTalk(msg, delivery, data.CreateAt, data.ConversationId)
+	}
+	// A provider transcript is already usable as an ordinary original delivery.
+	// Strict mode claims that text directly; raw audio requires configured STT.
+	if delivery != nil && recognition != "" {
+		useRecognition()
+		return
+	}
 
 	// Download audio file
 	audioBytes, mimeType, err := p.downloadAudio(downloadCode)
@@ -497,31 +597,27 @@ func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessio
 		slog.Error("dingtalk: failed to download audio", "error", err)
 		// Fallback to recognition text if available
 		if recognition != "" {
-			msg := &core.Message{
-				SessionKey: sessionKey,
-				Platform:   "dingtalk",
-				UserID:     data.SenderStaffId,
-				UserName:   data.SenderNick,
-				Content:    recognition,
-				MessageID:  data.MsgId,
-				ChannelKey: data.ConversationId,
-				ReplyCtx: replyContext{
-					sessionWebhook:            data.SessionWebhook,
-					sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
-					conversationId:            data.ConversationId,
-					senderStaffId:             data.SenderStaffId,
-					senderNick:                data.SenderNick,
-					messageID:                 data.MsgId,
-					isGroup:                   data.ConversationType == "2",
-				},
-				FromVoice: true,
-			}
-			p.handler(p, msg)
+			useRecognition()
 		}
 		return
 	}
 
 	slog.Info("dingtalk: audio downloaded successfully", "size", len(audioBytes), "mime", mimeType)
+	format := "amr" // DingTalk typically uses AMR format.
+	if delivery != nil {
+		// Strict STT can use a directly supported provider MIME without an
+		// unnecessary format conversion. Legacy format handling stays intact.
+		switch strings.ToLower(strings.TrimSpace(mimeType)) {
+		case "audio/mpeg", "audio/mp3":
+			format = "mp3"
+		case "audio/wav", "audio/x-wav":
+			format = "wav"
+		case "audio/mp4", "audio/x-m4a":
+			format = "m4a"
+		case "audio/webm":
+			format = "webm"
+		}
+	}
 
 	// Create message with audio attachment
 	msg := &core.Message{
@@ -545,14 +641,14 @@ func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessio
 		Audio: &core.AudioAttachment{
 			MimeType: mimeType,
 			Data:     audioBytes,
-			Format:   "amr", // DingTalk typically uses AMR format
+			Format:   format,
 		},
 	}
 
-	p.handler(p, msg)
+	p.dispatchDingTalk(msg, delivery, data.CreateAt, data.ConversationId)
 }
 
-func (p *Platform) handleImageMessage(data *chatbot.BotCallbackDataModel, sessionKey string) {
+func (p *Platform) handleImageMessage(data *chatbot.BotCallbackDataModel, sessionKey string, delivery *strictDingTalkDelivery) {
 	slog.Debug("dingtalk: image message received", "user", data.SenderNick)
 
 	// Parse image content from the raw content
@@ -592,7 +688,7 @@ func (p *Platform) handleImageMessage(data *chatbot.BotCallbackDataModel, sessio
 		Images: []core.ImageAttachment{img},
 	}
 
-	p.handler(p, msg)
+	p.dispatchDingTalk(msg, delivery, data.CreateAt, data.ConversationId)
 }
 
 func (p *Platform) downloadImage(downloadCode string, robotCodes ...string) (core.ImageAttachment, error) {
@@ -634,7 +730,7 @@ func (p *Platform) downloadImage(downloadCode string, robotCodes ...string) (cor
 // it to the engine as a core.FileAttachment so the agent can read its contents.
 // Mirrors handleImageMessage but uses a larger size cap (50 MiB) and preserves
 // the file name reported by DingTalk.
-func (p *Platform) handleFileMessage(data *chatbot.BotCallbackDataModel, sessionKey string) {
+func (p *Platform) handleFileMessage(data *chatbot.BotCallbackDataModel, sessionKey string, delivery *strictDingTalkDelivery) {
 	slog.Debug("dingtalk: file message received", "user", data.SenderNick)
 
 	fileData, ok := data.Content.(map[string]interface{})
@@ -713,7 +809,7 @@ func (p *Platform) handleFileMessage(data *chatbot.BotCallbackDataModel, session
 		}},
 	}
 
-	p.handler(p, msg)
+	p.dispatchDingTalk(msg, delivery, data.CreateAt, data.ConversationId)
 }
 
 func (p *Platform) downloadAudio(downloadCode string, robotCodes ...string) ([]byte, string, error) {
