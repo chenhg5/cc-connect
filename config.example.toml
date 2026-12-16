@@ -1729,6 +1729,10 @@ app_secret = "your-feishu-app-secret"
 # proxy_username = ""
 # proxy_password = ""
 # cdn_use_proxy = false                        # also send CDN media through proxy (default: CDN is always direct) / 媒体 CDN 也走 proxy（默认 CDN 始终直连）
+# attachment_wait = "off"                      # "off" (default): dispatch attachments at once; "next": hold pure image/file/video
+#                                              # until the same sender's next ordinary text in this chat, then dispatch together.
+#                                              # "off"（默认）：立即分发附件；"next"：暂存纯图片/文件/视频，等同一发送人下一条普通文字一起分发。
+# attachment_wait_secs = 20                    # Optional for "next": dispatch staged attachments alone on timeout (default 20s, max 3600s) / "next" 超时单独分发（默认 20 秒，上限 3600）
 #
 # Send-volume quota vs ilink's burst throttle (sendMessage ret=-2 "prepare failed"):
 # the gateway throttles the bot after roughly 5-6 separate messages within a short

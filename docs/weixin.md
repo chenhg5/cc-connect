@@ -82,6 +82,8 @@ token = "ilink_bot_bearer_token"       # 必填；扫码或 bind 写入
 # long_poll_timeout_ms = 35000
 # proxy = ""                           # 可选 HTTP 代理
 # cdn_use_proxy = false               # 可选；图片/文件等媒体 CDN 也走 proxy（默认 CDN 始终直连）
+# attachment_wait = "off"             # 可选：附件等待模式，"off"（默认）| "next"（详见下文）
+# attachment_wait_secs = 20           # 可选："next" 超时单独分发秒数（默认 20，上限 3600）
 ```
 
 ### `allow_from`
@@ -112,6 +114,21 @@ token = "ilink_bot_bearer_token"       # 必填；扫码或 bind 写入
 - **出站图片与文件**：平台实现了 `ImageSender` / `FileSender`，可通过 `cc-connect send --image` / `--file` 等能力下发（需引擎侧已支持附件发送）。  
 - **语音 SILK**：无转写文字时可走 STT（需配置语音转写且通常依赖 ffmpeg）。  
 - **群聊不可行**：个人微信 ilink 机器人不是普通微信好友，无法通过「添加群成员」搜到并拉入群；请使用私聊，或改用飞书 / 钉钉 / 企业微信等支持群机器人的平台。详见下一节。
+
+### `attachment_wait = "next"`（附件等待）
+
+连续转发多张图片、文件或视频后再发说明文字时，可开启：
+
+```toml
+attachment_wait = "next"
+attachment_wait_secs = 20
+```
+
+- 默认为 `"off"`（立即分发）。开启 `"next"` 后，纯图片、文件、视频会按「会话 + 发送人」暂存在内存中（单批最多 20 个，超出时自动先分发最早条目），等待期间不回复。
+- 同一发送人在同一会话发送下一条普通文字（含普通转发文字、带附带媒体的文字说明）时，暂存附件会按入站顺序并入该条消息，一起触发一轮处理。
+- 超时未收到文字时，默认 `20` 秒（`attachment_wait_secs` 范围 `1`–`3600`，超过上限按 `3600` 秒处理）后将该批附件单独交给 Agent。
+- 斜杠命令保持原有命令处理逻辑、不消费暂存附件；`/new` 会清空当前会话的暂存并取消未完成下载。语音消息沿用现有即时路径。
+- 本配置仅针对微信直接送达的附件与文字；微信「合并转发」聊天记录卡片暂不在此范围内。
 
 ---
 
