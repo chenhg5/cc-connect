@@ -433,6 +433,9 @@ func main() {
 			showWorkdir = *proj.ShowWorkdirIndicator
 		}
 		engine.SetShowWorkdirIndicator(showWorkdir)
+		showUsage5h, showUsageWeek := config.EffectiveFooterUsage(cfg, &proj)
+		engine.SetShowUsage5h(showUsage5h)
+		engine.SetShowUsageWeek(showUsageWeek)
 		engine.SetReplyFooterEnabled(showFooter)
 		var statusFooterPlatforms []string
 		for _, p := range platforms {
@@ -1216,6 +1219,8 @@ func main() {
 				AgentType:            u.AgentType,
 				ShowContextIndicator: u.ShowContextIndicator,
 				ShowWorkdirIndicator: u.ShowWorkdirIndicator,
+				ShowUsage5h:          u.ShowUsage5h,
+				ShowUsageWeek:        u.ShowUsageWeek,
 				ReplyFooter:          u.ReplyFooter,
 				InjectSender:         u.InjectSender,
 				PlatformAllowFrom:    u.PlatformAllowFrom,
@@ -1885,6 +1890,9 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		showWorkdir = *proj.ShowWorkdirIndicator
 	}
 	engine.SetShowWorkdirIndicator(showWorkdir)
+	showUsage5h, showUsageWeek := config.EffectiveFooterUsage(cfg, proj)
+	engine.SetShowUsage5h(showUsage5h)
+	engine.SetShowUsageWeek(showUsageWeek)
 	engine.SetReplyFooterEnabled(showFooter)
 
 	// Reload auto-compress settings

@@ -355,6 +355,7 @@ const (
 	MsgCronBtnDelete          MsgKey = "cron_btn_delete"
 
 	MsgStatusTitle           MsgKey = "status_title"
+	MsgReplyFooterQuotaLeft  MsgKey = "reply_footer_quota_left"
 	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
 	MsgModelCurrent          MsgKey = "model_current"
 	MsgModelChanged          MsgKey = "model_changed"
@@ -897,6 +898,13 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgDurationDaysHoursMinutes: {
 		LangEnglish: "%dd %dh %dm", LangChinese: "%d天 %d小时 %d分钟", LangTraditionalChinese: "%d天 %d小時 %d分鐘", LangJapanese: "%d日 %d時間 %d分", LangSpanish: "%d días %dh %dm",
+	},
+	MsgReplyFooterQuotaLeft: {
+		LangEnglish:            "%s %d%% left",
+		LangChinese:            "%s %d%% left",
+		LangTraditionalChinese: "%s %d%% left",
+		LangJapanese:           "%s %d%% left",
+		LangSpanish:            "%s %d%% left",
 	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
@@ -2558,10 +2566,10 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgReplyFooterRemaining: {
 		LangEnglish:            "%d%% left",
-		LangChinese:            "剩余 %d%%",
-		LangTraditionalChinese: "剩餘 %d%%",
-		LangJapanese:           "残り %d%%",
-		LangSpanish:            "%d%% restante",
+		LangChinese:            "%d%% left",
+		LangTraditionalChinese: "%d%% left",
+		LangJapanese:           "%d%% left",
+		LangSpanish:            "%d%% left",
 	},
 	MsgModelCurrent: {
 		LangEnglish:            "Current model: %s",
