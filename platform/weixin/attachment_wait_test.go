@@ -125,18 +125,6 @@ func awImageItem(enc string) messageItem {
 	return messageItem{Type: messageItemImage, ImageItem: &imageItem{Media: &cdnMedia{EncryptQueryParam: enc}}}
 }
 
-func awFileItem(enc, name string) messageItem {
-	// Plain-AES-key helper is not needed when we encrypt, or we can use image for plain download;
-	// for file items we use a valid 16-byte base64 key in tests with encrypted payload or plain image.
-	return messageItem{
-		Type: messageItemFile,
-		FileItem: &fileItem{
-			FileName: name,
-			Media:    &cdnMedia{EncryptQueryParam: enc, AESKey: "AAAAAAAAAAAAAAAAAAAAAA=="},
-		},
-	}
-}
-
 func TestParseAttachmentWaitOptions(t *testing.T) {
 	mode, ttl, err := parseAttachmentWaitOptions(map[string]any{})
 	if err != nil || mode != attachmentWaitOff || ttl != 20*time.Second {
