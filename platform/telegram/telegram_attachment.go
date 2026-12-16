@@ -51,7 +51,21 @@ func (p *Platform) attachmentTooBigNotice(fileName string, size int64) string {
 	return fmt.Sprintf(p.attachmentNoticeText(core.MsgTelegramAttachmentTooBig), detail)
 }
 
+type attachmentNotice struct {
+	rc         replyContext
+	kind, text string
+}
+
 func (p *Platform) downloadAttachment(ctx context.Context, rc replyContext, kind, fileID, fileName string, size int64) ([]byte, error) {
+	data, notice, err := p.fetchAttachment(ctx, rc, kind, fileID, fileName, size)
+	if notice != nil {
+		p.reportAttachmentFailure(ctx, notice)
+	}
+	return data, err
+}
+
+// Separate fetching from notification so a strict album can hold notices until its claim succeeds.
+func (p *Platform) fetchAttachment(ctx context.Context, rc replyContext, kind, fileID, fileName string, size int64) ([]byte, *attachmentNotice, error) {
 	var (
 		data []byte
 		err  error
@@ -63,7 +77,10 @@ func (p *Platform) downloadAttachment(ctx context.Context, rc replyContext, kind
 		data, err = p.downloadFile(ctx, fileID)
 	}
 	if err == nil {
-		return data, nil
+		return data, nil, nil
+	}
+	if ctx.Err() != nil {
+		return nil, nil, err
 	}
 
 	var notice string
@@ -78,10 +95,13 @@ func (p *Platform) downloadAttachment(ctx context.Context, rc replyContext, kind
 		notice = p.attachmentNoticeText(core.MsgAttachmentDownloadFailed)
 	}
 
-	if err := p.sendAttachmentNotice(ctx, rc, notice); err != nil {
-		slog.Warn("telegram: attachment notice send failed", "kind", kind, "message_id", rc.messageID, "error", core.SafeError(err, p.token))
+	return nil, &attachmentNotice{rc: rc, kind: kind, text: notice}, err
+}
+
+func (p *Platform) reportAttachmentFailure(ctx context.Context, n *attachmentNotice) {
+	if err := p.sendAttachmentNotice(ctx, n.rc, n.text); err != nil {
+		slog.Warn("telegram: attachment notice send failed", "kind", n.kind, "message_id", n.rc.messageID, "error", core.SafeError(err, p.token))
 	}
-	return nil, err
 }
 
 func (p *Platform) sendAttachmentNotice(ctx context.Context, rc replyContext, text string) error {

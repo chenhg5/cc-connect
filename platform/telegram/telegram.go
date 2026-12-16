@@ -132,6 +132,7 @@ type Platform struct {
 	cancel              context.CancelFunc
 	stopping            bool
 	generation          uint64
+	albums              map[albumKey]*telegramAlbum
 	unavailableNotified bool
 	everConnected       bool
 	newBot              botFactory
@@ -471,8 +472,10 @@ func (p *Platform) runConnection(ctx context.Context) error {
 		}
 	}()
 
-	// Start polling — blocks until ctx is cancelled or connection drops.
-	startPoll(ctx)
+	// Album downloads can outlive the update handler, but not its connection.
+	pollCtx, cancelPoll := context.WithCancel(ctx)
+	startPoll(pollCtx)
+	cancelPoll()
 	close(stopSummary)
 	<-summaryDone
 
@@ -490,6 +493,22 @@ func (p *Platform) processUpdate(ctx context.Context, update *models.Update) {
 		return
 	}
 	p.handleMessage(ctx, update.Message)
+}
+
+func (p *Platform) admitMessage(msg *models.Message, channelKey, sessionKey, userID string) *core.InboundAdmission {
+	if p.strictEngine == nil || p.messageHandler() == nil || msg.ID <= 0 || msg.Date <= 0 || core.IsOldMessage(time.Unix(int64(msg.Date), 0)) {
+		return nil
+	}
+	token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+		Platform: p, Namespace: channelKey, SessionKey: sessionKey,
+		ActorID: userID, MessageID: strconv.Itoa(msg.ID),
+		CreateTimeMs: int64(msg.Date) * 1000, TTL: 25 * time.Hour,
+	})
+	if err != nil {
+		slog.Info("telegram: strict inbound admission rejected", "message_id", msg.ID, "error", err)
+		return nil
+	}
+	return token
 }
 
 func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
@@ -534,6 +553,14 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		chatName = msg.Chat.Title
 	}
 
+	if msg.MediaGroupID != "" && (len(msg.Photo) > 0 || msg.Document != nil) {
+		p.bufferAlbum(ctx, msg, core.Message{
+			SessionKey: sessionKey, Platform: "telegram",
+			UserID: userID, UserName: userName, ChatName: chatName, ChannelKey: channelKey,
+		}, threadID, !isGroup || p.groupReplyAll || p.isDirectedAtBot(msg))
+		return
+	}
+
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
@@ -542,16 +569,8 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	}
 	var delivery *strictTelegramDelivery
 	if p.strictInbound {
-		if p.strictEngine == nil || p.messageHandler() == nil || msg.ID <= 0 || msg.Date <= 0 || core.IsOldMessage(time.Unix(int64(msg.Date), 0)) {
-			return
-		}
-		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
-			Platform: p, Namespace: channelKey, SessionKey: sessionKey,
-			ActorID: userID, MessageID: strconv.Itoa(msg.ID),
-			CreateTimeMs: int64(msg.Date) * 1000, TTL: 25 * time.Hour,
-		})
-		if err != nil {
-			slog.Info("telegram: strict inbound admission rejected", "message_id", msg.ID, "error", err)
+		token := p.admitMessage(msg, channelKey, sessionKey, userID)
+		if token == nil {
 			return
 		}
 		delivery = &strictTelegramDelivery{token: token}
@@ -920,14 +939,17 @@ func (p *Platform) emitReady(gen uint64) {
 }
 
 func (p *Platform) clearBot(gen uint64, b telegramBot) {
+	var tokens []*core.InboundAdmission
 	notify := false
 	p.mu.Lock()
 	if p.bot == b && p.generation == gen {
+		tokens = p.discardAlbumsLocked("")
 		p.bot = nil
 		p.selfUser = nil
 		notify = !p.stopping
 	}
 	p.mu.Unlock()
+	p.cancelAlbumTokens(tokens)
 
 	if notify {
 		p.notifyUnavailable(fmt.Errorf("telegram: connection lost"))
@@ -2104,6 +2126,7 @@ func (p *Platform) Stop() error {
 		return nil
 	}
 	p.stopping = true
+	tokens := p.discardAlbumsLocked("")
 	cancel := p.cancel
 	p.cancel = nil
 	p.bot = nil
@@ -2113,6 +2136,7 @@ func (p *Platform) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
+	p.cancelAlbumTokens(tokens)
 	return nil
 }
 
@@ -2177,6 +2201,11 @@ func extractEntityText(text string, offsetUTF16, lengthUTF16 int) string {
 // agent receives the full hyperlink. Plain "url" entities (bare URLs in the
 // text) are left unchanged — they are already visible. (#1207)
 func enrichTextLinks(text string, entities []models.MessageEntity) string {
+	return rewriteTextEntities(text, entities, "")
+}
+
+// Both link labels and bot mentions must be read from the original offsets.
+func rewriteTextEntities(text string, entities []models.MessageEntity, botName string) string {
 	if len(entities) == 0 || text == "" {
 		return text
 	}
@@ -2184,22 +2213,28 @@ func enrichTextLinks(text string, entities []models.MessageEntity) string {
 	runes := []rune(text)
 	utf16Encoded := utf16.Encode(runes)
 
-	// Collect text_link replacements sorted by descending offset so we can
+	// Collect replacements sorted by descending offset so we can
 	// safely apply them right-to-left without shifting earlier offsets.
 	type replacement struct {
 		start, end int // UTF-16 code unit offsets
-		url        string
+		text       string
 	}
 	var repls []replacement
 	for _, e := range entities {
-		if e.Type != models.MessageEntityTypeTextLink || e.URL == "" {
+		if e.Offset < 0 || e.Length <= 0 || e.Length > len(utf16Encoded)-e.Offset {
 			continue
 		}
 		end := e.Offset + e.Length
-		if e.Offset < 0 || e.Length <= 0 || end > len(utf16Encoded) {
-			continue
+		switch {
+		case e.Type == models.MessageEntityTypeTextLink && e.URL != "":
+			label := string(utf16.Decode(utf16Encoded[e.Offset:end]))
+			repls = append(repls, replacement{e.Offset, end, fmt.Sprintf("[%s](%s)", label, e.URL)})
+		case e.Type == models.MessageEntityTypeMention && botName != "":
+			mention := string(utf16.Decode(utf16Encoded[e.Offset:end]))
+			if strings.EqualFold(mention, "@"+botName) {
+				repls = append(repls, replacement{e.Offset, end, ""})
+			}
 		}
-		repls = append(repls, replacement{e.Offset, end, e.URL})
 	}
 	if len(repls) == 0 {
 		return text
@@ -2214,9 +2249,7 @@ func enrichTextLinks(text string, entities []models.MessageEntity) string {
 	}
 	// Apply substitutions on the UTF-16 slice and rebuild.
 	for _, r := range repls {
-		label := string(utf16.Decode(utf16Encoded[r.start:r.end]))
-		markdown := fmt.Sprintf("[%s](%s)", label, r.url)
-		replacement16 := utf16.Encode([]rune(markdown))
+		replacement16 := utf16.Encode([]rune(r.text))
 		utf16Encoded = append(utf16Encoded[:r.start], append(replacement16, utf16Encoded[r.end:]...)...)
 	}
 	return string(utf16.Decode(utf16Encoded))
