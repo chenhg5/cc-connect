@@ -3363,7 +3363,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		// Workspace management can repair an unavailable binding. Dispatch
 		// through the ordinary role/command gates before resolving or starting
 		// its current agent, which may be exactly what the user needs to fix.
-		if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+		if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 			parts := splitCommandArgs(content)
 			cmdID := matchPrefix(strings.ToLower(strings.TrimPrefix(parts[0], "/")), builtinCommands)
 			if cmdID == "workspace" || cmdID == "ws" {
@@ -3443,7 +3443,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
 	}
 
-	if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+	if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
 		}
@@ -3474,7 +3474,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 
 	// "!" prefix: treat as shell command (same as /shell)
 	// Placed after permission handling so "!yes" doesn't hijack permission responses.
-	if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "!") {
+	if !strictVoicePrompt && strings.HasPrefix(content, "!") {
 		shellCmd := strings.TrimSpace(content[1:])
 		if shellCmd != "" {
 			// Check disabled / admin just like handleCommand does for "shell"
@@ -5154,7 +5154,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
 	if startSessionID != "" {
-		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
+		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID, session.GetAgentCwd()) {
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
 			session.SetAgentSessionID("", agent.Name())
@@ -7358,6 +7358,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							}
 						}
 					}
+					// Persist the agent's real cwd every turn, not only when the session
+					// id changes: the id is often set earlier (event path / initial
+					// create) while the cwd is known only after the CLI init event, so
+					// gating cwd capture on an id change would miss it. SetAgentCwd
+					// ignores empty and is idempotent, so running it each turn is safe.
+					// Resume validation reads it back (issue #599 + restart resume).
+					if c, ok := state.agentSession.(interface{ CurrentCwd() string }); ok {
+						session.SetAgentCwd(c.CurrentCwd())
+					}
 					sessions.Save()
 				}
 			}
@@ -8816,8 +8825,12 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 			e.executeSkill(p, msg, skill, args)
 			return true
 		}
-		// Not a cc-connect command — notify user, then fall through to agent
-		e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
+		// Not a cc-connect command — notify user, then fall through to agent.
+		// Skip the notice when attachments are present so image/file captions
+		// starting with "/" fall through silently.
+		if len(msg.Images) == 0 && len(msg.Files) == 0 {
+			e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
+		}
 		return false
 	}
 	return true
