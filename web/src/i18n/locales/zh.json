@@ -14,6 +14,13 @@
     "navigation": "导航菜单"
   },
   "dashboard": {
+    "liveUsage": "实时使用情况",
+    "usageRefresh": "每 5 秒刷新",
+    "usageUnavailable": "暂时无法获取使用情况",
+    "activeUsers": "当前使用人数",
+    "runningUsers": "执行中人数",
+    "queuedUsers": "排队人数",
+    "requestCount": "{{value}} 个请求",
     "title": "概览",
     "version": "版本",
     "uptime": "运行时间",

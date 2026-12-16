@@ -14,6 +14,13 @@
     "navigation": "導覽選單"
   },
   "dashboard": {
+    "liveUsage": "即時使用情況",
+    "usageRefresh": "每 5 秒重新整理",
+    "usageUnavailable": "暫時無法取得使用情況",
+    "activeUsers": "目前使用人數",
+    "runningUsers": "執行中人數",
+    "queuedUsers": "排隊人數",
+    "requestCount": "{{value}} 個請求",
     "title": "總覽",
     "version": "版本",
     "uptime": "運作時間",

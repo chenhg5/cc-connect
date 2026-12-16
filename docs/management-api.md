@@ -159,6 +159,29 @@ If the token is missing or invalid:
 
 ### 5.1 System
 
+#### GET /api/v1/usage/live
+
+Returns aggregate counts for user requests currently running or queued across projects.
+The dashboard polls every five seconds while visible. No Bridge connection is required.
+
+```json
+{
+  "ok": true,
+  "data": {
+    "active_users": 2,
+    "running_users": 1,
+    "queued_users": 2,
+    "running_requests": 1,
+    "queued_requests": 3
+  }
+}
+```
+
+A sender is identified by platform and user ID. A sender with both running and
+queued requests counts once in `active_users` and once in each relevant group.
+The response contains counts only. Idle sessions and requests without a sender
+identity are excluded.
+
 #### GET /api/v1/status
 
 Returns system status and summary.
