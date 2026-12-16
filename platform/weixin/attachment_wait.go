@@ -15,9 +15,11 @@ const (
 	attachmentWaitOff  = "off"
 	attachmentWaitNext = "next"
 
-	defaultAttachmentWaitSecs = 20
-	maxAttachmentWaitSecs     = 3600
-	maxStagedAttachments      = 20
+	defaultAttachmentWaitSecs  = 20
+	maxAttachmentWaitSecs      = 3600
+	maxStagedAttachments       = 20
+	maxInboundCoalesceWindowMS = 60000
+	maxCoalesceItems           = 20
 
 	inboundMediaFailureNotice = "[收到媒体消息：CDN 下载或解密失败，或未配置 cdn_base_url；请改用文字说明。]"
 )
@@ -112,6 +114,70 @@ func parseAttachmentWaitOptions(opts map[string]any) (string, time.Duration, err
 	}
 
 	return mode, time.Duration(secs) * time.Second, nil
+}
+
+func parseNonNegativeInt64(v any) (int64, error) {
+	switch x := v.(type) {
+	case int:
+		if x < 0 {
+			return 0, fmt.Errorf("must be >= 0, got %d", x)
+		}
+		return int64(x), nil
+	case int32:
+		if x < 0 {
+			return 0, fmt.Errorf("must be >= 0, got %d", x)
+		}
+		return int64(x), nil
+	case int64:
+		if x < 0 {
+			return 0, fmt.Errorf("must be >= 0, got %d", x)
+		}
+		return x, nil
+	case uint:
+		if uint64(x) > math.MaxInt64 {
+			return 0, fmt.Errorf("out of range: %d", x)
+		}
+		return int64(x), nil
+	case uint32:
+		return int64(x), nil
+	case uint64:
+		if x > math.MaxInt64 {
+			return 0, fmt.Errorf("out of range: %d", x)
+		}
+		return int64(x), nil
+	case float32:
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) || f < 0 || math.Trunc(f) != f || f >= float64(math.MaxInt64) {
+			return 0, fmt.Errorf("must be a non-negative integer, got %v", x)
+		}
+		return int64(f), nil
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || x < 0 || math.Trunc(x) != x || x >= float64(math.MaxInt64) {
+			return 0, fmt.Errorf("must be a non-negative integer, got %v", x)
+		}
+		return int64(x), nil
+	default:
+		return 0, fmt.Errorf("expected non-negative integer, got %T", v)
+	}
+}
+
+func parseInboundCoalesceWindow(opts map[string]any) (time.Duration, error) {
+	raw, ok := opts["inbound_coalesce_window_ms"]
+	if !ok {
+		return 0, nil
+	}
+	ms, err := parseNonNegativeInt64(raw)
+	if err != nil {
+		return 0, fmt.Errorf("weixin: inbound_coalesce_window_ms %w", err)
+	}
+	if ms > maxInboundCoalesceWindowMS {
+		return 0, fmt.Errorf("weixin: inbound_coalesce_window_ms must be <= %d, got %d", maxInboundCoalesceWindowMS, ms)
+	}
+	return time.Duration(ms) * time.Millisecond, nil
+}
+
+func (p *Platform) inboundCoalesceEnabled() bool {
+	return p != nil && p.inboundCoalesceWindow > 0
 }
 
 func (p *Platform) attachmentWaitNextEnabled() bool {
@@ -280,6 +346,33 @@ func (p *Platform) isAttachmentStopped() bool {
 	return stopped
 }
 
+// startSlotDownloadLocked prepares slot's cancel/done channels and increments
+// attachmentWG while attachmentStageMu is held. The returned function must be
+// called after unlocking attachmentStageMu.
+func (p *Platform) startSlotDownloadLocked(slot *stagedAttachment, h core.MessageHandler) func() {
+	stopCtx := p.ensureAttachmentStopCtxLocked()
+	dlCtx, cancel := context.WithCancel(stopCtx)
+	slot.cancel = cancel
+	slot.done = make(chan struct{})
+	slot.handler = h
+	p.attachmentWG.Add(1)
+	return func() {
+		go func() {
+			defer p.attachmentWG.Done()
+			defer cancel()
+			defer close(slot.done)
+			images, files, _, notes := p.collectInboundMediaDetailed(dlCtx, slot.items)
+			if dlCtx.Err() != nil {
+				slot.aborted = true
+				return
+			}
+			slot.images = images
+			slot.files = files
+			slot.failedNotes = notes
+		}()
+	}
+}
+
 // stageAttachment appends slot to the (sessionKey, userID) stage, arms/resets
 // the batch timer, and starts slot's background download.
 func (p *Platform) stageAttachment(sessionKey, userID string, slot *stagedAttachment, h core.MessageHandler) bool {
@@ -296,11 +389,7 @@ func (p *Platform) stageAttachment(sessionKey, userID string, slot *stagedAttach
 	if p.attachmentStages == nil {
 		p.attachmentStages = make(map[string]*attachmentStage)
 	}
-	stopCtx := p.ensureAttachmentStopCtxLocked()
-	dlCtx, cancel := context.WithCancel(stopCtx)
-	slot.cancel = cancel
-	slot.done = make(chan struct{})
-	slot.handler = h
+	startDL := p.startSlotDownloadLocked(slot, h)
 
 	stage := p.attachmentStages[key]
 	if stage == nil {
@@ -326,26 +415,13 @@ func (p *Platform) stageAttachment(sessionKey, userID string, slot *stagedAttach
 		p.expireAttachmentStage(key, ref, gen)
 	})
 	stagedCount := len(stage.items)
-	p.attachmentWG.Add(1)
 	p.attachmentStageMu.Unlock()
 
 	slog.Info("weixin: staged attachment",
 		"session_key", sessionKey, "message_id", slot.msgID,
 		"staged", stagedCount, "wait", p.attachmentWaitWindow())
 
-	go func() {
-		defer p.attachmentWG.Done()
-		defer cancel()
-		defer close(slot.done)
-		images, files, _, notes := p.collectInboundMediaDetailed(dlCtx, slot.items)
-		if dlCtx.Err() != nil {
-			slot.aborted = true
-			return
-		}
-		slot.images = images
-		slot.files = files
-		slot.failedNotes = notes
-	}()
+	startDL()
 
 	if len(overflow) > 0 {
 		go func() {
@@ -504,11 +580,269 @@ func (p *Platform) dispatchStagedBatch(items []*stagedAttachment, h core.Message
 	})
 }
 
+type coalesceEntry struct {
+	msgID        string
+	createTimeMs int64
+	sessionKey   string
+	userID       string
+	replyCtx     *replyContext
+	body         string
+	slot         *stagedAttachment
+}
+
+type coalesceBatch struct {
+	entries []*coalesceEntry
+	timer   *time.Timer
+	gen     uint64
+	handler core.MessageHandler
+}
+
+func (p *Platform) appendCoalesceEntriesLocked(key string, newEntries []*coalesceEntry, h core.MessageHandler) (overflow []*coalesceEntry) {
+	if p.coalesceBatches == nil {
+		p.coalesceBatches = make(map[string]*coalesceBatch)
+	}
+	batch := p.coalesceBatches[key]
+	if batch == nil {
+		batch = &coalesceBatch{}
+		p.coalesceBatches[key] = batch
+	}
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
+	batch.handler = h
+	batch.entries = append(batch.entries, newEntries...)
+
+	if n := len(batch.entries); n > maxCoalesceItems {
+		overflow = append([]*coalesceEntry(nil), batch.entries[:n-maxCoalesceItems]...)
+		batch.entries = append([]*coalesceEntry(nil), batch.entries[n-maxCoalesceItems:]...)
+		p.attachmentWG.Add(1)
+	}
+
+	batch.gen++
+	ref, gen := batch, batch.gen
+	batch.timer = time.AfterFunc(p.inboundCoalesceWindow, func() {
+		p.expireCoalesceBatch(key, ref, gen)
+	})
+	return overflow
+}
+
+func (p *Platform) appendAttachmentToActiveCoalesce(sessionKey, userID string, slot *stagedAttachment, h core.MessageHandler) bool {
+	if slot == nil {
+		return false
+	}
+	key := attachmentStageKey(sessionKey, userID)
+
+	p.attachmentStageMu.Lock()
+	if p.attachmentStageStopped || p.coalesceBatches == nil || p.coalesceBatches[key] == nil {
+		p.attachmentStageMu.Unlock()
+		return false
+	}
+	startDL := p.startSlotDownloadLocked(slot, h)
+	entry := &coalesceEntry{
+		msgID:        slot.msgID,
+		createTimeMs: slot.createTimeMs,
+		sessionKey:   sessionKey,
+		userID:       userID,
+		replyCtx:     slot.replyCtx,
+		slot:         slot,
+	}
+	overflow := p.appendCoalesceEntriesLocked(key, []*coalesceEntry{entry}, h)
+	p.attachmentStageMu.Unlock()
+
+	startDL()
+	if len(overflow) > 0 {
+		go func() {
+			defer p.attachmentWG.Done()
+			p.dispatchCoalesceBatch(overflow, h)
+		}()
+	}
+	return true
+}
+
+func (p *Platform) enqueueCoalesce(sessionKey, userID string, staged []*stagedAttachment, entry *coalesceEntry, h core.MessageHandler) bool {
+	key := attachmentStageKey(sessionKey, userID)
+
+	p.attachmentStageMu.Lock()
+	if p.attachmentStageStopped {
+		p.attachmentStageMu.Unlock()
+		return false
+	}
+	if staged == nil && p.attachmentWaitNextEnabled() {
+		if stage := p.attachmentStages[key]; stage != nil {
+			delete(p.attachmentStages, key)
+			if stage.timer != nil {
+				stage.timer.Stop()
+			}
+			staged = stage.items
+		}
+	}
+
+	var entries []*coalesceEntry
+	for _, s := range staged {
+		if s == nil {
+			continue
+		}
+		entries = append(entries, &coalesceEntry{
+			msgID:        s.msgID,
+			createTimeMs: s.createTimeMs,
+			sessionKey:   s.sessionKey,
+			userID:       s.userID,
+			replyCtx:     s.replyCtx,
+			slot:         s,
+		})
+	}
+	var startDL func()
+	if entry != nil {
+		if entry.slot != nil {
+			startDL = p.startSlotDownloadLocked(entry.slot, h)
+		}
+		entries = append(entries, entry)
+	}
+	overflow := p.appendCoalesceEntriesLocked(key, entries, h)
+	p.attachmentStageMu.Unlock()
+
+	if startDL != nil {
+		startDL()
+	}
+	if len(overflow) > 0 {
+		go func() {
+			defer p.attachmentWG.Done()
+			p.dispatchCoalesceBatch(overflow, h)
+		}()
+	}
+	return true
+}
+
+func (p *Platform) expireCoalesceBatch(key string, ref *coalesceBatch, gen uint64) {
+	p.attachmentStageMu.Lock()
+	if p.attachmentStageStopped {
+		p.attachmentStageMu.Unlock()
+		return
+	}
+	current, ok := p.coalesceBatches[key]
+	if !ok || current != ref || current.gen != gen {
+		p.attachmentStageMu.Unlock()
+		return
+	}
+	delete(p.coalesceBatches, key)
+	entries := ref.entries
+	h := ref.handler
+	p.attachmentWG.Add(1)
+	p.attachmentStageMu.Unlock()
+
+	defer p.attachmentWG.Done()
+	p.dispatchCoalesceBatch(entries, h)
+}
+
+func (p *Platform) takeCoalesceBatch(sessionKey, userID string) ([]*coalesceEntry, core.MessageHandler) {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	batch := p.coalesceBatches[key]
+	if batch == nil {
+		return nil, nil
+	}
+	delete(p.coalesceBatches, key)
+	if batch.timer != nil {
+		batch.timer.Stop()
+	}
+	return batch.entries, batch.handler
+}
+
+func (p *Platform) coalesceReplyContext(entries []*coalesceEntry) *replyContext {
+	if len(entries) == 0 {
+		return nil
+	}
+	last := entries[len(entries)-1]
+	var tok string
+	for i := len(entries) - 1; i >= 0; i-- {
+		if entries[i] != nil && entries[i].replyCtx != nil {
+			if t := strings.TrimSpace(entries[i].replyCtx.contextToken); t != "" {
+				tok = t
+				break
+			}
+		}
+	}
+	if tok == "" {
+		tok = p.getContextToken(last.userID)
+	}
+	return &replyContext{
+		peerUserID:   last.userID,
+		contextToken: tok,
+		inbound:      true,
+	}
+}
+
+func (p *Platform) dispatchCoalesceBatch(entries []*coalesceEntry, h core.MessageHandler) {
+	if len(entries) == 0 {
+		return
+	}
+	p.coalesceDeliverMu.Lock()
+	defer p.coalesceDeliverMu.Unlock()
+
+	var slots []*stagedAttachment
+	var textParts []string
+	for _, e := range entries {
+		if e == nil {
+			continue
+		}
+		if t := strings.TrimSpace(e.body); t != "" {
+			textParts = append(textParts, t)
+		}
+		if e.slot != nil {
+			slots = append(slots, e.slot)
+		}
+	}
+	var images []core.ImageAttachment
+	var files []core.FileAttachment
+	var notes []string
+	if len(slots) > 0 {
+		var stopped bool
+		images, files, notes, stopped = p.waitStagedAttachments(p.attachmentWaitCtx(), slots)
+		if stopped || p.isAttachmentStopped() {
+			return
+		}
+	} else if p.isAttachmentStopped() {
+		return
+	}
+	if h == nil {
+		p.mu.RLock()
+		h = p.handler
+		p.mu.RUnlock()
+	}
+	if h == nil {
+		return
+	}
+
+	body := strings.Join(textParts, "\n")
+	extra := strings.Join(notes, "\n")
+	if strings.TrimSpace(body) == "" && len(images) == 0 && len(files) == 0 {
+		body = inboundMediaFailureNotice
+		extra = ""
+	}
+	last := entries[len(entries)-1]
+	rc := p.coalesceReplyContext(entries)
+	h(p, &core.Message{
+		SessionKey:   last.sessionKey,
+		Platform:     p.Name(),
+		MessageID:    last.msgID,
+		UserID:       last.userID,
+		UserName:     shortWeixinUser(last.userID),
+		Content:      body,
+		ExtraContent: extra,
+		Images:       images,
+		Files:        files,
+		ReplyCtx:     rc,
+	})
+}
+
 func (p *Platform) stopAttachmentWait() {
 	p.attachmentStageMu.Lock()
 	p.attachmentStageStopped = true
 	pending := p.attachmentStages
 	p.attachmentStages = nil
+	pendingCoalesce := p.coalesceBatches
+	p.coalesceBatches = nil
 	cancel := p.attachmentStopCancel
 	p.attachmentStageMu.Unlock()
 
@@ -525,6 +859,19 @@ func (p *Platform) stopAttachmentWait() {
 		for _, item := range stage.items {
 			if item != nil && item.cancel != nil {
 				item.cancel()
+			}
+		}
+	}
+	for _, batch := range pendingCoalesce {
+		if batch == nil {
+			continue
+		}
+		if batch.timer != nil {
+			batch.timer.Stop()
+		}
+		for _, entry := range batch.entries {
+			if entry != nil && entry.slot != nil && entry.slot.cancel != nil {
+				entry.slot.cancel()
 			}
 		}
 	}

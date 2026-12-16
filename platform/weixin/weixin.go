@@ -148,18 +148,21 @@ type Platform struct {
 	sendQuotaLimit  int
 	sendQuotaWindow time.Duration
 
-	// attachment_wait = "next" state (optional; default "off").
-	attachmentWait    string
-	attachmentWaitTTL time.Duration
-	ingressMu         sync.Mutex
-	inboundOrderMu    sync.Mutex
-	inboundOrder      map[string]int64
-	attachmentStageMu sync.Mutex
-	attachmentStages  map[string]*attachmentStage
+	// attachment_wait = "next" and inbound_coalesce_window_ms state (optional; default "off" / 0).
+	attachmentWait         string
+	attachmentWaitTTL      time.Duration
+	inboundCoalesceWindow  time.Duration
+	ingressMu              sync.Mutex
+	inboundOrderMu         sync.Mutex
+	inboundOrder           map[string]int64
+	attachmentStageMu      sync.Mutex
+	attachmentStages       map[string]*attachmentStage
+	coalesceBatches        map[string]*coalesceBatch
+	coalesceDeliverMu      sync.Mutex
 	attachmentStageStopped bool
-	attachmentStopCtx    context.Context
-	attachmentStopCancel context.CancelFunc
-	attachmentWG         sync.WaitGroup
+	attachmentStopCtx      context.Context
+	attachmentStopCancel   context.CancelFunc
+	attachmentWG           sync.WaitGroup
 }
 
 type typingTicketEntry struct {
@@ -284,31 +287,37 @@ func New(opts map[string]any) (core.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	coalesceWindow, err := parseInboundCoalesceWindow(opts)
+	if err != nil {
+		return nil, err
+	}
 	attachmentStopCtx, attachmentStopCancel := context.WithCancel(context.Background())
 
 	p := &Platform{
-		token:                token,
-		baseURL:              baseURL,
-		cdnBaseURL:           cdnBaseURL,
-		allowFrom:            allowFrom,
-		routeTag:             routeTag,
-		stateDir:             stateDir,
-		longPollMS:           lp,
-		accountLabel:         accountLabel,
-		httpClient:           httpClient,
-		cdnHttpClient:        cdnHttpClient,
-		tokens:               make(map[string]string),
-		dedupEnabled:         dedupEnabled,
-		dedup:                core.NewMessageDedup(time.Duration(dedupWindow) * time.Second),
-		typingTickets:        make(map[string]typingTicketEntry),
-		sendQuotaLimit:       burstLimit,
-		sendQuotaWindow:      time.Duration(burstWindow) * time.Second,
-		attachmentWait:       attachmentWait,
-		attachmentWaitTTL:    attachmentWaitTTL,
-		inboundOrder:         make(map[string]int64),
-		attachmentStages:     make(map[string]*attachmentStage),
-		attachmentStopCtx:    attachmentStopCtx,
-		attachmentStopCancel: attachmentStopCancel,
+		token:                 token,
+		baseURL:               baseURL,
+		cdnBaseURL:            cdnBaseURL,
+		allowFrom:             allowFrom,
+		routeTag:              routeTag,
+		stateDir:              stateDir,
+		longPollMS:            lp,
+		accountLabel:          accountLabel,
+		httpClient:            httpClient,
+		cdnHttpClient:         cdnHttpClient,
+		tokens:                make(map[string]string),
+		dedupEnabled:          dedupEnabled,
+		dedup:                 core.NewMessageDedup(time.Duration(dedupWindow) * time.Second),
+		typingTickets:         make(map[string]typingTicketEntry),
+		sendQuotaLimit:        burstLimit,
+		sendQuotaWindow:       time.Duration(burstWindow) * time.Second,
+		attachmentWait:        attachmentWait,
+		attachmentWaitTTL:     attachmentWaitTTL,
+		inboundCoalesceWindow: coalesceWindow,
+		inboundOrder:          make(map[string]int64),
+		attachmentStages:      make(map[string]*attachmentStage),
+		coalesceBatches:       make(map[string]*coalesceBatch),
+		attachmentStopCtx:     attachmentStopCtx,
+		attachmentStopCancel:  attachmentStopCancel,
 	}
 	p.api = newAPIClient(baseURL, token, routeTag, httpClient)
 
@@ -627,13 +636,15 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 
 	sessionKey := sessionKeyPrefix + from
 	nextEnabled := p.attachmentWaitNextEnabled()
+	coalesceEnabled := p.inboundCoalesceEnabled()
+	orderingEnabled := nextEnabled || coalesceEnabled
 	admitted := true
-	if nextEnabled {
+	if orderingEnabled {
 		admitted = p.admitInboundCreateTime(sessionKey, m.CreateTimeMs)
 	}
 
 	tok := strings.TrimSpace(m.ContextToken)
-	if tok != "" && (!nextEnabled || admitted) {
+	if tok != "" && (!orderingEnabled || admitted) {
 		p.setContextToken(from, tok)
 		p.refreshTypingTicket(ctx, from, tok)
 	}
@@ -647,13 +658,28 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 	rc := &replyContext{peerUserID: from, contextToken: tok, inbound: true}
 
 	var staged []*stagedAttachment
+	var flushEntries []*coalesceEntry
+	var flushH core.MessageHandler
 	userMsgTimeMs := int64(0)
-	if nextEnabled {
+	if orderingEnabled {
 		kind := classifyInboundItems(items, body)
+		if kind == inboundEmpty {
+			p.ingressMu.Unlock()
+			return nil
+		}
 		if admitted {
 			switch kind {
 			case inboundResetCommand:
-				p.clearStagedAttachments(sessionKey, from)
+				if nextEnabled {
+					p.clearStagedAttachments(sessionKey, from)
+				}
+				if coalesceEnabled {
+					flushEntries, flushH = p.takeCoalesceBatch(sessionKey, from)
+				}
+			case inboundSlashCommand, inboundControlText, inboundVoice:
+				if coalesceEnabled {
+					flushEntries, flushH = p.takeCoalesceBatch(sessionKey, from)
+				}
 			case inboundStageableAttachment:
 				slot := &stagedAttachment{
 					msgID:        msgID,
@@ -664,17 +690,59 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 					items:        items,
 					handler:      h,
 				}
-				p.stageAttachment(sessionKey, from, slot, h)
-				p.ingressMu.Unlock()
-				return nil
+				if coalesceEnabled && p.appendAttachmentToActiveCoalesce(sessionKey, from, slot, h) {
+					p.ingressMu.Unlock()
+					return nil
+				}
+				if nextEnabled {
+					p.stageAttachment(sessionKey, from, slot, h)
+					p.ingressMu.Unlock()
+					return nil
+				}
+				if coalesceEnabled {
+					p.enqueueCoalesce(sessionKey, from, nil, &coalesceEntry{
+						msgID:        msgID,
+						createTimeMs: m.CreateTimeMs,
+						sessionKey:   sessionKey,
+						userID:       from,
+						replyCtx:     rc,
+						slot:         slot,
+					}, h)
+					p.ingressMu.Unlock()
+					return nil
+				}
 			case inboundOrdinaryText:
+				if coalesceEnabled {
+					entry := &coalesceEntry{
+						msgID:        msgID,
+						createTimeMs: m.CreateTimeMs,
+						sessionKey:   sessionKey,
+						userID:       from,
+						replyCtx:     rc,
+						body:         body,
+					}
+					if hasAnyMediaItem(items) {
+						entry.slot = &stagedAttachment{
+							msgID:        msgID,
+							createTimeMs: m.CreateTimeMs,
+							sessionKey:   sessionKey,
+							userID:       from,
+							replyCtx:     rc,
+							items:        items,
+							handler:      h,
+						}
+					}
+					p.enqueueCoalesce(sessionKey, from, nil, entry, h)
+					p.ingressMu.Unlock()
+					return nil
+				}
 				staged = p.takeStagedAttachments(sessionKey, from)
 			}
 			if len(staged) == 0 && !hasAnyMediaItem(items) {
 				userMsgTimeMs = m.CreateTimeMs
 			}
 		} else {
-			// Stale/replayed delivery in next mode retains its create_time_ms so
+			// Stale/replayed delivery retains its create_time_ms so
 			// core.Engine watermark drops it if a newer turn has already been accepted.
 			userMsgTimeMs = m.CreateTimeMs
 		}
@@ -683,6 +751,10 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 	p.ingressMu.Unlock()
 
 	return func() {
+		if len(flushEntries) > 0 {
+			p.dispatchCoalesceBatch(flushEntries, flushH)
+		}
+
 		images, files, audio, ownNotes := p.collectInboundMediaDetailed(ctx, items)
 		var notes []string
 		if len(staged) > 0 {
@@ -713,6 +785,11 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 		}
 		if h == nil {
 			return
+		}
+
+		if coalesceEnabled && admitted {
+			p.coalesceDeliverMu.Lock()
+			defer p.coalesceDeliverMu.Unlock()
 		}
 
 		h(p, &core.Message{

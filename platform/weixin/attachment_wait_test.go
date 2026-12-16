@@ -800,3 +800,210 @@ func TestAttachmentWaitNext_StopCancelsTimersAndInFlightDownloads(t *testing.T) 
 		t.Fatal("stageAttachment succeeded after Stop()")
 	}
 }
+
+func TestParseInboundCoalesceWindow(t *testing.T) {
+	w, err := parseInboundCoalesceWindow(map[string]any{})
+	if err != nil || w != 0 {
+		t.Fatalf("default = (%v, %v), want (0, nil)", w, err)
+	}
+	w, err = parseInboundCoalesceWindow(map[string]any{"inbound_coalesce_window_ms": 5000})
+	if err != nil || w != 5*time.Second {
+		t.Fatalf("5000 = (%v, %v), want (5s, nil)", w, err)
+	}
+	w, err = parseInboundCoalesceWindow(map[string]any{"inbound_coalesce_window_ms": 60000})
+	if err != nil || w != 60*time.Second {
+		t.Fatalf("60000 = (%v, %v), want (60s, nil)", w, err)
+	}
+	for _, bad := range []map[string]any{
+		{"inbound_coalesce_window_ms": -1},
+		{"inbound_coalesce_window_ms": 60001},
+		{"inbound_coalesce_window_ms": 1.5},
+		{"inbound_coalesce_window_ms": "5000"},
+		{"inbound_coalesce_window_ms": true},
+	} {
+		if _, err := parseInboundCoalesceWindow(bad); err == nil {
+			t.Fatalf("expected error for %#v", bad)
+		}
+	}
+}
+
+func TestInboundCoalesce_TextThenZipFileMergesIntoOneTurn(t *testing.T) {
+	key := []byte("0123456789abcdef")
+	keyB64 := "MDEyMzQ1Njc4OWFiY2RlZg=="
+	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download" {
+			http.NotFound(w, r)
+			return
+		}
+		ct, _ := encryptAESECB([]byte("zip-bytes"), key)
+		_, _ = w.Write(ct)
+	})
+	h.p.inboundCoalesceWindow = 60 * time.Millisecond
+
+	h.send("u1@im.wechat", "tok-text", awTextItem("请分析这个转发包"))
+	h.expectNone(15 * time.Millisecond)
+
+	zipItem := messageItem{
+		Type:     messageItemFile,
+		FileItem: &fileItem{FileName: "chat.zip", Media: &cdnMedia{EncryptQueryParam: "zip-1", AESKey: keyB64}},
+	}
+	zipID := h.send("u1@im.wechat", "tok-zip", zipItem)
+
+	msg := h.expect(2 * time.Second)
+	if msg.MessageID != strconv.FormatInt(zipID, 10) || msg.Content != "请分析这个转发包" {
+		t.Fatalf("unexpected merged message: %+v", msg)
+	}
+	if len(msg.Files) != 1 || msg.Files[0].FileName != "chat.zip" || string(msg.Files[0].Data) != "zip-bytes" {
+		t.Fatalf("zip file missing: %+v", msg.Files)
+	}
+	rc, ok := msg.ReplyCtx.(*replyContext)
+	if !ok || rc.contextToken != "tok-zip" || !rc.inbound {
+		t.Fatalf("unexpected replyContext: %+v", msg.ReplyCtx)
+	}
+	h.expectNone(80 * time.Millisecond)
+}
+
+func TestInboundCoalesce_TextThenSlowZipWaitsForDownload(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	key := []byte("0123456789abcdef")
+	keyB64 := "MDEyMzQ1Njc4OWFiY2RlZg=="
+
+	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download" {
+			http.NotFound(w, r)
+			return
+		}
+		close(started)
+		<-release
+		ct, _ := encryptAESECB([]byte("slow-zip"), key)
+		_, _ = w.Write(ct)
+	})
+	h.p.inboundCoalesceWindow = 30 * time.Millisecond
+
+	h.send("u1@im.wechat", "t1", awTextItem("总结"))
+	zipItem := messageItem{
+		Type:     messageItemFile,
+		FileItem: &fileItem{FileName: "slow.zip", Media: &cdnMedia{EncryptQueryParam: "zip-slow", AESKey: keyB64}},
+	}
+	h.send("u1@im.wechat", "t2", zipItem)
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("slow zip download did not start")
+	}
+	// Coalesce window expires while download is still blocked.
+	h.expectNone(80 * time.Millisecond)
+	close(release)
+
+	msg := h.expect(2 * time.Second)
+	if msg.Content != "总结" || len(msg.Files) != 1 || string(msg.Files[0].Data) != "slow-zip" {
+		t.Fatalf("slow zip did not join text: %+v", msg)
+	}
+}
+
+func TestInboundCoalesce_AttachmentStageThenTextThenAnotherAttachment(t *testing.T) {
+	h := newAWTestHarness(t, attachmentWaitNext, 60, nil)
+	h.p.inboundCoalesceWindow = 60 * time.Millisecond
+
+	h.send("u1@im.wechat", "t1", awImageItem("img-a"))
+	h.expectNone(30 * time.Millisecond)
+	h.send("u1@im.wechat", "t2", awTextItem("对比这两张"))
+	h.send("u1@im.wechat", "t3", awImageItem("img-b"))
+
+	msg := h.expect(2 * time.Second)
+	if msg.Content != "对比这两张" || len(msg.Images) != 2 {
+		t.Fatalf("expected 2 images + text in one turn, got %+v", msg)
+	}
+	h.expectNone(80 * time.Millisecond)
+}
+
+func TestInboundCoalesce_MultipleTextsJoinedWithNewline(t *testing.T) {
+	h := newAWTestHarness(t, attachmentWaitNext, 60, nil)
+	h.p.inboundCoalesceWindow = 50 * time.Millisecond
+
+	h.send("u1@im.wechat", "t1", awTextItem("第一句"))
+	h.send("u1@im.wechat", "t2", awTextItem("第二句"))
+
+	msg := h.expect(2 * time.Second)
+	if msg.Content != "第一句\n第二句" {
+		t.Fatalf("Content = %q, want joined lines", msg.Content)
+	}
+}
+
+func TestInboundCoalesce_CommandFlushesPendingTextBeforeCommand(t *testing.T) {
+	h := newAWTestHarness(t, attachmentWaitNext, 60, nil)
+	h.p.inboundCoalesceWindow = 5 * time.Second
+
+	h.send("u1@im.wechat", "t1", awTextItem("pending text"))
+	h.expectNone(20 * time.Millisecond)
+	h.send("u1@im.wechat", "t2", awTextItem("/help"))
+
+	m1 := h.expect(2 * time.Second)
+	m2 := h.expect(2 * time.Second)
+	if m1.Content != "pending text" || m2.Content != "/help" {
+		t.Fatalf("unexpected order: m1=%q m2=%q", m1.Content, m2.Content)
+	}
+}
+
+func TestInboundCoalesce_StaleReplayDoesNotEnterOrFlushCoalesce(t *testing.T) {
+	h := newAWTestHarness(t, attachmentWaitNext, 60, nil)
+	h.p.inboundCoalesceWindow = 50 * time.Millisecond
+
+	h.send("u1@im.wechat", "t1", awTextItem("fresh text"))
+	// Stale replay with older CreateTimeMs.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType:  messageTypeUser,
+		FromUserID:   "u1@im.wechat",
+		MessageID:    9999,
+		Seq:          9999,
+		CreateTimeMs: h.nowMs - 500,
+		ContextToken: "t-stale",
+		ItemList:     []messageItem{awTextItem("stale replay")},
+	}, func(_ core.Platform, m *core.Message) {
+		h.received <- m
+	})
+
+	m1 := h.expect(2 * time.Second)
+	m2 := h.expect(2 * time.Second)
+	if m1.Content != "stale replay" || m1.UserMessageTimeMs == 0 {
+		t.Fatalf("expected stale replay immediately with timestamp, got %+v", m1)
+	}
+	if m2.Content != "fresh text" || m2.UserMessageTimeMs != 0 {
+		t.Fatalf("expected fresh coalesced text second, got %+v", m2)
+	}
+}
+
+func TestInboundCoalesce_StopCancelsPendingBatchAndDownloads(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download" {
+			http.NotFound(w, r)
+			return
+		}
+		close(started)
+		<-r.Context().Done()
+		close(cancelled)
+	})
+	h.p.inboundCoalesceWindow = 20 * time.Millisecond
+
+	h.send("u1@im.wechat", "t1", awTextItem("wait for blocked"))
+	h.send("u1@im.wechat", "t2", awImageItem("img-blocked"))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download did not start")
+	}
+
+	if err := h.p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop() did not cancel blocked coalesce download")
+	}
+	h.expectNone(80 * time.Millisecond)
+}
