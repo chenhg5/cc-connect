@@ -1,15 +1,16 @@
 package feishu
 
 import (
-	"bytes"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestParsePostFailureOmitsOriginalContent(t *testing.T) {
 	const marker = "SENSITIVE_SENTINEL"
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })

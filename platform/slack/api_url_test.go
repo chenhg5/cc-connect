@@ -1,7 +1,6 @@
 package slack
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"log/slog"
@@ -11,6 +10,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestNormalizeAPIURL(t *testing.T) {
@@ -162,7 +163,7 @@ func TestSafePath(t *testing.T) {
 }
 
 func TestNew_StartupLogHidesPath(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
 	defer slog.SetDefault(prev)
@@ -221,7 +222,7 @@ func TestIsKnownSlackHost(t *testing.T) {
 // and returns what was logged at WARN or above.
 func captureWarnings(t *testing.T, fn func()) string {
 	t.Helper()
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	defer slog.SetDefault(prev)
