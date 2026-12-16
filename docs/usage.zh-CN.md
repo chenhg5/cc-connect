@@ -78,6 +78,12 @@ reset_on_idle_mins = 60
 
 ---
 
+### 找回之前的任务
+
+用 `/list` 浏览当前项目的会话，或用 `/search 数据库` 按名称、ID、当前聊天和工作区中 cc-connect 已保存的消息搜索。结果会显示匹配的历史片段。支持按钮的平台可直接选择，其他平台复制完整的 `/switch <id>` 命令，再用 `/history` 查看原来的对话。自动生成的目标带 `id:` 精确选择前缀，数字 ID 不会被当作列表序号。会话存储重新创建或工作目录变化后，旧引用会失效；刷新 `/list` 或 `/search` 即可重新选择。
+
+`/new <名称>` 从空上下文开始，原对话会保留，方便之后主动切回。搜索最多展示 20 个结果，结果过多时请缩小关键词范围。历史搜索不扫描仅存在于 agent 后端的记录或其他聊天；正常列表中隐藏的会话也不会进入搜索结果。
+
 ## 权限模式
 
 所有 Agent 支持运行时切换权限模式，通过 `/mode` 命令。
@@ -1055,6 +1061,8 @@ type = "claudecode"
 /workspace init <git-url>     克隆仓库并绑定
 /workspace unbind             解除绑定
 /workspace list               列出所有绑定
+/workspace recent             当前聊天用过的项目 / 工作区
+/workspace switch <id>        返回最近列表中的工作区
 ```
 
 ### 工作原理
@@ -1311,3 +1319,9 @@ proxy_password = ""
 
 完整说明见 [docs/telegram.md](./telegram.md#21-optional-use-a-proxy)（英文原文，
 `docs/telegram.md` 目前只有英文版）。该配置由 PR #389 引入。
+
+### 从 IM 返回之前的项目
+
+多工作区模式下，`/workspace recent` 展示当前聊天的绑定和最多五个之前用过的工作区。选择一行或复制该行的 `/workspace switch <id>`，即可返回并列出其中的会话。列表顺序变化不会改变引用目标；选择时会重新校验当前聊天的最近记录，目录不存在则拒绝切换。列表不包含其他频道的绑定；原 `/workspace list` 仍用于查看绑定总览。
+
+`/current` 和 `/status` 提供会话及历史入口。管理员在状态页还能选择 `/diff` 和 `/web`，仍受原来的权限和 Web 登录约束。`/diff` 复用 HTML 附件或文字回退，`/web` 返回已配置的 Web 地址；不会自动把本地服务开放给手机，也不会在链接中加入 token。

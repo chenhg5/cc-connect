@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Language represents a supported language
@@ -192,104 +193,116 @@ func (i *I18n) SetLang(lang Language) {
 type MsgKey string
 
 const (
-	MsgStarting                  MsgKey = "starting"
-	MsgThinking                  MsgKey = "thinking"
-	MsgTool                      MsgKey = "tool"
-	MsgToolResult                MsgKey = "tool_result"
-	MsgToolResultFmtStatus       MsgKey = "tool_result_fmt_status"
-	MsgToolResultFmtExit         MsgKey = "tool_result_fmt_exit"
-	MsgToolResultFmtNoOutput     MsgKey = "tool_result_fmt_no_output"
-	MsgToolResultFmtOk           MsgKey = "tool_result_fmt_ok"
-	MsgToolResultFmtFailed       MsgKey = "tool_result_fmt_failed"
-	MsgExecutionStopped          MsgKey = "execution_stopped"
-	MsgSessionCloseFailed        MsgKey = "session_close_failed"
-	MsgSessionResumeUnsafe       MsgKey = "session_resume_unsafe"
-	MsgSessionCancelled          MsgKey = "session_cancelled"
-	MsgThreadWriterConflict      MsgKey = "thread_writer_conflict"
-	MsgAgentTurnReleaseReset     MsgKey = "agent_turn_release_reset"
-	MsgNoExecution               MsgKey = "no_execution"
-	MsgPreviousProcessing        MsgKey = "previous_processing"
-	MsgQueueFull                 MsgKey = "queue_full"
-	MsgMessageQueued             MsgKey = "message_queued"
-	MsgAgentIdleTimeout          MsgKey = "agent_idle_timeout"
-	MsgQueuedMessageTimedOut     MsgKey = "queued_message_timed_out"
-	MsgNoToolsAllowed            MsgKey = "no_tools_allowed"
-	MsgCurrentTools              MsgKey = "current_tools"
-	MsgCurrentSession            MsgKey = "current_session"
-	MsgToolAuthNotSupported      MsgKey = "tool_auth_not_supported"
-	MsgToolAllowFailed           MsgKey = "tool_allow_failed"
-	MsgToolAllowedNew            MsgKey = "tool_allowed_new"
-	MsgError                     MsgKey = "error"
-	MsgAttachmentUnavailable     MsgKey = "attachment_unavailable"
-	MsgAttachmentDownloadFailed  MsgKey = "attachment_download_failed"
-	MsgTelegramAttachmentTooBig  MsgKey = "telegram_attachment_too_big"
-	MsgTelegramTooBigNoDetail    MsgKey = "telegram_attachment_too_big_no_detail"
-	MsgCardRequesterOnly         MsgKey = "card_requester_only"
-	MsgSessionNotFound           MsgKey = "session_not_found"
-	MsgFailedToStartAgentSession MsgKey = "failed_to_start_agent_session"
-	MsgFailedToDeleteSession     MsgKey = "failed_to_delete_session"
-	MsgEmptyResponse             MsgKey = "empty_response"
-	MsgPermissionPrompt          MsgKey = "permission_prompt"
-	MsgPermissionAllowed         MsgKey = "permission_allowed"
-	MsgPermissionApproveAll      MsgKey = "permission_approve_all"
-	MsgPermissionDenied          MsgKey = "permission_denied_msg"
-	MsgPermissionHint            MsgKey = "permission_hint"
-	MsgQuietOn                   MsgKey = "quiet_on"
-	MsgQuietOff                  MsgKey = "quiet_off"
-	MsgDisplayModeCompact        MsgKey = "display_mode_compact"
-	MsgQuietGlobalOn             MsgKey = "quiet_global_on"
-	MsgQuietGlobalOff            MsgKey = "quiet_global_off"
-	MsgModeChanged               MsgKey = "mode_changed"
-	MsgModeNotSupported          MsgKey = "mode_not_supported"
-	MsgSessionRestarting         MsgKey = "session_restarting"
-	MsgSessionNotStarted         MsgKey = "session_not_started"
-	MsgUntitled                  MsgKey = "untitled"
-	MsgLangChanged               MsgKey = "lang_changed"
-	MsgLangInvalid               MsgKey = "lang_invalid"
-	MsgLangCurrent               MsgKey = "lang_current"
-	MsgUnknownCommand            MsgKey = "unknown_command"
-	MsgWelcome                   MsgKey = "welcome"
-	MsgHelp                      MsgKey = "message_help" // change from "help", which is used now for builtin command help
-	MsgHelpTitle                 MsgKey = "help_title"
-	MsgHelpSessionSection        MsgKey = "help_session_section"
-	MsgHelpAgentSection          MsgKey = "help_agent_section"
-	MsgHelpToolsSection          MsgKey = "help_tools_section"
-	MsgHelpSystemSection         MsgKey = "help_system_section"
-	MsgHelpTip                   MsgKey = "help_tip"
-	MsgListTitle                 MsgKey = "list_title"
-	MsgListTitlePaged            MsgKey = "list_title_paged"
-	MsgListEmpty                 MsgKey = "list_empty"
-	MsgListMore                  MsgKey = "list_more"
-	MsgListPageHint              MsgKey = "list_page_hint"
-	MsgListSwitchHint            MsgKey = "list_switch_hint"
-	MsgListError                 MsgKey = "list_error"
-	MsgHistoryEmpty              MsgKey = "history_empty"
-	MsgHistoryReadFailed         MsgKey = "history_read_failed"
-	MsgNameUsage                 MsgKey = "name_usage"
-	MsgNameSet                   MsgKey = "name_set"
-	MsgNameNoSession             MsgKey = "name_no_session"
-	MsgCCSwitchAmbiguousProvider MsgKey = "cc_switch_ambiguous_provider"
-	MsgProviderNotSupported      MsgKey = "provider_not_supported"
-	MsgProviderNone              MsgKey = "provider_none"
-	MsgProviderCurrent           MsgKey = "provider_current"
-	MsgProviderListTitle         MsgKey = "provider_list_title"
-	MsgProviderListEmpty         MsgKey = "provider_list_empty"
-	MsgProviderSwitchHint        MsgKey = "provider_switch_hint"
-	MsgProviderNotFound          MsgKey = "provider_not_found"
-	MsgProviderSwitched          MsgKey = "provider_switched"
-	MsgProviderCleared           MsgKey = "provider_cleared"
-	MsgProviderAdded             MsgKey = "provider_added"
-	MsgProviderAddUsage          MsgKey = "provider_add_usage"
-	MsgProviderAddFailed         MsgKey = "provider_add_failed"
-	MsgProviderRemoved           MsgKey = "provider_removed"
-	MsgProviderRemoveFailed      MsgKey = "provider_remove_failed"
-	MsgCardTitleProviderAdd      MsgKey = "card_title_provider_add"
-	MsgProviderAddPickHint       MsgKey = "provider_add_pick_hint"
-	MsgProviderAddOther          MsgKey = "provider_add_other"
-	MsgProviderAddApiKeyPrompt   MsgKey = "provider_add_api_key_prompt"
-	MsgProviderAddInviteHint     MsgKey = "provider_add_invite_hint"
-	MsgProviderLinkGlobal        MsgKey = "provider_link_global"
-	MsgProviderLinked            MsgKey = "provider_linked"
+	MsgStarting                    MsgKey = "starting"
+	MsgThinking                    MsgKey = "thinking"
+	MsgTool                        MsgKey = "tool"
+	MsgToolResult                  MsgKey = "tool_result"
+	MsgToolResultFmtStatus         MsgKey = "tool_result_fmt_status"
+	MsgToolResultFmtExit           MsgKey = "tool_result_fmt_exit"
+	MsgToolResultFmtNoOutput       MsgKey = "tool_result_fmt_no_output"
+	MsgToolResultFmtOk             MsgKey = "tool_result_fmt_ok"
+	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
+	MsgExecutionStopped            MsgKey = "execution_stopped"
+	MsgSessionCloseFailed          MsgKey = "session_close_failed"
+	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
+	MsgSessionCancelled            MsgKey = "session_cancelled"
+	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
+	MsgAgentTurnReleaseReset       MsgKey = "agent_turn_release_reset"
+	MsgNoExecution                 MsgKey = "no_execution"
+	MsgPreviousProcessing          MsgKey = "previous_processing"
+	MsgQueueFull                   MsgKey = "queue_full"
+	MsgMessageQueued               MsgKey = "message_queued"
+	MsgAgentIdleTimeout            MsgKey = "agent_idle_timeout"
+	MsgQueuedMessageTimedOut       MsgKey = "queued_message_timed_out"
+	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
+	MsgCurrentTools                MsgKey = "current_tools"
+	MsgCurrentSession              MsgKey = "current_session"
+	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
+	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
+	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
+	MsgTurnProcessAlive            MsgKey = "turn_process_alive"
+	MsgTurnProcessExited           MsgKey = "turn_process_exited"
+	MsgDurationMinutes             MsgKey = "duration_minutes"
+	MsgDurationHoursMinutes        MsgKey = "duration_hours_minutes"
+	MsgDurationDaysHoursMinutes    MsgKey = "duration_days_hours_minutes"
+	MsgToolAuthNotSupported        MsgKey = "tool_auth_not_supported"
+	MsgToolAllowFailed             MsgKey = "tool_allow_failed"
+	MsgToolAllowedNew              MsgKey = "tool_allowed_new"
+	MsgError                       MsgKey = "error"
+	MsgMessageAdmissionUnavailable MsgKey = "message_admission_unavailable"
+	MsgAttachmentUnavailable       MsgKey = "attachment_unavailable"
+	MsgAttachmentDownloadFailed    MsgKey = "attachment_download_failed"
+	MsgTelegramAttachmentTooBig    MsgKey = "telegram_attachment_too_big"
+	MsgTelegramTooBigNoDetail      MsgKey = "telegram_attachment_too_big_no_detail"
+	MsgCardRequesterOnly           MsgKey = "card_requester_only"
+	MsgSessionNotFound             MsgKey = "session_not_found"
+	MsgSessionCommandsShared       MsgKey = "session_commands_shared"
+	MsgSessionOwnershipUnknown     MsgKey = "session_ownership_unknown"
+	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
+	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
+	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionPrompt            MsgKey = "permission_prompt"
+	MsgPermissionAllowed           MsgKey = "permission_allowed"
+	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
+	MsgPermissionDenied            MsgKey = "permission_denied_msg"
+	MsgPermissionHint              MsgKey = "permission_hint"
+	MsgQuietOn                     MsgKey = "quiet_on"
+	MsgQuietOff                    MsgKey = "quiet_off"
+	MsgDisplayModeCompact          MsgKey = "display_mode_compact"
+	MsgQuietGlobalOn               MsgKey = "quiet_global_on"
+	MsgQuietGlobalOff              MsgKey = "quiet_global_off"
+	MsgModeChanged                 MsgKey = "mode_changed"
+	MsgModeNotSupported            MsgKey = "mode_not_supported"
+	MsgSessionRestarting           MsgKey = "session_restarting"
+	MsgSessionNotStarted           MsgKey = "session_not_started"
+	MsgUntitled                    MsgKey = "untitled"
+	MsgLangChanged                 MsgKey = "lang_changed"
+	MsgLangInvalid                 MsgKey = "lang_invalid"
+	MsgLangCurrent                 MsgKey = "lang_current"
+	MsgUnknownCommand              MsgKey = "unknown_command"
+	MsgWelcome                     MsgKey = "welcome"
+	MsgTeamWelcomeRules            MsgKey = "team_welcome_rules"
+	MsgHelp                        MsgKey = "message_help" // change from "help", which is used now for builtin command help
+	MsgHelpTitle                   MsgKey = "help_title"
+	MsgHelpSessionSection          MsgKey = "help_session_section"
+	MsgHelpAgentSection            MsgKey = "help_agent_section"
+	MsgHelpToolsSection            MsgKey = "help_tools_section"
+	MsgHelpSystemSection           MsgKey = "help_system_section"
+	MsgHelpTip                     MsgKey = "help_tip"
+	MsgListTitle                   MsgKey = "list_title"
+	MsgListTitlePaged              MsgKey = "list_title_paged"
+	MsgListEmpty                   MsgKey = "list_empty"
+	MsgListMore                    MsgKey = "list_more"
+	MsgListPageHint                MsgKey = "list_page_hint"
+	MsgListSwitchHint              MsgKey = "list_switch_hint"
+	MsgListError                   MsgKey = "list_error"
+	MsgHistoryEmpty                MsgKey = "history_empty"
+	MsgHistoryReadFailed           MsgKey = "history_read_failed"
+	MsgNameUsage                   MsgKey = "name_usage"
+	MsgNameSet                     MsgKey = "name_set"
+	MsgNameNoSession               MsgKey = "name_no_session"
+	MsgCCSwitchAmbiguousProvider   MsgKey = "cc_switch_ambiguous_provider"
+	MsgProviderNotSupported        MsgKey = "provider_not_supported"
+	MsgProviderNone                MsgKey = "provider_none"
+	MsgProviderCurrent             MsgKey = "provider_current"
+	MsgProviderListTitle           MsgKey = "provider_list_title"
+	MsgProviderListEmpty           MsgKey = "provider_list_empty"
+	MsgProviderSwitchHint          MsgKey = "provider_switch_hint"
+	MsgProviderNotFound            MsgKey = "provider_not_found"
+	MsgProviderSwitched            MsgKey = "provider_switched"
+	MsgProviderCleared             MsgKey = "provider_cleared"
+	MsgProviderAdded               MsgKey = "provider_added"
+	MsgProviderAddUsage            MsgKey = "provider_add_usage"
+	MsgProviderAddFailed           MsgKey = "provider_add_failed"
+	MsgProviderRemoved             MsgKey = "provider_removed"
+	MsgProviderRemoveFailed        MsgKey = "provider_remove_failed"
+	MsgCardTitleProviderAdd        MsgKey = "card_title_provider_add"
+	MsgProviderAddPickHint         MsgKey = "provider_add_pick_hint"
+	MsgProviderAddOther            MsgKey = "provider_add_other"
+	MsgProviderAddApiKeyPrompt     MsgKey = "provider_add_api_key_prompt"
+	MsgProviderAddInviteHint       MsgKey = "provider_add_invite_hint"
+	MsgProviderLinkGlobal          MsgKey = "provider_link_global"
+	MsgProviderLinked              MsgKey = "provider_linked"
 
 	MsgVoiceNotEnabled               MsgKey = "voice_not_enabled"
 	MsgVoiceUsingPlatformRecognition MsgKey = "voice_using_platform_recognition"
@@ -381,6 +394,18 @@ const (
 	MsgStatusSessionKey       MsgKey = "status_session_key"
 	MsgStatusAgentSID         MsgKey = "status_agent_sid"
 	MsgStatusUserID           MsgKey = "status_user_id"
+	MsgStatusTaskOutcome      MsgKey = "status_task_outcome"
+	MsgTaskReceived           MsgKey = "task_received"
+	MsgTaskRunning            MsgKey = "task_running"
+	MsgTaskWaitingApproval    MsgKey = "task_waiting_approval"
+	MsgTaskCompleted          MsgKey = "task_completed"
+	MsgTaskFailed             MsgKey = "task_failed"
+	MsgTaskUnknown            MsgKey = "task_unknown"
+	MsgDeliveryPending        MsgKey = "delivery_pending"
+	MsgDeliveryDelivered      MsgKey = "delivery_delivered"
+	MsgDeliveryFailed         MsgKey = "delivery_failed"
+	MsgDeliveryUnknown        MsgKey = "delivery_unknown"
+	MsgDeliveryNotApplicable  MsgKey = "delivery_not_applicable"
 	MsgEnabledShort           MsgKey = "enabled_short"
 	MsgDisabledShort          MsgKey = "disabled_short"
 
@@ -466,6 +491,7 @@ const (
 
 	MsgAskQuestionTitle       MsgKey = "ask_question_title"
 	MsgAskQuestionNote        MsgKey = "ask_question_note"
+	MsgAskQuestionQuoteNote   MsgKey = "ask_question_quote_note"
 	MsgAskQuestionNoteMulti   MsgKey = "ask_question_note_multi"
 	MsgAskQuestionMulti       MsgKey = "ask_question_multi"
 	MsgAskQuestionPrompt      MsgKey = "ask_question_prompt"
@@ -503,9 +529,14 @@ const (
 	MsgConfigKeyNotFound MsgKey = "config_key_not_found"
 	MsgConfigReloaded    MsgKey = "config_reloaded"
 
-	MsgDoctorRunning MsgKey = "doctor_running"
-	MsgDoctorTitle   MsgKey = "doctor_title"
-	MsgDoctorSummary MsgKey = "doctor_summary"
+	MsgDaemonDoctorGuidance      MsgKey = "daemon_doctor_guidance"
+	MsgDoctorEnvironmentObserved MsgKey = "doctor_environment_observed"
+	MsgDoctorEnvironmentMismatch MsgKey = "doctor_environment_mismatch"
+	MsgDoctorAuthUnverified      MsgKey = "doctor_auth_unverified"
+	MsgDoctorPlatformUnverified  MsgKey = "doctor_platform_unverified"
+	MsgDoctorRunning             MsgKey = "doctor_running"
+	MsgDoctorTitle               MsgKey = "doctor_title"
+	MsgDoctorSummary             MsgKey = "doctor_summary"
 
 	MsgRestarting     MsgKey = "restarting"
 	MsgRestartSuccess MsgKey = "restart_success"
@@ -571,6 +602,7 @@ const (
 	MsgRateLimited       MsgKey = "rate_limited"
 	MsgPsSent            MsgKey = "ps_sent"
 	MsgPsSendFailed      MsgKey = "ps_send_failed"
+	MsgPsQueued          MsgKey = "ps_queued"
 	MsgPsEmpty           MsgKey = "ps_empty"
 	MsgPsNoSession       MsgKey = "ps_no_session"
 
@@ -604,6 +636,8 @@ const (
 	MsgSearchNoResult MsgKey = "search_no_result"
 	MsgSearchResult   MsgKey = "search_result"
 	MsgSearchHint     MsgKey = "search_hint"
+	MsgSearchScope    MsgKey = "search_scope"
+	MsgSearchMore     MsgKey = "search_more"
 
 	MsgBuiltinCmdNew       MsgKey = "new"
 	MsgBuiltinCmdList      MsgKey = "list"
@@ -670,6 +704,10 @@ const (
 	// Multi-workspace messages
 	MsgWsNotEnabled             MsgKey = "ws_not_enabled"
 	MsgWsNoBinding              MsgKey = "ws_no_binding"
+	MsgRecoveryHint             MsgKey = "recovery_hint"
+	MsgWsRecentTitle            MsgKey = "ws_recent_title"
+	MsgWsRecentHint             MsgKey = "ws_recent_hint"
+	MsgWsRecentExpired          MsgKey = "ws_recent_expired"
 	MsgWsInfo                   MsgKey = "ws_info"
 	MsgWsInfoShared             MsgKey = "ws_info_shared"
 	MsgWsUsage                  MsgKey = "ws_usage"
@@ -716,7 +754,151 @@ const (
 	MsgAgentRelayToolPrompt MsgKey = "agent_relay_tool_prompt"
 )
 
+const (
+	MsgDoctorCLIPlatformBuild   MsgKey = "doctor_cli_platform_build"
+	MsgDoctorCLIUsage           MsgKey = "doctor_cli_usage"
+	MsgDoctorCLIConfig          MsgKey = "doctor_cli_config"
+	MsgDoctorCLIProject         MsgKey = "doctor_cli_project"
+	MsgDoctorCLIAgent           MsgKey = "doctor_cli_agent"
+	MsgDoctorCLIPlatform        MsgKey = "doctor_cli_platform"
+	MsgDoctorCLIConfigMismatch  MsgKey = "doctor_cli_configmismatch"
+	MsgDoctorCLIPermissions     MsgKey = "doctor_cli_permissions"
+	MsgDoctorCLIConnection      MsgKey = "doctor_cli_connection"
+	MsgDaemonDefinitionEvidence MsgKey = "daemon_definition_evidence"
+	MsgDoctorCLIDaemon          MsgKey = "doctor_cli_daemon"
+	MsgDoctorCLIDelivery        MsgKey = "doctor_cli_delivery"
+	MsgDoctorCLIScope           MsgKey = "doctor_cli_scope"
+	MsgDoctorCLIUnverified      MsgKey = "doctor_cli_unverified"
+)
+
 var messages = map[MsgKey]map[Language]string{
+	MsgDaemonDefinitionEvidence: {
+		LangEnglish:            "Service definitions record installation intent, not the active process or effective environment. not_recorded may be inherited. Check runtime, authentication and delivery separately as the service owner; nothing was modified.",
+		LangChinese:            "服务定义仅记录安装意图，不代表活动进程或实际环境。not_recorded 可能来自继承。请以服务所属用户另查运行时、认证和投递；未修改任何内容。",
+		LangTraditionalChinese: "服務定義僅記錄安裝意圖，不代表活動程序或實際環境。not_recorded 可能來自繼承。請以服務所屬使用者另查執行階段、認證及投遞；未修改任何內容。",
+		LangJapanese:           "サービス定義はインストール時の意図であり、実行中のプロセスや実際の環境を証明しません。not_recorded は継承される可能性があります。所有者として実行状態・認証・配信を別途確認してください。変更はしていません。",
+		LangSpanish:            "Las definiciones registran la intención de instalación, no el proceso activo ni su entorno efectivo. not_recorded puede heredarse. Comprueba ejecución, autenticación y entrega como propietario; no se modificó nada.",
+	},
+	MsgDoctorCLIPlatformBuild: {
+		LangEnglish:            "A configured platform is unavailable in this build. Install a build containing that platform before checking the connection.",
+		LangChinese:            "当前构建不包含配置的平台。请先安装包含该平台的构建，再检查连接。",
+		LangTraditionalChinese: "目前建置不包含設定的平台。請先安裝包含該平台的建置，再檢查連線。",
+		LangJapanese:           "設定されたプラットフォームはこのビルドに含まれません。対応ビルドをインストールしてから接続を確認してください。",
+		LangSpanish:            "Una plataforma configurada no está disponible en esta compilación. Instala una compilación compatible antes de verificar la conexión.",
+	},
+	MsgDoctorCLIUsage: {
+		LangEnglish:            "Use doctor [--config FILE] [--project NAME] [--format text|json] [--lang LANGUAGE], or doctor user-isolation.",
+		LangChinese:            "用法：doctor [--config 文件] [--project 项目] [--format text|json] [--lang 语言]，或 doctor user-isolation。",
+		LangTraditionalChinese: "用法：doctor [--config 檔案] [--project 專案] [--format text|json] [--lang 語言]，或 doctor user-isolation。",
+		LangJapanese:           "doctor [--config FILE] [--project NAME] [--format text|json] [--lang LANGUAGE] または doctor user-isolation を使用してください。",
+		LangSpanish:            "Usa doctor [--config ARCHIVO] [--project NOMBRE] [--format text|json] [--lang IDIOMA], o doctor user-isolation.",
+	},
+	MsgDoctorCLIConfig: {
+		LangEnglish:            "Cannot read or validate configuration. Check file access and TOML syntax locally; parser details are withheld to protect credentials.",
+		LangChinese:            "无法读取或验证配置。请在本地检查文件权限和 TOML 语法；为保护凭据，不显示解析详情。",
+		LangTraditionalChinese: "無法讀取或驗證設定。請在本機檢查檔案權限和 TOML 語法；為保護憑證，不顯示解析詳情。",
+		LangJapanese:           "設定を読み取りまたは検証できません。ファイル権限と TOML 構文をローカルで確認してください。認証情報保護のため詳細は表示しません。",
+		LangSpanish:            "No se puede leer o validar la configuración. Revisa los permisos y la sintaxis TOML localmente; se omiten detalles para proteger credenciales.",
+	},
+	MsgDoctorCLIProject: {
+		LangEnglish:            "Project not found. Check --project against configured project names.",
+		LangChinese:            "未找到项目。请检查 --project 是否与配置的项目名一致。",
+		LangTraditionalChinese: "找不到專案。請檢查 --project 是否與設定的專案名稱一致。",
+		LangJapanese:           "プロジェクトが見つかりません。--project の名前を設定と照合してください。",
+		LangSpanish:            "Proyecto no encontrado. Revisa el nombre indicado en --project.",
+	},
+	MsgDoctorCLIAgent: {
+		LangEnglish:            "Configured agent is unavailable in this build. Install a build containing that agent before checking authentication.",
+		LangChinese:            "当前构建不包含配置的 agent。请先安装包含该 agent 的构建，再验证认证。",
+		LangTraditionalChinese: "目前建置不包含設定的 agent。請先安裝包含該 agent 的建置，再驗證認證。",
+		LangJapanese:           "設定された agent はこのビルドに含まれません。対応ビルドをインストールしてから認証を確認してください。",
+		LangSpanish:            "El agente configurado no está disponible en esta compilación. Instala una compilación compatible antes de verificar la autenticación.",
+	},
+	MsgDoctorCLIPlatform: {
+		LangEnglish:            "No platform configured. Add a project platform before checking its app permissions.",
+		LangChinese:            "未配置平台。请先为项目添加平台，再检查应用权限。",
+		LangTraditionalChinese: "未設定平台。請先為專案新增平台，再檢查應用程式權限。",
+		LangJapanese:           "プラットフォームが未設定です。追加してからアプリ権限を確認してください。",
+		LangSpanish:            "No hay plataforma configurada. Añade una antes de verificar los permisos de la aplicación.",
+	},
+	MsgDoctorCLIConfigMismatch: {
+		LangEnglish:            "Installed daemon metadata points to a different config.toml. Verify daemon --work-dir and the terminal --config before reinstalling; this report changes nothing.",
+		LangChinese:            "daemon 安装元数据指向另一个 config.toml。请核对 daemon 的 --work-dir 和终端的 --config，再决定是否重装；本报告不作修改。",
+		LangTraditionalChinese: "daemon 安裝中繼資料指向另一個 config.toml。請核對 daemon 的 --work-dir 和終端的 --config，再決定是否重新安裝；本報告不作修改。",
+		LangJapanese:           "daemon のインストール記録は別の config.toml を参照しています。再インストール前に --work-dir と端末の --config を確認してください。変更は行いません。",
+		LangSpanish:            "Los metadatos del daemon apuntan a otro config.toml. Comprueba --work-dir y --config antes de reinstalar; este informe no modifica nada.",
+	},
+	MsgDoctorCLIPermissions: {
+		LangEnglish:            "Check app permissions, bot membership and recipient access in the platform console. Configured credentials do not prove permission.",
+		LangChinese:            "请在平台控制台检查应用权限、机器人群成员身份和接收者访问范围。已配置凭据不能证明权限有效。",
+		LangTraditionalChinese: "請在平台控制台檢查應用程式權限、機器人群組成員資格和接收者存取範圍。已設定憑證不能證明權限有效。",
+		LangJapanese:           "管理画面でアプリ権限、bot の参加状態、送信先へのアクセスを確認してください。設定済みの認証情報だけでは権限を証明できません。",
+		LangSpanish:            "Revisa permisos, pertenencia del bot y acceso al destinatario en la consola de la plataforma. Las credenciales configuradas no prueban los permisos.",
+	},
+	MsgDoctorCLIConnection: {
+		LangEnglish:            "Check /doctor in the running bridge and its connection logs. This offline command does not open a platform connection.",
+		LangChinese:            "请检查运行中的桥接服务的 /doctor 和连接日志。本离线命令不会连接平台。",
+		LangTraditionalChinese: "請檢查執行中橋接服務的 /doctor 和連線日誌。本離線命令不會連接平台。",
+		LangJapanese:           "稼働中のブリッジで /doctor と接続ログを確認してください。このオフラインコマンドは接続を開始しません。",
+		LangSpanish:            "Comprueba /doctor en el puente activo y sus registros de conexión. Este comando sin conexión no abre conexiones.",
+	},
+	MsgDoctorCLIDaemon: {
+		LangEnglish:            "Run daemon status as the service owner; compare its configuration, HOME, PATH and required environment with the terminal. Installation metadata does not prove live health.",
+		LangChinese:            "请以服务所属用户运行 daemon status，并对照终端检查配置、HOME、PATH 和所需环境。安装元数据不能证明实时健康。",
+		LangTraditionalChinese: "請以服務所屬使用者執行 daemon status，並對照終端檢查設定、HOME、PATH 和所需環境。安裝中繼資料不能證明即時健康。",
+		LangJapanese:           "サービス所有者で daemon status を実行し、設定、HOME、PATH、必要な環境を端末と比較してください。インストール記録は稼働状態を証明しません。",
+		LangSpanish:            "Ejecuta daemon status como propietario del servicio y compara configuración, HOME, PATH y entorno con la terminal. Los metadatos no prueban su estado actual.",
+	},
+	MsgDoctorCLIDelivery: {
+		LangEnglish:            "Check an actual send receipt for the intended recipient. Connection health alone does not prove delivery; this command sends no message.",
+		LangChinese:            "请检查面向目标接收者的实际发送回执。连接正常不等于送达；本命令不发送消息。",
+		LangTraditionalChinese: "請檢查目標接收者的實際傳送回執。連線正常不等於送達；本命令不傳送訊息。",
+		LangJapanese:           "対象の送信先への実際の送信結果を確認してください。接続状態だけでは配信を証明できません。メッセージは送信しません。",
+		LangSpanish:            "Comprueba un recibo real para el destinatario previsto. La conexión no prueba la entrega; este comando no envía mensajes.",
+	},
+	MsgDoctorCLIScope: {
+		LangEnglish:            "Offline terminal preflight. Unknown stages require runtime evidence. Exit 1: failed prerequisite; exit 2: incomplete verification.",
+		LangChinese:            "终端离线预检。unknown 环节需要运行时证据。退出 1：前置检查失败；退出 2：验证不完整。",
+		LangTraditionalChinese: "終端離線預檢。unknown 環節需要執行階段證據。退出 1：前置檢查失敗；退出 2：驗證不完整。",
+		LangJapanese:           "端末のオフライン事前確認です。unknown には実行時の証拠が必要です。終了 1：前提条件失敗、終了 2：検証未完了。",
+		LangSpanish:            "Comprobación previa sin conexión desde la terminal. Unknown requiere evidencia en ejecución. Salida 1: requisito fallido; salida 2: verificación incompleta.",
+	},
+	MsgDoctorCLIUnverified: {
+		LangEnglish:            "Not verified: no live runtime evidence collected.",
+		LangChinese:            "未验证：未采集实时运行证据。",
+		LangTraditionalChinese: "未驗證：未收集即時執行證據。",
+		LangJapanese:           "未確認：実行時の証拠は収集されていません。",
+		LangSpanish:            "Sin verificar: no se recopilaron pruebas en ejecución.",
+	},
+
+	MsgTurnRuntimeStatus: {
+		LangEnglish:            "Current turn: running (lock held %s); agent process: %s; queued messages: %d",
+		LangChinese:            "当前轮次：运行中（持锁 %s）；Agent 进程：%s；排队消息：%d",
+		LangTraditionalChinese: "目前回合：執行中（鎖定 %s）；Agent 行程：%s；佇列訊息：%d",
+		LangJapanese:           "現在のターン：実行中（ロック %s）；Agent プロセス：%s；待機メッセージ：%d",
+		LangSpanish:            "Turno actual: en curso (bloqueo %s); proceso del agente: %s; mensajes en cola: %d",
+	},
+	MsgTurnProcessUnknown: {
+		LangEnglish: "unknown", LangChinese: "未知", LangTraditionalChinese: "不明", LangJapanese: "不明", LangSpanish: "desconocido",
+	},
+	MsgTurnProcessStarting: {
+		LangEnglish: "starting", LangChinese: "启动中", LangTraditionalChinese: "啟動中", LangJapanese: "起動中", LangSpanish: "iniciando",
+	},
+	MsgTurnProcessAlive: {
+		LangEnglish: "alive", LangChinese: "存活", LangTraditionalChinese: "運作中", LangJapanese: "稼働中", LangSpanish: "activo",
+	},
+	MsgTurnProcessExited: {
+		LangEnglish: "exited", LangChinese: "已退出", LangTraditionalChinese: "已結束", LangJapanese: "終了", LangSpanish: "terminado",
+	},
+	MsgDurationMinutes: {
+		LangEnglish: "%dm", LangChinese: "%d分钟", LangTraditionalChinese: "%d分鐘", LangJapanese: "%d分", LangSpanish: "%dm",
+	},
+	MsgDurationHoursMinutes: {
+		LangEnglish: "%dh %dm", LangChinese: "%d小时 %d分钟", LangTraditionalChinese: "%d小時 %d分鐘", LangJapanese: "%d時間 %d分", LangSpanish: "%dh %dm",
+	},
+	MsgDurationDaysHoursMinutes: {
+		LangEnglish: "%dd %dh %dm", LangChinese: "%d天 %d小时 %d分钟", LangTraditionalChinese: "%d天 %d小時 %d分鐘", LangJapanese: "%d日 %d時間 %d分", LangSpanish: "%d días %dh %dm",
+	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
 		LangChinese:            "⏳ 处理中...",
@@ -931,12 +1113,33 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "❌ エラー: %v",
 		LangSpanish:            "❌ Error: %v",
 	},
+	MsgMessageAdmissionUnavailable: {
+		LangEnglish:            "⚠️ I could not safely record this message. Check /status before sending a new message.",
+		LangChinese:            "⚠️ 无法安全记录这条消息。发送新消息前请先用 /status 核对。",
+		LangTraditionalChinese: "⚠️ 無法安全記錄這則訊息。傳送新訊息前請先用 /status 核對。",
+		LangJapanese:           "⚠️ このメッセージを安全に記録できませんでした。新しいメッセージを送る前に /status で確認してください。",
+		LangSpanish:            "⚠️ No pude registrar este mensaje de forma segura. Consulta /status antes de enviar uno nuevo.",
+	},
 	MsgBackgroundAutoDenied: {
 		LangEnglish:            "⚠️ Background task requested permission for `%s` but was auto-denied (no active user turn). Send a message or use `/yolo` to approve future requests.",
 		LangChinese:            "⚠️ 后台任务请求使用工具 `%s` 的权限，但已自动拒绝（当前无活跃会话）。请发送消息或使用 `/yolo` 授权后续请求。",
 		LangTraditionalChinese: "⚠️ 後台任務請求使用工具 `%s` 的權限，但已自動拒絕（目前無活躍會話）。請發送訊息或使用 `/yolo` 授權後續請求。",
 		LangJapanese:           "⚠️ バックグラウンドタスクがツール `%s` の権限を要求しましたが、自動的に拒否されました（アクティブなユーザーターンなし）。メッセージを送信するか `/yolo` を使用して今後のリクエストを承認してください。",
 		LangSpanish:            "⚠️ Una tarea en segundo plano solicitó permiso para `%s` pero se denegó automáticamente (sin turno de usuario activo). Envía un mensaje o usa `/yolo` para aprobar solicitudes futuras.",
+	},
+	MsgSessionCommandsShared: {
+		LangEnglish:            "Session management is unavailable in shared conversations. Use a private chat to manage your own sessions.",
+		LangChinese:            "共享会话中无法管理个人会话。请在私聊中管理自己的会话。",
+		LangTraditionalChinese: "共享會話中無法管理個人會話。請在私聊中管理自己的會話。",
+		LangJapanese:           "共有会話では個人のセッションを管理できません。個別チャットで管理してください。",
+		LangSpanish:            "No se pueden gestionar sesiones personales en conversaciones compartidas. Usa un chat privado para gestionar tus sesiones.",
+	},
+	MsgSessionOwnershipUnknown: {
+		LangEnglish:            "This session's ownership cannot be verified. Use /new to start a private session.",
+		LangChinese:            "无法确认此会话的归属。请使用 /new 开始私人会话。",
+		LangTraditionalChinese: "無法確認此會話的歸屬。請使用 /new 開始私人會話。",
+		LangJapanese:           "このセッションの所有者を確認できません。/new で個人用セッションを開始してください。",
+		LangSpanish:            "No se puede verificar quién posee esta sesión. Usa /new para iniciar una sesión privada.",
 	},
 	MsgSessionNotFound: {
 		LangEnglish:            "⚠️ Session expired. Use /new to start a fresh conversation.",
@@ -1113,6 +1316,14 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "`%s` は cc-connect のコマンドではありません。エージェントに転送します...",
 		LangSpanish:            "`%s` no es un comando de cc-connect, reenviando al agente...",
 	},
+	MsgTeamWelcomeRules: {
+		LangEnglish:            "Use /help for available commands and /new for a fresh conversation. Session commands only access your own tracked sessions; shared conversations have fewer session controls. Working directories may be shared: do not send secrets or assume filesystem isolation.",
+		LangChinese:            "输入 /help 查看可用命令，/new 开始新会话。会话命令只访问归属于自己的记录，共享会话的管理功能受限。工作目录可能共用，请勿发送密钥，也不要把会话隔离当作文件隔离。",
+		LangTraditionalChinese: "輸入 /help 查看可用命令，/new 開始新會話。會話命令只存取歸屬自己的記錄，共享會話的管理功能受限。工作目錄可能共用，請勿傳送金鑰，也不要將會話隔離視為檔案隔離。",
+		LangJapanese:           "/help で使えるコマンドを確認し、/new で新しい会話を開始できます。セッション操作は自分の記録に限定され、共有会話では一部の操作を利用できません。作業ディレクトリは共有される場合があります。秘密情報を送信せず、ファイルの分離は保証されない点にご注意ください。",
+		LangSpanish:            "Usa /help para ver los comandos y /new para iniciar otra conversación. Solo puedes gestionar tus sesiones registradas; las conversaciones compartidas tienen menos controles. El directorio de trabajo puede ser compartido: no envíes secretos ni supongas que los archivos están aislados.",
+	},
+
 	MsgWelcome: {
 		LangEnglish:            "👋 Hi! I'm cc-connect, bridging you to **%s**.\n\nJust send a message to chat with the agent. Type /help to see built-in commands.",
 		LangChinese:            "👋 你好！我是 cc-connect，已为你连接到 **%s**。\n\n直接发送消息即可与 Agent 对话。输入 /help 查看内置命令。",
@@ -1124,7 +1335,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangEnglish: "📖 Available Commands\n\n" +
 			"/new [name]\n  Start a new session\n\n" +
 			"/list\n  List agent sessions\n\n" +
-			"/search <keyword>\n  Search sessions by name or ID\n\n" +
+			"/search <keyword>\n  Search session names, IDs and saved history\n\n" +
 			"/switch <number>\n  Resume a session by its list number\n\n" +
 			"/delete <number>|1,2,3|3-7|1,3-5,8\n  Delete sessions by list number(s)\n\n" +
 			"/name [number] <text>\n  Name a session for easy identification\n\n" +
@@ -1168,7 +1379,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangChinese: "📖 可用命令\n\n" +
 			"/new [名称]\n  创建新会话\n\n" +
 			"/list\n  列出 Agent 会话列表\n\n" +
-			"/search <关键词>\n  搜索会话名称或 ID\n\n" +
+			"/search <关键词>\n  搜索会话名称、ID 和已保存历史\n\n" +
 			"/switch <序号>\n  按列表序号切换会话\n\n" +
 			"/delete <序号>|1,2,3|3-7|1,3-5,8\n  按列表序号批量/单个删除会话\n\n" +
 			"/name [序号] <名称>\n  给会话命名，方便识别\n\n" +
@@ -1212,7 +1423,7 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📖 可用命令\n\n" +
 			"/new [名稱]\n  建立新會話\n\n" +
 			"/list\n  列出 Agent 會話列表\n\n" +
-			"/search <關鍵詞>\n  搜尋會話名稱或 ID\n\n" +
+			"/search <關鍵詞>\n  搜尋會話名稱、ID 和已儲存歷史\n\n" +
 			"/switch <序號>\n  按列表序號切換會話\n\n" +
 			"/delete <序號>|1,2,3|3-7|1,3-5,8\n  按列表序號批量/單筆刪除會話\n\n" +
 			"/name [序號] <名稱>\n  為會話命名，方便辨識\n\n" +
@@ -2613,6 +2824,24 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "ユーザーID: `%s`\n",
 		LangSpanish:            "ID de usuario: `%s`\n",
 	},
+	MsgStatusTaskOutcome: {
+		LangEnglish:            "Latest task `%s`: %s; delivery: %s",
+		LangChinese:            "最近任务 `%s`：%s；送达：%s",
+		LangTraditionalChinese: "最近任務 `%s`：%s；送達：%s",
+		LangJapanese:           "最新のタスク `%s`: %s、配信: %s",
+		LangSpanish:            "Última tarea `%s`: %s; entrega: %s",
+	},
+	MsgTaskReceived:          {LangEnglish: "received", LangChinese: "已收到", LangTraditionalChinese: "已收到", LangJapanese: "受信済み", LangSpanish: "recibida"},
+	MsgTaskRunning:           {LangEnglish: "running", LangChinese: "运行中", LangTraditionalChinese: "執行中", LangJapanese: "実行中", LangSpanish: "en curso"},
+	MsgTaskWaitingApproval:   {LangEnglish: "waiting for approval", LangChinese: "待审批", LangTraditionalChinese: "待審批", LangJapanese: "承認待ち", LangSpanish: "esperando aprobación"},
+	MsgTaskCompleted:         {LangEnglish: "completed", LangChinese: "已完成", LangTraditionalChinese: "已完成", LangJapanese: "完了", LangSpanish: "completada"},
+	MsgTaskFailed:            {LangEnglish: "failed", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "失敗", LangSpanish: "fallida"},
+	MsgTaskUnknown:           {LangEnglish: "unknown after restart", LangChinese: "重启后结果未知", LangTraditionalChinese: "重啟後結果未知", LangJapanese: "再起動後は結果不明", LangSpanish: "resultado desconocido tras reiniciar"},
+	MsgDeliveryPending:       {LangEnglish: "pending", LangChinese: "待发送", LangTraditionalChinese: "待傳送", LangJapanese: "保留中", LangSpanish: "pendiente"},
+	MsgDeliveryDelivered:     {LangEnglish: "platform accepted", LangChinese: "平台已接受", LangTraditionalChinese: "平台已接受", LangJapanese: "プラットフォーム受理済み", LangSpanish: "aceptada por la plataforma"},
+	MsgDeliveryFailed:        {LangEnglish: "failed", LangChinese: "失败", LangTraditionalChinese: "失敗", LangJapanese: "失敗", LangSpanish: "fallida"},
+	MsgDeliveryUnknown:       {LangEnglish: "unknown; check chat before retrying", LangChinese: "未知，请核对后再重发", LangTraditionalChinese: "未知，請核對後再重發", LangJapanese: "不明。再送前にチャットを確認してください", LangSpanish: "desconocida; comprueba el chat antes de reenviar"},
+	MsgDeliveryNotApplicable: {LangEnglish: "no reply intended", LangChinese: "无需回复", LangTraditionalChinese: "無需回覆", LangJapanese: "返信なし", LangSpanish: "sin respuesta prevista"},
 	MsgEnabledShort: {
 		LangEnglish:            "ON",
 		LangChinese:            "开启",
@@ -2914,6 +3143,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "カスタム回答をチャットに入力してください。この選択肢だけでは送信されません。",
 		LangSpanish:            "Escriba su respuesta personalizada en el chat; elegir esta opción no la envía.",
 	},
+	MsgAskQuestionQuoteNote: {
+		LangEnglish:            "Quote this question and @mention the bot to answer. You may enter an option number or your own answer.",
+		LangChinese:            "请引用本条追问并 @机器人回答，可输入选项编号或直接填写答案。",
+		LangTraditionalChinese: "請引用本則追問並 @機器人回答，可輸入選項編號或直接填寫答案。",
+		LangJapanese:           "この質問を引用し、ボットを @メンションして、選択肢の番号または回答を入力してください。",
+		LangSpanish:            "Cite esta pregunta y mencione al bot con @ para responder con un número de opción o su propia respuesta.",
+	},
 	MsgAskQuestionMulti: {
 		LangEnglish:            " (multiple selections allowed, separate with commas)",
 		LangChinese:            "（可多选，用逗号分隔）",
@@ -3144,6 +3380,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 配置已重新載入\n\n顯示設定已更新：%v\nProvider 已同步：%d 個\n自訂命令已同步：%d 個",
 		LangJapanese:           "✅ 設定をリロードしました\n\n表示設定更新: %v\nプロバイダ同期: %d 件\nコマンド同期: %d 件",
 		LangSpanish:            "✅ Configuración recargada\n\nPantalla actualizada: %v\nProveedores sincronizados: %d\nComandos sincronizados: %d",
+	},
+	MsgDaemonDoctorGuidance: {
+		LangEnglish:            "This compares the terminal with the bridge process start environment, not agent authentication or delivery. Review HOME/PATH and config_file differences; for missing variables, check the service owner's environment and service definition. Only variable presence is compared for credentials. Unsupported managers or insufficient process access remain unknown. Run daemon status as the service owner; review changes before manually restarting. Nothing is modified.",
+		LangChinese:            "本报告对照终端和桥接进程的启动环境，不验证 agent 认证或投递。请核对 HOME/PATH 和 config_file 差异；变量缺失时检查服务所属用户的环境和服务定义。凭据变量只比较存在性。不支持的服务管理器或进程访问权限不足均报 unknown。请以服务所属用户运行 daemon status，审阅修改后再手动重启。本命令不作修改。",
+		LangTraditionalChinese: "本報告對照終端和橋接程序的啟動環境，不驗證 agent 認證或投遞。請核對 HOME/PATH 和 config_file 差異；變數缺失時檢查服務所屬使用者的環境和服務定義。憑證變數只比較存在性。不支援的服務管理器或程序存取權限不足均報 unknown。請以服務所屬使用者執行 daemon status，審閱修改後再手動重新啟動。本命令不作修改。",
+		LangJapanese:           "端末とブリッジプロセスの起動環境を比較します。agent の認証や配信は検証しません。HOME/PATH と config_file の差、およびサービス所有者の環境とサービス定義を確認してください。認証変数は存在のみ比較します。非対応の管理方式や権限不足は unknown です。所有者として daemon status を実行し、変更を確認してから手動で再起動してください。変更は行いません。",
+		LangSpanish:            "Compara la terminal con el entorno inicial del puente, sin verificar autenticación ni entrega. Revisa diferencias de HOME/PATH y config_file y las variables en el entorno del propietario y la definición del servicio. Para credenciales solo compara presencia. Un gestor no compatible o acceso insuficiente permanece unknown. Ejecuta daemon status como propietario; revisa los cambios antes de reiniciar manualmente. No modifica nada.",
+	},
+	MsgDoctorEnvironmentObserved: {
+		LangEnglish:            "Local service process/start-environment sample collected. A passing daemon stage verifies only these comparisons; authentication, permissions and delivery remain separate checks.",
+		LangChinese:            "已采集本机服务进程及启动环境。daemon 环节通过只验证这些比较项；认证、权限和投递仍须分别验证。",
+		LangTraditionalChinese: "已收集本機服務程序及啟動環境。daemon 環節通過只驗證這些比較項；認證、權限和投遞仍須分別驗證。",
+		LangJapanese:           "ローカルサービスと起動環境を確認しました。daemon の pass はこの比較のみを検証します。認証、権限、配信は別途確認が必要です。",
+		LangSpanish:            "Se obtuvo una muestra del servicio local y su entorno inicial. Un pass de daemon solo valida estas comparaciones; autenticación, permisos y entrega se verifican por separado.",
+	},
+	MsgDoctorEnvironmentMismatch: {
+		LangEnglish:            "Terminal and service startup environment differ. Review daemon_environment checks; this does not establish the cause of an authentication or delivery failure.",
+		LangChinese:            "终端与服务启动环境存在差异。请核对 daemon_environment 比较项；这不等于已确定认证或投递失败的原因。",
+		LangTraditionalChinese: "終端與服務啟動環境存在差異。請核對 daemon_environment 比較項；這不等於已確定認證或投遞失敗的原因。",
+		LangJapanese:           "端末とサービスの起動環境が異なります。daemon_environment を確認してください。認証や配信の失敗原因が確定したわけではありません。",
+		LangSpanish:            "El entorno inicial del servicio difiere del terminal. Revisa daemon_environment; esto no establece la causa de un fallo de autenticación o entrega.",
+	},
+	MsgDoctorAuthUnverified: {
+		LangEnglish:            "Authentication not verified. Check sign-in using the agent CLI under the same user, HOME and environment as cc-connect.",
+		LangChinese:            "认证未验证。请在与 cc-connect 相同的用户、HOME 和环境下，用 agent CLI 检查登录状态。",
+		LangTraditionalChinese: "認證未驗證。請在與 cc-connect 相同的使用者、HOME 和環境下，用 agent CLI 檢查登入狀態。",
+		LangJapanese:           "認証は未確認です。cc-connect と同じユーザー、HOME、環境で agent CLI のログイン状態を確認してください。",
+		LangSpanish:            "Autenticación sin verificar. Comprueba el inicio de sesión con la CLI del agente usando el mismo usuario, HOME y entorno que cc-connect.",
+	},
+	MsgDoctorPlatformUnverified: {
+		LangEnglish:            "Connection and permissions not verified: no runtime health evidence is available. Check the platform connection and app permissions.",
+		LangChinese:            "连接和权限未验证：平台未提供运行时健康状态。请检查平台连接和应用权限。",
+		LangTraditionalChinese: "連線和權限未驗證：平台未提供執行階段健康狀態。請檢查平台連線和應用權限。",
+		LangJapanese:           "接続と権限は未確認です。実行時のヘルス情報がありません。プラットフォームの接続とアプリの権限を確認してください。",
+		LangSpanish:            "Conexión y permisos sin verificar: no hay información de salud en ejecución. Comprueba la conexión y los permisos de la aplicación.",
 	},
 	MsgDoctorRunning: {
 		LangEnglish:            "🏥 Running diagnostics...",
@@ -3588,6 +3859,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "❌ P.S. の送信に失敗しました。",
 		LangSpanish:            "❌ Error al entregar el P.S.",
 	},
+	MsgPsQueued: {
+		LangEnglish:            "📬 This agent cannot take a P.S. in the middle of a task, so it is queued and will be handled after the current task finishes.",
+		LangChinese:            "📬 当前 agent 不支持在任务进行中补充，P.S. 已排队，将在当前任务完成后处理。",
+		LangTraditionalChinese: "📬 目前的 agent 不支援在任務進行中補充，P.S. 已排隊，將在目前任務完成後處理。",
+		LangJapanese:           "📬 このエージェントはタスク実行中の P.S. に対応していないため、キューに入れました。現在のタスク完了後に処理します。",
+		LangSpanish:            "📬 Este agente no admite un P.S. durante una tarea; quedó en cola y se procesará cuando termine la tarea actual.",
+	},
 	MsgPsEmpty: {
 		LangEnglish:            "Usage: `/ps <message>`",
 		LangChinese:            "用法：`/ps <消息>`",
@@ -3740,11 +4018,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "✅ Instrucciones de cc-connect escritas en %s\nEl agente ahora puede usar relay, cron y reenvío de adjuntos.",
 	},
 	MsgSearchUsage: {
-		LangEnglish:            "Usage: /search <keyword>\nSearch sessions by name or ID.",
-		LangChinese:            "用法: /search <关键词>\n搜索会话名称或 ID。",
-		LangTraditionalChinese: "用法: /search <關鍵詞>\n搜尋會話名稱或 ID。",
-		LangJapanese:           "使い方: /search <キーワード>\nセッション名またはIDで検索。",
-		LangSpanish:            "Uso: /search <palabra_clave>\nBuscar sesiones por nombre o ID.",
+		LangEnglish:            "Usage: /search <keyword>\nSearch session names, IDs and saved history.",
+		LangChinese:            "用法: /search <关键词>\n搜索会话名称、ID 和已保存历史。",
+		LangTraditionalChinese: "用法: /search <關鍵詞>\n搜尋會話名稱、ID 和已儲存歷史。",
+		LangJapanese:           "使い方: /search <キーワード>\nセッション名・ID・保存済み履歴で検索。",
+		LangSpanish:            "Uso: /search <palabra_clave>\nBuscar nombres, IDs e historial guardado.",
 	},
 	MsgSearchError: {
 		LangEnglish:            "❌ Search error: %v",
@@ -3764,8 +4042,22 @@ var messages = map[MsgKey]map[Language]string{
 		LangEnglish:            "🔍 Found %d session(s) matching %q:",
 		LangChinese:            "🔍 找到 %d 个匹配 %q 的会话:",
 		LangTraditionalChinese: "🔍 找到 %d 個匹配 %q 的會話:",
-		LangJapanese:           "🔍 %q に一致する %d 件のセッション:",
+		LangJapanese:           "🔍 %d 件のセッションが %q に一致:",
 		LangSpanish:            "🔍 Se encontraron %d sesiones que coinciden con %q:",
+	},
+	MsgSearchScope: {
+		LangEnglish:            "History matches cover saved messages in this conversation and workspace.",
+		LangChinese:            "历史搜索范围：当前聊天和工作区内已保存的消息。",
+		LangTraditionalChinese: "歷史搜尋範圍：目前聊天與工作區內已儲存的訊息。",
+		LangJapanese:           "履歴検索はこの会話・ワークスペースの保存済みメッセージが対象です。",
+		LangSpanish:            "El historial se limita a los mensajes guardados de esta conversación y espacio de trabajo.",
+	},
+	MsgSearchMore: {
+		LangEnglish:            "Showing %d of %d matches. Refine your search to see other sessions.",
+		LangChinese:            "显示 %d/%d 个结果。请缩小搜索范围以查找其他会话。",
+		LangTraditionalChinese: "顯示 %d/%d 個結果。請縮小搜尋範圍以尋找其他會話。",
+		LangJapanese:           "%d/%d 件を表示。検索語を絞り込むと他のセッションを探せます。",
+		LangSpanish:            "Se muestran %d de %d resultados. Afina la búsqueda para encontrar otras sesiones.",
 	},
 	MsgSearchHint: {
 		LangEnglish:            "Use /switch <id> to switch to a session.",
@@ -3790,11 +4082,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Listar sesiones del agente",
 	},
 	MsgBuiltinCmdSearch: {
-		LangEnglish:            "Search sessions by name or ID, arg: <keyword>",
-		LangChinese:            "搜索会话名称或 ID，参数: <关键词>",
-		LangTraditionalChinese: "搜尋會話名稱或 ID，參數: <關鍵詞>",
-		LangJapanese:           "セッションを名前またはIDで検索、引数: <キーワード>",
-		LangSpanish:            "Buscar sesiones por nombre o ID, arg: <palabra_clave>",
+		LangEnglish:            "Search session names, IDs and saved history, arg: <keyword>",
+		LangChinese:            "搜索会话名称、ID 和已保存历史，参数: <关键词>",
+		LangTraditionalChinese: "搜尋會話名稱、ID 和已儲存歷史，參數: <關鍵詞>",
+		LangJapanese:           "セッション名・ID・保存済み履歴で検索、引数: <キーワード>",
+		LangSpanish:            "Buscar nombres, IDs e historial guardado, arg: <palabra_clave>",
 	},
 	MsgBuiltinCmdSwitch: {
 		LangEnglish:            "Resume a session by its list number, arg: <number>",
@@ -4204,6 +4496,34 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "このチャンネルにワークスペースがバインドされていません。",
 		LangSpanish:            "No hay workspace vinculado a este canal.",
 	},
+	MsgRecoveryHint: {
+		LangEnglish:            "Continue your task: %s",
+		LangChinese:            "继续任务：%s",
+		LangTraditionalChinese: "繼續任務：%s",
+		LangJapanese:           "タスクを続ける：%s",
+		LangSpanish:            "Continúa tu tarea: %s",
+	},
+	MsgWsRecentTitle: {
+		LangEnglish:            "Projects / workspaces for %s in this conversation",
+		LangChinese:            "%s 在当前聊天中用过的项目 / 工作区",
+		LangTraditionalChinese: "%s 在目前聊天中用過的專案 / 工作區",
+		LangJapanese:           "この会話で使った %s のプロジェクト / ワークスペース",
+		LangSpanish:            "Proyectos / espacios de %s en esta conversación",
+	},
+	MsgWsRecentHint: {
+		LangEnglish:            "Select a workspace to browse its sessions. Or use /workspace switch <id> from this list. ▶ marks the current workspace.",
+		LangChinese:            "选择工作区查看其中的会话，或使用列表中的 /workspace switch <id>。▶ 表示当前工作区。",
+		LangTraditionalChinese: "選擇工作區查看其中的會話，或使用清單中的 /workspace switch <id>。▶ 表示目前工作區。",
+		LangJapanese:           "ワークスペースを選んでセッションを表示。または一覧の /workspace switch <id> を使用。▶ は現在地です。",
+		LangSpanish:            "Elige un espacio para ver sus sesiones o usa /workspace switch <id> de esta lista. ▶ indica el espacio actual.",
+	},
+	MsgWsRecentExpired: {
+		LangEnglish:            "This workspace is no longer in this conversation's recent list. Use /workspace recent to refresh it.",
+		LangChinese:            "此工作区已不在当前聊天的最近列表中。请用 /workspace recent 刷新。",
+		LangTraditionalChinese: "此工作區已不在目前聊天的最近清單中。請用 /workspace recent 重新整理。",
+		LangJapanese:           "この会話の最近の一覧にないワークスペースです。/workspace recent で更新してください。",
+		LangSpanish:            "Este espacio ya no está en la lista reciente de esta conversación. Actualiza con /workspace recent.",
+	},
 	MsgWsInfo: {
 		LangEnglish:            "Workspace: `%s`\nBound: %s",
 		LangChinese:            "工作区: `%s`\n绑定时间: %s",
@@ -4219,11 +4539,11 @@ var messages = map[MsgKey]map[Language]string{
 		LangSpanish:            "Workspace: `%s`\nVinculado: %s\nOrigen: shared",
 	},
 	MsgWsUsage: {
-		LangEnglish:            "Usage: `/workspace [bind <name> | route <absolute-path> | init <url> | unbind | list | shared ...]`",
-		LangChinese:            "用法: `/workspace [bind <名称> | route <绝对路径> | init <仓库地址> | unbind | list | shared ...]`",
-		LangTraditionalChinese: "用法: `/workspace [bind <名稱> | route <絕對路徑> | init <倉庫地址> | unbind | list | shared ...]`",
-		LangJapanese:           "使い方: `/workspace [bind <名前> | route <絶対パス> | init <url> | unbind | list | shared ...]`",
-		LangSpanish:            "Uso: `/workspace [bind <nombre> | route <ruta-absoluta> | init <url> | unbind | list | shared ...]`",
+		LangEnglish:            "Usage: `/workspace [bind <name> | route <absolute-path> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
+		LangChinese:            "用法: `/workspace [bind <名称> | route <绝对路径> | init <仓库地址> | unbind | list | recent | switch <id> | shared ...]`",
+		LangTraditionalChinese: "用法: `/workspace [bind <名稱> | route <絕對路徑> | init <倉庫地址> | unbind | list | recent | switch <id> | shared ...]`",
+		LangJapanese:           "使い方: `/workspace [bind <名前> | route <絶対パス> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
+		LangSpanish:            "Uso: `/workspace [bind <nombre> | route <ruta-absoluta> | init <url> | unbind | list | recent | switch <id> | shared ...]`",
 	},
 	MsgWsInitUsage: {
 		LangEnglish:            "Usage: `/workspace init <git-url or directory-path>`",
@@ -4709,4 +5029,19 @@ func (i *I18n) T(key MsgKey) string {
 func (i *I18n) Tf(key MsgKey, args ...interface{}) string {
 	template := i.T(key)
 	return fmt.Sprintf(template, args...)
+}
+
+func formatDurationI18n(d time.Duration, lang Language) string {
+	d = d.Round(time.Second)
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+	i := NewI18n(lang)
+	if days > 0 {
+		return i.Tf(MsgDurationDaysHoursMinutes, days, hours, minutes)
+	}
+	if hours > 0 {
+		return i.Tf(MsgDurationHoursMinutes, hours, minutes)
+	}
+	return i.Tf(MsgDurationMinutes, minutes)
 }

@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -847,6 +848,10 @@ func (p *Platform) sendChunks(ctx context.Context, replyCtx any, content string,
 		return nil
 	}
 	chunks := core.SplitMessageCodeFenceAware(content, maxWeixinChunk)
+	// Standalone blank text has no ilink item. Skip those transport fragments
+	// instead of falsely reporting an incomplete message. Code wrappers keep
+	// whitespace-only code fragments nonblank, so their spacing is preserved.
+	chunks = slices.DeleteFunc(chunks, func(chunk string) bool { return strings.TrimSpace(chunk) == "" })
 	total := len(chunks)
 	for i, chunk := range chunks {
 		// Add delay between chunks to avoid rate limiting (except for first chunk)
@@ -872,6 +877,9 @@ func (p *Platform) sendChunks(ctx context.Context, replyCtx any, content string,
 				if nerr := p.api.sendText(ctx, rc.peerUserID, notice, rc.contextToken, noticeID); nerr != nil {
 					slog.Warn("weixin: failed to send incomplete-delivery notice", "peer", rc.peerUserID, "error", nerr)
 				}
+			}
+			if i > 0 {
+				return fmt.Errorf("weixin: send chunk %d/%d after accepted prefix: %w: %w", i+1, total, core.ErrMaybeDelivered, err)
 			}
 			return fmt.Errorf("weixin: send chunk %d/%d: %w", i+1, total, err)
 		}

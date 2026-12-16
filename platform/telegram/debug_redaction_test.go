@@ -1,17 +1,17 @@
 package telegram
 
 import (
-	"bytes"
 	"log/slog"
 	"strings"
 	"testing"
 
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 	"github.com/go-telegram/bot/models"
 )
 
 func TestGroupRoutingDebugLogOmitsMessageText(t *testing.T) {
 	const secret = "TELEGRAM-MESSAGE-SENTINEL"
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(previous) })

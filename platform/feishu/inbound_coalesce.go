@@ -9,15 +9,22 @@ import (
 )
 
 type inboundBatch struct {
-	messages []*core.Message
-	timer    *time.Timer
-	sequence uint64
+	messages    []*core.Message
+	memberCount int
+	timer       *time.Timer
+	sequence    uint64
 }
 
 // Only plain text and images participate. Commands, permission decisions,
 // AskUserQuestion answers, quoted context and other attachment types preserve
 // immediate dispatch.
 func canCoalesceInbound(msg *core.Message) bool {
+	// Ingress rejected this delivery's original create_time. Keep it
+	// separate so a newer text cannot lend its timestamp to stale media.
+	// Core still makes the final watermark decision on the original message.
+	if rctx, ok := msg.ReplyCtx.(replyContext); ok && !rctx.admittedBeforeAsync && msg.UserMessageTimeMs > 0 {
+		return false
+	}
 	content := strings.TrimSpace(msg.Content)
 	return msg.SessionKey != "" && msg.UserID != "" &&
 		!msg.IsPermissionResponse && !msg.FromVoice && msg.ModeOverride == "" &&
@@ -63,9 +70,16 @@ func (p *Platform) coalesceInboundMessage(msg *core.Message) {
 		p.inboundCoalesce = make(map[string]*inboundBatch)
 	}
 	batch := p.inboundCoalesce[msg.SessionKey]
+	members := 1
+	if p.strictInbound {
+		if rc, ok := msg.ReplyCtx.(replyContext); ok {
+			members = len(rc.strictTokens)
+		}
+	}
 	if batch != nil {
 		first := batch.messages[0]
-		if first.UserID != msg.UserID || first.ChannelKey != msg.ChannelKey || first.LegacyChannelKey != msg.LegacyChannelKey {
+		if first.UserID != msg.UserID || first.ChannelKey != msg.ChannelKey || first.LegacyChannelKey != msg.LegacyChannelKey ||
+			(p.strictInbound && batch.memberCount+members > 64) {
 			delete(p.inboundCoalesce, msg.SessionKey)
 			batch.timer.Stop()
 			p.inboundCoalesceMu.Unlock()
@@ -82,7 +96,9 @@ func (p *Platform) coalesceInboundMessage(msg *core.Message) {
 	}
 	copy := *msg
 	copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
+	copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 	batch.messages = append(batch.messages, &copy)
+	batch.memberCount += members
 	batch.sequence++
 	sequence := batch.sequence
 	sessionKey := msg.SessionKey
@@ -133,22 +149,38 @@ func (p *Platform) flushInboundCoalesced() {
 func (p *Platform) deliverInboundBatch(batch *inboundBatch) {
 	var merged *core.Message
 	var callbacks []func()
+	var strictTokens []*core.InboundAdmission
 	for _, msg := range batch.messages {
 		if p.isMessageRecalled(msg.MessageID) {
+			if rc, ok := msg.ReplyCtx.(replyContext); ok && p.strictEngine != nil {
+				for _, token := range rc.strictTokens {
+					_ = p.strictEngine.CancelInbound(token)
+				}
+			}
 			continue
+		}
+		if p.strictInbound {
+			if rc, ok := msg.ReplyCtx.(replyContext); ok {
+				strictTokens = append(strictTokens, rc.strictTokens...)
+			}
 		}
 		if merged == nil {
 			copy := *msg
 			copy.Images = append([]core.ImageAttachment(nil), msg.Images...)
+			copy.ReplayIDs = append([]string(nil), msg.ReplayIDs...)
 			merged = &copy
 		} else {
 			merged.Content = joinFeishuExtraContent(merged.Content, msg.Content)
 			merged.Images = append(merged.Images, msg.Images...)
+			merged.ReplayIDs = append(merged.ReplayIDs, msg.ReplayIDs...)
 			if msg.UserMessageTimeMs >= merged.UserMessageTimeMs {
 				merged.MessageID = msg.MessageID
 				merged.UserMessageTimeMs = msg.UserMessageTimeMs
 				merged.ReplyCtx = msg.ReplyCtx
 			}
+		}
+		if msg.MessageID != "" {
+			merged.ReplayIDs = append(merged.ReplayIDs, msg.MessageID)
 		}
 		if msg.OnAccepted != nil {
 			callbacks = append(callbacks, msg.OnAccepted)
@@ -156,6 +188,14 @@ func (p *Platform) deliverInboundBatch(batch *inboundBatch) {
 	}
 	if merged == nil {
 		return
+	}
+	if p.strictInbound {
+		rc, ok := merged.ReplyCtx.(replyContext)
+		if !ok {
+			return
+		}
+		rc.strictTokens = strictTokens
+		merged.ReplyCtx = rc
 	}
 	var once sync.Once
 	merged.OnAccepted = func() {
