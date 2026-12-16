@@ -834,3 +834,68 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesFluence(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var fluence *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "fluence" {
+			fluence = &presets.Providers[i]
+			break
+		}
+	}
+	if fluence == nil {
+		t.Fatal("fluence preset not found")
+	}
+	if fluence.InviteURL != "" {
+		t.Fatalf("fluence invite_url = %q, want empty", fluence.InviteURL)
+	}
+	if fluence.Website != "https://inference.fluence.cloud" {
+		t.Fatalf("fluence website = %q", fluence.Website)
+	}
+
+	claude := fluence.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("fluence claudecode config missing")
+	}
+	if claude.BaseURL != "https://api.fluence.cloud" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := fluence.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("fluence codex config missing")
+	}
+	if codex.BaseURL != "https://api.fluence.cloud/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := fluence.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("fluence opencode config missing")
+	}
+	if opencode.BaseURL != "https://api.fluence.cloud/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}
