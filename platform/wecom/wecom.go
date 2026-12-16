@@ -6,8 +6,10 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -50,6 +52,7 @@ type xmlMessage struct {
 	Event        string   `xml:"Event"`
 	EventKey     string   `xml:"EventKey"`
 	TaskId       string   `xml:"TaskId"`
+	ResponseCode string   `xml:"ResponseCode"`
 	Content      string   `xml:"Content"`
 	PicUrl       string   `xml:"PicUrl"`
 	MediaId      string   `xml:"MediaId"`
@@ -75,6 +78,8 @@ type Platform struct {
 	agentID        string
 	apiBaseURL     string
 	allowFrom      string
+	strictInbound  bool
+	strictEngine   *core.Engine
 	token          string // callback verification token
 	aesKey         []byte // decoded EncodingAESKey (32 bytes)
 	port           string
@@ -186,6 +191,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	enableMarkdown, _ := opts["enable_markdown"].(bool)
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	core.CheckAllowFrom("wecom", allowFrom)
 
 	quota, err := newOutboundQuota(opts, quotaAccountKey{mode: "http", endpoint: quotaEndpoint(apiBaseURL), corpID: corpID, appID: agentID})
@@ -199,6 +205,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		agentID:        agentID,
 		apiBaseURL:     apiBaseURL,
 		allowFrom:      allowFrom,
+		strictInbound:  strictInbound,
 		token:          callbackToken,
 		aesKey:         aesKey,
 		port:           port,
@@ -210,6 +217,9 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "wecom" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
 
 func (p *Platform) wecomAPIURL(path string, query url.Values) string {
 	base := strings.TrimRight(strings.TrimSpace(p.apiBaseURL), "/")
@@ -375,55 +385,93 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 	}
 
 	sessionKey := fmt.Sprintf("wecom:%s", msg.FromUserName)
+	messageID := strconv.FormatInt(msg.MsgId, 10)
+	if p.strictInbound && msg.MsgType == "event" && msg.Event == "template_card_event" {
+		// The authenticated HTTP card callback has no MsgId. ResponseCode is
+		// issued for this click and is single-use; TaskId identifies its card.
+		// Hash both so the response credential never enters the replay ledger.
+		if msg.TaskId == "" || msg.ResponseCode == "" {
+			slog.Warn("wecom: strict card event missing provider click identity")
+			return
+		}
+		fingerprint := sha256.Sum256([]byte(msg.TaskId + "\x00" + msg.ResponseCode))
+		messageID = "card:" + hex.EncodeToString(fingerprint[:])
+	}
 	rctx := replyContext{userID: msg.FromUserName}
+	var admission *core.InboundAdmission
+	transferred := false
+	if p.strictInbound {
+		if p.handler == nil {
+			return
+		}
+		var err error
+		admission, err = admitWeComInbound(p, p.strictEngine, msg.FromUserName, sessionKey, msg.FromUserName, messageID, msg.CreateTime)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if !transferred {
+				_ = p.strictEngine.CancelInbound(admission)
+			}
+		}()
+	}
 
 	switch msg.MsgType {
 	case "text":
 		text := stripWeComAtMentions(msg.Content, p.agentID)
 		slog.Debug("wecom: message received", "user", msg.FromUserName, "text_len", len(text))
-		go p.handler(p, &core.Message{
+		transferred = true
+		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
 			MessageID: strconv.FormatInt(msg.MsgId, 10),
 			UserID:    msg.FromUserName, UserName: p.resolveUserName(msg.FromUserName),
 			Content: text, ReplyCtx: rctx,
-		})
+		}, admission, msg.CreateTime, msg.FromUserName)
 
 	case "image":
 		slog.Debug("wecom: image received", "user", msg.FromUserName)
+		transferred = true
 		go func() {
 			imgData, err := p.downloadMedia(msg.MediaId)
 			if err != nil {
 				slog.Error("wecom: download image failed", "error", err)
+				if admission != nil {
+					_ = p.strictEngine.CancelInbound(admission)
+				}
 				return
 			}
-			p.handler(p, &core.Message{
+			dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey: sessionKey, Platform: "wecom",
 				MessageID: strconv.FormatInt(msg.MsgId, 10),
 				UserID:    msg.FromUserName, UserName: p.resolveUserName(msg.FromUserName),
 				Images:   []core.ImageAttachment{{MimeType: "image/jpeg", Data: imgData}},
 				ReplyCtx: rctx,
-			})
+			}, admission, msg.CreateTime, msg.FromUserName)
 		}()
 
 	case "voice":
 		slog.Debug("wecom: voice received", "user", msg.FromUserName, "format", msg.Format)
+		transferred = true
 		go func() {
 			audioData, err := p.downloadMedia(msg.MediaId)
 			if err != nil {
 				slog.Error("wecom: download voice failed", "error", err)
+				if admission != nil {
+					_ = p.strictEngine.CancelInbound(admission)
+				}
 				return
 			}
 			format := strings.ToLower(msg.Format)
 			if format == "" {
 				format = "amr"
 			}
-			p.handler(p, &core.Message{
+			dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey: sessionKey, Platform: "wecom",
 				MessageID: strconv.FormatInt(msg.MsgId, 10),
 				UserID:    msg.FromUserName, UserName: p.resolveUserName(msg.FromUserName),
 				Audio:    &core.AudioAttachment{MimeType: "audio/" + format, Data: audioData, Format: format},
 				ReplyCtx: rctx,
-			})
+			}, admission, msg.CreateTime, msg.FromUserName)
 		}()
 
 	case "file":
@@ -432,10 +480,14 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 			slog.Warn("wecom: file message missing MediaId")
 			return
 		}
+		transferred = true
 		go func() {
 			fileData, err := p.downloadMedia(msg.MediaId)
 			if err != nil {
 				slog.Error("wecom: download file failed", "error", err)
+				if admission != nil {
+					_ = p.strictEngine.CancelInbound(admission)
+				}
 				return
 			}
 			baseName := filepath.Base(strings.TrimSpace(msg.FileName))
@@ -443,7 +495,7 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 				baseName = "attachment"
 			}
 			mt := wecomInboundFileMime(baseName, fileData)
-			p.handler(p, &core.Message{
+			dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey: sessionKey, Platform: "wecom",
 				MessageID: strconv.FormatInt(msg.MsgId, 10),
 				UserID:    msg.FromUserName, UserName: p.resolveUserName(msg.FromUserName),
@@ -453,23 +505,24 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 					FileName: baseName,
 				}},
 				ReplyCtx: rctx,
-			})
+			}, admission, msg.CreateTime, msg.FromUserName)
 		}()
 
 	case "event":
 		if msg.Event == "template_card_event" {
 			slog.Info("wecom: template_card_event received", "user", msg.FromUserName, "event_key", msg.EventKey, "task_id", msg.TaskId)
 			responseText, isPerm := parseWeComPermissionResponse(msg.EventKey)
-			go p.handler(p, &core.Message{
+			transferred = true
+			go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey:           sessionKey,
 				Platform:             "wecom",
-				MessageID:            strconv.FormatInt(msg.MsgId, 10),
+				MessageID:            messageID,
 				UserID:               msg.FromUserName,
 				UserName:             p.resolveUserName(msg.FromUserName),
 				Content:              responseText,
 				ReplyCtx:             rctx,
 				IsPermissionResponse: isPerm,
-			})
+			}, admission, msg.CreateTime, msg.FromUserName)
 		} else {
 			slog.Debug("wecom: unhandled event type", "event", msg.Event)
 		}
