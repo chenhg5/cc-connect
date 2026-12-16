@@ -1026,6 +1026,9 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	// DingTalk). Fall back to the original markdown path on any failure.
 	if p.atGroups && rc.isGroup && rc.senderStaffId != "" {
 		if err := p.ReplyWithAt(ctx, rctx, mentionText(content, rc.senderStaffId, rc.senderNick), []string{rc.senderStaffId}, false); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			slog.Warn("dingtalk: group text @-reply failed, falling back to markdown", "error", err)
 		} else {
 			return nil
@@ -1933,18 +1936,24 @@ func mentionText(content, staffID, nick string) string {
 
 // preprocessDingTalkMarkdown adapts content for DingTalk's markdown renderer:
 //   - Leading spaces → non-breaking spaces (prevents markdown from stripping indentation)
-//   - Single \n between non-empty lines → trailing two-space forced line break
+//   - Single \n between non-empty prose lines → trailing two-space forced line break
 //   - Code blocks are left untouched
 func preprocessDingTalkMarkdown(s string) string {
 	lines := strings.Split(s, "\n")
+	codeLines := make([]bool, len(lines))
 	inCodeBlock := false
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
+			// Both delimiters belong to the code region, including an
+			// indented closing fence. Preserve them verbatim too.
+			codeLines[i] = true
 			inCodeBlock = !inCodeBlock
+			continue
 		}
 		if inCodeBlock {
+			codeLines[i] = true
 			continue
 		}
 		spaceCount := len(line) - len(strings.TrimLeft(line, " "))
@@ -1957,7 +1966,7 @@ func preprocessDingTalkMarkdown(s string) string {
 	for i, line := range lines {
 		sb.WriteString(line)
 		if i < len(lines)-1 {
-			if line != "" && lines[i+1] != "" {
+			if !codeLines[i] && !codeLines[i+1] && line != "" && lines[i+1] != "" {
 				sb.WriteString("  \n")
 			} else {
 				sb.WriteString("\n")

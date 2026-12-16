@@ -36,6 +36,34 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcError) Error() string {
+	return strings.TrimSpace(e.Message)
+}
+
+func isStaleSteerTurnError(err error) bool {
+	var rpcErr *rpcError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	if rpcErr.Code != -32602 && rpcErr.Code != -32600 {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
+	for _, needle := range []string{
+		"no active turn",
+		"expected active turn",
+		"expectedturnid",
+		"turn not found",
+		"turn is not active",
+		"inactive turn",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 type initResponse struct {
 	ProtocolVersion string `json:"protocolVersion"`
 }
@@ -403,6 +431,16 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	if resumeID != "" && resumeID != core.ContinueSession {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
+		// Without an override, Codex restores the thread's saved directory.
+		// Keep that behavior for the default work_dir. The subprocess already
+		// runs in workDir, so passing a relative path would apply it twice.
+		if dir := s.GetWorkDir(); dir != "" && dir != "." {
+			cwd, err := filepath.Abs(dir)
+			if err != nil {
+				return fmt.Errorf("codex app-server: resolve resume directory: %w", err)
+			}
+			params["cwd"] = cwd
+		}
 		// cc-connect only needs the thread metadata; without this Codex
 		// hydrates every past turn into the response, which grows with the
 		// thread and can reach tens of MB on one JSON-RPC line.
@@ -646,15 +684,17 @@ func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []ma
 
 	var resp turnSteerResponse
 	if err := s.request("turn/steer", params, &resp); err != nil {
-		s.stateMu.Lock()
-		if s.currentTurn == expectedTurnID {
-			// A turn can finish before its delayed turn/start response is
-			// installed. Do not strand every later message on a stale ID;
-			// the next user message gets a normal turn/start instead.
-			s.currentTurn = ""
-			s.turnRevision++
+		if isStaleSteerTurnError(err) {
+			s.stateMu.Lock()
+			if s.currentTurn == expectedTurnID {
+				// A turn can finish before its delayed turn/start response is
+				// installed. Do not strand every later message on a stale ID;
+				// the next user message gets a normal turn/start instead.
+				s.currentTurn = ""
+				s.turnRevision++
+			}
+			s.stateMu.Unlock()
 		}
-		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server turn/steer: %w", err)
 	}
 	if resp.TurnID == "" {
@@ -1118,17 +1158,24 @@ func (s *appServerSession) Alive() bool {
 	return s.alive.Load()
 }
 
+var appServerCloseWait = 2 * time.Second
+
 func (s *appServerSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()
 
+	var killErr error
+	var pid int
 	s.procMu.Lock()
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 		s.stdin = nil
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+		pid = s.cmd.Process.Pid
+		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			killErr = err
+		}
 	}
 	s.procMu.Unlock()
 
@@ -1138,9 +1185,15 @@ func (s *appServerSession) Close() error {
 		close(done)
 	}()
 
+	var closeErr error
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(appServerCloseWait):
+		if killErr != nil {
+			closeErr = fmt.Errorf("codex app-server (pid %d) did not exit within %s after kill error: %w", pid, appServerCloseWait, killErr)
+		} else {
+			closeErr = fmt.Errorf("codex app-server (pid %d) did not exit within %s", pid, appServerCloseWait)
+		}
 	}
 
 	s.closeOnce.Do(func() {
@@ -1149,7 +1202,7 @@ func (s *appServerSession) Close() error {
 		s.eventsClosed = true
 		close(s.events)
 	})
-	return nil
+	return closeErr
 }
 
 func (s *appServerSession) readLoop(r io.Reader) {
@@ -1907,7 +1960,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return resp.Error
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {

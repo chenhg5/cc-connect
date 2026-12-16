@@ -1052,3 +1052,19 @@ checkPayload:
 		t.Fatalf("sent messages = %+v", sent)
 	}
 }
+
+func TestAgyACPTurnErrorClassifiesQuotaExhaustion(t *testing.T) {
+	const secret = "synthetic-acp-detail"
+	s := &agyACPSession{
+		antigravitySession: &antigravitySession{
+			ctx:    context.Background(),
+			events: make(chan core.Event, 4),
+		},
+		turnError: fmt.Errorf("RESOURCE_EXHAUSTED: Gemini quota exceeded (%s)", secret),
+	}
+	s.finishACPTurn()
+	ev := <-s.events
+	if ev.Type != core.EventError || ev.Metadata["quota_exhausted"] != true || ev.Error.Error() != "quota exhausted" || strings.Contains(ev.Error.Error(), secret) {
+		t.Fatalf("expected sanitized quota_exhausted metadata event, got %+v", ev)
+	}
+}

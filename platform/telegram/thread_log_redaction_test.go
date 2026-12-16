@@ -1,15 +1,16 @@
 package telegram
 
 import (
-	"bytes"
 	"log/slog"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestInvalidThreadLogOmitsRawSessionSegment(t *testing.T) {
 	const secret = "TELEGRAM-THREAD-SENTINEL"
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })

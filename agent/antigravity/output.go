@@ -165,7 +165,12 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 			if message == "" {
 				message = "agy reported status " + result.Status
 			}
-			events = append(events, core.Event{Type: core.EventError, Error: fmt.Errorf("agy: %s", message)})
+			ev := core.Event{Type: core.EventError, Error: fmt.Errorf("agy: %s", message)}
+			if isAgyQuotaExhaustion(result.Error) {
+				ev.Error = fmt.Errorf("quota exhausted")
+				ev.Metadata = map[string]any{"quota_exhausted": true}
+			}
+			events = append(events, ev)
 		}
 	}
 	return true, events
@@ -183,4 +188,69 @@ func formatAgyOutputValue(value any) string {
 		return ""
 	}
 	return string(data)
+}
+
+var agyQuotaMarkers = []string{
+	"quota_exhausted",
+	"resource_exhausted",
+	"quota exceeded",
+	"out of quota",
+	"usage limit exceeded",
+	"quota depleted",
+	"insufficient quota",
+	"weekly quota exceeded",
+	"weekly quota exhausted",
+	"weekly quota reached",
+	"daily quota exceeded",
+	"daily quota exhausted",
+	"daily quota reached",
+}
+
+// isAgyQuotaExhaustion separates confirmed terminal quota exhaustion from
+// ordinary retryable rate-limit throttles.
+func isAgyQuotaExhaustion(raw string) bool {
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range agyQuotaMarkers {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "rate_limit_exceeded") ||
+		strings.Contains(lower, "rate_limit_error") ||
+		strings.Contains(lower, "too many requests") ||
+		strings.Contains(lower, "requests per minute") {
+		return false
+	}
+	return false
+}
+
+func extractAgyStderrErrorLine(stderrMsg string) string {
+	lines := strings.Split(stderrMsg, "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		if line == "" {
+			continue
+		}
+		var obj struct {
+			Error  string `json:"error"`
+			Result *struct {
+				Error string `json:"error"`
+			} `json:"result"`
+		}
+		if json.Unmarshal([]byte(line), &obj) == nil {
+			if msg := strings.TrimSpace(obj.Error); msg != "" {
+				return msg
+			}
+			if obj.Result != nil {
+				if msg := strings.TrimSpace(obj.Result.Error); msg != "" {
+					return msg
+				}
+			}
+		}
+		return line
+	}
+	return ""
 }
