@@ -289,8 +289,12 @@ func (s *agyACPSession) sendACPPrompt(prompt, messageID string, images []core.Im
 	}
 	if len(s.prompts) == 0 {
 		// A foreground prompt claims the event stream. Cancel idle settlement
-		// without emitting buffered output into the foreground turn.
+		// and drop events the idle wakeup already left on the shared channel:
+		// the unsolicited reader may have stopped before this Send, so a
+		// debounced result would otherwise be mistaken for the foreground turn.
 		s.cancelIdleWakeLocked()
+		s.discardBufferedEventsLocked()
+		s.cancelPendingPermissionsLocked()
 	}
 	// /ps uses the normal Send entry point to supplement a live turn.
 	midTurn = len(s.prompts) > 0
@@ -436,6 +440,39 @@ func (s *agyACPSession) cancelIdleWakeLocked() {
 	clear(s.idleTools)
 	s.idleAnonymousTools = 0
 	s.usageIncomplete = false
+}
+
+// discardBufferedEventsLocked drops events queued on the shared channel.
+// Idle wakeups emit directly to that channel, and without a reader a
+// debounced EventResult (with any text flushed alongside it) can sit there
+// until the next foreground Send. Callers hold stateMu, so no emitACP can
+// interleave with the drain.
+func (s *agyACPSession) discardBufferedEventsLocked() {
+	for {
+		select {
+		case _, ok := <-s.events:
+			if !ok {
+				return
+			}
+		default:
+			return
+		}
+	}
+}
+
+// cancelPendingPermissionsLocked answers permission requests whose events were
+// dropped at the foreground handoff. Leaving the agent waiting on one would
+// stall the new turn even though its request can no longer reach the user.
+func (s *agyACPSession) cancelPendingPermissionsLocked() {
+	for key, request := range s.permissions {
+		if s.stdin != nil {
+			_ = s.writeACP(map[string]any{
+				"jsonrpc": "2.0", "id": request.id,
+				"result": map[string]any{"outcome": map[string]any{"outcome": "cancelled"}},
+			})
+		}
+		delete(s.permissions, key)
+	}
 }
 
 func (s *agyACPSession) hasPendingIdleWorkLocked() bool {

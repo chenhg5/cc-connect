@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -1147,6 +1148,26 @@ type agyACPTestWriteCloser struct{ io.Writer }
 
 func (agyACPTestWriteCloser) Close() error { return nil }
 
+type agyACPRecordingWriteCloser struct{ bytes.Buffer }
+
+func (*agyACPRecordingWriteCloser) Close() error { return nil }
+
+func agyACPRecordedMessages(t *testing.T, recorder *agyACPRecordingWriteCloser) []map[string]any {
+	t.Helper()
+	var messages []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(recorder.String()), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var message map[string]any
+		if err := json.Unmarshal([]byte(line), &message); err != nil {
+			t.Fatalf("recorded ACP request is not JSON: %v (%q)", err, line)
+		}
+		messages = append(messages, message)
+	}
+	return messages
+}
+
 func TestAgyACPSendDoesNotMixIdleWakeupIntoForeground(t *testing.T) {
 	s := newUnitAgyACPSession()
 	defer s.cancel()
@@ -1180,6 +1201,148 @@ func TestAgyACPSendDoesNotMixIdleWakeupIntoForeground(t *testing.T) {
 	defer s.stateMu.Unlock()
 	if s.idleTimer != nil || s.idleActive || len(s.idleTools) != 0 || s.idleAnonymousTools != 0 {
 		t.Fatalf("idle state survived foreground claim: timer=%v active=%v tools=%v anonymous=%d", s.idleTimer, s.idleActive, s.idleTools, s.idleAnonymousTools)
+	}
+}
+
+func TestAgyACPSendDropsUnreadIdleDebounceResult(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	recorder := &agyACPRecordingWriteCloser{}
+	s.stdin = recorder
+	s.idleFlushDelay = 15 * time.Millisecond
+	sendUpdate := func(kind, text string) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "session/update",
+			"params": map[string]any{"sessionId": "unit-session", "update": map[string]any{
+				"sessionUpdate": kind, "content": map[string]any{"type": "text", "text": text},
+			}},
+		})
+		s.dispatchACP(raw)
+	}
+
+	sendUpdate("agent_thought_chunk", "background thought")
+	sendUpdate("agent_message_chunk", "background text")
+
+	// Deliberately never drain s.events: without an Engine reader, the idle
+	// debounce settles into the shared channel and stays there.
+	deadline := time.Now().Add(time.Second)
+	for {
+		s.stateMu.Lock()
+		active, timer := s.idleActive, s.idleTimer
+		s.stateMu.Unlock()
+		if !active && timer == nil && len(s.events) >= 3 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("unread idle wakeup did not settle: queued=%d", len(s.events))
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	if err := s.Send("foreground", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var promptID any
+	for _, message := range agyACPRecordedMessages(t, recorder) {
+		if message["method"] == "session/prompt" {
+			promptID = message["id"]
+		}
+	}
+	if promptID == nil {
+		t.Fatal("foreground Send did not write a session/prompt request")
+	}
+	if stale := drainACPEvents(s.events); len(stale) != 0 {
+		t.Fatalf("idle debounce result left on shared channel for the foreground turn: %+v", stale)
+	}
+	s.stateMu.Lock()
+	if s.idleTimer != nil || s.idleActive || len(s.idleTools) != 0 || s.idleAnonymousTools != 0 {
+		s.stateMu.Unlock()
+		t.Fatalf("idle state survived foreground claim: timer=%v active=%v tools=%v anonymous=%d", s.idleTimer, s.idleActive, s.idleTools, s.idleAnonymousTools)
+	}
+	s.stateMu.Unlock()
+
+	sendUpdate("agent_message_chunk", "foreground text")
+	resp, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": promptID,
+		"result": map[string]any{"stopReason": "end_turn"},
+	})
+	s.dispatchACP(resp)
+	events := drainACPEvents(s.events)
+	if len(events) != 2 || events[0].Type != core.EventText || events[0].Content != "foreground text" || events[1].Type != core.EventResult || !events[1].Done {
+		t.Fatalf("foreground turn after idle claim = %+v", events)
+	}
+}
+
+func TestAgyACPSendDropsUnreadIdleText(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	s.stdin = agyACPTestWriteCloser{Writer: io.Discard}
+	s.idleFlushDelay = time.Hour
+	sendUpdate := func(kind, text string) {
+		raw, _ := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "method": "session/update",
+			"params": map[string]any{"sessionId": "unit-session", "update": map[string]any{
+				"sessionUpdate": kind, "content": map[string]any{"type": "text", "text": text},
+			}},
+		})
+		s.dispatchACP(raw)
+	}
+
+	sendUpdate("agent_thought_chunk", "background thought")
+	sendUpdate("agent_message_chunk", "background text")
+	if queued := len(s.events); queued != 2 {
+		t.Fatalf("idle text was not left unread on the shared channel: queued=%d", queued)
+	}
+
+	if err := s.Send("foreground", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if stale := drainACPEvents(s.events); len(stale) != 0 {
+		t.Fatalf("unread idle text left on shared channel for the foreground turn: %+v", stale)
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.idleTimer != nil || s.idleActive || s.thought.Len() != 0 || s.text.Len() != 0 {
+		t.Fatalf("unread idle text survived foreground claim: timer=%v active=%v thought=%q text=%q", s.idleTimer, s.idleActive, s.thought.String(), s.text.String())
+	}
+}
+
+func TestAgyACPSendCancelsUnreadIdlePermission(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+	recorder := &agyACPRecordingWriteCloser{}
+	s.stdin = recorder
+	s.idleFlushDelay = 15 * time.Millisecond
+	s.dispatchACP([]byte(`{"jsonrpc":"2.0","id":"permission-idle","method":"session/request_permission","params":{"sessionId":"unit-session","toolCall":{"name":"run_command","rawInput":{"CommandLine":"sleep 1"}},"options":[{"optionId":"yes","kind":"allow_once"}]}}`))
+	if queued := len(s.events); queued != 1 {
+		t.Fatalf("idle permission was not left unread on the shared channel: queued=%d", queued)
+	}
+
+	if err := s.Send("foreground", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	if stale := drainACPEvents(s.events); len(stale) != 0 {
+		t.Fatalf("unread idle permission left on shared channel for the foreground turn: %+v", stale)
+	}
+	s.stateMu.Lock()
+	remaining := len(s.permissions)
+	s.stateMu.Unlock()
+	if remaining != 0 {
+		t.Fatalf("foreground claim left %d stale permissions pending", remaining)
+	}
+	cancelled := false
+	for _, message := range agyACPRecordedMessages(t, recorder) {
+		if message["id"] != "permission-idle" {
+			continue
+		}
+		result, _ := message["result"].(map[string]any)
+		outcome, _ := result["outcome"].(map[string]any)
+		if outcome["outcome"] == "cancelled" {
+			cancelled = true
+		}
+	}
+	if !cancelled {
+		t.Fatalf("foreground claim did not cancel the unread idle permission: %+v", agyACPRecordedMessages(t, recorder))
 	}
 }
 
