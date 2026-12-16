@@ -1786,6 +1786,11 @@ app_secret = "your-feishu-app-secret"
 # callback_path = "/ruliu/callback"
 # allow_from = "*"  # Allowed user IDs to interact with the robot / 允许的用户 ID
 # share_session_in_group = false  # If true, all users in a group share one agent session / 设为 true 时，群内所有用户共享同一个 Agent 会话（机器人能感知群聊上下文）
+# ⚠️ RISK WARNING / 风险提示
+# Setting skip_signature_check to true disables callback authentication. Use only for local debugging.
+# Never enable it on a public endpoint or in production.
+# 设为 true 会跳过回调签名校验，仅限本地调试。切勿在公网或生产环境启用。
+# skip_signature_check = false
 
 # =============================================================================
 # Project 2: Using Cursor Agent / 项目 2：使用 Cursor Agent (uncomment to enable / 取消注释以启用)

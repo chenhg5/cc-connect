@@ -2,7 +2,7 @@
 
 // proxy routes /ruliu/codex/callback → :8082/ruliu/callback
 //              /ruliu/cc/callback    → :8083/ruliu/callback
-// Run: go run proxy.go
+// Run from the repository root: go run scripts/ruliu-proxy.go
 
 package main
 
