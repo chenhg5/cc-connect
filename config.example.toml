@@ -1335,6 +1335,9 @@ app_secret = "your-feishu-app-secret"
 #                                   # including stale commands after long outages. / 默认 10 分钟：跳过停机期间较早的消息。
 #                                   # 设为 0 会处理全部积压消息，长时间停机后旧指令也可能执行。
 # group_reply_all = false  # If true, respond to ALL group messages without @mention / 设为 true 群聊无需 @ 也响应
+# wake_words = ""  # Comma-separated, case-insensitive words that also count as addressing this bot in groups, e.g. "Alice,小A".
+#                  # Substring match (short words like "ai" also match "said"); commands keep their @bot routing.
+#                  # 群聊唤醒词（逗号分隔，不区分大小写，子串匹配），消息含任一词即视为在叫本机器人；命令仍按 @bot 路由；默认空＝关闭
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
