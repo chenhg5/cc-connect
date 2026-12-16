@@ -450,6 +450,7 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+	QuotedContent     string // explicit quote from the platform, separate from agent-facing ExtraContent
 	// ProviderTimestampAbsent is set only by a trusted provider parser when
 	// the original delivery truly has no creation timestamp. A zero time from
 	// an asynchronous continuation must leave this false. Strict adapters may
