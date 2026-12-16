@@ -165,6 +165,43 @@ func (s *replayStore) claimBatchUnknown(platform, namespace, legacySessionKey, a
 	return receiptID, nil
 }
 
+// finishStrictReceipt records a definite local failure after a claim. A
+// missing or uncertain write leaves UNKNOWN for reconciliation; it never
+// releases the provider claim or authorizes another dispatch.
+func (s *replayStore) finishStrictReceipt(receiptID string, delivery TaskDelivery) error {
+	if receiptID == "" || (delivery != DeliveryFailed && delivery != DeliveryNotApplicable) {
+		return errors.New("invalid strict receipt completion")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.loadErr != nil {
+		return ErrInboundUnavailable
+	}
+	next := make(map[string]replayClaim, len(s.claims))
+	found := false
+	for key, claim := range s.claims {
+		if claim.ReceiptID == receiptID {
+			if claim.Delivery != DeliveryUnknown {
+				return errors.New("strict receipt already completed")
+			}
+			claim.Delivery = delivery
+			found = true
+		}
+		next[key] = claim
+	}
+	if !found {
+		return errors.New("strict receipt missing")
+	}
+	if err := s.persistStrictLocked(next); err != nil {
+		if errors.Is(err, ErrReplayIndeterminate) {
+			s.loadErr = err
+		}
+		return err
+	}
+	s.claims = next
+	return nil
+}
+
 // persistStrictLocked writes a complete snapshot beside the target, then
 // renames it. Errors before rename are definitive no-write failures; errors
 // after rename are indeterminate and require ledger reload/reconciliation.

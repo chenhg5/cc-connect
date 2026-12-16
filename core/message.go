@@ -456,6 +456,9 @@ type Message struct {
 	// use the legacy entry only for an unaggregated original delivery with this
 	// explicit provenance.
 	ProviderTimestampAbsent bool
+	strictLegacyClaimed     bool                     // Set by Core only after a strict original's durable claim.
+	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
+	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
 	// forwards the answer and replaces the original card with the rendered
 	// result in the callback response (e.g. Feishu askq: option clicks and
