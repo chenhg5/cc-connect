@@ -16,9 +16,15 @@ func (p *Platform) SessionIsShared(string) bool   { return false }
 func (p *WSPlatform) SessionIsShared(string) bool { return false }
 
 func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if p.strictInbound {
+		return weComHTTPActorAllowed(p.allowFrom, key, actor)
+	}
 	return wecomSessionActorAllowed(key, actor)
 }
 
 func (p *WSPlatform) SessionActorAllowed(key, actor string) bool {
+	if p.strictInbound {
+		return weComWSActorAllowed(p.allowFrom, key, actor)
+	}
 	return wecomSessionActorAllowed(key, actor)
 }
