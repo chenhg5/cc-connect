@@ -23,6 +23,7 @@ import (
 const (
 	defaultPort        = "8082"
 	defaultCallbackURL = "/ruliu/callback"
+	maxCallbackBody    = 1 << 20 // 1 MiB
 	maxTextRunes       = 2000
 )
 
@@ -164,8 +165,12 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	mux.HandleFunc(p.callbackPath, p.callbackHandler)
 
 	p.server = &http.Server{
-		Addr:    ":" + p.port,
-		Handler: mux,
+		Addr:              ":" + p.port,
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       time.Minute,
 	}
 
 	go func() {
@@ -179,49 +184,39 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 }
 
 func (p *Platform) callbackHandler(w http.ResponseWriter, r *http.Request) {
+	defer func() { _ = r.Body.Close() }()
 	if r.Method != http.MethodPost {
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		return
 	}
 
-	body, err := io.ReadAll(r.Body)
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxCallbackBody))
 	if err != nil {
+		if _, ok := err.(*http.MaxBytesError); ok {
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
 		slog.Error("ruliu: read callback body failed", "error", err)
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
-	r.Body = io.NopCloser(bytes.NewReader(body))
 
 	signature := callbackParam(r, body, "signature")
 	timestamp := callbackParam(r, body, "timestamp")
 	rn := callbackParam(r, body, "rn")
 	echostr := callbackParam(r, body, "echostr")
 	if !p.skipVerify && (signature == "" || timestamp == "" || rn == "") {
-		slog.Warn("ruliu: missing signature params", "raw_query", r.URL.RawQuery, "content_type", r.Header.Get("Content-Type"))
+		slog.Warn("ruliu: missing signature params")
 		w.WriteHeader(http.StatusBadRequest)
 		return
 	}
 	if !p.skipVerify && !p.verifySignature(signature, rn, timestamp) {
-		slog.Warn("ruliu: signature verification failed",
-			"signature", signature,
-			"expected", p.signatureFor(rn, timestamp),
-			"rn", rn,
-			"timestamp", timestamp,
-			"raw_query", r.URL.RawQuery,
-			"content_type", r.Header.Get("Content-Type"),
-		)
+		slog.Warn("ruliu: signature verification failed")
 		w.WriteHeader(http.StatusForbidden)
 		return
 	}
 	if p.skipVerify && signature != "" && timestamp != "" && rn != "" && !p.verifySignature(signature, rn, timestamp) {
-		slog.Warn("ruliu: signature verification skipped",
-			"signature", signature,
-			"expected", p.signatureFor(rn, timestamp),
-			"rn", rn,
-			"timestamp", timestamp,
-			"raw_query", r.URL.RawQuery,
-			"content_type", r.Header.Get("Content-Type"),
-		)
+		slog.Warn("ruliu: signature verification skipped")
 	}
 
 	if echostr != "" {
