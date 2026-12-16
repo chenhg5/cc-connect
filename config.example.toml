@@ -1284,6 +1284,11 @@ app_secret = "your-feishu-app-secret"
 #                                 # 收到消息时添加的表情回复（默认 "🤔Thinking"）；设为 "none" 可禁用
 # done_emoji = "none"             # Emotion when agent finishes a reply (e.g. "🥳Done"); set to "none" to disable
 #                                 # Agent 完成回复后添加的表情回复（如 "🥳Done"）；设为 "none" 可禁用
+# Optional official AI card template. Requires Card.Instance.Write and Card.Streaming.Write.
+# 可选的钉钉官方 AI 卡片模板，需开通 Card.Instance.Write 和 Card.Streaming.Write 权限。
+# card_template_id = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+# card_template_key = "msgContent"
+# card_throttle_ms = 300
 # card_final_preview_message = false # After an AI Card turn, send a separate Markdown summary
 #                                    # AI 卡片完成后额外发送一条普通 Markdown 摘要，用于刷新会话列表预览
 # at_mention_groups = false # Use text msgtype for group replies so @userId mentions are clickable (DingTalk only highlights @ in text); default false keeps markdown/card behavior
