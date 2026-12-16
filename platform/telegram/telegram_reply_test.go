@@ -215,6 +215,7 @@ func TestTelegramRichReplyPollDispatch(t *testing.T) {
 	pollBody := fmt.Sprintf(`{"ok":true,"result":[{"update_id":1,"message":{
 		"message_id":5,"chat":{"id":-42,"type":"group"},"date":%d,
 		"from":{"id":1,"first_name":"Example"},"text":"New message",
+		"rich_message":{"blocks":[{"text":"Incoming rich"}]},
 		"quote":{"text":"","is_manual":true,"rich_texts":[{"type":"future_text","text":"Selection"}]},
 		"reply_to_message":{"message_id":4,"from":{"id":2,"first_name":"Bot","is_bot":true},
 			"rich_message":{"blocks":[{"type":"expandable_blockquote","text":"Legacy"},

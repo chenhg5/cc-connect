@@ -124,6 +124,10 @@ Notes:
 - Leave `proxy_username` and `proxy_password` empty when the proxy does not require authentication.
 - The proxy only affects Telegram Bot API requests for this Telegram platform instance.
 
+### 2.2 Optional: Expand Automatically Generated Details
+
+Add `expand_auto_details = true` to the Telegram `[projects.platforms.options]` table to start automatically generated Details blocks expanded in new and edited rich messages. The default is `false` (collapsed). Authored `<details>` blocks keep their own open state.
+
 ---
 
 ## Step 3: Get Chat ID (Optional)

@@ -165,6 +165,18 @@ func TestVersionProbeHasNoDaemonSideEffects(t *testing.T) {
 	}
 }
 
+// Run this with web/dist containing only .keep to exercise the missing-index
+// build used by source-checkout CI. Package init must not log before main.
+func TestVersionProbeWithoutEmbeddedIndex(t *testing.T) {
+	if core.WebAssetsAvailable() {
+		t.Skip("build includes web/dist/index.html")
+	}
+	stdout, stderr, err := runVersionProbe(t, t.TempDir(), "", "--version")
+	if err != nil || stderr != "" || !strings.HasPrefix(stdout, "cc-connect v0.0.0-test\n") {
+		t.Fatalf("--version: err=%v stderr=%q stdout=%q", err, stderr, stdout)
+	}
+}
+
 func TestVersionFalseRetainsNormalStartup(t *testing.T) {
 	dir := t.TempDir()
 	parent := filepath.Join(dir, "regular-file")

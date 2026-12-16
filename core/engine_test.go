@@ -522,6 +522,12 @@ type stubDoneReactionPlatform struct {
 	doneCtxs  []any
 }
 
+type failedSendDoneReactionPlatform struct{ stubDoneReactionPlatform }
+
+func (p *failedSendDoneReactionPlatform) Send(context.Context, any, string) error {
+	return errors.New("platform rejected final reply")
+}
+
 func (p *stubDoneReactionPlatform) AddDoneReaction(replyCtx any) {
 	p.doneMu.Lock()
 	defer p.doneMu.Unlock()
@@ -793,6 +799,17 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 		}
 	}
 	return false
+}
+
+type stubProviderModelAgent struct {
+	stubProviderAgent
+	model string
+}
+
+func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
+func (a *stubProviderModelAgent) GetModel() string      { return a.model }
+func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
+	return nil
 }
 
 type stubUsageAgent struct {
@@ -1689,6 +1706,21 @@ func TestProcessInteractiveEvents_AddsDoneReactionAfterNormalReply(t *testing.T)
 	}
 	if len(ctxs) != 1 || ctxs[0] != "ctx-done" {
 		t.Fatalf("done reaction contexts = %#v, want [ctx-done]", ctxs)
+	}
+}
+
+func TestProcessInteractiveEvents_DoesNotMarkDoneWhenFinalSendFails(t *testing.T) {
+	p := &failedSendDoneReactionPlatform{stubDoneReactionPlatform: stubDoneReactionPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	key := "feishu:failed-send"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("s-failed-send")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[key] = state
+	agentSession.events <- Event{Type: EventResult, Content: "final answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m-failed-send", time.Now(), nil, nil, state.replyCtx, 0)
+	if count, _ := p.doneSnapshot(); count != 0 {
+		t.Fatalf("done reactions = %d after failed final send, want 0", count)
 	}
 }
 
@@ -2680,6 +2712,74 @@ func TestProcessInteractiveEvents_RichCard_NoReplyAfterRejectedDraftKeepsCard(t 
 	}
 }
 
+func TestProcessInteractiveEvents_HookRejectedResetsRichCardSegmentStart(t *testing.T) {
+	p := &trackedRichPermissionPlatform{
+		stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}},
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "rich", ToolMessages: true})
+	key := "feishu:rich-hook-rejected"
+	session := e.sessions.GetOrCreateActive(key)
+	agentSession := newControllableSession("s-rich-hook-rejected")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-hook-rejected"}
+	e.interactiveStates[key] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "draft before permission"}
+	agentSession.events <- Event{Type: EventPermissionRequest, RequestID: "r1", ToolName: "Bash", ToolInput: "echo ok"}
+	agentSession.events <- Event{Type: EventHookRejected}
+	agentSession.events <- Event{Type: EventText, Content: "rewritten answer"}
+	agentSession.events <- Event{Type: EventResult, Content: "rewritten answer", Done: true}
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, key, "m-rich-hook-rejected", time.Now(), nil, nil, state.replyCtx, 0)
+	}()
+
+	deadline := time.After(5 * time.Second)
+	for {
+		state.mu.Lock()
+		pending := state.pending
+		state.mu.Unlock()
+		if pending != nil {
+			close(pending.Resolved)
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("permission request was not reached")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish after hook rejection")
+	}
+
+	starts, _, updates, _ := p.snapshot()
+	if len(starts) != 2 {
+		t.Fatalf("rich card starts = %v; want two cards (pre-permission and rewritten continuation)", starts)
+	}
+	p.trackerMu.Lock()
+	handles := append([]any(nil), p.updateHandle...)
+	p.trackerMu.Unlock()
+	if len(handles) < 2 || handles[0] != "handle-1" || handles[len(handles)-1] != "handle-2" {
+		t.Fatalf("card update handles = %v; want handle-1 frozen and handle-2 finalized", handles)
+	}
+	if len(updates) == 0 || !strings.Contains(updates[len(updates)-1], `body="rewritten answer"`) {
+		t.Fatalf("final card updates = %v, want rewritten answer", updates)
+	}
+	if strings.Contains(updates[len(updates)-1], "draft before permission") {
+		t.Fatalf("final continuation card leaked rejected draft: %q", updates[len(updates)-1])
+	}
+	history := session.GetHistory(0)
+	if len(history) == 0 || history[len(history)-1].Content != "rewritten answer" {
+		t.Fatalf("history = %#v, want rewritten answer", history)
+	}
+}
+
 type richSilentNoUpdaterPlatform struct {
 	stubPlatformEngine
 	starts, deletes int
@@ -3488,7 +3588,7 @@ func TestSendPermissionPrompt_CardPlatform(t *testing.T) {
 	e := newTestEngine()
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 
-	e.sendPermissionPrompt(p, "ctx", "full prompt text", "write_file", "/tmp/test.txt")
+	e.sendPermissionPrompt(p, "ctx", "full prompt text", "write_file", "/tmp/test.txt", "prompt-1")
 
 	if len(p.sentCards) != 1 {
 		t.Fatalf("expected 1 sent card, got %d", len(p.sentCards))
@@ -3517,34 +3617,14 @@ func TestSendPermissionPrompt_CardPlatform(t *testing.T) {
 		t.Errorf("plain text should not be sent when card is used, got %v", p.sent)
 	}
 
-	// Verify Extra fields carry i18n labels and body for card callback updates
-	var allowBtn, denyBtn CardButton
 	for _, elem := range card.Elements {
 		if actions, ok := elem.(CardActions); ok {
 			for _, btn := range actions.Buttons {
-				switch btn.Value {
-				case "perm:allow":
-					allowBtn = btn
-				case "perm:deny":
-					denyBtn = btn
+				if btn.Extra["perm_request_id"] != "prompt-1" {
+					t.Fatalf("button %s lost its request binding: %v", btn.Value, btn.Extra)
 				}
 			}
 		}
-	}
-	if allowBtn.Extra == nil {
-		t.Fatal("allow button should have Extra map")
-	}
-	if allowBtn.Extra["perm_color"] != "green" {
-		t.Errorf("allow button perm_color should be green, got %s", allowBtn.Extra["perm_color"])
-	}
-	if allowBtn.Extra["perm_body"] == "" {
-		t.Error("allow button perm_body should not be empty")
-	}
-	if !strings.Contains(allowBtn.Extra["perm_label"], "Allow") {
-		t.Errorf("allow button perm_label should contain 'Allow', got %s", allowBtn.Extra["perm_label"])
-	}
-	if denyBtn.Extra["perm_color"] != "red" {
-		t.Errorf("deny button perm_color should be red, got %s", denyBtn.Extra["perm_color"])
 	}
 }
 
@@ -3552,7 +3632,7 @@ func TestSendPermissionPrompt_InlineButtonPlatform(t *testing.T) {
 	e := newTestEngine()
 	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
 
-	e.sendPermissionPrompt(p, "ctx", "full prompt text", "write_file", "/tmp/test.txt")
+	e.sendPermissionPrompt(p, "ctx", "full prompt text", "write_file", "/tmp/test.txt", "prompt-1")
 
 	if p.buttonContent != "full prompt text" {
 		t.Errorf("expected button content to be prompt, got %s", p.buttonContent)
@@ -3569,7 +3649,7 @@ func TestSendPermissionPrompt_PlainPlatform(t *testing.T) {
 	e := newTestEngine()
 	p := &stubPlatformEngine{n: "plain"}
 
-	e.sendPermissionPrompt(p, "ctx", "full prompt text", "write_file", "/tmp/test.txt")
+	e.sendPermissionPrompt(p, "ctx", "full prompt text", "write_file", "/tmp/test.txt", "prompt-1")
 
 	if len(p.sent) != 1 || p.sent[0] != "full prompt text" {
 		t.Errorf("expected plain text fallback, got %v", p.sent)
@@ -3607,6 +3687,7 @@ func TestCmdList_MultiWorkspaceUsesWorkspaceSessions(t *testing.T) {
 	ws.sessions = NewSessionManager("")
 
 	msg := &Message{SessionKey: "slack:" + channelID + ":U1", ReplyCtx: "ctx"}
+	ws.sessions.NewSideSession(msg.SessionKey, "").SetAgentSessionID("w1", "stub")
 	e.cmdList(p, msg, nil)
 
 	if len(p.sent) == 0 {
@@ -4233,6 +4314,7 @@ func TestCmdList_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	sessions := []AgentSessionInfo{{ID: "session-a", Summary: "First session", MessageCount: 3, ModifiedAt: time.Date(2026, 3, 11, 2, 0, 0, 0, time.UTC)}}
 	e := NewEngine("test", &stubListAgent{sessions: sessions}, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, sessions)
 
 	e.cmdList(p, msg, nil)
 
@@ -4444,6 +4526,12 @@ type stubListAgentWithTitle struct {
 	sessions []AgentSessionInfo
 }
 
+func trackAgentSessionsForTest(sm *SessionManager, key string, listed []AgentSessionInfo) {
+	for _, session := range listed {
+		sm.NewSideSession(key, "").SetAgentSessionID(session.ID, "stub")
+	}
+}
+
 func (a *stubListAgentWithTitle) ListSessions(_ context.Context) ([]AgentSessionInfo, error) {
 	return a.sessions, nil
 }
@@ -4458,6 +4546,7 @@ func TestCmdDelete_BatchCommaList(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, []string{"1,2,3"})
 
@@ -4486,6 +4575,7 @@ func TestCmdDelete_BatchRange(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, []string{"3-7"})
 
@@ -4508,6 +4598,7 @@ func TestCmdDelete_BatchMixedSyntax(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, []string{"1,3-5,8"})
 
@@ -4564,6 +4655,7 @@ func TestCmdDelete_SingleSessionPrefixStillWorks(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, []string{"abc123"})
 
@@ -4581,8 +4673,10 @@ func TestCmdDelete_SyncsLocalSessionSnapshot(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
 
-	victim := e.sessions.NewSession("test:user2", "victim")
+	victim := e.sessions.NewSideSession(msg.SessionKey, "victim")
 	victim.SetAgentSessionID("session-1", "stub")
+	// user2 has moved on, so the victim is nobody's active session.
+	e.sessions.NewSession("test:user2", "current")
 	keep := e.sessions.NewSession("test:user3", "keep")
 	keep.SetAgentSessionID("session-2", "stub")
 
@@ -4599,6 +4693,89 @@ func TestCmdDelete_SyncsLocalSessionSnapshot(t *testing.T) {
 	}
 }
 
+func TestCmdDelete_RefusesAnotherChatsActiveSession(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "session-1", Summary: "One"},
+		{ID: "session-2", Summary: "Two"},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	other := e.sessions.GetOrCreateActive("test:user2")
+	other.SetAgentSessionID("session-1", "stub")
+
+	e.cmdDelete(p, msg, []string{"1"})
+
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-1" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
+	if len(p.sent) != 1 || p.sent[0] != e.i18n.Tf(MsgSwitchNoMatch, "1") || strings.Contains(p.sent[0], "One") {
+		t.Fatalf("sent = %v, want isolated miss without disclosing foreign summary", p.sent)
+	}
+	if reply := e.deleteSingleSessionReply(msg, agent, &agent.sessions[0], e.sessions); reply != e.i18n.T(MsgSessionOwnershipUnknown) {
+		t.Fatalf("direct reply = %q, want ownership refusal", reply)
+	}
+	if err := e.sessions.DeleteAgentSessionIfInactive("session-1", msg.SessionKey, func() error {
+		return agent.DeleteSession(e.ctx, "session-1")
+	}); !errors.Is(err, ErrAgentSessionActiveElsewhere) {
+		t.Fatalf("DeleteAgentSessionIfInactive err = %v, want ErrAgentSessionActiveElsewhere", err)
+	}
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
+	}
+}
+
+func TestCmdDelete_UnsupportedDeletionShowsLocalizedMessage(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubDeleteAgent{
+		stubListAgent: stubListAgent{sessions: []AgentSessionInfo{{ID: "session-1", Summary: "One"}}},
+		errByID:       map[string]error{"session-1": fmt.Errorf("copilot: session.delete: %w", ErrSessionDeletionNotSupported)},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	victim := e.sessions.NewSideSession(msg.SessionKey, "victim")
+	victim.SetAgentSessionID("session-1", "stub")
+
+	e.cmdDelete(p, msg, []string{"1"})
+
+	if want := e.i18n.T(MsgDeleteNotSupported); len(p.sent) != 1 || p.sent[0] != want {
+		t.Fatalf("sent = %q, want %q", p.sent, want)
+	}
+	if e.sessions.FindByID(victim.ID) == nil {
+		t.Fatal("unsupported deletion removed the local session")
+	}
+}
+
+func TestCmdDelete_BatchSkipsOwnActiveAndIsolatesAnotherChatsSession(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "session-1", Summary: "One"},
+		{ID: "session-2", Summary: "Two"},
+		{ID: "session-3", Summary: "Three"},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	e.sessions.GetOrCreateActive(msg.SessionKey).SetAgentSessionID("session-1", "stub")
+	e.sessions.NewSideSession(msg.SessionKey, "inactive").SetAgentSessionID("session-2", "stub")
+	other := e.sessions.GetOrCreateActive("test:user2")
+	other.SetAgentSessionID("session-3", "stub")
+
+	e.cmdDelete(p, msg, []string{"1,2"})
+
+	if got, want := strings.Join(agent.deleted, ","), "session-2"; got != want {
+		t.Fatalf("deleted = %q, want %q", got, want)
+	}
+	if len(p.sent) != 1 || !strings.Contains(p.sent[0], e.i18n.T(MsgDeleteActiveDenied)) || !strings.Contains(p.sent[0], "Session deleted: Two") {
+		t.Fatalf("sent = %v, want refusal for active One and deletion of Two", p.sent)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-3" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
+}
+
 func TestCmdDelete_NoArgsOnCardPlatformShowsDeleteModeCard(t *testing.T) {
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
@@ -4607,6 +4784,7 @@ func TestCmdDelete_NoArgsOnCardPlatformShowsDeleteModeCard(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 
@@ -4630,6 +4808,7 @@ func TestDeleteMode_ToggleSelectionReturnsUpdatedCard(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	card := e.handleCardNav("act:/delete-mode toggle session-2", msg.SessionKey)
@@ -4658,6 +4837,7 @@ func TestDeleteMode_ConfirmAndSubmitDeletesSelectedSessions(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	_ = e.handleCardNav("act:/delete-mode toggle session-1", msg.SessionKey)
@@ -4701,6 +4881,7 @@ func TestDeleteMode_SubmitReportsMissingSelectedSessions(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	_ = e.handleCardNav("act:/delete-mode toggle session-1", msg.SessionKey)
@@ -4739,6 +4920,7 @@ func TestDeleteMode_CancelReturnsListCard(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	card := e.handleCardNav("act:/delete-mode cancel", msg.SessionKey)
@@ -4758,6 +4940,7 @@ func TestDeleteMode_ConfirmWithoutSelectionShowsHint(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	card := e.handleCardNav("act:/delete-mode confirm", msg.SessionKey)
@@ -4778,6 +4961,7 @@ func TestDeleteMode_PageNavigationPreservesSelection(t *testing.T) {
 	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: sessions}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	_ = e.handleCardNav("act:/delete-mode toggle session-1", msg.SessionKey)
@@ -4831,6 +5015,38 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	}
 }
 
+func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "session-1", Summary: "One"},
+		{ID: "session-2", Summary: "Two"},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	other := e.sessions.GetOrCreateActive("feishu:user2")
+	other.SetAgentSessionID("session-2", "test")
+
+	e.cmdDelete(p, msg, nil)
+	_ = e.handleCardNav("act:/delete-mode toggle session-2", msg.SessionKey)
+	if resultCard := e.handleCardNav("act:/delete-mode submit", msg.SessionKey); resultCard == nil {
+		t.Fatal("expected deleting card")
+	}
+	waitDeleteModePhase(t, e, msg.SessionKey, "result")
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
+		t.Fatal("expected refreshed result card via RefreshCard")
+	}
+	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
+		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
+	}
+}
+
 func TestDeleteMode_ActiveSessionMarkedWithArrowAndNotSelectable(t *testing.T) {
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
@@ -4875,6 +5091,7 @@ func TestDeleteMode_FormSubmitShowsConfirmThenDeletes(t *testing.T) {
 	}}}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 
 	e.cmdDelete(p, msg, nil)
 	confirmCard := e.handleCardNav("act:/delete-mode form-submit session-1,session-3", msg.SessionKey)
@@ -6250,6 +6467,37 @@ func TestSwitchProvider_MultiWorkspaceUsesWorkspaceSessions(t *testing.T) {
 	}
 }
 
+// TestSwitchProvider_ResetsAgentModelToProviderDefault verifies that switching
+// provider rewrites the agent's own model to the new provider's configured
+// model. Otherwise transports that fall back to the agent model when the new
+// provider has no model of its own keep running the previous provider's model
+// against the new endpoint.
+func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubProviderModelAgent{
+		stubProviderAgent: stubProviderAgent{
+			providers: []ProviderConfig{
+				{Name: "aiapi", Model: "aiapi/deepseek-v4.1-flash"},
+				{Name: "custom"},
+			},
+			active: "aiapi",
+		},
+		model: "openai/gpt-6.2-sol",
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdProvider(p, msg, []string{"switch", "aiapi"})
+	if got := agent.model; got != "aiapi/deepseek-v4.1-flash" {
+		t.Fatalf("agent model after switching to a provider with a default = %q, want aiapi/deepseek-v4.1-flash", got)
+	}
+
+	e.cmdProvider(p, msg, []string{"switch", "custom"})
+	if got := agent.model; got != "" {
+		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
+	}
+}
+
 // TestSwitchProvider_PersistsToSession verifies that `/provider switch <name>`
 // records the choice on the Session so it survives a cc-connect process
 // restart. Without this, the agent_session_id keeps the conversation alive
@@ -6965,7 +7213,7 @@ func TestRenderListCard_MakesEveryVisibleSessionClickable(t *testing.T) {
 		t.Fatalf("switch action count = %d, want %d", got, len(sessions))
 	}
 
-	btn, ok := findCardAction(card, "act:/switch 6")
+	btn, ok := findCardAction(card, "act:/switch "+sessionPickerQuery(e.sessions, "agent-session-F"))
 	if !ok {
 		t.Fatal("expected active session switch action to exist")
 	}
@@ -8354,6 +8602,10 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 	e := NewEngine("test", agent, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
 	e.SetAgentSessionIdleTimeout(20 * time.Millisecond)
 	session := e.sessions.GetOrCreateActive("test:chat:user1")
+	lockGen, ok := session.TryLock()
+	if !ok {
+		t.Fatal("could not lock test session")
+	}
 
 	go e.processInteractiveMessageWith(p, &Message{
 		Platform:   "test",
@@ -8362,10 +8614,33 @@ func TestProcessInteractiveMessage_SchedulesAgentSessionIdleCloseAfterCleanTurn(
 		UserName:   "User One",
 		Content:    "hello",
 		ReplyCtx:   "ctx",
-	}, session, agent, e.sessions, "test:chat:user1", "", "", "test:chat:user1", 0)
+	}, session, agent, e.sessions, "test:chat:user1", "", "", "test:chat:user1", lockGen)
 
 	waitForAgentSessionID(t, session, "result-session")
 	waitForInteractiveStateRemoved(t, e, "test:chat:user1")
+}
+
+func TestAgentSessionIdleTimeout_ClosesSessionNeedingResync(t *testing.T) {
+	e := newTestEngine()
+	e.SetAgentSessionIdleTimeout(20 * time.Millisecond)
+	key := "test:user1"
+	sess := newControllableSession("s1")
+	// The previous turn ended abnormally: the process is alive and idle, and
+	// only the next turn has to resync its events.
+	state := &interactiveState{agentSession: sess, eventsNeedResync: true}
+
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = state
+	e.interactiveMu.Unlock()
+
+	e.scheduleAgentSessionIdleClose(key, state)
+
+	select {
+	case <-sess.closed:
+	case <-time.After(500 * time.Millisecond):
+		t.Fatal("agent session left alive after an abnormal turn end")
+	}
+	waitForInteractiveStateRemoved(t, e, key)
 }
 
 // TestCleanupCAS_ConcurrentUnconditionalCloseOnce verifies that two concurrent
@@ -10216,7 +10491,8 @@ func TestDrainOrphanedQueue_UsesWorkspaceSessionManager(t *testing.T) {
 
 	key := "ws1:test:user1"
 	session := wsSessions.GetOrCreateActive("test:user1")
-	if _, lockedNow := session.TryLock(); !lockedNow {
+	lockGen, lockedNow := session.TryLock()
+	if !lockedNow {
 		t.Fatal("expected TryLock to succeed")
 	}
 
@@ -10247,7 +10523,7 @@ func TestDrainOrphanedQueue_UsesWorkspaceSessionManager(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		e.drainOrphanedQueue(session, wsSessions, key, agent, "", 0)
+		e.drainOrphanedQueue(session, wsSessions, key, agent, "", lockGen)
 		close(done)
 	}()
 
@@ -14096,6 +14372,7 @@ func TestCmdSwitch_ByIndex_SetsSession(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	key := "test:ch:user1"
+	trackAgentSessionsForTest(e.sessions, key, agent.sessions)
 
 	// Pre-create an interactive state to verify cleanup.
 	e.interactiveMu.Lock()
@@ -14141,6 +14418,7 @@ func TestCmdSwitch_ByIDPrefix(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	msg := &Message{SessionKey: "test:ch:user1", Content: "/switch abc-123", ReplyCtx: "ctx"}
+	trackAgentSessionsForTest(e.sessions, msg.SessionKey, agent.sessions)
 	e.handleCommand(p, msg, msg.Content)
 
 	sent := p.getSent()
@@ -14190,6 +14468,7 @@ func TestCmdSwitch_ByName(t *testing.T) {
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
 	key := "test:ch:user1"
+	trackAgentSessionsForTest(e.sessions, key, agent.sessions)
 	// Set a custom name for the second session.
 	e.sessions.SetSessionName("sess-named-2", "feature-branch")
 
@@ -16724,10 +17003,10 @@ func TestCmdList_ProviderSwitchThenNewDoesNotHideSessions(t *testing.T) {
 //   - 37 codex sessions on disk
 //
 // Steps (matching user's exact reproduction):
-//  1. /list → must show all 37 sessions (legacy data, no filtering)
+//  1. /list → show the one owned provider transcript and this user’s local drafts
 //  2. /new "我的新会话" → create named session
-//  3. send message (agent hasn't replied yet) → /list → must STILL show all sessions
-//  4. agent replies with SessionID → /list → must show all sessions + new one
+//  3. Before the agent replies, /list also includes the new local draft
+//  4. The agent reply replaces that local draft with its tracked provider ID
 //  5. session name "我的新会话" must appear in the list
 func TestCmdList_RealWorldLegacyDataFullFlow(t *testing.T) {
 	dir := t.TempDir()
@@ -16788,8 +17067,8 @@ func TestCmdList_RealWorldLegacyDataFullFlow(t *testing.T) {
 		t.Fatalf("step1: expected 1 reply, got %d", len(p.sent))
 	}
 	step1Count := strings.Count(p.sent[0], "msgs")
-	if step1Count != 20 {
-		t.Fatalf("step1: /list should show first page (20 sessions), got %d", step1Count)
+	if !strings.Contains(p.sent[0], "陈奕迅最有名是那首歌") || strings.Contains(p.sent[0], "Codex session") {
+		t.Fatalf("step1: only the owned transcript and local drafts should be visible: %s", p.sent[0])
 	}
 
 	// ── Step 2: /new "我的新会话" ──────────────────────────────
@@ -16803,8 +17082,8 @@ func TestCmdList_RealWorldLegacyDataFullFlow(t *testing.T) {
 		t.Fatalf("step3: expected 1 reply, got %d", len(p.sent))
 	}
 	step3Count := strings.Count(p.sent[0], "msgs")
-	if step3Count < 20 {
-		t.Fatalf("step3: /list BEFORE agent reply should still show all sessions (page 1 = 20), got %d\nreply:\n%s",
+	if step3Count != step1Count+1 || strings.Contains(p.sent[0], "Codex session") {
+		t.Fatalf("step3: /list before agent reply should add a local draft, got %d\nreply:\n%s",
 			step3Count, p.sent[0])
 	}
 
@@ -16833,21 +17112,20 @@ func TestCmdList_RealWorldLegacyDataFullFlow(t *testing.T) {
 		t.Fatalf("step4: expected 1 reply, got %d", len(p.sent))
 	}
 	step4Count := strings.Count(p.sent[0], "msgs")
-	if step4Count < 20 {
-		t.Fatalf("step4: /list AFTER agent reply should show all sessions (page 1 = 20), got %d\nreply:\n%s",
+	if step4Count != step3Count || strings.Contains(p.sent[0], "Codex session") {
+		t.Fatalf("step4: /list should replace the draft with its owned transcript, got %d\nreply:\n%s",
 			step4Count, p.sent[0])
 	}
 
-	// ── Step 5: verify session name on page 2 ─────────────────
-	// The newest session is at the end of the list; check page 2.
+	// ── Step 5: verify the newly owned session name ────────────
 	p.sent = nil
-	e.cmdList(p, msg, []string{"2"})
+	e.cmdList(p, msg, nil)
 	if len(p.sent) != 1 {
-		t.Fatalf("step5: expected 1 reply for page 2, got %d", len(p.sent))
+		t.Fatalf("step5: expected 1 reply, got %d", len(p.sent))
 	}
-	// The new session should show "我的新会话" (the name from /new), not the message content
+	// The new session should show "我的新会话" (the name from /new), not the message content.
 	if !strings.Contains(p.sent[0], "我的新会话") {
-		t.Errorf("step5: /list page 2 should display session name '我的新会话' but it's missing:\n%s", p.sent[0])
+		t.Errorf("step5: /list should display session name '我的新会话' but it's missing:\n%s", p.sent[0])
 	}
 }
 
@@ -16894,9 +17172,9 @@ func TestCmdList_FilterExternalSessionsEnabled(t *testing.T) {
 	}
 }
 
-// TestCmdList_DefaultShowsAllSessions verifies that with default config
-// (filter_external_sessions=false), all sessions including external ones appear.
-func TestCmdList_DefaultShowsAllSessions(t *testing.T) {
+// The privacy default hides untracked external CLI sessions even when the
+// older filter_external_sessions flag is left at its false default.
+func TestCmdList_DefaultHidesUntrackedSessions(t *testing.T) {
 	agentSessions := []AgentSessionInfo{
 		{ID: "tracked-1", Summary: "Tracked session", MessageCount: 5},
 		{ID: "external-1", Summary: "External session", MessageCount: 10},
@@ -16922,8 +17200,8 @@ func TestCmdList_DefaultShowsAllSessions(t *testing.T) {
 	if !strings.Contains(reply, "Tracked session") {
 		t.Errorf("default mode: should show tracked session:\n%s", reply)
 	}
-	if !strings.Contains(reply, "External session") {
-		t.Errorf("default mode: should show external session:\n%s", reply)
+	if strings.Contains(reply, "External session") {
+		t.Errorf("default mode: should hide external session:\n%s", reply)
 	}
 }
 
@@ -16962,15 +17240,15 @@ func setupFilterTestEngine(t *testing.T, filterEnabled bool) (*Engine, *stubPlat
 }
 
 func TestFilterExternalSessions_SwitchByIndex(t *testing.T) {
-	t.Run("disabled: index 3 reaches external session", func(t *testing.T) {
+	t.Run("disabled: index 3 still cannot reach external session", func(t *testing.T) {
 		e, p, userKey, _ := setupFilterTestEngine(t, false)
 		p.sent = nil
 		e.cmdSwitch(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"3"})
 		if len(p.sent) != 1 {
 			t.Fatalf("expected 1 reply, got %d", len(p.sent))
 		}
-		if !strings.Contains(p.sent[0], "External CLI session") {
-			t.Errorf("default mode: /switch 3 should reach external session:\n%s", p.sent[0])
+		if strings.Contains(p.sent[0], "External CLI session") {
+			t.Errorf("default mode: /switch 3 reached external session:\n%s", p.sent[0])
 		}
 	})
 
@@ -16988,15 +17266,15 @@ func TestFilterExternalSessions_SwitchByIndex(t *testing.T) {
 }
 
 func TestFilterExternalSessions_SwitchByIDPrefix(t *testing.T) {
-	t.Run("disabled: can switch to external by ID prefix", func(t *testing.T) {
+	t.Run("disabled: cannot switch to external by ID prefix", func(t *testing.T) {
 		e, p, userKey, _ := setupFilterTestEngine(t, false)
 		p.sent = nil
 		e.cmdSwitch(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"external"})
 		if len(p.sent) != 1 {
 			t.Fatalf("expected 1 reply, got %d", len(p.sent))
 		}
-		if !strings.Contains(p.sent[0], "External CLI session") {
-			t.Errorf("default mode: /switch external should find external session:\n%s", p.sent[0])
+		if strings.Contains(p.sent[0], "External CLI session") {
+			t.Errorf("default mode: /switch external found external session:\n%s", p.sent[0])
 		}
 	})
 
@@ -17014,7 +17292,7 @@ func TestFilterExternalSessions_SwitchByIDPrefix(t *testing.T) {
 }
 
 func TestFilterExternalSessions_DeleteByIndex(t *testing.T) {
-	t.Run("disabled: /delete 3 hits external session", func(t *testing.T) {
+	t.Run("disabled: /delete 3 cannot hit external session", func(t *testing.T) {
 		e, p, userKey, _ := setupFilterTestEngine(t, false)
 		p.sent = nil
 		e.cmdDelete(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"3"})
@@ -17022,8 +17300,8 @@ func TestFilterExternalSessions_DeleteByIndex(t *testing.T) {
 			t.Fatal("expected reply from /delete")
 		}
 		reply := strings.Join(p.sent, "\n")
-		if !strings.Contains(reply, "external-1") && !strings.Contains(reply, "External CLI session") {
-			t.Errorf("default mode: /delete 3 should target external session:\n%s", reply)
+		if strings.Contains(reply, "external-1") || strings.Contains(reply, "External CLI session") {
+			t.Errorf("default mode: /delete 3 targeted external session:\n%s", reply)
 		}
 	})
 
@@ -17042,15 +17320,15 @@ func TestFilterExternalSessions_DeleteByIndex(t *testing.T) {
 }
 
 func TestFilterExternalSessions_RenderListCard(t *testing.T) {
-	t.Run("disabled: card shows all sessions", func(t *testing.T) {
-		e, _, userKey, agentSessions := setupFilterTestEngine(t, false)
+	t.Run("disabled: card still hides external sessions", func(t *testing.T) {
+		e, _, userKey, _ := setupFilterTestEngine(t, false)
 		card, err := e.renderListCard(userKey, 1)
 		if err != nil {
 			t.Fatalf("renderListCard: %v", err)
 		}
 		switchActions := countCardActionValues(card, "act:/switch ")
-		if switchActions != len(agentSessions) {
-			t.Errorf("default mode: card should show %d sessions, got %d", len(agentSessions), switchActions)
+		if switchActions != 2 {
+			t.Errorf("default mode: card should show 2 tracked sessions, got %d", switchActions)
 		}
 	})
 
@@ -17068,14 +17346,14 @@ func TestFilterExternalSessions_RenderListCard(t *testing.T) {
 }
 
 func TestFilterExternalSessions_DynamicToggle(t *testing.T) {
-	e, p, userKey, agentSessions := setupFilterTestEngine(t, false)
+	e, p, userKey, _ := setupFilterTestEngine(t, false)
 	msg := &Message{SessionKey: userKey, ReplyCtx: "ctx"}
 
 	p.sent = nil
 	e.cmdList(p, msg, nil)
 	count1 := strings.Count(p.sent[0], "msgs")
-	if count1 != len(agentSessions) {
-		t.Fatalf("before toggle: expected %d sessions, got %d", len(agentSessions), count1)
+	if count1 != 2 {
+		t.Fatalf("before toggle: expected 2 tracked sessions, got %d", count1)
 	}
 
 	e.SetFilterExternalSessions(true)
@@ -17092,8 +17370,8 @@ func TestFilterExternalSessions_DynamicToggle(t *testing.T) {
 	p.sent = nil
 	e.cmdList(p, msg, nil)
 	count3 := strings.Count(p.sent[0], "msgs")
-	if count3 != len(agentSessions) {
-		t.Fatalf("after disabling filter: expected %d sessions, got %d", len(agentSessions), count3)
+	if count3 != 2 {
+		t.Fatalf("after disabling filter: expected 2 tracked sessions, got %d", count3)
 	}
 }
 
@@ -18218,6 +18496,7 @@ func TestCmdCurrent_UsesNativeSummaryForCurrentAgentSession(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	e := NewEngine("test", &stubListAgent{sessions: nativeSessions}, []Platform{p}, "", LangEnglish)
 	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	e.sessions.NewSideSession(msg.SessionKey, "owned other").SetAgentSessionID("agent-other", e.agent.Name())
 	session := e.sessions.GetOrCreateActive(msg.SessionKey)
 	session.Name = "latest user message"
 	session.SetAgentSessionID("agent-current", "codex")
@@ -18242,5 +18521,130 @@ func TestCmdCurrent_UsesNativeSummaryForCurrentAgentSession(t *testing.T) {
 	}
 	if got := strings.Count(p.sent[0], "msgs"); got != len(nativeSessions) {
 		t.Fatalf("/list item count = %d, want %d\n%s", got, len(nativeSessions), p.sent[0])
+	}
+}
+
+func cardReferenceTestConfig() ReferenceRenderCfg {
+	return ReferenceRenderCfg{
+		NormalizeAgents: []string{"codex"},
+		RenderPlatforms: []string{"feishu"},
+		DisplayPath:     "relative",
+		MarkerStyle:     "emoji",
+		EnclosureStyle:  "code",
+	}
+}
+
+// Rich cards are built by the platform, so they used to skip
+// TransformLocalReferences: thinking, tool steps and the final reply kept
+// their full local paths.
+func TestProcessInteractiveEvents_RichCardRendersLocalReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	p := &stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "rich", ToolMessages: true,
+		ThinkingMessages: true, ThinkingMaxLen: 300, ToolMaxLen: 500,
+	})
+	sessionKey := "feishu:user-rich-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-rich-refs")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-refs", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventText, Content: "edited /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-refs", time.Now(), nil, nil, state.replyCtx, 0)
+
+	starts, streams, updates, _ := p.snapshot()
+	all := strings.Join(append(append(starts, streams...), updates...), "\n")
+	if strings.Contains(all, "/root/code") {
+		t.Fatalf("rich card leaked the local workspace path: %q", all)
+	}
+	if last := updates[len(updates)-1]; !strings.Contains(last, "demo/src/app.ts:42") {
+		t.Fatalf("final rich card lost the rendered reference: %q", last)
+	}
+}
+
+type recordingStepsRichCardPlatform struct {
+	stubRichCardSilentPlatform
+	mu2   sync.Mutex
+	steps []ToolStep
+}
+
+func (p *recordingStepsRichCardPlatform) BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, footer string) string {
+	p.mu2.Lock()
+	p.steps = append(p.steps[:0], steps...)
+	p.mu2.Unlock()
+	return p.stubRichCardSilentPlatform.BuildRichCard(status, title, steps, markdown, streaming, footer)
+}
+
+func TestProcessInteractiveEvents_RichCardRendersToolStepReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	p := &recordingStepsRichCardPlatform{stubRichCardSilentPlatform: stubRichCardSilentPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "rich", ToolMessages: true,
+		ThinkingMessages: true, ThinkingMaxLen: 300, ToolMaxLen: 500,
+	})
+	sessionKey := "feishu:user-rich-steps"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-rich-steps")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-rich-steps", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventResult, Content: "done", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-rich-steps", time.Now(), nil, nil, state.replyCtx, 0)
+
+	p.mu2.Lock()
+	defer p.mu2.Unlock()
+	if len(p.steps) == 0 {
+		t.Fatal("no tool steps reached the rich card")
+	}
+	for _, s := range p.steps {
+		if strings.Contains(s.Summary, "/root/code") {
+			t.Fatalf("tool step %q leaked the local workspace path: %q", s.Name, s.Summary)
+		}
+	}
+}
+
+func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("TransformLocalReferences path handling assumes Unix separators")
+	}
+	card := &recordingStreamCard{}
+	p := &recordingStreamCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}, card: card}
+	e := NewEngine("test", &namedStubModelModeAgent{name: "codex"}, []Platform{p}, "", LangEnglish)
+	e.SetReferenceConfig(cardReferenceTestConfig())
+	e.SetDisplayConfig(DisplayCfg{ThinkingMessages: true, ThinkingMaxLen: 300, ToolMessages: true, ToolMaxLen: 500})
+	sessionKey := "feishu:user-stream-refs"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-stream-refs")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-stream-refs", workspaceDir: "/root/code"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventThinking, Content: "look at /root/code/demo/src/app.ts:42"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Read", ToolInput: "/root/code/demo/src/app.ts"}
+	agentSession.events <- Event{Type: EventResult, Content: "edited /root/code/demo/src/app.ts:42", Done: true}
+
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-stream-refs", time.Now(), nil, nil, state.replyCtx, 0)
+
+	got := card.finalContent()
+	if strings.Contains(got, "/root/code") {
+		t.Fatalf("streaming card leaked the local workspace path: %q", got)
+	}
+	if !strings.Contains(got, "demo/src/app.ts:42") {
+		t.Fatalf("streaming card lost the rendered reference: %q", got)
 	}
 }

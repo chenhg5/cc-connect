@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/go-telegram/bot/models"
 )
 
 // Preserve future rich variants in reply context before the library drops
@@ -84,6 +85,27 @@ func normalizeTelegramReply(raw json.RawMessage) json.RawMessage {
 		message["reply_to_message"], _ = json.Marshal(original)
 		changed = true
 	}
+	if rawRich, ok := message["rich_message"]; ok && len(rawRich) > 0 {
+		// Only a payload the SDK cannot decode endangers the update. Leave a
+		// decodable rich message (including one with unknown block types, which
+		// the SDK tolerates) with its content and structure intact.
+		var decodable models.RichMessage
+		if json.Unmarshal(rawRich, &decodable) != nil {
+			text, limited := telegramRichReplyText(rawRich, true)
+			text = truncateTelegramReply(text, limited)
+			if text == "" {
+				delete(message, "rich_message")
+			} else {
+				// Flatten the undecodable rich message to text, so a variant the
+				// tagged-union decoder rejects cannot make the SDK skip the whole
+				// update.
+				message["rich_message"], _ = json.Marshal(map[string]any{
+					"blocks": []map[string]string{{"type": "paragraph", "text": text}},
+				})
+			}
+			changed = true
+		}
+	}
 	if json.Unmarshal(message["quote"], &quote) == nil && len(quote["rich_texts"]) > 0 {
 		var plain string
 		_ = json.Unmarshal(quote["text"], &plain)
@@ -106,11 +128,38 @@ func normalizeTelegramReply(raw json.RawMessage) json.RawMessage {
 
 func logTelegramBotError(err error, token string) {
 	message := err.Error()
-	if strings.HasPrefix(message, "error decode update") ||
-		strings.Contains(message, "error decode response body for method getUpdates") {
+	if strings.HasPrefix(message, "error decode update") {
 		// The upstream decoder includes the incoming payload in these errors.
+		// Keep the update id so a skipped message stays visible without the payload.
+		if id, ok := telegramSkippedUpdateID(message); ok {
+			slog.Warn("telegram: skipped undecodable update", "update_id", id)
+		} else {
+			slog.Warn("telegram: failed to decode polling update")
+		}
+		return
+	}
+	if strings.Contains(message, "error decode response body for method getUpdates") {
 		slog.Warn("telegram: failed to decode polling response")
 		return
 	}
 	slog.Warn("telegram: bot error", "error", core.RedactToken(message, token))
+}
+
+// telegramSkippedUpdateID extracts the id from the SDK error
+// "error decode update <id>, skipped, <payload>, <cause>". It reports false for
+// the variant without an id so the caller can fall back to a generic line.
+func telegramSkippedUpdateID(message string) (int64, bool) {
+	rest, ok := strings.CutPrefix(message, "error decode update ")
+	if !ok {
+		return 0, false
+	}
+	raw, _, ok := strings.Cut(rest, ",")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
 }

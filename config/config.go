@@ -593,9 +593,9 @@ type ProjectConfig struct {
 	Display    *DisplayConfig  `toml:"display,omitempty"`
 	Observe    *ObserveConfig  `toml:"observe,omitempty"`
 	References ReferenceConfig `toml:"references,omitempty"`
-	// FilterExternalSessions: when true, /list only shows sessions created by
-	// cc-connect, hiding sessions created by direct CLI usage in the same work_dir.
-	// Default is false (show all sessions).
+	// FilterExternalSessions is retained for config compatibility. Session commands
+	// always require uniquely tracked conversation ownership, independent of this
+	// legacy setting. Unknown CLI sessions are never implicitly claimed.
 	FilterExternalSessions *bool `toml:"filter_external_sessions,omitempty"`
 	// Shell overrides the global shell for this project. See Config.Shell.
 	Shell string `toml:"shell,omitempty"`
@@ -658,6 +658,9 @@ type CommandConfig struct {
 	Prompt      string `toml:"prompt"`   // prompt template (mutually exclusive with Exec)
 	Exec        string `toml:"exec"`     // shell command to execute (mutually exclusive with Prompt)
 	WorkDir     string `toml:"work_dir"` // optional: working directory for exec command
+	// Quiet (exec commands only) sends no progress message and stdout as
+	// plain text, nothing when stdout is empty; failures are still reported.
+	Quiet bool `toml:"quiet,omitempty"`
 }
 
 type LogConfig struct {
