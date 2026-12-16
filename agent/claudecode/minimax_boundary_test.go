@@ -11,7 +11,7 @@ import (
 // The agent delegates inference to Claude Code. A local echo executable checks
 // that the selected model and provider reach that process without any inference.
 func TestMiniMaxModelHandoffPreservesExplicitSelection(t *testing.T) {
-	for _, model := range []string{"MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model", "claude-sonnet-4"} {
+	for _, model := range []string{"MiniMax-M4", "MiniMax-M3.1-Flash", "MiniMax-M3", "MiniMax-M2.7", "saved-custom-model", "claude-sonnet-4"} {
 		t.Run(model, func(t *testing.T) {
 			a := &Agent{
 				cmd: "/bin/echo", workDir: t.TempDir(), model: "agent-default", mode: "default",
@@ -35,6 +35,9 @@ func TestMiniMaxModelHandoffPreservesExplicitSelection(t *testing.T) {
 				}
 			})
 			cs := session.(*claudeSession)
+			if model == "MiniMax-M4" && !strings.Contains(strings.Join(cs.cmd.Args, " "), "--effort max") {
+				t.Fatalf("M4 default effort missing from subprocess: %v", cs.cmd.Args)
+			}
 			if !strings.Contains(strings.Join(cs.cmd.Args, " "), "--model "+model) {
 				t.Fatalf("selected model missing from subprocess: %v", cs.cmd.Args)
 			}

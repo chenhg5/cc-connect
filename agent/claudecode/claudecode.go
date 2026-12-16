@@ -413,7 +413,7 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.reasoningEffort
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
@@ -428,7 +428,7 @@ func (a *Agent) configuredModels() []core.ModelOption {
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	a.mu.RLock()
-	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx)
+	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
 	a.mu.RUnlock()
 	if len(minimaxModels) > 0 {
 		return minimaxModels
@@ -575,7 +575,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	ctxWin := a.contextWindowTokens
 	toolResultMaxLen := a.toolResultMaxLen
 	model := a.model
-	effort := a.reasoningEffort
+	effort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
 	workDir := a.workDir
 	mode := a.mode
 	pluginDirs := make([]string, len(a.pluginDirs))
@@ -961,6 +961,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 
 	opts := map[string]any{
 		"mode": a.mode,
+	}
+	if a.systemPrompt != "" {
+		opts["system_prompt"] = a.systemPrompt
+	}
+	if a.appendSystemPrompt != "" {
+		opts["append_system_prompt"] = a.appendSystemPrompt
 	}
 	if len(a.configEnv) > 0 {
 		envMap := make(map[string]string, len(a.configEnv))

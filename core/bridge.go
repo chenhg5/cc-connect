@@ -124,6 +124,7 @@ type bridgeMessage struct {
 }
 
 type bridgeCardAction struct {
+	UserID     string `json:"user_id,omitempty"`
 	Type       string `json:"type"`
 	SessionKey string `json:"session_key"`
 	Action     string `json:"action"`
@@ -210,7 +211,7 @@ func (bs *BridgeServer) RegisterEngine(projectName string, engine *Engine, bp *B
 	if err := bp.Start(engine.handleMessage); err != nil {
 		slog.Warn("bridge: platform start failed", "project", projectName, "error", err)
 	}
-	bp.SetCardNavigationHandler(engine.handleCardNav)
+	bp.SetUserAwareCardNavigationHandler(engine.handleCardNavForUser)
 	bs.engines[projectName] = &bridgeEngineRef{engine: engine, platform: bp}
 }
 
@@ -340,10 +341,12 @@ func (bs *BridgeServer) ConnectedAdapters() []string {
 // BridgePlatform implements core.Platform for a single project.
 // It is a lightweight handle; the actual WebSocket server lives in BridgeServer.
 type BridgePlatform struct {
-	server     *BridgeServer
-	project    string
-	handler    MessageHandler
-	navHandler CardNavigationHandler
+	server              *BridgeServer
+	project             string
+	handler             MessageHandler
+	navHandler          CardNavigationHandler
+	userAwareNavHandler UserAwareCardNavigationHandler
+	navMu               sync.RWMutex
 }
 
 // Compile-time interface checks.
@@ -360,6 +363,7 @@ var (
 	_ ImageSender               = (*BridgePlatform)(nil)
 	_ FileSender                = (*BridgePlatform)(nil)
 	_ CardNavigable             = (*BridgePlatform)(nil)
+	_ UserAwareCardNavigable    = (*BridgePlatform)(nil)
 	_ ReplyContextReconstructor = (*BridgePlatform)(nil)
 )
 
@@ -728,7 +732,17 @@ func (bp *BridgePlatform) SendFile(ctx context.Context, replyCtx any, file FileA
 }
 
 func (bp *BridgePlatform) SetCardNavigationHandler(h CardNavigationHandler) {
+	bp.navMu.Lock()
+	defer bp.navMu.Unlock()
 	bp.navHandler = h
+	bp.userAwareNavHandler = nil
+}
+
+func (bp *BridgePlatform) SetUserAwareCardNavigationHandler(h UserAwareCardNavigationHandler) {
+	bp.navMu.Lock()
+	defer bp.navMu.Unlock()
+	bp.userAwareNavHandler = h
+	bp.navHandler = nil
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,6 +1015,11 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 		return
 	}
 
+	actor := ca.UserID
+	if actor == "" {
+		actor = "web-admin"
+	} // Preserve legacy standalone card actions.
+
 	// perm: — permission response; convert to a regular message for the engine
 	if strings.HasPrefix(ca.Action, "perm:") {
 		var responseText string
@@ -1014,29 +1033,34 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 		default:
 			return
 		}
-		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, responseText)
+		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, responseText, actor)
 		return
 	}
 
 	// askq: — AskUserQuestion answer; forward as a regular message
 	if strings.HasPrefix(ca.Action, "askq:") {
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, ca.Action)
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, ca.Action, actor)
 		return
 	}
 
 	// cmd: — command shortcut from a card button; forward as a message
 	if strings.HasPrefix(ca.Action, "cmd:") {
 		cmdText := strings.TrimPrefix(ca.Action, "cmd:")
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, cmdText)
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, cmdText, actor)
 		return
 	}
 
 	// nav: / act: — card navigation and in-place updates
-	if ref.platform.navHandler == nil {
-		return
+	ref.platform.navMu.RLock()
+	nav, userAwareNav := ref.platform.navHandler, ref.platform.userAwareNavHandler
+	ref.platform.navMu.RUnlock()
+	var card *Card
+	if h := userAwareNav; h != nil {
+		// Match the identity used by cmd: callbacks in dispatchAsMessage.
+		card = h(ca.Action, ca.SessionKey, actor)
+	} else if h := nav; h != nil {
+		card = h(ca.Action, ca.SessionKey)
 	}
-
-	card := ref.platform.navHandler(ca.Action, ca.SessionKey)
 	if card == nil {
 		return
 	}
@@ -1056,15 +1080,15 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 
 // dispatchAsMessage converts a card action into a regular user message
 // and dispatches it to the engine's message handler.
-func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, replyCtx, content string) {
+func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, replyCtx, content, actor string) {
 	if ref.platform.handler == nil {
 		return
 	}
 	msg := &Message{
 		SessionKey: sessionKey,
 		Platform:   a.platform,
-		UserID:     "web-admin",
-		UserName:   "Web Admin",
+		UserID:     actor,
+		UserName:   actor,
 		Content:    content,
 		ReplyCtx:   newBridgeReplyCtx(a, sessionKey, replyCtx),
 	}
@@ -1077,15 +1101,15 @@ func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, repl
 // (e.g. user tapped an old "Allow" card after the session was reset) —
 // preventing the literal "allow"/"deny" string from reaching the agent's
 // prompt stream (issue #826).
-func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessionKey, replyCtx, content string) {
+func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessionKey, replyCtx, content, actor string) {
 	if ref.platform.handler == nil {
 		return
 	}
 	msg := &Message{
 		SessionKey:           sessionKey,
 		Platform:             a.platform,
-		UserID:               "web-admin",
-		UserName:             "Web Admin",
+		UserID:               actor,
+		UserName:             actor,
 		Content:              content,
 		ReplyCtx:             newBridgeReplyCtx(a, sessionKey, replyCtx),
 		IsPermissionResponse: true,

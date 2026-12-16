@@ -336,6 +336,24 @@ func (a *Agent) AvailableReasoningEfforts() []string {
 	return append([]string(nil), allThinkingLevels...)
 }
 
+// ── ContextCompressor ───────────────────────────────
+
+// CompressCommand lets the engine's /compress flow reach pi. pi's RPC
+// prompt channel only resolves "/"-prefixed text for *extension*
+// commands, so the engine's compress string would reach the model as
+// literal text: piSession.sendRPC special-cases it and issues the native
+// RPC {"type":"compact"} command instead; the compaction_end handler in
+// handleEvent closes the turn for the engine. One-shot JSON mode has no
+// live session to compact, so report unsupported there.
+func (a *Agent) CompressCommand() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if !a.rpc {
+		return ""
+	}
+	return "/compact"
+}
+
 // supportedThinkingLevels resolves model → supported thinking levels.
 // ok is false when the model cannot be resolved from the catalog.
 func supportedThinkingLevels(model string) ([]string, bool) {

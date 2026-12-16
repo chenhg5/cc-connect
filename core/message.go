@@ -405,10 +405,13 @@ type LocationAttachment struct {
 
 // Message represents a unified incoming message from any platform.
 type Message struct {
-	SessionKey   string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
-	Platform     string
-	MessageID    string // platform message ID for tracing
-	Recalled     bool   // true for platform message recall/delete events targeting MessageID
+	SessionKey string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
+	Platform   string
+	MessageID  string // platform message ID for tracing
+	// ReplayIDs are the original provider IDs represented by an aggregated
+	// delivery. The engine claims them together before executing the turn.
+	ReplayIDs    []string
+	Recalled     bool // true for platform message recall/delete events targeting MessageID
 	ChannelID    string
 	UserID       string
 	UserName     string
@@ -447,6 +450,15 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+	// ProviderTimestampAbsent is set only by a trusted provider parser when
+	// the original delivery truly has no creation timestamp. A zero time from
+	// an asynchronous continuation must leave this false. Strict adapters may
+	// use the legacy entry only for an unaggregated original delivery with this
+	// explicit provenance.
+	ProviderTimestampAbsent bool
+	strictLegacyClaimed     bool                     // Set by Core only after a strict original's durable claim.
+	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
+	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
 	// forwards the answer and replaces the original card with the rendered
 	// result in the callback response (e.g. Feishu askq: option clicks and
@@ -505,6 +517,16 @@ type UserQuestionOption struct {
 	Description string `json:"description"`
 }
 
+// ResultStatus is explicit terminal outcome evidence from an agent protocol.
+// The zero value means the protocol did not establish success or failure.
+type ResultStatus string
+
+const (
+	ResultStatusUnknown ResultStatus = ""
+	ResultStatusSuccess ResultStatus = "success"
+	ResultStatusError   ResultStatus = "error"
+)
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
 	Type                     EventType
@@ -520,6 +542,7 @@ type Event struct {
 	RequestID                string         // unique request ID for EventPermissionRequest
 	Questions                []UserQuestion // populated when ToolName == "AskUserQuestion"
 	Done                     bool
+	ResultStatus             ResultStatus // terminal evidence; absent is unknown, not success
 	Error                    error
 	InputTokens              int // token usage from agent result events
 	OutputTokens             int
