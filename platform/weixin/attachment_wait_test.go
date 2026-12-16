@@ -1007,3 +1007,147 @@ func TestInboundCoalesce_StopCancelsPendingBatchAndDownloads(t *testing.T) {
 	}
 	h.expectNone(80 * time.Millisecond)
 }
+
+func TestInboundCoalesce_TextArrivesBeforeEarlierStampedZip(t *testing.T) {
+	key := []byte("0123456789abcdef")
+	keyB64 := "MDEyMzQ1Njc4OWFiY2RlZg=="
+	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download" {
+			http.NotFound(w, r)
+			return
+		}
+		ct, _ := encryptAESECB([]byte("zip-skew-bytes"), key)
+		_, _ = w.Write(ct)
+	})
+	h.p.inboundCoalesceWindow = 60 * time.Millisecond
+
+	base := time.Now().UnixMilli()
+	// Establish an earlier committed floor at base + 1000.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 1, Seq: 1, CreateTimeMs: base + 1000, ContextToken: "t0",
+		ItemList: []messageItem{awTextItem("/help")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+	_ = h.expect(2 * time.Second)
+
+	// Text arrives first with timestamp base + 5000.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 2, Seq: 2, CreateTimeMs: base + 5000, ContextToken: "t-text",
+		ItemList: []messageItem{awTextItem("总结这个聊天记录")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+	h.expectNone(15 * time.Millisecond)
+
+	// Zip finishes uploading 15ms later, carrying an earlier client pack timestamp (base + 3000).
+	zipItem := messageItem{
+		Type:     messageItemFile,
+		FileItem: &fileItem{FileName: "chat.zip", Media: &cdnMedia{EncryptQueryParam: "zip-skew", AESKey: keyB64}},
+	}
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 3, Seq: 3, CreateTimeMs: base + 3000, ContextToken: "t-zip",
+		ItemList: []messageItem{zipItem},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+
+	msg := h.expect(2 * time.Second)
+	if msg.Content != "总结这个聊天记录" || len(msg.Files) != 1 || string(msg.Files[0].Data) != "zip-skew-bytes" {
+		t.Fatalf("earlier-stamped zip failed to merge with text: %+v", msg)
+	}
+	h.expectNone(80 * time.Millisecond)
+}
+
+func TestAttachmentWaitNext_FastSmallImageBeforeSlowUploadedEarlierFile(t *testing.T) {
+	key := []byte("0123456789abcdef")
+	keyB64 := "MDEyMzQ1Njc4OWFiY2RlZg=="
+	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download" {
+			http.NotFound(w, r)
+			return
+		}
+		if r.URL.Query().Get("encrypted_query_param") == "file-early" {
+			ct, _ := encryptAESECB([]byte("early-file"), key)
+			_, _ = w.Write(ct)
+			return
+		}
+		_, _ = w.Write(awTestPNG)
+	})
+
+	base := time.Now().UnixMilli()
+	// Fast image arrives first with CreateTimeMs = base + 1500.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 10, Seq: 10, CreateTimeMs: base + 1500, ContextToken: "t1",
+		ItemList: []messageItem{awImageItem("img-fast")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+
+	// Earlier-stamped file finishes uploading second (CreateTimeMs = base).
+	fileItemMsg := messageItem{
+		Type:     messageItemFile,
+		FileItem: &fileItem{FileName: "early.pdf", Media: &cdnMedia{EncryptQueryParam: "file-early", AESKey: keyB64}},
+	}
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 11, Seq: 11, CreateTimeMs: base, ContextToken: "t2",
+		ItemList: []messageItem{fileItemMsg},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+	h.expectNone(50 * time.Millisecond)
+
+	// Text arrives and releases both.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 12, Seq: 12, CreateTimeMs: base + 3000, ContextToken: "t3",
+		ItemList: []messageItem{awTextItem("一起看")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+
+	msg := h.expect(2 * time.Second)
+	if msg.Content != "一起看" || len(msg.Images) != 1 || len(msg.Files) != 1 {
+		t.Fatalf("expected 1 image + 1 file + text, got %+v", msg)
+	}
+
+	// Post-turn stale file (CreateTimeMs < committedFloor = base + 3000) must NOT stage.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 13, Seq: 13, CreateTimeMs: base + 1000, ContextToken: "t-stale",
+		ItemList: []messageItem{awImageItem("img-stale")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+	stale := h.expect(2 * time.Second)
+	if stale.UserMessageTimeMs != base+1000 {
+		t.Fatalf("post-turn stale image lost timestamp or staged: %+v", stale)
+	}
+}
+
+func TestInboundCoalesce_PreNewSlowUploadRejectedAfterNew(t *testing.T) {
+	h := newAWTestHarness(t, attachmentWaitNext, 60, nil)
+	h.p.inboundCoalesceWindow = 60 * time.Millisecond
+
+	base := time.Now().UnixMilli()
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 20, Seq: 20, CreateTimeMs: base + 3000, ContextToken: "t-new",
+		ItemList: []messageItem{awTextItem("/new")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+	_ = h.expect(2 * time.Second)
+
+	// Open a new coalesce burst after /new.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 21, Seq: 21, CreateTimeMs: base + 4000, ContextToken: "t-after",
+		ItemList: []messageItem{awTextItem("new session ask")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+
+	// Late upload from before /new (base + 1000 < committedFloor = base + 3000) arrives.
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: 22, Seq: 22, CreateTimeMs: base + 1000, ContextToken: "t-prenew",
+		ItemList: []messageItem{awImageItem("img-prenew")},
+	}, func(_ core.Platform, m *core.Message) { h.received <- m })
+
+	m1 := h.expect(2 * time.Second)
+	m2 := h.expect(2 * time.Second)
+	if m1.UserMessageTimeMs != base+1000 {
+		t.Fatalf("pre-/new upload should bypass coalesce with original ts, got %+v", m1)
+	}
+	if m2.Content != "new session ask" || len(m2.Images) != 0 {
+		t.Fatalf("new session ask contaminated by pre-/new upload: %+v", m2)
+	}
+}

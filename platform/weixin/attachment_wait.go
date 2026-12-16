@@ -20,6 +20,7 @@ const (
 	maxStagedAttachments       = 20
 	maxInboundCoalesceWindowMS = 60000
 	maxCoalesceItems           = 20
+	maxMediaUploadSkewMs       = 15 * 60 * 1000
 
 	inboundMediaFailureNotice = "[收到媒体消息：CDN 下载或解密失败，或未配置 cdn_base_url；请改用文字说明。]"
 )
@@ -269,26 +270,74 @@ func classifyInboundItems(items []messageItem, body string) inboundKind {
 	return inboundOrdinaryText
 }
 
-// admitInboundCreateTime enforces a per-session monotonic high-water mark at
+func (p *Platform) hasOpenStageOrCoalesce(sessionKey, userID string) bool {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	if p.attachmentStageStopped {
+		return false
+	}
+	if stage := p.attachmentStages[key]; stage != nil && len(stage.items) > 0 {
+		return true
+	}
+	if batch := p.coalesceBatches[key]; batch != nil && len(batch.entries) > 0 {
+		return true
+	}
+	return false
+}
+
+func (p *Platform) sealInboundCommitted(sessionKey string) {
+	p.inboundOrderMu.Lock()
+	if p.inboundCommitted == nil {
+		p.inboundCommitted = make(map[string]int64)
+	}
+	if hw := p.inboundOrder[sessionKey]; hw > p.inboundCommitted[sessionKey] {
+		p.inboundCommitted[sessionKey] = hw
+	}
+	p.inboundOrderMu.Unlock()
+}
+
+// admitInboundMessage enforces a per-session monotonic high-water mark at
 // synchronous ingress so stale/replayed deliveries cannot enter or consume a
-// newer staged batch.
-func (p *Platform) admitInboundCreateTime(sessionKey string, createTimeMs int64) bool {
+// newer staged or coalesced batch. When a stage or coalesce burst is currently
+// open, an incoming media attachment whose client-side create_time_ms is
+// slightly older than the burst's high-water mark (still >= committedFloor and
+// within maxMediaUploadSkewMs) is admitted so slow CDN uploads join the active
+// burst.
+func (p *Platform) admitInboundMessage(sessionKey, userID string, createTimeMs int64, kind inboundKind) bool {
 	if createTimeMs < 0 {
 		return false
 	}
 	if createTimeMs == 0 {
 		return true
 	}
+	openBurst := kind == inboundStageableAttachment && p.hasOpenStageOrCoalesce(sessionKey, userID)
+
 	p.inboundOrderMu.Lock()
 	defer p.inboundOrderMu.Unlock()
 	if p.inboundOrder == nil {
 		p.inboundOrder = make(map[string]int64)
 	}
-	if createTimeMs < p.inboundOrder[sessionKey] {
-		return false
+	if p.inboundCommitted == nil {
+		p.inboundCommitted = make(map[string]int64)
 	}
-	p.inboundOrder[sessionKey] = createTimeMs
-	return true
+	highWater := p.inboundOrder[sessionKey]
+	committedFloor := p.inboundCommitted[sessionKey]
+
+	if createTimeMs >= highWater {
+		p.inboundOrder[sessionKey] = createTimeMs
+		switch kind {
+		case inboundResetCommand, inboundSlashCommand, inboundControlText, inboundVoice:
+			p.inboundCommitted[sessionKey] = createTimeMs
+		case inboundOrdinaryText:
+			if !p.inboundCoalesceEnabled() {
+				p.inboundCommitted[sessionKey] = createTimeMs
+			}
+		}
+		return true
+	}
+
+	return openBurst && createTimeMs >= committedFloor && (highWater-createTimeMs) <= maxMediaUploadSkewMs
 }
 
 // stagedAttachment represents a pre-registered attachment slot in ingress order.
@@ -419,6 +468,7 @@ func (p *Platform) stageAttachment(sessionKey, userID string, slot *stagedAttach
 
 	slog.Info("weixin: staged attachment",
 		"session_key", sessionKey, "message_id", slot.msgID,
+		"create_time_ms", slot.createTimeMs,
 		"staged", stagedCount, "wait", p.attachmentWaitWindow())
 
 	startDL()
@@ -453,22 +503,31 @@ func (p *Platform) expireAttachmentStage(key string, ref *attachmentStage, gen u
 	p.attachmentStageMu.Unlock()
 
 	defer p.attachmentWG.Done()
+	if sessionKey, _, ok := strings.Cut(key, "\x00"); ok {
+		p.sealInboundCommitted(sessionKey)
+	}
 	p.dispatchStagedBatch(items, h)
 }
 
 func (p *Platform) takeStagedAttachments(sessionKey, userID string) []*stagedAttachment {
 	key := attachmentStageKey(sessionKey, userID)
 	p.attachmentStageMu.Lock()
-	defer p.attachmentStageMu.Unlock()
 	stage := p.attachmentStages[key]
 	if stage == nil {
+		p.attachmentStageMu.Unlock()
 		return nil
 	}
 	delete(p.attachmentStages, key)
 	if stage.timer != nil {
 		stage.timer.Stop()
 	}
-	return stage.items
+	items := stage.items
+	p.attachmentStageMu.Unlock()
+
+	if !p.inboundCoalesceEnabled() {
+		p.sealInboundCommitted(sessionKey)
+	}
+	return items
 }
 
 func (p *Platform) clearStagedAttachments(sessionKey, userID string) int {
@@ -485,6 +544,7 @@ func (p *Platform) clearStagedAttachments(sessionKey, userID string) int {
 	}
 	p.attachmentStageMu.Unlock()
 
+	p.sealInboundCommitted(sessionKey)
 	for _, item := range items {
 		if item != nil && item.cancel != nil {
 			item.cancel()
@@ -647,7 +707,13 @@ func (p *Platform) appendAttachmentToActiveCoalesce(sessionKey, userID string, s
 		slot:         slot,
 	}
 	overflow := p.appendCoalesceEntriesLocked(key, []*coalesceEntry{entry}, h)
+	entryCount := len(p.coalesceBatches[key].entries)
 	p.attachmentStageMu.Unlock()
+
+	slog.Info("weixin: coalescing inbound message",
+		"session_key", sessionKey, "message_id", slot.msgID,
+		"create_time_ms", slot.createTimeMs,
+		"entries", entryCount, "window", p.inboundCoalesceWindow)
 
 	startDL()
 	if len(overflow) > 0 {
@@ -699,7 +765,15 @@ func (p *Platform) enqueueCoalesce(sessionKey, userID string, staged []*stagedAt
 		entries = append(entries, entry)
 	}
 	overflow := p.appendCoalesceEntriesLocked(key, entries, h)
+	entryCount := len(p.coalesceBatches[key].entries)
 	p.attachmentStageMu.Unlock()
+
+	if entry != nil {
+		slog.Info("weixin: coalescing inbound message",
+			"session_key", sessionKey, "message_id", entry.msgID,
+			"create_time_ms", entry.createTimeMs,
+			"entries", entryCount, "window", p.inboundCoalesceWindow)
+	}
 
 	if startDL != nil {
 		startDL()
@@ -731,22 +805,30 @@ func (p *Platform) expireCoalesceBatch(key string, ref *coalesceBatch, gen uint6
 	p.attachmentStageMu.Unlock()
 
 	defer p.attachmentWG.Done()
+	if sessionKey, _, ok := strings.Cut(key, "\x00"); ok {
+		p.sealInboundCommitted(sessionKey)
+	}
 	p.dispatchCoalesceBatch(entries, h)
 }
 
 func (p *Platform) takeCoalesceBatch(sessionKey, userID string) ([]*coalesceEntry, core.MessageHandler) {
 	key := attachmentStageKey(sessionKey, userID)
 	p.attachmentStageMu.Lock()
-	defer p.attachmentStageMu.Unlock()
 	batch := p.coalesceBatches[key]
 	if batch == nil {
+		p.attachmentStageMu.Unlock()
 		return nil, nil
 	}
 	delete(p.coalesceBatches, key)
 	if batch.timer != nil {
 		batch.timer.Stop()
 	}
-	return batch.entries, batch.handler
+	entries := batch.entries
+	h := batch.handler
+	p.attachmentStageMu.Unlock()
+
+	p.sealInboundCommitted(sessionKey)
+	return entries, h
 }
 
 func (p *Platform) coalesceReplyContext(entries []*coalesceEntry) *replyContext {

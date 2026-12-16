@@ -155,6 +155,7 @@ type Platform struct {
 	ingressMu              sync.Mutex
 	inboundOrderMu         sync.Mutex
 	inboundOrder           map[string]int64
+	inboundCommitted       map[string]int64
 	attachmentStageMu      sync.Mutex
 	attachmentStages       map[string]*attachmentStage
 	coalesceBatches        map[string]*coalesceBatch
@@ -314,6 +315,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		attachmentWaitTTL:     attachmentWaitTTL,
 		inboundCoalesceWindow: coalesceWindow,
 		inboundOrder:          make(map[string]int64),
+		inboundCommitted:      make(map[string]int64),
 		attachmentStages:      make(map[string]*attachmentStage),
 		coalesceBatches:       make(map[string]*coalesceBatch),
 		attachmentStopCtx:     attachmentStopCtx,
@@ -635,12 +637,24 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 	}
 
 	sessionKey := sessionKeyPrefix + from
+	items := append([]messageItem(nil), m.ItemList...)
+	body := bodyFromItemList(items)
+	msgID := fmt.Sprintf("%d", m.MessageID)
+	if m.MessageID == 0 {
+		msgID = randomHex(8)
+	}
+	kind := classifyInboundItems(items, body)
+
 	nextEnabled := p.attachmentWaitNextEnabled()
 	coalesceEnabled := p.inboundCoalesceEnabled()
 	orderingEnabled := nextEnabled || coalesceEnabled
+	if orderingEnabled && kind == inboundEmpty {
+		p.ingressMu.Unlock()
+		return nil
+	}
 	admitted := true
 	if orderingEnabled {
-		admitted = p.admitInboundCreateTime(sessionKey, m.CreateTimeMs)
+		admitted = p.admitInboundMessage(sessionKey, from, m.CreateTimeMs, kind)
 	}
 
 	tok := strings.TrimSpace(m.ContextToken)
@@ -649,12 +663,6 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 		p.refreshTypingTicket(ctx, from, tok)
 	}
 
-	items := append([]messageItem(nil), m.ItemList...)
-	body := bodyFromItemList(items)
-	msgID := fmt.Sprintf("%d", m.MessageID)
-	if m.MessageID == 0 {
-		msgID = randomHex(8)
-	}
 	rc := &replyContext{peerUserID: from, contextToken: tok, inbound: true}
 
 	var staged []*stagedAttachment
@@ -662,11 +670,6 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 	var flushH core.MessageHandler
 	userMsgTimeMs := int64(0)
 	if orderingEnabled {
-		kind := classifyInboundItems(items, body)
-		if kind == inboundEmpty {
-			p.ingressMu.Unlock()
-			return nil
-		}
 		if admitted {
 			switch kind {
 			case inboundResetCommand:
@@ -744,6 +747,8 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 		} else {
 			// Stale/replayed delivery retains its create_time_ms so
 			// core.Engine watermark drops it if a newer turn has already been accepted.
+			slog.Info("weixin: inbound create_time older than session floor, bypassing stage/coalesce",
+				"session_key", sessionKey, "message_id", msgID, "create_time_ms", m.CreateTimeMs)
 			userMsgTimeMs = m.CreateTimeMs
 		}
 	}
