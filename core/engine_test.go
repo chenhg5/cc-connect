@@ -18648,3 +18648,74 @@ func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing
 		t.Fatalf("streaming card lost the rendered reference: %q", got)
 	}
 }
+
+func TestApplyPromptContextPrependsCommandOutput(t *testing.T) {
+	e := newTestEngine()
+	e.SetPromptContextCommand(`printf '<ctx>ok</ctx>'`, time.Second)
+
+	got := e.applyPromptContext("hello", "raw prompt", "u1", "Alice", "telegram", "telegram:chat:u1", "chat")
+	want := "<ctx>ok</ctx>\n\nhello"
+	if got != want {
+		t.Fatalf("applyPromptContext() = %q, want %q", got, want)
+	}
+}
+
+func TestApplyPromptContextFailsOpen(t *testing.T) {
+	e := newTestEngine()
+	e.SetPromptContextCommand(`exit 7`, time.Second)
+
+	got := e.applyPromptContext("hello", "raw prompt", "u1", "Alice", "telegram", "telegram:chat:u1", "chat")
+	if got != "hello" {
+		t.Fatalf("applyPromptContext() = %q, want original content", got)
+	}
+}
+
+func TestApplyPromptContextPassesRawContentOnStdin(t *testing.T) {
+	e := newTestEngine()
+	e.SetPromptContextCommand(`read prompt; printf '<ctx>%s</ctx>' "$prompt"`, time.Second)
+
+	got := e.applyPromptContext("wrapped", "raw text", "u1", "Alice", "telegram", "telegram:chat:u1", "chat")
+	want := "<ctx>raw text</ctx>\n\nwrapped"
+	if got != want {
+		t.Fatalf("applyPromptContext() = %q, want %q", got, want)
+	}
+}
+
+func TestApplyPromptContextDisabledByDefault(t *testing.T) {
+	e := newTestEngine()
+	if got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c"); got != "hello" {
+		t.Fatalf("applyPromptContext() = %q, want unchanged", got)
+	}
+}
+
+func TestApplyPromptContextIgnoresStderr(t *testing.T) {
+	e := newTestEngine()
+	e.SetPromptContextCommand(`echo warn >&2; printf ok`, time.Second)
+
+	if got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c"); got != "ok\n\nhello" {
+		t.Fatalf("applyPromptContext() = %q, want stdout only", got)
+	}
+}
+
+func TestApplyPromptContextTimeoutFailsOpen(t *testing.T) {
+	e := newTestEngine()
+	e.SetPromptContextCommand(`sleep 5; printf late`, 200*time.Millisecond)
+
+	start := time.Now()
+	got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c")
+	if got != "hello" {
+		t.Fatalf("applyPromptContext() = %q, want original content", got)
+	}
+	if d := time.Since(start); d > 3*time.Second {
+		t.Fatalf("applyPromptContext took %v, want it bounded by timeout", d)
+	}
+}
+
+func TestApplyPromptContextCanBeDisabled(t *testing.T) {
+	e := newTestEngine()
+	e.SetPromptContextCommand(`printf ok`, time.Second)
+	e.SetPromptContextCommand("", 0)
+	if got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c"); got != "hello" {
+		t.Fatalf("applyPromptContext() = %q, want unchanged after disabling", got)
+	}
+}

@@ -767,6 +767,9 @@ func main() {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
 
+		// Wire optional prompt context command
+		applyPromptContextConfig(engine, &proj)
+
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
 			speechCfg := core.SpeechCfg{
@@ -1944,6 +1947,9 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
 
+	// Reload prompt context command
+	applyPromptContextConfig(engine, proj)
+
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
 
@@ -2257,4 +2263,14 @@ func resolveAutoCompressOverheadTokens(configured *int) int {
 		return *configured
 	}
 	return core.DefaultAutoCompressOverheadTokens
+}
+
+// applyPromptContextConfig wires the project's prompt_context_command. An
+// empty command disables the feature, so reloads can also turn it off.
+func applyPromptContextConfig(engine *core.Engine, proj *config.ProjectConfig) {
+	timeout := 3 * time.Second
+	if proj.PromptContextTimeoutSecs != nil && *proj.PromptContextTimeoutSecs > 0 {
+		timeout = time.Duration(*proj.PromptContextTimeoutSecs) * time.Second
+	}
+	engine.SetPromptContextCommand(proj.PromptContextCommand, timeout)
 }

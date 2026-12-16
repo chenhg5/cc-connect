@@ -368,6 +368,8 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
+	promptContextCommand  string
+	promptContextTimeout  time.Duration
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -1145,6 +1147,17 @@ func (e *Engine) SetSkipGit(skipGit bool) {
 // accordingly (e.g. personal task views, role-based access control).
 func (e *Engine) SetInjectSender(v bool) {
 	e.injectSender = v
+}
+
+// SetPromptContextCommand configures an optional fail-open command whose stdout
+// is prepended to each user prompt before it is sent to the agent. The raw user
+// message is passed on stdin. An empty command disables the feature.
+func (e *Engine) SetPromptContextCommand(command string, timeout time.Duration) {
+	e.promptContextCommand = strings.TrimSpace(command)
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	e.promptContextTimeout = timeout
 }
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.
@@ -4775,6 +4788,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+	promptContent = e.applyPromptContext(promptContent, msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	promptContent, bootstrapHistory := e.historyBootstrapPrompt(session, agent.Name(), promptContent)
 
 	sendStart := time.Now()
@@ -7942,6 +7956,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedPrompt := queued.content
 				if !synthetic {
 					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+					queuedPrompt = e.applyPromptContext(queuedPrompt, queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 				}
 
 				state.mu.Lock()
@@ -8356,6 +8371,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+		prompt = e.applyPromptContext(prompt, queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
@@ -18998,6 +19014,46 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s]\n%s", userID, safeName, platform, chatID, content)
 	}
 	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s]\n%s", userID, platform, chatID, content)
+}
+
+// applyPromptContext runs the configured prompt context command and prepends
+// its trimmed stdout to content (stderr is never injected). It fails open: on error, timeout, or empty
+// output the original content is returned unchanged.
+func (e *Engine) applyPromptContext(content, rawContent, userID, userName, platform, sessionKey, channelKey string) string {
+	if strings.TrimSpace(e.promptContextCommand) == "" {
+		return content
+	}
+	timeout := e.promptContextTimeout
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(e.ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", e.promptContextCommand)
+	cmd.WaitDelay = time.Second
+	cmd.Stdin = strings.NewReader(rawContent)
+	cmd.Env = append(os.Environ(),
+		"CC_PROMPT_PROJECT="+e.name,
+		"CC_PROMPT_PLATFORM="+platform,
+		"CC_PROMPT_SESSION_KEY="+sessionKey,
+		"CC_PROMPT_CHANNEL_KEY="+channelKey,
+		"CC_PROMPT_USER_ID="+userID,
+		"CC_PROMPT_USER_NAME="+userName,
+	)
+	output, err := cmd.Output()
+	if err != nil {
+		var stderr string
+		if ee, ok := err.(*exec.ExitError); ok {
+			stderr = truncateStr(strings.TrimSpace(string(ee.Stderr)), 300)
+		}
+		slog.Warn("prompt context command failed", "project", e.name, "error", err, "stderr", stderr)
+		return content
+	}
+	contextText := strings.TrimSpace(string(output))
+	if contextText == "" {
+		return content
+	}
+	return contextText + "\n\n" + content
 }
 
 func extractChannelID(sessionKey string) string {

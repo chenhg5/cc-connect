@@ -818,6 +818,11 @@ name = "my-backend"
 #                                   # 隐藏 footer 第一行：model · [effort ·] out/in/cw/cr · ctx %（默认 true 显示）
 # show_workdir_indicator = false   # Hide the footer's second line: workspace directory (default: true)
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
+# prompt_context_command = ""       # Optional command; stdout is prepended to each prompt (raw message on stdin; CC_PROMPT_* env vars)
+#                                   # 可选命令；其标准输出会在每次发送给 agent 前注入到 prompt 前面（原始消息走 stdin，附 CC_PROMPT_* 环境变量）
+# prompt_context_timeout_secs = 3   # Timeout in seconds (values <= 0 use 3); errors/timeouts fail open. Runs before every prompt,
+#                                   # including cron (CC_PROMPT_USER_ID=cron), so keep it fast.
+#                                   # 超时秒数（<=0 按 3 秒）；失败或超时不阻塞原消息。每条 prompt 前都会运行（含 cron），请保持快速
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
