@@ -503,6 +503,7 @@ type Engine struct {
 	taskStatuses      *TaskStatusStore
 	replayClaims      *replayStore
 	admissions        *inboundAdmissions // opt-in; nil keeps the existing inbound path
+	timerRuns         sync.Map           // timer job ID → interactive key of the running agent turn
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -2036,6 +2037,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		if workspaceDir != "" {
 			iKey = workspaceDir + ":" + iKey
 		}
+		defer e.trackTimerRun(job.ID, iKey)()
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
 		return nil
@@ -2051,6 +2053,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	if workspaceDir != "" {
 		iKey = workspaceDir + ":" + sessionKey
 	}
+	defer e.trackTimerRun(job.ID, iKey)()
 	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, sessionKey, lockGen)
 	return nil
 }
@@ -3361,7 +3364,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		// Workspace management can repair an unavailable binding. Dispatch
 		// through the ordinary role/command gates before resolving or starting
 		// its current agent, which may be exactly what the user needs to fix.
-		if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+		if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 			parts := splitCommandArgs(content)
 			cmdID := matchPrefix(strings.ToLower(strings.TrimPrefix(parts[0], "/")), builtinCommands)
 			if cmdID == "workspace" || cmdID == "ws" {
@@ -3441,7 +3444,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
 	}
 
-	if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "/") {
+	if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
 		}
@@ -3472,7 +3475,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 
 	// "!" prefix: treat as shell command (same as /shell)
 	// Placed after permission handling so "!yes" doesn't hijack permission responses.
-	if !strictVoicePrompt && len(msg.Images) == 0 && strings.HasPrefix(content, "!") {
+	if !strictVoicePrompt && strings.HasPrefix(content, "!") {
 		shellCmd := strings.TrimSpace(content[1:])
 		if shellCmd != "" {
 			// Check disabled / admin just like handleCommand does for "shell"
@@ -5155,7 +5158,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// can detect the mismatch and we should clear the ID rather than
 	// resume a conversation that has nothing to do with this project.
 	if startSessionID != "" {
-		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID) {
+		if validator, ok := agent.(SessionIDValidator); ok && !validator.ValidateSessionID(e.ctx, startSessionID, session.GetAgentCwd()) {
 			slog.Warn("session ID does not belong to this project, clearing it",
 				"session_key", sessionKey, "invalid_session_id", startSessionID)
 			session.SetAgentSessionID("", agent.Name())
@@ -5273,6 +5276,55 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	})
 
 	return state
+}
+
+// trackTimerRun records the interactive key of a timer turn so the scheduler
+// can abort it on timeout. The returned func forgets it again.
+func (e *Engine) trackTimerRun(jobID, iKey string) func() {
+	e.timerRuns.Store(jobID, iKey)
+	return func() { e.timerRuns.CompareAndDelete(jobID, iKey) }
+}
+
+const (
+	// timerAbortRegisterGrace bounds the polling between stop attempts while a
+	// tracked run has not registered its interactive state yet. It does not
+	// bound the whole abort: the state is registered only after the agent
+	// process has started, and each stop attempt waits on interactiveMu, which
+	// is held across that start, so the abort lasts at least as long as the
+	// agent start (see slowAgentStart).
+	timerAbortRegisterGrace = 250 * time.Millisecond
+	timerAbortRegisterPoll  = 10 * time.Millisecond
+)
+
+// errTimerRunAborted is reported to users whose messages were queued behind a
+// timer turn that was stopped on timeout.
+var errTimerRunAborted = errors.New("the background task timed out and was stopped; please resend your message")
+
+// AbortTimerRun stops the agent turn of a timer run the scheduler gave up on,
+// so the agent process does not outlive the job. It uses the turn-stop path
+// rather than cleanupInteractiveState because in reuse mode the run borrows
+// the chat's own interactive key: no "session reset" goes to that chat, and
+// messages the user queued behind the turn are reported as dropped. For agents
+// without AgentSessionCanceller this closes the chat's agent process; the next
+// message starts a new one and resumes the saved session. It returns false,
+// and keeps the run tracked, if no turn of that job could be stopped.
+func (e *Engine) AbortTimerRun(jobID string) bool {
+	v, ok := e.timerRuns.Load(jobID)
+	if !ok {
+		return false
+	}
+	key := v.(string)
+	deadline := time.Now().Add(timerAbortRegisterGrace)
+	for {
+		if e.stopInteractiveSessionWithOptions(key, false, errTimerRunAborted) {
+			e.timerRuns.CompareAndDelete(jobID, key)
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(timerAbortRegisterPoll)
+	}
 }
 
 // cleanupInteractiveState removes the interactive state for the given session key
@@ -7311,6 +7363,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							}
 						}
 					}
+					// Persist the agent's real cwd every turn, not only when the session
+					// id changes: the id is often set earlier (event path / initial
+					// create) while the cwd is known only after the CLI init event, so
+					// gating cwd capture on an id change would miss it. SetAgentCwd
+					// ignores empty and is idempotent, so running it each turn is safe.
+					// Resume validation reads it back (issue #599 + restart resume).
+					if c, ok := state.agentSession.(interface{ CurrentCwd() string }); ok {
+						session.SetAgentCwd(c.CurrentCwd())
+					}
 					sessions.Save()
 				}
 			}
@@ -8769,8 +8830,12 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 			e.executeSkill(p, msg, skill, args)
 			return true
 		}
-		// Not a cc-connect command — notify user, then fall through to agent
-		e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
+		// Not a cc-connect command — notify user, then fall through to agent.
+		// Skip the notice when attachments are present so image/file captions
+		// starting with "/" fall through silently.
+		if len(msg.Images) == 0 && len(msg.Files) == 0 {
+			e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
+		}
 		return false
 	}
 	return true
@@ -12501,14 +12566,17 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 }
 
 func (e *Engine) stopInteractiveSession(sessionKey string, quietPlatform Platform, quietReplyCtx any) bool {
-	return e.stopInteractiveSessionWithOptions(sessionKey, true)
+	return e.stopInteractiveSessionWithOptions(sessionKey, true, nil)
 }
 
 func (e *Engine) stopInteractiveSessionSilently(sessionKey string) bool {
-	return e.stopInteractiveSessionWithOptions(sessionKey, false)
+	return e.stopInteractiveSessionWithOptions(sessionKey, false, nil)
 }
 
-func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool) bool {
+// stopInteractiveSessionWithOptions stops the turn on sessionKey. Messages queued
+// behind it are reported with queuedReason when it is non-nil, with the default
+// reason when notifyQueued is set, and dropped silently otherwise.
+func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool, queuedReason error) bool {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
@@ -12566,7 +12634,9 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		if pending != nil {
 			pending.resolve()
 		}
-		if notifyQueued {
+		if queuedReason != nil {
+			e.notifyDroppedQueuedMessages(state, queuedReason)
+		} else if notifyQueued {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("session cancelled"))
 		} else {
 			state.mu.Lock()
@@ -12626,7 +12696,9 @@ normalCleanup:
 	if pending != nil {
 		pending.resolve()
 	}
-	if notifyQueued {
+	if queuedReason != nil {
+		e.notifyDroppedQueuedMessages(state, queuedReason)
+	} else if notifyQueued {
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 	} else {
 		state.mu.Lock()
