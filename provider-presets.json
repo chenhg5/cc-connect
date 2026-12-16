@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "fluence",
+      "display_name": "Fluence",
+      "description": "Models from many labs behind one key, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "一个密钥即可使用多家厂商的模型，支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://inference.fluence.cloud",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.fluence.cloud",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-flashx", "deepseek/deepseek-v4-pro", "minimax/minimax-m4", "qwen/qwen3.8-max"]
+        },
+        "codex": {
+          "base_url": "https://api.fluence.cloud/v1",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "openai/gpt-6.2-sol", "z-ai/glm-5.3-flashx", "deepseek/deepseek-v4-pro", "qwen/qwen3.8-max"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.fluence.cloud/v1",
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-flashx", "deepseek/deepseek-v4-pro", "minimax/minimax-m4", "qwen/qwen3.8-max"]
+        }
+      }
     }
   ]
 }
