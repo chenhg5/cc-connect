@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -536,5 +537,231 @@ func TestSubagentCards_DisplayChangesWhileSubagentRuns(t *testing.T) {
 	<-toggled
 	if cards[cardA] == nil || cards[cardA].State != ProgressCardStateCompleted {
 		t.Fatalf("subagent card did not complete: %+v", cards[cardA])
+	}
+}
+
+type flakyUpdateCardPlatform struct {
+	*cardRecorderPlatform
+	attemptsMu  sync.Mutex
+	attempts    int
+	failUpdates int
+	onUpdate    func(attempt int)
+}
+
+func (p *flakyUpdateCardPlatform) UpdateMessage(ctx context.Context, handle any, content string) error {
+	p.attemptsMu.Lock()
+	p.attempts++
+	attempt := p.attempts
+	fail := attempt <= p.failUpdates
+	p.attemptsMu.Unlock()
+	if p.onUpdate != nil {
+		p.onUpdate(attempt)
+	}
+	if fail {
+		return errors.New("transient update failure")
+	}
+	return p.cardRecorderPlatform.UpdateMessage(ctx, handle, content)
+}
+
+func (p *flakyUpdateCardPlatform) updateAttempts() int {
+	p.attemptsMu.Lock()
+	defer p.attemptsMu.Unlock()
+	return p.attempts
+}
+
+// TestSubagentCards_CloseRetriesTransientUpdateFailure verifies that transient
+// UpdateMessage failures while closing a card keep the card open, retry on
+// subsequent ticks, and exit the worker only after the terminal state lands.
+func TestSubagentCards_CloseRetriesTransientUpdateFailure(t *testing.T) {
+	enteredAttempt3 := make(chan struct{})
+	allowAttempt3 := make(chan struct{})
+	var allowOnce sync.Once
+	releaseAttempt3 := func() { allowOnce.Do(func() { close(allowAttempt3) }) }
+	defer releaseAttempt3()
+
+	p := &flakyUpdateCardPlatform{
+		cardRecorderPlatform: &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}},
+		failUpdates:          2,
+		onUpdate: func(attempt int) {
+			if attempt == 3 {
+				close(enteredAttempt3)
+				<-allowAttempt3
+			}
+		},
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	state := &interactiveState{platform: p, replyCtx: "ctx"}
+
+	sc := e.subagentCardsFor(state)
+	sc.tickInterval = 5 * time.Millisecond
+	sc.cardInterval = 20 * time.Millisecond
+
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{
+		ID:     "a",
+		Phase:  SubagentStarted,
+		Title:  "Count to three",
+		Kind:   "general-purpose",
+		Prompt: "count 1 2 3",
+	}))
+	e.handleSubagentEvent(state, subagentEvent(SubagentEvent{
+		ID:     "a",
+		Phase:  SubagentFinished,
+		Status: "completed",
+	}))
+
+	select {
+	case <-enteredAttempt3:
+	case <-time.After(3 * time.Second):
+		t.Fatalf("timed out waiting for 3rd close attempt (attempts=%d)", p.updateAttempts())
+	}
+
+	// Across the first two failures, the card must remain open and the worker alive.
+	sc.mu.Lock()
+	openWhileRetrying := sc.open
+	runningWhileRetrying := sc.running
+	sc.mu.Unlock()
+	if openWhileRetrying != 1 || !runningWhileRetrying {
+		t.Fatalf("while retrying close: open=%d running=%v, want open=1 running=true", openWhileRetrying, runningWhileRetrying)
+	}
+	if card := p.cards(t)[cardA]; card == nil || card.State != ProgressCardStateRunning {
+		t.Fatalf("card state before 3rd attempt = %+v, want running", card)
+	}
+
+	releaseAttempt3()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		sc.mu.Lock()
+		open := sc.open
+		running := sc.running
+		sc.mu.Unlock()
+		if open == 0 && !running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("worker did not close and exit after recovery: open=%d running=%v", open, running)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	if got := p.updateAttempts(); got != 3 {
+		t.Fatalf("UpdateMessage attempts = %d, want 3", got)
+	}
+	if card := p.cards(t)[cardA]; card == nil || card.State != ProgressCardStateCompleted {
+		t.Fatalf("final card = %+v, want completed", card)
+	}
+}
+
+// TestSubagentCards_FlushPendingAndReopenRecoverAfterTransientFailure verifies
+// that a transient UpdateMessage failure in flushPending does not poison the
+// writer, and waking a card whose close failed keeps the card running.
+func TestSubagentCards_FlushPendingAndReopenRecoverAfterTransientFailure(t *testing.T) {
+	p := &flakyUpdateCardPlatform{
+		cardRecorderPlatform: &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}},
+		failUpdates:          1,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	c := &subagentCards{e: e, cards: make(map[string]*subagentCard)}
+	apply := func(ev SubagentEvent) {
+		ev.ID = "a"
+		c.apply(subagentOp{event: ev, platform: p, replyCtx: "ctx"})
+	}
+
+	apply(SubagentEvent{Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count"})
+	card := c.cards["a"]
+	card.writer.lastUpdateAt = time.Now()
+	apply(SubagentEvent{Phase: SubagentStep, Step: ProgressCardEntry{Kind: ProgressEntryInfo, Text: "step 1"}})
+
+	// 1st UpdateMessage (in flushPending) fails transiently; writer must stay alive.
+	card.writer.lastUpdateAt = time.Time{}
+	c.flush(card)
+	if card.writer.failed {
+		t.Fatal("flushPending permanently marked writer failed on transient error")
+	}
+	if card.writer.lastUpdateAt.IsZero() {
+		t.Fatal("flushPending did not back off lastUpdateAt after error")
+	}
+
+	// 2nd UpdateMessage succeeds and delivers step 1.
+	card.writer.lastUpdateAt = time.Time{}
+	c.flush(card)
+	if got := strings.Join(cardTexts(p.cards(t)[cardA]), "\n"); got != "info|count\ninfo|step 1" {
+		t.Fatalf("after flushPending recovery = %q, want count + step 1", got)
+	}
+
+	// Close fails transiently (attempt #3), then SubagentStarted wakes the card.
+	p.attemptsMu.Lock()
+	p.failUpdates = 3
+	p.attemptsMu.Unlock()
+	card.writer.lastUpdateAt = time.Time{}
+	apply(SubagentEvent{Phase: SubagentFinished, Status: "completed"})
+	if c.open != 1 || card.state != ProgressCardStateCompleted {
+		t.Fatalf("after failed close: open=%d state=%q, want open=1 state=completed", c.open, card.state)
+	}
+
+	apply(SubagentEvent{Phase: SubagentStarted})
+	if card.finished || card.state != "" || c.open != 1 || card.writer.state != ProgressCardStateRunning {
+		t.Fatalf("after reopen on failed close: finished=%v state=%q open=%d writer.state=%q",
+			card.finished, card.state, c.open, card.writer.state)
+	}
+	apply(SubagentEvent{Phase: SubagentStep, Step: ProgressCardEntry{Kind: ProgressEntryInfo, Text: "woken step"}})
+	card.writer.lastUpdateAt = time.Time{}
+	c.flush(card)
+	if cardPayload := p.cards(t)[cardA]; cardPayload.State != ProgressCardStateRunning || !strings.Contains(strings.Join(cardTexts(cardPayload), "\n"), "woken step") {
+		t.Fatalf("reopened card = %+v, want running with woken step", cardPayload)
+	}
+
+	card.writer.lastUpdateAt = time.Time{}
+	apply(SubagentEvent{Phase: SubagentFinished, Status: "completed"})
+	if c.open != 0 {
+		t.Fatalf("open = %d, want 0 after final close", c.open)
+	}
+	if cardPayload := p.cards(t)[cardA]; cardPayload.State != ProgressCardStateCompleted {
+		t.Fatalf("final card state = %q, want completed", cardPayload.State)
+	}
+}
+
+// TestSubagentCards_CloseGivesUpAfterMaxRetries ensures persistent UpdateMessage
+// errors eventually give up so the card does not remain open indefinitely.
+func TestSubagentCards_CloseGivesUpAfterMaxRetries(t *testing.T) {
+	p := &flakyUpdateCardPlatform{
+		cardRecorderPlatform: &cardRecorderPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}},
+		failUpdates:          subagentCardCloseMaxRetries + 5,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+	c := &subagentCards{e: e, cards: make(map[string]*subagentCard)}
+
+	c.apply(subagentOp{
+		event:    SubagentEvent{ID: "a", Phase: SubagentStarted, Title: "Count to three", Kind: "general-purpose", Prompt: "count"},
+		platform: p,
+		replyCtx: "ctx",
+	})
+	card := c.cards["a"]
+	card.writer.lastUpdateAt = time.Time{}
+	c.apply(subagentOp{
+		event:    SubagentEvent{ID: "a", Phase: SubagentFinished, Status: "completed"},
+		platform: p,
+		replyCtx: "ctx",
+	})
+
+	for i := 0; i < subagentCardCloseMaxRetries-1; i++ {
+		if c.open != 1 || card.state != ProgressCardStateCompleted {
+			t.Fatalf("gave up early on retry %d: open=%d state=%q", i+1, c.open, card.state)
+		}
+		card.writer.lastUpdateAt = time.Time{}
+		c.flush(card)
+	}
+	if c.open != 1 || card.state != ProgressCardStateCompleted {
+		t.Fatalf("gave up on retry %d: open=%d state=%q", subagentCardCloseMaxRetries, c.open, card.state)
+	}
+
+	// One more failure exceeds subagentCardCloseMaxRetries and closes out.
+	card.writer.lastUpdateAt = time.Time{}
+	c.flush(card)
+	if c.open != 0 || card.state != "" {
+		t.Fatalf("did not give up after %d retries: open=%d state=%q", subagentCardCloseMaxRetries, c.open, card.state)
 	}
 }

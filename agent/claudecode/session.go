@@ -712,6 +712,14 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 		return
 	}
 
+	// Sidechain frames without a parent_tool_use_id must stay out of the main
+	// turn so they neither leak into EventText/EventToolUse nor overwrite
+	// lastUsage.
+	if isSidechain, _ := raw["isSidechain"].(bool); isSidechain && (eventType == "assistant" || eventType == "user") {
+		slog.Debug("claudeSession: suppressing sidechain event", "type", eventType)
+		return
+	}
+
 	switch eventType {
 	case "rate_limit_event":
 		// Field names follow the CLI's SDKRateLimitEvent (status, resetsAt,

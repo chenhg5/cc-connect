@@ -1766,3 +1766,60 @@ func TestForegroundSubagentClosesOnItsToolResult(t *testing.T) {
 		t.Fatalf("subagent events = %q, want %q", got, want)
 	}
 }
+
+// TestHandleSidechainWithoutParentIsSuppressed ensures an assistant or user
+// frame marked isSidechain=true without parent_tool_use_id cannot leak into
+// foreground reply/progress events or overwrite the main session's lastUsage.
+func TestHandleSidechainWithoutParentIsSuppressed(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	cs := &claudeSession{events: make(chan core.Event, 16), ctx: ctx}
+	cs.alive.Store(true)
+
+	cs.handleReadLoopLine(`{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"FG-ANSWER"}],"usage":{"input_tokens":120,"cache_creation_input_tokens":30,"cache_read_input_tokens":50,"output_tokens":1}},"parent_tool_use_id":null,"session_id":"s"}`)
+
+	if len(cs.events) != 1 {
+		t.Fatalf("foreground event count = %d, want 1", len(cs.events))
+	}
+	evt := <-cs.events
+	if evt.Type != core.EventText || evt.Content != "FG-ANSWER" {
+		t.Fatalf("foreground event = %#v, want EventText FG-ANSWER", evt)
+	}
+	wantUsage := cs.GetContextUsage()
+	if wantUsage == nil || wantUsage.UsedTokens != 200 {
+		t.Fatalf("precondition lastUsage = %+v, want UsedTokens=200", wantUsage)
+	}
+
+	// Sidechain assistant & user frames without parent_tool_use_id must be suppressed.
+	cs.handleReadLoopLine(`{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":[{"type":"thinking","thinking":"sidechain thought"},{"type":"tool_use","id":"toolu_sc","name":"Bash","input":{"command":"pwd"}},{"type":"text","text":"SIDECHAIN-TEXT"}],"usage":{"input_tokens":9999,"cache_creation_input_tokens":1000,"cache_read_input_tokens":2000,"output_tokens":9}},"session_id":"s"}`)
+	cs.handleReadLoopLine(`{"type":"user","isSidechain":true,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_sc","content":"sidechain output"}]},"parent_tool_use_id":null,"session_id":"s"}`)
+
+	if len(cs.events) != 0 {
+		var leaked []core.Event
+		for len(cs.events) > 0 {
+			leaked = append(leaked, <-cs.events)
+		}
+		t.Fatalf("sidechain without parent leaked events: %+v", leaked)
+	}
+
+	gotUsage := cs.GetContextUsage()
+	if gotUsage == nil || *gotUsage != *wantUsage {
+		t.Fatalf("lastUsage changed after sidechain frame: got %+v, want %+v", gotUsage, wantUsage)
+	}
+
+	// Parent-tagged sidechain messages still route as subagent progress without
+	// affecting foreground text or lastUsage.
+	cs.handleReadLoopLine(`{"type":"assistant","isSidechain":true,"parent_tool_use_id":"toolu_parent","message":{"role":"assistant","content":[{"type":"text","text":"SUBAGENT-PROGRESS"}],"usage":{"input_tokens":5000,"output_tokens":3}},"session_id":"s"}`)
+	if len(cs.events) != 1 {
+		t.Fatalf("parent-tagged sidechain event count = %d, want 1", len(cs.events))
+	}
+	subEvt := <-cs.events
+	if subEvt.Type != core.EventSubagent || subEvt.Subagent == nil || subEvt.Subagent.ID != "toolu_parent" || subEvt.Subagent.Step.Text != "SUBAGENT-PROGRESS" {
+		t.Fatalf("parent-tagged sidechain event = %#v, want EventSubagent for toolu_parent", subEvt)
+	}
+	gotUsage = cs.GetContextUsage()
+	if gotUsage == nil || *gotUsage != *wantUsage {
+		t.Fatalf("lastUsage changed after parent-tagged sidechain frame: got %+v, want %+v", gotUsage, wantUsage)
+	}
+}
