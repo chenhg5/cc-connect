@@ -818,6 +818,22 @@ type StreamingCardPlatform interface {
 	CreateStreamingCard(ctx context.Context, replyCtx any) (StreamingCard, error)
 }
 
+// CardPreviewPlatform opts into transient answer snapshots from agents that
+// can stream an answer before they know its final text.
+type CardPreviewPlatform interface {
+	StreamingCardPlatform
+	WantsCardPreviews() bool
+}
+
+type cardPreviewKey struct{}
+
+// CardPreviewsEnabled reports whether the current interactive session can
+// display EventCardPreview snapshots. Other sessions keep their normal stream.
+func CardPreviewsEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(cardPreviewKey{}).(bool)
+	return enabled
+}
+
 // CardStatus represents the visual status of a card header.
 type CardStatus string
 

@@ -2692,6 +2692,66 @@ func TestCUJ_I5_LocalReferencesPreserveReplyContent(t *testing.T) {
 	}
 }
 
+type cujPreviewAgent struct{ cujAgent }
+
+func (a *cujPreviewAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
+	var events []Event
+	if CardPreviewsEnabled(ctx) {
+		for _, draft := range []string{"NO_RE", "NO_REPLY", "draft", "draft extended"} {
+			events = append(events, Event{Type: EventCardPreview, Content: draft})
+		}
+	}
+	events = append(events, Event{Type: EventText, Content: "corrected answer"}, Event{Type: EventResult, Done: true})
+	a.setNextSessionEvents(events, 0)
+	return a.cujAgent.StartSession(ctx, id)
+}
+
+type cujPreviewPlatform struct{ stubPlatformEngine }
+
+func (p *cujPreviewPlatform) WantsCardPreviews() bool { return true }
+func (p *cujPreviewPlatform) CreateStreamingCard(context.Context, any) (StreamingCard, error) {
+	return p, nil
+}
+func (p *cujPreviewPlatform) Update(ctx context.Context, content string) error {
+	return p.Send(ctx, nil, "update "+content)
+}
+func (p *cujPreviewPlatform) Finalize(ctx context.Context, content string) error {
+	return p.Send(ctx, nil, "final "+content)
+}
+func (p *cujPreviewPlatform) Failed() bool { return false }
+
+// Ask a question, inspect history, then ask on a plain channel.
+func TestCUJ_I6_CardPreviewsStayOutOfHistory(t *testing.T) {
+	cards := &cujPreviewPlatform{stubPlatformEngine{n: "cards"}}
+	plain := &stubPlatformEngine{n: "plain"}
+	agent := &cujPreviewAgent{}
+	e := NewEngine("test", agent, []Platform{cards, plain}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	registerCUJEngineCleanup(t, e)
+	env := &cujEnv{t: t, engine: e, plat: &cards.stubPlatformEngine, agent: &agent.cujAgent}
+	send := func(p Platform, id, content string) {
+		e.ReceiveMessage(p, &Message{Platform: p.Name(), SessionKey: p.Name() + ":reader", UserID: "reader",
+			ReplyCtx: "reader", MessageID: id, Content: content})
+	}
+	send(cards, "1", "first question")
+	env.waitFor("final card", 2*time.Second, func() bool {
+		return env.sentContains("final corrected answer") && !e.sessions.GetOrCreateActive("cards:reader").Busy()
+	})
+	if got := strings.Join(cards.getSent(), "|"); got != "update draft|update draft extended|update corrected answer|final corrected answer" {
+		t.Fatalf("unexpected card writes %q", got)
+	}
+	cards.clearSent()
+	send(cards, "2", "/history")
+	env.waitFor("history", 2*time.Second, func() bool { return env.sentContains("corrected answer") })
+	if got := strings.Join(cards.getSent(), " "); strings.Contains(got, "draft") || strings.Count(got, "corrected answer") != 1 {
+		t.Fatalf("unexpected history %q", got)
+	}
+	send(plain, "3", "second question")
+	env.waitFor("plain reply", 2*time.Second, func() bool { return len(plain.getSent()) > 0 })
+	if got := strings.Join(plain.getSent(), "|"); got != "corrected answer" {
+		t.Fatalf("unexpected plain reply %q", got)
+	}
+}
+
 // ===========================================================================
 // CUJ-H2 · Two platforms attached to the same engine handle concurrent
 // messages without bleeding state into each other.
