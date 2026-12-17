@@ -337,7 +337,11 @@ func startupPortCollision(log string) bool {
 		line = strings.ToLower(line)
 		// A restarted fixture may have persisted scheduled work. Never replay
 		// startup once it has dispatched a message or fired a scheduled job.
-		for _, activity := range []string{"message received", "session spawned", "processing message", "cron: executing job", "timer: executing job", "timer: firing missed job", "timer: new job already due"} {
+		for _, activity := range []string{
+			"message received", "session spawned", "processing message",
+			"cron: executing job", "timer: executing job", "timer: firing missed job", "timer: new job already due",
+			"core.(*engine).handlemessage", "core.(*cronscheduler).runjob", "core.(*timerscheduler).executejob",
+		} {
 			if strings.Contains(line, activity) {
 				return false
 			}
@@ -347,11 +351,14 @@ func startupPortCollision(log string) bool {
 		if strings.Contains(line, "panic:") || strings.Contains(line, "fatal error:") || strings.Contains(line, "fatal:") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=panic") {
 			return false
 		}
-		gateway := strings.Contains(line, "cloud_web: gateway listen:")
-		listener := strings.Contains(line, "bridge: failed to start server") || gateway
-		if listener && (strings.Contains(line, "address already in use") || strings.Contains(line, "only one usage of each socket address")) {
+		addrInUse := strings.Contains(line, "address already in use") || strings.Contains(line, "only one usage of each socket address")
+		gatewayPlain := strings.Contains(line, "cloud_web: gateway listen:") && addrInUse
+		bridgePlain := strings.Contains(line, "bridge: failed to start server") && addrInUse
+		gatewayCause := strings.Contains(line, "startup_cause=listener_addr_in_use")
+		bridgeCause := strings.Contains(line, "startup_cause=bridge_addr_in_use")
+		if gatewayPlain || gatewayCause || bridgePlain || bridgeCause {
 			collision = true
-			gatewayCollision = gatewayCollision || gateway
+			gatewayCollision = gatewayCollision || gatewayPlain || gatewayCause
 			continue
 		}
 		// The gateway bind failure causes this one expected ERROR summary.
@@ -360,7 +367,10 @@ func startupPortCollision(log string) bool {
 		// A later nonfatal WARN (e.g. an unavailable optional API socket)
 		// does not explain a crash or invalidate the known bind failure.
 		errorField := strings.Contains(line, "error=") || strings.Contains(line, `"error":`)
-		expectedExit := gatewayCollision && strings.Contains(line, `msg="all engines failed to start, exiting"`) && !errorField
+		expectedExit := gatewayCollision &&
+			(strings.Contains(line, `msg="all engines failed to start, exiting"`) ||
+				strings.Contains(line, "startup_cause=all_engines_failed")) &&
+			!errorField
 		if !expectedExit && ((!collision && errorField) || strings.Contains(line, "level=error") || strings.HasPrefix(strings.TrimSpace(line), "error:")) {
 			return false
 		}
@@ -405,7 +415,7 @@ func connectWithRetry(t *testing.T, mp *bbplatform.MockPlatform, wsURL, token st
 		}
 		// Do not dial a port another process may currently own. The child
 		// logs this only after its own listener has successfully bound.
-		if !strings.Contains(tail, "bridge: server started") {
+		if !strings.Contains(tail, "bridge: server started") && !strings.Contains(tail, "startup_cause=bridge_started") {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}
