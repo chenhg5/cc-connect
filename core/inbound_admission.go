@@ -504,12 +504,17 @@ func (a *inboundAdmissions) abandonVoice(receipt *InboundCommittedReceipt) {
 	a.reclaimGenerationsLocked()
 }
 
-// handoffInbound closes the permission and reset window immediately before
-// AgentSession.Send. All batch members must still belong to this actor and
-// generation; consumed provider claims are never released on failure.
-func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+// canHandoffInbound checks whether a committed inbound receipt is still valid
+// for handoff without consuming its pending markers. Used by mid-turn
+// injection before attempting delivery so a failed attempt can still fall back
+// to the busy queue.
+func (a *inboundAdmissions) canHandoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.validateInboundHandoffLocked(receipt, p, sessionKey, actorID)
+}
+
+func (a *inboundAdmissions) validateInboundHandoffLocked(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
 	if a.closed || receipt == nil || receipt.owner != a || len(receipt.tokens) == 0 {
 		return ErrInboundUnavailable
 	}
@@ -521,6 +526,18 @@ func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p P
 	}
 	if !sessionActorAllowed(p, sessionKey, actorID) || !a.engine.activeSessionOwned(a.engine.sessions, sessionKey) {
 		return ErrInboundUnavailable
+	}
+	return nil
+}
+
+// handoffInbound closes the permission and reset window immediately before
+// AgentSession.Send. All batch members must still belong to this actor and
+// generation; consumed provider claims are never released on failure.
+func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.validateInboundHandoffLocked(receipt, p, sessionKey, actorID); err != nil {
+		return err
 	}
 	for _, t := range receipt.tokens {
 		t.inboundPending = false
