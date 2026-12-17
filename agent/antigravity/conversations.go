@@ -6,7 +6,9 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -107,6 +109,63 @@ func absPath(p string) string {
 	return p
 }
 
+func isWindowsDrivePath(p string) bool {
+	return len(p) >= 2 &&
+		((p[0] >= 'a' && p[0] <= 'z') || (p[0] >= 'A' && p[0] <= 'Z')) &&
+		p[1] == ':' &&
+		(len(p) == 2 || p[2] == '/' || p[2] == '\\')
+}
+
+func cleanWindowsPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = path.Clean(p)
+	if len(p) == 2 && isWindowsDrivePath(p) {
+		p += "/"
+	}
+	return p
+}
+
+func cleanUNCPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	trimmed := strings.TrimPrefix(p, "//")
+	return "//" + strings.TrimPrefix(path.Clean("/"+trimmed), "/")
+}
+
+func fileURIToPath(rawURI string) (string, bool) {
+	parsed, err := url.Parse(rawURI)
+	if err != nil || !strings.EqualFold(parsed.Scheme, "file") {
+		return "", false
+	}
+	if parsed.Host != "" && !strings.EqualFold(parsed.Host, "localhost") {
+		return cleanUNCPath("//" + parsed.Host + parsed.Path), true
+	}
+	p := parsed.Path
+	if len(p) >= 3 && p[0] == '/' && isWindowsDrivePath(p[1:]) {
+		return cleanWindowsPath(p[1:]), true
+	}
+	return filepath.Clean(filepath.FromSlash(p)), true
+}
+
+func isUNCPath(p string) bool {
+	return strings.HasPrefix(p, `\\`) || strings.HasPrefix(p, "//")
+}
+
+func sameWorkspacePath(uriPath, wantDir string) bool {
+	if isWindowsDrivePath(uriPath) && isWindowsDrivePath(wantDir) {
+		return strings.EqualFold(cleanWindowsPath(uriPath), cleanWindowsPath(wantDir))
+	}
+	if isUNCPath(uriPath) && isUNCPath(wantDir) {
+		return strings.EqualFold(cleanUNCPath(uriPath), cleanUNCPath(wantDir))
+	}
+	if isWindowsDrivePath(uriPath) || isUNCPath(uriPath) || isUNCPath(wantDir) {
+		return false
+	}
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(filepath.Clean(absPath(uriPath)), filepath.Clean(absPath(wantDir)))
+	}
+	return filepath.Clean(uriPath) == filepath.Clean(wantDir)
+}
+
 // workspaceMatches reports whether a JSON list of file:// URIs contains dir.
 func workspaceMatches(raw, dir string) bool {
 	var uris []string
@@ -114,11 +173,11 @@ func workspaceMatches(raw, dir string) bool {
 		return false
 	}
 	for _, u := range uris {
-		parsed, err := url.Parse(u)
-		if err != nil || parsed.Scheme != "file" {
+		uriPath, ok := fileURIToPath(u)
+		if !ok {
 			continue
 		}
-		if filepath.Clean(parsed.Path) == dir {
+		if sameWorkspacePath(uriPath, dir) {
 			return true
 		}
 	}

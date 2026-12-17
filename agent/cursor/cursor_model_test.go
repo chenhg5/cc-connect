@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 func shortTestContext(t *testing.T) (context.Context, context.CancelFunc) {
@@ -112,5 +114,20 @@ func TestAvailableModels_FetchFromAgent(t *testing.T) {
 	if !hasCodex {
 		t.Logf("models: %v", models)
 		t.Log("agent models returned models but none of the expected ones (gpt-5.3-codex, opus-4.6-thinking, auto) - may be OK if CLI output format changed")
+	}
+}
+
+func TestGetModel_ExplicitModelOfferedByProviderWins(t *testing.T) {
+	a := &Agent{
+		model: "aiapi/gpt-5.6-sol",
+		providers: []core.ProviderConfig{{
+			Name:   "aiapi",
+			Model:  "aiapi/deepseek-v4.1-flash",
+			Models: []core.ModelOption{{Name: "aiapi/gpt-5.6-sol"}},
+		}},
+		activeIdx: 0,
+	}
+	if got := a.GetModel(); got != "aiapi/gpt-5.6-sol" {
+		t.Fatalf("GetModel() = %q, want %q", got, "aiapi/gpt-5.6-sol")
 	}
 }

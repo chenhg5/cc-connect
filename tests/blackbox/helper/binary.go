@@ -46,6 +46,8 @@ var (
 // binaryStartTimeout bounds how long the process may take to come up.
 const binaryStartTimeout = 60 * time.Second
 
+const binaryPortAttempts = 5
+
 func binaryPath(t *testing.T) string {
 	t.Helper()
 	if p := os.Getenv("CC_BLACKBOX_BINARY"); p != "" {
@@ -100,7 +102,7 @@ func moduleRoot() (string, error) {
 // and gateway in one binary test cannot receive the same ephemeral port.
 func freePortPair(t *testing.T) (int, int) {
 	t.Helper()
-	bridge, err := net.Listen("tcp", "127.0.0.1:0")
+	bridge, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("blackbox: free bridge port: %v", err)
 	}
@@ -142,10 +144,11 @@ type binaryPlatformSection struct {
 
 // binaryProcess is a running cc-connect started for one Env.
 type binaryProcess struct {
-	cmd     *exec.Cmd
-	logPath string
-	exited  chan struct{}
-	exitErr error
+	cmd      *exec.Cmd
+	logPath  string
+	logStart int64 // ignore earlier attempts when diagnosing a restart
+	exited   chan struct{}
+	exitErr  error
 }
 
 // LogTail returns the last n lines of the process log, with the bridge token
@@ -155,11 +158,16 @@ func (p *binaryProcess) LogTail(n int, token string) string {
 	if err != nil {
 		return fmt.Sprintf("<cannot read %s: %v>", p.logPath, err)
 	}
+	if p.logStart < int64(len(data)) {
+		data = data[p.logStart:]
+	} else {
+		data = nil
+	}
 	if token != "" {
 		data = bytes.ReplaceAll(data, []byte(token), []byte("REDACTED"))
 	}
 	lines := strings.Split(strings.TrimRight(string(data), "\n"), "\n")
-	if len(lines) > n {
+	if n > 0 && len(lines) > n {
 		lines = lines[len(lines)-n:]
 	}
 	return strings.Join(lines, "\n")
@@ -170,12 +178,17 @@ func (p *binaryProcess) LogTail(n int, token string) string {
 // profile.
 func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any) *Env {
 	t.Helper()
+	return newBinaryEnvWithPorts(t, agentType, agentOpts, profile, provider, freePortPair)
+}
 
+// Port selection is injectable only for deterministic startup-race regressions.
+func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any, ports func(*testing.T) (int, int)) *Env {
+	t.Helper()
 	bin := binaryPath(t)
 	home := t.TempDir()
 	dataDir := filepath.Join(home, ".cc-connect")
 	workDir, _ := agentOpts["work_dir"].(string)
-	bridgePort, gatewayPort := freePortPair(t)
+	bridgePort, gatewayPort := ports(t)
 	token := randomToken(t)
 
 	opts := make(map[string]any, len(agentOpts)+1)
@@ -239,16 +252,15 @@ func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, prof
 		agentType: agentType,
 		token:     token,
 		bridgeURL: wsURL,
-		run:       &binaryRun{bin: bin, cfgPath: cfgPath, home: home, workDir: workDir, logPath: logPath},
+		run:       &binaryRun{bin: bin, cfgPath: cfgPath, home: home, workDir: workDir, logPath: logPath, cfg: cfg, ports: ports},
 	}
-	env.startBinary()
-
 	t.Cleanup(func() {
 		env.stopBinary()
-		if t.Failed() {
+		if t.Failed() && env.proc != nil {
 			t.Logf("blackbox: cc-connect log tail (%s):\n%s", logPath, env.proc.LogTail(80, token))
 		}
 	})
+	env.startBinary()
 	return env
 }
 
@@ -256,6 +268,9 @@ func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, prof
 type binaryRun struct {
 	bin, cfgPath, home, workDir, logPath string
 	client                               *bbplatform.BridgeClient
+	cfg                                  binaryConfig
+	ports                                func(*testing.T) (int, int)
+	attempts                             int
 }
 
 // startBinary starts cc-connect and connects the bridge adapter. The log is
@@ -263,28 +278,94 @@ type binaryRun struct {
 func (e *Env) startBinary() {
 	t, r := e.T, e.run
 	t.Helper()
-	logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
-	if err != nil {
-		t.Fatalf("blackbox: open log: %v", err)
+	deadline := time.Now().Add(binaryStartTimeout)
+	for attempt := 1; attempt <= binaryPortAttempts; attempt++ {
+		if attempt > 1 {
+			bridge, gateway := r.ports(t)
+			r.cfg.Bridge["port"] = bridge
+			r.cfg.Projects[0].Platforms[0].Options["listen"] = fmt.Sprintf("127.0.0.1:%d", gateway)
+			var buf bytes.Buffer
+			if err := toml.NewEncoder(&buf).Encode(r.cfg); err != nil {
+				t.Fatalf("blackbox: encode retry config: %v", err)
+			}
+			if err := os.WriteFile(r.cfgPath, buf.Bytes(), 0o600); err != nil {
+				t.Fatalf("blackbox: write retry config: %v", err)
+			}
+			e.bridgeURL = fmt.Sprintf("ws://127.0.0.1:%d/bridge/ws", bridge)
+		}
+		logFile, err := os.OpenFile(r.logPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatalf("blackbox: open log: %v", err)
+		}
+		info, err := logFile.Stat()
+		if err != nil {
+			_ = logFile.Close()
+			t.Fatalf("blackbox: stat log: %v", err)
+		}
+		cmd := exec.Command(r.bin, "--config", r.cfgPath)
+		cmd.Dir = r.workDir
+		cmd.Env = append(os.Environ(), "HOME="+r.home)
+		cmd.Stdout, cmd.Stderr = logFile, logFile
+		setProcessGroup(cmd)
+		if err := cmd.Start(); err != nil {
+			_ = logFile.Close()
+			t.Fatalf("blackbox: start %s: %v", r.bin, err)
+		}
+		proc := &binaryProcess{cmd: cmd, logPath: r.logPath, logStart: info.Size(), exited: make(chan struct{})}
+		go func() { proc.exitErr = cmd.Wait(); _ = logFile.Close(); close(proc.exited) }()
+		e.proc = proc
+		r.attempts++
+		client, err := connectWithRetry(t, e.Platform, e.bridgeURL, e.token, e.Profile, proc, deadline)
+		if err == nil {
+			r.client = client
+			return
+		}
+		stopProcess(proc) // reap the failed process tree before selecting new ports
+		tail := proc.LogTail(0, e.token)
+		if !startupPortCollision(tail) || attempt == binaryPortAttempts || !time.Now().Before(deadline) {
+			t.Fatalf("blackbox: startup attempt %d: %v\n%s", attempt, err, proc.LogTail(60, e.token))
+		}
+		t.Logf("blackbox: startup port collision; retrying before any turn (attempt %d/%d)", attempt, binaryPortAttempts)
 	}
-	cmd := exec.Command(r.bin, "--config", r.cfgPath)
-	cmd.Dir = r.workDir
-	cmd.Env = append(os.Environ(), "HOME="+r.home)
-	cmd.Stdout = logFile
-	cmd.Stderr = logFile
-	setProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
-		_ = logFile.Close()
-		t.Fatalf("blackbox: start %s: %v", r.bin, err)
+}
+
+// Only listener collisions from this child qualify. Authentication, config,
+// model failures and collisions after registration must remain test failures.
+func startupPortCollision(log string) bool {
+	collision, gatewayCollision := false, false
+	for _, line := range strings.Split(log, "\n") {
+		line = strings.ToLower(line)
+		// A restarted fixture may have persisted scheduled work. Never replay
+		// startup once it has dispatched a message or fired a scheduled job.
+		for _, activity := range []string{"message received", "session spawned", "processing message", "cron: executing job", "timer: executing job", "timer: firing missed job", "timer: new job already due"} {
+			if strings.Contains(line, activity) {
+				return false
+			}
+		}
+		// A bind failure must not hide a separate crash in the same attempt,
+		// regardless of which one was logged first.
+		if strings.Contains(line, "panic:") || strings.Contains(line, "fatal error:") || strings.Contains(line, "fatal:") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=panic") {
+			return false
+		}
+		gateway := strings.Contains(line, "cloud_web: gateway listen:")
+		listener := strings.Contains(line, "bridge: failed to start server") || gateway
+		if listener && (strings.Contains(line, "address already in use") || strings.Contains(line, "only one usage of each socket address")) {
+			collision = true
+			gatewayCollision = gatewayCollision || gateway
+			continue
+		}
+		// The gateway bind failure causes this one expected ERROR summary.
+		// Other ERROR records, or an error before the bind failure, are
+		// independent evidence and must retain the original failed attempt.
+		// A later nonfatal WARN (e.g. an unavailable optional API socket)
+		// does not explain a crash or invalidate the known bind failure.
+		errorField := strings.Contains(line, "error=") || strings.Contains(line, `"error":`)
+		expectedExit := gatewayCollision && strings.Contains(line, `msg="all engines failed to start, exiting"`) && !errorField
+		if !expectedExit && ((!collision && errorField) || strings.Contains(line, "level=error") || strings.HasPrefix(strings.TrimSpace(line), "error:")) {
+			return false
+		}
 	}
-	proc := &binaryProcess{cmd: cmd, logPath: r.logPath, exited: make(chan struct{})}
-	go func() {
-		proc.exitErr = cmd.Wait()
-		_ = logFile.Close()
-		close(proc.exited)
-	}()
-	e.proc = proc
-	r.client = connectWithRetry(t, e.Platform, e.bridgeURL, e.token, e.Profile, proc)
+	return collision
 }
 
 func (e *Env) stopBinary() {
@@ -309,26 +390,33 @@ func (e *Env) Restart() {
 	e.startBinary()
 }
 
-func connectWithRetry(t *testing.T, mp *bbplatform.MockPlatform, wsURL, token string, profile bbplatform.Profile, proc *binaryProcess) *bbplatform.BridgeClient {
+func connectWithRetry(t *testing.T, mp *bbplatform.MockPlatform, wsURL, token string, profile bbplatform.Profile, proc *binaryProcess, deadline time.Time) (*bbplatform.BridgeClient, error) {
 	t.Helper()
-	deadline := time.Now().Add(binaryStartTimeout)
 	var lastErr error
 	for time.Now().Before(deadline) {
+		tail := proc.LogTail(0, token)
+		if startupPortCollision(tail) {
+			return nil, fmt.Errorf("child listener address already in use")
+		}
 		select {
 		case <-proc.exited:
-			t.Fatalf("blackbox: cc-connect exited before the bridge came up (%v)\n%s", proc.exitErr, proc.LogTail(60, token))
+			return nil, fmt.Errorf("cc-connect exited before the bridge came up (%v)", proc.exitErr)
 		default:
+		}
+		// Do not dial a port another process may currently own. The child
+		// logs this only after its own listener has successfully bound.
+		if !strings.Contains(tail, "bridge: server started") {
+			time.Sleep(200 * time.Millisecond)
+			continue
 		}
 		c, err := bbplatform.ConnectBridge(mp, wsURL, token, binaryProject, profile)
 		if err == nil {
-			return c
+			return c, nil
 		}
 		lastErr = err
 		time.Sleep(200 * time.Millisecond)
 	}
-	stopProcess(proc)
-	t.Fatalf("blackbox: bridge not reachable within %v: %v\n%s", binaryStartTimeout, lastErr, proc.LogTail(60, token))
-	return nil
+	return nil, fmt.Errorf("bridge not reachable within %v: %v", binaryStartTimeout, lastErr)
 }
 
 func stopProcess(p *binaryProcess) {
