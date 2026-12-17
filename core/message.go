@@ -450,6 +450,16 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
+	QuotedContent     string // explicit quote from the platform, separate from agent-facing ExtraContent
+	// ProviderTimestampAbsent is set only by a trusted provider parser when
+	// the original delivery truly has no creation timestamp. A zero time from
+	// an asynchronous continuation must leave this false. Strict adapters may
+	// use the legacy entry only for an unaggregated original delivery with this
+	// explicit provenance.
+	ProviderTimestampAbsent bool
+	strictLegacyClaimed     bool                     // Set by Core only after a strict original's durable claim.
+	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
+	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
 	// forwards the answer and replaces the original card with the rendered
 	// result in the callback response (e.g. Feishu askq: option clicks and
@@ -464,6 +474,7 @@ type Message struct {
 type EventType string
 
 const (
+	EventCardPreview       EventType = "card_preview"       // transient answer snapshot, never part of history
 	EventText              EventType = "text"               // intermediate or final text
 	EventHookRejected      EventType = "hook_rejected"      // Stop hook rejected prior assistant text
 	EventToolUse           EventType = "tool_use"           // tool invocation info
@@ -522,6 +533,8 @@ const (
 type Event struct {
 	Type                     EventType
 	Content                  string
+	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
+	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string         // human-readable summary of tool input
 	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
@@ -543,6 +556,11 @@ type Event struct {
 	Synthetic                bool           // true if this is a synthetic/generated message (not from real user)
 	ModelSwitch              *ModelSwitch   // populated for EventModelSwitch
 }
+
+const (
+	TextPhaseCommentary  = "commentary"
+	TextPhaseFinalAnswer = "final_answer"
+)
 
 // HistoryEntry is one turn in a conversation.
 type HistoryEntry struct {

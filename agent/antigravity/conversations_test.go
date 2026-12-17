@@ -3,11 +3,38 @@ package antigravity
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
+	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
+
+func setTestHome(t *testing.T, home string) {
+	t.Helper()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+}
+
+func workspaceURIJSON(t *testing.T, dirs ...string) string {
+	t.Helper()
+	uris := make([]string, 0, len(dirs))
+	for _, dir := range dirs {
+		p := filepath.ToSlash(dir)
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+		uris = append(uris, (&url.URL{Scheme: "file", Path: p}).String())
+	}
+	data, err := json.Marshal(uris)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(data)
+}
 
 func writeAgyIndex(t *testing.T, cliDir string, rows [][]any) {
 	t.Helper()
@@ -71,11 +98,11 @@ func TestListAgyConversations_NoIndex(t *testing.T) {
 
 func TestAgentListAndDeleteUseConversationStore(t *testing.T) {
 	home := t.TempDir()
-	t.Setenv("HOME", home)
+	setTestHome(t, home)
 	workDir := t.TempDir()
 	cliDir := filepath.Join(home, ".gemini", "antigravity-cli")
 	writeAgyIndex(t, cliDir, [][]any{
-		{"conv-1", "hello", "", 2, "2026-10-29 03:15:22+00:00", `["file://` + workDir + `"]`, ""},
+		{"conv-1", "hello", "", 2, "2026-10-29 03:15:22+00:00", workspaceURIJSON(t, workDir), ""},
 	})
 
 	a := &Agent{workDir: workDir, activeIdx: -1}
@@ -98,7 +125,7 @@ func TestDetectNewAgyConversation(t *testing.T) {
 	newDir := func(t *testing.T) string {
 		t.Helper()
 		home := t.TempDir()
-		t.Setenv("HOME", home)
+		setTestHome(t, home)
 		dir := filepath.Join(home, ".gemini", "antigravity-cli", "conversations")
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
@@ -172,4 +199,103 @@ func TestDetectNewAgyConversation(t *testing.T) {
 			t.Fatalf("detectNewAgyConversation = %q (%q), want none", got, reason)
 		}
 	})
+}
+
+func TestWorkspaceMatches_WindowsFileURIs(t *testing.T) {
+	tests := []struct {
+		name    string
+		raw     string
+		wantDir string
+		want    bool
+	}{
+		{
+			name:    "windows drive uppercase percent-encoded",
+			raw:     `["file:///D:/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace"]`,
+			wantDir: `D:\我的坚果云\AgentWorkspace`,
+			want:    true,
+		},
+		{
+			name:    "windows drive lowercase encoded colon and trailing slash",
+			raw:     `["file:///d%3A/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace/"]`,
+			wantDir: `D:\我的坚果云\AgentWorkspace`,
+			want:    true,
+		},
+		{
+			name:    "windows drive root",
+			raw:     `["file:///D:/"]`,
+			wantDir: `D:\`,
+			want:    true,
+		},
+		{
+			name:    "windows drive root without trailing slash",
+			raw:     `["file:///D:"]`,
+			wantDir: `D:\`,
+			want:    true,
+		},
+		{
+			name:    "windows localhost authority",
+			raw:     `["file://localhost/D:/proj"]`,
+			wantDir: `D:\proj`,
+			want:    true,
+		},
+		{
+			name:    "windows UNC path",
+			raw:     `["file://fileserver/share/proj/"]`,
+			wantDir: `\\fileserver\share\proj`,
+			want:    true,
+		},
+		{
+			name:    "different subdirectory does not match",
+			raw:     `["file:///D:/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace/Investment"]`,
+			wantDir: `D:\我的坚果云\AgentWorkspace`,
+			want:    false,
+		},
+		{
+			name:    "different drive letter does not match",
+			raw:     `["file:///C:/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace"]`,
+			wantDir: `D:\我的坚果云\AgentWorkspace`,
+			want:    false,
+		},
+		{
+			name:    "posix path matches",
+			raw:     `["file:///work/proj"]`,
+			wantDir: `/work/proj`,
+			want:    true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := workspaceMatches(tc.raw, tc.wantDir); got != tc.want {
+				t.Fatalf("workspaceMatches(%s, %q) = %v, want %v", tc.raw, tc.wantDir, got, tc.want)
+			}
+		})
+	}
+
+	if runtime.GOOS != "windows" {
+		if workspaceMatches(`["file:///Work/Proj"]`, `/work/proj`) {
+			t.Fatal("expected POSIX workspace matching to remain case-sensitive")
+		}
+	}
+}
+
+func TestListAgyConversations_WindowsDriveURIs(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows drive-letter absPath test")
+	}
+	cliDir := t.TempDir()
+	writeAgyIndex(t, cliDir, [][]any{
+		{"upper-drive", "Upper", "", 4, "2026-12-16 13:58:59+00:00", `["file:///D:/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace"]`, ""},
+		{"lower-drive", "Lower", "", 6, "2026-12-16 14:00:00+00:00", `["file:///d%3A/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace/"]`, ""},
+		{"sub-dir", "Subdir", "", 2, "2026-12-16 14:01:00+00:00", `["file:///D:/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace/Investment"]`, ""},
+		{"child", "Child", "", 1, "2026-12-16 14:02:00+00:00", `["file:///D:/%E6%88%91%E7%9A%84%E5%9D%9A%E6%9E%9C%E4%BA%91/AgentWorkspace"]`, "lower-drive"},
+	})
+
+	sessions, found, err := listAgyConversations(cliDir, `D:\我的坚果云\AgentWorkspace`)
+	if err != nil || !found {
+		t.Fatalf("found=%v err=%v", found, err)
+	}
+	if len(sessions) != 2 || sessions[0].ID != "lower-drive" || sessions[1].ID != "upper-drive" {
+		t.Fatalf("sessions = %+v, want [lower-drive upper-drive]", sessions)
+	}
 }
