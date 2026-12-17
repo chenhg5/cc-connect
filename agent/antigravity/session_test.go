@@ -815,3 +815,49 @@ func TestCappedTailBuffer_RetainsTailAndCapsSize(t *testing.T) {
 		t.Fatalf("overflow String() = %q, want ...(stderr truncated)\\n34567890XY", got)
 	}
 }
+
+// Synthetic update_steps progress is not an answer: a turn that only produced
+// progress and then an empty SUCCESS must still report the missing response.
+func TestAntigravitySession_UpdateStepsProgressDoesNotMaskEmptyResponse(t *testing.T) {
+	const output = `{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Run tests","status":"pending"}]}}}}
+{"event":"result","result":{"status":"SUCCESS","response":""}}`
+	t.Setenv("HOME", t.TempDir())
+	cmdPath := filepath.Join(t.TempDir(), "fake-agy.sh")
+	script := "#!/bin/sh\ncat <<'AGY_OUTPUT'\n" + output + "\nAGY_OUTPUT\n"
+	if err := os.WriteFile(cmdPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	s, err := newAntigravitySession(context.Background(), cmdPath, nil, t.TempDir(), "", "", "yolo", "existing-session", nil, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	s.stepProgress = true
+	if err := s.Send("test", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	var text strings.Builder
+	var responseErr error
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case event := <-s.Events():
+			switch event.Type {
+			case core.EventText:
+				text.WriteString(event.Content)
+			case core.EventError:
+				responseErr = event.Error
+			case core.EventResult:
+				if !strings.Contains(text.String(), "Inspect config") {
+					t.Fatalf("text = %q, want the update_steps progress", text.String())
+				}
+				if responseErr == nil || !strings.Contains(responseErr.Error(), "without producing a response") {
+					t.Fatalf("error = %v, want missing response diagnostic", responseErr)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timeout waiting for the turn to finish")
+		}
+	}
+}

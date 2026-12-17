@@ -15,8 +15,10 @@ type agyOutputParser struct {
 	resultSucceeded   bool
 	checkpointDone    bool
 	sessionID         string
+	// hasText tracks model-authored text only; synthetic update_steps
+	// progress never counts as an answer.
 	hasText           bool
-	hasModelText      bool
+	stepProgress      bool // opt-in: surface update_steps checklist progress
 	textSinceLastTool bool
 	toolSteps         map[int]bool
 	prevStepStatus    map[string]string
@@ -109,7 +111,6 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 				// Whitespace belongs in the stream but does not replace a terminal response.
 				if strings.TrimSpace(step.TextDelta) != "" {
 					p.hasText = true
-					p.hasModelText = true
 					p.textSinceLastTool = true
 				}
 				events = append(events, core.Event{Type: core.EventText, Content: step.TextDelta})
@@ -128,11 +129,10 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 			}
 			if !p.toolSteps[step.StepIndex] {
 				p.toolSteps[step.StepIndex] = true
-				if toolName == "update_steps" && input != nil {
+				if p.stepProgress && toolName == "update_steps" && input != nil {
 					steps := parseUpdateStepsParam(input)
 					if summary := formatUpdateStepsProgress(steps, p.prevStepStatus); !p.textSinceLastTool && summary != "" && summary != p.lastStepSummary {
 						p.lastStepSummary = summary
-						p.hasText = true
 						events = append(events, core.Event{Type: core.EventText, Content: summary})
 					}
 				}
@@ -176,9 +176,8 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 		p.resultSucceeded = result.Error == "" && strings.EqualFold(result.Status, "SUCCESS")
 		if strings.TrimSpace(result.Response) != "" {
 			p.resultHasResponse = true
-			if !p.hasModelText {
+			if !p.hasText {
 				p.hasText = true
-				p.hasModelText = true
 				events = append(events, core.Event{Type: core.EventText, Content: result.Response})
 			}
 			if result.Error != "" || strings.EqualFold(result.Status, "ERROR") {

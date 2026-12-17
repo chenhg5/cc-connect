@@ -106,6 +106,7 @@ func TestAgyExtractStderrErrorLineAvoidsInformationalFalsePositive(t *testing.T)
 
 func TestAgyOutputParser_UpdateStepsProgressAndResultFallback(t *testing.T) {
 	parser := newAgyOutputParser()
+	parser.stepProgress = true
 
 	_, ev1 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Run tests","status":"pending"}]}}}}`))
 	if len(ev1) != 2 || ev1[0].Type != core.EventText || ev1[0].Content != "📋 0/2\n🔄 Inspect config" || ev1[1].Type != core.EventToolUse || ev1[1].ToolName != "update_steps" {
@@ -132,6 +133,7 @@ func TestAgyOutputParser_UpdateStepsProgressAndResultFallback(t *testing.T) {
 
 func TestAgyOutputParser_UpdateStepsSkipsWhenModelSpokeAndDedupsFailures(t *testing.T) {
 	parser := newAgyOutputParser()
+	parser.stepProgress = true
 
 	_, _ = parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Starting now."}}`))
 	_, ev1 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":"[{\"title\":\"Step A\",\"status\":\"in_progress\"},{\"title\":\"Step B\",\"status\":\"pending\"}]"}}}}`))
@@ -153,5 +155,14 @@ func TestAgyOutputParser_UpdateStepsSkipsWhenModelSpokeAndDedupsFailures(t *test
 	_, evFail := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Step A","status":"failed"},{"title":"Step B","status":"pending"}]}}}}`))
 	if len(evFail) != 2 || evFail[0].Type != core.EventText || evFail[0].Content != "📋 0/2\n❌ Step A" {
 		t.Fatalf("failed step events = %+v, want failure progress", evFail)
+	}
+}
+
+func TestAgyOutputParser_UpdateStepsProgressIsOffByDefault(t *testing.T) {
+	parser := newAgyOutputParser()
+
+	_, events := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Run tests","status":"pending"}]}}}}`))
+	if len(events) != 1 || events[0].Type != core.EventToolUse || events[0].ToolName != "update_steps" {
+		t.Fatalf("events = %+v, want tool_use only when step progress is not enabled", events)
 	}
 }

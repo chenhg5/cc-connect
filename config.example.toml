@@ -2688,6 +2688,7 @@ app_secret = "your-feishu-app-secret"
 # mode = "default"  # "default" | "yolo" | "plan"
 # cmd = "agy"      # CLI binary name (default: "agy") / CLI 二进制名称（默认 "agy"）
 # timeout_mins = 30  # Timeout per conversation turn (minutes) / 每次对话超时时间（分钟）
+# step_progress = false  # Show agy update_steps checklist progress as text (default: false; print mode only) / 把 agy 的 update_steps 步骤进度作为文本显示（默认关闭；仅 print 模式）
 #
 # Mode options / 模式说明:
 # - "default":   Respect CLI permissions; headless confirmation may be denied / 遵循 CLI 权限，无头确认可能被拒绝
