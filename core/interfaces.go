@@ -67,6 +67,12 @@ type StrictInboundStageResetter interface {
 	ClearStrictInboundStage(sessionKey, actorID string)
 }
 
+// CommentaryFlushPlatform opts a platform into receiving completed commentary
+// parts as independent messages during the current agent turn.
+type CommentaryFlushPlatform interface {
+	SupportsCommentaryFlush() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
