@@ -1071,6 +1071,11 @@ func newServerSessionOn(ctx context.Context, srv *opencodeServer, serveCfg openc
 	if err != nil {
 		return nil, err
 	}
+	// The server transport tracks cumulative part text and replay tails itself
+	// (partText/seenParts); a replay deliberately re-dispatches a known part id
+	// with only the missing tail, which the run transport's duplicate-id guard
+	// would drop.
+	inner.dedupeTextParts = false
 
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &serverSession{
