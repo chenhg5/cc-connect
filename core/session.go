@@ -201,12 +201,19 @@ func (s *Session) ForceUnlock() bool {
 }
 
 func (s *Session) AddHistory(role, content string) {
+	s.AddHistoryWithMsgID(role, content, "")
+}
+
+// AddHistoryWithMsgID appends a conversation entry tagged with the originating
+// platform message ID so callers can correlate history entries without rewriting message text.
+func (s *Session) AddHistoryWithMsgID(role, content, platformMsgID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.History = append(s.History, HistoryEntry{
-		Role:      role,
-		Content:   content,
-		Timestamp: time.Now(),
+		Role:          role,
+		Content:       content,
+		Timestamp:     time.Now(),
+		PlatformMsgID: platformMsgID,
 	})
 }
 
@@ -412,6 +419,22 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	}
 	s.AgentSessionID = id
 	s.AgentType = agentType
+}
+
+// clearFailedResume only invalidates the binding that the current writer
+// tried to resume. A late error cannot clear a newer turn's thread.
+func (s *Session) clearFailedResume(f *ResumeFailure, gen uint64) bool {
+	if f == nil || f.RetryFresh == nil || f.SessionID == "" || f.SessionID == ContinueSession {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.AgentSessionID != f.SessionID || (gen != 0 && (!s.busy || s.lockGen != gen)) {
+		return false
+	}
+	s.recordPastAgentSessionID()
+	s.AgentSessionID = ""
+	return true
 }
 
 // CompareAndSetAgentSessionID sets the agent session ID only if it is currently
