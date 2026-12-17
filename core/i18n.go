@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 )
 
 // Language represents a supported language
@@ -221,6 +222,9 @@ const (
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
 	MsgTurnProcessAlive            MsgKey = "turn_process_alive"
 	MsgTurnProcessExited           MsgKey = "turn_process_exited"
+	MsgDurationMinutes             MsgKey = "duration_minutes"
+	MsgDurationHoursMinutes        MsgKey = "duration_hours_minutes"
+	MsgDurationDaysHoursMinutes    MsgKey = "duration_days_hours_minutes"
 	MsgToolAuthNotSupported        MsgKey = "tool_auth_not_supported"
 	MsgToolAllowFailed             MsgKey = "tool_allow_failed"
 	MsgToolAllowedNew              MsgKey = "tool_allowed_new"
@@ -487,6 +491,7 @@ const (
 
 	MsgAskQuestionTitle       MsgKey = "ask_question_title"
 	MsgAskQuestionNote        MsgKey = "ask_question_note"
+	MsgAskQuestionQuoteNote   MsgKey = "ask_question_quote_note"
 	MsgAskQuestionNoteMulti   MsgKey = "ask_question_note_multi"
 	MsgAskQuestionMulti       MsgKey = "ask_question_multi"
 	MsgAskQuestionPrompt      MsgKey = "ask_question_prompt"
@@ -736,6 +741,8 @@ const (
 	MsgWsInitInvalidTarget      MsgKey = "ws_init_invalid_target"
 	MsgWsInitLocalPathsDisabled MsgKey = "ws_init_local_paths_disabled"
 	MsgBackgroundAutoDenied     MsgKey = "background_auto_denied"
+	MsgAgentVersionRequired     MsgKey = "agent_version_required"
+	MsgAgentVersionUnreadable   MsgKey = "agent_version_unreadable"
 
 	// Agent system-prompt tool sections (Issue #1655). These are appended
 	// to the agent's own system prompt by core/interfaces.go AgentSystemPromptForLang
@@ -884,6 +891,29 @@ var messages = map[MsgKey]map[Language]string{
 	},
 	MsgTurnProcessExited: {
 		LangEnglish: "exited", LangChinese: "已退出", LangTraditionalChinese: "已結束", LangJapanese: "終了", LangSpanish: "terminado",
+	},
+	MsgDurationMinutes: {
+		LangEnglish: "%dm", LangChinese: "%d分钟", LangTraditionalChinese: "%d分鐘", LangJapanese: "%d分", LangSpanish: "%dm",
+	},
+	MsgDurationHoursMinutes: {
+		LangEnglish: "%dh %dm", LangChinese: "%d小时 %d分钟", LangTraditionalChinese: "%d小時 %d分鐘", LangJapanese: "%d時間 %d分", LangSpanish: "%dh %dm",
+	},
+	MsgDurationDaysHoursMinutes: {
+		LangEnglish: "%dd %dh %dm", LangChinese: "%d天 %d小时 %d分钟", LangTraditionalChinese: "%d天 %d小時 %d分鐘", LangJapanese: "%d日 %d時間 %d分", LangSpanish: "%d días %dh %dm",
+	},
+	MsgAgentVersionRequired: {
+		LangEnglish:            "%s requires %s %s or newer (stable). Upgrade with `%s`; custom command wrappers must forward `--version` and return the plain CLI version.",
+		LangChinese:            "%s 需要 %s %s 或更高的稳定版本。请运行 `%s` 升级；自定义命令包装器必须透传 `--version` 并返回纯 CLI 版本号。",
+		LangTraditionalChinese: "%s 需要 %s %s 或更新的穩定版本。請執行 `%s` 升級；自訂命令包裝器必須轉送 `--version` 並回傳純 CLI 版本號。",
+		LangJapanese:           "%s には %s %s 以降の安定版が必要です。`%s` で更新してください。カスタムコマンドのラッパーは `--version` を転送し、CLI のバージョン番号のみを返す必要があります。",
+		LangSpanish:            "%s requiere %s %s o una versión estable posterior. Actualice con `%s`; los comandos envoltorios deben reenviar `--version` y devolver solo la versión de la CLI.",
+	},
+	MsgAgentVersionUnreadable: {
+		LangEnglish:            "%s could not read the %s version: `--version` did not print a plain version number such as 1.2.3. Version %s or newer (stable) is required; custom command wrappers must forward `--version` unchanged. Install or upgrade with `%s`.",
+		LangChinese:            "%s 无法读取 %s 的版本号：`--version` 未返回类似 1.2.3 的纯版本号。需要 %s 或更高的稳定版本；自定义命令包装器必须原样透传 `--version`。请运行 `%s` 安装或升级。",
+		LangTraditionalChinese: "%s 無法讀取 %s 的版本號：`--version` 未回傳類似 1.2.3 的純版本號。需要 %s 或更新的穩定版本；自訂命令包裝器必須原樣轉送 `--version`。請執行 `%s` 安裝或升級。",
+		LangJapanese:           "%s は %s のバージョンを判別できませんでした。`--version` が 1.2.3 のような単純なバージョン番号を返しませんでした。%s 以降の安定版が必要です。カスタムコマンドのラッパーは `--version` をそのまま転送する必要があります。`%s` でインストールまたは更新してください。",
+		LangSpanish:            "%s no pudo leer la versión de %s: `--version` no devolvió un número de versión simple como 1.2.3. Se requiere la versión %s o una posterior estable; los comandos envoltorios deben reenviar `--version` sin cambios. Instale o actualice con `%s`.",
 	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
@@ -3129,6 +3159,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "カスタム回答をチャットに入力してください。この選択肢だけでは送信されません。",
 		LangSpanish:            "Escriba su respuesta personalizada en el chat; elegir esta opción no la envía.",
 	},
+	MsgAskQuestionQuoteNote: {
+		LangEnglish:            "Quote this question and @mention the bot to answer. You may enter an option number or your own answer.",
+		LangChinese:            "请引用本条追问并 @机器人回答，可输入选项编号或直接填写答案。",
+		LangTraditionalChinese: "請引用本則追問並 @機器人回答，可輸入選項編號或直接填寫答案。",
+		LangJapanese:           "この質問を引用し、ボットを @メンションして、選択肢の番号または回答を入力してください。",
+		LangSpanish:            "Cite esta pregunta y mencione al bot con @ para responder con un número de opción o su propia respuesta.",
+	},
 	MsgAskQuestionMulti: {
 		LangEnglish:            " (multiple selections allowed, separate with commas)",
 		LangChinese:            "（可多选，用逗号分隔）",
@@ -5008,4 +5045,19 @@ func (i *I18n) T(key MsgKey) string {
 func (i *I18n) Tf(key MsgKey, args ...interface{}) string {
 	template := i.T(key)
 	return fmt.Sprintf(template, args...)
+}
+
+func formatDurationI18n(d time.Duration, lang Language) string {
+	d = d.Round(time.Second)
+	days := int(d.Hours()) / 24
+	hours := int(d.Hours()) % 24
+	minutes := int(d.Minutes()) % 60
+	i := NewI18n(lang)
+	if days > 0 {
+		return i.Tf(MsgDurationDaysHoursMinutes, days, hours, minutes)
+	}
+	if hours > 0 {
+		return i.Tf(MsgDurationHoursMinutes, hours, minutes)
+	}
+	return i.Tf(MsgDurationMinutes, minutes)
 }

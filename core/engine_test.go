@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -118,6 +119,38 @@ func (p *stubPlatformEngine) clearSent() {
 	p.sent = nil
 	p.mu.Unlock()
 }
+
+type commentaryFlushPlatform struct {
+	stubPlatformEngine
+	failSends  int
+	failOnSend int
+	sendCalls  int
+	replyCtxs  []any
+}
+
+func (p *commentaryFlushPlatform) SupportsCommentaryFlush() bool { return true }
+
+func (p *commentaryFlushPlatform) Send(_ context.Context, replyCtx any, content string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.replyCtxs = append(p.replyCtxs, replyCtx)
+	p.sendCalls++
+	if p.failOnSend > 0 && p.sendCalls == p.failOnSend {
+		return errors.New("injected commentary send failure")
+	}
+	if p.failSends > 0 {
+		p.failSends--
+		return errors.New("injected commentary send failure")
+	}
+	p.sent = append(p.sent, content)
+	return nil
+}
+
+type commentaryPreviewPlatform struct {
+	mockUpdaterPlatform
+}
+
+func (p *commentaryPreviewPlatform) SupportsCommentaryFlush() bool { return true }
 
 type recallCheckingPlatform struct {
 	stubPlatformEngine
@@ -1654,6 +1687,309 @@ func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 	want := "已处理完成。\n\n*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
 	if final != want {
 		t.Fatalf("final reply = %q, want %q\nall sent = %#v", final, want, sent)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFlushDelivery(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []Event
+		want   []string
+	}{
+		{
+			name: "commentary commentary final",
+			events: []Event{
+				{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary},
+				{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseCommentary},
+				{Type: EventText, Content: "C", PartID: "part-c", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"A", "B", "C"},
+		},
+		{
+			name: "commentary tool final",
+			events: []Event{
+				{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary},
+				{Type: EventToolUse, ToolName: "Read", ToolInput: "file.txt"},
+				{Type: EventToolResult, ToolName: "Read", ToolResult: "ok"},
+				{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"A", "B"},
+		},
+		{
+			name: "ordinary final unchanged",
+			events: []Event{
+				{Type: EventText, Content: "C", PartID: "part-c", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"C"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{ThinkingMessages: false, ToolMessages: false})
+			sessionKey := "telegram:" + strings.ReplaceAll(tt.name, " ", "-")
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-" + tt.name)
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+			e.interactiveStates[sessionKey] = state
+			for _, event := range tt.events {
+				agentSession.events <- event
+			}
+
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+			if got := p.getSent(); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("sent = %#v, want %#v", got, tt.want)
+			}
+			p.mu.Lock()
+			for _, gotReplyCtx := range p.replyCtxs {
+				if gotReplyCtx != state.replyCtx {
+					p.mu.Unlock()
+					t.Fatalf("reply context = %#v, want current turn context %#v", gotReplyCtx, state.replyCtx)
+				}
+			}
+			p.mu.Unlock()
+		})
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFlushStripsSilentMarkerFromRemainder(t *testing.T) {
+	tests := []struct {
+		name  string
+		final string
+		want  []string
+	}{
+		{name: "trailing marker", final: "Done.\nNO_REPLY", want: []string{"A", "Done."}},
+		{name: "bare marker", final: "NO_REPLY", want: []string{"A"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{ThinkingMessages: false, ToolMessages: false})
+			sessionKey := "telegram:commentary-silent-" + strings.ReplaceAll(tt.name, " ", "-")
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-commentary-silent")
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+			e.interactiveStates[sessionKey] = state
+
+			agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+			agentSession.events <- Event{Type: EventText, Content: tt.final, PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+			agentSession.events <- Event{Type: EventResult, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+			got := p.getSent()
+			for _, msg := range got {
+				if strings.Contains(strings.ToUpper(msg), "NO_REPLY") {
+					t.Fatalf("sent = %#v, NO_REPLY marker leaked", got)
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("sent = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryPhaseKeepsLegacyBehaviorOnOtherPlatforms(t *testing.T) {
+	p := &stubPlatformEngine{n: "slack"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "slack:commentary-legacy"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-legacy")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"AB"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want legacy aggregate %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFlushBypassesPreviewAggregation(t *testing.T) {
+	p := &commentaryPreviewPlatform{mockUpdaterPlatform: mockUpdaterPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.streamPreview = StreamPreviewCfg{Enabled: true, IntervalMs: 1, MinDeltaChars: 1, MaxChars: 500}
+	sessionKey := "telegram:commentary-preview"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-preview")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "C", PartID: "part-c", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"A", "B", "C"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want %#v", got, want)
+	}
+	if got := p.getMessages(); len(got) != 0 {
+		t.Fatalf("preview operations = %#v, want none", got)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentarySendFailureFallsBackToCombinedFinal(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}, failSends: 1}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-failure"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-failure")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"AB"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want fallback %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_LongCommentaryFlushesChunksWithoutDuplication(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-long"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-long")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	commentary := strings.Repeat("A", maxPlatformMessageLen+1)
+
+	agentSession.events <- Event{Type: EventText, Content: commentary, PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 3 {
+		t.Fatalf("sent %d messages, want 2 commentary chunks and 1 final", len(sent))
+	}
+	if got, want := strings.Join(sent, ""), commentary+"B"; got != want {
+		t.Fatalf("joined sent content length = %d, want %d without duplication", len(got), len(want))
+	}
+}
+
+func TestProcessInteractiveEvents_PartialCommentaryFailureSendsOnlyUnsentSuffix(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}, failOnSend: 2}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-partial-failure"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-partial-failure")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	commentary := strings.Repeat("A", maxPlatformMessageLen+1)
+
+	agentSession.events <- Event{Type: EventText, Content: commentary, PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 2 {
+		t.Fatalf("sent %d messages, want delivered prefix and unsent suffix/final", len(sent))
+	}
+	if got, want := strings.Join(sent, ""), commentary+"B"; got != want {
+		t.Fatalf("joined sent content length = %d, want %d without replay", len(got), len(want))
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFailureThenAgentErrorSendsUnsurfacedText(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}, failSends: 1}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-agent-error"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-agent-error")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventError, Error: errors.New("agent failed")}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 2 || sent[0] != "A" || !strings.Contains(sent[1], "agent failed") {
+		t.Fatalf("sent = %#v, want unsurfaced commentary followed by error", sent)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryOnlyKeepsReplyFooter(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	workDir := filepath.Join(homeDir, "code", "TechStudio", "projects", "core", "agents", "ceo")
+	agent := &stubReplyFooterAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "glm-5.1"},
+		workDir:            workDir,
+	}
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetReplyFooterEnabled(true)
+	sessionKey := "telegram:commentary-metadata"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-metadata")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx", agent: agent}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventResult, InputTokens: 28000, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	footer := "*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
+	if got, want := p.getSent(), []string{"A", footer}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want commentary and footer only %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryEmphasisIsNotResentAsMetadata(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-emphasis"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-emphasis")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	commentary := "Result\n\n*important*"
+
+	agentSession.events <- Event{Type: EventText, Content: commentary, PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{commentary}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want commentary exactly once %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_ChannelCloseDoesNotReplayFlushedCommentary(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-channel-close"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-channel-close")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	if err := agentSession.Close(); err != nil {
+		t.Fatalf("close session: %v", err)
+	}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"A"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want flushed commentary exactly once %#v", got, want)
 	}
 }
 
@@ -4675,6 +5011,8 @@ func TestCmdDelete_SyncsLocalSessionSnapshot(t *testing.T) {
 
 	victim := e.sessions.NewSideSession(msg.SessionKey, "victim")
 	victim.SetAgentSessionID("session-1", "stub")
+	// user2 has moved on, so the victim is nobody's active session.
+	e.sessions.NewSession("test:user2", "current")
 	keep := e.sessions.NewSession("test:user3", "keep")
 	keep.SetAgentSessionID("session-2", "stub")
 
@@ -4688,6 +5026,89 @@ func TestCmdDelete_SyncsLocalSessionSnapshot(t *testing.T) {
 	}
 	if got := e.sessions.FindByID(keep.ID); got == nil {
 		t.Fatal("keep session should remain")
+	}
+}
+
+func TestCmdDelete_RefusesAnotherChatsActiveSession(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "session-1", Summary: "One"},
+		{ID: "session-2", Summary: "Two"},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	other := e.sessions.GetOrCreateActive("test:user2")
+	other.SetAgentSessionID("session-1", "stub")
+
+	e.cmdDelete(p, msg, []string{"1"})
+
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-1" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
+	if len(p.sent) != 1 || p.sent[0] != e.i18n.Tf(MsgSwitchNoMatch, "1") || strings.Contains(p.sent[0], "One") {
+		t.Fatalf("sent = %v, want isolated miss without disclosing foreign summary", p.sent)
+	}
+	if reply := e.deleteSingleSessionReply(msg, agent, &agent.sessions[0], e.sessions); reply != e.i18n.T(MsgSessionOwnershipUnknown) {
+		t.Fatalf("direct reply = %q, want ownership refusal", reply)
+	}
+	if err := e.sessions.DeleteAgentSessionIfInactive("session-1", msg.SessionKey, func() error {
+		return agent.DeleteSession(e.ctx, "session-1")
+	}); !errors.Is(err, ErrAgentSessionActiveElsewhere) {
+		t.Fatalf("DeleteAgentSessionIfInactive err = %v, want ErrAgentSessionActiveElsewhere", err)
+	}
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
+	}
+}
+
+func TestCmdDelete_UnsupportedDeletionShowsLocalizedMessage(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubDeleteAgent{
+		stubListAgent: stubListAgent{sessions: []AgentSessionInfo{{ID: "session-1", Summary: "One"}}},
+		errByID:       map[string]error{"session-1": fmt.Errorf("copilot: session.delete: %w", ErrSessionDeletionNotSupported)},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	victim := e.sessions.NewSideSession(msg.SessionKey, "victim")
+	victim.SetAgentSessionID("session-1", "stub")
+
+	e.cmdDelete(p, msg, []string{"1"})
+
+	if want := e.i18n.T(MsgDeleteNotSupported); len(p.sent) != 1 || p.sent[0] != want {
+		t.Fatalf("sent = %q, want %q", p.sent, want)
+	}
+	if e.sessions.FindByID(victim.ID) == nil {
+		t.Fatal("unsupported deletion removed the local session")
+	}
+}
+
+func TestCmdDelete_BatchSkipsOwnActiveAndIsolatesAnotherChatsSession(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "session-1", Summary: "One"},
+		{ID: "session-2", Summary: "Two"},
+		{ID: "session-3", Summary: "Three"},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+	e.sessions.GetOrCreateActive(msg.SessionKey).SetAgentSessionID("session-1", "stub")
+	e.sessions.NewSideSession(msg.SessionKey, "inactive").SetAgentSessionID("session-2", "stub")
+	other := e.sessions.GetOrCreateActive("test:user2")
+	other.SetAgentSessionID("session-3", "stub")
+
+	e.cmdDelete(p, msg, []string{"1,2"})
+
+	if got, want := strings.Join(agent.deleted, ","), "session-2"; got != want {
+		t.Fatalf("deleted = %q, want %q", got, want)
+	}
+	if len(p.sent) != 1 || !strings.Contains(p.sent[0], e.i18n.T(MsgDeleteActiveDenied)) || !strings.Contains(p.sent[0], "Session deleted: Two") {
+		t.Fatalf("sent = %v, want refusal for active One and deletion of Two", p.sent)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-3" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
 	}
 }
 
@@ -4927,6 +5348,38 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	pushedCard := p.getRefreshedCards()[len(p.getRefreshedCards())-1]
 	if !strings.Contains(pushedCard.RenderText(), "Cannot delete the currently active session") {
 		t.Fatalf("result text = %q, want active-session warning", pushedCard.RenderText())
+	}
+}
+
+func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "session-1", Summary: "One"},
+		{ID: "session-2", Summary: "Two"},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "feishu:user1", ReplyCtx: "ctx"}
+	other := e.sessions.GetOrCreateActive("feishu:user2")
+	other.SetAgentSessionID("session-2", "test")
+
+	e.cmdDelete(p, msg, nil)
+	_ = e.handleCardNav("act:/delete-mode toggle session-2", msg.SessionKey)
+	if resultCard := e.handleCardNav("act:/delete-mode submit", msg.SessionKey); resultCard == nil {
+		t.Fatal("expected deleting card")
+	}
+	waitDeleteModePhase(t, e, msg.SessionKey, "result")
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleted = %v, want none", agent.deleted)
+	}
+	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
+		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
+		t.Fatal("expected refreshed result card via RefreshCard")
+	}
+	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
+		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
 	}
 }
 
@@ -8227,13 +8680,17 @@ func (s *controllableAgentSession) Close() error {
 	if s.closeDelay > 0 {
 		time.Sleep(s.closeDelay)
 	}
-	s.alive = false
-	close(s.events)
+	// Idempotent: a second Close (e.g. test closes the session, then the
+	// engine cleans up) must not double-close the channels.
 	select {
 	case <-s.closed:
+		s.alive = false
+		return s.closeErr
 	default:
-		close(s.closed)
 	}
+	s.alive = false
+	close(s.events)
+	close(s.closed)
 	s.closeFinished.Store(true)
 	return s.closeErr
 }

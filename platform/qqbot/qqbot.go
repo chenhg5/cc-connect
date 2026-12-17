@@ -1141,6 +1141,9 @@ func (p *Platform) handleInteractionCreate(data json.RawMessage) {
 		slog.Warn("qqbot: unknown interaction chat_type", "chat_type", d.ChatType)
 		return
 	}
+	if !core.AllowList(p.allowFrom, userID) {
+		return
+	}
 
 	// Create synthetic message and forward to engine as a permission response
 	msg := &core.Message{

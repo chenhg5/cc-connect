@@ -1284,6 +1284,11 @@ app_secret = "your-feishu-app-secret"
 #                                 # 收到消息时添加的表情回复（默认 "🤔Thinking"）；设为 "none" 可禁用
 # done_emoji = "none"             # Emotion when agent finishes a reply (e.g. "🥳Done"); set to "none" to disable
 #                                 # Agent 完成回复后添加的表情回复（如 "🥳Done"）；设为 "none" 可禁用
+# Optional official AI card template. Requires Card.Instance.Write and Card.Streaming.Write.
+# 可选的钉钉官方 AI 卡片模板，需开通 Card.Instance.Write 和 Card.Streaming.Write 权限。
+# card_template_id = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+# card_template_key = "msgContent"
+# card_throttle_ms = 300
 # card_final_preview_message = false # After an AI Card turn, send a separate Markdown summary
 #                                    # AI 卡片完成后额外发送一条普通 Markdown 摘要，用于刷新会话列表预览
 # at_mention_groups = false # Use text msgtype for group replies so @userId mentions are clickable (DingTalk only highlights @ in text); default false keeps markdown/card behavior
@@ -1335,6 +1340,9 @@ app_secret = "your-feishu-app-secret"
 #                                   # including stale commands after long outages. / 默认 10 分钟：跳过停机期间较早的消息。
 #                                   # 设为 0 会处理全部积压消息，长时间停机后旧指令也可能执行。
 # group_reply_all = false  # If true, respond to ALL group messages without @mention / 设为 true 群聊无需 @ 也响应
+# wake_words = ""  # Comma-separated, case-insensitive words that also count as addressing this bot in groups, e.g. "Alice,小A".
+#                  # Substring match (short words like "ai" also match "said"); commands keep their @bot routing.
+#                  # 群聊唤醒词（逗号分隔，不区分大小写，子串匹配），消息含任一词即视为在叫本机器人；命令仍按 @bot 路由；默认空＝关闭
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
@@ -1400,7 +1408,8 @@ app_secret = "your-feishu-app-secret"
 # token = "your-max-bot-token"
 # allow_from = "*"    # Allowed MAX user IDs, e.g. "66624886,12345678"; "*" = all
 #                     # 允许的 MAX 用户 ID，如 "66624886,12345678"；"*" 表示所有
-# api_base = "https://platform-api.max.ru"   # optional override / 可选覆盖默认 API
+# api_base = "https://platform-api2.max.ru"   # current MAX endpoint, explicit opt-in / 显式选择新地址
+#                                         # See docs/max-webhook.md for the required TLS CA setup.
 #
 # max_attachment_size_mb = 50   # optional: inbound attachment download cap (MiB).
 #                               # Default: core default (50). Raise to receive
@@ -1675,6 +1684,7 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# require_quoted_answers = false  # Require a quoted question for group answers / 群聊需引用当前追问才能作答
 # welcome_enabled = true    # WS enter_chat welcome; not application XML mode / WS 进入私聊引导，不适用于应用 XML 模式
 # welcome_message = ""      # Optional custom text / 可选自定义引导
 # bot_id = "your-bot-id"
@@ -2203,8 +2213,15 @@ app_secret = "your-feishu-app-secret"
 # =============================================================================
 # Project: Using Pi / 项目：使用 Pi (uncomment to enable / 取消注释以启用)
 # =============================================================================
-# Requires: npm install -g @mariozechner/pi-coding-agent
-# 需要安装：npm install -g @mariozechner/pi-coding-agent
+# Install: npm install -g @earendil-works/pi-coding-agent
+# 安装：npm install -g @earendil-works/pi-coding-agent
+# RPC mode requires Pi >= 0.99.0 (stable); JSON mode keeps its existing requirements.
+# RPC 模式需要 Pi >= 0.99.0 稳定版；JSON 模式保持原有版本要求。
+# Existing rpc = true configs use settled completion automatically, with no extra option.
+# 已有 rpc = true 配置自动使用 settled 完成语义，无需额外开关。
+# Custom cmd wrappers must forward --version and return only the CLI version.
+# 自定义 cmd 包装器必须透传 --version，并仅返回 CLI 版本号。
+# Lifecycle details / 生命周期说明: docs/pi-rpc-lifecycle.md
 # Pi is an AI coding agent that speaks two protocols to cc-connect:
 # Pi 是 AI 编程 agent，通过两种协议与 cc-connect 通信：
 #

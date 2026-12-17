@@ -16,6 +16,32 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+// The official AI template gates the visibility of msgContent on flowStatus.
+// A successful /card/streaming write alone can leave a blank card.
+const (
+	aiTemplateID   = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+	flowProcessing = "1"
+	flowInputting  = "2"
+	flowFinished   = "3"
+)
+
+func (p *Platform) usesFlowStatus() bool {
+	return p.cardTemplateID == aiTemplateID && p.cardTemplateKey == "msgContent"
+}
+
+// WantsCardPreviews enables incremental answer drafts for the AI template.
+func (p *Platform) WantsCardPreviews() bool { return p.usesFlowStatus() }
+
+func flowParams(status, content string) map[string]string {
+	return map[string]string{
+		"flowStatus":        status,
+		"msgContent":        content,
+		"staticMsgContent":  "",
+		"sys_full_json_obj": `{"order":["msgContent"]}`,
+		"config":            `{"autoLayout":true,"enableForward":true}`,
+	}
+}
+
 // aiCard implements core.StreamingCard for DingTalk AI Card streaming.
 type aiCard struct {
 	cardInstanceId string
@@ -28,6 +54,7 @@ type aiCard struct {
 	state           string // "processing" | "finished" | "failed"
 	lastSentContent string
 	lastSentAt      time.Time
+	inputStarted    bool // accessed only by the single in-flight stream operation
 
 	// 节流控制（single-flight + latest-wins 语义）
 	throttleMs     int
@@ -82,6 +109,10 @@ func (p *Platform) createAICard(ctx context.Context, rc replyContext) (*aiCard, 
 	cardParamMap := map[string]string{
 		"config":          `{"autoLayout":true,"enableForward":true}`,
 		p.cardTemplateKey: "",
+	}
+
+	if p.usesFlowStatus() {
+		cardParamMap = flowParams(flowProcessing, "")
 	}
 
 	payload := map[string]any{
@@ -360,6 +391,64 @@ func (c *aiCard) finishLocked(state string) {
 	}
 }
 
+func (c *aiCard) degradeOnFailure(operation string, status int) {
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests || status >= 500 {
+		c.platform.activateCardDegrade(fmt.Sprintf("%s:%d", operation, status))
+		c.mu.Lock()
+		c.finishLocked("failed")
+		c.mu.Unlock()
+	}
+}
+
+// updateFlow runs inside the same cancellable operation as the stream write.
+// Include the canonical text when finishing, even if no preview was emitted.
+func (c *aiCard) updateFlow(ctx context.Context, token, status, content string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	body, err := json.Marshal(map[string]any{
+		"outTrackId":        c.outTrackId,
+		"cardData":          map[string]any{"cardParamMap": flowParams(status, content)},
+		"cardUpdateOptions": map[string]bool{"updateCardDataByKey": true},
+	})
+	if err != nil {
+		return fmt.Errorf("encode card state: %w", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut,
+		"https://api.dingtalk.com/v1.0/card/instances", bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("create card state request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("x-acs-dingtalk-access-token", token)
+	resp, err := c.platform.httpClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("update card state: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		c.degradeOnFailure("card.update", resp.StatusCode)
+		return fmt.Errorf("update card state %s: HTTP %d", status, resp.StatusCode)
+	}
+	var res struct {
+		Success *bool           `json:"success"`
+		Result  json.RawMessage `json:"result"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<10)).Decode(&res); err != nil {
+		return fmt.Errorf("decode card state response: %w", err)
+	}
+	ok := string(res.Result) == "true"
+	if res.Success != nil {
+		ok = *res.Success && string(res.Result) != "false"
+	}
+	if !ok {
+		return fmt.Errorf("card state %s rejected", status)
+	}
+	return nil
+}
+
 // doStream sends content to the DingTalk streaming API.
 func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) error {
 	if err := ctx.Err(); err != nil {
@@ -373,6 +462,16 @@ func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) 
 	// entire reserved operation, including work that has not reached HTTP yet.
 	if err := ctx.Err(); err != nil {
 		return err
+	}
+
+	if c.platform.usesFlowStatus() && !isFinalize && !c.inputStarted {
+		if err := c.updateFlow(ctx, token, flowInputting, content); err != nil {
+			return err
+		}
+		c.inputStarted = true
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 	}
 
 	payload := map[string]any{
@@ -425,16 +524,13 @@ func (c *aiCard) doStream(ctx context.Context, content string, isFinalize bool) 
 		failure := core.HTTPError("stream AI card", resp.StatusCode, respBody, token, c.platform.clientSecret, content)
 		slog.Error("dingtalk: stream AI card failed",
 			"error", failure)
-		// Check if we should trigger degrade
-		if resp.StatusCode == 403 || resp.StatusCode == 429 || resp.StatusCode >= 500 {
-			c.platform.activateCardDegrade(fmt.Sprintf("card.stream:%d", resp.StatusCode))
-			c.mu.Lock()
-			c.finishLocked("failed")
-			c.mu.Unlock()
-		}
+		c.degradeOnFailure("card.stream", resp.StatusCode)
 		return failure
 	}
 
+	if isFinalize && c.platform.usesFlowStatus() {
+		return c.updateFlow(ctx, token, flowFinished, content)
+	}
 	slog.Debug("dingtalk: AI card streamed successfully", "isFinalize", isFinalize)
 	return nil
 }
