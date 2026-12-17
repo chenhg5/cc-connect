@@ -364,10 +364,7 @@ func (s *appServerSession) connect() error {
 	cmd := exec.CommandContext(s.ctx, bin, args...)
 	prepareAppServerCmd(cmd)
 	cmd.Dir = s.workDir
-	env := append([]string(nil), s.extraEnv...)
-	if s.codexHome != "" {
-		env = append(env, "CODEX_HOME="+s.codexHome)
-	}
+	env := applyExplicitCodexHome(s.extraEnv, s.codexHome)
 	if len(env) > 0 {
 		cmd.Env = core.MergeEnv(os.Environ(), env)
 	}

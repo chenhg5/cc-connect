@@ -158,8 +158,7 @@ type issue2161ObservedAgent struct {
 	started chan *issue2161ObservedSession
 }
 
-func (a *issue2161ObservedAgent) StartSession(ctx context.Context, id string) (core.AgentSession, error) {
-	underlying, err := a.Agent.StartSession(ctx, id)
+func (a *issue2161ObservedAgent) wrapSession(underlying core.AgentSession, err error) (core.AgentSession, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -168,6 +167,16 @@ func (a *issue2161ObservedAgent) StartSession(ctx context.Context, id string) (c
 	go s.forward()
 	a.started <- s
 	return s, nil
+}
+
+func (a *issue2161ObservedAgent) StartSession(ctx context.Context, id string) (core.AgentSession, error) {
+	underlying, err := a.Agent.StartSession(ctx, id)
+	return a.wrapSession(underlying, err)
+}
+
+func (a *issue2161ObservedAgent) StartSessionWithEnv(ctx context.Context, id string, env []string) (core.AgentSession, error) {
+	underlying, err := a.Agent.StartSessionWithEnv(ctx, id, env)
+	return a.wrapSession(underlying, err)
 }
 
 type issue2161Delivery struct {

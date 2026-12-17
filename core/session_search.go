@@ -81,7 +81,7 @@ func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
 		return
 	}
-	candidates, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
+	candidates, err := e.listCommandSessionsForMessage(agent, sessions, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSearchError, err))
 		return

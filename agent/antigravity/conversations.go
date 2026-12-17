@@ -24,15 +24,22 @@ import (
 // and indexed in ~/.gemini/antigravity-cli/conversation_summaries.db.
 
 func agyCLIDir() (string, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return "", fmt.Errorf("antigravity: cannot determine home dir: %w", err)
+	return agyCLIDirFor(resolveAgyStateRoot(nil))
+}
+
+func agyCLIDirFor(stateRoot string) (string, error) {
+	if strings.TrimSpace(stateRoot) == "" {
+		return "", fmt.Errorf("antigravity: cannot determine state root")
 	}
-	return filepath.Join(homeDir, ".gemini", "antigravity-cli"), nil
+	return filepath.Join(stateRoot, "antigravity-cli"), nil
 }
 
 func agyConversationsDir() string {
-	dir, err := agyCLIDir()
+	return agyConversationsDirFor(resolveAgyStateRoot(nil))
+}
+
+func agyConversationsDirFor(stateRoot string) string {
+	dir, err := agyCLIDirFor(stateRoot)
 	if err != nil {
 		return ""
 	}
@@ -200,8 +207,12 @@ func parseAgyTime(s string) time.Time {
 // snapshotAgyConversations records existing conversation files so a new one
 // can be identified after the first turn.
 func snapshotAgyConversations() map[string]bool {
+	return snapshotAgyConversationsIn(resolveAgyStateRoot(nil))
+}
+
+func snapshotAgyConversationsIn(stateRoot string) map[string]bool {
 	seen := make(map[string]bool)
-	dir := agyConversationsDir()
+	dir := agyConversationsDirFor(stateRoot)
 	if dir == "" {
 		return seen
 	}
@@ -229,7 +240,11 @@ const agyConversationMtimeSlack = 2 * time.Second
 // Otherwise it returns "" and a reason, and the next turn starts a fresh
 // conversation rather than resuming somebody else's.
 func detectNewAgyConversation(pre map[string]bool, since, until time.Time) (id, reason string) {
-	dir := agyConversationsDir()
+	return detectNewAgyConversationIn(resolveAgyStateRoot(nil), pre, since, until)
+}
+
+func detectNewAgyConversationIn(stateRoot string, pre map[string]bool, since, until time.Time) (id, reason string) {
+	dir := agyConversationsDirFor(stateRoot)
 	if dir == "" {
 		return "", ""
 	}
@@ -269,7 +284,11 @@ func detectNewAgyConversation(pre map[string]bool, since, until time.Time) (id, 
 // deleteAgyConversation removes a conversation file. found=false means no
 // such file in the new layout.
 func deleteAgyConversation(sessionID string) (found bool, err error) {
-	dir := agyConversationsDir()
+	return deleteAgyConversationIn(resolveAgyStateRoot(nil), sessionID)
+}
+
+func deleteAgyConversationIn(stateRoot, sessionID string) (found bool, err error) {
+	dir := agyConversationsDirFor(stateRoot)
 	if dir == "" || sessionID == "" || strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
 		return false, nil
 	}
