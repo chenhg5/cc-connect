@@ -91,6 +91,8 @@ level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
 
 引用文件时，下载成功的附件会在传给 AI 的引用上下文中标注文件名，例如 `[file: 合同.pdf]`。如果企微回调未提供文件对象或下载地址（例如群聊中引用机器人发送的文件），或下载失败，上下文会明确标注 `[file unavailable: quoted attachment could not be retrieved]`，表示本次没有取得该引用文件。此时可重新上传文件后再提问。文件名是附件的名称提示；实际落盘时可能因同名冲突而添加后缀。
 
+如果下载的文件名没有扩展名，机器人会通过 Office 文档内部的内容类型清单识别 Word、Excel 和 PowerPoint 文件，并为附件和引用标记补上 `.docx`、`.xlsx` 或 `.pptx`。已有扩展名和文件内容保持不变。
+
 ### 技术细节
 
 - **连接地址**：默认 `wss://openws.work.weixin.qq.com`（公有云）；可通过 `ws_url` 覆盖为私有化部署地址（格式同 `wss://your-wecom-host:port/im_openws?bizid=<id>`）
@@ -98,6 +100,7 @@ level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
 - **心跳**：每 30 秒发送 `ping`
 - **自动重连**：连接断开后指数退避重连（1s → 2s → 4s → ... → 30s max）
 - **图片回传**：通过 `aibot_upload_media_*` 上传临时素材，再用 `aibot_send_msg` 发送图片
+- **长表格**：定时任务等主动消息按完整行分页，续页重复表头和分隔行。单行与表头合计超过 2000 字节时，该行改用字段列表发送。
 - **限制**：同一机器人仅支持 1 个长连接；30 条/分钟、1000 条/小时
 
 ---
