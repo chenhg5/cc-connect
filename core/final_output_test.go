@@ -3,7 +3,9 @@ package core
 import (
 	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"reflect"
 	"strings"
 	"sync"
 	"testing"
@@ -710,5 +712,118 @@ func TestFinalMode_StandaloneNoReplyChunk(t *testing.T) {
 		if tc.result == "" {
 			checkCombo(t, "background partial flush", tc, runBackgroundCombo(t, tc, "partial"), nil)
 		}
+	}
+}
+
+// On a CommentaryFlushPlatform (e.g. Telegram), final mode does not flush
+// commentary mid-turn: commentary before a tool call is dropped with the rest
+// of the pre-tool narration, and a commentary-only turn sends once at the end.
+func TestFinalMode_SkipsCommentaryFlush(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []Event
+		want   []string
+	}{
+		{
+			name: "commentary before tool is dropped",
+			events: []Event{
+				{Type: EventText, Content: "Let me check.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+				{Type: EventToolUse, ToolName: "Read", ToolInput: "a.go"},
+				{Type: EventToolResult, ToolName: "Read", ToolResult: "ok"},
+				{Type: EventText, Content: "The answer.", PartID: "part-b", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"The answer."},
+		},
+		{
+			name: "commentary-only turn sends once",
+			events: []Event{
+				{Type: EventText, Content: "Only commentary.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"Only commentary."},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+			e := newFinalModeEngine(t, p)
+			runFinalModeTurn(t, e, p, "telegram:final-commentary-"+tt.name, tt.events...)
+			if got := p.getSent(); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("sent = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+// On a CardPreviewPlatform (e.g. DingTalk AI card), final mode neither requests
+// transient card previews on StartSession nor renders EventCardPreview drafts.
+func TestFinalMode_SkipsCardPreviews(t *testing.T) {
+	p := &cujPreviewPlatform{stubPlatformEngine: stubPlatformEngine{n: "dingtalk"}}
+	var sawCardPreviews bool
+	s := newControllableSession("final-preview")
+	agent := &controllableAgent{
+		startSessionFn: func(ctx context.Context, _ string) (AgentSession, error) {
+			sawCardPreviews = CardPreviewsEnabled(ctx)
+			return s, nil
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetDisplayConfig(DisplayCfg{Mode: "final"})
+
+	const key = "dingtalk:final-preview"
+	session := e.sessions.GetOrCreateActive(key)
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", session, e.sessions, nil, "", key)
+	if sawCardPreviews {
+		t.Fatal("final mode must not enable CardPreviewsEnabled in StartSession context")
+	}
+	s.events <- Event{Type: EventCardPreview, Content: "draft"}
+	s.events <- Event{Type: EventText, Content: "final answer"}
+	s.events <- Event{Type: EventResult, Content: "final answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m", time.Now(), nil, nil, "ctx", 0)
+	if got := p.getSent(); !reflect.DeepEqual(got, []string{"final answer"}) {
+		t.Fatalf("sent = %#v, want only [\"final answer\"]", got)
+	}
+}
+
+// A rejected-resume reset retries silently in final mode and logs the dropped
+// notice at Warn by message key, without sending the notice text to the chat.
+func TestFinalMode_ResumeResetNoticeIsLoggedNotSent(t *testing.T) {
+	buf, restore := captureSlog(t)
+	defer restore()
+	p := &stubPlatformEngine{n: "test"}
+	e := newFinalModeEngine(t, p)
+	const key = "test:resume-reset"
+	session := e.sessions.GetOrCreateActive(key)
+	session.SetAgentSessionID("old", e.agent.Name())
+	gen, _ := session.TryLock()
+	defer session.UnlockWithoutUpdate(gen)
+	s := newControllableSession("old")
+	state := &interactiveState{agentSession: s, platform: p, replyCtx: "ctx", busySession: session}
+	e.interactiveStates[key] = state
+	s.events <- Event{
+		Type:  EventError,
+		Error: errors.New("resume rejected"),
+		ResumeFailure: &ResumeFailure{
+			SessionID: "old",
+			RetryFresh: func() error {
+				s.sessionID = "fresh"
+				s.events <- Event{Type: EventResult, Content: "recovered answer", Done: true}
+				return nil
+			},
+		},
+	}
+	e.processInteractiveEvents(state, session, e.sessions, key, "m", time.Now(), nil, nil, "ctx", gen)
+	if got := p.getSent(); !reflect.DeepEqual(got, []string{"recovered answer"}) {
+		t.Fatalf("sent = %#v, want only [\"recovered answer\"]", got)
+	}
+	log := buf.String()
+	if !strings.Contains(log, `"level":"WARN"`) || !strings.Contains(log, "notice not sent") ||
+		!strings.Contains(log, key) || !strings.Contains(log, string(MsgSessionResumeReset)) {
+		t.Fatalf("warn log lacks the dropped resume-reset notice:\n%s", log)
+	}
+	if strings.Contains(log, e.i18n.T(MsgSessionResumeReset)) {
+		t.Fatalf("warn log must not carry the notice text:\n%s", log)
 	}
 }

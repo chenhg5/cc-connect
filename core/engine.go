@@ -5197,8 +5197,10 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	}
 
 	sessionCtx := e.ctx
-	if cp, ok := p.(CardPreviewPlatform); ok && cp.WantsCardPreviews() {
-		sessionCtx = context.WithValue(sessionCtx, cardPreviewKey{}, true)
+	if !e.finalOutput() {
+		if cp, ok := p.(CardPreviewPlatform); ok && cp.WantsCardPreviews() {
+			sessionCtx = context.WithValue(sessionCtx, cardPreviewKey{}, true)
+		}
 	}
 	isResume := startSessionID != ""
 	startAt := time.Now()
@@ -7123,7 +7125,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventCardPreview:
-			if streamCard == nil || streamCard.Failed() {
+			if finalMode || streamCard == nil || streamCard.Failed() {
 				continue
 			}
 			// A snapshot replaces the draft only. EventText remains the sole
@@ -7172,29 +7174,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// taken when nothing from the current segment is pending, so
 				// ordering with previously buffered text is preserved.
 				commentaryHandled := false
-				if commentaryPlatform, ok := p.(CommentaryFlushPlatform); ok && commentaryPlatform.SupportsCommentaryFlush() &&
-					event.TextPhase == TextPhaseCommentary && streamCard == nil && !hasRichCard &&
-					segmentStart == len(textParts) && !couldBeSilentPrefix(content) {
-					partialText += content
-					commentaryHandled = true
-					commentaryFlushActive = true
-					chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
-					partStart := len(textParts)
-					textParts = append(textParts, chunks...)
-					for _, chunk := range chunks {
-						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-							slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
-								"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
-							break
+				if !finalMode {
+					if commentaryPlatform, ok := p.(CommentaryFlushPlatform); ok && commentaryPlatform.SupportsCommentaryFlush() &&
+						event.TextPhase == TextPhaseCommentary && streamCard == nil && !hasRichCard &&
+						segmentStart == len(textParts) && !couldBeSilentPrefix(content) {
+						partialText += content
+						commentaryHandled = true
+						commentaryFlushActive = true
+						chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
+						partStart := len(textParts)
+						textParts = append(textParts, chunks...)
+						for _, chunk := range chunks {
+							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+								slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
+									"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
+								break
+							}
+							segmentStart++
+							commentaryTextSurfaced = true
 						}
-						segmentStart++
-						commentaryTextSurfaced = true
-					}
-					if commentaryTextSurfaced {
-						sp.discard()
-						silentHold = false
-						slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
-							"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+						if commentaryTextSurfaced {
+							sp.discard()
+							silentHold = false
+							slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
+								"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+						}
 					}
 				}
 
@@ -8250,7 +8254,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if firstEvent && event.ResumeFailure != nil && e.ctx.Err() == nil &&
 				session.clearFailedResume(event.ResumeFailure, lockGen) {
 				sessions.Save()
-				e.send(p, replyCtx, e.i18n.T(MsgSessionResumeReset))
+				e.warnNotice(p, replyCtx, sessionKey, MsgSessionResumeReset, e.i18n.T(MsgSessionResumeReset))
 				// Saving or sending the notice can race with /stop.
 				if state.isStopped() || e.ctx.Err() != nil || !session.ownsBusyLock(lockGen) {
 					sp.discard()
