@@ -854,3 +854,20 @@ const (
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
 }
+
+// WarmStandbyStats summarizes an agent's per-agent warm-standby process pool.
+type WarmStandbyStats struct {
+	Enabled          bool
+	PoolKey          string
+	StandbyProcesses int
+	StandbyPID       int
+	Hits             uint64
+	Misses           uint64
+}
+
+// WarmStandbyProvider is optionally implemented by Agents that maintain a
+// bounded pre-warmed standby process pool (e.g. Antigravity ACP).
+type WarmStandbyProvider interface {
+	WarmStandbyStats() WarmStandbyStats
+	DrainWarmStandby()
+}
