@@ -24,6 +24,9 @@ const (
 	// Bound each platform progress-card API call so a hung upstream request
 	// does not block the whole turn forever.
 	compactProgressAPITimeout = 15 * time.Second
+
+	// Coalesce progress during an outage instead of retrying every tool event.
+	compactProgressRetryInterval = time.Second
 )
 
 type ProgressCardState string
@@ -231,6 +234,7 @@ type compactProgressWriter struct {
 	// Throttle message edits to avoid platform rate limits (e.g. Discord ~5 edits/5s).
 	minUpdateInterval time.Duration
 	lastUpdateAt      time.Time
+	retryAfter        time.Time
 }
 
 func normalizeProgressStyle(style string) string {
@@ -477,21 +481,52 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		return true
 	}
 
+	if w.ctx.Err() != nil || time.Now().Before(w.retryAfter) {
+		return true
+	}
 	if w.minUpdateInterval > 0 && time.Since(w.lastUpdateAt) < w.minUpdateInterval {
 		return true
 	}
 
+	w.updatePending()
+	return true
+}
+
+// updatePending writes the buffered content to the established message.
+func (w *compactProgressWriter) updatePending() {
 	callCtx, cancel := w.withAPITimeout()
 	err := w.updater.UpdateMessage(callCtx, w.handle, w.content)
 	cancel()
 	if err != nil {
 		slog.Warn("progress writer: UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
-		w.failed = true
-		return false
+		// Keep the handle and buffered entries so the next event can recover
+		// the same message. Returning false would emit per-event fallback spam.
+		w.retryAfter = time.Now().Add(compactProgressRetryInterval)
+		return
 	}
 	w.lastSent = w.content
 	w.lastUpdateAt = time.Now()
-	return true
+}
+
+// heldEditDelay reports how long until the content that the update interval
+// held back may be sent, so the event loop can flush it without waiting for
+// the next event. Content held after a failed edit waits for the next event,
+// as before, instead of retrying on a timer.
+func (w *compactProgressWriter) heldEditDelay() (time.Duration, bool) {
+	if w == nil || !w.enabled || w.failed || w.handle == nil || w.content == "" || w.content == w.lastSent {
+		return 0, false
+	}
+	if w.ctx.Err() != nil || time.Now().Before(w.retryAfter) || w.minUpdateInterval <= 0 {
+		return 0, false
+	}
+	return max(w.minUpdateInterval-time.Since(w.lastUpdateAt), 0), true
+}
+
+// flushHeldEdit sends the content the update interval held back once it is due.
+func (w *compactProgressWriter) flushHeldEdit() {
+	if delay, held := w.heldEditDelay(); held && delay == 0 {
+		w.updatePending()
+	}
 }
 
 // Finalize updates card progress state (running/completed/failed) without
@@ -503,9 +538,6 @@ func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
 	if state == "" {
 		state = ProgressCardStateCompleted
 	}
-	if w.state == state {
-		return true
-	}
 	w.state = state
 	w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
 	if w.content == "" || w.content == w.lastSent {
@@ -516,7 +548,6 @@ func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
 	cancel()
 	if err != nil {
 		slog.Warn("progress writer: Finalize UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
-		w.failed = true
 		return false
 	}
 	w.lastSent = w.content

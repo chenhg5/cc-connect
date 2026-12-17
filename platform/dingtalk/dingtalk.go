@@ -29,12 +29,14 @@ func init() {
 }
 
 type replyContext struct {
-	sessionWebhook string
-	conversationId string
-	senderStaffId  string
-	messageID      string
-	isGroup        bool
-	proactive      bool // true when constructed by ReconstructReplyCtx (no sessionWebhook)
+	sessionWebhook            string
+	sessionWebhookExpiredTime int64
+	conversationId            string
+	senderStaffId             string
+	senderNick                string // sender display name, used to strip the injected "@<nick>" reply prefix
+	messageID                 string
+	isGroup                   bool
+	proactive                 bool // true when constructed by ReconstructReplyCtx (no sessionWebhook)
 }
 
 // richTextContent mirrors the full structure of the DingTalk "text" JSON field,
@@ -95,6 +97,12 @@ type Platform struct {
 	cardFinalPreviewMessage bool
 	degradeUntil            time.Time
 	degradeMu               sync.Mutex
+
+	// atGroups enables clickable group @-mentions. When true, group replies are
+	// delivered as text messages (DingTalk only highlights @ in text msgtype,
+	// never in markdown/AI cards) carrying the asker's userId both inline and in
+	// at.atUserIds. Default false keeps the existing markdown/card behaviour.
+	atGroups bool
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -146,6 +154,9 @@ func New(opts map[string]any) (core.Platform, error) {
 	cardTemplateKey, _ := opts["card_template_key"].(string)
 	if cardTemplateKey == "" {
 		cardTemplateKey = "content"
+		if cardTemplateID == aiTemplateID {
+			cardTemplateKey = "msgContent"
+		}
 	}
 	cardThrottleMs := 300
 	if v, ok := opts["card_throttle_ms"].(float64); ok && v > 0 {
@@ -156,6 +167,9 @@ func New(opts map[string]any) (core.Platform, error) {
 		cardThrottleMs = v
 	}
 	cardFinalPreviewMessage, _ := opts["card_final_preview_message"].(bool)
+
+	// Group clickable @-mention (default off = unchanged behaviour).
+	atGroups, _ := opts["at_mention_groups"].(bool)
 
 	return &Platform{
 		clientID:                clientID,
@@ -171,6 +185,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		cardTemplateKey:         cardTemplateKey,
 		cardThrottleMs:          cardThrottleMs,
 		cardFinalPreviewMessage: cardFinalPreviewMessage,
+		atGroups:                atGroups,
 	}, nil
 }
 
@@ -334,11 +349,13 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 			MessageID:  data.MsgId,
 			ChannelKey: data.ConversationId,
 			ReplyCtx: replyContext{
-				sessionWebhook: data.SessionWebhook,
-				conversationId: data.ConversationId,
-				senderStaffId:  data.SenderStaffId,
-				messageID:      data.MsgId,
-				isGroup:        data.ConversationType == "2",
+				sessionWebhook:            data.SessionWebhook,
+				sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+				conversationId:            data.ConversationId,
+				senderStaffId:             data.SenderStaffId,
+				senderNick:                data.SenderNick,
+				messageID:                 data.MsgId,
+				isGroup:                   data.ConversationType == "2",
 			},
 			Images: images,
 		}
@@ -380,11 +397,13 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 		MessageID:  data.MsgId,
 		ChannelKey: data.ConversationId,
 		ReplyCtx: replyContext{
-			sessionWebhook: data.SessionWebhook,
-			conversationId: data.ConversationId,
-			senderStaffId:  data.SenderStaffId,
-			messageID:      data.MsgId,
-			isGroup:        data.ConversationType == "2",
+			sessionWebhook:            data.SessionWebhook,
+			sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+			conversationId:            data.ConversationId,
+			senderStaffId:             data.SenderStaffId,
+			senderNick:                data.SenderNick,
+			messageID:                 data.MsgId,
+			isGroup:                   data.ConversationType == "2",
 		},
 	}
 
@@ -398,10 +417,12 @@ func (p *Platform) replyUnauthorized(data *chatbot.BotCallbackDataModel) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	err := p.Reply(ctx, replyContext{
-		sessionWebhook: data.SessionWebhook,
-		conversationId: data.ConversationId,
-		senderStaffId:  data.SenderStaffId,
-		isGroup:        data.ConversationType == "2",
+		sessionWebhook:            data.SessionWebhook,
+		sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+		conversationId:            data.ConversationId,
+		senderStaffId:             data.SenderStaffId,
+		senderNick:                data.SenderNick,
+		isGroup:                   data.ConversationType == "2",
 	}, core.UnauthorizedAccessMessage)
 	if err != nil {
 		slog.Warn("dingtalk: unauthorized reply failed", "error", err)
@@ -488,11 +509,13 @@ func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessio
 				MessageID:  data.MsgId,
 				ChannelKey: data.ConversationId,
 				ReplyCtx: replyContext{
-					sessionWebhook: data.SessionWebhook,
-					conversationId: data.ConversationId,
-					senderStaffId:  data.SenderStaffId,
-					messageID:      data.MsgId,
-					isGroup:        data.ConversationType == "2",
+					sessionWebhook:            data.SessionWebhook,
+					sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+					conversationId:            data.ConversationId,
+					senderStaffId:             data.SenderStaffId,
+					senderNick:                data.SenderNick,
+					messageID:                 data.MsgId,
+					isGroup:                   data.ConversationType == "2",
 				},
 				FromVoice: true,
 			}
@@ -513,11 +536,13 @@ func (p *Platform) handleAudioMessage(data *chatbot.BotCallbackDataModel, sessio
 		MessageID:  data.MsgId,
 		ChannelKey: data.ConversationId,
 		ReplyCtx: replyContext{
-			sessionWebhook: data.SessionWebhook,
-			conversationId: data.ConversationId,
-			senderStaffId:  data.SenderStaffId,
-			messageID:      data.MsgId,
-			isGroup:        data.ConversationType == "2",
+			sessionWebhook:            data.SessionWebhook,
+			sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+			conversationId:            data.ConversationId,
+			senderStaffId:             data.SenderStaffId,
+			senderNick:                data.SenderNick,
+			messageID:                 data.MsgId,
+			isGroup:                   data.ConversationType == "2",
 		},
 		FromVoice: true,
 		Audio: &core.AudioAttachment{
@@ -559,11 +584,13 @@ func (p *Platform) handleImageMessage(data *chatbot.BotCallbackDataModel, sessio
 		UserName:   data.SenderNick,
 		MessageID:  data.MsgId,
 		ReplyCtx: replyContext{
-			sessionWebhook: data.SessionWebhook,
-			conversationId: data.ConversationId,
-			senderStaffId:  data.SenderStaffId,
-			messageID:      data.MsgId,
-			isGroup:        data.ConversationType == "2",
+			sessionWebhook:            data.SessionWebhook,
+			sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+			conversationId:            data.ConversationId,
+			senderStaffId:             data.SenderStaffId,
+			senderNick:                data.SenderNick,
+			messageID:                 data.MsgId,
+			isGroup:                   data.ConversationType == "2",
 		},
 		Images: []core.ImageAttachment{img},
 	}
@@ -674,11 +701,13 @@ func (p *Platform) handleFileMessage(data *chatbot.BotCallbackDataModel, session
 		MessageID:  data.MsgId,
 		ChannelKey: data.ConversationId,
 		ReplyCtx: replyContext{
-			sessionWebhook: data.SessionWebhook,
-			conversationId: data.ConversationId,
-			senderStaffId:  data.SenderStaffId,
-			messageID:      data.MsgId,
-			isGroup:        data.ConversationType == "2",
+			sessionWebhook:            data.SessionWebhook,
+			sessionWebhookExpiredTime: data.SessionWebhookExpiredTime,
+			conversationId:            data.ConversationId,
+			senderStaffId:             data.SenderStaffId,
+			senderNick:                data.SenderNick,
+			messageID:                 data.MsgId,
+			isGroup:                   data.ConversationType == "2",
 		},
 		Files: []core.FileAttachment{{
 			MimeType: mimeType,
@@ -816,8 +845,8 @@ func (p *Platform) getAccessToken() (string, error) {
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("api returned status %d: %s", resp.StatusCode, body)
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
+		return "", core.HTTPError("dingtalk: access token", resp.StatusCode, body, p.clientSecret)
 	}
 
 	var tokenResp struct {
@@ -852,6 +881,55 @@ func (p *Platform) getAccessToken() (string, error) {
 	return p.accessToken, nil
 }
 
+// useProactiveAPI avoids stale session webhooks while preserving expiry-less legacy contexts.
+func (rc replyContext) useProactiveAPI() bool {
+	// Leave one HTTP request timeout before expiry; do not assume a fixed webhook lifetime.
+	return rc.proactive || rc.sessionWebhook == "" ||
+		(rc.sessionWebhookExpiredTime > 0 && time.Now().Add(30*time.Second).UnixMilli() >= rc.sessionWebhookExpiredTime)
+}
+
+// validateSendResponse checks provider acceptance, not end-user receipt, without logging private bodies.
+func validateSendResponse(resp *http.Response, proactive bool) error {
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	if err != nil {
+		return fmt.Errorf("dingtalk: read send response (delivery unconfirmed): %w", err)
+	}
+	var result struct {
+		ErrCode                   *int     `json:"errcode"`
+		Code                      string   `json:"code"`
+		ProcessQueryKey           string   `json:"processQueryKey"`
+		InvalidStaffIDList        []string `json:"invalidStaffIdList"`
+		FlowControlledStaffIDList []string `json:"flowControlledStaffIdList"`
+	}
+	decodeErr := json.Unmarshal(body, &result)
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("dingtalk: send rejected: status=%d, code=%q", resp.StatusCode, result.Code)
+	}
+	if decodeErr != nil {
+		return fmt.Errorf("dingtalk: invalid send response (delivery unconfirmed): %w", decodeErr)
+	}
+	if result.ErrCode != nil && *result.ErrCode != 0 {
+		return fmt.Errorf("dingtalk: send rejected: errcode=%d", *result.ErrCode)
+	}
+	if result.Code != "" {
+		return fmt.Errorf("dingtalk: send rejected: code=%q", result.Code)
+	}
+	if !proactive {
+		if result.ErrCode == nil {
+			return fmt.Errorf("dingtalk: webhook response missing errcode (delivery unconfirmed)")
+		}
+		return nil
+	}
+	if len(result.InvalidStaffIDList) > 0 || len(result.FlowControlledStaffIDList) > 0 {
+		return fmt.Errorf("dingtalk: proactive send rejected recipients: invalid=%d, rate_limited=%d",
+			len(result.InvalidStaffIDList), len(result.FlowControlledStaffIDList))
+	}
+	if strings.TrimSpace(result.ProcessQueryKey) == "" {
+		return fmt.Errorf("dingtalk: proactive response missing processQueryKey (delivery unconfirmed)")
+	}
+	return nil
+}
+
 // ReplyWithAt sends a reply with @mention support. Uses text msgtype (not markdown)
 // because only text type supports highlighted/blue @mentions in DingTalk.
 func (p *Platform) ReplyWithAt(ctx context.Context, rctx any, content string, atUsers []string, atAll bool) error {
@@ -859,7 +937,7 @@ func (p *Platform) ReplyWithAt(ctx context.Context, rctx any, content string, at
 	if !ok {
 		return fmt.Errorf("dingtalk: invalid reply context type %T", rctx)
 	}
-	if rc.proactive || rc.sessionWebhook == "" {
+	if rc.useProactiveAPI() {
 		return p.sendProactiveMessage(ctx, rc, content)
 	}
 
@@ -890,10 +968,7 @@ func (p *Platform) ReplyWithAt(ctx context.Context, rctx any, content string, at
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: reply returned status %d", resp.StatusCode)
-	}
-	return nil
+	return validateSendResponse(resp, false)
 }
 
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
@@ -902,8 +977,8 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("dingtalk: invalid reply context type %T", rctx)
 	}
 
-	// Fall back to proactive API when sessionWebhook is unavailable
-	if rc.proactive || rc.sessionWebhook == "" {
+	// Fall back to the existing proactive API when the webhook is unavailable or expired.
+	if rc.useProactiveAPI() {
 		return p.sendProactiveMessage(ctx, rc, content)
 	}
 
@@ -938,21 +1013,29 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: reply returned status %d", resp.StatusCode)
-	}
-	return nil
+	return validateSendResponse(resp, false)
 }
 
-// Send sends a new message. For proactive contexts (no sessionWebhook),
-// it uses the DingTalk group/direct message API instead.
+// Send sends a new message, using OpenAPI when the session webhook is missing or expired.
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(replyContext)
 	if !ok {
 		return fmt.Errorf("dingtalk: invalid reply context type %T", rctx)
 	}
-	if rc.proactive || rc.sessionWebhook == "" {
+	if rc.useProactiveAPI() {
 		return p.sendProactiveMessage(ctx, rc, content)
+	}
+	// Group clickable @-mention: deliver as text (only text highlights @ in
+	// DingTalk). Fall back to the original markdown path on any failure.
+	if p.atGroups && rc.isGroup && rc.senderStaffId != "" {
+		if err := p.ReplyWithAt(ctx, rctx, mentionText(content, rc.senderStaffId, rc.senderNick), []string{rc.senderStaffId}, false); err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			slog.Warn("dingtalk: group text @-reply failed, falling back to markdown", "error", err)
+		} else {
+			return nil
+		}
 	}
 	return p.Reply(ctx, rctx, content)
 }
@@ -1023,7 +1106,7 @@ func (p *Platform) sendEmotion(ctx context.Context, rc replyContext, emoji strin
 
 	respBody, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: emotion returned status %d: %s", resp.StatusCode, string(respBody))
+		return core.HTTPError("dingtalk: emotion", resp.StatusCode, respBody, token)
 	}
 	if len(respBody) == 0 {
 		return nil
@@ -1120,10 +1203,10 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, _ := io.ReadAll(resp.Body)
-	slog.Debug("dingtalk: image message response", "status", resp.StatusCode, "body", string(respBody))
+	slog.Debug("dingtalk: image message response", "status", resp.StatusCode, "body_bytes", len(respBody))
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: send image failed: status=%d, body=%s", resp.StatusCode, string(respBody))
+		return core.HTTPError("dingtalk: send image", resp.StatusCode, respBody, token)
 	}
 
 	slog.Info("dingtalk: image message sent", "media_id", mediaID, "user", rc.senderStaffId)
@@ -1148,6 +1231,12 @@ func (p *Platform) CreateStreamingCard(ctx context.Context, replyCtx any) (core.
 	rc, ok := replyCtx.(replyContext)
 	if !ok {
 		return nil, fmt.Errorf("dingtalk: invalid reply context type %T", replyCtx)
+	}
+	if p.bypassCardForGroupAt(rc) {
+		// Group @-mention replies must go out as text (see mentionText); returning
+		// an error here makes the engine fall back to the normal message path
+		// (p.Send), where the text @-mention is produced.
+		return nil, fmt.Errorf("dingtalk: group at-mention bypasses streaming card")
 	}
 	return p.createAICard(ctx, rc)
 }
@@ -1213,10 +1302,10 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, _ := io.ReadAll(resp.Body)
-	slog.Debug("dingtalk: file message response", "status", resp.StatusCode, "body", string(respBody))
+	slog.Debug("dingtalk: file message response", "status", resp.StatusCode, "body_bytes", len(respBody))
 
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: send file failed: status=%d, body=%s", resp.StatusCode, string(respBody))
+		return core.HTTPError("dingtalk: send file", resp.StatusCode, respBody, token)
 	}
 
 	slog.Info("dingtalk: file message sent", "media_id", mediaID, "name", name, "user", rc.senderStaffId)
@@ -1359,10 +1448,10 @@ func (p *Platform) SendAudio(ctx context.Context, rctx any, audio []byte, format
 	defer func() { _ = resp.Body.Close() }()
 
 	respBody, _ := io.ReadAll(resp.Body)
-	slog.Debug("dingtalk: oToMessages API response", "status", resp.StatusCode, "body", string(respBody))
+	slog.Debug("dingtalk: oToMessages API response", "status", resp.StatusCode, "body_bytes", len(respBody))
 
 	if resp.StatusCode != 200 {
-		return fmt.Errorf("dingtalk: send audio failed: status=%d, body=%s", resp.StatusCode, string(respBody))
+		return core.HTTPError("dingtalk: send audio", resp.StatusCode, respBody, token)
 	}
 
 	slog.Info("dingtalk: voice message sent successfully", "media_id", mediaID, "conversation_id", rc.conversationId)
@@ -1455,10 +1544,10 @@ func (p *Platform) uploadMedia(ctx context.Context, data []byte, fileName, media
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("upload returned status %d: %s", resp.StatusCode, respBody)
+		return "", core.HTTPError("dingtalk: upload media", resp.StatusCode, respBody, token)
 	}
 
-	slog.Debug("dingtalk: media upload response", "status", resp.StatusCode, "body", string(respBody))
+	slog.Debug("dingtalk: media upload response", "status", resp.StatusCode, "body_bytes", len(respBody))
 
 	var uploadResp struct {
 		ErrCode int    `json:"errcode"`
@@ -1467,15 +1556,15 @@ func (p *Platform) uploadMedia(ctx context.Context, data []byte, fileName, media
 		Type    string `json:"type"`
 	}
 	if err := json.Unmarshal(respBody, &uploadResp); err != nil {
-		return "", fmt.Errorf("decode upload response: %w, body: %s", err, respBody)
+		return "", fmt.Errorf("decode upload response: %w (body_bytes=%d)", err, len(respBody))
 	}
 
 	if uploadResp.ErrCode != 0 {
-		return "", fmt.Errorf("upload API error %d: %s", uploadResp.ErrCode, uploadResp.ErrMsg)
+		return "", fmt.Errorf("upload API error %d", uploadResp.ErrCode)
 	}
 
 	if uploadResp.MediaID == "" {
-		return "", fmt.Errorf("empty media_id in upload response: %s", respBody)
+		return "", fmt.Errorf("empty media_id in upload response (body_bytes=%d)", len(respBody))
 	}
 
 	slog.Debug("dingtalk: media uploaded successfully", "media_id", uploadResp.MediaID, "type", mediaType, "size", len(data))
@@ -1769,9 +1858,8 @@ func (p *Platform) sendProactiveMessage(ctx context.Context, rc replyContext, co
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: proactive send failed: status=%d, body=%s", resp.StatusCode, string(respBody))
+	if err := validateSendResponse(resp, true); err != nil {
+		return err
 	}
 
 	slog.Debug("dingtalk: proactive message sent", "api", apiURL, "status", resp.StatusCode)
@@ -1795,20 +1883,80 @@ func extractAtUserIds(content string) []string {
 	return ids
 }
 
+// stripLeadingMention removes one leading mention of the sender. It compensates
+// for an EXTERNAL component (the ACP filter, acp-filter.js) that injects an
+// "@<name>" prefix into agent replies; cc-connect itself never injects mentions
+// into reply bodies. Only the exact sender nick or the exact staff-ID mention is
+// stripped, so tokens that merely start with "@" — file paths ("@src/main.go"),
+// TODO markers ("@TODO:") or salutations ("@Alice") — survive verbatim.
+func stripLeadingMention(content, nick, staffID string) string {
+	for _, name := range [2]string{nick, staffID} {
+		if name == "" {
+			continue
+		}
+		rest, ok := strings.CutPrefix(content, "@"+name)
+		if !ok {
+			continue
+		}
+		if rest == "" {
+			return ""
+		}
+		// The mention must end at a word boundary so "@123" cannot match "@1234".
+		if c := rest[0]; c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			return strings.TrimLeft(rest, " \t\n\r")
+		}
+	}
+	return content
+}
+
+// bypassCardForGroupAt reports whether streaming-card delivery should be skipped
+// so a group reply can be sent as a text message with a clickable @-mention.
+// When it returns true, CreateStreamingCard reports an error so the engine falls
+// back to its normal Send() path, which builds the text @-mention.
+func (p *Platform) bypassCardForGroupAt(rc replyContext) bool {
+	return p.atGroups && rc.isGroup
+}
+
+// mentionText formats reply content for a clickable DingTalk group @-mention.
+//
+// DingTalk highlights an @ only when the text body contains "@<userId>" AND the
+// same id is present in at.atUserIds (text msgtype only — markdown and
+// ActionCard render an @ as plain text). The injected "@<nick>" prefix
+// (see stripLeadingMention) is dropped first so the mention is not duplicated.
+//
+// It intentionally strips only ONE leading mention (the externally injected
+// one); see extractAtUserIds for full @userId extraction.
+func mentionText(content, staffID, nick string) string {
+	if staffID == "" {
+		return content
+	}
+	body := stripLeadingMention(content, nick, staffID)
+	if strings.TrimSpace(body) == "" {
+		return "@" + staffID
+	}
+	return "@" + staffID + " " + body
+}
+
 // preprocessDingTalkMarkdown adapts content for DingTalk's markdown renderer:
 //   - Leading spaces → non-breaking spaces (prevents markdown from stripping indentation)
-//   - Single \n between non-empty lines → trailing two-space forced line break
+//   - Single \n between non-empty prose lines → trailing two-space forced line break
 //   - Code blocks are left untouched
 func preprocessDingTalkMarkdown(s string) string {
 	lines := strings.Split(s, "\n")
+	codeLines := make([]bool, len(lines))
 	inCodeBlock := false
 
 	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "```") {
+			// Both delimiters belong to the code region, including an
+			// indented closing fence. Preserve them verbatim too.
+			codeLines[i] = true
 			inCodeBlock = !inCodeBlock
+			continue
 		}
 		if inCodeBlock {
+			codeLines[i] = true
 			continue
 		}
 		spaceCount := len(line) - len(strings.TrimLeft(line, " "))
@@ -1821,7 +1969,7 @@ func preprocessDingTalkMarkdown(s string) string {
 	for i, line := range lines {
 		sb.WriteString(line)
 		if i < len(lines)-1 {
-			if line != "" && lines[i+1] != "" {
+			if !codeLines[i] && !codeLines[i+1] && line != "" && lines[i+1] != "" {
 				sb.WriteString("  \n")
 			} else {
 				sb.WriteString("\n")

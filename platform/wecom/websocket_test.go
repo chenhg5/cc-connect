@@ -252,6 +252,9 @@ func TestHandleMsgCallback_SingleChat_ChatIDFallback(t *testing.T) {
 		if rc.chatID != "zhangsan" {
 			t.Fatalf("expected chatID to fall back to userID 'zhangsan', got %q", rc.chatID)
 		}
+		if msg.ChatID != "zhangsan" || msg.ChatType != "single" {
+			t.Fatalf("single chat identity = (%q, %q)", msg.ChatID, msg.ChatType)
+		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("handler not called")
 	}
@@ -280,6 +283,9 @@ func TestHandleMsgCallback_GroupChat_ChatIDPreserved(t *testing.T) {
 		rc := msg.ReplyCtx.(wsReplyContext)
 		if rc.chatID != "group_chat_id_123" {
 			t.Fatalf("expected chatID 'group_chat_id_123', got %q", rc.chatID)
+		}
+		if msg.ChatID != "group_chat_id_123" || msg.ChatType != "group" {
+			t.Fatalf("group chat identity = (%q, %q)", msg.ChatID, msg.ChatType)
 		}
 	case <-time.After(1 * time.Second):
 		t.Fatal("handler not called")
@@ -392,6 +398,7 @@ func TestHandleMsgCallback_StripsBotMention(t *testing.T) {
 
 func TestHandleMsgCallback_SeparatesQuotedTextFromCurrentInstruction(t *testing.T) {
 	p, captured := newCapturedWSPlatform()
+	p.requireQuotedAnswers = true
 	p.botID = "robot01"
 
 	body := wsMsgCallbackBody{
@@ -417,6 +424,12 @@ func TestHandleMsgCallback_SeparatesQuotedTextFromCurrentInstruction(t *testing.
 	case msg := <-captured:
 		if got, want := msg.Content, "修复这个问题"; got != want {
 			t.Fatalf("Content = %q, want %q", got, want)
+		}
+		if msg.QuotedContent != "请检查这段旧代码" || !p.RequiresQuotedQuestionReply(msg.ReplyCtx) {
+			t.Fatal("missing explicit group quote for question routing")
+		}
+		if p.RequiresQuotedQuestionReply(wsReplyContext{chatType: "single"}) {
+			t.Fatal("private chats should accept free-text answers")
 		}
 		if got, want := msg.ExtraContent, "[Quoted message]:\n请检查这段旧代码\n\n"; got != want {
 			t.Fatalf("ExtraContent = %q, want %q", got, want)
@@ -1139,5 +1152,20 @@ func TestNewWebSocket_BlankWSEndpointFallsBack(t *testing.T) {
 	ws := p.(*WSPlatform)
 	if ws.wsURL != wsEndpoint {
 		t.Fatalf("expected blank ws_url to fall back to %q, got %q", wsEndpoint, ws.wsURL)
+	}
+}
+
+func TestSplitByBytesBoundaryRuneCrossingLimit(t *testing.T) {
+	// "。" starts at byte 9 and ends at byte 12, past the 10-byte limit. Cutting
+	// after it made the first chunk 12 bytes long.
+	s := "aaaaaaaaa。bbbb"
+	parts := splitByBytes(s, 10)
+	for i, p := range parts {
+		if len(p) > 10 {
+			t.Errorf("part %d is %d bytes, over the 10-byte limit: %q", i, len(p), p)
+		}
+	}
+	if got := strings.Join(parts, ""); got != s {
+		t.Errorf("parts do not rejoin to the input: %q", got)
 	}
 }

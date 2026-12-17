@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -230,6 +231,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	if gen1 == gen2 {
 		t.Fatal("generation should advance after a break")
 	}
+	if s.ownsBusyLock(gen1) || !s.ownsBusyLock(gen2) {
+		t.Fatal("only the replacement turn may dispatch queued messages")
+	}
 	s.Unlock(gen1) // late unlock from the old holder
 	if !s.Busy() {
 		t.Fatal("late unlock with stale gen must be dropped; new holder's busy must survive")
@@ -237,6 +241,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	s.Unlock(gen2)
 	if s.Busy() {
 		t.Fatal("unlock with current gen should release the lock")
+	}
+	if s.ownsBusyLock(gen2) {
+		t.Fatal("released turn still appears to own the lock")
 	}
 }
 
@@ -260,6 +267,29 @@ func TestSession_BreakStaleLockThreshold(t *testing.T) {
 	if _, broken := s.BreakStaleLock(0); broken {
 		t.Fatal("BreakStaleLock on an unlocked session must be a no-op")
 	}
+}
+
+func TestSession_BreakStaleLockIfGenerationKeepsNewTurn(t *testing.T) {
+	s := &Session{}
+	oldGen, ok := s.TryLock()
+	if !ok {
+		t.Fatal("old turn could not lock")
+	}
+	s.Unlock(oldGen)
+	newGen, ok := s.TryLock()
+	if !ok {
+		t.Fatal("new turn could not lock")
+	}
+	s.mu.Lock()
+	s.busySince = time.Now().Add(-time.Hour)
+	s.mu.Unlock()
+	if _, broken := s.breakStaleLockIfGeneration(time.Minute, oldGen); broken {
+		t.Fatal("stale recovery broke a newer turn")
+	}
+	if !s.Busy() {
+		t.Fatal("new turn lost its lock")
+	}
+	s.Unlock(newGen)
 }
 
 func TestSession_History(t *testing.T) {
@@ -1200,5 +1230,36 @@ func TestSession_ForceUnlock(t *testing.T) {
 	}
 	if s.ForceUnlock() {
 		t.Fatal("ForceUnlock on an unlocked session must be a no-op (false)")
+	}
+}
+
+func TestSession_AddHistoryWithMsgID(t *testing.T) {
+	sm := NewSessionManager("")
+	s := sm.GetOrCreateActive("web:chat-1:agent")
+	s.AddHistory("user", "legacy entry")
+	s.AddHistoryWithMsgID("user", "clean question", "msg-42")
+	s.AddHistoryWithMsgID("assistant", "answer", "msg-42")
+
+	entries := s.GetHistory(0)
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3", len(entries))
+	}
+	if entries[0].PlatformMsgID != "" {
+		t.Fatalf("expected empty platform_msg_id for AddHistory, got %q", entries[0].PlatformMsgID)
+	}
+	if entries[1].PlatformMsgID != "msg-42" || entries[2].PlatformMsgID != "msg-42" {
+		t.Fatalf("unexpected platform_msg_id values: %+v", entries)
+	}
+
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []HistoryEntry
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded[0].PlatformMsgID != "" || decoded[1].PlatformMsgID != "msg-42" || decoded[2].PlatformMsgID != "msg-42" {
+		t.Fatalf("round-trip mismatch: %+v", decoded)
 	}
 }

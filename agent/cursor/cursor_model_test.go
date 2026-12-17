@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 func shortTestContext(t *testing.T) (context.Context, context.CancelFunc) {
@@ -75,20 +77,13 @@ func TestFetchModelsFromAgentCLI_FailsGracefully(t *testing.T) {
 	}
 }
 
-func TestAvailableModels_Fallback(t *testing.T) {
-	// When agent models fails, should fall back to hardcoded list
+func TestAvailableModels_DoesNotInventFallbackModels(t *testing.T) {
 	ctx, cancel := shortTestContext(t)
 	defer cancel()
 	a := &Agent{cmd: "nonexistent-cmd-that-will-fail"}
 	models := a.AvailableModels(ctx)
-	fallback := cursorFallbackModels()
-	if len(models) != len(fallback) {
-		t.Fatalf("fallback models length = %d, want %d", len(models), len(fallback))
-	}
-	for i := range models {
-		if models[i].Name != fallback[i].Name {
-			t.Errorf("models[%d].Name = %q, want %q", i, models[i].Name, fallback[i].Name)
-		}
+	if len(models) != 0 {
+		t.Fatalf("a failed CLI lookup must not offer a guessed model list: %v", models)
 	}
 }
 
@@ -119,5 +114,20 @@ func TestAvailableModels_FetchFromAgent(t *testing.T) {
 	if !hasCodex {
 		t.Logf("models: %v", models)
 		t.Log("agent models returned models but none of the expected ones (gpt-5.3-codex, opus-4.6-thinking, auto) - may be OK if CLI output format changed")
+	}
+}
+
+func TestGetModel_ExplicitModelOfferedByProviderWins(t *testing.T) {
+	a := &Agent{
+		model: "aiapi/gpt-5.6-sol",
+		providers: []core.ProviderConfig{{
+			Name:   "aiapi",
+			Model:  "aiapi/deepseek-v4.1-flash",
+			Models: []core.ModelOption{{Name: "aiapi/gpt-5.6-sol"}},
+		}},
+		activeIdx: 0,
+	}
+	if got := a.GetModel(); got != "aiapi/gpt-5.6-sol" {
+		t.Fatalf("GetModel() = %q, want %q", got, "aiapi/gpt-5.6-sol")
 	}
 }

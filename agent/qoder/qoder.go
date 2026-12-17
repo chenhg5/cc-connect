@@ -17,7 +17,8 @@ func init() {
 	core.RegisterAgent("qoder", New)
 }
 
-// Agent drives Qoder CLI using `qodercli -p <prompt> -f stream-json`.
+// Agent drives Qoder CLI using `qodercli -p -f stream-json --input-format stream-json`,
+// delivering each prompt via stdin as a stream-json user frame.
 type Agent struct {
 	workDir      string
 	cmd          string   // CLI binary name (default: "qodercli")
@@ -100,6 +101,33 @@ func (a *Agent) AvailableModels(_ context.Context) []core.ModelOption {
 		{Name: "efficient", Desc: "Efficient (fast)"},
 		{Name: "lite", Desc: "Lite (lightweight)"},
 	}
+}
+
+// WorkspaceAgentOptions snapshots the constructor options that multi-workspace
+// mode needs to rebuild this agent for another work_dir.
+func (a *Agent) WorkspaceAgentOptions() map[string]any {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	opts := map[string]any{
+		"mode": a.mode,
+	}
+	if a.cmd != "" {
+		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
+	}
+	if a.model != "" {
+		opts["model"] = a.model
+	}
+	if len(a.configEnv) > 0 {
+		env := make(map[string]string, len(a.configEnv))
+		for _, entry := range a.configEnv {
+			if key, value, ok := strings.Cut(entry, "="); ok {
+				env[key] = value
+			}
+		}
+		opts["env"] = env
+	}
+	return opts
 }
 
 func (a *Agent) SetSessionEnv(env []string) {

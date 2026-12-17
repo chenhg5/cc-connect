@@ -87,6 +87,18 @@ done_emoji = "none"            # 可选：完成回复后贴的表情，例如 "
 | `reaction_emoji` | `🤔Thinking` | 收到用户消息并开始处理时添加，处理结束后会撤回；设为 `none` 可禁用 |
 | `done_emoji` | `none` | Agent 完成回复后添加，例如 `🥳Done`；设为 `none` 或不配置则禁用 |
 
+### 2.5 流式 AI 卡片（可选）
+
+在应用的权限管理中开通 `Card.Instance.Write`（创建和更新卡片）和 `Card.Streaming.Write`（流式更新正文）。在钉钉的 `[projects.platforms.options]` 下加入以下配置，使用[官方 AI 卡片模板](https://github.com/DingTalk-Real-AI/dingtalk-channel-sdk-python/blob/main/SPEC.zh-CN.md)。
+
+```toml
+card_template_id = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+card_template_key = "msgContent"
+card_throttle_ms = 300
+```
+
+使用 Codex 时，在 `[projects.agent.options]` 中设置 `backend = "app_server"`。重启 cc-connect 后，发送一个需要较长回答的问题。正文会在同一张卡片里逐步更新，完成后显示完整答案。短回复可能一次显示完毕。
+
 ---
 
 ## 第三步：配置机器人能力
@@ -288,6 +300,14 @@ cc-connect 内置了自动重连机制，断开后会自动尝试重新连接。
 ### Q: 提示权限不足？
 
 确保已在「权限管理」中申请并获得了所有必要权限。
+
+### Q: 群聊长时间没有新消息后，还能主动发送通知吗？
+
+可以。回复地址有效时，cc-connect 沿用钉钉回调中的 `sessionWebhook`；地址缺失、已过期或距离平台返回的过期时间不足 30 秒时，自动使用已有的群聊/单聊主动发送 API。无需先给机器人发消息，也不需要新增配置。请确保应用已获得对应的机器人消息发送权限。
+
+该切换只影响发送通道，不更改 session key 或 Agent 会话。有效回复地址上的 `@` 行为保持不变；现有主动发送分支只发送 Markdown 正文，暂不传递显式 `--at` / `--at-all` 参数。
+
+发送成功表示钉钉接口已接受请求，不等于用户已经阅读或客户端一定已显示。业务拒绝、缺少成功回执或异常响应会返回错误；网络超时等结果不明的情况不会自动重复发送，请先核对收件情况再决定是否重试。
 
 ### Q: 如何调试？
 

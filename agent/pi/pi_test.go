@@ -4,15 +4,34 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
+
+func TestStateProbeLogsDoNotExposeRawResponse(t *testing.T) {
+	const secret = "PI-PROBE-SENTINEL"
+	var logs logbuf.Buffer
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	s := &piSession{}
+	s.handleEvent(map[string]any{"type": "response", "id": stateProbeID, "success": false, "error": secret, "preview": secret})
+	s.handleEvent(map[string]any{"type": "response", "id": stateProbeID, "success": true, "preview": secret})
+	s.handleEvent(map[string]any{"type": "response", "id": stateProbeID, "success": true, "data": map[string]any{"preview": secret}})
+	s.handleEvent(map[string]any{"type": "unexpected", "preview": secret})
+	if strings.Contains(logs.String(), secret) {
+		t.Fatal("Pi state probe or unknown event log exposed response data")
+	}
+}
 
 // ── normalizeMode ────────────────────────────────────────────
 
@@ -171,6 +190,7 @@ func TestAgent_NameAndDisplay(t *testing.T) {
 }
 
 func TestAgent_ModelGetSet(t *testing.T) {
+	t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
 	a := &Agent{}
 	if a.GetModel() != "" {
 		t.Errorf("initial model = %q", a.GetModel())
@@ -251,6 +271,128 @@ func TestAgent_AvailableModels_FallsBackToStore(t *testing.T) {
 	}
 }
 
+// TestAgent_AvailableModels_ExpandsEnabledModelGlobs is the regression test
+// for the bug where settings.json's enabledModels (a *scope pattern* list in
+// pi's --models format) was surfaced verbatim as if each entry were a model ID.
+// The /model card therefore offered literal "workbuddy/*" and "chunfeng/*"
+// entries, and selecting one passed --model workbuddy/* to pi, which resolved
+// it to the bogus model ID "*" and failed upstream.
+func TestAgent_AvailableModels_ExpandsEnabledModelGlobs(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
+
+	writeJSON := func(name string, v any) {
+		t.Helper()
+		data, _ := json.Marshal(v)
+		if err := os.WriteFile(filepath.Join(tmpDir, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeJSON("settings.json", map[string]any{
+		"enabledModels":   []string{"workbuddy/*", "chunfeng/*"},
+		"defaultProvider": "workbuddy",
+		"defaultModel":    "cn:auto",
+	})
+	writeJSON("models.json", map[string]any{
+		"providers": map[string]any{
+			"workbuddy": map[string]any{"models": []any{
+				map[string]any{"id": "cn:auto", "name": "Auto", "contextWindow": 256000},
+				map[string]any{"id": "cn:glm-5.3", "name": "GLM-5.3", "contextWindow": 1000000},
+			}},
+			"chunfeng": map[string]any{"models": []any{
+				map[string]any{"id": "gpt-6-astra", "name": "gpt-6-astra"},
+			}},
+			// Not matched by any pattern -> must be excluded from the card.
+			"other": map[string]any{"models": []any{
+				map[string]any{"id": "hidden-model", "name": "Hidden"},
+			}},
+		},
+	})
+
+	a := &Agent{}
+	got := a.AvailableModels(context.Background())
+	want := []core.ModelOption{
+		{Name: "workbuddy/cn:auto", Alias: "Auto", Desc: "cn:auto"},
+		{Name: "workbuddy/cn:glm-5.3", Alias: "GLM-5.3", Desc: "cn:glm-5.3"},
+		{Name: "chunfeng/gpt-6-astra", Alias: "gpt-6-astra", Desc: "gpt-6-astra"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("AvailableModels() = %d entries, want %d: %+v", len(got), len(want), got)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Errorf("got[%d] = %+v, want %+v", i, got[i], want[i])
+		}
+	}
+	// No entry may carry a glob or a bare "*" alias any more.
+	for _, m := range got {
+		if strings.ContainsAny(m.Name, "*?[") || m.Alias == "*" {
+			t.Errorf("model entry still contains a glob pattern: %+v", m)
+		}
+	}
+}
+
+// TestAvailableModels_KeepsUnresolvablePattern covers the fallback: a pattern
+// that matches nothing stays visible so a custom/typo'd model is still
+// selectable and the user can see what they configured.
+func TestAvailableModels_KeepsUnresolvablePattern(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
+	data, _ := json.Marshal(map[string]any{
+		"enabledModels": []string{"my-provider/my-custom-model"},
+	})
+	if err := os.WriteFile(filepath.Join(tmpDir, "settings.json"), data, 0o644); err != nil {
+		t.Fatalf("write settings.json: %v", err)
+	}
+
+	a := &Agent{}
+	got := a.AvailableModels(context.Background())
+	if len(got) != 1 || got[0].Name != "my-provider/my-custom-model" {
+		t.Fatalf("AvailableModels() = %+v, want the unresolvable pattern kept verbatim", got)
+	}
+}
+
+// TestLoadModelsContextWindows_IncludesStoreModels guards the context-window
+// lookup: it used to read only models.json, so every models-store.json model
+// fell back to a hardcoded 200K even when the catalog declared 1M.
+func TestLoadModelsContextWindows_IncludesStoreModels(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
+	writeJSON := func(name string, v any) {
+		t.Helper()
+		data, _ := json.Marshal(v)
+		if err := os.WriteFile(filepath.Join(tmpDir, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	writeJSON("models-store.json", map[string]any{
+		"deepseek": map[string]any{"models": []any{
+			map[string]any{"id": "deepseek-flash", "name": "DeepSeek Flash", "contextWindow": 1000000},
+		}},
+	})
+	writeJSON("models.json", map[string]any{
+		"providers": map[string]any{
+			"workbuddy": map[string]any{"models": []any{
+				map[string]any{"id": "cn:auto", "name": "Auto", "contextWindow": 256000},
+			}},
+		},
+	})
+
+	got := loadModelsContextWindows()
+	// Short-ID and provider-qualified keys both resolve; the model event from
+	// pi carries the bare ID, so the short key is the one that is hit.
+	for key, want := range map[string]int{
+		"deepseek-flash":          1000000,
+		"deepseek/deepseek-flash": 1000000,
+		"cn:auto":                 256000,
+		"workbuddy/cn:auto":       256000,
+	} {
+		if got[key] != want {
+			t.Errorf("modelsCW[%q] = %d, want %d", key, got[key], want)
+		}
+	}
+}
+
 func TestReadSettingsModels(t *testing.T) {
 	// Save and restore settings path.
 	savedEnv := os.Getenv("PI_CODING_AGENT_DIR")
@@ -312,84 +454,279 @@ func TestReadSettingsModels(t *testing.T) {
 	}
 }
 
-func TestReadModelsStore(t *testing.T) {
-	writeStore := func(t *testing.T, store any) {
+func TestReadModelCatalog(t *testing.T) {
+	write := func(t *testing.T, name string, v any) {
 		t.Helper()
-		tmpDir := t.TempDir()
-		t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
-		data, _ := json.Marshal(store)
-		if err := os.WriteFile(filepath.Join(tmpDir, "models-store.json"), data, 0o644); err != nil {
-			t.Fatalf("write models-store.json: %v", err)
+		data, _ := json.Marshal(v)
+		if err := os.WriteFile(filepath.Join(os.Getenv("PI_CODING_AGENT_DIR"), name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
 		}
 	}
 
-	t.Run("missing file returns nil", func(t *testing.T) {
+	t.Run("missing files returns empty catalog", func(t *testing.T) {
 		t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
-		if got := readModelsStore(); got != nil {
-			t.Errorf("readModelsStore() = %v, want nil for missing models-store.json", got)
+		if got := readModelCatalog(); len(got) != 0 {
+			t.Errorf("readModelCatalog() = %+v, want empty", got)
 		}
 	})
 
-	t.Run("valid file returns sorted provider-qualified models", func(t *testing.T) {
-		writeStore(t, map[string]any{
-			"openai": map[string]any{
-				"models": []any{
-					map[string]any{"id": "gpt-4", "name": "GPT-4"},
-					map[string]any{"id": "gpt-4o", "name": "GPT-4o"},
-				},
-			},
-			"deepseek": map[string]any{
-				"models": []any{
-					map[string]any{"id": "deepseek-chat", "name": "DeepSeek Chat"},
-					map[string]any{"id": "deepseek-reasoner", "name": "DeepSeek Reasoner"},
-				},
-			},
+	t.Run("store entries are sorted and carry context windows", func(t *testing.T) {
+		t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+		write(t, "models-store.json", map[string]any{
+			"openai": map[string]any{"models": []any{
+				map[string]any{"id": "gpt-4", "name": "GPT-4"},
+				map[string]any{"id": "gpt-4o", "name": "GPT-4o", "contextWindow": 128000},
+			}},
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{"id": "deepseek-flash", "name": "DeepSeek Flash", "contextWindow": 1000000},
+			}},
 		})
-		got := readModelsStore()
-		want := []core.ModelOption{
-			{Name: "deepseek/deepseek-chat", Alias: "deepseek-chat", Desc: "DeepSeek Chat"},
-			{Name: "deepseek/deepseek-reasoner", Alias: "deepseek-reasoner", Desc: "DeepSeek Reasoner"},
-			{Name: "openai/gpt-4", Alias: "gpt-4", Desc: "GPT-4"},
-			{Name: "openai/gpt-4o", Alias: "gpt-4o", Desc: "GPT-4o"},
+		got := readModelCatalog()
+		want := []piModel{
+			{Provider: "deepseek", ID: "deepseek-flash", Name: "DeepSeek Flash", ContextWindow: 1000000},
+			{Provider: "openai", ID: "gpt-4", Name: "GPT-4"},
+			{Provider: "openai", ID: "gpt-4o", Name: "GPT-4o", ContextWindow: 128000},
 		}
 		if len(got) != len(want) {
 			t.Fatalf("got %d models, want %d: %+v", len(got), len(want), got)
 		}
 		for i := range want {
-			if got[i] != want[i] {
+			if !reflect.DeepEqual(got[i], want[i]) {
 				t.Errorf("got[%d] = %+v, want %+v", i, got[i], want[i])
 			}
 		}
 	})
 
 	t.Run("empty id model is skipped", func(t *testing.T) {
-		writeStore(t, map[string]any{
-			"openai": map[string]any{
-				"models": []any{
-					map[string]any{"id": "", "name": "Empty"},
-					map[string]any{"id": "gpt-4", "name": "GPT-4"},
-				},
-			},
+		t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+		write(t, "models-store.json", map[string]any{
+			"openai": map[string]any{"models": []any{
+				map[string]any{"id": "", "name": "Empty"},
+				map[string]any{"id": "gpt-4", "name": "GPT-4"},
+			}},
 		})
-		got := readModelsStore()
-		if len(got) != 1 {
-			t.Fatalf("got %d models, want 1 (empty-id skipped): %+v", len(got), got)
-		}
-		if got[0].Name != "openai/gpt-4" || got[0].Alias != "gpt-4" || got[0].Desc != "GPT-4" {
-			t.Errorf("got[0] = %+v, want openai/gpt-4", got[0])
+		got := readModelCatalog()
+		if len(got) != 1 || got[0].ID != "gpt-4" {
+			t.Fatalf("readModelCatalog() = %+v, want only openai/gpt-4", got)
 		}
 	})
 
-	t.Run("malformed json returns nil", func(t *testing.T) {
-		tmpDir := t.TempDir()
-		t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
-		if err := os.WriteFile(filepath.Join(tmpDir, "models-store.json"), []byte("{invalid json"), 0o644); err != nil {
-			t.Fatalf("write models-store.json: %v", err)
+	t.Run("models.json custom provider is included", func(t *testing.T) {
+		t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+		write(t, "models-store.json", map[string]any{
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{"id": "deepseek-flash", "name": "DeepSeek Flash", "contextWindow": 1000000},
+			}},
+		})
+		write(t, "models.json", map[string]any{
+			"providers": map[string]any{
+				"workbuddy": map[string]any{"models": []any{
+					map[string]any{"id": "cn:auto", "name": "Auto", "contextWindow": 256000},
+				}},
+			},
+		})
+		got := readModelCatalog()
+		if len(got) != 2 {
+			t.Fatalf("got %d models, want 2 (store + models.json): %+v", len(got), got)
 		}
-		if got := readModelsStore(); got != nil {
-			t.Errorf("readModelsStore() = %v, want nil for malformed models-store.json", got)
+		// Sorted: deepseek < workbuddy.
+		if got[1].Provider != "workbuddy" || got[1].ID != "cn:auto" || got[1].Name != "Auto" {
+			t.Errorf("got[1] = %+v, want workbuddy/cn:auto", got[1])
 		}
 	})
+
+	t.Run("models.json overrides store entry and fills missing metadata", func(t *testing.T) {
+		t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+		write(t, "models-store.json", map[string]any{
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{"id": "deepseek-flash", "name": "Store Name", "contextWindow": 1000000},
+			}},
+		})
+		// Same provider/id: models.json wins, and its empty name/contextWindow
+		// fall back to the store's values instead of zeroing them.
+		write(t, "models.json", map[string]any{
+			"providers": map[string]any{
+				"deepseek": map[string]any{"models": []any{
+					map[string]any{"id": "deepseek-flash"},
+				}},
+			},
+		})
+		got := readModelCatalog()
+		if len(got) != 1 {
+			t.Fatalf("got %d models, want 1: %+v", len(got), got)
+		}
+		if got[0].Name != "Store Name" || got[0].ContextWindow != 1000000 {
+			t.Errorf("got[0] = %+v, want store name and context window preserved", got[0])
+		}
+	})
+
+	t.Run("malformed json is ignored", func(t *testing.T) {
+		t.Setenv("PI_CODING_AGENT_DIR", t.TempDir())
+		if err := os.WriteFile(filepath.Join(os.Getenv("PI_CODING_AGENT_DIR"), "models-store.json"), []byte("{invalid json"), 0o644); err != nil {
+			t.Fatalf("write models-store.json: %v", err)
+		}
+		if got := readModelCatalog(); len(got) != 0 {
+			t.Errorf("readModelCatalog() = %+v, want empty for malformed models-store.json", got)
+		}
+	})
+}
+
+func TestGlobMatch(t *testing.T) {
+	tests := []struct {
+		pattern, s string
+		want       bool
+	}{
+		{"workbuddy/*", "workbuddy/cn:auto", true},
+		{"workbuddy/*", "chunfeng/gpt-5.5", false},
+		{"*", "workbuddy/cn:auto", true},
+		{"*gpt*", "chunfeng/gpt-5.5", true},
+		{"WORKBUDDY/*", "workbuddy/cn:auto", true},
+		{"workbuddy/cn:?", "workbuddy/cn:auto", false},
+		{"workbuddy/cn:[ag]*", "workbuddy/cn:auto", true},
+		{"workbuddy/cn:[!ag]*", "workbuddy/cn:auto", false},
+		{"[", "workbuddy/cn:auto", false},
+		{"deepseek-v4.1-flash", "deepseek-v4.1-flash", true},
+		{"workbuddy/cn:*", "workbuddy/cn:deepseek-v4.1-flash", true},
+		{"", "workbuddy/cn:auto", false},
+		{"*", "", true},
+	}
+	for _, tt := range tests {
+		if got := globMatch(tt.pattern, tt.s); got != tt.want {
+			t.Errorf("globMatch(%q, %q) = %v, want %v", tt.pattern, tt.s, got, tt.want)
+		}
+	}
+}
+
+func TestSplitThinkingSuffix(t *testing.T) {
+	tests := []struct {
+		in, base, level string
+	}{
+		{"workbuddy/*:high", "workbuddy/*", "high"},
+		{"workbuddy/cn:auto", "workbuddy/cn:auto", ""}, // "auto" is not a level
+		{"workbuddy/*:HIGH", "workbuddy/*", "HIGH"},
+		{"deepseek/deepseek-v4-pro:max", "deepseek/deepseek-v4-pro", "max"},
+		{"workbuddy/*:bogus", "workbuddy/*:bogus", ""},
+		{"workbuddy/*:", "workbuddy/*:", ""},
+		{"nosuffix", "nosuffix", ""},
+	}
+	for _, tt := range tests {
+		base, level := splitThinkingSuffix(tt.in)
+		if base != tt.base || level != tt.level {
+			t.Errorf("splitThinkingSuffix(%q) = (%q, %q), want (%q, %q)", tt.in, base, level, tt.base, tt.level)
+		}
+	}
+}
+
+func TestMatchModelPattern(t *testing.T) {
+	catalog := []piModel{
+		{Provider: "workbuddy", ID: "cn:auto", Name: "Auto", ContextWindow: 256000},
+		{Provider: "workbuddy", ID: "cn:glm-5.3", Name: "GLM-5.3", ContextWindow: 1000000},
+		{Provider: "workbuddy", ID: "global:gpt-6-astra", Name: "GPT-6-Astra"},
+		{Provider: "chunfeng", ID: "gpt-6-astra", Name: "gpt-6-astra"},
+		{Provider: "deepseek", ID: "deepseek-v4-pro", Name: "DeepSeek V4 Pro"},
+	}
+	names := func(ms []piModel) []string {
+		out := make([]string, 0, len(ms))
+		for _, m := range ms {
+			out = append(out, m.Provider+"/"+m.ID)
+		}
+		return out
+	}
+
+	tests := []struct {
+		pattern string
+		want    []string
+	}{
+		// The reported regression: enabledModels globs must expand.
+		{"workbuddy/*", []string{
+			"workbuddy/cn:auto", "workbuddy/cn:glm-5.3", "workbuddy/global:gpt-6-astra",
+		}},
+		{"chunfeng/*", []string{"chunfeng/gpt-6-astra"}},
+		// Exact canonical and bare-id references.
+		{"workbuddy/cn:auto", []string{"workbuddy/cn:auto"}},
+		{"deepseek-v4-pro", []string{"deepseek/deepseek-v4-pro"}},
+		// Bare "gpt-6-astra" resolves uniquely: chunfeng's ID matches exactly,
+		// while workbuddy's is "global:gpt-6-astra".
+		{"gpt-6-astra", []string{"chunfeng/gpt-6-astra"}},
+		// Fuzzy: matches ID substring.
+		{"workbuddy/glm", []string{"workbuddy/cn:glm-5.3"}},
+		// Fuzzy also matches the display name.
+		{"Auto", []string{"workbuddy/cn:auto"}},
+		// Thinking suffix is stripped before matching.
+		{"workbuddy/*:high", []string{
+			"workbuddy/cn:auto", "workbuddy/cn:glm-5.3", "workbuddy/global:gpt-6-astra",
+		}},
+		// A colon inside the ID is not a thinking level.
+		{"workbuddy/cn:auto:high", []string{"workbuddy/cn:auto"}},
+		{"nothing-matches", nil},
+		{"", nil},
+	}
+	for _, tt := range tests {
+		got := names(matchModelPattern(tt.pattern, catalog))
+		if len(got) != len(tt.want) {
+			t.Errorf("matchModelPattern(%q) = %v, want %v", tt.pattern, got, tt.want)
+			continue
+		}
+		for i := range tt.want {
+			if got[i] != tt.want[i] {
+				t.Errorf("matchModelPattern(%q) = %v, want %v", tt.pattern, got, tt.want)
+				break
+			}
+		}
+	}
+}
+
+func TestResolveModelRef(t *testing.T) {
+	tmpDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
+	data, _ := json.Marshal(map[string]any{
+		"providers": map[string]any{
+			"workbuddy": map[string]any{"models": []any{
+				map[string]any{"id": "cn:auto", "name": "Auto"},
+			}},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(tmpDir, "models.json"), data, 0o644); err != nil {
+		t.Fatalf("write models.json: %v", err)
+	}
+
+	tests := []struct{ in, want string }{
+		// The config value from the bug report: pi accepts it via fuzzy match,
+		// but the canonical spelling is what the /model card shows.
+		{"workbuddy/auto", "workbuddy/cn:auto"},
+		{"workbuddy/cn:auto", "workbuddy/cn:auto"},
+		{"auto", "workbuddy/cn:auto"},
+		// Unresolvable references pass through so custom model IDs keep working.
+		{"workbuddy/brand-new-model", "workbuddy/brand-new-model"},
+		{"", ""},
+	}
+	for _, tt := range tests {
+		if got, _ := resolveModelRef(tt.in); got != tt.want {
+			t.Errorf("resolveModelRef(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
+func TestCatalogOptions_AliasCollision(t *testing.T) {
+	// Two providers expose the same display name — the alias must not be
+	// ambiguous, otherwise /model switch by alias picks the wrong provider.
+	got := catalogOptions([]piModel{
+		{Provider: "workbuddy", ID: "global:gpt-6-astra", Name: "GPT-6-Astra"},
+		{Provider: "chunfeng", ID: "gpt-6-astra", Name: "gpt-6-astra"},
+		{Provider: "workbuddy", ID: "cn:auto", Name: "Auto"},
+	})
+	if len(got) != 3 {
+		t.Fatalf("got %d options, want 3", len(got))
+	}
+	if got[0].Alias != "global:gpt-6-astra" {
+		t.Errorf("colliding alias should fall back to the bare ID, got %q", got[0].Alias)
+	}
+	if got[1].Alias != "gpt-6-astra" {
+		t.Errorf("colliding alias should fall back to the bare ID, got %q", got[1].Alias)
+	}
+	if got[2].Alias != "Auto" {
+		t.Errorf("unique alias should stay the display name, got %q", got[2].Alias)
+	}
 }
 
 func TestReadDefaultModel(t *testing.T) {
@@ -962,8 +1299,6 @@ func TestPiSessionAttachmentDirsAreIsolated(t *testing.T) {
 	}
 }
 
-// ── handleEvent ──────────────────────────────────────────────
-
 func newTestSession(opts ...bool) *piSession {
 	ctx, cancel := context.WithCancel(context.Background())
 	rpc := len(opts) > 0 && opts[0]
@@ -981,6 +1316,17 @@ func newTestSession(opts ...bool) *piSession {
 	}
 	s.alive.Store(true)
 	return s
+}
+
+// openPromptedRPCTurn marks the state a user prompt owns before its first
+// events arrive, so handleEvent scenarios exercise the prompted terminal
+// contract rather than unsolicited extension activity (which emits no
+// terminal event at all).
+func openPromptedRPCTurn(s *piSession) {
+	s.rpcLifecycleMu.Lock()
+	s.rpcGeneration++
+	s.rpcTurnPending = true
+	s.rpcLifecycleMu.Unlock()
 }
 
 func drainEvents(s *piSession) []core.Event {
@@ -1030,7 +1376,7 @@ func TestHandleEvent_LifecycleEventsNoOp(t *testing.T) {
 	defer s.cancel()
 
 	// agent_start, turn_start, turn_end, message_start are no-ops
-	// agent_end now also emits EventResult (RPC mode turn completion marker)
+	// RPC completion is emitted separately at agent_settled.
 	for _, evType := range []string{"agent_start", "turn_start", "turn_end", "message_start"} {
 		s.handleEvent(map[string]any{"type": evType})
 	}
@@ -1040,17 +1386,20 @@ func TestHandleEvent_LifecycleEventsNoOp(t *testing.T) {
 	}
 }
 
-func TestHandleEvent_AgentEndEmitsResult(t *testing.T) {
-	s := newTestSession(true) // rpc=true: agent_end emits EventResult
+func TestHandleEvent_AgentSettledEmitsResult(t *testing.T) {
+	s := newTestSession(true)
 	defer s.cancel()
 
+	openPromptedRPCTurn(s)
+	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(map[string]any{"type": "agent_end", "messages": []any{}})
-	evts := drainEvents(s)
-	if len(evts) != 1 {
-		t.Fatalf("expected 1 EventResult from agent_end, got %d", len(evts))
+	if evts := drainEvents(s); len(evts) != 0 {
+		t.Fatalf("agent_end must not end the logical turn, got %#v", evts)
 	}
-	if evts[0].Type != core.EventResult {
-		t.Errorf("expected EventResult, got %s", evts[0].Type)
+	s.handleEvent(map[string]any{"type": "agent_settled"})
+	evts := drainEvents(s)
+	if len(evts) != 1 || evts[0].Type != core.EventResult || !evts[0].Done {
+		t.Fatalf("expected one completed result from agent_settled, got %#v", evts)
 	}
 }
 
@@ -1065,6 +1414,9 @@ func TestHandleEvent_AgentEndEmitsResult(t *testing.T) {
 func TestHandleEvent_AgentEndWillRetryKeepsTurnOpen(t *testing.T) {
 	s := newTestSession(true) // rpc=true
 	defer s.cancel()
+
+	openPromptedRPCTurn(s)
+	s.handleEvent(map[string]any{"type": "agent_start"})
 
 	s.handleEvent(map[string]any{
 		"type": "message_end",
@@ -1084,31 +1436,27 @@ func TestHandleEvent_AgentEndWillRetryKeepsTurnOpen(t *testing.T) {
 	}
 }
 
-func TestHandleEvent_AgentEndFlushesPendingError(t *testing.T) {
-	s := newTestSession(true) // rpc=true
+func TestHandleEvent_AgentSettledFlushesPendingError(t *testing.T) {
+	s := newTestSession(true)
 	defer s.cancel()
 
+	openPromptedRPCTurn(s)
+	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(map[string]any{
-		"type": "message_end",
-		"message": map[string]any{
-			"role":         "assistant",
-			"errorMessage": "429 rate_limit_error",
-		},
+		"type":    "message_end",
+		"message": map[string]any{"role": "assistant", "errorMessage": "429 rate_limit_error"},
 	})
 	s.handleEvent(map[string]any{"type": "agent_end", "willRetry": false, "messages": []any{}})
-
-	evts := drainEvents(s)
-	if len(evts) != 2 {
-		t.Fatalf("expected EventError + EventResult, got %d events: %#v", len(evts), evts)
+	if evts := drainEvents(s); len(evts) != 0 {
+		t.Fatalf("agent_end must retain a potentially recoverable error, got %#v", evts)
 	}
-	if evts[0].Type != core.EventError {
-		t.Errorf("first event = %s, want EventError", evts[0].Type)
+	s.handleEvent(map[string]any{"type": "agent_settled"})
+	evts := drainEvents(s)
+	if len(evts) != 1 || evts[0].Type != core.EventError {
+		t.Fatalf("expected one terminal EventError, got %#v", evts)
 	}
 	if evts[0].Error == nil || !strings.Contains(evts[0].Error.Error(), "429") {
 		t.Errorf("error = %v, want deferred 429", evts[0].Error)
-	}
-	if evts[1].Type != core.EventResult {
-		t.Errorf("second event = %s, want EventResult", evts[1].Type)
 	}
 	if s.pendingErr != "" {
 		t.Errorf("pendingErr must be cleared after flush, got %q", s.pendingErr)
@@ -1119,6 +1467,9 @@ func TestHandleEvent_AgentEndRetrySuccessDropsPendingError(t *testing.T) {
 	s := newTestSession(true) // rpc=true
 	defer s.cancel()
 
+	openPromptedRPCTurn(s)
+	s.handleEvent(map[string]any{"type": "agent_start"})
+
 	// Transient 429 -> Pi retries (willRetry) -> retry succeeds.
 	s.handleEvent(map[string]any{
 		"type": "message_end",
@@ -1128,11 +1479,13 @@ func TestHandleEvent_AgentEndRetrySuccessDropsPendingError(t *testing.T) {
 		},
 	})
 	s.handleEvent(map[string]any{"type": "agent_end", "willRetry": true, "messages": []any{}})
+	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(map[string]any{
 		"type":    "message_end",
 		"message": map[string]any{"role": "assistant"},
 	})
 	s.handleEvent(map[string]any{"type": "agent_end", "willRetry": false, "messages": []any{}})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
 
 	evts := drainEvents(s)
 	if len(evts) != 1 {
@@ -1154,15 +1507,10 @@ func TestHandleEvent_UnhandledType(t *testing.T) {
 	}
 }
 
-// ── handleEvent: compaction_* (regression for /cmp silent-hang bug) ──
+// ── handleEvent: compaction_* ─────────────────────────────────
 //
-// Prior to the fix, ctx.compact() was fire-and-forget: pi emits
-// compaction_start/compaction_end events on stdout but never sends agent_end.
-// Without an explicit handler, cc-connect's processInteractiveEvents hangs
-// forever waiting for a turn-end signal that never arrives. The fix in
-// handleEvent adds a compaction_end case that synthesizes EventResult so
-// the engine can finalize the turn. On errors it also surfaces an
-// EventError so the user sees the failure even when no extension does.
+// Compaction events describe an internal operation, not the end of an RPC
+// prompt. Only agent_settled or a handled prompt response may end that turn.
 
 func TestHandleEvent_CompactionStartNoEvent(t *testing.T) {
 	s := newTestSession(true) // rpc=true
@@ -1178,26 +1526,19 @@ func TestHandleEvent_CompactionStartNoEvent(t *testing.T) {
 	}
 }
 
-func TestHandleEvent_CompactionEndEmitsResultInRPCMode(t *testing.T) {
-	// Regression: this is the exact scenario that caused /cmp to hang.
-	// Before the fix, this case fell through to "unrecognized event type"
-	// and processInteractiveEvents never saw EventResult.
-	s := newTestSession(true) // rpc=true
-	defer s.cancel()
-
-	s.handleEvent(map[string]any{
-		"type":    "compaction_end",
-		"aborted": false,
-	})
-	evts := drainEvents(s)
-	if len(evts) != 1 {
-		t.Fatalf("compaction_end in RPC mode must emit exactly 1 EventResult, got %d: %#v", len(evts), evts)
-	}
-	if evts[0].Type != core.EventResult {
-		t.Errorf("expected EventResult, got %s", evts[0].Type)
-	}
-	if !evts[0].Done {
-		t.Errorf("expected Done=true, got false")
+func TestHandleEvent_CompactionEndDoesNotEmitResultInRPCMode(t *testing.T) {
+	for _, active := range []bool{false, true} {
+		t.Run(fmt.Sprintf("active_%v", active), func(t *testing.T) {
+			s := newTestSession(true)
+			defer s.cancel()
+			if active {
+				s.handleEvent(map[string]any{"type": "agent_start"})
+			}
+			s.handleEvent(map[string]any{"type": "compaction_end", "aborted": false})
+			if evts := drainEvents(s); len(evts) != 0 {
+				t.Fatalf("compaction_end must not end a prompt, got %#v", evts)
+			}
+		})
 	}
 }
 
@@ -1216,49 +1557,46 @@ func TestHandleEvent_CompactionEndJSONModeNoEvent(t *testing.T) {
 	}
 }
 
-func TestHandleEvent_CompactionEndWithErrorMessageEmitsError(t *testing.T) {
-	// Covers trigger-compact/auto-trigger paths that have no extension
-	// to surface pi's own compaction error to the user.
+func TestHandleEvent_CompactionEndWithErrorMessageJSONModeEmitsError(t *testing.T) {
+	s := newTestSession(false)
+	defer s.cancel()
+
+	const message = "Compaction failed: Nothing to compact (session too small)"
+	s.handleEvent(map[string]any{"type": "compaction_end", "aborted": false, "errorMessage": message})
+	evts := drainEvents(s)
+	if len(evts) != 1 || evts[0].Type != core.EventError {
+		t.Fatalf("expected one JSON-mode compaction error, got %#v", evts)
+	}
+	if evts[0].Error == nil || evts[0].Error.Error() != message {
+		t.Errorf("EventError message not preserved verbatim: %v", evts[0].Error)
+	}
+}
+
+func TestHandleEvent_CompactionEndWithErrorMessageRPCModeKeepsTurnOpen(t *testing.T) {
 	s := newTestSession(true)
 	defer s.cancel()
 
-	s.handleEvent(map[string]any{
-		"type":         "compaction_end",
-		"aborted":      false,
-		"errorMessage": "Compaction failed: Nothing to compact (session too small)",
-	})
-	evts := drainEvents(s)
-	if len(evts) != 2 {
-		t.Fatalf("expected 2 events (EventError + EventResult), got %d: %#v", len(evts), evts)
+	openPromptedRPCTurn(s)
+	s.handleEvent(map[string]any{"type": "agent_start"})
+	s.handleEvent(map[string]any{"type": "compaction_end", "aborted": false,
+		"errorMessage": "Auto-compaction failed: provider overloaded"})
+	if evts := drainEvents(s); len(evts) != 0 {
+		t.Fatalf("a recoverable RPC compaction error must not end the prompt, got %#v", evts)
 	}
-	if evts[0].Type != core.EventError {
-		t.Errorf("first event must be EventError, got %s", evts[0].Type)
-	}
-	if evts[0].Error == nil || evts[0].Error.Error() != "Compaction failed: Nothing to compact (session too small)" {
-		t.Errorf("EventError message not preserved verbatim: %v", evts[0].Error)
-	}
-	if evts[1].Type != core.EventResult || !evts[1].Done {
-		t.Errorf("second event must be EventResult{Done:true}, got %s done=%v", evts[1].Type, evts[1].Done)
+	s.handleEvent(map[string]any{"type": "agent_end"})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
+	if evts := drainEvents(s); len(evts) != 1 || evts[0].Type != core.EventResult {
+		t.Fatalf("the eventual prompt outcome must remain successful, got %#v", evts)
 	}
 }
 
 func TestHandleEvent_CompactionEndEmptyErrorMessageDoesNotEmitError(t *testing.T) {
-	// pi sometimes sends {"errorMessage": ""} on success-shaped events;
-	// treat empty as "no error" so we don't spam EventError on every turn.
 	s := newTestSession(true)
 	defer s.cancel()
 
-	s.handleEvent(map[string]any{
-		"type":         "compaction_end",
-		"aborted":      false,
-		"errorMessage": "",
-	})
-	evts := drainEvents(s)
-	if len(evts) != 1 {
-		t.Fatalf("empty errorMessage must not emit EventError; got %d events: %#v", len(evts), evts)
-	}
-	if evts[0].Type != core.EventResult {
-		t.Errorf("expected EventResult, got %s", evts[0].Type)
+	s.handleEvent(map[string]any{"type": "compaction_end", "aborted": false, "errorMessage": ""})
+	if evts := drainEvents(s); len(evts) != 0 {
+		t.Fatalf("empty errorMessage must not emit a terminal, got %#v", evts)
 	}
 }
 
@@ -2294,9 +2632,10 @@ func TestPiSession_Close(t *testing.T) {
 // ── Full event stream simulation ─────────────────────────────
 
 func TestHandleEvent_FullConversation(t *testing.T) {
-	s := newTestSession(true) // rpc=true: agent_end emits EventResult
+	s := newTestSession(true) // RPC completes at agent_settled.
 	defer s.cancel()
 
+	openPromptedRPCTurn(s)
 	// Simulate a full pi conversation: session → thinking → text → tool → tool result → text → done
 	events := []map[string]any{
 		{"type": "session", "id": "conv-123"},
@@ -2339,6 +2678,7 @@ func TestHandleEvent_FullConversation(t *testing.T) {
 		}},
 		{"type": "turn_end"},
 		{"type": "agent_end"},
+		{"type": "agent_settled"},
 	}
 
 	for _, ev := range events {
@@ -2347,7 +2687,7 @@ func TestHandleEvent_FullConversation(t *testing.T) {
 
 	evts := drainEvents(s)
 
-	// Expected: thinking(accumulated), tool_use, tool_result, text, result(agent_end)
+	// Expected: thinking(accumulated), tool_use, tool_result, text, result(agent_settled)
 	if len(evts) != 5 {
 		var types []string
 		for _, e := range evts {
@@ -2380,16 +2720,18 @@ func TestHandleEvent_FullConversation(t *testing.T) {
 // ── readLoop with real process ───────────────────────────────
 
 func TestPiSession_ReadLoopWithEcho(t *testing.T) {
-	// Create a process that emits Pi RPC JSONL: session, text delta, agent_end.
+	// Feed a complete Pi RPC run through the real JSONL reader.
 	sessionJSON, _ := json.Marshal(map[string]any{"type": "session", "id": "echo-sess"})
 	textJSON, _ := json.Marshal(map[string]any{
 		"type":                  "message_update",
 		"assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "hi"},
 	})
+	agentStartJSON, _ := json.Marshal(map[string]any{"type": "agent_start"})
 	agentEndJSON, _ := json.Marshal(map[string]any{"type": "agent_end"})
+	agentSettledJSON, _ := json.Marshal(map[string]any{"type": "agent_settled"})
 
 	// Build one long string with all events separated by newlines
-	allData := string(sessionJSON) + "\n" + string(textJSON) + "\n" + string(agentEndJSON) + "\n"
+	allData := string(sessionJSON) + "\n" + string(agentStartJSON) + "\n" + string(textJSON) + "\n" + string(agentEndJSON) + "\n" + string(agentSettledJSON) + "\n"
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -2407,6 +2749,9 @@ func TestPiSession_ReadLoopWithEcho(t *testing.T) {
 	s.alive.Store(true)
 	s.ctx, s.cancel = context.WithCancel(ctx)
 	s.modelsCW = nil
+	// The fed transcript is a complete user-prompt run, so open the turn
+	// ownership a real prompt ACK would establish before its events.
+	openPromptedRPCTurn(s)
 
 	// Create a pipe and feed the data through it
 	r, w, err := os.Pipe()
@@ -2452,7 +2797,7 @@ loop:
 	s.cancel()
 	s.wg.Wait()
 
-	// Should have at least a text event and a result event (from agent_end).
+	// Should have at least a text event and a result event (from agent_settled).
 	hasText := false
 	hasResult := false
 	for _, ev := range evts {
@@ -2467,7 +2812,7 @@ loop:
 		t.Error("missing text event")
 	}
 	if !hasResult {
-		t.Error("missing result event (from agent_end)")
+		t.Error("missing result event (from agent_settled)")
 	}
 	if s.CurrentSessionID() != "echo-sess" {
 		t.Errorf("sessionID = %q, want echo-sess", s.CurrentSessionID())
@@ -2888,5 +3233,349 @@ func TestHandleAgentEnd_SkipsAssistantWithoutUsage(t *testing.T) {
 	}
 	if usage.InputTokens != 3000 {
 		t.Errorf("InputTokens = %d, want 3000", usage.InputTokens)
+	}
+}
+
+// ── model catalog merge (models.json + models-store.json) ────
+
+// writePiModelFiles writes settings.json (optional, nil to skip),
+// models.json (custom providers) and models-store.json (catalog) into a
+// fresh temp PI_CODING_AGENT_DIR.
+func writePiModelFiles(t *testing.T, settings, custom, store any) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
+	write := func(name string, v any) {
+		if v == nil {
+			return
+		}
+		data, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", name, err)
+		}
+		if err := os.WriteFile(filepath.Join(tmpDir, name), data, 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	write("settings.json", settings)
+	write("models.json", custom)
+	write("models-store.json", store)
+}
+
+// glmTeamProvider mimics the user's custom models.json provider
+// "zai-coding-team" (GLM models where only low/high/max are mapped).
+func glmTeamProvider() map[string]any {
+	return map[string]any{
+		"name":    "ZAI Coding Plan (Team)",
+		"baseUrl": "https://open.bigmodel.cn/api/coding/paas/v4",
+		"api":     "openai-completions",
+		"models": []any{
+			map[string]any{
+				"id":        "glm-5.3",
+				"name":      "GLM-5.3 (Team)",
+				"reasoning": true,
+				"thinkingLevelMap": map[string]any{
+					"off": nil, "minimal": nil, "low": "low",
+					"medium": nil, "high": "high", "xhigh": nil, "max": "max",
+				},
+				"contextWindow": 1000000,
+			},
+			map[string]any{
+				"id":               "glm-5.3-flash",
+				"name":             "GLM-5.3-Flash (Team)",
+				"reasoning":        true,
+				"thinkingLevelMap": map[string]any{"low": "low", "high": "high", "max": "max"},
+			},
+		},
+	}
+}
+
+// TestAvailableModels_MergesCustomProviders is a regression test for the bug
+// where the /model list only read models-store.json, so user-defined
+// providers from models.json (e.g. a second GLM provider "zai-coding-team"
+// next to the catalog's "zai-coding-cn") were missing entirely.
+func TestAvailableModels_MergesCustomProviders(t *testing.T) {
+	writePiModelFiles(t,
+		map[string]any{"enabledModels": []string{}},
+		map[string]any{"providers": map[string]any{"zai-coding-team": glmTeamProvider()}},
+		map[string]any{
+			"zai-coding-cn": map[string]any{
+				"models": []any{map[string]any{"id": "glm-5.3", "name": "GLM-5.3"}},
+			},
+			"deepseek": map[string]any{
+				"models": []any{map[string]any{"id": "deepseek-flash", "name": "DeepSeek V4.1 Flash"}},
+			},
+		},
+	)
+
+	a := &Agent{}
+	models := a.AvailableModels(context.Background())
+	names := make([]string, len(models))
+	for i, m := range models {
+		names[i] = m.Name
+	}
+	for _, want := range []string{"zai-coding-team/glm-5.3", "zai-coding-team/glm-5.3-flash", "zai-coding-cn/glm-5.3", "deepseek/deepseek-flash"} {
+		found := false
+		for _, n := range names {
+			if n == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Errorf("AvailableModels() missing %q, got %v", want, names)
+		}
+	}
+}
+
+// TestAvailableModels_CustomOverridesCatalogModel verifies custom models.json
+// defs replace same-id catalog entries instead of duplicating them.
+func TestAvailableModels_CustomOverridesCatalogModel(t *testing.T) {
+	writePiModelFiles(t,
+		map[string]any{"enabledModels": []string{}},
+		map[string]any{"providers": map[string]any{
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{"id": "deepseek-flash", "name": "Custom Flash"},
+			}},
+		}},
+		map[string]any{
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{"id": "deepseek-flash", "name": "Catalog Flash"},
+				map[string]any{"id": "deepseek-v4-pro", "name": "DeepSeek V4 Pro"},
+			}},
+		},
+	)
+
+	a := &Agent{}
+	models := a.AvailableModels(context.Background())
+	if len(models) != 2 {
+		t.Fatalf("AvailableModels() = %+v, want 2 models", models)
+	}
+	byName := map[string]core.ModelOption{}
+	for _, m := range models {
+		byName[m.Name] = m
+	}
+	if got := byName["deepseek/deepseek-flash"]; got.Alias != "Custom Flash" {
+		t.Errorf("deepseek/deepseek-flash Alias = %q, want custom override %q", got.Alias, "Custom Flash")
+	}
+	if _, ok := byName["deepseek/deepseek-v4-pro"]; !ok {
+		t.Errorf("AvailableModels() missing catalog model deepseek/deepseek-v4-pro: %+v", models)
+	}
+}
+
+// ── model-aware reasoning efforts ────────────────────────────
+
+// TestAvailableReasoningEfforts_DeepSeekFlashIncludesMax is a regression
+// test for the bug where /reasoning hardcoded
+// ["off","minimal","low","medium","high","xhigh"] for every model: it lacked
+// "max" entirely and ignored the per-model thinkingLevelMap that pi-ai's
+// getSupportedThinkingLevels uses. deepseek-flash maps low/high/max, so the
+// offered levels must be exactly off/low/high/max.
+func TestAvailableReasoningEfforts_DeepSeekFlashIncludesMax(t *testing.T) {
+	writePiModelFiles(t,
+		nil,
+		nil,
+		map[string]any{
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{
+					"id":        "deepseek-flash",
+					"name":      "DeepSeek V4.1 Flash",
+					"reasoning": true,
+					"thinkingLevelMap": map[string]any{
+						"minimal": nil, "low": "low", "medium": nil, "high": "high", "max": "max",
+					},
+				},
+			}},
+		},
+	)
+
+	a := &Agent{}
+	a.SetModel("deepseek/deepseek-flash")
+
+	want := []string{"off", "low", "high", "max"}
+	got := a.AvailableReasoningEfforts()
+	if fmt.Sprint(got) != fmt.Sprint(want) {
+		t.Fatalf("AvailableReasoningEfforts() = %v, want %v", got, want)
+	}
+}
+
+func TestAvailableReasoningEfforts_ModelAware(t *testing.T) {
+	tests := []struct {
+		name  string
+		model string
+		want  []string
+	}{
+		{
+			// glm-5.3 maps only low/high/max; off is explicitly null.
+			name:  "glm explicit null off unsupported",
+			model: "zai-coding-team/glm-5.3",
+			want:  []string{"low", "high", "max"},
+		},
+		{
+			name:  "non-reasoning model only off",
+			model: "deepseek/cheap-chat",
+			want:  []string{"off"},
+		},
+		{
+			name:  "reasoning without map defaults without xhigh/max",
+			model: "other/r1",
+			want:  []string{"off", "minimal", "low", "medium", "high"},
+		},
+		{
+			name:  "unknown model falls back to full list",
+			model: "foo/bar",
+			want:  []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"},
+		},
+		{
+			name:  "thinking suffix is stripped",
+			model: "zai-coding-team/glm-5.3:high",
+			want:  []string{"low", "high", "max"},
+		},
+	}
+
+	writePiModelFiles(t,
+		nil,
+		map[string]any{"providers": map[string]any{"zai-coding-team": glmTeamProvider()}},
+		map[string]any{
+			"deepseek": map[string]any{"models": []any{
+				map[string]any{"id": "cheap-chat", "name": "Cheap Chat"},
+			}},
+			"other": map[string]any{"models": []any{
+				map[string]any{"id": "r1", "name": "R1", "reasoning": true},
+			}},
+		},
+	)
+
+	a := &Agent{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			a.SetModel(tt.model)
+			got := a.AvailableReasoningEfforts()
+			if fmt.Sprint(got) != fmt.Sprint(tt.want) {
+				t.Fatalf("AvailableReasoningEfforts(%q) = %v, want %v", tt.model, got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSupportedThinkingLevels_BareIDPrefersDefaultProvider verifies a bare
+// model id resolves against settings.json defaultProvider first, so both
+// GLM providers' identically-named models stay distinguishable.
+func TestSupportedThinkingLevels_BareIDPrefersDefaultProvider(t *testing.T) {
+	writePiModelFiles(t,
+		map[string]any{"defaultProvider": "zai-coding-team"},
+		map[string]any{"providers": map[string]any{"zai-coding-team": glmTeamProvider()}},
+		map[string]any{
+			"zai-coding-cn": map[string]any{"models": []any{
+				map[string]any{
+					"id": "glm-5.3", "name": "GLM-5.3", "reasoning": true,
+					"thinkingLevelMap": map[string]any{
+						"off": "off", "minimal": "minimal", "low": "low",
+						"medium": "medium", "high": "high",
+					},
+				},
+			}},
+		},
+	)
+
+	provider, m, ok := lookupModelDef("glm-5.3")
+	if !ok {
+		t.Fatal("lookupModelDef(glm-5.3) not found")
+	}
+	if provider != "zai-coding-team" {
+		t.Fatalf("lookupModelDef resolved provider %q, want zai-coding-team (defaultProvider)", provider)
+	}
+	if got := thinkingLevelsForDef(m); fmt.Sprint(got) != fmt.Sprint([]string{"low", "high", "max"}) {
+		t.Fatalf("levels = %v, want [low high max]", got)
+	}
+}
+
+// ── model reference ":<thinking>" suffix ─────────────────────
+
+// writeSuffixCatalog writes a models.json with one reasoning model and one
+// model whose ID itself ends in a thinking-level name.
+func writeSuffixCatalog(t *testing.T) {
+	t.Helper()
+	tmpDir := t.TempDir()
+	t.Setenv("PI_CODING_AGENT_DIR", tmpDir)
+	data, _ := json.Marshal(map[string]any{
+		"providers": map[string]any{
+			"acme": map[string]any{"models": []any{
+				map[string]any{"id": "deep", "reasoning": true},
+				map[string]any{"id": "turbo:max", "reasoning": true, "thinkingLevelMap": map[string]any{"max": "max"}},
+			}},
+		},
+	})
+	if err := os.WriteFile(filepath.Join(tmpDir, "models.json"), data, 0o644); err != nil {
+		t.Fatalf("write models.json: %v", err)
+	}
+}
+
+// Regression test: a model reference such as "provider/model:high" was
+// canonicalised to "provider/model" and the ":high" suffix was silently
+// dropped, so pi ran at its default thinking level instead of "high".
+func TestModelRefThinkingSuffix(t *testing.T) {
+	writeSuffixCatalog(t)
+
+	tests := []struct {
+		name         string
+		opts         map[string]any
+		wantModel    string
+		wantThinking string
+	}{
+		{"qualified suffix", map[string]any{"model": "acme/deep:high"}, "acme/deep", "high"},
+		{"bare id suffix", map[string]any{"model": "deep:Medium"}, "acme/deep", "medium"},
+		{"explicit thinking wins", map[string]any{"model": "acme/deep:high", "thinking": "low"}, "acme/deep", "low"},
+		{"no suffix", map[string]any{"model": "acme/deep"}, "acme/deep", ""},
+		// A colon that is part of the model ID is not a suffix.
+		{"level-named id", map[string]any{"model": "acme/turbo:max"}, "acme/turbo:max", ""},
+		// Unresolvable references are passed to pi verbatim; pi parses the
+		// suffix itself.
+		{"unresolvable", map[string]any{"model": "other/custom:high"}, "other/custom:high", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.opts["cmd"] = "echo"
+			ag, err := New(tt.opts)
+			if err != nil {
+				t.Fatalf("New() error = %v", err)
+			}
+			a := ag.(*Agent)
+			if got := a.GetModel(); got != tt.wantModel {
+				t.Errorf("GetModel() = %q, want %q", got, tt.wantModel)
+			}
+			if got := a.GetReasoningEffort(); got != tt.wantThinking {
+				t.Errorf("GetReasoningEffort() = %q, want %q", got, tt.wantThinking)
+			}
+			sess, err := a.StartSession(context.Background(), "")
+			if err != nil {
+				t.Fatalf("StartSession() error = %v", err)
+			}
+			t.Cleanup(func() {
+				if err := sess.Close(); err != nil {
+					t.Errorf("Close() error = %v", err)
+				}
+			})
+			ps := sess.(*piSession)
+			if ps.model != tt.wantModel || ps.thinking != tt.wantThinking {
+				t.Errorf("session model/thinking = %q/%q, want %q/%q", ps.model, ps.thinking, tt.wantModel, tt.wantThinking)
+			}
+		})
+	}
+}
+
+func TestSetModelThinkingSuffix(t *testing.T) {
+	writeSuffixCatalog(t)
+
+	a := &Agent{thinking: "low"}
+	// A suffix on the newly selected model is the latest explicit choice.
+	a.SetModel("acme/deep:high")
+	if a.GetModel() != "acme/deep" || a.GetReasoningEffort() != "high" {
+		t.Fatalf("after SetModel(acme/deep:high): model/thinking = %q/%q, want acme/deep/high", a.GetModel(), a.GetReasoningEffort())
+	}
+	// Switching without a suffix keeps the current level.
+	a.SetModel("acme/deep")
+	if a.GetModel() != "acme/deep" || a.GetReasoningEffort() != "high" {
+		t.Fatalf("after SetModel(acme/deep): model/thinking = %q/%q, want acme/deep/high", a.GetModel(), a.GetReasoningEffort())
 	}
 }

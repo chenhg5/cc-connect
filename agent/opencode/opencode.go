@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -42,6 +43,7 @@ type Agent struct {
 	modelCachePath       string
 	persistentModelCache *opencodePersistentModelCache
 	refreshingModelCache bool
+	stopped              bool           // set by Stop; refuses new background refreshes
 	refreshWg            sync.WaitGroup // tracks in-flight background model-cache refresh goroutines
 	mu                   sync.RWMutex
 }
@@ -246,7 +248,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -367,6 +370,10 @@ func (a *Agent) persistentModels() []core.ModelOption {
 
 func (a *Agent) startPersistentModelRefresh(snapshot opencodeModelDiscoverySnapshot, allowColdStart bool) {
 	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return
+	}
 	hasPersistentModels := a.persistentModelCache != nil && len(a.persistentModelCache.Models) > 0
 	if (!allowColdStart && !hasPersistentModels) || a.refreshingModelCache {
 		a.mu.Unlock()
@@ -459,6 +466,12 @@ func (a *Agent) discoverModelsWithSnapshot(ctx context.Context, snapshot opencod
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx)
+	a.mu.RUnlock()
+	if len(minimaxModels) > 0 {
+		return minimaxModels
+	}
 	snapshot := a.modelDiscoverySnapshot()
 	if models := a.persistentModelsForSnapshot(snapshot); len(models) > 0 {
 		a.startPersistentModelRefresh(snapshot, false)
@@ -498,14 +511,50 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
+	extraEnv = withHeadlessQuestionDenied(extraEnv)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
 	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+}
+
+// withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the
+// native `question` tool to "deny".
+//
+// `opencode run --format json` has no way to forward a question to the user
+// or to receive an answer, so a model that calls the tool leaves the process
+// waiting forever. Any permissions the user already set through
+// OPENCODE_PERMISSION (in env, or inherited from the cc-connect process) are
+// preserved; only the "question" key is overridden.
+func withHeadlessQuestionDenied(env []string) []string {
+	const key = "OPENCODE_PERMISSION"
+
+	raw := os.Getenv(key)
+	for _, entry := range env {
+		if name, value, ok := strings.Cut(entry, "="); ok && name == key {
+			raw = value
+		}
+	}
+
+	permissions := make(map[string]any)
+	if raw != "" {
+		if err := json.Unmarshal([]byte(raw), &permissions); err != nil {
+			slog.Warn("opencode: invalid OPENCODE_PERMISSION; keeping only the headless question deny", "err", err)
+		}
+	}
+	if permissions == nil { // JSON "null", or a failed decode
+		permissions = make(map[string]any)
+	}
+	permissions["question"] = "deny"
+
+	encoded, err := json.Marshal(permissions)
+	if err != nil {
+		// Unreachable in practice: the map holds only decoded JSON values.
+		encoded = []byte(`{"question":"deny"}`)
+	}
+	return core.MergeEnv(env, []string{key + "=" + string(encoded)})
 }
 
 // ListSessions runs `opencode session list` and parses the JSON output.
@@ -517,18 +566,45 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return listOpencodeSessions(cmd, workDir)
 }
 
-func (a *Agent) Stop() error { return nil }
+// Stop closes refresh admission and joins background model-cache refreshes.
+// They write the persistent cache file, so returning before they finish would
+// let a late refresh race the caller's data-dir teardown (and a daemon
+// shutdown/restart).
+func (a *Agent) Stop() error {
+	a.mu.Lock()
+	a.stopped = true
+	a.mu.Unlock()
+	a.refreshWg.Wait()
+	return nil
+}
 
 // DeleteSession implements core.SessionDeleter via `opencode session delete <id>`.
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+const deleteSessionTimeout = 30 * time.Second
+const deleteSessionWaitDelay = time.Second
+
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 	a.mu.RLock()
 	cmd := a.cmd
 	workDir := a.workDir
 	a.mu.RUnlock()
 
-	c := exec.Command(cmd, "session", "delete", sessionID)
+	ctx, cancel := context.WithTimeout(ctx, deleteSessionTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, cmd, "session", "delete", sessionID)
 	c.Dir = workDir
-	if out, err := c.CombinedOutput(); err != nil {
+	c.WaitDelay = deleteSessionWaitDelay
+	cleanup := configureDeleteProcess(c)
+	// Never return from a timeout select while deletion is still running:
+	// CombinedOutput waits for the direct process to exit and be reaped.
+	out, err := c.CombinedOutput()
+	cleanupErr := cleanup()
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || cleanupErr != nil {
+		// The CLI may already have mutated storage. Keep the manager's
+		// reservation quarantined until the outcome can be reconciled.
+		cause := errors.Join(ctx.Err(), err, cleanupErr)
+		return fmt.Errorf("opencode: delete session %s: %w", sessionID, errors.Join(core.ErrSessionDeletionUncertain, cause))
+	}
+	if err != nil {
 		return fmt.Errorf("opencode: delete session %s: %w: %s", sessionID, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -579,6 +655,108 @@ func (a *Agent) GlobalMemoryFile() string {
 		return ""
 	}
 	return filepath.Join(homeDir, ".opencode", "OPENCODE.md")
+}
+
+// -- SkillProvider --
+
+// SkillDirs returns the directories OpenCode searches for agent skills:
+// project-local <.opencode|.claude|.agents>/skills from the working directory
+// up to the repository root, plus the global OpenCode/Claude/agents locations.
+// See https://opencode.ai/docs/skills/.
+func (a *Agent) SkillDirs() []string {
+	a.mu.RLock()
+	workDir := a.workDir
+	extraEnv := append([]string(nil), a.configEnv...)
+	extraEnv = append(extraEnv, a.sessionEnv...)
+	a.mu.RUnlock()
+	absDir, err := filepath.Abs(workDir)
+	if err != nil {
+		absDir = workDir
+	}
+	return opencodeSkillDirsFiltered(absDir, opencodeEnvLookup(extraEnv))
+}
+
+func opencodeSkillDirs(workDir string) []string {
+	homeDir, _ := os.UserHomeDir()
+	projectDirs := walkUpOpencodeProjectSkillDirs(workDir, homeDir)
+	userDirs := make([]string, 0, 3)
+	if homeDir != "" {
+		userDirs = append(userDirs,
+			filepath.Join(homeDir, ".config", "opencode", "skills"),
+			// OpenCode shares the Claude- and agents-format SKILL.md layouts.
+			filepath.Join(homeDir, ".claude", "skills"),
+			filepath.Join(homeDir, ".agents", "skills"),
+		)
+	}
+	return uniqueOpencodeSkillDirs(append(projectDirs, userDirs...))
+}
+
+func walkUpOpencodeProjectSkillDirs(workDir, homeDir string) []string {
+	current := filepath.Clean(workDir)
+	homeDir = filepath.Clean(homeDir)
+	stopAt := findOpencodeProjectRoot(current)
+
+	var dirs []string
+	for current != "" && (homeDir == "" || !sameOpencodePath(current, homeDir)) {
+		dirs = append(dirs,
+			filepath.Join(current, ".opencode", "skills"),
+			// Keep project-local Claude- and agents-format skills portable.
+			filepath.Join(current, ".claude", "skills"),
+			filepath.Join(current, ".agents", "skills"),
+		)
+		if stopAt != "" && sameOpencodePath(current, stopAt) {
+			break
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			break
+		}
+		current = parent
+	}
+	return uniqueOpencodeSkillDirs(dirs)
+}
+
+func findOpencodeProjectRoot(start string) string {
+	current := filepath.Clean(start)
+	for {
+		for _, marker := range []string{".git", ".jj"} {
+			if _, err := os.Stat(filepath.Join(current, marker)); err == nil {
+				return current
+			}
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		current = parent
+	}
+}
+
+func sameOpencodePath(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
+}
+
+func uniqueOpencodeSkillDirs(paths []string) []string {
+	// filepath.Clean does not normalize case, so on Windows two paths
+	// differing only in case are both emitted. Same limitation as the
+	// claudecode adapter; kept for consistency.
+	seen := make(map[string]struct{}, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, path := range paths {
+		if path == "" {
+			continue
+		}
+		clean := filepath.Clean(path)
+		if _, ok := seen[clean]; ok {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	return out
 }
 
 // -- ProviderSwitcher --

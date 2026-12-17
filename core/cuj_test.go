@@ -37,39 +37,246 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+type quotedQuestionPlatform struct{ stubPlatformEngine }
+
+func (*quotedQuestionPlatform) RequiresQuotedQuestionReply(replyCtx any) bool {
+	return replyCtx == "group"
+}
+
+// Start a task, quote a different alert, answer an old question, then answer
+// the current question. Only the last action may resolve the pending question.
+func TestCUJ_A10_QuotedQuestionsDoNotHijackNewRequests(t *testing.T) {
+	p := &quotedQuestionPlatform{stubPlatformEngine: stubPlatformEngine{n: "quoted"}}
+	s := &asyncInputSession{events: make(chan Event, 16)}
+	e := NewEngine("quoted", &controllableAgent{nextSession: s}, []Platform{p}, t.TempDir()+"/sessions.json", LangChinese)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	const key = "quoted:chat:user"
+	const question = "这条内存告警是什么时候触发的？"
+	send := func(text, quote string, count int) string {
+		t.Helper()
+		msg := &Message{SessionKey: key, Platform: p.Name(), UserID: "user", Content: text, QuotedContent: quote, ReplyCtx: "group"}
+		if quote != "" {
+			msg.ExtraContent = "[Quoted message]:\n" + quote + "\n\n"
+		}
+		e.ReceiveMessage(p, msg)
+		waitAsyncInput(t, func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.sent) >= count })
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.sent[count-1]
+	}
+	finish := func(text string) {
+		t.Helper()
+		s.mu.Lock()
+		s.active = false
+		s.mu.Unlock()
+		s.events <- Event{Type: EventResult, Content: text, Done: true}
+		waitAsyncInput(t, func() bool {
+			return !e.sessions.GetOrCreateActive(key).Busy() && strings.Contains(strings.Join(p.getSent(), "\n"), text)
+		})
+	}
+	ask := func(id string, count int) string {
+		t.Helper()
+		s.events <- Event{Type: EventUserInputRequest, RequestID: id, Questions: []UserQuestion{{Question: question}}}
+		var prompt string
+		waitAsyncInput(t, func() bool {
+			found := 0
+			for _, text := range p.getSent() {
+				if strings.HasPrefix(text, "❓ ") {
+					found++
+					if found == count {
+						prompt = text
+						return true
+					}
+				}
+			}
+			return false
+		})
+		return prompt
+	}
+
+	send("调查内存告警", "", 1)
+	oldQuestion := ask("old", 1)
+	finish("第一次调查完成")
+	alert := "测试服务不可用"
+	got := send("看看这个，早上6点半到7点半", alert, 2)
+	if !strings.Contains(got, alert) || strings.Contains(got, question+": ") {
+		t.Fatalf("pending question swallowed the new alert: %q", got)
+	}
+	newQuestion := ask("new", 2)
+	finish("第二次调查完成")
+	if oldQuestion == newQuestion || !strings.Contains(newQuestion, "[Q-") || !strings.Contains(newQuestion, "@机器人") {
+		t.Fatalf("question lacks its own quote marker/instructions: %q", newQuestion)
+	}
+	for i, item := range []struct{ text, quote string }{
+		{"只在正文复制标识：" + newQuestion, ""},
+		{"6点45", oldQuestion},
+	} {
+		got = send(item.text, item.quote, i+3)
+		if !strings.Contains(got, item.text) || strings.Contains(got, question+": ") {
+			t.Fatalf("unmatched message was consumed as an answer: %q", got)
+		}
+		finish(fmt.Sprintf("普通提问%d完成", i))
+	}
+	got = send("6点45", newQuestion, 5)
+	if !strings.Contains(got, question+": 6点45") {
+		t.Fatalf("explicit answer lost its question: %q", got)
+	}
+	finish("追问已回答")
+	got = send("6点50", newQuestion, 6)
+	if strings.Contains(got, question+": 6点50") {
+		t.Fatalf("answered question was accepted again: %q", got)
+	}
+	finish("普通引用完成")
+	answers := 0
+	for _, text := range p.getSent() {
+		if strings.HasPrefix(text, "✅ ") {
+			answers++
+		}
+	}
+	if answers != 1 {
+		t.Fatalf("confirmed %d question answers, want 1", answers)
+	}
+}
 
 // CUJ: submit work during slow startup, queue a follow-up while the agent is
 // working, then check status. Both messages have receipts before either answer;
 // draining the queue must preserve each receipt without adding another one.
 func TestCUJ_A8_ImmediateReceiptsDuringStartupAndQueue(t *testing.T) {
-	env := newReceiptAckEnv(t, nil)
+	for _, buffered := range []bool{false, true} {
+		t.Run(fmt.Sprintf("buffered_reply_%t", buffered), func(t *testing.T) {
+			env := newReceiptAckEnv(t, nil)
 
-	// User action 1: submit the first task while agent startup is blocked.
-	env.send("first", "first task", 1000)
-	env.awaitStartup()
-	env.assertReceipts("first")
-	close(env.startup.release)
-	env.awaitSendCount(1)
+			// User action 1: submit the first task while agent startup is blocked.
+			env.send("first", "first task", 1000)
+			env.awaitStartup()
+			env.assertReceipts("first")
+			close(env.startup.release)
+			env.awaitSendCount(1)
 
-	// User action 2: submit a follow-up while the first task awaits its result.
-	env.send("second", "follow-up task", 2000)
-	env.assertReceipts("first", "second")
-	env.awaitVisible(env.engine.i18n.T(MsgMessageQueued))
+			// User action 2: submit a follow-up while the first task awaits its result.
+			env.send("second", "follow-up task", 2000)
+			env.assertReceipts("first", "second")
+			env.awaitVisible(env.engine.i18n.T(MsgMessageQueued))
 
-	// User action 3: check status; local commands do not claim an agent turn.
-	env.send("status", "/status", 3000)
-	env.assertReceipts("first", "second")
+			// User action 3: check status; local commands do not claim an agent turn.
+			env.send("status", "/status", 3000)
+			env.assertReceipts("first", "second")
 
-	env.startup.session.events <- Event{Type: EventResult, Content: "first answer", Done: true}
-	env.awaitVisible("first answer")
-	env.awaitSendCount(2)
-	env.assertReceipts("first", "second")
-	env.startup.session.events <- Event{Type: EventResult, Content: "second answer", Done: true}
-	env.awaitVisible("second answer")
-	env.assertReceipts("first", "second")
+			if buffered {
+				// Pi #2161: the adapter leaves compaction inside the turn, so
+				// accumulated text must survive until its single terminal result.
+				// The real raw-event regression lives in agent/pi/issue2161_engine_test.go.
+				env.startup.session.events <- Event{Type: EventText, Content: "first "}
+				env.startup.session.events <- Event{Type: EventText, Content: "answer"}
+				env.startup.session.events <- Event{Type: EventResult, Done: true}
+			} else {
+				env.startup.session.events <- Event{Type: EventResult, Content: "first answer", Done: true}
+			}
+			env.awaitVisible("first answer")
+			env.awaitSendCount(2)
+			env.assertReceipts("first", "second")
+			env.startup.session.events <- Event{Type: EventResult, Content: "second answer", Done: true}
+			env.awaitVisible("second answer")
+			env.assertReceipts("first", "second")
+			for _, answer := range []string{"first answer", "second answer"} {
+				count := 0
+				for _, sent := range env.plat.getSent() {
+					if sent == answer {
+						count++
+					}
+					if strings.Contains(sent, env.engine.i18n.T(MsgEmptyResponse)) {
+						t.Fatalf("unexpected empty response: %v", env.plat.getSent())
+					}
+				}
+				if count != 1 {
+					t.Fatalf("answer %q delivered %d times, want once: %v", answer, count, env.plat.getSent())
+				}
+			}
+		})
+	}
+}
+
+// psSupplementSession echoes the actual supplement while leaving the initial
+// task open. The engine still owns all command routing and turn completion.
+type psSupplementSession struct {
+	stubAgentSession
+	started chan struct{}
+	events  chan Event
+}
+
+func (s *psSupplementSession) Events() <-chan Event { return s.events }
+
+func (s *psSupplementSession) Send(prompt, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	if strings.Contains(prompt, "start held task") {
+		close(s.started)
+		return nil
+	}
+	s.events <- Event{Type: EventResult, Content: "supplement used: " + prompt, Done: true}
+	return nil
+}
+
+func TestCUJ_A9_PsAndBtwSupplementRunningTask(t *testing.T) {
+	for _, command := range []string{"/ps", "/btw"} {
+		t.Run(command, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "test"}
+			s := &psSupplementSession{started: make(chan struct{}), events: make(chan Event, 1)}
+			e := NewEngine("test", &resultAgent{session: s}, []Platform{p}, "", LangEnglish)
+			t.Cleanup(func() {
+				if err := e.Stop(); err != nil {
+					t.Error(err)
+				}
+			})
+			const key = "test:ps-user"
+			send := func(content string) {
+				e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "ps-user", Content: content, ReplyCtx: "ctx"})
+			}
+			waitFor := func(want string, idle bool) {
+				t.Helper()
+				deadline := time.NewTimer(2 * time.Second)
+				defer deadline.Stop()
+				ticker := time.NewTicker(5 * time.Millisecond)
+				defer ticker.Stop()
+				for {
+					for _, text := range p.getSent() {
+						if strings.Contains(text, want) && (!idle || !e.sessions.GetOrCreateActive(key).Busy()) {
+							return
+						}
+					}
+					select {
+					case <-ticker.C:
+					case <-deadline.C:
+						t.Fatalf("waiting for %q (idle=%v); visible replies: %v", want, idle, p.getSent())
+					}
+				}
+			}
+
+			// User action 1: start a task that remains in progress.
+			send("start held task")
+			select {
+			case <-s.started:
+			case <-time.After(2 * time.Second):
+				t.Fatal("initial task did not reach the agent")
+			}
+
+			// User action 2: supplement it through either command spelling.
+			send(command + " include unit tests")
+			waitFor(e.i18n.T(MsgPsSent), false)
+			waitFor("supplement used: include unit tests", true)
+
+			// User action 3: an idle session must reject another supplement.
+			send(command + " another instruction")
+			waitFor(e.i18n.T(MsgPsNoSession), true)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
@@ -116,6 +323,7 @@ func (a *cujAgent) StartSession(_ context.Context, _ string) (AgentSession, erro
 	}
 	a.nextID++
 	s := newCUJAgentSession()
+	s.id = fmt.Sprintf("cuj-agent-session-%d", a.nextID)
 	a.sessions = append(a.sessions, s)
 	s.pendingEvents = a.nextSessionEvents
 	s.pendingDelayMs = a.nextSessionDelayMs
@@ -133,6 +341,7 @@ func (a *cujAgent) Stop() error { return nil }
 // Tests can set reply (and optionally toolEvent) before each Send to drive
 // scenarios like "agent calls tool", "agent returns error", "agent succeeds".
 type cujAgentSession struct {
+	id     string
 	events chan Event
 	closed atomic_bool
 	mu     sync.Mutex
@@ -160,6 +369,7 @@ type cujAgentSession struct {
 	// observed
 	sentPrompts []string
 	sentImages  [][]ImageAttachment
+	sentFiles   [][]FileAttachment
 	closeCount  int
 }
 
@@ -180,10 +390,11 @@ func newCUJAgentSession() *cujAgentSession {
 	}
 }
 
-func (s *cujAgentSession) Send(prompt string, _ string, images []ImageAttachment, _ []FileAttachment) error {
+func (s *cujAgentSession) Send(prompt string, _ string, images []ImageAttachment, files []FileAttachment) error {
 	s.mu.Lock()
 	s.sentPrompts = append(s.sentPrompts, prompt)
 	s.sentImages = append(s.sentImages, cloneCUJImages(images))
+	s.sentFiles = append(s.sentFiles, cloneCUJFiles(files))
 	reply := s.reply
 	delay := s.delayMs
 	override := s.nextEventOverride
@@ -218,17 +429,30 @@ func (s *cujAgentSession) Send(prompt string, _ string, images []ImageAttachment
 		} else {
 			ev = Event{Type: EventResult, Content: reply, Done: true}
 		}
+		// Block (with a guard) instead of dropping via `default:` — a dropped
+		// EventResult leaves the engine waiting for a turn that never
+		// completes, which deadlocks the session and flakes concurrent
+		// CUJs on slow/-race CI hosts. The events channel is buffered, so
+		// under normal flow this still returns immediately.
 		select {
 		case s.events <- ev:
-		default:
+		case <-time.After(5 * time.Second):
+			// Engine gone or stalled; stop emitting to avoid hanging the
+			// test goroutine.
+			return
 		}
 	}()
 	return nil
 }
 func (s *cujAgentSession) RespondPermission(_ string, _ PermissionResult) error { return nil }
 func (s *cujAgentSession) Events() <-chan Event                                 { return s.events }
-func (s *cujAgentSession) CurrentSessionID() string                             { return "cuj-agent-session" }
-func (s *cujAgentSession) Alive() bool                                          { return !s.closed.Get() }
+func (s *cujAgentSession) CurrentSessionID() string {
+	if s.id != "" {
+		return s.id
+	}
+	return "cuj-agent-session"
+}
+func (s *cujAgentSession) Alive() bool { return !s.closed.Get() }
 func (s *cujAgentSession) Close() error {
 	s.closed.Set(true)
 	s.mu.Lock()
@@ -266,6 +490,25 @@ func (s *cujAgentSession) getSentImages() [][]ImageAttachment {
 	return out
 }
 
+func cloneCUJFiles(files []FileAttachment) []FileAttachment {
+	out := make([]FileAttachment, len(files))
+	for i, file := range files {
+		out[i] = file
+		out[i].Data = append([]byte(nil), file.Data...)
+	}
+	return out
+}
+
+func (s *cujAgentSession) getSentFiles() [][]FileAttachment {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make([][]FileAttachment, len(s.sentFiles))
+	for i, files := range s.sentFiles {
+		out[i] = cloneCUJFiles(files)
+	}
+	return out
+}
+
 // ---------------------------------------------------------------------------
 // cujEnv bundles the engine + platform stub + agent for a single CUJ run.
 // ---------------------------------------------------------------------------
@@ -276,6 +519,44 @@ type cujEnv struct {
 	plat    *stubPlatformEngine
 	agent   *cujAgent
 	tempDir string
+	msgSeq  atomic.Uint64
+}
+
+// The final user-visible reply can precede the foreground turn's last
+// persistence write. Wait for every CUJ session to release its busy lock
+// before stopping the engine or letting t.TempDir remove the store.
+func registerCUJEngineCleanup(t *testing.T, e *Engine) {
+	t.Helper()
+	t.Cleanup(func() {
+		ticker := time.NewTicker(time.Millisecond)
+		defer ticker.Stop()
+		deadline := time.NewTimer(3 * time.Second)
+		defer deadline.Stop()
+		for {
+			busy := false
+			for _, session := range e.sessions.AllSessions() {
+				if session.Busy() {
+					busy = true
+					break
+				}
+			}
+			if !busy {
+				break
+			}
+			select {
+			case <-ticker.C:
+			case <-deadline.C:
+				t.Error("CUJ engine still has a busy session during cleanup")
+				if err := e.Stop(); err != nil {
+					t.Errorf("stop CUJ engine: %v", err)
+				}
+				return
+			}
+		}
+		if err := e.Stop(); err != nil {
+			t.Errorf("stop CUJ engine: %v", err)
+		}
+	})
 }
 
 func newCUJEnv(t *testing.T) *cujEnv {
@@ -285,6 +566,7 @@ func newCUJEnv(t *testing.T) *cujEnv {
 	agent := &cujAgent{}
 	storePath := dir + "/sessions.json"
 	e := NewEngine("test", agent, []Platform{plat}, storePath, LangEnglish)
+	registerCUJEngineCleanup(t, e)
 	return &cujEnv{
 		t:       t,
 		engine:  e,
@@ -302,7 +584,7 @@ func (env *cujEnv) userSends(userID, content string) string {
 	msg := &Message{
 		SessionKey: sessionKey,
 		Platform:   "test",
-		MessageID:  "msg-" + content[:min(8, len(content))],
+		MessageID:  fmt.Sprintf("msg-%d", env.msgSeq.Add(1)),
 		UserID:     userID,
 		UserName:   userID,
 		Content:    content,
@@ -348,6 +630,24 @@ func (env *cujEnv) waitFor(reason string, timeout time.Duration, cond func() boo
 		time.Sleep(10 * time.Millisecond)
 	}
 	env.t.Fatalf("timed out waiting for: %s (sent so far: %v)", reason, env.plat.getSent())
+}
+
+// waitForSessionIdle waits for the foreground turn to finish its final
+// persistence and release its busy lock. A visible platform reply alone does
+// not prove those final writes have completed before TempDir cleanup.
+func (env *cujEnv) waitForSessionIdle(session *Session) {
+	env.t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for session.Busy() {
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			env.t.Fatalf("session %s still busy after its reply", session.ID)
+		}
+	}
 }
 
 // lastSent returns the last message sent to the user.
@@ -507,6 +807,13 @@ func TestCUJ_C4_CancelStopsAndStartsFreshSession(t *testing.T) {
 		t.Fatalf("next message went to %s, want new session %s",
 			env.activeSession(key).ID, newSession.ID)
 	}
+	// The reply can be emitted before the foreground goroutine finishes its
+	// final status work and releases the session. Do not let t.TempDir remove
+	// the session store while that goroutine can still persist it.
+	env.waitForSessionIdle(newSession)
+	if err := env.engine.Stop(); err != nil {
+		t.Fatalf("stop CUJ engine: %v", err)
+	}
 }
 
 // ===========================================================================
@@ -564,47 +871,104 @@ func TestCUJ_B6_NameRenamesCurrentSession(t *testing.T) {
 // ===========================================================================
 
 func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
-	env := newCUJEnv(t)
-
-	// 1. User chats 3 different topics.
-	env.userSends("dave", "let's discuss kubernetes")
-	env.waitFor("reply 1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
-	env.userSends("dave", "now about postgres performance")
-	env.waitFor("reply 2", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 2 })
-	env.userSends("dave", "and finally docker networking")
-	env.waitFor("reply 3", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 3 })
-
-	// 2. User searches for a keyword from turn 2.
-	env.plat.clearSent()
-	env.userSends("dave", "/search postgres")
-
-	// 3. Wait for /search reply.
-	env.waitFor("search reply", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
-
-	// 4. Reply must mention the keyword "postgres".
-	// (Engine may render results in various formats; we just want evidence
-	// the keyword surfaced.)
-	if !env.sentContains("postgres") {
-		t.Fatalf("/search postgres reply did not surface the keyword. Got: %v",
-			env.plat.getSent())
+	// Two saved tasks, with a keyword that occurs only in the old task's
+	// second message. The old test merely asserted the echoed query appeared
+	// in the reply, so a "No sessions found" response passed it.
+	p := &stubPlatformEngine{n: "test"}
+	a := &stubListAgent{sessions: []AgentSessionInfo{
+		{ID: "old-task", Summary: "deployment", MessageCount: 2},
+		{ID: "new-task", Summary: "networking", MessageCount: 1},
+	}}
+	e := NewEngine("test", a, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	const key = "test:dave"
+	old := e.sessions.NewSession(key, "deployment")
+	old.SetAgentSessionID("old-task", "stub")
+	old.AddHistory("user", "deploy the service")
+	old.AddHistory("assistant", "postgres pool tuned to 12")
+	send := func(content string) string {
+		t.Helper()
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{Platform: p.Name(), SessionKey: key, UserID: "dave", Content: content})
+		return strings.Join(p.getSent(), "\n")
 	}
+	// User actions go through the real /new handler, which must archive rather
+	// than erase the earlier task before search can find it.
+	send("/new networking")
+	if text := send("/history"); !strings.Contains(text, "No conversation history") && !strings.Contains(text, "No history") {
+		t.Fatalf("new session must start empty: %s", text)
+	}
+	// List, find an earlier message, switch, read the old history.
+	if text := send("/list"); !strings.Contains(text, "deployment") || !strings.Contains(text, "networking") {
+		t.Fatalf("list: %s", text)
+	}
+	result := send("/search postgres")
+	var command string
+	for _, line := range strings.Split(result, "\n") {
+		if strings.HasPrefix(line, "/switch ") {
+			command = line
+			break
+		}
+	}
+	if command == "" || !strings.Contains(result, "pool tuned to 12") {
+		t.Fatalf("search must find a result, not just echo the query: %s", result)
+	}
+	if text := send(command); !strings.Contains(text, "old-task") {
+		t.Fatalf("switch: %s", text)
+	}
+	if text := send("/history"); !strings.Contains(text, "pool tuned to 12") || strings.Contains(text, "docker networking") {
+		t.Fatalf("restored history: %s", text)
+	}
+	if text := send("/search neverMentionedKeyword12345"); !strings.Contains(text, "No sessions found") || strings.Contains(text, "\n/switch ") {
+		t.Fatalf("negative search: %s", text)
+	}
+}
 
-	// 5. Negative case: searching a keyword that does not appear in history
-	// should not falsely surface it.
-	env.plat.clearSent()
-	env.userSends("dave", "/search neverMentionedKeyword12345")
-	env.waitFor("search negative reply", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
-	for _, s := range env.plat.getSent() {
-		// The string "neverMentionedKeyword12345" might appear as the
-		// echo of the query — but it should not appear as a result
-		// from history. We accept that the query is echoed; we assert
-		// no false positive from history by checking that history did
-		// not change.
-		_ = s
+// CUJ: copy a search result in project A, move to project B (which also has
+// local session s1), then use the old result. B must keep its current task.
+func TestCUJ_B15_StaleSearchCannotSelectDraftInAnotherWorkspace(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{SessionKey: "test:room:user", ChatID: "room", UserID: "user", Platform: "test"}
+	alpha, beta := t.TempDir(), t.TempDir()
+	e.workspaceBindings.Bind("project:test", e.effectiveWorkspaceChannelKey(msg), "room", alpha)
+	_, a, _, err := e.commandContext(p, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldDraft := a.NewSession(msg.SessionKey, "needle draft")
+	_, b, err := e.getOrCreateWorkspaceAgent(beta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherDraft := b.NewSession(msg.SessionKey, "unrelated B draft")
+	otherDraft.AddHistory("user", "do not select this B draft")
+	if oldDraft.ID != otherDraft.ID {
+		t.Fatal("fixture must reproduce local ID reuse across workspaces")
+	}
+	b.NewSession(msg.SessionKey, "current B task").AddHistory("user", "stay on the current B task")
+	send := func(command string) string {
+		t.Helper()
+		p.clearSent()
+		copy := *msg
+		copy.Content = command
+		e.ReceiveMessage(p, &copy)
+		return strings.Join(p.getSent(), "\n")
+	}
+	var command string
+	for _, line := range strings.Split(send("/search needle"), "\n") {
+		if strings.HasPrefix(line, "/switch ") {
+			command = line
+		}
+	}
+	if command == "" {
+		t.Fatal("search did not return a usable switch command")
+	}
+	send("/workspace route " + beta)
+	send(command)
+	if text := send("/history"); !strings.Contains(text, "stay on the current B task") || strings.Contains(text, "do not select") {
+		t.Fatalf("old A result selected the wrong task in B: %s", text)
 	}
 }
 
@@ -619,6 +983,7 @@ func TestCUJ_B9_SearchFindsKeywordInHistory(t *testing.T) {
 // ===========================================================================
 
 func TestCUJ_D7_OutgoingRateLimitThrottlesBurst(t *testing.T) {
+	t.Run("PlatformWaitCancellation", testCUJD7PlatformWaitCancellation)
 	env := newCUJEnv(t)
 
 	// Configure aggressive throttle: 5 msgs/sec, burst of 2.
@@ -658,6 +1023,64 @@ func TestCUJ_D7_OutgoingRateLimitThrottlesBurst(t *testing.T) {
 	// All messages must eventually arrive (no drops).
 	if got := len(env.plat.getSent()); got != N {
 		t.Fatalf("sent count = %d, want %d (limiter must throttle, not drop)", got, N)
+	}
+}
+
+// A platform may wait for its own outbound quota after the engine limiter.
+// The user sees replies only after admission, and never sees cancelled replies.
+type cujWaitingPlatform struct {
+	stubPlatformEngine
+	admit   chan struct{}
+	waiting chan struct{}
+}
+
+func (p *cujWaitingPlatform) Reply(ctx context.Context, rc any, content string) error {
+	p.waiting <- struct{}{}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-p.admit:
+		return p.stubPlatformEngine.Reply(ctx, rc, content)
+	}
+}
+
+func testCUJD7PlatformWaitCancellation(t *testing.T) {
+	p := &cujWaitingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, admit: make(chan struct{}), waiting: make(chan struct{}, 1)}
+	e := NewEngine("quota-journey", &cujAgent{}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	wait := func(ch <-chan struct{}) {
+		t.Helper()
+		select {
+		case <-ch:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for platform send")
+		}
+	}
+	for i, command := range []string{"/version", "/help", "/status"} {
+		done := make(chan struct{})
+		go func() {
+			e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:user", UserID: "user", MessageID: command, Content: command, ReplyCtx: "user"})
+			close(done)
+		}()
+		wait(p.waiting)
+		if got := len(p.getSent()); got != i {
+			t.Fatalf("reply visible before platform admission: %d, want %d", got, i)
+		}
+		if i < 2 {
+			p.admit <- struct{}{}
+			wait(done)
+			if got := len(p.getSent()); got != i+1 {
+				t.Fatalf("admitted reply missing: %d", got)
+			}
+		} else {
+			if err := e.Stop(); err != nil {
+				t.Fatal(err)
+			}
+			wait(done)
+			if got := len(p.getSent()); got != 2 {
+				t.Fatalf("cancelled reply reached user: %v", p.getSent())
+			}
+		}
 	}
 }
 
@@ -1079,6 +1502,7 @@ func TestCUJ_G3_PlatformReconnectReinitializesAndDelivers(t *testing.T) {
 	}
 	agent := &cujAgent{}
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	registerCUJEngineCleanup(t, e)
 
 	// 1. Initial connect.
 	e.OnPlatformReady(plat)
@@ -1158,8 +1582,9 @@ func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
 	env := newCUJEnv(t)
 	env.userSends("alex", "my name is alex")
 	env.waitFor("turn1 reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	env.waitFor("turn1 released", 2*time.Second, func() bool { return !env.activeSession("test:alex").Busy() })
 	env.userSends("alex", "what is my name")
-	env.waitFor("turn2 reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 2 })
+	env.waitFor("turn2 released", 2*time.Second, func() bool { return !env.activeSession("test:alex").Busy() })
 
 	// Verify the agent has stored at least 2 user prompts; this guards
 	// against any regression that drops history from the agent's input.
@@ -1266,10 +1691,18 @@ func TestCUJ_A4_VoiceMessageWithoutSTTSurfacesClearMessage(t *testing.T) {
 
 // CUJ-A5 · User uploads file → engine routes it to the agent.
 func TestCUJ_A5_FileReachesAgent(t *testing.T) {
-	plat := &stubPlatformEngine{n: "test"}
-	agent := &cujAgent{}
+	const finalReply = "file-f1-complete"
+	replies := make(chan string, 8)
+	plat := &stubPlatformEngine{n: "test", sentNotify: replies}
+	agent := &cujAgent{nextSessionEvents: []Event{{Type: EventResult, Content: finalReply, Done: true}}}
 	dir := t.TempDir()
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	e.SetReplyFooterEnabled(false)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Errorf("stop engine: %v", err)
+		}
+	})
 
 	msg := &Message{
 		SessionKey: "test:file", Platform: "test", MessageID: "f1",
@@ -1282,17 +1715,24 @@ func TestCUJ_A5_FileReachesAgent(t *testing.T) {
 
 	deadline := time.After(2 * time.Second)
 	for {
-		agent.mu.Lock()
-		n := len(agent.sessions)
-		agent.mu.Unlock()
-		if n > 0 {
-			return
-		}
 		select {
+		case reply := <-replies:
+			if reply != finalReply {
+				continue
+			}
+			agent.mu.Lock()
+			sessions := append([]*cujAgentSession(nil), agent.sessions...)
+			agent.mu.Unlock()
+			if len(sessions) != 1 {
+				t.Fatalf("got %d agent sessions, want 1", len(sessions))
+			}
+			files := sessions[0].getSentFiles()
+			if len(files) != 1 || len(files[0]) != 1 || files[0][0].FileName != "note.txt" || files[0][0].MimeType != "text/plain" || string(files[0][0].Data) != "hello world" {
+				t.Fatalf("agent Send files = %#v, want note.txt with uploaded bytes", files)
+			}
+			return
 		case <-deadline:
-			t.Fatal("agent never received the message with file attachment")
-		default:
-			time.Sleep(10 * time.Millisecond)
+			t.Fatal("file turn's final reply was not sent")
 		}
 	}
 }
@@ -1401,31 +1841,108 @@ func TestCUJ_B5_CurrentShowsActiveInfo(t *testing.T) {
 
 // CUJ-B7 · /delete <name> removes the session AND it disappears from /list.
 func TestCUJ_B7_DeleteRemovesFromList(t *testing.T) {
-	env := newCUJEnv(t)
-	key := "test:b7"
-	env.userSends("b7", "first")
-	env.waitFor("turn1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	t.Run("LocalSessionCount", func(t *testing.T) {
+		env := newCUJEnv(t)
+		key := "test:b7"
+		env.userSends("b7", "first")
+		env.waitFor("turn1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
 
-	s1 := env.activeSession(key)
-	agentID := s1.GetAgentSessionID()
-	if agentID == "" {
-		t.Skip("agent session ID not set yet; cmdDelete needs a target ID")
-	}
-	env.engine.sessions.SetSessionName(agentID, "to-be-deleted")
+		s1 := env.activeSession(key)
+		agentID := s1.GetAgentSessionID()
+		if agentID == "" {
+			t.Skip("agent session ID not set yet; cmdDelete needs a target ID")
+		}
+		env.engine.sessions.SetSessionName(agentID, "to-be-deleted")
 
-	beforeCount := len(env.engine.sessions.ListSessions(key))
+		beforeCount := len(env.engine.sessions.ListSessions(key))
 
-	env.plat.clearSent()
-	env.userSends("b7", "/delete to-be-deleted")
-	env.waitFor("delete reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+		env.plat.clearSent()
+		env.userSends("b7", "/delete to-be-deleted")
+		env.waitFor("delete reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
 
-	afterCount := len(env.engine.sessions.ListSessions(key))
-	// /delete is platform-dependent; some implementations target agent
-	// sessions, others target SessionManager sessions. We assert at minimum
-	// that the user got user-visible feedback and the count did not GROW.
-	if afterCount > beforeCount {
-		t.Fatalf("after /delete, session count went UP: was %d, now %d", beforeCount, afterCount)
-	}
+		afterCount := len(env.engine.sessions.ListSessions(key))
+		// /delete is platform-dependent; some implementations target agent
+		// sessions, others target SessionManager sessions. We assert at minimum
+		// that the user got user-visible feedback and the count did not GROW.
+		if afterCount > beforeCount {
+			t.Fatalf("after /delete, session count went UP: was %d, now %d", beforeCount, afterCount)
+		}
+	})
+
+	t.Run("ConcurrentSwitchCannotResumeDeletedSession", func(t *testing.T) {
+		p := &stubPlatformEngine{n: "test"}
+		d := &blockingSessionDeleter{entered: make(chan struct{}), release: make(chan struct{})}
+		agent := &blockingDeleteListAgent{
+			stubListAgent:          stubListAgent{sessions: []AgentSessionInfo{{ID: "target", Summary: "Target"}}},
+			blockingSessionDeleter: d,
+		}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		var releaseOnce sync.Once
+		release := func() { releaseOnce.Do(func() { close(d.release) }) }
+		t.Cleanup(release)
+		send := func(user, command string) {
+			e.ReceiveMessage(p, &Message{
+				SessionKey: "test:" + user, Platform: p.Name(), UserID: user,
+				Content: command, ReplyCtx: user,
+			})
+		}
+		waitForReply := func(want string) {
+			t.Helper()
+			deadline := time.After(2 * time.Second)
+			ticker := time.NewTicker(5 * time.Millisecond)
+			defer ticker.Stop()
+			for {
+				for _, reply := range p.getSent() {
+					if strings.Contains(reply, want) {
+						return
+					}
+				}
+				select {
+				case <-ticker.C:
+				case <-deadline:
+					t.Fatalf("waiting for %q; visible replies: %v", want, p.getSent())
+				}
+			}
+		}
+
+		trackSessionCommandFixtures(e.sessions, "test:owner", "stub", agent.sessions)
+
+		// User actions 1 and 2: select the target, then leave it for /new.
+		send("owner", "/switch target")
+		waitForReply(e.i18n.Tf(MsgSwitchSuccess, "Target", "target", 0))
+		p.clearSent()
+		send("owner", "/new")
+		waitForReply(e.i18n.T(MsgNewSessionCreated))
+		p.clearSent()
+
+		// User action 3: delete the inactive session, blocked after the active check.
+		go send("owner", "/delete target")
+		select {
+		case <-d.entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("delete did not reach the agent")
+		}
+
+		// User action 4: switch from a list obtained before deletion finished.
+		switchDone := make(chan struct{})
+		go func() {
+			send("owner", "/switch target")
+			close(switchDone)
+		}()
+		select {
+		case <-switchDone:
+			t.Fatal("switch completed while deletion was in progress")
+		case <-time.After(50 * time.Millisecond):
+		}
+		release()
+		waitForReply(e.i18n.Tf(MsgDeleteSuccess, "Target"))
+		waitForReply(e.i18n.Tf(MsgSwitchNoMatch, "target"))
+		for _, reply := range p.getSent() {
+			if strings.Contains(reply, e.i18n.Tf(MsgSwitchSuccess, "Target", "target", 0)) {
+				t.Fatalf("user was told a deleted session was selected: %q", reply)
+			}
+		}
+	})
 }
 
 // CUJ-B8 · /history outputs the conversation history to the user.
@@ -1567,6 +2084,59 @@ func TestCUJ_D2_DisabledCommandRefused(t *testing.T) {
 	// We don't pin specific text; we assert the engine did not crash and
 	// gave a reply (rejection feedback). A regression that silently
 	// drops the command would leave plat empty.
+
+	// Shared-session cards must apply the clicker's role, not the session owner.
+	t.Run("shared session card clicker", func(t *testing.T) {
+		p := &userAwareCardJourneyPlatform{stubCardPlatform: stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+		agent := &stubProviderAgent{providers: []ProviderConfig{{Name: "a"}, {Name: "b"}}, active: "a"}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		roles := NewUserRoleManager()
+		roles.Configure("", []RoleInput{
+			{Name: "admin", UserIDs: []string{"admin"}},
+			{Name: "member", UserIDs: []string{"member"}, DisabledCommands: []string{"provider"}},
+		})
+		e.SetUserRoles(roles)
+		e.onPlatformReady(p)
+		const key = "test:shared-chat"
+		// Action 1: a member opens help through the real message entrypoint.
+		e.ReceiveMessage(p, &Message{SessionKey: key, UserID: "member", Content: "/help", ReplyCtx: "ctx"})
+		if len(p.repliedCards) != 1 || p.navigation == nil {
+			t.Fatal("expected help card and registered navigation handler")
+		}
+		// Action 2: the member navigates to the agent tab and cannot see provider.
+		card := p.navigation("nav:/help agent", key, "member")
+		if _, ok := findCardAction(card, "nav:/provider"); ok {
+			t.Fatal("member can see the disabled provider action")
+		}
+		// Action 3: an admin in the same session can still open provider controls.
+		card = p.navigation("nav:/provider", key, "admin")
+		if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "a")) {
+			t.Fatalf("admin provider card = %v, want current provider a", card)
+		}
+		// Action 4: clicking that admin-opened card as a member must be refused.
+		card = p.navigation("act:/provider b", key, "member")
+		if card == nil || !strings.Contains(card.RenderText(), "Command `/provider` is disabled") {
+			t.Fatalf("member switch card = %v, want disabled notice", card)
+		}
+		// Action 5: reopening provider as admin still shows the unchanged provider.
+		card = p.navigation("nav:/provider", key, "admin")
+		if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "a")) {
+			t.Fatalf("provider changed after member click: %v", card)
+		}
+		// Action 6: the member opens another card with their own session key.
+		const memberKey = "test:shared-chat:member"
+		e.ReceiveMessage(p, &Message{SessionKey: memberKey, UserID: "member", Content: "/help", ReplyCtx: "ctx"})
+		// Action 7: an admin clicks that member-created card and gets admin controls.
+		card = p.navigation("nav:/help agent", memberKey, "admin")
+		if _, ok := findCardAction(card, "nav:/provider"); !ok {
+			t.Fatal("admin inherited member's disabled commands from the card")
+		}
+		// Action 8: the admin switches successfully while keeping that session key.
+		card = p.navigation("act:/provider b", memberKey, "admin")
+		if card == nil || !strings.Contains(card.RenderText(), fmt.Sprintf(e.i18n.T(MsgProviderCurrent), "b")) {
+			t.Fatalf("admin could not switch through member-created card: %v", card)
+		}
+	})
 }
 
 // CUJ-D3 · admin_from grants privileged-command access — admin gating is
@@ -1828,12 +2398,16 @@ func TestCUJ_F2_ModelSwitchLinkedToAgent(t *testing.T) {
 func TestCUJ_F3_LangSwitchChangesReplyLanguage(t *testing.T) {
 	env := newCUJEnv(t)
 	env.userSends("f3", "hi")
-	env.waitFor("turn1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	env.waitFor("turn1 result", 2*time.Second, func() bool { return env.sentContains("ok") })
+	active := env.engine.sessions.GetOrCreateActive("test:f3")
+	env.waitFor("turn1 idle", 2*time.Second, func() bool { return !active.Busy() })
 
 	// Switch to Chinese.
 	env.plat.clearSent()
 	env.userSends("f3", "/lang zh")
-	env.waitFor("lang reply", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	if !env.sentContains(env.engine.i18n.Tf(MsgLangChanged, "中文")) {
+		t.Fatalf("missing Chinese /lang reply: %v", env.plat.getSent())
+	}
 
 	// Verify the i18n state changed.
 	if got := env.engine.i18n.CurrentLang(); got != LangChinese {
@@ -1936,6 +2510,42 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 	}
 }
 
+// CUJ-G7 · A rejected resume resets context once. The next message uses
+// the new conversation without another warning or a manual /new.
+func TestCUJ_G7_RejectedResumeRetriesOnce(t *testing.T) {
+	env := newCUJEnv(t)
+	send := func(prompt, want string) {
+		t.Helper()
+		key := env.userSends("g7", prompt)
+		env.waitFor(want, 3*time.Second, func() bool { return env.sentContains(want) })
+		env.waitForSessionIdle(env.activeSession(key))
+	}
+	send("start a conversation", "ok")
+	env.agent.mu.Lock()
+	s := env.agent.sessions[0]
+	env.agent.mu.Unlock()
+	s.mu.Lock()
+	s.nextEventOverride = &Event{
+		Type: EventError, Error: errors.New("resume rejected"),
+		ResumeFailure: &ResumeFailure{SessionID: s.id, RetryFresh: func() error {
+			s.id = "fresh"
+			s.events <- Event{Type: EventResult, Content: "recovered answer", Done: true}
+			return nil
+		}},
+	}
+	s.reply = "continued answer"
+	s.mu.Unlock()
+
+	send("ask after a provider change", "recovered answer")
+	send("continue", "continued answer")
+	replies := strings.Join(env.plat.getSent(), "\n")
+	notice := env.engine.i18n.T(MsgSessionResumeReset)
+	if strings.Count(replies, notice) != 1 || strings.Index(replies, notice) > strings.Index(replies, "recovered answer") ||
+		strings.Count(replies, "recovered answer") != 1 || strings.Contains(replies, "resume rejected") {
+		t.Fatalf("expected a single reset notice before the new answer, got %q", replies)
+	}
+}
+
 // CUJ-G5 · Tool call failure: agent emits EventError mid-turn (e.g. bash
 // tool exits non-zero, file write permission denied). User must see the
 // error reflected in the platform reply — not silence.
@@ -1946,10 +2556,16 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 // reaches the user's screen.
 func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	env := newCUJEnv(t)
+	t.Cleanup(func() {
+		if err := env.engine.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
 
 	// Establish a session.
 	env.userSends("g5", "hello")
 	env.waitFor("turn1", 2*time.Second, func() bool { return len(env.plat.getSent()) >= 1 })
+	env.waitFor("turn1 released", 2*time.Second, func() bool { return !env.activeSession("test:g5").Busy() })
 	env.plat.clearSent()
 
 	// On the NEXT user turn, make the agent emit an EventError instead of
@@ -1972,13 +2588,34 @@ func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	sess.mu.Unlock()
 
 	env.userSends("g5", "run a tool that will fail")
-	env.waitFor("error reply visible", 2*time.Second, func() bool {
-		return len(env.plat.getSent()) >= 1
-	})
+	env.waitFor("error reply visible", 2*time.Second, func() bool { return env.sentContains("permission denied") || env.sentContains("bash tool exited") })
 
 	if !env.sentContains("permission denied") && !env.sentContains("bash tool exited") {
 		t.Fatalf("user did not see the underlying tool error in reply; got: %v", env.plat.getSent())
 	}
+
+	// A failed turn does not stop a persistent agent's background work.
+	// Deliver its result without asking the user to send "continue".
+	env.waitFor("failed foreground turn released", 2*time.Second, func() bool {
+		return !env.activeSession("test:g5").Busy()
+	})
+	sess.events <- Event{Type: EventText, Content: "background task finished"}
+	sess.events <- Event{Type: EventResult, Done: true}
+	env.waitFor("background result after failed turn", 2*time.Second, func() bool {
+		return env.sentContains("background task finished")
+	})
+	if got := len(sess.getSentPrompts()); got != 2 {
+		t.Fatalf("failed prompt was retried: sent %d prompts, want 2", got)
+	}
+
+	// A new user turn must take ownership from the background reader.
+	sess.mu.Lock()
+	sess.reply = "follow-up answer"
+	sess.mu.Unlock()
+	env.userSends("g5", "what happened next?")
+	env.waitFor("follow-up answer after failed turn", 2*time.Second, func() bool {
+		return env.sentContains("follow-up answer") && !env.activeSession("test:g5").Busy()
+	})
 }
 
 // CUJ-G6 · Network flap: undelivered outbound messages eventually arrive
@@ -1986,6 +2623,57 @@ func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 // platform/feishu/token_retry_test.go and transient_retry_test.go.
 func TestCUJ_G6_NetworkFlapLinkedToPlatformLayer(t *testing.T) {
 	t.Log("CUJ-G6: covered by platform/feishu/{token_retry,transient_retry}_test.go")
+	t.Run("progress_card_recovers_and_followups_still_work", func(t *testing.T) {
+		p := &recoveringEngineProgressPlatform{
+			stubCompactProgressPlatform: stubCompactProgressPlatform{
+				stubPlatformEngine: stubPlatformEngine{n: "test"},
+				style:              "card", supportPayload: true,
+			},
+			remainingFailures: 1,
+		}
+		agent := &cujAgent{}
+		engine := NewEngine("recovery", agent, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+		t.Cleanup(func() { _ = engine.Stop() })
+		env := &cujEnv{t: t, engine: engine, plat: &p.stubPlatformEngine, agent: agent}
+		const key = "test:card-recovery"
+		// Three user turns: recover an interrupted card, then continue twice.
+		for i := range 3 {
+			answer := fmt.Sprintf("answer %d", i)
+			events := []Event{
+				{Type: EventThinking, Content: "planning"},
+				{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo hi"},
+				{Type: EventToolResult, ToolName: "Bash", ToolResult: "hi"},
+				{Type: EventResult, Content: answer, Done: true},
+			}
+			if i == 0 {
+				agent.setNextSessionEvents(events, 0)
+			} else {
+				agent.mu.Lock()
+				session := agent.sessions[len(agent.sessions)-1]
+				agent.mu.Unlock()
+				session.mu.Lock()
+				session.pendingEvents = events
+				session.mu.Unlock()
+			}
+			engine.ReceiveMessage(p, &Message{
+				SessionKey: key, Platform: p.Name(), UserID: "reader", ReplyCtx: "ctx",
+				MessageID: fmt.Sprintf("recovery-%d", i), Content: fmt.Sprintf("task %d", i),
+			})
+			env.waitFor("final answer", 2*time.Second, func() bool { return env.sentContains(answer) })
+			env.waitFor("turn finished", 2*time.Second, func() bool { return !engine.sessions.GetOrCreateActive(key).Busy() })
+			if sent := p.getSent(); len(sent) != i+1 {
+				t.Fatalf("sent = %#v, want only one final answer per turn", sent)
+			}
+			if len(p.getPreviewStarts()) != i+1 {
+				t.Fatal("each turn should use exactly one progress card")
+			}
+			edits := p.getPreviewEdits()
+			payload, ok := ParseProgressCardPayload(edits[len(edits)-1])
+			if !ok || payload.State != ProgressCardStateCompleted {
+				t.Fatalf("card did not recover to completed: %#v", payload)
+			}
+		}
+	})
 }
 
 // ===========================================================================
@@ -2071,6 +2759,66 @@ func TestCUJ_I5_LocalReferencesPreserveReplyContent(t *testing.T) {
 	}
 }
 
+type cujPreviewAgent struct{ cujAgent }
+
+func (a *cujPreviewAgent) StartSession(ctx context.Context, id string) (AgentSession, error) {
+	var events []Event
+	if CardPreviewsEnabled(ctx) {
+		for _, draft := range []string{"NO_RE", "NO_REPLY", "draft", "draft extended"} {
+			events = append(events, Event{Type: EventCardPreview, Content: draft})
+		}
+	}
+	events = append(events, Event{Type: EventText, Content: "corrected answer"}, Event{Type: EventResult, Done: true})
+	a.setNextSessionEvents(events, 0)
+	return a.cujAgent.StartSession(ctx, id)
+}
+
+type cujPreviewPlatform struct{ stubPlatformEngine }
+
+func (p *cujPreviewPlatform) WantsCardPreviews() bool { return true }
+func (p *cujPreviewPlatform) CreateStreamingCard(context.Context, any) (StreamingCard, error) {
+	return p, nil
+}
+func (p *cujPreviewPlatform) Update(ctx context.Context, content string) error {
+	return p.Send(ctx, nil, "update "+content)
+}
+func (p *cujPreviewPlatform) Finalize(ctx context.Context, content string) error {
+	return p.Send(ctx, nil, "final "+content)
+}
+func (p *cujPreviewPlatform) Failed() bool { return false }
+
+// Ask a question, inspect history, then ask on a plain channel.
+func TestCUJ_I6_CardPreviewsStayOutOfHistory(t *testing.T) {
+	cards := &cujPreviewPlatform{stubPlatformEngine{n: "cards"}}
+	plain := &stubPlatformEngine{n: "plain"}
+	agent := &cujPreviewAgent{}
+	e := NewEngine("test", agent, []Platform{cards, plain}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	registerCUJEngineCleanup(t, e)
+	env := &cujEnv{t: t, engine: e, plat: &cards.stubPlatformEngine, agent: &agent.cujAgent}
+	send := func(p Platform, id, content string) {
+		e.ReceiveMessage(p, &Message{Platform: p.Name(), SessionKey: p.Name() + ":reader", UserID: "reader",
+			ReplyCtx: "reader", MessageID: id, Content: content})
+	}
+	send(cards, "1", "first question")
+	env.waitFor("final card", 2*time.Second, func() bool {
+		return env.sentContains("final corrected answer") && !e.sessions.GetOrCreateActive("cards:reader").Busy()
+	})
+	if got := strings.Join(cards.getSent(), "|"); got != "update draft|update draft extended|update corrected answer|final corrected answer" {
+		t.Fatalf("unexpected card writes %q", got)
+	}
+	cards.clearSent()
+	send(cards, "2", "/history")
+	env.waitFor("history", 2*time.Second, func() bool { return env.sentContains("corrected answer") })
+	if got := strings.Join(cards.getSent(), " "); strings.Contains(got, "draft") || strings.Count(got, "corrected answer") != 1 {
+		t.Fatalf("unexpected history %q", got)
+	}
+	send(plain, "3", "second question")
+	env.waitFor("plain reply", 2*time.Second, func() bool { return len(plain.getSent()) > 0 })
+	if got := strings.Join(plain.getSent(), "|"); got != "corrected answer" {
+		t.Fatalf("unexpected plain reply %q", got)
+	}
+}
+
 // ===========================================================================
 // CUJ-H2 · Two platforms attached to the same engine handle concurrent
 // messages without bleeding state into each other.
@@ -2085,8 +2833,11 @@ func TestCUJ_H2_TwoPlatformsConcurrentNoBleed(t *testing.T) {
 	pB := &stubPlatformEngine{n: "platB"}
 	agent := &cujAgent{}
 	e := NewEngine("test", agent, []Platform{pA, pB}, dir+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
 
-	// Fire 5 messages on each platform concurrently.
+	// Use distinct sessions so this test isolates cross-platform routing.
+	// Same-session queueing has separate coverage and can otherwise swallow
+	// result events before this test reaches its isolation assertions.
 	var wg sync.WaitGroup
 	for i := 0; i < 5; i++ {
 		wg.Add(2)
@@ -2094,18 +2845,18 @@ func TestCUJ_H2_TwoPlatformsConcurrentNoBleed(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			e.ReceiveMessage(pA, &Message{
-				SessionKey: "platA:userA", Platform: "platA",
+				SessionKey: fmt.Sprintf("platA:userA-%d", i), Platform: "platA",
 				MessageID: "A" + string(rune('0'+i)), UserID: "userA",
-				UserName: "userA", Content: "from A " + string(rune('0'+i)),
+				UserName: "userA", Content: fmt.Sprintf("from A %d", i),
 				ReplyCtx: "ctxA",
 			})
 		}()
 		go func() {
 			defer wg.Done()
 			e.ReceiveMessage(pB, &Message{
-				SessionKey: "platB:userB", Platform: "platB",
+				SessionKey: fmt.Sprintf("platB:userB-%d", i), Platform: "platB",
 				MessageID: "B" + string(rune('0'+i)), UserID: "userB",
-				UserName: "userB", Content: "from B " + string(rune('0'+i)),
+				UserName: "userB", Content: fmt.Sprintf("from B %d", i),
 				ReplyCtx: "ctxB",
 			})
 		}()
@@ -2114,59 +2865,52 @@ func TestCUJ_H2_TwoPlatformsConcurrentNoBleed(t *testing.T) {
 
 	// Wait for all turns to finish. Generous deadline so this stays green
 	// when the whole core package is run with `-race -parallel=N` on
-	// constrained CI hosts; the in-isolation run finishes < 2s.
-	deadline := time.After(30 * time.Second)
+	// constrained CI hosts; the in-isolation run finishes < 2s. The budget is
+	// widened by timingTestBudget because the turns are serialized per session
+	// and an oversubscribed runner can starve the drain loop for tens of
+	// seconds.
+	deadline := time.After(timingTestBudget(30 * time.Second))
 	for {
-		histA := e.sessions.GetOrCreateActive("platA:userA").GetHistory(0)
-		histB := e.sessions.GetOrCreateActive("platB:userB").GetHistory(0)
-		// Each user sent 5 messages — expect each session to have ≥5 user
-		// entries when fully drained.
-		userA := 0
-		for _, h := range histA {
-			if h.Role == "user" {
-				userA++
+		complete := 0
+		for i := 0; i < 5; i++ {
+			for _, key := range []string{fmt.Sprintf("platA:userA-%d", i), fmt.Sprintf("platB:userB-%d", i)} {
+				session := e.sessions.GetOrCreateActive(key)
+				if len(session.GetHistory(0)) >= 2 && !session.Busy() {
+					complete++
+				}
 			}
 		}
-		userB := 0
-		for _, h := range histB {
-			if h.Role == "user" {
-				userB++
-			}
-		}
-		if userA >= 5 && userB >= 5 {
+		if complete == 10 && len(pA.getSent()) >= 5 && len(pB.getSent()) >= 5 {
 			break
 		}
 		select {
 		case <-deadline:
-			t.Fatalf("timed out: userA=%d userB=%d (some messages did not land)", userA, userB)
+			t.Fatalf("timed out: completed=%d/10, replies A=%d B=%d", complete, len(pA.getSent()), len(pB.getSent()))
 		default:
 			time.Sleep(20 * time.Millisecond)
 		}
 	}
 
-	// Critical assertion: A's history must NOT contain B's content and
-	// vice versa.
-	histA := e.sessions.GetOrCreateActive("platA:userA").GetHistory(0)
-	for _, h := range histA {
-		if strings.Contains(h.Content, "from B") {
-			t.Fatalf("session A history leaked B's message: %+v", h)
+	// Each session contains its own user message and no message from the
+	// other platform, even though all ten turns ran concurrently.
+	for i := 0; i < 5; i++ {
+		for _, tc := range []struct{ key, own, other string }{
+			{fmt.Sprintf("platA:userA-%d", i), fmt.Sprintf("from A %d", i), "from B"},
+			{fmt.Sprintf("platB:userB-%d", i), fmt.Sprintf("from B %d", i), "from A"},
+		} {
+			foundOwn := false
+			for _, h := range e.sessions.GetOrCreateActive(tc.key).GetHistory(0) {
+				if strings.Contains(h.Content, tc.other) {
+					t.Fatalf("session %s leaked another platform's message: %+v", tc.key, h)
+				}
+				if h.Role == "user" && strings.Contains(h.Content, tc.own) {
+					foundOwn = true
+				}
+			}
+			if !foundOwn {
+				t.Fatalf("session %s has no own user message %q", tc.key, tc.own)
+			}
 		}
-	}
-	histB := e.sessions.GetOrCreateActive("platB:userB").GetHistory(0)
-	for _, h := range histB {
-		if strings.Contains(h.Content, "from A") {
-			t.Fatalf("session B history leaked A's message: %+v", h)
-		}
-	}
-
-	// Platform-side: A only saw replies from A's session and vice versa.
-	// (We can't easily map replies → sessions here, but we assert the bare
-	// minimum: each platform actually received some sends.)
-	if len(pA.getSent()) == 0 {
-		t.Fatal("platA received no replies")
-	}
-	if len(pB.getSent()) == 0 {
-		t.Fatal("platB received no replies")
 	}
 }
 
@@ -2235,6 +2979,7 @@ func newCUJStreamingEnv(t *testing.T) *cujEnv {
 	agent := &cujAgent{}
 	storePath := dir + "/sessions.json"
 	e := NewEngine("test", agent, []Platform{plat}, storePath, LangEnglish)
+	registerCUJEngineCleanup(t, e)
 	// env.plat is typed *stubPlatformEngine so that userSends (which
 	// calls plat(env.plat) to bridge into a Platform interface) works.
 	// We point it at the same embedded instance the engine holds, so
@@ -2260,7 +3005,7 @@ func (env *cujEnv) sendStreaming(userID, content string) string {
 	msg := &Message{
 		SessionKey: sessionKey,
 		Platform:   "test",
-		MessageID:  "msg-" + content[:min(8, len(content))],
+		MessageID:  fmt.Sprintf("msg-%d", env.msgSeq.Add(1)),
 		UserID:     userID,
 		UserName:   userID,
 		Content:    content,
@@ -2481,11 +3226,13 @@ func TestCUJ_H4_FeishuTopicsKeepWorkspaceBindingsIsolated(t *testing.T) {
 		defaultWorkspace,
 	)
 
+	var messageSeq uint64
 	sendTopicCommand := func(rootID, command string) {
+		messageSeq++
 		engine.ReceiveMessage(platform, &Message{
 			SessionKey:       "feishu:oc_chat:root:" + rootID,
 			Platform:         "feishu",
-			MessageID:        "msg-" + rootID,
+			MessageID:        fmt.Sprintf("msg-%s-%d", rootID, messageSeq),
 			UserID:           "user",
 			UserName:         "user",
 			Content:          command,
@@ -2591,4 +3338,359 @@ func TestCUJ_H5_WorkspaceSkillDiscoveryAndInvocation(t *testing.T) {
 	e.ReceiveMessage(p, skillMessage(p.Name(), "a", "/skills"))
 	sent := p.getSent()
 	assertWorkspaceSkills(t, sent[len(sent)-1], "b", "a")
+}
+
+// Opening, changing, and reopening reasoning controls must stay in the
+// workspace selected by the platform session, including card callbacks.
+func TestCUJ_R1_ReasoningCardsPreserveWorkspaceIsolation(t *testing.T) {
+	p := &reasoningJourneyPlatform{stubCardPlatform: stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+	global := &workspaceEffortAgent{levels: []string{"global"}, effort: "global"}
+	e := NewEngine("test", global, []Platform{p}, "", LangEnglish)
+	e.SetMultiWorkspace(t.TempDir(), filepath.Join(t.TempDir(), "bindings.json"))
+	dir := normalizeWorkspacePath(t.TempDir())
+	e.workspaceBindings.Bind("project:test", "C-journey", "chan", dir)
+	ws := e.workspacePool.GetOrCreate(dir)
+	ws.agent = &workspaceEffortAgent{levels: []string{"off", "high"}}
+	ws.sessions = NewSessionManager("")
+	e.onPlatformReady(p)
+	key := "feishu:C-journey:u1"
+	send := func(content string) {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Content: content, ReplyCtx: "ctx", UserID: "u1"})
+	}
+	assertCard := func(card *Card, want string) {
+		t.Helper()
+		got := fmt.Sprintf("%+v", card.Elements)
+		if !strings.Contains(got, want) || strings.Contains(got, "global") {
+			t.Fatalf("card = %s; want %s without global effort", got, want)
+		}
+	}
+	// Action 1: open the workspace's controls through the message entrypoint.
+	send("/reasoning")
+	if len(p.repliedCards) != 1 {
+		t.Fatalf("expected card, got %d", len(p.repliedCards))
+	}
+	assertCard(p.repliedCards[0], "off|high")
+	// Action 2: choose high through the platform's registered callback.
+	if p.navigation == nil {
+		t.Fatal("card callback not registered")
+	}
+	assertCard(p.navigation("act:/reasoning 2", key), e.i18n.Tf(MsgReasoningCurrent, "high"))
+	// Action 3: navigate back to the controls.
+	assertCard(p.navigation("nav:/reasoning", key), e.i18n.Tf(MsgReasoningCurrent, "high"))
+	// Action 4: reopen from a message; persisted selection remains visible.
+	send("/reasoning")
+	assertCard(p.repliedCards[len(p.repliedCards)-1], e.i18n.Tf(MsgReasoningCurrent, "high"))
+}
+
+type reasoningJourneyPlatform struct {
+	stubCardPlatform
+	navigation CardNavigationHandler
+}
+
+func (p *reasoningJourneyPlatform) SetCardNavigationHandler(h CardNavigationHandler) {
+	p.navigation = h
+}
+
+type cujPermissionCardPlatform struct {
+	stubPlatformEngine
+	cards chan *Card
+}
+
+func (p *cujPermissionCardPlatform) SendCard(_ context.Context, _ any, card *Card) error {
+	p.cards <- card
+	return nil
+}
+
+func (p *cujPermissionCardPlatform) ReplyCard(ctx context.Context, rc any, card *Card) error {
+	return p.SendCard(ctx, rc, card)
+}
+
+type cujBoundPermissionAgent struct {
+	stubAgent
+	session *cujBoundPermissionSession
+}
+
+func (a *cujBoundPermissionAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return a.session, nil
+}
+
+type cujBoundPermissionSession struct{ *cujAgentSession }
+
+func (s *cujBoundPermissionSession) Send(string, string, []ImageAttachment, []FileAttachment) error {
+	s.events <- Event{Type: EventPermissionRequest, RequestID: "first", ToolName: "Bash", ToolInput: "first command"}
+	return nil
+}
+
+func (s *cujBoundPermissionSession) RespondPermission(id string, result PermissionResult) error {
+	if id == "first" {
+		s.events <- Event{Type: EventPermissionRequest, RequestID: "second", ToolName: "Patch", ToolInput: "second change"}
+	} else {
+		s.events <- Event{Type: EventResult, Content: "second decision: " + result.Behavior, Done: true}
+	}
+	return nil
+}
+
+// Submit work, allow the first tool, tap its old allow-all button, then deny
+// the second tool. Old cards must neither approve a new request nor enable
+// session-wide approval, even while another prompt is waiting.
+func TestCUJ_C8_RequestBoundPermissionCards(t *testing.T) {
+	p := &cujPermissionCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}, cards: make(chan *Card, 8)}
+	s := &cujBoundPermissionSession{newCUJAgentSession()}
+	e := NewEngine("bound-permissions", &cujBoundPermissionAgent{session: s}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	key := "card:user"
+	message := func(content string, callback bool) {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: "card", UserID: "user", Content: content, IsPermissionResponse: callback})
+	}
+	awaitCard := func() string {
+		t.Helper()
+		select {
+		case card := <-p.cards:
+			var token string
+			buttons := 0
+			for _, element := range card.Elements {
+				if actions, ok := element.(CardActions); ok {
+					for _, button := range actions.Buttons {
+						buttons++
+						value := button.Extra["perm_request_id"]
+						if value == "" || (token != "" && token != value) {
+							t.Fatal("permission buttons must share a nonempty request binding")
+						}
+						token = value
+					}
+				}
+			}
+			if buttons != 3 {
+				t.Fatalf("permission card has %d buttons, want 3", buttons)
+			}
+			return token
+		case <-time.After(3 * time.Second):
+			t.Fatal("permission card was not delivered")
+			return ""
+		}
+	}
+	message("run two tools", false)
+	first := awaitCard()
+	message("perm:"+first+":allow", true)
+	second := awaitCard()
+	if first == second {
+		t.Fatal("successive prompts reused the same binding")
+	}
+	message("perm:"+first+":allow_all", true)
+	message("perm:"+second+":deny", true)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if strings.Contains(strings.Join(p.getSent(), "\n"), "second decision: deny") {
+			return
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatalf("stale allow-all must leave the next request available to deny: %v", p.getSent())
+}
+
+// A shared conversation does not make another member the task's approver.
+func TestCUJ_H6_SharedPermissionStaysWithRequester(t *testing.T) {
+	p := &strictTeamPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, shared: true}
+	agent := &cujAgent{nextSessionEvents: []Event{
+		{Type: EventPermissionRequest, RequestID: "team-permission", ToolName: "Bash", ToolInput: "example operation"},
+		{Type: EventResult, Content: "approved task completed", Done: true},
+	}}
+	e := NewEngine("team", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(actor, content string) {
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:shared", UserID: actor, Content: content, ReplyCtx: "ctx"})
+	}
+	waitFor := func(want string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			if strings.Contains(strings.Join(p.getSent(), "\n"), want) {
+				return
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("missing %q in platform replies: %v", want, p.getSent())
+	}
+	// User action 1: Alice starts a task that requires permission.
+	send("alice", "perform the example operation")
+	waitFor("Bash")
+	// User action 2: Bob's reply must visibly refuse the attempted decision.
+	send("bob", "allow")
+	waitFor(e.i18n.T(MsgCardRequesterOnly))
+	if strings.Contains(strings.Join(p.getSent(), "\n"), "approved task completed") {
+		t.Fatal("another member's response completed the protected task")
+	}
+	// User action 3: The original requester can approve and see completion.
+	send("alice", "allow")
+	waitFor("approved task completed")
+}
+
+func TestCUJ_B13_PrivateSessionCommandsNeverCrossUsers(t *testing.T) {
+	for _, platform := range []string{"feishu", "wecom"} {
+		t.Run(platform, func(t *testing.T) {
+			e, p, _, msg := newTeamSessionEnv(t, platform)
+			send := func(command string) string {
+				p.clearSent()
+				next := *msg
+				next.Content = command
+				e.ReceiveMessage(p, &next)
+				return strings.Join(p.getSent(), "\n")
+			}
+			// List/search must show a real owned record, not merely echo the query.
+			if got := send("/list"); !strings.Contains(got, "Alice private summary") || strings.Contains(got, "Bob private summary") {
+				t.Fatalf("private list: %q", got)
+			}
+			found := send("/search Alice")
+			if !strings.Contains(found, "Alice private summary") || strings.Contains(found, "Bob private summary") {
+				t.Fatalf("owned search did not return the expected record: %q", found)
+			}
+			var switchCommand string
+			for _, line := range strings.Split(found, "\n") {
+				if strings.HasPrefix(line, "/switch ") {
+					switchCommand = line
+					break
+				}
+			}
+			if switchCommand == "" {
+				t.Fatalf("owned search omitted a switch command: %q", found)
+			}
+			send("/new")
+			if got := send(switchCommand); !strings.Contains(got, "Alice private summary") {
+				t.Fatalf("copied search command did not restore the owned session: %q", got)
+			}
+			if got := send("/switch bob-session"); !strings.Contains(got, e.i18n.Tf(MsgSwitchNoMatch, "bob-session")) {
+				t.Fatalf("foreign switch was not visibly refused: %q", got)
+			}
+			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") || strings.Contains(got, "bob-session-private-history") {
+				t.Fatalf("history after refused switch: %q", got)
+			}
+			send("/new")
+			if got := send("/switch 1"); !strings.Contains(got, "Alice private summary") {
+				t.Fatalf("own session did not remain resumable: %q", got)
+			}
+			if got := send("/history 10"); !strings.Contains(got, "alice-session-private-history") {
+				t.Fatalf("resumed history was not restored: %q", got)
+			}
+		})
+	}
+}
+
+func TestCUJ_B16_PrivateChatEntryHelpAndNew(t *testing.T) {
+	p := &welcomeTestPlatform{strictTeamPlatform: strictTeamPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}}
+	agent := &teamSessionAgent{}
+	e := NewEngine("team", agent, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.initPlatformCapabilities(p)
+	key := "test:private:alice"
+	if text := p.welcome(key, "alice"); !strings.Contains(text, "/help") {
+		t.Fatalf("opening chat gave no usage guidance: %q", text)
+	}
+	send := func(command string) string {
+		p.clearSent()
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: key, UserID: "alice", Content: command, ReplyCtx: "ctx"})
+		return strings.Join(p.getSent(), "\n")
+	}
+	// Three real user command actions after the platform's private-entry event.
+	if text := send("/help"); !strings.Contains(text, "/new") {
+		t.Fatalf("help missing session guidance: %q", text)
+	}
+	if text := send("/new"); text == "" {
+		t.Fatal("new conversation had no visible acknowledgement")
+	}
+	if p.welcome(key, "alice") != "" {
+		t.Fatal("resetting the agent conversation repeated automatic onboarding")
+	}
+	if text := send("/start"); !strings.Contains(text, "team") {
+		t.Fatalf("manual welcome no longer works: %q", text)
+	}
+	if agent.starts.Load() != 0 {
+		t.Fatal("local onboarding commands started an agent")
+	}
+}
+
+// CUJ: browse projects used in this conversation, choose an older one while
+// another workspace becomes current, and see the original project's sessions.
+func TestCUJ_B14_WorkspacePickerRestoresProjectSessions(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{SessionKey: "test:room:user", ChatID: "room", UserID: "user", Platform: "test"}
+	key := e.effectiveWorkspaceChannelKey(msg)
+	alpha, beta := t.TempDir(), t.TempDir()
+	for path, name := range map[string]string{alpha: "alpha-task", beta: "beta-task"} {
+		e.workspaceBindings.Bind("project:test", key, "room", path)
+		_, sessions, _, err := e.commandContext(p, msg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sessions.NewSession(msg.SessionKey, name)
+	}
+	e.workspaceBindings.Bind("project:test", key, "room", beta)
+	send := func(command string) string {
+		t.Helper()
+		p.clearSent()
+		copy := *msg
+		copy.Content = command
+		e.ReceiveMessage(p, &copy)
+		return strings.Join(p.getSent(), "\n")
+	}
+	if got := send("/workspace recent"); !strings.Contains(got, alpha) || !strings.Contains(got, beta) {
+		t.Fatalf("recent workspaces: %s", got)
+	}
+	// A third workspace arrives after the list; IDs keep their original target.
+	e.workspaceBindings.Bind("project:test", key, "room", t.TempDir())
+	if got := send("/workspace switch " + workspaceChoiceID(alpha)); !strings.Contains(got, "alpha-task") || strings.Contains(got, "beta-task") {
+		t.Fatalf("restored project's sessions: %s", got)
+	}
+	if got := send("/list"); !strings.Contains(got, "alpha-task") || strings.Contains(got, "beta-task") {
+		t.Fatalf("list after restoring project: %s", got)
+	}
+}
+
+// CUJ: a failed current workspace must not erase the earlier project's route.
+func TestCUJ_B16_MissingWorkspaceCanReturnToSavedTask(t *testing.T) {
+	e := newTestEngineWithMultiWorkspaceAgent(t, t.TempDir())
+	t.Cleanup(func() { _ = e.Stop() })
+	p := &stubPlatformEngine{n: "test"}
+	msg := &Message{Platform: "test", SessionKey: "test:room:user", ChatID: "room", UserID: "user", ReplyCtx: "ctx"}
+	key := e.effectiveWorkspaceChannelKey(msg)
+	previous, current := normalizeWorkspacePath(t.TempDir()), normalizeWorkspacePath(t.TempDir())
+	e.workspaceBindings.Bind("project:test", key, "room", previous)
+	_, sessions, _, err := e.commandContext(p, msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := sessions.NewSession(msg.SessionKey, "saved recovery task")
+	saved.AddHistory("user", "original task details")
+	e.workspaceBindings.Bind("project:test", key, "room", current)
+	if err := os.Remove(current); err != nil {
+		t.Fatal(err)
+	}
+	send := func(content string) string {
+		t.Helper()
+		p.clearSent()
+		next := *msg
+		next.Content = content
+		e.ReceiveMessage(p, &next)
+		return strings.Join(p.getSent(), "\n")
+	}
+	// Action 1: encountering the invalid route may show setup, but keeps history.
+	send("continue my task")
+	if e.workspaceBindings.Lookup("project:test", key) == nil {
+		t.Fatal("failed route erased the previous workspace")
+	}
+	// Action 2: browse actual recovery output and copy the previous target.
+	recent := send("/workspace recent")
+	command := "/workspace switch " + workspaceChoiceID(previous)
+	if !strings.Contains(recent, previous) || !strings.Contains(recent, command) {
+		t.Fatalf("recovery entry omitted saved project: %q", recent)
+	}
+	// Action 3: the copied action returns the original project's session list.
+	if got := send(command); !strings.Contains(got, "saved recovery task") {
+		t.Fatalf("original task unavailable after recovery: %q", got)
+	}
+	// Action 4: history is still the original record in the restored workspace.
+	if got := send("/history 10"); !strings.Contains(got, "original task details") {
+		t.Fatalf("recovery lost saved history: %q", got)
+	}
 }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -12,6 +13,31 @@ import (
 
 	"github.com/robfig/cron/v3"
 )
+
+func TestIssue1959_MutedCronDeliveryIsAuditedWithoutContent(t *testing.T) {
+	logs := &synchronizedLogBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	defer slog.SetDefault(previous)
+
+	inner := &stubPlatformEngine{n: "test"}
+	muted := &mutePlatform{Platform: inner, kind: "cron", jobID: "job-1", sessionKey: "test:ch1"}
+	const content = "SECRET_CRON_CONTENT"
+	if err := muted.Reply(context.Background(), "ctx", content); err != nil {
+		t.Fatal(err)
+	}
+	if err := muted.Send(context.Background(), "ctx", content); err != nil {
+		t.Fatal(err)
+	}
+	got := logs.String()
+	if strings.Count(got, "delivery suppressed by mute") != 2 || !strings.Contains(got, "bytes=19") ||
+		!strings.Contains(got, "job=job-1") || !strings.Contains(got, "session_key=test:ch1") {
+		t.Fatalf("mute audit missing delivery count or size: %q", got)
+	}
+	if strings.Contains(got, content) {
+		t.Fatalf("mute audit exposed message content: %q", got)
+	}
+}
 
 func TestCronStore_MuteToggle(t *testing.T) {
 	dir := t.TempDir()
@@ -99,7 +125,7 @@ func TestCronStore_MutePersistence(t *testing.T) {
 
 func TestMutePlatform_DiscardMessages(t *testing.T) {
 	inner := &stubPlatformEngine{n: "test"}
-	mp := &mutePlatform{inner}
+	mp := &mutePlatform{Platform: inner}
 
 	if err := mp.Reply(context.Background(), "ctx", "hello"); err != nil {
 		t.Errorf("Reply should return nil, got %v", err)
@@ -414,8 +440,8 @@ func TestCronScheduler_RunJobNow_DisabledJobStillRuns(t *testing.T) {
 			if sent[0] != "⏰ Disabled daily summary" {
 				t.Fatalf("sent[0] = %q, want cron start notice", sent[0])
 			}
-			if sent[1] != "manual run complete" {
-				t.Fatalf("sent[1] = %q, want final result", sent[1])
+			if !strings.Contains(sent[1], "manual run complete") || !strings.Contains(sent[1], "manual1") {
+				t.Fatalf("sent[1] = %q, want identified final result", sent[1])
 			}
 			found, lastRunSet, lastErr := cronJobRunStatus(store, "manual1")
 			if !found {
@@ -558,6 +584,26 @@ func cronJobRunStatus(store *CronStore, id string) (found bool, lastRunSet bool,
 	return false, false, ""
 }
 
+type cronRunResult struct {
+	id  string
+	err error
+}
+
+func awaitCronRun(t *testing.T, completed <-chan cronRunResult, id string) {
+	t.Helper()
+	select {
+	case result := <-completed:
+		if result.id != id {
+			t.Fatalf("completed cron job %q, want %q", result.id, id)
+		}
+		if result.err != nil {
+			t.Fatalf("cron job %q failed: %v", id, result.err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("cron job %q did not complete persistence", id)
+	}
+}
+
 func TestCronJob_ExecutionTimeout(t *testing.T) {
 	j := &CronJob{}
 	if got := j.ExecutionTimeout(); got != defaultCronJobTimeout {
@@ -687,6 +733,35 @@ func TestCronScheduler_AddJob_NormalizesSessionMode(t *testing.T) {
 	}
 	if job.SessionMode != "new_per_run" {
 		t.Errorf("SessionMode = %q, want new_per_run", job.SessionMode)
+	}
+}
+
+// TestCronScheduler_AddJob_PreservesReuseOverride is a regression test for a
+// bug where AddJob normalized SessionMode="reuse" to "" before storage, which
+// then made cs.UsesNewSession fall back to the global default — silently
+// flipping an explicit reuse override into new_per_run. The job should retain
+// the explicit "reuse" intent end-to-end.
+func TestCronScheduler_AddJob_PreservesReuseOverride(t *testing.T) {
+	dir := t.TempDir()
+	store, err := NewCronStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	cs.SetDefaultSessionMode("new_per_run")
+
+	job := &CronJob{
+		ID: "r1", Project: "p", SessionKey: "test:1:1",
+		CronExpr: "0 6 * * *", Prompt: "hi", SessionMode: "reuse",
+	}
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	if job.SessionMode != "reuse" {
+		t.Errorf("after AddJob, SessionMode = %q, want \"reuse\"", job.SessionMode)
+	}
+	if cs.UsesNewSession(job) {
+		t.Error("explicit reuse must override global new_per_run, but UsesNewSession returned true")
 	}
 }
 
@@ -950,18 +1025,13 @@ func TestCronScheduler_SleepRecovery_PastDueFiresImmediately(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	platform := &stubCronReplyTargetPlatform{
-		stubPlatformEngine: stubPlatformEngine{n: "discord"},
-	}
-	agentSession := newResultAgentSession("recovered")
-	agent := &resultAgent{session: agentSession}
-
-	e := NewEngine("test", agent, []Platform{platform}, "", LangEnglish)
-	defer e.cancel()
-
 	cs := NewCronScheduler(store)
-	e.cronScheduler = cs
-	cs.RegisterEngine("test", e)
+	dispatched := make(chan string, 1)
+	cs.dispatchJob = func(job *CronJob, manual bool) {
+		if !manual {
+			dispatched <- job.ID
+		}
+	}
 
 	job := &CronJob{
 		ID:         "recover",
@@ -988,21 +1058,26 @@ func TestCronScheduler_SleepRecovery_PastDueFiresImmediately(t *testing.T) {
 		cs.mu.Unlock()
 		t.Fatal("entry missing")
 	}
-	entry.nextRun = time.Now().Add(-8 * time.Hour)
+	backdated := time.Now().Add(-8 * time.Hour)
+	entry.nextRun = backdated
 	cs.mu.Unlock()
 	cs.signalWakeUp()
 
-	// Should fire within maxCronTimerSpan (30s) of the wake-up signal,
-	// not 8 hours from now (the naive pre-fix behavior).
-	deadline := time.Now().Add(maxCronTimerSpan + 5*time.Second)
-	startSent := len(platform.getSent())
-	for time.Now().Before(deadline) {
-		if len(platform.getSent()) > startSent+1 {
-			return
+	select {
+	case id := <-dispatched:
+		if id != job.ID {
+			t.Fatalf("dispatched job %q, want %q", id, job.ID)
 		}
-		time.Sleep(50 * time.Millisecond)
+	case <-time.After(maxCronTimerSpan + 5*time.Second):
+		t.Fatal("past-due job was not dispatched after wake-up")
 	}
-	t.Fatalf("past-due job did not fire within %v after wake-up signal", maxCronTimerSpan+5*time.Second)
+	cs.Stop() // joins fireDueJobs, including the schedule advancement
+	cs.mu.RLock()
+	prevRun, nextRun := entry.prevRun, entry.nextRun
+	cs.mu.RUnlock()
+	if !prevRun.Equal(backdated) || !nextRun.After(backdated) {
+		t.Fatalf("schedule did not advance: prev=%v next=%v backdated=%v", prevRun, nextRun, backdated)
+	}
 }
 
 // TestCronScheduler_AddJobDuringRunWakesLoop verifies that AddJob called
@@ -1057,14 +1132,14 @@ func TestCronScheduler_AddJobDuringRunWakesLoop(t *testing.T) {
 	cs.mu.Unlock()
 	cs.signalWakeUp()
 
-	deadline := time.Now().Add(maxCronTimerSpan + 5*time.Second)
+	deadline := time.Now().Add(timingTestBudget(maxCronTimerSpan) + 5*time.Second)
 	for time.Now().Before(deadline) {
 		if len(platform.getSent()) >= 2 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("late-added job did not fire within %v", maxCronTimerSpan+5*time.Second)
+	t.Fatalf("late-added job did not fire within %v", timingTestBudget(maxCronTimerSpan)+5*time.Second)
 }
 
 // TestCronScheduler_RemoveJobDuringRunPreventsFire verifies that calling
@@ -1238,7 +1313,15 @@ func TestCronScheduler_MultipleJobsAllFire(t *testing.T) {
 	cs := NewCronScheduler(store)
 
 	const n = 3
+	dispatched := make(map[string]int, n)
+	cs.dispatchJob = func(job *CronJob, manual bool) {
+		if manual {
+			t.Errorf("scheduled job %q dispatched as manual", job.ID)
+		}
+		dispatched[job.ID]++
+	}
 	ids := make([]string, n)
+	priorRuns := make(map[string]time.Time, n)
 	for i := 0; i < n; i++ {
 		job := &CronJob{
 			ID:         fmt.Sprintf("multi%d", i),
@@ -1254,30 +1337,36 @@ func TestCronScheduler_MultipleJobsAllFire(t *testing.T) {
 		}
 		ids[i] = job.ID
 
+		priorRuns[job.ID] = time.Now().Add(-time.Hour)
 		cs.entries[job.ID] = &cronEntry{
 			jobID:    job.ID,
 			schedule: mustParseStandardForTest(t, job.CronExpr),
-			nextRun:  time.Now().Add(-time.Hour),
+			nextRun:  priorRuns[job.ID],
 		}
 	}
 
-	// Fire directly. fireDueJobs calls store.Get + runJob, both of which
-	// short-circuit when the engine is nil (no engine registered for the
-	// project). The nextRun advancement we care about happens after.
+	// Fire directly so dispatch and schedule advancement are both observed
+	// without involving Engine execution or a platform reply.
+	beforeFire := time.Now()
 	cs.fireDueJobs()
 
 	// Every entry's nextRun should now be in the future (the schedule
 	// has been advanced past the past-due state).
-	now := time.Now()
 	for _, id := range ids {
+		if dispatched[id] != 1 {
+			t.Errorf("job %s dispatched %d times, want 1", id, dispatched[id])
+		}
 		cs.mu.RLock()
 		e, ok := cs.entries[id]
 		cs.mu.RUnlock()
 		if !ok {
 			t.Fatalf("entry %s missing after fireDueJobs", id)
 		}
-		if !e.nextRun.After(now) {
-			t.Errorf("entry %s: nextRun = %v, want > %v after fireDueJobs", id, e.nextRun, now)
+		if !e.prevRun.Equal(priorRuns[id]) {
+			t.Errorf("entry %s: prevRun=%v, want %v", id, e.prevRun, priorRuns[id])
+		}
+		if !e.nextRun.After(beforeFire) || !e.nextRun.After(e.prevRun) {
+			t.Errorf("entry %s: prevRun=%v nextRun=%v, want advancement past %v", id, e.prevRun, e.nextRun, beforeFire)
 		}
 	}
 }
@@ -1289,4 +1378,28 @@ func mustParseStandardForTest(t *testing.T, expr string) cron.Schedule {
 		t.Fatalf("cron.ParseStandard(%q) failed: %v", expr, err)
 	}
 	return s
+}
+
+// cron edit <id> session_mode reuse must be accepted, like cron add (#2514).
+func TestCronScheduler_UpdateJob_AcceptsReuseSessionMode(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	job := &CronJob{ID: "r1", Project: "p", SessionKey: "test:1:1", CronExpr: "0 6 * * *", Prompt: "hi", Enabled: true, SessionMode: "new_per_run"}
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"reuse", "new-per-run", "reuse"} {
+		if err := cs.UpdateJob(job.ID, "session_mode", v); err != nil {
+			t.Fatalf("UpdateJob(session_mode=%q) error = %v", v, err)
+		}
+	}
+	if got := store.Get(job.ID); got == nil || got.UsesNewSessionPerRun() {
+		t.Fatalf("after setting reuse, job = %+v; want a reuse job", got)
+	}
+	if err := cs.UpdateJob(job.ID, "session_mode", "sometimes"); err == nil {
+		t.Fatal("UpdateJob accepted an unknown session_mode")
+	}
 }
