@@ -1,5 +1,7 @@
 package core
 
+import "strings"
+
 // GetProviderModels returns the configured model options for the active provider.
 func GetProviderModels(providers []ProviderConfig, activeIdx int) []ModelOption {
 	if activeIdx < 0 || activeIdx >= len(providers) {
@@ -18,6 +20,38 @@ func GetProviderModel(providers []ProviderConfig, activeIdx int, fallback string
 		return model
 	}
 	return fallback
+}
+
+// ResolveModelForProvider returns the model a provider-aware agent should run
+// for one turn. explicit is the agent's own selection (/model, a workspace
+// override, or the global agent model); it wins when the active provider
+// offers it by name or alias. Otherwise the provider's configured model is
+// used, because a transport cannot verify a name the provider does not list,
+// and a provider without a model list keeps its configured default too.
+// The second return value reports that explicit was dropped in favour of a
+// different provider model, so callers can surface the mismatch.
+func ResolveModelForProvider(providers []ProviderConfig, activeIdx int, explicit string) (string, bool) {
+	if activeIdx < 0 || activeIdx >= len(providers) {
+		return explicit, false
+	}
+	p := providers[activeIdx]
+	explicit = strings.TrimSpace(explicit)
+	if explicit == "" {
+		return p.Model, false
+	}
+	if p.Model == "" {
+		return explicit, false
+	}
+	for _, m := range p.Models {
+		if strings.EqualFold(m.Name, explicit) ||
+			(m.Alias != "" && strings.EqualFold(m.Alias, explicit)) {
+			return m.Name, false
+		}
+	}
+	if strings.EqualFold(p.Model, explicit) {
+		return p.Model, false
+	}
+	return p.Model, true
 }
 
 // SetProviderModel returns a copy of providers with the named provider's model updated.

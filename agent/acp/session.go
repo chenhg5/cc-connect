@@ -1127,29 +1127,44 @@ func summarizeACPToolInput(kind string, raw json.RawMessage) string {
 	if len(m) == 0 {
 		return ""
 	}
+	cmd := firstStringField(m, "command", "CommandLine", "Command", "cmd", "script", "Script")
+	path := firstStringField(m, "file_path", "filePath", "FilePath", "path", "Path", "AbsolutePath", "absolute_path")
 	switch strings.ToLower(kind) {
 	case "bash", "shell", "terminal", "execute":
-		if cmd, ok := m["command"].(string); ok {
-			if desc, ok := m["description"].(string); ok && desc != "" {
-				return "# " + desc + "\n" + cmd
-			}
-			return cmd
+		if cmd != "" {
+			return withCommandDescription(m, cmd)
 		}
 	case "read", "write", "edit":
-		if fp, ok := m["file_path"].(string); ok {
-			return fp
-		}
-		if fp, ok := m["path"].(string); ok {
-			return fp
+		if path != "" {
+			return path
 		}
 	}
 	// Fallback: try extracting command with description before formatting JSON.
-	if cmd, ok := m["command"].(string); ok {
-		if desc, ok := m["description"].(string); ok && desc != "" {
-			return "# " + desc + "\n" + cmd
-		}
-		return cmd
+	if cmd != "" {
+		return withCommandDescription(m, cmd)
+	}
+	if path != "" {
+		return path
 	}
 	b, _ := json.MarshalIndent(m, "", "  ")
 	return string(b)
+}
+
+// firstStringField returns the first non-empty string value among keys.
+// ACP agents are free to shape rawInput, and some (for example Antigravity's
+// CLI) use PascalCase keys such as CommandLine and Path.
+func firstStringField(m map[string]any, keys ...string) string {
+	for _, key := range keys {
+		if v, ok := m[key].(string); ok && strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func withCommandDescription(m map[string]any, cmd string) string {
+	if desc := firstStringField(m, "description", "Description"); desc != "" {
+		return "# " + desc + "\n" + cmd
+	}
+	return cmd
 }

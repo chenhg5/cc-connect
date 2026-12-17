@@ -1089,3 +1089,52 @@ func TestFormatDiceContentCoversTelegramDiceFamily(t *testing.T) {
 		})
 	}
 }
+
+func TestIsDirectedAtBotUsesConfiguredWakeWords(t *testing.T) {
+	p := &Platform{token: "token", httpClient: &http.Client{}, wakeWords: parseWakeWords(" Helper , 小助手 ,")}
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+
+	tests := []struct {
+		name string
+		msg  *models.Message
+		want bool
+	}{
+		{"chinese wake word in text", &models.Message{Text: "小助手 ping", Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup}}, true},
+		{"case-insensitive wake word in caption", &models.Message{Caption: "hey HELPER look", Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup}}, true},
+		{"unrelated text", &models.Message{Text: "someone else ping", Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup}}, false},
+		{"command for other bot with wake word", &models.Message{Text: "/help@otherbot helper", Entities: []models.MessageEntity{{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 14}}, Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup}}, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := p.isDirectedAtBot(tt.msg); got != tt.want {
+				t.Fatalf("isDirectedAtBot() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestIsDirectedAtBotNoWakeWordsByDefault(t *testing.T) {
+	pl, err := New(map[string]any{"token": "token", "allow_from": "*"})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	p := pl.(*Platform)
+	if len(p.wakeWords) != 0 {
+		t.Fatalf("default wakeWords = %v, want none", p.wakeWords)
+	}
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+	msg := &models.Message{Text: "helper ping", Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup}}
+	if p.isDirectedAtBot(msg) {
+		t.Fatal("message without mention should not be directed at bot when wake_words is unset")
+	}
+}
+
+func TestNewParsesWakeWords(t *testing.T) {
+	pl, err := New(map[string]any{"token": "token", "allow_from": "*", "wake_words": "A, b ,,"})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if got := pl.(*Platform).wakeWords; len(got) != 2 || got[0] != "a" || got[1] != "b" {
+		t.Fatalf("wakeWords = %v, want [a b]", got)
+	}
+}
