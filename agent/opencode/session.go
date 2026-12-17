@@ -41,6 +41,9 @@ type opencodeSession struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
+	turnMu            sync.Mutex // held from Send through the matching readLoop exit
+	launchMu          sync.Mutex // excludes Close while cmd.Start and wg.Add run
+	closeOnce         sync.Once  // concurrent Close calls share one shutdown
 	alive             atomic.Bool
 	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
 	resultSent        atomic.Bool // true when EventResult has been sent for this turn
@@ -51,22 +54,27 @@ type opencodeSession struct {
 	prepareAttempts   int  // preparation attempts made so far; guarded by prepareMu, like prepared
 	usageMu           sync.Mutex
 	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
+	textPartsMu       sync.Mutex
+	seenTextParts     map[string]struct{} // completed text part IDs already emitted, to suppress replays
+	dedupeTextParts   bool                // run transport dedupes part IDs; server transport tracks replays itself
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	s := &opencodeSession{
-		cmd:       cmd,
-		extraArgs: extraArgs,
-		workDir:   workDir,
-		model:     model,
-		mode:      mode,
-		agentName: agentName,
-		extraEnv:  extraEnv,
-		events:    make(chan core.Event, 64),
-		ctx:       sessionCtx,
-		cancel:    cancel,
+		cmd:             cmd,
+		extraArgs:       extraArgs,
+		workDir:         workDir,
+		model:           model,
+		mode:            mode,
+		agentName:       agentName,
+		extraEnv:        extraEnv,
+		events:          make(chan core.Event, 64),
+		seenTextParts:   make(map[string]struct{}),
+		dedupeTextParts: true,
+		ctx:             sessionCtx,
+		cancel:          cancel,
 	}
 	s.alive.Store(true)
 
@@ -78,6 +86,16 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 }
 
 func (s *opencodeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	// The turn flags and event stream belong to one subprocess at a time.
+	// A later Send can otherwise reset textSent before the previous readLoop
+	// checks it, turning a successful turn into a permanent session close.
+	s.turnMu.Lock()
+	started := false
+	defer func() {
+		if !started {
+			s.turnMu.Unlock()
+		}
+	}()
 	// Best effort: a failed preparation is logged and the turn goes on.
 	chatID := s.CurrentSessionID()
 	isResume := chatID != ""
@@ -98,6 +116,11 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	s.resultSent.Store(false)
 	s.errorSent.Store(false)
 	s.textSent.Store(false)
+	// Each Send launches a fresh run whose stream only replays its own parts,
+	// so drop the previous turn's IDs instead of growing the set forever.
+	s.textPartsMu.Lock()
+	s.seenTextParts = make(map[string]struct{})
+	s.textPartsMu.Unlock()
 	s.expectingContinue.Store(false)
 
 	args := s.buildRunArgs(prompt, imagePaths, chatID)
@@ -124,11 +147,19 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	cmd.Stderr = &stderrBuf
 	cmd.Stdin = strings.NewReader(prompt)
 
+	s.launchMu.Lock()
+	if !s.alive.Load() {
+		s.launchMu.Unlock()
+		return fmt.Errorf("session is closed")
+	}
 	if err := cmd.Start(); err != nil {
+		s.launchMu.Unlock()
 		return fmt.Errorf("opencodeSession: start: %w", err)
 	}
 
 	s.wg.Add(1)
+	s.launchMu.Unlock()
+	started = true
 	go s.readLoop(cmd, stdout, &stderrBuf)
 
 	return nil
@@ -545,6 +576,7 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 }
 
 func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+	defer s.turnMu.Unlock()
 	defer s.wg.Done()
 	waited := false
 	defer func() {
@@ -556,6 +588,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 
+	var explicitError error
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -568,6 +601,14 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 			continue
 		}
 
+		// Core treats an error as terminal too. Retain the first CLI error
+		// until the process has exited, just like a normal result.
+		if raw["type"] == "error" {
+			if explicitError == nil {
+				explicitError = fmt.Errorf("%s", extractErrorMessage(raw))
+			}
+			continue
+		}
 		s.handleEvent(raw)
 	}
 
@@ -595,6 +636,9 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 	}
 
 	stderrMsg := stderrBuf.String()
+	if s.resultSent.Load() || s.errorSent.Load() {
+		return
+	}
 	if waitErr != nil {
 		s.alive.Store(false)
 		slog.Error("opencodeSession: process error", "error", waitErr, "stderr", truncate(stderrMsg, 500))
@@ -602,16 +646,17 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 			s.chatID.Store("")
 			slog.Warn("opencodeSession: cleared stale session ID")
 		}
-		if s.errorSent.Load() {
-			return
+		if explicitError == nil {
+			explicitError = fmt.Errorf("opencode exited without a result: %w", waitErr)
+			if stderrMsg != "" {
+				explicitError = fmt.Errorf("opencode exited without a result: %w: %s", waitErr, stderrMsg)
+			}
 		}
-		err := fmt.Errorf("opencode exited without a result: %w", waitErr)
-		if stderrMsg != "" {
-			err = fmt.Errorf("opencode exited without a result: %w: %s", waitErr, stderrMsg)
-		}
-		evt := core.Event{Type: core.EventError, Error: err}
+	}
+	if explicitError != nil {
+		s.errorSent.Store(true)
 		select {
-		case s.events <- evt:
+		case s.events <- core.Event{Type: core.EventError, Error: explicitError}:
 		case <-s.ctx.Done():
 		}
 		return
@@ -626,10 +671,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		return
 	}
 
-	if s.resultSent.Load() {
-		return
-	}
-	if s.errorSent.Load() {
+	if s.resultSent.Load() || s.errorSent.Load() {
 		return
 	}
 	if s.textSent.Load() {
@@ -666,8 +708,6 @@ func (s *opencodeSession) handleEvent(raw map[string]any) {
 		s.handleStepStart(raw)
 	case "step_finish":
 		s.handleStepFinish(raw)
-	case "error":
-		s.handleError(raw)
 	default:
 		slog.Debug("opencodeSession: unhandled event", "type", eventType, "raw_fields", len(raw))
 	}
@@ -679,6 +719,7 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 		return
 	}
 	text, _ := part["text"].(string)
+	partID, _ := part["id"].(string)
 
 	// Extract metadata and synthetic flags to identify compaction_continue
 	metadata, _ := part["metadata"].(map[string]any)
@@ -697,16 +738,50 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 	}
 
 	if text != "" {
-		evt := core.Event{Type: core.EventText, Content: text, Metadata: metadata, Synthetic: synthetic, SessionID: s.CurrentSessionID()}
+		if partID != "" && s.dedupeTextParts {
+			s.textPartsMu.Lock()
+			if s.seenTextParts == nil {
+				s.seenTextParts = make(map[string]struct{})
+			}
+			if _, seen := s.seenTextParts[partID]; seen {
+				s.textPartsMu.Unlock()
+				slog.Debug("opencodeSession: ignoring replayed text part", "part_id", partID)
+				return
+			}
+			s.seenTextParts[partID] = struct{}{}
+			s.textPartsMu.Unlock()
+		}
+		evt := core.Event{
+			Type:      core.EventText,
+			Content:   text,
+			PartID:    partID,
+			TextPhase: opencodeTextPhase(metadata),
+			Metadata:  metadata,
+			Synthetic: synthetic,
+		}
 		select {
 		case s.events <- evt:
 			if !synthetic {
+				// A real answer after the marker means the same process
+				// continued, so its exit can now finish the turn.
+				s.expectingContinue.Store(false)
 				s.textSent.Store(true)
 			}
 		case <-s.ctx.Done():
 			return
 		}
 	}
+}
+
+func opencodeTextPhase(metadata map[string]any) string {
+	for _, provider := range []string{"openai", "azure"} {
+		providerMetadata, _ := metadata[provider].(map[string]any)
+		phase, _ := providerMetadata["phase"].(string)
+		if phase == core.TextPhaseCommentary || phase == core.TextPhaseFinalAnswer {
+			return phase
+		}
+	}
+	return ""
 }
 
 func (s *opencodeSession) handleToolUse(raw map[string]any) {
@@ -885,9 +960,8 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
 
-	if reason == "stop" && s.textSent.Load() {
-		s.sendEventResult()
-	}
+	// A step is not a process boundary. The read loop emits the result
+	// after Wait so a queued turn cannot overlap this CLI process.
 }
 
 // ── ContextUsageReporter ─────────────────────────────────────
@@ -967,11 +1041,9 @@ func intFromAny(v any) int {
 }
 
 func (s *opencodeSession) sendEventResult() {
-	if s.resultSent.Load() {
-		slog.Debug("opencodeSession: EventResult already sent, skipping", "session_id", s.CurrentSessionID())
+	if !s.resultSent.CompareAndSwap(false, true) {
 		return
 	}
-	s.resultSent.Store(true)
 	sid := s.CurrentSessionID()
 	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
 	select {
@@ -994,24 +1066,41 @@ func (s *opencodeSession) CurrentSessionID() string {
 	return v
 }
 
+// SpawnsProcessPerTurn reports that each Send runs its own `opencode run`.
+// A second one on a busy conversation pre-empts the running turn (its tool
+// call loses its work) instead of joining it, so /ps queues instead.
+func (s *opencodeSession) SpawnsProcessPerTurn() bool {
+	return true
+}
+
+var _ core.PerTurnProcessSession = (*opencodeSession)(nil)
+
 func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()
 }
 
 func (s *opencodeSession) Close() error {
-	s.alive.Store(false)
-	s.cancel()
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		close(s.events)
-	case <-time.After(8 * time.Second):
-		slog.Warn("opencodeSession: close timed out, abandoning wg.Wait")
-	}
+	s.closeOnce.Do(func() {
+		s.alive.Store(false)
+		s.cancel()
+		// Wait for any in-progress Start/Add pair before waiting on the
+		// process goroutines. A Send still preparing will see alive=false
+		// before Start. Only this waiter closes events, after every readLoop
+		// has stopped sending, even if Close reaches its timeout first.
+		done := make(chan struct{})
+		s.launchMu.Lock()
+		go func() {
+			s.wg.Wait()
+			close(s.events)
+			close(done)
+		}()
+		s.launchMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			slog.Warn("opencodeSession: close timed out, waiting for readLoop in background")
+		}
+	})
 	return nil
 }
 
