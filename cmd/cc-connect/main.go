@@ -2272,5 +2272,7 @@ func applyPromptContextConfig(engine *core.Engine, proj *config.ProjectConfig) {
 	if proj.PromptContextTimeoutSecs != nil && *proj.PromptContextTimeoutSecs > 0 {
 		timeout = time.Duration(*proj.PromptContextTimeoutSecs) * time.Second
 	}
-	engine.SetPromptContextCommand(proj.PromptContextCommand, timeout)
+	if err := engine.SetPromptContextCommand(proj.PromptContextCommand, timeout); err != nil {
+		slog.Error("prompt_context_command disabled", "project", proj.Name, "error", err)
+	}
 }

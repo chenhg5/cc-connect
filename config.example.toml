@@ -820,6 +820,8 @@ name = "my-backend"
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
 # prompt_context_command = ""       # Optional command; stdout is prepended to each prompt (raw message on stdin; CC_PROMPT_* env vars)
 #                                   # 可选命令；其标准输出会在每次发送给 agent 前注入到 prompt 前面（原始消息走 stdin，附 CC_PROMPT_* 环境变量）
+#                                   # Runs via sh -c; not supported on Windows. Stdout is capped at 16 KiB.
+#                                   # 通过 sh -c 运行，Windows 不支持；标准输出最多取 16 KiB
 # prompt_context_timeout_secs = 3   # Timeout in seconds (values <= 0 use 3); errors/timeouts fail open. Runs before every prompt,
 #                                   # including cron (CC_PROMPT_USER_ID=cron), so keep it fast.
 #                                   # 超时秒数（<=0 按 3 秒）；失败或超时不阻塞原消息。每条 prompt 前都会运行（含 cron），请保持快速

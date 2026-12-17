@@ -18651,7 +18651,7 @@ func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing
 
 func TestApplyPromptContextPrependsCommandOutput(t *testing.T) {
 	e := newTestEngine()
-	e.SetPromptContextCommand(`printf '<ctx>ok</ctx>'`, time.Second)
+	mustSetPromptContext(t, e, `printf '<ctx>ok</ctx>'`, time.Second)
 
 	got := e.applyPromptContext("hello", "raw prompt", "u1", "Alice", "telegram", "telegram:chat:u1", "chat")
 	want := "<ctx>ok</ctx>\n\nhello"
@@ -18662,7 +18662,7 @@ func TestApplyPromptContextPrependsCommandOutput(t *testing.T) {
 
 func TestApplyPromptContextFailsOpen(t *testing.T) {
 	e := newTestEngine()
-	e.SetPromptContextCommand(`exit 7`, time.Second)
+	mustSetPromptContext(t, e, `exit 7`, time.Second)
 
 	got := e.applyPromptContext("hello", "raw prompt", "u1", "Alice", "telegram", "telegram:chat:u1", "chat")
 	if got != "hello" {
@@ -18672,7 +18672,7 @@ func TestApplyPromptContextFailsOpen(t *testing.T) {
 
 func TestApplyPromptContextPassesRawContentOnStdin(t *testing.T) {
 	e := newTestEngine()
-	e.SetPromptContextCommand(`read prompt; printf '<ctx>%s</ctx>' "$prompt"`, time.Second)
+	mustSetPromptContext(t, e, `read prompt; printf '<ctx>%s</ctx>' "$prompt"`, time.Second)
 
 	got := e.applyPromptContext("wrapped", "raw text", "u1", "Alice", "telegram", "telegram:chat:u1", "chat")
 	want := "<ctx>raw text</ctx>\n\nwrapped"
@@ -18690,7 +18690,7 @@ func TestApplyPromptContextDisabledByDefault(t *testing.T) {
 
 func TestApplyPromptContextIgnoresStderr(t *testing.T) {
 	e := newTestEngine()
-	e.SetPromptContextCommand(`echo warn >&2; printf ok`, time.Second)
+	mustSetPromptContext(t, e, `echo warn >&2; printf ok`, time.Second)
 
 	if got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c"); got != "ok\n\nhello" {
 		t.Fatalf("applyPromptContext() = %q, want stdout only", got)
@@ -18699,7 +18699,7 @@ func TestApplyPromptContextIgnoresStderr(t *testing.T) {
 
 func TestApplyPromptContextTimeoutFailsOpen(t *testing.T) {
 	e := newTestEngine()
-	e.SetPromptContextCommand(`sleep 5; printf late`, 200*time.Millisecond)
+	mustSetPromptContext(t, e, `sleep 5; printf late`, 200*time.Millisecond)
 
 	start := time.Now()
 	got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c")
@@ -18713,9 +18713,112 @@ func TestApplyPromptContextTimeoutFailsOpen(t *testing.T) {
 
 func TestApplyPromptContextCanBeDisabled(t *testing.T) {
 	e := newTestEngine()
-	e.SetPromptContextCommand(`printf ok`, time.Second)
-	e.SetPromptContextCommand("", 0)
+	mustSetPromptContext(t, e, `printf ok`, time.Second)
+	mustSetPromptContext(t, e, "", 0)
 	if got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c"); got != "hello" {
 		t.Fatalf("applyPromptContext() = %q, want unchanged after disabling", got)
+	}
+}
+
+func TestApplyPromptContextCapsOversizedOutput(t *testing.T) {
+	e := newTestEngine()
+	// Emit 4x the cap; the command must still finish and only the cap is kept.
+	mustSetPromptContext(t, e, `head -c 65536 /dev/zero | tr '\0' 'x'`, 5*time.Second)
+
+	got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c")
+	if !strings.HasSuffix(got, "\n\nhello") {
+		t.Fatalf("applyPromptContext() lost the original content: %q", truncateStr(got, 80))
+	}
+	ctx := strings.TrimSuffix(got, "\n\nhello")
+	if len(ctx) != promptContextMaxOutputBytes {
+		t.Fatalf("context length = %d, want cap %d", len(ctx), promptContextMaxOutputBytes)
+	}
+	if strings.Trim(ctx, "x") != "" {
+		t.Fatalf("context contains unexpected bytes")
+	}
+}
+
+func TestCappedBufferDropsCutUTF8(t *testing.T) {
+	b := &cappedBuffer{max: 4}
+	if n, err := b.Write([]byte("ab中")); n != 5 || err != nil { // "中" is 3 bytes; only 2 fit
+		t.Fatalf("Write() = %d, %v; want 5, nil", n, err)
+	}
+	if !b.truncated {
+		t.Fatal("truncated = false, want true")
+	}
+	if got := b.String(); got != "ab" {
+		t.Fatalf("String() = %q, want %q", got, "ab")
+	}
+}
+
+func TestSetPromptContextCommandRejectedOnWindows(t *testing.T) {
+	old := promptContextGOOS
+	promptContextGOOS = "windows"
+	t.Cleanup(func() { promptContextGOOS = old })
+
+	e := newTestEngine()
+	if err := e.SetPromptContextCommand(`printf ok`, time.Second); err == nil {
+		t.Fatal("SetPromptContextCommand() error = nil on windows, want error")
+	}
+	if got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c"); got != "hello" {
+		t.Fatalf("applyPromptContext() = %q, want feature disabled", got)
+	}
+	if err := e.SetPromptContextCommand("", 0); err != nil {
+		t.Fatalf("disabling on windows returned error: %v", err)
+	}
+}
+
+// Run with -race: reloads swap the config while messages read it.
+func TestPromptContextReloadDuringMessageHandling(t *testing.T) {
+	e := newTestEngine()
+	mustSetPromptContext(t, e, `printf a`, time.Second)
+
+	stop := make(chan struct{})
+	reloaded := make(chan struct{})
+	go func() {
+		defer close(reloaded)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			switch i % 3 {
+			case 0:
+				_ = e.SetPromptContextCommand(`printf b`, 2*time.Second)
+			case 1:
+				_ = e.SetPromptContextCommand("", 0)
+			default:
+				_ = e.SetPromptContextCommand(`printf a`, time.Second)
+			}
+		}
+	}()
+
+	for i := 0; i < 20; i++ {
+		got := e.applyPromptContext("hello", "hello", "u1", "Alice", "telegram", "k", "c")
+		switch got {
+		case "hello", "a\n\nhello", "b\n\nhello":
+		default:
+			close(stop)
+			<-reloaded
+			t.Fatalf("applyPromptContext() = %q, want a consistent snapshot", got)
+		}
+	}
+	close(stop)
+	<-reloaded
+}
+
+func mustSetPromptContext(t *testing.T, e *Engine, command string, timeout time.Duration) {
+	t.Helper()
+	if err := e.SetPromptContextCommand(command, timeout); err != nil {
+		t.Fatalf("SetPromptContextCommand() error = %v", err)
+	}
+}
+
+func TestCappedBufferKeepsNonUTF8WhenNotTruncated(t *testing.T) {
+	b := &cappedBuffer{max: 16}
+	_, _ = b.Write([]byte{'o', 'k', 0xff})
+	if got := b.String(); got != "ok\xff" {
+		t.Fatalf("String() = %q, want bytes unchanged", got)
 	}
 }
