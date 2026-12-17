@@ -529,6 +529,15 @@ const (
 	ResultStatusError   ResultStatus = "error"
 )
 
+// ResumeFailure may accompany EventError only when the agent knows that
+// restoring a saved thread failed before the prompt could run. RetryFresh
+// starts that same prepared prompt on a new thread, using the same event
+// stream and cancellation scope. Only the active turn owner may call it.
+type ResumeFailure struct {
+	SessionID  string
+	RetryFresh func() error
+}
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
 	Type                     EventType
@@ -548,7 +557,8 @@ type Event struct {
 	Done                     bool
 	ResultStatus             ResultStatus // terminal evidence; absent is unknown, not success
 	Error                    error
-	InputTokens              int // token usage from agent result events
+	ResumeFailure            *ResumeFailure `json:"-"`
+	InputTokens              int            // token usage from agent result events
 	OutputTokens             int
 	CacheCreationInputTokens int            // cache-write tokens (new content written to cache)
 	CacheReadInputTokens     int            // cache-read tokens (prior context retrieved from cache)
@@ -564,9 +574,10 @@ const (
 
 // HistoryEntry is one turn in a conversation.
 type HistoryEntry struct {
-	Role      string    `json:"role"` // "user" or "assistant"
-	Content   string    `json:"content"`
-	Timestamp time.Time `json:"timestamp"`
+	Role          string    `json:"role"` // "user" or "assistant"
+	Content       string    `json:"content"`
+	Timestamp     time.Time `json:"timestamp"`
+	PlatformMsgID string    `json:"platform_msg_id,omitempty"`
 }
 
 // AgentSessionInfo describes one session as reported by the agent backend.
