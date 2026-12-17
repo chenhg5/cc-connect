@@ -24,6 +24,16 @@ type codexSidechainMeter struct {
 	models       map[string]string
 }
 
+func (m *codexSidechainMeter) reset() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.meter = nil
+	m.root = ""
+	m.parent = ""
+	m.totals = nil
+	m.models = nil
+}
+
 func (m *codexSidechainMeter) begin(root, parent string, baseline bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()

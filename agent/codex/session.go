@@ -238,6 +238,8 @@ func (cs *codexSession) launchExec(prompt string, imagePaths []string) error {
 			// Reset only when the engine accepts the retry. Other consumers
 			// of EventError may want to keep the original thread.
 			cs.threadID.Store("")
+			cs.turnTokenStart = nil
+			cs.sidechain.reset()
 			cs.contextMu.Lock()
 			cs.contextUsage, cs.sessionFile = nil, ""
 			cs.goalStatus, cs.goalKnown = "", false
