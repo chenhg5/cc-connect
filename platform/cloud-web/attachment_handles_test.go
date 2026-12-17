@@ -6,16 +6,19 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func testSHA256(b []byte) string {
@@ -478,13 +481,14 @@ func TestAttachmentHandlesSecurityRejections(t *testing.T) {
 		t.Fatal("expected symlink attachment_dir root to be rejected")
 	}
 
-	// Tampered inbound handle fails closed and never dispatches message to handler.
+	// Tampered inbound handle fails closed even when attachment_handles_v1 is negotiated.
 	p := mustNew(t, map[string]any{
 		"token":          "t",
 		"transport":      "long_poll",
 		"base_url":       "http://127.0.0.1",
 		"attachment_dir": attachDir,
 	})
+	p.tp.(*pollTransport).setCaps(capabilitySet([]string{capText, capImage, capFile, capAttachmentHandles}))
 	called := false
 	p.handler = func(core.Platform, *core.Message) { called = true }
 	badMsg, _ := json.Marshal(wireInboundMessage{
@@ -500,5 +504,282 @@ func TestAttachmentHandlesSecurityRejections(t *testing.T) {
 	oversize := make([]byte, 1024)
 	if _, err := writeOutboundAttachmentHandle(attachDir, "r1", "file", "big.bin", "application/octet-stream", oversize, 512); err == nil {
 		t.Fatal("expected oversize outbound attachment to fail")
+	}
+}
+
+type stubAttachmentCapTransport struct {
+	mu   sync.RWMutex
+	caps map[string]bool
+}
+
+func (s *stubAttachmentCapTransport) Start(context.Context, inboundHandler) error { return nil }
+func (s *stubAttachmentCapTransport) Stop() error                                 { return nil }
+func (s *stubAttachmentCapTransport) Send(context.Context, map[string]any) error  { return nil }
+func (s *stubAttachmentCapTransport) Capabilities() map[string]bool {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return cloneCapabilities(s.caps)
+}
+func (s *stubAttachmentCapTransport) setCaps(caps map[string]bool) {
+	s.mu.Lock()
+	s.caps = caps
+	s.mu.Unlock()
+}
+
+func TestAttachmentHandlesInboundRejectedWithoutCapability(t *testing.T) {
+	t.Run("stub peer without capability", func(t *testing.T) {
+		attachDir := t.TempDir()
+		payload := []byte("valid-handle-payload")
+		validPath := writeTestHandleFile(t, attachDir, "web-handles/in/conv1/att-valid", payload)
+
+		stub := &stubAttachmentCapTransport{
+			caps: capabilitySet([]string{capText, capImage, capFile}),
+		}
+		p := &Platform{
+			name:                  "cloud_web",
+			attachmentDir:         attachDir,
+			inlineAttachmentLimit: defaultInlineAttachmentLimit,
+			maxHandleFileBytes:    defaultMaxHandleFileBytes,
+			tp:                    stub,
+			replyCtxs:             make(map[string]string),
+		}
+
+		var dispatched []*core.Message
+		p.handler = func(_ core.Platform, msg *core.Message) {
+			dispatched = append(dispatched, msg)
+		}
+
+		var logs logbuf.Buffer
+		prev := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+		t.Cleanup(func() { slog.SetDefault(prev) })
+
+		validHandle := wireAttachmentHandle{
+			AttachmentID: "att-valid",
+			LocalPath:    validPath,
+			Name:         "report.txt",
+			Mime:         "text/plain",
+			Size:         int64(len(payload)),
+			SHA256:       testSHA256(payload),
+		}
+
+		// Even with a valid handle and non-empty Content, the whole message must be rejected.
+		rawValid, _ := json.Marshal(wireInboundMessage{
+			Type:              "message",
+			MsgID:             "msg-valid-no-cap",
+			UserID:            "user-1",
+			Content:           "hello with unnegotiated handle",
+			ReplyCtx:          "turn-1",
+			AttachmentHandles: []wireAttachmentHandle{validHandle},
+		})
+		p.handleMessage(rawValid)
+		if len(dispatched) != 0 {
+			t.Fatalf("expected no handler dispatch without capability, got %d", len(dispatched))
+		}
+		if !strings.Contains(logs.String(), "cloud_web: rejected inbound attachment handles without negotiated capability") ||
+			!strings.Contains(logs.String(), "msg-valid-no-cap") {
+			t.Fatalf("expected missing capability warning for msg-valid-no-cap, got %s", logs.String())
+		}
+		if strings.Contains(logs.String(), "cloud_web: rejected attachment handles") {
+			t.Fatalf("unexpected handle decode attempt before capability check: %s", logs.String())
+		}
+
+		// A missing target under web-handles/ must never reach lstat/open in readAttachmentHandle.
+		missingPath := filepath.Join(attachDir, "web-handles", "in", "conv1", "att-missing")
+		rawMissing, _ := json.Marshal(wireInboundMessage{
+			Type:     "message",
+			MsgID:    "msg-missing-no-cap",
+			UserID:   "user-1",
+			Content:  "hello missing handle",
+			ReplyCtx: "turn-2",
+			AttachmentHandles: []wireAttachmentHandle{{
+				AttachmentID: "att-missing",
+				LocalPath:    missingPath,
+				Name:         "missing.txt",
+				Mime:         "text/plain",
+				Size:         int64(len(payload)),
+				SHA256:       testSHA256(payload),
+			}},
+		})
+		p.handleMessage(rawMissing)
+		if len(dispatched) != 0 {
+			t.Fatalf("expected no handler dispatch for msg-missing-no-cap, got %d", len(dispatched))
+		}
+		if !strings.Contains(logs.String(), "msg-missing-no-cap") {
+			t.Fatalf("expected missing capability warning for msg-missing-no-cap, got %s", logs.String())
+		}
+		if strings.Contains(logs.String(), "cloud_web: rejected attachment handles") {
+			t.Fatalf("handle reader ran before capability check: %s", logs.String())
+		}
+
+		// On non-root Unix, a 0o000 file proves readAttachmentHandle never attempted to open it.
+		if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+			nopermPath := writeTestHandleFile(t, attachDir, "web-handles/in/conv1/att-noperm", payload)
+			if err := os.Chmod(nopermPath, 0o000); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(nopermPath, 0o600) })
+
+			rawNoPerm, _ := json.Marshal(wireInboundMessage{
+				Type:     "message",
+				MsgID:    "msg-noperm-no-cap",
+				UserID:   "user-1",
+				Content:  "hello unreadable handle",
+				ReplyCtx: "turn-3",
+				AttachmentHandles: []wireAttachmentHandle{{
+					AttachmentID: "att-noperm",
+					LocalPath:    nopermPath,
+					Name:         "noperm.txt",
+					Mime:         "text/plain",
+					Size:         int64(len(payload)),
+					SHA256:       testSHA256(payload),
+				}},
+			})
+			p.handleMessage(rawNoPerm)
+			if len(dispatched) != 0 {
+				t.Fatalf("expected no handler dispatch for msg-noperm-no-cap, got %d", len(dispatched))
+			}
+			if !strings.Contains(logs.String(), "msg-noperm-no-cap") {
+				t.Fatalf("expected missing capability warning for msg-noperm-no-cap, got %s", logs.String())
+			}
+			if strings.Contains(logs.String(), "cloud_web: rejected attachment handles") || strings.Contains(logs.String(), "permission denied") {
+				t.Fatalf("unreadable file was opened despite missing capability: %s", logs.String())
+			}
+		}
+
+		// Control: once the peer negotiates attachment_handles_v1, the same valid handle dispatches.
+		stub.setCaps(capabilitySet([]string{capText, capImage, capFile, capAttachmentHandles}))
+		rawWithCap, _ := json.Marshal(wireInboundMessage{
+			Type:              "message",
+			MsgID:             "msg-with-cap",
+			UserID:            "user-1",
+			Content:           "hello with negotiated handle",
+			ReplyCtx:          "turn-4",
+			AttachmentHandles: []wireAttachmentHandle{validHandle},
+		})
+		p.handleMessage(rawWithCap)
+		if len(dispatched) != 1 {
+			t.Fatalf("expected 1 dispatched message after capability negotiation, got %d", len(dispatched))
+		}
+		if dispatched[0].MessageID != "msg-with-cap" || len(dispatched[0].Files) != 1 || string(dispatched[0].Files[0].Data) != string(payload) {
+			t.Fatalf("unexpected dispatched message after capability negotiation: %#v", dispatched[0])
+		}
+	})
+
+	for _, tc := range []struct {
+		name     string
+		peerCaps []string
+	}{
+		{name: "long_poll peer explicit caps without handle cap", peerCaps: []string{capText, capImage, capFile}},
+		{name: "long_poll legacy peer omitting caps", peerCaps: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dataDir := t.TempDir()
+			attachDir := filepath.Join(dataDir, "attachments")
+			payload := []byte("e2e-unnegotiated-handle-payload")
+			filePath := writeTestHandleFile(t, attachDir, "web-handles/in/conv1/att-e2e", payload)
+
+			var logs logbuf.Buffer
+			prev := slog.Default()
+			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
+			t.Cleanup(func() { slog.SetDefault(prev) })
+
+			var mu sync.Mutex
+			sentBatch := false
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case defaultRegister:
+					w.Header().Set("Content-Type", "application/json")
+					_ = json.NewEncoder(w).Encode(wireRegisterAck{
+						Type:         "register_ack",
+						OK:           true,
+						Capabilities: tc.peerCaps,
+					})
+				case defaultEvents:
+					mu.Lock()
+					already := sentBatch
+					sentBatch = true
+					mu.Unlock()
+					if already {
+						_ = json.NewEncoder(w).Encode(map[string]any{"events": []any{}})
+						return
+					}
+					evRejected, _ := json.Marshal(wireInboundMessage{
+						Type:       "message",
+						MsgID:      "e2e-unneg-1",
+						SessionKey: "cloud_web:chat-1:agent-a",
+						UserID:     "user-1",
+						Content:    "hello unnegotiated",
+						ReplyCtx:   "turn-1",
+						AttachmentHandles: []wireAttachmentHandle{{
+							AttachmentID: "att-e2e",
+							LocalPath:    filePath,
+							Name:         "report.txt",
+							Mime:         "text/plain",
+							Size:         int64(len(payload)),
+							SHA256:       testSHA256(payload),
+						}},
+					})
+					evPlain, _ := json.Marshal(wireInboundMessage{
+						Type:       "message",
+						MsgID:      "e2e-plain-2",
+						SessionKey: "cloud_web:chat-1:agent-a",
+						UserID:     "user-1",
+						Content:    "plain follow-up",
+						ReplyCtx:   "turn-2",
+					})
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"events": []json.RawMessage{evRejected, evPlain},
+					})
+				default:
+					w.WriteHeader(http.StatusNotFound)
+				}
+			}))
+			defer srv.Close()
+
+			p := mustNew(t, map[string]any{
+				"token":       "secret",
+				"transport":   "long_poll",
+				"base_url":    srv.URL,
+				"cc_data_dir": dataDir,
+			})
+
+			var gotMu sync.Mutex
+			var got []*core.Message
+			plainCh := make(chan *core.Message, 2)
+			if err := p.Start(func(_ core.Platform, msg *core.Message) {
+				gotMu.Lock()
+				got = append(got, msg)
+				gotMu.Unlock()
+				plainCh <- msg
+			}); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = p.Stop() }()
+
+			select {
+			case msg := <-plainCh:
+				if msg.MessageID != "e2e-plain-2" || msg.Content != "plain follow-up" {
+					t.Fatalf("unexpected first dispatched message: %#v", msg)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatal("timeout waiting for plain follow-up message")
+			}
+
+			gotMu.Lock()
+			if len(got) != 1 {
+				gotMu.Unlock()
+				t.Fatalf("expected only plain follow-up dispatched, got %d messages", len(got))
+			}
+			gotMu.Unlock()
+
+			if !strings.Contains(logs.String(), "cloud_web: rejected inbound attachment handles without negotiated capability") ||
+				!strings.Contains(logs.String(), "e2e-unneg-1") {
+				t.Fatalf("expected missing capability warning for e2e-unneg-1, got %s", logs.String())
+			}
+			if strings.Contains(logs.String(), "cloud_web: rejected attachment handles") {
+				t.Fatalf("unexpected handle decode attempt before capability check: %s", logs.String())
+			}
+		})
 	}
 }

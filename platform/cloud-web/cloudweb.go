@@ -257,6 +257,9 @@ func (p *Platform) Stop() error {
 }
 
 func (p *Platform) caps() map[string]bool {
+	if p == nil || p.tp == nil {
+		return nil
+	}
 	return p.tp.Capabilities()
 }
 
@@ -337,6 +340,10 @@ func (p *Platform) handleMessage(raw []byte) {
 	images := decodeImages(m.Images)
 	files := decodeFiles(m.Files)
 	if len(m.AttachmentHandles) > 0 {
+		if !p.hasCap(capAttachmentHandles) {
+			slog.Warn("cloud_web: rejected inbound attachment handles without negotiated capability", "msg_id", msgID)
+			return
+		}
 		if p.attachmentDir == "" {
 			slog.Warn("cloud_web: attachment handles require attachment_dir or cc_data_dir", "msg_id", msgID)
 			return
