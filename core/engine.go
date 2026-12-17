@@ -503,6 +503,7 @@ type Engine struct {
 	taskStatuses      *TaskStatusStore
 	replayClaims      *replayStore
 	admissions        *inboundAdmissions // opt-in; nil keeps the existing inbound path
+	timerRuns         sync.Map           // timer job ID → interactive key of the running agent turn
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -797,6 +798,7 @@ type pendingPermission struct {
 	ToolName        string
 	ToolInput       map[string]any
 	InputPreview    string
+	QuestionQuoteID string
 	Questions       []UserQuestion // non-nil for AskUserQuestion
 	Answers         map[int]string // collected answers keyed by question index
 	CurrentQuestion int            // index of the question currently being asked
@@ -2035,6 +2037,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		if workspaceDir != "" {
 			iKey = workspaceDir + ":" + iKey
 		}
+		defer e.trackTimerRun(job.ID, iKey)()
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, runSessionKey, lockGen)
 		e.cleanupInteractiveState(iKey)
 		return nil
@@ -2050,6 +2053,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	if workspaceDir != "" {
 		iKey = workspaceDir + ":" + sessionKey
 	}
+	defer e.trackTimerRun(job.ID, iKey)()
 	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, sessionKey, lockGen)
 	return nil
 }
@@ -4203,6 +4207,9 @@ found:
 		}
 
 		curIdx := pending.CurrentQuestion
+		if !matchesQuestionReply(msg, pending.QuestionQuoteID, curIdx) {
+			return false
+		}
 		q := pending.Questions[curIdx]
 		if option, ok := selectedAskQuestionOption(q, content); ok && isCustomAnswerOption(option) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgAskQuestionCustomInput))
@@ -4224,7 +4231,7 @@ found:
 			if !msg.CardAnswerRendered {
 				e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
 			}
-			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1)
+			e.sendAskQuestionPrompt(p, msg.ReplyCtx, pending.Questions, curIdx+1, "", pending.QuestionQuoteID)
 			return true
 		}
 
@@ -5269,6 +5276,55 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	})
 
 	return state
+}
+
+// trackTimerRun records the interactive key of a timer turn so the scheduler
+// can abort it on timeout. The returned func forgets it again.
+func (e *Engine) trackTimerRun(jobID, iKey string) func() {
+	e.timerRuns.Store(jobID, iKey)
+	return func() { e.timerRuns.CompareAndDelete(jobID, iKey) }
+}
+
+const (
+	// timerAbortRegisterGrace bounds the polling between stop attempts while a
+	// tracked run has not registered its interactive state yet. It does not
+	// bound the whole abort: the state is registered only after the agent
+	// process has started, and each stop attempt waits on interactiveMu, which
+	// is held across that start, so the abort lasts at least as long as the
+	// agent start (see slowAgentStart).
+	timerAbortRegisterGrace = 250 * time.Millisecond
+	timerAbortRegisterPoll  = 10 * time.Millisecond
+)
+
+// errTimerRunAborted is reported to users whose messages were queued behind a
+// timer turn that was stopped on timeout.
+var errTimerRunAborted = errors.New("the background task timed out and was stopped; please resend your message")
+
+// AbortTimerRun stops the agent turn of a timer run the scheduler gave up on,
+// so the agent process does not outlive the job. It uses the turn-stop path
+// rather than cleanupInteractiveState because in reuse mode the run borrows
+// the chat's own interactive key: no "session reset" goes to that chat, and
+// messages the user queued behind the turn are reported as dropped. For agents
+// without AgentSessionCanceller this closes the chat's agent process; the next
+// message starts a new one and resumes the saved session. It returns false,
+// and keeps the run tracked, if no turn of that job could be stopped.
+func (e *Engine) AbortTimerRun(jobID string) bool {
+	v, ok := e.timerRuns.Load(jobID)
+	if !ok {
+		return false
+	}
+	key := v.(string)
+	deadline := time.Now().Add(timerAbortRegisterGrace)
+	for {
+		if e.stopInteractiveSessionWithOptions(key, false, errTimerRunAborted) {
+			e.timerRuns.CompareAndDelete(jobID, key)
+			return true
+		}
+		if !time.Now().Before(deadline) {
+			return false
+		}
+		time.Sleep(timerAbortRegisterPoll)
+	}
 }
 
 // cleanupInteractiveState removes the interactive state for the given session key
@@ -6418,6 +6474,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var richSegmentStart int
 	richCardText := func() string { return partialText[richSegmentStart:] }
 	triggerAutoCompress := false
+	commentaryFlushActive := false  // true once a commentary part took the flush path this turn
+	commentaryTextSurfaced := false // true once any commentary chunk was delivered this turn
 	pendingSend := sendDone
 
 	// stopTyping tracks the current turn's typing indicator so it can be
@@ -6457,6 +6515,23 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	}
 	sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
 		return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+	}
+	sendUnsurfacedCommentaryText := func(p Platform, replyCtx any) {
+		if !commentaryFlushActive || segmentStart >= len(textParts) {
+			return
+		}
+		unsent := strings.Join(textParts[segmentStart:], "")
+		if strings.TrimSpace(unsent) == "" {
+			return
+		}
+		for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
+			if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+				slog.Warn("failed to send unsurfaced commentary text", "platform", p.Name(), "content_len", len(unsent), "error", err)
+				return
+			}
+		}
+		segmentStart = len(textParts)
+		commentaryTextSurfaced = true
 	}
 
 	// Streaming card: aggregate entire turn into a single updatable card.
@@ -6570,6 +6645,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = true
 			p := state.platform
 			state.mu.Unlock()
+			sendUnsurfacedCommentaryText(p, replyCtx)
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgAgentIdleTimeout), e.eventIdleTimeout))
 			e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgQueuedMessageTimedOut))
 			e.cleanupInteractiveState(sessionKey, state)
@@ -6583,6 +6659,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Lock()
 			p := state.platform
 			state.mu.Unlock()
+			sendUnsurfacedCommentaryText(p, replyCtx)
 			e.send(p, replyCtx, fmt.Sprintf(e.i18n.T(MsgError),
 				fmt.Sprintf("agent turn exceeded maximum time (%v), stopping", e.maxTurnTime)))
 
@@ -6695,6 +6772,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentBoundary = 0
 			silentHold = false
+			commentaryFlushActive = false
+			commentaryTextSurfaced = false
 			partialText = ""
 			richSegmentStart = 0
 			cardAnswerText.Reset()
@@ -7007,6 +7086,38 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				continue
 			}
 			if content != "" && !isEllipsisOnly(content) {
+				// Commentary flush (e.g. OpenCode "commentary" phase on Telegram):
+				// a completed commentary part is delivered immediately as its own
+				// message instead of being aggregated into the final reply. Only
+				// taken when nothing from the current segment is pending, so
+				// ordering with previously buffered text is preserved.
+				commentaryHandled := false
+				if commentaryPlatform, ok := p.(CommentaryFlushPlatform); ok && commentaryPlatform.SupportsCommentaryFlush() &&
+					event.TextPhase == TextPhaseCommentary && streamCard == nil && !hasRichCard &&
+					segmentStart == len(textParts) && !couldBeSilentPrefix(content) {
+					partialText += content
+					commentaryHandled = true
+					commentaryFlushActive = true
+					chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
+					partStart := len(textParts)
+					textParts = append(textParts, chunks...)
+					for _, chunk := range chunks {
+						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+							slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
+								"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
+							break
+						}
+						segmentStart++
+						commentaryTextSurfaced = true
+					}
+					if commentaryTextSurfaced {
+						sp.discard()
+						silentHold = false
+						slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
+							"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+					}
+				}
+
 				// Pre-compute silentHold transition including this chunk so the
 				// rich-card path doesn't leak a preview that gets recalled at
 				// end-of-stream when the text resolves to bare NO_REPLY (Lark
@@ -7014,13 +7125,20 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// paths share this single transition; couldBeSilentPrefix is
 				// monotonically decreasing as segments grow, so the transition
 				// is held → released at most once per segment.
-				peekSegment := strings.Join(textParts[segmentStart:], "") + content
-				prevHold := silentHold
-				silentHold = couldBeSilentPrefix(peekSegment)
-				releasedNow := prevHold && !silentHold
+				var peekSegment string
+				var releasedNow bool
+				if !commentaryHandled {
+					peekSegment = strings.Join(textParts[segmentStart:], "") + content
+					prevHold := silentHold
+					silentHold = couldBeSilentPrefix(peekSegment)
+					releasedNow = prevHold && !silentHold
+				}
 
-				handledByStreamCard := false
-				if streamCard != nil && !streamCard.Failed() {
+				// handledByStreamCard also covers the commentary path above: the
+				// completed part was either delivered or retained for the terminal
+				// fallback after a send failure.
+				handledByStreamCard := commentaryHandled
+				if !handledByStreamCard && streamCard != nil && !streamCard.Failed() {
 					textParts = append(textParts, content) // always accumulate for history
 					if !silentHold {
 						if releasedNow {
@@ -7206,13 +7324,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			)
 
 			pending := &pendingPermission{
-				RequestID:    event.RequestID,
-				CallbackID:   rand.Text(),
-				ToolName:     event.ToolName,
-				ToolInput:    event.ToolInputRaw,
-				InputPreview: event.ToolInput,
-				Questions:    event.Questions,
-				Resolved:     make(chan struct{}),
+				RequestID:       event.RequestID,
+				CallbackID:      rand.Text(),
+				ToolName:        event.ToolName,
+				ToolInput:       event.ToolInputRaw,
+				InputPreview:    event.ToolInput,
+				Questions:       event.Questions,
+				QuestionQuoteID: questionQuoteID(p, replyCtx),
+				Resolved:        make(chan struct{}),
 			}
 			state.mu.Lock()
 			pending.ActorID = state.currentActorID
@@ -7221,7 +7340,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskWaitingApproval)
 
 			if isAskQuestion {
-				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0)
+				e.sendAskQuestionPrompt(p, replyCtx, event.Questions, 0, "", pending.QuestionQuoteID)
 			} else {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
@@ -7544,6 +7663,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"usage_available", contextUsage != nil, "platform", p.Name())
 			}
 			fullResponse = cleanResponse
+			ttsResponse := fullResponse
 
 			turnDuration := time.Since(turnStart)
 			slog.Info("turn complete",
@@ -7726,21 +7846,36 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						return
 					}
 				}
-			} else if toolCount > 0 && segmentStart > 0 {
-				// Earlier tool segments may already have been sent separately; this
-				// final send alone cannot prove the whole answer was delivered.
+			} else if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced {
+				// Earlier tool segments or flushed commentary may already have been
+				// sent separately; this final send alone cannot prove the whole
+				// answer was delivered.
 				deliveryOutcome = DeliveryUnknown
-				// When tool calls happened and prior text was already surfaced in segments,
-				// only send the unsent remainder. When tool progress is hidden, tool events don't surface
-				// side-channel messages and segmentStart stays 0, so keep normal finalize flow.
+				// Prior text was already surfaced by a tool boundary or explicit
+				// commentary flush, so only send the unsent remainder. When tool
+				// progress is hidden, tool events don't surface side-channel messages
+				// and segmentStart stays 0, so keep normal finalize flow.
 				sp.discard()
+				unsent := ""
 				if segmentStart < len(textParts) {
-					unsent := strings.Join(textParts[segmentStart:], "")
-					if unsent != "" {
-						if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError); err != nil {
-							recordDelivery(deliveryOutcomeForSend(err))
-							return
-						}
+					// The remainder bypasses the baseResponse NO_REPLY handling
+					// above, so strip a trailing silent marker here too or a
+					// "Done.\nNO_REPLY" tail would leak to the chat and TTS.
+					unsent = stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
+				}
+				if commentaryTextSurfaced {
+					// Flushed commentary was already delivered: voice only the
+					// remainder, and still deliver the status footer even when
+					// the turn produced no further text.
+					ttsResponse = unsent
+					if strings.TrimSpace(unsent) == "" {
+						unsent = ""
+					}
+				}
+				if unsent != "" || (commentaryTextSurfaced && statusFooter != "") {
+					if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, unsent, statusFooter, sendWorkspaceWithError); err != nil {
+						recordDelivery(deliveryOutcomeForSend(err))
+						return
 					}
 				}
 			} else if suppressDuplicate {
@@ -7788,8 +7923,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.mu.Unlock()
 				mode := e.tts.GetTTSMode()
 				slog.Debug("tts: checking conditions", "mode", mode, "fromVoice", fromVoice, "will_send", mode == "always" || (mode == "voice_only" && fromVoice))
-				if mode == "always" || (mode == "voice_only" && fromVoice) {
-					go e.sendTTSReply(p, replyCtx, fullResponse)
+				if strings.TrimSpace(ttsResponse) != "" && (mode == "always" || (mode == "voice_only" && fromVoice)) {
+					go e.sendTTSReply(p, replyCtx, ttsResponse)
 				}
 			} else {
 				slog.Debug("tts: not enabled", "tts_nil", e.tts == nil, "enabled", e.tts != nil && e.tts.Enabled, "tts_obj_nil", e.tts == nil || e.tts.TTS == nil)
@@ -7908,6 +8043,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				msgID = queued.messageID
 				textParts = nil
 				segmentStart = 0
+				commentaryFlushActive = false
+				commentaryTextSurfaced = false
 				toolCount = 0
 				turnStart = time.Now()
 				firstEventLogged = false
@@ -8022,6 +8159,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// is delivered rather than drained on the next user message.
 			state.eventsNeedResync = state.agentSession == nil || !state.agentSession.Alive() || state.stopped
 			state.mu.Unlock()
+			sendUnsurfacedCommentaryText(p, replyCtx)
 			if hasRichCard && cardMessageID != nil {
 				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
 				if updater, ok := p.(MessageUpdater); ok {
@@ -8088,10 +8226,10 @@ channelClosed:
 			fullResponse = stripped
 		}
 
-		if toolCount > 0 && segmentStart > 0 {
+		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced {
 			sp.discard()
 			if segmentStart < len(textParts) {
-				unsent := strings.Join(textParts[segmentStart:], "")
+				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
 				if unsent != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
 						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
@@ -12509,14 +12647,17 @@ func (e *Engine) cmdCancel(p Platform, msg *Message) {
 }
 
 func (e *Engine) stopInteractiveSession(sessionKey string, quietPlatform Platform, quietReplyCtx any) bool {
-	return e.stopInteractiveSessionWithOptions(sessionKey, true)
+	return e.stopInteractiveSessionWithOptions(sessionKey, true, nil)
 }
 
 func (e *Engine) stopInteractiveSessionSilently(sessionKey string) bool {
-	return e.stopInteractiveSessionWithOptions(sessionKey, false)
+	return e.stopInteractiveSessionWithOptions(sessionKey, false, nil)
 }
 
-func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool) bool {
+// stopInteractiveSessionWithOptions stops the turn on sessionKey. Messages queued
+// behind it are reported with queuedReason when it is non-nil, with the default
+// reason when notifyQueued is set, and dropped silently otherwise.
+func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueued bool, queuedReason error) bool {
 	e.interactiveMu.Lock()
 	state, ok := e.interactiveStates[sessionKey]
 	if !ok || state == nil {
@@ -12574,7 +12715,9 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		if pending != nil {
 			pending.resolve()
 		}
-		if notifyQueued {
+		if queuedReason != nil {
+			e.notifyDroppedQueuedMessages(state, queuedReason)
+		} else if notifyQueued {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("session cancelled"))
 		} else {
 			state.mu.Lock()
@@ -12634,7 +12777,9 @@ normalCleanup:
 	if pending != nil {
 		pending.resolve()
 	}
-	if notifyQueued {
+	if queuedReason != nil {
+		e.notifyDroppedQueuedMessages(state, queuedReason)
+	} else if notifyQueued {
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 	} else {
 		state.mu.Lock()
@@ -14071,6 +14216,12 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 		return
 	}
 	q := questions[qIdx]
+	// The first ID scopes button callbacks. A second ID requests a
+	// quoteable text prompt for platforms whose cards cannot be quoted.
+	var quoteID string
+	if len(requestID) > 1 {
+		quoteID = requestID[1]
+	}
 	total := len(questions)
 	answerValue := func(option int) string {
 		if len(requestID) > 0 && requestID[0] != "" {
@@ -14085,7 +14236,7 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 	}
 
 	// Try card (Feishu/Lark)
-	if supportsCards(p) {
+	if quoteID == "" && supportsCards(p) {
 		cb := NewCard().Title(e.i18n.T(MsgAskQuestionTitle)+titleSuffix, "blue")
 		body := "**" + q.Question + "**"
 		if q.MultiSelect {
@@ -14149,7 +14300,7 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 
 	// A multi-select button would submit the first choice immediately. Show
 	// numbered text choices so the user can reply with several numbers.
-	if bs, ok := p.(InlineButtonSender); ok && !q.MultiSelect {
+	if bs, ok := p.(InlineButtonSender); ok && !q.MultiSelect && quoteID == "" {
 		var textBuf strings.Builder
 		textBuf.WriteString("❓ *")
 		textBuf.WriteString(q.Question)
@@ -14198,7 +14349,11 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 
 	// Plain text fallback
 	var sb strings.Builder
-	sb.WriteString("❓ **")
+	if quoteID != "" {
+		sb.WriteString(questionQuoteMarker(quoteID, qIdx) + " **")
+	} else {
+		sb.WriteString("❓ **")
+	}
 	sb.WriteString(q.Question)
 	sb.WriteString("**")
 	sb.WriteString(titleSuffix)
@@ -14219,7 +14374,9 @@ func (e *Engine) sendAskQuestionPrompt(p Platform, replyCtx any, questions []Use
 		sb.WriteString("\n")
 	}
 	note := MsgAskQuestionNote
-	if q.MultiSelect {
+	if quoteID != "" {
+		note = MsgAskQuestionQuoteNote
+	} else if q.MultiSelect {
 		note = MsgAskQuestionNoteMulti
 	}
 	sb.WriteString("\n")
@@ -19750,6 +19907,21 @@ func stripTrailingSilentWithBoundary(baseResponse string, textParts []string, si
 		return prefix + trimmedTail, true
 	}
 	return baseResponse, false
+}
+
+// stripSilentRemainder joins the not-yet-surfaced text parts and removes a
+// bare or trailing NO_REPLY marker, mirroring the baseResponse handling for
+// the remainder sent after tool boundaries or commentary flushes. boundary is
+// relative to parts.
+func stripSilentRemainder(parts []string, boundary int, hideFooter bool) string {
+	text := strings.Join(parts, "")
+	if isSilentReply(text) {
+		return ""
+	}
+	if stripped, ok := stripTrailingSilentWithBoundary(text, parts, boundary, hideFooter); ok {
+		return stripped
+	}
+	return text
 }
 
 // couldBeSilentPrefix reports whether the trimmed text is still a case-insensitive

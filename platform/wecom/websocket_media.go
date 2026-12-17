@@ -470,8 +470,9 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 
 	dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 		SessionKey: sessionKey, Platform: "wecom",
-		MessageID: body.MsgID,
-		UserID:    body.From.UserID, UserName: body.From.UserID,
+		MessageID:     body.MsgID,
+		QuotedContent: strings.Join(quoted.content, "\n"),
+		UserID:        body.From.UserID, UserName: body.From.UserID,
 		ChatID: rctx.chatID, ChatName: chatName, ChatType: body.ChatType,
 		Content:      content,
 		ExtraContent: quotedContent,
