@@ -288,3 +288,43 @@ func TestHandshake_CompletesPromptly(t *testing.T) {
 		t.Fatal("handshake did not complete within 10s")
 	}
 }
+
+func TestHandshake_ResumeCapabilityReporting(t *testing.T) {
+	cases := []struct {
+		name            string
+		load            bool
+		resume          bool
+		wantNative      bool
+		extraInitResult map[string]any
+	}{
+		{name: "resume_supported", resume: true, wantNative: true, extraInitResult: map[string]any{"sessionId": "s1"}},
+		{name: "load_supported", load: true, wantNative: true, extraInitResult: map[string]any{"sessionId": "s2"}},
+		{name: "neither_supported", wantNative: false, extraInitResult: map[string]any{"sessionId": "s3"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ag := &Agent{}
+			if ag.SupportsNativeResume() {
+				t.Fatal("expected new ACP agent to default to SupportsNativeResume() == false before handshake")
+			}
+			tr, _, cancel := startACPScriptedServer(t, []any{
+				initializeResult(tc.load, tc.resume, false),
+				tc.extraInitResult,
+			})
+			defer cancel()
+
+			s := newHandshakeTestSession(tr)
+			s.callbacks = ag
+			if err := s.handshake("sess-old", ""); err != nil {
+				t.Fatalf("handshake: %v", err)
+			}
+			if got := s.SupportsNativeResume(); got != tc.wantNative {
+				t.Fatalf("session.SupportsNativeResume() = %v, want %v", got, tc.wantNative)
+			}
+			if got := ag.SupportsNativeResume(); got != tc.wantNative {
+				t.Fatalf("agent.SupportsNativeResume() = %v, want %v", got, tc.wantNative)
+			}
+		})
+	}
+}

@@ -67,6 +67,11 @@ func (a *Agent) Name() string           { return "qoder" }
 func (a *Agent) CLIBinaryName() string  { return a.cmd }
 func (a *Agent) CLIDisplayName() string { return "Qoder" }
 
+// SupportsNativeResume reports true because Qoder CLI supports `--resume`.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

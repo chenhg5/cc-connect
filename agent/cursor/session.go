@@ -896,6 +896,11 @@ func (cs *cursorSession) Alive() bool {
 	return cs.alive.Load()
 }
 
+// SupportsNativeResume reports true because Cursor supports `--resume <id>`.
+func (cs *cursorSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*cursorSession)(nil)
+
 func (cs *cursorSession) Close() error {
 	cs.alive.Store(false)
 	cs.cancel()

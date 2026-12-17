@@ -88,6 +88,11 @@ func (a *Agent) Name() string           { return "cursor" }
 func (a *Agent) CLIBinaryName() string  { return "agent" }
 func (a *Agent) CLIDisplayName() string { return "Cursor Agent" }
 
+// SupportsNativeResume reports true because Cursor supports `--resume <id>`.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

@@ -205,6 +205,11 @@ func (s *reasonixSession) Alive() bool {
 	return s.alive.Load()
 }
 
+// SupportsNativeResume reports true because reasonix serve persists sessions by ID.
+func (s *reasonixSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*reasonixSession)(nil)
+
 func (s *reasonixSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.alive.Store(false)

@@ -65,7 +65,18 @@ type acpSession struct {
 	// to the platform instead of buffering them until the next turn.
 	promptInFlight atomic.Int32
 
+	// resumeSupported records whether the initialize handshake advertised
+	// sessionCapabilities.resume or loadSession.
+	resumeSupported atomic.Bool
+
 	callbacks sessionCallbacks // may be nil (tests, integration harness)
+}
+
+// resumeCapabilityReporter is an optional extension of sessionCallbacks so
+// sessions can surface initialize resume support back to the owning Agent
+// without breaking lightweight test callback stubs.
+type resumeCapabilityReporter interface {
+	reportResumeSupported(supported bool)
 }
 
 type permState struct {
@@ -241,6 +252,8 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 	}
 	listSupported := len(initOut.AgentCapabilities.SessionCapabilities.List) > 0
 	resumeSupported := len(initOut.AgentCapabilities.SessionCapabilities.Resume) > 0
+	nativeResume := resumeSupported || initOut.AgentCapabilities.LoadSession
+	s.resumeSupported.Store(nativeResume)
 	slog.Debug("acp: initialized",
 		"protocol", initOut.ProtocolVersion,
 		"load_session", initOut.AgentCapabilities.LoadSession,
@@ -249,6 +262,9 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 	)
 	if s.callbacks != nil {
 		s.callbacks.reportListSupported(listSupported)
+		if reporter, ok := s.callbacks.(resumeCapabilityReporter); ok {
+			reporter.reportResumeSupported(nativeResume)
+		}
 	}
 
 	if strings.TrimSpace(authMethod) != "" {
@@ -1094,6 +1110,14 @@ func (s *acpSession) CancelTurn() error {
 func (s *acpSession) Alive() bool {
 	return s.alive.Load()
 }
+
+// SupportsNativeResume reports whether this ACP session's backend advertised
+// session/resume or loadSession during initialization.
+func (s *acpSession) SupportsNativeResume() bool {
+	return s.resumeSupported.Load()
+}
+
+var _ core.NativeResumeCapable = (*acpSession)(nil)
 
 func (s *acpSession) Close() error {
 	s.alive.Store(false)

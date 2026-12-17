@@ -1051,6 +1051,11 @@ func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()
 }
 
+// SupportsNativeResume reports true because OpenCode supports `-s <sessionID>` resume.
+func (s *opencodeSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*opencodeSession)(nil)
+
 func (s *opencodeSession) Close() error {
 	s.closeOnce.Do(func() {
 		s.alive.Store(false)

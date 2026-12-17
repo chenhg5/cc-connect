@@ -41,6 +41,12 @@ type Agent struct {
 	// session/list (e.g. some Copilot/OpenClaw builds).
 	listUnsupported atomic.Bool
 
+	// resumeSupported caches whether the ACP server advertised
+	// sessionCapabilities.resume or loadSession during handshake. Zero-value
+	// before the first handshake (conservative fallback to longer TTL until
+	// a handshake confirms native resume).
+	resumeSupported atomic.Bool
+
 	// modesCache holds the latest `modes` block we observed via
 	// session/new or session/load. It's populated by the session
 	// handshake so that future PermissionModes() calls can reflect the
@@ -439,6 +445,18 @@ func (a *Agent) reportListSupported(supported bool) {
 		a.listUnsupported.Store(false)
 	}
 }
+
+func (a *Agent) reportResumeSupported(supported bool) {
+	a.resumeSupported.Store(supported)
+}
+
+// SupportsNativeResume reports whether the ACP backend advertised
+// session/resume or loadSession during handshake.
+func (a *Agent) SupportsNativeResume() bool {
+	return a.resumeSupported.Load()
+}
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
 
 func (a *Agent) reportModels(current string, models []core.ModelOption) {
 	if len(models) == 0 {

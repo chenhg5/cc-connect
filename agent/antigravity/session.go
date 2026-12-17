@@ -512,6 +512,11 @@ func (as *antigravitySession) Alive() bool {
 	return as.alive.Load()
 }
 
+// SupportsNativeResume reports true because Antigravity supports native session resume.
+func (as *antigravitySession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*antigravitySession)(nil)
+
 // SpawnsProcessPerTurn reports that each Send runs its own `agy -p` process.
 // Two of them on one conversation each keep their own copy of it: steps
 // written by both under the same index overwrite each other, and the later
