@@ -135,7 +135,7 @@ type Platform struct {
 //	[projects.platforms.options]
 //	token          = "<bot-token>"
 //	allow_from     = "<user_id>,<user_id>"   # optional, "*" or empty = all
-//	api_base       = "https://platform-api.max.ru"  # optional override
+//	api_base       = "https://platform-api2.max.ru"  # see docs/max-webhook.md for TLS setup
 //	webhook_url    = "https://your.domain/webhook"  # optional; switches
 //	                                               # platform to webhook mode
 //	webhook_listen = ":8080"                       # optional, default ":8080"

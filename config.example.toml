@@ -1284,6 +1284,11 @@ app_secret = "your-feishu-app-secret"
 #                                 # 收到消息时添加的表情回复（默认 "🤔Thinking"）；设为 "none" 可禁用
 # done_emoji = "none"             # Emotion when agent finishes a reply (e.g. "🥳Done"); set to "none" to disable
 #                                 # Agent 完成回复后添加的表情回复（如 "🥳Done"）；设为 "none" 可禁用
+# Optional official AI card template. Requires Card.Instance.Write and Card.Streaming.Write.
+# 可选的钉钉官方 AI 卡片模板，需开通 Card.Instance.Write 和 Card.Streaming.Write 权限。
+# card_template_id = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+# card_template_key = "msgContent"
+# card_throttle_ms = 300
 # card_final_preview_message = false # After an AI Card turn, send a separate Markdown summary
 #                                    # AI 卡片完成后额外发送一条普通 Markdown 摘要，用于刷新会话列表预览
 # at_mention_groups = false # Use text msgtype for group replies so @userId mentions are clickable (DingTalk only highlights @ in text); default false keeps markdown/card behavior
@@ -1400,7 +1405,8 @@ app_secret = "your-feishu-app-secret"
 # token = "your-max-bot-token"
 # allow_from = "*"    # Allowed MAX user IDs, e.g. "66624886,12345678"; "*" = all
 #                     # 允许的 MAX 用户 ID，如 "66624886,12345678"；"*" 表示所有
-# api_base = "https://platform-api.max.ru"   # optional override / 可选覆盖默认 API
+# api_base = "https://platform-api2.max.ru"   # current MAX endpoint, explicit opt-in / 显式选择新地址
+#                                         # See docs/max-webhook.md for the required TLS CA setup.
 #
 # max_attachment_size_mb = 50   # optional: inbound attachment download cap (MiB).
 #                               # Default: core default (50). Raise to receive
@@ -1675,6 +1681,7 @@ app_secret = "your-feishu-app-secret"
 #
 # [projects.platforms.options]
 # mode = "websocket"
+# require_quoted_answers = false  # Require a quoted question for group answers / 群聊需引用当前追问才能作答
 # welcome_enabled = true    # WS enter_chat welcome; not application XML mode / WS 进入私聊引导，不适用于应用 XML 模式
 # welcome_message = ""      # Optional custom text / 可选自定义引导
 # bot_id = "your-bot-id"
