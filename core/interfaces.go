@@ -373,8 +373,9 @@ type ProcessCardStarter interface {
 // untouched. The adapter owns byte budgeting, card sealing and numbering.
 type ProcessCardStreamer interface {
 	// Start creates the first card with a working header and a stop button
-	// whose value carries session_key + turn_id. Called lazily on the first
-	// intermediate segment, not at turn start.
+	// whose value carries session_key + turn_id. Called eagerly at turn
+	// start (when the collector is bound) so the user sees progress and can
+	// stop the turn even when no intermediate segment arrives.
 	Start(ctx context.Context, replyCtx any, turnID, title, panelTitle string) error
 	// Append streams one segment; sealing/renumbering is internal.
 	Append(ctx context.Context, segment string) error

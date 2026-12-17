@@ -541,8 +541,9 @@ func newStreamerTestPlatform() *streamerTestPlatform {
 	}
 }
 
-// TDD: with the switch on and a streamer-capable platform, engine starts the
-// card lazily on the first intermediate segment and finishes with Completed.
+// With the switch on and a streamer-capable platform, engine starts the card
+// eagerly at turn start (first entry is the fixed running label) and finishes
+// with Completed.
 func TestProcessMessage_StreamingTurnStartsAndFinishesCompleted(t *testing.T) {
 	p := newStreamerTestPlatform()
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -565,13 +566,44 @@ func TestProcessMessage_StreamingTurnStartsAndFinishesCompleted(t *testing.T) {
 	if len(p.streamer.appends) == 0 {
 		t.Fatal("streamer Append never called")
 	}
+	if want := e.i18n.T(MsgProcessRunning); p.streamer.appends[0] != want {
+		t.Fatalf("first append = %q, want fixed running label %q", p.streamer.appends[0], want)
+	}
 	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishCompleted {
 		t.Fatalf("streamer Finish reasons = %#v, want [FinishCompleted]", p.streamer.reasons)
 	}
 }
 
-// TDD: a silent turn with intermediate text finalizes the (already started)
-// card with FinishSilent — it must NOT be left dangling, and must NOT delete.
+// A turn with NO intermediate process segments still creates the process card
+// eagerly with the fixed running label and the stop button available.
+func TestProcessMessage_StreamingTurnWithNoSegmentsStillCreatesCard(t *testing.T) {
+	p := newStreamerTestPlatform()
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "legacy", ThinkingMessages: true, ToolMessages: true})
+	e.SetProcessMessages(true)
+	sessionKey := "feishu:stream-empty"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-stream-empty"}
+	e.interactiveStates[sessionKey] = state
+	agentSession.events <- Event{Type: EventResult, Content: "final answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-empty", time.Now(), nil, nil, "ctx-stream-empty", 0)
+
+	if len(p.streamer.starts) != 1 {
+		t.Fatalf("streamer Start calls = %d, want 1 (eager start): %#v", len(p.streamer.starts), p.streamer.starts)
+	}
+	want := e.i18n.T(MsgProcessRunning)
+	if len(p.streamer.appends) != 1 || p.streamer.appends[0] != want {
+		t.Fatalf("appends = %#v, want only [%q]", p.streamer.appends, want)
+	}
+	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishCompleted {
+		t.Fatalf("streamer Finish reasons = %#v, want [FinishCompleted]", p.streamer.reasons)
+	}
+}
+
+// A silent turn now still creates the card eagerly (so the user can stop it
+// mid-turn) and finalizes it with FinishSilent when the turn ends silent.
 func TestProcessMessage_StreamingSilentTurnFinishesSilent(t *testing.T) {
 	p := newStreamerTestPlatform()
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -587,10 +619,13 @@ func TestProcessMessage_StreamingSilentTurnFinishesSilent(t *testing.T) {
 	agentSession.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-silent", time.Now(), nil, nil, "ctx-stream-silent", 0)
 
-	if len(p.streamer.starts) != 0 {
-		t.Fatalf("silent turn with held narration should not Start a card, starts=%#v", p.streamer.starts)
+	if len(p.streamer.starts) != 1 {
+		t.Fatalf("silent turn must still Start the card eagerly, starts=%#v", p.streamer.starts)
 	}
-	if len(p.streamer.reasons) != 0 {
-		t.Fatalf("silent turn with no card should not Finish, reasons=%#v", p.streamer.reasons)
+	if len(p.streamer.appends) == 0 || p.streamer.appends[0] != e.i18n.T(MsgProcessRunning) {
+		t.Fatalf("silent turn appends = %#v, want first entry %q", p.streamer.appends, e.i18n.T(MsgProcessRunning))
+	}
+	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishSilent {
+		t.Fatalf("streamer Finish reasons = %#v, want [FinishSilent]", p.streamer.reasons)
 	}
 }

@@ -6599,7 +6599,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if pmStreamer != nil {
 		pmTurnID = fmt.Sprintf("%s:%s", sessionKey, msgID)
 	}
-	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (pmWriter != nil || pmStreamer != nil), pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), pmStreamer, pmTurnID)
+	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (pmWriter != nil || pmStreamer != nil), pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), pmStreamer, pmTurnID, e.i18n.T(MsgProcessRunning))
 	collector.Bind(e.ctx, replyCtx)
 	// Single finalization point covering every early return (stop, send error,
 	// idle timeout, turn deadline) and the normal/channelClosed paths. Each
@@ -8210,7 +8210,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					queuedTurnID = fmt.Sprintf("%s:%s", sessionKey, queued.messageID)
 				}
 				finishReason = FinishCompleted // this queued turn starts fresh
-				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (queuedPMWriter != nil || queuedPMStreamer != nil), queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), queuedPMStreamer, queuedTurnID)
+				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (queuedPMWriter != nil || queuedPMStreamer != nil), queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), queuedPMStreamer, queuedTurnID, e.i18n.T(MsgProcessRunning))
 				collector.Bind(e.ctx, queued.replyCtx)
 				collectorFinalized = false // new turn needs its own deferred Finish
 				collectedStart = 0
