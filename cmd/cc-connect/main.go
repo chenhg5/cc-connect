@@ -1331,7 +1331,10 @@ func main() {
 	}
 
 	// Start internal API server for CLI send
-	apiSrv, err := core.NewAPIServer(cfg.DataDir)
+	apiSrv, err := core.NewAPIServerWithOptions(cfg.DataDir, core.APISocketOptions{
+		Group: cfg.API.SocketGroup,
+		Mode:  config.APISocketModes[strings.TrimSpace(cfg.API.SocketMode)],
+	})
 	if err != nil {
 		slog.Warn("api server unavailable", "error", err)
 	} else {
