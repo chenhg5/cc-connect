@@ -25,6 +25,8 @@ const (
 // WSPlatform implements core.Platform using the WeChat Work WebSocket long-connection
 // mode (智能机器人长连接). No public URL, no message encryption, no IP allowlist required.
 type WSPlatform struct {
+	requireQuotedAnswers bool
+
 	welcomeWorkers  atomic.Int32
 	chatWelcome     atomic.Pointer[core.ChatWelcomeProvider]
 	welcomeDisabled bool
@@ -152,9 +154,12 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 		return nil, err
 	}
 
+	requireQuotedAnswers, _ := opts["require_quoted_answers"].(bool)
 	welcomeEnabled, hasWelcomeSetting := opts["welcome_enabled"].(bool)
 	welcomeMessage, _ := opts["welcome_message"].(string)
 	return &WSPlatform{
+		requireQuotedAnswers: requireQuotedAnswers,
+
 		welcomeDisabled: hasWelcomeSetting && !welcomeEnabled,
 		welcomeMessage:  welcomeMessage,
 		botID:           botID,
@@ -173,6 +178,11 @@ func (p *WSPlatform) generateReqID(prefix string) string {
 }
 
 func (p *WSPlatform) Name() string { return "wecom" }
+
+func (p *WSPlatform) RequiresQuotedQuestionReply(replyCtx any) bool {
+	rc, ok := replyCtx.(wsReplyContext)
+	return p.requireQuotedAnswers && ok && rc.chatType == "group"
+}
 
 func (p *WSPlatform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
 func (p *WSPlatform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
@@ -483,8 +493,9 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		transferred = true
 		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
-			MessageID: body.MsgID,
-			UserID:    body.From.UserID, UserName: body.From.UserID,
+			MessageID:     body.MsgID,
+			QuotedContent: strings.Join(quoted.content, "\n"),
+			UserID:        body.From.UserID, UserName: body.From.UserID,
 			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
 			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx, FromVoice: true,
 		}, admission, body.CreateTime, chatID)
@@ -501,8 +512,9 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		transferred = true
 		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
-			MessageID: body.MsgID,
-			UserID:    body.From.UserID, UserName: body.From.UserID,
+			MessageID:     body.MsgID,
+			QuotedContent: strings.Join(quoted.content, "\n"),
+			UserID:        body.From.UserID, UserName: body.From.UserID,
 			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
 			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx,
 		}, admission, body.CreateTime, chatID)
