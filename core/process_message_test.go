@@ -35,7 +35,7 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 	w := &stubProcessMessageWriter{}
 
 	// Default state: disabled even though a writer is available.
-	c := NewProcessMessageCollector(false, w, "title", "panel", nil, "", "")
+	c := NewProcessMessageCollector(false, w, "title", "panel", nil, "", ProcessCardLabels{})
 	if c.Captures() {
 		t.Fatal("disabled collector must report Captures()==false")
 	}
@@ -48,7 +48,7 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 	}
 
 	// Enabled but platform does not implement the capability: still no capture.
-	noWriter := NewProcessMessageCollector(true, nil, "title", "panel", nil, "", "")
+	noWriter := NewProcessMessageCollector(true, nil, "title", "panel", nil, "", ProcessCardLabels{})
 	if noWriter.Captures() {
 		t.Fatal("collector without writer must report Captures()==false")
 	}
@@ -60,7 +60,7 @@ func TestProcessMessageCollector_DisabledHasNoEffect(t *testing.T) {
 
 func TestProcessMessageCollector_CollectThenFinish(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "my title", "my panel", nil, "", "")
+	c := NewProcessMessageCollector(true, w, "my title", "my panel", nil, "", ProcessCardLabels{})
 	if !c.Captures() {
 		t.Fatal("enabled collector with writer must report Captures()==true")
 	}
@@ -107,7 +107,7 @@ type testCtxKey struct{}
 
 func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", "")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", ProcessCardLabels{})
 
 	c.Collect("one")
 	if err := c.Finish(context.Background(), nil, FinishCompleted); err != nil {
@@ -130,7 +130,7 @@ func TestProcessMessageCollector_FinishClearsBuffer(t *testing.T) {
 
 func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", "")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", ProcessCardLabels{})
 
 	c.Collect("one")
 	c.Collect("two")
@@ -158,7 +158,7 @@ func TestProcessMessageCollector_AbortDropsBuffer(t *testing.T) {
 func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
 	wantErr := errors.New("writer failed")
 	w := &stubProcessMessageWriter{returnErr: wantErr}
-	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", "")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", ProcessCardLabels{})
 	c.Collect("one")
 	if err := c.Finish(context.Background(), nil, FinishCompleted); !errors.Is(err, wantErr) {
 		t.Fatalf("Finish error = %v, want %v", err, wantErr)
@@ -170,7 +170,7 @@ func TestProcessMessageCollector_FinishPropagatesWriterError(t *testing.T) {
 // collector must be robust on its own so an empty card is never emitted.
 func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", "")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", ProcessCardLabels{})
 
 	// "\u2026" is the single-character ellipsis (U+2026); "...", "", and
 	// whitespace-only segments are equally empty for the collector.
@@ -190,7 +190,7 @@ func TestProcessMessageCollector_EmptyAndEllipsisSegmentsDoNotWrite(t *testing.T
 // cleaned-up display form produced by the Feishu card renderer.
 func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
 	w := &stubProcessMessageWriter{}
-	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", "")
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", ProcessCardLabels{})
 
 	original := "use `code` and <tag> and **bold**"
 	c.Collect(original)
@@ -211,19 +211,32 @@ func TestProcessMessageCollector_PreservesOriginalText(t *testing.T) {
 // stubProcessCardStreamer records the streamer lifecycle for tests.
 type stubProcessCardStreamer struct {
 	starts   []string // turnID per Start
+	labels   []ProcessCardLabels
 	appends  []string
 	reasons  []FinishReason
+	resets   int
 	err      error
-	startErr error // when set, Start fails (exercises writer fallback)
+	startErr error        // when set, Start fails (exercises writer fallback)
+	onStart  func() error // optional observation hook called inside Start
 }
 
 var _ ProcessCardStreamer = (*stubProcessCardStreamer)(nil)
 
-func (s *stubProcessCardStreamer) Start(_ context.Context, _ any, turnID, _, _ string) error {
+func (s *stubProcessCardStreamer) Start(_ context.Context, _ any, turnID, _, _ string, labels ProcessCardLabels) error {
 	s.starts = append(s.starts, turnID)
+	s.labels = append(s.labels, labels)
+	if s.onStart != nil {
+		if err := s.onStart(); err != nil {
+			return err
+		}
+	}
 	if s.startErr != nil {
 		return s.startErr
 	}
+	return s.err
+}
+func (s *stubProcessCardStreamer) Reset(_ context.Context) error {
+	s.resets++
 	return s.err
 }
 func (s *stubProcessCardStreamer) Append(_ context.Context, segment string) error {
@@ -235,23 +248,26 @@ func (s *stubProcessCardStreamer) Finish(_ context.Context, reason FinishReason)
 	return s.err
 }
 
-// Streaming collector starts the card EAGERLY at turn start (Bind) with a
-// fixed first entry, then appends process segments after it and finalizes with
-// the reason supplied by the caller.
-func TestProcessMessageCollector_StreamingEagerStartAndInitialEntry(t *testing.T) {
+// Streaming collector starts the card EAGERLY at turn start (Bind) and passes
+// the localized labels so the card renders its fixed first entry itself, then
+// appends process segments after it and finalizes with the caller's reason.
+func TestProcessMessageCollector_StreamingEagerStartPassesLabels(t *testing.T) {
 	s := &stubProcessCardStreamer{}
-	init := "\u8fdb\u884c\u4e2d"
-	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-42", init)
+	labels := ProcessCardLabels{Running: "\u8fdb\u884c\u4e2d"}
+	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-42", labels)
 	if !c.Captures() {
 		t.Fatal("streaming collector must capture")
 	}
-	// Bind creates the card right away (so the user sees 进行中 + stop button).
+	// Bind creates the card right away (so the user sees running + stop button).
 	c.Bind(context.Background(), "reply")
 	if len(s.starts) != 1 || s.starts[0] != "turn-42" {
 		t.Fatalf("Start calls after Bind = %#v, want [turn-42]", s.starts)
 	}
-	if !reflect.DeepEqual(s.appends, []string{init}) {
-		t.Fatalf("appends after Bind = %#v, want [%s]", s.appends, init)
+	if len(s.labels) != 1 || s.labels[0] != labels {
+		t.Fatalf("Start labels = %#v, want %#v", s.labels, labels)
+	}
+	if len(s.appends) != 0 {
+		t.Fatalf("eager start must not append a fake process entry: %#v", s.appends)
 	}
 	c.Collect("  first  ")
 	c.Collect("second")
@@ -259,8 +275,8 @@ func TestProcessMessageCollector_StreamingEagerStartAndInitialEntry(t *testing.T
 	if len(s.starts) != 1 {
 		t.Fatalf("Start calls = %d, want 1", len(s.starts))
 	}
-	if !reflect.DeepEqual(s.appends, []string{init, "first", "second"}) {
-		t.Fatalf("appends = %#v, want [%s first second]", s.appends, init)
+	if !reflect.DeepEqual(s.appends, []string{"first", "second"}) {
+		t.Fatalf("appends = %#v, want [first second]", s.appends)
 	}
 	if err := c.Finish(context.Background(), "reply", FinishStopped); err != nil {
 		t.Fatalf("Finish: %v", err)
@@ -270,12 +286,11 @@ func TestProcessMessageCollector_StreamingEagerStartAndInitialEntry(t *testing.T
 	}
 }
 
-// Even a turn with no process segments starts the card eagerly with the fixed
-// first entry, so the stop button is available until the turn finishes.
-func TestProcessMessageCollector_StreamingEmptyTurnStillStartsWithInitialEntry(t *testing.T) {
+// Even a turn with no process segments starts the card eagerly so the stop
+// button is available until the turn finishes.
+func TestProcessMessageCollector_StreamingEmptyTurnStillStarts(t *testing.T) {
 	s := &stubProcessCardStreamer{}
-	init := "\u8fdb\u884c\u4e2d"
-	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-1", init)
+	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-1", ProcessCardLabels{})
 	c.Bind(context.Background(), "reply")
 	if err := c.Finish(context.Background(), "reply", FinishSilent); err != nil {
 		t.Fatalf("Finish: %v", err)
@@ -283,11 +298,28 @@ func TestProcessMessageCollector_StreamingEmptyTurnStillStartsWithInitialEntry(t
 	if len(s.starts) != 1 {
 		t.Fatalf("Start calls = %#v, want 1", s.starts)
 	}
-	if !reflect.DeepEqual(s.appends, []string{init}) {
-		t.Fatalf("appends = %#v, want [%s]", s.appends, init)
+	if len(s.appends) != 0 {
+		t.Fatalf("appends = %#v, want none", s.appends)
 	}
 	if !reflect.DeepEqual(s.reasons, []FinishReason{FinishSilent}) {
 		t.Fatalf("reasons = %#v, want [FinishSilent]", s.reasons)
+	}
+}
+
+// Abort on a live streamer must reset the card's appended rows (rejected draft
+// must not stay visible); the card keeps its fixed first entry.
+func TestProcessMessageCollector_AbortResetsStreamer(t *testing.T) {
+	s := &stubProcessCardStreamer{}
+	c := NewProcessMessageCollector(true, nil, "title", "panel", s, "turn-1", ProcessCardLabels{})
+	c.Bind(context.Background(), "reply")
+	c.Collect("draft")
+	c.Abort()
+	if s.resets != 1 {
+		t.Fatalf("streamer Reset calls = %d, want 1", s.resets)
+	}
+	c.Collect("fresh")
+	if !reflect.DeepEqual(s.appends, []string{"draft", "fresh"}) {
+		t.Fatalf("appends = %#v, want [draft fresh]", s.appends)
 	}
 }
 
@@ -298,7 +330,7 @@ func TestProcessMessageCollector_StreamingEmptyTurnStillStartsWithInitialEntry(t
 func TestProcessMessageCollector_StreamerStartFailureFallsBackToWriter(t *testing.T) {
 	w := &stubProcessMessageWriter{}
 	s := &stubProcessCardStreamer{startErr: errors.New("cardkit: HTTP 500")}
-	c := NewProcessMessageCollector(true, w, "title", "panel", s, "turn-1", "\u8fdb\u884c\u4e2d")
+	c := NewProcessMessageCollector(true, w, "title", "panel", s, "turn-1", ProcessCardLabels{})
 	c.Collect("first")
 	c.Collect("second")
 	if len(s.starts) != 1 {
@@ -326,7 +358,7 @@ func TestProcessMessageCollector_StreamerStartFailureFallsBackToWriter(t *testin
 func TestProcessMessageCollector_StreamerStartFailureDoesNotRetryLater(t *testing.T) {
 	w := &stubProcessMessageWriter{}
 	s := &stubProcessCardStreamer{startErr: errors.New("cardkit: HTTP 500")}
-	c := NewProcessMessageCollector(true, w, "title", "panel", s, "turn-1", "\u8fdb\u884c\u4e2d")
+	c := NewProcessMessageCollector(true, w, "title", "panel", s, "turn-1", ProcessCardLabels{})
 	c.Collect("first")
 	c.Collect("second")
 	c.Collect("third")

@@ -497,12 +497,17 @@ func TestProcessMessage_EmptyResultContentDoesNotDuplicateIntermediates(t *testi
 		}
 	}
 
-	// The final reply must NOT contain the two segments already folded.
+	// The final reply must NOT contain the two segments already folded, and
+	// must not emit a noisy "(empty response)" message when all content went
+	// into the process card.
 	for _, sent := range p.getSent() {
 		for _, intermediate := range []string{"step one", "step two"} {
 			if strings.Contains(sent, intermediate) {
 				t.Fatalf("final reply re-broadcast folded intermediate %q: %q", intermediate, sent)
 			}
+		}
+		if strings.Contains(sent, e.i18n.T(MsgEmptyResponse)) {
+			t.Fatalf("folded-all-content turn emitted empty-response noise: %q", sent)
 		}
 	}
 }
@@ -542,8 +547,7 @@ func newStreamerTestPlatform() *streamerTestPlatform {
 }
 
 // With the switch on and a streamer-capable platform, engine starts the card
-// eagerly at turn start (first entry is the fixed running label) and finishes
-// with Completed.
+// eagerly at turn start with the localized labels and finishes Completed.
 func TestProcessMessage_StreamingTurnStartsAndFinishesCompleted(t *testing.T) {
 	p := newStreamerTestPlatform()
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -563,11 +567,11 @@ func TestProcessMessage_StreamingTurnStartsAndFinishesCompleted(t *testing.T) {
 	if len(p.streamer.starts) != 1 {
 		t.Fatalf("streamer Start calls = %d, want 1: %#v", len(p.streamer.starts), p.streamer.starts)
 	}
+	if len(p.streamer.labels) != 1 || p.streamer.labels[0].Running != e.i18n.T(MsgProcessRunning) {
+		t.Fatalf("streamer labels = %#v, want Running=%q", p.streamer.labels, e.i18n.T(MsgProcessRunning))
+	}
 	if len(p.streamer.appends) == 0 {
 		t.Fatal("streamer Append never called")
-	}
-	if want := e.i18n.T(MsgProcessRunning); p.streamer.appends[0] != want {
-		t.Fatalf("first append = %q, want fixed running label %q", p.streamer.appends[0], want)
 	}
 	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishCompleted {
 		t.Fatalf("streamer Finish reasons = %#v, want [FinishCompleted]", p.streamer.reasons)
@@ -575,7 +579,7 @@ func TestProcessMessage_StreamingTurnStartsAndFinishesCompleted(t *testing.T) {
 }
 
 // A turn with NO intermediate process segments still creates the process card
-// eagerly with the fixed running label and the stop button available.
+// eagerly (fixed running row + stop button live; renderer tested in feishu).
 func TestProcessMessage_StreamingTurnWithNoSegmentsStillCreatesCard(t *testing.T) {
 	p := newStreamerTestPlatform()
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -593,17 +597,16 @@ func TestProcessMessage_StreamingTurnWithNoSegmentsStillCreatesCard(t *testing.T
 	if len(p.streamer.starts) != 1 {
 		t.Fatalf("streamer Start calls = %d, want 1 (eager start): %#v", len(p.streamer.starts), p.streamer.starts)
 	}
-	want := e.i18n.T(MsgProcessRunning)
-	if len(p.streamer.appends) != 1 || p.streamer.appends[0] != want {
-		t.Fatalf("appends = %#v, want only [%q]", p.streamer.appends, want)
+	if len(p.streamer.appends) != 0 {
+		t.Fatalf("appends = %#v, want none (fixed row is renderer-owned)", p.streamer.appends)
 	}
 	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishCompleted {
 		t.Fatalf("streamer Finish reasons = %#v, want [FinishCompleted]", p.streamer.reasons)
 	}
 }
 
-// A silent turn now still creates the card eagerly (so the user can stop it
-// mid-turn) and finalizes it with FinishSilent when the turn ends silent.
+// A silent turn creates the card eagerly (stop button available mid-turn) and
+// finalizes it with FinishSilent (the streamer deletes the card).
 func TestProcessMessage_StreamingSilentTurnFinishesSilent(t *testing.T) {
 	p := newStreamerTestPlatform()
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -622,8 +625,165 @@ func TestProcessMessage_StreamingSilentTurnFinishesSilent(t *testing.T) {
 	if len(p.streamer.starts) != 1 {
 		t.Fatalf("silent turn must still Start the card eagerly, starts=%#v", p.streamer.starts)
 	}
-	if len(p.streamer.appends) == 0 || p.streamer.appends[0] != e.i18n.T(MsgProcessRunning) {
-		t.Fatalf("silent turn appends = %#v, want first entry %q", p.streamer.appends, e.i18n.T(MsgProcessRunning))
+	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishSilent {
+		t.Fatalf("streamer Finish reasons = %#v, want [FinishSilent]", p.streamer.reasons)
+	}
+}
+
+// Eager Start performs network I/O and must NOT run while state.mu is held.
+func TestProcessMessage_BindDoesNotHoldStateMu(t *testing.T) {
+	p := newStreamerTestPlatform()
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "legacy", ThinkingMessages: true, ToolMessages: true})
+	e.SetProcessMessages(true)
+	sessionKey := "feishu:bind-lock"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-bind"}
+	e.interactiveStates[sessionKey] = state
+
+	lockedDuringStart := false
+	p.streamer.onStart = func() error {
+		if !state.mu.TryLock() {
+			lockedDuringStart = true
+			return nil
+		}
+		state.mu.Unlock()
+		return nil
+	}
+	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-bind", time.Now(), nil, nil, "ctx-bind", 0)
+
+	if lockedDuringStart {
+		t.Fatal("streamer Start ran while state.mu was held (network I/O under state lock)")
+	}
+	if len(p.streamer.starts) != 1 {
+		t.Fatalf("Start calls = %d, want 1", len(p.streamer.starts))
+	}
+}
+
+// Automated turns (cron/timer/heartbeat) must not create a process card.
+func TestProcessMessage_AutomatedTurnSkipsProcessCard(t *testing.T) {
+	for _, actor := range []string{"cron", "timer", "heartbeat"} {
+		t.Run(actor, func(t *testing.T) {
+			p := newStreamerTestPlatform()
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			defer e.cancel()
+			e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "legacy", ThinkingMessages: true, ToolMessages: true})
+			e.SetProcessMessages(true)
+			sessionKey := "feishu:auto-" + actor
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s1")
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-auto", currentActorID: actor}
+			e.interactiveStates[sessionKey] = state
+			for _, evt := range processMessageEvents("automated result") {
+				agentSession.events <- evt
+			}
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-auto", time.Now(), nil, nil, "ctx-auto", 0)
+
+			if len(p.streamer.starts) != 0 {
+				t.Fatalf("automated actor %q created process card: starts=%#v", actor, p.streamer.starts)
+			}
+			if len(p.streamer.appends) != 0 {
+				t.Fatalf("automated actor %q appended process card: %#v", actor, p.streamer.appends)
+			}
+		})
+	}
+}
+
+// A queued turn after a stopped turn must finalize Completed (turnStopped must
+// reset on queued turn switch, not leak into the next turn).
+func TestProcessMessage_QueuedTurnAfterStoppedFinishesCompleted(t *testing.T) {
+	p := newStreamerTestPlatform()
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "legacy", ThinkingMessages: true, ToolMessages: true})
+	e.SetProcessMessages(true)
+	sessionKey := "feishu:queued-stopped"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	as := &queuedProcessMessageSession{
+		controllableAgentSession: controllableAgentSession{
+			sessionID: "s1",
+			alive:     true,
+			events:    make(chan Event, 16),
+			closed:    make(chan struct{}),
+		},
+		second: []Event{{Type: EventResult, Content: "second answer", Done: true}},
+	}
+	state := &interactiveState{agentSession: as, platform: p, replyCtx: "ctx-1", turnCancelled: true}
+	e.interactiveStates[sessionKey] = state
+	state.pendingMessages = []queuedMessage{{platform: p, replyCtx: "ctx-2", content: "second question"}}
+	// Turn 1: cancellation with empty result sets turnStopped=true and stays
+	// silent, then the queued turn 2 starts.
+	as.events <- Event{Type: EventResult, Content: "", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, "ctx-1", 0)
+
+	if len(p.streamer.starts) != 2 {
+		t.Fatalf("streamer Start calls = %d, want 2 (each queued turn eager)", len(p.streamer.starts))
+	}
+	if len(p.streamer.reasons) != 2 {
+		t.Fatalf("streamer Finish reasons = %#v, want 2 turns", p.streamer.reasons)
+	}
+	if p.streamer.reasons[0] != FinishStopped {
+		t.Fatalf("turn1 reason = %v, want FinishStopped", p.streamer.reasons[0])
+	}
+	if p.streamer.reasons[1] != FinishCompleted {
+		t.Fatalf("turn2 reason = %v, want FinishCompleted (turnStopped leaked into queued turn)", p.streamer.reasons[1])
+	}
+}
+
+// EventHookRejected must reset the live process card rows so the rejected
+// draft is removed and later output starts clean.
+func TestProcessMessage_HookRejectedResetsLiveCard(t *testing.T) {
+	p := newStreamerTestPlatform()
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "legacy", ThinkingMessages: true, ToolMessages: true})
+	e.SetProcessMessages(true)
+	sessionKey := "feishu:hook-rejected"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-hook"}
+	e.interactiveStates[sessionKey] = state
+	events := []Event{
+		{Type: EventText, Content: "draft text"},
+		{Type: EventThinking, Content: "draft thinking"},
+		{Type: EventHookRejected},
+		{Type: EventText, Content: "fresh text"},
+		{Type: EventResult, Content: "fresh answer", Done: true},
+	}
+	for _, evt := range events {
+		agentSession.events <- evt
+	}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-hook", time.Now(), nil, nil, "ctx-hook", 0)
+
+	if p.streamer.resets != 1 {
+		t.Fatalf("streamer Reset calls = %d, want 1 (HookRejected must clear draft rows)", p.streamer.resets)
+	}
+	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishCompleted {
+		t.Fatalf("streamer Finish reasons = %#v, want [FinishCompleted]", p.streamer.reasons)
+	}
+}
+
+// A pure NO_REPLY turn (no intermediate segments at all) still starts the card
+// eagerly and finalizes with FinishSilent so the streamer deletes it.
+func TestProcessMessage_StreamingPureNoReplyFinishesSilent(t *testing.T) {
+	p := newStreamerTestPlatform()
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetDisplayConfig(DisplayCfg{Mode: "full", CardMode: "legacy", ThinkingMessages: true, ToolMessages: true})
+	e.SetProcessMessages(true)
+	sessionKey := "feishu:stream-pure-no-reply"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-pure"}
+	e.interactiveStates[sessionKey] = state
+	agentSession.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-pure", time.Now(), nil, nil, "ctx-pure", 0)
+
+	if len(p.streamer.starts) != 1 {
+		t.Fatalf("pure NO_REPLY must Start eagerly once, starts=%#v", p.streamer.starts)
 	}
 	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishSilent {
 		t.Fatalf("streamer Finish reasons = %#v, want [FinishSilent]", p.streamer.reasons)

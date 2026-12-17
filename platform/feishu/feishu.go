@@ -1386,13 +1386,25 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		// then drives Finish(FinishStopped) via the deferred finalizer.
 		isProcessCardStop := event.Event.Action.Name == "process_card_stop"
 		if isProcessCardStop {
-			if turnID, _ := event.Event.Action.Value["turn_id"].(string); turnID != "" {
+			turnID, _ := event.Event.Action.Value["turn_id"].(string)
+			var streamer *processCardStreamer
+			if turnID != "" {
 				if raw, ok := p.processCardStreamers.Load(turnID); ok {
-					if streamer, ok := raw.(*processCardStreamer); ok {
-						streamer.markStopped()
-					}
+					streamer, _ = raw.(*processCardStreamer)
 				}
 			}
+			if streamer == nil {
+				// Stale click on a finished turn's card: do NOT dispatch /stop,
+				// or it would cancel the next turn on the same session.
+				slog.Info(p.tag()+": stale process card stop ignored", "turn_id", turnID, "session", sessionKey)
+				return &callback.CardActionTriggerResponse{
+					Toast: &callback.Toast{
+						Type:    "info",
+						Content: p.localize(core.MsgProcessStale, "This turn has ended"),
+					},
+				}, nil
+			}
+			streamer.markStopped()
 		}
 
 		slog.Info(p.tag()+": card action dispatched as command", "cmd", cmdText, "user", userID)
@@ -1433,7 +1445,7 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		}
 		if isProcessCardStop {
 			return &callback.CardActionTriggerResponse{
-				Toast: &callback.Toast{Type: "info", Content: "正在停止… (Stopping…)"},
+				Toast: &callback.Toast{Type: "info", Content: p.localize(core.MsgProcessStopping, "Stopping…")},
 			}, nil
 		}
 	}

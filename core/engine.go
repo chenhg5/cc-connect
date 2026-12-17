@@ -1029,6 +1029,29 @@ func (e *Engine) processMessageAgentTitle() string {
 	return fmt.Sprintf("%s · Completed", agent)
 }
 
+// processCardLabels returns the localized status labels for live process cards.
+func (e *Engine) processCardLabels() ProcessCardLabels {
+	return ProcessCardLabels{
+		Running:    e.i18n.T(MsgProcessRunning),
+		Completed:  e.i18n.T(MsgProcessCompleted),
+		Stopped:    e.i18n.T(MsgProcessStopped),
+		Failed:     e.i18n.T(MsgProcessFailed),
+		Silent:     e.i18n.T(MsgProcessSilent),
+		StopButton: e.i18n.T(MsgProcessStopButton),
+	}
+}
+
+// isAutomatedProcessTurn reports whether the turn was injected by cron/timer/
+// heartbeat rather than initiated by a real user. Automated turns never get a
+// live process card (they must stay silent in group chats and not spam).
+func isAutomatedProcessTurn(actorID string) bool {
+	switch strings.ToLower(strings.TrimSpace(actorID)) {
+	case "cron", "timer", "heartbeat":
+		return true
+	}
+	return false
+}
+
 // SetInstantReply configures the immediate confirmation reply.
 func (e *Engine) SetInstantReply(cfg InstantReplyCfg) {
 	e.instantReply = cfg
@@ -6588,6 +6611,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// A streaming card capability takes priority over the one-shot writer; the
 	// two are mutually exclusive. Everything here is independent of the
 	// thinking-card streamPreview path.
+	automatedTurn := isAutomatedProcessTurn(state.currentActorID)
 	pmWriter, _ := state.platform.(ProcessMessageWriter)
 	var pmStreamer ProcessCardStreamer
 	// ProcessCardStarter is the capability probe: a platform must be able to
@@ -6599,8 +6623,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if pmStreamer != nil {
 		pmTurnID = fmt.Sprintf("%s:%s", sessionKey, msgID)
 	}
-	collector := NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (pmWriter != nil || pmStreamer != nil), pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), pmStreamer, pmTurnID, e.i18n.T(MsgProcessRunning))
-	collector.Bind(e.ctx, replyCtx)
+	collector := NewProcessMessageCollector(e.display.ProcessMessages && !automatedTurn && e.display.CardMode != "rich" && (pmWriter != nil || pmStreamer != nil), pmWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), pmStreamer, pmTurnID, e.processCardLabels())
 	// Single finalization point covering every early return (stop, send error,
 	// idle timeout, turn deadline) and the normal/channelClosed paths. Each
 	// path sets finishReason before returning.
@@ -6623,6 +6646,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	sp := newStreamPreview(spCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	state.mu.Unlock()
+	// Eagerly start the live process card OUTSIDE state.mu: Start does network
+	// I/O (card entity create + send), which must never run while holding the
+	// session state lock.
+	collector.Bind(e.ctx, replyCtx)
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
@@ -7579,6 +7606,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if standaloneSilentSegment && isSilentReply(fullResponse) {
 				fullResponse = uncollected()
 			}
+			// All text of this turn was folded into the process card and the
+			// agent produced no trailing final answer: stay silent (no
+			// "(empty response)" noise) but still finalize the card Completed.
+			foldedAllContent := false
 			if fullResponse == "" {
 				state.mu.Lock()
 				cancelled := state.turnCancelled
@@ -7593,6 +7624,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if cancelled || stopped {
 						turnStopped = true
 					}
+					fullResponse = "NO_REPLY"
+				} else if collector.Captures() && len(textParts) > 0 && collectedStart >= len(textParts) {
+					foldedAllContent = true
 					fullResponse = "NO_REPLY"
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
@@ -7723,7 +7757,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if turnStopped {
 				finishReason = FinishStopped
 			} else if isSilent {
-				finishReason = FinishSilent
+				if foldedAllContent {
+					finishReason = FinishCompleted
+				} else {
+					finishReason = FinishSilent
+				}
 			} else {
 				finishReason = FinishCompleted
 			}
@@ -8210,7 +8248,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					queuedTurnID = fmt.Sprintf("%s:%s", sessionKey, queued.messageID)
 				}
 				finishReason = FinishCompleted // this queued turn starts fresh
-				collector = NewProcessMessageCollector(e.display.ProcessMessages && e.display.CardMode != "rich" && (queuedPMWriter != nil || queuedPMStreamer != nil), queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), queuedPMStreamer, queuedTurnID, e.i18n.T(MsgProcessRunning))
+				turnStopped = false            // and is NOT the stopped previous turn
+				automatedTurn = synthetic || isAutomatedProcessTurn(queued.userID)
+				collector = NewProcessMessageCollector(e.display.ProcessMessages && !automatedTurn && e.display.CardMode != "rich" && (queuedPMWriter != nil || queuedPMStreamer != nil), queuedPMWriter, e.processMessageAgentTitle(), e.i18n.T(MsgProcessMessage), queuedPMStreamer, queuedTurnID, e.processCardLabels())
 				collector.Bind(e.ctx, queued.replyCtx)
 				collectorFinalized = false // new turn needs its own deferred Finish
 				collectedStart = 0

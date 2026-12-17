@@ -10,9 +10,10 @@ import (
 // strategies, chosen at construction:
 //   - writer (one-shot): buffer segments, hand them off once the turn is known
 //     to be non-silent (the original folded-card behavior).
-//   - streamer (live): start a streaming card eagerly at Bind with a fixed
-//     first entry, append each segment, and finalize with a reason. Byte
-//     budgeting, card sealing and numbering are the adapter's concern.
+//   - streamer (live): start a streaming card eagerly at Bind, append each
+//     segment, and finalize with a reason. The card renders a fixed first
+//     entry (running -> terminal label) itself; byte budgeting, sealing and
+//     numbering are the adapter's concern.
 //
 // The collector owns only this state; it never touches engine cursors or the
 // silent* flags. Capturing off is a strict no-op.
@@ -23,7 +24,7 @@ type ProcessMessageCollector struct {
 	turnID         string
 	title          string
 	panelTitle     string
-	initialEntry   string // fixed first entry on an eagerly started live card
+	labels         ProcessCardLabels
 	entries        []string
 	started        bool
 	streamerFailed bool // Start failed; this turn falls back to the writer
@@ -34,15 +35,15 @@ type ProcessMessageCollector struct {
 // NewProcessMessageCollector creates a walled-off collector. Exactly one of
 // writer/streamer should be non-nil. title/panelTitle are passed verbatim to
 // whichever strategy is active. turnID identifies the turn for a stop button.
-func NewProcessMessageCollector(enabled bool, writer ProcessMessageWriter, title, panelTitle string, streamer ProcessCardStreamer, turnID, initialEntry string) *ProcessMessageCollector {
+func NewProcessMessageCollector(enabled bool, writer ProcessMessageWriter, title, panelTitle string, streamer ProcessCardStreamer, turnID string, labels ProcessCardLabels) *ProcessMessageCollector {
 	return &ProcessMessageCollector{
-		enabled:      enabled,
-		writer:       writer,
-		streamer:     streamer,
-		turnID:       turnID,
-		title:        title,
-		panelTitle:   panelTitle,
-		initialEntry: initialEntry,
+		enabled:    enabled,
+		writer:     writer,
+		streamer:   streamer,
+		turnID:     turnID,
+		title:      title,
+		panelTitle: panelTitle,
+		labels:     labels,
 	}
 }
 
@@ -51,16 +52,17 @@ func (c *ProcessMessageCollector) Captures() bool {
 	return c.enabled && (c.writer != nil || c.streamer != nil)
 }
 
-// startStreamer starts the live card once and appends the fixed first entry.
-// Bind calls it eagerly so the user sees the turn is in progress (and can stop
-// it) even when no process segment ever arrives. Collect calls it too as a
-// fallback for standalone collectors that never call Bind.
+// startStreamer starts the live card once. Bind calls it eagerly so the user
+// sees the turn is in progress (and can stop it) even when no process segment
+// ever arrives. Collect calls it too as a fallback for standalone collectors
+// that never call Bind. The card renders its fixed first entry (running label)
+// itself, so nothing is appended here.
 func (c *ProcessMessageCollector) startStreamer() {
 	if c.started || c.streamer == nil || c.streamerFailed || !c.Captures() {
 		return
 	}
 	c.started = true // mark attempted even on failure to avoid repeat Start calls
-	if err := c.streamer.Start(c.ctx, c.replyCtx, c.turnID, c.title, c.panelTitle); err != nil {
+	if err := c.streamer.Start(c.ctx, c.replyCtx, c.turnID, c.title, c.panelTitle, c.labels); err != nil {
 		// Card entity creation can fail transiently (e.g. Feishu cardkit
 		// HTTP 500). Degrade to the one-shot writer for this turn so the
 		// user still sees the folded card, and log it (previously silent,
@@ -68,12 +70,6 @@ func (c *ProcessMessageCollector) startStreamer() {
 		c.streamerFailed = true
 		slog.Warn("process card streamer start failed; falling back to writer",
 			"error", err, "turn", c.turnID)
-		return
-	}
-	if c.initialEntry != "" {
-		if err := c.streamer.Append(c.ctx, c.initialEntry); err != nil {
-			slog.Warn("process card streamer append initial entry failed", "error", err, "turn", c.turnID)
-		}
 	}
 }
 
@@ -141,9 +137,15 @@ func (c *ProcessMessageCollector) Finish(ctx context.Context, replyCtx any, reas
 	return c.writer.WriteProcessMessages(ctx, replyCtx, entries, c.title, c.panelTitle)
 }
 
-// Abort discards buffered entries without emitting anything. For a streamer,
-// prefer Finish(FinishSilent) so the card can be finalized rather than left
-// dangling; Abort only clears the buffer.
+// Abort discards already-collected entries without emitting them. For a live
+// streamer it also resets the card's appended rows (leaving the card and its
+// fixed first entry in place) so a rejected draft does not stay visible. The
+// card still finishes via the deferred Finish.
 func (c *ProcessMessageCollector) Abort() {
 	c.entries = nil
+	if c.streamer != nil && c.started && !c.streamerFailed {
+		if err := c.streamer.Reset(c.ctx); err != nil {
+			slog.Warn("process card streamer reset failed", "error", err, "turn", c.turnID)
+		}
+	}
 }
