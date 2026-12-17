@@ -35,6 +35,10 @@ const (
 	subagentCardIdle = 2 * time.Hour
 	// subagentPromptMaxLen bounds the task line a card opens with.
 	subagentPromptMaxLen = 300
+	// subagentCardCloseMaxRetries caps repeated state-update retries if the
+	// platform permanently rejects edits (e.g. message deleted), while allowing
+	// transient failures to recover on subsequent ticks.
+	subagentCardCloseMaxRetries = 10
 )
 
 type subagentOp struct {
@@ -49,9 +53,10 @@ type subagentCard struct {
 	// finished is set when the subagent ended. state is a card state change
 	// (closing it, or reopening it) waiting for the card to be due for an
 	// edit; empty once sent.
-	finished bool
-	state    ProgressCardState
-	lastText string // the subagent's latest text step
+	finished     bool
+	state        ProgressCardState
+	stateRetries int
+	lastText     string // the subagent's latest text step
 }
 
 // subagentCards owns the subagent progress cards of one conversation. Events
@@ -68,6 +73,9 @@ type subagentCards struct {
 	open    int // cards not yet closed; written by the worker under mu
 
 	cards map[string]*subagentCard // worker only
+
+	tickInterval time.Duration // defaults to subagentCardTick when <= 0
+	cardInterval time.Duration // defaults to subagentCardInterval when <= 0
 }
 
 func (e *Engine) subagentCardsFor(state *interactiveState) *subagentCards {
@@ -174,7 +182,11 @@ func (c *subagentCards) take() []subagentOp {
 }
 
 func (c *subagentCards) run() {
-	ticker := time.NewTicker(subagentCardTick)
+	tick := c.tickInterval
+	if tick <= 0 {
+		tick = subagentCardTick
+	}
+	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	lastEvent := time.Now()
 	for {
@@ -245,12 +257,25 @@ func (c *subagentCards) flush(card *subagentCard) {
 		w.flushPending()
 		return
 	}
-	card.state = ""
-	if w.Finalize(state) {
-		w.lastUpdateAt = time.Now()
+	if w.supportsCardState() {
+		if err := w.finalizeState(state); err != nil {
+			w.lastUpdateAt = time.Now()
+			card.stateRetries++
+			if card.stateRetries <= subagentCardCloseMaxRetries {
+				slog.Warn("subagent cards: state UpdateMessage failed, will retry",
+					"platform", w.platform.Name(), "state", state, "attempt", card.stateRetries, "error", err)
+				return
+			}
+			slog.Warn("subagent cards: giving up on state UpdateMessage after retries",
+				"platform", w.platform.Name(), "state", state, "attempts", card.stateRetries, "error", err)
+		} else {
+			w.lastUpdateAt = time.Now()
+		}
 	} else {
 		w.flushPending() // a card without states only shows its steps
 	}
+	card.state = ""
+	card.stateRetries = 0
 	if state != ProgressCardStateRunning {
 		c.setOpen(-1)
 	}
@@ -274,8 +299,13 @@ func (c *subagentCards) apply(op subagentOp) {
 			// Woken again (e.g. by a task notification): the same card
 			// carries on.
 			card.finished = false
+			card.stateRetries = 0
 			if card.state != "" {
 				card.state = "" // its close was never sent: still open
+				w.state = ProgressCardStateRunning
+				if w.usePayload && len(w.items) > 0 {
+					w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
+				}
 			} else {
 				c.setOpen(1)
 				card.state = ProgressCardStateRunning
@@ -327,6 +357,7 @@ func (c *subagentCards) apply(op subagentOp) {
 		}
 		card.finished = true
 		card.state = state
+		card.stateRetries = 0
 		c.flush(card)
 	}
 }
@@ -351,8 +382,12 @@ func (c *subagentCards) newWriter(op subagentOp) *compactProgressWriter {
 	// Keep the label as written: the generic agent-name normalisation would
 	// capitalise a subagent's task.
 	w.agentName = label
-	if w.minUpdateInterval < subagentCardInterval {
-		w.minUpdateInterval = subagentCardInterval
+	minInterval := c.cardInterval
+	if minInterval <= 0 {
+		minInterval = subagentCardInterval
+	}
+	if w.minUpdateInterval < minInterval {
+		w.minUpdateInterval = minInterval
 	}
 	return w
 }
@@ -378,7 +413,7 @@ func (w *compactProgressWriter) flushPending() {
 	cancel()
 	if err != nil {
 		slog.Warn("progress writer: pending UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
-		w.failed = true
+		w.lastUpdateAt = time.Now()
 		return
 	}
 	w.lastSent = w.content
