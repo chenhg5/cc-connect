@@ -204,6 +204,7 @@ const (
 	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
 	MsgExecutionStopped            MsgKey = "execution_stopped"
 	MsgSessionCloseFailed          MsgKey = "session_close_failed"
+	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
@@ -988,6 +989,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 警告：已停止會話的後台進程未能確認已終止，可能仍在運行並佔用原有憑證。",
 		LangJapanese:           "⚠️ 警告：停止したセッションのバックグラウンドプロセスの終了を確認できませんでした。まだ実行中で、以前の認証情報を使用している可能性があります。",
 		LangSpanish:            "⚠️ Advertencia: no se pudo confirmar que el proceso en segundo plano de la sesión detenida haya finalizado. Podría seguir en ejecución usando sus credenciales anteriores.",
+	},
+	MsgSessionResumeReset: {
+		LangEnglish:            "⚠️ Could not resume the previous session. Retrying once without its context.",
+		LangChinese:            "⚠️ 旧会话恢复失败，上下文已重置。正在用新会话重试一次。",
+		LangTraditionalChinese: "⚠️ 舊會話恢復失敗，已重設上下文。正在用新會話重試一次。",
+		LangJapanese:           "⚠️ 前のセッションを再開できませんでした。以前の文脈を引き継がずに一度だけ再試行します。",
+		LangSpanish:            "⚠️ No se pudo reanudar la sesión anterior. Se hará un único reintento sin el contexto anterior.",
 	},
 	MsgSessionResumeUnsafe: {
 		LangEnglish:            "⚠️ The previous process could not be confirmed stopped, so this conversation was NOT resumed — a brand-new session was started instead (earlier context is not carried over). This avoids two agents acting on the same conversation.",
