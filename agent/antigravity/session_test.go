@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -740,4 +741,177 @@ func containsPair(args []string, flag, value string) bool {
 		}
 	}
 	return false
+}
+
+func TestAttachmentDir_AntigravityWritesOutsideWorkDir(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	attachDir := filepath.Join(t.TempDir(), "agy-attachments")
+	seenPath := filepath.Join(t.TempDir(), "seen.txt")
+	argsPath := filepath.Join(t.TempDir(), "args.txt")
+	cmd := filepath.Join(t.TempDir(), "fake-agy.sh")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"acp\" ]; then exit 1; fi\nprintf '%%s\\n' \"$@\" > %q\nfind %q -type f | sort > %q\necho '{\"type\":\"result\",\"session_id\":\"conv-att\",\"result\":\"ok\"}'\n", argsPath, attachDir, seenPath)
+	if err := os.WriteFile(cmd, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := New(map[string]any{
+		"cmd":            cmd,
+		"work_dir":       workDir,
+		"attachment_dir": attachDir,
+		"mode":           "yolo",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := raw.(*Agent)
+	if a.attachmentDir != attachDir {
+		t.Fatalf("attachmentDir = %q, want %q", a.attachmentDir, attachDir)
+	}
+	s, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send(
+		"check attachments",
+		"msg-agy-1",
+		[]core.ImageAttachment{{MimeType: "image/png", Data: []byte("agy-img")}},
+		[]core.FileAttachment{{FileName: "notes.txt", Data: []byte("agy-file")}},
+	); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-s.Events():
+			if ev.Type == core.EventResult {
+				goto done
+			}
+			if ev.Type == core.EventError {
+				t.Fatalf("unexpected error event: %v", ev.Error)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for EventResult")
+		}
+	}
+done:
+
+	if _, err := os.Stat(filepath.Join(workDir, ".cc-connect")); !os.IsNotExist(err) {
+		t.Fatalf("workDir/.cc-connect must not be created, err=%v", err)
+	}
+	seenBytes, err := os.ReadFile(seenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := string(seenBytes)
+	wantFile := filepath.Join(attachDir, "msg-agy-1", "notes.txt")
+	if !strings.Contains(seen, wantFile) {
+		t.Fatalf("expected file attachment %q while agy ran, saw:\n%s", wantFile, seen)
+	}
+	hasImage := false
+	for _, line := range strings.Split(strings.TrimSpace(seen), "\n") {
+		if strings.HasPrefix(line, filepath.Join(attachDir, "img_")) && strings.HasSuffix(line, ".png") {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		t.Fatalf("expected img_*.png in attachDir while agy ran, saw:\n%s", seen)
+	}
+	argsBytes, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argsBytes), wantFile) || !strings.Contains(string(argsBytes), attachDir) {
+		t.Fatalf("prompt args did not reference attachment paths under %q: %q", attachDir, string(argsBytes))
+	}
+}
+
+func TestAttachmentDir_AntigravityFallbackAppliesToImagesAndFiles(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	supportDir := t.TempDir()
+	blockedAttachDir := filepath.Join(supportDir, "not-a-dir")
+	if err := os.WriteFile(blockedAttachDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fallbackTmp := t.TempDir()
+	t.Setenv("TMPDIR", fallbackTmp)
+
+	seenPath := filepath.Join(supportDir, "seen.txt")
+	argsPath := filepath.Join(supportDir, "args.txt")
+	cmd := filepath.Join(supportDir, "fake-agy.sh")
+	script := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"acp\" ]; then exit 1; fi\nprintf '%%s\\n' \"$@\" > %q\nfind %q -type f | sort > %q\necho '{\"type\":\"result\",\"session_id\":\"conv-att-fb\",\"result\":\"ok\"}'\n", argsPath, fallbackTmp, seenPath)
+	if err := os.WriteFile(cmd, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	raw, err := New(map[string]any{
+		"cmd":            cmd,
+		"work_dir":       workDir,
+		"attachment_dir": blockedAttachDir,
+		"mode":           "yolo",
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	a := raw.(*Agent)
+	s, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send(
+		"check fallback",
+		"msg-fallback",
+		[]core.ImageAttachment{{MimeType: "image/png", Data: []byte("agy-img")}},
+		[]core.FileAttachment{{FileName: "notes.txt", Data: []byte("agy-file")}},
+	); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	deadline := time.After(5 * time.Second)
+	for {
+		select {
+		case ev := <-s.Events():
+			if ev.Type == core.EventResult {
+				goto done
+			}
+			if ev.Type == core.EventError {
+				t.Fatalf("unexpected error event: %v", ev.Error)
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for EventResult")
+		}
+	}
+done:
+
+	seenBytes, err := os.ReadFile(seenPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seen := string(seenBytes)
+	wantFile := filepath.Join(fallbackTmp, "msg-fallback", "notes.txt")
+	if !strings.Contains(seen, wantFile) {
+		t.Fatalf("expected fallback file %q, saw:\n%s", wantFile, seen)
+	}
+	hasImage := false
+	for _, line := range strings.Split(strings.TrimSpace(seen), "\n") {
+		if strings.HasPrefix(line, filepath.Join(fallbackTmp, "img_")) && strings.HasSuffix(line, ".png") {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		t.Fatalf("expected fallback img_*.png in %q, saw:\n%s", fallbackTmp, seen)
+	}
+	argsBytes, err := os.ReadFile(argsPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(argsBytes), wantFile) {
+		t.Fatalf("prompt args did not reference fallback file %q: %q", wantFile, string(argsBytes))
+	}
 }
