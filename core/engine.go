@@ -6239,6 +6239,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
 			case EventResult:
+				if !event.Done {
+					continue
+				}
 				// Prefer the full accumulated text over event.Content, which only
 				// contains the last assistant segment. Unlike the foreground reader
 				// this path never streams mid-turn text, so preferring textParts
@@ -6264,24 +6267,23 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					fullResponse = strings.Join(deliverParts, "")
 				}
 
-				// Match foreground finalization before adding our own footer:
-				// optionally hide agent-emitted status lines and always remove
-				// self-reported context markers from the delivered body.
+				// Only normalize agent metadata when a footer will be emitted. When
+				// it is disabled or empty, preserve the original unsolicited body.
+				statusFooter, _ := e.composeEventReplyFooter(replyAgent, agentSession, workspaceDir, event, fullResponse)
 				footerResponse := fullResponse
-				if e.display.HideAgentFooter {
+				if statusFooter != "" && e.display.HideAgentFooter {
 					footerResponse = stripAgentFooterLines(footerResponse)
 				}
-				visibleResponse := strings.TrimRight(ctxSelfReportRe.ReplaceAllString(footerResponse, ""), "\n ")
+				visibleResponse := footerResponse
+				if statusFooter != "" {
+					visibleResponse = strings.TrimRight(ctxSelfReportRe.ReplaceAllString(footerResponse, ""), "\n ")
+				}
 
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
 				outbound, silent := resolveUnsolicitedReply(visibleResponse)
 				if !silent && outbound != "" {
-					statusFooter, _ := e.composeEventReplyFooter(replyAgent, agentSession, workspaceDir, event, footerResponse)
-					sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
-						return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
-					}
-					_ = sendChunksWithStatusFooter(e.ctx, p, replyCtx, outbound, statusFooter, sendWorkspaceWithError)
+					_ = sendUnsolicitedChunksWithStatusFooter(e.ctx, p, replyCtx, outbound, statusFooter, e.sendWithError)
 				}
 
 				// Safety note: concurrent writes to session.History by the
@@ -10209,6 +10211,16 @@ func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, b
 }
 
 func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) error {
+	return sendChunksWithStatusFooterMode(ctx, p, replyCtx, body, statusFooter, sendFn, false)
+}
+
+// Unsolicited delivery historically attempts every chunk after a definite failure.
+// Only an ambiguous send stops it, to avoid duplicating a possibly delivered chunk.
+func sendUnsolicitedChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) error {
+	return sendChunksWithStatusFooterMode(ctx, p, replyCtx, body, statusFooter, sendFn, true)
+}
+
+func sendChunksWithStatusFooterMode(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error, continueOnFailure bool) error {
 	chunks := SplitMessageCodeFenceAware(body, maxPlatformMessageLen)
 	// sentAny tracks whether any message already reached the platform so a
 	// later send failure is reported as possible partial delivery, including
@@ -10216,15 +10228,29 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 	sentAny := false
 	partialErr := func(err error) error {
 		if sentAny {
-			return fmt.Errorf("reply partially delivered: %w; send error: %v", ErrMaybeDelivered, err)
+			return fmt.Errorf("reply partially delivered: %w; send error: %w", ErrMaybeDelivered, err)
 		}
 		return err
+	}
+	var sendErr error
+	sendChunk := func(chunk string) bool {
+		if err := sendFn(p, replyCtx, chunk); err != nil {
+			if errors.Is(err, ErrMaybeDelivered) || !continueOnFailure {
+				sendErr = errors.Join(sendErr, partialErr(err))
+				return false
+			}
+			sendErr = errors.Join(sendErr, err)
+			return true
+		}
+		sentAny = true
+		return true
 	}
 	for i, chunk := range chunks {
 		isLast := i == len(chunks)-1
 		if isLast && statusFooter != "" {
 			if sfs, ok := p.(StatusFooterSender); ok {
 				if err := sfs.SendWithStatusFooter(ctx, replyCtx, chunk, statusFooter); err == nil {
+					sentAny = true
 					continue
 				} else if errors.Is(err, ErrMaybeDelivered) {
 					// The footer send reported a failure but the message may
@@ -10233,7 +10259,7 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 					// report the failure and let the caller bail.
 					slog.Error("platform send failed (may have been delivered)",
 						"platform", p.Name(), "error", err, "content_len", len(chunk))
-					return err
+					return errors.Join(sendErr, partialErr(err))
 				} else {
 					slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 				}
@@ -10250,19 +10276,20 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 				} else {
 					tailChunks := SplitMessageCodeFenceAware(chunk, contentLimit)
 					for _, tailChunk := range tailChunks[:len(tailChunks)-1] {
-						if err := sendFn(p, replyCtx, tailChunk); err != nil {
-							return partialErr(err)
+						if !sendChunk(tailChunk) {
+							return sendErr
 						}
-						sentAny = true
 					}
 					chunk = appendReplyFooter(tailChunks[len(tailChunks)-1], statusFooter)
 				}
 			}
 		}
-		if err := sendFn(p, replyCtx, chunk); err != nil {
-			return partialErr(err)
+		if !sendChunk(chunk) {
+			return sendErr
 		}
-		sentAny = true
+	}
+	if sendErr != nil {
+		return partialErr(sendErr)
 	}
 	return nil
 }

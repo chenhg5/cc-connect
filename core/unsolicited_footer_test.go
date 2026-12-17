@@ -6,12 +6,20 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
 )
 
 func newUnsolicitedFooterTestEngine(t *testing.T, footerEnabled bool) (*Engine, *stubPlatformEngine, *controllableAgentSession, *Session) {
+	t.Helper()
+	p := &stubPlatformEngine{n: "test"}
+	e, sess, session := startUnsolicitedFooterTestEngine(t, p, footerEnabled)
+	return e, p, sess, session
+}
+
+func startUnsolicitedFooterTestEngine(t *testing.T, p Platform, footerEnabled bool) (*Engine, *controllableAgentSession, *Session) {
 	t.Helper()
 
 	homeDir := t.TempDir()
@@ -39,7 +47,6 @@ func newUnsolicitedFooterTestEngine(t *testing.T, footerEnabled bool) (*Engine, 
 			}},
 		},
 	}
-	p := &stubPlatformEngine{n: "test"}
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 	e.SetShowContextIndicator(true)
 	e.SetShowWorkdirIndicator(true)
@@ -58,7 +65,7 @@ func newUnsolicitedFooterTestEngine(t *testing.T, footerEnabled bool) (*Engine, 
 	e.startUnsolicitedReader(state, session, e.sessions, sessionKey, workDir)
 	t.Cleanup(func() { e.stopUnsolicitedReader(state) })
 
-	return e, p, sess, session
+	return e, sess, session
 }
 
 func TestUnsolicitedFooter_EventResultIncludesFooter(t *testing.T) {
@@ -128,6 +135,223 @@ func TestUnsolicitedFooter_Disabled(t *testing.T) {
 	}
 	if sent[0] != "background task finished" {
 		t.Fatalf("final reply = %q, want no footer", sent[0])
+	}
+}
+
+func TestUnsolicitedFooter_DisabledPreservesMetadata(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		content string
+		want    string
+		hide    bool
+	}{
+		{name: "context marker", content: "background task finished\n\n[ctx: ~42%]", want: "background task finished\n\n[ctx: ~42%]"},
+		{name: "context marker with hide enabled", content: "background task finished\n\n[ctx: ~42%]", want: "background task finished\n\n[ctx: ~42%]", hide: true},
+		{name: "context marker only", content: "[ctx: ~42%]", want: "[ctx: ~42%]"},
+		{name: "agent status line", content: "background task finished\n\n*claude-opus-4-8[1m] · out 788 · in 442 cw 0 cr 395.1k · ctx 40%*", want: "background task finished\n\n*claude-opus-4-8[1m] · out 788 · in 442 cw 0 cr 395.1k · ctx 40%*", hide: true},
+		{name: "trailing whitespace", content: "background task finished  \n", want: "background task finished  \n"},
+		{name: "trailing NO_REPLY", content: "background task finished\n[ctx: ~42%]\nNO_REPLY", want: "background task finished\n[ctx: ~42%]"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, sess, _ := newUnsolicitedFooterTestEngine(t, false)
+			e.SetDisplayConfig(DisplayCfg{HideAgentFooter: tc.hide})
+			sess.events <- Event{Type: EventResult, Content: tc.content, Done: true}
+			sent := waitForPlatformSend(p, 1, 5*time.Second)
+			if len(sent) != 1 || sent[0] != tc.want {
+				t.Fatalf("sent = %#v, want %q", sent, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnsolicitedFooter_EmptyFooterPreservesMetadata(t *testing.T) {
+	e, p, sess, _ := newUnsolicitedFooterTestEngine(t, true)
+	e.SetShowContextIndicator(false)
+	e.SetShowWorkdirIndicator(false)
+	e.SetDisplayConfig(DisplayCfg{HideAgentFooter: true})
+	body := "background task finished\n\n*claude-opus-4-8[1m] · out 788 · in 442 cw 0 cr 395.1k · ctx 40%*\n[ctx: ~42%]"
+	sess.events <- Event{Type: EventResult, Content: body, Done: true}
+	sent := waitForPlatformSend(p, 1, 5*time.Second)
+	if len(sent) != 1 || sent[0] != body {
+		t.Fatalf("sent = %#v, want %q", sent, body)
+	}
+}
+
+func TestUnsolicitedFooter_NonTerminalResultPreservesText(t *testing.T) {
+	_, p, sess, session := newUnsolicitedFooterTestEngine(t, true)
+	sess.events <- Event{Type: EventText, Content: "partial report"}
+	sess.events <- Event{Type: EventResult, Done: false, Content: "not a final response"}
+	// This event is a barrier: the reader has finished handling the previous event
+	// before it consumes this one, and the tool event itself never sends anything.
+	sess.events <- Event{Type: EventToolUse, ToolName: "barrier"}
+	deadline := time.Now().Add(5 * time.Second)
+	for len(sess.events) != 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if len(sess.events) != 0 {
+		t.Fatal("reader did not consume non-terminal event")
+	}
+	if sent := p.getSent(); len(sent) != 0 {
+		t.Fatalf("non-terminal event sent %q", sent)
+	}
+	if history := session.GetHistory(0); len(history) != 0 {
+		t.Fatalf("non-terminal event recorded history: %+v", history)
+	}
+	sess.events <- Event{Type: EventText, Content: " and final report"}
+	sess.events <- Event{Type: EventResult, Done: true, Content: "final report"}
+	sent := waitForPlatformSend(p, 1, 5*time.Second)
+	want := "partial report and final report\n\n*gpt-5.4 · xhigh · 100% left · ~/codes/cc-connect*"
+	if len(sent) != 1 || sent[0] != want {
+		t.Fatalf("sent = %#v, want %q", sent, want)
+	}
+	if history := session.GetHistory(0); len(history) != 1 || history[0].Content != "partial report and final report" {
+		t.Fatalf("history = %+v, want the complete background reply only", history)
+	}
+}
+
+func TestUnsolicitedFooter_ReferenceRendering(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		footer bool
+		empty  bool
+		want   string
+	}{
+		{name: "disabled", footer: false, want: "See /workspace/src/main.go"},
+		{name: "empty", footer: true, empty: true, want: "See /workspace/src/main.go"},
+		{name: "enabled", footer: true, want: "See /workspace/src/main.go\n\n*gpt-5.4 · xhigh · 100% left · ~/codes/cc-connect*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "feishu"}
+			engine, sess, _ := startUnsolicitedFooterTestEngine(t, p, tc.footer)
+			engine.agent = &namedUnsolicitedFooterAgent{stubReplyFooterAgent: engine.agent.(*stubReplyFooterAgent), name: "codex"}
+			if tc.empty {
+				engine.SetShowContextIndicator(false)
+				engine.SetShowWorkdirIndicator(false)
+			}
+			engine.SetReferenceConfig(ReferenceRenderCfg{NormalizeAgents: []string{"codex"}, RenderPlatforms: []string{"feishu"}})
+			sess.events <- Event{Type: EventResult, Content: "See /workspace/src/main.go", Done: true}
+			sent := waitForPlatformSend(p, 1, 5*time.Second)
+			if len(sent) != 1 || sent[0] != tc.want {
+				t.Fatalf("sent = %#v, want %q", sent, tc.want)
+			}
+		})
+	}
+}
+
+type namedUnsolicitedFooterAgent struct {
+	*stubReplyFooterAgent
+	name string
+}
+
+func (a *namedUnsolicitedFooterAgent) Name() string { return a.name }
+
+type unsolicitedFailurePlatform struct {
+	stubPlatformEngine
+	mu      sync.Mutex
+	calls   []string
+	failAt  int
+	failErr error
+}
+
+func (p *unsolicitedFailurePlatform) Send(_ context.Context, _ any, content string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.calls = append(p.calls, content)
+	if len(p.calls) == p.failAt {
+		return p.failErr
+	}
+	return nil
+}
+
+func (p *unsolicitedFailurePlatform) getCalls() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.calls...)
+}
+
+func TestUnsolicitedFooter_SendFailureContinuesLaterChunks(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failAt    int
+		wantCalls int
+		footer    bool
+	}{
+		{name: "first chunk without footer", failAt: 1, wantCalls: 3},
+		{name: "first chunk with footer", failAt: 1, wantCalls: 3, footer: true},
+		{name: "middle chunk with footer", failAt: 2, wantCalls: 3, footer: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &unsolicitedFailurePlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, failAt: tc.failAt, failErr: errors.New("chunk rejected")}
+			_, sess, _ := startUnsolicitedFooterTestEngine(t, p, tc.footer)
+			body := strings.Repeat("x", maxPlatformMessageLen*2+100)
+			sess.events <- Event{Type: EventResult, Content: body, Done: true}
+			deadline := time.Now().Add(5 * time.Second)
+			for len(p.getCalls()) < tc.wantCalls && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			calls := p.getCalls()
+			if len(calls) != tc.wantCalls {
+				t.Fatalf("send calls = %d, want %d", len(calls), tc.wantCalls)
+			}
+			if tc.footer && !strings.Contains(calls[len(calls)-1], "gpt-5.4") {
+				t.Fatalf("last chunk did not carry footer: %q", calls[len(calls)-1])
+			}
+		})
+	}
+}
+
+func TestUnsolicitedFooter_SendErrors(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	body := strings.Repeat("x", maxPlatformMessageLen*2+100)
+	for _, tc := range []struct {
+		name        string
+		failures    map[int]error
+		wantCalls   int
+		wantPartial bool
+	}{
+		{name: "first failure", failures: map[int]error{1: errors.New("first")}, wantCalls: 3, wantPartial: true},
+		{name: "all failures", failures: map[int]error{1: errors.New("first"), 2: errors.New("second"), 3: errors.New("third")}, wantCalls: 3},
+		{name: "ambiguous failure", failures: map[int]error{2: ErrMaybeDelivered}, wantCalls: 2, wantPartial: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			err := sendUnsolicitedChunksWithStatusFooter(context.Background(), p, "ctx", body, "", func(Platform, any, string) error {
+				calls++
+				return tc.failures[calls]
+			})
+			if calls != tc.wantCalls || err == nil || errors.Is(err, ErrMaybeDelivered) != tc.wantPartial {
+				t.Fatalf("calls=%d err=%v, want calls=%d ambiguous=%v", calls, err, tc.wantCalls, tc.wantPartial)
+			}
+			for _, failure := range tc.failures {
+				if failure != nil && !errors.Is(err, failure) {
+					t.Fatalf("err=%v does not retain %v", err, failure)
+				}
+			}
+		})
+	}
+}
+
+func TestUnsolicitedFooter_StructuredFooterSendAfterEarlierFailure(t *testing.T) {
+	p := &stubFooterSendingPlatform{}
+	firstErr := errors.New("first chunk rejected")
+	calls := 0
+	body := strings.Repeat("x", maxPlatformMessageLen+100)
+	err := sendUnsolicitedChunksWithStatusFooter(context.Background(), p, "ctx", body, "footer", func(Platform, any, string) error {
+		calls++
+		return firstErr
+	})
+	if calls != 1 || len(p.footerCalls) != 1 || !errors.Is(err, firstErr) || !errors.Is(err, ErrMaybeDelivered) {
+		t.Fatalf("calls=%d footer calls=%d err=%v, want one failed body and a successful final footer", calls, len(p.footerCalls), err)
+	}
+
+	p = &stubFooterSendingPlatform{maybeSent: true}
+	calls = 0
+	err = sendUnsolicitedChunksWithStatusFooter(context.Background(), p, "ctx", body, "footer", func(Platform, any, string) error {
+		calls++
+		return nil
+	})
+	if calls != 1 || len(p.footerCalls) != 1 || !errors.Is(err, ErrMaybeDelivered) {
+		t.Fatalf("calls=%d footer calls=%d err=%v, want no inline retry of ambiguous footer", calls, len(p.footerCalls), err)
 	}
 }
 
