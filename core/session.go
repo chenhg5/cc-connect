@@ -421,6 +421,22 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	s.AgentType = agentType
 }
 
+// clearFailedResume only invalidates the binding that the current writer
+// tried to resume. A late error cannot clear a newer turn's thread.
+func (s *Session) clearFailedResume(f *ResumeFailure, gen uint64) bool {
+	if f == nil || f.RetryFresh == nil || f.SessionID == "" || f.SessionID == ContinueSession {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.AgentSessionID != f.SessionID || (gen != 0 && (!s.busy || s.lockGen != gen)) {
+		return false
+	}
+	s.recordPastAgentSessionID()
+	s.AgentSessionID = ""
+	return true
+}
+
 // CompareAndSetAgentSessionID sets the agent session ID only if it is currently
 // empty or still holds the erroneous persisted ContinueSession sentinel.
 // Returns true if the value was set, false if a real session ID was already stored.
