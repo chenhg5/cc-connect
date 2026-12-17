@@ -912,6 +912,13 @@ cc-connect send --tts "你好"
 
 `[[hooks]]` 规则可以在生命周期事件发生时执行 shell 命令或向 HTTP 端点 POST 数据。事件名包括 `message.received`、`message.sent`、`session.started`、`session.ended`、`turn.cancelled`、`cron.triggered`、`timer.triggered`、`permission.requested`、`error`，以及通配符 `*`。
 
+### `message.received` 字段
+
+当入站消息带有平台侧消息 ID 时，`message.received` 钩子会附带该 ID（为空时省略；其他事件不设置该字段）：
+
+- **HTTP 钩子（`type = "http"`）**：在 JSON 请求体中作为可选字符串字段 `message_id` 发送。若消费端使用严格 JSON Schema 校验请求载荷，请允许可选的 `message_id` 字段。
+- **命令钩子（`type = "command"`）**：通过环境变量 `CC_HOOK_MESSAGE_ID` 传入。
+
 ### `/stop` 与 `turn.cancelled`
 
 对于支持优雅取消的 Agent（Claude Code 与 ACP 系 Agent），`/stop` 只中断当前这一轮，Agent 进程与会话保持存活，因此之后 `/compress`、`/clear`、`/resume` 仍然可用。也就是说，一次 stop 不再必然意味着会话结束。
