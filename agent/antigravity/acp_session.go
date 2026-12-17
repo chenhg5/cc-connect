@@ -120,18 +120,14 @@ type agyACPSession struct {
 	idleTools             map[string]struct{}
 	idleAnonymousTools    int
 	idleContextStop       func() bool
+	cmd                   *exec.Cmd
+	standby               *agyACPStandbyPool
+	standbySpec           agyACPStandbySpec
+	procCancel            context.CancelFunc
+	supportsClose         bool
 }
 
-func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
-	absDir, err := filepath.Abs(workDir)
-	if err != nil {
-		return nil, err
-	}
-	s := &agyACPSession{
-		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
-		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
-		idleTools: make(map[string]struct{}),
-	}
+func buildAgyACPArgs(extraArgs []string, mode string) []string {
 	args := append(append([]string{}, extraArgs...), "acp")
 	switch mode {
 	case "yolo":
@@ -139,6 +135,54 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 	case "plan":
 		args = append(args, "--sandbox")
 	}
+	return args
+}
+
+func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
+	return newAgyACPSessionWithStandby(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, nil)
+}
+
+func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, standby *agyACPStandbyPool) (*agyACPSession, error) {
+	absDir, err := filepath.Abs(workDir)
+	if err != nil {
+		return nil, err
+	}
+	args := buildAgyACPArgs(extraArgs, mode)
+	s := &agyACPSession{
+		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
+		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
+		idleTools: make(map[string]struct{}),
+		standby:   standby,
+	}
+	if standby != nil {
+		s.standbySpec = buildAgyACPStandbySpec(command, args, absDir, env)
+		if slot := standby.claim(s.standbySpec); slot != nil {
+			if lines, ok := slot.attach(); ok {
+				s.cmd = slot.cmd
+				s.stdin = slot.stdin
+				s.nextID = slot.nextID
+				stopWatch := context.AfterFunc(s.ctx, slot.terminate)
+				s.procCancel = func() {
+					stopWatch()
+					slot.terminate()
+				}
+				s.supportsClose = slot.supportsClose
+				s.wg.Add(1)
+				go s.readACPClaimed(slot, lines)
+				if err := s.initializeACPSession(resumeID, true); err != nil {
+					_ = s.Close()
+					return nil, err
+				}
+				s.stateMu.Lock()
+				s.ready = true
+				s.stateMu.Unlock()
+				s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
+				return s, nil
+			}
+			slot.stop()
+		}
+	}
+
 	cmd := exec.CommandContext(s.ctx, command, args...)
 	cmd.Dir = absDir
 	cmd.Env = core.MergeEnv(os.Environ(), env)
@@ -160,9 +204,10 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 		s.cancel()
 		return nil, fmt.Errorf("antigravity ACP start: %w", err)
 	}
+	s.cmd = cmd
 	s.wg.Add(1)
 	go s.readACP(cmd, stdout)
-	if err := s.initializeACP(resumeID); err != nil {
+	if err := s.initializeACPSession(resumeID, false); err != nil {
 		_ = s.Close()
 		return nil, err
 	}
@@ -174,11 +219,19 @@ func newAgyACPSession(ctx context.Context, command string, extraArgs []string, w
 }
 
 func (s *agyACPSession) initializeACP(resumeID string) error {
-	if _, err := s.callACP("initialize", map[string]any{
-		"protocolVersion": 1, "clientCapabilities": map[string]any{},
-		"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
-	}); err != nil {
-		return err
+	return s.initializeACPSession(resumeID, false)
+}
+
+func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize bool) error {
+	if !skipInitialize {
+		initResult, err := s.callACP("initialize", map[string]any{
+			"protocolVersion": 1, "clientCapabilities": map[string]any{},
+			"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
+		})
+		if err != nil {
+			return err
+		}
+		s.supportsClose = parseInitSupportsSessionClose(initResult)
 	}
 	method := "session/new"
 	params := map[string]any{"cwd": s.workDir, "mcpServers": []any{}}
@@ -258,6 +311,10 @@ func (s *agyACPSession) requestACP(method string, params any) (string, map[strin
 }
 
 func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, error) {
+	return s.callACPWithTimeout(method, params, 45*time.Second)
+}
+
+func (s *agyACPSession) callACPWithTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {
 	s.stateMu.Lock()
 	id, request := s.requestACP(method, params)
 	ch := make(chan agyACPReply, 1)
@@ -268,7 +325,7 @@ func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, err
 	if err != nil {
 		return nil, err
 	}
-	timer := time.NewTimer(45 * time.Second)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	select {
 	case reply := <-ch:
@@ -598,6 +655,47 @@ func (s *agyACPSession) readACP(cmd *exec.Cmd, stdout io.ReadCloser) {
 	if err == nil {
 		err = io.EOF
 	}
+	s.finishACPRead(err)
+}
+
+func (s *agyACPSession) readACPClaimed(slot *agyACPStandbySlot, lines <-chan []byte) {
+	defer s.wg.Done()
+	for line := range lines {
+		s.dispatchACP(line)
+	}
+	s.alive.Store(false)
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	timer := time.NewTimer(agyACPReadEOFWaitGrace)
+	exited := false
+	var err error
+	select {
+	case <-slot.exited:
+		exited = true
+		err = slot.exitError()
+	case <-timer.C:
+	case <-s.ctx.Done():
+		err = s.ctx.Err()
+	}
+	timer.Stop()
+	if !exited {
+		slot.terminate()
+		if slot.cmd != nil && slot.cmd.Process != nil {
+			_ = slot.cmd.Process.Kill()
+		}
+		<-slot.exited
+		if err == nil {
+			err = slot.exitError()
+		}
+	}
+	if err == nil {
+		err = io.EOF
+	}
+	s.finishACPRead(err)
+}
+
+func (s *agyACPSession) finishACPRead(err error) {
 	s.stateMu.Lock()
 	s.alive.Store(false)
 	for _, ch := range s.waiters {
@@ -1197,6 +1295,21 @@ func (s *agyACPSession) CancelTurn() error {
 }
 
 func (s *agyACPSession) Close() error {
+	var cleanClose, supportsClose bool
+	var sessionID string
+	// Never block on stateMu before s.cancel(): readACP may hold stateMu while
+	// blocked in emitACP into an undrained event buffer.
+	if s.stateMu.TryLock() {
+		cleanClose = s.ready && len(s.prompts) == 0 && s.ctx.Err() == nil && s.alive.Load() && s.turnError == nil
+		sessionID = s.CurrentSessionID()
+		supportsClose = s.supportsClose
+		s.stateMu.Unlock()
+		cleanClose = cleanClose && sessionID != ""
+	}
+	if cleanClose && supportsClose {
+		_, _ = s.callACPWithTimeout("session/close", map[string]any{"sessionId": sessionID}, 200*time.Millisecond)
+	}
+
 	// Unblock a reader emitting into a full event buffer before taking its
 	// state lock; the engine may have stopped consuming events already.
 	s.alive.Store(false)
@@ -1204,6 +1317,9 @@ func (s *agyACPSession) Close() error {
 		s.idleContextStop()
 	}
 	s.cancel()
+	if s.procCancel != nil {
+		s.procCancel()
+	}
 	s.stateMu.Lock()
 	s.turnTerminalPending = false
 	if s.turnTimer != nil {
@@ -1213,8 +1329,14 @@ func (s *agyACPSession) Close() error {
 	s.turnDeadline = time.Time{}
 	s.cancelIdleWakeLocked()
 	s.stateMu.Unlock()
-	_ = s.stdin.Close()
-	return s.antigravitySession.Close()
+	if s.stdin != nil {
+		_ = s.stdin.Close()
+	}
+	closeErr := s.antigravitySession.Close()
+	if closeErr == nil && cleanClose && s.standby != nil && s.standbySpec.Key != "" {
+		s.standby.scheduleWarm(s.standbySpec)
+	}
+	return closeErr
 }
 
 // These are disjoint ACP per-prompt counters, not cumulative session totals.
