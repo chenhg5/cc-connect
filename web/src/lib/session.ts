@@ -16,27 +16,58 @@ function meaningful(value?: string): string {
   return text;
 }
 
+// rawLabel keeps opaque IDs as a last-resort label while still dropping
+// placeholder names such as "default".
+function rawLabel(value?: string): string {
+  const text = (value || '').trim();
+  if (!text || PLACEHOLDER_NAMES.has(text.toLowerCase())) return '';
+  return text;
+}
+
 // sessionTitle picks the most useful label for a session.
 // - group-wide session: the group name
 // - per-user session inside a group: group name · user name
 // - direct chat: the other person's name
-// Placeholder names and raw IDs are skipped; when nothing meaningful is left
-// the caller-provided fallback (or the short session id) is used instead.
+// Real names are preferred, opaque IDs are used only when nothing better
+// exists; placeholder names are always dropped.
 export function sessionTitle(
   session: Pick<Session, 'id' | 'name' | 'user_name' | 'chat_name' | 'chat_type' | 'chat_scope'>,
   fallbackLabel?: string,
 ): string {
   const fallback = fallbackLabel || (session.id ? session.id.slice(0, 8) : '');
-  const user = meaningful(session.user_name);
+  const user = meaningful(session.user_name) || rawLabel(session.user_name);
   if (session.chat_type === 'group') {
-    const group = meaningful(session.chat_name) || meaningful(session.name) || user || fallback;
+    const group =
+      meaningful(session.chat_name) ||
+      meaningful(session.name) ||
+      meaningful(session.user_name) ||
+      rawLabel(session.chat_name) ||
+      rawLabel(session.name) ||
+      rawLabel(session.user_name) ||
+      fallback;
     if (session.chat_scope === 'user' && user && group !== user) {
       return `${group} · ${user}`;
     }
     return group;
   }
   if (session.chat_type === 'direct') {
-    return meaningful(session.user_name) || meaningful(session.name) || meaningful(session.chat_name) || fallback;
+    return (
+      meaningful(session.user_name) ||
+      meaningful(session.name) ||
+      meaningful(session.chat_name) ||
+      rawLabel(session.user_name) ||
+      rawLabel(session.chat_name) ||
+      rawLabel(session.name) ||
+      fallback
+    );
   }
-  return meaningful(session.chat_name) || meaningful(session.name) || meaningful(session.user_name) || fallback;
+  return (
+    meaningful(session.chat_name) ||
+    meaningful(session.name) ||
+    meaningful(session.user_name) ||
+    rawLabel(session.chat_name) ||
+    rawLabel(session.name) ||
+    rawLabel(session.user_name) ||
+    fallback
+  );
 }
