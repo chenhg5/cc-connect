@@ -164,6 +164,7 @@ type Platform struct {
 	ackEmoji                   string
 	doneEmoji                  string
 	allowFrom                  string
+	groupAllowFrom             map[string]string
 	allowChat                  string
 	groupOnly                  bool
 	groupReplyAll              bool
@@ -461,6 +462,75 @@ func parseGroupReplyAllChats(raw any) (map[string]struct{}, error) {
 	return result, nil
 }
 
+func parseGroupAllowFrom(raw any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	parseEntry := func(chatID string, val any) (string, error) {
+		switch typed := val.(type) {
+		case string:
+			return strings.TrimSpace(typed), nil
+		case []string:
+			parts := make([]string, 0, len(typed))
+			for _, item := range typed {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			return strings.Join(parts, ","), nil
+		case []any:
+			parts := make([]string, 0, len(typed))
+			for i, item := range typed {
+				text, ok := item.(string)
+				if !ok {
+					return "", fmt.Errorf("chat %q entry %d must be a string, got %T", chatID, i, item)
+				}
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			return strings.Join(parts, ","), nil
+		default:
+			return "", fmt.Errorf("chat %q must be a comma-separated string or string array, got %T", chatID, val)
+		}
+	}
+
+	result := make(map[string]string)
+	switch typed := raw.(type) {
+	case map[string]string:
+		for k, v := range typed {
+			chatID := strings.TrimSpace(k)
+			if chatID == "" {
+				continue
+			}
+			if rule := strings.TrimSpace(v); rule != "" {
+				result[chatID] = rule
+			}
+		}
+	case map[string]any:
+		for k, v := range typed {
+			chatID := strings.TrimSpace(k)
+			if chatID == "" {
+				continue
+			}
+			rule, err := parseEntry(chatID, v)
+			if err != nil {
+				return nil, err
+			}
+			if rule != "" {
+				result[chatID] = rule
+			}
+		}
+	default:
+		return nil, fmt.Errorf("must be a map of chat_id to allow_from list, got %T", raw)
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	return result, nil
+}
+
 func newPlatform(name, domain string, opts map[string]any) (core.Platform, error) {
 	appID, _ := opts["app_id"].(string)
 	appSecret, _ := opts["app_secret"].(string)
@@ -501,6 +571,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	welcomeMessage, _ := opts["welcome_message"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
+	groupAllowFrom, err := parseGroupAllowFrom(opts["group_allow_from"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid group_allow_from: %w", name, err)
+	}
 	allowChat, _ := opts["allow_chat"].(string)
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
@@ -692,6 +766,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		ackEmoji:                   ackEmoji,
 		doneEmoji:                  doneEmoji,
 		allowFrom:                  allowFrom,
+		groupAllowFrom:             groupAllowFrom,
 		allowChat:                  allowChat,
 		groupOnly:                  groupOnly,
 		groupReplyAll:              groupReplyAll,
@@ -759,6 +834,18 @@ func (p *Platform) groupReplyAllForChat(chatID string) bool {
 	return p.groupReplyAll
 }
 
+// allowFromForChat returns the effective per-user allowlist for chatID.
+// If group_allow_from defines a rule for chatID, it overrides the platform-wide
+// allow_from list for that chat; otherwise allow_from applies.
+func (p *Platform) allowFromForChat(chatID string) string {
+	if len(p.groupAllowFrom) > 0 {
+		if rule, ok := p.groupAllowFrom[strings.TrimSpace(chatID)]; ok {
+			return rule
+		}
+	}
+	return p.allowFrom
+}
+
 func (p *Platform) tag() string { return p.platformName }
 
 func (p *Platform) dispatchPlatform() core.Platform {
@@ -794,6 +881,31 @@ func (p *Platform) getBotOpenID() string {
 
 func (p *Platform) KeepPreviewOnFinish() bool {
 	return p.useInteractiveCard
+}
+
+// ShouldKeepPreviewOnFinish implements core.PreviewFinishDecider. Interactive
+// preview cards are normally finalized in place, except when the final reply
+// resolves to a native Feishu <at> mention: Feishu only fires mention events
+// for MsgTypeText (not patched cards), so the preview card must be deleted and
+// replaced with a fresh MsgTypeText delivery.
+func (p *Platform) ShouldKeepPreviewOnFinish(ctx context.Context, rctx any, finalText string) bool {
+	if !p.useInteractiveCard {
+		return false
+	}
+	if finalText == "" || isCardJSON(finalText) {
+		return true
+	}
+	if hasResolvedMentionTag(finalText) {
+		return false
+	}
+	if !p.resolveMentions || !strings.Contains(finalText, "@") {
+		return true
+	}
+	rc, ok := rctx.(replyContext)
+	if !ok || rc.chatID == "" {
+		return true
+	}
+	return !hasResolvedMentionTag(p.resolveMentionsInContent(ctx, rc.chatID, finalText))
 }
 
 func (p *Platform) SetLifecycleHandler(h core.PlatformLifecycleHandler) {
@@ -1152,22 +1264,23 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		userID = event.Event.Operator.OpenID
 	}
 
-	// Check allow_from filter: skip card actions from users not authorized to
-	// command the agent. This mirrors the plain-text message handler's check so
-	// that clicking a card button (cmd:/perm:/nav:/act:/askq:) cannot bypass
-	// the per-user allowlist when the chat-level allow_chat filter admits the
-	// chat (Issue #1852).
-	if userID == "" || !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": card action from unauthorized user", "user", userID)
-		return nil, nil
-	}
-
 	chatID := ""
 	messageID := ""
 	if event.Event.Context != nil {
 		chatID = event.Event.Context.OpenChatID
 		messageID = event.Event.Context.OpenMessageID
 	}
+
+	// Check allow_from filter (with per-chat group_allow_from override): skip
+	// card actions from users not authorized to command the agent. This mirrors
+	// the plain-text message handler's check so that clicking a card button
+	// (cmd:/perm:/nav:/act:/askq:) cannot bypass the per-user allowlist when
+	// the chat-level allow_chat filter admits the chat (Issue #1852).
+	if userID == "" || !core.AllowList(p.allowFromForChat(chatID), userID) {
+		slog.Debug(p.tag()+": card action from unauthorized user", "user", userID, "chat_id", chatID)
+		return nil, nil
+	}
+
 	if chatID == "" {
 		chatID = userID
 	}
@@ -2307,7 +2420,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	soloChat := chatType == "group" && p.soloChatReplyAll && !groupReplyAllForChat && botOpenID != "" &&
 		!botMentioned && !atEveryone && len(msg.Mentions) == 0 && !legacyThreadAttachment &&
 		(!holdScoped || !canStageAttachment(msgType)) &&
-		core.AllowList(p.allowFrom, userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
+		core.AllowList(p.allowFromForChat(chatID), userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
 	triggered := botMentioned || atEveryone || soloChat
 
 	// When group_reply_all is enabled, optionally let another bot own messages
@@ -2328,7 +2441,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
 	stagedCandidate := false
 	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
-		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFrom, userID) {
+		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFromForChat(chatID), userID) {
 		stagedCandidate = p.hasStagedAttachments(sessionKey, userID)
 		if stagedCandidate {
 			triggered = true
@@ -2416,8 +2529,12 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 
-	if !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
+	effectiveAllowFrom := p.allowFrom
+	if chatType == "group" {
+		effectiveAllowFrom = p.allowFromForChat(chatID)
+	}
+	if !core.AllowList(effectiveAllowFrom, userID) {
+		slog.Debug(p.tag()+": message from unauthorized user", "user", userID, "chat_id", chatID)
 		// Announce the rejection only when the sender deliberately addressed
 		// the bot (p2p chat or explicit @mention). Group messages merely
 		// overheard via group_reply_all are dropped silently — replying to
@@ -4443,7 +4560,7 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	}
 	// Resolve mentions first so we can detect whether a real @mention is
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	if strings.TrimSpace(footer) == "" || strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`) {
+	if strings.TrimSpace(footer) == "" || hasResolvedMentionTag(content) {
 		if strings.TrimSpace(footer) != "" {
 			content += "\n\n" + footer
 		}
@@ -4658,6 +4775,10 @@ func detectMimeType(data []byte) string {
 	return "image/png"
 }
 
+func hasResolvedMentionTag(content string) bool {
+	return strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
+}
+
 func buildReplyContent(content string) (msgType string, body string) {
 	// Feishu does not generate mention events for <at> tags in card/post
 	// messages sent by bots. Force MsgTypeText when a real mention is present
@@ -4665,7 +4786,7 @@ func buildReplyContent(content string) (msgType string, body string) {
 	// recognizes it and notifies the target bot. Checking the resolved tag
 	// instead of a bare "@" avoids false positives on email addresses, URLs,
 	// and escaped characters.
-	hasMention := strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
+	hasMention := hasResolvedMentionTag(content)
 	if !containsMarkdown(content) || hasMention {
 		b, _ := json.Marshal(map[string]string{"text": content})
 		return larkim.MsgTypeText, string(b)

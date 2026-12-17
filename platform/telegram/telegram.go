@@ -116,6 +116,7 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient             *http.Client
@@ -239,6 +240,11 @@ func New(opts map[string]any) (core.Platform, error) {
 		}
 	}
 
+	var wakeWords []string
+	if v, ok := opts["wake_words"].(string); ok {
+		wakeWords = parseWakeWords(v)
+	}
+
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
@@ -246,6 +252,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
@@ -307,6 +314,8 @@ func (p *Platform) ProgressStyle() string {
 	}
 	return p.progressStyle
 }
+
+func (p *Platform) SupportsCommentaryFlush() bool { return true }
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
@@ -1184,7 +1193,8 @@ func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channe
 //   - Command with @thisbot suffix (e.g. /help@thisbot)
 //   - Command without @suffix (broadcast to all bots — accept it)
 //   - Command with @otherbot suffix → reject
-//   - Non-command: accept if bot is @mentioned or message is a reply to bot
+//   - Non-command: accept if bot is @mentioned, message is a reply to bot,
+//     or text/caption contains a configured wake word (wake_words option)
 func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 	p.mu.RLock()
 	self := p.selfUser
@@ -1225,6 +1235,10 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		}
 	}
 
+	if p.containsWakeWord(msg.Text) {
+		return true
+	}
+
 	// Check if replying to a message from this bot
 	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil {
 		slog.Debug("telegram: checking reply", "bot_id", self.ID, "reply_from_id", msg.ReplyToMessage.From.ID)
@@ -1245,7 +1259,39 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		}
 	}
 
+	if p.containsWakeWord(msg.Caption) {
+		return true
+	}
+
 	slog.Debug("telegram: ignoring group message not directed at bot", "chat", msg.Chat.ID, "bot", botName, "text_len", len(msg.Text), "entity_count", len(msg.Entities))
+	return false
+}
+
+// parseWakeWords splits a comma-separated wake_words option into trimmed,
+// lower-cased, non-empty words.
+func parseWakeWords(raw string) []string {
+	var words []string
+	for _, w := range strings.Split(raw, ",") {
+		if w = strings.ToLower(strings.TrimSpace(w)); w != "" {
+			words = append(words, w)
+		}
+	}
+	return words
+}
+
+// containsWakeWord reports whether text contains any configured wake word
+// (case-insensitive substring match). With no wake words configured it is
+// always false, so default group routing is unchanged.
+func (p *Platform) containsWakeWord(text string) bool {
+	if len(p.wakeWords) == 0 || strings.TrimSpace(text) == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, w := range p.wakeWords {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
 	return false
 }
 

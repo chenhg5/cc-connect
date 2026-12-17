@@ -440,11 +440,7 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 				slog.Error("wecom-ws: download file failed", "error", err)
 				continue
 			}
-			base := filepath.Base(strings.TrimSpace(fn))
-			if base == "" || base == "." {
-				base = "attachment"
-			}
-			mt := wecomInboundFileMime(base, buf)
+			base, mt := inboundFileMetadata(fn, buf)
 			fileAtts = append(fileAtts, core.FileAttachment{MimeType: mt, Data: buf, FileName: base})
 			parts.nameFileMarker(f, base)
 			slog.Info("wecom-ws: file downloaded", "bytes", len(buf), "mime", mt, "name", base)
@@ -470,8 +466,9 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 
 	dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 		SessionKey: sessionKey, Platform: "wecom",
-		MessageID: body.MsgID,
-		UserID:    body.From.UserID, UserName: body.From.UserID,
+		MessageID:     body.MsgID,
+		QuotedContent: strings.Join(quoted.content, "\n"),
+		UserID:        body.From.UserID, UserName: body.From.UserID,
 		ChatID: rctx.chatID, ChatName: chatName, ChatType: body.ChatType,
 		Content:      content,
 		ExtraContent: quotedContent,
