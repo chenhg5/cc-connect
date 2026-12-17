@@ -44,6 +44,35 @@ type Platform interface {
 	Stop() error
 }
 
+// StrictInboundAdmissionPlatform marks an adapter instance whose ordinary
+// MessageHandler deliveries must use the committed inbound continuation.
+// The adapter must choose this mode before Start; it cannot mix legacy and
+// strict deliveries on the same instance. The legacy handler fails closed
+// when this capability is true, except for explicitly marked, genuinely
+// timestamp-free original messages. A misconfigured Engine always rejects.
+type StrictInboundAdmissionPlatform interface {
+	RequiresStrictInboundAdmission() bool
+}
+
+// StrictInboundAdmissionBinder is called before Start, after Core has opened
+// the durable strict ledger. It is an optional adapter capability.
+type StrictInboundAdmissionBinder interface {
+	BindStrictInboundEngine(*Engine)
+}
+
+// StrictInboundStageResetter clears adapter-local staged members when an
+// authorized committed /new actually executes. Core calls it while holding
+// the admission gate; implementations may only take a short local stage lock.
+type StrictInboundStageResetter interface {
+	ClearStrictInboundStage(sessionKey, actorID string)
+}
+
+// CommentaryFlushPlatform opts a platform into receiving completed commentary
+// parts as independent messages during the current agent turn.
+type CommentaryFlushPlatform interface {
+	SupportsCommentaryFlush() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
@@ -64,6 +93,12 @@ var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session re
 // to send messages to users without an incoming message.
 type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
+}
+
+// QuotedQuestionReplyPolicy lets a platform require an explicit quoted question
+// for text answers in contexts where unrelated messages share a conversation.
+type QuotedQuestionReplyPolicy interface {
+	RequiresQuotedQuestionReply(replyCtx any) bool
 }
 
 // RelayGroupVisibilityTarget is an optional interface for platforms that
@@ -227,8 +262,12 @@ type SystemPromptSupporter interface {
 //   - the agent cannot determine the current project directory
 //
 // The engine treats a false return as "clear the stored ID and start fresh".
+//
+// cwd is the working directory previously reported for this session (empty when
+// none was captured, e.g. a record predating cwd capture). Validators use it to
+// locate the transcript, falling back to their configured work_dir when empty.
 type SessionIDValidator interface {
-	ValidateSessionID(ctx context.Context, sessionID string) bool
+	ValidateSessionID(ctx context.Context, sessionID, cwd string) bool
 }
 
 // TypingIndicator is an optional interface for platforms that can show a
@@ -418,6 +457,11 @@ type Agent interface {
 	Stop() error
 }
 
+type UserFacingError interface {
+	error
+	UserMessage() string
+}
+
 // AgentSession represents a running interactive agent session with a persistent process.
 type AgentSession interface {
 	// Send sends a user message (with optional images and files) to the running
@@ -450,6 +494,17 @@ type PermissionResult struct {
 // continues working. False means there is no active turn; use normal Send instead.
 type UserInputSteerer interface {
 	SteerUserInput(prompt string) (bool, error)
+}
+
+// PerTurnProcessSession is an optional interface for agent sessions whose
+// Send starts a new CLI process for every turn. A Send while a turn is still
+// running would start a second process on the same agent conversation; the
+// two processes then overwrite each other's steps in the conversation store
+// (losing one side from the agent's memory), and before the conversation ID
+// is known the second one opens a separate conversation. /ps therefore queues
+// the text as the next turn for these sessions instead of sending it.
+type PerTurnProcessSession interface {
+	SpawnsProcessPerTurn() bool
 }
 
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
@@ -574,6 +629,16 @@ type UsageSourceReporter interface {
 	GetUsageSource() string
 }
 
+// GoalContinuationProvider is an optional capability for sessions that can
+// observe a persisted goal and request an internal continuation.
+// Unknown status must be reported as known=false. A zero limit is unlimited.
+type GoalContinuationProvider interface {
+	GoalContinuationEnabled() bool
+	GoalStatus() (status string, known bool)
+	GoalContinuationPrompt() string
+	GoalContinuationLimit() int
+}
+
 // ContextUsage describes runtime context consumption for the active session.
 type ContextUsage struct {
 	// UsedTokens is the current token load to compare against ContextWindow when
@@ -635,7 +700,21 @@ type SkillCatalogProvider interface {
 	ListSkills(ctx context.Context) ([]*Skill, error)
 }
 
+// ErrSessionDeletionUncertain means an adapter could not confirm whether a
+// timed-out deletion stopped or committed. The ID must remain quarantined;
+// callers must not treat this as a safe rollback and reactivate it. Only a
+// later deletion attempt that succeeds lifts the quarantine.
+var ErrSessionDeletionUncertain = errors.New("session deletion outcome is uncertain; retry the deletion to confirm it, or verify the agent process and session before restarting")
+
+// ErrSessionDeletionNotSupported means the agent cannot delete sessions (for
+// example, its CLI does not implement the delete RPC). Callers show the
+// localized "not supported" message instead of the adapter error.
+var ErrSessionDeletionNotSupported = errors.New("agent does not support session deletion")
+
 // SessionDeleter is an optional interface for agents that support deleting sessions.
+// For a nonempty ID, a nil error confirms deletion. Unsupported operations and
+// failures must return an error so callers do not discard state for a session
+// that still exists.
 type SessionDeleter interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 }
@@ -742,6 +821,22 @@ type StreamingCard interface {
 // events through it instead of sending individual messages.
 type StreamingCardPlatform interface {
 	CreateStreamingCard(ctx context.Context, replyCtx any) (StreamingCard, error)
+}
+
+// CardPreviewPlatform opts into transient answer snapshots from agents that
+// can stream an answer before they know its final text.
+type CardPreviewPlatform interface {
+	StreamingCardPlatform
+	WantsCardPreviews() bool
+}
+
+type cardPreviewKey struct{}
+
+// CardPreviewsEnabled reports whether the current interactive session can
+// display EventCardPreview snapshots. Other sessions keep their normal stream.
+func CardPreviewsEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(cardPreviewKey{}).(bool)
+	return enabled
 }
 
 // CardStatus represents the visual status of a card header.
