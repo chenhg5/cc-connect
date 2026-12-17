@@ -24,17 +24,21 @@ const (
 )
 
 type replayClaim struct {
-	Scope      string    `json:"scope"`
-	Actor      string    `json:"actor"`
-	ReceivedAt time.Time `json:"received_at"`
+	Scope      string       `json:"scope"`
+	Actor      string       `json:"actor"`
+	ReceivedAt time.Time    `json:"received_at"`
+	ReceiptID  string       `json:"receipt_id,omitempty"`
+	Delivery   TaskDelivery `json:"delivery,omitempty"`
 }
 
 type replayStore struct {
-	mu      sync.Mutex
-	path    string
-	claims  map[string]replayClaim
-	loadErr error
-	closed  bool
+	mu              sync.Mutex
+	path            string
+	claims          map[string]replayClaim
+	loadErr         error
+	closed          bool
+	strict          bool               // all writers use target-directory atomic rename in token mode
+	strictWriteHook func(string) error // fault injection; called under mu
 }
 
 func replayStorePath(sessionStorePath string) string {
@@ -157,6 +161,13 @@ func (s *replayStore) claimBatch(platform, namespace, legacySessionKey, actor st
 func (s *replayStore) saveLocked() error {
 	if s.path == "" {
 		return nil
+	}
+	if s.strict {
+		err := s.persistStrictLocked(s.claims)
+		if errors.Is(err, ErrReplayIndeterminate) {
+			s.loadErr = err
+		}
+		return err
 	}
 	data, err := json.Marshal(s.claims)
 	if err != nil {
