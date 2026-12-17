@@ -348,3 +348,80 @@ func TestBuildSendPayload_JSONRoundTrip(t *testing.T) {
 		t.Fatalf("decoded files = %#v", decoded.Files)
 	}
 }
+
+func TestParseSendArgs_CardFromFile(t *testing.T) {
+	t.Setenv("CC_SESSION_KEY", "feishu:oc_chat:ou_user")
+	path := filepath.Join(t.TempDir(), "card.json")
+	if err := os.WriteFile(path, []byte("  {\"schema\":\"2.0\",\"body\":{\"elements\":[]}}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	req, _, err := parseSendArgs([]string{"--card", path, "--uuid", "build-42"})
+	if err != nil {
+		t.Fatalf("parseSendArgs: %v", err)
+	}
+	if string(req.Card) != `{"schema":"2.0","body":{"elements":[]}}` || req.UUID != "build-42" || req.Message != "" {
+		t.Fatalf("req = %+v (card %s)", req, req.Card)
+	}
+	if req.SessionKey != "feishu:oc_chat:ou_user" {
+		t.Fatalf("session key = %q, want the CC_SESSION_KEY fallback", req.SessionKey)
+	}
+	payload, err := buildSendPayload(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(payload), `"card":{"schema":"2.0"`) || !strings.Contains(string(payload), `"uuid":"build-42"`) {
+		t.Fatalf("payload = %s", payload)
+	}
+}
+
+func TestParseSendArgs_CardRejections(t *testing.T) {
+	dir := t.TempDir()
+	card := filepath.Join(dir, "card.json")
+	notObject := filepath.Join(dir, "list.json")
+	if err := os.WriteFile(card, []byte(`{"body":{}}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(notObject, []byte(`[1,2]`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for name, args := range map[string][]string{
+		"with message":    {"--card", card, "-m", "hi"},
+		"with positional": {"--card", card, "hi"},
+		"with stdin":      {"--card", card, "--stdin"},
+		"with image":      {"--card", card, "--image", card},
+		"not an object":   {"--card", notObject},
+		"missing file":    {"--card", filepath.Join(dir, "nope.json")},
+		"uuid alone":      {"--uuid", "k", "-m", "hi"},
+		"with at-users":   {"--card", card, "--at-users", "u1,u2"},
+		"with at-all":     {"--card", card, "--at-all"},
+		"with cwd":        {"--card", card, "--cwd", dir},
+		"with work-dir":   {"--work-dir", dir, "--card", card},
+	} {
+		if _, _, err := parseSendArgs(args); err == nil {
+			t.Errorf("%s: expected an error", name)
+		}
+	}
+}
+
+// A card send answers with the card's message id, or "sent_without_id"
+// when the platform delivered it without one: that is a success with no id
+// to print, not an error, so `set -e` scripts do not abort and retry. Any
+// other answer without an id is an error: a script capturing the id must
+// not get an empty string and a zero exit status by accident.
+func TestCardSendResult(t *testing.T) {
+	if id, err := cardSendResult([]byte(`{"status":"ok","message_id":"om_1"}`)); err != nil || id != "om_1" {
+		t.Fatalf("cardSendResult = %q, %v", id, err)
+	}
+	if id, err := cardSendResult([]byte(`{"status":"sent_without_id","message_id":""}`)); err != nil || id != "" {
+		t.Fatalf("sent_without_id: cardSendResult = %q, %v", id, err)
+	}
+	for name, body := range map[string]string{
+		"no message_id":    `{"status":"ok"}`,
+		"empty message_id": `{"status":"ok","message_id":""}`,
+		"not JSON":         `ok`,
+	} {
+		if id, err := cardSendResult([]byte(body)); err == nil {
+			t.Errorf("%s: cardSendResult = %q, want an error", name, id)
+		}
+	}
+}
