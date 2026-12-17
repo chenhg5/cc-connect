@@ -1368,3 +1368,43 @@ func TestGoalRolloutReadsPastLineLargerThanTwoMiB(t *testing.T) {
 		})
 	}
 }
+
+func TestCodexSession_CloseReturnsErrorOnForceKillTimeout(t *testing.T) {
+	prevCloseTimeout := codexSessionCloseTimeout
+	prevForceKillWait := codexSessionForceKillWait
+	codexSessionCloseTimeout = 5 * time.Millisecond
+	codexSessionForceKillWait = 15 * time.Millisecond
+	t.Cleanup(func() {
+		codexSessionCloseTimeout = prevCloseTimeout
+		codexSessionForceKillWait = prevForceKillWait
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cs := &codexSession{
+		ctx:    ctx,
+		cancel: cancel,
+		events: make(chan core.Event),
+		cmds:   make(map[*exec.Cmd]struct{}),
+	}
+	cs.alive.Store(true)
+	cs.wg.Add(1)
+	released := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-released:
+		default:
+			close(released)
+			cs.wg.Done()
+		}
+	})
+
+	err := cs.Close()
+	if err == nil {
+		t.Fatal("Close() returned nil on timed-out force kill wait, want error")
+	}
+	if !strings.Contains(err.Error(), "timed out") {
+		t.Fatalf("Close() error = %v, want timeout error", err)
+	}
+	close(released)
+	cs.wg.Done()
+}

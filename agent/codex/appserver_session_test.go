@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -396,13 +397,29 @@ func TestAppServerSession_StderrLoopDrainsPastOverlongLine(t *testing.T) {
 	}
 }
 
-func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
+func TestAppServerSession_ResumeWorkDirAndHistoryOptions(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, tc := range []struct{ name, workDir, want string }{
+		{"absolute", dir, dir},
+		{"relative", "project", filepath.Join(dir, "project")},
+		{"default", ".", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkResumeOptions(t, tc.workDir, tc.want)
+		})
+	}
+}
+
+func checkResumeOptions(t *testing.T, workDir, wantCwd string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
 		ctx:     ctx,
+		workDir: workDir,
 		stdin:   stdin,
 		pending: make(map[int64]chan rpcResponseEnvelope),
 	}
@@ -426,6 +443,9 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 	}
 	if got := request.Params["threadId"]; got != "thread-existing" {
 		t.Fatalf("threadId = %#v, want thread-existing", got)
+	}
+	if got, ok := request.Params["cwd"]; ok != (wantCwd != "") || (ok && got != wantCwd) {
+		t.Errorf("cwd = %#v, want %q (omitted when empty)", got, wantCwd)
 	}
 	if got := request.Params["persistExtendedHistory"]; got != false {
 		t.Fatalf("persistExtendedHistory = %#v, want false", got)
@@ -904,6 +924,75 @@ func TestAppServerSession_HandleRequestUserInputEmitsAskQuestion(t *testing.T) {
 	}
 	if stdin.String() != "" {
 		t.Fatalf("request_user_input should not write before the answer, got %q", stdin.String())
+	}
+}
+
+func TestAppServerSession_ApprovalRequiresDecisionAndPreservesRPCID(t *testing.T) {
+	for _, method := range []string{"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"} {
+		for _, behavior := range []string{"allow", "deny"} {
+			t.Run(method+"/"+behavior, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				stdin := &lockedWriteCloser{}
+				s := &appServerSession{ctx: ctx, stdin: stdin, events: make(chan core.Event, 4), pendingApprovals: make(map[string]chan core.PermissionResult)}
+				s.handleServerRequest(serverRequestProbe(t, `42`, method, map[string]any{
+					"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1",
+					"command": "echo approval-test", "cwd": "/workspace", "reason": "approval-test",
+					"permissions": map[string]any{"network": map[string]any{"enabled": true}},
+				}))
+				var event core.Event
+				select {
+				case event = <-s.events:
+				case <-time.After(time.Second):
+					t.Fatal("approval event was not emitted")
+				}
+				if event.Type != core.EventPermissionRequest || event.RequestID != "42" || event.ToolName == "AskUserQuestion" || len(event.Questions) != 0 {
+					t.Fatalf("approval was misclassified: %+v", event)
+				}
+				if stdin.String() != "" {
+					t.Fatal("approval was answered before a user decision")
+				}
+				if err := s.RespondPermission("not-pending", core.PermissionResult{Behavior: "allow"}); err == nil {
+					t.Fatal("unknown approval ID was accepted")
+				}
+				if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: behavior}); err != nil {
+					t.Fatal(err)
+				}
+				var response struct {
+					ID     int `json:"id"`
+					Result struct {
+						Decision    string         `json:"decision"`
+						Permissions map[string]any `json:"permissions"`
+						Scope       string         `json:"scope"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal([]byte(waitForWrittenJSONLine(t, stdin)), &response); err != nil {
+					t.Fatal(err)
+				}
+				if response.ID != 42 {
+					t.Fatalf("RPC ID = %d, want 42", response.ID)
+				}
+				if method == "item/permissions/requestApproval" {
+					if behavior == "allow" && (len(response.Result.Permissions) != 1 || response.Result.Scope != "turn") {
+						t.Fatalf("unexpected permission grant: %+v", response.Result)
+					}
+					if behavior == "deny" && len(response.Result.Permissions) != 0 {
+						t.Fatalf("denied permissions were granted: %+v", response.Result)
+					}
+				} else {
+					want := "decline"
+					if behavior == "allow" {
+						want = "accept"
+					}
+					if response.Result.Decision != want {
+						t.Fatalf("decision = %q, want %q", response.Result.Decision, want)
+					}
+				}
+				if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: "allow"}); err == nil {
+					t.Fatal("completed approval accepted a second decision")
+				}
+			})
+		}
 	}
 }
 
@@ -1625,4 +1714,38 @@ func TestAppServerListenURL(t *testing.T) {
 			t.Errorf("appServerListenURL(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+func TestAppServerSession_CloseReturnsErrorOnTimeout(t *testing.T) {
+	prevWait := appServerCloseWait
+	appServerCloseWait = 20 * time.Millisecond
+	t.Cleanup(func() { appServerCloseWait = prevWait })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &appServerSession{
+		ctx:    ctx,
+		cancel: cancel,
+		events: make(chan core.Event),
+	}
+	s.alive.Store(true)
+	s.wg.Add(1)
+	released := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-released:
+		default:
+			close(released)
+			s.wg.Done()
+		}
+	})
+
+	err := s.Close()
+	if err == nil {
+		t.Fatal("Close() returned nil on timed-out worker shutdown, want error")
+	}
+	if !strings.Contains(err.Error(), "did not exit within") {
+		t.Fatalf("Close() error = %v, want timeout message", err)
+	}
+	close(released)
+	s.wg.Done()
 }

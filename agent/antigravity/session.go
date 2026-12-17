@@ -332,8 +332,13 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 		if processErr != nil {
 			slog.Error("antigravitySession: process failed", "error", processErr)
+			ev := core.Event{Type: core.EventError, Error: processErr}
+			if isAgyQuotaExhaustion(extractAgyStderrErrorLine(stderrMsg)) {
+				ev.Error = fmt.Errorf("quota exhausted")
+				ev.Metadata = map[string]any{"quota_exhausted": true}
+			}
 			select {
-			case as.events <- core.Event{Type: core.EventError, Error: processErr}:
+			case as.events <- ev:
 			case <-as.ctx.Done():
 			}
 		}
@@ -506,6 +511,17 @@ func (as *antigravitySession) CurrentSessionID() string {
 func (as *antigravitySession) Alive() bool {
 	return as.alive.Load()
 }
+
+// SpawnsProcessPerTurn reports that each Send runs its own `agy -p` process.
+// Two of them on one conversation each keep their own copy of it: steps
+// written by both under the same index overwrite each other, and the later
+// process consumes the inbox notices (background task results) the earlier
+// one is waiting on, leaving it running until --print-timeout.
+func (as *antigravitySession) SpawnsProcessPerTurn() bool {
+	return true
+}
+
+var _ core.PerTurnProcessSession = (*antigravitySession)(nil)
 
 func (as *antigravitySession) Close() error {
 	as.alive.Store(false)
