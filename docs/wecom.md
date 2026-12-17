@@ -69,6 +69,7 @@ allow_from = "*"
 |--------|------|------|
 | `mode` | ✅ | 必须为 `"websocket"` |
 | `bot_id` | ✅ | 智能机器人 BotID |
+| `require_quoted_answers` | ❌ | 默认关闭。开启后群聊追问改用带编号的文字消息。请引用当前追问并 @机器人作答，其他消息按普通请求处理。私聊不受影响。 |
 | `bot_secret` | ✅ | 智能机器人 Secret |
 | `ws_url` | ❌ | WebSocket 端点地址（默认 `wss://openws.work.weixin.qq.com`；**私有化部署**时改为你的私有地址，如 `wss://your-wecom-host:port/im_openws?bizid=<id>`） |
 | `allow_from` | ❌ | 允许的用户 ID（默认 `"*"` 允许所有） |
