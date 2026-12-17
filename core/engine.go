@@ -805,6 +805,9 @@ type pendingPermission struct {
 	CurrentQuestion int            // index of the question currently being asked
 	Resolved        chan struct{}  // closed when user responds
 	resolveOnce     sync.Once
+	responding      bool   // guarded by interactiveState.mu
+	retryable       bool   // failed receipt; guarded by interactiveState.mu
+	retryContent    string // last attempted answer; guarded by respondMu
 }
 
 func (s *interactiveState) stopSignal() <-chan struct{} {
@@ -4164,13 +4167,36 @@ found:
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return true
 	}
-	pending.respondMu.Lock()
-	defer pending.respondMu.Unlock()
+	// A slow adapter response must not serialize later message handlers behind
+	// an unbounded transport call. Only one callback owns the answer at a time.
+	if !pending.respondMu.TryLock() {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionSubmitting))
+		return true
+	}
+	releaseResponseLock := sync.OnceFunc(pending.respondMu.Unlock)
+	defer releaseResponseLock()
 	state.mu.Lock()
 	current := state.pending == pending && !state.stopped
+	retryable := pending.retryable
+	responding := pending.responding
 	state.mu.Unlock()
-	if !current {
+	if responding {
+		releaseResponseLock()
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionSubmitting))
 		return true
+	}
+	if !current {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionStale))
+		return true
+	}
+
+	// After a failed receipt, keep an explicit retry available without
+	// interpreting every subsequent message as an answer. A repeated answer
+	// or a fresh option click retries; unrelated text follows normal queuing.
+	if retryable && len(pending.Questions) > 0 && !msg.IsPermissionResponse {
+		if _, _, callback := parseAskQuestionCallback(content); !callback && strings.TrimSpace(content) != pending.retryContent {
+			return false
+		}
 	}
 	if msg.IsPermissionResponse && strings.HasPrefix(content, "perm:") {
 		parts := strings.SplitN(content, ":", 3)
@@ -4239,70 +4265,96 @@ found:
 		// All questions answered — build response and resolve
 		updatedInput := buildAskQuestionResponse(pending.ToolInput, pending.Questions, pending.Answers)
 
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
+		pending.retryContent = strings.TrimSpace(content)
+		if submitted, err := respondPendingPermission(state, pending, PermissionResult{
 			Behavior:     "allow",
 			UpdatedInput: updatedInput,
-		}); err != nil {
+		}, false, releaseResponseLock); err != nil {
 			slog.Error("failed to send AskUserQuestion response", "error", err)
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-		} else if !msg.CardAnswerRendered {
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
+		} else if submitted {
+			if !msg.CardAnswerRendered {
+				e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", q.Question, answer))
+			}
+		} else {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionStale))
 		}
-
-		state.mu.Lock()
-		state.pending = nil
-		state.mu.Unlock()
-		pending.resolve()
 		return true
 	}
 
 	lower := strings.ToLower(strings.TrimSpace(content))
 
-	if isApproveAllResponse(lower) {
-		state.mu.Lock()
-		state.approveAll = true
-		state.mu.Unlock()
-
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior:     "allow",
-			UpdatedInput: pending.ToolInput,
-		}); err != nil {
-			slog.Error("failed to send permission response", "error", err)
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-		} else {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionApproveAll))
+	result := PermissionResult{Behavior: "allow", UpdatedInput: pending.ToolInput}
+	confirmation := MsgPermissionAllowed
+	approveAll := isApproveAllResponse(lower)
+	switch {
+	case approveAll:
+		confirmation = MsgPermissionApproveAll
+	case isDenyResponse(lower):
+		result = PermissionResult{Behavior: "deny", Message: "User denied this tool use."}
+		confirmation = MsgPermissionDenied
+	case !isAllowResponse(lower):
+		if retryable && !msg.IsPermissionResponse {
+			return false
 		}
-	} else if isAllowResponse(lower) {
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior:     "allow",
-			UpdatedInput: pending.ToolInput,
-		}); err != nil {
-			slog.Error("failed to send permission response", "error", err)
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
-		} else if _, hasButtons := p.(InlineButtonSender); !hasButtons {
-			// Platforms with native inline buttons already acknowledge the click
-			// client-side (visited state); an extra text confirmation is noise.
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionAllowed))
-		}
-	} else if isDenyResponse(lower) {
-		if err := state.agentSession.RespondPermission(pending.RequestID, PermissionResult{
-			Behavior: "deny",
-			Message:  "User denied this tool use.",
-		}); err != nil {
-			slog.Error("failed to send deny response", "error", err)
-		}
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionDenied))
-	} else {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionHint))
 		return true
 	}
 
+	if submitted, err := respondPendingPermission(state, pending, result, approveAll, releaseResponseLock); err != nil {
+		slog.Error("failed to send permission response", "error", err)
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgError), err))
+	} else if submitted {
+		if _, hasButtons := p.(InlineButtonSender); confirmation != MsgPermissionAllowed || !hasButtons {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(confirmation))
+		}
+	} else {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionStale))
+	}
+	return true
+}
+
+// Reserve the request while delivering its response. A failed receipt leaves
+// a live request retryable, but always releases the foreground reader so it
+// can consume terminal events, restart its idle timer, and queue new work.
+// Withdrawal and a successful response cannot both own the request.
+func respondPendingPermission(state *interactiveState, pending *pendingPermission, result PermissionResult, approveAll bool, releaseResponseLock func()) (bool, error) {
 	state.mu.Lock()
-	state.pending = nil
+	if state.pending != pending || state.stopped || pending.responding || state.agentSession == nil {
+		inactive := state.pending != pending || state.stopped || state.agentSession == nil
+		if inactive && state.pending == pending {
+			state.pending = nil
+		}
+		state.mu.Unlock()
+		if inactive {
+			pending.resolve()
+		}
+		return false, nil
+	}
+	pending.responding = true
+	agentSession := state.agentSession
+	state.mu.Unlock()
+	// The state flag owns delivery now; release answer mutation protection
+	// before an adapter can block. A second callback gets an acknowledgement.
+	releaseResponseLock()
+
+	err := agentSession.RespondPermission(pending.RequestID, result)
+	alive := agentSession.Alive()
+	state.mu.Lock()
+	pending.responding = false
+	accepted := err == nil && state.pending == pending && !state.stopped
+	if state.pending == pending {
+		pending.retryable = err != nil && alive && !state.stopped
+		if !pending.retryable {
+			state.pending = nil
+		}
+	}
+	if accepted && approveAll {
+		state.approveAll = true
+	}
 	state.mu.Unlock()
 	pending.resolve()
-
-	return true
+	return accepted, err
 }
 
 // lookupPending returns the interactive state and its pending permission for
@@ -5271,6 +5323,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		eventsNeedResync: true,
 	}
 	e.noteAgentSessionID(newState, knownID)
+	if live, ok := agentSession.(StartupEventPreserver); ok && live.PreserveStartupEvents() {
+		newState.eventsNeedResync = false
+	}
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
 	state = newState
 	e.interactiveStates[sessionKey] = state
@@ -6470,6 +6525,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.mu.Unlock()
 	}
 
+	// Foreground retries expire with their turn, independently of the shared
+	// slot used by unsolicited questions. Never withdraw a replacement.
+	var foregroundPending *pendingPermission
+	clearForegroundPending := func() {
+		if foregroundPending == nil {
+			return
+		}
+		state.mu.Lock()
+		if state.pending == foregroundPending {
+			state.pending = nil
+		}
+		state.mu.Unlock()
+		foregroundPending.resolve()
+		foregroundPending = nil
+	}
+	defer clearForegroundPending()
 	var textParts []string
 	var segmentStart int            // index into textParts: text before this has been sent/displayed
 	var silentBoundary int          // index into textParts marking latest hidden tool/thinking boundary
@@ -7375,6 +7446,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				QuestionQuoteID: questionQuoteID(p, replyCtx),
 				Resolved:        make(chan struct{}),
 			}
+			clearForegroundPending()
+			foregroundPending = pending
 			state.mu.Lock()
 			pending.ActorID = state.currentActorID
 			state.pending = pending
@@ -7400,9 +7473,23 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			<-pending.Resolved
+			select {
+			case <-pending.Resolved:
+			case <-stopCh:
+				return
+			case <-e.ctx.Done():
+				return
+			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
 			slog.Info("permission resolved", "request_id", event.RequestID)
+			state.mu.Lock()
+			agentSession := state.agentSession
+			state.mu.Unlock()
+			if agentSession == nil || !agentSession.Alive() {
+				sp.discard()
+				e.cleanupInteractiveState(sessionKey, state)
+				return
+			}
 
 			// The stream preview was frozen+detached when this permission
 			// request was emitted, so any subsequent EventText in this turn
@@ -7434,6 +7521,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			clearForegroundPending()
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskCompleted)
 			deliveryOutcome := DeliveryDelivered
 			recordDelivery := func(outcome TaskDelivery) {
@@ -13306,7 +13394,7 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 	raw = strings.TrimSpace(raw)
 
 	if strings.HasPrefix(raw, "{") {
-		// JSON format: /provider add {"name":"relay","api_key":"sk-xxx",...}
+		// JSON format: /provider add followed by a provider JSON object.
 		var jp struct {
 			Name    string            `json:"name"`
 			APIKey  string            `json:"api_key"`
