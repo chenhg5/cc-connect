@@ -98,6 +98,7 @@ level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
 - **心跳**：每 30 秒发送 `ping`
 - **自动重连**：连接断开后指数退避重连（1s → 2s → 4s → ... → 30s max）
 - **图片回传**：通过 `aibot_upload_media_*` 上传临时素材，再用 `aibot_send_msg` 发送图片
+- **长表格**：定时任务等主动消息按完整行分页，续页重复表头和分隔行。单行与表头合计超过 2000 字节时，该行改用字段列表发送。
 - **限制**：同一机器人仅支持 1 个长连接；30 条/分钟、1000 条/小时
 
 ---
