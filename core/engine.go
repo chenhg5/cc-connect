@@ -357,6 +357,8 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
+	runtimeConfigGen      atomic.Uint64
 	name                  string
 	agent                 Agent
 	platforms             []Platform
@@ -659,6 +661,13 @@ type interactiveState struct {
 	// reply), drainPendingMessages restarts the session once the session
 	// goes idle so the next turn picks up the new model.
 	restartAfterTurn bool
+
+	// Runtime model/effort active when this state's agentSession was started;
+	// checked on reuse so POST /model recycles warm idle sessions cleanly.
+	hasRuntimeConfig bool
+	spawnedModel     string
+	spawnedEffort    string
+	spawnedConfigGen uint64
 }
 
 // latestUserMessageWatermarkLocked returns the highest UserMessageTimeMs among
@@ -4910,13 +4919,11 @@ func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionMan
 		}
 	}
 
+	inheritedModel, inheritedProviders, inheritedActive := e.workspaceAgentSeedSnapshot()
+
 	// Copy model from original agent if possible
-	if _, ok := opts["model"]; !ok {
-		if ma, ok := e.agent.(interface{ GetModel() string }); ok {
-			if m := ma.GetModel(); m != "" {
-				opts["model"] = m
-			}
-		}
+	if _, ok := opts["model"]; !ok && inheritedModel != "" {
+		opts["model"] = inheritedModel
 	}
 	// Copy permission mode
 	if _, ok := opts["mode"]; !ok {
@@ -4951,11 +4958,11 @@ func (e *Engine) getOrCreateWorkspaceAgent(workspace string) (Agent, *SessionMan
 	}
 
 	// Wire providers if original agent has them
-	if ps, ok := e.agent.(ProviderSwitcher); ok {
+	if len(inheritedProviders) > 0 || inheritedActive != "" {
 		if ps2, ok2 := agent.(ProviderSwitcher); ok2 {
-			ps2.SetProviders(ps.ListProviders())
-			if active := ps.GetActiveProvider(); active != nil && active.Name != "" {
-				ps2.SetActiveProvider(active.Name)
+			ps2.SetProviders(inheritedProviders)
+			if inheritedActive != "" {
+				ps2.SetActiveProvider(inheritedActive)
 			}
 		}
 	}
@@ -5045,6 +5052,20 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// while the first one is still alive and writing to the same transcript.
 	closeSettled := e.awaitSessionClose(sessionKey)
 
+	// Global lock order: e.modelMu -> e.interactiveMu -> state.mu.
+	// Holding e.modelMu across the reuse check and e.agent StartSession keeps
+	// runtime config snapshots atomic against concurrent model, effort, and
+	// provider mutations without ever acquiring e.modelMu inside interactiveMu.
+	e.modelMu.Lock()
+	modelLocked := true
+	unlockModel := func() {
+		if modelLocked {
+			modelLocked = false
+			e.modelMu.Unlock()
+		}
+	}
+	defer unlockModel()
+
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	// A reset can replace the Session while this turn waits for the old
@@ -5069,23 +5090,35 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		// wrong conversation context.
 		wantID := session.GetAgentSessionID()
 		currentID := state.agentSession.CurrentSessionID()
+		liveAgent := state.agent
+		if liveAgent == nil {
+			liveAgent = e.agent
+		}
+		wantModel, wantEffort, wantGen := e.runtimeConfigSnapshotLocked(liveAgent)
+		modelOrEffortChanged := (e.isPrimaryAgent(liveAgent) && state.spawnedConfigGen != wantGen) ||
+			(state.hasRuntimeConfig && (state.spawnedModel != wantModel || state.spawnedEffort != wantEffort))
 		// Reuse only when the live process matches what the Session expects:
 		// - IDs match (same Claude session), or
-		// - the process has not reported an ID yet (startup; empty want is OK).
+		// - the process has not reported an ID yet (startup; empty want is OK),
+		// - and neither model, effort, nor runtime config generation changed.
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
-		needRecycle := currentID != "" && (wantID == "" || wantID != currentID)
+		needRecycle := (currentID != "" && (wantID == "" || wantID != currentID)) || modelOrEffortChanged
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
 			state.mu.Unlock()
 			return state
 		}
+		if agentOverride != nil && !e.isPrimaryAgent(liveAgent) {
+			unlockModel()
+		}
 		// Tear down the stale agent so we start one that matches the Session below.
 		slog.Info("interactive session mismatch, recycling",
 			"session_key", sessionKey,
 			"want_agent_session", wantID,
 			"have_agent_session", currentID,
+			"model_or_effort_changed", modelOrEffortChanged,
 		)
 		e.stopUnsolicitedReader(state)
 		state.markStopped()
@@ -5100,6 +5133,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	agent := e.agent
 	if agentOverride != nil {
 		agent = agentOverride
+	}
+	if !e.isPrimaryAgent(agent) {
+		unlockModel()
 	}
 	ccKey := ccSessionKey
 	if ccKey == "" {
@@ -5154,7 +5190,9 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	// agent_session_id, producing "model X does not exist" errors when
 	// the model name is sent to the wrong base_url
 	// (cc-connect internal task t-20260614-qp7xnl).
-	restoreActiveProviderFromSession(agent, session)
+	if restoreActiveProviderFromSession(agent, session) && e.isPrimaryAgent(agent) {
+		e.runtimeConfigGen.Add(1)
+	}
 
 	// Resume only when we have a concrete saved agent session ID. If the session
 	// is unbound, force a fresh start instead of attaching to whichever CLI
@@ -5191,6 +5229,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	if cp, ok := p.(CardPreviewPlatform); ok && cp.WantsCardPreviews() {
 		sessionCtx = context.WithValue(sessionCtx, cardPreviewKey{}, true)
 	}
+	spawnedModel, spawnedEffort, spawnedGen := e.runtimeConfigSnapshotLocked(agent)
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	startedWith := startSessionID // the ID the harness that runs was started on
@@ -5215,6 +5254,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 					"session_key", sessionKey, "elapsed", startElapsed)
 			}
 		}
+		unlockModel()
 		if err != nil {
 			slog.Error("failed to start interactive session", "error", err, "elapsed", startElapsed)
 			e.hooks.Emit(HookEvent{
@@ -5230,6 +5270,7 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 			return state
 		}
 	}
+	unlockModel()
 	if startElapsed >= slowAgentStart {
 		slog.Warn("slow agent session start", "elapsed", startElapsed, "agent", agent.Name(), "session_id", startSessionID)
 	}
@@ -5269,6 +5310,10 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 		replyCtx:         replyCtx,
 		agent:            agent,
 		eventsNeedResync: true,
+		hasRuntimeConfig: true,
+		spawnedModel:     spawnedModel,
+		spawnedEffort:    spawnedEffort,
+		spawnedConfigGen: spawnedGen,
 	}
 	e.noteAgentSessionID(newState, knownID)
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
@@ -12122,7 +12167,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			models := switcher.AvailableModels(fetchCtx)
 
 			var sb strings.Builder
-			current := switcher.GetModel()
+			current, _, _ := e.runtimeConfigSnapshot(agent)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
@@ -12189,7 +12234,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		target = resolveModelSwitchTarget(target, models)
 	}
 
-	target, err = e.switchModelOnAgent(agent, target, agent == e.agent)
+	target, err = e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
 		return
@@ -12297,10 +12342,222 @@ func (e *Engine) switchModel(target string) (string, error) {
 	return e.switchModelOnAgent(e.agent, target, true)
 }
 
+// ErrInvalidModelUpdate indicates a runtime /model API call supplied an invalid
+// or unsupported model or reasoning effort.
+var ErrInvalidModelUpdate = errors.New("invalid model update")
+
+func agentRuntimeModel(agent Agent) string {
+	if ms, ok := agent.(ModelSwitcher); ok {
+		return ms.GetModel()
+	}
+	return ""
+}
+
+func agentRuntimeEffort(agent Agent) string {
+	if rs, ok := agent.(ReasoningEffortSwitcher); ok {
+		return rs.GetReasoningEffort()
+	}
+	return ""
+}
+
+func (e *Engine) isPrimaryAgent(agent Agent) bool {
+	return agent != nil && e.agent != nil && agent == e.agent
+}
+
+func (e *Engine) runtimeConfigSnapshotLocked(agent Agent) (string, string, uint64) {
+	var gen uint64
+	if e.isPrimaryAgent(agent) {
+		gen = e.runtimeConfigGen.Load()
+	}
+	return agentRuntimeModel(agent), agentRuntimeEffort(agent), gen
+}
+
+// runtimeConfigSnapshot atomically captures (model, effort, gen) for agent.
+// For e.agent it holds e.modelMu; workspace-override agents do not share e.modelMu.
+func (e *Engine) runtimeConfigSnapshot(agent Agent) (string, string, uint64) {
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	return e.runtimeConfigSnapshotLocked(agent)
+}
+
+func (e *Engine) workspaceAgentSeedSnapshot() (string, []ProviderConfig, string) {
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	var model string
+	if ma, ok := e.agent.(interface{ GetModel() string }); ok {
+		model = ma.GetModel()
+	}
+	var providers []ProviderConfig
+	var activeProvider string
+	if ps, ok := e.agent.(ProviderSwitcher); ok {
+		providers = append([]ProviderConfig(nil), ps.ListProviders()...)
+		if active := ps.GetActiveProvider(); active != nil {
+			activeProvider = active.Name
+		}
+	}
+	return model, providers, activeProvider
+}
+
+// markBusySessionsRestartAfterTurnLocked flags every live busy session on
+// e.agent to restart once its current turn drains. Caller must hold e.modelMu.
+func (e *Engine) markBusySessionsRestartAfterTurnLocked() {
+	e.interactiveMu.Lock()
+	for _, state := range e.interactiveStates {
+		if state == nil {
+			continue
+		}
+		state.mu.Lock()
+		if (state.agent == nil || state.agent == e.agent) &&
+			!state.stopped && state.agentSession != nil && state.agentSession.Alive() &&
+			state.busySession != nil && state.busySession.Busy() {
+			state.restartAfterTurn = true
+		}
+		state.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+}
+
+// SetRuntimeModelAndEffort updates the engine's active model and/or reasoning
+// effort, persists the selection, and arranges for warm or busy sessions to
+// apply the change on their next turn without interrupting any turn in flight.
+func (e *Engine) SetRuntimeModelAndEffort(model *string, effort *string) (string, string, error) {
+	if model == nil && effort == nil {
+		return "", "", fmt.Errorf("%w: model or effort is required", ErrInvalidModelUpdate)
+	}
+
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	if model != nil {
+		if strings.TrimSpace(*model) == "" {
+			return "", "", fmt.Errorf("%w: model cannot be empty", ErrInvalidModelUpdate)
+		}
+		if _, ok := e.agent.(ModelSwitcher); !ok {
+			return "", "", fmt.Errorf("%w: agent does not support model switching", ErrInvalidModelUpdate)
+		}
+	}
+
+	prevModel := agentRuntimeModel(e.agent)
+	prevEffort := agentRuntimeEffort(e.agent)
+	var prevProvider string
+	if ps, ok := e.agent.(ProviderSwitcher); ok {
+		if active := ps.GetActiveProvider(); active != nil {
+			prevProvider = active.Name
+		}
+	}
+
+	modelChanged := false
+	if model != nil {
+		targetModel := strings.TrimSpace(*model)
+		if targetModel != prevModel {
+			if _, err := e.switchModelOnAgentLocked(e.agent, targetModel, true); err != nil {
+				return "", "", err
+			}
+			modelChanged = true
+		}
+	}
+
+	rollbackModel := func() {
+		if !modelChanged {
+			return
+		}
+		restoreEffort := func() {
+			// Restoring model first is required because agents such as antigravity/pi
+			// may clear effort inside SetModel when targeting a non-effort model.
+			if rs, ok := e.agent.(ReasoningEffortSwitcher); ok {
+				rs.SetReasoningEffort(prevEffort)
+			}
+		}
+		if ps, ok := e.agent.(ProviderSwitcher); ok && prevProvider != "" {
+			providers := ps.ListProviders()
+			if updated, found := SetProviderModel(providers, prevProvider, prevModel); found {
+				if e.providerModelSaveFunc != nil {
+					if err := e.providerModelSaveFunc(prevProvider, prevModel); err != nil {
+						slog.Warn("rollback provider model save failed", "provider", prevProvider, "err", err)
+					}
+				}
+				ps.SetProviders(updated)
+				if ms, ok := e.agent.(ModelSwitcher); ok {
+					ms.SetModel(prevModel)
+				}
+				ps.SetActiveProvider(prevProvider)
+				restoreEffort()
+				return
+			}
+		}
+		if e.modelSaveFunc != nil {
+			if err := e.modelSaveFunc(prevModel); err != nil {
+				slog.Warn("rollback model save failed", "model", prevModel, "err", err)
+			}
+		}
+		if ms, ok := e.agent.(ModelSwitcher); ok {
+			ms.SetModel(prevModel)
+		}
+		restoreEffort()
+	}
+
+	if effort != nil {
+		rawEffort := strings.TrimSpace(*effort)
+		rs, ok := e.agent.(ReasoningEffortSwitcher)
+		if !ok {
+			if rawEffort != "" {
+				rollbackModel()
+				return "", "", fmt.Errorf("%w: agent does not support reasoning effort switching", ErrInvalidModelUpdate)
+			}
+		} else {
+			targetEffort := ""
+			if rawEffort != "" {
+				efforts := rs.AvailableReasoningEfforts()
+				target := strings.ToLower(rawEffort)
+				if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
+					target = efforts[idx-1]
+				}
+				valid := false
+				for _, avail := range efforts {
+					if avail == target {
+						valid = true
+						break
+					}
+				}
+				if !valid {
+					rollbackModel()
+					return "", "", fmt.Errorf("%w: invalid reasoning effort %q", ErrInvalidModelUpdate, *effort)
+				}
+				targetEffort = target
+			}
+			rs.SetReasoningEffort(targetEffort)
+		}
+	}
+
+	e.runtimeConfigGen.Add(1)
+	e.markBusySessionsRestartAfterTurnLocked()
+
+	return agentRuntimeModel(e.agent), agentRuntimeEffort(e.agent), nil
+}
+
 // switchModelOnAgent applies a runtime model selection to the provided agent.
 // When persistConfig is true, config-backed model/provider changes are saved so
 // reloads keep the new default. Workspace-scoped runtime switches pass false.
 func (e *Engine) switchModelOnAgent(agent Agent, target string, persistConfig bool) (string, error) {
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	resolved, err := e.switchModelOnAgentLocked(agent, target, persistConfig)
+	if err != nil {
+		return "", err
+	}
+	if e.isPrimaryAgent(agent) {
+		e.runtimeConfigGen.Add(1)
+		e.markBusySessionsRestartAfterTurnLocked()
+	}
+	return resolved, nil
+}
+
+func (e *Engine) switchModelOnAgentLocked(agent Agent, target string, persistConfig bool) (string, error) {
 	switcher, ok := agent.(ModelSwitcher)
 	if !ok {
 		return target, nil
@@ -12348,6 +12605,53 @@ func (e *Engine) switchModelOnAgent(agent Agent, target string, persistConfig bo
 	return target, nil
 }
 
+func (e *Engine) reasoningSnapshot(agent Agent) ([]string, string, bool) {
+	switcher, ok := agent.(ReasoningEffortSwitcher)
+	if !ok {
+		return nil, "", false
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	return switcher.AvailableReasoningEfforts(), switcher.GetReasoningEffort(), true
+}
+
+func (e *Engine) switchReasoningOnAgent(agent Agent, rawTarget string) (string, []string, bool) {
+	switcher, ok := agent.(ReasoningEffortSwitcher)
+	if !ok {
+		return "", nil, false
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	efforts := switcher.AvailableReasoningEfforts()
+	if len(efforts) == 0 {
+		return "", nil, false
+	}
+	target := strings.ToLower(strings.TrimSpace(rawTarget))
+	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
+		target = efforts[idx-1]
+	}
+	valid := false
+	for _, effort := range efforts {
+		if effort == target {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		return "", efforts, false
+	}
+	switcher.SetReasoningEffort(target)
+	if e.isPrimaryAgent(agent) {
+		e.runtimeConfigGen.Add(1)
+		e.markBusySessionsRestartAfterTurnLocked()
+	}
+	return target, efforts, true
+}
+
 func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 	agent, sessions, _, err := e.commandContext(p, msg)
 	if err != nil {
@@ -12355,21 +12659,14 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	switcher, ok := agent.(ReasoningEffortSwitcher)
-	if !ok {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
-		return
-	}
-
-	efforts := switcher.AvailableReasoningEfforts()
-	if len(efforts) == 0 {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
-		return
-	}
 	if len(args) == 0 {
+		efforts, current, ok := e.reasoningSnapshot(agent)
+		if !ok || len(efforts) == 0 {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
+			return
+		}
 		if !supportsCards(p) {
 			var sb strings.Builder
-			current := switcher.GetReasoningEffort()
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgReasoningDefault))
 			} else {
@@ -12409,24 +12706,16 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	target := strings.ToLower(strings.TrimSpace(args[0]))
-	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
-		target = efforts[idx-1]
-	}
-
-	valid := false
-	for _, effort := range efforts {
-		if effort == target {
-			valid = true
-			break
+	target, efforts, ok := e.switchReasoningOnAgent(agent, args[0])
+	if !ok {
+		if len(efforts) == 0 {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
+			return
 		}
-	}
-	if !valid {
 		e.reply(p, msg.ReplyCtx, e.reasoningUsage(efforts))
 		return
 	}
 
-	switcher.SetReasoningEffort(target)
 	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
 
 	s := sessions.GetOrCreateActive(msg.SessionKey)
@@ -13149,6 +13438,341 @@ func (e *Engine) cmdAllow(p Platform, msg *Message, args []string) {
 	}
 }
 
+func (e *Engine) providerSnapshot(agent Agent) ([]ProviderConfig, *ProviderConfig, bool) {
+	switcher, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return nil, nil, false
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	providers := append([]ProviderConfig(nil), switcher.ListProviders()...)
+	var activeCopy *ProviderConfig
+	if active := switcher.GetActiveProvider(); active != nil {
+		cp := *active
+		activeCopy = &cp
+	}
+	return providers, activeCopy, true
+}
+
+func (e *Engine) clearActiveProviderOnAgent(agent Agent, sessions *SessionManager) {
+	switcher, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	switcher.SetActiveProvider("")
+	if e.isPrimaryAgent(agent) {
+		e.runtimeConfigGen.Add(1)
+		e.markBusySessionsRestartAfterTurnLocked()
+	}
+	// Only persist to global config when operating on the global agent;
+	// in workspace mode the provider state lives on the per-workspace agent.
+	if sessions == e.sessions && e.providerSaveFunc != nil {
+		if err := e.providerSaveFunc(""); err != nil {
+			slog.Error("failed to save provider", "error", err)
+		}
+	}
+}
+
+func (e *Engine) addProviderOnAgent(agent Agent, prov ProviderConfig) (duplicate bool) {
+	switcher, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return false
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	providers := switcher.ListProviders()
+	for _, existing := range providers {
+		if existing.Name == prov.Name {
+			return true
+		}
+	}
+	updated := append(append([]ProviderConfig(nil), providers...), prov)
+	switcher.SetProviders(updated)
+	if e.providerAddSaveFunc != nil {
+		if err := e.providerAddSaveFunc(prov); err != nil {
+			slog.Error("failed to persist provider", "error", err)
+		}
+	}
+	return false
+}
+
+func (e *Engine) removeProviderOnAgent(agent Agent, name string) (found bool) {
+	switcher, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return false
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	providers := switcher.ListProviders()
+	var remaining []ProviderConfig
+	for _, prov := range providers {
+		if prov.Name == name {
+			found = true
+		} else {
+			remaining = append(remaining, prov)
+		}
+	}
+	if !found {
+		return false
+	}
+	active := switcher.GetActiveProvider()
+	switcher.SetProviders(remaining)
+	if active != nil && active.Name == name {
+		slog.Info("removed active provider, clearing selection", "name", name)
+		if e.isPrimaryAgent(agent) {
+			e.runtimeConfigGen.Add(1)
+			e.markBusySessionsRestartAfterTurnLocked()
+		}
+	}
+	if e.providerRemoveSaveFunc != nil {
+		if err := e.providerRemoveSaveFunc(name); err != nil {
+			slog.Error("failed to persist provider removal", "error", err)
+		}
+	}
+	return true
+}
+
+func (e *Engine) switchProviderOnAgent(agent Agent, sessions *SessionManager, name string) bool {
+	switcher, ok := agent.(ProviderSwitcher)
+	if !ok {
+		return false
+	}
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	if !switcher.SetActiveProvider(name) {
+		return false
+	}
+	// Switching provider means "run the new provider's default model". The
+	// agent's own model still holds the previous provider's choice, which
+	// transports fall back to when the new provider has no model of its own;
+	// reset it before the next turn so the switch cannot run model X against
+	// provider Y's endpoint.
+	if msw, ok := agent.(ModelSwitcher); ok {
+		if active := switcher.GetActiveProvider(); active != nil {
+			msw.SetModel(active.Model)
+		} else {
+			msw.SetModel("")
+		}
+	}
+	if e.isPrimaryAgent(agent) {
+		e.runtimeConfigGen.Add(1)
+		e.markBusySessionsRestartAfterTurnLocked()
+	}
+	// Only persist to global config when operating on the global agent;
+	// in workspace mode the provider state lives on the per-workspace agent.
+	if sessions == e.sessions && e.providerSaveFunc != nil {
+		if err := e.providerSaveFunc(name); err != nil {
+			slog.Error("failed to save provider", "error", err)
+		}
+	}
+	return true
+}
+
+func (e *Engine) switchProviderCardAction(provName string) bool {
+	switcher, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return false
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	if !switcher.SetActiveProvider(provName) {
+		return false
+	}
+	if provName != "" {
+		if msw, ok := e.agent.(ModelSwitcher); ok {
+			if active := switcher.GetActiveProvider(); active != nil {
+				msw.SetModel(active.Model)
+			} else {
+				msw.SetModel("")
+			}
+		}
+	}
+	e.runtimeConfigGen.Add(1)
+	e.markBusySessionsRestartAfterTurnLocked()
+	if e.providerSaveFunc != nil {
+		if err := e.providerSaveFunc(provName); err != nil {
+			slog.Error("failed to save provider", "error", err)
+		}
+	}
+	return true
+}
+
+// ReloadProviders replaces the primary agent's configured providers and
+// optional active provider under e.modelMu, bumping runtimeConfigGen so warm
+// or busy sessions pick up reloaded provider configs on their next turn.
+func (e *Engine) ReloadProviders(providers []ProviderConfig, active string) int {
+	ps, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return 0
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	copied := append([]ProviderConfig(nil), providers...)
+	ps.SetProviders(copied)
+	if active != "" {
+		ps.SetActiveProvider(active)
+	}
+	e.runtimeConfigGen.Add(1)
+	e.markBusySessionsRestartAfterTurnLocked()
+	return len(copied)
+}
+
+func (e *Engine) activateProviderFromMgmt(provName string) (found bool, err error) {
+	ps, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return false, nil
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	for _, p := range ps.ListProviders() {
+		if p.Name == provName {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false, nil
+	}
+	if e.providerSaveFunc != nil {
+		if err := e.providerSaveFunc(provName); err != nil {
+			return true, err
+		}
+	}
+	ps.SetActiveProvider(provName)
+	if msw, ok := e.agent.(ModelSwitcher); ok {
+		if active := ps.GetActiveProvider(); active != nil {
+			msw.SetModel(active.Model)
+		} else {
+			msw.SetModel("")
+		}
+	}
+	e.runtimeConfigGen.Add(1)
+	e.markBusySessionsRestartAfterTurnLocked()
+	return true, nil
+}
+
+func (e *Engine) removeProviderFromMgmt(provName string) (isActive bool, found bool, err error) {
+	ps, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return false, false, nil
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	if current := ps.GetActiveProvider(); current != nil && current.Name == provName {
+		return true, true, nil
+	}
+	providers := ps.ListProviders()
+	var remaining []ProviderConfig
+	for _, p := range providers {
+		if p.Name == provName {
+			found = true
+			continue
+		}
+		remaining = append(remaining, p)
+	}
+	if !found {
+		return false, false, nil
+	}
+	if e.providerRemoveSaveFunc != nil {
+		if err := e.providerRemoveSaveFunc(provName); err != nil {
+			return false, true, err
+		}
+	}
+	ps.SetProviders(remaining)
+	return false, true, nil
+}
+
+func (e *Engine) addProviderFromMgmt(prov ProviderConfig) error {
+	ps, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return nil
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	if e.providerAddSaveFunc != nil {
+		if err := e.providerAddSaveFunc(prov); err != nil {
+			return err
+		}
+	}
+	providers := append([]ProviderConfig(nil), ps.ListProviders()...)
+	providers = append(providers, prov)
+	ps.SetProviders(providers)
+	return nil
+}
+
+func (e *Engine) addProviderFromRefsMgmt(refs []string, globalMap map[string]GlobalProviderInfo) {
+	ps, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	existing := ps.ListProviders()
+	existingNames := make(map[string]bool, len(existing))
+	for _, p := range existing {
+		existingNames[p.Name] = true
+	}
+	agentType := e.agent.Name()
+	updated := append([]ProviderConfig(nil), existing...)
+	changed := false
+	for _, ref := range refs {
+		if existingNames[ref] {
+			continue
+		}
+		if g, ok := globalMap[ref]; ok {
+			updated = append(updated, resolveGlobalProviderForAgent(g, agentType))
+			existingNames[ref] = true
+			changed = true
+		}
+	}
+	if changed {
+		ps.SetProviders(updated)
+	}
+}
+
+func (e *Engine) purgeProvider(name string) {
+	ps, ok := e.agent.(ProviderSwitcher)
+	if !ok {
+		return
+	}
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	active := ps.GetActiveProvider()
+	providers := ps.ListProviders()
+	for i, p := range providers {
+		if p.Name == name {
+			remaining := make([]ProviderConfig, 0, len(providers)-1)
+			remaining = append(remaining, providers[:i]...)
+			remaining = append(remaining, providers[i+1:]...)
+			ps.SetProviders(remaining)
+			if active != nil && active.Name == name {
+				e.runtimeConfigGen.Add(1)
+				e.markBusySessionsRestartAfterTurnLocked()
+			}
+			break
+		}
+	}
+}
+
 func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 	agent, sessions, _, err := e.commandContext(p, msg)
 	if err != nil {
@@ -13168,8 +13792,7 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 			return
 		}
 
-		current := switcher.GetActiveProvider()
-		providers := switcher.ListProviders()
+		providers, current, _ := e.providerSnapshot(agent)
 		if current == nil && len(providers) == 0 {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProviderNone))
 			return
@@ -13205,12 +13828,11 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 	})
 	switch sub {
 	case "list":
-		providers := switcher.ListProviders()
+		providers, current, _ := e.providerSnapshot(agent)
 		if len(providers) == 0 {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProviderListEmpty))
 			return
 		}
-		current := switcher.GetActiveProvider()
 		var sb strings.Builder
 		sb.WriteString(e.i18n.T(MsgProviderListTitle))
 		for _, prov := range providers {
@@ -13244,7 +13866,7 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 		e.switchProvider(p, msg, sessions, switcher, args[1])
 
 	case "current":
-		current := switcher.GetActiveProvider()
+		_, current, _ := e.providerSnapshot(agent)
 		if current == nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProviderNone))
 			return
@@ -13252,7 +13874,7 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderCurrent), current.Name))
 
 	case "clear", "reset", "none":
-		switcher.SetActiveProvider("")
+		e.clearActiveProviderOnAgent(agent, sessions)
 		e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
 		{
 			s := sessions.GetOrCreateActive(msg.SessionKey)
@@ -13260,13 +13882,6 @@ func (e *Engine) cmdProvider(p Platform, msg *Message, args []string) {
 			s.ClearHistory()
 			s.SetActiveProvider("")
 			sessions.Save()
-		}
-		// Only persist to global config when operating on the global agent;
-		// in workspace mode the provider state lives on the per-workspace agent.
-		if sessions == e.sessions && e.providerSaveFunc != nil {
-			if err := e.providerSaveFunc(""); err != nil {
-				slog.Error("failed to save provider", "error", err)
-			}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProviderCleared))
 
@@ -13339,23 +13954,10 @@ func (e *Engine) cmdProviderAdd(p Platform, msg *Message, switcher ProviderSwitc
 		}
 	}
 
-	// Check for duplicates
-	for _, existing := range switcher.ListProviders() {
-		if existing.Name == prov.Name {
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderAddFailed), fmt.Sprintf("provider %q already exists", prov.Name)))
-			return
-		}
-	}
-
-	// Add to runtime
-	updated := append(switcher.ListProviders(), prov)
-	switcher.SetProviders(updated)
-
-	// Persist to config
-	if e.providerAddSaveFunc != nil {
-		if err := e.providerAddSaveFunc(prov); err != nil {
-			slog.Error("failed to persist provider", "error", err)
-		}
+	agent, _ := switcher.(Agent)
+	if e.addProviderOnAgent(agent, prov) {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderAddFailed), fmt.Sprintf("provider %q already exists", prov.Name)))
+		return
 	}
 
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderAdded), prov.Name, prov.Name))
@@ -13368,35 +13970,10 @@ func (e *Engine) cmdProviderRemove(p Platform, msg *Message, switcher ProviderSw
 	}
 	name := args[0]
 
-	providers := switcher.ListProviders()
-	found := false
-	var remaining []ProviderConfig
-	for _, prov := range providers {
-		if prov.Name == name {
-			found = true
-		} else {
-			remaining = append(remaining, prov)
-		}
-	}
-
-	if !found {
+	agent, _ := switcher.(Agent)
+	if !e.removeProviderOnAgent(agent, name) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
 		return
-	}
-
-	// If removing the active provider, clear it
-	active := switcher.GetActiveProvider()
-	switcher.SetProviders(remaining)
-	if active != nil && active.Name == name {
-		// No active provider after removal
-		slog.Info("removed active provider, clearing selection", "name", name)
-	}
-
-	// Persist
-	if e.providerRemoveSaveFunc != nil {
-		if err := e.providerRemoveSaveFunc(name); err != nil {
-			slog.Error("failed to persist provider removal", "error", err)
-		}
 	}
 
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderRemoved), name))
@@ -13414,21 +13991,10 @@ func (e *Engine) resetAllSessions() {
 }
 
 func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManager, switcher ProviderSwitcher, name string) {
-	if !switcher.SetActiveProvider(name) {
+	agent, _ := switcher.(Agent)
+	if !e.switchProviderOnAgent(agent, sessions, name) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
 		return
-	}
-	// Switching provider means "run the new provider's default model". The
-	// agent's own model still holds the previous provider's choice, which
-	// transports fall back to when the new provider has no model of its own;
-	// reset it before the next turn so the switch cannot run model X against
-	// provider Y's endpoint.
-	if msw, ok := switcher.(ModelSwitcher); ok {
-		if active := switcher.GetActiveProvider(); active != nil {
-			msw.SetModel(active.Model)
-		} else {
-			msw.SetModel("")
-		}
 	}
 	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(msg.SessionKey))
 
@@ -13443,14 +14009,6 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 	// internal task t-20260614-qp7xnl.
 	s.SetActiveProvider(name)
 	sessions.Save()
-
-	// Only persist to global config when operating on the global agent;
-	// in workspace mode the provider state lives on the per-workspace agent.
-	if sessions == e.sessions && e.providerSaveFunc != nil {
-		if err := e.providerSaveFunc(name); err != nil {
-			slog.Error("failed to save provider", "error", err)
-		}
-	}
 
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderSwitched), name))
 }
@@ -13480,8 +14038,7 @@ func (e *Engine) handlePendingProviderAdd(p Platform, msg *Message, content stri
 	state.pendingProviderAdd = nil
 	state.mu.Unlock()
 
-	switcher, ok := e.agent.(ProviderSwitcher)
-	if !ok {
+	if _, ok := e.agent.(ProviderSwitcher); !ok {
 		return false
 	}
 
@@ -13519,19 +14076,9 @@ func (e *Engine) handlePendingProviderAdd(p Platform, msg *Message, content stri
 		return false
 	}
 
-	for _, existing := range switcher.ListProviders() {
-		if existing.Name == prov.Name {
-			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderAddFailed), fmt.Sprintf("provider %q already exists", prov.Name)))
-			return true
-		}
-	}
-
-	updated := append(switcher.ListProviders(), prov)
-	switcher.SetProviders(updated)
-	if e.providerAddSaveFunc != nil {
-		if err := e.providerAddSaveFunc(prov); err != nil {
-			slog.Error("failed to persist provider", "error", err)
-		}
+	if e.addProviderOnAgent(e.agent, prov) {
+		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderAddFailed), fmt.Sprintf("provider %q already exists", prov.Name)))
+		return true
 	}
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderAdded), prov.Name, prov.Name))
 	return true
@@ -14857,7 +15404,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		cancel()
 	}
 
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
+	resolved, err := e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
 	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
 	if err == nil {
 		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
@@ -14976,25 +15523,13 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
-		switcher, ok := agent.(ReasoningEffortSwitcher)
-		if !ok {
+		if _, _, ok := e.switchReasoningOnAgent(agent, args); ok {
+			e.cleanupInteractiveState(interactiveKey)
+			s := sessions.GetOrCreateActive(sessionKey)
+			s.SetAgentSessionID("", "")
+			s.ClearHistory()
+			sessions.Save()
 			return
-		}
-		efforts := switcher.AvailableReasoningEfforts()
-		target := strings.ToLower(strings.TrimSpace(args))
-		if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
-			target = efforts[idx-1]
-		}
-		for _, effort := range efforts {
-			if effort == target {
-				switcher.SetReasoningEffort(target)
-				e.cleanupInteractiveState(interactiveKey)
-				s := sessions.GetOrCreateActive(sessionKey)
-				s.SetAgentSessionID("", "")
-				s.ClearHistory()
-				sessions.Save()
-				return
-			}
 		}
 
 	case "/mode":
@@ -15046,25 +15581,16 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if args == "" {
 			return
 		}
-		switcher, ok := e.agent.(ProviderSwitcher)
-		if !ok {
-			return
-		}
 		provName := args
 		if provName == "clear" {
 			provName = ""
 		}
-		if switcher.SetActiveProvider(provName) {
+		if e.switchProviderCardAction(provName) {
 			e.cleanupInteractiveState(interactiveKey)
 			s := e.sessions.GetOrCreateActive(sessionKey)
 			s.SetAgentSessionID("", "")
 			s.ClearHistory()
 			e.sessions.Save()
-			if e.providerSaveFunc != nil {
-				if err := e.providerSaveFunc(provName); err != nil {
-					slog.Error("failed to save provider", "error", err)
-				}
-			}
 		}
 
 	case "/provider/add":
@@ -15515,7 +16041,7 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 }
 
 func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string) {
-	resolved, err := e.switchModelOnAgent(agent, target, agent == e.agent)
+	resolved, err := e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
 	if err == nil {
 		interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
 		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
@@ -15758,7 +16284,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
-	current := switcher.GetModel()
+	current, _, _ := e.runtimeConfigSnapshot(agent)
 
 	var sb strings.Builder
 	if current == "" {
@@ -15814,16 +16340,10 @@ func (e *Engine) renderModelSwitchResultCard(target string, err error) *Card {
 }
 
 func (e *Engine) renderReasoningCard(agent Agent) *Card {
-	switcher, ok := agent.(ReasoningEffortSwitcher)
-	if !ok {
+	efforts, current, ok := e.reasoningSnapshot(agent)
+	if !ok || len(efforts) == 0 {
 		return e.simpleCard(e.i18n.T(MsgCardTitleReasoning), "orange", e.i18n.T(MsgReasoningNotSupported))
 	}
-
-	efforts := switcher.AvailableReasoningEfforts()
-	if len(efforts) == 0 {
-		return e.simpleCard(e.i18n.T(MsgCardTitleReasoning), "orange", e.i18n.T(MsgReasoningNotSupported))
-	}
-	current := switcher.GetReasoningEffort()
 
 	var sb strings.Builder
 	if current == "" {
@@ -16159,13 +16679,10 @@ func (e *Engine) renderHistoryCard(sessionKey string) *Card {
 }
 
 func (e *Engine) renderProviderCard() *Card {
-	switcher, ok := e.agent.(ProviderSwitcher)
+	providers, current, ok := e.providerSnapshot(e.agent)
 	if !ok {
 		return e.simpleCard(e.i18n.T(MsgCardTitleProvider), "indigo", e.i18n.T(MsgProviderNotSupported))
 	}
-
-	current := switcher.GetActiveProvider()
-	providers := switcher.ListProviders()
 
 	if current == nil && len(providers) == 0 {
 		cb := NewCard().Title(e.i18n.T(MsgCardTitleProvider), "indigo").
@@ -16259,9 +16776,9 @@ func (e *Engine) renderProviderAddCard(sessionKey string) *Card {
 		globals, gErr := e.listGlobalProvidersFunc(agentType)
 		if gErr == nil && len(globals) > 0 {
 			var existing map[string]bool
-			if sw, ok := e.agent.(ProviderSwitcher); ok {
-				existing = make(map[string]bool)
-				for _, p := range sw.ListProviders() {
+			if providers, _, ok := e.providerSnapshot(e.agent); ok {
+				existing = make(map[string]bool, len(providers))
+				for _, p := range providers {
 					existing[p.Name] = true
 				}
 			}
@@ -16317,16 +16834,24 @@ func (e *Engine) executeProviderLink(sessionKey, name string) {
 		return
 	}
 
+	e.linkProviderOnEngine(name, *target)
+}
+
+func (e *Engine) linkProviderOnEngine(name string, target ProviderConfig) {
 	sw, ok := e.agent.(ProviderSwitcher)
 	if !ok {
 		return
 	}
-	for _, p := range sw.ListProviders() {
+	e.modelMu.Lock()
+	defer e.modelMu.Unlock()
+
+	providers := sw.ListProviders()
+	for _, p := range providers {
 		if p.Name == name {
 			return // already linked
 		}
 	}
-	updated := append(sw.ListProviders(), *target)
+	updated := append(append([]ProviderConfig(nil), providers...), target)
 	sw.SetProviders(updated)
 
 	// Save the updated provider_refs
@@ -18728,27 +19253,16 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	// Use the engine context (not the relay timeout context) so that the
 	// agent process is not killed when the relay deadline fires. The relay
 	// timeout only controls how long we *wait* for the response.
-	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	agentSession, err := e.startRelayAgentSession(agent, session, sessions, relaySessionKey)
 	if err != nil {
-		// Resume failed — fall back to a fresh session so the relay is not
-		// permanently broken by a corrupted/stale session ID.
-		if session.GetAgentSessionID() != "" {
-			slog.Warn("relay: session resume failed, trying fresh session",
-				"relay_key", relaySessionKey, "error", err)
-			session.SetAgentSessionID("", agent.Name())
-			sessions.Save()
-			agentSession, err = agent.StartSession(e.ctx, "")
+		// Surface only the safe user-facing guidance (e.g. the agent
+		// version-upgrade instruction); keep probe diagnostics in the log.
+		var userErr UserFacingError
+		if errors.As(err, &userErr) && userErr.UserMessage() != "" {
+			slog.Warn("relay: session start failed", "relay_key", relaySessionKey, "error", err)
+			return "", errors.New(userErr.UserMessage())
 		}
-		if err != nil {
-			// Surface only the safe user-facing guidance (e.g. the agent
-			// version-upgrade instruction); keep probe diagnostics in the log.
-			var userErr UserFacingError
-			if errors.As(err, &userErr) && userErr.UserMessage() != "" {
-				slog.Warn("relay: session start failed", "relay_key", relaySessionKey, "error", err)
-				return "", errors.New(userErr.UserMessage())
-			}
-			return "", fmt.Errorf("start relay session: %w", err)
-		}
+		return "", fmt.Errorf("start relay session: %w", err)
 	}
 
 	saveRelaySessionID := func(id string, force bool) {
@@ -20106,6 +20620,24 @@ func (e *Engine) cmdWebStatus(p Platform, msg *Message) {
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgWebStatus), url))
 }
 
+func (e *Engine) startRelayAgentSession(agent Agent, session *Session, sessions *SessionManager, relaySessionKey string) (AgentSession, error) {
+	if e.isPrimaryAgent(agent) {
+		e.modelMu.Lock()
+		defer e.modelMu.Unlock()
+	}
+	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
+	if err != nil && session.GetAgentSessionID() != "" {
+		// Resume failed — fall back to a fresh session so the relay is not
+		// permanently broken by a corrupted/stale session ID.
+		slog.Warn("relay: session resume failed, trying fresh session",
+			"relay_key", relaySessionKey, "error", err)
+		session.SetAgentSessionID("", agent.Name())
+		sessions.Save()
+		agentSession, err = agent.StartSession(e.ctx, "")
+	}
+	return agentSession, err
+}
+
 // restoreActiveProviderFromSession syncs the agent's active provider to the
 // one persisted in the session, but only when the choice survived a
 // cc-connect process restart (i.e. the in-memory active provider is not
@@ -20119,26 +20651,27 @@ func (e *Engine) cmdWebStatus(p Platform, msg *Message) {
 // The empty-session-value case is intentionally a no-op rather than
 // `SetActiveProvider("")`: clearing the agent here would clobber a
 // project-level default for sessions that predate this field.
-func restoreActiveProviderFromSession(agent Agent, session *Session) {
+func restoreActiveProviderFromSession(agent Agent, session *Session) bool {
 	if agent == nil || session == nil {
-		return
+		return false
 	}
 	want := session.GetActiveProvider()
 	if want == "" {
-		return
+		return false
 	}
 	ps, ok := agent.(ProviderSwitcher)
 	if !ok {
-		return
+		return false
 	}
 	if cur := ps.GetActiveProvider(); cur != nil && cur.Name == want {
-		return
+		return false
 	}
 	if !ps.SetActiveProvider(want) {
 		slog.Warn("session.active_provider no longer registered; leaving agent default",
 			"session_id", session.ID, "wanted_provider", want)
-		return
+		return false
 	}
 	slog.Info("restored active provider from session",
 		"session_id", session.ID, "provider", want)
+	return true
 }
