@@ -169,6 +169,32 @@ func TestAgyACPStandbyHelperProcess(t *testing.T) {
 				"stopReason": "end_turn",
 				"usage":      map[string]any{"inputTokens": 10, "outputTokens": 5},
 			})
+			if text == "__idle_eof_after_reply__" {
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "idle-claimed-tool",
+							"name":          "run_command",
+						},
+					},
+				})
+				write(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sid,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "idle before eof"},
+						},
+					},
+				})
+				os.Exit(0)
+			}
 		default:
 			write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "error": map[string]any{"code": -32601, "message": "not implemented"}})
 		}
@@ -634,4 +660,180 @@ func TestAgyACPStandbyPool_ConcurrentDrainAndScheduleWarm(t *testing.T) {
 	}
 	wg.Wait()
 	pool.close()
+}
+
+func TestAgyACPStandby_DisabledByDefaultCreatesNoPool(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+	}{
+		{name: "unset", extra: nil},
+		{name: "false", extra: map[string]any{"agy_warm_standby": false}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			logPath := filepath.Join(dir, "acp.jsonl")
+			opts := map[string]any{
+				"cmd":      append([]string{os.Args[0]}, "-test.run=^TestAgyACPStandbyHelperProcess$", "--"),
+				"work_dir": dir,
+				"mode":     "yolo",
+				"env": map[string]string{
+					"CC_AGY_STANDBY_FIXTURE": "1",
+					"CC_AGY_STANDBY_LOG":     logPath,
+					"GORACE":                 "atexit_sleep_ms=0",
+				},
+			}
+			for k, v := range tc.extra {
+				opts[k] = v
+			}
+			aAny, err := New(opts)
+			if err != nil {
+				t.Fatalf("New(): %v", err)
+			}
+			ag := aAny.(*Agent)
+			defer func() { _ = ag.Stop() }()
+			if ag.standby != nil {
+				t.Fatal("expected standby pool to be nil when agy_warm_standby is disabled")
+			}
+			if st := ag.WarmStandbyStats(); st.Enabled || st.StandbyProcesses != 0 {
+				t.Fatalf("unexpected standby stats when disabled: %+v", st)
+			}
+
+			s, err := ag.StartSession(context.Background(), "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = runStandbyTurnText(t, s, "hello")
+			if err := s.Close(); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(50 * time.Millisecond)
+			if st := ag.WarmStandbyStats(); st.Enabled || st.StandbyProcesses != 0 {
+				t.Fatalf("closing session spawned standby when disabled: %+v", st)
+			}
+
+			pids := map[int]struct{}{}
+			for _, entry := range readStandbyLog(t, logPath) {
+				if pid, ok := entry["pid"].(float64); ok {
+					pids[int(pid)] = struct{}{}
+				}
+			}
+			if len(pids) != 1 {
+				t.Fatalf("expected exactly 1 ACP process (no standby), saw %d: %v", len(pids), pids)
+			}
+		})
+	}
+}
+
+func TestAgyACPStandby_ClaimedSessionIdleWakeupAndTimeout(t *testing.T) {
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "acp.jsonl")
+	ag := newStandbyFixtureAgent(t, dir, logPath, nil, map[string]any{
+		"timeout_mins": 7,
+	})
+	ag.SetSessionEnv([]string{"CC_SESSION_KEY=claimed-idle"})
+
+	s1, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runStandbyTurnText(t, s1, "warmup-1")
+	if err := s1.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	waitStandbyCond(t, "standby ready for claimed idle EOF test", func() bool {
+		return ag.WarmStandbyStats().StandbyProcesses == 1
+	})
+
+	s2, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := ag.WarmStandbyStats(); st.Hits != 1 {
+		_ = s2.Close()
+		t.Fatalf("expected standby hit 1, got %+v", st)
+	}
+	cs2 := s2.(*agyACPSession)
+	if cs2.timeout != 7*time.Minute {
+		_ = s2.Close()
+		t.Fatalf("claimed session timeout = %v, want 7m", cs2.timeout)
+	}
+	if cs2.idleTools == nil || cs2.idleContextStop == nil {
+		_ = s2.Close()
+		t.Fatalf("claimed session missing idle wakeup init: idleTools=%v idleContextStop=%t", cs2.idleTools, cs2.idleContextStop != nil)
+	}
+
+	cs2.stateMu.Lock()
+	cs2.idleFlushDelay = time.Hour
+	cs2.stateMu.Unlock()
+	_ = runStandbyTurnText(t, s2, "__idle_eof_after_reply__")
+
+	event := nextAgyACPEventIncludingError(t, s2, core.EventError)
+	if event.Error == nil || !strings.Contains(event.Error.Error(), "stream closed during idle wakeup") {
+		_ = s2.Close()
+		t.Fatalf("unexpected claimed idle EOF error: %+v", event)
+	}
+	res := nextAgyACPEvent(t, s2, core.EventResult)
+	if !res.Done || res.Metadata["agy_usage_incomplete"] != true {
+		_ = s2.Close()
+		t.Fatalf("claimed idle EOF did not settle cleanly: %+v", res)
+	}
+	if err := s2.Close(); err != nil {
+		t.Fatal(err)
+	}
+	cs2.stateMu.Lock()
+	if cs2.idleActive || cs2.idleTimer != nil || len(cs2.idleTools) != 0 {
+		cs2.stateMu.Unlock()
+		t.Fatalf("claimed idle state survived Close: active=%t timer=%v tools=%v", cs2.idleActive, cs2.idleTimer, cs2.idleTools)
+	}
+	cs2.stateMu.Unlock()
+
+	s3, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = runStandbyTurnText(t, s3, "warmup-2")
+	if err := s3.Close(); err != nil {
+		t.Fatal(err)
+	}
+	waitStandbyCond(t, "standby ready for claimed context cancel test", func() bool {
+		return ag.WarmStandbyStats().StandbyProcesses == 1
+	})
+
+	s4, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st := ag.WarmStandbyStats(); st.Hits != 2 {
+		_ = s4.Close()
+		t.Fatalf("expected standby hit 2, got %+v", st)
+	}
+	cs4 := s4.(*agyACPSession)
+	cs4.stateMu.Lock()
+	cs4.idleFlushDelay = time.Hour
+	cs4.stateMu.Unlock()
+	rawUpdate, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": cs4.CurrentSessionID(),
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    "claimed-cancel-tool",
+				"name":          "run_command",
+			},
+		},
+	})
+	cs4.dispatchACP(rawUpdate)
+	cs4.cancel()
+
+	waitStandbyCond(t, "claimed context cancel clears idle wakeup", func() bool {
+		cs4.stateMu.Lock()
+		defer cs4.stateMu.Unlock()
+		return !cs4.idleActive && cs4.idleTimer == nil && len(cs4.idleTools) == 0
+	})
+	if err := s4.Close(); err != nil {
+		t.Fatal(err)
+	}
 }
