@@ -188,7 +188,7 @@ func (ps *ProjectStateStore) load() {
 
 // WorkspaceProviderOverride returns the provider chosen for a workspace (the
 // workspace-level counterpart of the session's active provider). A workspace
-// chat's /goto records its choice here, so every chat bound to that workspace
+// chat's /providergoto records its choice here, so every chat bound to that workspace
 // follows it — the same granularity the native /model command uses for models.
 func (ps *ProjectStateStore) WorkspaceProviderOverride(workspace string) string {
 	ps.mu.RLock()

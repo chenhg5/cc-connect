@@ -1195,3 +1195,13 @@ func TestLaunchdManagerRestartsInPlace(t *testing.T) {
 		t.Fatalf("expected the loaded legacy label to be kickstarted, got calls %v", calls)
 	}
 }
+
+// Without ProcessType, launchd applies its default resource limits (CPU / I/O
+// throttling) to the service and every agent process it spawns, which makes
+// agents that start a new process per turn noticeably slow to respond.
+func TestBuildPlist_ProcessTypeInteractive(t *testing.T) {
+	xml := buildPlist(Config{})
+	if !strings.Contains(xml, "<key>ProcessType</key>\n\t<string>Interactive</string>") {
+		t.Fatalf("plist must set ProcessType=Interactive:\n%s", xml)
+	}
+}

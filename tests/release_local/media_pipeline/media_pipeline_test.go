@@ -18,7 +18,9 @@ type sendRecord struct {
 }
 
 type recordingAgent struct {
-	session *recordingSession
+	mu       sync.Mutex
+	session  *recordingSession
+	sessions []*recordingSession
 }
 
 func newRecordingAgent() *recordingAgent {
@@ -28,8 +30,15 @@ func newRecordingAgent() *recordingAgent {
 func (a *recordingAgent) Name() string { return "recording-agent" }
 
 func (a *recordingAgent) StartSession(_ context.Context, sessionID string) (core.AgentSession, error) {
-	a.session.setID(sessionID)
-	return a.session, nil
+	a.mu.Lock()
+	session := a.session
+	if len(a.sessions) > 0 {
+		session = newRecordingSession()
+	}
+	a.sessions = append(a.sessions, session)
+	a.mu.Unlock()
+	session.setID(sessionID)
+	return session, nil
 }
 
 func (a *recordingAgent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
@@ -37,7 +46,36 @@ func (a *recordingAgent) ListSessions(_ context.Context) ([]core.AgentSessionInf
 }
 
 func (a *recordingAgent) Stop() error {
-	return a.session.Close()
+	a.mu.Lock()
+	sessions := append([]*recordingSession(nil), a.sessions...)
+	a.mu.Unlock()
+	for _, session := range sessions {
+		if err := session.Close(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *recordingAgent) waitSessions(t *testing.T, n int) []*recordingSession {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(2 * time.Second)
+	defer deadline.Stop()
+	for {
+		a.mu.Lock()
+		sessions := append([]*recordingSession(nil), a.sessions...)
+		a.mu.Unlock()
+		if len(sessions) >= n {
+			return sessions
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Fatalf("timeout waiting for %d agent sessions, got %d", n, len(sessions))
+		}
+	}
 }
 
 type recordingSession struct {
@@ -220,10 +258,40 @@ func newMediaEngine(t *testing.T) (*core.Engine, *recordingAgent, *mediaPlatform
 	platform := &mediaPlatform{}
 	engine := core.NewEngine("release-media", agent, []core.Platform{platform}, t.TempDir()+"/sessions.json", core.LangEnglish)
 	t.Cleanup(func() {
-		engine.Stop()
-		_ = agent.Stop()
+		// A platform reply or Send record is observable before the foreground
+		// turn has released its session lock. Its final session/status writes
+		// can otherwise race TempDir's RemoveAll cleanup.
+		waitMediaEngineIdle(t, engine)
+		if err := engine.Stop(); err != nil {
+			t.Errorf("stop media engine: %v", err)
+		}
 	})
 	return engine, agent, platform
+}
+
+func waitMediaEngineIdle(t *testing.T, engine *core.Engine) {
+	t.Helper()
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(3 * time.Second)
+	defer deadline.Stop()
+	for {
+		var busy []string
+		for _, session := range engine.GetSessions().AllSessions() {
+			if session.Busy() {
+				busy = append(busy, session.ID)
+			}
+		}
+		if len(busy) == 0 {
+			return
+		}
+		select {
+		case <-ticker.C:
+		case <-deadline.C:
+			t.Errorf("media engine still has active turns at cleanup: %v", busy)
+			return
+		}
+	}
 }
 
 func mediaMessage(content string) *core.Message {
@@ -296,12 +364,8 @@ func TestQueuedMessagePreservesFiles(t *testing.T) {
 		t.Fatalf("queued file not preserved: %#v", records[1].files)
 	}
 
-	// waitRecords only proves the queued prompt reached the agent (the start of
-	// the turn). The engine persists the session store under t.TempDir() when
-	// the turn completes, so returning here lets the still-running turn goroutine
-	// race t.TempDir()'s RemoveAll cleanup ("directory not empty"). The queued
-	// turn's reply is emitted after that save, so waiting for it deterministically
-	// drains the write before cleanup runs.
+	// The reply proves the queued turn reached the visible response; the
+	// fixture cleanup separately waits for the final turn to release its lock.
 	platform.waitTextContaining(t, "media ok")
 }
 
@@ -365,29 +429,18 @@ func TestSendToSessionWithAttachmentsDoesNotDuplicateEchoedFinalTextWithContextI
 		Done:        true,
 	})
 
-	deadline := time.Now().Add(300 * time.Millisecond)
-	var lastTexts []string
-	for time.Now().Before(deadline) {
-		texts, _, _, _, _ := platform.snapshot()
-		lastTexts = texts
-		count := 0
-		for _, text := range texts {
-			if strings.Contains(text, sideText) {
-				count++
-			}
-			if strings.Contains(text, "[ctx:") {
-				t.Fatalf("unexpected duplicate context indicator reply: %#v", texts)
-			}
-		}
-		if count > 1 {
-			t.Fatalf("texts = %#v, want no duplicate delivery message", texts)
-		}
-		time.Sleep(10 * time.Millisecond)
-	}
+	// The suppressed final reply has no positive message to wait for. The
+	// session becoming idle proves the event loop has passed its last send and
+	// persistence step, so the absence assertion is meaningful at this point.
+	waitMediaEngineIdle(t, engine)
+	lastTexts, _, _, _, _ := platform.snapshot()
 	count := 0
 	for _, text := range lastTexts {
 		if strings.Contains(text, sideText) {
 			count++
+		}
+		if strings.Contains(text, "[ctx:") {
+			t.Fatalf("unexpected duplicate context indicator reply: %#v", lastTexts)
 		}
 	}
 	if count != 1 {
@@ -428,8 +481,14 @@ func TestSendToSessionWithAttachmentsRequiresSessionWhenMultipleSessionsHaveAtta
 
 	engine.ReceiveMessage(platform, first)
 	engine.ReceiveMessage(platform, second)
-	agent.session.waitRecords(t, 2)
-	platform.waitTextContaining(t, "media ok")
+	// Each Engine session needs its own AgentSession event stream. Sharing the
+	// old fixture channel let one background reader steal the other session's
+	// result, leaving a turn busy past TempDir cleanup.
+	sessions := agent.waitSessions(t, 2)
+	for _, session := range sessions {
+		session.waitRecords(t, 1)
+	}
+	waitMediaEngineIdle(t, engine)
 
 	err := engine.SendToSessionWithAttachments(
 		"",

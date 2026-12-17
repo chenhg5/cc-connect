@@ -25,10 +25,10 @@ func TestSessionManager_GetOrCreateActive(t *testing.T) {
 	}
 }
 
-// Regression test for the /goto promise that a provider choice survives a
+// Regression test for the /providergoto promise that a provider choice survives a
 // process restart: SessionManager.Save deep-copies each session to snapshot it
 // for serialization, and that snapshot previously omitted ActiveProvider — so a
-// provider picked with /goto (or /provider switch) was never written to disk and
+// provider picked with /providergoto (or /provider switch) was never written to disk and
 // the next turn after a workspace idle-reap silently fell back to the project
 // default.
 func TestSessionManagerSave_PersistsActiveProvider(t *testing.T) {
@@ -249,6 +249,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	if gen1 == gen2 {
 		t.Fatal("generation should advance after a break")
 	}
+	if s.ownsBusyLock(gen1) || !s.ownsBusyLock(gen2) {
+		t.Fatal("only the replacement turn may dispatch queued messages")
+	}
 	s.Unlock(gen1) // late unlock from the old holder
 	if !s.Busy() {
 		t.Fatal("late unlock with stale gen must be dropped; new holder's busy must survive")
@@ -256,6 +259,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	s.Unlock(gen2)
 	if s.Busy() {
 		t.Fatal("unlock with current gen should release the lock")
+	}
+	if s.ownsBusyLock(gen2) {
+		t.Fatal("released turn still appears to own the lock")
 	}
 }
 

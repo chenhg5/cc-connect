@@ -130,7 +130,7 @@ func TestProviderModelFor(t *testing.T) {
 	}
 }
 
-// "/goto <provider>/<model>" resolves the typed model through the provider's
+// "/providergoto <provider>/<model>" resolves the typed model through the provider's
 // own list (name or alias) instead of guessing a transport name. A scoped agent
 // (opencode) stores the provider-qualified name for bare entries but must not
 // turn an already transport-scoped name into "chatgpt/openai/gpt-5.6-sol".
@@ -148,7 +148,7 @@ func TestResolveProviderModel(t *testing.T) {
 		Models: []ModelOption{{Name: "glm-5.3", Alias: "glm"}},
 	}
 	// The live config stores the provider-qualified name while both the typed
-	// target and the picker payload carry the bare model ("/goto aiapi/<model>").
+	// target and the picker payload carry the bare model ("/providergoto aiapi/<model>").
 	prefixed := ProviderConfig{
 		Name:   "aiapi",
 		Model:  "aiapi/deepseek-v4.1-flash",
@@ -180,5 +180,43 @@ func TestResolveProviderModel(t *testing.T) {
 			t.Fatalf("%s: ResolveProviderModel(%q, scoped=%v) = (%q, %v), want (%q, %v)",
 				tc.name, tc.typed, tc.scoped, got, ok, tc.want, tc.wantOK)
 		}
+	}
+}
+
+func TestResolveModelForProvider(t *testing.T) {
+	providers := []ProviderConfig{
+		{
+			Name:   "aiapi",
+			Model:  "aiapi/deepseek-v4.1-flash",
+			Models: []ModelOption{{Name: "aiapi/gpt-5.6-sol", Alias: "gpt-5.6-sol"}},
+		},
+		{Name: "custom"},
+	}
+
+	tests := []struct {
+		name         string
+		activeIdx    int
+		explicit     string
+		want         string
+		wantMismatch bool
+	}{
+		{name: "explicit model offered wins", activeIdx: 0, explicit: "aiapi/gpt-5.6-sol", want: "aiapi/gpt-5.6-sol"},
+		{name: "alias resolves to model name", activeIdx: 0, explicit: "gpt-5.6-sol", want: "aiapi/gpt-5.6-sol"},
+		{name: "unoffered explicit falls back", activeIdx: 0, explicit: "openai/gpt-6.2-sol", want: "aiapi/deepseek-v4.1-flash", wantMismatch: true},
+		{name: "empty explicit uses provider default", activeIdx: 0, want: "aiapi/deepseek-v4.1-flash"},
+		{name: "provider without default keeps explicit", activeIdx: 1, explicit: "custom/model", want: "custom/model"},
+		{name: "no active provider keeps explicit", activeIdx: -1, explicit: "aiapi/gpt-5.6-sol", want: "aiapi/gpt-5.6-sol"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, mismatch := ResolveModelForProvider(providers, tt.activeIdx, tt.explicit)
+			if got != tt.want {
+				t.Fatalf("ResolveModelForProvider() = %q, want %q", got, tt.want)
+			}
+			if mismatch != tt.wantMismatch {
+				t.Fatalf("ResolveModelForProvider() mismatch = %v, want %v", mismatch, tt.wantMismatch)
+			}
+		})
 	}
 }

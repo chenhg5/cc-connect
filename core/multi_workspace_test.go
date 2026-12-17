@@ -896,10 +896,10 @@ var gotoTestAgentSeq int64
 func (a *namedProviderAgent) Name() string { return a.name }
 
 // ProviderScopedModelNames mirrors opencode: models are stored with their
-// provider prefix ("aiapi/glm-5.3"), which is what /goto resolves to.
+// provider prefix ("aiapi/glm-5.3"), which is what /providergoto resolves to.
 func (a *namedProviderAgent) ProviderScopedModelNames() bool { return true }
 
-// /goto inside a workspace chat is workspace-level, like the native /model
+// /providergoto inside a workspace chat is workspace-level, like the native /model
 // command: the choice lives on the workspace, so every chat bound to it follows
 // (and a later switch in any of them moves them all). It must not leak into the
 // project config — that was the reported bug, where the switch survived as the
@@ -930,7 +930,7 @@ func TestCmdGoto_WorkspaceChatSetsWorkspaceProvider(t *testing.T) {
 	p := &mockChannelResolver{name: "test-platform", names: map[string]string{}}
 	msg := &Message{Platform: "test-platform", ChannelKey: channelID, SessionKey: channelKey + ":U-001", ReplyCtx: "ctx"}
 
-	e.cmdGoto(p, msg, []string{"aiapi"})
+	e.cmdProviderGoto(p, msg, []string{"aiapi"})
 
 	wantWS := normalizeWorkspacePath(wsDir)
 	if got := e.projectState.WorkspaceProviderOverride(wantWS); got != "aiapi" {
@@ -971,7 +971,7 @@ func TestCmdGoto_WorkspaceChatSetsWorkspaceProvider(t *testing.T) {
 	}
 }
 
-// /goto <provider>/<model> in a workspace chat records the model on the
+// /providergoto <provider>/<model> in a workspace chat records the model on the
 // workspace too (same granularity as /model) instead of writing it into the
 // provider definition in the project config, which would change it for every
 // workspace at once.
@@ -1000,7 +1000,7 @@ func TestCmdGoto_WorkspaceChatRecordsModelOnWorkspace(t *testing.T) {
 	p := &mockChannelResolver{name: "test-platform", names: map[string]string{}}
 	msg := &Message{Platform: "test-platform", ChannelKey: channelID, SessionKey: channelKey + ":U-001", ReplyCtx: "ctx"}
 
-	e.cmdGoto(p, msg, []string{"aiapi/glm-5.3"})
+	e.cmdProviderGoto(p, msg, []string{"aiapi/glm-5.3"})
 
 	wantWS := normalizeWorkspacePath(wsDir)
 	if got := e.projectState.WorkspaceModelOverride(wantWS); got != "aiapi/glm-5.3" {
@@ -1038,7 +1038,7 @@ func TestCmdGoto_WorkspaceModelSurvivesAgentRecreation(t *testing.T) {
 	p := &mockChannelResolver{name: "test-platform", names: map[string]string{}}
 	msg := &Message{Platform: "test-platform", ChannelKey: channelID, SessionKey: channelKey + ":U-001", ReplyCtx: "ctx"}
 
-	e.cmdGoto(p, msg, []string{"aiapi/glm-5.3"})
+	e.cmdProviderGoto(p, msg, []string{"aiapi/glm-5.3"})
 
 	// The idle reaper drops the workspace agent; the next message rebuilds it.
 	wantWS := normalizeWorkspacePath(wsDir)
@@ -1065,7 +1065,7 @@ func TestCmdGoto_WorkspaceModelSurvivesAgentRecreation(t *testing.T) {
 	}
 }
 
-// A provider-only /goto means "run this provider's default model". Keeping the
+// A provider-only /providergoto means "run this provider's default model". Keeping the
 // model picked on the previous provider would hand it to the new endpoint after
 // the next rebuild — the exact wrong-model-against-the-wrong-base_url failure
 // this feature exists to avoid — so the override is cleared with the switch.
@@ -1090,18 +1090,18 @@ func TestCmdGoto_ProviderOnlySwitchDropsStaleWorkspaceModel(t *testing.T) {
 
 	wantWS := normalizeWorkspacePath(wsDir)
 
-	e.cmdGoto(p, msg, []string{"aiapi/glm-5.3"})
+	e.cmdProviderGoto(p, msg, []string{"aiapi/glm-5.3"})
 	if got := e.projectState.WorkspaceModelOverride(wantWS); got != "aiapi/glm-5.3" {
-		t.Fatalf("workspace model override after /goto aiapi/glm-5.3 = %q", got)
+		t.Fatalf("workspace model override after /providergoto aiapi/glm-5.3 = %q", got)
 	}
 
 	// Switch provider without a model: the stale model must not survive.
-	e.cmdGoto(p, msg, []string{"chatgpt"})
+	e.cmdProviderGoto(p, msg, []string{"chatgpt"})
 	if got := e.projectState.WorkspaceModelOverride(wantWS); got != "" {
-		t.Fatalf("workspace model override after /goto chatgpt = %q, want cleared", got)
+		t.Fatalf("workspace model override after /providergoto chatgpt = %q, want cleared", got)
 	}
 	if got := e.projectState.WorkspaceModelProvider(wantWS); got != "" {
-		t.Fatalf("recorded model provider after /goto chatgpt = %q, want cleared", got)
+		t.Fatalf("recorded model provider after /providergoto chatgpt = %q, want cleared", got)
 	}
 	if got := e.projectState.WorkspaceProviderOverride(wantWS); got != "chatgpt" {
 		t.Fatalf("workspace provider override = %q, want chatgpt", got)
@@ -1215,7 +1215,7 @@ func (a *mirroringGotoAgent) SetModel(model string) {
 	}
 }
 
-// "/goto <provider>" asks for that provider's configured default. On an agent that
+// "/providergoto <provider>" asks for that provider's configured default. On an agent that
 // mirrors its model onto the provider entry, clearing the model unconditionally
 // answers with an empty model instead.
 func TestApplyGoto_ProviderOnlyKeepsConfiguredModelOnMirroringAgent(t *testing.T) {
@@ -1243,10 +1243,10 @@ func TestApplyGoto_ProviderOnlyKeepsConfiguredModelOnMirroringAgent(t *testing.T
 	e.applyGoto(workspaceAgent, e.sessions, workspaceAgent, "test:user1", "", "aiapi", "", false)
 
 	if got := workspaceAgent.providers[0].Model; got != "glm-5.3" {
-		t.Fatalf("provider entry model after provider-only /goto = %q, want the configured default glm-5.3", got)
+		t.Fatalf("provider entry model after provider-only /providergoto = %q, want the configured default glm-5.3", got)
 	}
 	if got := workspaceAgent.effectiveModel(); got != "glm-5.3" {
-		t.Fatalf("agent runs model %q after provider-only /goto, want glm-5.3", got)
+		t.Fatalf("agent runs model %q after provider-only /providergoto, want glm-5.3", got)
 	}
 }
 
@@ -1265,7 +1265,7 @@ func TestCmdGoto_RebuildDoesNotInheritProjectModel(t *testing.T) {
 		}
 	}
 
-	// rebuildAfterGoto runs the given /goto arguments in a bound workspace chat,
+	// rebuildAfterGoto runs the given /providergoto arguments in a bound workspace chat,
 	// drops the agent like the idle reaper does, and returns the rebuilt agent.
 	rebuildAfterGoto := func(t *testing.T, mirror bool, args []string) gotoModelAgent {
 		t.Helper()
@@ -1287,7 +1287,7 @@ func TestCmdGoto_RebuildDoesNotInheritProjectModel(t *testing.T) {
 		p := &mockChannelResolver{name: "test-platform", names: map[string]string{}}
 		msg := &Message{Platform: "test-platform", ChannelKey: channelID, SessionKey: channelKey + ":U-001", ReplyCtx: "ctx"}
 		if len(args) > 0 {
-			e.cmdGoto(p, msg, args)
+			e.cmdProviderGoto(p, msg, args)
 		}
 
 		wantWS := normalizeWorkspacePath(wsDir)
@@ -1352,7 +1352,7 @@ func TestCmdGoto_UnboundChatKeepsSessionSemantics(t *testing.T) {
 	p := &mockChannelResolver{name: "test-platform", names: map[string]string{}}
 	msg := &Message{Platform: "test-platform", ChannelKey: "C-unbound", SessionKey: "test-platform:C-unbound:U-001", ReplyCtx: "ctx"}
 
-	e.cmdGoto(p, msg, []string{"aiapi"})
+	e.cmdProviderGoto(p, msg, []string{"aiapi"})
 
 	if got := e.sessions.GetOrCreateActive(msg.SessionKey).GetActiveProvider(); got != "aiapi" {
 		t.Fatalf("session provider = %q, want aiapi", got)
@@ -1365,7 +1365,7 @@ func TestCmdGoto_UnboundChatKeepsSessionSemantics(t *testing.T) {
 	}
 }
 
-// registerGotoTestAgent registers a provider-capable test agent for the /goto
+// registerGotoTestAgent registers a provider-capable test agent for the /providergoto
 // workspace tests and returns its name plus a constructor.
 func registerGotoTestAgent(t *testing.T) (string, func() *namedProviderAgent) {
 	t.Helper()
