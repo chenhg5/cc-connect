@@ -21,6 +21,7 @@ func TestTurnResultCarriesTheTurnsTokenUsage(t *testing.T) {
 	s := newTestSession(true) // rpc=true
 	defer s.cancel()
 
+	openPromptedRPCTurn(s)
 	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(assistantEnd(map[string]any{
 		"input": 1468.0, "output": 44.0, "cacheRead": 256.0, "cacheWrite": 0.0,
@@ -37,6 +38,7 @@ func TestTurnResultCarriesTheTurnsTokenUsage(t *testing.T) {
 		"input": 1526.0, "output": 3.0, "cacheRead": 1408.0, "cacheWrite": 100.0,
 	}, ""))
 	s.handleEvent(map[string]any{"type": "agent_end", "willRetry": false, "messages": []any{}})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
 
 	var result *core.Event
 	for _, evt := range drainEvents(s) {
@@ -53,7 +55,10 @@ func TestTurnResultCarriesTheTurnsTokenUsage(t *testing.T) {
 		t.Fatalf("turn usage = %v, want %v", got, want)
 	}
 
+	openPromptedRPCTurn(s)
+	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(map[string]any{"type": "agent_end", "willRetry": false, "messages": []any{}})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
 	for _, evt := range drainEvents(s) {
 		if evt.Type == core.EventResult && evt.InputTokens+evt.OutputTokens != 0 {
 			t.Fatalf("next turn must start from zero, got %+v", evt)
@@ -64,18 +69,24 @@ func TestTurnResultCarriesTheTurnsTokenUsage(t *testing.T) {
 func TestPiRPCCompactionAndAgentEndReportUsageOnce(t *testing.T) {
 	s := newTestSession(true)
 	defer s.cancel()
+	openPromptedRPCTurn(s)
 	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(assistantEnd(map[string]any{"input": 24.0, "output": 3.0}, ""))
 	s.handleEvent(map[string]any{"type": "compaction_end"})
 	s.handleEvent(assistantEnd(map[string]any{"input": 15.0}, ""))
 	s.handleEvent(map[string]any{"type": "agent_end"})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
+	// The settled terminal is the turn's only completion and carries every
+	// model call of the turn, including the one after the mid-run compaction.
 	got := drainEvents(s)
-	if len(got) != 1 || got[0].Type != core.EventResult || got[0].InputTokens != 24 || got[0].OutputTokens != 3 {
-		t.Fatalf("compaction and agent end must report once, got %+v", got)
+	if len(got) != 1 || got[0].Type != core.EventResult || got[0].InputTokens != 39 || got[0].OutputTokens != 3 {
+		t.Fatalf("turn terminal must carry all model calls once, got %+v", got)
 	}
+	openPromptedRPCTurn(s)
 	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(assistantEnd(map[string]any{"input": 7.0}, ""))
 	s.handleEvent(map[string]any{"type": "agent_end"})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
 	got = drainEvents(s)
 	if len(got) != 1 || got[0].Type != core.EventResult || got[0].InputTokens != 7 {
 		t.Fatalf("next turn must not inherit trailing usage, got %+v", got)
@@ -85,11 +96,13 @@ func TestPiRPCCompactionAndAgentEndReportUsageOnce(t *testing.T) {
 func TestPiRPCFreshAgentStartDropsAbandonedTurnUsage(t *testing.T) {
 	s := newTestSession(true)
 	defer s.cancel()
+	openPromptedRPCTurn(s)
 	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(assistantEnd(map[string]any{"input": 80.0}, ""))
 	s.handleEvent(map[string]any{"type": "agent_start"})
 	s.handleEvent(assistantEnd(map[string]any{"input": 16.0}, ""))
 	s.handleEvent(map[string]any{"type": "agent_end"})
+	s.handleEvent(map[string]any{"type": "agent_settled"})
 	got := drainEvents(s)
 	if len(got) != 1 || got[0].Type != core.EventResult || got[0].InputTokens != 16 {
 		t.Fatalf("fresh turn must not inherit abandoned usage, got %+v", got)

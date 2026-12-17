@@ -112,7 +112,7 @@ func TestConfigValidate(t *testing.T) {
 						p := validProject("demo")
 						p.References = ReferenceConfig{
 							NormalizeAgents: []string{"codex", "claudecode"},
-							RenderPlatforms: []string{"feishu", "weixin"},
+							RenderPlatforms: []string{"feishu", "weixin", "cloud_web"},
 							DisplayPath:     "dirname_basename",
 							MarkerStyle:     "emoji",
 							EnclosureStyle:  "code",
@@ -3739,5 +3739,26 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 	refs2 := cfg.Projects[1].Agent.ProviderRefs
 	if len(refs2) != 0 {
 		t.Errorf("proj2 provider_refs: want [], got %v", refs2)
+	}
+}
+
+// A [[commands]] entry may set quiet; it defaults to false.
+func TestCommandConfig_Quiet(t *testing.T) {
+	raw := `
+[[commands]]
+name = "deploy"
+exec = "./deploy.sh {{args}}"
+quiet = true
+
+[[commands]]
+name = "status"
+exec = "git status"
+`
+	var cfg Config
+	if _, err := toml.Decode(raw, &cfg); err != nil {
+		t.Fatalf("decode config: %v", err)
+	}
+	if len(cfg.Commands) != 2 || !cfg.Commands[0].Quiet || cfg.Commands[1].Quiet {
+		t.Fatalf("commands = %+v", cfg.Commands)
 	}
 }

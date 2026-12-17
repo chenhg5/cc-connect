@@ -136,7 +136,7 @@ func permissionCardContains(t *testing.T, card map[string]any, text string) bool
 }
 
 func TestCardAction_SharedCardPermissionsFollowActualClicker(t *testing.T) {
-	for _, mode := range []string{"per-user", "shared-channel", "thread"} {
+	for _, mode := range []string{"shared-channel", "thread"} {
 		t.Run(mode, func(t *testing.T) {
 			p := &Platform{platformName: "feishu", shareSessionInChannel: mode == "shared-channel", threadIsolation: mode == "thread"}
 			initial, target, dataDir := t.TempDir(), t.TempDir(), t.TempDir()

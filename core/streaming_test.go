@@ -677,3 +677,115 @@ func TestStreamPreview_UnfreezeIdempotent(t *testing.T) {
 		t.Fatal("canPreview() = false after no-op unfreeze, want true")
 	}
 }
+
+type mockPreviewFinishDeciderPlatform struct {
+	mockKeepPreviewPlatform
+	shouldKeep func(ctx context.Context, replyCtx any, finalText string) bool
+}
+
+func (m *mockPreviewFinishDeciderPlatform) ShouldKeepPreviewOnFinish(ctx context.Context, replyCtx any, finalText string) bool {
+	return m.shouldKeep(ctx, replyCtx, finalText)
+}
+
+func TestStreamPreview_FinishRespectsPreviewFinishDecider(t *testing.T) {
+	t.Run("declines in-place finalize even when text matches last update", func(t *testing.T) {
+		mp := &mockPreviewFinishDeciderPlatform{
+			shouldKeep: func(_ context.Context, _ any, finalText string) bool {
+				return !strings.Contains(finalText, "@Bot-B")
+			},
+		}
+		cfg := StreamPreviewCfg{
+			Enabled:       true,
+			IntervalMs:    10,
+			MinDeltaChars: 1,
+			MaxChars:      500,
+		}
+
+		sp := newStreamPreview(cfg, mp, "ctx", context.Background(), nil)
+		sp.appendText("@Bot-B ")
+		time.Sleep(30 * time.Millisecond)
+		sp.appendText("hello")
+		time.Sleep(30 * time.Millisecond)
+
+		if ok := sp.finish("@Bot-B hello", ""); ok {
+			t.Fatal("finish should return false when PreviewFinishDecider declines in-place finalize")
+		}
+
+		mp.mu.Lock()
+		deletedCount := len(mp.deleted)
+		mp.mu.Unlock()
+		if deletedCount != 1 {
+			t.Fatalf("expected 1 DeletePreviewMessage call, got %d", deletedCount)
+		}
+		if sp.needsDoneReaction() {
+			t.Error("needsDoneReaction should be false after preview is deleted")
+		}
+	})
+
+	t.Run("keeps preview in place when decider allows", func(t *testing.T) {
+		mp := &mockPreviewFinishDeciderPlatform{
+			shouldKeep: func(_ context.Context, _ any, _ string) bool {
+				return true
+			},
+		}
+		cfg := StreamPreviewCfg{
+			Enabled:       true,
+			IntervalMs:    10,
+			MinDeltaChars: 1,
+			MaxChars:      500,
+		}
+
+		sp := newStreamPreview(cfg, mp, "ctx", context.Background(), nil)
+		sp.appendText("hello")
+		time.Sleep(30 * time.Millisecond)
+
+		if ok := sp.finish("hello final", ""); !ok {
+			t.Fatal("finish should return true when PreviewFinishDecider allows in-place finalize")
+		}
+
+		mp.mu.Lock()
+		deletedCount := len(mp.deleted)
+		msgs := append([]string(nil), mp.messages...)
+		mp.mu.Unlock()
+		if deletedCount != 0 {
+			t.Fatalf("expected 0 DeletePreviewMessage calls, got %d", deletedCount)
+		}
+		if len(msgs) < 2 || msgs[len(msgs)-1] != "update:hello final" {
+			t.Fatalf("messages = %#v, want final update in place", msgs)
+		}
+	})
+}
+
+func TestStreamPreview_FinishDegradedRespectsPreviewFinishDecider(t *testing.T) {
+	mp := &mockPreviewFinishDeciderPlatform{
+		shouldKeep: func(_ context.Context, _ any, finalText string) bool {
+			return !strings.Contains(finalText, "@Bot-B")
+		},
+	}
+	cfg := StreamPreviewCfg{
+		Enabled:       true,
+		IntervalMs:    10,
+		MinDeltaChars: 1,
+		MaxChars:      500,
+	}
+
+	sp := newStreamPreview(cfg, mp, "ctx", context.Background(), nil)
+	sp.appendText("@Bot-B ")
+	time.Sleep(30 * time.Millisecond)
+	sp.freeze()
+
+	if ok := sp.finish("@Bot-B hello", ""); ok {
+		t.Fatal("finish should return false when degraded preview is declined by PreviewFinishDecider")
+	}
+
+	mp.mu.Lock()
+	deletedCount := len(mp.deleted)
+	msgs := append([]string(nil), mp.messages...)
+	mp.mu.Unlock()
+	if deletedCount != 1 {
+		t.Fatalf("expected 1 DeletePreviewMessage call, got %d", deletedCount)
+	}
+	if len(msgs) > 0 && msgs[len(msgs)-1] == "update:@Bot-B hello" {
+		t.Fatalf("degraded recovery UpdateMessage should not run when decider returns false; messages = %#v", msgs)
+	}
+}
