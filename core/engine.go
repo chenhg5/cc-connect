@@ -596,8 +596,9 @@ type interactiveState struct {
 	agentSession     AgentSession
 	// harnessIDs records the agent session IDs the engine saved for this
 	// state's harness (see noteAgentSessionID).
-	harnessIDs harnessIDs
-	startErr   error
+	harnessIDs   harnessIDs
+	startErr     error
+	resumeChoice *resumeChoice
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -3554,6 +3555,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + msg.SessionKey
 	}
 
+	if !strictVoicePrompt && strings.HasPrefix(content, ResumeChoicePrefix) {
+		e.handleResumeChoice(p, msg, content, interactiveKey, resolvedWorkspace, sessions, agent)
+		return
+	}
+
 	if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
@@ -3934,7 +3940,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 
 	// A dead process can still hold the busy lock while its foreground turn
 	// unwinds. Accept the message and let the drain path restart the session.
-	if state.stopped && !state.restartQueuedOnExit {
+	if (state.startErr != nil && supportsResumeChoices(p)) || (state.stopped && !state.restartQueuedOnExit) {
 		return false
 	}
 
@@ -4794,6 +4800,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageDiscardedBySessionReset))
 		return // /new or /cancel retired this turn before its process could start.
 	}
+	if state.startErr != nil && session.GetAgentSessionID() != "" && supportsResumeChoices(p) && msg.UserID != "" {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
+		e.notifyDroppedQueuedMessages(state, state.startErr)
+		session.Unlock(lockGen)
+		unlocked = true
+		e.offerResumeChoice(p, msg, state, session)
+		return
+	}
 	// Persist only accepted messages. A turn retired during startup must not
 	// leave an unanswered user entry in the old transcript.
 	session.AddHistoryWithMsgID("user", msg.Content, msg.MessageID)
@@ -5354,7 +5368,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" && allowFresh {
+		if startSessionID != "" && allowFresh && (isSideRun || !supportsResumeChoices(p)) {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
