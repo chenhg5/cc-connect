@@ -790,6 +790,7 @@ func main() {
 		if proj.InjectSender != nil {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
+		applySentAtConfig(engine, &proj)
 
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
@@ -2011,6 +2012,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
+	applySentAtConfig(engine, proj)
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
@@ -2328,4 +2330,19 @@ func resolveAutoCompressOverheadTokens(configured *int) int {
 		return *configured
 	}
 	return core.DefaultAutoCompressOverheadTokens
+}
+
+// applySentAtConfig wires inject_sent_at / sent_at_timezone. An unknown zone
+// name is logged and falls back to the host's local time zone.
+func applySentAtConfig(engine *core.Engine, proj *config.ProjectConfig) {
+	var loc *time.Location
+	if name := strings.TrimSpace(proj.SentAtTimezone); name != "" {
+		l, err := time.LoadLocation(name)
+		if err != nil {
+			slog.Warn("invalid sent_at_timezone, using host local time", "project", proj.Name, "sent_at_timezone", name, "error", err)
+		} else {
+			loc = l
+		}
+	}
+	engine.SetInjectSentAt(proj.InjectSentAt != nil && *proj.InjectSentAt, loc)
 }
