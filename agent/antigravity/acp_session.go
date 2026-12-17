@@ -77,6 +77,7 @@ const (
 	agyACPDefaultTurnTimeout = 15 * time.Minute
 	agyACPSettlementTimeout  = 45 * time.Second
 	agyACPIdleFlushDelay     = 1500 * time.Millisecond
+	agyACPTextIdleFlush      = 1500 * time.Millisecond
 )
 
 type agyACPPermission struct {
@@ -120,6 +121,10 @@ type agyACPSession struct {
 	idleTools             map[string]struct{}
 	idleAnonymousTools    int
 	idleContextStop       func() bool
+	lastMessageID         string
+	textFlushTimer        *time.Timer
+	textFlushGen          uint64
+	textFlushDelay        time.Duration
 	cmd                   *exec.Cmd
 	standby               *agyACPStandbyPool
 	standbySpec           agyACPStandbySpec
@@ -512,7 +517,34 @@ func (s *agyACPSession) flushACPThought() {
 	s.thought.Reset()
 }
 
+func (s *agyACPSession) stopTextFlushTimerLocked() {
+	s.textFlushGen++
+	if s.textFlushTimer != nil {
+		s.textFlushTimer.Stop()
+		s.textFlushTimer = nil
+	}
+}
+
+func (s *agyACPSession) armTextFlushTimerLocked() {
+	delay := s.textFlushDelay
+	if delay <= 0 {
+		delay = agyACPTextIdleFlush
+	}
+	s.stopTextFlushTimerLocked()
+	gen := s.textFlushGen
+	s.textFlushTimer = time.AfterFunc(delay, func() {
+		s.stateMu.Lock()
+		defer s.stateMu.Unlock()
+		if gen != s.textFlushGen || len(s.prompts) == 0 || s.ctx.Err() != nil || s.text.Len() == 0 {
+			return
+		}
+		s.flushACPText(core.EventText)
+	})
+}
+
 func (s *agyACPSession) flushACPText(kind core.EventType) {
+	s.stopTextFlushTimerLocked()
+	s.lastMessageID = ""
 	if s.text.Len() == 0 {
 		return
 	}
@@ -853,6 +885,7 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		SessionID string `json:"sessionId"`
 		Update    struct {
 			Kind      string          `json:"sessionUpdate"`
+			MessageID string          `json:"messageId"`
 			ID        string          `json:"toolCallId"`
 			Name      string          `json:"name"`
 			Title     string          `json:"title"`
@@ -881,6 +914,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 	}
 	switch u.Kind {
 	case "agent_thought_chunk":
+		if !idle {
+			s.stopTextFlushTimerLocked()
+		}
 		if text, ok := extractACPTextBlock(u.Content); ok {
 			if text != "" {
 				s.confirmSoleMidTurnHandoverLocked()
@@ -890,6 +926,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		}
 	case "agent_message_chunk":
 		s.flushACPThought()
+		if !idle && u.MessageID != "" && s.lastMessageID != "" && u.MessageID != s.lastMessageID {
+			s.flushACPText(core.EventText)
+		}
 		if text, ok := extractACPTextBlock(u.Content); ok {
 			if idle {
 				// The background reader must own text before a foreground claim
@@ -897,11 +936,17 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 				s.emitACP(core.Event{Type: core.EventText, Content: text})
 				idleActivity = text != ""
 			} else {
+				if u.MessageID != "" {
+					s.lastMessageID = u.MessageID
+				}
 				if text != "" {
 					s.confirmSoleMidTurnHandoverLocked()
 				}
 				s.text.WriteString(text)
+				s.armTextFlushTimerLocked()
 			}
+		} else if !idle && u.MessageID != "" {
+			s.lastMessageID = u.MessageID
 		}
 	case "tool_call":
 		s.confirmSoleMidTurnHandoverLocked()
@@ -940,6 +985,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			return
 		}
 		s.flushACPThought()
+		if !idle {
+			s.flushACPText(core.EventText)
+		}
 		// ACP rawOutput can be any JSON value, not just an object.
 		outputFields := decodeACPObject(u.RawOutput)
 		exitCode := extractACPExitCode(outputFields)
@@ -1002,6 +1050,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.lastUsage = &updated
 		}
 		s.usageMu.Unlock()
+		if !idle {
+			s.flushACPText(core.EventText)
+		}
 	}
 	if idleActivity {
 		s.noteIdleActivityLocked()
@@ -1327,6 +1378,7 @@ func (s *agyACPSession) Close() error {
 		s.turnTimer = nil
 	}
 	s.turnDeadline = time.Time{}
+	s.stopTextFlushTimerLocked()
 	s.cancelIdleWakeLocked()
 	s.stateMu.Unlock()
 	if s.stdin != nil {

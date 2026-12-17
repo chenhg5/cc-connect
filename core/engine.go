@@ -445,18 +445,19 @@ type Engine struct {
 	userRoles    *UserRoleManager // nil = legacy mode (no per-user policies)
 	userRolesMu  sync.RWMutex     // protects userRoles, disabledCmds, and adminFrom
 
-	rateLimiter         *RateLimiter
-	outgoingRL          *OutgoingRateLimiter
-	dedupMu             sync.RWMutex
-	dedup               *MessageDedup
-	replayEnabled       bool
-	streamPreview       StreamPreviewCfg
-	instantReply        InstantReplyCfg
-	references          ReferenceRenderCfg
-	relayManager        *RelayManager
-	eventIdleTimeout    time.Duration
-	staleLockBreakAfter time.Duration // busy-lock stale-break threshold; 0 disables
-	maxTurnTime         time.Duration // absolute wall-clock cap per turn (0 = disabled)
+	rateLimiter          *RateLimiter
+	outgoingRL           *OutgoingRateLimiter
+	dedupMu              sync.RWMutex
+	dedup                *MessageDedup
+	replayEnabled        bool
+	streamPreview        StreamPreviewCfg
+	instantReply         InstantReplyCfg
+	references           ReferenceRenderCfg
+	relayManager         *RelayManager
+	eventIdleTimeout     time.Duration
+	midTurnTextIdleFlush time.Duration
+	staleLockBreakAfter  time.Duration // busy-lock stale-break threshold; 0 disables
+	maxTurnTime          time.Duration // absolute wall-clock cap per turn (0 = disabled)
 	// agentSessionIdleTimeoutNanos 在单轮正常结束后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下次继续恢复。
 	agentSessionIdleTimeoutNanos atomic.Int64
@@ -1104,6 +1105,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		streamPreview:              DefaultStreamPreviewCfg(),
 		references:                 DefaultReferenceRenderCfg(),
 		eventIdleTimeout:           defaultEventIdleTimeout,
+		midTurnTextIdleFlush:       defaultMidTurnTextIdleFlush,
 		staleLockBreakAfter:        busyStaleLockMaxHeld,
 		maxQueuedMessages:          defaultMaxQueuedMessages,
 		showContextIndicator:       true,
@@ -1807,6 +1809,14 @@ func (e *Engine) SetStaleLockBreakAfter(d time.Duration) {
 // 0 disables the timeout entirely.
 func (e *Engine) SetEventIdleTimeout(d time.Duration) {
 	e.eventIdleTimeout = d
+}
+
+const defaultMidTurnTextIdleFlush = 5 * time.Second
+
+// SetMidTurnTextIdleFlush sets how long to wait after the last EventText before
+// delivering accumulated mid-turn text on non-preview platforms. 0 disables.
+func (e *Engine) SetMidTurnTextIdleFlush(d time.Duration) {
+	e.midTurnTextIdleFlush = d
 }
 
 // SetStopHookEvent selects which hook event is emitted when /stop ends an
@@ -7658,6 +7668,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var richSegmentStart int
 	richCardText := func() string { return partialText[richSegmentStart:] }
 	triggerAutoCompress := false
+	midTurnFlushed := false
 	commentaryFlushActive := false  // true once a commentary part took the flush path this turn
 	commentaryTextSurfaced := false // true once any commentary chunk was delivered this turn
 	pendingSend := sendDone
@@ -7847,6 +7858,33 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 	}
 
+	var textIdleTimer *time.Timer
+	var textIdleCh <-chan time.Time
+	stopTextIdleTimer := func() {
+		if textIdleTimer != nil {
+			if !textIdleTimer.Stop() {
+				select {
+				case <-textIdleTimer.C:
+				default:
+				}
+			}
+		}
+		textIdleCh = nil
+	}
+	armTextIdleTimer := func() {
+		if e.midTurnTextIdleFlush <= 0 {
+			return
+		}
+		stopTextIdleTimer()
+		if textIdleTimer == nil {
+			textIdleTimer = time.NewTimer(e.midTurnTextIdleFlush)
+		} else {
+			textIdleTimer.Reset(e.midTurnTextIdleFlush)
+		}
+		textIdleCh = textIdleTimer.C
+	}
+	defer stopTextIdleTimer()
+
 	events := agentSession.Events()
 	stopCh := state.stopSignal()
 	for {
@@ -7863,6 +7901,45 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		select {
 		case <-heldEditCh:
 			cp.flushHeldEdit()
+			continue
+		case <-textIdleCh:
+			textIdleCh = nil
+			if state.isStopped() || state.backgroundState() || silentHold || pendingSilentSegment != "" || len(textParts) <= segmentStart ||
+				(streamCard != nil && !streamCard.Failed()) || sp.canPreview() {
+				continue
+			}
+			state.mu.Lock()
+			p := state.platform
+			state.mu.Unlock()
+			_, hasRichCard := p.(RichCardSupporter)
+			if e.display.CardMode != "rich" {
+				hasRichCard = false
+			}
+			if hasRichCard {
+				continue
+			}
+			segment := strings.Join(textParts[segmentStart:], "")
+			segment = ctxSelfReportRe.ReplaceAllString(segment, "")
+			if segmentStart > 0 {
+				segment = strings.TrimLeft(segment, "\r\n")
+			}
+			segment = strings.TrimRight(segment, "\n ")
+			if strings.TrimSpace(segment) == "" || isSilentReply(segment) {
+				continue
+			}
+			if !narrationMode || !cp.accepting() {
+				if segmentStart == 0 && deliveryLabel != "" {
+					segment = deliveryLabel + "\n" + segment
+				}
+				sendSegment(p, replyCtx, segment)
+				silentBoundary = len(textParts)
+				segmentStart = len(textParts)
+				midTurnFlushed = true
+			} else {
+				sendSegment(p, replyCtx, segment)
+				segmentStart = len(textParts)
+			}
+			slog.Debug("mid-turn text idle flush sent", "session", sessionKey, "platform", p.Name(), "len", len(segment))
 			continue
 		case <-stopCh:
 			if e.streamPreview.StopBehavior == StopBehaviorFreeze {
@@ -8061,11 +8138,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Claude Code emits this between a Stop-hook-rejected draft and its
 			// rewritten answer. Discard only per-segment assistant text state so
 			// final aggregation cannot concatenate the invalid draft.
+			stopTextIdleTimer()
 			textParts = nil
 			segmentStart = 0
 			silentBoundary = 0
 			lastNarration = ""
 			silentHold = false
+			midTurnFlushed = false
 			commentaryFlushActive = false
 			commentaryTextSurfaced = false
 			partialText = ""
@@ -8078,6 +8157,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if state.backgroundState() || isEllipsisOnly(event.Content) {
 				break
 			}
+			stopTextIdleTimer()
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
 				if !e.display.ThinkingMessages {
@@ -8125,7 +8205,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						sp.detachPreview()
 					} else {
 						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
+						if segmentStart > 0 {
+							segment = strings.TrimLeft(segment, "\r\n")
+						}
+						if strings.TrimSpace(segment) != "" {
+							sendSegment(p, replyCtx, segment)
+						}
 					}
 					segmentStart = len(textParts)
 				}
@@ -8146,7 +8231,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if len(textParts) > segmentStart {
 					if !previewActive {
 						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
+						if segmentStart > 0 {
+							segment = strings.TrimLeft(segment, "\r\n")
+						}
+						if strings.TrimSpace(segment) != "" {
+							sendSegment(p, replyCtx, segment)
+						}
 					}
 					segmentStart = len(textParts)
 					silentHold = false
@@ -8165,6 +8255,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolUse:
+			stopTextIdleTimer()
 			toolCount++
 			if state.backgroundState() {
 				break
@@ -8209,7 +8300,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						sp.detachPreview()
 					} else {
 						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
+						if segmentStart > 0 {
+							segment = strings.TrimLeft(segment, "\r\n")
+						}
+						if strings.TrimSpace(segment) != "" {
+							sendSegment(p, replyCtx, segment)
+						}
 					}
 					segmentStart = len(textParts)
 				}
@@ -8256,7 +8352,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if len(textParts) > segmentStart {
 					if !previewActive {
 						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
+						if segmentStart > 0 {
+							segment = strings.TrimLeft(segment, "\r\n")
+						}
+						if strings.TrimSpace(segment) != "" {
+							sendSegment(p, replyCtx, segment)
+						}
 					}
 					segmentStart = len(textParts)
 					silentHold = false
@@ -8305,8 +8406,26 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventToolResult:
+			stopTextIdleTimer()
 			if state.backgroundState() {
 				break
+			}
+			if !hasRichCard && (streamCard == nil || streamCard.Failed()) && len(textParts) > segmentStart && e.display.Mode != "quiet" {
+				silentBoundary = len(textParts)
+				if sp.canPreview() {
+					sp.freeze()
+					sp.detachPreview()
+				} else {
+					segment := strings.Join(textParts[segmentStart:], "")
+					if segmentStart > 0 {
+						segment = strings.TrimLeft(segment, "\r\n")
+					}
+					if strings.TrimSpace(segment) != "" {
+						sendSegment(p, replyCtx, segment)
+					}
+				}
+				segmentStart = len(textParts)
+				silentHold = false
 			}
 			if e.display.ToolMessages {
 				result := strings.TrimSpace(event.ToolResult)
@@ -8450,6 +8569,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
 						}
 					}
+					stopTextIdleTimer()
 				}
 
 				// Pre-compute silentHold transition including this chunk so the
@@ -8568,6 +8688,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							} else {
 								sp.appendText(content)
 							}
+						} else if !sp.canPreview() {
+							if silentHold {
+								stopTextIdleTimer()
+							} else {
+								armTextIdleTimer()
+							}
 						}
 					}
 				}
@@ -8590,6 +8716,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			e.showAsyncUserInput(state, p, replyCtx, event)
 
 		case EventPermissionRequest:
+			stopTextIdleTimer()
 			// extension_select is a Pi extension UI request routed via the
 			// AskUserQuestion rich-card path. The pi session adapter populates
 			// event.Questions so it renders as a button card (same UX as Claude
@@ -8751,6 +8878,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				)
 				continue
 			}
+			stopTextIdleTimer()
 			phase := TaskCompleted
 			if event.Error != nil {
 				phase = TaskFailed
@@ -9262,7 +9390,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							return
 						}
 					}
-				} else if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
+				} else if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) || (midTurnFlushed && segmentStart > 0) {
 					// Earlier tool segments or flushed commentary may already have been
 					// sent separately; this final send alone cannot prove the whole
 					// answer was delivered.
@@ -9278,6 +9406,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						// above, so strip a trailing silent marker here too or a
 						// "Done.\nNO_REPLY" tail would leak to the chat and TTS.
 						unsent = stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
+						unsent = ctxSelfReportRe.ReplaceAllString(unsent, "")
+						if segmentStart > 0 {
+							unsent = strings.TrimLeft(unsent, "\r\n")
+						}
+						unsent = strings.TrimRight(unsent, "\n ")
+						if strings.TrimSpace(unsent) == "" {
+							unsent = ""
+						}
 					}
 					if commentaryTextSurfaced {
 						// Flushed commentary was already delivered: voice only the
@@ -9522,6 +9658,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				msgID = queued.messageID
 				textParts = nil
 				segmentStart = 0
+				midTurnFlushed = false
 				commentaryFlushActive = false
 				commentaryTextSurfaced = false
 				toolCount = 0
@@ -9630,6 +9767,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			stopTextIdleTimer()
 			// Only the adapter can certify that the prompt never ran.
 			// Keep the same queue, stop target and delivery state.
 			if firstEvent && event.ResumeFailure != nil && e.ctx.Err() == nil &&
@@ -9744,11 +9882,14 @@ channelClosed:
 			fullResponse = stripped
 		}
 
-		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
+		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) || (midTurnFlushed && segmentStart > 0) {
 			sp.discard()
 			if segmentStart < len(textParts) {
 				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
-				if unsent != "" {
+				if segmentStart > 0 {
+					unsent = strings.TrimLeft(unsent, "\r\n")
+				}
+				if strings.TrimSpace(unsent) != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
 						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
 							return
