@@ -609,7 +609,7 @@ func TestManaged_CatalogCapabilitiesWorkspaceAndDoctor(t *testing.T) {
 	if err != nil || len(sessions) != 1 || sessions[0].ID != "sess-1" {
 		t.Fatalf("ListSessions = %+v, %v", sessions, err)
 	}
-	if !a.ValidateSessionID(ctx, "sess-1") {
+	if !a.ValidateSessionID(ctx, "sess-1", "") {
 		t.Fatal("ValidateSessionID(sess-1) = false, want true")
 	}
 	hist, err := a.GetSessionHistory(ctx, "sess-1", 10)
@@ -625,7 +625,7 @@ func TestManaged_CatalogCapabilitiesWorkspaceAndDoctor(t *testing.T) {
 	if err := a.DeleteSession(ctx, "sess-1"); err != nil {
 		t.Fatalf("DeleteSession: %v", err)
 	}
-	if a.ValidateSessionID(ctx, "sess-1") {
+	if a.ValidateSessionID(ctx, "sess-1", "") {
 		t.Fatal("deleted session still valid")
 	}
 }

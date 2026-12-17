@@ -97,7 +97,7 @@ func (a *Agent) GetSessionHistory(ctx context.Context, id string, limit int) ([]
 	if !a.managed.enabled && (a.client == nil || a.client.token == "") {
 		return nil, core.ErrNotSupported
 	}
-	if !a.ValidateSessionID(ctx, id) {
+	if !a.ValidateSessionID(ctx, id, "") {
 		return nil, fmt.Errorf("dsh: session does not belong to this workspace")
 	}
 	client, err := a.catalogClient(ctx)
@@ -227,7 +227,7 @@ func (a *Agent) DeleteSession(ctx context.Context, id string) error {
 	if !a.managed.enabled && (a.client == nil || a.client.token == "") {
 		return core.ErrNotSupported
 	}
-	if !a.ValidateSessionID(ctx, id) {
+	if !a.ValidateSessionID(ctx, id, "") {
 		return fmt.Errorf("dsh: session does not belong to this workspace")
 	}
 	client, err := a.catalogClient(ctx)

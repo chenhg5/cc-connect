@@ -98,10 +98,10 @@ func TestSmoke_RoundTrip(t *testing.T) {
 	}
 	t.Logf("sessions in %s: %d", workDir, len(sessions))
 	validator := agent.(core.SessionIDValidator)
-	if !validator.ValidateSessionID(ctx, ds.sessionID) {
+	if !validator.ValidateSessionID(ctx, ds.sessionID, "") {
 		t.Errorf("ValidateSessionID should accept our own session")
 	}
-	if validator.ValidateSessionID(ctx, "session-does-not-exist") {
+	if validator.ValidateSessionID(ctx, "session-does-not-exist", "") {
 		t.Errorf("ValidateSessionID must reject unknown sessions")
 	}
 }
@@ -328,7 +328,7 @@ func TestSmoke_RemoteLifecycle(t *testing.T) {
 	if err := a.DeleteSession(ctx, other.CurrentSessionID()); err != nil {
 		t.Fatal(err)
 	}
-	if a.ValidateSessionID(ctx, other.CurrentSessionID()) {
+	if a.ValidateSessionID(ctx, other.CurrentSessionID(), "") {
 		t.Fatal("archived session still offered for resume")
 	}
 }
@@ -632,7 +632,7 @@ loop1:
 	}
 	waitUntilProcessGone(t, pid1, 3*time.Second)
 
-	if !a.ValidateSessionID(ctx, id1) {
+	if !a.ValidateSessionID(ctx, id1, "") {
 		t.Fatalf("ValidateSessionID(%q) = false after Close()", id1)
 	}
 	hist, err := a.GetSessionHistory(ctx, id1, 20)
