@@ -154,6 +154,9 @@ func New(opts map[string]any) (core.Platform, error) {
 	cardTemplateKey, _ := opts["card_template_key"].(string)
 	if cardTemplateKey == "" {
 		cardTemplateKey = "content"
+		if cardTemplateID == aiTemplateID {
+			cardTemplateKey = "msgContent"
+		}
 	}
 	cardThrottleMs := 300
 	if v, ok := opts["card_throttle_ms"].(float64); ok && v > 0 {

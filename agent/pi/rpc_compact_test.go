@@ -2,7 +2,9 @@ package pi
 
 import (
 	"bytes"
+	"encoding/json"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -15,6 +17,52 @@ type captureWriteCloser struct {
 
 func (w *captureWriteCloser) Write(p []byte) (int, error) { return w.buf.Write(p) }
 func (w *captureWriteCloser) Close() error                { return nil }
+
+// ackingWriteCloser additionally publishes every written command so a test
+// can answer it the way Pi's RPC mode does. Ordinary prompts wait for that
+// acceptance, so a test that only records bytes would deadlock.
+type ackingWriteCloser struct {
+	buf  bytes.Buffer
+	cmds chan map[string]any
+}
+
+func (w *ackingWriteCloser) Write(p []byte) (int, error) {
+	n, _ := w.buf.Write(p)
+	var cmd map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(p), &cmd); err == nil {
+		w.cmds <- cmd
+	}
+	return n, nil
+}
+
+func (w *ackingWriteCloser) Close() error { return nil }
+
+// sendOrdinaryRPC runs one ordinary prompt and answers its acceptance the way
+// Pi does. "handled" also closes the turn, so the next case starts idle.
+func sendOrdinaryRPC(t *testing.T, s *piSession, stream *ackingWriteCloser, prompt string) map[string]any {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- s.sendRPC(prompt, nil, nil) }()
+	var cmd map[string]any
+	select {
+	case cmd = <-stream.cmds:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("sendRPC(%q) wrote no command", prompt)
+	}
+	s.handleEvent(map[string]any{
+		"type": "response", "id": cmd["id"], "command": "prompt", "success": true,
+		"data": map[string]any{"disposition": "handled"},
+	})
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("sendRPC(%q) error = %v", prompt, err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("sendRPC(%q) never returned after its acknowledgement", prompt)
+	}
+	return cmd
+}
 
 func TestCompactCommand(t *testing.T) {
 	cases := []struct {
@@ -52,22 +100,22 @@ func TestCompactCommand(t *testing.T) {
 // TestSendRPC_CompactClosesTurnAfterPreviousTurn is the regression test for
 // the turn-state reset on the compact path. pi's compact command runs
 // out-of-band (no agent_start/agent_end — verified against pi's
-// AgentSession.compact()), so after a session has served one normal turn,
-// compaction_end must still produce an EventResult. Without the state reset
-// in sendRPC, rpcResultSent is still true from the previous turn and
-// emitRPCCompletion returns early — the caller then hangs until the idle
-// timeout instead of getting the /compress completion.
+// AgentSession.compact(), which aborts the loop and never continues the
+// interrupted turn), so after a session has served one normal turn,
+// compaction_end must still produce an EventResult. Without opening a fresh
+// turn in sendRPC, the previous turn is already settled and compaction_end
+// has nothing to close — the caller then hangs until the idle timeout instead
+// of getting the /compress completion.
 func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
 	t.Run("after a completed turn", func(t *testing.T) {
 		s := newTestSession(true)
 		defer s.cancel()
-		cap := &captureWriteCloser{}
-		s.rpcStdin = cap
+		stream := &ackingWriteCloser{cmds: make(chan map[string]any, 8)}
+		s.rpcStdin = stream
 
-		// 1. A normal turn runs to completion: agent_start opens it,
-		//    agent_end closes it (rpcResultSent = true afterwards).
-		s.handleEvent(map[string]any{"type": "agent_start"})
-		s.handleEvent(map[string]any{"type": "agent_end"})
+		// 1. A normal turn runs to completion: the prompt is acknowledged as
+		//    handled, so the served turn is already closed.
+		sendOrdinaryRPC(t, s, stream, "summarise the parser")
 		if events := drainEvents(s); len(events) != 1 || events[0].Type != core.EventResult {
 			t.Fatalf("first turn events = %#v; want exactly one completion", events)
 		}
@@ -76,19 +124,34 @@ func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
 		if err := s.sendRPC("/compact focus on the parser", nil, nil); err != nil {
 			t.Fatalf("sendRPC(/compact) error = %v", err)
 		}
-		if !bytes.Contains(cap.buf.Bytes(), []byte(`"type":"compact"`)) {
-			t.Fatalf("expected compact command on stdin, got %s", cap.buf.String())
+		if !bytes.Contains(stream.buf.Bytes(), []byte(`"type":"compact"`)) {
+			t.Fatalf("expected compact command on stdin, got %s", stream.buf.String())
 		}
 
-		// 3. pi finishes compacting: no agent_start/agent_end precede this
+		// 3. pi finishes compacting: no agent_start/agent_settled precede this
 		//    event (compaction is out-of-band), so the completion must come
-		//    from the state reset in sendRPC.
-		s.handleEvent(map[string]any{"type": "compaction_end"})
+		//    from the turn sendRPC opened.
+		s.handleEvent(map[string]any{"type": "compaction_start", "reason": "manual"})
+		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual", "willRetry": false})
 
-		// 4. The turn must close.
+		// 4. The turn must close exactly once.
 		events := drainEvents(s)
 		if len(events) != 1 || events[0].Type != core.EventResult {
 			t.Fatalf("compaction_end after a served turn emitted %#v; want one EventResult", events)
+		}
+
+		// 5. The late compact acknowledgement is not a second terminal.
+		var compactCmd map[string]any
+		select {
+		case compactCmd = <-stream.cmds:
+		case <-time.After(5 * time.Second):
+			t.Fatal("compact command was not written")
+		}
+		s.handleEvent(map[string]any{
+			"type": "response", "id": compactCmd["id"], "command": "compact", "success": true,
+		})
+		if events := drainEvents(s); len(events) != 0 {
+			t.Fatalf("compact acknowledgement emitted %#v; want no further event", events)
 		}
 	})
 
@@ -101,7 +164,7 @@ func TestSendRPC_CompactClosesTurnAfterPreviousTurn(t *testing.T) {
 		if err := s.sendRPC("/compact", nil, nil); err != nil {
 			t.Fatalf("sendRPC(/compact) error = %v", err)
 		}
-		s.handleEvent(map[string]any{"type": "compaction_end"})
+		s.handleEvent(map[string]any{"type": "compaction_end", "reason": "manual"})
 		events := drainEvents(s)
 		if len(events) != 1 || events[0].Type != core.EventResult {
 			t.Fatalf("compaction_end on a fresh session emitted %#v; want one EventResult", events)
@@ -171,16 +234,18 @@ func TestSendRPC_TranslatesCompactCommand(t *testing.T) {
 	t.Run("ordinary prompts keep the prompt channel", func(t *testing.T) {
 		s := newTestSession(true)
 		defer s.cancel()
-		cap := &captureWriteCloser{}
-		s.rpcStdin = cap
+		stream := &ackingWriteCloser{cmds: make(chan map[string]any, 8)}
+		s.rpcStdin = stream
 
 		for _, prompt := range []string{"hello world", "/compactify this"} {
-			if err := s.sendRPC(prompt, nil, nil); err != nil {
-				t.Fatalf("sendRPC(%q) error = %v", prompt, err)
+			cmd := sendOrdinaryRPC(t, s, stream, prompt)
+			if cmd["type"] != "prompt" {
+				t.Fatalf("sendRPC(%q) used command %v, want the prompt channel", prompt, cmd["type"])
 			}
-			if !bytes.Contains(cap.buf.Bytes(), []byte(`"type":"prompt"`)) {
-				t.Fatalf("sendRPC(%q) did not use the prompt channel, got %s", prompt, cap.buf.String())
+			if msg, _ := cmd["message"].(string); msg != prompt {
+				t.Fatalf("sendRPC(%q) message = %q, want the prompt text unchanged", prompt, msg)
 			}
 		}
+		drainEvents(s) // the handled acknowledgements emit their own terminals
 	})
 }

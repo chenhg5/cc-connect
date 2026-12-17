@@ -394,6 +394,25 @@ func (a *Agent) GetMode() string {
 	return a.mode
 }
 
+// WorkspaceAgentOptions implements core.WorkspaceAgentOptionSnapshotter so a
+// multi-workspace agent keeps the project's timeout_mins. The engine builds
+// workspace agents from a fresh opts map and only copies model/mode/run_as
+// itself; without this snapshot the ACP turn timeout silently falls back to
+// the 15-minute default for every workspace.
+func (a *Agent) WorkspaceAgentOptions() map[string]any {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	opts := map[string]any{}
+	if a.timeout > 0 {
+		opts["timeout_mins"] = int64(a.timeout / time.Minute)
+	}
+	if a.cmd != "" {
+		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
+	}
+	return opts
+}
+
 func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	return []core.PermissionModeInfo{
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Ask for approval through cc-connect on each tool use", DescZh: "每次工具调用都通过 cc-connect 请求确认"},

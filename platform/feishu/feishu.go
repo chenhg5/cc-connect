@@ -801,6 +801,31 @@ func (p *Platform) KeepPreviewOnFinish() bool {
 	return p.useInteractiveCard
 }
 
+// ShouldKeepPreviewOnFinish implements core.PreviewFinishDecider. Interactive
+// preview cards are normally finalized in place, except when the final reply
+// resolves to a native Feishu <at> mention: Feishu only fires mention events
+// for MsgTypeText (not patched cards), so the preview card must be deleted and
+// replaced with a fresh MsgTypeText delivery.
+func (p *Platform) ShouldKeepPreviewOnFinish(ctx context.Context, rctx any, finalText string) bool {
+	if !p.useInteractiveCard {
+		return false
+	}
+	if finalText == "" || isCardJSON(finalText) {
+		return true
+	}
+	if hasResolvedMentionTag(finalText) {
+		return false
+	}
+	if !p.resolveMentions || !strings.Contains(finalText, "@") {
+		return true
+	}
+	rc, ok := rctx.(replyContext)
+	if !ok || rc.chatID == "" {
+		return true
+	}
+	return !hasResolvedMentionTag(p.resolveMentionsInContent(ctx, rc.chatID, finalText))
+}
+
 func (p *Platform) SetLifecycleHandler(h core.PlatformLifecycleHandler) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -4572,7 +4597,7 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	}
 	// Resolve mentions first so we can detect whether a real @mention is
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	if strings.TrimSpace(footer) == "" || strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`) {
+	if strings.TrimSpace(footer) == "" || hasResolvedMentionTag(content) {
 		if strings.TrimSpace(footer) != "" {
 			content += "\n\n" + footer
 		}
@@ -4787,6 +4812,10 @@ func detectMimeType(data []byte) string {
 	return "image/png"
 }
 
+func hasResolvedMentionTag(content string) bool {
+	return strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
+}
+
 func buildReplyContent(content string) (msgType string, body string) {
 	// Feishu does not generate mention events for <at> tags in card/post
 	// messages sent by bots. Force MsgTypeText when a real mention is present
@@ -4794,7 +4823,7 @@ func buildReplyContent(content string) (msgType string, body string) {
 	// recognizes it and notifies the target bot. Checking the resolved tag
 	// instead of a bare "@" avoids false positives on email addresses, URLs,
 	// and escaped characters.
-	hasMention := strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
+	hasMention := hasResolvedMentionTag(content)
 	if !containsMarkdown(content) || hasMention {
 		b, _ := json.Marshal(map[string]string{"text": content})
 		return larkim.MsgTypeText, string(b)
