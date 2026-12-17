@@ -440,11 +440,7 @@ func (p *WSPlatform) deliverWSMediaInboundWithAdmission(body *wsMsgCallbackBody,
 				slog.Error("wecom-ws: download file failed", "error", err)
 				continue
 			}
-			base := filepath.Base(strings.TrimSpace(fn))
-			if base == "" || base == "." {
-				base = "attachment"
-			}
-			mt := wecomInboundFileMime(base, buf)
+			base, mt := inboundFileMetadata(fn, buf)
 			fileAtts = append(fileAtts, core.FileAttachment{MimeType: mt, Data: buf, FileName: base})
 			parts.nameFileMarker(f, base)
 			slog.Info("wecom-ws: file downloaded", "bytes", len(buf), "mime", mt, "name", base)

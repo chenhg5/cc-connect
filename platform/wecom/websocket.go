@@ -621,7 +621,7 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
-	chunks := splitByBytes(repairBoldFlanking(content), 2000)
+	chunks := splitProactiveMarkdown(repairBoldFlanking(content), 2000)
 	for i, chunk := range chunks {
 		reqID := p.generateReqID("aibot_send_msg")
 		frame := map[string]any{

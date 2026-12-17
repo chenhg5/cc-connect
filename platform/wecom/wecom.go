@@ -490,11 +490,7 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 				}
 				return
 			}
-			baseName := filepath.Base(strings.TrimSpace(msg.FileName))
-			if baseName == "" || baseName == "." {
-				baseName = "attachment"
-			}
-			mt := wecomInboundFileMime(baseName, fileData)
+			baseName, mt := inboundFileMetadata(msg.FileName, fileData)
 			dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey: sessionKey, Platform: "wecom",
 				MessageID: strconv.FormatInt(msg.MsgId, 10),
