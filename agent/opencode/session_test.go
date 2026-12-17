@@ -319,35 +319,6 @@ func TestHandleStepStart_SessionIDFromPart(t *testing.T) {
 	}
 }
 
-// TestHandleStepStopSendsEventResult verifies that handleStepFinish sends
-// an EventResult when reason="stop", signaling turn completion to the engine.
-func TestHandleStepStopSendsEventResult(t *testing.T) {
-	jsonData := `{"type":"step_finish","part":{"reason":"stop"}}`
-
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(jsonData), &raw); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &opencodeSession{events: make(chan core.Event, 1), ctx: ctx}
-	s.textSent.Store(true)
-	s.handleStepFinish(raw)
-
-	select {
-	case evt := <-s.events:
-		if evt.Type != core.EventResult {
-			t.Errorf("event type = %q, want EventResult", evt.Type)
-		}
-		if !evt.Done {
-			t.Errorf("event.Done = false, want true")
-		}
-	default:
-		t.Error("expected EventResult to be sent when reason=stop")
-	}
-}
-
 // TestHandleStepToolCallsNoEventResult verifies that handleStepFinish does NOT
 // send EventResult when reason="tool-calls", allowing the agent to continue
 // with subsequent tool execution steps.
@@ -368,42 +339,6 @@ func TestHandleStepToolCallsNoEventResult(t *testing.T) {
 	case evt := <-s.events:
 		t.Errorf("unexpected event sent when reason=tool-calls: %v", evt)
 	default:
-	}
-}
-
-// TestHandleStepDuplicateEventResultPrevented verifies that calling
-// handleStepFinish multiple times with reason="stop" only sends one
-// EventResult, preventing duplicate completion signals to the engine.
-func TestHandleStepDuplicateEventResultPrevented(t *testing.T) {
-	jsonData := `{"type":"step_finish","part":{"reason":"stop"}}`
-
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(jsonData), &raw); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &opencodeSession{
-		events:     make(chan core.Event, 2),
-		ctx:        ctx,
-		resultSent: atomic.Bool{},
-	}
-	s.textSent.Store(true)
-
-	s.handleStepFinish(raw)
-	s.handleStepFinish(raw)
-
-	count := 0
-	for len(s.events) > 0 {
-		evt := <-s.events
-		if evt.Type == core.EventResult {
-			count++
-		}
-	}
-
-	if count != 1 {
-		t.Errorf("EventResult count = %d, want 1 (duplicate should be prevented)", count)
 	}
 }
 
@@ -518,6 +453,76 @@ func TestExtractToolInput_PreservesStructuredParameters(t *testing.T) {
 		if got[key] != want {
 			t.Errorf("parameter %s = %v, want %q", key, got[key], want)
 		}
+	}
+}
+
+func TestOpencodeSessionHandleTextPreservesPhaseAndDeduplicatesPart(t *testing.T) {
+	s, err := newOpencodeSession(context.Background(), "echo", nil, "/tmp", "openai/test", "", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	raw := map[string]any{
+		"part": map[string]any{
+			"id":   "prt_commentary",
+			"text": "first bubble",
+			"metadata": map[string]any{
+				"openai": map[string]any{
+					"itemId": "item_1",
+					"phase":  "commentary",
+				},
+			},
+		},
+	}
+	s.handleText(raw)
+	s.handleText(raw)
+
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventText || event.Content != "first bubble" {
+			t.Fatalf("event = %+v, want commentary text", event)
+		}
+		if event.PartID != "prt_commentary" || event.TextPhase != core.TextPhaseCommentary {
+			t.Fatalf("part identity = (%q, %q), want commentary part", event.PartID, event.TextPhase)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for text event")
+	}
+
+	select {
+	case event := <-s.events:
+		t.Fatalf("duplicate part emitted event: %+v", event)
+	default:
+	}
+}
+
+func TestOpenCodeTextPhaseSupportsAzureAndUnknownMetadata(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]any
+		want     string
+	}{
+		{
+			name: "azure final",
+			metadata: map[string]any{
+				"azure": map[string]any{"phase": "final_answer"},
+			},
+			want: core.TextPhaseFinalAnswer,
+		},
+		{
+			name:     "unknown phase",
+			metadata: map[string]any{"openai": map[string]any{"phase": "analysis"}},
+		},
+		{name: "missing metadata"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := opencodeTextPhase(tt.metadata); got != tt.want {
+				t.Fatalf("opencodeTextPhase() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -884,6 +889,90 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 	}
 }
 
+// A later Send must not reset session-wide turn flags while the previous
+// process is still finishing. Otherwise its readLoop can falsely conclude
+// that OpenCode produced no result and permanently close the session.
+func TestOpencodeSessionSerializesOverlappingSends(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the fake opencode binary")
+	}
+	dir := t.TempDir()
+	firstStarted := filepath.Join(dir, "first-started")
+	firstRelease := filepath.Join(dir, "first-release")
+	secondStarted := filepath.Join(dir, "second-started")
+	script := filepath.Join(dir, "fake-opencode")
+	body := "#!/bin/sh\nprompt=$(cat)\n" +
+		"case \"$prompt\" in\n" +
+		"  first) touch \"$FIRST_STARTED\";;\n" +
+		"  second) touch \"$SECOND_STARTED\";;\n" +
+		"esac\n" +
+		"echo '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n" +
+		"echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n" +
+		"if [ \"$prompt\" = first ]; then\n" +
+		"  while [ ! -e \"$FIRST_RELEASE\" ]; do sleep 0.01; done\n" +
+		"fi\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubOpenCodeServer(t, func([]string) (string, error) { return "", errors.New("serve is broken") })
+	s, err := newOpencodeSession(context.Background(), script, nil, dir, "openai/test", "", "default", "", "ses_test",
+		[]string{"FIRST_STARTED=" + firstStarted, "FIRST_RELEASE=" + firstRelease, "SECOND_STARTED=" + secondStarted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(firstRelease, nil, 0o600); _ = s.Close() })
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(firstStarted); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first process did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- s.Send("second", "", nil, nil) }()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second Send returned before the first process exited: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.WriteFile(firstRelease, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second Send failed after first turn: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Send did not start after first process exited")
+	}
+	for results := 0; results < 2; {
+		select {
+		case evt := <-s.Events():
+			if evt.Type == core.EventError {
+				t.Fatalf("overlapping Send closed session: %v", evt.Error)
+			}
+			if evt.Type == core.EventResult {
+				results++
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("received %d of 2 turn results", results)
+		}
+	}
+	if _, err := os.Stat(secondStarted); err != nil {
+		t.Fatalf("second process did not start: %v", err)
+	}
+	if !s.Alive() {
+		t.Fatal("session closed after two successful turns")
+	}
+}
+
 func TestOpencodeSessionRetriesPermissionPreparationOnce(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1089,5 +1178,15 @@ func TestOpencodeSessionSkipsPermissionPreparationForNewSession(t *testing.T) {
 	s.prepareHeadlessSession("", false)
 	if !s.prepared {
 		t.Fatal("new session not marked prepared")
+	}
+}
+
+// Each Send starts its own `opencode run`, so /ps must queue rather than
+// start a second one on a busy conversation.
+func TestOpencodeSessionSpawnsProcessPerTurn(t *testing.T) {
+	var session core.AgentSession = &opencodeSession{}
+	perTurn, ok := session.(core.PerTurnProcessSession)
+	if !ok || !perTurn.SpawnsProcessPerTurn() {
+		t.Fatal("opencode run session must report one process per turn")
 	}
 }

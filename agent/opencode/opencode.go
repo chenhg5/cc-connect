@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -50,6 +51,7 @@ type Agent struct {
 	modelCachePath       string
 	persistentModelCache *opencodePersistentModelCache
 	refreshingModelCache bool
+	stopped              bool           // set by Stop; refuses new background refreshes
 	refreshWg            sync.WaitGroup // tracks in-flight background model-cache refresh goroutines
 	mu                   sync.RWMutex
 }
@@ -336,7 +338,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -457,6 +460,10 @@ func (a *Agent) persistentModels() []core.ModelOption {
 
 func (a *Agent) startPersistentModelRefresh(snapshot opencodeModelDiscoverySnapshot, allowColdStart bool) {
 	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return
+	}
 	hasPersistentModels := a.persistentModelCache != nil && len(a.persistentModelCache.Models) > 0
 	if (!allowColdStart && !hasPersistentModels) || a.refreshingModelCache {
 		a.mu.Unlock()
@@ -602,9 +609,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = injectReasoningVariants(extraEnv, reasoningEffort)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
@@ -674,10 +679,15 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return listOpencodeSessions(cmd, workDir)
 }
 
-// Stop shuts down anything the agent owns. For the server transport that means
-// the `opencode serve` processes started for its workspaces, so a daemon
-// shutdown does not leave orphans behind.
+// Stop shuts down anything the agent owns: it closes refresh admission,
+// joins background model-cache refreshes, and stops any `opencode serve`
+// processes started for the server transport so a daemon shutdown does not
+// leave orphans behind.
 func (a *Agent) Stop() error {
+	a.mu.Lock()
+	a.stopped = true
+	a.mu.Unlock()
+	a.refreshWg.Wait()
 	a.mu.RLock()
 	transport := a.transport
 	a.mu.RUnlock()
@@ -688,15 +698,32 @@ func (a *Agent) Stop() error {
 }
 
 // DeleteSession implements core.SessionDeleter via `opencode session delete <id>`.
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+const deleteSessionTimeout = 30 * time.Second
+const deleteSessionWaitDelay = time.Second
+
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 	a.mu.RLock()
 	cmd := a.cmd
 	workDir := a.workDir
 	a.mu.RUnlock()
 
-	c := exec.Command(cmd, "session", "delete", sessionID)
+	ctx, cancel := context.WithTimeout(ctx, deleteSessionTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, cmd, "session", "delete", sessionID)
 	c.Dir = workDir
-	if out, err := c.CombinedOutput(); err != nil {
+	c.WaitDelay = deleteSessionWaitDelay
+	cleanup := configureDeleteProcess(c)
+	// Never return from a timeout select while deletion is still running:
+	// CombinedOutput waits for the direct process to exit and be reaped.
+	out, err := c.CombinedOutput()
+	cleanupErr := cleanup()
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || cleanupErr != nil {
+		// The CLI may already have mutated storage. Keep the manager's
+		// reservation quarantined until the outcome can be reconciled.
+		cause := errors.Join(ctx.Err(), err, cleanupErr)
+		return fmt.Errorf("opencode: delete session %s: %w", sessionID, errors.Join(core.ErrSessionDeletionUncertain, cause))
+	}
+	if err != nil {
 		return fmt.Errorf("opencode: delete session %s: %w: %s", sessionID, err, strings.TrimSpace(string(out)))
 	}
 	return nil

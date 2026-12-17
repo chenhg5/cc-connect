@@ -87,6 +87,18 @@ done_emoji = "none"            # 可选：完成回复后贴的表情，例如 "
 | `reaction_emoji` | `🤔Thinking` | 收到用户消息并开始处理时添加，处理结束后会撤回；设为 `none` 可禁用 |
 | `done_emoji` | `none` | Agent 完成回复后添加，例如 `🥳Done`；设为 `none` 或不配置则禁用 |
 
+### 2.5 流式 AI 卡片（可选）
+
+在应用的权限管理中开通 `Card.Instance.Write`（创建和更新卡片）和 `Card.Streaming.Write`（流式更新正文）。在钉钉的 `[projects.platforms.options]` 下加入以下配置，使用[官方 AI 卡片模板](https://github.com/DingTalk-Real-AI/dingtalk-channel-sdk-python/blob/main/SPEC.zh-CN.md)。
+
+```toml
+card_template_id = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+card_template_key = "msgContent"
+card_throttle_ms = 300
+```
+
+使用 Codex 时，在 `[projects.agent.options]` 中设置 `backend = "app_server"`。重启 cc-connect 后，发送一个需要较长回答的问题。正文会在同一张卡片里逐步更新，完成后显示完整答案。短回复可能一次显示完毕。
+
 ---
 
 ## 第三步：配置机器人能力
