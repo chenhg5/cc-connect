@@ -425,6 +425,44 @@ func TestRelayManager_ToolOnlyCompletionDoesNotEchoPlaceholder(t *testing.T) {
 	}
 }
 
+func TestRelayManager_GroupEchoHonorsNoReply(t *testing.T) {
+	cases := []struct {
+		name     string
+		reply    string
+		wantEcho []string
+	}{
+		{name: "bare marker", reply: "NO_REPLY", wantEcho: nil},
+		{name: "bare marker on its own line", reply: "\nNO_REPLY\n", wantEcho: nil},
+		{name: "trailing marker", reply: "Done.\nNO_REPLY", wantEcho: []string{"[target-bot] Done."}},
+		{name: "no marker", reply: "Done.", wantEcho: []string{"[target-bot] Done."}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+			s := newControllableSession("no-reply-session")
+			e := NewEngine("target", &controllableAgent{nextSession: s}, []Platform{p}, "", LangEnglish)
+			rm := NewRelayManager("")
+			rm.SetVisibility(RelayVisibilityFull)
+			rm.RegisterEngine("target", e)
+			rm.Bind("test", "chat-1", map[string]string{"source": "source-bot", "target": "target-bot"})
+			s.events <- Event{Type: EventResult, Content: tc.reply, Done: true}
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			resp, err := rm.Send(ctx, RelayRequest{From: "source", To: "target", SessionKey: "test:chat-1:user", Message: "ping"})
+			if err != nil || resp == nil {
+				t.Fatalf("response = %+v, error = %v", resp, err)
+			}
+			// The caller is an agent, not a chat: it still gets the raw reply.
+			if resp.Response != tc.reply {
+				t.Fatalf("response = %q, want raw reply %q", resp.Response, tc.reply)
+			}
+			if got := p.getSent(); fmt.Sprintf("%q", got) != fmt.Sprintf("%q", tc.wantEcho) && len(got)+len(tc.wantEcho) > 0 {
+				t.Fatalf("group echo = %#v, want %#v", got, tc.wantEcho)
+			}
+		})
+	}
+}
+
 func TestRelayManager_CanceledCallerHidesToolOnlyPartialEcho(t *testing.T) {
 	p := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
 	s := newControllableSession("tool-only-session")
