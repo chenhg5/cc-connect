@@ -32,6 +32,7 @@ const (
 	capPreview          = "preview"
 	capDeleteMessage    = "delete_message"
 	capReconstructReply = "reconstruct_reply"
+	capVideo            = "video"
 )
 
 var allCapabilities = []string{
@@ -136,6 +137,8 @@ type wireCardAction struct {
 	SessionKey string `json:"session_key"`
 	Action     string `json:"action"`
 	ReplyCtx   string `json:"reply_ctx"`
+	UserID     string `json:"user_id,omitempty"`
+	UserName   string `json:"user_name,omitempty"`
 }
 
 type wireMessageRecall struct {

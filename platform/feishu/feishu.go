@@ -130,7 +130,9 @@ type replyContext struct {
 	chatID              string
 	sessionKey          string
 	bootstrapThread     bool
-	admittedBeforeAsync bool   // original create_time passed ingress ordering before media download
+	admittedBeforeAsync bool // original create_time passed ingress ordering before media download
+	strictTokens        []*core.InboundAdmission
+	strictStage         *strictStageLease
 	receiptEmoji        string // persistent reaction owned by the accepted-message callback
 	receiptMessageID    string
 	// receiveIDType selects which Feishu ID space chatID belongs to:
@@ -139,6 +141,8 @@ type replyContext struct {
 }
 
 type Platform struct {
+	strictInbound              bool
+	strictEngine               *core.Engine // bound by Engine before Start; immutable while running
 	welcomeCtx                 context.Context
 	welcomeCancel              context.CancelFunc
 	welcomeWorkers             atomic.Int32
@@ -160,6 +164,7 @@ type Platform struct {
 	ackEmoji                   string
 	doneEmoji                  string
 	allowFrom                  string
+	groupAllowFrom             map[string]string
 	allowChat                  string
 	groupOnly                  bool
 	groupReplyAll              bool
@@ -239,6 +244,7 @@ type Platform struct {
 	attachmentWaitTTL      time.Duration
 	attachmentStageMu      sync.Mutex
 	attachmentStages       map[string]*attachmentStage
+	attachmentStageEpochs  map[string]*stageClearEpoch
 	attachmentStageStopped bool
 	attachmentStageWG      sync.WaitGroup
 	// Serialize ingress admission with attachment stage mutations. Otherwise
@@ -375,8 +381,10 @@ type imageBatchEntry struct {
 	onAccepted   func()
 	images       []core.ImageAttachment
 	messageIDs   []string
+	messageTimes []int64
 	createTimeMs int64
 	admitted     bool
+	strictTokens []*core.InboundAdmission
 	parentID     string
 	timer        *time.Timer
 }
@@ -454,6 +462,75 @@ func parseGroupReplyAllChats(raw any) (map[string]struct{}, error) {
 	return result, nil
 }
 
+func parseGroupAllowFrom(raw any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	parseEntry := func(chatID string, val any) (string, error) {
+		switch typed := val.(type) {
+		case string:
+			return strings.TrimSpace(typed), nil
+		case []string:
+			parts := make([]string, 0, len(typed))
+			for _, item := range typed {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			return strings.Join(parts, ","), nil
+		case []any:
+			parts := make([]string, 0, len(typed))
+			for i, item := range typed {
+				text, ok := item.(string)
+				if !ok {
+					return "", fmt.Errorf("chat %q entry %d must be a string, got %T", chatID, i, item)
+				}
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			return strings.Join(parts, ","), nil
+		default:
+			return "", fmt.Errorf("chat %q must be a comma-separated string or string array, got %T", chatID, val)
+		}
+	}
+
+	result := make(map[string]string)
+	switch typed := raw.(type) {
+	case map[string]string:
+		for k, v := range typed {
+			chatID := strings.TrimSpace(k)
+			if chatID == "" {
+				continue
+			}
+			if rule := strings.TrimSpace(v); rule != "" {
+				result[chatID] = rule
+			}
+		}
+	case map[string]any:
+		for k, v := range typed {
+			chatID := strings.TrimSpace(k)
+			if chatID == "" {
+				continue
+			}
+			rule, err := parseEntry(chatID, v)
+			if err != nil {
+				return nil, err
+			}
+			if rule != "" {
+				result[chatID] = rule
+			}
+		}
+	default:
+		return nil, fmt.Errorf("must be a map of chat_id to allow_from list, got %T", raw)
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	return result, nil
+}
+
 func newPlatform(name, domain string, opts map[string]any) (core.Platform, error) {
 	appID, _ := opts["app_id"].(string)
 	appSecret, _ := opts["app_secret"].(string)
@@ -494,6 +571,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	welcomeMessage, _ := opts["welcome_message"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
+	groupAllowFrom, err := parseGroupAllowFrom(opts["group_allow_from"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid group_allow_from: %w", name, err)
+	}
 	allowChat, _ := opts["allow_chat"].(string)
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
@@ -611,6 +692,15 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if attachmentWait == attachmentWaitMention && !threadIsolation {
 		slog.Warn(name + ": attachment_wait only applies with thread_isolation = true; ignoring")
 	}
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
+	if strictInbound && groupChatHistoryShare {
+		return nil, fmt.Errorf("%s: strict_inbound_admission cannot be combined with group_chat_history_share", name)
+	}
+	if _, ok := opts["strict_inbound_admission"]; ok {
+		if _, valid := opts["strict_inbound_admission"].(bool); !valid {
+			return nil, fmt.Errorf("%s: strict_inbound_admission must be a boolean", name)
+		}
+	}
 
 	inboundCoalesceWindow := time.Duration(0)
 	if raw, ok := opts["inbound_coalesce_window_ms"]; ok {
@@ -660,6 +750,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 
 	welcomeCtx, welcomeCancel := context.WithCancel(context.Background())
 	base := &Platform{
+		strictInbound:              strictInbound,
 		welcomeCtx:                 welcomeCtx,
 		welcomeCancel:              welcomeCancel,
 		welcomeDisabled:            hasWelcomeSetting && !welcomeEnabled,
@@ -675,6 +766,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		ackEmoji:                   ackEmoji,
 		doneEmoji:                  doneEmoji,
 		allowFrom:                  allowFrom,
+		groupAllowFrom:             groupAllowFrom,
 		allowChat:                  allowChat,
 		groupOnly:                  groupOnly,
 		groupReplyAll:              groupReplyAll,
@@ -715,6 +807,14 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 
 func (p *Platform) Name() string { return p.platformName }
 
+func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
+
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) ClearStrictInboundStage(sessionKey, actorID string) {
+	p.clearStagedAttachmentsState(sessionKey, actorID)
+}
+
 func (p *Platform) ProgressStyle() string { return p.progressStyle }
 
 func (p *Platform) SupportsProgressCardPayload() bool { return true }
@@ -732,6 +832,18 @@ func (p *Platform) groupReplyAllForChat(chatID string) bool {
 		return ok
 	}
 	return p.groupReplyAll
+}
+
+// allowFromForChat returns the effective per-user allowlist for chatID.
+// If group_allow_from defines a rule for chatID, it overrides the platform-wide
+// allow_from list for that chat; otherwise allow_from applies.
+func (p *Platform) allowFromForChat(chatID string) string {
+	if len(p.groupAllowFrom) > 0 {
+		if rule, ok := p.groupAllowFrom[strings.TrimSpace(chatID)]; ok {
+			return rule
+		}
+	}
+	return p.allowFrom
 }
 
 func (p *Platform) tag() string { return p.platformName }
@@ -769,6 +881,31 @@ func (p *Platform) getBotOpenID() string {
 
 func (p *Platform) KeepPreviewOnFinish() bool {
 	return p.useInteractiveCard
+}
+
+// ShouldKeepPreviewOnFinish implements core.PreviewFinishDecider. Interactive
+// preview cards are normally finalized in place, except when the final reply
+// resolves to a native Feishu <at> mention: Feishu only fires mention events
+// for MsgTypeText (not patched cards), so the preview card must be deleted and
+// replaced with a fresh MsgTypeText delivery.
+func (p *Platform) ShouldKeepPreviewOnFinish(ctx context.Context, rctx any, finalText string) bool {
+	if !p.useInteractiveCard {
+		return false
+	}
+	if finalText == "" || isCardJSON(finalText) {
+		return true
+	}
+	if hasResolvedMentionTag(finalText) {
+		return false
+	}
+	if !p.resolveMentions || !strings.Contains(finalText, "@") {
+		return true
+	}
+	rc, ok := rctx.(replyContext)
+	if !ok || rc.chatID == "" {
+		return true
+	}
+	return !hasResolvedMentionTag(p.resolveMentionsInContent(ctx, rc.chatID, finalText))
 }
 
 func (p *Platform) SetLifecycleHandler(h core.PlatformLifecycleHandler) {
@@ -1089,6 +1226,10 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	if event.Event == nil || event.Event.Action == nil {
 		return nil, nil
 	}
+	var eventHeader *larkevent.EventHeader
+	if event.EventV2Base != nil {
+		eventHeader = event.EventV2Base.Header
+	}
 
 	// Check allow_chat filter: skip card actions from chats this platform doesn't own.
 	if event.Event.Context != nil && event.Event.Context.OpenChatID != "" {
@@ -1123,22 +1264,23 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		userID = event.Event.Operator.OpenID
 	}
 
-	// Check allow_from filter: skip card actions from users not authorized to
-	// command the agent. This mirrors the plain-text message handler's check so
-	// that clicking a card button (cmd:/perm:/nav:/act:/askq:) cannot bypass
-	// the per-user allowlist when the chat-level allow_chat filter admits the
-	// chat (Issue #1852).
-	if userID == "" || !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": card action from unauthorized user", "user", userID)
-		return nil, nil
-	}
-
 	chatID := ""
 	messageID := ""
 	if event.Event.Context != nil {
 		chatID = event.Event.Context.OpenChatID
 		messageID = event.Event.Context.OpenMessageID
 	}
+
+	// Check allow_from filter (with per-chat group_allow_from override): skip
+	// card actions from users not authorized to command the agent. This mirrors
+	// the plain-text message handler's check so that clicking a card button
+	// (cmd:/perm:/nav:/act:/askq:) cannot bypass the per-user allowlist when
+	// the chat-level allow_chat filter admits the chat (Issue #1852).
+	if userID == "" || !core.AllowList(p.allowFromForChat(chatID), userID) {
+		slog.Debug(p.tag()+": card action from unauthorized user", "user", userID, "chat_id", chatID)
+		return nil, nil
+	}
+
 	if chatID == "" {
 		chatID = userID
 	}
@@ -1244,9 +1386,16 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		}
 
 		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+		rctx, eventID, eventTime, admitted := p.admitControlEvent(eventHeader, chatID, sessionKey, userID, rctx)
+		if !admitted {
+			return nil, nil
+		}
 		p.dispatchCardActionMessage(chatID, &core.Message{
 			SessionKey:           sessionKey,
 			Platform:             p.platformName,
+			MessageID:            eventID,
+			ChatID:               chatID,
+			UserMessageTimeMs:    eventTime,
 			UserID:               userID,
 			Content:              "perm:" + requestID + ":" + strings.TrimPrefix(actionVal, "perm:"),
 			ReplyCtx:             rctx,
@@ -1270,12 +1419,19 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			}, nil
 		}
 		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+		rctx, eventID, eventTime, admitted := p.admitControlEvent(eventHeader, chatID, sessionKey, userID, rctx)
+		if !admitted {
+			return nil, nil
+		}
 		p.dispatchCardActionMessage(chatID, &core.Message{
-			SessionKey: sessionKey,
-			Platform:   p.platformName,
-			UserID:     userID,
-			Content:    actionVal,
-			ReplyCtx:   rctx,
+			SessionKey:        sessionKey,
+			Platform:          p.platformName,
+			MessageID:         eventID,
+			ChatID:            chatID,
+			UserMessageTimeMs: eventTime,
+			UserID:            userID,
+			Content:           actionVal,
+			ReplyCtx:          rctx,
 			// The callback response below replaces this card with the
 			// rendered answer, so the engine must not echo it as text.
 			CardAnswerRendered: true,
@@ -1303,15 +1459,22 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	if strings.HasPrefix(actionVal, "cmd:") {
 		cmdText := strings.TrimPrefix(actionVal, "cmd:")
 		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+		rctx, eventID, eventTime, admitted := p.admitControlEvent(eventHeader, chatID, sessionKey, userID, rctx)
+		if !admitted {
+			return nil, nil
+		}
 
 		slog.Info(p.tag()+": card action dispatched as command", "cmd", cmdText, "user", userID)
 
 		p.dispatchCardActionMessage(chatID, &core.Message{
-			SessionKey: sessionKey,
-			Platform:   p.platformName,
-			UserID:     userID,
-			Content:    cmdText,
-			ReplyCtx:   rctx,
+			SessionKey:        sessionKey,
+			Platform:          p.platformName,
+			MessageID:         eventID,
+			ChatID:            chatID,
+			UserMessageTimeMs: eventTime,
+			UserID:            userID,
+			Content:           cmdText,
+			ReplyCtx:          rctx,
 		})
 
 		if ac, ok := event.Event.Action.Value["after_click"].(map[string]any); ok {
@@ -1566,7 +1729,42 @@ func (p *Platform) dispatchCardActionMessage(chatID string, msg *core.Message) {
 	}()
 }
 
+// admitControlEvent treats a card or menu callback as its own provider event.
+// These events have an event-header ID and creation time, even though they do
+// not carry an im.message.message_received body. Missing header data fails
+// closed in strict mode; a card's message ID is not a callback delivery ID.
+func (p *Platform) admitControlEvent(header *larkevent.EventHeader, chatID, sessionKey, userID string, rc replyContext) (replyContext, string, int64, bool) {
+	if !p.strictInbound {
+		return rc, "", 0, true
+	}
+	if header == nil || header.EventID == "" || chatID == "" || sessionKey == "" || userID == "" || p.strictEngine == nil {
+		return rc, "", 0, false
+	}
+	ms, err := strconv.ParseInt(header.CreateTime, 10, 64)
+	if err != nil || ms <= 0 {
+		return rc, "", 0, false
+	}
+	token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+		Platform: p.dispatchPlatform(), Namespace: chatID, SessionKey: sessionKey,
+		ActorID: userID, MessageID: header.EventID, CreateTimeMs: ms, TTL: 25 * time.Hour,
+	})
+	if err != nil {
+		slog.Info(p.tag()+": strict control event rejected", "event_id", header.EventID, "error", err)
+		return rc, "", 0, false
+	}
+	rc.strictTokens = []*core.InboundAdmission{token}
+	return rc, header.EventID, ms, true
+}
+
 func (p *Platform) dispatchCoreMessage(msg *core.Message) {
+	if p.strictInbound && msg != nil {
+		if rc, ok := msg.ReplyCtx.(replyContext); ok && rc.strictStage != nil {
+			p.populateWorkspaceChannelKeys(msg)
+			p.flushInboundSession(msg.SessionKey)
+			p.deliverCoreMessage(msg)
+			return
+		}
+	}
 	if p.inboundCoalesceWindow > 0 && msg != nil {
 		p.inboundDispatchMu.Lock()
 		defer p.inboundDispatchMu.Unlock()
@@ -1585,9 +1783,43 @@ func (p *Platform) deliverCoreMessage(msg *core.Message) {
 	p.populateWorkspaceChannelKeys(msg)
 	if p.isMessageRecalled(msg.MessageID) {
 		slog.Debug(p.tag()+": recalled message dispatch dropped", "message_id", msg.MessageID)
+		if rc, ok := msg.ReplyCtx.(replyContext); ok && rc.strictStage != nil {
+			rc.strictStage.finish(false)
+		}
 		return
 	}
 	p.prepareReceiptAcknowledgement(msg)
+	if p.strictInbound && !msg.Recalled {
+		rc, ok := msg.ReplyCtx.(replyContext)
+		if !ok {
+			return
+		}
+		if len(rc.strictTokens) > 0 {
+			if p.strictEngine == nil {
+				return
+			}
+			var err error
+			if msg.Audio != nil {
+				if len(rc.strictTokens) != 1 {
+					return
+				}
+				err = p.strictEngine.ReceiveAdmittedVoice(p.dispatchPlatform(), msg, rc.strictTokens[0])
+			} else {
+				err = p.strictEngine.ReceiveAdmittedMessage(p.dispatchPlatform(), msg, rc.strictTokens)
+			}
+			if rc.strictStage != nil {
+				rc.strictStage.finish(err == nil || errors.Is(err, core.ErrReplayIndeterminate))
+			}
+			if err != nil {
+				slog.Warn(p.tag()+": strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+			}
+			return
+		}
+		if !msg.ProviderTimestampAbsent || msg.MessageID == "" {
+			slog.Error(p.tag()+": strict inbound message lacks committed provider admission", "message_id", msg.MessageID)
+			return
+		}
+	}
 	h(p.dispatchPlatform(), msg)
 }
 
@@ -1678,7 +1910,8 @@ func (p *Platform) bufferImage(sessionKey string, entry *imageBatchEntry) {
 	// userID), flush it first so we never mix unrelated batches.
 	var toFlush *imageBatchEntry
 	if existing, ok := p.imageBatch[sessionKey]; ok {
-		if existing.parentID != entry.parentID || existing.userID != entry.userID {
+		if existing.parentID != entry.parentID || existing.userID != entry.userID ||
+			(p.strictInbound && len(existing.strictTokens) >= 64) {
 			if existing.timer != nil {
 				existing.timer.Stop()
 			}
@@ -1694,6 +1927,8 @@ func (p *Platform) bufferImage(sessionKey string, entry *imageBatchEntry) {
 		}
 		existing.images = append(existing.images, entry.images...)
 		existing.messageIDs = append(existing.messageIDs, entry.messageIDs...)
+		existing.messageTimes = append(existing.messageTimes, entry.messageTimes...)
+		existing.strictTokens = append(existing.strictTokens, entry.strictTokens...)
 		if entry.createTimeMs > existing.createTimeMs {
 			existing.createTimeMs = entry.createTimeMs
 		}
@@ -1790,6 +2025,35 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		return
 	}
 	lastIdx := len(entry.messageIDs) - 1
+	if p.strictInbound {
+		var ids []string
+		var times []int64
+		var images []core.ImageAttachment
+		var tokens []*core.InboundAdmission
+		for i, id := range entry.messageIDs {
+			if p.isMessageRecalled(id) {
+				if i < len(entry.strictTokens) && p.strictEngine != nil {
+					_ = p.strictEngine.CancelInbound(entry.strictTokens[i])
+				}
+				continue
+			}
+			ids = append(ids, id)
+			if i < len(entry.messageTimes) {
+				times = append(times, entry.messageTimes[i])
+			}
+			if i < len(entry.images) {
+				images = append(images, entry.images[i])
+			}
+			if i < len(entry.strictTokens) {
+				tokens = append(tokens, entry.strictTokens[i])
+			}
+		}
+		if len(ids) == 0 {
+			return
+		}
+		entry.messageIDs, entry.messageTimes, entry.images, entry.strictTokens = ids, times, images, tokens
+		lastIdx = len(ids) - 1
+	}
 	canonicalID := entry.messageIDs[lastIdx]
 	for _, mid := range entry.messageIDs {
 		if p.isMessageRecalled(mid) {
@@ -1803,7 +2067,9 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		"message_ids", entry.messageIDs,
 	)
 	orderingTimeMs := entry.createTimeMs
-	if entry.admitted {
+	if p.strictInbound && len(entry.messageTimes) > lastIdx {
+		orderingTimeMs = entry.messageTimes[lastIdx]
+	} else if entry.admitted {
 		orderingTimeMs = 0
 	}
 	p.dispatchCoreMessage(&core.Message{
@@ -1816,7 +2082,7 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		ExtraContent:      entry.quoted.text,
 		OnAccepted:        entry.onAccepted,
 		Images:            append(entry.quoted.images, entry.images...),
-		ReplyCtx:          entry.rctx,
+		ReplyCtx:          func() replyContext { rc := entry.rctx; rc.strictTokens = entry.strictTokens; return rc }(),
 		UserMessageTimeMs: orderingTimeMs,
 	})
 }
@@ -2105,7 +2371,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	if msg.CreateTime != nil {
 		if ms, err := strconv.ParseInt(*msg.CreateTime, 10, 64); err == nil {
 			msgTime := time.Unix(ms/1000, (ms%1000)*int64(time.Millisecond))
-			if core.IsOldMessage(msgTime) {
+			if !p.strictInbound && core.IsOldMessage(msgTime) {
 				slog.Debug(p.tag()+": ignoring old message after restart", "create_time", *msg.CreateTime)
 				return nil
 			}
@@ -2154,7 +2420,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	soloChat := chatType == "group" && p.soloChatReplyAll && !groupReplyAllForChat && botOpenID != "" &&
 		!botMentioned && !atEveryone && len(msg.Mentions) == 0 && !legacyThreadAttachment &&
 		(!holdScoped || !canStageAttachment(msgType)) &&
-		core.AllowList(p.allowFrom, userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
+		core.AllowList(p.allowFromForChat(chatID), userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
 	triggered := botMentioned || atEveryone || soloChat
 
 	// When group_reply_all is enabled, optionally let another bot own messages
@@ -2171,10 +2437,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// follow-up has passed the ingress ordering check: an old replay must not
 	// consume a valid staged batch.
 	var staged []stagedAttachment
+	var strictStage *strictStageLease
 	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
 	stagedCandidate := false
 	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
-		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFrom, userID) {
+		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFromForChat(chatID), userID) {
 		stagedCandidate = p.hasStagedAttachments(sessionKey, userID)
 		if stagedCandidate {
 			triggered = true
@@ -2262,8 +2529,12 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 
-	if !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
+	effectiveAllowFrom := p.allowFrom
+	if chatType == "group" {
+		effectiveAllowFrom = p.allowFromForChat(chatID)
+	}
+	if !core.AllowList(effectiveAllowFrom, userID) {
+		slog.Debug(p.tag()+": message from unauthorized user", "user", userID, "chat_id", chatID)
 		// Announce the rejection only when the sender deliberately addressed
 		// the bot (p2p chat or explicit @mention). Group messages merely
 		// overheard via group_reply_all are dropped silently — replying to
@@ -2283,7 +2554,27 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		p.attachmentIngressMu.Lock()
 		defer p.attachmentIngressMu.Unlock()
 	}
-	admittedBeforeDownload := p.admitInboundCreateTime(sessionKey, createTimeMs)
+	var strictToken *core.InboundAdmission
+	admittedBeforeDownload := false
+	if p.strictInbound {
+		if p.strictEngine == nil || createTimeMs <= 0 || messageID == "" || chatID == "" || userID == "" {
+			slog.Warn(p.tag()+": strict inbound dropped incomplete provider delivery", "message_id", messageID)
+			return nil
+		}
+		var err error
+		strictToken, err = p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p.dispatchPlatform(), Namespace: chatID, SessionKey: sessionKey,
+			ActorID: userID, MessageID: messageID, CreateTimeMs: createTimeMs,
+			TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info(p.tag()+": strict inbound delivery rejected", "message_id", messageID, "error", err)
+			return nil
+		}
+		admittedBeforeDownload = true
+	} else {
+		admittedBeforeDownload = p.admitInboundCreateTime(sessionKey, createTimeMs)
+	}
 
 	// Capture content before going async — the SDK may reuse the event object.
 	content := ""
@@ -2292,7 +2583,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 	mentions := msg.Mentions
 	parentID := stringValue(msg.ParentId)
-	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && p.mentionedCommand(msgType, content, mentions) == "/new" {
+	if !p.strictInbound && p.attachmentWaitNextEnabled() && admittedBeforeDownload && p.mentionedCommand(msgType, content, mentions) == "/new" {
 		p.clearStagedAttachments(sessionKey, userID)
 	}
 	if p.attachmentWaitNextEnabled() && admittedBeforeDownload && userID != "" && canStageAttachment(msgType) && parentID == "" {
@@ -2309,14 +2600,23 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		}
 		p.stageAttachment(sessionKey, userID, stagedAttachment{
 			messageID: messageID, msgType: msgType, content: content,
-			sessionKey: sessionKey, userID: userID, chatID: chatID,
-			replyCtx: replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, bootstrapThread: bootstrap},
-			parentID: stringValue(msg.RootId),
+			createTimeMs: createTimeMs,
+			sessionKey:   sessionKey, userID: userID, chatID: chatID,
+			replyCtx:    replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, bootstrapThread: bootstrap},
+			strictToken: strictToken,
+			parentID:    stringValue(msg.RootId),
 		})
 		return nil
 	}
 	if nextContent && admittedBeforeDownload {
-		staged = p.takeStagedAttachments(sessionKey, userID)
+		if p.strictInbound {
+			strictStage = p.reserveStrictStage(sessionKey, userID)
+			if strictStage != nil {
+				staged = strictStage.items
+			}
+		} else {
+			staged = p.takeStagedAttachments(sessionKey, userID)
+		}
 		if stagedCandidate && len(staged) == 0 && chatType == "group" &&
 			!botMentioned && !atEveryone && !soloChat && !groupReplyAllForChat {
 			// The stage expired after the group filter observed it. The
@@ -2327,14 +2627,25 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
 		p.threadIsolation && isThreadSessionKey(sessionKey) {
 		switch cmd := p.mentionedCommand(msgType, content, mentions); {
-		case admittedBeforeDownload && cmd == "/new":
+		case !p.strictInbound && admittedBeforeDownload && cmd == "/new":
 			p.clearStagedAttachments(sessionKey, userID)
 		case admittedBeforeDownload && cmd == "" && (msgType == "text" || msgType == "post"):
-			staged = p.takeStagedAttachments(sessionKey, userID)
+			if p.strictInbound {
+				strictStage = p.reserveStrictStage(sessionKey, userID)
+				if strictStage != nil {
+					staged = strictStage.items
+				}
+			} else {
+				staged = p.takeStagedAttachments(sessionKey, userID)
+			}
 		}
 	}
 
 	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload}
+	if strictToken != nil {
+		rctx.strictTokens = []*core.InboundAdmission{strictToken}
+	}
+	rctx.strictStage = strictStage
 	for _, item := range staged {
 		if item.replyCtx.bootstrapThread {
 			rctx.bootstrapThread = true
@@ -2377,7 +2688,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
 	dispatchTimeMs := createTimeMs
-	if len(staged) > 0 && admittedBeforeDownload {
+	if len(staged) > 0 && admittedBeforeDownload && !p.strictInbound {
 		// A later text may finish while these attachments download. The
 		// instruction was ordered at ingress, so its time is no longer a
 		// valid stale check after this asynchronous work.
@@ -2428,6 +2739,9 @@ func (p *Platform) admitInboundCreateTime(sessionKey string, createTimeMs int64)
 }
 
 func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
+	if rctx.strictStage != nil {
+		defer rctx.strictStage.finish(false)
+	}
 	if p.isMessageRecalled(messageID) {
 		slog.Debug(p.tag()+": recalled message ignored in async dispatch", "message_id", messageID)
 		return
@@ -2455,6 +2769,19 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 	historyText := p.formatGroupHistory(groupHistoryCtx)
 	// Attachments staged by attachment_wait = "mention" (#2186), released by
 	// this @bot message. Only text and post messages ever carry them.
+	if p.strictInbound && len(staged) > 0 {
+		live := staged[:0]
+		for _, item := range staged {
+			if p.isMessageRecalled(item.messageID) {
+				if item.strictToken != nil && p.strictEngine != nil {
+					_ = p.strictEngine.CancelInbound(item.strictToken)
+				}
+				continue
+			}
+			live = append(live, item)
+		}
+		staged = live
+	}
 	stagedImages, stagedFiles, stagedNotes := p.downloadStagedAttachments(ctx, staged)
 	if len(staged) > 0 {
 		slog.Info(p.tag()+": releasing staged attachments with @bot message",
@@ -2467,6 +2794,19 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 	}
 	dispatchCore := func(msg *core.Message) {
 		msg.ChatID = chatID
+		if p.strictInbound {
+			rc, ok := msg.ReplyCtx.(replyContext)
+			if !ok {
+				return
+			}
+			for _, item := range staged {
+				if item.strictToken == nil {
+					return
+				}
+				rc.strictTokens = append(rc.strictTokens, item.strictToken)
+			}
+			msg.ReplyCtx = rc
+		}
 		for _, item := range staged {
 			if item.messageID != "" {
 				msg.ReplayIDs = append(msg.ReplayIDs, item.messageID)
@@ -2482,11 +2822,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 	// asynchronous download. Fresh-ID replays with an older create_time keep
 	// the timestamp so the core watermark can still reject them.
 	mediaTimeMs := createTimeMs
-	if rctx.admittedBeforeAsync {
+	if rctx.admittedBeforeAsync && !p.strictInbound {
 		mediaTimeMs = 0
 	}
 	orderingTimeMs := createTimeMs
-	if len(staged) > 0 && rctx.admittedBeforeAsync {
+	if len(staged) > 0 && rctx.admittedBeforeAsync && !p.strictInbound {
 		// Fetching staged media may finish after a later text was accepted.
 		orderingTimeMs = 0
 	}
@@ -2565,8 +2905,10 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				onAccepted:   groupHistoryCtx.onAccepted,
 				images:       []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
 				messageIDs:   []string{messageID},
+				messageTimes: []int64{createTimeMs},
 				createTimeMs: createTimeMs,
 				admitted:     rctx.admittedBeforeAsync,
+				strictTokens: append([]*core.InboundAdmission(nil), rctx.strictTokens...),
 				parentID:     parentID,
 			}
 			if !entry.admitted {
@@ -4218,7 +4560,7 @@ func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, 
 	}
 	// Resolve mentions first so we can detect whether a real @mention is
 	content = p.resolveMentionsInContent(ctx, rc.chatID, content)
-	if strings.TrimSpace(footer) == "" || strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`) {
+	if strings.TrimSpace(footer) == "" || hasResolvedMentionTag(content) {
 		if strings.TrimSpace(footer) != "" {
 			content += "\n\n" + footer
 		}
@@ -4433,6 +4775,10 @@ func detectMimeType(data []byte) string {
 	return "image/png"
 }
 
+func hasResolvedMentionTag(content string) bool {
+	return strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
+}
+
 func buildReplyContent(content string) (msgType string, body string) {
 	// Feishu does not generate mention events for <at> tags in card/post
 	// messages sent by bots. Force MsgTypeText when a real mention is present
@@ -4440,7 +4786,7 @@ func buildReplyContent(content string) (msgType string, body string) {
 	// recognizes it and notifies the target bot. Checking the resolved tag
 	// instead of a bare "@" avoids false positives on email addresses, URLs,
 	// and escaped characters.
-	hasMention := strings.Contains(content, `<at user_id=`) || strings.Contains(content, `<at id=`)
+	hasMention := hasResolvedMentionTag(content)
 	if !containsMarkdown(content) || hasMention {
 		b, _ := json.Marshal(map[string]string{"text": content})
 		return larkim.MsgTypeText, string(b)
@@ -6827,17 +7173,36 @@ func (p *Platform) onBotMenu(event *larkapplication.P2BotMenuV6) error {
 		content = "/" + content
 	}
 
-	userName := p.resolveUserName(userID)
 	sessionKey := p.platformName + ":" + userID + ":" + userID
-
-	p.getHandler()(p.dispatchPlatform(), &core.Message{
-		SessionKey: sessionKey,
-		Platform:   p.platformName,
-		Content:    content,
-		UserID:     userID,
-		UserName:   userName,
-		ReplyCtx:   replyContext{chatID: userID, sessionKey: sessionKey, receiveIDType: "open_id"},
-	})
+	if p.getHandler() == nil {
+		return nil
+	}
+	rctx := replyContext{chatID: userID, sessionKey: sessionKey, receiveIDType: "open_id"}
+	var header *larkevent.EventHeader
+	if event.EventV2Base != nil {
+		header = event.EventV2Base.Header
+	}
+	rctx, eventID, eventTime, admitted := p.admitControlEvent(header, userID, sessionKey, userID, rctx)
+	if !admitted {
+		return nil
+	}
+	userName := p.resolveUserName(userID)
+	message := &core.Message{
+		SessionKey:        sessionKey,
+		Platform:          p.platformName,
+		MessageID:         eventID,
+		ChatID:            userID,
+		UserMessageTimeMs: eventTime,
+		Content:           content,
+		UserID:            userID,
+		UserName:          userName,
+		ReplyCtx:          rctx,
+	}
+	if p.strictInbound {
+		p.deliverCoreMessage(message)
+	} else {
+		p.getHandler()(p.dispatchPlatform(), message)
+	}
 	return nil
 }
 

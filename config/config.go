@@ -1208,9 +1208,10 @@ var supportedReferenceAgents = map[string]struct{}{
 }
 
 var supportedReferencePlatforms = map[string]struct{}{
-	"all":    {},
-	"feishu": {},
-	"weixin": {},
+	"all":       {},
+	"feishu":    {},
+	"weixin":    {},
+	"cloud_web": {},
 }
 
 var supportedReferenceDisplayPaths = map[string]struct{}{
