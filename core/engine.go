@@ -4687,7 +4687,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	}
 	// Persist only accepted messages. A turn retired during startup must not
 	// leave an unanswered user entry in the old transcript.
-	session.AddHistory("user", msg.Content)
+	session.AddHistoryWithMsgID("user", msg.Content, msg.MessageID)
 	sessions.Save()
 
 	// Set workspaceDir on the state for idle reaper identification
@@ -6748,7 +6748,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			idleTimer.Reset(e.eventIdleTimeout)
 		}
 
-		if !firstEventLogged {
+		firstEvent := !firstEventLogged
+		if firstEvent {
 			firstEventLogged = true
 			if elapsed := time.Since(waitStart); elapsed >= slowAgentFirstEvent {
 				slog.Warn("slow agent first event", "elapsed", elapsed, "session", sessionKey, "event_type", event.Type)
@@ -7634,7 +7635,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   3. trailing marker with empty strip result   → fully silent
 			// History records the ORIGINAL baseResponse so the agent retains context of its own
 			// decision; only the outbound platform text gets rewritten/suppressed.
-			session.AddHistory("assistant", baseResponse)
+			session.AddHistoryWithMsgID("assistant", baseResponse, msgID)
 			sessions.Save()
 
 			isSilent := isSilentReply(baseResponse)
@@ -8138,7 +8139,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				if !synthetic {
-					session.AddHistory("user", queued.content)
+					session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 				}
 				// Persist queued user message immediately (mirror of the
 				// initial AddHistory("user",...) save above).
@@ -8180,6 +8181,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return
 
 		case EventError:
+			// Only the adapter can certify that the prompt never ran.
+			// Keep the same queue, stop target and delivery state.
+			if firstEvent && event.ResumeFailure != nil && e.ctx.Err() == nil &&
+				session.clearFailedResume(event.ResumeFailure, lockGen) {
+				sessions.Save()
+				e.send(p, replyCtx, e.i18n.T(MsgSessionResumeReset))
+				// Saving or sending the notice can race with /stop.
+				if state.isStopped() || e.ctx.Err() != nil || !session.ownsBusyLock(lockGen) {
+					sp.discard()
+					return
+				}
+				event.Error = event.ResumeFailure.RetryFresh()
+				if event.Error == nil {
+					continue
+				}
+			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 			cp.Finalize(ProgressCardStateFailed)
 			sp.discard()
@@ -8187,7 +8204,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// (for example Codex emits thread.started, then turn.failed). Persist
 			// that ID here as well as from event.SessionID so the retry reuses the
 			// conversation that already contains the user's original prompt.
-			if state.agentSession != nil {
+			// Never restore the rejected ID from a stale resume event.
+			if event.ResumeFailure == nil && state.agentSession != nil {
 				if currentID := state.agentSession.CurrentSessionID(); currentID != "" && session.GetAgentSessionID() != currentID {
 					e.noteAgentSessionID(state, currentID)
 					session.SetAgentSessionID(currentID, e.agent.Name())
@@ -8247,7 +8265,7 @@ channelClosed:
 		state.mu.Unlock()
 
 		fullResponse := strings.Join(textParts, "")
-		session.AddHistory("assistant", fullResponse)
+		session.AddHistoryWithMsgID("assistant", fullResponse, msgID)
 		// Persist immediately — this path runs on abnormal channel close,
 		// so deferring the save until the next foreground turn risks losing
 		// the partial assistant response if the process exits next.
@@ -8501,6 +8519,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		drainEvents(as.Events())
+
 		sendDone := make(chan error, 1)
 		// Commit the dequeue and launch Send while restart cleanup cannot
 		// migrate the queue. If ownership changed, the reserved item is
@@ -8515,7 +8534,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		state.queuedDispatch = nil
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
-		session.AddHistory("user", queued.content)
+		session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 		go func() {
 			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
 				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
@@ -18762,16 +18781,31 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 
 	var textParts []string
 	var visibleResponse string
+	retried := false
 	defer func() {
-		if onVisibleResponse != nil {
-			if visibleResponse == "" && len(textParts) > 0 {
-				// Preserve the caller's timeout notice around partial assistant text.
-				visibleResponse = response
+		if visibleResponse == "" && len(textParts) > 0 {
+			// Preserve the caller's timeout notice around partial assistant text.
+			visibleResponse = response
+		}
+		if retried {
+			resetNotice := e.i18n.T(MsgSessionResumeReset)
+			if err != nil {
+				err = fmt.Errorf("%s\n%w", resetNotice, err)
+			} else if response != "" {
+				response = resetNotice + "\n\n" + response
+				if visibleResponse != "" && !isSilentReply(visibleResponse) {
+					visibleResponse = resetNotice + "\n\n" + visibleResponse
+				}
 			}
+		}
+		if onVisibleResponse != nil {
 			onVisibleResponse(visibleResponse)
 		}
 	}()
+	firstEvent := true
 	for event := range agentSession.Events() {
+		canRetry := firstEvent && event.ResumeFailure != nil
+		firstEvent = false
 		switch event.Type {
 		case EventText:
 			if event.Content != "" {
@@ -18791,7 +18825,8 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		case EventResult:
 			// Use agentSession.CurrentSessionID() for the same reason as above.
 			if currentID := agentSession.CurrentSessionID(); currentID != "" {
-				saveRelaySessionID(currentID, true)
+				// A concurrent relay may have filled the cleared slot first.
+				saveRelaySessionID(currentID, !retried)
 			}
 			resp := event.Content
 			visibleResponse = event.Content
@@ -18805,6 +18840,19 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			agentSession.Close()
 			return resp, nil
 		case EventError:
+			if canRetry && ctx.Err() == nil && e.ctx.Err() == nil &&
+				session.clearFailedResume(event.ResumeFailure, 0) {
+				sessions.Save()
+				if ctx.Err() != nil || e.ctx.Err() != nil {
+					_ = agentSession.Close()
+					return "", errors.Join(ctx.Err(), e.ctx.Err())
+				}
+				retried = true
+				event.Error = event.ResumeFailure.RetryFresh()
+				if event.Error == nil {
+					continue
+				}
+			}
 			agentSession.Close()
 			if event.Error != nil {
 				return "", event.Error
