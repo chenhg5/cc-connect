@@ -76,7 +76,8 @@ func OperationalLogAttr(groups []string, attr slog.Attr) slog.Attr {
 		// use this field to inject their own error text into operational logs.
 		if attr.Value.Kind() == slog.KindString {
 			switch attr.Value.String() {
-			case "config_not_found", "config_permission_denied", "config_parse_error", "config_read_error", "config_invalid",
+			case "invalid_cli_flags",
+				"config_not_found", "config_permission_denied", "config_parse_error", "config_read_error", "config_invalid",
 				"lock_held", "lock_permission_denied", "lock_unavailable",
 				"bridge_started", "bridge_addr_in_use", "listener_addr_in_use", "all_engines_failed":
 				return attr

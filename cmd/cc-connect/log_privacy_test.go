@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -13,8 +14,10 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/config"
+	"github.com/chenhg5/cc-connect/core"
 	"github.com/creack/pty"
 )
 
@@ -267,5 +270,150 @@ func TestPermissionHookKeepsJSONOnlyStdout(t *testing.T) {
 	}
 	if decision["decision"] != "deny" {
 		t.Fatalf("expected fail-closed hook: %s", out)
+	}
+}
+
+func TestInvalidRootFlagsRedactManagedAndNonTerminalStderr(t *testing.T) {
+	const marker = "FLAG_PRIVACY_MARKER"
+	cases := []struct {
+		name        string
+		arg         string
+		diagSnippet string
+	}{
+		{name: "invalid-value", arg: "--log-max-backups=" + marker, diagSnippet: "invalid value"},
+		{name: "unknown-flag", arg: "--" + marker, diagSnippet: "flag provided but not defined"},
+	}
+
+	for _, tc := range cases {
+		for _, mode := range []string{"non-terminal", "terminal-with-managed-log", "terminal"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+				defer cancel()
+
+				dir := t.TempDir()
+				logPath := ""
+				if mode == "terminal-with-managed-log" {
+					logPath = filepath.Join(dir, "operational.log")
+				}
+
+				cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLogPrivacyStartupHelper$", "--", tc.arg)
+				cmd.Env = core.MergeEnv(os.Environ(), []string{
+					"CC_LOG_PRIVACY_HELPER=1",
+					"CC_LOG_FILE=" + logPath,
+					"GORACE=atexit_sleep_ms=0",
+				})
+				var stdout bytes.Buffer
+				cmd.Stdout = &stdout
+
+				var stderrBytes []byte
+				var err error
+				if mode == "non-terminal" {
+					var stderr bytes.Buffer
+					cmd.Stderr = &stderr
+					err = cmd.Run()
+					stderrBytes = stderr.Bytes()
+				} else {
+					master, slave, ptyErr := pty.Open()
+					if errors.Is(ptyErr, pty.ErrUnsupported) {
+						t.Skip("pseudo-terminal is not supported")
+					}
+					if ptyErr != nil {
+						t.Fatal(ptyErr)
+					}
+					t.Cleanup(func() { _ = master.Close() })
+					t.Cleanup(func() { _ = slave.Close() })
+
+					cmd.Stderr = slave
+					if startErr := cmd.Start(); startErr != nil {
+						t.Fatal(startErr)
+					}
+					_ = slave.Close()
+					type ptyRead struct {
+						data []byte
+						err  error
+					}
+					readCh := make(chan ptyRead, 1)
+					go func() {
+						data, readErr := io.ReadAll(master)
+						readCh <- ptyRead{data: data, err: readErr}
+					}()
+					err = cmd.Wait()
+					res := <-readCh
+					if res.err != nil && !errors.Is(res.err, syscall.EIO) {
+						t.Fatal(res.err)
+					}
+					stderrBytes = res.data
+				}
+
+				var exit *exec.ExitError
+				if !errors.As(err, &exit) || exit.ExitCode() != 2 || stdout.Len() != 0 {
+					t.Fatalf("expected exit code 2 and empty stdout, got err=%v stdout=%q stderr=%q", err, stdout.String(), string(stderrBytes))
+				}
+
+				stderrText := string(stderrBytes)
+				if mode == "terminal" {
+					for _, want := range []string{marker, tc.diagSnippet, "Usage:"} {
+						if !strings.Contains(stderrText, want) {
+							t.Fatalf("terminal stderr missing %q: %s", want, stderrText)
+						}
+					}
+					return
+				}
+
+				for _, want := range []string{"level=ERROR", "startup_cause=invalid_cli_flags", "[redacted]"} {
+					if !strings.Contains(stderrText, want) {
+						t.Fatalf("stderr missing bounded diagnostic %q: %s", want, stderrText)
+					}
+				}
+				for _, forbidden := range []string{marker, tc.diagSnippet, "Usage:"} {
+					if strings.Contains(stderrText, forbidden) {
+						t.Fatalf("non-terminal/managed stderr exposed %q: %s", forbidden, stderrText)
+					}
+				}
+				if logPath != "" {
+					fileOutput, readErr := os.ReadFile(logPath)
+					if readErr == nil {
+						for _, forbidden := range []string{marker, tc.diagSnippet, "Usage:"} {
+							if bytes.Contains(fileOutput, []byte(forbidden)) {
+								t.Fatalf("managed log file exposed %q: %s", forbidden, fileOutput)
+							}
+						}
+					} else if !errors.Is(readErr, os.ErrNotExist) {
+						t.Fatal(readErr)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestRootHelpFlagPreservesOfflineUsage(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	dir := t.TempDir()
+	logPath := filepath.Join(dir, "operational.log")
+	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestLogPrivacyStartupHelper$", "--", "--help")
+	cmd.Env = core.MergeEnv(os.Environ(), []string{
+		"CC_LOG_PRIVACY_HELPER=1",
+		"CC_LOG_FILE=" + logPath,
+		"GORACE=atexit_sleep_ms=0",
+	})
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		t.Fatalf("--help unexpectedly failed: %v, stderr=%s", err, stderr.String())
+	}
+	if stdout.Len() != 0 {
+		t.Fatalf("--help polluted stdout: %s", stdout.String())
+	}
+	for _, want := range []string{"Usage:", "--config"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Fatalf("--help stderr missing %q: %s", want, stderr.String())
+		}
+	}
+	if _, err := os.Stat(logPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("--help touched managed log file %s: %v", logPath, err)
 	}
 }

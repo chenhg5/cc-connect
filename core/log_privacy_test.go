@@ -77,6 +77,7 @@ func TestOperationalLogRequestIDCorrelatesWithoutExposingInput(t *testing.T) {
 func TestOperationalLogStartupCauseRejectsArbitraryText(t *testing.T) {
 	private := rand.Text()
 	for _, test := range []struct{ value, want string }{
+		{"invalid_cli_flags", "invalid_cli_flags"},
 		{"config_parse_error", "config_parse_error"},
 		{"lock_held", "lock_held"},
 		{"bridge_started", "bridge_started"},

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -241,10 +242,27 @@ func main() {
 		return
 	}
 
-	rootOpts, err := parseRootCLIOptions(os.Args[1:])
+	rootOpts, flagDiag, err := parseRootCLIOptionsWithDiagnostics(os.Args[1:])
+	logFile := os.Getenv("CC_LOG_FILE")
+	// A console is eligible for detailed diagnostics only when it is the
+	// actual terminal sink and no managed log file was requested.
+	consoleDetails := logFile == "" && term.IsTerminal(int(os.Stderr.Fd()))
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printUsage()
 			return
+		}
+		if consoleDetails {
+			if flagDiag != "" {
+				fmt.Fprint(os.Stderr, flagDiag)
+				if !strings.HasSuffix(flagDiag, "\n") {
+					fmt.Fprintln(os.Stderr)
+				}
+			}
+			printUsage()
+		} else {
+			setupLogger("info", os.Stderr, false)
+			slog.Error("invalid command line flags", "startup_cause", "invalid_cli_flags")
 		}
 		os.Exit(2)
 	}
@@ -259,10 +277,6 @@ func main() {
 		return
 	}
 
-	logFile := os.Getenv("CC_LOG_FILE")
-	// A console is eligible for detailed diagnostics only when it is the
-	// actual terminal sink and no managed log file was requested.
-	consoleDetails := logFile == "" && term.IsTerminal(int(os.Stderr.Fd()))
 	var logWriter io.Writer = os.Stderr
 	setupLogger("info", logWriter, consoleDetails)
 	checkUpdateAsync()
@@ -1465,9 +1479,15 @@ type rootCLIOptions struct {
 }
 
 func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
+	opts, _, err := parseRootCLIOptionsWithDiagnostics(args)
+	return opts, err
+}
+
+func parseRootCLIOptionsWithDiagnostics(args []string) (rootCLIOptions, string, error) {
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	fs.Usage = printUsage
+	var diagBuf bytes.Buffer
+	fs.SetOutput(&diagBuf)
+	fs.Usage = func() {}
 
 	configPath := fs.String("config", "", "path to config file (default: ./config.toml or ~/.cc-connect/config.toml)")
 	force := fs.Bool("force", false, "kill any existing instance with the same config before starting")
@@ -1478,7 +1498,7 @@ func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
 	showVersion := fs.Bool("version", false, "print version and exit")
 
 	if err := fs.Parse(args); err != nil {
-		return rootCLIOptions{}, err
+		return rootCLIOptions{}, diagBuf.String(), err
 	}
 
 	return rootCLIOptions{
@@ -1490,7 +1510,7 @@ func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
 		logMaxBackups:  *logMaxBackups,
 		showVersion:    *showVersion,
 		args:           fs.Args(),
-	}, nil
+	}, diagBuf.String(), nil
 }
 
 func validateNoExtraTopLevelArgs(args []string) error {
