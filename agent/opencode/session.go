@@ -5,12 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,27 +41,36 @@ type opencodeSession struct {
 	ctx               context.Context
 	cancel            context.CancelFunc
 	wg                sync.WaitGroup
+	turnMu            sync.Mutex // held from Send through the matching readLoop exit
+	launchMu          sync.Mutex // excludes Close while cmd.Start and wg.Add run
+	closeOnce         sync.Once  // concurrent Close calls share one shutdown
 	alive             atomic.Bool
 	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
-	resultSent        atomic.Bool // true when EventResult has been sent for this turn
-	errorSent         atomic.Bool // true when an explicit agent error has been sent for this turn
 	textSent          atomic.Bool // true when this turn streamed visible answer text
+	prepareMu         sync.Mutex
+	prepared          bool // true once the resumed session's question permission is settled (applied or given up)
+	prepareAttempts   int  // preparation attempts made so far; guarded by prepareMu, like prepared
+	usageMu           sync.Mutex
+	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
+	textPartsMu       sync.Mutex
+	seenTextParts     map[string]struct{} // completed text part IDs already emitted, to suppress replays
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	s := &opencodeSession{
-		cmd:       cmd,
-		extraArgs: extraArgs,
-		workDir:   workDir,
-		model:     model,
-		mode:      mode,
-		agentName: agentName,
-		extraEnv:  extraEnv,
-		events:    make(chan core.Event, 64),
-		ctx:       sessionCtx,
-		cancel:    cancel,
+		cmd:           cmd,
+		extraArgs:     extraArgs,
+		workDir:       workDir,
+		model:         model,
+		mode:          mode,
+		agentName:     agentName,
+		extraEnv:      extraEnv,
+		events:        make(chan core.Event, 64),
+		seenTextParts: make(map[string]struct{}),
+		ctx:           sessionCtx,
+		cancel:        cancel,
 	}
 	s.alive.Store(true)
 
@@ -68,6 +82,21 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 }
 
 func (s *opencodeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	// The turn flags and event stream belong to one subprocess at a time.
+	// A later Send can otherwise reset textSent before the previous readLoop
+	// checks it, turning a successful turn into a permanent session close.
+	s.turnMu.Lock()
+	started := false
+	defer func() {
+		if !started {
+			s.turnMu.Unlock()
+		}
+	}()
+	// Best effort: a failed preparation is logged and the turn goes on.
+	chatID := s.CurrentSessionID()
+	isResume := chatID != ""
+	s.prepareHeadlessSession(chatID, isResume)
+
 	if len(files) > 0 {
 		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
@@ -80,13 +109,13 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 		return fmt.Errorf("session is closed")
 	}
 
-	s.resultSent.Store(false)
-	s.errorSent.Store(false)
 	s.textSent.Store(false)
+	// Each Send launches a fresh run whose stream only replays its own parts,
+	// so drop the previous turn's IDs instead of growing the set forever.
+	s.textPartsMu.Lock()
+	s.seenTextParts = make(map[string]struct{})
+	s.textPartsMu.Unlock()
 	s.expectingContinue.Store(false)
-
-	chatID := s.CurrentSessionID()
-	isResume := chatID != ""
 
 	args := s.buildRunArgs(prompt, imagePaths, chatID)
 
@@ -112,11 +141,19 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 	cmd.Stderr = &stderrBuf
 	cmd.Stdin = strings.NewReader(prompt)
 
+	s.launchMu.Lock()
+	if !s.alive.Load() {
+		s.launchMu.Unlock()
+		return fmt.Errorf("session is closed")
+	}
 	if err := cmd.Start(); err != nil {
+		s.launchMu.Unlock()
 		return fmt.Errorf("opencodeSession: start: %w", err)
 	}
 
 	s.wg.Add(1)
+	s.launchMu.Unlock()
+	started = true
 	go s.readLoop(cmd, stdout, &stderrBuf)
 
 	return nil
@@ -140,6 +177,320 @@ func opencodeRunEnv(workDir string, extraEnv []string) []string {
 		env = core.MergeEnv(env, []string{"PWD=" + pwd})
 	}
 	return env
+}
+
+// maxHeadlessPrepareAttempts bounds how often one opencodeSession tries to
+// prepare a resumed session. A single attempt can take up to about a minute
+// (server start plus the API calls), so a failed preparation gets exactly one
+// more chance on a later Send, which covers a one-off hiccup, and is then
+// given up for good instead of delaying every following message.
+const maxHeadlessPrepareAttempts = 2
+
+// The preparation runs in front of the turn it prepares, so its worst case is
+// a delay the user sees on the first message of a resumed session. A loopback
+// server that was just started is healthy in well under a second, so these
+// stay small; together they bound one attempt to maxHeadlessPrepareDelay.
+const (
+	openCodeServerStartTimeout       = 8 * time.Second
+	headlessPermissionRequestTimeout = 7 * time.Second
+	maxHeadlessPrepareDelay          = openCodeServerStartTimeout + headlessPermissionRequestTimeout
+)
+
+var (
+	// errOpenCodeServerStart marks a preparation failure where the temporary
+	// `opencode serve` could not be started at all.
+	errOpenCodeServerStart = errors.New("temporary opencode server did not start")
+	// errQuestionDenyUnsupported marks a preparation that cannot work against
+	// this OpenCode build (unknown route, rejected payload, unknown permission
+	// shape). Retrying would not help.
+	errQuestionDenyUnsupported = errors.New("session permission API not supported")
+)
+
+// prepareHeadlessSession makes sure a resumed OpenCode session cannot call the
+// interactive `question` tool. It is best effort and never fails the turn: if
+// the deny cannot be applied the message is still sent, which is the behavior
+// cc-connect had before this check existed (the turn can only hang if the
+// model really calls the tool).
+//
+// It runs until it succeeds or is given up: an unsupported OpenCode build is
+// given up immediately, any other failure after maxHeadlessPrepareAttempts.
+//
+// New sessions need no preparation: OPENCODE_PERMISSION (see
+// withHeadlessQuestionDenied) already denies the tool. A resumed session can
+// carry its own persisted permission rules, which OpenCode evaluates after the
+// config-level ones, so those are checked through the OpenCode server API.
+func (s *opencodeSession) prepareHeadlessSession(sessionID string, resume bool) {
+	s.prepareMu.Lock()
+	defer s.prepareMu.Unlock()
+	if s.prepared {
+		return
+	}
+	if !resume {
+		s.prepared = true
+		return
+	}
+
+	s.prepareAttempts++
+	err := s.denyHeadlessSessionQuestion(sessionID)
+	if err == nil {
+		s.prepared = true
+		return
+	}
+
+	const consequence = "sending the message anyway; the turn can hang if the model calls the question tool"
+	if errors.Is(err, errQuestionDenyUnsupported) {
+		s.prepared = true
+		slog.Warn("opencode: this OpenCode build does not support denying the question tool on a resumed session; "+consequence,
+			"session", sessionID, "err", err)
+		return
+	}
+
+	willRetry := s.prepareAttempts < maxHeadlessPrepareAttempts
+	if !willRetry {
+		s.prepared = true
+	}
+	if errors.Is(err, errOpenCodeServerStart) {
+		slog.Warn("opencode: temporary `opencode serve` did not start, question tool not denied on the resumed session; "+consequence,
+			"session", sessionID, "attempt", s.prepareAttempts, "will_retry", willRetry, "err", err)
+		return
+	}
+	slog.Warn("opencode: question deny could not be applied to the resumed session; "+consequence,
+		"session", sessionID, "attempt", s.prepareAttempts, "will_retry", willRetry, "err", err)
+}
+
+// denyHeadlessSessionQuestion reads the persisted permission rules of an
+// existing OpenCode session through a temporary loopback `opencode serve` and,
+// unless the last rule matching the question tool is already a wildcard deny,
+// appends one. Unrelated rules are left untouched.
+//
+// Errors wrap errOpenCodeServerStart when the server never came up and
+// errQuestionDenyUnsupported when this OpenCode build does not offer the
+// session permission API in a form we understand; anything else is a failure
+// that may be transient.
+func (s *opencodeSession) denyHeadlessSessionQuestion(sessionID string) error {
+	const maxSessionResponseBytes = 8 << 20
+
+	env := core.MergeEnv(os.Environ(), s.extraEnv)
+	baseURL, stopServer, err := startOpenCodeServer(s.ctx, s.cmd, s.extraArgs, s.workDir, env)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errOpenCodeServerStart, err)
+	}
+	defer stopServer()
+
+	endpoint, err := url.Parse(baseURL)
+	if err != nil {
+		return fmt.Errorf("opencode: parse session server URL: %w", err)
+	}
+	endpoint.Path = "/session/" + url.PathEscape(sessionID)
+	query := endpoint.Query()
+	query.Set("directory", s.workDir)
+	endpoint.RawQuery = query.Encode()
+
+	requestCtx, cancelRequest := context.WithTimeout(s.ctx, headlessPermissionRequestTimeout)
+	defer cancelRequest()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return fmt.Errorf("opencode: create session permission request: %w", err)
+	}
+	setOpenCodeServerAuth(req, env)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("opencode: get resumed session permissions: %w", err)
+	}
+	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxSessionResponseBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return fmt.Errorf("opencode: read resumed session permissions: %w", readErr)
+	}
+	if len(responseBody) > maxSessionResponseBytes {
+		return fmt.Errorf("opencode: resumed session response exceeds %d bytes", maxSessionResponseBytes)
+	}
+	if err := openCodeSessionStatusError("get resumed session permissions", resp, responseBody); err != nil {
+		return err
+	}
+
+	var sessionInfo struct {
+		Permission json.RawMessage `json:"permission"`
+	}
+	if err := json.Unmarshal(responseBody, &sessionInfo); err != nil {
+		// A 2xx answer that is not a session object (for example a web UI
+		// fallback page) means the route is not the API we expect.
+		return fmt.Errorf("%w: decode resumed session: %w", errQuestionDenyUnsupported, err)
+	}
+	denied, err := sessionQuestionDenied(sessionInfo.Permission)
+	if err != nil {
+		return err
+	}
+	if denied {
+		return nil
+	}
+
+	denyRule := map[string]any{
+		"permission": "question",
+		"pattern":    "*",
+		"action":     "deny",
+	}
+	body, err := json.Marshal(map[string]any{"permission": []map[string]any{denyRule}})
+	if err != nil {
+		return fmt.Errorf("opencode: encode resumed session permissions: %w", err)
+	}
+	req, err = http.NewRequestWithContext(requestCtx, http.MethodPatch, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("opencode: create session permission update: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	setOpenCodeServerAuth(req, env)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("opencode: update resumed session permissions: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	responseBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	return openCodeSessionStatusError("update resumed session permissions", resp, responseBody)
+}
+
+// openCodeSessionStatusError turns a non-2xx answer of the session API into an
+// error. 400, 404, 405 and 422 mean this OpenCode build does not offer the
+// route or rejects the payload, which no retry will fix, so they wrap
+// errQuestionDenyUnsupported. Every other status (auth, timeout, rate limit,
+// 5xx) may be transient.
+func openCodeSessionStatusError(action string, resp *http.Response, body []byte) error {
+	if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+		return nil
+	}
+	detail := truncate(strings.TrimSpace(string(body)), 300)
+	switch resp.StatusCode {
+	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+		return fmt.Errorf("%w: %s returned %s: %s", errQuestionDenyUnsupported, action, resp.Status, detail)
+	}
+	return fmt.Errorf("opencode: %s returned %s: %s", action, resp.Status, detail)
+}
+
+// sessionQuestionDenied reports whether the `permission` value of an OpenCode
+// session already denies the question tool.
+//
+// The value is an array of {permission, pattern, action} rules. It may also be
+// absent or null: a session without rules of its own, or an older build that
+// has no such field. Both count as "not denied". OpenCode applies the last
+// matching rule, so only the final rule that targets the question tool (or
+// every tool) decides the outcome. Any other shape wraps
+// errQuestionDenyUnsupported.
+func sessionQuestionDenied(raw json.RawMessage) (bool, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return false, nil
+	}
+	var rules []map[string]any
+	if err := json.Unmarshal(trimmed, &rules); err != nil {
+		return false, fmt.Errorf("%w: unexpected session permission value %s", errQuestionDenyUnsupported, truncate(string(trimmed), 80))
+	}
+	for i := len(rules) - 1; i >= 0; i-- {
+		permission, _ := rules[i]["permission"].(string)
+		if permission != "question" && permission != "*" {
+			continue
+		}
+		pattern, _ := rules[i]["pattern"].(string)
+		action, _ := rules[i]["action"].(string)
+		return pattern == "*" && action == "deny", nil
+	}
+	return false, nil
+}
+
+func setOpenCodeServerAuth(req *http.Request, env []string) {
+	if password := envValue(env, "OPENCODE_SERVER_PASSWORD"); password != "" {
+		username := envValue(env, "OPENCODE_SERVER_USERNAME")
+		if username == "" {
+			username = "opencode"
+		}
+		req.SetBasicAuth(username, password)
+	}
+}
+
+// startOpenCodeServer launches a temporary `opencode serve` bound to a free
+// loopback port and waits until it answers health checks. The returned stop
+// function kills the server. It is a variable so tests can substitute a fake.
+var startOpenCodeServer = func(ctx context.Context, executable string, extraArgs []string, workDir string, env []string) (string, func(), error) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return "", nil, fmt.Errorf("opencode: reserve server port: %w", err)
+	}
+	port := listener.Addr().(*net.TCPAddr).Port
+	if err := listener.Close(); err != nil {
+		return "", nil, fmt.Errorf("opencode: release server port: %w", err)
+	}
+
+	args := append(append([]string{}, extraArgs...), "serve", "--hostname", "127.0.0.1", "--port", strconv.Itoa(port))
+	cmd := exec.CommandContext(ctx, executable, args...)
+	cmd.Dir = workDir
+	cmd.Env = env
+	cmd.Stdout = io.Discard
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	cmd.WaitDelay = 1 * time.Second
+	if err := cmd.Start(); err != nil {
+		return "", nil, fmt.Errorf("opencode: start server: %w", err)
+	}
+	stop := func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		_ = cmd.Wait()
+	}
+
+	baseURL := "http://" + net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	if err := waitForOpenCodeServer(ctx, baseURL, env, openCodeServerStartTimeout); err != nil {
+		stop()
+		if msg := strings.TrimSpace(stderr.String()); msg != "" {
+			return "", nil, fmt.Errorf("opencode: server unavailable: %w: %s", err, truncate(msg, 300))
+		}
+		return "", nil, fmt.Errorf("opencode: server unavailable: %w", err)
+	}
+	return baseURL, stop, nil
+}
+
+func waitForOpenCodeServer(ctx context.Context, baseURL string, env []string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	var lastErr error
+	for {
+		requestCtx, cancel := context.WithTimeout(ctx, time.Second)
+		req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, baseURL+"/global/health", nil)
+		if err == nil {
+			setOpenCodeServerAuth(req, env)
+			resp, requestErr := http.DefaultClient.Do(req)
+			if requestErr == nil {
+				_ = resp.Body.Close()
+				if resp.StatusCode >= http.StatusOK && resp.StatusCode < http.StatusMultipleChoices {
+					cancel()
+					return nil
+				}
+				lastErr = fmt.Errorf("health returned %s", resp.Status)
+			} else {
+				lastErr = requestErr
+			}
+		} else {
+			lastErr = err
+		}
+		cancel()
+		if time.Now().After(deadline) {
+			return lastErr
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(50 * time.Millisecond):
+		}
+	}
+}
+
+// envValue returns the value of key in env, preferring the last occurrence.
+func envValue(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if strings.HasPrefix(env[i], prefix) {
+			return strings.TrimPrefix(env[i], prefix)
+		}
+	}
+	return ""
 }
 
 func (s *opencodeSession) stageImages(prompt string, images []core.ImageAttachment) (string, []string, error) {
@@ -219,6 +570,7 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 }
 
 func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+	defer s.turnMu.Unlock()
 	defer s.wg.Done()
 	waited := false
 	defer func() {
@@ -230,6 +582,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
 
+	var explicitError error
 	for scanner.Scan() {
 		line := scanner.Text()
 		if line == "" {
@@ -242,6 +595,14 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 			continue
 		}
 
+		// Core treats an error as terminal too. Retain the first CLI error
+		// until the process has exited, just like a normal result.
+		if raw["type"] == "error" {
+			if explicitError == nil {
+				explicitError = fmt.Errorf("%s", extractErrorMessage(raw))
+			}
+			continue
+		}
 		s.handleEvent(raw)
 	}
 
@@ -276,16 +637,16 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 			s.chatID.Store("")
 			slog.Warn("opencodeSession: cleared stale session ID")
 		}
-		if s.errorSent.Load() {
-			return
+		if explicitError == nil {
+			explicitError = fmt.Errorf("opencode exited without a result: %w", waitErr)
+			if stderrMsg != "" {
+				explicitError = fmt.Errorf("opencode exited without a result: %w: %s", waitErr, stderrMsg)
+			}
 		}
-		err := fmt.Errorf("opencode exited without a result: %w", waitErr)
-		if stderrMsg != "" {
-			err = fmt.Errorf("opencode exited without a result: %w: %s", waitErr, stderrMsg)
-		}
-		evt := core.Event{Type: core.EventError, Error: err}
+	}
+	if explicitError != nil {
 		select {
-		case s.events <- evt:
+		case s.events <- core.Event{Type: core.EventError, Error: explicitError}:
 		case <-s.ctx.Done():
 		}
 		return
@@ -300,12 +661,6 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		return
 	}
 
-	if s.resultSent.Load() {
-		return
-	}
-	if s.errorSent.Load() {
-		return
-	}
 	if s.textSent.Load() {
 		s.sendEventResult()
 		return
@@ -340,8 +695,6 @@ func (s *opencodeSession) handleEvent(raw map[string]any) {
 		s.handleStepStart(raw)
 	case "step_finish":
 		s.handleStepFinish(raw)
-	case "error":
-		s.handleError(raw)
 	default:
 		slog.Debug("opencodeSession: unhandled event", "type", eventType, "raw_fields", len(raw))
 	}
@@ -353,6 +706,7 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 		return
 	}
 	text, _ := part["text"].(string)
+	partID, _ := part["id"].(string)
 
 	// Extract metadata and synthetic flags to identify compaction_continue
 	metadata, _ := part["metadata"].(map[string]any)
@@ -371,16 +725,50 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 	}
 
 	if text != "" {
-		evt := core.Event{Type: core.EventText, Content: text, Metadata: metadata, Synthetic: synthetic}
+		if partID != "" {
+			s.textPartsMu.Lock()
+			if s.seenTextParts == nil {
+				s.seenTextParts = make(map[string]struct{})
+			}
+			if _, seen := s.seenTextParts[partID]; seen {
+				s.textPartsMu.Unlock()
+				slog.Debug("opencodeSession: ignoring replayed text part", "part_id", partID)
+				return
+			}
+			s.seenTextParts[partID] = struct{}{}
+			s.textPartsMu.Unlock()
+		}
+		evt := core.Event{
+			Type:      core.EventText,
+			Content:   text,
+			PartID:    partID,
+			TextPhase: opencodeTextPhase(metadata),
+			Metadata:  metadata,
+			Synthetic: synthetic,
+		}
 		select {
 		case s.events <- evt:
 			if !synthetic {
+				// A real answer after the marker means the same process
+				// continued, so its exit can now finish the turn.
+				s.expectingContinue.Store(false)
 				s.textSent.Store(true)
 			}
 		case <-s.ctx.Done():
 			return
 		}
 	}
+}
+
+func opencodeTextPhase(metadata map[string]any) string {
+	for _, provider := range []string{"openai", "azure"} {
+		providerMetadata, _ := metadata[provider].(map[string]any)
+		phase, _ := providerMetadata["phase"].(string)
+		if phase == core.TextPhaseCommentary || phase == core.TextPhaseFinalAnswer {
+			return phase
+		}
+	}
+	return ""
 }
 
 func (s *opencodeSession) handleToolUse(raw map[string]any) {
@@ -483,18 +871,6 @@ func (s *opencodeSession) handleReasoning(raw map[string]any) {
 	}
 }
 
-func (s *opencodeSession) handleError(raw map[string]any) {
-	errMsg := extractErrorMessage(raw)
-	slog.Error("opencodeSession: agent error", "error", errMsg)
-	s.errorSent.Store(true)
-	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
-	select {
-	case s.events <- evt:
-	case <-s.ctx.Done():
-		return
-	}
-}
-
 // extractErrorMessage tries to pull a human-readable message from various
 // OpenCode error JSON shapes.
 func extractErrorMessage(raw map[string]any) string {
@@ -556,19 +932,90 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	if part != nil {
 		reason, _ = part["reason"].(string)
 	}
+	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
 
-	if reason == "stop" && s.textSent.Load() {
-		s.sendEventResult()
+	// A step is not a process boundary. The read loop emits the result
+	// after Wait so a queued turn cannot overlap this CLI process.
+}
+
+// ── ContextUsageReporter ─────────────────────────────────────
+
+// defaultContextWindow mirrors the pi adapter's fallback: OpenCode's run
+// output does not carry the model's context window, so assume a common
+// 200k window instead of leaving the reply footer at "ctx: ?". The
+// percentage may overstate for larger-window models, but the used-token
+// counts stay exact and a real number beats no number.
+const defaultContextWindow = 200_000
+
+// recordStepUsage captures the tokens block of a step-finish part.
+//
+// OpenCode emits one step-finish per LLM call with that call's usage:
+//
+//	"tokens": {"input": N, "output": N, "reasoning": N,
+//	           "cache": {"read": N, "write": N}}
+//
+// input + cache.read + cache.write are disjoint subsets that sum to the
+// prompt the model saw on that call — i.e. the current context footprint.
+// Keeping only the most recent step therefore yields exactly what the
+// reply footer and auto-compress need, even after multi-step tool loops.
+func (s *opencodeSession) recordStepUsage(part map[string]any) {
+	if part == nil {
+		return
 	}
+	tokens, _ := part["tokens"].(map[string]any)
+	if tokens == nil {
+		return
+	}
+	input := intFromAny(tokens["input"])
+	output := intFromAny(tokens["output"])
+	reasoning := intFromAny(tokens["reasoning"])
+	cacheRead, cacheWrite := 0, 0
+	if cache, ok := tokens["cache"].(map[string]any); ok {
+		cacheRead = intFromAny(cache["read"])
+		cacheWrite = intFromAny(cache["write"])
+	}
+	used := input + cacheRead + cacheWrite
+	if used <= 0 && output <= 0 && reasoning <= 0 {
+		return
+	}
+	usage := &core.ContextUsage{
+		UsedTokens:               used,
+		TotalTokens:              used + output + reasoning,
+		InputTokens:              input,
+		OutputTokens:             output,
+		CachedInputTokens:        cacheRead,
+		CacheCreationInputTokens: cacheWrite,
+		ReasoningOutputTokens:    reasoning,
+		ContextWindow:            defaultContextWindow,
+	}
+	s.usageMu.Lock()
+	s.lastUsage = usage
+	s.usageMu.Unlock()
+}
+
+// GetContextUsage implements core.ContextUsageReporter with the most recent
+// step-finish token usage. Returns nil before the first step finishes so the
+// engine can tell "not reported yet" apart from "reported zero".
+func (s *opencodeSession) GetContextUsage() *core.ContextUsage {
+	s.usageMu.Lock()
+	defer s.usageMu.Unlock()
+	if s.lastUsage == nil {
+		return nil
+	}
+	u := *s.lastUsage
+	return &u
+}
+
+// intFromAny converts a decoded JSON number to int; anything else is 0.
+func intFromAny(v any) int {
+	if f, ok := v.(float64); ok {
+		return int(f)
+	}
+	return 0
 }
 
 func (s *opencodeSession) sendEventResult() {
-	if s.resultSent.Load() {
-		slog.Debug("opencodeSession: EventResult already sent, skipping", "session_id", s.CurrentSessionID())
-		return
-	}
-	s.resultSent.Store(true)
 	sid := s.CurrentSessionID()
 	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
 	select {
@@ -591,24 +1038,41 @@ func (s *opencodeSession) CurrentSessionID() string {
 	return v
 }
 
+// SpawnsProcessPerTurn reports that each Send runs its own `opencode run`.
+// A second one on a busy conversation pre-empts the running turn (its tool
+// call loses its work) instead of joining it, so /ps queues instead.
+func (s *opencodeSession) SpawnsProcessPerTurn() bool {
+	return true
+}
+
+var _ core.PerTurnProcessSession = (*opencodeSession)(nil)
+
 func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()
 }
 
 func (s *opencodeSession) Close() error {
-	s.alive.Store(false)
-	s.cancel()
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		close(s.events)
-	case <-time.After(8 * time.Second):
-		slog.Warn("opencodeSession: close timed out, abandoning wg.Wait")
-	}
+	s.closeOnce.Do(func() {
+		s.alive.Store(false)
+		s.cancel()
+		// Wait for any in-progress Start/Add pair before waiting on the
+		// process goroutines. A Send still preparing will see alive=false
+		// before Start. Only this waiter closes events, after every readLoop
+		// has stopped sending, even if Close reaches its timeout first.
+		done := make(chan struct{})
+		s.launchMu.Lock()
+		go func() {
+			s.wg.Wait()
+			close(s.events)
+			close(done)
+		}()
+		s.launchMu.Unlock()
+		select {
+		case <-done:
+		case <-time.After(8 * time.Second):
+			slog.Warn("opencodeSession: close timed out, waiting for readLoop in background")
+		}
+	})
 	return nil
 }
 

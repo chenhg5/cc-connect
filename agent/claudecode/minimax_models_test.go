@@ -12,7 +12,7 @@ func TestMiniMaxAvailableModelsPreservesSelection(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel() // Any unintended HTTP discovery must not reach a provider.
 	a := &Agent{cmd: "/bin/false", activeIdx: 0, providers: []core.ProviderConfig{{BaseURL: "https://api.minimax.io/anthropic", Model: "MiniMax-M2.7"}}}
-	want := []core.ModelOption{{Name: "MiniMax-M3.1-Flash"}, {Name: "MiniMax-M3"}}
+	want := []core.ModelOption{{Name: "MiniMax-M3.1-Flash"}, {Name: "MiniMax-M3"}, {Name: "MiniMax-M4"}}
 	if got := a.AvailableModels(ctx); !reflect.DeepEqual(got, want) {
 		t.Fatalf("ordinary MiniMax picker = %v", got)
 	}

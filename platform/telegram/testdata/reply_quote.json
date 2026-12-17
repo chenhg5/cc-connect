@@ -1,0 +1,141 @@
+[
+  {
+    "update_id": 10,
+    "message": {
+      "message_id": 20,
+      "from": {
+        "id": 123,
+        "is_bot": false,
+        "first_name": "Example",
+        "username": "example_user"
+      },
+      "chat": {
+        "id": -1001234567890,
+        "type": "group",
+        "title": "Example group"
+      },
+      "date": 1796342400,
+      "text": "Reply to the rich message.",
+      "reply_to_message": {
+        "message_id": 19,
+        "from": {
+          "id": 456,
+          "is_bot": true,
+          "first_name": "Sample assistant",
+          "username": "sample_bot"
+        },
+        "chat": {
+          "id": -1001234567890,
+          "type": "group",
+          "title": "Example group"
+        },
+        "date": 1796342400,
+        "rich_message": {
+          "blocks": [
+            {
+              "type": "paragraph",
+              "text": "Sample fragment 1. "
+            },
+            {
+              "type": "paragraph",
+              "text": "Sample fragment 2. "
+            },
+            {
+              "type": "paragraph",
+              "text": "Sample fragment 3. "
+            },
+            {
+              "type": "paragraph",
+              "text": "Sample fragment 4. "
+            },
+            {
+              "type": "list",
+              "items": [
+                {
+                  "label": "•",
+                  "blocks": [
+                    {
+                      "type": "paragraph",
+                      "text": [
+                        {
+                          "type": "bold",
+                          "text": "Sample fragment 5. "
+                        },
+                        "Sample fragment 6. "
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "label": "•",
+                  "blocks": [
+                    {
+                      "type": "paragraph",
+                      "text": [
+                        {
+                          "type": "bold",
+                          "text": "Sample fragment 7. "
+                        },
+                        "Sample fragment 8. "
+                      ]
+                    }
+                  ]
+                }
+              ]
+            },
+            {
+              "type": "paragraph",
+              "text": "Sample fragment 9. "
+            },
+            {
+              "type": "paragraph",
+              "text": "Sample fragment 10. "
+            },
+            {
+              "type": "paragraph",
+              "text": {
+                "type": "italic",
+                "text": "Sample fragment 11. "
+              }
+            }
+          ]
+        }
+      }
+    }
+  },
+  {
+    "update_id": 11,
+    "message": {
+      "message_id": 21,
+      "from": {
+        "id": 123,
+        "is_bot": false,
+        "first_name": "Example",
+        "username": "example_user"
+      },
+      "chat": {
+        "id": -1001234567890,
+        "type": "group",
+        "title": "Example group"
+      },
+      "date": 1796342400,
+      "text": "Reply to the plain message.",
+      "reply_to_message": {
+        "message_id": 18,
+        "from": {
+          "id": 123,
+          "is_bot": false,
+          "first_name": "Example",
+          "username": "example_user"
+        },
+        "chat": {
+          "id": -1001234567890,
+          "type": "group",
+          "title": "Example group"
+        },
+        "date": 1796342400,
+        "text": "An ordinary text message."
+      }
+    }
+  }
+]

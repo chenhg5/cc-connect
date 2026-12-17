@@ -1064,6 +1064,32 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	}
 }
 
+// SendWithStatusFooter sends content with the reply status footer rendered as
+// Discord subtext ("-# " lines: small, dim text) instead of the generic inline
+// italic footer, so token and context stats stay out of the way of the answer.
+func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, footer string) error {
+	return p.Send(ctx, rctx, appendDiscordSubtextFooter(content, footer))
+}
+
+// appendDiscordSubtextFooter appends each non-empty footer line as a "-# "
+// subtext line under content.
+func appendDiscordSubtextFooter(content, footer string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(content, "\n "))
+	for _, line := range strings.Split(footer, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("-# ")
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
 // sendInteraction delivers a message through the Discord interaction response
 // mechanism. The first call edits the deferred "thinking" response; subsequent
 // calls create followup messages.
