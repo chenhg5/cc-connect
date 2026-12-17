@@ -593,7 +593,7 @@ export default function ChatView() {
               className="flex items-center gap-1 text-xs text-gray-500 hover:text-accent transition-colors mt-0.5"
             >
               <span className="truncate max-w-[24rem]">{currentSession
-                ? sessionTitle(currentSession)
+                ? sessionTitle(currentSession, t('sessions.unnamed'))
                 : t('chat.defaultSession')}</span>
               {currentSession?.chat_type === 'group' && (
                 <Badge variant="success" className="text-[9px] px-1 py-0 gap-1">

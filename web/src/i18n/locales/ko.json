@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "세션",
+    "unnamed": "이름 없는 세션",
     "id": "ID",
     "sessionKey": "세션 키",
     "userName": "사용자 이름",

@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "Sesiones",
+    "unnamed": "Sesión sin nombre",
     "id": "ID",
     "sessionKey": "Clave de sesión",
     "userName": "Nombre de usuario",

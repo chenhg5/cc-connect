@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "工作階段",
+    "unnamed": "未命名工作階段",
     "id": "編號",
     "sessionKey": "工作階段金鑰",
     "userName": "使用者名稱",

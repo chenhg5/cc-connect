@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "会话",
+    "unnamed": "未命名会话",
     "id": "编号",
     "sessionKey": "会话键",
     "userName": "用户名称",

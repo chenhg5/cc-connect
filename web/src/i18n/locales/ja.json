@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "セッション",
+    "unnamed": "無名のセッション",
     "id": "ID",
     "sessionKey": "セッションキー",
     "userName": "ユーザー名",

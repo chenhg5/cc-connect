@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "Sessions",
+    "unnamed": "Unnamed session",
     "id": "ID",
     "sessionKey": "Session key",
     "userName": "User name",

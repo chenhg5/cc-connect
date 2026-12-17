@@ -286,7 +286,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                         className={cn(s.live ? 'text-accent' : 'text-gray-400', 'shrink-0')}
                       />
                       <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                        {sessionTitle(s)}
+                        {sessionTitle(s, t('sessions.unnamed'))}
                       </span>
                       {s.live && <Circle size={4} className="fill-emerald-500 text-emerald-500 shrink-0" />}
                     </div>

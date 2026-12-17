@@ -110,7 +110,7 @@ export default function SessionList() {
                   <div className="flex items-center gap-1.5 min-w-0">
                     <MessageSquare size={14} className={s.live ? 'text-accent shrink-0' : 'text-gray-400 shrink-0'} />
                     <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                      {sessionTitle(s)}
+                      {sessionTitle(s, t('sessions.unnamed'))}
                     </span>
                     {s.live && <Circle size={5} className="fill-emerald-500 text-emerald-500 shrink-0" />}
                   </div>

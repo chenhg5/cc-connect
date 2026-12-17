@@ -205,6 +205,7 @@ type Platform struct {
 	mentionMap             map[string]string                                          // agent name -> open_id (for outbound @ resolution)
 	userNameCache          sync.Map                                                   // open_id -> display name
 	chatNameCache          sync.Map                                                   // chat_id -> chat name
+	chatTypeCache          sync.Map                                                   // chat_id -> "group" | "direct"
 	chatMemberCache        sync.Map                                                   // chatID -> *chatMemberEntry
 	soloChatCache          sync.Map                                                   // chatID -> soloChatEntry
 	soloChatInFlight       sync.Map                                                   // chatID -> struct{}; concurrent lookups fail closed
@@ -1637,6 +1638,8 @@ func (p *Platform) dispatchCardActionMessage(chatID string, msg *core.Message) {
 	go func() {
 		msg.UserName = p.resolveUserName(msg.UserID)
 		msg.ChatName = p.resolveChatName(chatID)
+		msg.ChatID = chatID
+		msg.ChatType = p.resolveChatType(chatID)
 		p.dispatchControlMessage(msg)
 	}()
 }
@@ -2661,6 +2664,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		userName = p.resolveUserName(userID)
 	}
 	chatName := p.resolveChatName(chatID)
+	chatType := p.resolveChatType(chatID)
 
 	// If this message is a reply to another message, fetch the quoted content
 	// and prepend it so the agent has full context.
@@ -2772,6 +2776,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quotedExtra,
@@ -2832,6 +2837,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		}
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content:           "",
@@ -2865,6 +2871,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Audio: &core.AudioAttachment{
@@ -2896,6 +2903,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quotedExtra, Images: append(quoted.images, images...), Files: files,
@@ -2927,6 +2935,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Files: []core.FileAttachment{{
@@ -2951,6 +2960,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		coreMsg := &core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content:           text,
@@ -2977,6 +2987,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			p.flushImageBatchForSession(sessionKey)
 			dispatchCore(&core.Message{
 				SessionKey: sessionKey, Platform: p.platformName,
+				ChatID: chatID, ChatType: chatType,
 				MessageID: messageID,
 				UserID:    userID, UserName: userName, ChatName: chatName,
 				Content: "[sticker]", ExtraContent: quoted.text, ReplyCtx: rctx,
@@ -2988,6 +2999,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Images:            []core.ImageAttachment{{MimeType: mimeType, Data: imgData}},
@@ -3045,6 +3057,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: text, ExtraContent: quoted.text, Images: images, Files: files, ReplyCtx: rctx,
@@ -3070,6 +3083,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: "[interactive card]\n" + text, ExtraContent: quoted.text, Images: quoted.images, ReplyCtx: rctx,
@@ -3091,6 +3105,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		p.flushImageBatchForSession(sessionKey)
 		dispatchCore(&core.Message{
 			SessionKey: sessionKey, Platform: p.platformName,
+			ChatID: chatID, ChatType: chatType,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
 			Content: describeFeishuMessage(msgType, content), ExtraContent: quoted.text, Images: quoted.images, ReplyCtx: rctx,
@@ -3203,7 +3218,37 @@ func (p *Platform) resolveChatName(chatID string) string {
 		name = *resp.Data.Name
 	}
 	p.chatNameCache.Store(chatID, name)
+	if ct := normalizeFeishuChatType(stringValue(resp.Data.ChatMode)); ct != "" {
+		p.chatTypeCache.Store(chatID, ct)
+	}
 	return name
+}
+
+// normalizeFeishuChatType maps Feishu's chat_mode ("p2p", "group", "topic")
+// and event chat_type values to the values the web UI renders.
+func normalizeFeishuChatType(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "group", "topic":
+		return "group"
+	case "p2p", "direct", "private":
+		return "direct"
+	default:
+		return ""
+	}
+}
+
+// resolveChatType returns "group" or "direct" for a Feishu chat from the
+// cache filled by the chat info lookup (resolveChatName). It performs no
+// network call: callers resolve the chat name first, so a lookup failure
+// degrades to an empty type without paying a second timeout.
+func (p *Platform) resolveChatType(chatID string) string {
+	if chatID == "" {
+		return ""
+	}
+	if cached, ok := p.chatTypeCache.Load(chatID); ok {
+		return cached.(string)
+	}
+	return ""
 }
 
 // soloChatCacheTTL bounds how long a membership change goes unnoticed: once
@@ -3278,6 +3323,9 @@ func (p *Platform) isSoloChat(chatID string) bool {
 	// Dispatch resolves the chat name next; this response already has it.
 	if name := stringValue(resp.Data.Name); name != "" {
 		p.chatNameCache.Store(chatID, name)
+	}
+	if ct := normalizeFeishuChatType(stringValue(resp.Data.ChatMode)); ct != "" {
+		p.chatTypeCache.Store(chatID, ct)
 	}
 	slog.Debug(p.tag()+": chat membership read", "chat_id", chatID,
 		"user_count", stringValue(resp.Data.UserCount), "bot_count", stringValue(resp.Data.BotCount), "solo", solo)

@@ -469,7 +469,7 @@ export default function SessionChat() {
           <div>
             <div className="flex items-center gap-2">
               <h2 className="text-lg font-semibold text-gray-900 dark:text-white">
-                {session ? sessionTitle(session) : id}
+                {session ? sessionTitle(session, t('sessions.unnamed')) : id}
               </h2>
               <StatusBadge status={bridgeStatus} />
             </div>
