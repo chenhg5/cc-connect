@@ -606,6 +606,7 @@ type queuedMessage struct {
 	msgSessionKey           string // session key for extracting chat ID
 	channelKey              string // platform-provided channel identifier (preferred over sessionKey extraction)
 	userMessageTimeMs       int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	sentAtMs                int64  // display-only send time for the sender header; see Message.SentAtMs
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -4154,6 +4155,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		msgSessionKey:           msg.SessionKey,
 		channelKey:              msg.ChannelKey,
 		userMessageTimeMs:       msg.UserMessageTimeMs,
+		sentAtMs:                msg.sentAtForPrompt(),
 	})
 	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
 		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
@@ -4289,7 +4291,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			Content: first.content, Images: first.images, Files: first.files,
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
-			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt}
+			UserMessageTimeMs: first.userMessageTimeMs, SentAtMs: first.sentAtMs, committedVoiceReceipt: first.committedVoiceReceipt}
 		msg.committedInboundReceipt = first.committedInboundReceipt
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
@@ -5081,7 +5083,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		drainEvents(state.agentSession.Events())
 	}
 
-	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.UserMessageTimeMs)
+	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.sentAtForPrompt())
 	promptContent, bootstrapHistory := e.historyBootstrapPrompt(session, agent.Name(), promptContent)
 
 	sendStart := time.Now()
@@ -8540,7 +8542,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				queuedPrompt := queued.content
 				if !synthetic {
-					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.userMessageTimeMs)
+					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
 				}
 
 				state.mu.Lock()
@@ -8987,7 +8989,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		e.i18n.DetectAndSet(queued.content)
-		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.userMessageTimeMs)
+		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)

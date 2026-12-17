@@ -736,6 +736,9 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 	if handler == nil {
 		return
 	}
+	if tgMsg.Date > 0 {
+		msg.SentAtMs = int64(tgMsg.Date) * 1000
+	}
 	if delivery == nil {
 		handler(p, msg)
 		return
