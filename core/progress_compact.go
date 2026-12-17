@@ -529,29 +529,40 @@ func (w *compactProgressWriter) flushHeldEdit() {
 	}
 }
 
-// Finalize updates card progress state (running/completed/failed) without
-// appending a new progress entry.
-func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
-	if !w.enabled || w.failed || w.style != progressStyleCard || !w.usePayload || w.handle == nil {
-		return false
-	}
+func (w *compactProgressWriter) supportsCardState() bool {
+	return w.enabled && !w.failed && w.style == progressStyleCard && w.usePayload && w.handle != nil
+}
+
+func (w *compactProgressWriter) finalizeState(state ProgressCardState) error {
 	if state == "" {
 		state = ProgressCardStateCompleted
 	}
 	w.state = state
 	w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
 	if w.content == "" || w.content == w.lastSent {
-		return w.content != ""
+		return nil
 	}
 	callCtx, cancel := w.withAPITimeout()
 	err := w.updater.UpdateMessage(callCtx, w.handle, w.content)
 	cancel()
 	if err != nil {
+		return err
+	}
+	w.lastSent = w.content
+	return nil
+}
+
+// Finalize updates card progress state (running/completed/failed) without
+// appending a new progress entry.
+func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
+	if !w.supportsCardState() {
+		return false
+	}
+	if err := w.finalizeState(state); err != nil {
 		slog.Warn("progress writer: Finalize UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
 		return false
 	}
-	w.lastSent = w.content
-	return true
+	return w.content != ""
 }
 
 func (w *compactProgressWriter) withAPITimeout() (context.Context, context.CancelFunc) {
