@@ -576,9 +576,10 @@ const (
 
 // HistoryEntry is one turn in a conversation.
 type HistoryEntry struct {
-	Role      string    `json:"role"` // "user" or "assistant"
-	Content   string    `json:"content"`
-	Timestamp time.Time `json:"timestamp"`
+	Role          string    `json:"role"` // "user" or "assistant"
+	Content       string    `json:"content"`
+	Timestamp     time.Time `json:"timestamp"`
+	PlatformMsgID string    `json:"platform_msg_id,omitempty"`
 }
 
 // AgentSessionInfo describes one session as reported by the agent backend.
