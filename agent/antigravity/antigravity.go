@@ -129,7 +129,7 @@ func (a *Agent) SetModel(model string) {
 // configured value is not reported either.
 func (a *Agent) GetModel() string {
 	a.mu.RLock()
-	model := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
 	a.mu.RUnlock()
 	if strings.TrimSpace(model) != "" && !a.capabilities().model {
 		return ""
@@ -315,9 +315,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 

@@ -400,7 +400,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) SetReasoningEffort(effort string) {
@@ -413,7 +414,8 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
@@ -653,21 +655,18 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	maxTok := a.maxContextTokens
 	ctxWin := a.contextWindowTokens
 	toolResultMaxLen := a.toolResultMaxLen
-	model := a.model
-	effort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
+	activeIdx := a.activeIdx
+	model, _ := core.ResolveModelForProvider(a.providers, activeIdx, a.model)
+	effort := core.EffectiveMiniMaxEffort(a.providers, activeIdx, model, a.reasoningEffort)
 	workDir := a.workDir
 	mode := a.mode
 	pluginDirs := make([]string, len(a.pluginDirs))
 	copy(pluginDirs, a.pluginDirs)
 	extraEnv := a.runtimeEnvLocked()
 
-	activeIdx := a.activeIdx
 	var activeProviderName string
 	if activeIdx >= 0 && activeIdx < len(a.providers) {
 		activeProviderName = a.providers[activeIdx].Name
-		if m := a.providers[activeIdx].Model; m != "" {
-			model = m
-		}
 	}
 	slog.Debug("claudecode: StartSession provider state",
 		"activeIdx", activeIdx,
