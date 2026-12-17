@@ -547,6 +547,7 @@ type Event struct {
 	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
 	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
+	ToolCallID               string         // protocol ID shared by tool start and result events
 	ToolInput                string         // human-readable summary of tool input
 	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
 	ToolResult               string         // populated for EventToolResult
