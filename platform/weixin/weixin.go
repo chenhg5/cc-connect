@@ -159,7 +159,9 @@ type Platform struct {
 	attachmentStageMu      sync.Mutex
 	attachmentStages       map[string]*attachmentStage
 	coalesceBatches        map[string]*coalesceBatch
+	attachmentGens         map[string]*attachmentGen
 	coalesceDeliverMu      sync.Mutex
+	dispatchOrderMu        sync.Mutex
 	attachmentStageStopped bool
 	attachmentStopCtx      context.Context
 	attachmentStopCancel   context.CancelFunc
@@ -318,6 +320,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		inboundCommitted:      make(map[string]int64),
 		attachmentStages:      make(map[string]*attachmentStage),
 		coalesceBatches:       make(map[string]*coalesceBatch),
+		attachmentGens:        make(map[string]*attachmentGen),
 		attachmentStopCtx:     attachmentStopCtx,
 		attachmentStopCancel:  attachmentStopCancel,
 	}
@@ -668,17 +671,17 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 	var staged []*stagedAttachment
 	var flushEntries []*coalesceEntry
 	var flushH core.MessageHandler
+	var resetGen uint64
+	var resetGenCtx context.Context
+	var enforceResetGen bool
+	isReset := false
 	userMsgTimeMs := int64(0)
 	if orderingEnabled {
 		if admitted {
 			switch kind {
 			case inboundResetCommand:
-				if nextEnabled {
-					p.clearStagedAttachments(sessionKey, from)
-				}
-				if coalesceEnabled {
-					flushEntries, flushH = p.takeCoalesceBatch(sessionKey, from)
-				}
+				isReset = true
+				p.clearStagedAttachments(sessionKey, from)
 			case inboundSlashCommand, inboundControlText, inboundVoice:
 				if coalesceEnabled {
 					flushEntries, flushH = p.takeCoalesceBatch(sessionKey, from)
@@ -739,7 +742,13 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 					p.ingressMu.Unlock()
 					return nil
 				}
-				staged = p.takeStagedAttachments(sessionKey, from)
+				staged, resetGen, resetGenCtx = p.takeStagedAttachments(sessionKey, from)
+			}
+			if !isReset {
+				if resetGen == 0 {
+					resetGen, resetGenCtx = p.ensureAttachmentGen(sessionKey, from)
+				}
+				enforceResetGen = true
 			}
 			if len(staged) == 0 && !hasAnyMediaItem(items) {
 				userMsgTimeMs = m.CreateTimeMs
@@ -760,23 +769,44 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 			p.dispatchCoalesceBatch(flushEntries, flushH)
 		}
 
-		images, files, audio, ownNotes := p.collectInboundMediaDetailed(ctx, items)
+		dlCtx := ctx
+		if enforceResetGen && resetGenCtx != nil {
+			var cancelDL context.CancelFunc
+			dlCtx, cancelDL = context.WithCancel(ctx)
+			stopWatch := context.AfterFunc(resetGenCtx, cancelDL)
+			defer stopWatch()
+			defer cancelDL()
+		}
+
+		var images []core.ImageAttachment
+		var files []core.FileAttachment
+		var audio *core.AudioAttachment
 		var notes []string
-		if len(staged) > 0 {
-			stagedImages, stagedFiles, stagedNotes, stopped := p.waitStagedAttachments(ctx, staged)
-			if stopped || p.isAttachmentStopped() {
-				return
-			}
-			images = append(stagedImages, images...)
-			files = append(stagedFiles, files...)
-			notes = append(notes, stagedNotes...)
-			if strings.TrimSpace(rc.contextToken) == "" {
-				if batchRC := p.batchReplyContext(staged); batchRC != nil && strings.TrimSpace(batchRC.contextToken) != "" {
-					rc.contextToken = batchRC.contextToken
+		if !orderingEnabled {
+			images, files, audio = p.collectInboundMedia(dlCtx, items)
+		} else {
+			var ownNotes []string
+			images, files, audio, ownNotes = p.collectInboundMediaDetailed(dlCtx, items)
+			if len(staged) > 0 {
+				stagedImages, stagedFiles, stagedNotes, cancelled := p.waitStagedAttachments(dlCtx, staged)
+				if cancelled || p.isAttachmentStopped() {
+					return
+				}
+				images = append(stagedImages, images...)
+				files = append(stagedFiles, files...)
+				notes = append(notes, stagedNotes...)
+				if strings.TrimSpace(rc.contextToken) == "" {
+					if batchRC := p.batchReplyContext(staged); batchRC != nil && strings.TrimSpace(batchRC.contextToken) != "" {
+						rc.contextToken = batchRC.contextToken
+					}
 				}
 			}
+			notes = append(notes, ownNotes...)
 		}
-		notes = append(notes, ownNotes...)
+
+		if enforceResetGen && (dlCtx.Err() != nil || !p.isAttachmentGenCurrent(sessionKey, from, resetGen)) {
+			return
+		}
 
 		if strings.TrimSpace(body) == "" && len(images) == 0 && len(files) == 0 && audio == nil && mediaOnlyItems(items) {
 			if ctx.Err() != nil || p.isAttachmentStopped() {
@@ -792,9 +822,19 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 			return
 		}
 
-		if coalesceEnabled && admitted {
+		if coalesceEnabled && admitted && !isReset {
 			p.coalesceDeliverMu.Lock()
 			defer p.coalesceDeliverMu.Unlock()
+		}
+		if orderingEnabled && (enforceResetGen || isReset) {
+			p.dispatchOrderMu.Lock()
+			defer p.dispatchOrderMu.Unlock()
+			if p.isAttachmentStopped() {
+				return
+			}
+			if enforceResetGen && !p.isAttachmentGenCurrent(sessionKey, from, resetGen) {
+				return
+			}
 		}
 
 		h(p, &core.Message{

@@ -352,8 +352,9 @@ type stagedAttachment struct {
 	items        []messageItem
 	handler      core.MessageHandler
 
-	cancel context.CancelFunc
-	done   chan struct{}
+	resetGen uint64
+	cancel   context.CancelFunc
+	done     chan struct{}
 
 	// Written exclusively by the slot's download goroutine before close(done);
 	// read only after <-done.
@@ -364,10 +365,17 @@ type stagedAttachment struct {
 }
 
 type attachmentStage struct {
-	items   []*stagedAttachment
-	timer   *time.Timer
-	gen     uint64
-	handler core.MessageHandler
+	items    []*stagedAttachment
+	timer    *time.Timer
+	gen      uint64
+	resetGen uint64
+	handler  core.MessageHandler
+}
+
+type attachmentGen struct {
+	gen    uint64
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func attachmentStageKey(sessionKey, userID string) string {
@@ -379,6 +387,49 @@ func (p *Platform) ensureAttachmentStopCtxLocked() context.Context {
 		p.attachmentStopCtx, p.attachmentStopCancel = context.WithCancel(context.Background())
 	}
 	return p.attachmentStopCtx
+}
+
+func (p *Platform) ensureAttachmentGenLocked(key string) *attachmentGen {
+	if p.attachmentGens == nil {
+		p.attachmentGens = make(map[string]*attachmentGen)
+	}
+	if g := p.attachmentGens[key]; g != nil {
+		return g
+	}
+	stopCtx := p.ensureAttachmentStopCtxLocked()
+	ctx, cancel := context.WithCancel(stopCtx)
+	g := &attachmentGen{
+		gen:    1,
+		ctx:    ctx,
+		cancel: cancel,
+	}
+	p.attachmentGens[key] = g
+	return g
+}
+
+func (p *Platform) ensureAttachmentGen(sessionKey, userID string) (uint64, context.Context) {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	if p.attachmentStageStopped {
+		return 0, nil
+	}
+	g := p.ensureAttachmentGenLocked(key)
+	return g.gen, g.ctx
+}
+
+func (p *Platform) isAttachmentGenCurrent(sessionKey, userID string, gen uint64) bool {
+	key := attachmentStageKey(sessionKey, userID)
+	p.attachmentStageMu.Lock()
+	defer p.attachmentStageMu.Unlock()
+	if p.attachmentStageStopped {
+		return false
+	}
+	if gen == 0 {
+		return true
+	}
+	g := p.attachmentGens[key]
+	return g != nil && g.gen == gen
 }
 
 func (p *Platform) attachmentWaitCtx() context.Context {
@@ -398,9 +449,10 @@ func (p *Platform) isAttachmentStopped() bool {
 // startSlotDownloadLocked prepares slot's cancel/done channels and increments
 // attachmentWG while attachmentStageMu is held. The returned function must be
 // called after unlocking attachmentStageMu.
-func (p *Platform) startSlotDownloadLocked(slot *stagedAttachment, h core.MessageHandler) func() {
-	stopCtx := p.ensureAttachmentStopCtxLocked()
-	dlCtx, cancel := context.WithCancel(stopCtx)
+func (p *Platform) startSlotDownloadLocked(key string, slot *stagedAttachment, h core.MessageHandler) func() {
+	g := p.ensureAttachmentGenLocked(key)
+	dlCtx, cancel := context.WithCancel(g.ctx)
+	slot.resetGen = g.gen
 	slot.cancel = cancel
 	slot.done = make(chan struct{})
 	slot.handler = h
@@ -438,7 +490,7 @@ func (p *Platform) stageAttachment(sessionKey, userID string, slot *stagedAttach
 	if p.attachmentStages == nil {
 		p.attachmentStages = make(map[string]*attachmentStage)
 	}
-	startDL := p.startSlotDownloadLocked(slot, h)
+	startDL := p.startSlotDownloadLocked(key, slot, h)
 
 	stage := p.attachmentStages[key]
 	if stage == nil {
@@ -449,6 +501,7 @@ func (p *Platform) stageAttachment(sessionKey, userID string, slot *stagedAttach
 		stage.timer.Stop()
 	}
 	stage.handler = h
+	stage.resetGen = slot.resetGen
 	stage.items = append(stage.items, slot)
 
 	var overflow []*stagedAttachment
@@ -509,25 +562,35 @@ func (p *Platform) expireAttachmentStage(key string, ref *attachmentStage, gen u
 	p.dispatchStagedBatch(items, h)
 }
 
-func (p *Platform) takeStagedAttachments(sessionKey, userID string) []*stagedAttachment {
+func (p *Platform) takeStagedAttachments(sessionKey, userID string) ([]*stagedAttachment, uint64, context.Context) {
 	key := attachmentStageKey(sessionKey, userID)
 	p.attachmentStageMu.Lock()
 	stage := p.attachmentStages[key]
 	if stage == nil {
 		p.attachmentStageMu.Unlock()
-		return nil
+		return nil, 0, nil
 	}
 	delete(p.attachmentStages, key)
 	if stage.timer != nil {
 		stage.timer.Stop()
 	}
 	items := stage.items
+	resetGen := stage.resetGen
+	var genCtx context.Context
+	if g := p.attachmentGens[key]; g != nil {
+		if resetGen == 0 {
+			resetGen = g.gen
+		}
+		if g.gen == resetGen {
+			genCtx = g.ctx
+		}
+	}
 	p.attachmentStageMu.Unlock()
 
 	if !p.inboundCoalesceEnabled() {
 		p.sealInboundCommitted(sessionKey)
 	}
-	return items
+	return items, resetGen, genCtx
 }
 
 func (p *Platform) clearStagedAttachments(sessionKey, userID string) int {
@@ -542,21 +605,60 @@ func (p *Platform) clearStagedAttachments(sessionKey, userID string) int {
 		}
 		items = stage.items
 	}
+
+	batch := p.coalesceBatches[key]
+	delete(p.coalesceBatches, key)
+	var entries []*coalesceEntry
+	if batch != nil {
+		if batch.timer != nil {
+			batch.timer.Stop()
+		}
+		entries = batch.entries
+	}
+
+	var prevCancel context.CancelFunc
+	if g := p.attachmentGens[key]; g != nil {
+		prevCancel = g.cancel
+		if !p.attachmentStageStopped {
+			stopCtx := p.ensureAttachmentStopCtxLocked()
+			ctx, cancel := context.WithCancel(stopCtx)
+			p.attachmentGens[key] = &attachmentGen{
+				gen:    g.gen + 1,
+				ctx:    ctx,
+				cancel: cancel,
+			}
+		} else {
+			delete(p.attachmentGens, key)
+		}
+	}
 	p.attachmentStageMu.Unlock()
 
 	p.sealInboundCommitted(sessionKey)
+	if prevCancel != nil {
+		prevCancel()
+	}
 	for _, item := range items {
 		if item != nil && item.cancel != nil {
 			item.cancel()
 		}
 	}
+	for _, entry := range entries {
+		if entry != nil && entry.slot != nil && entry.slot.cancel != nil {
+			entry.slot.cancel()
+		}
+	}
+	clearedCount := len(items) + len(entries)
 	if len(items) > 0 {
 		slog.Info("weixin: staged attachments cleared by /new", "session_key", sessionKey, "count", len(items))
+	} else if len(entries) > 0 {
+		slog.Info("weixin: coalesced batch cleared by /new", "session_key", sessionKey, "count", len(entries))
+	} else if prevCancel != nil {
+		slog.Info("weixin: attachment generation reset by /new", "session_key", sessionKey)
 	}
-	return len(items)
+	return clearedCount
 }
 
-func (p *Platform) waitStagedAttachments(ctx context.Context, items []*stagedAttachment) (images []core.ImageAttachment, files []core.FileAttachment, notes []string, stopped bool) {
+func (p *Platform) waitStagedAttachments(ctx context.Context, items []*stagedAttachment) (images []core.ImageAttachment, files []core.FileAttachment, notes []string, cancelled bool) {
 	for _, slot := range items {
 		if slot == nil {
 			continue
@@ -568,7 +670,10 @@ func (p *Platform) waitStagedAttachments(ctx context.Context, items []*stagedAtt
 				return nil, nil, nil, true
 			}
 		}
-		if slot.aborted && p.isAttachmentStopped() {
+		if slot.aborted || p.isAttachmentStopped() {
+			return nil, nil, nil, true
+		}
+		if slot.resetGen != 0 && !p.isAttachmentGenCurrent(slot.sessionKey, slot.userID, slot.resetGen) {
 			return nil, nil, nil, true
 		}
 		images = append(images, slot.images...)
@@ -606,8 +711,8 @@ func (p *Platform) dispatchStagedBatch(items []*stagedAttachment, h core.Message
 	if len(items) == 0 {
 		return
 	}
-	images, files, notes, stopped := p.waitStagedAttachments(p.attachmentWaitCtx(), items)
-	if stopped || p.isAttachmentStopped() {
+	images, files, notes, cancelled := p.waitStagedAttachments(p.attachmentWaitCtx(), items)
+	if cancelled || p.isAttachmentStopped() {
 		return
 	}
 	if h == nil {
@@ -618,13 +723,32 @@ func (p *Platform) dispatchStagedBatch(items []*stagedAttachment, h core.Message
 	if h == nil {
 		return
 	}
-	last := items[len(items)-1]
+	var last *stagedAttachment
+	var batchResetGen uint64
+	for _, item := range items {
+		if item == nil {
+			continue
+		}
+		last = item
+		if batchResetGen == 0 && item.resetGen != 0 {
+			batchResetGen = item.resetGen
+		}
+	}
+	if last == nil {
+		return
+	}
 	rc := p.batchReplyContext(items)
 	var body, extra string
 	if len(images) == 0 && len(files) == 0 {
 		body = inboundMediaFailureNotice
 	} else if len(notes) > 0 {
 		extra = strings.Join(notes, "\n")
+	}
+
+	p.dispatchOrderMu.Lock()
+	defer p.dispatchOrderMu.Unlock()
+	if p.isAttachmentStopped() || (batchResetGen != 0 && !p.isAttachmentGenCurrent(last.sessionKey, last.userID, batchResetGen)) {
+		return
 	}
 	h(p, &core.Message{
 		SessionKey:   last.sessionKey,
@@ -648,6 +772,7 @@ type coalesceEntry struct {
 	replyCtx     *replyContext
 	body         string
 	slot         *stagedAttachment
+	resetGen     uint64
 }
 
 type coalesceBatch struct {
@@ -661,6 +786,7 @@ func (p *Platform) appendCoalesceEntriesLocked(key string, newEntries []*coalesc
 	if p.coalesceBatches == nil {
 		p.coalesceBatches = make(map[string]*coalesceBatch)
 	}
+	g := p.ensureAttachmentGenLocked(key)
 	batch := p.coalesceBatches[key]
 	if batch == nil {
 		batch = &coalesceBatch{}
@@ -670,6 +796,11 @@ func (p *Platform) appendCoalesceEntriesLocked(key string, newEntries []*coalesc
 		batch.timer.Stop()
 	}
 	batch.handler = h
+	for _, entry := range newEntries {
+		if entry != nil && entry.resetGen == 0 {
+			entry.resetGen = g.gen
+		}
+	}
 	batch.entries = append(batch.entries, newEntries...)
 
 	if n := len(batch.entries); n > maxCoalesceItems {
@@ -697,7 +828,7 @@ func (p *Platform) appendAttachmentToActiveCoalesce(sessionKey, userID string, s
 		p.attachmentStageMu.Unlock()
 		return false
 	}
-	startDL := p.startSlotDownloadLocked(slot, h)
+	startDL := p.startSlotDownloadLocked(key, slot, h)
 	entry := &coalesceEntry{
 		msgID:        slot.msgID,
 		createTimeMs: slot.createTimeMs,
@@ -705,6 +836,7 @@ func (p *Platform) appendAttachmentToActiveCoalesce(sessionKey, userID string, s
 		userID:       userID,
 		replyCtx:     slot.replyCtx,
 		slot:         slot,
+		resetGen:     slot.resetGen,
 	}
 	overflow := p.appendCoalesceEntriesLocked(key, []*coalesceEntry{entry}, h)
 	entryCount := len(p.coalesceBatches[key].entries)
@@ -755,12 +887,15 @@ func (p *Platform) enqueueCoalesce(sessionKey, userID string, staged []*stagedAt
 			userID:       s.userID,
 			replyCtx:     s.replyCtx,
 			slot:         s,
+			resetGen:     s.resetGen,
 		})
 	}
 	var startDL func()
+	g := p.ensureAttachmentGenLocked(key)
 	if entry != nil {
+		entry.resetGen = g.gen
 		if entry.slot != nil {
-			startDL = p.startSlotDownloadLocked(entry.slot, h)
+			startDL = p.startSlotDownloadLocked(key, entry.slot, h)
 		}
 		entries = append(entries, entry)
 	}
@@ -864,24 +999,36 @@ func (p *Platform) dispatchCoalesceBatch(entries []*coalesceEntry, h core.Messag
 
 	var slots []*stagedAttachment
 	var textParts []string
+	var last *coalesceEntry
+	var batchResetGen uint64
 	for _, e := range entries {
 		if e == nil {
 			continue
+		}
+		last = e
+		if batchResetGen == 0 && e.resetGen != 0 {
+			batchResetGen = e.resetGen
 		}
 		if t := strings.TrimSpace(e.body); t != "" {
 			textParts = append(textParts, t)
 		}
 		if e.slot != nil {
+			if batchResetGen == 0 && e.slot.resetGen != 0 {
+				batchResetGen = e.slot.resetGen
+			}
 			slots = append(slots, e.slot)
 		}
+	}
+	if last == nil {
+		return
 	}
 	var images []core.ImageAttachment
 	var files []core.FileAttachment
 	var notes []string
 	if len(slots) > 0 {
-		var stopped bool
-		images, files, notes, stopped = p.waitStagedAttachments(p.attachmentWaitCtx(), slots)
-		if stopped || p.isAttachmentStopped() {
+		var cancelled bool
+		images, files, notes, cancelled = p.waitStagedAttachments(p.attachmentWaitCtx(), slots)
+		if cancelled || p.isAttachmentStopped() {
 			return
 		}
 	} else if p.isAttachmentStopped() {
@@ -902,8 +1049,13 @@ func (p *Platform) dispatchCoalesceBatch(entries []*coalesceEntry, h core.Messag
 		body = inboundMediaFailureNotice
 		extra = ""
 	}
-	last := entries[len(entries)-1]
 	rc := p.coalesceReplyContext(entries)
+
+	p.dispatchOrderMu.Lock()
+	defer p.dispatchOrderMu.Unlock()
+	if p.isAttachmentStopped() || (batchResetGen != 0 && !p.isAttachmentGenCurrent(last.sessionKey, last.userID, batchResetGen)) {
+		return
+	}
 	h(p, &core.Message{
 		SessionKey:   last.sessionKey,
 		Platform:     p.Name(),
@@ -925,11 +1077,18 @@ func (p *Platform) stopAttachmentWait() {
 	p.attachmentStages = nil
 	pendingCoalesce := p.coalesceBatches
 	p.coalesceBatches = nil
+	gens := p.attachmentGens
+	p.attachmentGens = nil
 	cancel := p.attachmentStopCancel
 	p.attachmentStageMu.Unlock()
 
 	if cancel != nil {
 		cancel()
+	}
+	for _, g := range gens {
+		if g != nil && g.cancel != nil {
+			g.cancel()
+		}
 	}
 	for _, stage := range pending {
 		if stage == nil {

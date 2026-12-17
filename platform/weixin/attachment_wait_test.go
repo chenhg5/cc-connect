@@ -1139,3 +1139,444 @@ func TestInboundCoalesce_PreNewSlowUploadRejectedAfterNew(t *testing.T) {
 		t.Fatalf("new session ask contaminated by pre-/new upload: %+v", m2)
 	}
 }
+
+func TestAttachmentWaitNext_NewCancelsAlreadyTakenAttachment(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce, cancelOnce, releaseOnce sync.Once
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
+
+	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/download":
+			if r.URL.Query().Get("encrypted_query_param") == "img-slow-taken" {
+				startOnce.Do(func() { close(started) })
+				select {
+				case <-r.Context().Done():
+					cancelOnce.Do(func() { close(cancelled) })
+				case <-release:
+				}
+				return
+			}
+			_, _ = w.Write(awTestPNG)
+		case "/ilink/bot/sendmessage", "/ilink/bot/getconfig":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ret":0,"typing_ticket":"tt"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	agent := &awWatermarkAgent{sent: make(chan string, 8)}
+	engine := core.NewEngine("aw-new-taken", agent, []core.Platform{h.p}, "", core.LangEnglish)
+	engine.SetSkipGit(true)
+	engine.SetDisplayConfig(core.DisplayCfg{Mode: "quiet"})
+	t.Cleanup(func() { _ = engine.Stop() })
+
+	handler := func(p core.Platform, m *core.Message) {
+		h.received <- m
+		engine.ReceiveMessage(p, m)
+	}
+
+	// 1. Stage slow attachment and wait for its download to start.
+	h.nowMs += 10
+	h.nextID++
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: h.nextID, Seq: h.nextID, CreateTimeMs: h.nowMs, ContextToken: "t1",
+		ItemList: []messageItem{awImageItem("img-slow-taken")},
+	}, handler)
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("img-slow-taken did not start")
+	}
+
+	// 2. Old instruction takes the staged attachment and blocks waiting for download.
+	h.nowMs += 10
+	h.nextID++
+	oldID, oldTS := h.nextID, h.nowMs
+	oldDone := make(chan struct{})
+	go func() {
+		defer close(oldDone)
+		h.p.dispatchInbound(context.Background(), &weixinMessage{
+			MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+			MessageID: oldID, Seq: oldID, CreateTimeMs: oldTS, ContextToken: "t2",
+			ItemList: []messageItem{awTextItem("old instruction")},
+		}, handler)
+	}()
+
+	key := attachmentStageKey(sessionKeyPrefix+"u1@im.wechat", "u1@im.wechat")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.p.attachmentStageMu.Lock()
+		taken := h.p.attachmentStages[key] == nil
+		h.p.attachmentStageMu.Unlock()
+		if taken {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("old instruction did not take staged attachment")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// 3. /new arrives while old instruction is waiting on the taken download.
+	h.nowMs += 10
+	h.nextID++
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: h.nextID, Seq: h.nextID, CreateTimeMs: h.nowMs, ContextToken: "t3",
+		ItemList: []messageItem{awTextItem("/new")},
+	}, handler)
+	mNew := h.expect(2 * time.Second)
+	if mNew.Content != "/new" {
+		t.Fatalf("expected /new dispatched, got %+v", mNew)
+	}
+
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/new did not cancel already-taken attachment download")
+	}
+	select {
+	case <-oldDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("old instruction goroutine did not exit after /new cancellation")
+	}
+	h.expectNone(80 * time.Millisecond)
+	select {
+	case got := <-agent.sent:
+		t.Fatalf("old instruction leaked to agent after /new: %q", got)
+	default:
+	}
+
+	// 4. Subsequent attachment + instruction after /new works normally.
+	h.nowMs += 10
+	h.nextID++
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: h.nextID, Seq: h.nextID, CreateTimeMs: h.nowMs, ContextToken: "t4",
+		ItemList: []messageItem{awImageItem("img-after")},
+	}, handler)
+	h.nowMs += 10
+	h.nextID++
+	h.p.dispatchInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: h.nextID, Seq: h.nextID, CreateTimeMs: h.nowMs, ContextToken: "t5",
+		ItemList: []messageItem{awTextItem("new instruction")},
+	}, handler)
+
+	mAfter := h.expect(2 * time.Second)
+	if mAfter.Content != "new instruction" || len(mAfter.Images) != 1 {
+		t.Fatalf("unexpected post-/new dispatch: %+v", mAfter)
+	}
+	select {
+	case got := <-agent.sent:
+		if got != "new instruction" {
+			t.Fatalf("agent got %q, want new instruction", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for new instruction at agent")
+	}
+}
+
+func TestAttachmentWaitNext_NewDropsAlreadyDownloadedTakenAttachmentBeforeDispatch(t *testing.T) {
+	h := newAWTestHarness(t, attachmentWaitNext, 60, nil)
+	handler := func(_ core.Platform, m *core.Message) {
+		h.received <- m
+	}
+
+	h.send("u1@im.wechat", "t1", awImageItem("img-fast"))
+	key := attachmentStageKey(sessionKeyPrefix+"u1@im.wechat", "u1@im.wechat")
+	h.p.attachmentStageMu.Lock()
+	slot := h.p.attachmentStages[key].items[0]
+	h.p.attachmentStageMu.Unlock()
+	<-slot.done
+
+	// Instruction takes the already-completed staged attachment, but hasn't dispatched yet.
+	h.nowMs += 10
+	h.nextID++
+	runOld := h.p.admitAndPrepareInbound(context.Background(), &weixinMessage{
+		MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+		MessageID: h.nextID, Seq: h.nextID, CreateTimeMs: h.nowMs, ContextToken: "t2",
+		ItemList: []messageItem{awTextItem("old instruction")},
+	}, handler)
+	if runOld == nil {
+		t.Fatal("expected non-nil dispatch closure")
+	}
+
+	// /new resets the session before runOld executes.
+	h.send("u1@im.wechat", "t3", awTextItem("/new"))
+	mNew := h.expect(2 * time.Second)
+	if mNew.Content != "/new" {
+		t.Fatalf("expected /new, got %+v", mNew)
+	}
+
+	runOld()
+	h.expectNone(80 * time.Millisecond)
+}
+
+func TestAttachmentWaitNext_TimeoutBatchCancelledByNewWhileDownloading(t *testing.T) {
+	started := make(chan struct{})
+	cancelled := make(chan struct{})
+	var startOnce, cancelOnce sync.Once
+	h := newAWTestHarness(t, attachmentWaitNext, 1, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/download" {
+			http.NotFound(w, r)
+			return
+		}
+		startOnce.Do(func() { close(started) })
+		<-r.Context().Done()
+		cancelOnce.Do(func() { close(cancelled) })
+	})
+	h.p.attachmentWaitTTL = 20 * time.Millisecond
+
+	h.send("u1@im.wechat", "t1", awImageItem("img-timeout-slow"))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("download did not start")
+	}
+
+	// Wait until timeout fires and removes the stage while download is still blocked.
+	key := attachmentStageKey(sessionKeyPrefix+"u1@im.wechat", "u1@im.wechat")
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		h.p.attachmentStageMu.Lock()
+		expired := h.p.attachmentStages[key] == nil
+		h.p.attachmentStageMu.Unlock()
+		if expired {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("stage timeout did not fire")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	h.send("u1@im.wechat", "t2", awTextItem("/new"))
+	mNew := h.expect(2 * time.Second)
+	if mNew.Content != "/new" {
+		t.Fatalf("expected /new, got %+v", mNew)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(2 * time.Second):
+		t.Fatal("/new did not cancel timed-out batch download")
+	}
+	h.expectNone(80 * time.Millisecond)
+}
+
+func TestInboundCoalesce_NewCancelsPendingAndDispatchingBatch(t *testing.T) {
+	t.Run("dispatching_batch", func(t *testing.T) {
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		var startOnce, cancelOnce sync.Once
+		h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/download" {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Query().Get("encrypted_query_param") == "img-coalesce-slow" {
+				startOnce.Do(func() { close(started) })
+				<-r.Context().Done()
+				cancelOnce.Do(func() { close(cancelled) })
+				return
+			}
+			_, _ = w.Write(awTestPNG)
+		})
+		h.p.inboundCoalesceWindow = 20 * time.Millisecond
+
+		h.send("u1@im.wechat", "t1", awImageItem("img-coalesce-slow"))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("download did not start")
+		}
+		h.send("u1@im.wechat", "t2", awTextItem("old coalesce instruction"))
+
+		// Wait until coalesce window expires and starts dispatching while download is blocked.
+		key := attachmentStageKey(sessionKeyPrefix+"u1@im.wechat", "u1@im.wechat")
+		deadline := time.Now().Add(2 * time.Second)
+		for {
+			h.p.attachmentStageMu.Lock()
+			dispatched := h.p.coalesceBatches[key] == nil
+			h.p.attachmentStageMu.Unlock()
+			if dispatched {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatal("coalesce batch did not expire")
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+
+		h.send("u1@im.wechat", "t3", awTextItem("/new"))
+		mNew := h.expect(2 * time.Second)
+		if mNew.Content != "/new" {
+			t.Fatalf("expected /new, got %+v", mNew)
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("/new did not cancel dispatching coalesce download")
+		}
+		h.expectNone(80 * time.Millisecond)
+
+		h.send("u1@im.wechat", "t4", awImageItem("img-after"))
+		h.send("u1@im.wechat", "t5", awTextItem("after new"))
+		mAfter := h.expect(2 * time.Second)
+		if mAfter.Content != "after new" || len(mAfter.Images) != 1 {
+			t.Fatalf("unexpected post-/new coalesce batch: %+v", mAfter)
+		}
+	})
+
+	t.Run("pending_batch_cleared_by_new", func(t *testing.T) {
+		started := make(chan struct{})
+		cancelled := make(chan struct{})
+		var startOnce, cancelOnce sync.Once
+		h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/download" {
+				http.NotFound(w, r)
+				return
+			}
+			startOnce.Do(func() { close(started) })
+			<-r.Context().Done()
+			cancelOnce.Do(func() { close(cancelled) })
+		})
+		h.p.inboundCoalesceWindow = 5 * time.Second
+
+		h.send("u1@im.wechat", "t1", awImageItem("img-pending"))
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("download did not start")
+		}
+		h.send("u1@im.wechat", "t2", awTextItem("pending text"))
+		h.send("u1@im.wechat", "t3", awTextItem("/new"))
+
+		mNew := h.expect(2 * time.Second)
+		if mNew.Content != "/new" {
+			t.Fatalf("expected /new immediately without waiting on coalesce window, got %+v", mNew)
+		}
+		select {
+		case <-cancelled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("/new did not cancel pending coalesce download")
+		}
+		h.expectNone(80 * time.Millisecond)
+	})
+}
+
+func TestAttachmentWaitOff_FailedMediaLeavesExtraContentUnchanged(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/download":
+			enc := r.URL.Query().Get("encrypted_query_param")
+			if strings.HasSuffix(enc, "-ok") {
+				_, _ = w.Write(awTestPNG)
+				return
+			}
+			http.Error(w, "boom", http.StatusInternalServerError)
+		case "/ilink/bot/sendmessage", "/ilink/bot/getconfig":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"ret":0,"typing_ticket":"tt"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	// Both attachment_wait and inbound_coalesce_window_ms omitted/unset.
+	plat, err := New(map[string]any{
+		"token":                "test-token",
+		"base_url":             srv.URL,
+		"cdn_base_url":         srv.URL,
+		"dedup_window_seconds": 60,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	p := plat.(*Platform)
+	p.cdnHttpClient = srv.Client()
+	t.Cleanup(func() { _ = p.Stop() })
+
+	agent := &awWatermarkAgent{sent: make(chan string, 8)}
+	engine := core.NewEngine("aw-off-unchanged", agent, []core.Platform{p}, "", core.LangEnglish)
+	engine.SetSkipGit(true)
+	engine.SetDisplayConfig(core.DisplayCfg{Mode: "quiet"})
+	t.Cleanup(func() { _ = engine.Stop() })
+
+	received := make(chan *core.Message, 8)
+	handler := func(pl core.Platform, m *core.Message) {
+		received <- m
+		engine.ReceiveMessage(pl, m)
+	}
+
+	now := time.Now().UnixMilli()
+	send := func(id int64, items ...messageItem) *core.Message {
+		t.Helper()
+		p.dispatchInbound(context.Background(), &weixinMessage{
+			MessageType: messageTypeUser, FromUserID: "u1@im.wechat",
+			MessageID: id, Seq: id, CreateTimeMs: now + id*10, ContextToken: "tok",
+			ItemList: items,
+		}, handler)
+		select {
+		case m := <-received:
+			return m
+		case <-time.After(2 * time.Second):
+			t.Fatalf("timed out waiting for message %d", id)
+			return nil
+		}
+	}
+
+	// 1. Text + failed image: ExtraContent must remain empty and agent prompt unchanged.
+	m1 := send(1, awTextItem("hello"), awImageItem("img-fail"))
+	if m1.Content != "hello" || m1.ExtraContent != "" || len(m1.Images) != 0 {
+		t.Fatalf("unexpected text+failed image message: %+v", m1)
+	}
+	select {
+	case got := <-agent.sent:
+		if got != "hello" {
+			t.Fatalf("agent prompt changed when options unset: got %q, want %q", got, "hello")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for agent prompt")
+	}
+
+	// 2. Text + failed file: ExtraContent must remain empty.
+	m2 := send(2, awTextItem("check file"), messageItem{
+		Type:     messageItemFile,
+		FileItem: &fileItem{FileName: "bad.pdf", Media: &cdnMedia{EncryptQueryParam: "file-fail", AESKey: "MDEyMzQ1Njc4OWFiY2RlZg=="}},
+	})
+	if m2.Content != "check file" || m2.ExtraContent != "" || len(m2.Files) != 0 {
+		t.Fatalf("unexpected text+failed file message: %+v", m2)
+	}
+	<-agent.sent
+
+	// 3. Partial failure in media-only message: ExtraContent must remain empty.
+	m3 := send(3, awImageItem("img-fail"), awImageItem("img-ok"))
+	if m3.Content != "" || m3.ExtraContent != "" || len(m3.Images) != 1 {
+		t.Fatalf("unexpected partial failure message: %+v", m3)
+	}
+	<-agent.sent
+
+	// 4. All media failed without text: legacy inboundMediaFailureNotice only, ExtraContent empty.
+	m4 := send(4, awImageItem("img-fail"))
+	if m4.Content != inboundMediaFailureNotice || m4.ExtraContent != "" {
+		t.Fatalf("unexpected total failure message: %+v", m4)
+	}
+	<-agent.sent
+
+	// 5. Text + image when cdn_base_url is empty: ExtraContent must remain empty.
+	p.cdnBaseURL = ""
+	m5 := send(5, awTextItem("no cdn"), awImageItem("img-ok"))
+	if m5.Content != "no cdn" || m5.ExtraContent != "" {
+		t.Fatalf("unexpected empty cdn_base_url message: %+v", m5)
+	}
+	if got := <-agent.sent; got != "no cdn" {
+		t.Fatalf("agent prompt changed with empty cdn_base_url: got %q, want %q", got, "no cdn")
+	}
+}
