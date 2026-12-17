@@ -137,6 +137,19 @@ type Platform struct {
 	newBot              botFactory
 	newBackoffTimer     func(time.Duration) backoffTimer
 	newTypingTicker     func(time.Duration) typingTicker
+
+	// groupContextEnabled attaches recent group messages to directed group
+	// messages (opt-in via the group_context option).
+	groupContextEnabled  bool
+	groupContextMu       sync.Mutex
+	groupContext         map[string][]groupContextEntry // channelKey -> recent messages
+	groupContextLastSent map[string]int                 // sessionKey -> last message ID sent to the agent
+}
+
+type groupContextEntry struct {
+	messageID int
+	sender    string
+	text      string
 }
 
 const (
@@ -144,6 +157,12 @@ const (
 	maxReconnectBackoff         = 30 * time.Second
 	stableConnectionWindow      = 10 * time.Second
 	defaultOfflineMessageMaxAge = 10 * time.Minute
+
+	groupContextMaxMessages       = 20
+	groupContextMaxNewMessages    = 12
+	groupContextCarryoverMessages = 3
+	groupContextMaxChars          = 3000
+	groupContextMaxSessions       = 4096
 )
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -218,6 +237,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	groupContextEnabled, _ := opts["group_context"].(bool)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
@@ -251,6 +271,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		strictInbound:         strictInbound,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
+		groupContextEnabled:   groupContextEnabled,
 		enableReactions:       enableReactions,
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
@@ -534,6 +555,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		chatName = msg.Chat.Title
 	}
 
+	if isGroup && p.groupContextEnabled && (!p.groupReplyAll || !p.shareSessionInChannel) {
+		p.recordGroupContext(channelKey, msg)
+	}
+
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
@@ -716,6 +741,11 @@ func (p *Platform) logSkippedOfflineMessages() {
 func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, delivery *strictTelegramDelivery) {
 	// Enrich with platform-specific context (reply quotes, location text, etc.)
 	var extras []string
+	if msg != nil && tgMsg != nil && msg.ChannelKey != "" && p.shouldAttachGroupContext(tgMsg) {
+		if groupText := p.groupContextText(msg.ChannelKey, msg.SessionKey, tgMsg.ID); groupText != "" {
+			extras = append(extras, groupText)
+		}
+	}
 	if replyText := enrichReplyContent(tgMsg); replyText != "" {
 		extras = append(extras, replyText)
 	}
@@ -755,6 +785,141 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 		return
 	}
 	delivery.committed = true
+}
+
+// shouldAttachGroupContext reports whether recent group messages should be
+// attached to tgMsg. When every group message already reaches one shared
+// session (group_reply_all + share_session_in_channel), the agent has seen
+// them all, so attaching them again would only duplicate history.
+func (p *Platform) shouldAttachGroupContext(tgMsg *models.Message) bool {
+	if !p.groupContextEnabled || tgMsg == nil {
+		return false
+	}
+	if tgMsg.Chat.Type != models.ChatTypeGroup && tgMsg.Chat.Type != models.ChatTypeSupergroup {
+		return false
+	}
+	return !p.groupReplyAll || !p.shareSessionInChannel
+}
+
+// recordGroupContext remembers the text of a group message so a later
+// directed message can carry it as context. Only text and captions are kept
+// (bot commands are skipped), bounded to groupContextMaxMessages per channel
+// and groupContextMaxChars runes per message.
+func (p *Platform) recordGroupContext(channelKey string, msg *models.Message) {
+	if channelKey == "" || msg == nil || msg.From == nil || isCommand(msg) {
+		return
+	}
+	text := strings.TrimSpace(msg.Text)
+	if text == "" {
+		text = strings.TrimSpace(msg.Caption)
+	}
+	if text == "" {
+		return
+	}
+	if runes := []rune(text); len(runes) > groupContextMaxChars {
+		text = string(runes[len(runes)-groupContextMaxChars:])
+	}
+	sender := msg.From.Username
+	if sender != "" {
+		sender = "@" + sender
+	} else {
+		sender = strings.TrimSpace(msg.From.FirstName + " " + msg.From.LastName)
+	}
+	if sender == "" {
+		sender = strconv.FormatInt(msg.From.ID, 10)
+	}
+
+	p.groupContextMu.Lock()
+	defer p.groupContextMu.Unlock()
+	if p.groupContext == nil {
+		p.groupContext = make(map[string][]groupContextEntry)
+	}
+	// Updates are handled one at a time, so IDs arrive in increasing order;
+	// anything not newer than the last entry is a redelivery.
+	if n := len(p.groupContext[channelKey]); n > 0 && msg.ID <= p.groupContext[channelKey][n-1].messageID {
+		return
+	}
+	entries := append(p.groupContext[channelKey], groupContextEntry{messageID: msg.ID, sender: sender, text: text})
+	if len(entries) > groupContextMaxMessages {
+		entries = append([]groupContextEntry(nil), entries[len(entries)-groupContextMaxMessages:]...)
+	}
+	p.groupContext[channelKey] = entries
+}
+
+// groupContextText renders the group messages that precede currentMessageID.
+// It is incremental per session: messages already sent with an earlier
+// directed message are skipped (a small carryover window of already-sent lines
+// is repeated for continuity, and nothing is attached when no new message
+// arrived), at most groupContextMaxNewMessages new messages are included, and
+// the result is capped at groupContextMaxChars runes, keeping the newest lines.
+func (p *Platform) groupContextText(channelKey, sessionKey string, currentMessageID int) string {
+	p.groupContextMu.Lock()
+	entries := append([]groupContextEntry(nil), p.groupContext[channelKey]...)
+	lastSent := p.groupContextLastSent[sessionKey]
+	if currentMessageID != 0 {
+		if p.groupContextLastSent == nil || len(p.groupContextLastSent) >= groupContextMaxSessions {
+			// Resetting only costs one non-incremental attachment per session.
+			p.groupContextLastSent = make(map[string]int)
+		}
+		p.groupContextLastSent[sessionKey] = currentMessageID
+	}
+	p.groupContextMu.Unlock()
+
+	valid := make([]groupContextEntry, 0, len(entries))
+	for _, entry := range entries {
+		if entry.messageID == currentMessageID || entry.messageID == lastSent {
+			continue
+		}
+		if currentMessageID != 0 && entry.messageID >= currentMessageID {
+			continue
+		}
+		valid = append(valid, entry)
+	}
+	if len(valid) == 0 {
+		return ""
+	}
+
+	newStart := len(valid)
+	for i, entry := range valid {
+		if entry.messageID > lastSent {
+			newStart = i
+			break
+		}
+	}
+	if newStart == len(valid) {
+		return "" // nothing new since the last attachment for this session
+	}
+	start := newStart
+	if newCount := len(valid) - newStart; newCount > groupContextMaxNewMessages {
+		start = len(valid) - groupContextMaxNewMessages
+	} else if lastSent != 0 {
+		start = max(newStart-groupContextCarryoverMessages, 0)
+	}
+	selected := valid[start:]
+
+	lines := make([]string, 0, len(selected))
+	total := 0
+	for i := len(selected) - 1; i >= 0; i-- {
+		prefix := selected[i].sender + ": "
+		line := prefix + selected[i].text
+		lineLen := utf8.RuneCountInString(line)
+		if len(lines) > 0 && total+lineLen+1 > groupContextMaxChars {
+			break
+		}
+		if len(lines) == 0 && lineLen > groupContextMaxChars {
+			// Keep the sender and the end of the newest message.
+			keep := max(groupContextMaxChars-utf8.RuneCountInString(prefix), 0)
+			runes := []rune(selected[i].text)
+			line = prefix + string(runes[len(runes)-min(keep, len(runes)):])
+			lineLen = utf8.RuneCountInString(line)
+		}
+		lines = append(lines, line)
+		total += lineLen + 1
+	}
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return "[Recent group context]\n" + strings.Join(lines, "\n")
 }
 
 func (p *Platform) messageHandler() core.MessageHandler {

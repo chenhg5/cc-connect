@@ -128,6 +128,32 @@ Notes:
 
 Add `expand_auto_details = true` to the Telegram `[projects.platforms.options]` table to start automatically generated Details blocks expanded in new and edited rich messages. The default is `false` (collapsed). Authored `<details>` blocks keep their own open state.
 
+### 2.3 Optional: Recent Group Context
+
+In groups, the bot only sees the messages that mention or reply to it, so the
+agent often lacks the conversation that led up to the question. Set
+`group_context = true` to attach recent group messages to each group message
+that reaches the agent:
+
+```toml
+[projects.platforms.options]
+group_context = true
+```
+
+- The context is kept in memory per group (or forum topic): the last 20 text or
+  caption messages from users who pass `allow_from` (bot commands are skipped).
+  Nothing is written to disk.
+- It is incremental per session: messages already sent with an earlier wake-up
+  are not repeated, apart from a 3-message carryover, and nothing is attached when
+  no new message arrived. At most 12 messages and 3000 characters are attached;
+  older lines are dropped first.
+- With both `group_reply_all = true` and `share_session_in_channel = true`, every
+  group message already reaches the same session, so no context is attached.
+- Telegram bots only receive ordinary group messages when privacy mode is off
+  (BotFather → `/setprivacy` → Disable) or the bot is an admin. With privacy mode
+  on, the context only contains messages the bot could already see. After
+  changing privacy mode, remove the bot from existing groups and add it again.
+
 ---
 
 ## Step 3: Get Chat ID (Optional)

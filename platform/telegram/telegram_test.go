@@ -1138,3 +1138,132 @@ func TestNewParsesWakeWords(t *testing.T) {
 		t.Fatalf("wakeWords = %v, want [a b]", got)
 	}
 }
+
+func groupContextTestMessage(id int, username, text string) *models.Message {
+	return &models.Message{
+		ID:   id,
+		Date: int(time.Now().Unix()),
+		From: &models.User{ID: int64(1000 + id), Username: username},
+		Chat: models.Chat{ID: -100, Type: models.ChatTypeSupergroup, Title: "team"},
+		Text: text,
+	}
+}
+
+func TestHandleMessageAttachesRecentGroupContext(t *testing.T) {
+	for _, enabled := range []bool{true, false} {
+		handled := make(chan *core.Message, 4)
+		p := &Platform{token: "token", httpClient: &http.Client{}, groupContextEnabled: enabled}
+		p.handler = func(_ core.Platform, msg *core.Message) { handled <- msg }
+		p.bot = newStubTelegramBot()
+		p.selfUser = &models.User{ID: 42, Username: "mybot"}
+
+		p.handleMessage(context.Background(), groupContextTestMessage(1, "alice", "deploy failed again"))
+		p.handleMessage(context.Background(), groupContextTestMessage(2, "bob", "same error as yesterday?"))
+		directed := groupContextTestMessage(3, "carol", "/status@mybot")
+		directed.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 13}}
+		p.handleMessage(context.Background(), directed)
+
+		select {
+		case got := <-handled:
+			want := "[Recent group context]\n@alice: deploy failed again\n@bob: same error as yesterday?"
+			if enabled && !strings.Contains(got.ExtraContent, want) {
+				t.Fatalf("ExtraContent = %q, want it to contain %q", got.ExtraContent, want)
+			}
+			if !enabled && strings.Contains(got.ExtraContent, "Recent group context") {
+				t.Fatalf("group context attached while disabled: %q", got.ExtraContent)
+			}
+			if strings.Contains(got.ExtraContent, "carol") {
+				t.Fatalf("current message duplicated in context: %q", got.ExtraContent)
+			}
+		case <-time.After(time.Second):
+			t.Fatal("directed group message was not dispatched")
+		}
+		if len(handled) != 0 {
+			t.Fatalf("undirected group messages reached the handler")
+		}
+	}
+}
+
+func TestGroupContextTextIsIncrementalPerSession(t *testing.T) {
+	p := &Platform{groupContextEnabled: true}
+	for id := 1; id <= 5; id++ {
+		p.recordGroupContext("-100", groupContextTestMessage(id, fmt.Sprintf("u%d", id), fmt.Sprintf("m%d", id)))
+	}
+	if got := p.groupContextText("-100", "telegram:-100:7", 6); got != "[Recent group context]\n@u1: m1\n@u2: m2\n@u3: m3\n@u4: m4\n@u5: m5" {
+		t.Fatalf("first wake-up context = %q", got)
+	}
+	for id := 7; id <= 8; id++ {
+		p.recordGroupContext("-100", groupContextTestMessage(id, fmt.Sprintf("u%d", id), fmt.Sprintf("m%d", id)))
+	}
+	// Two new messages plus a three-message carryover from before message 6.
+	if got := p.groupContextText("-100", "telegram:-100:7", 9); got != "[Recent group context]\n@u3: m3\n@u4: m4\n@u5: m5\n@u7: m7\n@u8: m8" {
+		t.Fatalf("second wake-up context = %q", got)
+	}
+	// Nothing new since message 9: attach nothing instead of repeating the carryover.
+	if got := p.groupContextText("-100", "telegram:-100:7", 10); got != "" {
+		t.Fatalf("repeat wake-up context = %q, want empty", got)
+	}
+	// Another member's session has not seen anything yet.
+	if got := p.groupContextText("-100", "telegram:-100:8", 11); !strings.HasPrefix(got, "[Recent group context]\n@u1: m1\n") {
+		t.Fatalf("other session context = %q", got)
+	}
+}
+
+func TestGroupContextTextBoundsNewMessagesAndChars(t *testing.T) {
+	p := &Platform{groupContextEnabled: true}
+	for id := 1; id <= 30; id++ {
+		p.recordGroupContext("-100", groupContextTestMessage(id, "u", fmt.Sprintf("m%d", id)))
+	}
+	got := p.groupContextText("-100", "s", 31)
+	lines := strings.Split(got, "\n")[1:]
+	// 20 kept in memory, at most 12 new attached (no carryover on top of the cap).
+	if len(lines) != groupContextMaxNewMessages || lines[len(lines)-1] != "@u: m30" || lines[0] != "@u: m19" {
+		t.Fatalf("bounded context lines = %q", lines)
+	}
+
+	p = &Platform{groupContextEnabled: true}
+	p.recordGroupContext("-100", groupContextTestMessage(1, "u", strings.Repeat("a", 2000)))
+	p.recordGroupContext("-100", groupContextTestMessage(2, "u", strings.Repeat("b", 2000)))
+	p.recordGroupContext("-100", groupContextTestMessage(3, "u", "长"+strings.Repeat("c", groupContextMaxChars+10)))
+	got = p.groupContextText("-100", "s", 4)
+	body := strings.TrimPrefix(got, "[Recent group context]\n")
+	if utf8.RuneCountInString(body) != groupContextMaxChars || !strings.HasPrefix(body, "@u: c") || strings.Contains(body, "a") || strings.Contains(body, "\n") {
+		t.Fatalf("char-capped context has %d runes: %.40q", utf8.RuneCountInString(body), body)
+	}
+}
+
+func TestShouldAttachGroupContext(t *testing.T) {
+	group := groupContextTestMessage(1, "u", "x")
+	private := &models.Message{Chat: models.Chat{ID: 5, Type: models.ChatTypePrivate}}
+	tests := []struct {
+		name                     string
+		enabled, replyAll, share bool
+		msg                      *models.Message
+		want                     bool
+	}{
+		{"disabled", false, false, false, group, false},
+		{"private chat", true, false, false, private, false},
+		{"wake word", true, false, false, group, true},
+		{"wake word shared session", true, false, true, group, true},
+		{"reply all per-user sessions", true, true, false, group, true},
+		{"reply all shared session already has history", true, true, true, group, false},
+	}
+	for _, tt := range tests {
+		p := &Platform{groupContextEnabled: tt.enabled, groupReplyAll: tt.replyAll, shareSessionInChannel: tt.share}
+		if got := p.shouldAttachGroupContext(tt.msg); got != tt.want {
+			t.Errorf("%s: shouldAttachGroupContext = %v, want %v", tt.name, got, tt.want)
+		}
+	}
+}
+
+func TestRecordGroupContextSkipsRedeliveriesAndCommands(t *testing.T) {
+	p := &Platform{groupContextEnabled: true}
+	p.recordGroupContext("-100", groupContextTestMessage(1, "alice", "hello"))
+	p.recordGroupContext("-100", groupContextTestMessage(1, "alice", "hello"))
+	cmd := groupContextTestMessage(2, "bob", "/new@otherbot")
+	cmd.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 13}}
+	p.recordGroupContext("-100", cmd)
+	if got := p.groupContextText("-100", "s", 3); got != "[Recent group context]\n@alice: hello" {
+		t.Fatalf("context = %q, want a single alice line", got)
+	}
+}
