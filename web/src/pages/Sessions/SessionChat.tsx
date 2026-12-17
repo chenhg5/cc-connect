@@ -493,7 +493,7 @@ export default function SessionChat() {
                 <IdentityField label={t('sessions.userId')} value={session.user_id} copyLabel={t('sessions.copy')} />
                 <IdentityField label={t('sessions.chatName')} value={session.chat_name} copyLabel={t('sessions.copy')} />
                 <IdentityField label={t('sessions.chatId')} value={session.chat_id} copyLabel={t('sessions.copy')} />
-                <IdentityField label={t('sessions.chatType')} value={session.chat_type === 'group' ? t('sessions.chatTypeGroup') : session.chat_type === 'single' ? t('sessions.chatTypeSingle') : session.chat_type} copyLabel={t('sessions.copy')} />
+                <IdentityField label={t('sessions.chatType')} value={session.chat_type === 'group' ? t('sessions.chatTypeGroup') : session.chat_type === 'direct' || session.chat_type === 'single' ? t('sessions.chatTypeSingle') : session.chat_type} copyLabel={t('sessions.copy')} />
                 <IdentityField label={t('sessions.sessionId')} value={session.id} copyLabel={t('sessions.copy')} />
                 <IdentityField label={t('sessions.sessionKey')} value={session.session_key} copyLabel={t('sessions.copy')} />
                 <IdentityField label={t('sessions.agentSessionId')} value={session.agent_session_id} copyLabel={t('sessions.copy')} />
