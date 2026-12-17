@@ -85,10 +85,18 @@ const (
 // exits sooner — this is the ceiling, not the typical duration.
 var closeTimeout = 150 * time.Second
 
-// modelListFetchTimeout bounds model list retrieval from an agent. Some CLIs
-// (e.g. "agy models") take several seconds to query the signed-in account, so
-// callers must allow enough time before falling back to a static list.
-const modelListFetchTimeout = 20 * time.Second
+// defaultModelListFetchTimeout bounds model list retrieval from agents that
+// do not declare a longer timeout through ModelListTimeoutProvider.
+const defaultModelListFetchTimeout = 3 * time.Second
+
+func modelListTimeoutFor(agent Agent, fallback time.Duration) time.Duration {
+	if p, ok := agent.(ModelListTimeoutProvider); ok {
+		if d := p.ModelListTimeout(); d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
 
 const (
 	replyFooterUsageTimeout  = 1500 * time.Millisecond
@@ -12103,7 +12111,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 
 	if len(args) == 0 {
 		if !supportsCards(p) {
-			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+			fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, 10*time.Second))
 			defer cancel()
 			models := switcher.AvailableModels(fetchCtx)
 
@@ -14837,7 +14845,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 	}
 	target = strings.TrimSpace(target)
 	if modelSwitchNeedsLookup(target) {
-		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListFetchTimeout)
+		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 		models := switcher.AvailableModels(fetchCtx)
 		target = resolveModelSwitchTarget(target, models)
 		cancel()
@@ -14932,7 +14940,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if !ok {
 			return
 		}
-		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListFetchTimeout)
+		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 		target, ok := parseModelSwitchArgs(strings.Fields(args))
 		if !ok {
 			cancel()
@@ -15741,7 +15749,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleModel), "indigo", e.i18n.T(MsgModelNotSupported))
 	}
 
-	fetchCtx, cancel := context.WithTimeout(e.ctx, modelListFetchTimeout)
+	fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 	defer cancel()
 	models := switcher.AvailableModels(fetchCtx)
 	current := switcher.GetModel()
