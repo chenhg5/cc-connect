@@ -1192,6 +1192,7 @@ func TestGroupContextTextIsIncrementalPerSession(t *testing.T) {
 	if got := p.groupContextText("-100", "telegram:-100:7", 6); got != "[Recent group context]\n@u1: m1\n@u2: m2\n@u3: m3\n@u4: m4\n@u5: m5" {
 		t.Fatalf("first wake-up context = %q", got)
 	}
+	p.markGroupContextSent("telegram:-100:7", 6)
 	for id := 7; id <= 8; id++ {
 		p.recordGroupContext("-100", groupContextTestMessage(id, fmt.Sprintf("u%d", id), fmt.Sprintf("m%d", id)))
 	}
@@ -1199,6 +1200,7 @@ func TestGroupContextTextIsIncrementalPerSession(t *testing.T) {
 	if got := p.groupContextText("-100", "telegram:-100:7", 9); got != "[Recent group context]\n@u3: m3\n@u4: m4\n@u5: m5\n@u7: m7\n@u8: m8" {
 		t.Fatalf("second wake-up context = %q", got)
 	}
+	p.markGroupContextSent("telegram:-100:7", 9)
 	// Nothing new since message 9: attach nothing instead of repeating the carryover.
 	if got := p.groupContextText("-100", "telegram:-100:7", 10); got != "" {
 		t.Fatalf("repeat wake-up context = %q, want empty", got)
@@ -1265,5 +1267,30 @@ func TestRecordGroupContextSkipsRedeliveriesAndCommands(t *testing.T) {
 	p.recordGroupContext("-100", cmd)
 	if got := p.groupContextText("-100", "s", 3); got != "[Recent group context]\n@alice: hello" {
 		t.Fatalf("context = %q, want a single alice line", got)
+	}
+}
+
+func TestGroupContextCacheHasTotalSizeLimit(t *testing.T) {
+	p := &Platform{groupContextEnabled: true}
+	text := strings.Repeat("x", groupContextMaxChars)
+	perChat := groupContextMaxMessages * (groupContextMaxChars + len("@u"))
+	chats := groupContextMaxTotalRunes/perChat + 3
+	for chat := 0; chat < chats; chat++ {
+		for id := 1; id <= groupContextMaxMessages; id++ {
+			p.recordGroupContext(fmt.Sprintf("chat-%d", chat), groupContextTestMessage(id, "u", text))
+		}
+	}
+	total := 0
+	for _, entries := range p.groupContext {
+		total += groupContextEntriesRunes(entries)
+	}
+	if total > groupContextMaxTotalRunes || total != p.groupContextRunes {
+		t.Fatalf("cache holds %d runes (tracked %d), limit %d", total, p.groupContextRunes, groupContextMaxTotalRunes)
+	}
+	if _, ok := p.groupContext["chat-0"]; ok {
+		t.Fatal("least recently updated chat was kept")
+	}
+	if _, ok := p.groupContext[fmt.Sprintf("chat-%d", chats-1)]; !ok {
+		t.Fatal("most recently updated chat was evicted")
 	}
 }

@@ -144,6 +144,9 @@ type Platform struct {
 	groupContextMu       sync.Mutex
 	groupContext         map[string][]groupContextEntry // channelKey -> recent messages
 	groupContextLastSent map[string]int                 // sessionKey -> last message ID sent to the agent
+	groupContextUpdated  map[string]uint64              // channelKey -> update sequence, for eviction
+	groupContextSeq      uint64
+	groupContextRunes    int // total runes kept across all channels
 }
 
 type groupContextEntry struct {
@@ -163,6 +166,9 @@ const (
 	groupContextCarryoverMessages = 3
 	groupContextMaxChars          = 3000
 	groupContextMaxSessions       = 4096
+	// groupContextMaxTotalRunes caps the cache across all chats; the chats
+	// updated least recently are dropped first.
+	groupContextMaxTotalRunes = 1 << 20
 )
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -555,19 +561,23 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		chatName = msg.Chat.Title
 	}
 
-	if isGroup && p.groupContextEnabled && (!p.groupReplyAll || !p.shareSessionInChannel) {
-		p.recordGroupContext(channelKey, msg)
-	}
+	recordContext := isGroup && p.groupContextEnabled && (!p.groupReplyAll || !p.shareSessionInChannel)
 
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
+			// Never delivered, so it gets no admission record of its own;
+			// in strict mode it still has to pass the same gate that
+			// precedes admission before it may be kept as context.
+			if recordContext && (!p.strictInbound || p.strictInboundEligible(msg)) {
+				p.recordGroupContext(channelKey, msg)
+			}
 			return
 		}
 	}
 	var delivery *strictTelegramDelivery
 	if p.strictInbound {
-		if p.strictEngine == nil || p.messageHandler() == nil || msg.ID <= 0 || msg.Date <= 0 || core.IsOldMessage(time.Unix(int64(msg.Date), 0)) {
+		if !p.strictInboundEligible(msg) {
 			return
 		}
 		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
@@ -588,6 +598,11 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
 			}
 		}()
+	}
+
+	if recordContext {
+		// Directed messages are kept only once strict admission accepted them.
+		p.recordGroupContext(channelKey, msg)
 	}
 
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
@@ -741,10 +756,12 @@ func (p *Platform) logSkippedOfflineMessages() {
 func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, delivery *strictTelegramDelivery) {
 	// Enrich with platform-specific context (reply quotes, location text, etc.)
 	var extras []string
+	groupContextSent := false
 	if msg != nil && tgMsg != nil && msg.ChannelKey != "" && p.shouldAttachGroupContext(tgMsg) {
 		if groupText := p.groupContextText(msg.ChannelKey, msg.SessionKey, tgMsg.ID); groupText != "" {
 			extras = append(extras, groupText)
 		}
+		groupContextSent = true
 	}
 	if replyText := enrichReplyContent(tgMsg); replyText != "" {
 		extras = append(extras, replyText)
@@ -768,6 +785,9 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 	}
 	if delivery == nil {
 		handler(p, msg)
+		if groupContextSent {
+			p.markGroupContextSent(msg.SessionKey, tgMsg.ID)
+		}
 		return
 	}
 	// The caller's session key may intentionally ignore a non-forum group
@@ -785,6 +805,15 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 		return
 	}
 	delivery.committed = true
+	if groupContextSent {
+		p.markGroupContextSent(msg.SessionKey, tgMsg.ID)
+	}
+}
+
+// strictInboundEligible reports whether msg passes the checks strict mode
+// applies before asking the engine to admit a message.
+func (p *Platform) strictInboundEligible(msg *models.Message) bool {
+	return p.strictEngine != nil && p.messageHandler() != nil && msg.ID > 0 && msg.Date > 0 && !core.IsOldMessage(time.Unix(int64(msg.Date), 0))
 }
 
 // shouldAttachGroupContext reports whether recent group messages should be
@@ -839,11 +868,55 @@ func (p *Platform) recordGroupContext(channelKey string, msg *models.Message) {
 	if n := len(p.groupContext[channelKey]); n > 0 && msg.ID <= p.groupContext[channelKey][n-1].messageID {
 		return
 	}
+	before := groupContextEntriesRunes(p.groupContext[channelKey])
 	entries := append(p.groupContext[channelKey], groupContextEntry{messageID: msg.ID, sender: sender, text: text})
 	if len(entries) > groupContextMaxMessages {
 		entries = append([]groupContextEntry(nil), entries[len(entries)-groupContextMaxMessages:]...)
 	}
 	p.groupContext[channelKey] = entries
+	p.groupContextRunes += groupContextEntriesRunes(entries) - before
+	if p.groupContextUpdated == nil {
+		p.groupContextUpdated = make(map[string]uint64)
+	}
+	p.groupContextSeq++
+	p.groupContextUpdated[channelKey] = p.groupContextSeq
+	for p.groupContextRunes > groupContextMaxTotalRunes && len(p.groupContext) > 1 {
+		oldest, oldestSeq := "", uint64(0)
+		for key := range p.groupContext {
+			if seq := p.groupContextUpdated[key]; key != channelKey && (oldest == "" || seq < oldestSeq) {
+				oldest, oldestSeq = key, seq
+			}
+		}
+		p.groupContextRunes -= groupContextEntriesRunes(p.groupContext[oldest])
+		delete(p.groupContext, oldest)
+		delete(p.groupContextUpdated, oldest)
+	}
+}
+
+func groupContextEntriesRunes(entries []groupContextEntry) int {
+	n := 0
+	for _, entry := range entries {
+		n += utf8.RuneCountInString(entry.sender) + utf8.RuneCountInString(entry.text)
+	}
+	return n
+}
+
+// markGroupContextSent advances the session's context cursor once the
+// message carrying the context was delivered, so a rejected delivery leaves
+// those lines to be attached to the next directed message.
+func (p *Platform) markGroupContextSent(sessionKey string, messageID int) {
+	if messageID == 0 {
+		return
+	}
+	p.groupContextMu.Lock()
+	defer p.groupContextMu.Unlock()
+	if p.groupContextLastSent == nil || len(p.groupContextLastSent) >= groupContextMaxSessions {
+		// Resetting only costs one non-incremental attachment per session.
+		p.groupContextLastSent = make(map[string]int)
+	}
+	if messageID > p.groupContextLastSent[sessionKey] {
+		p.groupContextLastSent[sessionKey] = messageID
+	}
 }
 
 // groupContextText renders the group messages that precede currentMessageID.
@@ -856,13 +929,6 @@ func (p *Platform) groupContextText(channelKey, sessionKey string, currentMessag
 	p.groupContextMu.Lock()
 	entries := append([]groupContextEntry(nil), p.groupContext[channelKey]...)
 	lastSent := p.groupContextLastSent[sessionKey]
-	if currentMessageID != 0 {
-		if p.groupContextLastSent == nil || len(p.groupContextLastSent) >= groupContextMaxSessions {
-			// Resetting only costs one non-incremental attachment per session.
-			p.groupContextLastSent = make(map[string]int)
-		}
-		p.groupContextLastSent[sessionKey] = currentMessageID
-	}
 	p.groupContextMu.Unlock()
 
 	valid := make([]groupContextEntry, 0, len(entries))
