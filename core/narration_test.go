@@ -445,3 +445,122 @@ func TestProcessInteractiveEvents_NarrationRichKeepsRichPath(t *testing.T) {
 		t.Fatalf("rich output differs:\nmessage:  %q\nprogress: %q", message, progress)
 	}
 }
+
+type narrationCommentaryCardPlatform struct {
+	stubCompactProgressPlatform
+}
+
+func (p *narrationCommentaryCardPlatform) SupportsCommentaryFlush() bool { return true }
+
+// On a CommentaryFlushPlatform that also renders a progress card (such as
+// Telegram), narration = "progress" puts completed commentary parts into the
+// progress card and leaves only the final answer (or the last commentary when
+// nothing follows) as the turn's message.
+func TestProcessInteractiveEvents_NarrationCommentaryUsesProgressCard(t *testing.T) {
+	t.Run("commentary commentary final", func(t *testing.T) {
+		p := &narrationCommentaryCardPlatform{stubCompactProgressPlatform: *newProgressCardPlatform()}
+		p.n = "telegram"
+		e := newNarrationEngine(t, p, narrationProgress)
+		runNarrationTurn(t, e, p, "telegram:narration-commentary-card",
+			Event{Type: EventText, Content: "Checking.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+			Event{Type: EventText, Content: "Narrowing down.", PartID: "part-b", TextPhase: TextPhaseCommentary},
+			Event{Type: EventText, Content: "Answer.", PartID: "part-c", TextPhase: TextPhaseFinalAnswer},
+			Event{Type: EventResult, Done: true},
+		)
+		if sent := p.getSent(); len(sent) != 1 || sent[0] != "Answer." {
+			t.Fatalf("sent = %q, want only the final answer", sent)
+		}
+		if got := strings.Join(infoTexts(lastProgressItems(t, &p.stubCompactProgressPlatform)), "|"); got != "Checking.|Narrowing down." {
+			t.Fatalf("progress card updates = %q", got)
+		}
+	})
+
+	t.Run("commentary tool final", func(t *testing.T) {
+		p := &narrationCommentaryCardPlatform{stubCompactProgressPlatform: *newProgressCardPlatform()}
+		p.n = "telegram"
+		e := newNarrationEngine(t, p, narrationProgress)
+		runNarrationTurn(t, e, p, "telegram:narration-commentary-tool",
+			Event{Type: EventText, Content: "Checking.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+			Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
+			Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+			Event{Type: EventText, Content: "Answer.", PartID: "part-b", TextPhase: TextPhaseFinalAnswer},
+			Event{Type: EventResult, Done: true},
+		)
+		if sent := p.getSent(); len(sent) != 1 || sent[0] != "Answer." {
+			t.Fatalf("sent = %q, want only the final answer", sent)
+		}
+		if got := strings.Join(infoTexts(lastProgressItems(t, &p.stubCompactProgressPlatform)), "|"); got != "Checking." {
+			t.Fatalf("progress card updates = %q, want single carded commentary", got)
+		}
+	})
+
+	t.Run("commentary only", func(t *testing.T) {
+		p := &narrationCommentaryCardPlatform{stubCompactProgressPlatform: *newProgressCardPlatform()}
+		p.n = "telegram"
+		e := newNarrationEngine(t, p, narrationProgress)
+		runNarrationTurn(t, e, p, "telegram:narration-commentary-only",
+			Event{Type: EventText, Content: "Checking.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+			Event{Type: EventText, Content: "The answer is 42.", PartID: "part-b", TextPhase: TextPhaseCommentary},
+			Event{Type: EventResult, Done: true},
+		)
+		if sent := p.getSent(); len(sent) != 1 || sent[0] != "The answer is 42." {
+			t.Fatalf("sent = %q, want only the last commentary", sent)
+		}
+		if got := strings.Join(infoTexts(lastProgressItems(t, &p.stubCompactProgressPlatform)), "|"); got != "Checking.|The answer is 42." {
+			t.Fatalf("progress card updates = %q", got)
+		}
+	})
+}
+
+// On a CommentaryFlushPlatform without a progress card, narration = "progress"
+// preserves immediate commentary flush without repeating the final segment.
+func TestProcessInteractiveEvents_NarrationCommentaryWithoutProgressCard(t *testing.T) {
+	t.Run("commentary final", func(t *testing.T) {
+		p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+		e := newNarrationEngine(t, p, narrationProgress)
+		runNarrationTurn(t, e, p, "telegram:narration-commentary-plain",
+			Event{Type: EventText, Content: "Checking.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+			Event{Type: EventText, Content: "Answer.", PartID: "part-b", TextPhase: TextPhaseFinalAnswer},
+			Event{Type: EventResult, Done: true},
+		)
+		if sent := p.getSent(); len(sent) != 2 || sent[0] != "Checking." || sent[1] != "Answer." {
+			t.Fatalf("sent = %q, want commentary then answer", sent)
+		}
+	})
+
+	t.Run("commentary only", func(t *testing.T) {
+		p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+		e := newNarrationEngine(t, p, narrationProgress)
+		runNarrationTurn(t, e, p, "telegram:narration-commentary-plain-only",
+			Event{Type: EventText, Content: "The answer is 42.", PartID: "part-a", TextPhase: TextPhaseCommentary},
+			Event{Type: EventResult, Done: true},
+		)
+		if sent := p.getSent(); len(sent) != 1 || sent[0] != "The answer is 42." {
+			t.Fatalf("sent = %q, want commentary once", sent)
+		}
+	})
+}
+
+// A standalone trailing NO_REPLY text segment after carded narration resolves
+// to the last narration rather than concatenating prior carded narrations.
+func TestProcessInteractiveEvents_NarrationStandaloneTrailingSilentUsesLastNarration(t *testing.T) {
+	p := newProgressCardPlatform()
+	e := newNarrationEngine(t, p, narrationProgress)
+	session := runNarrationTurn(t, e, p, "test:narration-standalone-silent",
+		Event{Type: EventText, Content: "First."},
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "ls"},
+		Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+		Event{Type: EventText, Content: "Second."},
+		Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "pwd"},
+		Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "ok"},
+		Event{Type: EventText, Content: "NO_REPLY"},
+		Event{Type: EventResult, Content: "NO_REPLY", Done: true},
+	)
+	if sent := p.getSent(); len(sent) != 1 || sent[0] != "Second." {
+		t.Fatalf("sent = %q, want only last narration", sent)
+	}
+	history := session.GetHistory(0)
+	if len(history) == 0 || history[len(history)-1].Content != "Second." {
+		t.Fatalf("history = %+v", history)
+	}
+}

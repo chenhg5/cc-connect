@@ -7165,24 +7165,41 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					segmentStart == len(textParts) && !couldBeSilentPrefix(content) {
 					partialText += content
 					commentaryHandled = true
-					commentaryFlushActive = true
-					chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
-					partStart := len(textParts)
-					textParts = append(textParts, chunks...)
-					for _, chunk := range chunks {
-						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-							slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
-								"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
-							break
+					flushAsMessage := !narrationMode
+					if narrationMode {
+						switch narrate(cp, content) {
+						case narrationCarded:
+							lastNarration = content
+							textParts = append(textParts, content)
+							segmentStart = len(textParts)
+						case narrationHeld:
+							textParts = append(textParts, content)
+							segmentStart = len(textParts)
+						case narrationAsMessage:
+							lastNarration = ""
+							flushAsMessage = true
 						}
-						segmentStart++
-						commentaryTextSurfaced = true
 					}
-					if commentaryTextSurfaced {
-						sp.discard()
-						silentHold = false
-						slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
-							"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+					if flushAsMessage {
+						commentaryFlushActive = true
+						chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
+						partStart := len(textParts)
+						textParts = append(textParts, chunks...)
+						for _, chunk := range chunks {
+							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+								slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
+									"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
+								break
+							}
+							segmentStart++
+							commentaryTextSurfaced = true
+						}
+						if commentaryTextSurfaced {
+							sp.discard()
+							silentHold = false
+							slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
+								"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+						}
 					}
 				}
 
@@ -7547,7 +7564,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				fullResponse = strings.Join(textParts, "")
 			}
 			if standaloneSilentSegment && isSilentReply(fullResponse) {
-				fullResponse = strings.Join(textParts, "")
+				if narrationMode {
+					if post := strings.Join(textParts[min(segmentStart, len(textParts)):], ""); strings.TrimSpace(post) != "" {
+						fullResponse = post
+					} else if lastNarration != "" {
+						state.mu.Lock()
+						aborted := state.turnCancelled || state.stopped
+						state.mu.Unlock()
+						if !aborted {
+							fullResponse = lastNarration
+						}
+					} else {
+						fullResponse = strings.Join(textParts, "")
+					}
+				} else {
+					fullResponse = strings.Join(textParts, "")
+				}
 			}
 			if fullResponse == "" {
 				state.mu.Lock()
@@ -7923,7 +7955,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						return
 					}
 				}
-			} else if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced {
+			} else if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
 				// Earlier tool segments or flushed commentary may already have been
 				// sent separately; this final send alone cannot prove the whole
 				// answer was delivered.
@@ -8325,7 +8357,7 @@ channelClosed:
 			fullResponse = stripped
 		}
 
-		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced {
+		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
 			sp.discard()
 			if segmentStart < len(textParts) {
 				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
