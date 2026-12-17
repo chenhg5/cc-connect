@@ -338,6 +338,12 @@ func (s *session) handleLine(line string) {
 		slog.Debug("codebuddy: non-JSON line", "line", line)
 		return
 	}
+	// Sub-agent (Task tool) events share the stream-json channel and carry
+	// parent_tool_use_id. They belong to the sub-agent's own context: keep them
+	// out of the main conversation's text, model, session id and usage.
+	if pid, ok := raw["parent_tool_use_id"].(string); ok && pid != "" {
+		return
+	}
 	eventType, _ := raw["type"].(string)
 	switch eventType {
 	case "system":

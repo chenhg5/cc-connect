@@ -648,3 +648,46 @@ func TestApplyCompactContextTokens_CreatesUsageWhenNil(t *testing.T) {
 		t.Fatalf("GetContextUsage() = %+v, want UsedTokens=95536", s.GetContextUsage())
 	}
 }
+
+// Regression: CodeBuddy emits sub-agent (Task tool) events on the same
+// stream-json channel with parent_tool_use_id set. They must not leak into the
+// main conversation: no text events, no model/session overwrite, no usage.
+func TestHandleLine_IgnoresSubAgentEvents(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.activeModel.Store("hy4flash")
+	s.sessionID.Store("main-session")
+
+	// Sub-agent system init with a different model and session id.
+	s.handleLine(`{"type":"system","subtype":"init","model":"mimo-v2.6-pro","session_id":"sub-session","parent_tool_use_id":"toolu_1"}`)
+	// Sub-agent assistant text and usage.
+	s.handleLine(`{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"role":"assistant","model":"mimo-v2.6-pro","content":[{"type":"text","text":"我来接手这个任务"}],"usage":{"input_tokens":1000,"output_tokens":50}}}`)
+	// Sub-agent tool result.
+	s.handleLine(`{"type":"user","parent_tool_use_id":"toolu_1","message":{"role":"user","content":[{"type":"tool_result","content":"sub result","is_error":false}]}}`)
+
+	if got := s.GetModel(); got != "hy4flash" {
+		t.Fatalf("GetModel() = %q, want hy4flash (sub-agent must not overwrite)", got)
+	}
+	if got := s.CurrentSessionID(); got != "main-session" {
+		t.Fatalf("CurrentSessionID() = %q, want main-session (sub-agent must not overwrite)", got)
+	}
+	select {
+	case ev := <-s.events:
+		t.Fatalf("unexpected event from sub-agent: %+v", ev)
+	default:
+	}
+	if u := s.GetContextUsage(); u != nil {
+		t.Fatalf("sub-agent usage leaked: %+v", u)
+	}
+}
+
+// Main-session events carry parent_tool_use_id: null and must still be handled.
+func TestHandleLine_MainSessionWithNullParentIsProcessed(t *testing.T) {
+	s := testSessionWithEvents(t)
+	s.handleLine(`{"type":"system","subtype":"init","model":"hy4flash","session_id":"main-session","parent_tool_use_id":null}`)
+	if got := s.GetModel(); got != "hy4flash" {
+		t.Fatalf("GetModel() = %q, want hy4flash", got)
+	}
+	if got := s.CurrentSessionID(); got != "main-session" {
+		t.Fatalf("CurrentSessionID() = %q, want main-session", got)
+	}
+}
