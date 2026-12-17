@@ -323,7 +323,10 @@
     "slashHint": "/ を押して利用可能なコマンドを表示",
     "inputPlaceholder": "メッセージを入力、または / でコマンド...",
     "commands": "コマンド",
-    "defaultSession": "Web セッション"
+    "defaultSession": "Web セッション",
+    "searchSessions": "セッションを検索...",
+    "filterAll": "すべて",
+    "noMatchingSessions": "一致するセッションがありません"
   },
   "cmd": {
     "search": "コマンドを検索...",

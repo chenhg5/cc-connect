@@ -323,7 +323,10 @@
     "slashHint": "Press / to see available commands",
     "inputPlaceholder": "Type a message or press / for commands...",
     "commands": "Commands",
-    "defaultSession": "Web Session"
+    "defaultSession": "Web Session",
+    "searchSessions": "Search sessions...",
+    "filterAll": "All",
+    "noMatchingSessions": "No matching sessions"
   },
   "cmd": {
     "search": "Search commands...",

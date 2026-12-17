@@ -323,7 +323,10 @@
     "slashHint": "/를 눌러 사용 가능한 명령어를 확인하세요",
     "inputPlaceholder": "메시지를 입력하거나 /로 명령어를 사용하세요...",
     "commands": "명령어",
-    "defaultSession": "웹 세션"
+    "defaultSession": "웹 세션",
+    "searchSessions": "세션 검색...",
+    "filterAll": "전체",
+    "noMatchingSessions": "일치하는 세션이 없습니다"
   },
   "cmd": {
     "search": "명령어 검색...",

@@ -323,7 +323,10 @@
     "slashHint": "按 / 查看可用命令",
     "inputPlaceholder": "输入消息或按 / 使用命令...",
     "commands": "命令",
-    "defaultSession": "Web 会话"
+    "defaultSession": "Web 会话",
+    "searchSessions": "搜索会话...",
+    "filterAll": "全部",
+    "noMatchingSessions": "没有匹配的会话"
   },
   "cmd": {
     "search": "搜索命令...",

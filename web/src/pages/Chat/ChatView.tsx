@@ -561,6 +561,7 @@ export default function ChatView() {
   const handleNewSession = useCallback(() => {
     if (bridgeStatus !== 'connected') return;
     setUserPickedSession(false);
+    setCurrentSession(null);
     setMessages(prev => [...prev, { id: `user-${Date.now()}`, role: 'user', content: '/new' }]);
     bridgeSend('/new');
     setDrawerOpen(false);
@@ -590,7 +591,7 @@ export default function ChatView() {
               onClick={() => setDrawerOpen(true)}
               className="flex items-center gap-1 text-xs text-gray-500 hover:text-accent transition-colors mt-0.5"
             >
-              <span>{userPickedSession && currentSession
+              <span className="truncate max-w-[24rem]">{currentSession
                 ? (currentSession.name || currentSession.id.slice(0, 8))
                 : t('chat.defaultSession')}</span>
               <ChevronDown size={12} />

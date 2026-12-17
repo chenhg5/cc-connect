@@ -1,10 +1,32 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  X, MessageSquare, Circle, User, Bot, Plus,
+  X, MessageSquare, Circle, User, Bot, Plus, Search,
 } from 'lucide-react';
 import { Badge } from '@/components/ui';
 import type { Session } from '@/api/sessions';
 import { cn } from '@/lib/utils';
+
+const WIDTH_STORAGE_KEY = 'cc.sessionDrawerWidth';
+const DEFAULT_DRAWER_WIDTH = 420;
+const MIN_DRAWER_WIDTH = 300;
+const MAX_DRAWER_WIDTH = 760;
+
+function clampWidth(width: number): number {
+  const viewportMax = typeof window !== 'undefined' ? window.innerWidth - 48 : MAX_DRAWER_WIDTH;
+  const max = Math.max(MIN_DRAWER_WIDTH, Math.min(MAX_DRAWER_WIDTH, viewportMax));
+  return Math.min(max, Math.max(MIN_DRAWER_WIDTH, Math.round(width)));
+}
+
+function readStoredWidth(): number {
+  try {
+    const raw = typeof window !== 'undefined' ? window.localStorage.getItem(WIDTH_STORAGE_KEY) : null;
+    const parsed = raw ? Number(raw) : NaN;
+    return Number.isFinite(parsed) ? clampWidth(parsed) : DEFAULT_DRAWER_WIDTH;
+  } catch {
+    return DEFAULT_DRAWER_WIDTH;
+  }
+}
 
 function timeAgo(iso: string): string {
   if (!iso) return '';
@@ -28,6 +50,91 @@ interface Props {
 
 export default function SessionDrawer({ open, onClose, sessions, currentSessionId, onSelect, onNewSession }: Props) {
   const { t } = useTranslation();
+  const [width, setWidth] = useState<number>(readStoredWidth);
+  const [resizing, setResizing] = useState(false);
+  const [query, setQuery] = useState('');
+  const [platformFilter, setPlatformFilter] = useState('all');
+  const resizeStateRef = useRef<{ startX: number; startWidth: number } | null>(null);
+
+  // Lock text selection / cursor while dragging the resize handle.
+  useEffect(() => {
+    if (!resizing) return;
+    const prevCursor = document.body.style.cursor;
+    const prevSelect = document.body.style.userSelect;
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    return () => {
+      document.body.style.cursor = prevCursor;
+      document.body.style.userSelect = prevSelect;
+    };
+  }, [resizing]);
+
+  // Keep the drawer within the viewport when the window shrinks.
+  useEffect(() => {
+    const onResize = () => setWidth((w) => clampWidth(w));
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const handleResizeStart = (e: React.PointerEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    resizeStateRef.current = { startX: e.clientX, startWidth: width };
+    setResizing(true);
+  };
+
+  const handleResizeMove = (e: React.PointerEvent<HTMLDivElement>) => {
+    const state = resizeStateRef.current;
+    if (!state) return;
+    setWidth(clampWidth(state.startWidth + (state.startX - e.clientX)));
+  };
+
+  const handleResizeEnd = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (!resizeStateRef.current) return;
+    resizeStateRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    setResizing(false);
+    setWidth((w) => {
+      const clamped = clampWidth(w);
+      try {
+        window.localStorage.setItem(WIDTH_STORAGE_KEY, String(clamped));
+      } catch {
+        /* storage unavailable — width still applies for this session */
+      }
+      return clamped;
+    });
+  };
+
+  const platforms = useMemo(
+    () => Array.from(new Set(sessions.map((s) => s.platform).filter(Boolean))) as string[],
+    [sessions],
+  );
+
+  const filteredSessions = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    return sessions.filter((s) => {
+      if (platformFilter !== 'all' && s.platform !== platformFilter) return false;
+      if (!q) return true;
+      const haystack = [
+        s.name,
+        s.user_name,
+        s.chat_name,
+        s.last_message?.content,
+        s.platform,
+        s.chat_type,
+      ].filter(Boolean).join(' ').toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [sessions, query, platformFilter]);
+
+  const filterChipClass = (active: boolean) => cn(
+    'px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors whitespace-nowrap',
+    active
+      ? 'bg-accent/15 text-accent ring-1 ring-accent/30'
+      : 'bg-gray-100 dark:bg-white/[0.06] text-gray-500 dark:text-gray-400 hover:bg-gray-200/80 dark:hover:bg-white/[0.1]',
+  );
 
   return (
     <>
@@ -38,13 +145,38 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
 
       {/* Drawer */}
       <div
+        style={{ width, maxWidth: '100vw' }}
         className={cn(
-          'fixed top-0 right-0 h-full w-80 z-50 flex flex-col transition-transform duration-300 ease-out',
+          'fixed top-0 right-0 h-full z-50 flex flex-col ease-out',
           'bg-white/95 backdrop-blur-xl border-l border-gray-200/80 shadow-2xl shadow-black/15',
           'dark:bg-[rgba(15,15,15,0.97)] dark:border-white/[0.08] dark:shadow-black/50',
+          resizing ? 'select-none' : 'transition-transform duration-300',
           open ? 'translate-x-0' : 'translate-x-full',
         )}
       >
+        {/* Resize handle */}
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          onPointerDown={handleResizeStart}
+          onPointerMove={handleResizeMove}
+          onPointerUp={handleResizeEnd}
+          onPointerCancel={handleResizeEnd}
+          onDoubleClick={() => {
+            setWidth(clampWidth(DEFAULT_DRAWER_WIDTH));
+            try {
+              window.localStorage.removeItem(WIDTH_STORAGE_KEY);
+            } catch {
+              /* ignore */
+            }
+          }}
+          className={cn(
+            'absolute left-0 top-0 h-full w-1.5 -translate-x-1/2 cursor-col-resize z-10 touch-none',
+            'transition-colors hover:bg-accent/40',
+            resizing && 'bg-accent/60',
+          )}
+        />
+
         {/* Header */}
         <div className="flex items-center justify-between px-4 h-14 border-b border-gray-200/80 dark:border-white/[0.08] shrink-0">
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white">{t('chat.sessions')}</h3>
@@ -69,12 +201,58 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
           </div>
         </div>
 
+        {/* Search & filters */}
+        <div className="px-3 pt-3 pb-2 space-y-2 border-b border-gray-200/60 dark:border-white/[0.06] shrink-0">
+          <div className="relative">
+            <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+            <input
+              type="text"
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t('chat.searchSessions')}
+              className="w-full pl-8 pr-7 py-1.5 text-xs rounded-lg border border-gray-200 dark:border-white/[0.08] bg-white dark:bg-white/[0.04] text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/40 focus:border-accent transition-colors placeholder:text-gray-400"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
+              >
+                <X size={12} />
+              </button>
+            )}
+          </div>
+          {platforms.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1">
+              <button
+                type="button"
+                onClick={() => setPlatformFilter('all')}
+                className={filterChipClass(platformFilter === 'all')}
+              >
+                {t('chat.filterAll')}
+              </button>
+              {platforms.map((platform) => (
+                <button
+                  key={platform}
+                  type="button"
+                  onClick={() => setPlatformFilter((p) => (p === platform ? 'all' : platform))}
+                  className={filterChipClass(platformFilter === platform)}
+                >
+                  {platform}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         {/* Session list */}
         <div className="flex-1 overflow-y-auto py-2 px-2">
           {sessions.length === 0 ? (
             <div className="text-center text-sm text-gray-400 py-8">{t('sessions.noSessions')}</div>
+          ) : filteredSessions.length === 0 ? (
+            <div className="text-center text-sm text-gray-400 py-8">{t('chat.noMatchingSessions')}</div>
           ) : (
-            sessions.map((s) => {
+            filteredSessions.map((s) => {
               const isCurrent = s.id === currentSessionId;
               return (
                 <button
