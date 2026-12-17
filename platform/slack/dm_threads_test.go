@@ -80,3 +80,47 @@ func TestDMThreads_SessionKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestHandleEvent_DMThreadsWiring drives handleEvent end to end, so it pins the
+// wiring from the option to the dispatched message: with dm_threads on, each
+// top-level DM gets its own session and its reply is threaded under it; with it
+// off, both share one session and the reply stays top-level.
+func TestHandleEvent_DMThreadsWiring(t *testing.T) {
+	for _, dmThreads := range []bool{false, true} {
+		p, got := newDedupTestPlatform(t)
+		p.sessionScope = "thread"
+		p.dmThreads = dmThreads
+		p.channelNameCache["D1"] = "dm" // no client in tests; skip the name lookup
+		ts := []string{freshTS(101), freshTS(102)}
+		for _, s := range ts {
+			raw := `{"type":"message","channel_type":"im","user":"U1","channel":"D1","ts":"` + s + `","text":"hi"}`
+			p.handleEvent(callbackEvent(&slackevents.MessageEvent{
+				Type: "message", ChannelType: "im", User: "U1", Channel: "D1", TimeStamp: s, Text: "hi",
+			}, "message", raw))
+		}
+		if len(*got) != 2 {
+			t.Fatalf("dm_threads=%v: dispatched %d messages, want 2", dmThreads, len(*got))
+		}
+		for i, msg := range *got {
+			rc, ok := msg.ReplyCtx.(replyContext)
+			if !ok {
+				t.Fatalf("dm_threads=%v: ReplyCtx is %T, want replyContext", dmThreads, msg.ReplyCtx)
+			}
+			want := ""
+			if dmThreads {
+				want = ts[i]
+			}
+			if rc.timestamp != want {
+				t.Errorf("dm_threads=%v: reply thread ts = %q, want %q", dmThreads, rc.timestamp, want)
+			}
+		}
+		same := (*got)[0].SessionKey == (*got)[1].SessionKey
+		if dmThreads && same {
+			t.Errorf("dm_threads on: both DMs dispatched with session %q, want one each", (*got)[0].SessionKey)
+		}
+		if !dmThreads && !same {
+			t.Errorf("dm_threads off: DMs dispatched with %q and %q, want one session",
+				(*got)[0].SessionKey, (*got)[1].SessionKey)
+		}
+	}
+}
