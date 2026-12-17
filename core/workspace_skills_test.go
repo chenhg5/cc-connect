@@ -135,11 +135,15 @@ func newWorkspaceSkillsEngine(t *testing.T, p Platform) (*Engine, string, string
 	return e, a, b
 }
 
-func TestWorkspaceCommandUsesItsOwnSessionBucket(t *testing.T) {
+// A skill or prompt command typed in a workspace chat must run in the same
+// session as the chat's normal messages (issue #2482): same SessionManager
+// bucket, same live process, no stray "<workspace>:<sessionKey>" bucket.
+func TestWorkspaceCommandReusesChatSession(t *testing.T) {
 	for _, command := range []string{"skill", "custom"} {
 		t.Run(command, func(t *testing.T) {
 			p := &stubPlatformEngine{n: "feishu"}
 			e, workspace, _ := newWorkspaceSkillsEngine(t, p)
+			workspace = normalizeWorkspacePath(workspace) // t.TempDir is a symlink on macOS
 			var starts atomic.Int32
 			base := e.agent.(*workspaceSkillAgent)
 			RegisterAgent(base.name, func(opts map[string]any) (Agent, error) {
@@ -160,6 +164,15 @@ func TestWorkspaceCommandUsesItsOwnSessionBucket(t *testing.T) {
 			})
 			beforeStarts := starts.Load()
 			beforeReplies := len(p.getSent())
+			chatKey := skillMessage(p.Name(), "a", "").SessionKey
+			_, wsSessions, err := e.getOrCreateWorkspaceAgent(workspace)
+			if err != nil {
+				t.Fatal(err)
+			}
+			chatSessionID := wsSessions.ActiveSessionID(chatKey)
+			if chatSessionID == "" {
+				t.Fatal("ordinary message did not create an active session")
+			}
 			prompt := "/shared-skill"
 			marker := "Instructions a"
 			if command == "custom" {
@@ -175,8 +188,14 @@ func TestWorkspaceCommandUsesItsOwnSessionBucket(t *testing.T) {
 				}
 				return false
 			})
-			if got := starts.Load(); got <= beforeStarts {
-				t.Fatalf("%s did not start a process for its session bucket: starts %d -> %d", command, beforeStarts, got)
+			if got := wsSessions.ActiveSessionID(chatKey); got != chatSessionID {
+				t.Fatalf("%s switched the chat session: %s -> %s", command, chatSessionID, got)
+			}
+			if got := wsSessions.ActiveSessionID(workspace + ":" + chatKey); got != "" {
+				t.Fatalf("%s created a second session %s under the workspace-prefixed key", command, got)
+			}
+			if got := starts.Load(); got != beforeStarts {
+				t.Fatalf("%s started a new agent process instead of reusing the chat's: starts %d -> %d", command, beforeStarts, got)
 			}
 		})
 	}
