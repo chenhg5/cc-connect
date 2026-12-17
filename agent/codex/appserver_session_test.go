@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -396,13 +397,29 @@ func TestAppServerSession_StderrLoopDrainsPastOverlongLine(t *testing.T) {
 	}
 }
 
-func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
+func TestAppServerSession_ResumeWorkDirAndHistoryOptions(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	for _, tc := range []struct{ name, workDir, want string }{
+		{"absolute", dir, dir},
+		{"relative", "project", filepath.Join(dir, "project")},
+		{"default", ".", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkResumeOptions(t, tc.workDir, tc.want)
+		})
+	}
+}
+
+func checkResumeOptions(t *testing.T, workDir, wantCwd string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	stdin := &lockedWriteCloser{}
 	s := &appServerSession{
 		ctx:     ctx,
+		workDir: workDir,
 		stdin:   stdin,
 		pending: make(map[int64]chan rpcResponseEnvelope),
 	}
@@ -426,6 +443,9 @@ func TestAppServerSession_ResumeDoesNotRequestExtendedHistory(t *testing.T) {
 	}
 	if got := request.Params["threadId"]; got != "thread-existing" {
 		t.Fatalf("threadId = %#v, want thread-existing", got)
+	}
+	if got, ok := request.Params["cwd"]; ok != (wantCwd != "") || (ok && got != wantCwd) {
+		t.Errorf("cwd = %#v, want %q (omitted when empty)", got, wantCwd)
 	}
 	if got := request.Params["persistExtendedHistory"]; got != false {
 		t.Fatalf("persistExtendedHistory = %#v, want false", got)
@@ -648,6 +668,168 @@ func TestAppServerSession_SteerFailureDoesNotClearDifferentActiveTurn(t *testing
 	}
 }
 
+func TestAppServerSession_SendSteerTransientFailureKeepsRunningTurn(t *testing.T) {
+	cases := []struct {
+		name    string
+		rpcCode int
+		rpcMsg  string
+	}{
+		{
+			name:    "internal_transient_error",
+			rpcCode: -32603,
+			rpcMsg:  "steer temporarily unavailable",
+		},
+		{
+			name:    "method_not_found",
+			rpcCode: -32601,
+			rpcMsg:  "Method not found",
+		},
+		{
+			name:    "unrelated_invalid_params",
+			rpcCode: -32602,
+			rpcMsg:  "input must not be empty",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := newSendTestSession(t, "turn-running", "buffered answer")
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					var request clientRequestProbe
+					if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+						return
+					}
+					if err := json.NewEncoder(conn).Encode(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      request.ID,
+						"error":   map[string]any{"code": tc.rpcCode, "message": tc.rpcMsg},
+					}); err != nil {
+						return
+					}
+				}
+			}()
+			conn, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.stdin = conn
+			t.Cleanup(func() { _ = conn.Close() })
+			s.wg.Add(1)
+			go s.readLoop(conn)
+
+			err = s.Send("follow up guidance", "", nil, nil)
+			if err == nil || !strings.Contains(err.Error(), "turn/steer") {
+				t.Fatalf("Send() error = %v, want turn/steer failure", err)
+			}
+			currentTurn, pendingMsgs := sendTestState(s)
+			if currentTurn != "turn-running" {
+				t.Fatalf("current turn = %q, want turn-running preserved after non-stale steer failure", currentTurn)
+			}
+			if len(pendingMsgs) != 1 || pendingMsgs[0] != "buffered answer" {
+				t.Fatalf("pending messages = %v, want buffered answer preserved", pendingMsgs)
+			}
+
+			s.handleNotification("turn/completed", notificationProbe(t, map[string]any{
+				"threadId": "thread-1",
+				"turn":     map[string]any{"id": "turn-running", "status": "completed"},
+			}))
+
+			firstText := waitForEvent(t, s.events)
+			resultEvent := waitForEvent(t, s.events)
+			if firstText.Type != core.EventText || firstText.Content != "buffered answer" {
+				t.Fatalf("first text event = %#v, want buffered answer", firstText)
+			}
+			if resultEvent.Type != core.EventResult || !resultEvent.Done {
+				t.Fatalf("result event = %#v, want completed EventResult", resultEvent)
+			}
+		})
+	}
+
+	staleCases := []struct {
+		name    string
+		rpcCode int
+		rpcMsg  string
+	}{
+		{
+			name:    "no_active_turn",
+			rpcCode: -32602,
+			rpcMsg:  "thread-1: no active turn",
+		},
+		{
+			name:    "expected_active_turn_id_mismatch",
+			rpcCode: -32602,
+			rpcMsg:  "expected active turn id `turn-2`, got `turn-stale`",
+		},
+	}
+
+	for _, tc := range staleCases {
+		t.Run("stale_"+tc.name, func(t *testing.T) {
+			s, _ := newSendTestSession(t, "turn-stale", "buffered answer")
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = listener.Close() })
+			go func() {
+				conn, err := listener.Accept()
+				if err != nil {
+					return
+				}
+				t.Cleanup(func() { _ = conn.Close() })
+				scanner := bufio.NewScanner(conn)
+				for scanner.Scan() {
+					var request clientRequestProbe
+					if err := json.Unmarshal(scanner.Bytes(), &request); err != nil {
+						return
+					}
+					response := map[string]any{"jsonrpc": "2.0", "id": request.ID}
+					if request.Method == "turn/steer" {
+						response["error"] = map[string]any{"code": tc.rpcCode, "message": tc.rpcMsg}
+					} else {
+						response["result"] = map[string]any{"turn": map[string]any{"id": "turn-fresh"}}
+					}
+					if err := json.NewEncoder(conn).Encode(response); err != nil {
+						return
+					}
+				}
+			}()
+			conn, err := net.Dial("tcp", listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.stdin = conn
+			t.Cleanup(func() { _ = conn.Close() })
+			s.wg.Add(1)
+			go s.readLoop(conn)
+
+			if err := s.Send("guide stale work", "", nil, nil); err == nil {
+				t.Fatal("Send() error = nil, want turn/steer failure")
+			}
+			if currentTurn, _ := sendTestState(s); currentTurn != "" {
+				t.Fatalf("current turn = %q, want stale turn cleared", currentTurn)
+			}
+			if err := s.Send("start fresh work", "", nil, nil); err != nil {
+				t.Fatalf("recovery Send() error = %v", err)
+			}
+			if currentTurn, _ := sendTestState(s); currentTurn != "turn-fresh" {
+				t.Fatalf("current turn = %q, want turn-fresh", currentTurn)
+			}
+		})
+	}
+}
+
 func TestMapAppServerRateLimits_PrefersMultiBucketView(t *testing.T) {
 	report := mapAppServerRateLimits(appServerRateLimitsResponse{
 		RateLimits: appServerRateLimitSnapshot{
@@ -742,6 +924,75 @@ func TestAppServerSession_HandleRequestUserInputEmitsAskQuestion(t *testing.T) {
 	}
 	if stdin.String() != "" {
 		t.Fatalf("request_user_input should not write before the answer, got %q", stdin.String())
+	}
+}
+
+func TestAppServerSession_ApprovalRequiresDecisionAndPreservesRPCID(t *testing.T) {
+	for _, method := range []string{"item/commandExecution/requestApproval", "item/fileChange/requestApproval", "item/permissions/requestApproval"} {
+		for _, behavior := range []string{"allow", "deny"} {
+			t.Run(method+"/"+behavior, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				stdin := &lockedWriteCloser{}
+				s := &appServerSession{ctx: ctx, stdin: stdin, events: make(chan core.Event, 4), pendingApprovals: make(map[string]chan core.PermissionResult)}
+				s.handleServerRequest(serverRequestProbe(t, `42`, method, map[string]any{
+					"threadId": "thread-1", "turnId": "turn-1", "itemId": "item-1",
+					"command": "echo approval-test", "cwd": "/workspace", "reason": "approval-test",
+					"permissions": map[string]any{"network": map[string]any{"enabled": true}},
+				}))
+				var event core.Event
+				select {
+				case event = <-s.events:
+				case <-time.After(time.Second):
+					t.Fatal("approval event was not emitted")
+				}
+				if event.Type != core.EventPermissionRequest || event.RequestID != "42" || event.ToolName == "AskUserQuestion" || len(event.Questions) != 0 {
+					t.Fatalf("approval was misclassified: %+v", event)
+				}
+				if stdin.String() != "" {
+					t.Fatal("approval was answered before a user decision")
+				}
+				if err := s.RespondPermission("not-pending", core.PermissionResult{Behavior: "allow"}); err == nil {
+					t.Fatal("unknown approval ID was accepted")
+				}
+				if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: behavior}); err != nil {
+					t.Fatal(err)
+				}
+				var response struct {
+					ID     int `json:"id"`
+					Result struct {
+						Decision    string         `json:"decision"`
+						Permissions map[string]any `json:"permissions"`
+						Scope       string         `json:"scope"`
+					} `json:"result"`
+				}
+				if err := json.Unmarshal([]byte(waitForWrittenJSONLine(t, stdin)), &response); err != nil {
+					t.Fatal(err)
+				}
+				if response.ID != 42 {
+					t.Fatalf("RPC ID = %d, want 42", response.ID)
+				}
+				if method == "item/permissions/requestApproval" {
+					if behavior == "allow" && (len(response.Result.Permissions) != 1 || response.Result.Scope != "turn") {
+						t.Fatalf("unexpected permission grant: %+v", response.Result)
+					}
+					if behavior == "deny" && len(response.Result.Permissions) != 0 {
+						t.Fatalf("denied permissions were granted: %+v", response.Result)
+					}
+				} else {
+					want := "decline"
+					if behavior == "allow" {
+						want = "accept"
+					}
+					if response.Result.Decision != want {
+						t.Fatalf("decision = %q, want %q", response.Result.Decision, want)
+					}
+				}
+				if err := s.RespondPermission(event.RequestID, core.PermissionResult{Behavior: "allow"}); err == nil {
+					t.Fatal("completed approval accepted a second decision")
+				}
+			})
+		}
 	}
 }
 
@@ -1463,4 +1714,38 @@ func TestAppServerListenURL(t *testing.T) {
 			t.Errorf("appServerListenURL(%q) = %q, want %q", in, got, want)
 		}
 	}
+}
+
+func TestAppServerSession_CloseReturnsErrorOnTimeout(t *testing.T) {
+	prevWait := appServerCloseWait
+	appServerCloseWait = 20 * time.Millisecond
+	t.Cleanup(func() { appServerCloseWait = prevWait })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &appServerSession{
+		ctx:    ctx,
+		cancel: cancel,
+		events: make(chan core.Event),
+	}
+	s.alive.Store(true)
+	s.wg.Add(1)
+	released := make(chan struct{})
+	t.Cleanup(func() {
+		select {
+		case <-released:
+		default:
+			close(released)
+			s.wg.Done()
+		}
+	})
+
+	err := s.Close()
+	if err == nil {
+		t.Fatal("Close() returned nil on timed-out worker shutdown, want error")
+	}
+	if !strings.Contains(err.Error(), "did not exit within") {
+		t.Fatalf("Close() error = %v, want timeout message", err)
+	}
+	close(released)
+	s.wg.Done()
 }

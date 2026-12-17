@@ -19,6 +19,11 @@ type CustomCommand struct {
 	WorkDir     string // optional: working directory for exec command
 	Timeout     int    // optional: shell exec timeout in seconds; 0 = default (60s)
 	Source      string // "config" or "agent" (for display)
+	// Quiet runs an Exec command without a progress message and sends its
+	// stdout as plain text -- nothing at all when stdout is empty (the
+	// command answered on its own, e.g. through `cc-connect send`). A
+	// failure or a timeout is still reported.
+	Quiet bool
 }
 
 // CommandOptions carries optional attributes for a custom command. The zero
@@ -28,6 +33,8 @@ type CommandOptions struct {
 	// Timeout is the shell exec timeout in seconds. 0 uses the built-in
 	// default (60s). Added for slow commands such as /review and /reviewer.
 	Timeout int
+	// Quiet marks an exec command quiet atomically on registration.
+	Quiet bool
 }
 
 // CommandRegistry holds all available custom commands and resolves agent command files.
@@ -43,11 +50,12 @@ func NewCommandRegistry() *CommandRegistry {
 	}
 }
 
-// Add registers a custom command. It keeps the historical signature so
-// downstream callers stay source-compatible; use AddWithOptions to set
-// optional attributes such as the exec timeout.
-func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source string) {
-	r.AddWithOptions(name, description, prompt, exec, workDir, source, CommandOptions{})
+// Add registers a custom command. An optional quiet flag marks an exec command
+// quiet before the command pointer is published in the registry. The variadic
+// signature keeps existing callers source-compatible; use AddWithOptions for
+// additional attributes such as the exec timeout.
+func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source string, quiet ...bool) {
+	r.AddWithOptions(name, description, prompt, exec, workDir, source, CommandOptions{Quiet: len(quiet) > 0 && quiet[0]})
 }
 
 // AddWithOptions registers a custom command with optional attributes.
@@ -62,6 +70,7 @@ func (r *CommandRegistry) AddWithOptions(name, description, prompt, exec, workDi
 		WorkDir:     workDir,
 		Timeout:     opts.Timeout,
 		Source:      source,
+		Quiet:       opts.Quiet,
 	}
 }
 
