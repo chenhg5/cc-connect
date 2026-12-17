@@ -5004,6 +5004,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
+		// This turn is in local history but never reached the agent.
+		session.ClearAgentPrompt()
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		message := e.i18n.T(MsgFailedToStartAgentSession)
 		var userErr UserFacingError
@@ -5098,9 +5100,16 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			// The agent-side turn is already reverted. Drop the resend's
 			// local entry too, so both sides stop before this turn, and
 			// hand the text back so the user can simply send it again.
-			session.DropTrailingUserEntry(msg.Content)
-			sessions.Save()
-			e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
+			if session.DropTrailingUserEntry(msg.Content) {
+				sessions.Save()
+				e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
+			} else {
+				session.ClearAgentPrompt()
+			}
+		} else if err != nil {
+			// The agent never got this turn, so the record must not
+			// point /retry at an earlier turn with the same text.
+			session.ClearAgentPrompt()
 		}
 		sendDone <- err
 	}()
@@ -8546,9 +8555,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
-					session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
-					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
+					if synthetic {
+						// Synthetic turns have no local user entry, so
+						// /retry must not roll them back.
+						session.ClearAgentPrompt()
+					} else {
+						session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
+					}
+					err := e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
 						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+					if err != nil {
+						session.ClearAgentPrompt()
+					}
+					nextSend <- err
 				}()
 				pendingSend = nextSend
 
@@ -9027,8 +9046,12 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 		go func() {
 			session.RecordAgentPrompt(prompt, len(queued.images) > 0 || len(queued.files) > 0)
-			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
+			err := e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
 				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+			if err != nil {
+				session.ClearAgentPrompt()
+			}
+			sendDone <- err
 		}()
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()

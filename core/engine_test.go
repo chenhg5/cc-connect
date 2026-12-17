@@ -19238,3 +19238,54 @@ func TestCmdRetryResendFailureLeavesRecoverableState(t *testing.T) {
 		t.Fatalf("last agent prompt after failed resend = %q, want cleared", prompt)
 	}
 }
+
+func waitRetrySessionIdle(t *testing.T, session *Session) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if session.Busy() {
+		t.Fatal("session still busy")
+	}
+}
+
+func TestRetryRecordsExactPromptSentToAgent(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+	e.injectSender = true
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	waitRetrySessionIdle(t, session)
+	_, sent := agentSession.snapshot()
+	if prompt, _ := session.LastAgentPromptInfo(); sent == "" || prompt != sent {
+		t.Fatalf("recorded prompt = %q, want exactly the sent prompt %q", prompt, sent)
+	}
+}
+
+func TestFailedSendClearsRetryRecord(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	next := *msg
+	next.MessageID = "m2"
+	next.Content = "old question"
+	e.handleMessage(p, &next)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if prompt, _ := session.LastAgentPromptInfo(); prompt == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a failed send left the previous turn's record in place, so /retry could roll back that turn")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitRetrySessionIdle(t, session)
+	if e.handleCommand(p, msg, "/retry again"); func() bool { n, _ := agentSession.snapshot(); return n != 0 }() {
+		t.Fatal("/retry reverted an agent turn after a failed send")
+	}
+}

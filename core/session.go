@@ -581,6 +581,16 @@ func (s *Session) RecordAgentPrompt(prompt string, hadAttachments bool) {
 }
 
 // LastAgentPromptInfo returns what RecordAgentPrompt stored.
+// ClearAgentPrompt forgets the recorded prompt, so /retry refuses to roll
+// back until a later turn is sent successfully. Used when a turn never
+// reached the agent or is not a local user turn.
+func (s *Session) ClearAgentPrompt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+}
+
 func (s *Session) LastAgentPromptInfo() (string, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
