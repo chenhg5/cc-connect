@@ -67,11 +67,20 @@ token = "your-secret"     # 认证密钥，必填
 
 | 方式 | 示例 |
 |------|------|
-| URL 查询参数 | `ws://host:9810/bridge/ws?token=your-secret` |
+| 浏览器子协议 | `cc-connect`、`cc-connect-token.<base64url token>` |
 | 请求头 | `Authorization: Bearer your-secret` |
 | 请求头 | `X-Bridge-Token: your-secret` |
 
 未认证的连接将被拒绝并返回 HTTP 401。
+
+### 从 `?token=` URL 认证迁移
+
+通过 URL 查询参数 `?token=`（或 URL userinfo）传递凭据的方式**已移除并会返回 HTTP 401**，即使同时携带了有效请求头也会被拒绝；服务端在首次拒绝此类请求时会记录一次 `WARN` 日志：
+
+- **Bridge REST 与非浏览器 WebSocket**：从 URL 中移除 `?token=...`，改用 `Authorization: Bearer <token>` 或 `X-Bridge-Token: <token>` 请求头。
+- **浏览器 WebSocket**：移除 `?token=...`，改用 WebSocket 子协议 `cc-connect` 和 `cc-connect-token.<base64url-utf8-token>`（无填充的 base64url 编码；服务端仅协商 `cc-connect`）。
+- **Webhook 与 Management API**：从 URL 中移除 `?token=...`，改用 `Authorization: Bearer <token>`（Webhook 也可使用 `X-Webhook-Token: <token>`）。
+- **`cc-connect web` 登录**：`cc-connect web` 改为打开不含 `?token=...` 的 `/login` 页面并在终端单独打印 token 供表单填写；旧版 `/login?token=...` 链接不再自动登录，且会从浏览器地址栏中清除 `token` 参数。
 
 ### 连接生命周期
 
@@ -626,7 +635,7 @@ Session key 遵循以下格式：
 | 方式 | 示例 |
 |------|------|
 | Header | `Authorization: Bearer your-secret` |
-| Query 参数 | `?token=your-secret` |
+| Header | `X-Bridge-Token: your-secret` |
 
 ### 响应格式
 
@@ -851,8 +860,8 @@ import json
 import websockets
 
 async def main():
-    uri = "ws://localhost:9810/bridge/ws?token=your-secret"
-    async with websockets.connect(uri) as ws:
+    uri = "ws://localhost:9810/bridge/ws"
+    async with websockets.connect(uri, additional_headers={"Authorization": "Bearer your-secret"}) as ws:
         # 1. 注册
         await ws.send(json.dumps({
             "type": "register",

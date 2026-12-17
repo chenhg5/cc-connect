@@ -67,11 +67,20 @@ The adapter must authenticate on connection using one of:
 
 | Method | Example |
 |--------|---------|
-| Query parameter | `ws://host:9810/bridge/ws?token=your-secret` |
+| Browser subprotocols | `cc-connect`, `cc-connect-token.<base64url token>` |
 | Header | `Authorization: Bearer your-secret` |
 | Header | `X-Bridge-Token: your-secret` |
 
 Unauthenticated connections are rejected with HTTP 401.
+
+### Migration from `?token=` URL authentication
+
+Query-parameter `?token=` authentication (and URL userinfo credentials) is **removed and rejected with HTTP 401**, even when a valid header is also present; each server emits a one-time `WARN` log when rejecting a URL credential:
+
+- **Bridge REST & non-browser WebSocket**: Remove `?token=...` from the URL and send `Authorization: Bearer <token>` or `X-Bridge-Token: <token>`.
+- **Browser WebSocket**: Replace `?token=...` with WebSocket subprotocols `cc-connect` and `cc-connect-token.<base64url-utf8-token>` (unpadded base64url; the server selects only `cc-connect`).
+- **Webhook & Management API**: Replace `?token=...` with `Authorization: Bearer <token>` (or `X-Webhook-Token: <token>` for webhooks).
+- **`cc-connect web` login**: `cc-connect web` now opens `/login` without `?token=...` and prints the token in the terminal for manual entry; legacy `/login?token=...` URLs no longer auto-authenticate.
 
 ### Connection Lifecycle
 
@@ -630,7 +639,7 @@ The same token used for WebSocket connections applies to REST endpoints:
 | Method | Example |
 |--------|---------|
 | Header | `Authorization: Bearer your-secret` |
-| Query param | `?token=your-secret` |
+| Header | `X-Bridge-Token: your-secret` |
 
 ### Response Format
 
@@ -855,8 +864,8 @@ import json
 import websockets
 
 async def main():
-    uri = "ws://localhost:9810/bridge/ws?token=your-secret"
-    async with websockets.connect(uri) as ws:
+    uri = "ws://localhost:9810/bridge/ws"
+    async with websockets.connect(uri, additional_headers={"Authorization": "Bearer your-secret"}) as ws:
         # 1. Register
         await ws.send(json.dumps({
             "type": "register",
