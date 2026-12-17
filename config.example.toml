@@ -133,6 +133,18 @@ level = "info" # debug, info, warn, error
 #                           #          隐藏思考和工具消息，每段文本独立发送
 #                           # quiet: hide thinking/tool, all text in one card, done emoji at end
 #                           #        隐藏思考和工具消息，所有文本合并到同一张卡片，完成后发送 done emoji
+# narration = "message"     # Where text before a tool call or thinking block goes: "message" (default) sends it
+#                           # as messages of its own; "progress" puts it in the progress card as updates, without
+#                           # streaming preview, and the answer is the turn's only message (the last narration when
+#                           # nothing follows the last tool call). Only for card_mode = "legacy" with display.mode
+#                           # "full" or "compact": under card_mode = "rich" or display.mode = "quiet" it has no effect
+#                           # (same as "message"). Platforms without progress cards still get it as messages. Text
+#                           # that may still become NO_REPLY ("NO") is kept out of the card. Aborted turns stay silent.
+#                           # 工具调用/思考之前的文字发到哪里："message"（默认）单独发消息；"progress" 写进进度卡片的更新
+#                           # 条目、不做流式预览，每轮只单独发结论（最后一次工具调用之后没有文字时取最后一段旁白）。
+#                           # 仅在 card_mode = "legacy" 且 display.mode 为 "full" 或 "compact" 时生效；card_mode = "rich"
+#                           # 或 display.mode = "quiet" 下不起作用（等同 "message"）。没有进度卡片的平台仍单独发送。
+#                           # 可能变成 NO_REPLY 的文字（如 "NO"）不写进卡片。被中止的回合保持静默。
 # thinking_messages = true  # Show/hide thinking messages (default: true) / 是否显示思考消息（默认 true）
 # thinking_max_len = 300    # Max chars for thinking messages (default: 300) / 思考消息最大字符数（默认 300）
 # tool_max_len = 500        # Max chars for tool use messages (default: 500) / 工具调用消息最大字符数（默认 500）
@@ -1161,6 +1173,10 @@ app_secret = "your-feishu-app-secret"
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。
 # welcome_enabled = true    # First private-chat entry: local welcome, no agent turn / 首次进入私聊发送本地引导，不调用 Agent
 # welcome_message = ""      # Optional custom introduction; empty uses project language / 自定义引导，留空使用项目语言
+# [projects.platforms.options.group_allow_from]  # Optional per-group allow_from overrides (falls back to allow_from for unlisted chats & P2P)
+#                                                # 可选：按群覆盖 allow_from（未列出的群和私聊回退到全局 allow_from）；值支持逗号字符串或字符串数组
+# oc_group_a = "ou_admin_open_id"
+# oc_group_b = ["ou_user_1", "ou_user_2"]
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
 # ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing (default: "Get"); "none" or "" disables
@@ -1738,6 +1754,12 @@ app_secret = "your-feishu-app-secret"
 # proxy_username = ""
 # proxy_password = ""
 # cdn_use_proxy = false                        # also send CDN media through proxy (default: CDN is always direct) / 媒体 CDN 也走 proxy（默认 CDN 始终直连）
+# attachment_wait = "off"                      # "off" (default): dispatch attachments at once; "next": hold pure image/file/video
+#                                              # until the same sender's next ordinary text in this chat, then dispatch together.
+#                                              # "off"（默认）：立即分发附件；"next"：暂存纯图片/文件/视频，等同一发送人下一条普通文字一起分发。
+# attachment_wait_secs = 20                    # Optional for "next": dispatch staged attachments alone on timeout (default 20s, max 3600s) / "next" 超时单独分发（默认 20 秒，上限 3600）
+# inbound_coalesce_window_ms = 0               # Optional short merge window (ms, 0..60000) for consecutive messages; set e.g. 5000 if forwarded text arrives before large zip/files
+#                                              # 可选入站短合批窗口（毫秒，0..60000）；若转发文字比大 zip/文件先到，可设为如 5000
 #
 # Send-volume quota vs ilink's burst throttle (sendMessage ret=-2 "prepare failed"):
 # the gateway throttles the bot after roughly 5-6 separate messages within a short
@@ -2602,6 +2624,10 @@ app_secret = "your-feishu-app-secret"
 # - "default":   Respect CLI permissions; headless confirmation may be denied / 遵循 CLI 权限，无头确认可能被拒绝
 # - "yolo":      Auto-approve all tool calls (--dangerously-skip-permissions) / 自动批准所有工具调用
 # - "plan":      Read-only plan mode with terminal sandbox constraints (--sandbox) / 只读沙箱规划模式
+#
+# Optional: keep at most 1 pre-warmed `agy acp` standby process per agent for fast session recycling
+# agy_warm_standby = true
+# agy_warm_standby_ttl_secs = 90
 #
 # Optional: specify a model / 可选：指定模型
 # model = "gemini-3.1-pro-preview"

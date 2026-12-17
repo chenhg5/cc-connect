@@ -602,6 +602,7 @@ func main() {
 				ToolMessages:     tool,
 				HistoryMaxLen:    &historyMaxLen,
 				HideAgentFooter:  hideAgentFooter,
+				Narration:        config.EffectiveNarration(cfg, &proj),
 			})
 		}
 
@@ -1941,6 +1942,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		ToolMessages:     tool,
 		HistoryMaxLen:    &historyMaxLen,
 		HideAgentFooter:  hideAgentFooter,
+		Narration:        config.EffectiveNarration(cfg, proj),
 	})
 	result.DisplayUpdated = true
 
@@ -2018,17 +2020,13 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 
 	// Reload providers
-	if ps, ok := engine.GetAgent().(core.ProviderSwitcher); ok {
+	if _, ok := engine.GetAgent().(core.ProviderSwitcher); ok {
 		providers := make([]core.ProviderConfig, len(proj.Agent.Providers))
 		for i, p := range proj.Agent.Providers {
 			providers[i] = configProviderToCore(p)
 		}
-		ps.SetProviders(providers)
-		result.ProvidersUpdated = len(providers)
-
-		if active, _ := proj.Agent.Options["provider"].(string); active != "" {
-			ps.SetActiveProvider(active)
-		}
+		active, _ := proj.Agent.Options["provider"].(string)
+		result.ProvidersUpdated = engine.ReloadProviders(providers, active)
 	}
 
 	// Reload custom commands
