@@ -562,6 +562,7 @@ export default function ChatView() {
   const handleNewSession = useCallback(() => {
     if (bridgeStatus !== 'connected') return;
     setUserPickedSession(false);
+    setCurrentSession(null);
     setMessages(prev => [...prev, { id: `user-${Date.now()}`, role: 'user', content: '/new' }]);
     bridgeSend('/new');
     setDrawerOpen(false);
@@ -591,15 +592,15 @@ export default function ChatView() {
               onClick={() => setDrawerOpen(true)}
               className="flex items-center gap-1 text-xs text-gray-500 hover:text-accent transition-colors mt-0.5"
             >
-              <span>{userPickedSession && currentSession
+              <span className="truncate max-w-[24rem]">{currentSession
                 ? sessionTitle(currentSession)
                 : t('chat.defaultSession')}</span>
-              {userPickedSession && currentSession?.chat_type === 'group' && (
+              {currentSession?.chat_type === 'group' && (
                 <Badge variant="success" className="text-[9px] px-1 py-0 gap-1">
                   <Users size={9} /> {t('sessions.group')}
                 </Badge>
               )}
-              {userPickedSession && currentSession?.chat_type === 'direct' && (
+              {currentSession?.chat_type === 'direct' && (
                 <Badge className="text-[9px] px-1 py-0 gap-1">
                   <User size={9} /> {t('sessions.direct')}
                 </Badge>

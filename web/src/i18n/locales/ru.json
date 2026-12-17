@@ -325,7 +325,10 @@
     "slashHint": "Нажмите / для списка команд",
     "inputPlaceholder": "Введите сообщение или нажмите / для команд…",
     "commands": "Команды",
-    "defaultSession": "Веб-сессия"
+    "defaultSession": "Веб-сессия",
+    "searchSessions": "Поиск сессий...",
+    "filterAll": "Все",
+    "noMatchingSessions": "Нет подходящих сессий"
   },
   "cmd": {
     "search": "Поиск команд…",

@@ -325,7 +325,10 @@
     "slashHint": "按 / 查看可用命令",
     "inputPlaceholder": "輸入訊息或按 / 使用命令...",
     "commands": "命令",
-    "defaultSession": "Web 對話"
+    "defaultSession": "Web 對話",
+    "searchSessions": "搜尋工作階段...",
+    "filterAll": "全部",
+    "noMatchingSessions": "沒有符合的工作階段"
   },
   "cmd": {
     "search": "搜尋命令...",
