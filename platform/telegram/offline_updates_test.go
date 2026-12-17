@@ -1,7 +1,6 @@
 package telegram
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -12,6 +11,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 	"github.com/go-telegram/bot/models"
 )
 
@@ -109,7 +109,7 @@ func TestOfflineMessageMaxAgeValidation(t *testing.T) {
 }
 
 func TestStaleOfflineMessagesLoggedAsCount(t *testing.T) {
-	var output bytes.Buffer
+	var output logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&output, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
