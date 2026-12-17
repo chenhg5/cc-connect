@@ -673,13 +673,13 @@ func TestValidateSessionID(t *testing.T) {
 	m.addSession("/tmp/other")
 
 	agent := newTestAgent(t, m, "/tmp/proj")
-	if !agent.ValidateSessionID(context.Background(), projID) {
+	if !agent.ValidateSessionID(context.Background(), projID, "") {
 		t.Fatal("expected proj session id to validate")
 	}
-	if agent.ValidateSessionID(context.Background(), "session-mock-3") {
+	if agent.ValidateSessionID(context.Background(), "session-mock-3", "") {
 		t.Fatal("session from another cwd must not validate")
 	}
-	if agent.ValidateSessionID(context.Background(), "") {
+	if agent.ValidateSessionID(context.Background(), "", "") {
 		t.Fatal("empty id must not validate")
 	}
 }
@@ -751,7 +751,7 @@ func TestSessionList_FractionalUpdatedAt(t *testing.T) {
 	m.mu.Unlock()
 
 	agent := newTestAgent(t, m, "/tmp/proj")
-	if !agent.ValidateSessionID(context.Background(), "session-float") {
+	if !agent.ValidateSessionID(context.Background(), "session-float", "") {
 		t.Fatal("ValidateSessionID must accept sessions with fractional updatedAt")
 	}
 	sessions, err := agent.ListSessions(context.Background())

@@ -519,7 +519,7 @@ func (a *Agent) GetWorkDir() string {
 
 // ValidateSessionID verifies the stored id belongs to a dsh session whose
 // cwd is this project (issue #599 cross-project leakage guard).
-func (a *Agent) ValidateSessionID(ctx context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(ctx context.Context, sessionID, _ string) bool {
 	if sessionID == "" {
 		return false
 	}
