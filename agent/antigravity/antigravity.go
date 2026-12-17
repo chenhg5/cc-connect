@@ -135,7 +135,7 @@ func (a *Agent) SetModel(model string) {
 // configured value is not reported either.
 func (a *Agent) GetModel() string {
 	a.mu.RLock()
-	model := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
 	a.mu.RUnlock()
 	if strings.TrimSpace(model) != "" && !a.capabilities().model {
 		return ""
@@ -357,9 +357,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
@@ -434,6 +432,25 @@ func (a *Agent) GetMode() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.mode
+}
+
+// WorkspaceAgentOptions implements core.WorkspaceAgentOptionSnapshotter so a
+// multi-workspace agent keeps the project's timeout_mins. The engine builds
+// workspace agents from a fresh opts map and only copies model/mode/run_as
+// itself; without this snapshot the ACP turn timeout silently falls back to
+// the 15-minute default for every workspace.
+func (a *Agent) WorkspaceAgentOptions() map[string]any {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	opts := map[string]any{}
+	if a.timeout > 0 {
+		opts["timeout_mins"] = int64(a.timeout / time.Minute)
+	}
+	if a.cmd != "" {
+		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
+	}
+	return opts
 }
 
 func (a *Agent) PermissionModes() []core.PermissionModeInfo {

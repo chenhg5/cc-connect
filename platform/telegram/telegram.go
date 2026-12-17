@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"math"
@@ -110,9 +111,12 @@ type botFactory func(token string, onUpdate func(context.Context, *models.Update
 type Platform struct {
 	token                  string
 	allowFrom              string
+	strictInbound          bool
+	strictEngine           *core.Engine
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
 	httpClient             *http.Client
@@ -214,6 +218,7 @@ func New(opts map[string]any) (core.Platform, error) {
 
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
@@ -235,12 +240,19 @@ func New(opts map[string]any) (core.Platform, error) {
 		}
 	}
 
+	var wakeWords []string
+	if v, ok := opts["wake_words"].(string); ok {
+		wakeWords = parseWakeWords(v)
+	}
+
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
+		strictInbound:         strictInbound,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
 		httpClient:            httpClient,
@@ -249,6 +261,42 @@ func New(opts map[string]any) (core.Platform, error) {
 }
 
 func (p *Platform) Name() string { return "telegram" }
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+func (p *Platform) SessionIsShared(key string) bool {
+	if !p.strictInbound || !p.shareSessionInChannel {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	return (len(parts) == 2 || len(parts) == 3) && parts[0] == p.Name() && parts[1] != "" && (len(parts) == 2 || parts[2] != "")
+}
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) < 2 || len(parts) > 4 || parts[0] != p.Name() {
+		return false
+	}
+	for _, part := range parts[1:] {
+		if part == "" {
+			return false
+		}
+	}
+	if p.shareSessionInChannel {
+		return len(parts) == 2 || len(parts) == 3
+	}
+	return (len(parts) == 3 || len(parts) == 4) && parts[len(parts)-1] == actor
+}
+
+type strictTelegramDelivery struct {
+	token     *core.InboundAdmission
+	committed bool
+}
 
 // ProgressStyle reports the streaming-progress style for this platform.
 //
@@ -266,6 +314,8 @@ func (p *Platform) ProgressStyle() string {
 	}
 	return p.progressStyle
 }
+
+func (p *Platform) SupportsCommentaryFlush() bool { return true }
 
 func (p *Platform) Start(handler core.MessageHandler) error {
 	p.mu.Lock()
@@ -490,9 +540,33 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			return
 		}
 	}
+	var delivery *strictTelegramDelivery
+	if p.strictInbound {
+		if p.strictEngine == nil || p.messageHandler() == nil || msg.ID <= 0 || msg.Date <= 0 || core.IsOldMessage(time.Unix(int64(msg.Date), 0)) {
+			return
+		}
+		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: channelKey, SessionKey: sessionKey,
+			ActorID: userID, MessageID: strconv.Itoa(msg.ID),
+			CreateTimeMs: int64(msg.Date) * 1000, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			slog.Info("telegram: strict inbound admission rejected", "message_id", msg.ID, "error", err)
+			return
+		}
+		delivery = &strictTelegramDelivery{token: token}
+		defer func() {
+			if !delivery.committed {
+				_ = p.strictEngine.CancelInbound(delivery.token)
+			} else if p.enableReactions {
+				// A strict delivery must be durably claimed before this outbound effect.
+				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
+			}
+		}()
+	}
 
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
-	if p.enableReactions {
+	if p.enableReactions && delivery == nil {
 		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
 	}
 	botName := p.botUsername()
@@ -505,7 +579,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			MessageID:  strconv.Itoa(msg.ID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -524,7 +598,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			ChannelKey: channelKey,
 			Images:     []core.ImageAttachment{{MimeType: "image/jpeg", Data: imgData}},
 			ReplyCtx:   rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -546,7 +620,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				Duration: msg.Voice.Duration,
 			},
 			ReplyCtx: rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -575,7 +649,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				Duration: msg.Audio.Duration,
 			},
 			ReplyCtx: rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -594,7 +668,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			ChannelKey: channelKey,
 			Files:      []core.FileAttachment{{MimeType: msg.Document.MimeType, Data: fileData, FileName: msg.Document.FileName}},
 			ReplyCtx:   rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 
@@ -614,7 +688,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				ProximityAlertRadius: msg.Location.ProximityAlertRadius,
 			},
 			ReplyCtx: rctx,
-		}, msg)
+		}, msg, delivery)
 		return
 	}
 	if msg.Text == "" {
@@ -630,7 +704,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		MessageID:  strconv.Itoa(msg.ID),
 		ChannelKey: channelKey,
 		ReplyCtx:   rctx,
-	}, msg)
+	}, msg, delivery)
 }
 
 func (p *Platform) logSkippedOfflineMessages() {
@@ -639,7 +713,7 @@ func (p *Platform) logSkippedOfflineMessages() {
 	}
 }
 
-func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message) {
+func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, delivery *strictTelegramDelivery) {
 	// Enrich with platform-specific context (reply quotes, location text, etc.)
 	var extras []string
 	if replyText := enrichReplyContent(tgMsg); replyText != "" {
@@ -662,7 +736,25 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message) {
 	if handler == nil {
 		return
 	}
-	handler(p, msg)
+	if delivery == nil {
+		handler(p, msg)
+		return
+	}
+	// The caller's session key may intentionally ignore a non-forum group
+	// thread ID. Bind the namespace to that same channel key.
+	msg.ChatID = msg.ChannelKey
+	msg.UserMessageTimeMs = int64(tgMsg.Date) * 1000
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, delivery.token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{delivery.token})
+	}
+	if err != nil {
+		slog.Warn("telegram: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return
+	}
+	delivery.committed = true
 }
 
 func (p *Platform) messageHandler() core.MessageHandler {
@@ -943,6 +1035,9 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	}
 	sessionKey := p.buildSessionKey(chatID, threadID, cb.From.ID)
 	channelKey := buildChannelKey(chatID, threadID)
+	if p.strictInbound && (cb.ID == "" || !p.SessionActorAllowed(sessionKey, userID)) {
+		return
+	}
 
 	isGroup := isGroupChat
 	chatName := ""
@@ -961,6 +1056,14 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if origText == "" {
 			origText = ""
 		}
+		callbackMsg := &core.Message{
+			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
+			UserName: userName, ChatName: chatName, Content: command,
+			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+		}
+		if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
+			return
+		}
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 			ChatID:      chatID,
 			MessageID:   msgID,
@@ -969,18 +1072,10 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		}); err != nil {
 			slog.Debug("telegram: callback edit failed", "error", err)
 		}
+		if !p.strictInbound {
+			p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
+		}
 
-		p.handler(p, &core.Message{
-			SessionKey: sessionKey,
-			Platform:   "telegram",
-			UserID:     userID,
-			UserName:   userName,
-			ChatName:   chatName,
-			Content:    command,
-			MessageID:  strconv.Itoa(msgID),
-			ChannelKey: channelKey,
-			ReplyCtx:   rctx,
-		})
 		return
 	}
 
@@ -1004,6 +1099,14 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if origText == "" {
 			origText = "(question)"
 		}
+		callbackMsg := &core.Message{
+			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
+			UserName: userName, ChatName: chatName, Content: data,
+			MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+		}
+		if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
+			return
+		}
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 			ChatID:      chatID,
 			MessageID:   msgID,
@@ -1012,18 +1115,10 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		}); err != nil {
 			slog.Debug("telegram: callback edit failed", "error", err)
 		}
+		if !p.strictInbound {
+			p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
+		}
 
-		p.handler(p, &core.Message{
-			SessionKey: sessionKey,
-			Platform:   "telegram",
-			UserID:     userID,
-			UserName:   userName,
-			ChatName:   chatName,
-			Content:    data,
-			MessageID:  strconv.Itoa(msgID),
-			ChannelKey: channelKey,
-			ReplyCtx:   rctx,
-		})
 		return
 	}
 
@@ -1055,6 +1150,15 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	if origText == "" {
 		origText = "(permission request)"
 	}
+	callbackMsg := &core.Message{
+		SessionKey: sessionKey, Platform: "telegram", UserID: userID,
+		UserName: userName, ChatName: chatName, Content: responseText,
+		MessageID: strconv.Itoa(msgID), ChannelKey: channelKey, ReplyCtx: rctx,
+		IsPermissionResponse: true,
+	}
+	if p.strictInbound && !p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey) {
+		return
+	}
 	if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 		ChatID:      chatID,
 		MessageID:   msgID,
@@ -1063,26 +1167,34 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	}); err != nil {
 		slog.Debug("telegram: permission callback edit failed", "error", err)
 	}
+	if !p.strictInbound {
+		p.dispatchCallbackMessage(callbackMsg, cb.ID, channelKey)
+	}
 
-	p.handler(p, &core.Message{
-		SessionKey:           sessionKey,
-		Platform:             "telegram",
-		UserID:               userID,
-		UserName:             userName,
-		ChatName:             chatName,
-		Content:              responseText,
-		MessageID:            strconv.Itoa(msgID),
-		ChannelKey:           channelKey,
-		ReplyCtx:             rctx,
-		IsPermissionResponse: true,
-	})
+}
+
+func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channelKey string) bool {
+	if p.strictInbound {
+		// Telegram's callback query has a unique provider ID and actual
+		// clicker but no click timestamp. The bot card's date is not the click.
+		msg.MessageID = callbackID
+		msg.ChatID = channelKey
+		msg.ProviderTimestampAbsent = true
+		if p.strictEngine == nil {
+			return false
+		}
+		return p.strictEngine.ReceiveTimestampFreeOriginal(p, msg)
+	}
+	p.handler(p, msg)
+	return true
 }
 
 // isDirectedAtBot checks whether a group message is directed at this bot:
 //   - Command with @thisbot suffix (e.g. /help@thisbot)
 //   - Command without @suffix (broadcast to all bots — accept it)
 //   - Command with @otherbot suffix → reject
-//   - Non-command: accept if bot is @mentioned or message is a reply to bot
+//   - Non-command: accept if bot is @mentioned, message is a reply to bot,
+//     or text/caption contains a configured wake word (wake_words option)
 func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 	p.mu.RLock()
 	self := p.selfUser
@@ -1123,6 +1235,10 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		}
 	}
 
+	if p.containsWakeWord(msg.Text) {
+		return true
+	}
+
 	// Check if replying to a message from this bot
 	if msg.ReplyToMessage != nil && msg.ReplyToMessage.From != nil {
 		slog.Debug("telegram: checking reply", "bot_id", self.ID, "reply_from_id", msg.ReplyToMessage.From.ID)
@@ -1143,7 +1259,39 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 		}
 	}
 
+	if p.containsWakeWord(msg.Caption) {
+		return true
+	}
+
 	slog.Debug("telegram: ignoring group message not directed at bot", "chat", msg.Chat.ID, "bot", botName, "text_len", len(msg.Text), "entity_count", len(msg.Entities))
+	return false
+}
+
+// parseWakeWords splits a comma-separated wake_words option into trimmed,
+// lower-cased, non-empty words.
+func parseWakeWords(raw string) []string {
+	var words []string
+	for _, w := range strings.Split(raw, ",") {
+		if w = strings.ToLower(strings.TrimSpace(w)); w != "" {
+			words = append(words, w)
+		}
+	}
+	return words
+}
+
+// containsWakeWord reports whether text contains any configured wake word
+// (case-insensitive substring match). With no wake words configured it is
+// always false, so default group routing is unchanged.
+func (p *Platform) containsWakeWord(text string) bool {
+	if len(p.wakeWords) == 0 || strings.TrimSpace(text) == "" {
+		return false
+	}
+	lower := strings.ToLower(text)
+	for _, w := range p.wakeWords {
+		if strings.Contains(lower, w) {
+			return true
+		}
+	}
 	return false
 }
 
@@ -1352,13 +1500,14 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "Reply",
 				"html_len", len(html),
 			)
-			return p.sendChunked(ctx, bot, rc, html)
+			return p.sendChunked(ctx, bot, rc, content, rc.messageID, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: send: %w", err)
@@ -1407,13 +1556,14 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long by splitting and sending as multiple messages
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "Send",
 				"html_len", len(html),
 			)
-			return p.sendChunked(ctx, bot, rc, html)
+			return p.sendChunked(ctx, bot, rc, content, 0, nil)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: send: %w", err)
@@ -1612,13 +1762,14 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 			params.Text = content
 			params.ParseMode = ""
 			_, err = bot.SendMessage(ctx, params)
-		} else if strings.Contains(errMsg, "message is too long") {
+		}
+		if err != nil && strings.Contains(err.Error(), "message is too long") {
 			// Handle message too long: first chunk with buttons, rest without
 			slog.Warn("telegram: message too long, splitting into chunks",
 				"method", "SendWithButtons",
 				"html_len", len(html),
 			)
-			return p.sendChunkedWithButtons(ctx, bot, rc, html, rows)
+			return p.sendChunked(ctx, bot, rc, content, 0, rows)
 		}
 		if err != nil {
 			return fmt.Errorf("telegram: sendWithButtons: %w", err)
@@ -1814,54 +1965,47 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 // Telegram's limit is 4096 characters for text messages.
 const telegramMaxMessageLen = 4096
 
-// sendChunked splits a message that's too long and sends it as multiple messages.
-// It uses SplitMessageCodeFenceAware to respect code block boundaries.
-func (p *Platform) sendChunked(ctx context.Context, bot telegramBot, rc replyContext, html string) error {
-	chunks := core.SplitMessageCodeFenceAware(html, telegramMaxMessageLen)
-	for i, chunk := range chunks {
-		params := &tgbot.SendMessageParams{
-			ChatID:          rc.chatID,
-			MessageThreadID: rc.threadID,
-			Text:            chunk,
-			ParseMode:       models.ParseModeHTML,
-		}
-		if i == 0 && rc.messageID != 0 {
-			params.ReplyParameters = &models.ReplyParameters{MessageID: rc.messageID}
-		}
-		if _, err := bot.SendMessage(ctx, params); err != nil {
-			// If HTML fails, try plain text
-			if strings.Contains(err.Error(), "can't parse") {
-				params.Text = chunk
-				params.ParseMode = ""
-				if _, err2 := bot.SendMessage(ctx, params); err2 != nil {
-					return fmt.Errorf("telegram: send chunk %d: %w", i, err2)
-				}
-			} else {
-				return fmt.Errorf("telegram: send chunk %d: %w", i, err)
-			}
+// sendChunked splits the source before rendering so each HTML request is
+// independently formatted. If a chunk cannot be rendered or is still too long
+// after formatting, its plain fallback retains the original source characters.
+// Reply targets and keyboards belong only to the first logical chunk.
+func (p *Platform) sendChunked(ctx context.Context, bot telegramBot, rc replyContext, content string, replyID int, rows [][]models.InlineKeyboardButton) error {
+	// Parsing the middle of an overlong prose line as new Markdown can turn
+	// a literal '#' or '-' into a heading/list. Prefer literal text for that
+	// fallback; the splitter already closes and reopens code fences safely.
+	literalFragments, inCode := false, false
+	for _, line := range strings.Split(content, "\n") {
+		if strings.HasPrefix(strings.TrimSpace(line), "```") {
+			inCode = !inCode
+		} else if !inCode && utf8.RuneCountInString(line) > telegramMaxMessageLen {
+			literalFragments = true
+			break
 		}
 	}
-	return nil
-}
-
-// sendChunkedWithButtons splits a message that's too long and sends it as multiple messages.
-// The first chunk includes the inline keyboard buttons.
-func (p *Platform) sendChunkedWithButtons(ctx context.Context, bot telegramBot, rc replyContext, html string, rows [][]models.InlineKeyboardButton) error {
-	chunks := core.SplitMessageCodeFenceAware(html, telegramMaxMessageLen)
+	chunks := core.SplitMessageCodeFenceAware(content, telegramMaxMessageLen)
 	for i, chunk := range chunks {
+		// Smart folding trims fragment edges; basic HTML preserves spaces
+		// that became boundaries only because this message was split.
+		text := core.MarkdownToSimpleHTML(chunk)
+		if literalFragments {
+			text = html.EscapeString(chunk)
+		}
 		params := &tgbot.SendMessageParams{
 			ChatID:          rc.chatID,
 			MessageThreadID: rc.threadID,
-			Text:            chunk,
+			Text:            text,
 			ParseMode:       models.ParseModeHTML,
 		}
-		// Only first chunk gets the buttons
-		if i == 0 {
+		if i == 0 && replyID != 0 {
+			params.ReplyParameters = &models.ReplyParameters{MessageID: replyID}
+		}
+		if i == 0 && len(rows) > 0 {
 			params.ReplyMarkup = &models.InlineKeyboardMarkup{InlineKeyboard: rows}
 		}
 		if _, err := bot.SendMessage(ctx, params); err != nil {
-			// If HTML fails, try plain text
-			if strings.Contains(err.Error(), "can't parse") {
+			// A table or other formatting may expand a source chunk past the
+			// limit. Both formatting failures fall back to the source chunk.
+			if strings.Contains(err.Error(), "can't parse") || strings.Contains(err.Error(), "message is too long") {
 				params.Text = chunk
 				params.ParseMode = ""
 				if _, err2 := bot.SendMessage(ctx, params); err2 != nil {

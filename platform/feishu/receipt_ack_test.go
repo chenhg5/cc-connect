@@ -61,6 +61,68 @@ func awaitReceiptRequest(t *testing.T, requests <-chan receiptRequest) receiptRe
 	}
 }
 
+func TestDefaultLifecycleReactions(t *testing.T) {
+	requests := make(chan string, 2)
+	p := receiptTestPlatform(t, map[string]any{}, func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			ReactionType struct {
+				EmojiType string `json:"emoji_type"`
+			} `json:"reaction_type"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		_, _ = io.WriteString(w, `{"code":0,"data":{"reaction_id":"r1"}}`)
+		requests <- body.ReactionType.EmojiType
+	})
+	if p.ackEmoji != "Get" || p.reactionEmoji != "OnIt" || p.doneEmoji != "Done" {
+		t.Fatalf("default reactions = (%q, %q, %q), want (Get, OnIt, Done)", p.ackEmoji, p.reactionEmoji, p.doneEmoji)
+	}
+	msg := receiptMessage()
+	p.handler = func(_ core.Platform, _ *core.Message) {}
+	p.dispatchCoreMessage(msg)
+	if msg.OnAccepted == nil {
+		t.Fatal("default receipt callback missing")
+	}
+	select {
+	case emoji := <-requests:
+		t.Fatalf("reaction %q sent before admission", emoji)
+	default:
+	}
+	msg.OnAccepted()
+	p.AddDoneReaction(msg.ReplyCtx)
+	seen := map[string]bool{}
+	for range 2 {
+		select {
+		case emoji := <-requests:
+			seen[emoji] = true
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for default lifecycle reactions")
+		}
+	}
+	if !seen["Get"] || !seen["Done"] {
+		t.Fatalf("default lifecycle reactions = %v", seen)
+	}
+}
+
+func TestLifecycleReactionOptionsDisableDefaults(t *testing.T) {
+	for _, disabled := range []string{"", "none", " NONE "} {
+		t.Run(fmt.Sprintf("%q", disabled), func(t *testing.T) {
+			p := receiptTestPlatform(t, map[string]any{"ack_emoji": disabled, "done_emoji": disabled},
+				func(w http.ResponseWriter, r *http.Request) { t.Errorf("unexpected reaction API call: %s", r.URL.Path) })
+			if p.ackEmoji != "" || p.doneEmoji != "" {
+				t.Fatalf("disabled reactions = (%q, %q), want empty", p.ackEmoji, p.doneEmoji)
+			}
+			msg := receiptMessage()
+			p.prepareReceiptAcknowledgement(msg)
+			if msg.OnAccepted != nil {
+				t.Fatal("disabled receipt attached a callback")
+			}
+			p.AddDoneReaction(msg.ReplyCtx)
+		})
+	}
+}
+
 // This test also runs unchanged against pre-feature main: the prior history
 // callback runs, but no receipt request is sent, so the test fails.
 func TestReceiptAcknowledgement_AcceptedMessagePersistsThroughTypingCleanup(t *testing.T) {
@@ -156,7 +218,7 @@ func TestReceiptAcknowledgement_DisabledAndSyntheticMessages(t *testing.T) {
 		opts      map[string]any
 		synthetic bool
 	}{
-		{"omitted", map[string]any{}, false}, {"empty", map[string]any{"ack_emoji": ""}, false},
+		{"empty", map[string]any{"ack_emoji": ""}, false},
 		{"none", map[string]any{"ack_emoji": "none"}, false}, {"case and space", map[string]any{"ack_emoji": " NONE "}, false},
 		{"synthetic", map[string]any{"ack_emoji": "Get"}, true},
 	} {
