@@ -67,6 +67,12 @@ type StrictInboundStageResetter interface {
 	ClearStrictInboundStage(sessionKey, actorID string)
 }
 
+// CommentaryFlushPlatform opts a platform into receiving completed commentary
+// parts as independent messages during the current agent turn.
+type CommentaryFlushPlatform interface {
+	SupportsCommentaryFlush() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
@@ -87,6 +93,12 @@ var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session re
 // to send messages to users without an incoming message.
 type ReplyContextReconstructor interface {
 	ReconstructReplyCtx(sessionKey string) (any, error)
+}
+
+// QuotedQuestionReplyPolicy lets a platform require an explicit quoted question
+// for text answers in contexts where unrelated messages share a conversation.
+type QuotedQuestionReplyPolicy interface {
+	RequiresQuotedQuestionReply(replyCtx any) bool
 }
 
 // RelayGroupVisibilityTarget is an optional interface for platforms that
