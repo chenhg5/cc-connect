@@ -796,3 +796,93 @@ func TestHandleRelay_MultiWorkspaceRequiresWorkspaceBinding(t *testing.T) {
 		t.Fatalf("expected no global relay session, got %q", got)
 	}
 }
+
+func TestHandleRelay_CommentaryDoesNotEnterFinalResponse(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+	}{
+		{name: "default_nil", setting: nil},
+		{name: "disabled", setting: &no},
+		{name: "enabled", setting: &yes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEngine()
+			defer func() { _ = e.Stop() }()
+			e.SetDisplayConfig(DisplayCfg{CommentaryMessages: tc.setting})
+			session := newControllableSession("relay-commentary")
+			e.agent = &controllableAgent{nextSession: session}
+			session.events <- Event{Type: EventCommentary, Content: "Progress only"}
+			session.events <- Event{Type: EventText, Content: "Final answer"}
+			session.events <- Event{Type: EventResult, Done: true}
+			resp, err := e.HandleRelay(context.Background(), "source", "test:chat:user", "hello")
+			if err != nil || resp != "Final answer" {
+				t.Fatalf("relay = %q, %v", resp, err)
+			}
+		})
+	}
+}
+
+func TestDrainRelaySession_CommentaryDoesNotBecomeAnAnswer(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+	}{
+		{name: "default_nil", setting: nil},
+		{name: "disabled", setting: &no},
+		{name: "enabled", setting: &yes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEngine()
+			defer func() { _ = e.Stop() }()
+			e.SetDisplayConfig(DisplayCfg{CommentaryMessages: tc.setting})
+			session := newControllableSession("drain-commentary")
+			history := e.sessions.GetOrCreateActive("relay:source:test:chat")
+			session.events <- Event{Type: EventCommentary, Content: "Late progress"}
+			session.events <- Event{Type: EventResult, Done: true}
+			e.drainRelaySession(session, history, e.sessions, "test", "relay:source:test:chat")
+			select {
+			case <-session.closed:
+			default:
+				t.Fatal("drain did not close completed session")
+			}
+			if got := history.GetHistory(0); len(got) != 0 {
+				t.Fatalf("late progress entered history: %+v", got)
+			}
+		})
+	}
+}
+
+func TestHandleRelay_CommentaryFallbackTextMatchesLegacyWhenDisabled(t *testing.T) {
+	yes, no := true, false
+	for _, tc := range []struct {
+		name    string
+		setting *bool
+		hasText bool
+		want    string
+	}{
+		{name: "default_nil_tool_only", setting: nil, hasText: false, want: "Pre-tool narration"},
+		{name: "disabled_tool_only", setting: &no, hasText: false, want: "Pre-tool narration"},
+		{name: "enabled_with_final", setting: &yes, hasText: true, want: "Final answer"},
+		{name: "enabled_tool_only", setting: &yes, hasText: false, want: "(empty response)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newTestEngine()
+			defer func() { _ = e.Stop() }()
+			e.SetDisplayConfig(DisplayCfg{CommentaryMessages: tc.setting})
+			session := newControllableSession("relay-commentary-fallback")
+			e.agent = &controllableAgent{nextSession: session}
+			session.events <- Event{Type: EventCommentary, FallbackType: EventText, Content: "Pre-tool narration"}
+			if tc.hasText {
+				session.events <- Event{Type: EventText, Content: "Final answer"}
+			}
+			session.events <- Event{Type: EventResult, Done: true}
+			resp, err := e.HandleRelay(context.Background(), "source", "test:chat:user", "hello")
+			if err != nil || resp != tc.want {
+				t.Fatalf("relay = %q, %v; want %q", resp, err, tc.want)
+			}
+		})
+	}
+}

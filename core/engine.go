@@ -332,14 +332,15 @@ var RestartCh = make(chan RestartRequest, 1)
 // DisplayCfg controls how intermediate messages are surfaced.
 // A value of -1 means "use default", 0 means "no truncation".
 type DisplayCfg struct {
-	Mode             string // "full" (default), "compact", or "quiet" — thinking/tool visibility
-	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
-	ThinkingMessages bool
-	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
-	ToolMaxLen       int // max runes for tool use preview; 0 = no truncation
-	ToolMessages     bool
-	HistoryMaxLen    *int // max runes for /history entries; nil = default, 0 = no truncation
-	HideAgentFooter  bool // strip model/token footer lines emitted as agent text
+	Mode               string // "full" (default), "compact", or "quiet" — thinking/tool visibility
+	CardMode           string // "legacy" (default) or "rich" (Card 2.0 Feishu)
+	ThinkingMessages   bool
+	CommentaryMessages *bool // nil defaults to false (opt-in), independently of display mode
+	ThinkingMaxLen     int   // max runes for thinking preview; 0 = no truncation
+	ToolMaxLen         int   // max runes for tool use preview; 0 = no truncation
+	ToolMessages       bool
+	HistoryMaxLen      *int // max runes for /history entries; nil = default, 0 = no truncation
+	HideAgentFooter    bool // strip model/token footer lines emitted as agent text
 }
 
 // InstantReplyCfg controls the immediate confirmation reply sent when a message
@@ -6208,7 +6209,10 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			replyCtx := state.replyCtx
 			state.mu.Unlock()
 
-			switch event.Type {
+			switch e.commentaryEventType(event) {
+			case EventCommentary:
+				e.relayCommentary(p, replyCtx, event.Content, workspaceDir)
+
 			case EventText:
 				if event.Content != "" {
 					textParts = append(textParts, event.Content)
@@ -6469,6 +6473,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.currentMessageID = msgID
 		state.mu.Unlock()
 	}
+
+	// commentarySent records that standalone commentary reached the user this turn.
+	commentarySent := false
 
 	var textParts []string
 	var segmentStart int            // index into textParts: text before this has been sent/displayed
@@ -6784,7 +6791,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			return richCardSupporter.BuildRichCard(status, title, renderRichSteps(steps), resolveRichCardMarkdown(markdown, !streaming), streaming, statusFooter)
 		}
 
-		switch event.Type {
+		switch e.commentaryEventType(event) {
 		case EventModelSwitch:
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
 
@@ -6803,6 +6810,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			cardAnswerText.Reset()
 			lastRichCardUpdate = time.Time{}
 			lastRichCardLen = 0
+
+		case EventCommentary:
+			if e.relayCommentary(p, replyCtx, event.Content, workspaceDir) {
+				commentarySent = true
+			}
 
 		case EventThinking:
 			if isEllipsisOnly(event.Content) {
@@ -7521,10 +7533,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				stopped := state.stopped
 				silentEmpty := state.silentEmpty
 				state.mu.Unlock()
-				if cancelled || stopped || silentEmpty {
+				if cancelled || stopped || silentEmpty || commentarySent {
 					// User-aborted/cancelled mid-turn with no agent output: stay silent —
 					// the /stop ack already told the user. Reuses the NO_REPLY
 					// silent-delivery path so no "(empty response)" noise is sent.
+					// A turn that already delivered standalone commentary (e.g. a
+					// tool-only turn whose only text was the narration) is not empty.
 					fullResponse = "NO_REPLY"
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
@@ -8084,6 +8098,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
 				textParts = nil
+				commentarySent = false
 				segmentStart = 0
 				commentaryFlushActive = false
 				commentaryTextSurfaced = false
@@ -13046,7 +13061,11 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			idleTimer.Reset(e.eventIdleTimeout)
 		}
 
-		switch event.Type {
+		switch e.commentaryEventType(event) {
+		case EventCommentary:
+			if !auto {
+				e.relayCommentary(p, replyCtx, event.Content, "")
+			}
 		case EventText:
 			if !auto && event.Content != "" {
 				textParts = append(textParts, event.Content)
@@ -18806,7 +18825,11 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 	for event := range agentSession.Events() {
 		canRetry := firstEvent && event.ResumeFailure != nil
 		firstEvent = false
-		switch event.Type {
+		switch e.commentaryEventType(event) {
+		case EventCommentary:
+			// Relay returns one final answer to the calling agent; progress
+			// must not be accumulated into that answer or its history.
+
 		case EventText:
 			if event.Content != "" {
 				textParts = append(textParts, event.Content)
@@ -18932,7 +18955,10 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				session.SetAgentSessionID(ev.SessionID, agentName)
 				sessions.Save()
 			}
-			switch ev.Type {
+			switch e.commentaryEventType(ev) {
+			case EventCommentary:
+				// The relay caller has already timed out; there is no recipient.
+
 			case EventResult:
 				slog.Info("relay: background drain completed (agent finished turn)",
 					"relay_key", relaySessionKey)
