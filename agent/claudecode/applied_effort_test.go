@@ -1,7 +1,6 @@
 package claudecode
 
 import (
-	"bytes"
 	"context"
 	"log/slog"
 	"os"
@@ -11,6 +10,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func settingsResponse(requestID, subtype string, applied map[string]any) map[string]any {
@@ -65,7 +65,7 @@ func TestHandleControlResponse_IgnoresOtherAndFailedResponses(t *testing.T) {
 // The get_settings payload carries the effective env, including provider
 // credentials; handling it must never write any of that to the log.
 func TestControlResponse_DoesNotLogCredentials(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -84,7 +84,7 @@ func TestControlResponse_DoesNotLogCredentials(t *testing.T) {
 }
 
 func TestControlResponse_ErrorDoesNotLogPayload(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	t.Cleanup(func() { slog.SetDefault(prev) })
@@ -100,7 +100,7 @@ func TestControlResponse_UnexpectedShapeDoesNotLogPayload(t *testing.T) {
 		`{"type":"settings_response","response":{"request_id":"cc-connect-get-settings","effective":{"env":{"TOKEN":"test-credential-must-not-leak"}}}}`,
 		`{"type":"control_response","response":{"effective":{"env":{"TOKEN":"test-credential-must-not-leak"`,
 	} {
-		var buf bytes.Buffer
+		var buf logbuf.Buffer
 		prev := slog.Default()
 		slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 		cs := &claudeSession{settingsRequestID: getSettingsRequestID}

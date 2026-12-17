@@ -249,7 +249,7 @@ func (p *MockPlatform) replacePreview(handleID string, change func(*SentMessage)
 func (p *MockPlatform) InjectCardAction(userID, chatID, action string) error {
 	sessionKey := p.SessionKeyFor(userID, chatID)
 	if r := p.getRemote(); r != nil {
-		return r.SendCardAction(sessionKey, action)
+		return r.SendCardAction(sessionKey, userID, action)
 	}
 
 	rctx := &MockReplyCtx{Platform: p.name, ChatID: chatID, UserID: userID}
