@@ -25,6 +25,8 @@ const (
 // WSPlatform implements core.Platform using the WeChat Work WebSocket long-connection
 // mode (智能机器人长连接). No public URL, no message encryption, no IP allowlist required.
 type WSPlatform struct {
+	requireQuotedAnswers bool
+
 	welcomeWorkers  atomic.Int32
 	chatWelcome     atomic.Pointer[core.ChatWelcomeProvider]
 	welcomeDisabled bool
@@ -32,6 +34,8 @@ type WSPlatform struct {
 	botID           string
 	secret          string
 	allowFrom       string
+	strictInbound   bool
+	strictEngine    *core.Engine
 	wsURL           string // WebSocket endpoint; defaults to wsEndpoint (公有云), 可经 ws_url 覆盖为私有化部署地址
 	conn            *websocket.Conn
 	handler         core.MessageHandler
@@ -138,6 +142,7 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 		return nil, fmt.Errorf("wecom-ws: bot_id and bot_secret are required for websocket mode")
 	}
 	allowFrom, _ := opts["allow_from"].(string)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	wsURL, _ := opts["ws_url"].(string)
 	wsURL = strings.TrimSpace(wsURL)
 	if wsURL == "" {
@@ -149,14 +154,18 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 		return nil, err
 	}
 
+	requireQuotedAnswers, _ := opts["require_quoted_answers"].(bool)
 	welcomeEnabled, hasWelcomeSetting := opts["welcome_enabled"].(bool)
 	welcomeMessage, _ := opts["welcome_message"].(string)
 	return &WSPlatform{
+		requireQuotedAnswers: requireQuotedAnswers,
+
 		welcomeDisabled: hasWelcomeSetting && !welcomeEnabled,
 		welcomeMessage:  welcomeMessage,
 		botID:           botID,
 		secret:          secret,
 		allowFrom:       allowFrom,
+		strictInbound:   strictInbound,
 		wsURL:           wsURL,
 		quota:           quota,
 	}, nil
@@ -169,6 +178,14 @@ func (p *WSPlatform) generateReqID(prefix string) string {
 }
 
 func (p *WSPlatform) Name() string { return "wecom" }
+
+func (p *WSPlatform) RequiresQuotedQuestionReply(replyCtx any) bool {
+	rc, ok := replyCtx.(wsReplyContext)
+	return p.requireQuotedAnswers && ok && rc.chatType == "group"
+}
+
+func (p *WSPlatform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *WSPlatform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
 
 func (p *WSPlatform) Start(handler core.MessageHandler) error {
 	p.handler = handler
@@ -426,6 +443,23 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 	}
 
 	sessionKey := fmt.Sprintf("wecom:%s:%s", chatID, body.From.UserID)
+	var admission *core.InboundAdmission
+	transferred := false
+	if p.strictInbound {
+		if p.handler == nil {
+			return
+		}
+		var err error
+		admission, err = admitWeComInbound(p, p.strictEngine, chatID, sessionKey, body.From.UserID, body.MsgID, body.CreateTime)
+		if err != nil {
+			return
+		}
+		defer func() {
+			if !transferred {
+				_ = p.strictEngine.CancelInbound(admission)
+			}
+		}()
+	}
 
 	// WS mode does not provide display names; the protocol only carries userID.
 	// Name resolution would require a separate HTTP API call with corpSecret,
@@ -450,18 +484,21 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		}
 		if current.hasMedia() || quoted.hasMedia() {
 			slog.Info("wecom-ws: voice + media", "user", body.From.UserID, "images", len(current.images)+len(quoted.images), "files", len(current.files)+len(quoted.files))
-			go p.deliverWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, true)
+			transferred = true
+			go p.deliverWSMediaInboundWithAdmission(&body, sessionKey, chatName, rctx, current, quoted, true, admission)
 			return
 		}
 		content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
 		slog.Debug("wecom-ws: voice received (transcribed)", "user", body.From.UserID, "len", len(content))
-		go p.handler(p, &core.Message{
+		transferred = true
+		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
-			MessageID: body.MsgID,
-			UserID:    body.From.UserID, UserName: body.From.UserID,
+			MessageID:     body.MsgID,
+			QuotedContent: strings.Join(quoted.content, "\n"),
+			UserID:        body.From.UserID, UserName: body.From.UserID,
 			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
 			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx, FromVoice: true,
-		})
+		}, admission, body.CreateTime, chatID)
 		return
 	}
 
@@ -472,19 +509,22 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		}
 		content := stripWeComAtMentions(strings.Join(current.content, "\n"), p.botID, body.AibotID)
 		slog.Debug("wecom-ws: text received", "user", body.From.UserID, "len", len(content))
-		go p.handler(p, &core.Message{
+		transferred = true
+		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey: sessionKey, Platform: "wecom",
-			MessageID: body.MsgID,
-			UserID:    body.From.UserID, UserName: body.From.UserID,
+			MessageID:     body.MsgID,
+			QuotedContent: strings.Join(quoted.content, "\n"),
+			UserID:        body.From.UserID, UserName: body.From.UserID,
 			ChatID: chatID, ChatName: chatName, ChatType: body.ChatType,
 			Content: content, ExtraContent: quotedContent, ReplyCtx: rctx,
-		})
+		}, admission, body.CreateTime, chatID)
 		return
 	}
 
 	slog.Info("wecom-ws: media message", "msg_type", body.MsgType, "user", body.From.UserID,
 		"images", len(current.images)+len(quoted.images), "files", len(current.files)+len(quoted.files), "text_parts", len(current.content))
-	go p.deliverWSMediaInbound(&body, sessionKey, chatName, rctx, current, quoted, false)
+	transferred = true
+	go p.deliverWSMediaInboundWithAdmission(&body, sessionKey, chatName, rctx, current, quoted, false, admission)
 }
 
 // Reply sends a response message via aibot_respond_msg using the stream format.
@@ -723,11 +763,22 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 			chatID = body.From.UserID
 		}
 		sessionKey := fmt.Sprintf("wecom:%s:%s", chatID, body.From.UserID)
+		var admission *core.InboundAdmission
+		if p.strictInbound {
+			if p.handler == nil {
+				return
+			}
+			var err error
+			admission, err = admitWeComInbound(p, p.strictEngine, chatID, sessionKey, body.From.UserID, body.MsgID, body.CreateTime)
+			if err != nil {
+				return
+			}
+		}
 		chatName := chatID
 		rctx := wsReplyContext{reqID: frame.Headers.ReqID, userID: body.From.UserID, chatID: chatID}
 
 		responseText, isPerm := parseWeComPermissionResponse(body.Event.EventKey)
-		go p.handler(p, &core.Message{
+		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey:           sessionKey,
 			Platform:             "wecom",
 			MessageID:            body.MsgID,
@@ -738,7 +789,7 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 			Content:              responseText,
 			ReplyCtx:             rctx,
 			IsPermissionResponse: isPerm,
-		})
+		}, admission, body.CreateTime, chatID)
 	} else {
 		slog.Debug("wecom-ws: event callback received (ignored)", "req_id", frame.Headers.ReqID, "event_type", body.Event.EventType)
 	}
