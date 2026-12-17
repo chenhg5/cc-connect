@@ -143,13 +143,15 @@ group_context = true
 - The context is kept in memory per group (or forum topic): the last 20 text or
   caption messages from users who pass `allow_from` (bot commands are skipped).
   With `strict_inbound_admission`, only messages that pass the strict checks are
-  kept, and a message addressed to the bot is kept only after it is admitted.
+  kept, and a message addressed to the bot is kept only after it is
+  delivered.
   The whole cache is capped at about one million characters across all groups;
   the groups updated least recently are dropped first. Nothing is written to disk.
 - It is incremental per session: messages already sent with an earlier wake-up
   are not repeated, apart from a 3-message carryover, and nothing is attached when
-  no new message arrived. A message only counts as sent once it was delivered,
-  so if a delivery is rejected the next one carries the same lines. At most 12 messages and 3000 characters are attached;
+  no new message arrived. Lines only count as sent once the message carrying
+  them was delivered, so after a rejected delivery the next directed message
+  carries the same lines. At most 12 messages and 3000 characters are attached;
   older lines are dropped first.
 - With both `group_reply_all = true` and `share_session_in_channel = true`, every
   group message already reaches the same session, so no context is attached.

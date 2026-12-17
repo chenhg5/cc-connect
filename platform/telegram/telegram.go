@@ -600,11 +600,6 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		}()
 	}
 
-	if recordContext {
-		// Directed messages are kept only once strict admission accepted them.
-		p.recordGroupContext(channelKey, msg)
-	}
-
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
 	if p.enableReactions && delivery == nil {
 		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
@@ -785,9 +780,7 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 	}
 	if delivery == nil {
 		handler(p, msg)
-		if groupContextSent {
-			p.markGroupContextSent(msg.SessionKey, tgMsg.ID)
-		}
+		p.groupContextDelivered(msg, tgMsg, groupContextSent)
 		return
 	}
 	// The caller's session key may intentionally ignore a non-forum group
@@ -805,7 +798,18 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 		return
 	}
 	delivery.committed = true
-	if groupContextSent {
+	p.groupContextDelivered(msg, tgMsg, groupContextSent)
+}
+
+// groupContextDelivered runs once a directed group message was delivered: the
+// message itself becomes context for later ones (a refused delivery never
+// does), and the session's cursor moves past it when context was attached.
+func (p *Platform) groupContextDelivered(msg *core.Message, tgMsg *models.Message, attached bool) {
+	if !p.shouldAttachGroupContext(tgMsg) || msg.ChannelKey == "" {
+		return
+	}
+	p.recordGroupContext(msg.ChannelKey, tgMsg)
+	if attached {
 		p.markGroupContextSent(msg.SessionKey, tgMsg.ID)
 	}
 }

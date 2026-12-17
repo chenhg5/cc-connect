@@ -318,6 +318,9 @@ func TestStrictTelegramGroupContextCursorWaitsForDelivery(t *testing.T) {
 	if cursor != 0 {
 		t.Fatalf("context cursor advanced to %d after a rejected delivery", cursor)
 	}
+	if got := p.groupContextText("-100", "other-session", 3); strings.Contains(got, "what broke") {
+		t.Fatalf("a refused delivery was kept as context: %q", got)
+	}
 	if got := p.groupContextText("-100", sessionKey, 3); !strings.Contains(got, "@alice: deploy failed again") {
 		t.Fatalf("next directed message lost the undelivered context: %q", got)
 	}
@@ -332,5 +335,8 @@ func TestStrictTelegramGroupContextCursorWaitsForDelivery(t *testing.T) {
 	p.groupContextMu.Unlock()
 	if cursor != 4 {
 		t.Fatalf("context cursor = %d after a delivered message, want 4", cursor)
+	}
+	if got := p.groupContextText("-100", "other-session", 5); !strings.Contains(got, "@alice: @mybot try again") {
+		t.Fatalf("a delivered directed message was not kept as context: %q", got)
 	}
 }
