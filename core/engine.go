@@ -5087,11 +5087,20 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
+		session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
 		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
 			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
+		}
+		if err != nil && msg.retryResend {
+			// The agent-side turn is already reverted. Drop the resend's
+			// local entry too, so both sides stop before this turn, and
+			// hand the text back so the user can simply send it again.
+			session.DropTrailingUserEntry(msg.Content)
+			sessions.Save()
+			e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
 		}
 		sendDone <- err
 	}()
@@ -8537,6 +8546,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
+					session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
 					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
 						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 				}()
@@ -9016,6 +9026,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
 		session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 		go func() {
+			session.RecordAgentPrompt(prompt, len(queued.images) > 0 || len(queued.files) > 0)
 			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
 				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
 		}()
@@ -9497,6 +9508,10 @@ func retryReplacement(raw string) string {
 // latest user turn, drops that turn from the local history and submits the
 // latest user message again (or the replacement text) as a normal turn.
 func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
+	if len(msg.Images) > 0 || len(msg.Files) > 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		return
+	}
 	agent, sessions, interactiveKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
@@ -9543,7 +9558,18 @@ func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNotSupported))
 		return
 	}
-	if err := reverter.RevertLatestUserMessage(latest); err != nil {
+	lastPrompt, hadAttachments := session.LastAgentPromptInfo()
+	if hadAttachments {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		return
+	}
+	if strings.TrimSpace(lastPrompt) == "" {
+		// No exact record of what the agent received (e.g. a session saved
+		// by an older version): refuse rather than guess which turn to revert.
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		return
+	}
+	if err := reverter.RevertLatestUserMessage(lastPrompt); err != nil {
 		switch {
 		case errors.Is(err, ErrNoRetryableMessage):
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
@@ -9553,6 +9579,8 @@ func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
 		case errors.Is(err, ErrRetryTurnTooLong):
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnTooLong))
+		case errors.Is(err, ErrRetryTurnHasAttachments):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
 		default:
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryFailed, err))
 		}
@@ -9568,6 +9596,7 @@ func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
 	retryMsg.Audio = nil
 	retryMsg.Location = nil
 	retryMsg.ExtraContent = ""
+	retryMsg.retryResend = true
 	transferred = true
 	go e.processInteractiveMessageWith(p, &retryMsg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
 }

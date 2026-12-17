@@ -8641,20 +8641,27 @@ type retryAgentSession struct {
 	mu          sync.Mutex
 	revertErr   error
 	revertCalls int
+	expected    string
 	sentPrompt  string
+	sendErr     error
 }
 
 func (s *retryAgentSession) RevertLatestUserMessage(expectedText string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.revertCalls++
+	s.expected = expectedText
 	return s.revertErr
 }
 
 func (s *retryAgentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
 	s.mu.Lock()
 	s.sentPrompt = prompt
+	sendErr := s.sendErr
 	s.mu.Unlock()
+	if sendErr != nil {
+		return sendErr
+	}
 	s.events <- Event{Type: EventResult, Content: "retried answer", Done: true}
 	return nil
 }
@@ -8674,6 +8681,7 @@ func newRetryTestEngine(t *testing.T, agentSession AgentSession) (*Engine, *stub
 	session.SetAgentSessionID("s1", "opencode")
 	session.AddHistory("user", "old question")
 	session.AddHistory("assistant", "old answer")
+	session.RecordAgentPrompt("[sender header]\nold question", false)
 	e.interactiveStates[msg.SessionKey] = &interactiveState{agentSession: agentSession, platform: p, replyCtx: msg.ReplyCtx}
 	return e, p, msg, session
 }
@@ -8729,8 +8737,40 @@ func TestCmdRetryRefusals(t *testing.T) {
 		name      string
 		session   func() AgentSession
 		noHistory bool
+		setup     func(*Session, *Message)
 		want      string
 	}{
+		{
+			name: "retry command carries an attachment",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(_ *Session, m *Message) { m.Images = []ImageAttachment{{MimeType: "image/png", Data: []byte("x")}} },
+			want:  "has attachments",
+		},
+		{
+			name: "latest turn sent attachments",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("old question", true) },
+			want:  "has attachments",
+		},
+		{
+			name: "agent sees attachments on the latest turn",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasAttachments}
+			},
+			want: "has attachments",
+		},
+		{
+			name: "no exact record of the last prompt",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("", false) },
+			want:  "does not match",
+		},
 		{
 			name:    "agent without revert support",
 			session: func() AgentSession { return newControllableSession("s1") },
@@ -8772,6 +8812,9 @@ func TestCmdRetryRefusals(t *testing.T) {
 			e, p, msg, session := newRetryTestEngine(t, agentSession)
 			if tt.noHistory {
 				session.ClearHistory()
+			}
+			if tt.setup != nil {
+				tt.setup(session, msg)
 			}
 			if !e.handleCommand(p, msg, "/retry") {
 				t.Fatal("/retry was not handled")
@@ -19144,5 +19187,54 @@ func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing
 	}
 	if !strings.Contains(got, "demo/src/app.ts:42") {
 		t.Fatalf("streaming card lost the rendered reference: %q", got)
+	}
+}
+
+func TestCmdRetryRevertsByExactLastPrompt(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, _ := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	agentSession.mu.Lock()
+	expected := agentSession.expected
+	agentSession.mu.Unlock()
+	if expected != "[sender header]\nold question" {
+		t.Fatalf("revert expected %q, want the exact prompt last sent to the agent", expected)
+	}
+}
+
+func TestCmdRetryResendFailureLeavesRecoverableState(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var notice string
+	for notice == "" && time.Now().Before(deadline) {
+		for _, s := range p.getSent() {
+			if strings.Contains(s, "resending failed") {
+				notice = s
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(notice, "replacement question") {
+		t.Fatalf("sent = %#v, want a resend-failed notice carrying the text", p.getSent())
+	}
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The agent-side turn was reverted, so the local side must stop before it
+	// too: no dangling user entry and no stale prompt for a later /retry.
+	if history := session.GetHistory(0); len(history) != 0 {
+		t.Fatalf("history after failed resend = %#v, want empty", history)
+	}
+	if prompt, _ := session.LastAgentPromptInfo(); prompt != "" {
+		t.Fatalf("last agent prompt after failed resend = %q, want cleared", prompt)
 	}
 }

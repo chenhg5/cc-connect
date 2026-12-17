@@ -1366,3 +1366,51 @@ func TestOpencodeSessionRetryWithoutUserMessage(t *testing.T) {
 		t.Fatalf("RevertLatestUserMessage without session = %v, want ErrNoRetryableMessage", err)
 	}
 }
+
+// retryRefusalServer serves one user/assistant turn and fails the test on any
+// request other than the message list, so a refused retry never reverts.
+func retryRefusalServer(t *testing.T, userParts string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s %s for a refused retry", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"info":{"id":"msg_user","role":"user"},"parts":` + userParts + `},
+			{"info":{"id":"msg_answer","role":"assistant"},"parts":[{"type":"text","text":"answer"}]}
+		]`))
+	}))
+}
+
+func TestOpencodeSessionRetryRequiresExactMatch(t *testing.T) {
+	// The expected prompt is only a substring of the agent's latest user
+	// message (e.g. a later turn quoted it), so it is not the same turn.
+	server := retryRefusalServer(t, `[{"type":"text","text":"please redo: fix the bug"}]`)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("fix the bug"); !errors.Is(err, core.ErrRetryTurnMismatch) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnMismatch", err)
+	}
+}
+
+func TestOpencodeSessionRetryRefusesAttachments(t *testing.T) {
+	server := retryRefusalServer(t, `[{"type":"text","text":"what is in this picture"},{"type":"file","mime":"image/png","url":"file:///tmp/a.png"}]`)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("what is in this picture"); !errors.Is(err, core.ErrRetryTurnHasAttachments) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasAttachments", err)
+	}
+}

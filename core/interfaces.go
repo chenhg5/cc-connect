@@ -98,6 +98,9 @@ var (
 	// ErrRetryTurnTooLong means the latest turn has more messages than the
 	// reverter looks at, so its user message is out of reach.
 	ErrRetryTurnTooLong = errors.New("latest turn is too long to retry")
+	// ErrRetryTurnHasAttachments means the latest user message carried
+	// attachments, which a resend cannot replay yet.
+	ErrRetryTurnHasAttachments = errors.New("latest turn has attachments")
 )
 
 // ReplyContextReconstructor is an optional interface for platforms that can
@@ -498,11 +501,11 @@ type AgentSession interface {
 // SessionLatestTurnReverter removes the latest user turn from the agent-side
 // session so a replacement can be submitted without duplicating context.
 //
-// expectedText is the latest user message from cc-connect's local history.
-// Implementations should return ErrRetryTurnMismatch instead of reverting when
-// the agent's latest user message does not contain it (for example when the
-// last send failed before the agent stored it), so an earlier, successful turn
-// is never reverted by mistake.
+// expectedText is the exact prompt cc-connect last sent to the agent.
+// Implementations must return ErrRetryTurnMismatch instead of reverting unless
+// the agent's latest user message text equals it (ignoring surrounding
+// whitespace), for example when the last send failed before the agent stored
+// it, so an earlier, successful turn is never reverted by mistake.
 type SessionLatestTurnReverter interface {
 	RevertLatestUserMessage(expectedText string) error
 }

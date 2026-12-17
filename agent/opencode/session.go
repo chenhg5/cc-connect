@@ -410,8 +410,10 @@ const openCodeRevertRequestTimeout = 30 * time.Second
 // message to revert, and core.ErrRetryTurnHasTools when the reply to that
 // message already called tools: reverting would roll back the conversation but
 // not the tools' external side effects, and resending would repeat them.
-// When expectedText is non-empty and the latest user message's text parts do
-// not contain it, it returns core.ErrRetryTurnMismatch without reverting.
+// Unless the latest user message's non-synthetic text equals expectedText
+// (ignoring surrounding whitespace), it returns core.ErrRetryTurnMismatch
+// without reverting; a non-synthetic file part returns
+// core.ErrRetryTurnHasAttachments.
 // Only the latest retryMessageWindow messages are read. When none of them is
 // a real user message, it returns core.ErrRetryTurnHasTools if any of them
 // has a tool part, core.ErrRetryTurnTooLong if the window is full, and
@@ -507,20 +509,27 @@ func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
 	if messages[latestUser].Info.ID == "" {
 		return core.ErrNoRetryableMessage
 	}
-	if want := strings.TrimSpace(expectedText); want != "" {
-		var text strings.Builder
-		for _, part := range messages[latestUser].Parts {
-			if part.Type == "text" {
-				text.WriteString(part.Text)
+	var text strings.Builder
+	for _, part := range messages[latestUser].Parts {
+		if part.Synthetic {
+			continue
+		}
+		switch part.Type {
+		case "file":
+			return core.ErrRetryTurnHasAttachments
+		case "text":
+			if text.Len() > 0 {
 				text.WriteString("\n")
 			}
-		}
-		if !strings.Contains(text.String(), want) {
-			return core.ErrRetryTurnMismatch
+			text.WriteString(part.Text)
 		}
 	}
 	if windowHasToolParts(messages[latestUser+1:]) {
 		return core.ErrRetryTurnHasTools
+	}
+	want := strings.TrimSpace(expectedText)
+	if want == "" || strings.TrimSpace(text.String()) != want {
+		return core.ErrRetryTurnMismatch
 	}
 
 	body, err := json.Marshal(map[string]string{"messageID": messages[latestUser].Info.ID})
