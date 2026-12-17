@@ -3714,3 +3714,46 @@ exec = "git status"
 		t.Fatalf("commands = %+v", cfg.Commands)
 	}
 }
+
+func TestEffectiveCommentaryMessages(t *testing.T) {
+	yes, no := true, false
+	cfg := &Config{}
+	if EffectiveCommentaryMessages(cfg, nil) {
+		t.Fatal("default must keep commentary disabled (opt-in)")
+	}
+	cfg.Display.CommentaryMessages = &yes
+	if !EffectiveCommentaryMessages(cfg, nil) {
+		t.Fatal("global opt-in ignored")
+	}
+	proj := &ProjectConfig{Display: &DisplayConfig{CommentaryMessages: &no}}
+	if EffectiveCommentaryMessages(cfg, proj) {
+		t.Fatal("project opt-out override ignored")
+	}
+	proj.Display.CommentaryMessages = nil
+	if !EffectiveCommentaryMessages(cfg, proj) {
+		t.Fatal("global opt-in fallback ignored")
+	}
+	cfg.Display.CommentaryMessages = &no
+	proj.Display.CommentaryMessages = &yes
+	if !EffectiveCommentaryMessages(cfg, proj) {
+		t.Fatal("project opt-in override ignored")
+	}
+}
+
+func TestSaveGlobalSettings_PersistsCommentaryMessages(t *testing.T) {
+	path := writeConfigFixture(t, "[display]\ntool_messages = true\n")
+	patchConfigPath(t, path)
+	if got := GetGlobalSettings()["commentary_messages"]; got != false {
+		t.Fatalf("default commentary_messages = %v, want false", got)
+	}
+	for _, want := range []bool{true, false} {
+		value := want
+		if err := SaveGlobalSettings(GlobalSettingsUpdate{CommentaryMessages: &value}); err != nil {
+			t.Fatal(err)
+		}
+		if got := GetGlobalSettings()["commentary_messages"]; got != want {
+			raw, _ := os.ReadFile(path)
+			t.Fatalf("commentary_messages after save = %v, want %v; config:\n%s", got, want, raw)
+		}
+	}
+}
