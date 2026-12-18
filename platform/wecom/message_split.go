@@ -58,6 +58,11 @@ func splitCandidates(s string, maxBytes int) byteSplitCandidates {
 			size = 1
 		}
 		next := i + size
+		// A boundary rune that starts inside the limit but ends past it would
+		// make a chunk longer than maxBytes.
+		if next > maxBytes {
+			break
+		}
 		switch {
 		case r == '\n' && prevNewline:
 			candidates.paragraphs = append(candidates.paragraphs, next)
