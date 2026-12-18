@@ -78,6 +78,12 @@ reset_on_idle_mins = 60
 
 ---
 
+### 找回之前的任务
+
+用 `/list` 浏览当前项目的会话，或用 `/search 数据库` 按名称、ID、当前聊天和工作区中 cc-connect 已保存的消息搜索。结果会显示匹配的历史片段。支持按钮的平台可直接选择，其他平台复制完整的 `/switch <id>` 命令，再用 `/history` 查看原来的对话。自动生成的目标带 `id:` 精确选择前缀，数字 ID 不会被当作列表序号。会话存储重新创建或工作目录变化后，旧引用会失效；刷新 `/list` 或 `/search` 即可重新选择。
+
+`/new <名称>` 从空上下文开始，原对话会保留，方便之后主动切回。搜索最多展示 20 个结果，结果过多时请缩小关键词范围。历史搜索不扫描仅存在于 agent 后端的记录或其他聊天；正常列表中隐藏的会话也不会进入搜索结果。
+
 ## 权限模式
 
 所有 Agent 支持运行时切换权限模式，通过 `/mode` 命令。
@@ -215,6 +221,45 @@ cc-connect 依次使用配置中的运行时路径、启动 cc-connect 的进程
 
 启用后，如果已有会话尚未注册该工具，请用 `/new` 新建会话。该工具会把运行时的绝对路径
 返回给 Codex 会话，请仅向可信项目和用户开放。
+
+### Codex 原生 Goal
+
+使用支持 `thread/goal/*` RPC 的 Codex CLI（已用 0.164.0 验证），配置：
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio"
+```
+
+| 聊天命令 | 操作 |
+|---|---|
+| `/goal`、`/goal show` | 查询目标、原生状态、token 用量/预算和已用秒数 |
+| `/goal set <目标> [--budget N]`、`/goal <目标>` | 设置目标并启动原生续跑 |
+| `/goal edit <目标> [--budget N]` | 编辑目标，保留当前状态和未指定的新预算 |
+| `/goal pause` | 暂停续跑并中断当前轮次 |
+| `/goal resume` | 恢复原生续跑 |
+| `/goal budget N`、`/goal budget none` | 设置正整数 token 预算、取消预算 |
+| `/goal clear` | 清除目标并中断其当前轮次 |
+
+目标最多 4,000 字。完成、阻塞、用量/预算限制及续跑由 Codex 原生机制负责；
+不解析 rollout、不发“继续”提示词。更换目标会重置原生用量计数；仅更新状态或
+预算会保留计数。状态变化独立发到聊天，仅 token 数字变化不刷消息。Goal 运行
+期间的普通聊天（含附件）会送入当前轮次。
+
+`/stop` 先暂停 Goal 再中断轮次；活跃 Goal 不会被空闲回收。cc-connect 重启后，
+在消息平台就绪时恢复各聊天当前选中的活跃 Goal，加载原生状态以核对是否已完成、
+暂停或受限；暂停/停止的目标需要 `/goal resume`。自动恢复要求平台支持重建
+回复上下文。恢复失败会保留原线程并报错，不会偷偷新建线程。
+
+`exec` 后端明确不支持这些命令。此功能启动自己的 app-server，完全独立于官方
+App；若同时使用其他客户端，请用独立 `codex_home` 避免对方加载相同线程。
+缺少相应 RPC 的 CLI 会直接报错，不把 `/goal` 当普通提示词。CLI 自身必须开启
+Goals（必要时执行 `codex features enable goals`）；此路径不需要
+`goal_auto_continue` 或 rollout 解析配置。
+
+预算耗尽后，暂停的目标仍可能显示原生 `budgetLimited` 状态；提高或取消预算后
+再执行 `/goal resume`。
 
 ### Cursor Agent 模式
 
@@ -1029,6 +1074,8 @@ cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
 
+托管日志（`daemon logs`，以及设置了 `CC_LOG_FILE` 或 stderr 不是终端的运行）按设计只保留结构信息：每行保留时间、级别、源码 `函数:行号`、固定取值的 `startup_cause` 分类、按进程哈希的 `request_id` 和数值计数，消息正文和其余字段一律写为 `[redacted]`。需要查看完整错误信息时，请在终端前台运行 `cc-connect`。
+
 ---
 
 ## 多工作区模式
@@ -1055,6 +1102,8 @@ type = "claudecode"
 /workspace init <git-url>     克隆仓库并绑定
 /workspace unbind             解除绑定
 /workspace list               列出所有绑定
+/workspace recent             当前聊天用过的项目 / 工作区
+/workspace switch <id>        返回最近列表中的工作区
 ```
 
 ### 工作原理
@@ -1311,3 +1360,9 @@ proxy_password = ""
 
 完整说明见 [docs/telegram.md](./telegram.md#21-optional-use-a-proxy)（英文原文，
 `docs/telegram.md` 目前只有英文版）。该配置由 PR #389 引入。
+
+### 从 IM 返回之前的项目
+
+多工作区模式下，`/workspace recent` 展示当前聊天的绑定和最多五个之前用过的工作区。选择一行或复制该行的 `/workspace switch <id>`，即可返回并列出其中的会话。列表顺序变化不会改变引用目标；选择时会重新校验当前聊天的最近记录，目录不存在则拒绝切换。列表不包含其他频道的绑定；原 `/workspace list` 仍用于查看绑定总览。
+
+`/current` 和 `/status` 提供会话及历史入口。管理员在状态页还能选择 `/diff` 和 `/web`，仍受原来的权限和 Web 登录约束。`/diff` 复用 HTML 附件或文字回退，`/web` 返回已配置的 Web 地址；不会自动把本地服务开放给手机，也不会在链接中加入 token。

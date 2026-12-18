@@ -27,14 +27,15 @@ type wsTransport struct {
 	name    string
 	project string
 
-	mu             sync.RWMutex
-	caps           map[string]bool
-	conn           *websocket.Conn
-	writeMu        sync.Mutex
-	cancel         context.CancelFunc
-	onInbound      inboundHandler
-	onConnected    func()
-	onDisconnected func(error)
+	mu                sync.RWMutex
+	caps              map[string]bool
+	attachmentHandles bool
+	conn              *websocket.Conn
+	writeMu           sync.Mutex
+	cancel            context.CancelFunc
+	onInbound         inboundHandler
+	onConnected       func()
+	onDisconnected    func(error)
 
 	previewMu       sync.Mutex
 	previewRequests map[string]chan string
@@ -60,6 +61,12 @@ func (t *wsTransport) Capabilities() map[string]bool {
 func (t *wsTransport) setCaps(caps map[string]bool) {
 	t.mu.Lock()
 	t.caps = caps
+	t.mu.Unlock()
+}
+
+func (t *wsTransport) setAttachmentHandles(enabled bool) {
+	t.mu.Lock()
+	t.attachmentHandles = enabled
 	t.mu.Unlock()
 }
 
@@ -137,7 +144,10 @@ func (t *wsTransport) connectOnce(ctx context.Context) error {
 		return err
 	}
 
-	reg, err := json.Marshal(buildRegisterPayload(t.name, t.project, "websocket"))
+	t.mu.RLock()
+	attachmentHandles := t.attachmentHandles
+	t.mu.RUnlock()
+	reg, err := json.Marshal(buildRegisterPayloadWithOptions(t.name, t.project, "websocket", attachmentHandles))
 	if err != nil {
 		_ = conn.Close()
 		return err

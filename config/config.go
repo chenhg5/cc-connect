@@ -204,6 +204,13 @@ const (
 	DisplayModeQuiet   = "quiet"   // hide thinking/tool, all text appends to one card
 )
 
+// Narration values: where text an agent writes before a tool call or a
+// thinking block goes.
+const (
+	NarrationMessage  = "message"  // messages of their own (default)
+	NarrationProgress = "progress" // the turn's progress card; only the answer is a message
+)
+
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
@@ -212,6 +219,7 @@ type DisplayConfig struct {
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
 	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
+	Narration            *string `toml:"narration"`              // "message" (default) or "progress"
 	HistoryMaxLen        *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
 	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
@@ -593,9 +601,9 @@ type ProjectConfig struct {
 	Display    *DisplayConfig  `toml:"display,omitempty"`
 	Observe    *ObserveConfig  `toml:"observe,omitempty"`
 	References ReferenceConfig `toml:"references,omitempty"`
-	// FilterExternalSessions: when true, /list only shows sessions created by
-	// cc-connect, hiding sessions created by direct CLI usage in the same work_dir.
-	// Default is false (show all sessions).
+	// FilterExternalSessions is retained for config compatibility. Session commands
+	// always require uniquely tracked conversation ownership, independent of this
+	// legacy setting. Unknown CLI sessions are never implicitly claimed.
 	FilterExternalSessions *bool `toml:"filter_external_sessions,omitempty"`
 	// Shell overrides the global shell for this project. See Config.Shell.
 	Shell string `toml:"shell,omitempty"`
@@ -658,6 +666,9 @@ type CommandConfig struct {
 	Prompt      string `toml:"prompt"`   // prompt template (mutually exclusive with Exec)
 	Exec        string `toml:"exec"`     // shell command to execute (mutually exclusive with Prompt)
 	WorkDir     string `toml:"work_dir"` // optional: working directory for exec command
+	// Quiet (exec commands only) sends no progress message and stdout as
+	// plain text, nothing when stdout is empty; failures are still reported.
+	Quiet bool `toml:"quiet,omitempty"`
 }
 
 type LogConfig struct {
@@ -901,6 +912,22 @@ func projectQuietEffective(cfg *Config, proj *ProjectConfig) bool {
 		return *cfg.Quiet
 	}
 	return false
+}
+
+// EffectiveNarration resolves [display] narration: project, then global,
+// then "message". Values are matched case-insensitively, like card_mode.
+func EffectiveNarration(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.Narration != nil {
+		return normalizeNarration(*proj.Display.Narration)
+	}
+	if cfg.Display.Narration != nil {
+		return normalizeNarration(*cfg.Display.Narration)
+	}
+	return NarrationMessage
+}
+
+func normalizeNarration(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
 }
 
 // EffectiveDisplay resolves the per-project [projects.display] override on top
@@ -1195,6 +1222,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
 	}
+	if display.Narration != nil {
+		switch normalizeNarration(*display.Narration) {
+		case NarrationMessage, NarrationProgress:
+		default:
+			return fmt.Errorf("config: %s.narration must be \"message\" or \"progress\"", prefix)
+		}
+	}
 	return nil
 }
 
@@ -1205,9 +1239,10 @@ var supportedReferenceAgents = map[string]struct{}{
 }
 
 var supportedReferencePlatforms = map[string]struct{}{
-	"all":    {},
-	"feishu": {},
-	"weixin": {},
+	"all":       {},
+	"feishu":    {},
+	"weixin":    {},
+	"cloud_web": {},
 }
 
 var supportedReferenceDisplayPaths = map[string]struct{}{

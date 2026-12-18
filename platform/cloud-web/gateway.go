@@ -28,13 +28,14 @@ type gatewayTransport struct {
 	publicURL   string
 	sendPath    string
 
-	mu        sync.RWMutex
-	caps      map[string]bool
-	client    *http.Client
-	server    *http.Server
-	listener  net.Listener
-	cancel    context.CancelFunc
-	onInbound inboundHandler
+	mu                sync.RWMutex
+	caps              map[string]bool
+	attachmentHandles bool
+	client            *http.Client
+	server            *http.Server
+	listener          net.Listener
+	cancel            context.CancelFunc
+	onInbound         inboundHandler
 
 	previewMu       sync.Mutex
 	previewRequests map[string]chan string
@@ -77,6 +78,12 @@ func (t *gatewayTransport) Capabilities() map[string]bool {
 func (t *gatewayTransport) setCaps(caps map[string]bool) {
 	t.mu.Lock()
 	t.caps = caps
+	t.mu.Unlock()
+}
+
+func (t *gatewayTransport) setAttachmentHandles(enabled bool) {
+	t.mu.Lock()
+	t.attachmentHandles = enabled
 	t.mu.Unlock()
 }
 
@@ -129,7 +136,10 @@ func (t *gatewayTransport) Stop() error {
 }
 
 func (t *gatewayTransport) register(ctx context.Context) (map[string]bool, error) {
-	payload := buildRegisterPayload(t.name, t.project, "gateway")
+	t.mu.RLock()
+	attachmentHandles := t.attachmentHandles
+	t.mu.RUnlock()
+	payload := buildRegisterPayloadWithOptions(t.name, t.project, "gateway", attachmentHandles)
 	body, err := json.Marshal(map[string]any{
 		"register":   payload,
 		"public_url": t.publicURL,

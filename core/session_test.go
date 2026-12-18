@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"sync"
@@ -230,6 +231,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	if gen1 == gen2 {
 		t.Fatal("generation should advance after a break")
 	}
+	if s.ownsBusyLock(gen1) || !s.ownsBusyLock(gen2) {
+		t.Fatal("only the replacement turn may dispatch queued messages")
+	}
 	s.Unlock(gen1) // late unlock from the old holder
 	if !s.Busy() {
 		t.Fatal("late unlock with stale gen must be dropped; new holder's busy must survive")
@@ -237,6 +241,9 @@ func TestSession_LateUnlockDropped(t *testing.T) {
 	s.Unlock(gen2)
 	if s.Busy() {
 		t.Fatal("unlock with current gen should release the lock")
+	}
+	if s.ownsBusyLock(gen2) {
+		t.Fatal("released turn still appears to own the lock")
 	}
 }
 
@@ -1223,5 +1230,61 @@ func TestSession_ForceUnlock(t *testing.T) {
 	}
 	if s.ForceUnlock() {
 		t.Fatal("ForceUnlock on an unlocked session must be a no-op (false)")
+	}
+}
+
+func TestSession_AddHistoryWithMsgID(t *testing.T) {
+	sm := NewSessionManager("")
+	s := sm.GetOrCreateActive("web:chat-1:agent")
+	s.AddHistory("user", "legacy entry")
+	s.AddHistoryWithMsgID("user", "clean question", "msg-42")
+	s.AddHistoryWithMsgID("assistant", "answer", "msg-42")
+
+	entries := s.GetHistory(0)
+	if len(entries) != 3 {
+		t.Fatalf("got %d entries, want 3", len(entries))
+	}
+	if entries[0].PlatformMsgID != "" {
+		t.Fatalf("expected empty platform_msg_id for AddHistory, got %q", entries[0].PlatformMsgID)
+	}
+	if entries[1].PlatformMsgID != "msg-42" || entries[2].PlatformMsgID != "msg-42" {
+		t.Fatalf("unexpected platform_msg_id values: %+v", entries)
+	}
+
+	raw, err := json.Marshal(entries)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded []HistoryEntry
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if decoded[0].PlatformMsgID != "" || decoded[1].PlatformMsgID != "msg-42" || decoded[2].PlatformMsgID != "msg-42" {
+		t.Fatalf("round-trip mismatch: %+v", decoded)
+	}
+}
+
+// Close is the engine's persistence shutdown barrier: once it returns, Save
+// (including one from a late turn goroutine) must not recreate the store
+// directory. This is the invariant that keeps t.TempDir() cleanup from racing
+// sessions.Save().
+func TestSessionManager_CloseBlocksLateSaves(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	sm.GetOrCreateActive("user")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected initial store: %v", err)
+	}
+
+	sm.Close()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove store dir: %v", err)
+	}
+
+	sm.Save()
+	sm.GetOrCreateActive("late-user")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("store directory recreated after Close: err=%v", err)
 	}
 }
