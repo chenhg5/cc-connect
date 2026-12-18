@@ -2352,6 +2352,38 @@ func TestMgmt_ProjectDelete_Error(t *testing.T) {
 	}
 }
 
+func TestMgmt_ProjectDelete_LastProjectReturnsBadRequest(t *testing.T) {
+	mgmt, ts, _ := testManagementServer(t, "tok")
+	mgmt.SetRemoveProject(func(name string) error {
+		return errors.New("cannot delete the last project; add another project first")
+	})
+
+	req, err := http.NewRequest(http.MethodDelete, ts.URL+"/api/v1/projects/test-project", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Authorization", "Bearer tok")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
+	}
+	var body mgmtResponse
+	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
+		t.Fatal(err)
+	}
+	if body.OK {
+		t.Fatal("expected ok=false")
+	}
+	if !strings.Contains(body.Error, "last project") {
+		t.Fatalf("error = %q, want mention of last project", body.Error)
+	}
+}
+
 // ── Session switch edge cases ──
 
 func TestMgmt_SessionSwitch_Success(t *testing.T) {

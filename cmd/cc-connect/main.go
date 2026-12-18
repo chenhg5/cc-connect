@@ -1243,7 +1243,15 @@ func main() {
 			}
 			return config.AddPlatformToProject(projectName, config.PlatformConfig{Type: platType, Options: opts}, workDir, agentType)
 		})
-		mgmtSrv.SetRemoveProject(config.RemoveProject)
+		mgmtSrv.SetRemoveProject(func(projectName string) error {
+			if err := config.RemoveProject(projectName); err != nil {
+				if errors.Is(err, config.ErrLastProject) {
+					return core.ErrLastProject
+				}
+				return err
+			}
+			return nil
+		})
 		mgmtSrv.SetSaveProjectSettings(func(name string, u core.ProjectSettingsUpdate) error {
 			return config.SaveProjectSettings(name, config.ProjectSettingsUpdate{
 				Language:             u.Language,

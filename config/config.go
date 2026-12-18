@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -3836,6 +3837,9 @@ func SaveProviderRefs(projectName string, refs []string) error {
 	return fmt.Errorf("project %q not found", projectName)
 }
 
+// ErrLastProject is returned when attempting to remove the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
+
 // RemoveProject removes a project from the config file.
 func RemoveProject(projectName string) error {
 	configMu.Lock()
@@ -3846,10 +3850,10 @@ func RemoveProject(projectName string) error {
 	}
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
-			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
-			if len(cfg.Projects) == 0 {
-				cfg.Projects = nil
+			if len(cfg.Projects) <= 1 {
+				return ErrLastProject
 			}
+			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
 			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
 				return removeProjectBlock(raw, i)
 			})
