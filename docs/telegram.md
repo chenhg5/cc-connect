@@ -140,11 +140,22 @@ that reaches the agent:
 group_context = true
 ```
 
+> **Privacy:** with this option on, group text written by one allowed user can
+> be forwarded to the agent inside **another** user's session: when Bob
+> mentions the bot, Alice's recent messages in that group go into Bob's agent
+> session as context, even though Alice never addressed the bot. Everything
+> the agent session keeps (history, logs, the model provider) may then contain
+> Alice's text. Only enable it in groups whose members accept that, and use
+> `allow_from` to limit whose messages can be collected at all. It is off by
+> default.
+
 - The context is kept in memory per group (or forum topic): the last 20 text or
   caption messages from users who pass `allow_from` (bot commands are skipped).
-  With `strict_inbound_admission`, only messages that pass the strict checks are
-  kept, and a message addressed to the bot is kept only after it is
-  delivered.
+  With `strict_inbound_admission`, a message not addressed to the bot is kept
+  only if the engine's own admission check would accept it at that moment
+  (the same decision a delivery gets, without reserving anything); a message
+  the engine refuses is never kept. A message addressed to the bot is kept
+  only after it is delivered.
   The whole cache is capped at about one million characters across all groups;
   the groups updated least recently are dropped first. Nothing is written to disk.
 - It is incremental per session: messages already sent with an earlier wake-up

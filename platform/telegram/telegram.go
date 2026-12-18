@@ -566,10 +566,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
-			// Never delivered, so it gets no admission record of its own;
-			// in strict mode it still has to pass the same gate that
-			// precedes admission before it may be kept as context.
-			if recordContext && (!p.strictInbound || p.strictInboundEligible(msg)) {
+			// Never delivered, so it takes no admission record of its own;
+			// in strict mode the engine must still accept it exactly as it
+			// would a delivery (CheckInbound) before it may be kept as context.
+			if recordContext && (!p.strictInbound || p.strictContextAdmitted(msg, channelKey, sessionKey, userID)) {
 				p.recordGroupContext(channelKey, msg)
 			}
 			return
@@ -580,11 +580,7 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		if !p.strictInboundEligible(msg) {
 			return
 		}
-		token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
-			Platform: p, Namespace: channelKey, SessionKey: sessionKey,
-			ActorID: userID, MessageID: strconv.Itoa(msg.ID),
-			CreateTimeMs: int64(msg.Date) * 1000, TTL: 25 * time.Hour,
-		})
+		token, err := p.strictEngine.AdmitInbound(p.strictAdmissionRequest(msg, channelKey, sessionKey, userID))
 		if err != nil {
 			slog.Info("telegram: strict inbound admission rejected", "message_id", msg.ID, "error", err)
 			return
@@ -812,6 +808,31 @@ func (p *Platform) groupContextDelivered(msg *core.Message, tgMsg *models.Messag
 	if attached {
 		p.markGroupContextSent(msg.SessionKey, tgMsg.ID)
 	}
+}
+
+// strictAdmissionRequest is the engine admission identity of a Telegram message.
+func (p *Platform) strictAdmissionRequest(msg *models.Message, channelKey, sessionKey, userID string) core.InboundAdmissionRequest {
+	return core.InboundAdmissionRequest{
+		Platform: p, Namespace: channelKey, SessionKey: sessionKey,
+		ActorID: userID, MessageID: strconv.Itoa(msg.ID),
+		CreateTimeMs: int64(msg.Date) * 1000, TTL: 25 * time.Hour,
+	}
+}
+
+// strictContextAdmitted reports whether an undirected group message may be
+// kept as context in strict mode: it must pass the local precheck and the
+// engine's own admission decision for the same identity a delivery would use.
+// A message the engine refuses is never cached, so it cannot reach a later
+// directed message's context.
+func (p *Platform) strictContextAdmitted(msg *models.Message, channelKey, sessionKey, userID string) bool {
+	if !p.strictInboundEligible(msg) {
+		return false
+	}
+	if err := p.strictEngine.CheckInbound(p.strictAdmissionRequest(msg, channelKey, sessionKey, userID)); err != nil {
+		slog.Debug("telegram: group context refused by strict admission", "message_id", msg.ID, "error", err)
+		return false
+	}
+	return true
 }
 
 // strictInboundEligible reports whether msg passes the checks strict mode

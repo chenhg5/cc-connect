@@ -156,7 +156,34 @@ func (e *Engine) AdmitInbound(req InboundAdmissionRequest) (*InboundAdmission, e
 	if err := e.replayClaims.validateStrict(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrInboundUnavailable, err)
 	}
-	return a.admit(req)
+	return a.admit(req, true)
+}
+
+// CheckInbound runs the same strict admission decision as AdmitInbound
+// (registration, identity, TTL, duplicate, stale watermark, capacity) but
+// reserves nothing. Adapters use it for provider messages they will never
+// deliver yet still want to retain, e.g. undirected group text kept as
+// context: such a message must not outlive an engine refusal, and it must not
+// consume admission capacity or tombstone its ID either. nil means the engine
+// would have admitted req at this moment.
+func (e *Engine) CheckInbound(req InboundAdmissionRequest) error {
+	e.platformLifecycleMu.Lock()
+	a := e.admissions
+	e.platformLifecycleMu.Unlock()
+	if a == nil {
+		return ErrInboundUnavailable
+	}
+	e.dedupMu.RLock()
+	enabled := e.replayEnabled
+	e.dedupMu.RUnlock()
+	if !enabled {
+		return ErrInboundUnavailable
+	}
+	if err := e.replayClaims.validateStrict(); err != nil {
+		return fmt.Errorf("%w: %v", ErrInboundUnavailable, err)
+	}
+	_, err := a.admit(req, false)
+	return err
 }
 
 func sameInboundPlatformInstance(a, b Platform) bool {
@@ -167,7 +194,9 @@ func sameInboundPlatformInstance(a, b Platform) bool {
 	return av.Kind() == reflect.Pointer && bv.Kind() == reflect.Pointer && av.Type() == bv.Type() && av.Pointer() == bv.Pointer()
 }
 
-func (a *inboundAdmissions) admit(req InboundAdmissionRequest) (*InboundAdmission, error) {
+// admit applies the admission decision; with reserve=false it stops after the
+// decision and changes no state beyond expiring records that are already due.
+func (a *inboundAdmissions) admit(req InboundAdmissionRequest, reserve bool) (*InboundAdmission, error) {
 	registered := false
 	for _, p := range a.allowed {
 		if sameInboundPlatformInstance(p, req.Platform) {
@@ -225,6 +254,9 @@ func (a *inboundAdmissions) admit(req InboundAdmissionRequest) (*InboundAdmissio
 	}
 	if pending >= inboundMaxPending || perScope >= inboundMaxPerScope || total >= inboundMaxTotal || a.bytes+extraBytes > inboundMaxBytes || (!hasGeneration && a.nextGeneration == ^uint64(0)) {
 		return nil, ErrInboundCapacity
+	}
+	if !reserve {
+		return nil, nil
 	}
 	generation := a.generation[req.SessionKey]
 	if !hasGeneration {

@@ -3,6 +3,8 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -296,6 +298,58 @@ func TestStrictTelegramGroupContextAdmitsBeforeCaching(t *testing.T) {
 	p.groupContextMu.Unlock()
 	if cached != 0 {
 		t.Fatalf("messages that fail strict admission were cached: %d", cached)
+	}
+}
+
+// Undirected group text is kept only if the engine itself would admit it. Bob
+// is allowed by the adapter and passes the local precheck, but the engine
+// refuses him (his admission scope is full); his chatter must never reach a
+// later directed message from Alice.
+func TestStrictTelegramGroupContextEngineRefusedMemberNeverEntersContext(t *testing.T) {
+	p, e, a := strictTelegramHarness(t, filepath.Join(t.TempDir(), "sessions.json"))
+	p.allowFrom = "123,456"
+	p.groupContextEnabled = true
+	p.bot = newStubTelegramBot()
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+
+	now := int(time.Now().Unix())
+	bobSession := p.buildSessionKey(-100, 0, 456)
+	var held []*core.InboundAdmission
+	for i := 0; ; i++ {
+		tok, err := e.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: "-100", SessionKey: bobSession, ActorID: "456",
+			MessageID: fmt.Sprintf("held-%d", i), CreateTimeMs: int64(now) * 1000, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			if !errors.Is(err, core.ErrInboundCapacity) {
+				t.Fatalf("filling bob's scope: %v", err)
+			}
+			break
+		}
+		held = append(held, tok)
+	}
+	t.Cleanup(func() {
+		for _, tok := range held {
+			_ = e.CancelInbound(tok)
+		}
+	})
+
+	bob := strictTelegramGroupMessage(10, now, "bob secret plan")
+	bob.From = &models.User{ID: 456, Username: "bob"}
+	p.handleMessage(context.Background(), bob)
+	p.handleMessage(context.Background(), strictTelegramGroupMessage(11, now, "alice status update"))
+
+	directed := strictTelegramGroupMessage(12, now, "@mybot summarize")
+	directed.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: 6}}
+	p.handleMessage(context.Background(), directed)
+	expectStrictTelegramSend(t, a, "12")
+
+	got := p.groupContextText("-100", "later-session", 13)
+	if strings.Contains(got, "bob secret plan") {
+		t.Fatalf("text from a member the engine refused entered context: %q", got)
+	}
+	if !strings.Contains(got, "@alice: alice status update") {
+		t.Fatalf("admissible chatter was not kept: %q", got)
 	}
 }
 

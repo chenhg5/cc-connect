@@ -1362,6 +1362,8 @@ app_secret = "your-feishu-app-secret"
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # group_context = false  # If true, a group message that reaches the agent carries recent group messages (bounded, text only)
 #                        # 设为 true 时，群里发给 agent 的消息会附上最近的群聊上下文（有上限，仅文字）
+#                        # Privacy: allowed users' group text can be forwarded into another user's agent session (see docs/telegram.md)
+#                        # 隐私：开启后，allow_from 内其他成员的群聊文字会被转进另一个人的 agent 会话（详见 docs/telegram.md）
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
 #                             # so "card" is normalized to "compact". Set "legacy" to disable streaming edits.
