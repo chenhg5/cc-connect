@@ -777,7 +777,7 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		chatName := chatID
 		rctx := wsReplyContext{reqID: frame.Headers.ReqID, userID: body.From.UserID, chatID: chatID}
 
-		responseText, isPerm := parseWeComPermissionResponse(body.Event.EventKey)
+		responseText, isPerm := parseWeComCardAction(body.Event.EventKey)
 		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey:           sessionKey,
 			Platform:             "wecom",

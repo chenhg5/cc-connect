@@ -212,7 +212,7 @@ func TestHandlePendingPermission_WebSideRunFallback(t *testing.T) {
 	}
 	e.interactiveMu.Unlock()
 
-	msg := &Message{SessionKey: "test:chat:user1", ReplyCtx: "ctx"}
+	msg := &Message{SessionKey: "test:chat:user1", ReplyCtx: "ctx", IsPermissionResponse: true}
 	if !e.handlePendingPermission(p, msg, "allow", "") {
 		t.Fatal("expected the web side run's permission to be handled")
 	}
@@ -254,10 +254,12 @@ func TestBridgeMessage_SessionIDBecomesTargetSessionID(t *testing.T) {
 func putWaitingState(e *Engine, p Platform, key, reqID, cbID string) *recordingAgentSession {
 	rec := &recordingAgentSession{}
 	e.interactiveMu.Lock()
+	base, _, _ := strings.Cut(key, webSideRunMarker)
 	e.interactiveStates[key] = &interactiveState{
-		agentSession: rec,
-		platform:     p,
-		replyCtx:     "ctx",
+		agentSession:   rec,
+		platform:       p,
+		replyCtx:       "ctx",
+		baseSessionKey: base,
 		pending: &pendingPermission{
 			RequestID:  reqID,
 			CallbackID: cbID,
@@ -269,11 +271,22 @@ func putWaitingState(e *Engine, p Platform, key, reqID, cbID string) *recordingA
 	return rec
 }
 
-func waitForCalls(t *testing.T, rec *recordingAgentSession, want int) {
+// pendingResolved returns the Resolved channel of key's waiting prompt. It is
+// closed after the answer reached the agent, so reading the recorder after it
+// is race-free.
+func pendingResolved(t *testing.T, e *Engine, key string) chan struct{} {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) && rec.calls < want {
-		time.Sleep(10 * time.Millisecond)
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	return e.interactiveStates[key].pending.Resolved
+}
+
+func waitResolved(t *testing.T, done chan struct{}) {
+	t.Helper()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("the prompt was not answered")
 	}
 }
 
@@ -283,10 +296,11 @@ func TestTargetSession_TypedAnswerGoesToPickedSession(t *testing.T) {
 	e, p, _, key, older, _ := newWebTargetEngine(t)
 	active := putWaitingState(e, p, key, "req-active", "cb-active")
 	side := putWaitingState(e, p, key+webSideRunMarker+older.ID, "req-web", "cb-web")
+	sideDone := pendingResolved(t, e, key+webSideRunMarker+older.ID)
 
 	e.ReceiveMessage(p, &Message{SessionKey: key, Content: "allow", ReplyCtx: "ctx", TargetSessionID: older.ID})
 
-	waitForCalls(t, side, 1)
+	waitResolved(t, sideDone)
 	if side.calls != 1 || side.lastID != "req-web" {
 		t.Fatalf("picked session RespondPermission = (%d, %q), want one for req-web", side.calls, side.lastID)
 	}

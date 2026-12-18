@@ -71,11 +71,12 @@ export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, s
     send({
       type: 'card_action',
       session_key: sessionKey,
+      session_id: sessionId || undefined,
       action,
       reply_ctx: sessionKey,
       project: projectName || '',
     });
-  }, [send, sessionKey, projectName]);
+  }, [send, sessionKey, sessionId, projectName]);
 
   const sendPreviewAck = useCallback((refId: string, handle: string) => {
     send({ type: 'preview_ack', ref_id: refId, preview_handle: handle });

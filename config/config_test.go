@@ -2078,6 +2078,73 @@ func TestLoadRejectsNegativeRelayTimeout(t *testing.T) {
 	}
 }
 
+func TestBackgroundConfigResolve(t *testing.T) {
+	enabled, disabled := true, false
+	customLimit, unlimited := 2, -1
+	tests := []struct {
+		name        string
+		cfg         BackgroundConfig
+		wantEnabled bool
+		wantLimit   int
+	}{
+		{"unset defaults off with cap 3", BackgroundConfig{}, false, 3},
+		{"enabled uses default cap", BackgroundConfig{Enabled: &enabled}, true, 3},
+		{"enabled preserves custom cap", BackgroundConfig{Enabled: &enabled, MaxTasks: &customLimit}, true, 2},
+		{"disabled keeps default cap", BackgroundConfig{Enabled: &disabled}, false, 3},
+		{"disabled preserves unlimited", BackgroundConfig{Enabled: &disabled, MaxTasks: &unlimited}, false, -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEnabled, gotLimit := tc.cfg.Resolve()
+			if gotEnabled != tc.wantEnabled || gotLimit != tc.wantLimit {
+				t.Fatalf("Resolve() = (%v, %d), want (%v, %d)", gotEnabled, gotLimit, tc.wantEnabled, tc.wantLimit)
+			}
+		})
+	}
+}
+
+func TestLoadBackgroundMaxTasks(t *testing.T) {
+	fixture := func(maxTasks int) string {
+		return fmt.Sprintf(`
+[background]
+max_tasks = %d
+
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/alpha"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`, maxTasks)
+	}
+
+	for _, maxTasks := range []int{-1, 0, 3} {
+		cfg, err := Load(writeConfigFixture(t, fixture(maxTasks)))
+		if err != nil {
+			t.Fatalf("max_tasks=%d: Load returned error: %v", maxTasks, err)
+		}
+		if cfg.Background.MaxTasks == nil || *cfg.Background.MaxTasks != maxTasks {
+			t.Fatalf("max_tasks=%d: parsed %+v", maxTasks, cfg.Background.MaxTasks)
+		}
+	}
+
+	_, err := Load(writeConfigFixture(t, fixture(-2)))
+	if err == nil {
+		t.Fatal("max_tasks=-2 should be rejected")
+	}
+	if !strings.Contains(err.Error(), "background.max_tasks must be >= -1") {
+		t.Fatalf("error = %q, want background.max_tasks validation", err.Error())
+	}
+}
+
 func TestLoadRejectsInvalidRelayVisibility(t *testing.T) {
 	configPath := writeConfigFixture(t, relayConfigInvalidVisibilityFixture)
 

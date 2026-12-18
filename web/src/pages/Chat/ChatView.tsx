@@ -19,6 +19,7 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { cn } from '@/lib/utils';
+import { frameBelongsToView } from './bridgeFrameFilter';
 
 // ── Markdown renderers ───────────────────────────────────────
 
@@ -303,6 +304,7 @@ export default function ChatView() {
   const bridgeCfg = bridgeAvailability.config;
   // Whether the user explicitly picked a session from the drawer
   const [userPickedSession, setUserPickedSession] = useState(false);
+  const frameViewRef = useRef({ sessionKey: '', pickedSessionId: '', pickedIsActive: false });
 
   // UI state
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -330,6 +332,11 @@ export default function ChatView() {
     ? currentSession.id
     : '';
   sessionKeyRef.current = sessionKey;
+  frameViewRef.current = {
+    sessionKey,
+    pickedSessionId: targetSessionId,
+    pickedIsActive: !!currentSession?.active,
+  };
 
   // Load project sessions and auto-select latest
   const fetchData = useCallback(async () => {
@@ -402,8 +409,14 @@ export default function ChatView() {
 
   // Handle bridge incoming messages — only process messages for the current session
   const handleBridgeMessage = useCallback((msg: BridgeIncoming) => {
-    const msgKey = (msg as any).session_key;
-    if (msgKey && sessionKeyRef.current && msgKey !== sessionKeyRef.current) {
+    // Keep output of other chats and other sessions of this chat out.
+    if (!frameBelongsToView(msg as any, frameViewRef.current)) {
+      // The engine waits for this ack before streaming; a turn of another
+      // session of this chat must not stall because it is not in view.
+      if (msg.type === 'preview_start' && (msg as any).session_key === frameViewRef.current.sessionKey) {
+        const ps = msg as Extract<BridgeIncoming, { type: 'preview_start' }>;
+        sendPreviewAck(ps.ref_id, `web-preview-${++previewHandleCounter.current}`);
+      }
       return;
     }
 
