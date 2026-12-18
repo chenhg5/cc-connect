@@ -108,6 +108,7 @@ type Config struct {
 	Relay              RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
 	Cron               CronConfig              `toml:"cron"`
 	Queue              QueueConfig             `toml:"queue"`
+	Background         BackgroundConfig        `toml:"background"`
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
@@ -159,6 +160,22 @@ type CronConfig struct {
 // QueueConfig controls the per-session message queue.
 type QueueConfig struct {
 	MaxDepth *int `toml:"max_depth"` // max queued messages per session; default 5
+}
+
+// BackgroundConfig controls the /bg and /fg background conversation lanes.
+type BackgroundConfig struct {
+	Enabled  *bool `toml:"enabled"`   // default false
+	MaxTasks *int  `toml:"max_tasks"` // max concurrently running background tasks per chat; default 3, 0 disables, -1 = unlimited
+}
+
+// Resolve keeps startup, live reload and the management API on the same defaults.
+func (c BackgroundConfig) Resolve() (enabled bool, maxTasks int) {
+	enabled = c.Enabled != nil && *c.Enabled
+	maxTasks = 3
+	if c.MaxTasks != nil {
+		maxTasks = *c.MaxTasks
+	}
+	return enabled, maxTasks
 }
 
 // WebhookConfig controls the external HTTP webhook endpoint.
@@ -543,6 +560,19 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// ModelScope controls what `/model switch` changes. "global" (default,
+	// also used when empty) switches the agent's model for the current and
+	// all future sessions. "session" pins the model to the current session
+	// only; other sessions keep their model and new sessions start with the
+	// configured default model. "session" requires an agent that supports
+	// per-session model overrides (claudecode, codex, opencode).
+	ModelScope string `toml:"model_scope,omitempty"`
+
+	// AutoNameSessions names new sessions after the chat and sender of their
+	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
+	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
+	// names always win. Default false.
+	AutoNameSessions bool `toml:"auto_name_sessions,omitempty"`
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
@@ -1145,6 +1175,9 @@ func (c *Config) validateInternal(permissive bool) error {
 	if c.Relay.TimeoutSecs != nil && *c.Relay.TimeoutSecs < 0 {
 		return fmt.Errorf("config: relay.timeout_secs must be >= 0")
 	}
+	if c.Background.MaxTasks != nil && *c.Background.MaxTasks < -1 {
+		return fmt.Errorf("config: background.max_tasks must be >= -1 (-1 = unlimited, 0 = disabled)")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Relay.Visibility)) {
 	case "", "full", "summary", "none":
 	default:
@@ -1187,6 +1220,11 @@ func (c *Config) validateInternal(permissive bool) error {
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.ModelScope)) {
+		case "", "global", "session":
+		default:
+			return fmt.Errorf("config: %s.model_scope must be \"global\" or \"session\", got %q", prefix, proj.ModelScope)
 		}
 		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
 		case "", "queue", "steer":
@@ -4036,6 +4074,7 @@ func GetGlobalSettings() map[string]any {
 		queueMax = *cfg.Queue.MaxDepth
 	}
 	result["queue_max_depth"] = queueMax
+	result["background_enabled"], result["background_max_tasks"] = cfg.Background.Resolve()
 	return result
 }
 
@@ -4054,6 +4093,8 @@ type GlobalSettingsUpdate struct {
 	RateLimitMax       *int    `json:"rate_limit_max_messages"`
 	RateLimitWindow    *int    `json:"rate_limit_window_secs"`
 	QueueMaxDepth      *int    `json:"queue_max_depth"`
+	BackgroundEnabled  *bool   `json:"background_enabled"`
+	BackgroundMaxTasks *int    `json:"background_max_tasks"`
 }
 
 // SaveGlobalSettings persists global settings to config.toml.
@@ -4109,6 +4150,12 @@ func SaveGlobalSettings(u GlobalSettingsUpdate) error {
 	}
 	if u.QueueMaxDepth != nil {
 		cfg.Queue.MaxDepth = u.QueueMaxDepth
+	}
+	if u.BackgroundEnabled != nil {
+		cfg.Background.Enabled = u.BackgroundEnabled
+	}
+	if u.BackgroundMaxTasks != nil {
+		cfg.Background.MaxTasks = u.BackgroundMaxTasks
 	}
 	return saveSettingsDocument(data, cfg, globalSettingsEdits(u))
 }

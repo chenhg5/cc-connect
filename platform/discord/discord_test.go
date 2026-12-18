@@ -413,73 +413,64 @@ func TestResolveCronReplyTarget_ReusesExistingThreadKey(t *testing.T) {
 	}
 }
 
-func TestSendWithButtons_UsesFollowupComponents(t *testing.T) {
-	requests := make([]string, 0, 2)
+func TestSendWithButtons_InteractionSendsEachResultOnce(t *testing.T) {
+	var calls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		requests = append(requests, r.URL.Path)
-		var payload map[string]any
-		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
-			t.Fatalf("decode request: %v", err)
+		call := calls.Add(1)
+		var payload struct {
+			Content    string
+			Components []struct {
+				Components []struct {
+					ID string `json:"custom_id"`
+				}
+			}
 		}
-		switch {
-		case strings.Contains(r.URL.Path, "/messages/@original"):
-			if payload["content"] != "choose mode" {
-				t.Fatalf("original content = %#v, want choose mode", payload["content"])
-			}
-		case strings.Contains(r.URL.Path, "/webhooks/app-1/token-1"):
-			if payload["content"] != "choose mode" {
-				t.Fatalf("followup content = %#v, want choose mode", payload["content"])
-			}
-			components, ok := payload["components"].([]any)
-			if !ok || len(components) != 1 {
-				t.Fatalf("components = %#v, want one row", payload["components"])
-			}
-			row := components[0].(map[string]any)
-			rowComponents := row["components"].([]any)
-			if rowComponents[0].(map[string]any)["custom_id"] != "cmd:/mode default" {
-				t.Fatalf("button0 = %#v, want cmd:/mode default", rowComponents[0])
-			}
-			if rowComponents[1].(map[string]any)["custom_id"] != "cmd:/mode yolo" {
-				t.Fatalf("button1 = %#v, want cmd:/mode yolo", rowComponents[1])
-			}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			t.Errorf("decode request: %v", err)
+		}
+		want := fmt.Sprintf("result %d", call)
+		if payload.Content != want || len(payload.Components) != 1 || len(payload.Components[0].Components) != 2 ||
+			payload.Components[0].Components[0].ID != "cmd:/foreground 2" || payload.Components[0].Components[1].ID != "cmd:/background show 2" {
+			t.Errorf("request %d must include %q and both controls, got %+v", call, want, payload)
+		}
+		original := strings.HasSuffix(r.URL.Path, "/messages/@original")
+		if (call == 1 && (!original || r.Method != http.MethodPatch)) || (call == 2 && (original || r.Method != http.MethodPost)) {
+			t.Errorf("unexpected interaction request %d: %s %s", call, r.Method, r.URL.Path)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprint(w, `{"id":"msg-1","channel_id":"ch-1"}`)
 	}))
 	defer server.Close()
-
-	oldEndpointDiscord := discordgo.EndpointDiscord
-	oldEndpointAPI := discordgo.EndpointAPI
-	oldEndpointChannels := discordgo.EndpointChannels
-	oldEndpointWebhooks := discordgo.EndpointWebhooks
-	discordgo.EndpointDiscord = server.URL + "/"
-	discordgo.EndpointAPI = discordgo.EndpointDiscord + "api/v" + discordgo.APIVersion + "/"
-	discordgo.EndpointChannels = discordgo.EndpointAPI + "channels/"
-	discordgo.EndpointWebhooks = discordgo.EndpointAPI + "webhooks/"
-	defer func() {
-		discordgo.EndpointDiscord = oldEndpointDiscord
-		discordgo.EndpointAPI = oldEndpointAPI
-		discordgo.EndpointChannels = oldEndpointChannels
-		discordgo.EndpointWebhooks = oldEndpointWebhooks
-	}()
-
-	s, err := discordgo.New("Bot test-token")
-	if err != nil {
-		t.Fatalf("discordgo.New() error = %v", err)
-	}
-	s.Client = server.Client()
-
-	p := &Platform{session: s}
+	p := &Platform{session: newTestDiscordSession(t, server)}
 	rc := &interactionReplyCtx{interaction: &discordgo.Interaction{AppID: "app-1", Token: "token-1"}}
-	err = p.SendWithButtons(context.Background(), rc, "choose mode", [][]core.ButtonOption{{
-		{Text: "Default", Data: "cmd:/mode default"},
-		{Text: "YOLO", Data: "cmd:/mode yolo"},
-	}})
-	if err != nil {
-		t.Fatalf("SendWithButtons() error = %v", err)
+	buttons := [][]core.ButtonOption{{
+		{Text: "Continue", Data: "cmd:/foreground 2"},
+		{Text: "Details", Data: "cmd:/background show 2"},
+	}}
+	for i := 1; i <= 2; i++ {
+		if err := p.SendWithButtons(context.Background(), rc, fmt.Sprintf("result %d", i), buttons); err != nil {
+			t.Fatal(err)
+		}
+		if got := calls.Load(); got != int32(i) {
+			t.Fatalf("sent %d results in %d requests, want one request each", i, got)
+		}
 	}
-	if len(requests) != 2 {
-		t.Fatalf("requests = %v, want 2", requests)
+}
+
+func TestSendWithButtons_InteractionRejectsOversizedResultBeforeSending(t *testing.T) {
+	var calls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"id":"msg-1","channel_id":"ch-1"}`)
+	}))
+	defer server.Close()
+	p := &Platform{session: newTestDiscordSession(t, server)}
+	rc := &interactionReplyCtx{interaction: &discordgo.Interaction{AppID: "app-1", Token: "token-1"}}
+	err := p.SendWithButtons(context.Background(), rc, strings.Repeat("a", maxDiscordLen+1),
+		[][]core.ButtonOption{{{Text: "Continue", Data: "cmd:/foreground 2"}}})
+	if err != core.ErrNotSupported || rc.firstDone || calls.Load() != 0 {
+		t.Fatalf("oversized interaction must fall back before sending: err=%v firstDone=%v calls=%d", err, rc.firstDone, calls.Load())
 	}
 }
 
@@ -488,11 +479,6 @@ func TestSendWithButtons_PreservesMultipleRows(t *testing.T) {
 		var payload map[string]any
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			t.Fatalf("decode request: %v", err)
-		}
-		if strings.Contains(r.URL.Path, "/messages/@original") {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = fmt.Fprint(w, `{"id":"msg-1","channel_id":"ch-1"}`)
-			return
 		}
 		components, ok := payload["components"].([]any)
 		if !ok || len(components) != 2 {
@@ -660,6 +646,12 @@ func TestHandleComponentInteraction_DispatchesAskQuestionOption(t *testing.T) {
 }
 
 func TestDiscordComponentCommandRejectsUnknownPermissionAction(t *testing.T) {
+	if command, isPermission, ok := discordComponentCommand("perm:request:allow"); !ok || !isPermission || command != "perm:request:allow" {
+		t.Fatalf("lost permission request binding: (%q, %v, %v)", command, isPermission, ok)
+	}
+	if _, _, ok := discordComponentCommand("perm:request:other"); ok {
+		t.Fatal("accepted invalid scoped action")
+	}
 	if command, isPermission, ok := discordComponentCommand("perm:allow_all"); !ok || !isPermission || command != "allow all" {
 		t.Fatalf("allow-all component = (%q, %v, %v), want (allow all, true, true)", command, isPermission, ok)
 	}
@@ -1167,7 +1159,7 @@ func TestSendChannelReply_WithoutMessageIDFallsBackToChannelSend(t *testing.T) {
 	s.Client = server.Client()
 
 	p := &Platform{session: s}
-	err = p.sendChannelReply(replyContext{channelID: "ch-1"}, "language set to English")
+	err = p.sendChannelReply(context.Background(), replyContext{channelID: "ch-1"}, "language set to English")
 	if err != nil {
 		t.Fatalf("sendChannelReply() error = %v", err)
 	}

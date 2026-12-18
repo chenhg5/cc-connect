@@ -47,13 +47,9 @@
 <details open>
 <summary>赞助商</summary>
 
-[![Kimi](https://gcdn.moonshot.cn/growth-cdn/sponsor/kimi-zh.png)](https://www.kimi.com/code/?aff=cc-connect)
+[![myco](assets/sponsors/myco-banner-zh.png)](https://github.com/myco-ai/myco)
 
-感谢 [Kimi](https://www.kimi.com/code/?aff=cc-connect) 赞助本项目！[Kimi K3](https://www.kimi.com/blog/kimi-k3) 是 Moonshot AI 迄今能力最强的模型，也是全球首个开源 3T 级模型。K3 拥有 2.8T 参数、原生视觉能力与 100 万 Token 上下文，在长程编码、知识工作和推理任务中展现前沿性能。
-
-通过 cc-connect，你可以将本地运行的 Kimi CLI 连接到飞书、钉钉、Telegram、Slack、Discord、企业微信等即时通讯工具，随时让 Kimi 阅读和修改代码、排查问题、执行命令与处理自动化任务。
-
-cc-connect 已支持 Kimi CLI。立即体验 **Kimi Code 订阅**（[中文站](https://www.kimi.com/code?aff=cc-connect)｜[Global](https://www.kimi.ai/code?aff=cc-connect)），或前往 Kimi 开放平台（[中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect)｜[Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)）使用 API。
+**[myco](https://github.com/myco-ai/myco)**：cc-connect 作者的新项目，一个开源 App 管好 Claude Code、Codex 和你所有的 agent，电脑和手机上都能用。cc-connect 把 agent 带进聊天软件；myco 把你所有的 agent 和电脑放进同一个项目，共享记忆。MIT 开源，自建 Hub，无遥测。
 
 ---
 
@@ -436,11 +432,27 @@ cc-connect update --pre     # 含预发布版本
 
 ```
 /new [名称]            创建新会话
-/list                  列出所有会话
+/list                  列出当前对话下的会话
 /switch <id>           切换会话
 /current               查看当前会话
 /dir [路径|reset]      查看、切换或重置工作目录
+/bg                    把运行中的任务转入后台，空闲时查看已有任务
+/bg list [页码]        查看待处理、运行中和最近结束的任务
+/bg history [页码]     浏览历史任务和已归档的对话
+/bg show <序号>        查看最近的问题和结果，保持当前对话不变
+/bg stop <序号>        停止后台任务并保留会话
+/fg [序号]             切回指定任务，省略编号时显示概览
 ```
+
+后台任务为按需开启功能，需先设置 `[background] enabled = true`。长任务运行时发送 `/bg`，
+就能在同一个聊天里开始新对话。开启后每个聊天最多可同时运行 **3 个后台任务**。
+后台省略中间过程，结束时显示任务编号、原问题摘要和结果。
+普通消息只发给前台。后台任务需要授权时，请使用对应按钮、`/bg allow 1` 或 `/bg deny 1`。
+
+多个任务可能共用工作目录，请避免同时修改相同文件。详见[后台任务](docs/usage.zh-CN.md#后台任务)。
+
+默认情况下，可恢复的后台进程空闲 15 分钟后会关闭，对话记录仍然保留。
+项目选项 `agent_session_idle_timeout_mins` 对前后台会话都生效，显式设为 `0` 可关闭进程回收。
 
 项目配置也可以开启“长时间空闲后自动切到新会话”：
 

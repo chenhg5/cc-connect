@@ -338,7 +338,15 @@ func (hs *HeartbeatScheduler) execute(entry *heartbeatEntry) {
 	cfg := entry.config
 
 	if cfg.OnlyWhenIdle {
-		session := entry.engine.sessions.GetOrCreateActive(cfg.SessionKey)
+		// /bg: "idle" means the foreground conversation is idle; a background
+		// lane being busy must not suppress the heartbeat. The lane lives in
+		// the workspace-aware SessionManager, not always the global one.
+		_, sessions := entry.engine.sessionContextForKey(cfg.SessionKey)
+		if sessions == nil {
+			sessions = entry.engine.sessions
+		}
+		lane := sessions.ForegroundLane(cfg.SessionKey)
+		session := sessions.GetOrCreateActive(lane.Key)
 		if gen, ok := session.TryLock(); !ok {
 			slog.Debug("heartbeat: session busy, skipping", "project", entry.project, "session_key", cfg.SessionKey)
 			hs.mu.Lock()
