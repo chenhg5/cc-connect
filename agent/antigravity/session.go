@@ -201,7 +201,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, preConversations, time.Now())
+		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, preConversations, time.Now(), strings.TrimSpace(fullPrompt) == "/compact")
 	}()
 
 	return nil
@@ -271,7 +271,7 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	return args
 }
 
-func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time) {
+func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time, compact bool) {
 	defer as.wg.Done()
 	hasResponse := false
 	reportedError := false
@@ -316,6 +316,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		sid := as.CurrentSessionID()
 		stderrMsg := redactAgyStderr(stderrBuf.String(), cmd.Env)
 		var processErr error
+		// A successful native /compact can write a checkpoint without any text.
+		compacted := compact && parser.checkpointDone && parser.resultSucceeded
 		// Only a nonblank terminal response can override a late process error.
 		if err != nil && !reportedError && !parser.resultHasResponse {
 			if stderrMsg != "" {
@@ -323,7 +325,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			} else {
 				processErr = fmt.Errorf("agy process failed: %w", err)
 			}
-		} else if !hasResponse && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
+		} else if !hasResponse && !compacted && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
 			if stderrMsg != "" {
 				processErr = fmt.Errorf("agy returned no response: %s", stderrMsg)
 			} else {

@@ -12,6 +12,8 @@ import (
 type agyOutputParser struct {
 	resultReceived    bool
 	resultHasResponse bool
+	resultSucceeded   bool
+	checkpointDone    bool
 	sessionID         string
 	hasText           bool
 	toolSteps         map[int]bool
@@ -93,6 +95,8 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 	case "step_update":
 		step := envelope.StepUpdate
 		switch step.StepType {
+		case "checkpoint":
+			p.checkpointDone = p.checkpointDone || strings.EqualFold(step.State, "DONE")
 		case "agent_response":
 			if step.TextDelta != "" {
 				// Whitespace belongs in the stream but does not replace a terminal response.
@@ -151,6 +155,7 @@ func (p *agyOutputParser) parseLine(line []byte) (recognized bool, events []core
 			break
 		}
 		p.resultReceived = true
+		p.resultSucceeded = result.Error == "" && strings.EqualFold(result.Status, "SUCCESS")
 		if strings.TrimSpace(result.Response) != "" {
 			p.resultHasResponse = true
 			if !p.hasText {

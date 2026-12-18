@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -637,6 +638,67 @@ func TestAntigravitySession_StreamResponseDiagnostics(t *testing.T) {
 					}
 				case <-deadline:
 					t.Fatal("timeout waiting for response diagnostics")
+				}
+			}
+		})
+	}
+}
+
+func TestAntigravitySession_NativeCompactRequiresCompletedCheckpoint(t *testing.T) {
+	mode := os.Getenv("CC_AGY_COMPACT_TEST")
+	if mode != "" {
+		state := "DONE"
+		if mode == "incomplete" {
+			state = "RUNNING"
+		}
+		fmt.Printf(`{"event":"step_update","step_update":{"step_type":"checkpoint","state":%q}}`+"\n", state)
+		fmt.Println(`{"event":"result","result":{"status":"SUCCESS"}}`)
+		if mode == "failed-process" {
+			os.Exit(2)
+		}
+		os.Exit(0)
+	}
+
+	for _, tt := range []struct {
+		name, prompt, wantError string
+	}{
+		{"completed", (&Agent{}).CompressCommand(), ""},
+		{"incomplete", "/compact", "without producing a response"},
+		{"ordinary-prompt", "test prompt", "without producing a response"},
+		{"failed-process", "/compact", "agy process failed"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			s, err := newAntigravitySession(ctx, os.Args[0],
+				[]string{"-test.run=^TestAntigravitySession_NativeCompactRequiresCompletedCheckpoint$", "--"},
+				t.TempDir(), "", "", "yolo", "existing-session", []string{"CC_AGY_COMPACT_TEST=" + tt.name}, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+			if err := s.Send(tt.prompt, "", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			var responseErr error
+			for {
+				select {
+				case e := <-s.Events():
+					switch e.Type {
+					case core.EventError:
+						responseErr = e.Error
+					case core.EventResult:
+						if (tt.wantError == "" && responseErr != nil) ||
+							(tt.wantError != "" && (responseErr == nil || !strings.Contains(responseErr.Error(), tt.wantError))) {
+							t.Fatalf("turn error = %v, want %q", responseErr, tt.wantError)
+						}
+						if !e.Done || e.SessionID != "existing-session" {
+							t.Fatalf("unexpected terminal event: %+v", e)
+						}
+						return
+					}
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
 				}
 			}
 		})
