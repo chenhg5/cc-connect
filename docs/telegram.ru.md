@@ -90,6 +90,12 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   "id1,id2" → only these Telegram user IDs can interact with the bot.
 # allow_from = "123456789"
 
+# quiet_group_queue_notice: in groups, skip the "message queued" reply sent
+# when a message arrives while the agent is still busy. The message is still
+# queued and answered in order; a "queue full" notice is still sent because
+# that message is dropped. Private chats are unaffected. Default false.
+# quiet_group_queue_notice = true
+
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
 #   http://127.0.0.1:7890
