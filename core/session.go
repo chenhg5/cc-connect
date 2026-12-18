@@ -41,6 +41,12 @@ type Session struct {
 	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
 	HistoryBootstrappedAgentType string `json:"history_bootstrapped_agent_type,omitempty"`
 	HistoryBootstrapPending      bool   `json:"history_bootstrap_pending,omitempty"`
+	// LastAgentPrompt is the exact prompt last sent to the agent, and
+	// LastAgentPromptHadAttachments whether that turn carried images or
+	// files. /retry uses them to find the turn to revert by exact match and
+	// to refuse turns whose attachments it cannot replay.
+	LastAgentPrompt               string `json:"last_agent_prompt,omitempty"`
+	LastAgentPromptHadAttachments bool   `json:"last_agent_prompt_had_attachments,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -535,6 +541,75 @@ func (s *Session) MarkHistoryBootstrapped(agentType string) {
 	s.HistoryBootstrappedAgentType = agentType
 	s.HistoryBootstrapPending = false
 	s.mu.Unlock()
+}
+
+// LatestUserContent returns the content of the latest user history entry.
+func (s *Session) LatestUserContent() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			return s.History[i].Content, true
+		}
+	}
+	return "", false
+}
+
+// RevertLatestTurn removes the latest user entry and everything after it.
+// The recorded last agent prompt belonged to that turn, so it is cleared.
+func (s *Session) RevertLatestTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			s.History = s.History[:i]
+			s.LastAgentPrompt = ""
+			s.LastAgentPromptHadAttachments = false
+			return true
+		}
+	}
+	return false
+}
+
+// RecordAgentPrompt remembers the exact prompt sent to the agent for the
+// current turn and whether it carried attachments.
+func (s *Session) RecordAgentPrompt(prompt string, hadAttachments bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = prompt
+	s.LastAgentPromptHadAttachments = hadAttachments
+}
+
+// LastAgentPromptInfo returns what RecordAgentPrompt stored.
+// ClearAgentPrompt forgets the recorded prompt, so /retry refuses to roll
+// back until a later turn is sent successfully. Used when a turn never
+// reached the agent or is not a local user turn.
+func (s *Session) ClearAgentPrompt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+}
+
+func (s *Session) LastAgentPromptInfo() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.LastAgentPrompt, s.LastAgentPromptHadAttachments
+}
+
+// DropTrailingUserEntry removes the last history entry when it is a user
+// entry with exactly this content, undoing a turn whose send failed.
+func (s *Session) DropTrailingUserEntry(content string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.History)
+	if n == 0 || s.History[n-1].Role != "user" || s.History[n-1].Content != content {
+		return false
+	}
+	s.History = s.History[:n-1]
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+	return true
 }
 
 // UserMeta stores the identity and display info for a session key.
@@ -1219,19 +1294,21 @@ func (sm *SessionManager) saveLocked() {
 			s.AgentSessionID = ""
 		}
 		snapSessions[id] = &Session{
-			ID:                           s.ID,
-			Name:                         s.Name,
-			AgentSessionID:               agentSID,
-			AgentType:                    s.AgentType,
-			AgentCwd:                     s.AgentCwd,
-			PastAgentSessionIDs:          append([]string(nil), s.PastAgentSessionIDs...),
-			HiddenFromList:               s.HiddenFromList,
-			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
-			HistoryBootstrapPending:      s.HistoryBootstrapPending,
-			History:                      append([]HistoryEntry(nil), s.History...),
-			CreatedAt:                    s.CreatedAt,
-			UpdatedAt:                    s.UpdatedAt,
-			LastUserActivity:             s.LastUserActivity,
+			ID:                            s.ID,
+			Name:                          s.Name,
+			AgentSessionID:                agentSID,
+			AgentType:                     s.AgentType,
+			AgentCwd:                      s.AgentCwd,
+			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
+			HiddenFromList:                s.HiddenFromList,
+			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
+			HistoryBootstrapPending:       s.HistoryBootstrapPending,
+			LastAgentPrompt:               s.LastAgentPrompt,
+			LastAgentPromptHadAttachments: s.LastAgentPromptHadAttachments,
+			History:                       append([]HistoryEntry(nil), s.History...),
+			CreatedAt:                     s.CreatedAt,
+			UpdatedAt:                     s.UpdatedAt,
+			LastUserActivity:              s.LastUserActivity,
 			// #1731: explicit-activation timestamp must survive a process
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
