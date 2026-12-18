@@ -22505,6 +22505,7 @@ func (e *Engine) applyPromptContext(content, rawContent, userID, userName, platf
 	ctx, cancel := context.WithTimeout(e.ctx, cfg.timeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sh", "-c", cfg.command)
+	preparePromptContextCmd(cmd)
 	cmd.WaitDelay = time.Second
 	cmd.Stdin = strings.NewReader(rawContent)
 	cmd.Env = append(os.Environ(),
