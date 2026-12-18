@@ -90,6 +90,12 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   "id1,id2" → only these Telegram user IDs can interact with the bot.
 # allow_from = "123456789"
 
+# enable_reactions adds a reaction to each incoming message (default ⚡).
+# reaction_emoji picks the emoji; Telegram only accepts its standard reaction
+# set (e.g. 👀 👍 🔥 🎉), otherwise the reaction is skipped.
+# enable_reactions = true
+# reaction_emoji = "👀"
+
 # allow_chat: which groups the bot answers in (groups and supergroups only;
 # private chats are governed by allow_from alone).
 #   Not set (default) or "*" → every group the bot is in.
