@@ -9181,6 +9181,7 @@ var builtinCommands = []struct {
 	{[]string{"list", "sessions"}, "list"},
 	{[]string{"switch"}, "switch"},
 	{[]string{"name", "rename"}, "name"},
+	{[]string{"group"}, "group"},
 	{[]string{"current"}, "current"},
 	{[]string{"status"}, "status"},
 	{[]string{"usage", "quota"}, "usage"},
@@ -9529,6 +9530,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdSwitch(p, msg, args)
 	case "name":
 		e.cmdName(p, msg, args)
+	case "group":
+		e.cmdGroup(p, msg, args)
 	case "current":
 		e.cmdCurrent(p, msg)
 	case "status":
@@ -10170,7 +10173,108 @@ func (e *Engine) listCommandSessions(agent Agent, sessions *SessionManager, sess
 			MessageCount: count, ModifiedAt: modified,
 		})
 	}
-	return agentSessions, nil
+	return e.groupSessionsByProject(agentSessions, sessions, sessionKey), nil
+}
+
+// sessionGroupLabel returns the /group label of a listed session, or "".
+// byAgent and byLocal come from SessionManager.SessionProjects.
+func sessionGroupLabel(s AgentSessionInfo, byAgent, byLocal map[string]string) string {
+	if localID, ok := strings.CutPrefix(s.ID, localSessionPrefix); ok {
+		return byLocal[localID]
+	}
+	return byAgent[s.ID]
+}
+
+// groupSessionsByProject reorders a session list so sessions sharing a
+// /group label sit together. Groups keep the position of their first
+// (most recent) session; ungrouped sessions follow all groups; order inside
+// a group is unchanged. Every command that addresses sessions by list number
+// (/list, /switch, /name, /delete) must use this same order.
+func (e *Engine) groupSessionsByProject(list []AgentSessionInfo, sessions *SessionManager, sessionKey string) []AgentSessionInfo {
+	byAgent, byLocal := sessions.SessionProjects(sessionKey)
+	if len(byAgent) == 0 && len(byLocal) == 0 {
+		return list
+	}
+	var order []string
+	groups := make(map[string][]AgentSessionInfo)
+	var ungrouped []AgentSessionInfo
+	for _, s := range list {
+		label := sessionGroupLabel(s, byAgent, byLocal)
+		if label == "" {
+			ungrouped = append(ungrouped, s)
+			continue
+		}
+		if _, ok := groups[label]; !ok {
+			order = append(order, label)
+		}
+		groups[label] = append(groups[label], s)
+	}
+	out := make([]AgentSessionInfo, 0, len(list))
+	for _, label := range order {
+		out = append(out, groups[label]...)
+	}
+	return append(out, ungrouped...)
+}
+
+// listGroupHeader returns the header line to print before row i of a grouped
+// session list, or "" when row i continues the previous row's group. The
+// ungrouped tail only gets a header when the list has at least one group.
+func (e *Engine) listGroupHeader(list []AgentSessionInfo, i, pageStart int, byAgent, byLocal map[string]string) string {
+	label := sessionGroupLabel(list[i], byAgent, byLocal)
+	if i > pageStart && sessionGroupLabel(list[i-1], byAgent, byLocal) == label {
+		return ""
+	}
+	if label != "" {
+		return "📁 **" + label + "**"
+	}
+	// Groups always come first, so the list has a group iff row 0 has one.
+	if sessionGroupLabel(list[0], byAgent, byLocal) == "" {
+		return ""
+	}
+	return "📁 " + e.i18n.T(MsgListUngrouped)
+}
+
+const maxGroupLabelRunes = 40
+
+func (e *Engine) cmdGroup(p Platform, msg *Message, args []string) {
+	_, sessions, _, err := e.commandContext(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	if !e.activeSessionOwned(sessions, msg.SessionKey) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
+		return
+	}
+	if len(args) == 0 {
+		active := sessions.GetOrCreateActive(msg.SessionKey)
+		active.mu.Lock()
+		label := active.Project
+		active.mu.Unlock()
+		if label == "" {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgGroupNone))
+			return
+		}
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgGroupCurrent, label))
+		return
+	}
+	if len(args) == 1 && args[0] == "--clear" {
+		sessions.SetActiveSessionProject(msg.SessionKey, "")
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgGroupCleared))
+		return
+	}
+	label := strings.Join(strings.Fields(strings.Join(args, " ")), " ")
+	label = strings.NewReplacer("*", "", "`", "", "_", "").Replace(label)
+	label = strings.TrimSpace(label)
+	if label == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgGroupUsage))
+		return
+	}
+	if r := []rune(label); len(r) > maxGroupLabelRunes {
+		label = string(r[:maxGroupLabelRunes])
+	}
+	sessions.SetActiveSessionProject(msg.SessionKey, label)
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgGroupSet, label))
 }
 
 // dirCardPageSize is the max directory history rows per card page (Feishu / other card UIs).
@@ -10216,6 +10320,7 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		agentName := agent.Name()
 		activeSession := sessions.GetOrCreateActive(msg.SessionKey)
 		activeAgentID := activeSession.GetAgentSessionID()
+		groupsByAgent, groupsByLocal := sessions.SessionProjects(msg.SessionKey)
 
 		var sb strings.Builder
 		if totalPages > 1 {
@@ -10225,6 +10330,9 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 		}
 		for i := start; i < end; i++ {
 			s := agentSessions[i]
+			if header := e.listGroupHeader(agentSessions, i, start, groupsByAgent, groupsByLocal); header != "" {
+				sb.WriteString(header + "\n")
+			}
 			marker := "◻"
 			if s.ID == activeAgentID && activeAgentID != "" || s.ID == localSessionPrefix+activeSession.ID {
 				marker = "▶"
@@ -11719,6 +11827,7 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 			return
 		}
 		agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
+		agentSessions = e.groupSessionsByProject(agentSessions, sessions, msg.SessionKey)
 		if idx > len(agentSessions) {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSwitchNoSession), idx))
 			return
@@ -16698,6 +16807,7 @@ func (e *Engine) renderDeleteModeCard(sessionKey string) *Card {
 		return e.simpleCard(e.i18n.T(MsgDeleteModeTitle), "red", err.Error())
 	}
 	agentSessions = e.applySessionFilter(agentSessions, sessions, sessionKey)
+	agentSessions = e.groupSessionsByProject(agentSessions, sessions, sessionKey)
 	dm := e.getDeleteModeState(sessionKey)
 	if dm == nil {
 		return e.simpleCard(e.i18n.T(MsgDeleteModeTitle), "red", e.i18n.T(MsgDeleteUsage))
@@ -17302,9 +17412,13 @@ func (e *Engine) renderListCard(sessionKey string, page int) (*Card, error) {
 		titleStr = e.i18n.Tf(MsgCardTitleSessions, agentName, total)
 	}
 
+	groupsByAgent, groupsByLocal := sessions.SessionProjects(sessionKey)
 	cb := NewCard().Title(titleStr, "turquoise")
 	for i := start; i < end; i++ {
 		s := agentSessions[i]
+		if header := e.listGroupHeader(agentSessions, i, start, groupsByAgent, groupsByLocal); header != "" {
+			cb.Markdown(header)
+		}
 		marker := "◻"
 		if s.ID == activeAgentID && activeAgentID != "" || s.ID == localSessionPrefix+activeSession.ID {
 			marker = "▶"
@@ -19711,6 +19825,7 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		return
 	}
 	agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
+	agentSessions = e.groupSessionsByProject(agentSessions, sessions, msg.SessionKey)
 
 	prefix := strings.TrimSpace(args[0])
 	if isExplicitDeleteBatchArg(prefix) {

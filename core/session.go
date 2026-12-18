@@ -30,6 +30,10 @@ type Session struct {
 	Name           string `json:"name"`
 	AgentSessionID string `json:"agent_session_id"`
 	AgentType      string `json:"agent_type,omitempty"`
+	// Project is a user-chosen label (set with /project) that groups this
+	// session in /list. It is cc-connect metadata only: it does not change
+	// the agent's working directory or create anything on disk.
+	Project string `json:"project,omitempty"`
 	// AgentCwd is the working directory the agent reported for this session.
 	// Resume validation uses it to locate the session's transcript, since the
 	// agent process may run in a different directory than the configured
@@ -1024,6 +1028,65 @@ func (sm *SessionManager) GetSessionName(agentSessionID string) string {
 	return sm.sessionNames[agentSessionID]
 }
 
+// SetActiveSessionProject labels the user's active session with project.
+// An empty project clears the label.
+func (sm *SessionManager) SetActiveSessionProject(userKey, project string) *Session {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	var s *Session
+	if sid, ok := sm.activeSession[userKey]; ok {
+		s = sm.sessions[sid]
+	}
+	if s == nil {
+		s = sm.createLocked(userKey, "default")
+	}
+	s.mu.Lock()
+	s.Project = project
+	s.UpdatedAt = time.Now()
+	s.mu.Unlock()
+	sm.saveLocked()
+	return s
+}
+
+// SessionProjects returns the project labels of userKey's sessions, keyed by
+// agent session ID and by local session ID. A session's current agent session
+// ID wins over an older one recorded in PastAgentSessionIDs.
+func (sm *SessionManager) SessionProjects(userKey string) (byAgent, byLocal map[string]string) {
+	byAgent = make(map[string]string)
+	byLocal = make(map[string]string)
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	past := make(map[string]string)
+	for _, sid := range sm.userSessions[userKey] {
+		s := sm.sessions[sid]
+		if s == nil {
+			continue
+		}
+		s.mu.Lock()
+		project, agentID := s.Project, s.AgentSessionID
+		pastIDs := append([]string(nil), s.PastAgentSessionIDs...)
+		s.mu.Unlock()
+		if project == "" {
+			continue
+		}
+		byLocal[sid] = project
+		if agentID != "" {
+			byAgent[agentID] = project
+		}
+		for _, id := range pastIDs {
+			if _, ok := past[id]; !ok {
+				past[id] = project
+			}
+		}
+	}
+	for id, project := range past {
+		if _, ok := byAgent[id]; !ok {
+			byAgent[id] = project
+		}
+	}
+	return byAgent, byLocal
+}
+
 // UpdateUserMeta updates the human-readable metadata for a session key.
 // Only non-empty fields are applied (merge behavior).
 func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) {
@@ -1298,6 +1361,7 @@ func (sm *SessionManager) saveLocked() {
 			Name:                          s.Name,
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
+			Project:                       s.Project,
 			AgentCwd:                      s.AgentCwd,
 			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
 			HiddenFromList:                s.HiddenFromList,

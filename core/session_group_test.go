@@ -1,0 +1,173 @@
+package core
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// newGroupTestEngine builds an engine whose user owns three agent sessions,
+// newest first: agent-a (ungrouped), agent-b and agent-c (both in "backend").
+func newGroupTestEngine(t *testing.T, agent Agent) (*Engine, *stubPlatformEngine, string) {
+	t.Helper()
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	userKey := "telegram:chat:user"
+
+	a := e.sessions.GetOrCreateActive(userKey)
+	a.SetAgentSessionID("agent-a", "stub")
+	b := e.sessions.NewSession(userKey, "b")
+	b.SetAgentSessionID("agent-b", "stub")
+	e.sessions.SetActiveSessionProject(userKey, "backend")
+	c := e.sessions.NewSession(userKey, "c")
+	c.SetAgentSessionID("agent-c", "stub")
+	e.sessions.SetActiveSessionProject(userKey, "backend")
+	if _, err := e.sessions.SwitchSession(userKey, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	return e, p, userKey
+}
+
+func groupTestSessions() []AgentSessionInfo {
+	now := time.Date(2026, 12, 18, 10, 0, 0, 0, time.UTC)
+	return []AgentSessionInfo{
+		{ID: "agent-a", Summary: "Loose chat", MessageCount: 1, ModifiedAt: now},
+		{ID: "agent-b", Summary: "Fix login", MessageCount: 2, ModifiedAt: now.Add(-time.Minute)},
+		{ID: "agent-c", Summary: "Add cache", MessageCount: 3, ModifiedAt: now.Add(-2 * time.Minute)},
+	}
+}
+
+func TestCmdGroup_SetShowAndClear(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubListAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "telegram:chat:user", ReplyCtx: "ctx"}
+
+	e.cmdGroup(p, msg, nil)
+	e.cmdGroup(p, msg, []string{"  my", "  *app*  "})
+	e.cmdGroup(p, msg, nil)
+	e.cmdGroup(p, msg, []string{"--clear"})
+	e.cmdGroup(p, msg, nil)
+
+	want := []string{
+		e.i18n.T(MsgGroupNone),
+		e.i18n.Tf(MsgGroupSet, "my app"),
+		e.i18n.Tf(MsgGroupCurrent, "my app"),
+		e.i18n.T(MsgGroupCleared),
+		e.i18n.T(MsgGroupNone),
+	}
+	if len(p.sent) != len(want) {
+		t.Fatalf("sent %d replies, want %d: %q", len(p.sent), len(want), p.sent)
+	}
+	for i := range want {
+		if p.sent[i] != want[i] {
+			t.Errorf("reply %d = %q, want %q", i, p.sent[i], want[i])
+		}
+	}
+}
+
+func TestSessionProject_PersistsAcrossReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	sm := NewSessionManager(path)
+	s := sm.GetOrCreateActive("u")
+	s.SetAgentSessionID("agent-1", "stub")
+	sm.SetActiveSessionProject("u", "docs")
+
+	reloaded := NewSessionManager(path)
+	byAgent, byLocal := reloaded.SessionProjects("u")
+	if byAgent["agent-1"] != "docs" || byLocal[s.ID] != "docs" {
+		t.Fatalf("after reload byAgent=%v byLocal=%v, want docs", byAgent, byLocal)
+	}
+}
+
+func TestSessionProjects_CurrentAgentIDWinsOverPast(t *testing.T) {
+	sm := NewSessionManager("")
+	old := sm.GetOrCreateActive("u")
+	old.mu.Lock()
+	old.PastAgentSessionIDs = []string{"agent-x"}
+	old.mu.Unlock()
+	sm.SetActiveSessionProject("u", "old")
+	cur := sm.NewSession("u", "cur")
+	cur.SetAgentSessionID("agent-x", "stub")
+	sm.SetActiveSessionProject("u", "new")
+
+	byAgent, _ := sm.SessionProjects("u")
+	if byAgent["agent-x"] != "new" {
+		t.Fatalf("agent-x group = %q, want new", byAgent["agent-x"])
+	}
+}
+
+func TestCmdList_GroupsSessionsAndSwitchUsesSameNumbers(t *testing.T) {
+	e, p, userKey := newGroupTestEngine(t, &stubListAgent{sessions: groupTestSessions()})
+
+	e.cmdList(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, nil)
+	if len(p.sent) != 1 {
+		t.Fatalf("sent = %d, want 1", len(p.sent))
+	}
+	out := p.sent[0]
+	order := []string{"📁 **backend**", "**1.** Fix login", "**2.** Add cache", "📁 Ungrouped", "**3.** Loose chat"}
+	pos := -1
+	for _, part := range order {
+		i := strings.Index(out, part)
+		if i <= pos {
+			t.Fatalf("%q missing or out of order in /list:\n%s", part, out)
+		}
+		pos = i
+	}
+
+	e.cmdSwitch(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"2"})
+	if got := e.sessions.GetOrCreateActive(userKey).GetAgentSessionID(); got != "agent-c" {
+		t.Fatalf("/switch 2 activated %q, want agent-c (row 2 of /list)", got)
+	}
+}
+
+func TestCmdList_NoGroupsKeepsPlainList(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubListAgent{sessions: groupTestSessions()}, []Platform{p}, "", LangEnglish)
+	userKey := "telegram:chat:user"
+	a := e.sessions.GetOrCreateActive(userKey)
+	a.SetAgentSessionID("agent-a", "stub")
+	b := e.sessions.NewSession(userKey, "b")
+	b.SetAgentSessionID("agent-b", "stub")
+
+	e.cmdList(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, nil)
+	if len(p.sent) != 1 || strings.Contains(p.sent[0], "📁") {
+		t.Fatalf("/list without groups should have no group headers:\n%q", p.sent)
+	}
+	if !strings.Contains(p.sent[0], "**1.** Loose chat") {
+		t.Fatalf("/list order changed without groups:\n%s", p.sent[0])
+	}
+}
+
+func TestCmdDeleteAndName_UseGroupedNumbers(t *testing.T) {
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: groupTestSessions()}}
+	e, p, userKey := newGroupTestEngine(t, agent)
+
+	e.cmdName(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"3", "renamed"})
+	if got := e.sessions.GetSessionName("agent-a"); got != "renamed" {
+		t.Fatalf("/name 3 named agent-a %q; /list row 3 is agent-a", got)
+	}
+
+	e.cmdDelete(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"1"})
+	if len(agent.deleted) != 1 || agent.deleted[0] != "agent-b" {
+		t.Fatalf("/delete 1 deleted %v, want [agent-b] (row 1 of /list)", agent.deleted)
+	}
+}
+
+func TestRenderListCard_GroupHeadersAndButtonsFollowGroupedOrder(t *testing.T) {
+	e, _, userKey := newGroupTestEngine(t, &stubListAgent{sessions: groupTestSessions()})
+
+	card, err := e.renderListCard(userKey, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := card.RenderText()
+	for _, part := range []string{"📁 **backend**", "📁 Ungrouped"} {
+		if !strings.Contains(text, part) {
+			t.Fatalf("card missing %q:\n%s", part, text)
+		}
+	}
+	if i, j := strings.Index(text, "Fix login"), strings.Index(text, "Loose chat"); i < 0 || j < 0 || i > j {
+		t.Fatalf("card rows not in grouped order:\n%s", text)
+	}
+}

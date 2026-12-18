@@ -459,6 +459,12 @@ const (
 	MsgCardTitleUpgrade          MsgKey = "card_title_upgrade"
 	MsgListItem                  MsgKey = "list_item"
 	MsgListEmptySummary          MsgKey = "list_empty_summary"
+	MsgListUngrouped             MsgKey = "list_ungrouped"
+	MsgGroupUsage                MsgKey = "group_usage"
+	MsgGroupNone                 MsgKey = "group_none"
+	MsgGroupCurrent              MsgKey = "group_current"
+	MsgGroupSet                  MsgKey = "group_set"
+	MsgGroupCleared              MsgKey = "group_cleared"
 	MsgCronIDLabel               MsgKey = "cron_id_label"
 	MsgCronFailedSuffix          MsgKey = "cron_failed_suffix"
 
@@ -674,6 +680,7 @@ const (
 	MsgBuiltinCmdSwitch    MsgKey = "switch"
 	MsgBuiltinCmdDelete    MsgKey = "delete"
 	MsgBuiltinCmdName      MsgKey = "name"
+	MsgBuiltinCmdGroup     MsgKey = "group"
 	MsgBuiltinCmdCurrent   MsgKey = "current"
 	MsgBuiltinCmdHistory   MsgKey = "history"
 	MsgBuiltinCmdProvider  MsgKey = "provider"
@@ -1393,6 +1400,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <number>\n  Resume a session by its list number\n\n" +
 			"/delete <number>|1,2,3|3-7|1,3-5,8\n  Delete sessions by list number(s)\n\n" +
 			"/name [number] <text>\n  Name a session for easy identification\n\n" +
+			"/group [name | --clear]\n  Group the current session in /list\n\n" +
 			"/current\n  Show current active session\n\n" +
 			"/history [n]\n  Show last n messages (default 10)\n\n" +
 			"/provider [list|add|remove|switch|clear]\n  Manage API providers\n\n" +
@@ -1438,6 +1446,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <序号>\n  按列表序号切换会话\n\n" +
 			"/delete <序号>|1,2,3|3-7|1,3-5,8\n  按列表序号批量/单个删除会话\n\n" +
 			"/name [序号] <名称>\n  给会话命名，方便识别\n\n" +
+			"/group [组名 | --clear]\n  给当前会话分组，/list 按组显示\n\n" +
 			"/current\n  查看当前活跃会话\n\n" +
 			"/history [n]\n  查看最近 n 条消息（默认 10）\n\n" +
 			"/provider [list|add|remove|switch|clear]\n  管理 API Provider\n\n" +
@@ -1483,6 +1492,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <序號>\n  按列表序號切換會話\n\n" +
 			"/delete <序號>|1,2,3|3-7|1,3-5,8\n  按列表序號批量/單筆刪除會話\n\n" +
 			"/name [序號] <名稱>\n  為會話命名，方便辨識\n\n" +
+			"/group [組名 | --clear]\n  為目前會話分組，/list 依組顯示\n\n" +
 			"/current\n  查看當前活躍會話\n\n" +
 			"/history [n]\n  查看最近 n 條訊息（預設 10）\n\n" +
 			"/provider [list|add|remove|switch|clear]\n  管理 API Provider\n\n" +
@@ -1526,6 +1536,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <番号>\n  リスト番号でセッションを切り替え\n\n" +
 			"/delete <番号>|1,2,3|3-7|1,3-5,8\n  リスト番号でセッションを単体/複数削除\n\n" +
 			"/name [番号] <名前>\n  セッションに名前を付ける\n\n" +
+			"/group [名前 | --clear]\n  現在のセッションをグループに入れる\n\n" +
 			"/current\n  現在のアクティブセッションを表示\n\n" +
 			"/history [n]\n  直近 n 件のメッセージを表示（デフォルト 10）\n\n" +
 			"/provider [list|add|remove|switch|clear]\n  API プロバイダ管理\n\n" +
@@ -1569,6 +1580,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <número>\n  Reanudar sesión por su número en la lista\n\n" +
 			"/delete <número>|1,2,3|3-7|1,3-5,8\n  Eliminar una o varias sesiones por número de lista\n\n" +
 			"/name [número] <texto>\n  Nombrar una sesión para fácil identificación\n\n" +
+			"/group [nombre | --clear]\n  Agrupar la sesión actual en /list\n\n" +
 			"/current\n  Mostrar sesión activa actual\n\n" +
 			"/history [n]\n  Mostrar últimos n mensajes (por defecto 10)\n\n" +
 			"/provider [list|add|remove|switch|clear]\n  Gestionar proveedores API\n\n" +
@@ -1622,6 +1634,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <number> — Resume a session\n" +
 			"/delete <number>|1,2,3|3-7|1,3-5,8 — Delete session(s)\n" +
 			"/name [number] <text> — Name a session\n" +
+			"/group [name | --clear] — Group the current session\n" +
 			"/current — Show active session\n" +
 			"/history [n] — Show last n messages",
 		LangChinese: "**会话管理**\n" +
@@ -1631,6 +1644,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <序号> — 切换会话\n" +
 			"/delete <序号>|1,2,3|3-7|1,3-5,8 — 删除会话\n" +
 			"/name [序号] <名称> — 命名会话\n" +
+			"/group [组名 | --clear] — 给当前会话分组\n" +
 			"/current — 查看当前会话\n" +
 			"/history [n] — 查看最近 n 条消息",
 		LangTraditionalChinese: "**會話管理**\n" +
@@ -1640,6 +1654,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <序號> — 切換會話\n" +
 			"/delete <序號>|1,2,3|3-7|1,3-5,8 — 刪除會話\n" +
 			"/name [序號] <名稱> — 命名會話\n" +
+			"/group [組名 | --clear] — 為目前會話分組\n" +
 			"/current — 查看當前會話\n" +
 			"/history [n] — 查看最近 n 條訊息",
 		LangJapanese: "**セッション管理**\n" +
@@ -1649,6 +1664,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <番号> — セッション切り替え\n" +
 			"/delete <番号>|1,2,3|3-7|1,3-5,8 — セッション削除\n" +
 			"/name [番号] <名前> — セッションに名前を付ける\n" +
+			"/group [名前 | --clear] — セッションをグループに入れる\n" +
 			"/current — 現在のセッションを表示\n" +
 			"/history [n] — 直近 n 件のメッセージを表示",
 		LangSpanish: "**Gestión de sesiones**\n" +
@@ -1658,6 +1674,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/switch <número> — Reanudar sesión\n" +
 			"/delete <número>|1,2,3|3-7|1,3-5,8 — Eliminar sesión(es)\n" +
 			"/name [número] <texto> — Nombrar sesión\n" +
+			"/group [nombre | --clear] — Agrupar sesión\n" +
 			"/current — Mostrar sesión activa\n" +
 			"/history [n] — Mostrar últimos n mensajes",
 	},
@@ -3155,6 +3172,48 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "%s **%d.** %s · **%d** 件のメッセージ · %s",
 		LangSpanish:            "%s **%d.** %s · **%d** mensajes · %s",
 	},
+	MsgListUngrouped: {
+		LangEnglish:            "Ungrouped",
+		LangChinese:            "未分组",
+		LangTraditionalChinese: "未分組",
+		LangJapanese:           "グループなし",
+		LangSpanish:            "Sin grupo",
+	},
+	MsgGroupUsage: {
+		LangEnglish:            "Usage: /group [name | --clear]",
+		LangChinese:            "用法：/group [组名 | --clear]",
+		LangTraditionalChinese: "用法：/group [組名 | --clear]",
+		LangJapanese:           "使い方: /group [名前 | --clear]",
+		LangSpanish:            "Uso: /group [nombre | --clear]",
+	},
+	MsgGroupNone: {
+		LangEnglish:            "The current session is not in a group.\n`/group <name>` to add it to one.",
+		LangChinese:            "当前会话还没有分组。\n`/group <组名>` 加入一个组。",
+		LangTraditionalChinese: "目前會話還沒有分組。\n`/group <組名>` 加入一個組。",
+		LangJapanese:           "現在のセッションはグループに入っていません。\n`/group <名前>` で追加します。",
+		LangSpanish:            "La sesión actual no está en ningún grupo.\n`/group <nombre>` para agregarla.",
+	},
+	MsgGroupCurrent: {
+		LangEnglish:            "📁 Current group: **%s**",
+		LangChinese:            "📁 当前分组：**%s**",
+		LangTraditionalChinese: "📁 目前分組：**%s**",
+		LangJapanese:           "📁 現在のグループ: **%s**",
+		LangSpanish:            "📁 Grupo actual: **%s**",
+	},
+	MsgGroupSet: {
+		LangEnglish:            "📁 Current session moved to group **%s**. /list shows it under that group.",
+		LangChinese:            "📁 当前会话已归入 **%s**，/list 会显示在这个组下。",
+		LangTraditionalChinese: "📁 目前會話已歸入 **%s**，/list 會顯示在這個組下。",
+		LangJapanese:           "📁 現在のセッションを **%s** に入れました。/list ではこのグループの下に表示されます。",
+		LangSpanish:            "📁 La sesión actual está ahora en el grupo **%s**; /list la muestra bajo ese grupo.",
+	},
+	MsgGroupCleared: {
+		LangEnglish:            "Current session removed from its group.",
+		LangChinese:            "当前会话已移出分组。",
+		LangTraditionalChinese: "目前會話已移出分組。",
+		LangJapanese:           "現在のセッションをグループから外しました。",
+		LangSpanish:            "La sesión actual ya no está en ningún grupo.",
+	},
 	MsgListEmptySummary: {
 		LangEnglish: "(empty)", LangChinese: "（空）", LangTraditionalChinese: "（空）",
 		LangJapanese: "（空）", LangSpanish: "(vacío)",
@@ -4348,6 +4407,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "為會話命名，方便辨識，參數: [序號] <名稱>",
 		LangJapanese:           "セッションに名前を付ける、引数: [番号] <名前>",
 		LangSpanish:            "Nombrar una sesión para fácil identificación, arg: [número] <texto>",
+	},
+	MsgBuiltinCmdGroup: {
+		LangEnglish:            "Put the current session in a group shown in /list, arg: [name | --clear]",
+		LangChinese:            "给当前会话分组，/list 按组显示，参数: [组名 | --clear]",
+		LangTraditionalChinese: "為目前會話分組，/list 依組顯示，參數: [組名 | --clear]",
+		LangJapanese:           "現在のセッションをグループに入れる（/list でまとめて表示）、引数: [名前 | --clear]",
+		LangSpanish:            "Agrupar la sesión actual en /list, arg: [nombre | --clear]",
 	},
 	MsgBuiltinCmdCurrent: {
 		LangEnglish:            "Show current active session",
