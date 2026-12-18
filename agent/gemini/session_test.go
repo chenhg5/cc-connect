@@ -471,6 +471,104 @@ func TestSessionMessage_TextContent(t *testing.T) {
 	}
 }
 
+func TestParseGeminiJSONLSession(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"sessionId":"66c97d5d-48a6-4386-937d-29dfbe5caaa8","projectHash":"abc","startTime":"2026-05-10T18:32:15.435Z","lastUpdated":"2026-05-10T18:32:15.435Z","kind":"main"}`,
+		`{"id":"u1","timestamp":"2026-05-10T18:32:16.508Z","type":"user","content":[{"text":"hello from jsonl"}]}`,
+		`{"$set":{"lastUpdated":"2026-05-10T18:32:23.150Z"}}`,
+		`{"id":"g1","timestamp":"2026-05-10T18:32:23.150Z","type":"gemini","content":"hi"}`,
+	}, "\n"))
+
+	sf, err := parseGeminiJSONLSession(data)
+	if err != nil {
+		t.Fatalf("parseGeminiJSONLSession() error = %v", err)
+	}
+	if sf.SessionID != "66c97d5d-48a6-4386-937d-29dfbe5caaa8" {
+		t.Fatalf("SessionID = %q", sf.SessionID)
+	}
+	if sf.Kind != "main" {
+		t.Fatalf("Kind = %q", sf.Kind)
+	}
+	if got := len(sf.Messages); got != 2 {
+		t.Fatalf("len(Messages) = %d", got)
+	}
+	if got := extractSessionSummary(sf); got != "hello from jsonl" {
+		t.Fatalf("summary = %q", got)
+	}
+	if sf.LastUpdated.Format(time.RFC3339) != "2026-05-10T18:32:23Z" {
+		t.Fatalf("LastUpdated = %s", sf.LastUpdated.Format(time.RFC3339))
+	}
+}
+
+func TestParseGeminiJSONLSessionSkipsBrokenLines(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"sessionId":"s-1","kind":"main"}`,
+		`{"id":"u1","type":"user","content":"still here"}`,
+		`{"id":"g1","type":"gemini","content":"half writ`,
+	}, "\n"))
+	sf, err := parseGeminiJSONLSession(data)
+	if err != nil {
+		t.Fatalf("parseGeminiJSONLSession() error = %v", err)
+	}
+	if sf.SessionID != "s-1" || len(sf.Messages) != 1 {
+		t.Fatalf("got id=%q messages=%d, want s-1 and 1", sf.SessionID, len(sf.Messages))
+	}
+}
+
+func writeGeminiChat(t *testing.T, workDir, name, content string) string {
+	t.Helper()
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".gemini", "tmp", geminiProjectSlug(workDir), "chats")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestListGeminiSessionsIncludesJSONL(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	writeGeminiChat(t, workDir, "session-2026-05-10T18-32-aaaa.json",
+		`{"sessionId":"old-json","lastUpdated":"2026-05-09T10:00:00Z","messages":[{"type":"user","content":"from json"}]}`)
+	writeGeminiChat(t, workDir, "session-2026-05-10T18-33-bbbb.jsonl", strings.Join([]string{
+		`{"sessionId":"new-jsonl","startTime":"2026-05-10T18:32:15Z","kind":"main"}`,
+		`{"id":"u1","timestamp":"2026-05-10T18:32:16Z","type":"user","content":[{"text":"from jsonl"}]}`,
+	}, "\n"))
+
+	sessions, err := listGeminiSessions(workDir)
+	if err != nil {
+		t.Fatalf("listGeminiSessions() error = %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("got %d sessions, want 2: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != "new-jsonl" || sessions[0].Summary != "from jsonl" {
+		t.Fatalf("first session = %+v, want new-jsonl / from jsonl", sessions[0])
+	}
+	if sessions[1].ID != "old-json" {
+		t.Fatalf("second session = %+v, want old-json", sessions[1])
+	}
+}
+
+func TestDeleteSessionRemovesJSONLFile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	path := writeGeminiChat(t, workDir, "session-2026-05-10T18-33-cccc.jsonl",
+		`{"sessionId":"to-delete","kind":"main"}`+"\n"+`{"type":"user","content":"bye"}`)
+
+	a := &Agent{workDir: workDir}
+	if err := a.DeleteSession(context.Background(), "to-delete"); err != nil {
+		t.Fatalf("DeleteSession() error = %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("session file still exists: %v", err)
+	}
+}
+
 func TestComputeLineDiff(t *testing.T) {
 	tests := []struct {
 		name string
