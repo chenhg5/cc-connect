@@ -492,7 +492,6 @@ type sessionFile struct {
 type sessionMessage struct {
 	Type       string          `json:"type"`
 	RawContent json.RawMessage `json:"content"`
-	Timestamp  time.Time       `json:"timestamp"`
 }
 
 // textContent extracts text from the flexible content field.
@@ -619,6 +618,7 @@ func readGeminiSessionFile(path string) (*sessionFile, error) {
 // does not hide the whole session.
 func parseGeminiJSONLSession(data []byte) (*sessionFile, error) {
 	var sf sessionFile
+	msgIndex := map[string]int{}
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
@@ -681,13 +681,28 @@ func parseGeminiJSONLSession(data []byte) (*sessionFile, error) {
 
 		if _, ok := raw["type"]; ok {
 			var msg sessionMessage
-			if err := json.Unmarshal([]byte(line), &msg); err != nil {
+			if err := json.Unmarshal([]byte(line), &msg); err != nil || msg.Type == "" {
 				continue
 			}
-			if msg.Type != "" {
+			// A message rewritten later (same id) replaces the earlier record.
+			var id string
+			if idRaw, ok := raw["id"]; ok {
+				_ = json.Unmarshal(idRaw, &id)
+			}
+			if i, seen := msgIndex[id]; id != "" && seen {
+				sf.Messages[i] = msg
+			} else {
+				if id != "" {
+					msgIndex[id] = len(sf.Messages)
+				}
 				sf.Messages = append(sf.Messages, msg)
-				if msg.Timestamp.After(sf.LastUpdated) {
-					sf.LastUpdated = msg.Timestamp
+			}
+			// Parse the timestamp on its own so an empty or odd value only
+			// loses the timestamp, not the message.
+			if tsRaw, ok := raw["timestamp"]; ok {
+				var ts time.Time
+				if json.Unmarshal(tsRaw, &ts) == nil && ts.After(sf.LastUpdated) {
+					sf.LastUpdated = ts
 				}
 			}
 		}
@@ -742,17 +757,16 @@ func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit i
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if file.IsDir() || !strings.HasSuffix(file.Name(), ".json") {
+		if file.IsDir() || !isGeminiSessionFile(file.Name()) {
 			continue
 		}
 		path := filepath.Join(chatsDir, file.Name())
-		data, err := os.ReadFile(path)
+		sf, err := readGeminiSessionFile(path)
 		if err != nil {
-			slog.Warn("gemini: skip unreadable session file", "path", path, "error", err)
+			slog.Debug("gemini: skip unreadable session file", "path", path, "error", err)
 			continue
 		}
-		var sf sessionFile
-		if err := json.Unmarshal(data, &sf); err != nil || sf.SessionID != sessionID || sf.Kind == "subagent" {
+		if sf.SessionID != sessionID || sf.Kind == "subagent" {
 			continue
 		}
 		var history []core.HistoryEntry

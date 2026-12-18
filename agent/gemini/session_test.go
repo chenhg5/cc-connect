@@ -569,6 +569,57 @@ func TestDeleteSessionRemovesJSONLFile(t *testing.T) {
 	}
 }
 
+func TestGetSessionHistory_JSONLSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	writeGeminiChat(t, workDir, "session-2026-05-10T18-34-dddd.jsonl", strings.Join([]string{
+		`{"sessionId":"hist-jsonl","kind":"main"}`,
+		`{"id":"u1","type":"user","content":"question"}`,
+		`{"id":"g1","type":"gemini","content":"answer"}`,
+	}, "\n"))
+
+	a := &Agent{workDir: workDir}
+	history, err := a.GetSessionHistory(context.Background(), "hist-jsonl", 0)
+	if err != nil {
+		t.Fatalf("GetSessionHistory() error = %v", err)
+	}
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != "question" ||
+		history[1].Role != "assistant" || history[1].Content != "answer" {
+		t.Fatalf("history = %+v, want question/answer", history)
+	}
+}
+
+func TestReadGeminiSessionFile_JSONEmptyTimestampStillParses(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	path := writeGeminiChat(t, workDir, "session-old.json",
+		`{"sessionId":"old","messages":[{"type":"user","content":"kept","timestamp":""}]}`)
+
+	sf, err := readGeminiSessionFile(path)
+	if err != nil {
+		t.Fatalf("readGeminiSessionFile() error = %v", err)
+	}
+	if sf.SessionID != "old" || len(sf.Messages) != 1 {
+		t.Fatalf("got id=%q messages=%d, want old and 1", sf.SessionID, len(sf.Messages))
+	}
+}
+
+func TestParseGeminiJSONLSession_RewrittenMessageReplacesEarlier(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"sessionId":"s-2","kind":"main"}`,
+		`{"id":"u1","type":"user","content":"hi"}`,
+		`{"id":"g1","type":"gemini","content":"partial"}`,
+		`{"id":"g1","type":"gemini","content":"partial and done","timestamp":""}`,
+	}, "\n"))
+	sf, err := parseGeminiJSONLSession(data)
+	if err != nil {
+		t.Fatalf("parseGeminiJSONLSession() error = %v", err)
+	}
+	if len(sf.Messages) != 2 || sf.Messages[1].textContent() != "partial and done" {
+		t.Fatalf("messages = %d, last = %q; want 2 with the rewritten reply", len(sf.Messages), sf.Messages[len(sf.Messages)-1].textContent())
+	}
+}
+
 func TestComputeLineDiff(t *testing.T) {
 	tests := []struct {
 		name string
