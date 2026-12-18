@@ -116,6 +116,7 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	reactionEmoji          string // emoji used when enableReactions is on; default ⚡
 	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
@@ -220,6 +221,11 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	reactionEmoji, _ := opts["reaction_emoji"].(string)
+	reactionEmoji = strings.TrimSpace(reactionEmoji)
+	if reactionEmoji == "" {
+		reactionEmoji = defaultReactionEmoji
+	}
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
@@ -252,6 +258,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		reactionEmoji:         reactionEmoji,
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
@@ -560,14 +567,14 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				_ = p.strictEngine.CancelInbound(delivery.token)
 			} else if p.enableReactions {
 				// A strict delivery must be durably claimed before this outbound effect.
-				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
+				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, p.incomingReactionEmoji())
 			}
 		}()
 	}
 
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
 	if p.enableReactions && delivery == nil {
-		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
+		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, p.incomingReactionEmoji())
 	}
 	botName := p.botUsername()
 
@@ -764,6 +771,18 @@ func (p *Platform) messageHandler() core.MessageHandler {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 	return p.handler
+}
+
+// defaultReactionEmoji is the reaction added to incoming messages when
+// enable_reactions is on and reaction_emoji is not set.
+const defaultReactionEmoji = "⚡"
+
+// incomingReactionEmoji returns the configured reaction for incoming messages.
+func (p *Platform) incomingReactionEmoji() string {
+	if p.reactionEmoji == "" {
+		return defaultReactionEmoji
+	}
+	return p.reactionEmoji
 }
 
 // reactToMessage sets an emoji reaction on a Telegram message.

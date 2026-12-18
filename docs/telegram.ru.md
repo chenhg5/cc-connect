@@ -90,6 +90,12 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   "id1,id2" → only these Telegram user IDs can interact with the bot.
 # allow_from = "123456789"
 
+# enable_reactions adds a reaction to each incoming message (default ⚡).
+# reaction_emoji picks the emoji; Telegram only accepts its standard reaction
+# set (e.g. 👀 👍 🔥 🎉), otherwise the reaction is skipped.
+# enable_reactions = true
+# reaction_emoji = "👀"
+
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
 #   http://127.0.0.1:7890
