@@ -10258,7 +10258,11 @@ func (e *Engine) cmdGroup(p Platform, msg *Message, args []string) {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgGroupCurrent, label))
 		return
 	}
-	if len(args) == 1 && args[0] == "--clear" {
+	if args[0] == "--clear" {
+		if len(args) > 1 {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgGroupUsage))
+			return
+		}
 		sessions.SetActiveSessionProject(msg.SessionKey, "")
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgGroupCleared))
 		return
@@ -11821,19 +11825,32 @@ func (e *Engine) cmdName(p Platform, msg *Message, args []string) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameUsage))
 			return
 		}
-		agentSessions, err := agent.ListSessions(e.ctx)
+		agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
 		if err != nil {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 			return
 		}
-		agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
-		agentSessions = e.groupSessionsByProject(agentSessions, sessions, msg.SessionKey)
 		if idx > len(agentSessions) {
 			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgSwitchNoSession), idx))
 			return
 		}
 		targetID = agentSessions[idx-1].ID
 		name = strings.Join(args[1:], " ")
+		// A session /new created that has not talked to the agent yet has no
+		// agent session ID; its list entry shows the local session name.
+		if localID, local := strings.CutPrefix(targetID, localSessionPrefix); local {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNameUsage))
+				return
+			}
+			if s := sessions.FindByID(localID); s != nil {
+				s.SetName(name)
+				sessions.Save()
+			}
+			e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgNameSet), name, localID))
+			return
+		}
 	} else {
 		// /name <name...> → current session
 		if !e.activeSessionOwned(sessions, msg.SessionKey) {
@@ -16802,12 +16819,10 @@ func (e *Engine) getModelSwitchState(sessionKey string) *modelSwitchState {
 
 func (e *Engine) renderDeleteModeCard(sessionKey string) *Card {
 	agent, sessions := e.sessionContextForKey(sessionKey)
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
 	if err != nil {
 		return e.simpleCard(e.i18n.T(MsgDeleteModeTitle), "red", err.Error())
 	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions, sessionKey)
-	agentSessions = e.groupSessionsByProject(agentSessions, sessions, sessionKey)
 	dm := e.getDeleteModeState(sessionKey)
 	if dm == nil {
 		return e.simpleCard(e.i18n.T(MsgDeleteModeTitle), "red", e.i18n.T(MsgDeleteUsage))
@@ -19819,13 +19834,11 @@ func (e *Engine) cmdDelete(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	agentSessions, err := agent.ListSessions(e.ctx)
+	agentSessions, err := e.listCommandSessions(agent, sessions, msg.SessionKey)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgError, err))
 		return
 	}
-	agentSessions = e.applySessionFilter(agentSessions, sessions, msg.SessionKey)
-	agentSessions = e.groupSessionsByProject(agentSessions, sessions, msg.SessionKey)
 
 	prefix := strings.TrimSpace(args[0])
 	if isExplicitDeleteBatchArg(prefix) {

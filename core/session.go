@@ -30,7 +30,7 @@ type Session struct {
 	Name           string `json:"name"`
 	AgentSessionID string `json:"agent_session_id"`
 	AgentType      string `json:"agent_type,omitempty"`
-	// Project is a user-chosen label (set with /project) that groups this
+	// Project is a user-chosen label (set with /group) that groups this
 	// session in /list. It is cc-connect metadata only: it does not change
 	// the agent's working directory or create anything on disk.
 	Project string `json:"project,omitempty"`
@@ -1042,7 +1042,6 @@ func (sm *SessionManager) SetActiveSessionProject(userKey, project string) *Sess
 	}
 	s.mu.Lock()
 	s.Project = project
-	s.UpdatedAt = time.Now()
 	s.mu.Unlock()
 	sm.saveLocked()
 	return s

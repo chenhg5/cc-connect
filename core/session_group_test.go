@@ -171,3 +171,70 @@ func TestRenderListCard_GroupHeadersAndButtonsFollowGroupedOrder(t *testing.T) {
 		t.Fatalf("card rows not in grouped order:\n%s", text)
 	}
 }
+
+// A session made with /new that has not talked to the agent yet is listed
+// from local state. Once it is grouped it sits inside its group, so every
+// number-addressed command must count it the way /list does.
+func TestNumberedCommands_CountGroupedLocalSessionLikeList(t *testing.T) {
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: groupTestSessions()}}
+	e, p, userKey := newGroupTestEngine(t, agent)
+	draft := e.sessions.NewSession(userKey, "draft")
+	e.sessions.SetActiveSessionProject(userKey, "backend")
+	if _, err := e.sessions.SwitchSession(userKey, e.sessions.ListSessions(userKey)[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	e.cmdList(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, nil)
+	out := p.sent[len(p.sent)-1]
+	pos := -1
+	for _, part := range []string{"**1.** Fix login", "**2.** Add cache", "**3.** draft", "**4.** Loose chat"} {
+		i := strings.Index(out, part)
+		if i <= pos {
+			t.Fatalf("%q missing or out of order in /list:\n%s", part, out)
+		}
+		pos = i
+	}
+
+	e.cmdName(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"4", "loose"})
+	if got := e.sessions.GetSessionName("agent-a"); got != "loose" {
+		t.Fatalf("/name 4 should name agent-a (row 4 of /list), got name %q", got)
+	}
+	e.cmdName(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"3", "plan"})
+	if got := draft.GetName(); got != "plan" {
+		t.Fatalf("/name 3 should rename the local draft, got %q", got)
+	}
+
+	e.cmdDelete(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"3"})
+	if len(agent.deleted) != 0 {
+		t.Fatalf("/delete 3 (a local draft) must not delete an agent session, deleted %v", agent.deleted)
+	}
+	e.cmdDelete(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"2"})
+	if len(agent.deleted) != 1 || agent.deleted[0] != "agent-c" {
+		t.Fatalf("/delete 2 deleted %v, want [agent-c]", agent.deleted)
+	}
+}
+
+func TestCmdGroup_ClearWithExtraArgsIsUsage(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubListAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "telegram:chat:user", ReplyCtx: "ctx"}
+
+	e.cmdGroup(p, msg, []string{"--clear", "extra"})
+	if len(p.sent) != 1 || p.sent[0] != e.i18n.T(MsgGroupUsage) {
+		t.Fatalf("reply = %q, want usage", p.sent)
+	}
+	if s := e.sessions.GetOrCreateActive(msg.SessionKey); s.Project != "" {
+		t.Fatalf("label set to %q, want none", s.Project)
+	}
+}
+
+func TestCmdGroup_RefusedInSharedConversation(t *testing.T) {
+	p := &strictTeamPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}, shared: true}
+	e := NewEngine("team", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+
+	e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:shared", UserID: "alice", Content: "/group backend", ReplyCtx: "ctx"})
+	if !strings.Contains(strings.Join(p.getSent(), "\n"), e.i18n.T(MsgSessionCommandsShared)) {
+		t.Fatal("shared /group was not refused")
+	}
+}
