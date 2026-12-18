@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
+import { createLatestLoadGuard } from './latestLoad';
 import {
   ArrowLeft, Send, User, Bot, Circle, WifiOff,
   Copy, Check, FileText, Image as ImageIcon, Loader2,
@@ -305,6 +306,8 @@ export default function ChatView() {
   const bridgeCfg = bridgeAvailability.config;
   // Whether the user explicitly picked a session from the drawer
   const [userPickedSession, setUserPickedSession] = useState(false);
+  // Only the newest session load may update the view (see latestLoad.js).
+  const sessionLoadGuard = useRef(createLatestLoadGuard()).current;
 
   // UI state
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -331,12 +334,14 @@ export default function ChatView() {
   // Load project sessions and auto-select latest
   const fetchData = useCallback(async () => {
     if (!projectName) return;
+    const token = sessionLoadGuard.begin();
     setLoading(true);
     try {
       const [{ sessions: allSessions }, cfg] = await Promise.all([
         listSessions(projectName),
         fetchBridgeConfig(),
       ]);
+      if (!sessionLoadGuard.isCurrent(token)) return;
       setBridgeAvailability(cfg);
       const sorted = (allSessions || []).sort(
         (a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''),
@@ -349,6 +354,7 @@ export default function ChatView() {
           : undefined;
         const selected = requested || sorted[0];
         const detail = await getSession(projectName, selected.id, 200);
+        if (!sessionLoadGuard.isCurrent(token)) return;
         setCurrentSession(detail);
         setUserPickedSession(!!requested);
         if (detail.history) {
@@ -365,9 +371,9 @@ export default function ChatView() {
         setMessages([]);
       }
     } finally {
-      setLoading(false);
+      if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
-  }, [projectName, requestedSessionId]);
+  }, [projectName, requestedSessionId, sessionLoadGuard]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -380,10 +386,12 @@ export default function ChatView() {
   const switchToSession = useCallback(async (s: Session) => {
     if (!projectName) return;
     setDrawerOpen(false);
+    const token = sessionLoadGuard.begin();
     setLoading(true);
     setUserPickedSession(true);
     try {
       const detail = await getSession(projectName, s.id, 200);
+      if (!sessionLoadGuard.isCurrent(token)) return;
       setCurrentSession(detail);
       if (detail.history) {
         setMessages(detail.history.map((h, i) => ({
@@ -397,9 +405,9 @@ export default function ChatView() {
         setMessages([]);
       }
     } finally {
-      setLoading(false);
+      if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
-  }, [projectName]);
+  }, [projectName, sessionLoadGuard]);
 
   // Handle bridge incoming messages — only process messages for the current session
   const handleBridgeMessage = useCallback((msg: BridgeIncoming) => {
@@ -566,11 +574,14 @@ export default function ChatView() {
 
   const handleNewSession = useCallback(() => {
     if (bridgeStatus !== 'connected') return;
+    // Drop any session load still in flight so it cannot replace the new chat.
+    sessionLoadGuard.begin();
+    setLoading(false);
     setUserPickedSession(false);
     setMessages(prev => [...prev, { id: `user-${Date.now()}`, role: 'user', content: '/new' }]);
     bridgeSend('/new');
     setDrawerOpen(false);
-  }, [bridgeStatus, bridgeSend]);
+  }, [bridgeStatus, bridgeSend, sessionLoadGuard]);
 
   const canSend = bridgeStatus === 'connected';
 
