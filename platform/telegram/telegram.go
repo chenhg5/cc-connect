@@ -116,6 +116,7 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	forwardStickers        bool
 	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
@@ -220,6 +221,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	forwardStickers, _ := opts["forward_stickers"].(bool)
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
@@ -252,6 +254,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		forwardStickers:       forwardStickers,
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
@@ -583,7 +586,9 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		return
 	}
 
-	if msg.Sticker != nil {
+	// Stickers are ignored unless forward_stickers is set, so enabling this
+	// platform does not start agent turns for every sticker by default.
+	if msg.Sticker != nil && p.forwardStickers {
 		p.dispatchMessage(&core.Message{
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,

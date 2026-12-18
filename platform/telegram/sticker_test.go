@@ -12,8 +12,12 @@ import (
 )
 
 func newStickerTestPlatform(groupReplyAll bool) (*Platform, chan *core.Message) {
+	return newStickerTestPlatformWith(groupReplyAll, true)
+}
+
+func newStickerTestPlatformWith(groupReplyAll, forwardStickers bool) (*Platform, chan *core.Message) {
 	handled := make(chan *core.Message, 2)
-	p := &Platform{token: "token", httpClient: &http.Client{}, groupReplyAll: groupReplyAll}
+	p := &Platform{token: "token", httpClient: &http.Client{}, groupReplyAll: groupReplyAll, forwardStickers: forwardStickers}
 	p.handler = func(_ core.Platform, msg *core.Message) { handled <- msg }
 	p.bot = newStubTelegramBot()
 	p.selfUser = &models.User{ID: 42, Username: "mybot"}
@@ -85,5 +89,39 @@ func TestHandleMessageGroupStickerRequiresDirection(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("sticker replying to the bot was not dispatched")
+	}
+}
+
+func TestHandleMessageStickerIgnoredWhenOptionUnset(t *testing.T) {
+	p, handled := newStickerTestPlatformWith(false, false)
+	p.handleMessage(context.Background(), stickerMessage(
+		models.Chat{ID: 100, Type: models.ChatTypePrivate},
+		&models.Sticker{FileID: "file-123", Emoji: "😺"},
+	))
+	select {
+	case got := <-handled:
+		t.Fatalf("sticker dispatched without forward_stickers: %q", got.Content)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
+func TestNewReadsForwardStickersOption(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		opts map[string]any
+		want bool
+	}{
+		{"unset", map[string]any{"token": "t"}, false},
+		{"enabled", map[string]any{"token": "t", "forward_stickers": true}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			plat, err := New(tc.opts)
+			if err != nil {
+				t.Fatalf("New: %v", err)
+			}
+			if got := plat.(*Platform).forwardStickers; got != tc.want {
+				t.Fatalf("forwardStickers = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
