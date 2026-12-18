@@ -32,6 +32,7 @@ func init() {
 type Agent struct {
 	workDir              string
 	model                string
+	variant              string // passed as --variant (model variant / reasoning effort)
 	mode                 string
 	cmd                  string   // CLI binary name, default "opencode"
 	cliExtraArgs         []string // extra args from cmd after the binary name
@@ -69,6 +70,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir = "."
 	}
 	model, _ := opts["model"].(string)
+	variant, _ := opts["variant"].(string)
+	variant = normalizeVariant(variant)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "opencode")
@@ -88,6 +91,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	return &Agent{
 		workDir:              workDir,
 		model:                model,
+		variant:              variant,
 		mode:                 mode,
 		cmd:                  cmd,
 		cliExtraArgs:         extraArgs,
@@ -185,6 +189,33 @@ func normalizeModelOptions(models []core.ModelOption) []core.ModelOption {
 		return normalized[i].Name < normalized[j].Name
 	})
 	return normalized
+}
+
+// opencodeVariants are the reasoning levels offered by /reasoning. OpenCode
+// variants are provider/model-specific; these cover the common ones
+// (OpenAI minimal..xhigh, Anthropic high/max). Any other value can still be
+// set with the `variant` option.
+var opencodeVariants = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// normalizeVariant trims the value and maps common aliases to OpenCode's
+// variant names. Unknown values are kept as given, because variants are
+// provider-specific.
+func normalizeVariant(raw string) string {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "min":
+		return "minimal"
+	case "med":
+		return "medium"
+	case "x-high":
+		return "xhigh"
+	case "maximum":
+		return "max"
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(v)
+	default:
+		return v
+	}
 }
 
 func normalizeMode(raw string) string {
@@ -515,6 +546,7 @@ func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model stri
 func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
+	variant := a.variant
 	mode := a.mode
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
@@ -534,7 +566,12 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	}
 	a.mu.Unlock()
 
-	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	s.variant = variant
+	return s, nil
 }
 
 // withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the
@@ -647,6 +684,28 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Standard mode", DescZh: "标准模式"},
 		{Key: "yolo", Name: "YOLO", NameZh: "全自动", Desc: "Auto-approve all tool calls", DescZh: "自动批准所有工具调用"},
 	}
+}
+
+// -- ReasoningEffortSwitcher --
+
+// SetReasoningEffort sets the OpenCode model variant passed as --variant to
+// sessions started afterwards. An empty effort drops the flag, so OpenCode
+// uses the model's default variant.
+func (a *Agent) SetReasoningEffort(effort string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.variant = normalizeVariant(effort)
+	slog.Info("opencode: variant changed", "variant", a.variant)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.variant
+}
+
+func (a *Agent) AvailableReasoningEfforts() []string {
+	return append([]string(nil), opencodeVariants...)
 }
 
 // -- ContextCompressor --
