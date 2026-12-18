@@ -583,6 +583,18 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		return
 	}
 
+	if msg.Sticker != nil {
+		p.dispatchMessage(&core.Message{
+			SessionKey: sessionKey, Platform: "telegram",
+			UserID: userID, UserName: userName, ChatName: chatName,
+			Content:    formatStickerContent(msg.Sticker),
+			MessageID:  strconv.Itoa(msg.ID),
+			ChannelKey: channelKey,
+			ReplyCtx:   rctx,
+		}, msg, delivery)
+		return
+	}
+
 	if len(msg.Photo) > 0 {
 		best := msg.Photo[len(msg.Photo)-1]
 		imgData, err := p.downloadAttachment(ctx, rctx, "photo", best.FileID, "", int64(best.FileSize))
@@ -815,6 +827,31 @@ func stripBotMention(text, botName string) string {
 
 // formatDiceContent renders a Telegram dice/animated-emoji message (🎲🎯🏀⚽🎳🎰)
 // as plain text so the agent can see the emoji and the rolled value.
+// formatStickerContent describes a sticker as text instead of downloading it.
+// Stickers are often animated (.tgs) or video (.webm) and cannot be passed as
+// images directly, so the agent gets the emoji, the pack name and the file_id;
+// an agent with a Telegram file tool can fetch and view the sticker itself.
+func formatStickerContent(sticker *models.Sticker) string {
+	var b strings.Builder
+	b.WriteString("[Telegram sticker]")
+	if emoji := strings.TrimSpace(sticker.Emoji); emoji != "" {
+		b.WriteString("\nemoji: " + emoji)
+	}
+	if set := strings.TrimSpace(sticker.SetName); set != "" {
+		b.WriteString("\nset: " + set)
+	}
+	switch {
+	case sticker.IsAnimated:
+		b.WriteString("\nformat: animated (tgs)")
+	case sticker.IsVideo:
+		b.WriteString("\nformat: video (webm)")
+	default:
+		b.WriteString("\nformat: static (webp)")
+	}
+	b.WriteString("\nfile_id: " + strings.TrimSpace(sticker.FileID))
+	return b.String()
+}
+
 func formatDiceContent(dice *models.Dice) string {
 	if dice == nil {
 		return ""
