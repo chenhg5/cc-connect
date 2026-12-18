@@ -668,6 +668,12 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// ModelListTimeoutProvider is an optional interface for agents whose model
+// lookup needs more time than the engine's default.
+type ModelListTimeoutProvider interface {
+	ModelListTimeout() time.Duration
+}
+
 // ReasoningEffortSwitcher is an optional interface for agents that support
 // runtime switching of reasoning effort.
 type ReasoningEffortSwitcher interface {
