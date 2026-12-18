@@ -118,6 +118,7 @@ type Platform struct {
 	shareSessionInChannel  bool
 	enableReactions        bool
 	forwardStickers        bool
+	quietGroupQueueNotice  bool   // skip "message queued" acks in groups
 	reactionEmoji          string // emoji used when enableReactions is on; default ⚡
 	wakeWords              []string
 	expandAutoDetails      bool
@@ -225,6 +226,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
 	forwardStickers, _ := opts["forward_stickers"].(bool)
+	quietGroupQueueNotice, _ := opts["quiet_group_queue_notice"].(bool)
 	reactionEmoji, _ := opts["reaction_emoji"].(string)
 	reactionEmoji = strings.TrimSpace(reactionEmoji)
 	if reactionEmoji == "" {
@@ -264,6 +266,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
 		forwardStickers:       forwardStickers,
+		quietGroupQueueNotice: quietGroupQueueNotice,
 		reactionEmoji:         reactionEmoji,
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
@@ -761,6 +764,9 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 	}
 	if len(extras) > 0 {
 		msg.ExtraContent = strings.Join(extras, "\n")
+	}
+	if p.quietGroupQueueNotice && (tgMsg.Chat.Type == models.ChatTypeGroup || tgMsg.Chat.Type == models.ChatTypeSupergroup) {
+		msg.QuietQueueNotice = true
 	}
 
 	handler := p.messageHandler()

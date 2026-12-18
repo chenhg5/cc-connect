@@ -1411,6 +1411,8 @@ app_secret = "your-feishu-app-secret"
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # forward_stickers = false  # If true, pass stickers to the agent as text (emoji, pack, format, file_id); default ignores them.
 #                           # 设为 true 时把贴纸以文字（emoji、贴纸包、格式、file_id）交给 agent；默认忽略贴纸
+# quiet_group_queue_notice = false  # If true, groups don't get the "message queued" reply while the agent is busy
+#                                   # (a full-queue notice is still sent) / 设为 true 群聊里 agent 忙时不回「消息已排队」（队列满仍会提示）
 # reaction_emoji = "⚡"     # Emoji used by enable_reactions; must be one of Telegram's standard reaction emoji (e.g. 👀 👍 🔥 🎉)
 #                           # enable_reactions 使用的表情，须是 Telegram 支持的标准回应表情（如 👀 👍 🔥 🎉）；默认 ⚡
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
