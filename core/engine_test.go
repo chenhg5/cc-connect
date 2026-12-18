@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"strings"
 	"sync"
@@ -118,6 +119,38 @@ func (p *stubPlatformEngine) clearSent() {
 	p.sent = nil
 	p.mu.Unlock()
 }
+
+type commentaryFlushPlatform struct {
+	stubPlatformEngine
+	failSends  int
+	failOnSend int
+	sendCalls  int
+	replyCtxs  []any
+}
+
+func (p *commentaryFlushPlatform) SupportsCommentaryFlush() bool { return true }
+
+func (p *commentaryFlushPlatform) Send(_ context.Context, replyCtx any, content string) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.replyCtxs = append(p.replyCtxs, replyCtx)
+	p.sendCalls++
+	if p.failOnSend > 0 && p.sendCalls == p.failOnSend {
+		return errors.New("injected commentary send failure")
+	}
+	if p.failSends > 0 {
+		p.failSends--
+		return errors.New("injected commentary send failure")
+	}
+	p.sent = append(p.sent, content)
+	return nil
+}
+
+type commentaryPreviewPlatform struct {
+	mockUpdaterPlatform
+}
+
+func (p *commentaryPreviewPlatform) SupportsCommentaryFlush() bool { return true }
 
 type recallCheckingPlatform struct {
 	stubPlatformEngine
@@ -764,6 +797,22 @@ func waitDeleteModePhase(t *testing.T, e *Engine, sessionKey, targetPhase string
 	t.Fatalf("timed out waiting for delete mode phase %q", targetPhase)
 }
 
+// waitDeleteModeResultCard waits for the async delete-mode submission to push
+// its result card. The result phase is recorded just before RefreshCard, so
+// polling only the phase can observe the state before the card is stored.
+func waitDeleteModeResultCard(t *testing.T, p *stubCardPlatform) []*Card {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cards := p.getRefreshedCards(); len(cards) > 0 {
+			return cards
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for refreshed delete-mode result card")
+	return nil
+}
+
 type stubProviderAgent struct {
 	stubAgent
 	providers []ProviderConfig
@@ -820,6 +869,18 @@ type stubUsageAgent struct {
 
 func (a *stubUsageAgent) GetUsage(_ context.Context) (*UsageReport, error) {
 	return a.report, a.err
+}
+
+type manualUsageAgent struct {
+	stubUsageAgent
+	queries int
+}
+
+func (a *manualUsageAgent) SkipReplyFooterUsage() bool { return true }
+
+func (a *manualUsageAgent) GetUsage(ctx context.Context) (*UsageReport, error) {
+	a.queries++
+	return a.stubUsageAgent.GetUsage(ctx)
 }
 
 type stubReplyFooterAgent struct {
@@ -1654,6 +1715,309 @@ func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 	want := "已处理完成。\n\n*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
 	if final != want {
 		t.Fatalf("final reply = %q, want %q\nall sent = %#v", final, want, sent)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFlushDelivery(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []Event
+		want   []string
+	}{
+		{
+			name: "commentary commentary final",
+			events: []Event{
+				{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary},
+				{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseCommentary},
+				{Type: EventText, Content: "C", PartID: "part-c", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"A", "B", "C"},
+		},
+		{
+			name: "commentary tool final",
+			events: []Event{
+				{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary},
+				{Type: EventToolUse, ToolName: "Read", ToolInput: "file.txt"},
+				{Type: EventToolResult, ToolName: "Read", ToolResult: "ok"},
+				{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"A", "B"},
+		},
+		{
+			name: "ordinary final unchanged",
+			events: []Event{
+				{Type: EventText, Content: "C", PartID: "part-c", TextPhase: TextPhaseFinalAnswer},
+				{Type: EventResult, Done: true},
+			},
+			want: []string{"C"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{ThinkingMessages: false, ToolMessages: false})
+			sessionKey := "telegram:" + strings.ReplaceAll(tt.name, " ", "-")
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-" + tt.name)
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+			e.interactiveStates[sessionKey] = state
+			for _, event := range tt.events {
+				agentSession.events <- event
+			}
+
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+			if got := p.getSent(); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("sent = %#v, want %#v", got, tt.want)
+			}
+			p.mu.Lock()
+			for _, gotReplyCtx := range p.replyCtxs {
+				if gotReplyCtx != state.replyCtx {
+					p.mu.Unlock()
+					t.Fatalf("reply context = %#v, want current turn context %#v", gotReplyCtx, state.replyCtx)
+				}
+			}
+			p.mu.Unlock()
+		})
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFlushStripsSilentMarkerFromRemainder(t *testing.T) {
+	tests := []struct {
+		name  string
+		final string
+		want  []string
+	}{
+		{name: "trailing marker", final: "Done.\nNO_REPLY", want: []string{"A", "Done."}},
+		{name: "bare marker", final: "NO_REPLY", want: []string{"A"}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{ThinkingMessages: false, ToolMessages: false})
+			sessionKey := "telegram:commentary-silent-" + strings.ReplaceAll(tt.name, " ", "-")
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s-commentary-silent")
+			state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+			e.interactiveStates[sessionKey] = state
+
+			agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+			agentSession.events <- Event{Type: EventText, Content: tt.final, PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+			agentSession.events <- Event{Type: EventResult, Done: true}
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+			got := p.getSent()
+			for _, msg := range got {
+				if strings.Contains(strings.ToUpper(msg), "NO_REPLY") {
+					t.Fatalf("sent = %#v, NO_REPLY marker leaked", got)
+				}
+			}
+			if !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("sent = %#v, want %#v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryPhaseKeepsLegacyBehaviorOnOtherPlatforms(t *testing.T) {
+	p := &stubPlatformEngine{n: "slack"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "slack:commentary-legacy"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-legacy")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"AB"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want legacy aggregate %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFlushBypassesPreviewAggregation(t *testing.T) {
+	p := &commentaryPreviewPlatform{mockUpdaterPlatform: mockUpdaterPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	e.streamPreview = StreamPreviewCfg{Enabled: true, IntervalMs: 1, MinDeltaChars: 1, MaxChars: 500}
+	sessionKey := "telegram:commentary-preview"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-preview")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "C", PartID: "part-c", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"A", "B", "C"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want %#v", got, want)
+	}
+	if got := p.getMessages(); len(got) != 0 {
+		t.Fatalf("preview operations = %#v, want none", got)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentarySendFailureFallsBackToCombinedFinal(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}, failSends: 1}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-failure"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-failure")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"AB"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want fallback %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_LongCommentaryFlushesChunksWithoutDuplication(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-long"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-long")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	commentary := strings.Repeat("A", maxPlatformMessageLen+1)
+
+	agentSession.events <- Event{Type: EventText, Content: commentary, PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 3 {
+		t.Fatalf("sent %d messages, want 2 commentary chunks and 1 final", len(sent))
+	}
+	if got, want := strings.Join(sent, ""), commentary+"B"; got != want {
+		t.Fatalf("joined sent content length = %d, want %d without duplication", len(got), len(want))
+	}
+}
+
+func TestProcessInteractiveEvents_PartialCommentaryFailureSendsOnlyUnsentSuffix(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}, failOnSend: 2}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-partial-failure"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-partial-failure")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	commentary := strings.Repeat("A", maxPlatformMessageLen+1)
+
+	agentSession.events <- Event{Type: EventText, Content: commentary, PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventText, Content: "B", PartID: "part-b", TextPhase: TextPhaseFinalAnswer}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 2 {
+		t.Fatalf("sent %d messages, want delivered prefix and unsent suffix/final", len(sent))
+	}
+	if got, want := strings.Join(sent, ""), commentary+"B"; got != want {
+		t.Fatalf("joined sent content length = %d, want %d without replay", len(got), len(want))
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryFailureThenAgentErrorSendsUnsurfacedText(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}, failSends: 1}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-agent-error"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-agent-error")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventError, Error: errors.New("agent failed")}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 2 || sent[0] != "A" || !strings.Contains(sent[1], "agent failed") {
+		t.Fatalf("sent = %#v, want unsurfaced commentary followed by error", sent)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryOnlyKeepsReplyFooter(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	t.Setenv("USERPROFILE", homeDir)
+
+	workDir := filepath.Join(homeDir, "code", "TechStudio", "projects", "core", "agents", "ceo")
+	agent := &stubReplyFooterAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "glm-5.1"},
+		workDir:            workDir,
+	}
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetReplyFooterEnabled(true)
+	sessionKey := "telegram:commentary-metadata"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-metadata")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx", agent: agent}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventResult, InputTokens: 28000, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	footer := "*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
+	if got, want := p.getSent(), []string{"A", footer}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want commentary and footer only %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_CommentaryEmphasisIsNotResentAsMetadata(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-emphasis"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-emphasis")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+	commentary := "Result\n\n*important*"
+
+	agentSession.events <- Event{Type: EventText, Content: commentary, PartID: "part-a", TextPhase: TextPhaseCommentary}
+	agentSession.events <- Event{Type: EventResult, Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{commentary}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want commentary exactly once %#v", got, want)
+	}
+}
+
+func TestProcessInteractiveEvents_ChannelCloseDoesNotReplayFlushedCommentary(t *testing.T) {
+	p := &commentaryFlushPlatform{stubPlatformEngine: stubPlatformEngine{n: "telegram"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "telegram:commentary-channel-close"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-commentary-channel-close")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx"}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventText, Content: "A", PartID: "part-a", TextPhase: TextPhaseCommentary}
+	if err := agentSession.Close(); err != nil {
+		t.Fatalf("close session: %v", err)
+	}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
+
+	if got, want := p.getSent(), []string{"A"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("sent = %#v, want flushed commentary exactly once %#v", got, want)
 	}
 }
 
@@ -4309,6 +4673,21 @@ func TestCmdHelp_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	}
 }
 
+func TestCmdHelp_AdvertisesBackgroundLanes(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetBackgroundConfig(true, 3)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdHelp(p, msg)
+
+	want := e.i18n.T(MsgHelp) + "\n\n/bg [list|show <n>|history [page]|stop <n>|allow|deny <n>]\n  " + e.i18n.T(MsgBuiltinCmdBg) +
+		"\n\n/fg [n]\n  " + e.i18n.T(MsgBuiltinCmdFg)
+	if len(p.sent) != 1 || p.sent[0] != want {
+		t.Fatalf("help text = %q, want the legacy help plus the /bg and /fg section", p.sent)
+	}
+}
+
 func TestCmdList_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	sessions := []AgentSessionInfo{{ID: "session-a", Summary: "First session", MessageCount: 3, ModifiedAt: time.Date(2026, 3, 11, 2, 0, 0, 0, time.UTC)}}
@@ -4862,10 +5241,7 @@ func TestDeleteMode_ConfirmAndSubmitDeletesSelectedSessions(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
@@ -4898,10 +5274,7 @@ func TestDeleteMode_SubmitReportsMissingSelectedSessions(t *testing.T) {
 	}
 	// Wait for async deletion to complete.
 	waitDeleteModePhase(t, e, msg.SessionKey, "result")
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	resultText := pushedCard.RenderText()
 	if !strings.Contains(resultText, "Session deleted: One") {
@@ -5006,10 +5379,8 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
-	if len(p.getRefreshedCards()) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
-	pushedCard := p.getRefreshedCards()[len(p.getRefreshedCards())-1]
+	refreshed := waitDeleteModeResultCard(t, p)
+	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Cannot delete the currently active session") {
 		t.Fatalf("result text = %q, want active-session warning", pushedCard.RenderText())
 	}
@@ -5115,10 +5486,7 @@ func TestDeleteMode_FormSubmitShowsConfirmThenDeletes(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected pushed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
@@ -5208,6 +5576,73 @@ func TestCmdModel_UsesInlineButtonsOnButtonOnlyPlatform(t *testing.T) {
 	}
 	if got := p.buttonRows[0][0].Data; got != "cmd:/model switch 1" {
 		t.Fatalf("first /model button = %q, want %q", got, "cmd:/model switch 1")
+	}
+}
+
+func TestCmdModel_FiltersDiscoveredModelsToActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.5",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "deepseek/deepseek-v4-pro"},
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if len(p.buttonRows) != 1 || len(p.buttonRows[0]) != 2 {
+		t.Fatalf("button rows = %#v, want only two openai models", p.buttonRows)
+	}
+	if strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model reply should not include other provider models:\n%s", p.buttonContent)
+	}
+}
+
+func TestCmdModel_NumberSwitchUsesFilteredProviderModels(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.4",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "deepseek/deepseek-v4-pro"},
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"switch", "2"})
+
+	if got := agent.GetModel(); got != "openai/gpt-5.5" {
+		t.Fatalf("model = %q, want openai/gpt-5.5", got)
+	}
+}
+
+func TestCmdModel_KeepsCrossProviderListWithoutActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "anthropic/claude-sonnet-4.6"},
+		models: []ModelOption{
+			{Name: "anthropic/claude-sonnet-4.6"},
+			{Name: "openai/gpt-5.5", Alias: "gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if !strings.Contains(p.buttonContent, "openai/gpt-5.5") {
+		t.Fatalf("/model without an active provider should keep every provider's models:\n%s", p.buttonContent)
 	}
 }
 
@@ -6829,6 +7264,28 @@ func TestCmdDiff_RejectsDashTarget(t *testing.T) {
 	}
 }
 
+func TestCmdUsage_FooterOptOutStillAllowsExplicitQuery(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &manualUsageAgent{stubUsageAgent: stubUsageAgent{report: &UsageReport{
+		Buckets: []UsageBucket{{Windows: []UsageWindow{{UsedPercent: 23, WindowSeconds: 18000}}}},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+
+	e.buildReplyFooter(agent, nil, "", "")
+	if agent.queries != 0 {
+		t.Fatalf("reply footer ran %d quota queries, want 0", agent.queries)
+	}
+	e.ReceiveMessage(p, &Message{SessionKey: "plain:user1", Platform: p.Name(),
+		UserID: "user1", ReplyCtx: "ctx", Content: "/usage"})
+	sent := p.getSent()
+	if agent.queries != 1 || len(sent) != 1 || !strings.Contains(sent[0], "Remaining: 77%") {
+		t.Fatalf("/usage ran %d quota queries and sent %v", agent.queries, sent)
+	}
+}
+
 func TestCmdUsage_UnsupportedAgent(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -8300,6 +8757,207 @@ type controllableAgentSession struct {
 	cancelCalls  atomic.Int32 // how many times CancelTurn was invoked
 }
 
+type retryAgentSession struct {
+	*controllableAgentSession
+	mu          sync.Mutex
+	revertErr   error
+	revertCalls int
+	expected    string
+	sentPrompt  string
+	sendErr     error
+}
+
+func (s *retryAgentSession) RevertLatestUserMessage(expectedText string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revertCalls++
+	s.expected = expectedText
+	return s.revertErr
+}
+
+func (s *retryAgentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	s.mu.Lock()
+	s.sentPrompt = prompt
+	sendErr := s.sendErr
+	s.mu.Unlock()
+	if sendErr != nil {
+		return sendErr
+	}
+	s.events <- Event{Type: EventResult, Content: "retried answer", Done: true}
+	return nil
+}
+
+func (s *retryAgentSession) snapshot() (int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revertCalls, s.sentPrompt
+}
+
+func newRetryTestEngine(t *testing.T, agentSession AgentSession) (*Engine, *stubPlatformEngine, *Message, *Session) {
+	t.Helper()
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", UserID: "user1", UserName: "User", Platform: "test", ReplyCtx: "ctx"}
+	session := e.sessions.GetOrCreateActive(msg.SessionKey)
+	session.SetAgentSessionID("s1", "opencode")
+	session.AddHistory("user", "old question")
+	session.AddHistory("assistant", "old answer")
+	session.RecordAgentPrompt("[sender header]\nold question", false)
+	e.interactiveStates[msg.SessionKey] = &interactiveState{agentSession: agentSession, platform: p, replyCtx: msg.ReplyCtx}
+	return e, p, msg, session
+}
+
+func waitForRetrySent(p *stubPlatformEngine) []string {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.getSent()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return p.getSent()
+}
+
+func TestCmdRetryRevertsAndReplacesLatestTurn(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "replacement question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != "replacement question" || history[1].Role != "assistant" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryResendsLatestUserMessage(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/redo") {
+		t.Fatal("/redo was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "old question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Content != "old question" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryRefusals(t *testing.T) {
+	tests := []struct {
+		name      string
+		session   func() AgentSession
+		noHistory bool
+		setup     func(*Session, *Message)
+		want      string
+	}{
+		{
+			name: "retry command carries an attachment",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(_ *Session, m *Message) { m.Images = []ImageAttachment{{MimeType: "image/png", Data: []byte("x")}} },
+			want:  "has attachments",
+		},
+		{
+			name: "latest turn sent attachments",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("old question", true) },
+			want:  "has attachments",
+		},
+		{
+			name: "agent sees attachments on the latest turn",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasAttachments}
+			},
+			want: "has attachments",
+		},
+		{
+			name: "no exact record of the last prompt",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("", false) },
+			want:  "does not match",
+		},
+		{
+			name:    "agent without revert support",
+			session: func() AgentSession { return newControllableSession("s1") },
+			want:    "does not support retrying",
+		},
+		{
+			name: "latest turn used tools",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasTools}
+			},
+			want: "used tools",
+		},
+		{
+			name: "latest turn longer than the retry window",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnTooLong}
+			},
+			want: "too long",
+		},
+		{
+			name: "agent has no user message",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrNoRetryableMessage}
+			},
+			want: "No previous user message",
+		},
+		{
+			name: "no message in local history",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			noHistory: true,
+			want:      "No previous user message",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentSession := tt.session()
+			e, p, msg, session := newRetryTestEngine(t, agentSession)
+			if tt.noHistory {
+				session.ClearHistory()
+			}
+			if tt.setup != nil {
+				tt.setup(session, msg)
+			}
+			if !e.handleCommand(p, msg, "/retry") {
+				t.Fatal("/retry was not handled")
+			}
+			got := p.getSent()
+			if len(got) != 1 || !strings.Contains(got[0], tt.want) {
+				t.Fatalf("sent = %#v, want %q", got, tt.want)
+			}
+			if session.Busy() {
+				t.Fatal("session left locked after a refused retry")
+			}
+			if tt.noHistory {
+				return
+			}
+			history := session.GetHistory(0)
+			if len(history) != 2 || history[0].Content != "old question" {
+				t.Fatalf("history changed after a refused retry: %#v", history)
+			}
+		})
+	}
+}
+
 func newControllableSession(id string) *controllableAgentSession {
 	return &controllableAgentSession{
 		sessionID: id,
@@ -8344,13 +9002,17 @@ func (s *controllableAgentSession) Close() error {
 	if s.closeDelay > 0 {
 		time.Sleep(s.closeDelay)
 	}
-	s.alive = false
-	close(s.events)
+	// Idempotent: a second Close (e.g. test closes the session, then the
+	// engine cleans up) must not double-close the channels.
 	select {
 	case <-s.closed:
+		s.alive = false
+		return s.closeErr
 	default:
-		close(s.closed)
 	}
+	s.alive = false
+	close(s.events)
+	close(s.closed)
 	s.closeFinished.Store(true)
 	return s.closeErr
 }
@@ -12555,10 +13217,123 @@ func TestBuildSenderPrompt_Enabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "")
+	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "", 0)
 	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" platform=feishu chat_id=channel42]\nhello world"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtUsesConfiguredZone(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e.SetInjectSentAt(true, loc)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", ms)
+	expected := "[cc-connect sender_id=u1 sender_name=\"Alice\" platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	if result != expected {
+		t.Fatalf("got %q, want %q", result, expected)
+	}
+
+	result = e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+	expected = "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	if result != expected {
+		t.Fatalf("no-name: got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtOffByDefault(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 1797424205000)
+	if strings.Contains(result, "sent_at") {
+		t.Fatalf("sent_at must be opt-in, got %q", result)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtSkippedWithoutTime(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, time.UTC)
+
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 0)
+	if strings.Contains(result, "sent_at") {
+		t.Fatalf("no platform time should mean no sent_at, got %q", result)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtNeedsInjectSender(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSentAt(true, time.UTC)
+
+	if result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 1797424205000); result != "hi" {
+		t.Fatalf("inject_sender off must leave content raw, got %q", result)
+	}
+}
+
+// A config reload (SetInjectSentAt) can run while message goroutines build
+// prompts. Readers must never see half of an update: with the two configs below
+// a torn read would show sent_at in UTC (+0000), which neither config allows.
+// Run with -race to also catch unsynchronized access.
+func TestBuildSenderPrompt_SentAtReloadWhilePrompting(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, shanghai)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	withSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	withoutSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42]\nhi"
+
+	stop := make(chan struct{})
+	var reloads sync.WaitGroup
+	reloads.Add(1)
+	go func() {
+		defer reloads.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.SetInjectSentAt(false, time.UTC)
+			} else {
+				e.SetInjectSentAt(true, shanghai)
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	errs := make(chan string, 4)
+	for r := 0; r < 4; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for i := 0; i < 2000; i++ {
+				got := e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+				if got != withSentAt && got != withoutSentAt {
+					errs <- got
+					return
+				}
+			}
+		}()
+	}
+	readers.Wait()
+	close(stop)
+	reloads.Wait()
+	close(errs)
+	for got := range errs {
+		t.Fatalf("prompt built from a torn sent_at config: %q", got)
 	}
 }
 
@@ -12566,7 +13341,7 @@ func TestBuildSenderPrompt_Disabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(false)
 
-	result := e.buildSenderPrompt("hello", "user1", "Alice", "feishu", "feishu:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "user1", "Alice", "feishu", "feishu:ch:user1", "", 0)
 	if result != "hello" {
 		t.Fatalf("expected raw content when disabled, got %q", result)
 	}
@@ -12576,7 +13351,7 @@ func TestBuildSenderPrompt_EmptyUserID(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello", "", "Bob", "telegram", "telegram:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "", "Bob", "telegram", "telegram:ch:user1", "", 0)
 	if result != "hello" {
 		t.Fatalf("expected raw content when userID is empty, got %q", result)
 	}
@@ -12586,7 +13361,7 @@ func TestBuildSenderPrompt_EmptyUserName(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "", 0)
 	expected := "[cc-connect sender_id=user1 platform=feishu chat_id=ch]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -12597,7 +13372,7 @@ func TestBuildSenderPrompt_NameWithSpaces(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "")
+	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "", 0)
 	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" platform=slack chat_id=C012]\nhi"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -12644,7 +13419,7 @@ func TestBuildSenderPrompt_DifferentPlatforms(t *testing.T) {
 		{"slack", "slack:C012345:carol", "C012345"},
 	}
 	for _, tc := range platforms {
-		result := e.buildSenderPrompt("msg", "uid", "TestUser", tc.platform, tc.sessionKey, "")
+		result := e.buildSenderPrompt("msg", "uid", "TestUser", tc.platform, tc.sessionKey, "", 0)
 		if !strings.Contains(result, "platform="+tc.platform) {
 			t.Errorf("missing platform=%s in %q", tc.platform, result)
 		}
@@ -12658,7 +13433,7 @@ func TestBuildSenderPrompt_SanitizesSpecialChars(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hi", "U1", "Evil\"Name\nInject", "slack", "slack:C1:U1", "")
+	result := e.buildSenderPrompt("hi", "U1", "Evil\"Name\nInject", "slack", "slack:C1:U1", "", 0)
 	if strings.Contains(result, `"Name`) || strings.Contains(result, "\n"+`Inject`) {
 		t.Fatalf("quotes/newlines should be sanitized, got %q", result)
 	}
@@ -12673,7 +13448,7 @@ func TestBuildSenderPrompt_ChannelKeyOverridesSessionKey(t *testing.T) {
 
 	// When channelKey is provided, it should be used as chat_id instead of
 	// extracting from sessionKey (which would give "g" for dingtalk).
-	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX")
+	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX", 0)
 	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -12686,7 +13461,7 @@ func TestBuildSenderPrompt_FallbackWithoutChannelKey(t *testing.T) {
 
 	// When channelKey is empty, extractChannelID heuristic should detect
 	// the 4-segment format and extract the correct channel.
-	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "")
+	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "", 0)
 	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -16198,6 +16973,91 @@ func (p *slowSendPlatform) Send(ctx context.Context, rc any, content string) err
 	return p.stubPlatformEngine.Send(ctx, rc, content)
 }
 
+type deadlineBlockingPlatform struct {
+	stubPlatformEngine
+}
+
+func (p *deadlineBlockingPlatform) Send(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p *deadlineBlockingPlatform) Reply(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Every path that delivers the final answer — plain send, reply and the rich
+// card fallback that calls Send directly — must return when the platform does
+// not answer, instead of holding the turn's goroutine forever.
+func TestPlatformSendPaths_HonourDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &deadlineBlockingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"send", func() error { return e.sendWithError(p, "ctx", "text") }},
+		{"reply", func() error { return e.replyWithError(p, "ctx", "text") }},
+		{"rendered-card-send", func() error { return e.sendAlreadyRenderedWithError(p, "ctx", "text") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			err := tc.call()
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("call took %v; deadline was not applied", elapsed)
+			}
+		})
+	}
+}
+
+type footerDeadlinePlatform struct {
+	stubPlatformEngine
+	inlineSends int
+}
+
+func (p *footerDeadlinePlatform) SendWithStatusFooter(ctx context.Context, rc any, content, footer string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A footer send that times out may already have been delivered, so the
+// fallback that resends the same chunk inline must not run: it would use a
+// fresh deadline and show the user a duplicate message.
+func TestSendChunksWithStatusFooter_NoDuplicateAfterDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &footerDeadlinePlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	sendFn := func(Platform, any, string) error {
+		p.inlineSends++
+		return nil
+	}
+
+	start := time.Now()
+	if ok := sendChunksWithStatusFooter(context.Background(), p, "ctx", "body", "footer", sendFn); ok {
+		t.Fatal("sendChunksWithStatusFooter = true, want false after footer deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("call took %v; deadline was not applied", elapsed)
+	}
+	if p.inlineSends != 0 {
+		t.Fatalf("inline fallback ran %d time(s); resending after a timeout duplicates the chunk", p.inlineSends)
+	}
+}
+
 // startUnsolicitedReaderWithPartial starts a reader and feeds it a multi-chunk
 // partial turn (no EventResult), returning once the reader has consumed it.
 func startUnsolicitedReaderWithPartial(t *testing.T, e *Engine, p Platform, key string) (*interactiveState, []string) {
@@ -18820,5 +19680,105 @@ func TestCappedBufferKeepsNonUTF8WhenNotTruncated(t *testing.T) {
 	_, _ = b.Write([]byte{'o', 'k', 0xff})
 	if got := b.String(); got != "ok\xff" {
 		t.Fatalf("String() = %q, want bytes unchanged", got)
+	}
+}
+
+func TestCmdRetryRevertsByExactLastPrompt(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, _ := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	agentSession.mu.Lock()
+	expected := agentSession.expected
+	agentSession.mu.Unlock()
+	if expected != "[sender header]\nold question" {
+		t.Fatalf("revert expected %q, want the exact prompt last sent to the agent", expected)
+	}
+}
+
+func TestCmdRetryResendFailureLeavesRecoverableState(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var notice string
+	for notice == "" && time.Now().Before(deadline) {
+		for _, s := range p.getSent() {
+			if strings.Contains(s, "resending failed") {
+				notice = s
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(notice, "replacement question") {
+		t.Fatalf("sent = %#v, want a resend-failed notice carrying the text", p.getSent())
+	}
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The agent-side turn was reverted, so the local side must stop before it
+	// too: no dangling user entry and no stale prompt for a later /retry.
+	if history := session.GetHistory(0); len(history) != 0 {
+		t.Fatalf("history after failed resend = %#v, want empty", history)
+	}
+	if prompt, _ := session.LastAgentPromptInfo(); prompt != "" {
+		t.Fatalf("last agent prompt after failed resend = %q, want cleared", prompt)
+	}
+}
+
+func waitRetrySessionIdle(t *testing.T, session *Session) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if session.Busy() {
+		t.Fatal("session still busy")
+	}
+}
+
+func TestRetryRecordsExactPromptSentToAgent(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+	e.injectSender = true
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	waitRetrySessionIdle(t, session)
+	_, sent := agentSession.snapshot()
+	if prompt, _ := session.LastAgentPromptInfo(); sent == "" || prompt != sent {
+		t.Fatalf("recorded prompt = %q, want exactly the sent prompt %q", prompt, sent)
+	}
+}
+
+func TestFailedSendClearsRetryRecord(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	next := *msg
+	next.MessageID = "m2"
+	next.Content = "old question"
+	e.handleMessage(p, &next)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if prompt, _ := session.LastAgentPromptInfo(); prompt == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a failed send left the previous turn's record in place, so /retry could roll back that turn")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitRetrySessionIdle(t, session)
+	if e.handleCommand(p, msg, "/retry again"); func() bool { n, _ := agentSession.snapshot(); return n != 0 }() {
+		t.Fatal("/retry reverted an agent turn after a failed send")
 	}
 }

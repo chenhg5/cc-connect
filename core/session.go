@@ -26,8 +26,18 @@ const ExplicitActivationTTL = 7 * 24 * time.Hour
 
 // Session tracks one conversation between a user and the agent.
 type Session struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// NameAuto marks Name as generated from the chat/sender identity
+	// (auto_name_sessions). An auto-generated name is a display label only:
+	// it is never copied into the agent-session name table, and an explicit
+	// /name replaces it.
+	NameAuto bool `json:"name_auto,omitempty"`
+	// Implicit marks a session that GetOrCreateActive created on demand
+	// rather than one the user asked for with /new. Until it has history it
+	// stays out of local session listings. Snapshots written before this
+	// field existed use LegacyDefaultSessionName for the same purpose.
+	Implicit       bool   `json:"implicit,omitempty"`
 	AgentSessionID string `json:"agent_session_id"`
 	AgentType      string `json:"agent_type,omitempty"`
 	// AgentCwd is the working directory the agent reported for this session.
@@ -41,6 +51,12 @@ type Session struct {
 	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
 	HistoryBootstrappedAgentType string `json:"history_bootstrapped_agent_type,omitempty"`
 	HistoryBootstrapPending      bool   `json:"history_bootstrap_pending,omitempty"`
+	// LastAgentPrompt is the exact prompt last sent to the agent, and
+	// LastAgentPromptHadAttachments whether that turn carried images or
+	// files. /retry uses them to find the turn to revert by exact match and
+	// to refuse turns whose attachments it cannot replay.
+	LastAgentPrompt               string `json:"last_agent_prompt,omitempty"`
+	LastAgentPromptHadAttachments bool   `json:"last_agent_prompt_had_attachments,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -71,10 +87,31 @@ type Session struct {
 	// take manager.mu before s.mu and wait for any deletion of the target ID.
 	manager *SessionManager
 
-	mu        sync.Mutex `json:"-"`
-	busy      bool       `json:"-"`
-	busySince time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
-	lockGen   uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
+	// ResumeGoal records continuation intent; native goal state stays authoritative.
+	ResumeGoal bool `json:"resume_goal,omitempty"`
+
+	// Model is the model pinned to this session by `/model switch` when the
+	// project uses model_scope = "session". Empty means "use the agent's
+	// default model". Never set under the default global scope.
+	Model string `json:"model,omitempty"`
+
+	mu                 sync.Mutex `json:"-"`
+	busy               bool       `json:"-"`
+	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
+	lockGen            uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
+	goalStopGeneration uint64     // invalidates Goal commands that began before /stop
+}
+
+func (s *Session) SetResumeGoal(active bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ResumeGoal = active
+}
+
+func (s *Session) GetResumeGoal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ResumeGoal
 }
 
 // TryLock acquires the busy lock for a new turn. It returns a generation
@@ -201,12 +238,19 @@ func (s *Session) ForceUnlock() bool {
 }
 
 func (s *Session) AddHistory(role, content string) {
+	s.AddHistoryWithMsgID(role, content, "")
+}
+
+// AddHistoryWithMsgID appends a conversation entry tagged with the originating
+// platform message ID so callers can correlate history entries without rewriting message text.
+func (s *Session) AddHistoryWithMsgID(role, content, platformMsgID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.History = append(s.History, HistoryEntry{
-		Role:      role,
-		Content:   content,
-		Timestamp: time.Now(),
+		Role:          role,
+		Content:       content,
+		Timestamp:     time.Now(),
+		PlatformMsgID: platformMsgID,
 	})
 }
 
@@ -279,6 +323,7 @@ func (s *Session) setAgentInfo(agentSessionID, agentType, name string) {
 	s.AgentSessionID = agentSessionID
 	s.AgentType = agentType
 	s.Name = name
+	s.NameAuto = false
 }
 
 // GetAgentSessionID atomically reads the agent session ID.
@@ -314,6 +359,35 @@ func (s *Session) SetName(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Name = name
+	s.NameAuto = false
+}
+
+// LegacyDefaultSessionName is the placeholder name that older versions wrote
+// into every session created on demand. New sessions are created with an
+// empty name instead, so display layers can fall back to the user or chat
+// identity. Snapshots on disk may still contain it.
+const LegacyDefaultSessionName = "default"
+
+// PendingAgentSessionName returns the name that should be bound to the agent
+// session once the agent reports its ID. Placeholder and auto-generated names
+// return "" so they do not hide the agent's own summary in /list.
+func (s *Session) PendingAgentSessionName() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.NameAuto {
+		return ""
+	}
+	switch s.Name {
+	case "", "session", LegacyDefaultSessionName:
+		return ""
+	}
+	return s.Name
+}
+
+// isPlaceholderLocked reports whether the session was created on demand and
+// never named by the user. Callers must hold s.mu.
+func (s *Session) isPlaceholderLocked() bool {
+	return s.Implicit || s.Name == LegacyDefaultSessionName
 }
 
 // GetName atomically reads the session name.
@@ -388,6 +462,23 @@ func (s *Session) GetActiveProvider() string {
 	return s.ActiveProvider
 }
 
+// SetModel pins model to this session without changing the agent default.
+// Pass an empty string to fall back to the agent default. Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Model = strings.TrimSpace(model)
+}
+
+// GetModel atomically reads the model pinned to this session. Empty means
+// "use the agent default".
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
+}
+
 // SetAgentSessionID atomically sets the agent session ID and agent type.
 // The ContinueSession sentinel is never persisted — it is only used transiently
 // when starting an agent (see engine); storing it on disk breaks resume (#255).
@@ -412,6 +503,22 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	}
 	s.AgentSessionID = id
 	s.AgentType = agentType
+}
+
+// clearFailedResume only invalidates the binding that the current writer
+// tried to resume. A late error cannot clear a newer turn's thread.
+func (s *Session) clearFailedResume(f *ResumeFailure, gen uint64) bool {
+	if f == nil || f.RetryFresh == nil || f.SessionID == "" || f.SessionID == ContinueSession {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.AgentSessionID != f.SessionID || (gen != 0 && (!s.busy || s.lockGen != gen)) {
+		return false
+	}
+	s.recordPastAgentSessionID()
+	s.AgentSessionID = ""
+	return true
 }
 
 // CompareAndSetAgentSessionID sets the agent session ID only if it is currently
@@ -498,6 +605,75 @@ func (s *Session) MarkHistoryBootstrapped(agentType string) {
 	s.mu.Unlock()
 }
 
+// LatestUserContent returns the content of the latest user history entry.
+func (s *Session) LatestUserContent() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			return s.History[i].Content, true
+		}
+	}
+	return "", false
+}
+
+// RevertLatestTurn removes the latest user entry and everything after it.
+// The recorded last agent prompt belonged to that turn, so it is cleared.
+func (s *Session) RevertLatestTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			s.History = s.History[:i]
+			s.LastAgentPrompt = ""
+			s.LastAgentPromptHadAttachments = false
+			return true
+		}
+	}
+	return false
+}
+
+// RecordAgentPrompt remembers the exact prompt sent to the agent for the
+// current turn and whether it carried attachments.
+func (s *Session) RecordAgentPrompt(prompt string, hadAttachments bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = prompt
+	s.LastAgentPromptHadAttachments = hadAttachments
+}
+
+// LastAgentPromptInfo returns what RecordAgentPrompt stored.
+// ClearAgentPrompt forgets the recorded prompt, so /retry refuses to roll
+// back until a later turn is sent successfully. Used when a turn never
+// reached the agent or is not a local user turn.
+func (s *Session) ClearAgentPrompt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+}
+
+func (s *Session) LastAgentPromptInfo() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.LastAgentPrompt, s.LastAgentPromptHadAttachments
+}
+
+// DropTrailingUserEntry removes the last history entry when it is a user
+// entry with exactly this content, undoing a turn whose send failed.
+func (s *Session) DropTrailingUserEntry(content string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.History)
+	if n == 0 || s.History[n-1].Role != "user" || s.History[n-1].Content != content {
+		return false
+	}
+	s.History = s.History[:n-1]
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+	return true
+}
+
 // UserMeta stores the identity and display info for a session key.
 type UserMeta struct {
 	UserID   string `json:"user_id,omitempty"`
@@ -511,7 +687,13 @@ type UserMeta struct {
 // older code that didn't persist all migration flags.
 //   - 0 (missing): original format or early PastIDTracking-only format
 //   - 1: full LegacyData persistence
-const snapshotVersion = 1
+//   - 2: background conversation lanes (/bg, /fg)
+const snapshotVersion = 2
+
+// legacyDataVersion is the first snapshot version that persisted LegacyData.
+// The lane schema bump must not change this gate: a v1 snapshot already
+// carries the flag and must not fall into the pre-LegacyData heuristic.
+const legacyDataVersion = 1
 
 // sessionSnapshot is the JSON-serializable state of the SessionManager.
 type sessionSnapshot struct {
@@ -525,6 +707,10 @@ type sessionSnapshot struct {
 	PastIDTracking bool                 `json:"past_id_tracking,omitempty"` // true once PastAgentSessionIDs is supported
 	LegacyData     bool                 `json:"legacy_data,omitempty"`      // true while pre-fix sessions exist
 	Version        int                  `json:"version,omitempty"`          // schema version for migration detection
+	// BackgroundLanes persists /bg lane metadata. Keyed by the platform chat
+	// key; lane 1 (the original conversation) is implicit and only written
+	// once the user actually rotates the conversation.
+	BackgroundLanes map[string]*ChatLanes `json:"background_lanes,omitempty"`
 }
 
 // SessionManager supports multiple named sessions per user with active-session tracking.
@@ -540,6 +726,7 @@ type SessionManager struct {
 	counter       int64
 	storePath     string // empty = no persistence
 	pickerScope   string // runtime-only picker generation; never persisted
+	closed        bool   // set by Close; later writes are ignored (guarded by mu)
 
 	// Tombstones reject activation from a session list or agent event obtained
 	// before deletion. They need only live as long as this manager: stale work
@@ -550,6 +737,26 @@ type SessionManager struct {
 	deletingAgentSessions   map[string]chan struct{}
 	uncertainAgentDeletions map[string]error
 	deletionWaitTimeout     time.Duration // immutable after construction; tests may shorten before use
+
+	// saveMu serializes snapshot-and-rename. Save() is called synchronously on
+	// turn goroutines and asynchronously from SaveAsync; without this lock two
+	// overlapping writers could rename in the wrong order and revert the file
+	// to an older snapshot.
+	saveMu sync.Mutex
+
+	// asyncSave* coalesce background saves into a single writer goroutine. A
+	// request that arrives mid-write is folded into the next iteration, and
+	// each iteration re-snapshots, so the last write always reflects the
+	// newest state.
+	asyncSaveMu      sync.Mutex
+	asyncSaveQueued  bool
+	asyncSaveRunning bool
+	asyncSaveDone    chan struct{}
+
+	// chatLanes holds /bg lane metadata keyed by platform chat key.
+	// laneOwners maps a lane bucket key back to its chat for O(1) updates.
+	chatLanes  map[string]*ChatLanes
+	laneOwners map[string]string
 
 	// legacyData is true when sessions were loaded from a snapshot that
 	// predates PastAgentSessionIDs tracking. In this state, many sessions
@@ -565,6 +772,8 @@ func NewSessionManager(storePath string) *SessionManager {
 		userSessions:            make(map[string][]string),
 		sessionNames:            make(map[string]string),
 		userMeta:                make(map[string]*UserMeta),
+		chatLanes:               make(map[string]*ChatLanes),
+		laneOwners:              make(map[string]string),
 		storePath:               storePath,
 		deletedAgentSessionIDs:  make(map[string]struct{}),
 		deletingAgentSessions:   make(map[string]chan struct{}),
@@ -596,9 +805,43 @@ func (sm *SessionManager) GetOrCreateActive(userKey string) *Session {
 			return s
 		}
 	}
-	s := sm.createLocked(userKey, "default")
+	s := sm.createLocked(userKey, "")
+	s.Implicit = true
 	sm.saveLocked()
 	return s
+}
+
+// ApplyAutoName sets an identity-derived display name on s when the session
+// has no name yet. It never replaces a name set by /new, /name, /switch or the
+// management API, and reports whether the name changed.
+func (sm *SessionManager) ApplyAutoName(s *Session, name string) bool {
+	name = strings.TrimSpace(name)
+	if s == nil || name == "" {
+		return false
+	}
+	s.mu.Lock()
+	if s.Name != "" {
+		s.mu.Unlock()
+		return false
+	}
+	s.Name = name
+	s.NameAuto = true
+	s.mu.Unlock()
+	sm.Save()
+	return true
+}
+
+// ActiveSession returns the active session for a bucket without creating one.
+// Commands that only inspect state (/fg, /bg list) use it to avoid materializing
+// a "default" session for a never-used lane.
+func (sm *SessionManager) ActiveSession(userKey string) *Session {
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	sid, ok := sm.activeSession[userKey]
+	if !ok {
+		return nil
+	}
+	return sm.sessions[sid]
 }
 
 func (sm *SessionManager) NewSession(userKey, name string) *Session {
@@ -886,7 +1129,10 @@ func (sm *SessionManager) ActiveSessionID(userKey string) string {
 	return sm.activeSession[userKey]
 }
 
-// SetSessionName sets a custom display name for an agent session.
+// SetSessionName sets a custom display name for an agent session. A
+// non-empty name also replaces the auto-generated name of the cc-connect
+// session bound to that agent session, so an explicit /name wins everywhere
+// the session is shown.
 func (sm *SessionManager) SetSessionName(agentSessionID, name string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -898,6 +1144,14 @@ func (sm *SessionManager) SetSessionName(agentSessionID, name string) {
 		delete(sm.sessionNames, agentSessionID)
 	} else {
 		sm.sessionNames[agentSessionID] = name
+		for _, s := range sm.sessions {
+			s.mu.Lock()
+			if s.NameAuto && agentSessionID != "" && s.AgentSessionID == agentSessionID {
+				s.Name = name
+				s.NameAuto = false
+			}
+			s.mu.Unlock()
+		}
 	}
 	sm.saveLocked()
 }
@@ -1142,14 +1396,126 @@ func (sm *SessionManager) deleteByIDLocked(id string) {
 }
 
 // Save persists current state to disk. Safe to call from outside (e.g. after message processing).
+// Concurrent callers are serialized so a snapshot taken earlier can never
+// overwrite a newer one.
 func (sm *SessionManager) Save() {
+	sm.saveMu.Lock()
+	defer sm.saveMu.Unlock()
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	sm.saveLocked()
 }
 
-func (sm *SessionManager) saveLocked() {
+// SaveAsync schedules a background Save without blocking the caller. Only one
+// writer goroutine runs at a time and repeated requests are coalesced; because
+// each iteration snapshots at write time (and Save holds saveMu), the file can
+// never end up holding an older snapshot than a previous write.
+func (sm *SessionManager) SaveAsync() {
 	if sm.storePath == "" {
+		return
+	}
+	sm.asyncSaveMu.Lock()
+	sm.asyncSaveQueued = true
+	if sm.asyncSaveRunning {
+		sm.asyncSaveMu.Unlock()
+		return
+	}
+	sm.asyncSaveRunning = true
+	done := make(chan struct{})
+	sm.asyncSaveDone = done
+	sm.asyncSaveMu.Unlock()
+	finished := false
+	finish := func() {
+		sm.asyncSaveMu.Lock()
+		sm.asyncSaveRunning = false
+		sm.asyncSaveDone = nil
+		close(done)
+		finished = true
+		sm.asyncSaveMu.Unlock()
+	}
+	go func() {
+		// A panic in the write path must not leave asyncSaveRunning set, or
+		// FlushAsyncSave would block forever and later SaveAsync calls would
+		// never start a writer.
+		defer func() {
+			if !finished {
+				finish()
+			}
+		}()
+		for {
+			sm.asyncSaveMu.Lock()
+			if !sm.asyncSaveQueued {
+				// Checking for queued work and clearing the running marker must
+				// be one critical section; otherwise SaveAsync can enqueue a new
+				// request between the check and the clear and lose its wakeup.
+				if hook := asyncSaveExitTransitionHook; hook != nil {
+					hook()
+				}
+				sm.asyncSaveRunning = false
+				sm.asyncSaveDone = nil
+				close(done)
+				finished = true
+				sm.asyncSaveMu.Unlock()
+				return
+			}
+			sm.asyncSaveQueued = false
+			sm.asyncSaveMu.Unlock()
+			sm.Save()
+		}
+	}()
+}
+
+// asyncSaveFlushTimeout bounds how long shutdown waits for a background write
+// before giving up (e.g. a wedged fsync) instead of hanging forever.
+const asyncSaveFlushTimeout = 10 * time.Second
+
+// FlushAsyncSave waits for the background writer, including anything queued
+// while it was running, so callers can shut down without leaving a write that
+// lands after their state is gone. It gives up after asyncSaveFlushTimeout.
+func (sm *SessionManager) FlushAsyncSave() {
+	deadline := time.Now().Add(asyncSaveFlushTimeout)
+	for {
+		sm.asyncSaveMu.Lock()
+		done := sm.asyncSaveDone
+		running := sm.asyncSaveRunning
+		sm.asyncSaveMu.Unlock()
+		if !running || done == nil {
+			return
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			slog.Warn("session: background save still running at shutdown deadline", "path", sm.storePath)
+			return
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			slog.Warn("session: background save still running at shutdown deadline", "path", sm.storePath)
+			return
+		}
+	}
+}
+
+// Close flushes the final state and makes the store reject all later writes.
+// It is the engine's shutdown barrier for persistence: because Close takes the
+// write lock, a Save already in flight completes before Close returns, and any
+// Save that starts afterwards is a no-op. This keeps a late turn or background
+// reader from recreating the store directory after t.TempDir() cleanup (or, in
+// production, after the daemon has begun exiting).
+func (sm *SessionManager) Close() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.closed {
+		return
+	}
+	sm.saveLocked()
+	sm.closed = true
+}
+
+func (sm *SessionManager) saveLocked() {
+	if sm.storePath == "" || sm.closed {
 		return
 	}
 
@@ -1163,23 +1529,29 @@ func (sm *SessionManager) saveLocked() {
 			s.AgentSessionID = ""
 		}
 		snapSessions[id] = &Session{
-			ID:                           s.ID,
-			Name:                         s.Name,
-			AgentSessionID:               agentSID,
-			AgentType:                    s.AgentType,
-			AgentCwd:                     s.AgentCwd,
-			PastAgentSessionIDs:          append([]string(nil), s.PastAgentSessionIDs...),
-			HiddenFromList:               s.HiddenFromList,
-			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
-			HistoryBootstrapPending:      s.HistoryBootstrapPending,
-			History:                      append([]HistoryEntry(nil), s.History...),
-			CreatedAt:                    s.CreatedAt,
-			UpdatedAt:                    s.UpdatedAt,
-			LastUserActivity:             s.LastUserActivity,
+			ID:                            s.ID,
+			Name:                          s.Name,
+			NameAuto:                      s.NameAuto,
+			Implicit:                      s.Implicit,
+			AgentSessionID:                agentSID,
+			AgentType:                     s.AgentType,
+			AgentCwd:                      s.AgentCwd,
+			Model:                         s.Model,
+			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
+			HiddenFromList:                s.HiddenFromList,
+			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
+			HistoryBootstrapPending:       s.HistoryBootstrapPending,
+			LastAgentPrompt:               s.LastAgentPrompt,
+			LastAgentPromptHadAttachments: s.LastAgentPromptHadAttachments,
+			History:                       append([]HistoryEntry(nil), s.History...),
+			CreatedAt:                     s.CreatedAt,
+			UpdatedAt:                     s.UpdatedAt,
+			LastUserActivity:              s.LastUserActivity,
 			// #1731: explicit-activation timestamp must survive a process
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
 			ExplicitActivatedAt: s.ExplicitActivatedAt,
+			ResumeGoal:          s.ResumeGoal,
 		}
 		s.mu.Unlock()
 	}
@@ -1200,16 +1572,17 @@ func (sm *SessionManager) saveLocked() {
 	}
 
 	snap := sessionSnapshot{
-		WelcomeSeen:    sm.welcomeSeen,
-		Sessions:       snapSessions,
-		ActiveSession:  sm.activeSession,
-		UserSessions:   sm.userSessions,
-		Counter:        sm.counter,
-		SessionNames:   sm.sessionNames,
-		UserMeta:       sm.userMeta,
-		PastIDTracking: true,
-		LegacyData:     sm.legacyData,
-		Version:        snapshotVersion,
+		WelcomeSeen:     sm.welcomeSeen,
+		Sessions:        snapSessions,
+		ActiveSession:   sm.activeSession,
+		UserSessions:    sm.userSessions,
+		Counter:         sm.counter,
+		SessionNames:    sm.sessionNames,
+		UserMeta:        sm.userMeta,
+		PastIDTracking:  true,
+		LegacyData:      sm.legacyData,
+		Version:         snapshotVersion,
+		BackgroundLanes: cloneChatLanesMap(sm.chatLanes),
 	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
@@ -1220,10 +1593,19 @@ func (sm *SessionManager) saveLocked() {
 		slog.Error("session: failed to create dir", "error", err)
 		return
 	}
-	if err := AtomicWriteFile(sm.storePath, data, 0o644); err != nil {
+	if err := writeSessionFile(sm.storePath, data, 0o644); err != nil {
 		slog.Error("session: failed to write", "path", sm.storePath, "error", err)
 	}
 }
+
+// writeSessionFile is overridable in tests so they can hold a write open and
+// check that Save serializes writers instead of letting an older snapshot win.
+var writeSessionFile = AtomicWriteFile
+
+// asyncSaveExitTransitionHook runs while the async writer holds asyncSaveMu just
+// before it transitions from running to idle. Tests use it to deterministically
+// enqueue a save at the exit boundary.
+var asyncSaveExitTransitionHook func()
 
 func (sm *SessionManager) load() {
 	data, err := os.ReadFile(sm.storePath)
@@ -1245,7 +1627,7 @@ func (sm *SessionManager) load() {
 	sm.sessionNames = snap.SessionNames
 	sm.userMeta = snap.UserMeta
 	sm.counter = snap.Counter
-	if snap.Version >= snapshotVersion {
+	if snap.Version >= legacyDataVersion {
 		sm.legacyData = snap.LegacyData
 	} else {
 		// Snapshot was written before LegacyData persistence existed.
@@ -1279,13 +1661,42 @@ func (sm *SessionManager) load() {
 	if sm.userMeta == nil {
 		sm.userMeta = make(map[string]*UserMeta)
 	}
+	sm.chatLanes = snap.BackgroundLanes
+	if sm.chatLanes == nil {
+		sm.chatLanes = make(map[string]*ChatLanes)
+	}
+	sm.laneOwners = make(map[string]string)
+	for base, cl := range sm.chatLanes {
+		if cl == nil {
+			delete(sm.chatLanes, base)
+			continue
+		}
+		if cl.Lanes == nil {
+			cl.Lanes = make(map[string]*Lane)
+		}
+		for key, lane := range cl.Lanes {
+			if lane == nil {
+				delete(cl.Lanes, key)
+				continue
+			}
+			if lane.BaseKey == "" {
+				lane.BaseKey = base
+			}
+			sm.laneOwners[key] = base
+		}
+	}
+	// Live agent processes never survive a daemon restart: any lane that was
+	// still running becomes interrupted. The saved agent session ID and
+	// question remain available for /fg resume.
+	sm.MarkLanesInterrupted()
 
 	for _, s := range sm.sessions {
 		s.manager = sm
 		s.stripContinueSessionSentinel()
 	}
 
-	slog.Info("session: loaded from disk", "path", sm.storePath, "sessions", len(sm.sessions))
+	slog.Info("session: loaded from disk", "path", sm.storePath, "sessions", len(sm.sessions),
+		"lane_chats", len(sm.chatLanes))
 }
 
 // InvalidateForAgent clears AgentSessionID on all sessions whose AgentType
@@ -1326,6 +1737,7 @@ func (sm *SessionManager) InvalidateForAgent(agentType string) {
 //   - "platform:chatID:root:rootID" → baseChat="platform:chatID", userOrThread="root:rootID"
 //   - "platform:chatID" → baseChat="platform:chatID", userOrThread=""
 func ParseSessionKey(sessionKey string) (platform, baseChat, userOrThread string) {
+	sessionKey = BaseKeyForLaneKey(sessionKey)
 	parts := strings.SplitN(sessionKey, ":", 4)
 	if len(parts) < 2 {
 		return sessionKey, "", ""
@@ -1392,6 +1804,12 @@ func (sm *SessionManager) PruneDuplicateSessions(mergeHistory bool) PruneResult 
 
 	quarantined := 0
 	for userKey, sessionIDs := range sm.userSessions {
+		// /bg lanes are independent conversations even though they share the
+		// same platform base chat. Merging them here would silently destroy a
+		// background task's transcript, so leave lane buckets untouched.
+		if IsLaneKey(userKey) {
+			continue
+		}
 		_, baseChat, _ := ParseSessionKey(userKey)
 		for _, sid := range sessionIDs {
 			s, ok := sm.sessions[sid]
@@ -1492,7 +1910,7 @@ func (sm *SessionManager) PruneDuplicateSessions(mergeHistory bool) PruneResult 
 
 	// Update activeSession: point each userKey to the kept session
 	for userKey, sessionIDs := range sm.userSessions {
-		if len(sessionIDs) == 0 {
+		if len(sessionIDs) == 0 || IsLaneKey(userKey) {
 			continue
 		}
 		_, baseChat, _ := ParseSessionKey(userKey)

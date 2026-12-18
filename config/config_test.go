@@ -112,7 +112,7 @@ func TestConfigValidate(t *testing.T) {
 						p := validProject("demo")
 						p.References = ReferenceConfig{
 							NormalizeAgents: []string{"codex", "claudecode"},
-							RenderPlatforms: []string{"feishu", "weixin"},
+							RenderPlatforms: []string{"feishu", "weixin", "cloud_web"},
 							DisplayPath:     "dirname_basename",
 							MarkerStyle:     "emoji",
 							EnclosureStyle:  "code",
@@ -2078,6 +2078,73 @@ func TestLoadRejectsNegativeRelayTimeout(t *testing.T) {
 	}
 }
 
+func TestBackgroundConfigResolve(t *testing.T) {
+	enabled, disabled := true, false
+	customLimit, unlimited := 2, -1
+	tests := []struct {
+		name        string
+		cfg         BackgroundConfig
+		wantEnabled bool
+		wantLimit   int
+	}{
+		{"unset defaults off with cap 3", BackgroundConfig{}, false, 3},
+		{"enabled uses default cap", BackgroundConfig{Enabled: &enabled}, true, 3},
+		{"enabled preserves custom cap", BackgroundConfig{Enabled: &enabled, MaxTasks: &customLimit}, true, 2},
+		{"disabled keeps default cap", BackgroundConfig{Enabled: &disabled}, false, 3},
+		{"disabled preserves unlimited", BackgroundConfig{Enabled: &disabled, MaxTasks: &unlimited}, false, -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEnabled, gotLimit := tc.cfg.Resolve()
+			if gotEnabled != tc.wantEnabled || gotLimit != tc.wantLimit {
+				t.Fatalf("Resolve() = (%v, %d), want (%v, %d)", gotEnabled, gotLimit, tc.wantEnabled, tc.wantLimit)
+			}
+		})
+	}
+}
+
+func TestLoadBackgroundMaxTasks(t *testing.T) {
+	fixture := func(maxTasks int) string {
+		return fmt.Sprintf(`
+[background]
+max_tasks = %d
+
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/alpha"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`, maxTasks)
+	}
+
+	for _, maxTasks := range []int{-1, 0, 3} {
+		cfg, err := Load(writeConfigFixture(t, fixture(maxTasks)))
+		if err != nil {
+			t.Fatalf("max_tasks=%d: Load returned error: %v", maxTasks, err)
+		}
+		if cfg.Background.MaxTasks == nil || *cfg.Background.MaxTasks != maxTasks {
+			t.Fatalf("max_tasks=%d: parsed %+v", maxTasks, cfg.Background.MaxTasks)
+		}
+	}
+
+	_, err := Load(writeConfigFixture(t, fixture(-2)))
+	if err == nil {
+		t.Fatal("max_tasks=-2 should be rejected")
+	}
+	if !strings.Contains(err.Error(), "background.max_tasks must be >= -1") {
+		t.Fatalf("error = %q, want background.max_tasks validation", err.Error())
+	}
+}
+
 func TestLoadRejectsInvalidRelayVisibility(t *testing.T) {
 	configPath := writeConfigFixture(t, relayConfigInvalidVisibilityFixture)
 
@@ -3712,5 +3779,75 @@ exec = "git status"
 	}
 	if len(cfg.Commands) != 2 || !cfg.Commands[0].Quiet || cfg.Commands[1].Quiet {
 		t.Fatalf("commands = %+v", cfg.Commands)
+	}
+}
+
+func TestLoad_BusyMessageMode(t *testing.T) {
+	loaders := []struct {
+		name string
+		load func(string) (*Config, error)
+	}{{"strict", Load}, {"permissive", LoadPermissive}}
+	for _, loader := range loaders {
+		t.Run(loader.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, option, want string
+				invalid            bool
+			}{
+				{name: "omitted"},
+				{name: "empty", option: `busy_message_mode = ""`},
+				{name: "queue", option: `busy_message_mode = "queue"`, want: "queue"},
+				{name: "steer", option: `busy_message_mode = "steer"`, want: "steer"},
+				{name: "case and whitespace", option: `busy_message_mode = "  StEeR  "`, want: "  StEeR  "},
+				{name: "queue case and whitespace", option: `busy_message_mode = "  QuEuE  "`, want: "  QuEuE  "},
+				{name: "invalid", option: `busy_message_mode = "interrupt"`, invalid: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					platforms := "\n[[projects.platforms]]\ntype = \"telegram\"\n"
+					if loader.name == "permissive" {
+						platforms = ""
+					}
+					content := "[[projects]]\nname = \"demo\"\n" + tc.option + "\n[projects.agent]\ntype = \"pi\"\n" + platforms
+					path := filepath.Join(t.TempDir(), "config.toml")
+					if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+						t.Fatal(err)
+					}
+					cfg, err := loader.load(path)
+					if tc.invalid {
+						if err == nil || !strings.Contains(err.Error(), "projects[0].busy_message_mode") {
+							t.Fatalf("expected project-scoped busy_message_mode error, got %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := cfg.Projects[0].BusyMessageMode; got != tc.want {
+						t.Fatalf("busy_message_mode = %q, want %q", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSaveConfig_PreservesBusyMessageMode(t *testing.T) {
+	writeTestConfig(t, strings.Replace(providerConfigTOML, `name = "demo"`, `name = "demo"`+"\nbusy_message_mode = \"steer\"", 1))
+	cfg, err := Load(ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Language = "zh"
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Projects[0].BusyMessageMode; got != "steer" {
+		t.Fatalf("busy_message_mode after save = %q, want steer", got)
+	}
+	if reloaded.Language != "zh" {
+		t.Fatalf("language = %q, want zh", reloaded.Language)
 	}
 }

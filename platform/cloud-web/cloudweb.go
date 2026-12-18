@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -18,9 +19,12 @@ func init() {
 }
 
 type Platform struct {
-	name    string
-	project string
-	token   string
+	name                  string
+	project               string
+	token                 string
+	attachmentDir         string
+	inlineAttachmentLimit int64
+	maxHandleFileBytes    int64
 
 	transportKind  string
 	allowFrom      string
@@ -34,6 +38,9 @@ type Platform struct {
 	lifecycleHandler    core.PlatformLifecycleHandler
 	cancel              context.CancelFunc
 	stopping            bool
+	degraded            bool
+	degradedReason      string
+	degradedSince       time.Time
 
 	tp    transport
 	dedup core.MessageDedup
@@ -45,10 +52,12 @@ type Platform struct {
 // Compile-time interface checks.
 var (
 	_ core.Platform                  = (*Platform)(nil)
+	_ core.PlatformHealth            = (*Platform)(nil)
 	_ core.ReplyContextReconstructor = (*Platform)(nil)
 	_ core.ImageSender               = (*Platform)(nil)
 	_ core.FileSender                = (*Platform)(nil)
 	_ core.AudioSender               = (*Platform)(nil)
+	_ core.VideoSender               = (*Platform)(nil)
 	_ core.InlineButtonSender        = (*Platform)(nil)
 	_ core.CardSender                = (*Platform)(nil)
 	_ core.CardNavigable             = (*Platform)(nil)
@@ -66,6 +75,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		name = "cloud_web"
 	}
 	project, _ := opts["cc_project"].(string)
+	dataDir, _ := opts["cc_data_dir"].(string)
 	token, _ := opts["token"].(string)
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("cloud_web: token is required")
@@ -122,17 +132,32 @@ func New(opts map[string]any) (core.Platform, error) {
 		tp = newGatewayTransport(baseURL, token, name, project, listen, webhookPath, registerURL, publicURL, sendPath)
 	}
 
-	return &Platform{
-		name:           name,
-		project:        project,
-		token:          token,
-		transportKind:  transportKind,
-		allowFrom:      allowFrom,
-		shareInChannel: shareInChannel,
-		groupReplyAll:  groupReplyAll,
-		tp:             tp,
-		replyCtxs:      make(map[string]string),
-	}, nil
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
+	if attachmentDir == "" && strings.TrimSpace(dataDir) != "" {
+		attachmentDir = filepath.Join(strings.TrimSpace(dataDir), "attachments")
+	}
+
+	p := &Platform{
+		name:                  name,
+		project:               project,
+		token:                 token,
+		attachmentDir:         attachmentDir,
+		inlineAttachmentLimit: defaultInlineAttachmentLimit,
+		maxHandleFileBytes:    defaultMaxHandleFileBytes,
+		transportKind:         transportKind,
+		allowFrom:             allowFrom,
+		shareInChannel:        shareInChannel,
+		groupReplyAll:         groupReplyAll,
+		tp:                    tp,
+		replyCtxs:             make(map[string]string),
+	}
+	if attachmentDir != "" {
+		if setter, ok := tp.(attachmentHandleSetter); ok {
+			setter.setAttachmentHandles(true)
+		}
+	}
+	return p, nil
 }
 
 func pickInt(v any) int {
@@ -158,7 +183,9 @@ func pickInt(v any) int {
 func (p *Platform) Name() string { return p.name }
 
 func (p *Platform) SetLifecycleHandler(h core.PlatformLifecycleHandler) {
+	p.mu.Lock()
 	p.lifecycleHandler = h
+	p.mu.Unlock()
 }
 
 func (p *Platform) SetCardNavigationHandler(h core.CardNavigationHandler) {
@@ -175,7 +202,7 @@ func (p *Platform) SetUserAwareCardNavigationHandler(h core.UserAwareCardNavigat
 	p.navHandler = nil
 }
 
-func (p *Platform) Start(handler core.MessageHandler) error {
+func (p *Platform) Start(handler core.MessageHandler) (retErr error) {
 	p.mu.Lock()
 	if p.stopping {
 		p.mu.Unlock()
@@ -185,6 +212,21 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
 	p.mu.Unlock()
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		cancel()
+		p.mu.Lock()
+		p.handler = nil
+		p.cancel = nil
+		if !p.degraded {
+			p.degradedSince = time.Now()
+		}
+		p.degraded = true
+		p.degradedReason = retErr.Error()
+		p.mu.Unlock()
+	}()
 
 	if ws, ok := p.tp.(*wsTransport); ok {
 		ws.onConnected = p.notifyReady
@@ -205,8 +247,14 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 }
 
 func (p *Platform) notifyReady() {
-	if p.lifecycleHandler != nil {
-		p.lifecycleHandler.OnPlatformReady(p)
+	p.mu.Lock()
+	p.degraded = false
+	p.degradedReason = ""
+	p.degradedSince = time.Time{}
+	lh := p.lifecycleHandler
+	p.mu.Unlock()
+	if lh != nil {
+		lh.OnPlatformReady(p)
 	}
 }
 
@@ -214,14 +262,51 @@ func (p *Platform) notifyUnavailable(err error) {
 	if err == nil {
 		return
 	}
-	p.mu.RLock()
-	stopping := p.stopping
-	p.mu.RUnlock()
-	if stopping {
+	p.mu.Lock()
+	if p.stopping {
+		p.mu.Unlock()
 		return
 	}
-	if p.lifecycleHandler != nil {
-		p.lifecycleHandler.OnPlatformUnavailable(p, err)
+	if !p.degraded {
+		p.degradedSince = time.Now()
+	}
+	p.degraded = true
+	p.degradedReason = err.Error()
+	lh := p.lifecycleHandler
+	p.mu.Unlock()
+	if lh != nil {
+		lh.OnPlatformUnavailable(p, err)
+	}
+}
+
+func (p *Platform) PlatformHealth() core.PlatformHealthInfo {
+	p.mu.RLock()
+	stopping := p.stopping
+	started := p.handler != nil
+	degraded := p.degraded
+	reason := p.degradedReason
+	since := p.degradedSince
+	p.mu.RUnlock()
+
+	connected := started && !stopping && !degraded
+	if ws, ok := p.tp.(*wsTransport); ok {
+		ws.mu.RLock()
+		hasConn := ws.conn != nil
+		ws.mu.RUnlock()
+		if !hasConn {
+			connected = false
+			if started && !stopping && !degraded {
+				degraded = true
+				reason = "cloud_web: websocket disconnected"
+			}
+		}
+	}
+	return core.PlatformHealthInfo{
+		Name:           p.Name(),
+		Connected:      connected,
+		Degraded:       degraded,
+		DegradedReason: reason,
+		DegradedSince:  since,
 	}
 }
 
@@ -237,6 +322,9 @@ func (p *Platform) Stop() error {
 }
 
 func (p *Platform) caps() map[string]bool {
+	if p == nil || p.tp == nil {
+		return nil
+	}
 	return p.tp.Capabilities()
 }
 
@@ -301,7 +389,7 @@ func (p *Platform) handleMessage(raw []byte) {
 	}
 
 	hasContent := strings.TrimSpace(m.Content) != ""
-	hasAttachments := len(m.Images) > 0 || len(m.Files) > 0 || m.Audio != nil
+	hasAttachments := len(m.Images) > 0 || len(m.Files) > 0 || len(m.AttachmentHandles) > 0 || m.Audio != nil
 	if !hasContent && !hasAttachments {
 		return
 	}
@@ -312,6 +400,31 @@ func (p *Platform) handleMessage(raw []byte) {
 	}
 	if p.dedup.IsDuplicate(msgID) {
 		return
+	}
+
+	images := decodeImages(m.Images)
+	files := decodeFiles(m.Files)
+	if len(m.AttachmentHandles) > 0 {
+		if !p.hasCap(capAttachmentHandles) {
+			slog.Warn("cloud_web: rejected inbound attachment handles without negotiated capability", "msg_id", msgID)
+			return
+		}
+		if p.attachmentDir == "" {
+			slog.Warn("cloud_web: attachment handles require attachment_dir or cc_data_dir", "msg_id", msgID)
+			return
+		}
+		handleImages, handleFiles, err := decodeAttachmentHandles(
+			p.attachmentDir,
+			m.AttachmentHandles,
+			p.maxHandleFileBytes,
+			defaultMaxHandleTotalBytes,
+		)
+		if err != nil {
+			slog.Warn("cloud_web: rejected attachment handles", "msg_id", msgID, "error", err)
+			return
+		}
+		images = append(images, handleImages...)
+		files = append(files, handleFiles...)
 	}
 
 	sessionKey := buildSessionKey(p.name, m.ChatID, m.UserID, p.shareInChannel, m.SessionKey)
@@ -330,8 +443,8 @@ func (p *Platform) handleMessage(raw []byte) {
 		UserID:     m.UserID,
 		UserName:   firstNonEmpty(m.UserName, m.UserID),
 		Content:    m.Content,
-		Images:     decodeImages(m.Images),
-		Files:      decodeFiles(m.Files),
+		Images:     images,
+		Files:      files,
 		Audio:      decodeAudio(m.Audio),
 		ReplyCtx:   rc,
 	}
@@ -352,6 +465,11 @@ func (p *Platform) handleCardAction(raw []byte) {
 	if ca.SessionKey == "" {
 		return
 	}
+	allowUserID := strings.TrimSpace(ca.UserID)
+	if !core.AllowList(p.allowFrom, allowUserID) {
+		slog.Debug("cloud_web: unauthorized card_action user", "user", allowUserID, "action", ca.Action)
+		return
+	}
 	replyCtx := ca.ReplyCtx
 	if replyCtx == "" {
 		if v, ok := p.lookupReplyCtx(ca.SessionKey); ok {
@@ -359,6 +477,8 @@ func (p *Platform) handleCardAction(raw []byte) {
 		}
 	}
 	rc := replyContext{SessionKey: ca.SessionKey, ReplyCtx: replyCtx}
+	userID := firstNonEmpty(strings.TrimSpace(ca.UserID), "system")
+	userName := firstNonEmpty(strings.TrimSpace(ca.UserName), strings.TrimSpace(ca.UserID), "System")
 
 	if strings.HasPrefix(ca.Action, "perm:") {
 		var responseText string
@@ -372,15 +492,15 @@ func (p *Platform) handleCardAction(raw []byte) {
 		default:
 			return
 		}
-		p.dispatchAsPermissionResponse(ca.SessionKey, rc, responseText)
+		p.dispatchAsPermissionResponse(ca.SessionKey, rc, userID, userName, responseText)
 		return
 	}
 	if strings.HasPrefix(ca.Action, "askq:") {
-		p.dispatchAsMessage(ca.SessionKey, rc, ca.Action)
+		p.dispatchAsMessage(ca.SessionKey, rc, userID, userName, ca.Action)
 		return
 	}
 	if strings.HasPrefix(ca.Action, "cmd:") {
-		p.dispatchAsMessage(ca.SessionKey, rc, strings.TrimPrefix(ca.Action, "cmd:"))
+		p.dispatchAsMessage(ca.SessionKey, rc, userID, userName, strings.TrimPrefix(ca.Action, "cmd:"))
 		return
 	}
 
@@ -389,8 +509,7 @@ func (p *Platform) handleCardAction(raw []byte) {
 	p.mu.RUnlock()
 	var card *core.Card
 	if userAwareNav != nil {
-		// Match the identity used by cmd: callbacks in dispatchAsMessage.
-		card = userAwareNav(ca.Action, ca.SessionKey, "system")
+		card = userAwareNav(ca.Action, ca.SessionKey, userID)
 	} else if nav != nil {
 		card = nav(ca.Action, ca.SessionKey)
 	}
@@ -434,7 +553,7 @@ func (p *Platform) handleRecall(raw []byte) {
 	}
 }
 
-func (p *Platform) dispatchAsMessage(sessionKey string, rc replyContext, content string) {
+func (p *Platform) dispatchAsMessage(sessionKey string, rc replyContext, userID, userName, content string) {
 	p.mu.RLock()
 	h := p.handler
 	p.mu.RUnlock()
@@ -444,8 +563,8 @@ func (p *Platform) dispatchAsMessage(sessionKey string, rc replyContext, content
 	msg := &core.Message{
 		SessionKey: sessionKey,
 		Platform:   p.name,
-		UserID:     "system",
-		UserName:   "System",
+		UserID:     userID,
+		UserName:   userName,
 		Content:    content,
 		ReplyCtx:   rc,
 	}
@@ -457,7 +576,7 @@ func (p *Platform) dispatchAsMessage(sessionKey string, rc replyContext, content
 // stale clicks (e.g. tapping an old "Allow" card after the session reset)
 // instead of letting the literal "allow"/"deny" string reach the agent
 // prompt stream. Mirrors the feishu/qqbot/telegram/bridge convention.
-func (p *Platform) dispatchAsPermissionResponse(sessionKey string, rc replyContext, content string) {
+func (p *Platform) dispatchAsPermissionResponse(sessionKey string, rc replyContext, userID, userName, content string) {
 	p.mu.RLock()
 	h := p.handler
 	p.mu.RUnlock()
@@ -467,8 +586,8 @@ func (p *Platform) dispatchAsPermissionResponse(sessionKey string, rc replyConte
 	msg := &core.Message{
 		SessionKey:           sessionKey,
 		Platform:             p.name,
-		UserID:               "system",
-		UserName:             "System",
+		UserID:               userID,
+		UserName:             userName,
 		Content:              content,
 		ReplyCtx:             rc,
 		IsPermissionResponse: true,
@@ -634,6 +753,27 @@ func (p *Platform) SendImage(ctx context.Context, replyCtx any, img core.ImageAt
 	if !p.hasCap(capImage) {
 		return core.ErrNotSupported
 	}
+	if p.hasCap(capAttachmentHandles) && p.attachmentDir != "" && int64(len(img.Data)) > p.inlineAttachmentLimit {
+		name := img.FileName
+		if strings.TrimSpace(name) == "" {
+			ext := core.ExtFromMime(img.MimeType)
+			if ext == "" {
+				ext = ".png"
+			}
+			name = "image" + ext
+		}
+		mime := sanitizeHandleMime(img.MimeType, "image/png")
+		handle, err := writeOutboundAttachmentHandle(p.attachmentDir, rc.ReplyCtx, "image", name, mime, img.Data, p.maxHandleFileBytes)
+		if err != nil {
+			return err
+		}
+		return p.sendWire(ctx, map[string]any{
+			"type":              "image",
+			"session_key":       rc.SessionKey,
+			"reply_ctx":         rc.ReplyCtx,
+			"attachment_handle": handle,
+		})
+	}
 	return p.sendWire(ctx, map[string]any{
 		"type":        "image",
 		"session_key": rc.SessionKey,
@@ -651,6 +791,23 @@ func (p *Platform) SendFile(ctx context.Context, replyCtx any, file core.FileAtt
 	}
 	if !p.hasCap(capFile) {
 		return core.ErrNotSupported
+	}
+	if p.hasCap(capAttachmentHandles) && p.attachmentDir != "" && int64(len(file.Data)) > p.inlineAttachmentLimit {
+		name := file.FileName
+		if strings.TrimSpace(name) == "" {
+			name = "attachment.bin"
+		}
+		mime := sanitizeHandleMime(file.MimeType, "application/octet-stream")
+		handle, err := writeOutboundAttachmentHandle(p.attachmentDir, rc.ReplyCtx, "file", name, mime, file.Data, p.maxHandleFileBytes)
+		if err != nil {
+			return err
+		}
+		return p.sendWire(ctx, map[string]any{
+			"type":              "file",
+			"session_key":       rc.SessionKey,
+			"reply_ctx":         rc.ReplyCtx,
+			"attachment_handle": handle,
+		})
 	}
 	return p.sendWire(ctx, map[string]any{
 		"type":        "file",
@@ -679,15 +836,57 @@ func (p *Platform) SendAudio(ctx context.Context, replyCtx any, audio []byte, fo
 	})
 }
 
+func (p *Platform) SendVideo(ctx context.Context, replyCtx any, video []byte, format string, fileName string) error {
+	rc, err := parseReplyCtx(replyCtx)
+	if err != nil {
+		return err
+	}
+	name := strings.TrimSpace(fileName)
+	ext := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(format)), ".")
+	if name == "" {
+		if ext != "" {
+			name = "video." + ext
+		} else {
+			name = "video.mp4"
+		}
+	}
+	if p.hasCap(capVideo) {
+		return p.sendWire(ctx, map[string]any{
+			"type":        "video",
+			"session_key": rc.SessionKey,
+			"reply_ctx":   rc.ReplyCtx,
+			"data":        base64.StdEncoding.EncodeToString(video),
+			"format":      ext,
+			"file_name":   name,
+		})
+	}
+	if p.hasCap(capFile) {
+		mime := "video/mp4"
+		if ext != "" {
+			mime = "video/" + ext
+		}
+		return p.SendFile(ctx, rc, core.FileAttachment{
+			MimeType: mime,
+			Data:     video,
+			FileName: name,
+		})
+	}
+	return core.ErrNotSupported
+}
+
 func (p *Platform) ReconstructReplyCtx(sessionKey string) (any, error) {
 	if !p.hasCap(capReconstructReply) {
 		return nil, fmt.Errorf("cloud_web: reconstruct_reply not supported by gateway")
 	}
-	replyCtx, ok := p.lookupReplyCtx(sessionKey)
-	if !ok {
-		return nil, fmt.Errorf("cloud_web: no stored reply context for session %q", sessionKey)
+	if replyCtx, ok := p.lookupReplyCtx(sessionKey); ok {
+		return replyContext{SessionKey: sessionKey, ReplyCtx: replyCtx}, nil
 	}
-	return replyContext{SessionKey: sessionKey, ReplyCtx: replyCtx}, nil
+	expectedPlatform := firstNonEmpty(strings.TrimSpace(p.name), "cloud_web")
+	parts := strings.SplitN(sessionKey, ":", 3)
+	if len(parts) < 2 || parts[0] != expectedPlatform || strings.TrimSpace(parts[1]) == "" || (len(parts) == 3 && strings.TrimSpace(parts[2]) == "") {
+		return nil, fmt.Errorf("cloud_web: invalid or unknown session key %q", sessionKey)
+	}
+	return replyContext{SessionKey: sessionKey}, nil
 }
 
 func (p *Platform) sendWire(ctx context.Context, msg map[string]any) error {
