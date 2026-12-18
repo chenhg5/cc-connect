@@ -1213,10 +1213,11 @@ func (e *Engine) managementNativeSessionNames(stored []*Session) map[string]stri
 	return names
 }
 
-// managementSessionDisplayName picks the name shown in the web console with
-// the same priority chat platforms use for /current and /list: a name set
-// with /name first, then the agent's native title, then the cc-connect
-// session name.
+// managementSessionDisplayName picks the name shown in the web console: a
+// name set with /name first, then the agent's native title from
+// ListSessions, then the cc-connect session name. Unlike /current it does
+// not ask SessionTitleProvider, because that may run an external lookup per
+// session (opencode shells out to sqlite3) and the list covers every session.
 func (e *Engine) managementSessionDisplayName(s *Session, nativeNames map[string]string) string {
 	if s == nil {
 		return ""
