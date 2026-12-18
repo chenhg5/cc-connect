@@ -1459,7 +1459,7 @@ func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSession: %v", err)
 	}
-	defer session.Close()
+	defer func() { _ = session.Close() }()
 	args := session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test")
 	if !strings.Contains(strings.Join(args, " "), "--variant xhigh") {
 		t.Fatalf("run args = %#v, want --variant xhigh", args)
@@ -1470,7 +1470,7 @@ func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
 	if err != nil {
 		t.Fatalf("StartSession: %v", err)
 	}
-	defer session2.Close()
+	defer func() { _ = session2.Close() }()
 	for _, arg := range session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test") {
 		if arg == "--variant" {
 			t.Fatal("empty effort should omit --variant")
