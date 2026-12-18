@@ -488,6 +488,12 @@ the turn explicitly. Leave it unset to keep the existing prompt behavior.
 > hang if the model calls `question`. The model can still ask for clarification
 > as ordinary chat text.
 
+> **OpenCode reasoning level:** set `variant` in `[projects.agent.options]`
+> (for example `variant = "high"`) to pass `--variant` to `opencode run`, or
+> switch it at runtime with `/reasoning`. Variants are provider/model-specific
+> (OpenAI models offer `minimal` to `xhigh`, Anthropic models `high` and `max`);
+> without `variant` the flag is omitted and OpenCode uses the model's default.
+
 ### Configuration
 
 ```toml
