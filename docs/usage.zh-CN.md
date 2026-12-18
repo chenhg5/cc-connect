@@ -446,6 +446,12 @@ Cursor 项目可在 `[projects.agent.options]` 中设置可选的 `instructions_
 > 会记录一条警告并照常发送消息，此时模型若调用 `question`，这一轮仍可能卡住。模型仍然
 > 可以用普通聊天文字向用户提问和确认。
 
+> **OpenCode 推理强度：** 在 `[projects.agent.options]` 里设 `variant`
+> （例如 `variant = "high"`）会给 `opencode run` 传 `--variant`，也可以运行时用
+> `/reasoning` 切换。可用的变体取决于 provider／模型（OpenAI 模型有 `minimal`
+> 到 `xhigh`，Anthropic 模型有 `high` 和 `max`）；不设 `variant` 就不传这个参数，
+> 由 OpenCode 用模型默认值。
+
 ### 配置示例
 
 ```toml

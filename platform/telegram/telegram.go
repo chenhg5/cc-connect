@@ -111,6 +111,7 @@ type botFactory func(token string, onUpdate func(context.Context, *models.Update
 type Platform struct {
 	token                  string
 	allowFrom              string
+	allowChat              string // group/supergroup chat IDs allowed to reach the bot; empty or "*" = all
 	strictInbound          bool
 	strictEngine           *core.Engine
 	groupReplyAll          bool
@@ -154,6 +155,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("telegram", allowFrom)
+	allowChat, _ := opts["allow_chat"].(string)
 
 	// Build HTTP client with optional proxy support.
 	// Timeout must exceed the server-side long-poll duration (pollTimeout − 1s = 59s)
@@ -254,6 +256,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
+		allowChat:             allowChat,
 		strictInbound:         strictInbound,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
@@ -526,6 +529,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	threadID := 0
 	if msg.Chat.IsForum || !isGroup {
 		threadID = msg.MessageThreadID
+	}
+	if isGroup && !p.groupChatAllowed(msg.Chat.ID) {
+		slog.Debug("telegram: message from unauthorized group chat", "chat", msg.Chat.ID)
+		return
 	}
 	sessionKey := p.buildSessionKey(msg.Chat.ID, threadID, msg.From.ID)
 	channelKey := buildChannelKey(msg.Chat.ID, threadID)
@@ -804,6 +811,16 @@ func (p *Platform) reactToMessage(ctx context.Context, chatID int64, messageID i
 	}
 }
 
+// groupChatAllowed reports whether a group or supergroup chat passes the
+// allow_chat filter. Private chats are not filtered here; allow_from covers them.
+func (p *Platform) groupChatAllowed(chatID int64) bool {
+	return core.AllowList(p.allowChat, strconv.FormatInt(chatID, 10))
+}
+
+func isTelegramGroupChat(t models.ChatType) bool {
+	return t == models.ChatTypeGroup || t == models.ChatTypeSupergroup
+}
+
 func (p *Platform) buildSessionKey(chatID int64, threadID int, userID int64) string {
 	if p.shareSessionInChannel {
 		if threadID != 0 {
@@ -1034,6 +1051,10 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 
 	if !core.AllowList(p.allowFrom, userID) {
 		slog.Debug("telegram: callback from unauthorized user", "user", userID)
+		return
+	}
+	if isTelegramGroupChat(msg.Chat.Type) && !p.groupChatAllowed(chatID) {
+		slog.Debug("telegram: callback from unauthorized group chat", "chat", chatID)
 		return
 	}
 
