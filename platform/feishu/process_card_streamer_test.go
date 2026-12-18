@@ -122,26 +122,29 @@ func TestProcessCardStreamer_ButtonWrappedInColumnSet(t *testing.T) {
 	}
 }
 
-// P1-5 regression: each finalized card keeps its OWN sequence number, and a
-// single card renders "1" across working/append/finish (no 1→2→1 jump).
-func TestProcessCardStreamer_NumberingStable(t *testing.T) {
+// The card title shows the localized status label without a sequence number,
+// and stays stable across working/append/finish.
+func TestProcessCardStreamer_TitleHasNoSequenceNumber(t *testing.T) {
 	c := &captureSeams{}
 	st := mustStartStreamer(t, c, "turn-1")
 	ctx := context.Background()
-	if !strings.Contains(c.created[0], "In progress 1") {
+	if !strings.Contains(c.created[0], `"content":"Codebuddy · In progress"`) {
 		t.Fatalf("working card title wrong: %s", c.created[0])
 	}
 	if err := st.Append(ctx, "step"); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	if !strings.Contains(c.updated[0], "In progress 1") {
-		t.Fatalf("append card title jumped: %s", c.updated[0])
+	if !strings.Contains(c.updated[0], `"content":"Codebuddy · In progress"`) {
+		t.Fatalf("append card title changed: %s", c.updated[0])
 	}
 	if err := st.Finish(ctx, core.FinishCompleted); err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
-	if !strings.Contains(c.updated[1], "Completed 1") {
+	if !strings.Contains(c.updated[1], `"content":"Codebuddy · Completed"`) {
 		t.Fatalf("final card title wrong: %s", c.updated[1])
+	}
+	if strings.Contains(c.updated[1], `"content":"Codebuddy · Completed 1"`) {
+		t.Fatalf("final card title still has sequence number: %s", c.updated[1])
 	}
 	if strings.Contains(c.updated[1], "Completed · In progress") {
 		t.Fatalf("status suffix duplicated: %s", c.updated[1])
@@ -213,8 +216,8 @@ func TestProcessCardStreamer_LocalizedLabels(t *testing.T) {
 }
 
 // Appending a segment that would overflow the card must seal the CURRENT card
-// without that segment, open a fresh card (numbered 2) and put the segment
-// there — never send an oversized update to the old card.
+// without that segment, open a fresh card (no sequence number in the title)
+// and put the segment there — never send an oversized update to the old card.
 func TestProcessCardStreamer_SealPutsOverflowSegmentOnNewCard(t *testing.T) {
 	c := &captureSeams{}
 	st := mustStartStreamer(t, c, "turn-1")
@@ -230,8 +233,11 @@ func TestProcessCardStreamer_SealPutsOverflowSegmentOnNewCard(t *testing.T) {
 	if len(c.created) != 2 {
 		t.Fatalf("create calls = %d, want 2", len(c.created))
 	}
-	if !strings.Contains(c.created[1], "In progress 2") {
-		t.Fatalf("second card must start at sequence 2: %.200s", c.created[1])
+	if !strings.Contains(c.created[1], `"content":"Codebuddy · In progress"`) {
+		t.Fatalf("second card title wrong: %.200s", c.created[1])
+	}
+	if strings.Contains(c.created[1], `"content":"Codebuddy · In progress 2"`) {
+		t.Fatalf("second card title still has sequence number: %.200s", c.created[1])
 	}
 	if len(c.updated) != 3 {
 		t.Fatalf("update calls = %d, want 3", len(c.updated))

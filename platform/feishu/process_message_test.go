@@ -69,8 +69,9 @@ func TestProcessMessageSplitByByteBudget_CardJSONWithinBudget(t *testing.T) {
 }
 
 // TestProcessMessageWriteProcessMessages_TitlesAndStructure drives the writer
-// through injected send seams and asserts what a user sees: sequential i/N
-// titles, a collapsed panel per card, and all entries present exactly once.
+// through injected send seams and asserts what a user sees: the same title on
+// every card (no sequence number), a collapsed panel per card, and all entries
+// present exactly once.
 func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 	p := &Platform{}
 	entries := []string{
@@ -118,9 +119,8 @@ func TestProcessMessageWriteProcessMessages_TitlesAndStructure(t *testing.T) {
 		t.Fatalf("expected multiple cards, got %d", n)
 	}
 	for i, title := range titles {
-		want := testProcessTitle + " " + strconv.Itoa(i+1)
-		if title != want {
-			t.Errorf("card %d title = %q, want %q", i+1, title, want)
+		if title != testProcessTitle {
+			t.Errorf("card %d title = %q, want %q (no sequence number)", i+1, title, testProcessTitle)
 		}
 	}
 

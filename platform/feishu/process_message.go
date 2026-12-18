@@ -27,9 +27,9 @@ type sendProcessCardFunc func(ctx context.Context, rc replyContext, cardJSON str
 type sendProcessPlainFunc func(ctx context.Context, rc replyContext, text string) error
 
 // WriteProcessMessages renders a turn's intermediate messages as collapsed
-// cards. Batches are sized before any send so the i/N title is correct on the
-// first send and no card can exceed Feishu's 30KB limit. A card that fails to
-// send is degraded to an ordinary text message carrying the original text.
+// cards. Batches are sized before any send so no card can exceed Feishu's
+// 30KB limit. A card that fails to send is degraded to an ordinary text
+// message carrying the original text.
 func (p *Platform) WriteProcessMessages(ctx context.Context, replyCtx any, entries []string, title, panelTitle string) error {
 	rc, ok := replyCtx.(replyContext)
 	if !ok {
@@ -71,10 +71,10 @@ func (p *Platform) sendProcessPlain(ctx context.Context, rc replyContext, text s
 }
 
 // buildProcessCardJSON renders one batch: a schema 2.0 card whose header
-// carries "title i" (sequential number only; the total is not meaningful to
-// the reader) as plain_text and whose body holds a single collapsed panel with
-// one markdown element per entry. The panel header shows the entry count so a
-// collapsed card still advertises that it can be expanded.
+// carries the plain title (no sequence number) as plain_text and whose body
+// holds a single collapsed panel with one markdown element per entry. The
+// panel header shows the entry count so a collapsed card still advertises
+// that it can be expanded.
 func buildProcessCardJSON(entries []string, title, panelTitle string, index, total int) string {
 	// Each entry is its own segmented row with a "working" icon, mirroring the
 	// thinking card's per-entry layout so a reader can scan distinct steps.
@@ -90,7 +90,7 @@ func buildProcessCardJSON(entries []string, title, panelTitle string, index, tot
 		"header": map[string]any{
 			"title": map[string]any{
 				"tag":     "plain_text",
-				"content": fmt.Sprintf("%s %d", title, index),
+				"content": title,
 			},
 			"template": "green", // process cards are emitted after the turn completes
 		},

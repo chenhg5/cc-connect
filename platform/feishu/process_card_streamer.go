@@ -111,7 +111,7 @@ func (s *processCardStreamer) Start(ctx context.Context, replyCtx any, turnID, t
 // Caller holds s.mu.
 func (s *processCardStreamer) openCard(ctx context.Context) error {
 	index := len(s.cards) + 1
-	cardJSON := s.renderCard(nil, cardStateWorking, index)
+	cardJSON := s.renderCard(nil, cardStateWorking)
 	handle, err := s.createFn(ctx, cardJSON)
 	if err != nil {
 		return fmt.Errorf("feishu: process card create: %w", err)
@@ -147,7 +147,7 @@ func (s *processCardStreamer) Append(ctx context.Context, segment string) error 
 	// overflowing segment, open a fresh card and append the segment there.
 	// Keeping the segment out of the sealed card avoids a failed oversized
 	// update that would wedge the whole turn.
-	if len(cur.entries) > 0 && len(s.renderCard(candidate, cardStateWorking, cur.index)) > maxRichCardJSONBytes-512 {
+	if len(cur.entries) > 0 && len(s.renderCard(candidate, cardStateWorking)) > maxRichCardJSONBytes-512 {
 		if err := s.updateCard(ctx, cur, cardStateWorking); err != nil {
 			return err
 		}
@@ -219,7 +219,7 @@ func (s *processCardStreamer) Finish(ctx context.Context, reason core.FinishReas
 }
 
 func (s *processCardStreamer) updateCard(ctx context.Context, c *liveProcessCard, state cardState) error {
-	cardJSON := s.renderCard(c.entries, state, c.index)
+	cardJSON := s.renderCard(c.entries, state)
 	if err := s.updateFn(ctx, c.handle, cardJSON); err != nil {
 		slog.Warn("feishu: process card update failed", "error", err, "index", c.index)
 		return err
@@ -314,12 +314,11 @@ func (s *processCardStreamer) stopButtonText() string {
 	return "Stop"
 }
 
-// renderCard builds the live card JSON: a colored header with the sequence
-// number and localized status label, a collapsible panel whose fixed first
-// row is the status label (running -> terminal), the appended entries, and a
-// stop button whose value carries session_key + turn_id. The button is
-// disabled in final states.
-func (s *processCardStreamer) renderCard(entries []string, state cardState, index int) string {
+// renderCard builds the live card JSON: a colored header with the localized
+// status label, a collapsible panel whose fixed first row is the status label
+// (running -> terminal), the appended entries, and a stop button whose value
+// carries session_key + turn_id. The button is disabled in final states.
+func (s *processCardStreamer) renderCard(entries []string, state cardState) string {
 	label := s.labelForState(state)
 	elements := make([]map[string]any, 0, len(entries)+1)
 	elements = append(elements, processEntryElement(label))
@@ -334,7 +333,7 @@ func (s *processCardStreamer) renderCard(entries []string, state cardState, inde
 		"schema": "2.0",
 		"config": map[string]any{"width_mode": "fill"},
 		"header": map[string]any{
-			"title":    map[string]any{"tag": "plain_text", "content": fmt.Sprintf("%s · %s %d", baseTitle, label, index)},
+			"title":    map[string]any{"tag": "plain_text", "content": fmt.Sprintf("%s · %s", baseTitle, label)},
 			"template": cardTemplate(state),
 		},
 		"body": map[string]any{"elements": panelElements},
