@@ -571,6 +571,8 @@ type ProjectConfig struct {
 	// entirely (the per-line indicator flags above become no-ops).
 	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
 	InjectSender     *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	InjectSentAt     *bool        `toml:"inject_sent_at,omitempty"`    // with inject_sender, also add the platform send time (sent_at) to the sender header
+	SentAtTimezone   string       `toml:"sent_at_timezone,omitempty"`  // IANA zone for sent_at, e.g. "Asia/Shanghai"; empty = host local time
 	DisabledCommands []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
 	AdminFrom        string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
 	Users            *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior

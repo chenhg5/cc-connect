@@ -379,6 +379,7 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
+	sentAtCfg             atomic.Pointer[sentAtConfig]
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -604,6 +605,7 @@ type queuedMessage struct {
 	msgSessionKey           string // session key for extracting chat ID
 	channelKey              string // platform-provided channel identifier (preferred over sessionKey extraction)
 	userMessageTimeMs       int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	sentAtMs                int64  // display-only send time for the sender header; see Message.SentAtMs
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -1179,8 +1181,28 @@ func (e *Engine) SetSkipGit(skipGit bool) {
 //
 // This allows the agent to identify who sent the message and adjust behavior
 // accordingly (e.g. personal task views, role-based access control).
+// With SetInjectSentAt, sent_at="..." is appended to the same line.
 func (e *Engine) SetInjectSender(v bool) {
 	e.injectSender = v
+}
+
+// SetInjectSentAt controls whether the sender header also carries the time the
+// platform says the user sent the message (sent_at). It only applies when
+// sender injection is on and the platform supplied a send time. loc selects the
+// time zone used for display; nil means the host's local time zone.
+//
+// The switch and the zone are stored together as one immutable snapshot so a
+// config reload can run while message goroutines are building prompts: a
+// reader always sees a matching (enabled, zone) pair, never half of an update.
+func (e *Engine) SetInjectSentAt(v bool, loc *time.Location) {
+	e.sentAtCfg.Store(&sentAtConfig{enabled: v, loc: loc})
+}
+
+// sentAtConfig is the immutable inject_sent_at / sent_at_timezone snapshot.
+// A nil snapshot (never configured) means sent_at injection is off.
+type sentAtConfig struct {
+	enabled bool
+	loc     *time.Location
 }
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.
@@ -4142,6 +4164,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		msgSessionKey:           msg.SessionKey,
 		channelKey:              msg.ChannelKey,
 		userMessageTimeMs:       msg.UserMessageTimeMs,
+		sentAtMs:                msg.sentAtForPrompt(),
 	})
 	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
 		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
@@ -4277,7 +4300,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			Content: first.content, Images: first.images, Files: first.files,
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
-			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt}
+			UserMessageTimeMs: first.userMessageTimeMs, SentAtMs: first.sentAtMs, committedVoiceReceipt: first.committedVoiceReceipt}
 		msg.committedInboundReceipt = first.committedInboundReceipt
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
@@ -5071,7 +5094,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		drainEvents(state.agentSession.Events())
 	}
 
-	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.sentAtForPrompt())
 	promptContent, bootstrapHistory := e.historyBootstrapPrompt(session, agent.Name(), promptContent)
 
 	sendStart := time.Now()
@@ -8546,7 +8569,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				queuedPrompt := queued.content
 				if !synthetic {
-					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
 				}
 
 				state.mu.Lock()
@@ -9004,7 +9027,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		e.i18n.DetectAndSet(queued.content)
-		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
@@ -20330,7 +20353,7 @@ func (e *Engine) cmdBindSetup(p Platform, msg *Message) {
 // injectSender is enabled and userID is non-empty. When userName is available
 // it is included as sender_name so the agent can identify who sent the message
 // by display name (useful in shared channel sessions with multiple users).
-func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string) string {
+func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string, sentAtMs int64) string {
 	if !e.injectSender || userID == "" {
 		return content
 	}
@@ -20338,11 +20361,25 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 	if chatID == "" {
 		chatID = extractChannelID(sessionKey)
 	}
+	sentAt := ""
+	if cfg := e.sentAtCfg.Load(); cfg != nil && cfg.enabled && sentAtMs > 0 {
+		sentAt = fmt.Sprintf(" sent_at=\"%s\"", formatSentAt(sentAtMs, cfg.loc))
+	}
 	if userName != "" {
 		safeName := strings.NewReplacer(`"`, `'`, "\n", " ", "\r", "").Replace(userName)
-		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s]\n%s", userID, safeName, platform, chatID, content)
+		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s%s]\n%s", userID, safeName, platform, chatID, sentAt, content)
 	}
-	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s]\n%s", userID, platform, chatID, content)
+	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s%s]\n%s", userID, platform, chatID, sentAt, content)
+}
+
+// formatSentAt renders a platform send time (Unix ms) in loc (nil means the
+// host's local zone), with the numeric offset so the agent never has to guess
+// the zone. loc comes from the same snapshot as the enabled switch.
+func formatSentAt(ms int64, loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	return time.UnixMilli(ms).In(loc).Format("2006-01-02 15:04:05 -0700")
 }
 
 func extractChannelID(sessionKey string) string {

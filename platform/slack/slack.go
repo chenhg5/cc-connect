@@ -195,6 +195,11 @@ func (p *Platform) admitSlackMessage(channel, session, actor, ts string) (*core.
 }
 
 func (p *Platform) deliverSlackMessage(msg *core.Message, token *core.InboundAdmission, created int64, channel string) bool {
+	if created > 0 {
+		msg.SentAtMs = created
+	} else if ms, ok := slackMessageTimeMs(msg.MessageID); ok {
+		msg.SentAtMs = ms
+	}
 	if !p.strictInbound {
 		p.handler(p, msg)
 		return true

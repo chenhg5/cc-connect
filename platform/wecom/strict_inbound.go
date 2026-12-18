@@ -23,6 +23,9 @@ func admitWeComInbound(p core.Platform, e *core.Engine, namespace, session, acto
 }
 
 func dispatchWeComInbound(p core.Platform, e *core.Engine, handler core.MessageHandler, msg *core.Message, token *core.InboundAdmission, createdSec int64, namespace string) {
+	if createdSec > 0 {
+		msg.SentAtMs = createdSec * 1000
+	}
 	if token == nil {
 		handler(p, msg)
 		return
