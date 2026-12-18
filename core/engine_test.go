@@ -8737,6 +8737,207 @@ type controllableAgentSession struct {
 	cancelCalls  atomic.Int32 // how many times CancelTurn was invoked
 }
 
+type retryAgentSession struct {
+	*controllableAgentSession
+	mu          sync.Mutex
+	revertErr   error
+	revertCalls int
+	expected    string
+	sentPrompt  string
+	sendErr     error
+}
+
+func (s *retryAgentSession) RevertLatestUserMessage(expectedText string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revertCalls++
+	s.expected = expectedText
+	return s.revertErr
+}
+
+func (s *retryAgentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	s.mu.Lock()
+	s.sentPrompt = prompt
+	sendErr := s.sendErr
+	s.mu.Unlock()
+	if sendErr != nil {
+		return sendErr
+	}
+	s.events <- Event{Type: EventResult, Content: "retried answer", Done: true}
+	return nil
+}
+
+func (s *retryAgentSession) snapshot() (int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revertCalls, s.sentPrompt
+}
+
+func newRetryTestEngine(t *testing.T, agentSession AgentSession) (*Engine, *stubPlatformEngine, *Message, *Session) {
+	t.Helper()
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", UserID: "user1", UserName: "User", Platform: "test", ReplyCtx: "ctx"}
+	session := e.sessions.GetOrCreateActive(msg.SessionKey)
+	session.SetAgentSessionID("s1", "opencode")
+	session.AddHistory("user", "old question")
+	session.AddHistory("assistant", "old answer")
+	session.RecordAgentPrompt("[sender header]\nold question", false)
+	e.interactiveStates[msg.SessionKey] = &interactiveState{agentSession: agentSession, platform: p, replyCtx: msg.ReplyCtx}
+	return e, p, msg, session
+}
+
+func waitForRetrySent(p *stubPlatformEngine) []string {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.getSent()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return p.getSent()
+}
+
+func TestCmdRetryRevertsAndReplacesLatestTurn(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "replacement question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != "replacement question" || history[1].Role != "assistant" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryResendsLatestUserMessage(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/redo") {
+		t.Fatal("/redo was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "old question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Content != "old question" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryRefusals(t *testing.T) {
+	tests := []struct {
+		name      string
+		session   func() AgentSession
+		noHistory bool
+		setup     func(*Session, *Message)
+		want      string
+	}{
+		{
+			name: "retry command carries an attachment",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(_ *Session, m *Message) { m.Images = []ImageAttachment{{MimeType: "image/png", Data: []byte("x")}} },
+			want:  "has attachments",
+		},
+		{
+			name: "latest turn sent attachments",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("old question", true) },
+			want:  "has attachments",
+		},
+		{
+			name: "agent sees attachments on the latest turn",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasAttachments}
+			},
+			want: "has attachments",
+		},
+		{
+			name: "no exact record of the last prompt",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("", false) },
+			want:  "does not match",
+		},
+		{
+			name:    "agent without revert support",
+			session: func() AgentSession { return newControllableSession("s1") },
+			want:    "does not support retrying",
+		},
+		{
+			name: "latest turn used tools",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasTools}
+			},
+			want: "used tools",
+		},
+		{
+			name: "latest turn longer than the retry window",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnTooLong}
+			},
+			want: "too long",
+		},
+		{
+			name: "agent has no user message",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrNoRetryableMessage}
+			},
+			want: "No previous user message",
+		},
+		{
+			name: "no message in local history",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			noHistory: true,
+			want:      "No previous user message",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentSession := tt.session()
+			e, p, msg, session := newRetryTestEngine(t, agentSession)
+			if tt.noHistory {
+				session.ClearHistory()
+			}
+			if tt.setup != nil {
+				tt.setup(session, msg)
+			}
+			if !e.handleCommand(p, msg, "/retry") {
+				t.Fatal("/retry was not handled")
+			}
+			got := p.getSent()
+			if len(got) != 1 || !strings.Contains(got[0], tt.want) {
+				t.Fatalf("sent = %#v, want %q", got, tt.want)
+			}
+			if session.Busy() {
+				t.Fatal("session left locked after a refused retry")
+			}
+			if tt.noHistory {
+				return
+			}
+			history := session.GetHistory(0)
+			if len(history) != 2 || history[0].Content != "old question" {
+				t.Fatalf("history changed after a refused retry: %#v", history)
+			}
+		})
+	}
+}
+
 func newControllableSession(id string) *controllableAgentSession {
 	return &controllableAgentSession{
 		sessionID: id,
@@ -12996,10 +13197,123 @@ func TestBuildSenderPrompt_Enabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "")
+	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "", 0)
 	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" platform=feishu chat_id=channel42]\nhello world"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtUsesConfiguredZone(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e.SetInjectSentAt(true, loc)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", ms)
+	expected := "[cc-connect sender_id=u1 sender_name=\"Alice\" platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	if result != expected {
+		t.Fatalf("got %q, want %q", result, expected)
+	}
+
+	result = e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+	expected = "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	if result != expected {
+		t.Fatalf("no-name: got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtOffByDefault(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 1797424205000)
+	if strings.Contains(result, "sent_at") {
+		t.Fatalf("sent_at must be opt-in, got %q", result)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtSkippedWithoutTime(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, time.UTC)
+
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 0)
+	if strings.Contains(result, "sent_at") {
+		t.Fatalf("no platform time should mean no sent_at, got %q", result)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtNeedsInjectSender(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSentAt(true, time.UTC)
+
+	if result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 1797424205000); result != "hi" {
+		t.Fatalf("inject_sender off must leave content raw, got %q", result)
+	}
+}
+
+// A config reload (SetInjectSentAt) can run while message goroutines build
+// prompts. Readers must never see half of an update: with the two configs below
+// a torn read would show sent_at in UTC (+0000), which neither config allows.
+// Run with -race to also catch unsynchronized access.
+func TestBuildSenderPrompt_SentAtReloadWhilePrompting(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, shanghai)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	withSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	withoutSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42]\nhi"
+
+	stop := make(chan struct{})
+	var reloads sync.WaitGroup
+	reloads.Add(1)
+	go func() {
+		defer reloads.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.SetInjectSentAt(false, time.UTC)
+			} else {
+				e.SetInjectSentAt(true, shanghai)
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	errs := make(chan string, 4)
+	for r := 0; r < 4; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for i := 0; i < 2000; i++ {
+				got := e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+				if got != withSentAt && got != withoutSentAt {
+					errs <- got
+					return
+				}
+			}
+		}()
+	}
+	readers.Wait()
+	close(stop)
+	reloads.Wait()
+	close(errs)
+	for got := range errs {
+		t.Fatalf("prompt built from a torn sent_at config: %q", got)
 	}
 }
 
@@ -13007,7 +13321,7 @@ func TestBuildSenderPrompt_Disabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(false)
 
-	result := e.buildSenderPrompt("hello", "user1", "Alice", "feishu", "feishu:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "user1", "Alice", "feishu", "feishu:ch:user1", "", 0)
 	if result != "hello" {
 		t.Fatalf("expected raw content when disabled, got %q", result)
 	}
@@ -13017,7 +13331,7 @@ func TestBuildSenderPrompt_EmptyUserID(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello", "", "Bob", "telegram", "telegram:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "", "Bob", "telegram", "telegram:ch:user1", "", 0)
 	if result != "hello" {
 		t.Fatalf("expected raw content when userID is empty, got %q", result)
 	}
@@ -13027,7 +13341,7 @@ func TestBuildSenderPrompt_EmptyUserName(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "", 0)
 	expected := "[cc-connect sender_id=user1 platform=feishu chat_id=ch]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -13038,7 +13352,7 @@ func TestBuildSenderPrompt_NameWithSpaces(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "")
+	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "", 0)
 	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" platform=slack chat_id=C012]\nhi"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -13085,7 +13399,7 @@ func TestBuildSenderPrompt_DifferentPlatforms(t *testing.T) {
 		{"slack", "slack:C012345:carol", "C012345"},
 	}
 	for _, tc := range platforms {
-		result := e.buildSenderPrompt("msg", "uid", "TestUser", tc.platform, tc.sessionKey, "")
+		result := e.buildSenderPrompt("msg", "uid", "TestUser", tc.platform, tc.sessionKey, "", 0)
 		if !strings.Contains(result, "platform="+tc.platform) {
 			t.Errorf("missing platform=%s in %q", tc.platform, result)
 		}
@@ -13099,7 +13413,7 @@ func TestBuildSenderPrompt_SanitizesSpecialChars(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hi", "U1", "Evil\"Name\nInject", "slack", "slack:C1:U1", "")
+	result := e.buildSenderPrompt("hi", "U1", "Evil\"Name\nInject", "slack", "slack:C1:U1", "", 0)
 	if strings.Contains(result, `"Name`) || strings.Contains(result, "\n"+`Inject`) {
 		t.Fatalf("quotes/newlines should be sanitized, got %q", result)
 	}
@@ -13114,7 +13428,7 @@ func TestBuildSenderPrompt_ChannelKeyOverridesSessionKey(t *testing.T) {
 
 	// When channelKey is provided, it should be used as chat_id instead of
 	// extracting from sessionKey (which would give "g" for dingtalk).
-	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX")
+	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX", 0)
 	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -13127,7 +13441,7 @@ func TestBuildSenderPrompt_FallbackWithoutChannelKey(t *testing.T) {
 
 	// When channelKey is empty, extractChannelID heuristic should detect
 	// the 4-segment format and extract the correct channel.
-	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "")
+	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "", 0)
 	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -19087,5 +19401,105 @@ func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing
 	}
 	if !strings.Contains(got, "demo/src/app.ts:42") {
 		t.Fatalf("streaming card lost the rendered reference: %q", got)
+	}
+}
+
+func TestCmdRetryRevertsByExactLastPrompt(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, _ := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	agentSession.mu.Lock()
+	expected := agentSession.expected
+	agentSession.mu.Unlock()
+	if expected != "[sender header]\nold question" {
+		t.Fatalf("revert expected %q, want the exact prompt last sent to the agent", expected)
+	}
+}
+
+func TestCmdRetryResendFailureLeavesRecoverableState(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var notice string
+	for notice == "" && time.Now().Before(deadline) {
+		for _, s := range p.getSent() {
+			if strings.Contains(s, "resending failed") {
+				notice = s
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(notice, "replacement question") {
+		t.Fatalf("sent = %#v, want a resend-failed notice carrying the text", p.getSent())
+	}
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The agent-side turn was reverted, so the local side must stop before it
+	// too: no dangling user entry and no stale prompt for a later /retry.
+	if history := session.GetHistory(0); len(history) != 0 {
+		t.Fatalf("history after failed resend = %#v, want empty", history)
+	}
+	if prompt, _ := session.LastAgentPromptInfo(); prompt != "" {
+		t.Fatalf("last agent prompt after failed resend = %q, want cleared", prompt)
+	}
+}
+
+func waitRetrySessionIdle(t *testing.T, session *Session) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if session.Busy() {
+		t.Fatal("session still busy")
+	}
+}
+
+func TestRetryRecordsExactPromptSentToAgent(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+	e.injectSender = true
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	waitRetrySessionIdle(t, session)
+	_, sent := agentSession.snapshot()
+	if prompt, _ := session.LastAgentPromptInfo(); sent == "" || prompt != sent {
+		t.Fatalf("recorded prompt = %q, want exactly the sent prompt %q", prompt, sent)
+	}
+}
+
+func TestFailedSendClearsRetryRecord(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	next := *msg
+	next.MessageID = "m2"
+	next.Content = "old question"
+	e.handleMessage(p, &next)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if prompt, _ := session.LastAgentPromptInfo(); prompt == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a failed send left the previous turn's record in place, so /retry could roll back that turn")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitRetrySessionIdle(t, session)
+	if e.handleCommand(p, msg, "/retry again"); func() bool { n, _ := agentSession.snapshot(); return n != 0 }() {
+		t.Fatal("/retry reverted an agent turn after a failed send")
 	}
 }

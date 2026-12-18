@@ -450,7 +450,12 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
-	QuotedContent     string // explicit quote from the platform, separate from agent-facing ExtraContent
+	// SentAtMs is the provider's send time in Unix milliseconds, used only for
+	// the optional sent_at sender header. Unlike UserMessageTimeMs it never
+	// drives stale-message dropping or strict admission, so adapters may fill it
+	// on their default (non-strict) inbound paths. Zero means unknown.
+	SentAtMs      int64
+	QuotedContent string // explicit quote from the platform, separate from agent-facing ExtraContent
 	// ProviderTimestampAbsent is set only by a trusted provider parser when
 	// the original delivery truly has no creation timestamp. A zero time from
 	// an asynchronous continuation must leave this false. Strict adapters may
@@ -458,6 +463,7 @@ type Message struct {
 	// explicit provenance.
 	ProviderTimestampAbsent bool
 	strictLegacyClaimed     bool                     // Set by Core only after a strict original's durable claim.
+	retryResend             bool                     // Set by cmdRetry on the resend after a successful revert.
 	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
 	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
@@ -589,4 +595,16 @@ type AgentSessionInfo struct {
 	MessageCount int
 	ModifiedAt   time.Time
 	GitBranch    string
+}
+
+// sentAtForPrompt returns the send time shown in the sender header: SentAtMs
+// when an adapter supplied it, otherwise the strict-path UserMessageTimeMs.
+func (m *Message) sentAtForPrompt() int64 {
+	if m == nil {
+		return 0
+	}
+	if m.SentAtMs > 0 {
+		return m.SentAtMs
+	}
+	return m.UserMessageTimeMs
 }
