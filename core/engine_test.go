@@ -1522,6 +1522,20 @@ func TestProcessInteractiveEvents_NonTerminalResultContinuesTurn(t *testing.T) {
 	}
 }
 
+func assertLegacyReplyWithElapsedFooter(t *testing.T, got, body, footer string) {
+	t.Helper()
+	prefix := "*⏱ Elapsed "
+	if body != "" {
+		prefix = body + "\n\n*⏱ Elapsed "
+	}
+	if !strings.HasPrefix(got, prefix) {
+		t.Fatalf("final reply = %q, want prefix %q", got, prefix)
+	}
+	if !strings.HasSuffix(got, "\n"+footer+"*") {
+		t.Fatalf("final reply = %q, want footer %q", got, footer)
+	}
+}
+
 func TestProcessInteractiveEvents_AppendsReplyFooterWhenEnabled(t *testing.T) {
 	homeDir := t.TempDir()
 	t.Setenv("HOME", homeDir)
@@ -1569,10 +1583,8 @@ func TestProcessInteractiveEvents_AppendsReplyFooterWhenEnabled(t *testing.T) {
 	if len(sent) != 1 {
 		t.Fatalf("sent = %#v, want one final reply", sent)
 	}
-	want := "answer\n\n*gpt-5.4 · xhigh · 100% left · " + compactReplyFooterPath(workDir) + "*"
-	if sent[0] != want {
-		t.Fatalf("final reply = %q, want %q", sent[0], want)
-	}
+	footer := "gpt-5.4 · xhigh · 100% left · " + compactReplyFooterPath(workDir)
+	assertLegacyReplyWithElapsedFooter(t, sent[0], "answer", footer)
 }
 
 func TestProcessInteractiveEvents_AppendsContextIndicatorInsideReplyFooter(t *testing.T) {
@@ -1607,10 +1619,8 @@ func TestProcessInteractiveEvents_AppendsContextIndicatorInsideReplyFooter(t *te
 	if len(sent) != 1 {
 		t.Fatalf("sent = %#v, want one final reply", sent)
 	}
-	want := "answer\n\n*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
-	if sent[0] != want {
-		t.Fatalf("final reply = %q, want %q", sent[0], want)
-	}
+	footer := "[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir)
+	assertLegacyReplyWithElapsedFooter(t, sent[0], "answer", footer)
 }
 
 func TestProcessInteractiveEvents_ContextIndicatorUsesSessionWindow(t *testing.T) {
@@ -1684,10 +1694,8 @@ func TestProcessInteractiveEvents_ToolSegmentsKeepFinalFooter(t *testing.T) {
 		t.Fatal("sent = nil, want final reply")
 	}
 	final := sent[len(sent)-1]
-	want := "已处理完成。\n\n*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
-	if final != want {
-		t.Fatalf("final reply = %q, want %q\nall sent = %#v", final, want, sent)
-	}
+	footer := "[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir)
+	assertLegacyReplyWithElapsedFooter(t, final, "已处理完成。", footer)
 }
 
 func TestProcessInteractiveEvents_CommentaryFlushDelivery(t *testing.T) {
@@ -1948,10 +1956,11 @@ func TestProcessInteractiveEvents_CommentaryOnlyKeepsReplyFooter(t *testing.T) {
 	agentSession.events <- Event{Type: EventResult, InputTokens: 28000, Done: true}
 	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "msg", time.Now(), nil, nil, state.replyCtx, 0)
 
-	footer := "*[ctx: ~14%] · glm-5.1 · " + compactReplyFooterPath(workDir) + "*"
-	if got, want := p.getSent(), []string{"A", footer}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("sent = %#v, want commentary and footer only %#v", got, want)
+	sent := p.getSent()
+	if len(sent) != 2 || sent[0] != "A" {
+		t.Fatalf("sent = %#v, want commentary followed by footer", sent)
 	}
+	assertLegacyReplyWithElapsedFooter(t, sent[1], "", "[ctx: ~14%] · glm-5.1 · "+compactReplyFooterPath(workDir))
 }
 
 func TestProcessInteractiveEvents_CommentaryEmphasisIsNotResentAsMetadata(t *testing.T) {
@@ -2174,9 +2183,48 @@ func TestProcessInteractiveEvents_ReplyFooterPrefersSessionRuntimeState(t *testi
 	if len(sent) != 1 {
 		t.Fatalf("sent = %#v, want one final reply", sent)
 	}
-	want := "answer\n\n*gpt-5.4 · xhigh · 31% left · " + compactReplyFooterPath(sessionWorkDir) + "*"
-	if sent[0] != want {
-		t.Fatalf("final reply = %q, want %q", sent[0], want)
+	footer := "gpt-5.4 · xhigh · 31% left · " + compactReplyFooterPath(sessionWorkDir)
+	assertLegacyReplyWithElapsedFooter(t, sent[0], "answer", footer)
+}
+
+func TestProcessInteractiveEvents_ClaudeStatusFooterIncludesElapsed(t *testing.T) {
+	agent := &stubFooterAgent{model: "claude-opus-4-7[1m]", workDir: "/tmp/ws"}
+	p := &stubPlatformEngine{n: "telegram"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+
+	sessionKey := "telegram:user-claude-footer"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-claude-footer")
+	agentSession.contextUsage = &ContextUsage{
+		InputTokens:              1,
+		OutputTokens:             168,
+		CacheCreationInputTokens: 971,
+		CachedInputTokens:        40800,
+		ContextWindow:            1_000_000,
+		UsedTokens:               1 + 971 + 40800,
+	}
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-claude-footer",
+		agent:        agent,
+	}
+	e.interactiveStates[sessionKey] = state
+
+	agentSession.events <- Event{Type: EventResult, Content: "answer", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-claude-footer", time.Now(), nil, nil, state.replyCtx, 0)
+
+	sent := p.getSent()
+	if len(sent) != 1 {
+		t.Fatalf("sent = %#v, want one final reply", sent)
+	}
+	if !strings.HasPrefix(sent[0], "answer\n\n*⏱ Elapsed ") {
+		t.Fatalf("final reply = %q, want elapsed prefix", sent[0])
+	}
+	if !strings.Contains(sent[0], "\nclaude-opus-4-7[1m] · out 168") {
+		t.Fatalf("final reply = %q, want Claude status line after elapsed", sent[0])
 	}
 }
 
