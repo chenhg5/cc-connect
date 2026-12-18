@@ -1393,6 +1393,8 @@ app_secret = "your-feishu-app-secret"
 # token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 # allow_from = "*"  # Allowed Telegram user IDs, e.g. "123456789,987654321"; "*" = all
 #                   # 允许的 Telegram 用户 ID，如 "123456789,987654321"；"*" 表示所有
+# allow_chat = "*"  # Allowed group/supergroup chat IDs, e.g. "-1001234567890"; "*" or empty = all groups. Private chats are not filtered.
+#                   # 允许的群聊 ID，如 "-1001234567890"；"*" 或留空表示所有群；私聊不受此项限制
 # proxy = "http://127.0.0.1:7890"  # Optional HTTP/SOCKS5 proxy for Telegram Bot API / 可选 HTTP/SOCKS5 代理
 # proxy_username = ""              # Optional proxy auth username / 代理用户名
 # proxy_password = ""              # Optional proxy auth password / 代理密码
@@ -1409,6 +1411,8 @@ app_secret = "your-feishu-app-secret"
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # quiet_group_queue_notice = false  # If true, groups don't get the "message queued" reply while the agent is busy
 #                                   # (a full-queue notice is still sent) / 设为 true 群聊里 agent 忙时不回「消息已排队」（队列满仍会提示）
+# reaction_emoji = "⚡"     # Emoji used by enable_reactions; must be one of Telegram's standard reaction emoji (e.g. 👀 👍 🔥 🎉)
+#                           # enable_reactions 使用的表情，须是 Telegram 支持的标准回应表情（如 👀 👍 🔥 🎉）；默认 ⚡
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
 #                             # so "card" is normalized to "compact". Set "legacy" to disable streaming edits.
 #                             # 进度展示：legacy | compact（默认）。Telegram 不支持富卡片，"card" 会被规整为 "compact"。
@@ -2275,6 +2279,10 @@ app_secret = "your-feishu-app-secret"
 # Optional: pass --agent to opencode (for plugin-defined agents) / 可选：传递 --agent 给 opencode（适用于插件定义的 agent）
 # agent = "Sisyphus - Ultraworker"
 #
+# Optional: model variant / reasoning level, passed as --variant (also switchable with /reasoning)
+# 可选：模型变体／推理强度，作为 --variant 传入（也可用 /reasoning 切换）
+# variant = "high"
+#
 # Optional: specify a model (provider/model format) / 可选：指定模型
 # model = "anthropic/claude-sonnet-4-20250514"
 #
@@ -2690,6 +2698,7 @@ app_secret = "your-feishu-app-secret"
 # mode = "default"  # "default" | "yolo" | "plan"
 # cmd = "agy"      # CLI binary name (default: "agy") / CLI 二进制名称（默认 "agy"）
 # timeout_mins = 30  # Timeout per conversation turn (minutes) / 每次对话超时时间（分钟）
+# step_progress = false  # Show agy update_steps checklist progress as text (default: false; print mode only) / 把 agy 的 update_steps 步骤进度作为文本显示（默认关闭；仅 print 模式）
 #
 # Mode options / 模式说明:
 # - "default":   Respect CLI permissions; headless confirmation may be denied / 遵循 CLI 权限，无头确认可能被拒绝
