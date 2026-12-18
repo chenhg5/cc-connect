@@ -101,6 +101,13 @@ type RichCardSupporter interface {
 	BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string
 }
 
+// LocalizedRichCardSupporter optionally accepts the engine's resolved language
+// for card labels. RichCardSupporter remains available to existing platforms.
+type LocalizedRichCardSupporter interface {
+	RichCardSupporter
+	BuildRichCardWithLang(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string, lang Language) string
+}
+
 // RichCardMarkdownResolver is an optional interface for platforms that need to
 // pre-process rich-card markdown before it is rendered or streamed.
 //
