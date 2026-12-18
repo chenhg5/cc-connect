@@ -825,12 +825,10 @@ func stripBotMention(text, botName string) string {
 	return strings.TrimSpace(text)
 }
 
-// formatDiceContent renders a Telegram dice/animated-emoji message (🎲🎯🏀⚽🎳🎰)
-// as plain text so the agent can see the emoji and the rolled value.
 // formatStickerContent describes a sticker as text instead of downloading it.
 // Stickers are often animated (.tgs) or video (.webm) and cannot be passed as
 // images directly, so the agent gets the emoji, the pack name and the file_id;
-// an agent with a Telegram file tool can fetch and view the sticker itself.
+// the file_id lets a tool that has the bot token download the sticker if needed.
 func formatStickerContent(sticker *models.Sticker) string {
 	var b strings.Builder
 	b.WriteString("[Telegram sticker]")
@@ -852,6 +850,8 @@ func formatStickerContent(sticker *models.Sticker) string {
 	return b.String()
 }
 
+// formatDiceContent renders a Telegram dice/animated-emoji message (🎲🎯🏀⚽🎳🎰)
+// as plain text so the agent can see the emoji and the rolled value.
 func formatDiceContent(dice *models.Dice) string {
 	if dice == nil {
 		return ""
