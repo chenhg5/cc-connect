@@ -1125,27 +1125,23 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		return
 	}
 
-	// Permission callbacks (perm:allow, perm:deny, perm:allow_all)
-	var responseText string
-	switch data {
-	case "perm:allow":
-		responseText = "allow"
-	case "perm:deny":
-		responseText = "deny"
-	case "perm:allow_all":
-		responseText = "allow all"
-	default:
+	request, action, ok := core.ParsePermissionButton(data)
+	if !ok {
 		slog.Debug("telegram: unknown callback data", "data_len", len(data))
 		return
 	}
+	responseText := strings.ReplaceAll(action, "_", " ")
+	if request != "" {
+		responseText = data
+	}
 
-	choiceLabel := responseText
-	switch data {
-	case "perm:allow":
+	var choiceLabel string
+	switch action {
+	case "allow":
 		choiceLabel = "✅ Allowed"
-	case "perm:deny":
+	case "deny":
 		choiceLabel = "❌ Denied"
-	case "perm:allow_all":
+	case "allow_all":
 		choiceLabel = "✅ Allow All"
 	}
 
@@ -1713,6 +1709,8 @@ func telegramAudioFileExt(format string) string {
 		return strings.ToLower(strings.TrimSpace(format))
 	}
 }
+
+func (*Platform) SupportsScopedPermissionButtons() bool { return true }
 
 // SendWithButtons sends a message with an inline keyboard.
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
