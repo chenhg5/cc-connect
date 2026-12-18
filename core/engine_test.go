@@ -12955,6 +12955,66 @@ func TestBuildSenderPrompt_SentAtNeedsInjectSender(t *testing.T) {
 	}
 }
 
+// A config reload (SetInjectSentAt) can run while message goroutines build
+// prompts. Readers must never see half of an update: with the two configs below
+// a torn read would show sent_at in UTC (+0000), which neither config allows.
+// Run with -race to also catch unsynchronized access.
+func TestBuildSenderPrompt_SentAtReloadWhilePrompting(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, shanghai)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	withSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	withoutSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42]\nhi"
+
+	stop := make(chan struct{})
+	var reloads sync.WaitGroup
+	reloads.Add(1)
+	go func() {
+		defer reloads.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.SetInjectSentAt(false, time.UTC)
+			} else {
+				e.SetInjectSentAt(true, shanghai)
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	errs := make(chan string, 4)
+	for r := 0; r < 4; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for i := 0; i < 2000; i++ {
+				got := e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+				if got != withSentAt && got != withoutSentAt {
+					errs <- got
+					return
+				}
+			}
+		}()
+	}
+	readers.Wait()
+	close(stop)
+	reloads.Wait()
+	close(errs)
+	for got := range errs {
+		t.Fatalf("prompt built from a torn sent_at config: %q", got)
+	}
+}
+
 func TestBuildSenderPrompt_Disabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(false)

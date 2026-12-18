@@ -379,8 +379,7 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
-	injectSentAt          bool
-	sentAtLocation        *time.Location
+	sentAtCfg             atomic.Pointer[sentAtConfig]
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -1191,9 +1190,19 @@ func (e *Engine) SetInjectSender(v bool) {
 // platform says the user sent the message (sent_at). It only applies when
 // sender injection is on and the platform supplied a send time. loc selects the
 // time zone used for display; nil means the host's local time zone.
+//
+// The switch and the zone are stored together as one immutable snapshot so a
+// config reload can run while message goroutines are building prompts: a
+// reader always sees a matching (enabled, zone) pair, never half of an update.
 func (e *Engine) SetInjectSentAt(v bool, loc *time.Location) {
-	e.injectSentAt = v
-	e.sentAtLocation = loc
+	e.sentAtCfg.Store(&sentAtConfig{enabled: v, loc: loc})
+}
+
+// sentAtConfig is the immutable inject_sent_at / sent_at_timezone snapshot.
+// A nil snapshot (never configured) means sent_at injection is off.
+type sentAtConfig struct {
+	enabled bool
+	loc     *time.Location
 }
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.
@@ -20183,8 +20192,8 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 		chatID = extractChannelID(sessionKey)
 	}
 	sentAt := ""
-	if e.injectSentAt && sentAtMs > 0 {
-		sentAt = fmt.Sprintf(" sent_at=\"%s\"", e.formatSentAt(sentAtMs))
+	if cfg := e.sentAtCfg.Load(); cfg != nil && cfg.enabled && sentAtMs > 0 {
+		sentAt = fmt.Sprintf(" sent_at=\"%s\"", formatSentAt(sentAtMs, cfg.loc))
 	}
 	if userName != "" {
 		safeName := strings.NewReplacer(`"`, `'`, "\n", " ", "\r", "").Replace(userName)
@@ -20193,10 +20202,10 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s%s]\n%s", userID, platform, chatID, sentAt, content)
 }
 
-// formatSentAt renders a platform send time (Unix ms) in the configured time
-// zone, with the numeric offset so the agent never has to guess the zone.
-func (e *Engine) formatSentAt(ms int64) string {
-	loc := e.sentAtLocation
+// formatSentAt renders a platform send time (Unix ms) in loc (nil means the
+// host's local zone), with the numeric offset so the agent never has to guess
+// the zone. loc comes from the same snapshot as the enabled switch.
+func formatSentAt(ms int64, loc *time.Location) string {
 	if loc == nil {
 		loc = time.Local
 	}
