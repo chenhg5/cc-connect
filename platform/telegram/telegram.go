@@ -116,6 +116,7 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	quietGroupQueueNotice  bool // skip "message queued" acks in groups
 	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
@@ -220,6 +221,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	quietGroupQueueNotice, _ := opts["quiet_group_queue_notice"].(bool)
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
@@ -252,6 +254,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		quietGroupQueueNotice: quietGroupQueueNotice,
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
@@ -730,6 +733,9 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 	}
 	if len(extras) > 0 {
 		msg.ExtraContent = strings.Join(extras, "\n")
+	}
+	if p.quietGroupQueueNotice && (tgMsg.Chat.Type == models.ChatTypeGroup || tgMsg.Chat.Type == models.ChatTypeSupergroup) {
+		msg.QuietQueueNotice = true
 	}
 
 	handler := p.messageHandler()
