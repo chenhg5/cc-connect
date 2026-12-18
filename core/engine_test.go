@@ -13910,6 +13910,190 @@ func TestTruncateRunes(t *testing.T) {
 	})
 }
 
+// --- truncateToolInput tests ---
+
+func TestTruncateToolInput_KeepsLongPatchJSONParseable(t *testing.T) {
+	patch := "*** Begin Patch\n*** Update File: /tmp/a.go\n" + strings.Repeat("+line\n", 400)
+	raw, err := json.Marshal(map[string]any{"patchText": patch})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := truncateToolInput(string(raw), 500)
+	if runes := utf8.RuneCountInString(got); runes > 500 {
+		t.Fatalf("result is %d runes, want <= 500", runes)
+	}
+
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("truncated tool input is not valid JSON: %v (got %q)", err, got)
+	}
+	text, _ := payload["patchText"].(string)
+	if !strings.Contains(text, "*** Begin Patch") {
+		t.Errorf("patch body lost, got %q", text)
+	}
+	if text == "patchText" {
+		t.Errorf("patch body collapsed to the field name")
+	}
+}
+
+func TestTruncateToolInput_NonJSONFallsBackToPlainTruncation(t *testing.T) {
+	raw := strings.Repeat("a", 600)
+	if got := truncateToolInput(raw, 500); got != truncateIf(raw, 500) {
+		t.Errorf("expected plain truncation fallback, got %q", got)
+	}
+}
+
+func TestTruncateToolInput_KeepsShortFieldsVisible(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{
+		"filePath":  "/tmp/a.go",
+		"offset":    10,
+		"patchText": strings.Repeat("x", 2000),
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := truncateToolInput(string(raw), 500)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("not valid JSON: %v", err)
+	}
+	if payload["filePath"] != "/tmp/a.go" {
+		t.Errorf("short field lost: %v", payload["filePath"])
+	}
+	if fmt.Sprint(payload["offset"]) != "10" {
+		t.Errorf("numeric field lost: %v", payload["offset"])
+	}
+	text, _ := payload["patchText"].(string)
+	if !strings.Contains(text, truncatedJSONMarker) {
+		t.Errorf("long field not marked truncated: %q", text)
+	}
+}
+
+func TestTruncateToolInput_SmallBudgetTerminates(t *testing.T) {
+	raw, err := json.Marshal(map[string]any{"patchText": strings.Repeat("y", 500)})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got := truncateToolInput(string(raw), 10)
+	if runes := utf8.RuneCountInString(got); runes > len([]rune(string(raw))) {
+		t.Fatalf("result grew: %d runes", runes)
+	}
+}
+
+func TestTruncateToolInput_AngleBracketPatchNotBlanked(t *testing.T) {
+	patch := "*** Begin Patch\n*** Update File: /tmp/a.tsx\n" + strings.Repeat("+const x = <div>{a < b && c > d}</div>;\n", 40)
+	raw, err := json.Marshal(map[string]any{"patchText": patch})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := truncateToolInput(string(raw), 500)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("not valid JSON: %v (got %q)", err, got)
+	}
+	text, _ := payload["patchText"].(string)
+	if text == "" {
+		t.Fatalf("angle-bracket patch was blanked")
+	}
+	if !strings.Contains(text, truncatedJSONMarker) {
+		t.Errorf("shortened patch missing truncation marker: %q", text)
+	}
+	if !strings.HasPrefix(text, "*** Begin Patch") {
+		t.Errorf("patch body lost, got %q", text)
+	}
+}
+
+func TestTruncateToolInput_PreservesLargeIntegers(t *testing.T) {
+	raw := []byte(`{"id":9007199254740993,"patchText":"` + strings.Repeat("z", 2000) + `"}`)
+	got := truncateToolInput(string(raw), 500)
+	if !strings.Contains(got, "9007199254740993") {
+		t.Errorf("large integer rewritten: %q", got)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("not valid JSON: %v", err)
+	}
+}
+
+func TestTruncateToolInput_NestedNumericStaysValid(t *testing.T) {
+	raw := []byte(`{"opts":{"depth":3,"items":[1,2,3]},"payload":"` + strings.Repeat("q", 2000) + `"}`)
+	got := truncateToolInput(string(raw), 500)
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("nested/numeric payload not valid JSON after truncation: %v (got %q)", err, got)
+	}
+	if _, ok := payload["opts"]; !ok {
+		t.Errorf("nested object lost")
+	}
+}
+
+func TestTruncateToolInput_NestedLongStringKeepsValidJSON(t *testing.T) {
+	patch := "*** Begin Patch\n*** Update File: /tmp/a.go\n" + strings.Repeat("+line\n", 400)
+	raw, err := json.Marshal(map[string]any{
+		"input": map[string]any{
+			"filePath":  "/tmp/a.go",
+			"patchText": patch,
+			"items":     []any{strings.Repeat("nested-array-value", 100)},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := truncateToolInput(string(raw), 500)
+	if runes := utf8.RuneCountInString(got); runes > 500 {
+		t.Fatalf("result is %d runes, want <= 500", runes)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("nested truncated tool input is not valid JSON: %v (got %q)", err, got)
+	}
+	input, ok := payload["input"].(map[string]any)
+	if !ok {
+		t.Fatalf("nested input object lost: %v", payload)
+	}
+	if input["filePath"] != "/tmp/a.go" {
+		t.Errorf("short nested field lost: %v", input["filePath"])
+	}
+	text, _ := input["patchText"].(string)
+	if !strings.Contains(text, "*** Begin Patch") {
+		t.Errorf("nested patch body lost, got %q", text)
+	}
+	if !strings.Contains(text, truncatedJSONMarker) {
+		t.Errorf("nested patch not marked truncated: %q", text)
+	}
+}
+
+func TestTruncateToolInput_OversizedStructureFallsBackToValidJSON(t *testing.T) {
+	fields := make(map[string]any, 200)
+	for i := 0; i < 200; i++ {
+		fields[fmt.Sprintf("field_%03d", i)] = i
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+
+	got := truncateToolInput(string(raw), 120)
+	if runes := utf8.RuneCountInString(got); runes > 120 {
+		t.Fatalf("fallback is %d runes, want <= 120 (%q)", runes, got)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("fallback is not valid JSON: %v (got %q)", err, got)
+	}
+}
+
+func TestTruncateToolInput_ShortInputUnchanged(t *testing.T) {
+	raw := `{"filePath":"/tmp/a.go","offset":10}`
+	if got := truncateToolInput(raw, 500); got != raw {
+		t.Errorf("short input changed: got %q, want %q", got, raw)
+	}
+}
+
 // --- runShellWithProgress tests ---
 
 func TestRunShellWithProgress_BasicOutput(t *testing.T) {

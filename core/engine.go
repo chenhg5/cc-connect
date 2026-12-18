@@ -8175,7 +8175,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					silentBoundary = len(textParts)
 					break
 				}
-				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
+				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateToolInput(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
@@ -8291,7 +8291,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Truncate the tool input that goes into the progress card payload so
 				// tool_max_len applies uniformly to progress_style=card, matching
 				// the rich-card path. event.ToolInput itself is left untouched.
-				cardToolInput := truncateIf(toolInput, e.display.ToolMaxLen)
+				cardToolInput := truncateToolInput(toolInput, e.display.ToolMaxLen)
 				if !cp.AppendEvent(ProgressEntryToolUse, cardToolInput, event.ToolName, toolMsg) {
 					// Compact/card progress is best-effort. If its editable card
 					// fails, do not turn every subsequent tool event into a new
@@ -9799,7 +9799,7 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 	if idx == -1 {
 		summary := strings.TrimSpace(formatToolInput(toolName, event.ToolInput))
 		if summary != "" {
-			summary = truncateIf(summary, maxLen)
+			summary = truncateToolInput(summary, maxLen)
 		}
 		steps = append(steps, ToolStep{
 			Kind:    ToolStepKindTool,
@@ -9816,7 +9816,7 @@ func mergeRichToolResult(steps []ToolStep, event Event, result string, maxLen in
 		steps[idx].Kind = ToolStepKindTool
 	}
 	if strings.TrimSpace(steps[idx].Summary) == "" && strings.TrimSpace(event.ToolInput) != "" {
-		steps[idx].Summary = truncateIf(strings.TrimSpace(formatToolInput(toolName, event.ToolInput)), maxLen)
+		steps[idx].Summary = truncateToolInput(strings.TrimSpace(formatToolInput(toolName, event.ToolInput)), maxLen)
 	}
 	steps[idx].Result = result
 	steps[idx].Status = strings.TrimSpace(event.ToolStatus)
@@ -21952,6 +21952,154 @@ func truncateIf(s string, maxLen int) string {
 		return s
 	}
 	return string([]rune(s)[:maxLen]) + "..."
+}
+
+// truncatedJSONMarker marks string values shortened by truncateToolInput.
+const truncatedJSONMarker = "...(truncated)"
+
+// truncateToolInput caps a tool-input payload while keeping JSON parseable.
+// Platform renderers decode this payload to show structured fields; cutting the
+// raw JSON mid-string makes the decode fail, and they then fall back to the
+// first quoted token in the broken JSON — a bare key name such as "patchText"
+// instead of the patch itself.
+func truncateToolInput(s string, maxLen int) string {
+	if maxLen <= 0 || utf8.RuneCountInString(s) <= maxLen {
+		return s
+	}
+	dec := json.NewDecoder(strings.NewReader(s))
+	dec.UseNumber()
+	var payload any
+	if err := dec.Decode(&payload); err != nil {
+		return truncateIf(s, maxLen)
+	}
+	slots := collectJSONStringSlots(&payload)
+	maxCap := 0
+	for _, slot := range slots {
+		if n := len(slot.runes); n > maxCap {
+			maxCap = n
+		}
+	}
+	if maxCap > maxLen {
+		maxCap = maxLen
+	}
+	markerLen := utf8.RuneCountInString(truncatedJSONMarker)
+	applyCap := func(cap int) ([]byte, error) {
+		for _, slot := range slots {
+			if cap <= 0 {
+				slot.set("")
+				continue
+			}
+			if len(slot.runes) <= cap {
+				slot.set(slot.value)
+				continue
+			}
+			eff := cap
+			if eff < markerLen {
+				eff = markerLen
+			}
+			keep := eff - markerLen
+			if keep < 0 {
+				keep = 0
+			}
+			if keep > len(slot.runes) {
+				keep = len(slot.runes)
+			}
+			slot.set(string(slot.runes[:keep]) + truncatedJSONMarker)
+		}
+		return marshalNoEscapeHTML(payload)
+	}
+	var best []byte
+	lo, hi := 0, maxCap
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		b, err := applyCap(mid)
+		if err == nil && utf8.RuneCount(b) <= maxLen {
+			best = b
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	if best != nil {
+		return string(best)
+	}
+	return truncateToolJSONFallback(s, maxLen)
+}
+
+// marshalNoEscapeHTML encodes payload without HTML escaping so the measured
+// rune length matches the emitted JSON. json.Marshal escapes <, > and & into
+// six-rune sequences, which would otherwise be charged against the value
+// budget and blank angle-bracket-heavy payloads such as patches.
+func marshalNoEscapeHTML(payload any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(payload); err != nil {
+		return nil, err
+	}
+	return bytes.TrimRight(buf.Bytes(), "\n"), nil
+}
+
+// jsonStringSlot locates a nested string value so truncation can rewrite it
+// in place while keeping every surrounding key and field intact.
+type jsonStringSlot struct {
+	value string
+	runes []rune
+	set   func(string)
+}
+
+func collectJSONStringSlots(root *any) []jsonStringSlot {
+	var slots []jsonStringSlot
+	var walk func(any, func(string))
+	walk = func(node any, set func(string)) {
+		switch v := node.(type) {
+		case string:
+			slots = append(slots, jsonStringSlot{value: v, runes: []rune(v), set: set})
+		case map[string]any:
+			for k, child := range v {
+				key, value := k, child
+				walk(value, func(nv string) { v[key] = nv })
+			}
+		case []any:
+			for i, child := range v {
+				idx, value := i, child
+				walk(value, func(nv string) { v[idx] = nv })
+			}
+		}
+	}
+	walk(*root, func(nv string) { *root = nv })
+	return slots
+}
+
+// truncateToolJSONFallback produces a compact valid JSON document when the
+// payload structure itself cannot fit the budget. It keeps as much of the
+// original JSON prefix as fits inside a placeholder object.
+func truncateToolJSONFallback(raw string, maxLen int) string {
+	if maxLen <= 0 {
+		return ""
+	}
+	const key = "_truncated"
+	empty := `{"_truncated":""}`
+	if maxLen < utf8.RuneCountInString(empty) {
+		if maxLen >= 2 {
+			return `{}`
+		}
+		return `0`
+	}
+	runes := []rune(raw)
+	best := empty
+	lo, hi := 0, len(runes)
+	for lo <= hi {
+		mid := (lo + hi) / 2
+		b, err := marshalNoEscapeHTML(map[string]any{key: string(runes[:mid])})
+		if err == nil && utf8.RuneCount(b) <= maxLen {
+			best = string(b)
+			lo = mid + 1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
 }
 
 func splitMessage(text string, maxLen int) []string {
