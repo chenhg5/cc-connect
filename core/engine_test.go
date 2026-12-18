@@ -797,6 +797,22 @@ func waitDeleteModePhase(t *testing.T, e *Engine, sessionKey, targetPhase string
 	t.Fatalf("timed out waiting for delete mode phase %q", targetPhase)
 }
 
+// waitDeleteModeResultCard waits for the async delete-mode submission to push
+// its result card. The result phase is recorded just before RefreshCard, so
+// polling only the phase can observe the state before the card is stored.
+func waitDeleteModeResultCard(t *testing.T, p *stubCardPlatform) []*Card {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cards := p.getRefreshedCards(); len(cards) > 0 {
+			return cards
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for refreshed delete-mode result card")
+	return nil
+}
+
 type stubProviderAgent struct {
 	stubAgent
 	providers []ProviderConfig
@@ -4657,6 +4673,21 @@ func TestCmdHelp_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	}
 }
 
+func TestCmdHelp_AdvertisesBackgroundLanes(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetBackgroundConfig(true, 3)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdHelp(p, msg)
+
+	want := e.i18n.T(MsgHelp) + "\n\n/bg [list|show <n>|history [page]|stop <n>|allow|deny <n>]\n  " + e.i18n.T(MsgBuiltinCmdBg) +
+		"\n\n/fg [n]\n  " + e.i18n.T(MsgBuiltinCmdFg)
+	if len(p.sent) != 1 || p.sent[0] != want {
+		t.Fatalf("help text = %q, want the legacy help plus the /bg and /fg section", p.sent)
+	}
+}
+
 func TestCmdList_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	sessions := []AgentSessionInfo{{ID: "session-a", Summary: "First session", MessageCount: 3, ModifiedAt: time.Date(2026, 3, 11, 2, 0, 0, 0, time.UTC)}}
@@ -5210,10 +5241,7 @@ func TestDeleteMode_ConfirmAndSubmitDeletesSelectedSessions(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
@@ -5246,10 +5274,7 @@ func TestDeleteMode_SubmitReportsMissingSelectedSessions(t *testing.T) {
 	}
 	// Wait for async deletion to complete.
 	waitDeleteModePhase(t, e, msg.SessionKey, "result")
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	resultText := pushedCard.RenderText()
 	if !strings.Contains(resultText, "Session deleted: One") {
@@ -5354,10 +5379,8 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
-	if len(p.getRefreshedCards()) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
-	pushedCard := p.getRefreshedCards()[len(p.getRefreshedCards())-1]
+	refreshed := waitDeleteModeResultCard(t, p)
+	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Cannot delete the currently active session") {
 		t.Fatalf("result text = %q, want active-session warning", pushedCard.RenderText())
 	}
@@ -5463,10 +5486,7 @@ func TestDeleteMode_FormSubmitShowsConfirmThenDeletes(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected pushed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
@@ -17109,6 +17129,91 @@ func (p *slowSendPlatform) Send(ctx context.Context, rc any, content string) err
 	}
 	time.Sleep(p.sendDelay)
 	return p.stubPlatformEngine.Send(ctx, rc, content)
+}
+
+type deadlineBlockingPlatform struct {
+	stubPlatformEngine
+}
+
+func (p *deadlineBlockingPlatform) Send(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p *deadlineBlockingPlatform) Reply(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Every path that delivers the final answer — plain send, reply and the rich
+// card fallback that calls Send directly — must return when the platform does
+// not answer, instead of holding the turn's goroutine forever.
+func TestPlatformSendPaths_HonourDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &deadlineBlockingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"send", func() error { return e.sendWithError(p, "ctx", "text") }},
+		{"reply", func() error { return e.replyWithError(p, "ctx", "text") }},
+		{"rendered-card-send", func() error { return e.sendAlreadyRenderedWithError(p, "ctx", "text") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			err := tc.call()
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("call took %v; deadline was not applied", elapsed)
+			}
+		})
+	}
+}
+
+type footerDeadlinePlatform struct {
+	stubPlatformEngine
+	inlineSends int
+}
+
+func (p *footerDeadlinePlatform) SendWithStatusFooter(ctx context.Context, rc any, content, footer string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A footer send that times out may already have been delivered, so the
+// fallback that resends the same chunk inline must not run: it would use a
+// fresh deadline and show the user a duplicate message.
+func TestSendChunksWithStatusFooter_NoDuplicateAfterDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &footerDeadlinePlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	sendFn := func(Platform, any, string) error {
+		p.inlineSends++
+		return nil
+	}
+
+	start := time.Now()
+	if ok := sendChunksWithStatusFooter(context.Background(), p, "ctx", "body", "footer", sendFn); ok {
+		t.Fatal("sendChunksWithStatusFooter = true, want false after footer deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("call took %v; deadline was not applied", elapsed)
+	}
+	if p.inlineSends != 0 {
+		t.Fatalf("inline fallback ran %d time(s); resending after a timeout duplicates the chunk", p.inlineSends)
+	}
 }
 
 // startUnsolicitedReaderWithPartial starts a reader and feeds it a multi-chunk
