@@ -621,7 +621,7 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
-	chunks := splitByBytes(repairBoldFlanking(content), 2000)
+	chunks := splitProactiveMarkdown(repairBoldFlanking(content), 2000)
 	for i, chunk := range chunks {
 		reqID := p.generateReqID("aibot_send_msg")
 		frame := map[string]any{
@@ -777,7 +777,7 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		chatName := chatID
 		rctx := wsReplyContext{reqID: frame.Headers.ReqID, userID: body.From.UserID, chatID: chatID}
 
-		responseText, isPerm := parseWeComPermissionResponse(body.Event.EventKey)
+		responseText, isPerm := parseWeComCardAction(body.Event.EventKey)
 		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey:           sessionKey,
 			Platform:             "wecom",
