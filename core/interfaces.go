@@ -88,6 +88,21 @@ var ErrMaybeDelivered = errors.New("message may have been delivered")
 // process writer. The backend invalidated its session; the user must resend.
 var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
 
+// ErrNoRetryableMessage, ErrRetryTurnHasTools, ErrRetryTurnMismatch and
+// ErrRetryTurnTooLong are returned by SessionLatestTurnReverter
+// implementations when /retry cannot revert the latest turn.
+var (
+	ErrNoRetryableMessage = errors.New("no previous user message to retry")
+	ErrRetryTurnHasTools  = errors.New("latest turn used tools")
+	ErrRetryTurnMismatch  = errors.New("agent's latest user message does not match local history")
+	// ErrRetryTurnTooLong means the latest turn has more messages than the
+	// reverter looks at, so its user message is out of reach.
+	ErrRetryTurnTooLong = errors.New("latest turn is too long to retry")
+	// ErrRetryTurnHasAttachments means the latest user message carried
+	// attachments, which a resend cannot replay yet.
+	ErrRetryTurnHasAttachments = errors.New("latest turn has attachments")
+)
+
 // ReplyContextReconstructor is an optional interface for platforms that can
 // recreate a reply context from a session key. This is needed for cron jobs
 // to send messages to users without an incoming message.
@@ -483,6 +498,18 @@ type AgentSession interface {
 	Close() error
 }
 
+// SessionLatestTurnReverter removes the latest user turn from the agent-side
+// session so a replacement can be submitted without duplicating context.
+//
+// expectedText is the exact prompt cc-connect last sent to the agent.
+// Implementations must return ErrRetryTurnMismatch instead of reverting unless
+// the agent's latest user message text equals it (ignoring surrounding
+// whitespace), for example when the last send failed before the agent stored
+// it, so an earlier, successful turn is never reverted by mistake.
+type SessionLatestTurnReverter interface {
+	RevertLatestUserMessage(expectedText string) error
+}
+
 // PermissionResult represents the user's decision on a permission request.
 type PermissionResult struct {
 	Behavior     string         `json:"behavior"`               // "allow" or "deny"
@@ -580,6 +607,12 @@ type UsageReporter interface {
 	GetUsage(ctx context.Context) (*UsageReport, error)
 }
 
+// ReplyFooterUsageOptOut lets an agent with a slow quota probe skip automatic
+// reply-footer lookups. The explicit /usage command still calls UsageReporter.
+type ReplyFooterUsageOptOut interface {
+	SkipReplyFooterUsage() bool
+}
+
 // UsageReport is a provider-neutral quota snapshot returned by UsageReporter.
 type UsageReport struct {
 	Provider  string
@@ -589,6 +622,8 @@ type UsageReport struct {
 	Plan      string
 	Buckets   []UsageBucket
 	Credits   *UsageCredits
+
+	ShowAllBuckets bool // Show independent quota groups in the full usage report.
 }
 
 // UsageBucket groups one logical quota, such as standard requests or code review.

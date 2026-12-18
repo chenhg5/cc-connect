@@ -5027,6 +5027,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
+		// This turn is in local history but never reached the agent.
+		session.ClearAgentPrompt()
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		message := e.i18n.T(MsgFailedToStartAgentSession)
 		var userErr UserFacingError
@@ -5110,11 +5112,27 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
+		session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
 		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
 			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
+		}
+		if err != nil && msg.retryResend {
+			// The agent-side turn is already reverted. Drop the resend's
+			// local entry too, so both sides stop before this turn, and
+			// hand the text back so the user can simply send it again.
+			if session.DropTrailingUserEntry(msg.Content) {
+				sessions.Save()
+				e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
+			} else {
+				session.ClearAgentPrompt()
+			}
+		} else if err != nil {
+			// The agent never got this turn, so the record must not
+			// point /retry at an earlier turn with the same text.
+			session.ClearAgentPrompt()
 		}
 		sendDone <- err
 	}()
@@ -8560,8 +8578,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
-					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
+					if synthetic {
+						// Synthetic turns have no local user entry, so
+						// /retry must not roll them back.
+						session.ClearAgentPrompt()
+					} else {
+						session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
+					}
+					err := e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
 						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+					if err != nil {
+						session.ClearAgentPrompt()
+					}
+					nextSend <- err
 				}()
 				pendingSend = nextSend
 
@@ -9039,8 +9068,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
 		session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 		go func() {
-			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
+			session.RecordAgentPrompt(prompt, len(queued.images) > 0 || len(queued.files) > 0)
+			err := e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
 				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+			if err != nil {
+				session.ClearAgentPrompt()
+			}
+			sendDone <- err
 		}()
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
@@ -9089,6 +9123,7 @@ var builtinCommands = []struct {
 	{[]string{"heartbeat", "hb"}, "heartbeat"},
 	{[]string{"compress", "compact"}, "compress"},
 	{[]string{"goal"}, "goal"},
+	{[]string{"retry", "redo"}, "retry"},
 	{[]string{"stop"}, "stop"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
@@ -9406,6 +9441,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdHeartbeat(p, msg, args)
 	case "compress":
 		e.cmdCompress(p, msg)
+	case "retry":
+		e.cmdRetry(p, msg, raw)
 	case "stop":
 		e.cmdStop(p, msg)
 	case "cancel":
@@ -9502,6 +9539,112 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		return false
 	}
 	return true
+}
+
+// retryReplacement returns the text after the command word, if any.
+func retryReplacement(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if idx := strings.IndexAny(raw, " \t\r\n"); idx >= 0 {
+		return strings.TrimSpace(raw[idx:])
+	}
+	return ""
+}
+
+// cmdRetry handles /retry [new text]: it asks the agent session to revert its
+// latest user turn, drops that turn from the local history and submits the
+// latest user message again (or the replacement text) as a normal turn.
+func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
+	if len(msg.Images) > 0 || len(msg.Files) > 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		return
+	}
+	agent, sessions, interactiveKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	lockGen, locked := session.TryLock()
+	if !locked {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			session.UnlockWithoutUpdate(lockGen)
+		}
+	}()
+
+	latest, ok := session.LatestUserContent()
+	if !ok || strings.TrimSpace(latest) == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
+		return
+	}
+	replacement := retryReplacement(raw)
+	if replacement == "" {
+		replacement = latest
+	}
+	if session.GetAgentSessionID() == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoSession))
+		return
+	}
+
+	var agentOverride Agent
+	if agent != e.agent {
+		agentOverride = agent
+	}
+	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, msg.SessionKey, msg.SessionKey)
+	if state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoSession))
+		return
+	}
+	reverter, ok := state.agentSession.(SessionLatestTurnReverter)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNotSupported))
+		return
+	}
+	lastPrompt, hadAttachments := session.LastAgentPromptInfo()
+	if hadAttachments {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		return
+	}
+	if strings.TrimSpace(lastPrompt) == "" {
+		// No exact record of what the agent received (e.g. a session saved
+		// by an older version): refuse rather than guess which turn to revert.
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		return
+	}
+	if err := reverter.RevertLatestUserMessage(lastPrompt); err != nil {
+		switch {
+		case errors.Is(err, ErrNoRetryableMessage):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
+		case errors.Is(err, ErrRetryTurnHasTools):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryToolBlocked))
+		case errors.Is(err, ErrRetryTurnMismatch):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		case errors.Is(err, ErrRetryTurnTooLong):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnTooLong))
+		case errors.Is(err, ErrRetryTurnHasAttachments):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		default:
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryFailed, err))
+		}
+		return
+	}
+
+	session.RevertLatestTurn()
+	sessions.Save()
+	retryMsg := *msg
+	retryMsg.Content = replacement
+	retryMsg.Images = nil
+	retryMsg.Files = nil
+	retryMsg.Audio = nil
+	retryMsg.Location = nil
+	retryMsg.ExtraContent = ""
+	retryMsg.retryResend = true
+	transferred = true
+	go e.processInteractiveMessageWith(p, &retryMsg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
 func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string) {
@@ -10442,6 +10585,9 @@ func (e *Engine) replyFooterUsageText(session AgentSession, agent Agent) string 
 		}
 	}
 
+	if optOut, ok := agent.(ReplyFooterUsageOptOut); ok && optOut.SkipReplyFooterUsage() {
+		return ""
+	}
 	reporter, ok := agent.(UsageReporter)
 	if !ok {
 		return ""
@@ -11668,6 +11814,25 @@ func formatUsageReport(report *UsageReport, lang Language) string {
 }
 
 func formatUsageBlocks(report *UsageReport, lang Language) string {
+	if report.ShowAllBuckets {
+		var sections []string
+		for _, bucket := range report.Buckets {
+			if len(bucket.Windows) == 0 {
+				continue
+			}
+			if bucket.Name != "" {
+				sections = append(sections, bucket.Name)
+			}
+			for i := range bucket.Windows {
+				sections = append(sections, formatUsageBlock(lang, &bucket.Windows[i]))
+			}
+		}
+		if len(sections) > 0 {
+			return "\n\n" + strings.Join(sections, "\n\n")
+		}
+		return ""
+	}
+
 	primary, secondary := selectUsageWindows(report)
 	var sections []string
 	if primary != nil {
@@ -11741,7 +11906,11 @@ func formatUsageBlock(lang Language, window *UsageWindow) string {
 		remaining = 0
 	}
 	var sb strings.Builder
-	sb.WriteString(usageWindowLabel(lang, window.WindowSeconds))
+	label := usageWindowLabel(lang, window.WindowSeconds)
+	if window.WindowSeconds <= 0 && window.Name != "" {
+		label = window.Name
+	}
+	sb.WriteString(label)
 	sb.WriteString("\n")
 	sb.WriteString(usageRemainingLabel(lang))
 	sb.WriteString(usageColon(lang))
@@ -12390,6 +12559,7 @@ func helpCardGroups() []helpCardGroup {
 				{command: "/skills", action: "nav:/skills"},
 				{command: "/compress", action: "cmd:/compress"},
 				{command: "/goal", action: "cmd:/goal"},
+				{command: "/retry", action: "cmd:/retry"},
 				{command: "/stop", action: "act:/stop"},
 				{command: "/ps", action: "cmd:/ps"},
 			},

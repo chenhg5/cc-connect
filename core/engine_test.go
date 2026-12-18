@@ -855,6 +855,18 @@ func (a *stubUsageAgent) GetUsage(_ context.Context) (*UsageReport, error) {
 	return a.report, a.err
 }
 
+type manualUsageAgent struct {
+	stubUsageAgent
+	queries int
+}
+
+func (a *manualUsageAgent) SkipReplyFooterUsage() bool { return true }
+
+func (a *manualUsageAgent) GetUsage(ctx context.Context) (*UsageReport, error) {
+	a.queries++
+	return a.stubUsageAgent.GetUsage(ctx)
+}
+
 type stubReplyFooterAgent struct {
 	stubModelModeAgent
 	workDir string
@@ -7165,6 +7177,28 @@ func TestCmdDiff_RejectsDashTarget(t *testing.T) {
 	}
 }
 
+func TestCmdUsage_FooterOptOutStillAllowsExplicitQuery(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &manualUsageAgent{stubUsageAgent: stubUsageAgent{report: &UsageReport{
+		Buckets: []UsageBucket{{Windows: []UsageWindow{{UsedPercent: 23, WindowSeconds: 18000}}}},
+	}}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.SetReplyFooterEnabled(true)
+	e.SetShowContextIndicator(true)
+
+	e.buildReplyFooter(agent, nil, "", "")
+	if agent.queries != 0 {
+		t.Fatalf("reply footer ran %d quota queries, want 0", agent.queries)
+	}
+	e.ReceiveMessage(p, &Message{SessionKey: "plain:user1", Platform: p.Name(),
+		UserID: "user1", ReplyCtx: "ctx", Content: "/usage"})
+	sent := p.getSent()
+	if agent.queries != 1 || len(sent) != 1 || !strings.Contains(sent[0], "Remaining: 77%") {
+		t.Fatalf("/usage ran %d quota queries and sent %v", agent.queries, sent)
+	}
+}
+
 func TestCmdUsage_UnsupportedAgent(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -8634,6 +8668,207 @@ type controllableAgentSession struct {
 	// CancelTurn control, for tests that exercise AgentSessionCanceller.
 	cancelTurnFn func() error // injected behavior; defaults to a no-op success
 	cancelCalls  atomic.Int32 // how many times CancelTurn was invoked
+}
+
+type retryAgentSession struct {
+	*controllableAgentSession
+	mu          sync.Mutex
+	revertErr   error
+	revertCalls int
+	expected    string
+	sentPrompt  string
+	sendErr     error
+}
+
+func (s *retryAgentSession) RevertLatestUserMessage(expectedText string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.revertCalls++
+	s.expected = expectedText
+	return s.revertErr
+}
+
+func (s *retryAgentSession) Send(prompt string, _ string, _ []ImageAttachment, _ []FileAttachment) error {
+	s.mu.Lock()
+	s.sentPrompt = prompt
+	sendErr := s.sendErr
+	s.mu.Unlock()
+	if sendErr != nil {
+		return sendErr
+	}
+	s.events <- Event{Type: EventResult, Content: "retried answer", Done: true}
+	return nil
+}
+
+func (s *retryAgentSession) snapshot() (int, string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.revertCalls, s.sentPrompt
+}
+
+func newRetryTestEngine(t *testing.T, agentSession AgentSession) (*Engine, *stubPlatformEngine, *Message, *Session) {
+	t.Helper()
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "test:user1", UserID: "user1", UserName: "User", Platform: "test", ReplyCtx: "ctx"}
+	session := e.sessions.GetOrCreateActive(msg.SessionKey)
+	session.SetAgentSessionID("s1", "opencode")
+	session.AddHistory("user", "old question")
+	session.AddHistory("assistant", "old answer")
+	session.RecordAgentPrompt("[sender header]\nold question", false)
+	e.interactiveStates[msg.SessionKey] = &interactiveState{agentSession: agentSession, platform: p, replyCtx: msg.ReplyCtx}
+	return e, p, msg, session
+}
+
+func waitForRetrySent(p *stubPlatformEngine) []string {
+	deadline := time.Now().Add(2 * time.Second)
+	for len(p.getSent()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	return p.getSent()
+}
+
+func TestCmdRetryRevertsAndReplacesLatestTurn(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "replacement question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != "replacement question" || history[1].Role != "assistant" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryResendsLatestUserMessage(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/redo") {
+		t.Fatal("/redo was not handled")
+	}
+	if got := waitForRetrySent(p); len(got) != 1 || got[0] != "retried answer" {
+		t.Fatalf("sent = %#v, want retried answer", got)
+	}
+	if calls, prompt := agentSession.snapshot(); calls != 1 || !strings.Contains(prompt, "old question") {
+		t.Fatalf("revert calls = %d, prompt = %q", calls, prompt)
+	}
+	history := session.GetHistory(0)
+	if len(history) != 2 || history[0].Content != "old question" || history[1].Content != "retried answer" {
+		t.Fatalf("history = %#v", history)
+	}
+}
+
+func TestCmdRetryRefusals(t *testing.T) {
+	tests := []struct {
+		name      string
+		session   func() AgentSession
+		noHistory bool
+		setup     func(*Session, *Message)
+		want      string
+	}{
+		{
+			name: "retry command carries an attachment",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(_ *Session, m *Message) { m.Images = []ImageAttachment{{MimeType: "image/png", Data: []byte("x")}} },
+			want:  "has attachments",
+		},
+		{
+			name: "latest turn sent attachments",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("old question", true) },
+			want:  "has attachments",
+		},
+		{
+			name: "agent sees attachments on the latest turn",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasAttachments}
+			},
+			want: "has attachments",
+		},
+		{
+			name: "no exact record of the last prompt",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			setup: func(s *Session, _ *Message) { s.RecordAgentPrompt("", false) },
+			want:  "does not match",
+		},
+		{
+			name:    "agent without revert support",
+			session: func() AgentSession { return newControllableSession("s1") },
+			want:    "does not support retrying",
+		},
+		{
+			name: "latest turn used tools",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnHasTools}
+			},
+			want: "used tools",
+		},
+		{
+			name: "latest turn longer than the retry window",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrRetryTurnTooLong}
+			},
+			want: "too long",
+		},
+		{
+			name: "agent has no user message",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1"), revertErr: ErrNoRetryableMessage}
+			},
+			want: "No previous user message",
+		},
+		{
+			name: "no message in local history",
+			session: func() AgentSession {
+				return &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+			},
+			noHistory: true,
+			want:      "No previous user message",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			agentSession := tt.session()
+			e, p, msg, session := newRetryTestEngine(t, agentSession)
+			if tt.noHistory {
+				session.ClearHistory()
+			}
+			if tt.setup != nil {
+				tt.setup(session, msg)
+			}
+			if !e.handleCommand(p, msg, "/retry") {
+				t.Fatal("/retry was not handled")
+			}
+			got := p.getSent()
+			if len(got) != 1 || !strings.Contains(got[0], tt.want) {
+				t.Fatalf("sent = %#v, want %q", got, tt.want)
+			}
+			if session.Busy() {
+				t.Fatal("session left locked after a refused retry")
+			}
+			if tt.noHistory {
+				return
+			}
+			history := session.GetHistory(0)
+			if len(history) != 2 || history[0].Content != "old question" {
+				t.Fatalf("history changed after a refused retry: %#v", history)
+			}
+		})
+	}
 }
 
 func newControllableSession(id string) *controllableAgentSession {
@@ -19099,5 +19334,105 @@ func TestProcessInteractiveEvents_StreamingCardRendersLocalReferences(t *testing
 	}
 	if !strings.Contains(got, "demo/src/app.ts:42") {
 		t.Fatalf("streaming card lost the rendered reference: %q", got)
+	}
+}
+
+func TestCmdRetryRevertsByExactLastPrompt(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, _ := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	agentSession.mu.Lock()
+	expected := agentSession.expected
+	agentSession.mu.Unlock()
+	if expected != "[sender header]\nold question" {
+		t.Fatalf("revert expected %q, want the exact prompt last sent to the agent", expected)
+	}
+}
+
+func TestCmdRetryResendFailureLeavesRecoverableState(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	var notice string
+	for notice == "" && time.Now().Before(deadline) {
+		for _, s := range p.getSent() {
+			if strings.Contains(s, "resending failed") {
+				notice = s
+			}
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !strings.Contains(notice, "replacement question") {
+		t.Fatalf("sent = %#v, want a resend-failed notice carrying the text", p.getSent())
+	}
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	// The agent-side turn was reverted, so the local side must stop before it
+	// too: no dangling user entry and no stale prompt for a later /retry.
+	if history := session.GetHistory(0); len(history) != 0 {
+		t.Fatalf("history after failed resend = %#v, want empty", history)
+	}
+	if prompt, _ := session.LastAgentPromptInfo(); prompt != "" {
+		t.Fatalf("last agent prompt after failed resend = %q, want cleared", prompt)
+	}
+}
+
+func waitRetrySessionIdle(t *testing.T, session *Session) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for session.Busy() && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if session.Busy() {
+		t.Fatal("session still busy")
+	}
+}
+
+func TestRetryRecordsExactPromptSentToAgent(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+	e.injectSender = true
+
+	if !e.handleCommand(p, msg, "/retry replacement question") {
+		t.Fatal("/retry was not handled")
+	}
+	waitForRetrySent(p)
+	waitRetrySessionIdle(t, session)
+	_, sent := agentSession.snapshot()
+	if prompt, _ := session.LastAgentPromptInfo(); sent == "" || prompt != sent {
+		t.Fatalf("recorded prompt = %q, want exactly the sent prompt %q", prompt, sent)
+	}
+}
+
+func TestFailedSendClearsRetryRecord(t *testing.T) {
+	agentSession := &retryAgentSession{controllableAgentSession: newControllableSession("s1"), sendErr: errors.New("agent offline")}
+	e, p, msg, session := newRetryTestEngine(t, agentSession)
+
+	next := *msg
+	next.MessageID = "m2"
+	next.Content = "old question"
+	e.handleMessage(p, &next)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if prompt, _ := session.LastAgentPromptInfo(); prompt == "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("a failed send left the previous turn's record in place, so /retry could roll back that turn")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	waitRetrySessionIdle(t, session)
+	if e.handleCommand(p, msg, "/retry again"); func() bool { n, _ := agentSession.snapshot(); return n != 0 }() {
+		t.Fatal("/retry reverted an agent turn after a failed send")
 	}
 }

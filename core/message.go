@@ -463,6 +463,7 @@ type Message struct {
 	// explicit provenance.
 	ProviderTimestampAbsent bool
 	strictLegacyClaimed     bool                     // Set by Core only after a strict original's durable claim.
+	retryResend             bool                     // Set by cmdRetry on the resend after a successful revert.
 	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
 	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
