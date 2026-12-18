@@ -118,7 +118,9 @@ func (e *Engine) handleAsyncUserInput(p Platform, msg *Message, content, key str
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf("✅ %s: **%s**", question.Question, answer))
 	}
 	if steered {
-		session.AddHistory("user", prompt)
+		// A steered reply joins the running turn; /retry cannot replay it.
+		session.ClearAgentPrompt()
+		session.AddHistoryWithMsgID("user", prompt, msg.MessageID)
 		sessions.Save()
 		return prompt, true
 	}

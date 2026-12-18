@@ -43,6 +43,7 @@ cc-connect 完整功能使用指南。
 | `/current` | 查看当前会话 |
 | `/history [n]` | 查看最近 n 条消息；单条长度受 `[display].history_max_len` 控制，默认 1000 |
 | `/usage` | 查看账号/模型限额使用情况 |
+| `/compress` | 压缩当前会话的上下文（需 Agent 支持） |
 | `/provider [...]` | 管理 API Provider |
 | `/model [switch <alias>]` | 列出可用模型或按别名切换 |
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
@@ -50,17 +51,22 @@ cc-connect 完整功能使用指南。
 | `/allow <工具名>` | 预授权工具 |
 | `/reasoning [等级]` | 查看或切换推理强度（Codex）|
 | `/mode [名称]` | 查看或切换权限模式 |
+| `/retry [新内容]` | 撤回最新一轮并重新发送，可替换为新内容（OpenCode）。别名：`/redo` |
 | `/stop` | 停止当前执行 |
 | `/ps <消息>` / `/btw <消息>` | 向正在执行的任务补充指令 |
 | `/help` | 显示可用命令 |
 
 会话中 Agent 请求工具权限时，回复 **允许** / **拒绝** / **允许所有**。
 
+使用 Antigravity 时，`/usage` 会完整显示 `agy usage` 返回的所有模型分组剩余额度及重置时间；`/compress` 会在当前会话中发送 Antigravity 原生 `/compact` 命令（print 模式下在 Antigravity CLI 1.2.15+ 会校验 checkpoint 完成状态；支持 ACP 的版本则会直接转发 `/compact` 到当前 ACP 会话）。
+
 任务运行时，可用 `/ps`（或 `/btw`）补充指令；会话空闲时会拒绝该命令。送达确认表示桥接已发送请求，不表示 Agent 已完成处理。
 
 使用 Pi 时，设置 `rpc = true` 可启用原生中途引导：补充内容会在当前助手回合的工具调用结束后、下一次模型调用前送入。如果 Pi 已经结束、桥接仍在发送最终回复，补充内容会启动后续回合。Pi 默认的 JSON 模式保留原有的一次性发送行为，无法向已经运行的进程注入消息。
 
 Codex `/ps` 中途引导要求 app-server 支持 `turn/steer`（codex-cli 0.166.0 或更新版本）。旧版 CLI 会返回方法不支持错误；使用此功能前请升级 Codex CLI。
+
+最新一条回复失败或不理想时，可用 `/retry`（别名 `/redo`）。在 OpenCode 会话中，它会通过 OpenCode 原生 revert API 撤回最新一条用户消息及其回复，然后原样重新发送；`/retry <新内容>` 则改用新内容发送。只能重试最新一轮；如果该轮已经调用过工具，会拒绝重试，避免重复产生外部副作用；如果 OpenCode 的最新消息和 cc-connect 记录的上一条对不上，则不撤回任何内容。如果最新一轮在用户消息之后已有 100 条及以上消息，找不到那条用户消息，`/retry` 会直接说明而不撤回。附件不会重新发送，只发文字。不支持撤回的 Agent 会提示该命令不受支持。
 
 也可以为项目开启“空闲后自动切换新会话”：
 
@@ -233,6 +239,45 @@ cc-connect 依次使用配置中的运行时路径、启动 cc-connect 的进程
 
 启用后，如果已有会话尚未注册该工具，请用 `/new` 新建会话。该工具会把运行时的绝对路径
 返回给 Codex 会话，请仅向可信项目和用户开放。
+
+### Codex 原生 Goal
+
+使用支持 `thread/goal/*` RPC 的 Codex CLI（已用 0.164.0 验证），配置：
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio"
+```
+
+| 聊天命令 | 操作 |
+|---|---|
+| `/goal`、`/goal show` | 查询目标、原生状态、token 用量/预算和已用秒数 |
+| `/goal set <目标> [--budget N]`、`/goal <目标>` | 设置目标并启动原生续跑 |
+| `/goal edit <目标> [--budget N]` | 编辑目标，保留当前状态和未指定的新预算 |
+| `/goal pause` | 暂停续跑并中断当前轮次 |
+| `/goal resume` | 恢复原生续跑 |
+| `/goal budget N`、`/goal budget none` | 设置正整数 token 预算、取消预算 |
+| `/goal clear` | 清除目标并中断其当前轮次 |
+
+目标最多 4,000 字。完成、阻塞、用量/预算限制及续跑由 Codex 原生机制负责；
+不解析 rollout、不发“继续”提示词。更换目标会重置原生用量计数；仅更新状态或
+预算会保留计数。状态变化独立发到聊天，仅 token 数字变化不刷消息。Goal 运行
+期间的普通聊天（含附件）会送入当前轮次。
+
+`/stop` 先暂停 Goal 再中断轮次；活跃 Goal 不会被空闲回收。cc-connect 重启后，
+在消息平台就绪时恢复各聊天当前选中的活跃 Goal，加载原生状态以核对是否已完成、
+暂停或受限；暂停/停止的目标需要 `/goal resume`。自动恢复要求平台支持重建
+回复上下文。恢复失败会保留原线程并报错，不会偷偷新建线程。
+
+`exec` 后端明确不支持这些命令。此功能启动自己的 app-server，完全独立于官方
+App；若同时使用其他客户端，请用独立 `codex_home` 避免对方加载相同线程。
+缺少相应 RPC 的 CLI 会直接报错，不把 `/goal` 当普通提示词。CLI 自身必须开启
+Goals（必要时执行 `codex features enable goals`）；此路径不需要
+`goal_auto_continue` 或 rollout 解析配置。
+
+预算耗尽后，暂停的目标仍可能显示原生 `budgetLimited` 状态；提高或取消预算后
+再执行 `/goal resume`。
 
 ### Cursor Agent 模式
 
@@ -1046,6 +1091,8 @@ cc-connect daemon status
 cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
+
+托管日志（`daemon logs`，以及设置了 `CC_LOG_FILE` 或 stderr 不是终端的运行）按设计只保留结构信息：每行保留时间、级别、源码 `函数:行号`、固定取值的 `startup_cause` 分类、按进程哈希的 `request_id` 和数值计数，消息正文和其余字段一律写为 `[redacted]`。需要查看完整错误信息时，请在终端前台运行 `cc-connect`。
 
 ---
 

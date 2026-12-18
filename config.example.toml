@@ -133,6 +133,18 @@ level = "info" # debug, info, warn, error
 #                           #          隐藏思考和工具消息，每段文本独立发送
 #                           # quiet: hide thinking/tool, all text in one card, done emoji at end
 #                           #        隐藏思考和工具消息，所有文本合并到同一张卡片，完成后发送 done emoji
+# narration = "message"     # Where text before a tool call or thinking block goes: "message" (default) sends it
+#                           # as messages of its own; "progress" puts it in the progress card as updates, without
+#                           # streaming preview, and the answer is the turn's only message (the last narration when
+#                           # nothing follows the last tool call). Only for card_mode = "legacy" with display.mode
+#                           # "full" or "compact": under card_mode = "rich" or display.mode = "quiet" it has no effect
+#                           # (same as "message"). Platforms without progress cards still get it as messages. Text
+#                           # that may still become NO_REPLY ("NO") is kept out of the card. Aborted turns stay silent.
+#                           # 工具调用/思考之前的文字发到哪里："message"（默认）单独发消息；"progress" 写进进度卡片的更新
+#                           # 条目、不做流式预览，每轮只单独发结论（最后一次工具调用之后没有文字时取最后一段旁白）。
+#                           # 仅在 card_mode = "legacy" 且 display.mode 为 "full" 或 "compact" 时生效；card_mode = "rich"
+#                           # 或 display.mode = "quiet" 下不起作用（等同 "message"）。没有进度卡片的平台仍单独发送。
+#                           # 可能变成 NO_REPLY 的文字（如 "NO"）不写进卡片。被中止的回合保持静默。
 # thinking_messages = true  # Show/hide thinking messages (default: true) / 是否显示思考消息（默认 true）
 # thinking_max_len = 300    # Max chars for thinking messages (default: 300) / 思考消息最大字符数（默认 300）
 # tool_max_len = 500        # Max chars for tool use messages (default: 500) / 工具调用消息最大字符数（默认 500）
@@ -827,6 +839,12 @@ name = "my-backend"
 #                                   # 隐藏 footer 第一行：model · [effort ·] out/in/cw/cr · ctx %（默认 true 显示）
 # show_workdir_indicator = false   # Hide the footer's second line: workspace directory (default: true)
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
+# inject_sender = true             # Prepend "[cc-connect sender_id=... platform=... chat_id=...]" to each message (default: false)
+#                                   # 每条消息前加发送者信息头（默认 false）
+# inject_sent_at = true            # With inject_sender, add sent_at="2026-12-16 20:30:05 +0800" (the platform's send time) to that header (default: false)
+#                                   # 配合 inject_sender，在信息头里加上平台给的发送时间 sent_at（默认 false）
+# sent_at_timezone = "Asia/Shanghai"  # IANA time zone for sent_at; empty = host local time
+#                                   # sent_at 用的时区，留空＝本机时区
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
@@ -1170,6 +1188,10 @@ app_secret = "your-feishu-app-secret"
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。
 # welcome_enabled = true    # First private-chat entry: local welcome, no agent turn / 首次进入私聊发送本地引导，不调用 Agent
 # welcome_message = ""      # Optional custom introduction; empty uses project language / 自定义引导，留空使用项目语言
+# [projects.platforms.options.group_allow_from]  # Optional per-group allow_from overrides (falls back to allow_from for unlisted chats & P2P)
+#                                                # 可选：按群覆盖 allow_from（未列出的群和私聊回退到全局 allow_from）；值支持逗号字符串或字符串数组
+# oc_group_a = "ou_admin_open_id"
+# oc_group_b = ["ou_user_1", "ou_user_2"]
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
 # ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing (default: "Get"); "none" or "" disables
@@ -1293,6 +1315,11 @@ app_secret = "your-feishu-app-secret"
 #                                 # 收到消息时添加的表情回复（默认 "🤔Thinking"）；设为 "none" 可禁用
 # done_emoji = "none"             # Emotion when agent finishes a reply (e.g. "🥳Done"); set to "none" to disable
 #                                 # Agent 完成回复后添加的表情回复（如 "🥳Done"）；设为 "none" 可禁用
+# Optional official AI card template. Requires Card.Instance.Write and Card.Streaming.Write.
+# 可选的钉钉官方 AI 卡片模板，需开通 Card.Instance.Write 和 Card.Streaming.Write 权限。
+# card_template_id = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema"
+# card_template_key = "msgContent"
+# card_throttle_ms = 300
 # card_final_preview_message = false # After an AI Card turn, send a separate Markdown summary
 #                                    # AI 卡片完成后额外发送一条普通 Markdown 摘要，用于刷新会话列表预览
 # at_mention_groups = false # Use text msgtype for group replies so @userId mentions are clickable (DingTalk only highlights @ in text); default false keeps markdown/card behavior
@@ -1344,6 +1371,9 @@ app_secret = "your-feishu-app-secret"
 #                                   # including stale commands after long outages. / 默认 10 分钟：跳过停机期间较早的消息。
 #                                   # 设为 0 会处理全部积压消息，长时间停机后旧指令也可能执行。
 # group_reply_all = false  # If true, respond to ALL group messages without @mention / 设为 true 群聊无需 @ 也响应
+# wake_words = ""  # Comma-separated, case-insensitive words that also count as addressing this bot in groups, e.g. "Alice,小A".
+#                  # Substring match (short words like "ai" also match "said"); commands keep their @bot routing.
+#                  # 群聊唤醒词（逗号分隔，不区分大小写，子串匹配），消息含任一词即视为在叫本机器人；命令仍按 @bot 路由；默认空＝关闭
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
@@ -1739,6 +1769,12 @@ app_secret = "your-feishu-app-secret"
 # proxy_username = ""
 # proxy_password = ""
 # cdn_use_proxy = false                        # also send CDN media through proxy (default: CDN is always direct) / 媒体 CDN 也走 proxy（默认 CDN 始终直连）
+# attachment_wait = "off"                      # "off" (default): dispatch attachments at once; "next": hold pure image/file/video
+#                                              # until the same sender's next ordinary text in this chat, then dispatch together.
+#                                              # "off"（默认）：立即分发附件；"next"：暂存纯图片/文件/视频，等同一发送人下一条普通文字一起分发。
+# attachment_wait_secs = 20                    # Optional for "next": dispatch staged attachments alone on timeout (default 20s, max 3600s) / "next" 超时单独分发（默认 20 秒，上限 3600）
+# inbound_coalesce_window_ms = 0               # Optional short merge window (ms, 0..60000) for consecutive messages; set e.g. 5000 if forwarded text arrives before large zip/files
+#                                              # 可选入站短合批窗口（毫秒，0..60000）；若转发文字比大 zip/文件先到，可设为如 5000
 #
 # Send-volume quota vs ilink's burst throttle (sendMessage ret=-2 "prepare failed"):
 # the gateway throttles the bot after roughly 5-6 separate messages within a short
@@ -1929,6 +1965,10 @@ app_secret = "your-feishu-app-secret"
 # 可选（仅 app_server）：等待 AskUserQuestion 回答的分钟数，超时后拒绝。
 # 默认 5；<= 0 或无效值回退为 5。
 # request_user_input_timeout_mins = 5
+#
+# Native /goal requires a compatible Codex CLI and app_server.
+# 原生 /goal 需要兼容的 Codex CLI 和 app_server 后端。
+# app_server_url = "stdio"
 #
 # Mode options / 模式说明:
 # - "suggest":   read-only; app_server requests approval when needed, exec cannot prompt / 只读；app_server 按需请求审批，exec 无交互审批
@@ -2214,8 +2254,15 @@ app_secret = "your-feishu-app-secret"
 # =============================================================================
 # Project: Using Pi / 项目：使用 Pi (uncomment to enable / 取消注释以启用)
 # =============================================================================
-# Requires: npm install -g @mariozechner/pi-coding-agent
-# 需要安装：npm install -g @mariozechner/pi-coding-agent
+# Install: npm install -g @earendil-works/pi-coding-agent
+# 安装：npm install -g @earendil-works/pi-coding-agent
+# RPC mode requires Pi >= 0.99.0 (stable); JSON mode keeps its existing requirements.
+# RPC 模式需要 Pi >= 0.99.0 稳定版；JSON 模式保持原有版本要求。
+# Existing rpc = true configs use settled completion automatically, with no extra option.
+# 已有 rpc = true 配置自动使用 settled 完成语义，无需额外开关。
+# Custom cmd wrappers must forward --version and return only the CLI version.
+# 自定义 cmd 包装器必须透传 --version，并仅返回 CLI 版本号。
+# Lifecycle details / 生命周期说明: docs/pi-rpc-lifecycle.md
 # Pi is an AI coding agent that speaks two protocols to cc-connect:
 # Pi 是 AI 编程 agent，通过两种协议与 cc-connect 通信：
 #
@@ -2596,6 +2643,10 @@ app_secret = "your-feishu-app-secret"
 # - "default":   Respect CLI permissions; headless confirmation may be denied / 遵循 CLI 权限，无头确认可能被拒绝
 # - "yolo":      Auto-approve all tool calls (--dangerously-skip-permissions) / 自动批准所有工具调用
 # - "plan":      Read-only plan mode with terminal sandbox constraints (--sandbox) / 只读沙箱规划模式
+#
+# Optional: keep at most 1 pre-warmed `agy acp` standby process per agent for fast session recycling
+# agy_warm_standby = true
+# agy_warm_standby_ttl_secs = 90
 #
 # Optional: specify a model / 可选：指定模型
 # model = "gemini-3.1-pro-preview"

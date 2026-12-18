@@ -42,23 +42,29 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/current` | Show current session info |
 | `/history [n]` | Show last n messages (default 10; each entry follows `[display].history_max_len`, default 1000) |
 | `/usage` | Show account/model quota usage (if supported) |
+| `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
 | `/model [switch <alias>]` | List available models or switch by alias |
 | `/dir [path]` | Show or switch the agent work directory |
 | `/allow <tool>` | Pre-allow a tool (next session) |
 | `/reasoning [level]` | View or switch reasoning effort (Codex) |
 | `/mode [name]` | View or switch permission mode |
+| `/retry [new text]` | Revert the latest turn and resend it, optionally with new text (OpenCode). Alias: `/redo` |
 | `/stop` | Stop current execution |
 | `/ps <message>` / `/btw <message>` | Send a supplement to the running task |
 | `/help` | Show available commands |
 
 During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
 
+With Antigravity, `/usage` displays the remaining quota and reset times for all model groups reported by `agy usage`. `/compress` sends Antigravity's native `/compact` command in the current session (in print mode, `agy` CLI 1.2.15 or newer validates a completed checkpoint; on ACP-capable builds, `/compact` is forwarded directly to the active ACP session).
+
 Use `/ps` (or `/btw`) to add instructions while a task is running. An idle session rejects the command. The delivery confirmation means the bridge sent the request, not that the agent has finished processing it.
 
 With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement starts a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
 
 Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
+
+Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
 
 cc-connect rotates to a fresh session automatically after long inactivity:
 
@@ -238,6 +244,51 @@ and required files and directories. It uses the installed files as-is.
 After enabling the option, use `/new` for threads that do not already have the
 tool registered. The tool returns absolute runtime paths to the Codex session.
 Enable it only for trusted projects and users.
+
+### Native Codex Goals
+
+Use a Codex CLI with the native `thread/goal/*` API (verified with 0.164.0):
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio"
+```
+
+| Chat command | Operation |
+|---|---|
+| `/goal` or `/goal show` | Read the objective, native status, token budget/usage and elapsed seconds |
+| `/goal set <objective> [--budget N]` or `/goal <objective>` | Create or replace a Goal and start native continuation |
+| `/goal edit <objective> [--budget N]` | Replace the objective, preserving its status and unspecified budget |
+| `/goal pause` | Pause continuation and interrupt the current turn |
+| `/goal resume` | Resume native continuation |
+| `/goal budget N` or `/goal budget none` | Set a positive token budget or remove it |
+| `/goal clear` | Remove the Goal and interrupt its current turn |
+
+Objectives are limited to 4,000 characters. Codex owns continuation, completion,
+usage and budget limits; cc-connect neither infers state from model text nor
+inserts continuation prompts. Changing the objective resets native usage
+accounting; updating status or budget preserves it. Lifecycle changes are sent
+to the chat; token-only updates do not produce messages. Regular messages during
+a running Goal steer the current turn, including attachments.
+
+`/stop` pauses the Goal before cancelling the turn. Active Goals prevent idle
+process cleanup. On restart, cc-connect reloads active Goals for each chat's
+selected session after its messaging platform becomes ready; Codex reconciles
+the persisted state. Paused/stopped Goals require `/goal resume`. Automatic
+recovery requires a platform that reconstructs reply contexts. A failed
+Goal-thread resume preserves the saved thread and reports failure instead of
+silently creating a new one.
+
+The `exec` backend is explicitly unsupported. This integration starts its own
+app-server, independently of the official desktop app. Use a separate
+`codex_home` if another client might load the same thread. A CLI without the
+required RPCs reports an error instead of treating `/goal` as a prompt. Goals
+must be enabled in Codex (`codex features enable goals` if needed). This path
+uses no rollout parser or `goal_auto_continue` setting.
+
+After budget exhaustion, a paused Goal may still report the native
+`budgetLimited` status. Increase or remove its budget before `/goal resume`.
 
 ### Cursor Agent Modes
 
@@ -1201,6 +1252,8 @@ cc-connect daemon status
 cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
+
+The managed log (`daemon logs`, or any run with `CC_LOG_FILE` set or with stderr not attached to a terminal) is structural by design: each line keeps the time, level, source `function:line`, a fixed `startup_cause` classification, a per-process hashed `request_id` and numeric counters, while message text and every other field are written as `[redacted]`. To see the full error text, run `cc-connect` in the foreground in a terminal.
 
 ---
 

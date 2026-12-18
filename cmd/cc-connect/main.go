@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -18,10 +19,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	ccconnect "github.com/chenhg5/cc-connect"
 	"github.com/chenhg5/cc-connect/config"
 	"github.com/chenhg5/cc-connect/core"
 	"github.com/chenhg5/cc-connect/daemon"
+	"golang.org/x/term"
 	// Agent and platform imports are in separate plugin_*.go files
 	// controlled by build tags. See Makefile for selective compilation.
 )
@@ -81,7 +84,7 @@ func resolveLogMaxSize(flagValue string) (int64, logSizeSource) {
 	if strings.TrimSpace(flagValue) != "" {
 		n, err := daemon.ParseLogSize(flagValue)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring --log-max-size=%q: %v\n", flagValue, err)
+			slog.Warn("ignoring invalid log size", "value", flagValue, "error", err)
 		} else {
 			return n, logSizeSourceFlag
 		}
@@ -89,7 +92,7 @@ func resolveLogMaxSize(flagValue string) (int64, logSizeSource) {
 	if v := os.Getenv("CC_LOG_MAX_SIZE"); v != "" {
 		n, err := daemon.ParseLogSize(v)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring CC_LOG_MAX_SIZE=%q: %v\n", v, err)
+			slog.Warn("ignoring invalid log size environment", "value", v, "error", err)
 		} else {
 			return n, logSizeSourceEnv
 		}
@@ -137,7 +140,7 @@ func resolveLogMaxBackups(flagValue string) (int, logBackupsSource) {
 	if strings.TrimSpace(flagValue) != "" {
 		n, err := daemon.ParseLogBackups(flagValue)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring --log-max-backups=%q: %v\n", flagValue, err)
+			slog.Warn("ignoring invalid log backup count", "value", flagValue, "error", err)
 		} else {
 			return n, logBackupsSourceFlag
 		}
@@ -145,7 +148,7 @@ func resolveLogMaxBackups(flagValue string) (int, logBackupsSource) {
 	if v := os.Getenv("CC_LOG_MAX_BACKUPS"); v != "" {
 		n, err := daemon.ParseLogBackups(v)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring CC_LOG_MAX_BACKUPS=%q: %v\n", v, err)
+			slog.Warn("ignoring invalid log backup environment", "value", v, "error", err)
 		} else {
 			return n, logBackupsSourceEnv
 		}
@@ -185,7 +188,7 @@ func resolveMaxAttachmentSize(cfg *config.Config) int64 {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			return n << 20
 		}
-		fmt.Fprintf(os.Stderr, "warning: ignoring CC_MAX_ATTACHMENT_SIZE_MB=%q: must be a positive integer (MiB)\n", v)
+		slog.Warn("ignoring invalid attachment size environment", "value", v)
 	}
 	if cfg != nil && cfg.MaxAttachmentSizeMB > 0 {
 		return int64(cfg.MaxAttachmentSizeMB) << 20
@@ -239,10 +242,27 @@ func main() {
 		return
 	}
 
-	rootOpts, err := parseRootCLIOptions(os.Args[1:])
+	rootOpts, flagDiag, err := parseRootCLIOptionsWithDiagnostics(os.Args[1:])
+	logFile := os.Getenv("CC_LOG_FILE")
+	// A console is eligible for detailed diagnostics only when it is the
+	// actual terminal sink and no managed log file was requested.
+	consoleDetails := logFile == "" && term.IsTerminal(int(os.Stderr.Fd()))
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
+			printUsage()
 			return
+		}
+		if consoleDetails {
+			if flagDiag != "" {
+				fmt.Fprint(os.Stderr, flagDiag)
+				if !strings.HasSuffix(flagDiag, "\n") {
+					fmt.Fprintln(os.Stderr)
+				}
+			}
+			printUsage()
+		} else {
+			setupLogger("info", os.Stderr, false)
+			slog.Error("invalid command line flags", "startup_cause", "invalid_cli_flags")
 		}
 		os.Exit(2)
 	}
@@ -257,25 +277,26 @@ func main() {
 		return
 	}
 
+	var logWriter io.Writer = os.Stderr
+	setupLogger("info", logWriter, consoleDetails)
 	checkUpdateAsync()
 	// When started as a daemon (CC_LOG_FILE set), redirect logs to a rotating file.
 	// Pure CLI queries exit above before opening files or checking updates.
 	// Set up the writer before runtime slog output; retain the existing
 	// flag/environment precedence for log limits.
-	var logWriter io.Writer
 	var logCloser io.Closer
-	if logFile := os.Getenv("CC_LOG_FILE"); logFile != "" {
+	if logFile != "" {
 		maxSize, maxSizeSrc := resolveLogMaxSize(preScanLogMaxSizeFlag(os.Args[1:]))
 		maxBackups, maxBackupsSrc := resolveLogMaxBackups(preScanLogMaxBackupsFlag(os.Args[1:]))
-		fmt.Fprintf(os.Stderr, "log: redirecting to %s with max_size=%d bytes (source: %s), max_backups=%d (source: %s)\n", logFile, maxSize, maxSizeSrc, maxBackups, maxBackupsSrc)
+		fmt.Fprintf(os.Stderr, "log: redirecting output with max_size=%d bytes (source: %s), max_backups=%d (source: %s)\n", maxSize, maxSizeSrc, maxBackups, maxBackupsSrc)
 		w, err := daemon.NewRotatingWriter(logFile, maxSize, maxBackups)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to open log file %s: %v\n", logFile, err)
+			fmt.Fprintln(os.Stderr, "failed to open log file")
 			os.Exit(1)
 		}
 		logWriter = w
 		logCloser = w
-		slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo})))
+		setupLogger("info", logWriter, false)
 	}
 
 	// Cross-check: the rotating-writer setup above consumed a pre-scanned
@@ -283,7 +304,7 @@ func main() {
 	// values surface a clear warning.
 	if strings.TrimSpace(rootOpts.logMaxSize) != "" {
 		if _, err := daemon.ParseLogSize(rootOpts.logMaxSize); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: --log-max-size=%q: %v\n", rootOpts.logMaxSize, err)
+			slog.Warn("ignoring invalid parsed log size", "value", rootOpts.logMaxSize, "error", err)
 		}
 	}
 	if rootOpts.logMaxBackups < 0 {
@@ -295,7 +316,7 @@ func main() {
 	}
 
 	if err := validateNoExtraTopLevelArgs(rootOpts.args); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		slog.Error("invalid command arguments", "error", err)
 		printUsage()
 		os.Exit(1)
 	}
@@ -317,25 +338,27 @@ func main() {
 	// Acquire instance lock to prevent duplicate processes
 	instanceLock, err := AcquireInstanceLock(configPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		fmt.Fprintf(os.Stderr, "Use --force to kill the existing instance.\n")
+		slog.Error("cannot acquire instance lock", "startup_cause", instanceLockCause(err), "error", err)
+		if errors.Is(err, errInstanceLockHeld) {
+			fmt.Fprintln(os.Stderr, "Use --force to kill the existing instance.")
+		}
 		os.Exit(1)
 	}
 	slog.Info("acquired instance lock", "path", instanceLock.Path())
 
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		if err := bootstrapConfig(configPath); err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating config: %v\n", err)
+			slog.Error("cannot create configuration", "error", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Created default config at %s\n", configPath)
+		slog.Info("created default configuration")
 		fmt.Println("Please edit this file to add your agent and platform credentials, then run cc-connect again.")
 		os.Exit(0)
 	}
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading config (%s): %v\n", configPath, err)
+		slog.Error("cannot load configuration", "startup_cause", configLoadCause(err), "path", configPath, "error", err)
 		os.Exit(1)
 	}
 
@@ -343,13 +366,13 @@ func main() {
 	slog.Info("config loaded", "path", configPath)
 
 	if len(cfg.Projects) == 0 {
-		fmt.Fprintf(os.Stderr, "Error: no projects configured in %s\n", configPath)
+		slog.Error("no projects configured")
 		fmt.Fprintln(os.Stderr, "Add at least one [[project]] section to your config.toml, or run:")
 		fmt.Fprintln(os.Stderr, "  cc-connect init")
 		os.Exit(1)
 	}
 
-	setupLogger(cfg.Log.Level, logWriter)
+	setupLogger(cfg.Log.Level, logWriter, consoleDetails)
 
 	// run_as_user preflight + isolation audit. MUST run before any engine
 	// or agent is constructed. If any project fails, abort startup
@@ -376,7 +399,7 @@ func main() {
 				proj.Agent.Options["run_as_env"] = proj.RunAsEnv
 			}
 		}
-		agent, err := core.CreateAgent(proj.Agent.Type, buildAgentOptions(cfg.DataDir, proj))
+		agent, err := core.CreateAgent(proj.Agent.Type, buildAgentOptions(cfg.DataDir, cfg.Language, proj))
 		if err != nil {
 			slog.Error("failed to create agent", "project", proj.Name, "error", err)
 			os.Exit(1)
@@ -579,6 +602,7 @@ func main() {
 				ToolMessages:     tool,
 				HistoryMaxLen:    &historyMaxLen,
 				HideAgentFooter:  hideAgentFooter,
+				Narration:        config.EffectiveNarration(cfg, &proj),
 			})
 		}
 
@@ -767,6 +791,7 @@ func main() {
 		if proj.InjectSender != nil {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
+		applySentAtConfig(engine, &proj)
 
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
@@ -1068,7 +1093,7 @@ func main() {
 	}
 	// Only exit if ALL engines failed to start
 	if len(startErrors) > 0 && len(startErrors) == len(engines) {
-		slog.Error("all engines failed to start, exiting")
+		slog.Error("all engines failed to start, exiting", "startup_cause", "all_engines_failed")
 		os.Exit(1)
 	}
 
@@ -1114,7 +1139,11 @@ func main() {
 			e.AddPlatform(bp)
 		}
 		if err := bridgeSrv.Start(); err != nil {
-			slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
+			if core.IsAddrInUseError(err) {
+				slog.Error("bridge: failed to start server", "startup_cause", "bridge_addr_in_use", "addr", fmt.Sprintf(":%d", port), "error", err)
+			} else {
+				slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
+			}
 		}
 	}
 
@@ -1453,9 +1482,15 @@ type rootCLIOptions struct {
 }
 
 func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
+	opts, _, err := parseRootCLIOptionsWithDiagnostics(args)
+	return opts, err
+}
+
+func parseRootCLIOptionsWithDiagnostics(args []string) (rootCLIOptions, string, error) {
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	fs.Usage = printUsage
+	var diagBuf bytes.Buffer
+	fs.SetOutput(&diagBuf)
+	fs.Usage = func() {}
 
 	configPath := fs.String("config", "", "path to config file (default: ./config.toml or ~/.cc-connect/config.toml)")
 	force := fs.Bool("force", false, "kill any existing instance with the same config before starting")
@@ -1466,7 +1501,7 @@ func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
 	showVersion := fs.Bool("version", false, "print version and exit")
 
 	if err := fs.Parse(args); err != nil {
-		return rootCLIOptions{}, err
+		return rootCLIOptions{}, diagBuf.String(), err
 	}
 
 	return rootCLIOptions{
@@ -1478,7 +1513,7 @@ func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
 		logMaxBackups:  *logMaxBackups,
 		showVersion:    *showVersion,
 		args:           fs.Args(),
-	}, nil
+	}, diagBuf.String(), nil
 }
 
 func validateNoExtraTopLevelArgs(args []string) error {
@@ -1684,7 +1719,7 @@ type = "feishu"
 
 [projects.platforms.options]
 app_id = "your-feishu-app-id"
-app_secret = "your-feishu-app-secret"
+app_secret = "" # set your Feishu app secret before starting
 
 # For more platforms (DingTalk, Telegram, Slack, Discord, LINE, WeChat Work)
 # see: https://github.com/chenhg5/cc-connect/blob/main/config.example.toml
@@ -1803,7 +1838,41 @@ Examples:
 `, v, updateHint)
 }
 
-func setupLogger(level string, w io.Writer) {
+var errInstanceLockHeld = errors.New("another cc-connect instance is already running")
+
+func instanceLockCause(err error) string {
+	switch {
+	case errors.Is(err, errInstanceLockHeld):
+		return "lock_held"
+	case errors.Is(err, os.ErrPermission):
+		return "lock_permission_denied"
+	default:
+		return "lock_unavailable"
+	}
+}
+
+func configLoadCause(err error) string {
+	var parseErr toml.ParseError
+	var pathErr *os.PathError
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "config_not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "config_permission_denied"
+	case errors.As(err, &parseErr):
+		return "config_parse_error"
+	case errors.As(err, &pathErr):
+		return "config_read_error"
+	default:
+		return "config_invalid"
+	}
+}
+
+func setupLogger(level string, w io.Writer, consoleDetails bool) {
+	slog.SetDefault(newOperationalLogger(level, w, consoleDetails))
+}
+
+func newOperationalLogger(level string, w io.Writer, consoleDetails bool) *slog.Logger {
 	var logLevel slog.Level
 	switch level {
 	case "debug":
@@ -1815,12 +1884,11 @@ func setupLogger(level string, w io.Writer) {
 	default:
 		logLevel = slog.LevelInfo
 	}
-	if w == nil {
-		w = os.Stdout
+	options := &slog.HandlerOptions{Level: logLevel, AddSource: true}
+	if !consoleDetails {
+		options.ReplaceAttr = core.OperationalLogAttr
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
-		Level: logLevel,
-	})))
+	return slog.New(slog.NewTextHandler(w, options))
 }
 
 func applyDedupConfig(cfg *config.Config, engine *core.Engine) {
@@ -1876,6 +1944,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		ToolMessages:     tool,
 		HistoryMaxLen:    &historyMaxLen,
 		HideAgentFooter:  hideAgentFooter,
+		Narration:        config.EffectiveNarration(cfg, proj),
 	})
 	result.DisplayUpdated = true
 
@@ -1945,6 +2014,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
+	applySentAtConfig(engine, proj)
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
@@ -1954,17 +2024,13 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 
 	// Reload providers
-	if ps, ok := engine.GetAgent().(core.ProviderSwitcher); ok {
+	if _, ok := engine.GetAgent().(core.ProviderSwitcher); ok {
 		providers := make([]core.ProviderConfig, len(proj.Agent.Providers))
 		for i, p := range proj.Agent.Providers {
 			providers[i] = configProviderToCore(p)
 		}
-		ps.SetProviders(providers)
-		result.ProvidersUpdated = len(providers)
-
-		if active, _ := proj.Agent.Options["provider"].(string); active != "" {
-			ps.SetActiveProvider(active)
-		}
+		active, _ := proj.Agent.Options["provider"].(string)
+		result.ProvidersUpdated = engine.ReloadProviders(providers, active)
 	}
 
 	// Reload custom commands
@@ -2057,13 +2123,20 @@ func convertProviderModels(ms []config.ProviderModelConfig) []core.ModelOption {
 	return opts
 }
 
-func buildAgentOptions(dataDir string, proj config.ProjectConfig) map[string]any {
-	opts := make(map[string]any, len(proj.Agent.Options)+2)
+func buildAgentOptions(dataDir, language string, proj config.ProjectConfig) map[string]any {
+	opts := make(map[string]any, len(proj.Agent.Options)+3)
 	for k, v := range proj.Agent.Options {
 		opts[k] = v
 	}
 	opts["cc_data_dir"] = dataDir
 	opts["cc_project"] = proj.Name
+	// Only Pi's version guidance needs this default. Do not change the
+	// language of other agents' system prompts as a side effect.
+	if proj.Agent.Type == "pi" {
+		if configuredLanguage, _ := opts["language"].(string); configuredLanguage == "" {
+			opts["language"] = language
+		}
+	}
 	return opts
 }
 
@@ -2259,4 +2332,19 @@ func resolveAutoCompressOverheadTokens(configured *int) int {
 		return *configured
 	}
 	return core.DefaultAutoCompressOverheadTokens
+}
+
+// applySentAtConfig wires inject_sent_at / sent_at_timezone. An unknown zone
+// name is logged and falls back to the host's local time zone.
+func applySentAtConfig(engine *core.Engine, proj *config.ProjectConfig) {
+	var loc *time.Location
+	if name := strings.TrimSpace(proj.SentAtTimezone); name != "" {
+		l, err := time.LoadLocation(name)
+		if err != nil {
+			slog.Warn("invalid sent_at_timezone, using host local time", "project", proj.Name, "sent_at_timezone", name, "error", err)
+		} else {
+			loc = l
+		}
+	}
+	engine.SetInjectSentAt(proj.InjectSentAt != nil && *proj.InjectSentAt, loc)
 }

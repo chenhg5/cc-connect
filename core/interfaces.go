@@ -67,6 +67,12 @@ type StrictInboundStageResetter interface {
 	ClearStrictInboundStage(sessionKey, actorID string)
 }
 
+// CommentaryFlushPlatform opts a platform into receiving completed commentary
+// parts as independent messages during the current agent turn.
+type CommentaryFlushPlatform interface {
+	SupportsCommentaryFlush() bool
+}
+
 // ErrNotSupported indicates a platform doesn't support a particular operation.
 var ErrNotSupported = errors.New("operation not supported by this platform")
 
@@ -81,6 +87,21 @@ var ErrMaybeDelivered = errors.New("message may have been delivered")
 // ErrAgentTurnReleaseReset means a completed backend turn never released its
 // process writer. The backend invalidated its session; the user must resend.
 var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
+
+// ErrNoRetryableMessage, ErrRetryTurnHasTools, ErrRetryTurnMismatch and
+// ErrRetryTurnTooLong are returned by SessionLatestTurnReverter
+// implementations when /retry cannot revert the latest turn.
+var (
+	ErrNoRetryableMessage = errors.New("no previous user message to retry")
+	ErrRetryTurnHasTools  = errors.New("latest turn used tools")
+	ErrRetryTurnMismatch  = errors.New("agent's latest user message does not match local history")
+	// ErrRetryTurnTooLong means the latest turn has more messages than the
+	// reverter looks at, so its user message is out of reach.
+	ErrRetryTurnTooLong = errors.New("latest turn is too long to retry")
+	// ErrRetryTurnHasAttachments means the latest user message carried
+	// attachments, which a resend cannot replay yet.
+	ErrRetryTurnHasAttachments = errors.New("latest turn has attachments")
+)
 
 // ReplyContextReconstructor is an optional interface for platforms that can
 // recreate a reply context from a session key. This is needed for cron jobs
@@ -451,6 +472,11 @@ type Agent interface {
 	Stop() error
 }
 
+type UserFacingError interface {
+	error
+	UserMessage() string
+}
+
 // AgentSession represents a running interactive agent session with a persistent process.
 type AgentSession interface {
 	// Send sends a user message (with optional images and files) to the running
@@ -470,6 +496,18 @@ type AgentSession interface {
 	Alive() bool
 	// Close terminates the session and its underlying process.
 	Close() error
+}
+
+// SessionLatestTurnReverter removes the latest user turn from the agent-side
+// session so a replacement can be submitted without duplicating context.
+//
+// expectedText is the exact prompt cc-connect last sent to the agent.
+// Implementations must return ErrRetryTurnMismatch instead of reverting unless
+// the agent's latest user message text equals it (ignoring surrounding
+// whitespace), for example when the last send failed before the agent stored
+// it, so an earlier, successful turn is never reverted by mistake.
+type SessionLatestTurnReverter interface {
+	RevertLatestUserMessage(expectedText string) error
 }
 
 // PermissionResult represents the user's decision on a permission request.
@@ -569,6 +607,12 @@ type UsageReporter interface {
 	GetUsage(ctx context.Context) (*UsageReport, error)
 }
 
+// ReplyFooterUsageOptOut lets an agent with a slow quota probe skip automatic
+// reply-footer lookups. The explicit /usage command still calls UsageReporter.
+type ReplyFooterUsageOptOut interface {
+	SkipReplyFooterUsage() bool
+}
+
 // UsageReport is a provider-neutral quota snapshot returned by UsageReporter.
 type UsageReport struct {
 	Provider  string
@@ -578,6 +622,8 @@ type UsageReport struct {
 	Plan      string
 	Buckets   []UsageBucket
 	Credits   *UsageCredits
+
+	ShowAllBuckets bool // Show independent quota groups in the full usage report.
 }
 
 // UsageBucket groups one logical quota, such as standard requests or code review.
@@ -812,6 +858,22 @@ type StreamingCardPlatform interface {
 	CreateStreamingCard(ctx context.Context, replyCtx any) (StreamingCard, error)
 }
 
+// CardPreviewPlatform opts into transient answer snapshots from agents that
+// can stream an answer before they know its final text.
+type CardPreviewPlatform interface {
+	StreamingCardPlatform
+	WantsCardPreviews() bool
+}
+
+type cardPreviewKey struct{}
+
+// CardPreviewsEnabled reports whether the current interactive session can
+// display EventCardPreview snapshots. Other sessions keep their normal stream.
+func CardPreviewsEnabled(ctx context.Context) bool {
+	enabled, _ := ctx.Value(cardPreviewKey{}).(bool)
+	return enabled
+}
+
 // CardStatus represents the visual status of a card header.
 type CardStatus string
 
@@ -826,4 +888,21 @@ const (
 // updating the visual status of a preview card header.
 type PreviewStatusUpdater interface {
 	SetPreviewStatus(previewHandle any, status CardStatus)
+}
+
+// WarmStandbyStats summarizes an agent's per-agent warm-standby process pool.
+type WarmStandbyStats struct {
+	Enabled          bool
+	PoolKey          string
+	StandbyProcesses int
+	StandbyPID       int
+	Hits             uint64
+	Misses           uint64
+}
+
+// WarmStandbyProvider is optionally implemented by Agents that maintain a
+// bounded pre-warmed standby process pool (e.g. Antigravity ACP).
+type WarmStandbyProvider interface {
+	WarmStandbyStats() WarmStandbyStats
+	DrainWarmStandby()
 }

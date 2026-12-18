@@ -51,6 +51,12 @@ type Session struct {
 	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
 	HistoryBootstrappedAgentType string `json:"history_bootstrapped_agent_type,omitempty"`
 	HistoryBootstrapPending      bool   `json:"history_bootstrap_pending,omitempty"`
+	// LastAgentPrompt is the exact prompt last sent to the agent, and
+	// LastAgentPromptHadAttachments whether that turn carried images or
+	// files. /retry uses them to find the turn to revert by exact match and
+	// to refuse turns whose attachments it cannot replay.
+	LastAgentPrompt               string `json:"last_agent_prompt,omitempty"`
+	LastAgentPromptHadAttachments bool   `json:"last_agent_prompt_had_attachments,omitempty"`
 	// ActiveProvider is the agent provider name that was active when this
 	// session last took a turn. It is restored before --resume so that a
 	// cc-connect process restart does not silently drop a user's
@@ -81,10 +87,26 @@ type Session struct {
 	// take manager.mu before s.mu and wait for any deletion of the target ID.
 	manager *SessionManager
 
-	mu        sync.Mutex `json:"-"`
-	busy      bool       `json:"-"`
-	busySince time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
-	lockGen   uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
+	// ResumeGoal records continuation intent; native goal state stays authoritative.
+	ResumeGoal bool `json:"resume_goal,omitempty"`
+
+	mu                 sync.Mutex `json:"-"`
+	busy               bool       `json:"-"`
+	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
+	lockGen            uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
+	goalStopGeneration uint64     // invalidates Goal commands that began before /stop
+}
+
+func (s *Session) SetResumeGoal(active bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ResumeGoal = active
+}
+
+func (s *Session) GetResumeGoal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ResumeGoal
 }
 
 // TryLock acquires the busy lock for a new turn. It returns a generation
@@ -211,12 +233,19 @@ func (s *Session) ForceUnlock() bool {
 }
 
 func (s *Session) AddHistory(role, content string) {
+	s.AddHistoryWithMsgID(role, content, "")
+}
+
+// AddHistoryWithMsgID appends a conversation entry tagged with the originating
+// platform message ID so callers can correlate history entries without rewriting message text.
+func (s *Session) AddHistoryWithMsgID(role, content, platformMsgID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.History = append(s.History, HistoryEntry{
-		Role:      role,
-		Content:   content,
-		Timestamp: time.Now(),
+		Role:          role,
+		Content:       content,
+		Timestamp:     time.Now(),
+		PlatformMsgID: platformMsgID,
 	})
 }
 
@@ -454,6 +483,22 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	s.AgentType = agentType
 }
 
+// clearFailedResume only invalidates the binding that the current writer
+// tried to resume. A late error cannot clear a newer turn's thread.
+func (s *Session) clearFailedResume(f *ResumeFailure, gen uint64) bool {
+	if f == nil || f.RetryFresh == nil || f.SessionID == "" || f.SessionID == ContinueSession {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.AgentSessionID != f.SessionID || (gen != 0 && (!s.busy || s.lockGen != gen)) {
+		return false
+	}
+	s.recordPastAgentSessionID()
+	s.AgentSessionID = ""
+	return true
+}
+
 // CompareAndSetAgentSessionID sets the agent session ID only if it is currently
 // empty or still holds the erroneous persisted ContinueSession sentinel.
 // Returns true if the value was set, false if a real session ID was already stored.
@@ -538,6 +583,75 @@ func (s *Session) MarkHistoryBootstrapped(agentType string) {
 	s.mu.Unlock()
 }
 
+// LatestUserContent returns the content of the latest user history entry.
+func (s *Session) LatestUserContent() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			return s.History[i].Content, true
+		}
+	}
+	return "", false
+}
+
+// RevertLatestTurn removes the latest user entry and everything after it.
+// The recorded last agent prompt belonged to that turn, so it is cleared.
+func (s *Session) RevertLatestTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := len(s.History) - 1; i >= 0; i-- {
+		if s.History[i].Role == "user" {
+			s.History = s.History[:i]
+			s.LastAgentPrompt = ""
+			s.LastAgentPromptHadAttachments = false
+			return true
+		}
+	}
+	return false
+}
+
+// RecordAgentPrompt remembers the exact prompt sent to the agent for the
+// current turn and whether it carried attachments.
+func (s *Session) RecordAgentPrompt(prompt string, hadAttachments bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = prompt
+	s.LastAgentPromptHadAttachments = hadAttachments
+}
+
+// LastAgentPromptInfo returns what RecordAgentPrompt stored.
+// ClearAgentPrompt forgets the recorded prompt, so /retry refuses to roll
+// back until a later turn is sent successfully. Used when a turn never
+// reached the agent or is not a local user turn.
+func (s *Session) ClearAgentPrompt() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+}
+
+func (s *Session) LastAgentPromptInfo() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.LastAgentPrompt, s.LastAgentPromptHadAttachments
+}
+
+// DropTrailingUserEntry removes the last history entry when it is a user
+// entry with exactly this content, undoing a turn whose send failed.
+func (s *Session) DropTrailingUserEntry(content string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	n := len(s.History)
+	if n == 0 || s.History[n-1].Role != "user" || s.History[n-1].Content != content {
+		return false
+	}
+	s.History = s.History[:n-1]
+	s.LastAgentPrompt = ""
+	s.LastAgentPromptHadAttachments = false
+	return true
+}
+
 // UserMeta stores the identity and display info for a session key.
 type UserMeta struct {
 	UserID   string `json:"user_id,omitempty"`
@@ -580,6 +694,7 @@ type SessionManager struct {
 	counter       int64
 	storePath     string // empty = no persistence
 	pickerScope   string // runtime-only picker generation; never persisted
+	closed        bool   // set by Close; later writes are ignored (guarded by mu)
 
 	// Tombstones reject activation from a session list or agent event obtained
 	// before deletion. They need only live as long as this manager: stale work
@@ -1220,8 +1335,24 @@ func (sm *SessionManager) Save() {
 	sm.saveLocked()
 }
 
+// Close flushes the final state and makes the store reject all later writes.
+// It is the engine's shutdown barrier for persistence: because Close takes the
+// write lock, a Save already in flight completes before Close returns, and any
+// Save that starts afterwards is a no-op. This keeps a late turn or background
+// reader from recreating the store directory after t.TempDir() cleanup (or, in
+// production, after the daemon has begun exiting).
+func (sm *SessionManager) Close() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.closed {
+		return
+	}
+	sm.saveLocked()
+	sm.closed = true
+}
+
 func (sm *SessionManager) saveLocked() {
-	if sm.storePath == "" {
+	if sm.storePath == "" || sm.closed {
 		return
 	}
 
@@ -1235,25 +1366,28 @@ func (sm *SessionManager) saveLocked() {
 			s.AgentSessionID = ""
 		}
 		snapSessions[id] = &Session{
-			ID:                           s.ID,
-			Name:                         s.Name,
-			NameAuto:                     s.NameAuto,
-			Implicit:                     s.Implicit,
-			AgentSessionID:               agentSID,
-			AgentType:                    s.AgentType,
-			AgentCwd:                     s.AgentCwd,
-			PastAgentSessionIDs:          append([]string(nil), s.PastAgentSessionIDs...),
-			HiddenFromList:               s.HiddenFromList,
-			HistoryBootstrappedAgentType: s.HistoryBootstrappedAgentType,
-			HistoryBootstrapPending:      s.HistoryBootstrapPending,
-			History:                      append([]HistoryEntry(nil), s.History...),
-			CreatedAt:                    s.CreatedAt,
-			UpdatedAt:                    s.UpdatedAt,
-			LastUserActivity:             s.LastUserActivity,
+			ID:                            s.ID,
+			Name:                          s.Name,
+			NameAuto:                      s.NameAuto,
+			Implicit:                      s.Implicit,
+			AgentSessionID:                agentSID,
+			AgentType:                     s.AgentType,
+			AgentCwd:                      s.AgentCwd,
+			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
+			HiddenFromList:                s.HiddenFromList,
+			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
+			HistoryBootstrapPending:       s.HistoryBootstrapPending,
+			LastAgentPrompt:               s.LastAgentPrompt,
+			LastAgentPromptHadAttachments: s.LastAgentPromptHadAttachments,
+			History:                       append([]HistoryEntry(nil), s.History...),
+			CreatedAt:                     s.CreatedAt,
+			UpdatedAt:                     s.UpdatedAt,
+			LastUserActivity:              s.LastUserActivity,
 			// #1731: explicit-activation timestamp must survive a process
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
 			ExplicitActivatedAt: s.ExplicitActivatedAt,
+			ResumeGoal:          s.ResumeGoal,
 		}
 		s.mu.Unlock()
 	}

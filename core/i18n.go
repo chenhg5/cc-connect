@@ -204,6 +204,7 @@ const (
 	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
 	MsgExecutionStopped            MsgKey = "execution_stopped"
 	MsgSessionCloseFailed          MsgKey = "session_close_failed"
+	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
@@ -374,6 +375,15 @@ const (
 	MsgCompressing          MsgKey = "compressing"
 	MsgCompressNoSession    MsgKey = "compress_no_session"
 	MsgCompressDone         MsgKey = "compress_done"
+	MsgRetryNotSupported    MsgKey = "retry_not_supported"
+	MsgRetryNoSession       MsgKey = "retry_no_session"
+	MsgRetryNoMessage       MsgKey = "retry_no_message"
+	MsgRetryToolBlocked     MsgKey = "retry_tool_blocked"
+	MsgRetryTurnMismatch    MsgKey = "retry_turn_mismatch"
+	MsgRetryTurnTooLong     MsgKey = "retry_turn_too_long"
+	MsgRetryFailed          MsgKey = "retry_failed"
+	MsgRetryHasAttachments  MsgKey = "retry_has_attachments"
+	MsgRetryResendFailed    MsgKey = "retry_resend_failed"
 
 	MsgMemoryNotSupported MsgKey = "memory_not_supported"
 	MsgMemoryShowProject  MsgKey = "memory_show_project"
@@ -603,6 +613,13 @@ const (
 	MsgPsSent            MsgKey = "ps_sent"
 	MsgPsSendFailed      MsgKey = "ps_send_failed"
 	MsgPsQueued          MsgKey = "ps_queued"
+	MsgGoalUsage         MsgKey = "goal_usage"
+	MsgGoalUnsupported   MsgKey = "goal_unsupported"
+	MsgGoalError         MsgKey = "goal_error"
+	MsgGoalCleared       MsgKey = "goal_cleared"
+	MsgGoalNone          MsgKey = "goal_none"
+	MsgGoalUnlimited     MsgKey = "goal_unlimited"
+	MsgGoalStatus        MsgKey = "goal_status"
 	MsgPsEmpty           MsgKey = "ps_empty"
 	MsgPsNoSession       MsgKey = "ps_no_session"
 
@@ -655,7 +672,9 @@ const (
 	MsgBuiltinCmdMode      MsgKey = "mode"
 	MsgBuiltinCmdLang      MsgKey = "lang"
 	MsgBuiltinCmdQuiet     MsgKey = "quiet"
+	MsgBuiltinCmdGoal      MsgKey = "goal"
 	MsgBuiltinCmdCompress  MsgKey = "compress"
+	MsgBuiltinCmdRetry     MsgKey = "retry"
 	MsgBuiltinCmdStop      MsgKey = "stop"
 	MsgBuiltinCmdCron      MsgKey = "cron"
 	MsgBuiltinCmdCommands  MsgKey = "commands"
@@ -741,6 +760,8 @@ const (
 	MsgWsInitInvalidTarget      MsgKey = "ws_init_invalid_target"
 	MsgWsInitLocalPathsDisabled MsgKey = "ws_init_local_paths_disabled"
 	MsgBackgroundAutoDenied     MsgKey = "background_auto_denied"
+	MsgAgentVersionRequired     MsgKey = "agent_version_required"
+	MsgAgentVersionUnreadable   MsgKey = "agent_version_unreadable"
 
 	// Agent system-prompt tool sections (Issue #1655). These are appended
 	// to the agent's own system prompt by core/interfaces.go AgentSystemPromptForLang
@@ -899,6 +920,20 @@ var messages = map[MsgKey]map[Language]string{
 	MsgDurationDaysHoursMinutes: {
 		LangEnglish: "%dd %dh %dm", LangChinese: "%d天 %d小时 %d分钟", LangTraditionalChinese: "%d天 %d小時 %d分鐘", LangJapanese: "%d日 %d時間 %d分", LangSpanish: "%d días %dh %dm",
 	},
+	MsgAgentVersionRequired: {
+		LangEnglish:            "%s requires %s %s or newer (stable). Upgrade with `%s`; custom command wrappers must forward `--version` and return the plain CLI version.",
+		LangChinese:            "%s 需要 %s %s 或更高的稳定版本。请运行 `%s` 升级；自定义命令包装器必须透传 `--version` 并返回纯 CLI 版本号。",
+		LangTraditionalChinese: "%s 需要 %s %s 或更新的穩定版本。請執行 `%s` 升級；自訂命令包裝器必須轉送 `--version` 並回傳純 CLI 版本號。",
+		LangJapanese:           "%s には %s %s 以降の安定版が必要です。`%s` で更新してください。カスタムコマンドのラッパーは `--version` を転送し、CLI のバージョン番号のみを返す必要があります。",
+		LangSpanish:            "%s requiere %s %s o una versión estable posterior. Actualice con `%s`; los comandos envoltorios deben reenviar `--version` y devolver solo la versión de la CLI.",
+	},
+	MsgAgentVersionUnreadable: {
+		LangEnglish:            "%s could not read the %s version: `--version` did not print a plain version number such as 1.2.3. Version %s or newer (stable) is required; custom command wrappers must forward `--version` unchanged. Install or upgrade with `%s`.",
+		LangChinese:            "%s 无法读取 %s 的版本号：`--version` 未返回类似 1.2.3 的纯版本号。需要 %s 或更高的稳定版本；自定义命令包装器必须原样透传 `--version`。请运行 `%s` 安装或升级。",
+		LangTraditionalChinese: "%s 無法讀取 %s 的版本號：`--version` 未回傳類似 1.2.3 的純版本號。需要 %s 或更新的穩定版本；自訂命令包裝器必須原樣轉送 `--version`。請執行 `%s` 安裝或升級。",
+		LangJapanese:           "%s は %s のバージョンを判別できませんでした。`--version` が 1.2.3 のような単純なバージョン番号を返しませんでした。%s 以降の安定版が必要です。カスタムコマンドのラッパーは `--version` をそのまま転送する必要があります。`%s` でインストールまたは更新してください。",
+		LangSpanish:            "%s no pudo leer la versión de %s: `--version` no devolvió un número de versión simple como 1.2.3. Se requiere la versión %s o una posterior estable; los comandos envoltorios deben reenviar `--version` sin cambios. Instale o actualice con `%s`.",
+	},
 	MsgStarting: {
 		LangEnglish:            "⏳ Processing...",
 		LangChinese:            "⏳ 处理中...",
@@ -972,6 +1007,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 警告：已停止會話的後台進程未能確認已終止，可能仍在運行並佔用原有憑證。",
 		LangJapanese:           "⚠️ 警告：停止したセッションのバックグラウンドプロセスの終了を確認できませんでした。まだ実行中で、以前の認証情報を使用している可能性があります。",
 		LangSpanish:            "⚠️ Advertencia: no se pudo confirmar que el proceso en segundo plano de la sesión detenida haya finalizado. Podría seguir en ejecución usando sus credenciales anteriores.",
+	},
+	MsgSessionResumeReset: {
+		LangEnglish:            "⚠️ Could not resume the previous session. Retrying once without its context.",
+		LangChinese:            "⚠️ 旧会话恢复失败，上下文已重置。正在用新会话重试一次。",
+		LangTraditionalChinese: "⚠️ 舊會話恢復失敗，已重設上下文。正在用新會話重試一次。",
+		LangJapanese:           "⚠️ 前のセッションを再開できませんでした。以前の文脈を引き継がずに一度だけ再試行します。",
+		LangSpanish:            "⚠️ No se pudo reanudar la sesión anterior. Se hará un único reintento sin el contexto anterior.",
 	},
 	MsgSessionResumeUnsafe: {
 		LangEnglish:            "⚠️ The previous process could not be confirmed stopped, so this conversation was NOT resumed — a brand-new session was started instead (earlier context is not carried over). This avoids two agents acting on the same conversation.",
@@ -1349,6 +1391,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [name]\n  View/switch permission mode\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  View/switch language\n\n" +
 			"/compress\n  Compress conversation context\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  Manage native goals\n\n" +
 			"/tts [always|voice_only]\n  View/switch text-to-speech mode\n\n" +
 			"/shell [--timeout <sec>] <command>\n  Run a shell command and return the output (! prefix shortcut: !cmd)\n\n" +
 			"/show <ref>\n  View a file, directory, or code snippet by reference\n\n" +
@@ -1393,6 +1436,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [名称]\n  查看/切换权限模式\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  查看/切换语言\n\n" +
 			"/compress\n  压缩会话上下文\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  管理原生 Goal\n\n" +
 			"/tts [always|voice_only]\n  查看/切换语音合成模式\n\n" +
 			"/shell [--timeout <秒>] <命令>\n  执行 Shell 命令并返回结果（快捷方式：!命令）\n\n" +
 			"/show <引用>\n  按引用查看文件、目录或代码片段\n\n" +
@@ -1437,6 +1481,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [名稱]\n  查看/切換權限模式\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  查看/切換語言\n\n" +
 			"/compress\n  壓縮會話上下文\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  管理原生 Goal\n\n" +
 			"/tts [always|voice_only]\n  查看/切換語音合成模式\n\n" +
 			"/shell [--timeout <秒>] <命令>\n  執行 Shell 命令並返回結果（快捷方式：!命令）\n\n" +
 			"/dir [路徑|reset]\n  查看、切換或重置 Agent 工作目錄\n\n" +
@@ -1479,6 +1524,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [名前]\n  権限モードの表示/切り替え\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  言語の表示/切り替え\n\n" +
 			"/compress\n  会話コンテキストを圧縮\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  ネイティブ Goal の管理\n\n" +
 			"/tts [always|voice_only]\n  音声合成モードの表示/切り替え\n\n" +
 			"/shell [--timeout <秒>] <コマンド>\n  シェルコマンドを実行して結果を返す（ショートカット：!コマンド）\n\n" +
 			"/dir [パス|reset]\n  エージェントの作業ディレクトリを表示/切り替え/リセット\n\n" +
@@ -1521,6 +1567,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [nombre]\n  Ver/cambiar modo de permisos\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  Ver/cambiar idioma\n\n" +
 			"/compress\n  Comprimir contexto de conversación\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  Gestionar objetivos nativos\n\n" +
 			"/tts [always|voice_only]\n  Ver/cambiar modo de síntesis de voz\n\n" +
 			"/shell [--timeout <seg>] <comando>\n  Ejecutar un comando shell y devolver la salida (atajo: !comando)\n\n" +
 			"/dir [ruta|reset]\n  Ver, cambiar o restablecer el directorio de trabajo del agente\n\n" +
@@ -1650,6 +1697,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — Command aliases\n" +
 			"/skills — List agent skills\n" +
 			"/compress — Compress context\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — Manage native goals\n" +
 			"/stop — Stop current execution",
 		LangChinese: "**工具与自动化**\n" +
 			"/shell <命令> — 执行 Shell 命令（!快捷方式）\n" +
@@ -1661,6 +1709,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — 命令别名\n" +
 			"/skills — 列出 Agent Skills\n" +
 			"/compress — 压缩上下文\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — 管理原生 Goal\n" +
 			"/stop — 停止当前执行",
 		LangTraditionalChinese: "**工具與自動化**\n" +
 			"/shell <命令> — 執行 Shell 命令（!快捷方式）\n" +
@@ -1672,6 +1721,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — 命令別名\n" +
 			"/skills — 列出 Agent Skills\n" +
 			"/compress — 壓縮上下文\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — 管理原生 Goal\n" +
 			"/stop — 停止當前執行",
 		LangJapanese: "**ツール・自動化**\n" +
 			"/shell <コマンド> — シェルコマンド実行（!ショートカット）\n" +
@@ -1683,6 +1733,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — コマンドエイリアス\n" +
 			"/skills — エージェントスキル一覧\n" +
 			"/compress — コンテキスト圧縮\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — ネイティブ Goal の管理\n" +
 			"/stop — 現在の実行を停止",
 		LangSpanish: "**Herramientas y automatización**\n" +
 			"/shell <comando> — Ejecutar comando shell (! atajo)\n" +
@@ -1694,6 +1745,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — Alias de comandos\n" +
 			"/skills — Listar skills del agente\n" +
 			"/compress — Comprimir contexto\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — Gestionar objetivos nativos\n" +
 			"/stop — Detener ejecución actual",
 	},
 	MsgHelpSystemSection: {
@@ -2765,6 +2817,69 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 上下文壓縮完成。",
 		LangJapanese:           "✅ コンテキスト圧縮完了。",
 		LangSpanish:            "✅ Contexto comprimido.",
+	},
+	MsgRetryNotSupported: {
+		LangEnglish:            "This agent does not support retrying the latest message.",
+		LangChinese:            "当前 Agent 不支持撤回并重试上一条消息。",
+		LangTraditionalChinese: "當前 Agent 不支援撤回並重試上一條訊息。",
+		LangJapanese:           "このエージェントは直前のメッセージの取り消しと再試行をサポートしていません。",
+		LangSpanish:            "Este agente no admite retirar y reintentar el último mensaje.",
+	},
+	MsgRetryHasAttachments: {
+		LangEnglish:            "The latest message has attachments, which /retry cannot resend yet. Send it again instead.",
+		LangChinese:            "上一条消息带有附件，/retry 暂时无法重发附件，请直接重新发送。",
+		LangTraditionalChinese: "上一條訊息帶有附件，/retry 暫時無法重發附件，請直接重新傳送。",
+		LangJapanese:           "直前のメッセージには添付ファイルがあり、/retry ではまだ再送できません。もう一度送信してください。",
+		LangSpanish:            "El último mensaje tiene adjuntos, que /retry aún no puede reenviar. Envíalo de nuevo.",
+	},
+	MsgRetryResendFailed: {
+		LangEnglish:            "The previous turn was rolled back, but resending failed. Send this message again to continue:\n\n%s",
+		LangChinese:            "上一轮已撤回，但重发失败。重新发送下面这条消息即可继续：\n\n%s",
+		LangTraditionalChinese: "上一輪已撤回，但重發失敗。重新傳送下面這則訊息即可繼續：\n\n%s",
+		LangJapanese:           "直前のターンは取り消されましたが、再送に失敗しました。続けるには次のメッセージをもう一度送信してください：\n\n%s",
+		LangSpanish:            "El turno anterior se retiró, pero el reenvío falló. Envía este mensaje de nuevo para continuar:\n\n%s",
+	},
+	MsgRetryNoSession: {
+		LangEnglish:            "No active session to retry.",
+		LangChinese:            "没有可重试的活跃会话。",
+		LangTraditionalChinese: "沒有可重試的活躍會話。",
+		LangJapanese:           "再試行できるアクティブなセッションがありません。",
+		LangSpanish:            "No hay una sesión activa para reintentar.",
+	},
+	MsgRetryNoMessage: {
+		LangEnglish:            "No previous user message to retry.",
+		LangChinese:            "没有可撤回重试的上一条用户消息。",
+		LangTraditionalChinese: "沒有可撤回重試的上一條使用者訊息。",
+		LangJapanese:           "再試行できる直前のユーザーメッセージがありません。",
+		LangSpanish:            "No hay un mensaje anterior del usuario para reintentar.",
+	},
+	MsgRetryToolBlocked: {
+		LangEnglish:            "The latest turn used tools, so it was not retried to avoid repeating side effects.",
+		LangChinese:            "上一轮已经执行过工具，为避免重复操作，不能撤回重试。",
+		LangTraditionalChinese: "上一輪已經執行過工具，為避免重複操作，不能撤回重試。",
+		LangJapanese:           "直前のターンではツールが実行されたため、副作用の重複を避けるため再試行できません。",
+		LangSpanish:            "El último turno usó herramientas; no se reintentó para evitar repetir efectos secundarios.",
+	},
+	MsgRetryTurnMismatch: {
+		LangEnglish:            "The agent's latest message does not match the last message here (it may not have reached the agent), so nothing was reverted. Send it again as a normal message.",
+		LangChinese:            "Agent 那边的最新消息和这里的上一条对不上（可能没送到 Agent），没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "Agent 那邊的最新訊息和這裡的上一條對不上（可能沒送到 Agent），沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "エージェント側の最新メッセージがここの直前のメッセージと一致しません（エージェントに届いていない可能性があります）。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último mensaje del agente no coincide con el último mensaje de aquí (puede que no le haya llegado), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryTurnTooLong: {
+		LangEnglish:            "The latest turn is too long for /retry to find its message (100 or more messages since you sent it), so nothing was reverted. Send the message again as a normal message.",
+		LangChinese:            "最新这一轮太长了（发出后已经有 100 条及以上消息），/retry 找不到你那条消息，没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "最新這一輪太長了（送出後已經有 100 則及以上訊息），/retry 找不到你那則訊息，沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "最新のターンが長すぎて（送信後のメッセージが 100 件以上あります）、/retry が元のメッセージを見つけられません。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último turno es demasiado largo para que /retry encuentre tu mensaje (100 mensajes o más desde que lo enviaste), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryFailed: {
+		LangEnglish:            "Failed to retry the latest message: %v",
+		LangChinese:            "撤回重试上一条消息失败：%v",
+		LangTraditionalChinese: "撤回重試上一條訊息失敗：%v",
+		LangJapanese:           "直前のメッセージを再試行できませんでした: %v",
+		LangSpanish:            "No se pudo reintentar el último mensaje: %v",
 	},
 
 	// Inline strings for engine.go commands
@@ -3866,6 +3981,55 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "📬 このエージェントはタスク実行中の P.S. に対応していないため、キューに入れました。現在のタスク完了後に処理します。",
 		LangSpanish:            "📬 Este agente no admite un P.S. durante una tarea; quedó en cola y se procesará cuando termine la tarea actual.",
 	},
+	MsgGoalUsage: {
+		LangEnglish:            "Usage: /goal [set <objective> [--budget N] | edit <objective> | show | pause | resume | clear | budget <N|none>] (objective: 1–4000 characters; budget: positive tokens).",
+		LangChinese:            "用法：/goal [set <目标> [--budget N] | edit <目标> | show | pause | resume | clear | budget <N|none>]（目标 1–4000 字；预算为正整数 token）。",
+		LangTraditionalChinese: "用法：/goal [set <目標> [--budget N] | edit <目標> | show | pause | resume | clear | budget <N|none>]（目標 1–4000 字；預算為正整數 token）。",
+		LangJapanese:           "使い方: /goal [set <目標> [--budget N] | edit <目標> | show | pause | resume | clear | budget <N|none>]（目標 1–4000 文字、予算は正のトークン数）。",
+		LangSpanish:            "Uso: /goal [set <objetivo> [--budget N] | edit <objetivo> | show | pause | resume | clear | budget <N|none>] (1–4000 caracteres; presupuesto positivo).",
+	},
+	MsgGoalUnsupported: {
+		LangEnglish:            "Native goals are unavailable on this agent backend. Use a compatible agent with backend = \"app_server\".",
+		LangChinese:            "当前 agent 后端不支持原生 Goal。请使用兼容的 agent 并配置 backend = \"app_server\"。",
+		LangTraditionalChinese: "目前 agent 後端不支援原生 Goal。請使用相容的 agent 並設定 backend = \"app_server\"。",
+		LangJapanese:           "このバックエンドはネイティブ Goal に対応していません。対応エージェントで backend = \"app_server\" を設定してください。",
+		LangSpanish:            "Este backend no admite objetivos nativos. Utiliza un agente compatible con backend = \"app_server\".",
+	},
+	MsgGoalError: {
+		LangEnglish:            "Goal operation failed: %v",
+		LangChinese:            "Goal 操作失败：%v",
+		LangTraditionalChinese: "Goal 操作失敗：%v",
+		LangJapanese:           "Goal 操作に失敗しました: %v",
+		LangSpanish:            "Error al gestionar el objetivo: %v",
+	},
+	MsgGoalCleared: {
+		LangEnglish:            "Goal cleared.",
+		LangChinese:            "Goal 已清除。",
+		LangTraditionalChinese: "Goal 已清除。",
+		LangJapanese:           "Goal を削除しました。",
+		LangSpanish:            "Objetivo eliminado.",
+	},
+	MsgGoalNone: {
+		LangEnglish:            "No Goal is set. Use /goal set <objective> [--budget N].",
+		LangChinese:            "当前没有 Goal。使用 /goal set <目标> [--budget N] 设置。",
+		LangTraditionalChinese: "目前沒有 Goal。使用 /goal set <目標> [--budget N] 設定。",
+		LangJapanese:           "Goal はありません。/goal set <目標> [--budget N] で設定できます。",
+		LangSpanish:            "No hay objetivo. Usa /goal set <objetivo> [--budget N].",
+	},
+	MsgGoalUnlimited: {
+		LangEnglish:            "unlimited",
+		LangChinese:            "不限",
+		LangTraditionalChinese: "不限",
+		LangJapanese:           "無制限",
+		LangSpanish:            "sin límite",
+	},
+	MsgGoalStatus: {
+		LangEnglish:            "Goal: %s\n%s\nTokens: %d / %s · Elapsed: %d s",
+		LangChinese:            "Goal：%s\n%s\nToken：%d / %s · 已用时：%d 秒",
+		LangTraditionalChinese: "Goal：%s\n%s\nToken：%d / %s · 已用時：%d 秒",
+		LangJapanese:           "Goal: %s\n%s\nトークン: %d / %s · 経過: %d 秒",
+		LangSpanish:            "Objetivo: %s\n%s\nTokens: %d / %s · Tiempo: %d s",
+	},
 	MsgPsEmpty: {
 		LangEnglish:            "Usage: `/ps <message>`",
 		LangChinese:            "用法：`/ps <消息>`",
@@ -4179,12 +4343,26 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "思考/ツール進捗メッセージの表示切替, 引数: [global]",
 		LangSpanish:            "Alternar mensajes de progreso, arg: [global]",
 	},
+	MsgBuiltinCmdGoal: {
+		LangEnglish:            "Manage native goals: set/edit/show/pause/resume/clear/budget",
+		LangChinese:            "管理原生 Goal：设置/编辑/查看/暂停/恢复/清除/预算",
+		LangTraditionalChinese: "管理原生 Goal：設定/編輯/查看/暫停/恢復/清除/預算",
+		LangJapanese:           "ネイティブ Goal の設定・編集・表示・停止・再開・削除・予算",
+		LangSpanish:            "Gestionar objetivos nativos: crear/editar/ver/pausar/reanudar/eliminar/presupuesto",
+	},
 	MsgBuiltinCmdCompress: {
 		LangEnglish:            "Compress conversation context",
 		LangChinese:            "压缩会话上下文",
 		LangTraditionalChinese: "壓縮會話上下文",
 		LangJapanese:           "会話コンテキストを圧縮",
 		LangSpanish:            "Comprimir contexto de conversación",
+	},
+	MsgBuiltinCmdRetry: {
+		LangEnglish:            "Retry or replace the latest user message, arg: [new text]",
+		LangChinese:            "撤回并重试上一条用户消息，参数：[新内容]",
+		LangTraditionalChinese: "撤回並重試上一條使用者訊息，參數：[新內容]",
+		LangJapanese:           "直前のユーザーメッセージを再試行・置換、引数: [新しい内容]",
+		LangSpanish:            "Reintentar o reemplazar el último mensaje, arg: [texto nuevo]",
 	},
 	MsgBuiltinCmdStop: {
 		LangEnglish:            "Stop current execution",

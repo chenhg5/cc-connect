@@ -76,3 +76,23 @@ func TestStartupPortCollisionDistinguishesNonfatalWarning(t *testing.T) {
 		t.Fatal("an earlier non-bind error must prevent retry")
 	}
 }
+
+func TestStartupPortCollisionRecognizesRedactedOperationalLogs(t *testing.T) {
+	const bridgeCollision = `time=2026-12-14T04:27:03Z level=ERROR source=main.main:1125 msg=[redacted] startup_cause=bridge_addr_in_use addr=[redacted] error=[redacted]`
+	if !startupPortCollision(bridgeCollision) {
+		t.Fatal("redacted bridge_addr_in_use must be retryable")
+	}
+	const gatewayCollision = `time=2026-12-14T04:28:03Z level=WARN source=core.(*Engine).Start:2501 msg=[redacted] startup_cause=listener_addr_in_use project=[redacted] platform=[redacted] error=[redacted]`
+	const expectedExit = `time=2026-12-14T04:28:03Z level=ERROR source=main.main:1079 msg=[redacted] startup_cause=all_engines_failed`
+	if !startupPortCollision(gatewayCollision + "\n" + expectedExit) {
+		t.Fatal("redacted gateway collision + all_engines_failed must be retryable")
+	}
+	const unrelatedRedactedErr = `time=2026-12-14T04:28:03Z level=ERROR source=main.main:999 msg=[redacted] error=[redacted]`
+	if startupPortCollision(unrelatedRedactedErr + "\n" + bridgeCollision) {
+		t.Fatal("earlier redacted error must prevent retry")
+	}
+	const redactedActivity = `time=2026-12-14T04:28:03Z level=INFO source=core.(*Engine).handleMessage:123 msg=[redacted]`
+	if startupPortCollision(bridgeCollision + "\n" + redactedActivity) {
+		t.Fatal("redacted message handling activity must prevent retry")
+	}
+}

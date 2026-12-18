@@ -450,7 +450,12 @@ type Message struct {
 	// drop late redeliveries that reuse a new message_id but an older create_time
 	// than a message already processed. Zero means unset (no ordering hint).
 	UserMessageTimeMs int64
-	QuotedContent     string // explicit quote from the platform, separate from agent-facing ExtraContent
+	// SentAtMs is the provider's send time in Unix milliseconds, used only for
+	// the optional sent_at sender header. Unlike UserMessageTimeMs it never
+	// drives stale-message dropping or strict admission, so adapters may fill it
+	// on their default (non-strict) inbound paths. Zero means unknown.
+	SentAtMs      int64
+	QuotedContent string // explicit quote from the platform, separate from agent-facing ExtraContent
 	// ProviderTimestampAbsent is set only by a trusted provider parser when
 	// the original delivery truly has no creation timestamp. A zero time from
 	// an asynchronous continuation must leave this false. Strict adapters may
@@ -458,6 +463,7 @@ type Message struct {
 	// explicit provenance.
 	ProviderTimestampAbsent bool
 	strictLegacyClaimed     bool                     // Set by Core only after a strict original's durable claim.
+	retryResend             bool                     // Set by cmdRetry on the resend after a successful revert.
 	committedVoiceReceipt   *InboundCommittedReceipt // Core-only continuation after durable voice claim
 	committedInboundReceipt *InboundCommittedReceipt // Core-only ordinary batch after durable claim
 	// CardAnswerRendered is set by platforms whose card/button callback both
@@ -474,6 +480,7 @@ type Message struct {
 type EventType string
 
 const (
+	EventCardPreview       EventType = "card_preview"       // transient answer snapshot, never part of history
 	EventText              EventType = "text"               // intermediate or final text
 	EventHookRejected      EventType = "hook_rejected"      // Stop hook rejected prior assistant text
 	EventToolUse           EventType = "tool_use"           // tool invocation info
@@ -484,6 +491,7 @@ const (
 	EventUserInputRequest  EventType = "user_input_request" // non-blocking question; answer is a user message
 	EventThinking          EventType = "thinking"           // thinking/processing status
 	EventModelSwitch       EventType = "model_switch"       // agent CLI moved the turn to another model on its own (see ModelSwitch)
+	EventGoal              EventType = "goal"               // native persisted goal changed
 )
 
 // ModelSwitch describes a model change the agent CLI made without being asked
@@ -528,10 +536,22 @@ const (
 	ResultStatusError   ResultStatus = "error"
 )
 
+// ResumeFailure may accompany EventError only when the agent knows that
+// restoring a saved thread failed before the prompt could run. RetryFresh
+// starts that same prepared prompt on a new thread, using the same event
+// stream and cancellation scope. Only the active turn owner may call it.
+type ResumeFailure struct {
+	SessionID  string
+	RetryFresh func() error
+}
+
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
+	Goal                     *Goal // EventGoal; nil means cleared
 	Type                     EventType
 	Content                  string
+	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
+	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"
 	ToolName                 string         // populated for EventToolUse, EventPermissionRequest
 	ToolInput                string         // human-readable summary of tool input
 	ToolInputRaw             map[string]any // raw tool input (for EventPermissionRequest, used in allow response)
@@ -545,7 +565,8 @@ type Event struct {
 	Done                     bool
 	ResultStatus             ResultStatus // terminal evidence; absent is unknown, not success
 	Error                    error
-	InputTokens              int // token usage from agent result events
+	ResumeFailure            *ResumeFailure `json:"-"`
+	InputTokens              int            // token usage from agent result events
 	OutputTokens             int
 	CacheCreationInputTokens int            // cache-write tokens (new content written to cache)
 	CacheReadInputTokens     int            // cache-read tokens (prior context retrieved from cache)
@@ -554,11 +575,17 @@ type Event struct {
 	ModelSwitch              *ModelSwitch   // populated for EventModelSwitch
 }
 
+const (
+	TextPhaseCommentary  = "commentary"
+	TextPhaseFinalAnswer = "final_answer"
+)
+
 // HistoryEntry is one turn in a conversation.
 type HistoryEntry struct {
-	Role      string    `json:"role"` // "user" or "assistant"
-	Content   string    `json:"content"`
-	Timestamp time.Time `json:"timestamp"`
+	Role          string    `json:"role"` // "user" or "assistant"
+	Content       string    `json:"content"`
+	Timestamp     time.Time `json:"timestamp"`
+	PlatformMsgID string    `json:"platform_msg_id,omitempty"`
 }
 
 // AgentSessionInfo describes one session as reported by the agent backend.
@@ -568,4 +595,16 @@ type AgentSessionInfo struct {
 	MessageCount int
 	ModifiedAt   time.Time
 	GitBranch    string
+}
+
+// sentAtForPrompt returns the send time shown in the sender header: SentAtMs
+// when an adapter supplied it, otherwise the strict-path UserMessageTimeMs.
+func (m *Message) sentAtForPrompt() int64 {
+	if m == nil {
+		return 0
+	}
+	if m.SentAtMs > 0 {
+		return m.SentAtMs
+	}
+	return m.UserMessageTimeMs
 }

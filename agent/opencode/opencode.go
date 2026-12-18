@@ -43,6 +43,7 @@ type Agent struct {
 	modelCachePath       string
 	persistentModelCache *opencodePersistentModelCache
 	refreshingModelCache bool
+	stopped              bool           // set by Stop; refuses new background refreshes
 	refreshWg            sync.WaitGroup // tracks in-flight background model-cache refresh goroutines
 	mu                   sync.RWMutex
 }
@@ -247,7 +248,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -368,6 +370,10 @@ func (a *Agent) persistentModels() []core.ModelOption {
 
 func (a *Agent) startPersistentModelRefresh(snapshot opencodeModelDiscoverySnapshot, allowColdStart bool) {
 	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return
+	}
 	hasPersistentModels := a.persistentModelCache != nil && len(a.persistentModelCache.Models) > 0
 	if (!allowColdStart && !hasPersistentModels) || a.refreshingModelCache {
 		a.mu.Unlock()
@@ -507,9 +513,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
@@ -562,7 +566,17 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return listOpencodeSessions(cmd, workDir)
 }
 
-func (a *Agent) Stop() error { return nil }
+// Stop closes refresh admission and joins background model-cache refreshes.
+// They write the persistent cache file, so returning before they finish would
+// let a late refresh race the caller's data-dir teardown (and a daemon
+// shutdown/restart).
+func (a *Agent) Stop() error {
+	a.mu.Lock()
+	a.stopped = true
+	a.mu.Unlock()
+	a.refreshWg.Wait()
+	return nil
+}
 
 // DeleteSession implements core.SessionDeleter via `opencode session delete <id>`.
 const deleteSessionTimeout = 30 * time.Second
@@ -808,10 +822,11 @@ func (a *Agent) providerEnvLocked() []string {
 
 // opencodeSessionEntry represents a session from `opencode session list` output.
 type opencodeSessionEntry struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	Updated int64  `json:"updated"` // Unix timestamp in milliseconds
-	Created int64  `json:"created"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Updated   int64  `json:"updated"` // Unix timestamp in milliseconds
+	Created   int64  `json:"created"`
+	Directory string `json:"directory"`
 }
 
 func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) {
@@ -832,6 +847,9 @@ func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) 
 
 	var sessions []core.AgentSessionInfo
 	for _, e := range entries {
+		if !opencodeSessionMatchesWorkDir(e.Directory, workDir) {
+			continue
+		}
 		sessions = append(sessions, core.AgentSessionInfo{
 			ID:           e.ID,
 			Summary:      e.Title,
@@ -841,6 +859,32 @@ func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) 
 	}
 
 	return sessions, nil
+}
+
+func opencodeSessionMatchesWorkDir(sessionDir, workDir string) bool {
+	sessionDir = strings.TrimSpace(sessionDir)
+	if sessionDir == "" || strings.TrimSpace(workDir) == "" {
+		return true
+	}
+	return sameResolvedOpencodeDir(sessionDir, workDir)
+}
+
+func sameResolvedOpencodeDir(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil {
+		a = absA
+	}
+	if errB == nil {
+		b = absB
+	}
+	if cleanA, err := filepath.EvalSymlinks(a); err == nil {
+		a = cleanA
+	}
+	if cleanB, err := filepath.EvalSymlinks(b); err == nil {
+		b = cleanB
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 // querySessionMessageCounts uses the sqlite3 CLI to read message counts from

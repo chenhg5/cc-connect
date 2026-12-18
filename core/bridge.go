@@ -241,7 +241,7 @@ func (bs *BridgeServer) Start() error {
 	bs.stateMu.Unlock()
 
 	go func() {
-		slog.Info("bridge: server started", "addr", addr, "path", bs.path)
+		slog.Info("bridge: server started", "startup_cause", "bridge_started", "addr", addr, "path", bs.path)
 		serveErr := server.Serve(ln)
 		bs.stateMu.Lock()
 		bs.listening = false
