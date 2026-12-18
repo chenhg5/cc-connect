@@ -178,3 +178,97 @@ func TestStopDropsPendingMediaGroups(t *testing.T) {
 	case <-time.After(80 * time.Millisecond):
 	}
 }
+
+func TestHandleMessageMediaGroupDroppedWhenAPartFailsToDownload(t *testing.T) {
+	p, handled := newMediaGroupTestPlatform(t, true, 10*time.Millisecond)
+	p.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+		if name == "broken" {
+			return &http.Response{StatusCode: http.StatusInternalServerError, Body: io.NopCloser(strings.NewReader("boom")), Header: make(http.Header)}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data:" + name)), Header: make(http.Header)}, nil
+	})}
+	private := models.Chat{ID: 100, Type: models.ChatTypePrivate}
+
+	p.handleMessage(context.Background(), albumPart(81, "album-f", "fine", "two photos", private))
+	p.handleMessage(context.Background(), albumPart(82, "album-f", "broken", "", private))
+
+	select {
+	case m := <-handled:
+		t.Fatalf("partial album dispatched: content=%q images=%d", m.Content, len(m.Images))
+	case <-time.After(200 * time.Millisecond):
+	}
+}
+
+func TestStopBlocksMediaGroupThatAlreadyLeftTheBuffer(t *testing.T) {
+	p, handled := newMediaGroupTestPlatform(t, true, 10*time.Millisecond)
+	started := make(chan struct{})
+	release := make(chan struct{})
+	p.httpClient = &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		close(started)
+		<-release
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("data")), Header: make(http.Header)}, nil
+	})}
+	private := models.Chat{ID: 100, Type: models.ChatTypePrivate}
+
+	p.handleMessage(context.Background(), albumPart(91, "album-late", "late", "late", private))
+	select {
+	case <-started: // the album has left the buffer and is downloading
+	case <-time.After(2 * time.Second):
+		t.Fatal("album download did not start")
+	}
+
+	stopped := make(chan struct{})
+	go func() {
+		_ = p.Stop()
+		close(stopped)
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		p.mediaGroupMu.Lock()
+		marked := p.mediaGroupsStopped
+		p.mediaGroupMu.Unlock()
+		if marked {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("Stop did not mark media groups stopped")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	select {
+	case <-stopped:
+		t.Fatal("Stop returned while an album was still in flight")
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	select {
+	case <-stopped:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Stop did not return after the in-flight album finished")
+	}
+	select {
+	case m := <-handled:
+		t.Fatalf("album dispatched after Stop: %q", m.Content)
+	default:
+	}
+}
+
+func TestHandleMessageMediaGroupKeepsLinksFromEveryCaption(t *testing.T) {
+	p, handled := newMediaGroupTestPlatform(t, true, 10*time.Millisecond)
+	private := models.Chat{ID: 100, Type: models.ChatTypePrivate}
+
+	first := albumPart(101, "album-l", "l1", "see docs", private)
+	first.CaptionEntities = []models.MessageEntity{{Type: models.MessageEntityTypeTextLink, Offset: 4, Length: 4, URL: "https://example.com/docs"}}
+	second := albumPart(102, "album-l", "l2", "and site", private)
+	second.CaptionEntities = []models.MessageEntity{{Type: models.MessageEntityTypeTextLink, Offset: 4, Length: 4, URL: "https://example.com/site"}}
+	p.handleMessage(context.Background(), first)
+	p.handleMessage(context.Background(), second)
+
+	got := waitHandled(t, handled)
+	want := "see [docs](https://example.com/docs)\nand [site](https://example.com/site)"
+	if got.Content != want {
+		t.Fatalf("Content = %q, want %q", got.Content, want)
+	}
+	assertNoMoreHandled(t, handled)
+}

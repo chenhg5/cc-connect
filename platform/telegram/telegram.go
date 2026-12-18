@@ -142,6 +142,11 @@ type Platform struct {
 	mediaGroupMu       sync.Mutex
 	mediaGroups        map[string]*telegramMediaGroup
 	mediaGroupDebounce time.Duration
+	// mediaGroupsStopped is set by Stop under mediaGroupMu; flushes check it
+	// under the same lock and register in mediaGroupFlushes, which Stop waits
+	// on, so no album is dispatched after Stop returns.
+	mediaGroupsStopped bool
+	mediaGroupFlushes  sync.WaitGroup
 }
 
 // defaultMediaGroupDebounce is how long to wait after the last part of a
@@ -767,6 +772,9 @@ func (p *Platform) bufferMediaGroup(ctx context.Context, msg *models.Message, pr
 
 	p.mediaGroupMu.Lock()
 	defer p.mediaGroupMu.Unlock()
+	if p.mediaGroupsStopped {
+		return
+	}
 	if p.mediaGroups == nil {
 		p.mediaGroups = make(map[string]*telegramMediaGroup)
 	}
@@ -788,12 +796,14 @@ func (p *Platform) bufferMediaGroup(ctx context.Context, msg *models.Message, pr
 func (p *Platform) flushMediaGroup(key string, seq uint64) {
 	p.mediaGroupMu.Lock()
 	group := p.mediaGroups[key]
-	if group == nil || group.seq != seq {
+	if p.mediaGroupsStopped || group == nil || group.seq != seq {
 		p.mediaGroupMu.Unlock()
 		return
 	}
 	delete(p.mediaGroups, key)
+	p.mediaGroupFlushes.Add(1)
 	p.mediaGroupMu.Unlock()
+	defer p.mediaGroupFlushes.Done()
 
 	if p.isStopping() || group.ctx.Err() != nil {
 		return
@@ -801,15 +811,26 @@ func (p *Platform) flushMediaGroup(key string, seq uint64) {
 	p.dispatchMediaGroup(group)
 }
 
+// stopMediaGroups drops buffered albums and waits for albums that already
+// left the buffer: their downloads see the cancelled context and they
+// re-check the stopped flag before dispatching.
 func (p *Platform) stopMediaGroups() {
 	p.mediaGroupMu.Lock()
-	defer p.mediaGroupMu.Unlock()
+	p.mediaGroupsStopped = true
 	for key, group := range p.mediaGroups {
 		if group.timer != nil {
 			group.timer.Stop()
 		}
 		delete(p.mediaGroups, key)
 	}
+	p.mediaGroupMu.Unlock()
+	p.mediaGroupFlushes.Wait()
+}
+
+func (p *Platform) mediaGroupDispatchAllowed(ctx context.Context) bool {
+	p.mediaGroupMu.Lock()
+	defer p.mediaGroupMu.Unlock()
+	return !p.mediaGroupsStopped && !p.isStopping() && ctx.Err() == nil
 }
 
 // dispatchMediaGroup sends a buffered album as one message: captions joined,
@@ -853,15 +874,22 @@ func (p *Platform) dispatchMediaGroup(group *telegramMediaGroup) {
 	var images []core.ImageAttachment
 	var files []core.FileAttachment
 	for _, m := range msgs {
-		if caption := stripBotMention(m.Caption, botName); caption != "" {
+		// Caption entity offsets refer to each part's own caption, so links
+		// are inlined per part before the captions are joined.
+		caption := enrichTextLinks(m.Caption, m.CaptionEntities)
+		if caption = stripBotMention(caption, botName); caption != "" {
 			captions = append(captions, caption)
 		}
 		partCtx := replyContext{chatID: group.chatID, threadID: group.threadID, messageID: m.ID}
+		// A failed part aborts the whole album: dispatching the rest under
+		// one message ID would lose media silently. downloadAttachment has
+		// already told the user which part failed.
 		if len(m.Photo) > 0 {
 			best := m.Photo[len(m.Photo)-1]
 			data, err := p.downloadAttachment(ctx, partCtx, "photo", best.FileID, "", int64(best.FileSize))
 			if err != nil {
-				continue
+				slog.Warn("telegram: media group dropped, a part failed to download", "user", group.userName, "parts", len(msgs), "message_id", m.ID)
+				return
 			}
 			images = append(images, core.ImageAttachment{MimeType: "image/jpeg", Data: data})
 			continue
@@ -869,7 +897,8 @@ func (p *Platform) dispatchMediaGroup(group *telegramMediaGroup) {
 		if m.Document != nil {
 			data, err := p.downloadAttachment(ctx, partCtx, "document", m.Document.FileID, m.Document.FileName, m.Document.FileSize)
 			if err != nil {
-				continue
+				slog.Warn("telegram: media group dropped, a part failed to download", "user", group.userName, "parts", len(msgs), "message_id", m.ID)
+				return
 			}
 			files = append(files, core.FileAttachment{MimeType: m.Document.MimeType, Data: data, FileName: m.Document.FileName})
 		}
@@ -879,6 +908,14 @@ func (p *Platform) dispatchMediaGroup(group *telegramMediaGroup) {
 	if content == "" && len(images) == 0 && len(files) == 0 {
 		return
 	}
+	if !p.mediaGroupDispatchAllowed(ctx) {
+		return
+	}
+	// Links were already inlined per caption above; clear the anchor's own
+	// entities so dispatchMessage does not apply them to the joined text.
+	tgMsg := *anchor
+	tgMsg.Entities = nil
+	tgMsg.CaptionEntities = nil
 	slog.Debug("telegram: media group received", "user", group.userName, "parts", len(msgs), "images", len(images), "files", len(files))
 	p.dispatchMessage(&core.Message{
 		SessionKey: group.sessionKey, Platform: "telegram",
@@ -889,7 +926,7 @@ func (p *Platform) dispatchMediaGroup(group *telegramMediaGroup) {
 		Images:     images,
 		Files:      files,
 		ReplyCtx:   rctx,
-	}, anchor, nil)
+	}, &tgMsg, nil)
 }
 
 func (p *Platform) logSkippedOfflineMessages() {
