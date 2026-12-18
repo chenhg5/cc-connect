@@ -371,6 +371,14 @@ type ProgressUpdateThrottler interface {
 	ProgressUpdateInterval() time.Duration
 }
 
+// DisplayModeProvider is an optional interface for platforms that override
+// the project's default display mode (e.g. "quiet" on burst-throttled gateways
+// so intermediate thinking/tool progress is suppressed while sibling platforms
+// keep full progress rendering). Returning "" inherits the engine display config.
+type DisplayModeProvider interface {
+	DisplayModeOverride() string
+}
+
 // ButtonOption represents a clickable inline button.
 type ButtonOption struct {
 	Text string // display text on the button

@@ -18,9 +18,13 @@ const narrationProgress = "progress"
 // display.mode = "quiet" keep their own paths (rich card, one quiet card with
 // its streaming preview and separators), as if narration were "message".
 func (e *Engine) narrationInProgress() bool {
-	return e.display.Narration == narrationProgress &&
-		e.display.CardMode != "rich" &&
-		e.display.Mode != "quiet"
+	return narrationInProgressFor(e.display)
+}
+
+func narrationInProgressFor(disp DisplayCfg) bool {
+	return disp.Narration == narrationProgress &&
+		disp.CardMode != "rich" &&
+		disp.Mode != "quiet"
 }
 
 // narrationRoute is where narrate put a finished narration segment.

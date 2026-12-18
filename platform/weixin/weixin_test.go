@@ -923,3 +923,38 @@ func TestSend_ReconstructedReplyCtxStillCountsAsPush(t *testing.T) {
 		t.Fatalf("push budget counter = %d, want 1", got)
 	}
 }
+
+func TestParseDisplayModeOption(t *testing.T) {
+	p, err := New(map[string]any{"token": "t"})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	if got := p.(*Platform).DisplayModeOverride(); got != "quiet" {
+		t.Fatalf("default DisplayModeOverride() = %q, want quiet", got)
+	}
+
+	for _, tc := range []struct {
+		raw  string
+		want string
+	}{
+		{"", "quiet"},
+		{"quiet", "quiet"},
+		{" COMPACT ", "compact"},
+		{"full", "full"},
+		{"inherit", ""},
+	} {
+		p, err := New(map[string]any{"token": "t", "display_mode": tc.raw})
+		if err != nil {
+			t.Fatalf("New(display_mode=%q) error = %v", tc.raw, err)
+		}
+		if got := p.(*Platform).DisplayModeOverride(); got != tc.want {
+			t.Fatalf("display_mode=%q -> DisplayModeOverride() = %q, want %q", tc.raw, got, tc.want)
+		}
+	}
+
+	for _, bad := range []any{123, true, "rich", "invalid"} {
+		if _, err := New(map[string]any{"token": "t", "display_mode": bad}); err == nil {
+			t.Fatalf("expected error for display_mode=%#v", bad)
+		}
+	}
+}
