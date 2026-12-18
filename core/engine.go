@@ -3821,6 +3821,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		return
 	}
 
+	if msg.TargetSessionID != "" && msg.TargetSessionID != sessions.ActiveSessionID(msg.SessionKey) {
+		e.runTargetSessionTurn(p, msg, agent, sessions, interactiveKey, resolvedWorkspace)
+		return
+	}
+
 	session := sessions.GetOrCreateActive(msg.SessionKey)
 	chatID := msg.ChatID
 	if chatID == "" {
@@ -3971,6 +3976,59 @@ sessionLocked:
 		msg.committedInboundReceipt.inboundTransferred = true
 	}
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, msg.SessionKey, lockGen)
+}
+
+// webSideRunMarker separates the interactive key of a web side run from the
+// chat's own key: "<interactiveKey>#web:<sessionID>".
+const webSideRunMarker = "#web:"
+
+// sideRunMarkers are the interactive-key suffix markers of turns that run
+// beside a chat's active session. Permission and question callbacks only
+// carry the chat's key, so they fall back to these.
+var sideRunMarkers = []string{"#cron:", webSideRunMarker}
+
+// runTargetSessionTurn runs msg in msg.TargetSessionID, a session of
+// msg.SessionKey that is not the active one. It works like a cron side run:
+// the turn gets its own agent process under "<key>#web:<sessionID>", so the
+// active session and its process stay untouched, and the process is closed
+// when the turn ends. A second message for the same session while it is busy
+// is refused, not queued.
+func (e *Engine) runTargetSessionTurn(p Platform, msg *Message, agent Agent, sessions *SessionManager, interactiveKey, workspaceDir string) {
+	var target *Session
+	for _, s := range sessions.ListSessions(msg.SessionKey) {
+		if s.ID == msg.TargetSessionID {
+			target = s
+			break
+		}
+	}
+	if target == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTargetSessionNotFound))
+		return
+	}
+	lockGen, locked := target.TryLock()
+	if !locked {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
+		target.Unlock(lockGen)
+		return
+	}
+	target.TouchUserActivity()
+	runMessageAccepted(msg)
+	if msg.committedVoiceReceipt != nil {
+		msg.committedVoiceReceipt.voiceTransferred = true
+	}
+	if msg.committedInboundReceipt != nil {
+		msg.committedInboundReceipt.inboundTransferred = true
+	}
+	iKey := interactiveKey + webSideRunMarker + target.ID
+	slog.Info("processing message in selected session",
+		"platform", msg.Platform, "session_key", msg.SessionKey, "session", target.ID)
+	go func() {
+		e.processInteractiveMessageWith(p, msg, target, agent, sessions, iKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
+		e.cleanupInteractiveState(iKey)
+	}()
 }
 
 // scheduleDeadQueueRecovery covers a dead foreground turn that never releases
@@ -4373,18 +4431,11 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 	state, pending := e.lookupPending(iKey)
 
 	if state == nil || pending == nil {
-		// Fallback: cron new-per-run sessions use composite keys like
-		// "key#cron:sid" which won't match the plain sessionKey from
-		// platform permission button callbacks.
-		e.interactiveMu.Lock()
-		prefix := iKey + "#cron:"
-		var cronKeys []string
-		for k := range e.interactiveStates {
-			if strings.HasPrefix(k, prefix) {
-				cronKeys = append(cronKeys, k)
-			}
-		}
-		e.interactiveMu.Unlock()
+		// Fallback: cron new-per-run sessions and web side runs use
+		// composite keys like "key#cron:sid" / "key#web:sid" which won't
+		// match the plain sessionKey from platform permission button
+		// callbacks.
+		cronKeys := e.sideRunInteractiveKeys(iKey)
 		// If multiple cron runs coexist for the same session, pick
 		// the first with a pending permission. In practice only one
 		// cron run per session should be in the pending state at a
@@ -4611,6 +4662,24 @@ func parseAskQuestionCallback(content string) (qIdx int, hasQIdx bool, ok bool) 
 // as handlePendingPermission, so a platform can avoid rendering an answer
 // that the engine is about to drop. Content that is not an option click is
 // reported live.
+// sideRunInteractiveKeys lists the live side-run keys (cron, web) of iKey in
+// a stable order.
+func (e *Engine) sideRunInteractiveKeys(iKey string) []string {
+	e.interactiveMu.Lock()
+	var keys []string
+	for k := range e.interactiveStates {
+		for _, m := range sideRunMarkers {
+			if strings.HasPrefix(k, iKey+m) {
+				keys = append(keys, k)
+				break
+			}
+		}
+	}
+	e.interactiveMu.Unlock()
+	sort.Strings(keys)
+	return keys
+}
+
 func (e *Engine) askQuestionCallbackLive(sessionKey, content string) bool {
 	qIdx, hasQIdx, ok := parseAskQuestionCallback(content)
 	if !ok {
@@ -4619,15 +4688,7 @@ func (e *Engine) askQuestionCallbackLive(sessionKey, content string) bool {
 	iKey := e.interactiveKeyForSessionKey(sessionKey)
 	_, pending := e.lookupPending(iKey)
 	if pending == nil {
-		e.interactiveMu.Lock()
-		var cronKeys []string
-		for k := range e.interactiveStates {
-			if strings.HasPrefix(k, iKey+"#cron:") {
-				cronKeys = append(cronKeys, k)
-			}
-		}
-		e.interactiveMu.Unlock()
-		for _, k := range cronKeys {
+		for _, k := range e.sideRunInteractiveKeys(iKey) {
 			if _, pending = e.lookupPending(k); pending != nil {
 				break
 			}
@@ -5367,7 +5428,8 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// lock, otherwise an old turn can install a process after /new or /cancel.
 	// One-off cron/timer sessions are side sessions, not the active chat.
 	isSideRun := strings.HasSuffix(sessionKey, "#cron:"+session.ID) ||
-		strings.HasSuffix(sessionKey, "#timer:"+session.ID)
+		strings.HasSuffix(sessionKey, "#timer:"+session.ID) ||
+		strings.HasSuffix(sessionKey, webSideRunMarker+session.ID)
 	if !isSideRun {
 		activeID := sessions.ActiveSessionID(sessionOwnerKey)
 		if activeID != "" && activeID != session.ID {

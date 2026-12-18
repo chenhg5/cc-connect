@@ -237,6 +237,7 @@ const (
 	MsgTelegramTooBigNoDetail      MsgKey = "telegram_attachment_too_big_no_detail"
 	MsgCardRequesterOnly           MsgKey = "card_requester_only"
 	MsgSessionNotFound             MsgKey = "session_not_found"
+	MsgTargetSessionNotFound       MsgKey = "target_session_not_found"
 	MsgSessionCommandsShared       MsgKey = "session_commands_shared"
 	MsgSessionOwnershipUnknown     MsgKey = "session_ownership_unknown"
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
@@ -1194,6 +1195,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "無法確認此會話的歸屬。請使用 /new 開始私人會話。",
 		LangJapanese:           "このセッションの所有者を確認できません。/new で個人用セッションを開始してください。",
 		LangSpanish:            "No se puede verificar quién posee esta sesión. Usa /new para iniciar una sesión privada.",
+	},
+	MsgTargetSessionNotFound: {
+		LangEnglish:            "⚠️ The selected session no longer exists. Refresh the session list and pick another one.",
+		LangChinese:            "⚠️ 选中的会话已不存在，请刷新会话列表后重新选择",
+		LangTraditionalChinese: "⚠️ 選中的會話已不存在，請重新整理會話列表後重新選擇",
+		LangJapanese:           "⚠️ 選択したセッションはもう存在しません。セッション一覧を更新して選び直してください。",
+		LangSpanish:            "⚠️ La sesión seleccionada ya no existe. Actualiza la lista de sesiones y elige otra.",
 	},
 	MsgSessionNotFound: {
 		LangEnglish:            "⚠️ Session expired. Use /new to start a fresh conversation.",

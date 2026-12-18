@@ -324,6 +324,11 @@ export default function ChatView() {
   const sessionKey = userPickedSession && currentSession?.session_key
     ? currentSession.session_key
     : webSessionKey;
+  // Run messages in the session the user picked, even when another session
+  // of the same chat is active there; the engine leaves the active one alone.
+  const targetSessionId = userPickedSession && currentSession?.id
+    ? currentSession.id
+    : '';
   sessionKeyRef.current = sessionKey;
 
   // Load project sessions and auto-select latest
@@ -495,6 +500,7 @@ export default function ChatView() {
   const { status: bridgeStatus, sendMessage: bridgeSend, sendCardAction, sendPreviewAck } = useBridgeSocket({
     bridgeCfg,
     sessionKey,
+    sessionId: targetSessionId,
     projectName: projectName || '',
     onMessage: handleBridgeMessage,
   });

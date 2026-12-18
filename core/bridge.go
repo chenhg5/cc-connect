@@ -113,6 +113,7 @@ type bridgeMessage struct {
 	Type       string            `json:"type"`
 	MsgID      string            `json:"msg_id"`
 	SessionKey string            `json:"session_key"`
+	SessionID  string            `json:"session_id,omitempty"` // run in this session of SessionKey, not the active one
 	UserID     string            `json:"user_id"`
 	UserName   string            `json:"user_name,omitempty"`
 	Content    string            `json:"content"`
@@ -958,6 +959,8 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 		UserName:   m.UserName,
 		Content:    m.Content,
 		ReplyCtx:   newBridgeReplyCtx(a, m.SessionKey, m.ReplyCtx),
+
+		TargetSessionID: m.SessionID,
 	}
 
 	for _, img := range m.Images {
