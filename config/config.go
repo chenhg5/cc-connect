@@ -108,6 +108,7 @@ type Config struct {
 	Relay              RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
 	Cron               CronConfig              `toml:"cron"`
 	Queue              QueueConfig             `toml:"queue"`
+	Background         BackgroundConfig        `toml:"background"`
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
@@ -161,6 +162,22 @@ type QueueConfig struct {
 	MaxDepth *int `toml:"max_depth"` // max queued messages per session; default 5
 }
 
+// BackgroundConfig controls the /bg and /fg background conversation lanes.
+type BackgroundConfig struct {
+	Enabled  *bool `toml:"enabled"`   // default false
+	MaxTasks *int  `toml:"max_tasks"` // max concurrently running background tasks per chat; default 3, 0 disables, -1 = unlimited
+}
+
+// Resolve keeps startup, live reload and the management API on the same defaults.
+func (c BackgroundConfig) Resolve() (enabled bool, maxTasks int) {
+	enabled = c.Enabled != nil && *c.Enabled
+	maxTasks = 3
+	if c.MaxTasks != nil {
+		maxTasks = *c.MaxTasks
+	}
+	return enabled, maxTasks
+}
+
 // WebhookConfig controls the external HTTP webhook endpoint.
 type WebhookConfig struct {
 	Enabled *bool  `toml:"enabled"`         // default false
@@ -204,6 +221,13 @@ const (
 	DisplayModeQuiet   = "quiet"   // hide thinking/tool, all text appends to one card
 )
 
+// Narration values: where text an agent writes before a tool call or a
+// thinking block goes.
+const (
+	NarrationMessage  = "message"  // messages of their own (default)
+	NarrationProgress = "progress" // the turn's progress card; only the answer is a message
+)
+
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
@@ -212,6 +236,7 @@ type DisplayConfig struct {
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
 	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
+	Narration            *string `toml:"narration"`              // "message" (default) or "progress"
 	HistoryMaxLen        *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
 	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
@@ -563,6 +588,8 @@ type ProjectConfig struct {
 	// entirely (the per-line indicator flags above become no-ops).
 	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
 	InjectSender     *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	InjectSentAt     *bool        `toml:"inject_sent_at,omitempty"`    // with inject_sender, also add the platform send time (sent_at) to the sender header
+	SentAtTimezone   string       `toml:"sent_at_timezone,omitempty"`  // IANA zone for sent_at, e.g. "Asia/Shanghai"; empty = host local time
 	DisabledCommands []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
 	AdminFrom        string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
 	Users            *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior
@@ -601,6 +628,10 @@ type ProjectConfig struct {
 	Shell string `toml:"shell,omitempty"`
 	// ShellProfile overrides the global shell_profile for this project.
 	ShellProfile string `toml:"shell_profile,omitempty"`
+	// BusyMessageMode controls plain-text messages received during a running task.
+	// Empty or "queue" preserves FIFO queuing; "steer" uses native steering
+	// when the agent supports it, falling back to the queue otherwise.
+	BusyMessageMode string `toml:"busy_message_mode,omitempty"`
 }
 
 type AgentConfig struct {
@@ -907,6 +938,22 @@ func projectQuietEffective(cfg *Config, proj *ProjectConfig) bool {
 	return false
 }
 
+// EffectiveNarration resolves [display] narration: project, then global,
+// then "message". Values are matched case-insensitively, like card_mode.
+func EffectiveNarration(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.Narration != nil {
+		return normalizeNarration(*proj.Display.Narration)
+	}
+	if cfg.Display.Narration != nil {
+		return normalizeNarration(*cfg.Display.Narration)
+	}
+	return NarrationMessage
+}
+
+func normalizeNarration(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 // EffectiveDisplay resolves the per-project [projects.display] override on top
 // of the global [display] block, falling back to built-in defaults.
 //
@@ -1116,6 +1163,9 @@ func (c *Config) validateInternal(permissive bool) error {
 	if c.Relay.TimeoutSecs != nil && *c.Relay.TimeoutSecs < 0 {
 		return fmt.Errorf("config: relay.timeout_secs must be >= 0")
 	}
+	if c.Background.MaxTasks != nil && *c.Background.MaxTasks < -1 {
+		return fmt.Errorf("config: background.max_tasks must be >= -1 (-1 = unlimited, 0 = disabled)")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Relay.Visibility)) {
 	case "", "full", "summary", "none":
 	default:
@@ -1159,6 +1209,11 @@ func (c *Config) validateInternal(permissive bool) error {
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
 		}
+		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
+		case "", "queue", "steer":
+		default:
+			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\" or \"steer\" (got %q)", prefix, proj.BusyMessageMode)
+		}
 		if err := validateRunAsUser(prefix, proj.RunAsUser); err != nil {
 			return err
 		}
@@ -1198,6 +1253,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	}
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
+	}
+	if display.Narration != nil {
+		switch normalizeNarration(*display.Narration) {
+		case NarrationMessage, NarrationProgress:
+		default:
+			return fmt.Errorf("config: %s.narration must be \"message\" or \"progress\"", prefix)
+		}
 	}
 	return nil
 }
@@ -3995,6 +4057,7 @@ func GetGlobalSettings() map[string]any {
 		queueMax = *cfg.Queue.MaxDepth
 	}
 	result["queue_max_depth"] = queueMax
+	result["background_enabled"], result["background_max_tasks"] = cfg.Background.Resolve()
 	return result
 }
 
@@ -4013,6 +4076,8 @@ type GlobalSettingsUpdate struct {
 	RateLimitMax       *int    `json:"rate_limit_max_messages"`
 	RateLimitWindow    *int    `json:"rate_limit_window_secs"`
 	QueueMaxDepth      *int    `json:"queue_max_depth"`
+	BackgroundEnabled  *bool   `json:"background_enabled"`
+	BackgroundMaxTasks *int    `json:"background_max_tasks"`
 }
 
 // SaveGlobalSettings persists global settings to config.toml.
@@ -4068,6 +4133,12 @@ func SaveGlobalSettings(u GlobalSettingsUpdate) error {
 	}
 	if u.QueueMaxDepth != nil {
 		cfg.Queue.MaxDepth = u.QueueMaxDepth
+	}
+	if u.BackgroundEnabled != nil {
+		cfg.Background.Enabled = u.BackgroundEnabled
+	}
+	if u.BackgroundMaxTasks != nil {
+		cfg.Background.MaxTasks = u.BackgroundMaxTasks
 	}
 	return saveSettingsDocument(data, cfg, globalSettingsEdits(u))
 }

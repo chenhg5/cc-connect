@@ -195,6 +195,11 @@ func (p *Platform) admitSlackMessage(channel, session, actor, ts string) (*core.
 }
 
 func (p *Platform) deliverSlackMessage(msg *core.Message, token *core.InboundAdmission, created int64, channel string) bool {
+	if created > 0 {
+		msg.SentAtMs = created
+	} else if ms, ok := slackMessageTimeMs(msg.MessageID); ok {
+		msg.SentAtMs = ms
+	}
 	if !p.strictInbound {
 		p.handler(p, msg)
 		return true
@@ -959,7 +964,7 @@ func (p *Platform) ResolveChannelName(channelID string) (string, error) {
 // FormattingInstructions returns Slack mrkdwn formatting guidance for the agent.
 func (p *Platform) FormattingInstructions() string {
 	return `You are responding in Slack. Use Slack's mrkdwn format, NOT standard Markdown:
-- Bold: *text* (single asterisks, not double)
+- Bold: *text* (single asterisks, not double; no spaces inside, and add spaces outside when adjacent to CJK text or full-width punctuation)
 - Italic: _text_
 - Strikethrough: ~text~
 - Code: ` + "`text`" + `
@@ -967,7 +972,9 @@ func (p *Platform) FormattingInstructions() string {
 - Blockquote: > text
 - Lists: use bullet (•) or numbered lists normally
 - Links: <url|display text>
-- Do NOT use ## headings — Slack does not render them. Use *bold text* on its own line instead.`
+- Do NOT use ## headings — Slack does not render them. Use *bold text* on its own line instead.
+- Do NOT use Markdown tables (| col | col |) — Slack does not render them. Use bullet points (•) instead.
+- Do NOT use file:// links — Slack does not render them as clickable links. Format local file paths as inline code (` + "`path/to/file`" + `).`
 }
 
 // StartTyping adds emoji reactions to the user's message as a heartbeat

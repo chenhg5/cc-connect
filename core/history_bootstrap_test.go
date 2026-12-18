@@ -10,8 +10,6 @@ func TestCUJ_B10_AgentSwitchBootstrapsHistory(t *testing.T) {
 	env := newCUJEnv(t)
 	replies := make(chan string, 8)
 	env.plat.sentNotify = replies
-	// Cleanup runs before the TempDir cleanup registered by newCUJEnv.
-	t.Cleanup(func() { _ = env.engine.Stop() })
 	key := "test:alice"
 	session := env.engine.sessions.GetOrCreateActive(key)
 	session.AddHistory("user", "previous user context")
