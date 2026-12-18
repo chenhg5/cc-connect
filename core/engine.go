@@ -8615,7 +8615,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				answerBoundary = len(textParts)
 				answerBoundaryActive = true
 				answerPhaseSeen = false
-				answerAfterCommentary = false
 			}
 			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				if answerBoundaryActive {
