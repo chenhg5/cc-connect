@@ -5656,11 +5656,23 @@ func TestCmdModel_AllListsEveryProvider(t *testing.T) {
 	for _, row := range p.buttonRows {
 		count += len(row)
 	}
-	if count != 4 {
-		t.Fatalf("button count = %d, want 4 (rows %#v)", count, p.buttonRows)
+	// Only the active provider's models get a switch button; the others are
+	// listed for reference and marked.
+	if count != 2 {
+		t.Fatalf("button count = %d, want 2 (rows %#v)", count, p.buttonRows)
 	}
-	if got := p.buttonRows[1][0].Data; got != "cmd:/model all switch 4" {
-		t.Fatalf("fourth button = %q, want cmd:/model all switch 4", got)
+	for _, row := range p.buttonRows {
+		for _, b := range row {
+			if strings.Contains(b.Text, "deepseek") {
+				t.Fatalf("other provider's model got a switch button: %#v", b)
+			}
+		}
+	}
+	if got := p.buttonRows[0][1].Data; got != "cmd:/model all switch 2" {
+		t.Fatalf("second button = %q, want cmd:/model all switch 2", got)
+	}
+	if !strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro (other provider)") {
+		t.Fatalf("other provider's model should be marked:\n%s", p.buttonContent)
 	}
 }
 
@@ -5700,10 +5712,75 @@ func TestCmdModel_AllSwitchNumberUsesFullList(t *testing.T) {
 	agent := newCrossProviderModelAgent()
 	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 
-	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", "4"})
+	// Number 1 in the /model all list is openai/gpt-5.4 (active provider).
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", "1"})
 
-	if got := agent.GetModel(); got != "deepseek/deepseek-v4-pro" {
-		t.Fatalf("model = %q, want deepseek/deepseek-v4-pro", got)
+	if got := agent.GetModel(); got != "openai/gpt-5.4" {
+		t.Fatalf("model = %q, want openai/gpt-5.4", got)
+	}
+}
+
+// Picking another provider's model from /model all must not store it on the
+// active provider: the active provider, its saved model and the model the
+// next request runs with all stay as they were.
+func TestCmdModel_AllSwitchRefusesOtherProviderModel(t *testing.T) {
+	newEngine := func() (*stubPlatformEngine, *stubStrictModelAgent, *Engine, *[]string) {
+		p := &stubPlatformEngine{n: "plain"}
+		agent := &stubStrictModelAgent{
+			stubModelModeAgent: stubModelModeAgent{
+				model: "gpt-5.5",
+				providers: []ProviderConfig{
+					{Name: "openai", Model: "gpt-5.5", Models: []ModelOption{{Name: "gpt-5.4"}, {Name: "gpt-5.5"}}},
+					{Name: "deepseek", Model: "deepseek-v4-flash", Models: []ModelOption{{Name: "deepseek-v4-flash"}, {Name: "deepseek-v4-pro"}}},
+				},
+				active: "openai",
+			},
+			models: []ModelOption{
+				{Name: "gpt-5.4"}, {Name: "gpt-5.5"},
+				{Name: "deepseek-v4-flash"}, {Name: "deepseek-v4-pro"},
+			},
+		}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		var saved []string
+		e.SetProviderModelSaveFunc(func(providerName, model string) error {
+			saved = append(saved, providerName+"/"+model)
+			return nil
+		})
+		return p, agent, e, &saved
+	}
+
+	for _, args := range [][]string{{"all", "switch", "4"}, {"all", "switch", "deepseek-v4-pro"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			p, agent, e, saved := newEngine()
+			e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, args)
+
+			if got := agent.GetActiveProvider(); got == nil || got.Name != "openai" || got.Model != "gpt-5.5" {
+				t.Fatalf("active provider = %#v, want openai with model gpt-5.5", got)
+			}
+			if len(*saved) != 0 {
+				t.Fatalf("saved provider models = %v, want none", *saved)
+			}
+			if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.5" {
+				t.Fatalf("next request model = %q, want gpt-5.5", model)
+			}
+			if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "belongs to another provider") {
+				t.Fatalf("reply should explain the refusal:\n%s", sent)
+			}
+		})
+	}
+
+	// A model of the active provider picked from /model all still switches
+	// and is saved on that provider.
+	p, agent, e, saved := newEngine()
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", "1"})
+	if got := agent.GetActiveProvider(); got == nil || got.Name != "openai" || got.Model != "gpt-5.4" {
+		t.Fatalf("active provider = %#v, want openai with model gpt-5.4", got)
+	}
+	if len(*saved) != 1 || (*saved)[0] != "openai/gpt-5.4" {
+		t.Fatalf("saved provider models = %v, want [openai/gpt-5.4]", *saved)
+	}
+	if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.4" {
+		t.Fatalf("next request model = %q, want gpt-5.4", model)
 	}
 }
 

@@ -422,6 +422,9 @@ const (
 	MsgModelDefault               MsgKey = "model_default"
 	MsgModelListTitle             MsgKey = "model_list_title"
 	MsgModelUsage                 MsgKey = "model_usage"
+	MsgModelOtherProvider         MsgKey = "model_other_provider"
+	MsgModelOtherProviderMark     MsgKey = "model_other_provider_mark"
+	MsgModelOtherProviderHint     MsgKey = "model_other_provider_hint"
 	MsgReasoningDefault           MsgKey = "reasoning_default"
 	MsgReasoningListTitle         MsgKey = "reasoning_list_title"
 	MsgReasoningUsage             MsgKey = "reasoning_usage"
@@ -2984,6 +2987,27 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "可用模型:\n",
 		LangJapanese:           "利用可能なモデル:\n",
 		LangSpanish:            "Modelos disponibles:\n",
+	},
+	MsgModelOtherProvider: {
+		LangEnglish:            "`%s` belongs to another provider. Switch with `/provider switch <name>` first, then `/model switch`.",
+		LangChinese:            "`%s` 属于其他 provider，请先 `/provider switch <名称>` 切换，再 `/model switch`。",
+		LangTraditionalChinese: "`%s` 屬於其他 provider，請先 `/provider switch <名稱>` 切換，再 `/model switch`。",
+		LangJapanese:           "`%s` は別のプロバイダーのモデルです。先に `/provider switch <名前>` で切り替えてから `/model switch` してください。",
+		LangSpanish:            "`%s` pertenece a otro proveedor. Cambie primero con `/provider switch <nombre>` y luego use `/model switch`.",
+	},
+	MsgModelOtherProviderMark: {
+		LangEnglish:            " (other provider)",
+		LangChinese:            "（其他 provider）",
+		LangTraditionalChinese: "（其他 provider）",
+		LangJapanese:           "（別のプロバイダー）",
+		LangSpanish:            " (otro proveedor)",
+	},
+	MsgModelOtherProviderHint: {
+		LangEnglish:            "Models marked (other provider) are listed for reference; use `/provider switch <name>` to use them.",
+		LangChinese:            "标注（其他 provider）的模型仅供查看，要用请先 `/provider switch <名称>`。",
+		LangTraditionalChinese: "標註（其他 provider）的模型僅供查看，要用請先 `/provider switch <名稱>`。",
+		LangJapanese:           "（別のプロバイダー）のモデルは参照用です。使うには `/provider switch <名前>` で切り替えてください。",
+		LangSpanish:            "Los modelos marcados (otro proveedor) son solo de referencia; use `/provider switch <nombre>` para usarlos.",
 	},
 	MsgModelUsage: {
 		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`; `/model all` lists models from every provider",

@@ -458,7 +458,8 @@ alias = "spark"
 /model switch <alias>      Switch to the model matching the alias
 /model switch <name>       Switch to the model by its full name
 /model all                 List models from every provider, not just the active one
-/model all switch <n>      Switch by number from the /model all list
+/model all switch <n>      Switch by number from the /model all list (active provider's models only;
+                           use /provider switch first for the others)
 /model <alias>             Legacy syntax, still supported
 ```
 

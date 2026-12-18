@@ -12816,13 +12816,14 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
 			models := switcher.AvailableModels(fetchCtx)
+			active := modelOptionsForCurrentProvider(switcher, models)
 			switchCommand := "/model all switch"
 			if !showAll {
-				models = modelOptionsForCurrentProvider(switcher, models)
+				models = active
 				switchCommand = "/model switch"
 			}
 			current, _, _ := e.runtimeConfigSnapshot(agent)
-			text, buttons := e.renderModelListText(current, models, switchCommand)
+			text, buttons := e.renderModelListText(current, models, switchCommand, modelNameSet(active))
 			e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
 			return
 		}
@@ -12846,10 +12847,18 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
 		models := switcher.AvailableModels(fetchCtx)
+		active := modelOptionsForCurrentProvider(switcher, models)
 		if !allModels {
-			models = modelOptionsForCurrentProvider(switcher, models)
+			models = active
 		}
 		target = resolveModelSwitchTarget(target, models)
+		// /model all is read-only for other providers' models: switching
+		// would store the model on the active provider and keep sending
+		// requests to its endpoint with its credentials.
+		if allModels && modelOptionsContain(models, target) && !modelOptionsContain(active, target) {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelOtherProvider, target))
+			return
+		}
 	}
 
 	target, err = e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
@@ -12875,10 +12884,30 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
 }
 
+// modelNameSet returns the names of models.
+func modelNameSet(models []ModelOption) map[string]bool {
+	set := make(map[string]bool, len(models))
+	for _, m := range models {
+		set[m.Name] = true
+	}
+	return set
+}
+
+func modelOptionsContain(models []ModelOption, name string) bool {
+	for _, m := range models {
+		if m.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
 // renderModelListText renders the plain-text /model list with one button per
-// model. switchCommand is the command the buttons run, e.g. "/model switch",
-// so the button numbers match the list they were rendered from.
-func (e *Engine) renderModelListText(current string, models []ModelOption, switchCommand string) (string, [][]ButtonOption) {
+// switchable model. switchCommand is the command the buttons run, e.g.
+// "/model switch", so the button numbers match the list they were rendered
+// from. Models not in switchable (other providers' models in /model all) are
+// listed without a button and marked as such.
+func (e *Engine) renderModelListText(current string, models []ModelOption, switchCommand string, switchable map[string]bool) (string, [][]ButtonOption) {
 	var sb strings.Builder
 	if current == "" {
 		sb.WriteString(e.i18n.T(MsgModelDefault))
@@ -12890,6 +12919,7 @@ func (e *Engine) renderModelListText(current string, models []ModelOption, switc
 	sb.WriteString(e.i18n.T(MsgModelListTitle))
 	var buttons [][]ButtonOption
 	var row []ButtonOption
+	hasOther := false
 	for i, m := range models {
 		marker := "  "
 		if m.Name == current {
@@ -12905,7 +12935,14 @@ func (e *Engine) renderModelListText(current string, models []ModelOption, switc
 			}
 			line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
 		}
+		if !switchable[m.Name] {
+			line = strings.TrimSuffix(line, "\n") + e.i18n.T(MsgModelOtherProviderMark) + "\n"
+			hasOther = true
+		}
 		sb.WriteString(line)
+		if !switchable[m.Name] {
+			continue
+		}
 
 		label := m.Name
 		if m.Alias != "" {
@@ -12924,6 +12961,10 @@ func (e *Engine) renderModelListText(current string, models []ModelOption, switc
 		buttons = append(buttons, row)
 	}
 	sb.WriteString("\n")
+	if hasOther {
+		sb.WriteString(e.i18n.T(MsgModelOtherProviderHint))
+		sb.WriteString("\n")
+	}
 	sb.WriteString(e.i18n.T(MsgModelUsage))
 	return sb.String(), buttons
 }
