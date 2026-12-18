@@ -213,6 +213,18 @@ When either rule rotates a relay session, cc-connect clears the saved agent
 session ID before starting the next relay turn. Both normal and `--live` relay
 requests use the same policy.
 
+### Automatic session names
+
+Sessions created by an incoming message have no name until you set one with `/new <name>` or `/name <name>`; the Web UI then shows the sender or the session ID. To name them after who started them, enable `auto_name_sessions`:
+
+```toml
+[[projects]]
+name = "demo"
+auto_name_sessions = true   # default false
+```
+
+A session started in a group chat is named `<chat> · <sender>` (for example `Release team · Alice`); one started in a direct chat is named after the sender. Names that are only a raw platform ID (such as a Feishu `ou_…` open_id when the bot lacks contact permission) are skipped, and if nothing readable is known the session stays unnamed. An explicit `/new <name>` or `/name <name>` always replaces the generated name.
+
 ### Default steering while busy
 
 Set `busy_message_mode = "steer"` at the project level to send ordinary text, files, and images as supplements to the same running task, without `/ps`. File-only and image-only messages are supported. Omitting it, or setting `"queue"`, keeps the default queue behavior. Values are case-insensitive and surrounding whitespace is ignored.
