@@ -103,3 +103,66 @@ func TestAgyExtractStderrErrorLineAvoidsInformationalFalsePositive(t *testing.T)
 		t.Fatalf("trailing JSON quota error was not recognized")
 	}
 }
+
+func TestAgyOutputParser_UpdateStepsProgressAndResultFallback(t *testing.T) {
+	parser := newAgyOutputParser()
+	parser.stepProgress = true
+
+	_, ev1 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Run tests","status":"pending"}]}}}}`))
+	if len(ev1) != 2 || ev1[0].Type != core.EventText || ev1[0].Content != "📋 0/2\n🔄 Inspect config" || ev1[1].Type != core.EventToolUse || ev1[1].ToolName != "update_steps" {
+		t.Fatalf("step 1 events = %+v, want synthetic progress then tool_use", ev1)
+	}
+
+	_, ev2 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"done"},{"title":"Run tests","status":"in_progress"}]}}}}`))
+	if len(ev2) != 2 || ev2[0].Type != core.EventText || ev2[0].Content != "📋 1/2\n✅ Inspect config\n🔄 Run tests" || ev2[1].Type != core.EventToolUse {
+		t.Fatalf("step 2 events = %+v, want incremental progress then tool_use", ev2)
+	}
+
+	// All done suppresses synthetic closeout.
+	_, ev3 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"done"},{"title":"Run tests","status":"done"}]}}}}`))
+	if len(ev3) != 1 || ev3[0].Type != core.EventToolUse {
+		t.Fatalf("all-done step events = %+v, want tool_use only", ev3)
+	}
+
+	// Result response is still emitted when only synthetic progress was surfaced.
+	_, evRes := parser.parseLine([]byte(`{"event":"result","result":{"status":"SUCCESS","response":"All checks passed."}}`))
+	if len(evRes) != 1 || evRes[0].Type != core.EventText || evRes[0].Content != "All checks passed." {
+		t.Fatalf("result events = %+v, want final response text", evRes)
+	}
+}
+
+func TestAgyOutputParser_UpdateStepsSkipsWhenModelSpokeAndDedupsFailures(t *testing.T) {
+	parser := newAgyOutputParser()
+	parser.stepProgress = true
+
+	_, _ = parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"Starting now."}}`))
+	_, ev1 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":2,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":"[{\"title\":\"Step A\",\"status\":\"in_progress\"},{\"title\":\"Step B\",\"status\":\"pending\"}]"}}}}`))
+	if len(ev1) != 1 || ev1[0].Type != core.EventToolUse {
+		t.Fatalf("expected no synthetic progress when model spoke, got %+v", ev1)
+	}
+
+	// Duplicate snapshot should emit only tool_use.
+	_, evDup := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Step A","status":"in_progress"},{"title":"Step B","status":"pending"}]}}}}`))
+	if len(evDup) != 2 || evDup[0].Type != core.EventText || evDup[0].Content != "📋 0/2\n🔄 Step A" {
+		t.Fatalf("first silent update_steps = %+v, want progress", evDup)
+	}
+	_, evDup2 := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":4,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Step A","status":"in_progress"},{"title":"Step B","status":"pending"}]}}}}`))
+	if len(evDup2) != 1 || evDup2[0].Type != core.EventToolUse {
+		t.Fatalf("duplicate snapshot = %+v, want tool_use only", evDup2)
+	}
+
+	// Failed step is surfaced cleanly.
+	_, evFail := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":5,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Step A","status":"failed"},{"title":"Step B","status":"pending"}]}}}}`))
+	if len(evFail) != 2 || evFail[0].Type != core.EventText || evFail[0].Content != "📋 0/2\n❌ Step A" {
+		t.Fatalf("failed step events = %+v, want failure progress", evFail)
+	}
+}
+
+func TestAgyOutputParser_UpdateStepsProgressIsOffByDefault(t *testing.T) {
+	parser := newAgyOutputParser()
+
+	_, events := parser.parseLine([]byte(`{"event":"step_update","step_update":{"step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"update_steps","tool_info":{"name":"update_steps","parameters":{"steps":[{"title":"Inspect config","status":"in_progress"},{"title":"Run tests","status":"pending"}]}}}}`))
+	if len(events) != 1 || events[0].Type != core.EventToolUse || events[0].ToolName != "update_steps" {
+		t.Fatalf("events = %+v, want tool_use only when step progress is not enabled", events)
+	}
+}

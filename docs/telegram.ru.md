@@ -90,6 +90,13 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   "id1,id2" → only these Telegram user IDs can interact with the bot.
 # allow_from = "123456789"
 
+# allow_chat: which groups the bot answers in (groups and supergroups only;
+# private chats are governed by allow_from alone).
+#   Not set (default) or "*" → every group the bot is in.
+#   "id1,id2" → only these chat IDs; messages and button clicks from other
+#   groups are ignored. Supergroup IDs usually look like -1001234567890.
+# allow_chat = "-1001234567890"
+
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
 #   http://127.0.0.1:7890
