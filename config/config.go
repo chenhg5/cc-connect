@@ -560,6 +560,14 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// ModelScope controls what `/model switch` changes. "global" (default,
+	// also used when empty) switches the agent's model for the current and
+	// all future sessions. "session" pins the model to the current session
+	// only; other sessions keep their model and new sessions start with the
+	// configured default model. "session" requires an agent that supports
+	// per-session model overrides (claudecode, codex, opencode).
+	ModelScope string `toml:"model_scope,omitempty"`
+
 	// AutoNameSessions names new sessions after the chat and sender of their
 	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
 	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
@@ -1212,6 +1220,11 @@ func (c *Config) validateInternal(permissive bool) error {
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.ModelScope)) {
+		case "", "global", "session":
+		default:
+			return fmt.Errorf("config: %s.model_scope must be \"global\" or \"session\", got %q", prefix, proj.ModelScope)
 		}
 		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
 		case "", "queue", "steer":
