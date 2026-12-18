@@ -26,8 +26,18 @@ const ExplicitActivationTTL = 7 * 24 * time.Hour
 
 // Session tracks one conversation between a user and the agent.
 type Session struct {
-	ID             string `json:"id"`
-	Name           string `json:"name"`
+	ID   string `json:"id"`
+	Name string `json:"name"`
+	// NameAuto marks Name as generated from the chat/sender identity
+	// (auto_name_sessions). An auto-generated name is a display label only:
+	// it is never copied into the agent-session name table, and an explicit
+	// /name replaces it.
+	NameAuto bool `json:"name_auto,omitempty"`
+	// Implicit marks a session that GetOrCreateActive created on demand
+	// rather than one the user asked for with /new. Until it has history it
+	// stays out of local session listings. Snapshots written before this
+	// field existed use LegacyDefaultSessionName for the same purpose.
+	Implicit       bool   `json:"implicit,omitempty"`
 	AgentSessionID string `json:"agent_session_id"`
 	AgentType      string `json:"agent_type,omitempty"`
 	// AgentCwd is the working directory the agent reported for this session.
@@ -308,6 +318,7 @@ func (s *Session) setAgentInfo(agentSessionID, agentType, name string) {
 	s.AgentSessionID = agentSessionID
 	s.AgentType = agentType
 	s.Name = name
+	s.NameAuto = false
 }
 
 // GetAgentSessionID atomically reads the agent session ID.
@@ -343,6 +354,35 @@ func (s *Session) SetName(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Name = name
+	s.NameAuto = false
+}
+
+// LegacyDefaultSessionName is the placeholder name that older versions wrote
+// into every session created on demand. New sessions are created with an
+// empty name instead, so display layers can fall back to the user or chat
+// identity. Snapshots on disk may still contain it.
+const LegacyDefaultSessionName = "default"
+
+// PendingAgentSessionName returns the name that should be bound to the agent
+// session once the agent reports its ID. Placeholder and auto-generated names
+// return "" so they do not hide the agent's own summary in /list.
+func (s *Session) PendingAgentSessionName() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.NameAuto {
+		return ""
+	}
+	switch s.Name {
+	case "", "session", LegacyDefaultSessionName:
+		return ""
+	}
+	return s.Name
+}
+
+// isPlaceholderLocked reports whether the session was created on demand and
+// never named by the user. Callers must hold s.mu.
+func (s *Session) isPlaceholderLocked() bool {
+	return s.Implicit || s.Name == LegacyDefaultSessionName
 }
 
 // GetName atomically reads the session name.
@@ -743,9 +783,30 @@ func (sm *SessionManager) GetOrCreateActive(userKey string) *Session {
 			return s
 		}
 	}
-	s := sm.createLocked(userKey, "default")
+	s := sm.createLocked(userKey, "")
+	s.Implicit = true
 	sm.saveLocked()
 	return s
+}
+
+// ApplyAutoName sets an identity-derived display name on s when the session
+// has no name yet. It never replaces a name set by /new, /name, /switch or the
+// management API, and reports whether the name changed.
+func (sm *SessionManager) ApplyAutoName(s *Session, name string) bool {
+	name = strings.TrimSpace(name)
+	if s == nil || name == "" {
+		return false
+	}
+	s.mu.Lock()
+	if s.Name != "" {
+		s.mu.Unlock()
+		return false
+	}
+	s.Name = name
+	s.NameAuto = true
+	s.mu.Unlock()
+	sm.Save()
+	return true
 }
 
 // ActiveSession returns the active session for a bucket without creating one.
@@ -1046,7 +1107,10 @@ func (sm *SessionManager) ActiveSessionID(userKey string) string {
 	return sm.activeSession[userKey]
 }
 
-// SetSessionName sets a custom display name for an agent session.
+// SetSessionName sets a custom display name for an agent session. A
+// non-empty name also replaces the auto-generated name of the cc-connect
+// session bound to that agent session, so an explicit /name wins everywhere
+// the session is shown.
 func (sm *SessionManager) SetSessionName(agentSessionID, name string) {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
@@ -1058,6 +1122,14 @@ func (sm *SessionManager) SetSessionName(agentSessionID, name string) {
 		delete(sm.sessionNames, agentSessionID)
 	} else {
 		sm.sessionNames[agentSessionID] = name
+		for _, s := range sm.sessions {
+			s.mu.Lock()
+			if s.NameAuto && agentSessionID != "" && s.AgentSessionID == agentSessionID {
+				s.Name = name
+				s.NameAuto = false
+			}
+			s.mu.Unlock()
+		}
 	}
 	sm.saveLocked()
 }
@@ -1437,6 +1509,8 @@ func (sm *SessionManager) saveLocked() {
 		snapSessions[id] = &Session{
 			ID:                            s.ID,
 			Name:                          s.Name,
+			NameAuto:                      s.NameAuto,
+			Implicit:                      s.Implicit,
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
 			AgentCwd:                      s.AgentCwd,
