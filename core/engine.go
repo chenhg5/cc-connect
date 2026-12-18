@@ -7669,6 +7669,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	richCardText := func() string { return partialText[richSegmentStart:] }
 	triggerAutoCompress := false
 	midTurnFlushed := false
+	hadUnsentMidTurnFlush := false
 	commentaryFlushActive := false  // true once a commentary part took the flush path this turn
 	commentaryTextSurfaced := false // true once any commentary chunk was delivered this turn
 	pendingSend := sendDone
@@ -7799,6 +7800,144 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			sendWorkspace(p, replyCtx, chunk)
 		}
 	}
+	// flushMidTurnSegment attempts to deliver textParts[segmentStart:] before
+	// turn end (on idle flush or non-quiet EventToolResult). On definite
+	// non-delivery (DeliveryFailed), unsent text stays at textParts[segmentStart:]
+	// for the final fallback without re-sending any already-delivered prefix.
+	// On uncertain delivery (DeliveryUnknown, e.g. ErrMaybeDelivered or a
+	// canceled/expired send context), the ambiguous chunk is not retried and
+	// the turn's delivery is classified as DeliveryUnknown via midTurnFlushed.
+	flushMidTurnSegment := func(p Platform, replyCtx any, includeDeliveryLabel bool) bool {
+		if len(textParts) <= segmentStart {
+			return false
+		}
+		startIdx := segmentStart
+		rawJoined := strings.Join(textParts[startIdx:], "")
+		segment := ctxSelfReportRe.ReplaceAllString(rawJoined, "")
+		if startIdx > 0 {
+			segment = strings.TrimLeft(segment, "\r\n")
+		}
+		segment = strings.TrimRight(segment, "\n ")
+		if strings.TrimSpace(segment) == "" || isSilentReply(segment) {
+			return false
+		}
+		if narrationMode {
+			switch narrate(cp, segment) {
+			case narrationCarded:
+				lastNarration = segment
+				segmentStart = len(textParts)
+				hadUnsentMidTurnFlush = false
+				return true
+			case narrationHeld:
+				return false
+			}
+			lastNarration = ""
+		}
+
+		labelPrefix := ""
+		firstChunkMax := maxPlatformMessageLen
+		if includeDeliveryLabel && startIdx == 0 && deliveryLabel != "" {
+			labelPrefix = deliveryLabel + "\n"
+			if rem := maxPlatformMessageLen - utf8.RuneCountInString(labelPrefix); rem > 0 {
+				firstChunkMax = rem
+			}
+		}
+
+		var chunks []string
+		if firstChunkMax < maxPlatformMessageLen && utf8.RuneCountInString(segment) > firstChunkMax {
+			firstSplit := SplitMessageCodeFenceAware(labelPrefix+segment, maxPlatformMessageLen)
+			if len(firstSplit) > 0 && strings.HasPrefix(firstSplit[0], labelPrefix) {
+				c0 := strings.TrimPrefix(firstSplit[0], labelPrefix)
+				rest := strings.TrimPrefix(segment, c0)
+				rest = strings.TrimPrefix(rest, "\n")
+				chunks = append(chunks, c0)
+				if rest != "" {
+					chunks = append(chunks, SplitMessageCodeFenceAware(rest, maxPlatformMessageLen)...)
+				}
+			}
+		}
+		if len(chunks) == 0 {
+			chunks = SplitMessageCodeFenceAware(segment, maxPlatformMessageLen)
+		}
+
+		consumed := 0
+		var sendErr error
+		var sendOutcome TaskDelivery
+		for i, chunk := range chunks {
+			out := chunk
+			if i == 0 && labelPrefix != "" {
+				out = labelPrefix + chunk
+			}
+			if err := sendWorkspaceWithError(p, replyCtx, out); err != nil {
+				sendErr = err
+				sendOutcome = deliveryOutcomeForSend(err)
+				if sendOutcome == DeliveryUnknown {
+					// Unclear whether this chunk reached the chat; do not retry
+					// it later, and classify the turn as DeliveryUnknown.
+					consumed = i + 1
+				} else {
+					consumed = i
+				}
+				break
+			}
+			consumed = i + 1
+		}
+
+		if sendErr == nil {
+			silentBoundary = len(textParts)
+			segmentStart = len(textParts)
+			midTurnFlushed = true
+			hadUnsentMidTurnFlush = false
+			return true
+		}
+
+		if consumed == 0 {
+			hadUnsentMidTurnFlush = true
+			slog.Warn("mid-turn text flush failed; keeping unsent segment for final fallback",
+				"session", sessionKey, "platform", p.Name(), "len", len(segment), "error", sendErr)
+			return false
+		}
+
+		if consumed >= len(chunks) {
+			silentBoundary = len(textParts)
+			segmentStart = len(textParts)
+			midTurnFlushed = true
+			hadUnsentMidTurnFlush = false
+			slog.Warn("mid-turn text flush delivery uncertain; skipping retry",
+				"session", sessionKey, "platform", p.Name(), "len", len(segment), "error", sendErr)
+			return false
+		}
+
+		rem := segment
+		exactPrefix := true
+		for k := 0; k < consumed; k++ {
+			if !strings.HasPrefix(rem, chunks[k]) {
+				exactPrefix = false
+				break
+			}
+			rem = rem[len(chunks[k]):]
+			rem = strings.TrimPrefix(rem, "\n")
+		}
+		var deliveredPrefix string
+		if exactPrefix {
+			deliveredPrefix = segment[:len(segment)-len(rem)]
+		} else {
+			deliveredPrefix = strings.Join(chunks[:consumed], "\n")
+			rem = strings.Join(chunks[consumed:], "\n")
+		}
+		rewritten := make([]string, 0, startIdx+2)
+		rewritten = append(rewritten, textParts[:startIdx]...)
+		rewritten = append(rewritten, deliveredPrefix, rem)
+		textParts = rewritten
+		segmentStart = startIdx + 1
+		silentBoundary = segmentStart
+		midTurnFlushed = true
+		hadUnsentMidTurnFlush = true
+		slog.Warn("mid-turn text flush partially failed; keeping unsent suffix for final fallback",
+			"session", sessionKey, "platform", p.Name(), "consumed_chunks", consumed,
+			"total_chunks", len(chunks), "outcome", sendOutcome, "error", sendErr)
+		return false
+	}
 	state.mu.Unlock()
 	if agentSession == nil {
 		return
@@ -7918,28 +8057,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if hasRichCard {
 				continue
 			}
-			segment := strings.Join(textParts[segmentStart:], "")
-			segment = ctxSelfReportRe.ReplaceAllString(segment, "")
-			if segmentStart > 0 {
-				segment = strings.TrimLeft(segment, "\r\n")
+			if flushMidTurnSegment(p, replyCtx, true) {
+				slog.Debug("mid-turn text idle flush sent", "session", sessionKey, "platform", p.Name())
 			}
-			segment = strings.TrimRight(segment, "\n ")
-			if strings.TrimSpace(segment) == "" || isSilentReply(segment) {
-				continue
-			}
-			if !narrationMode || !cp.accepting() {
-				if segmentStart == 0 && deliveryLabel != "" {
-					segment = deliveryLabel + "\n" + segment
-				}
-				sendSegment(p, replyCtx, segment)
-				silentBoundary = len(textParts)
-				segmentStart = len(textParts)
-				midTurnFlushed = true
-			} else {
-				sendSegment(p, replyCtx, segment)
-				segmentStart = len(textParts)
-			}
-			slog.Debug("mid-turn text idle flush sent", "session", sessionKey, "platform", p.Name(), "len", len(segment))
 			continue
 		case <-stopCh:
 			if e.streamPreview.StopBehavior == StopBehaviorFreeze {
@@ -8145,6 +8265,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			lastNarration = ""
 			silentHold = false
 			midTurnFlushed = false
+			hadUnsentMidTurnFlush = false
 			commentaryFlushActive = false
 			commentaryTextSurfaced = false
 			partialText = ""
@@ -8411,20 +8532,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				break
 			}
 			if !hasRichCard && (streamCard == nil || streamCard.Failed()) && len(textParts) > segmentStart && e.display.Mode != "quiet" {
-				silentBoundary = len(textParts)
 				if sp.canPreview() {
+					silentBoundary = len(textParts)
 					sp.freeze()
 					sp.detachPreview()
+					segmentStart = len(textParts)
+					hadUnsentMidTurnFlush = false
 				} else {
-					segment := strings.Join(textParts[segmentStart:], "")
-					if segmentStart > 0 {
-						segment = strings.TrimLeft(segment, "\r\n")
-					}
-					if strings.TrimSpace(segment) != "" {
-						sendSegment(p, replyCtx, segment)
-					}
+					flushMidTurnSegment(p, replyCtx, true)
 				}
-				segmentStart = len(textParts)
 				silentHold = false
 			}
 			if e.display.ToolMessages {
@@ -8955,7 +9071,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			if len(textParts) > 0 && segmentStart == 0 && (!e.display.ToolMessages || hadUnsentMidTurnFlush) {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
@@ -9659,6 +9775,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				textParts = nil
 				segmentStart = 0
 				midTurnFlushed = false
+				hadUnsentMidTurnFlush = false
 				commentaryFlushActive = false
 				commentaryTextSurfaced = false
 				toolCount = 0
