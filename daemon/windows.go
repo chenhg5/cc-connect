@@ -13,6 +13,12 @@ import (
 	"strings"
 )
 
+// windowsTaskSettingsExpr builds the settings set that both task registration
+// and the reuse repair path apply. Task Scheduler's defaults stop a task after
+// 72 hours (ExecutionTimeLimit PT72H) and kill it when the machine goes on
+// battery, so a background daemon has to opt out of all three.
+const windowsTaskSettingsExpr = `New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Seconds 0) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries`
+
 const (
 	windowsTaskName         = ServiceName
 	windowsScriptName       = "cc-connect-daemon.vbs"
@@ -69,13 +75,23 @@ func (m *schtasksManager) Install(cfg Config) error {
 		slog.Warn("schtasks: stop existing task failed", "error", err)
 	}
 	if err := deleteWindowsTask(); err != nil {
-		if windowsTaskMatchesAction(scriptPath) {
-			if err := m.Start(); err != nil {
-				return fmt.Errorf("start existing task: %w", err)
-			}
-			return nil
+		if !windowsTaskMatchesAction(scriptPath) {
+			return err
 		}
-		return err
+		// The delete failed but the registered task already launches this
+		// script, so it can be reused instead of recreated. A task registered
+		// by an older cc-connect still carries the Task Scheduler defaults,
+		// which stop the daemon after 72 hours and on battery, so apply the
+		// settings before starting it again. Install() has stopped the task by
+		// now, and returning here without a repair would leave the user with a
+		// stopped daemon that keeps the bug.
+		if err := repairWindowsTaskSettings(); err != nil {
+			return err
+		}
+		if err := m.Start(); err != nil {
+			return fmt.Errorf("start existing task: %w", err)
+		}
+		return nil
 	}
 
 	if err := createWindowsTask(scriptPath); err != nil {
@@ -172,8 +188,9 @@ func createWindowsTask(scriptPath string) error {
 $action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument %s
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Limited
-Register-ScheduledTask -TaskName %s -Action $action -Trigger $trigger -Principal $principal -Force | Out-Null
-`, powerShellLiteral(windowsTaskActionArgs(scriptPath)), powerShellLiteral(windowsTaskName)))
+$settings = %s
+Register-ScheduledTask -TaskName %s -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null
+`, powerShellLiteral(windowsTaskActionArgs(scriptPath)), windowsTaskSettingsExpr, powerShellLiteral(windowsTaskName)))
 	if err != nil {
 		return fmt.Errorf("register scheduled task: %s (%w)", out, err)
 	}
@@ -194,6 +211,20 @@ foreach ($action in $task.Actions) {
 exit 1
 `, powerShellLiteral(windowsTaskName), powerShellLiteral(windowsTaskActionArgs(scriptPath))))
 	return err == nil && strings.EqualFold(strings.TrimSpace(out), "true")
+}
+
+// repairWindowsTaskSettings applies the expected settings to an already
+// registered task. Set-ScheduledTask overwrites the whole settings set, so this
+// is idempotent and does not need a preceding check.
+func repairWindowsTaskSettings() error {
+	out, err := runPowerShell(fmt.Sprintf(`
+$settings = %s
+Set-ScheduledTask -TaskName %s -Settings $settings | Out-Null
+`, windowsTaskSettingsExpr, powerShellLiteral(windowsTaskName)))
+	if err != nil {
+		return fmt.Errorf("update scheduled task settings: %s (%w)", out, err)
+	}
+	return nil
 }
 
 func buildWindowsTaskScript(cfg Config) string {
