@@ -147,6 +147,10 @@ Notes:
 
 Add `expand_auto_details = true` to the Telegram `[projects.platforms.options]` table to start automatically generated Details blocks expanded in new and edited rich messages. The default is `false` (collapsed). Authored `<details>` blocks keep their own open state.
 
+### 2.3 Optional: Forward Stickers
+
+By default, stickers are ignored. Add `forward_stickers = true` to the Telegram `[projects.platforms.options]` table to pass each sticker to the agent as text: its emoji, sticker pack, format (static, animated or video) and `file_id`. The sticker file itself is not downloaded. Group chats still need a mention, a reply to the bot or `group_reply_all`, as with other messages.
+
 ---
 
 ## Step 3: Get Chat ID (Optional)

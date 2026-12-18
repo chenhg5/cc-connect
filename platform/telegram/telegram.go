@@ -117,6 +117,7 @@ type Platform struct {
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	forwardStickers        bool
 	quietGroupQueueNotice  bool   // skip "message queued" acks in groups
 	reactionEmoji          string // emoji used when enableReactions is on; default ⚡
 	wakeWords              []string
@@ -224,6 +225,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	forwardStickers, _ := opts["forward_stickers"].(bool)
 	quietGroupQueueNotice, _ := opts["quiet_group_queue_notice"].(bool)
 	reactionEmoji, _ := opts["reaction_emoji"].(string)
 	reactionEmoji = strings.TrimSpace(reactionEmoji)
@@ -263,6 +265,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		forwardStickers:       forwardStickers,
 		quietGroupQueueNotice: quietGroupQueueNotice,
 		reactionEmoji:         reactionEmoji,
 		wakeWords:             wakeWords,
@@ -600,6 +603,20 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		return
 	}
 
+	// Stickers are ignored unless forward_stickers is set, so enabling this
+	// platform does not start agent turns for every sticker by default.
+	if msg.Sticker != nil && p.forwardStickers {
+		p.dispatchMessage(&core.Message{
+			SessionKey: sessionKey, Platform: "telegram",
+			UserID: userID, UserName: userName, ChatName: chatName,
+			Content:    formatStickerContent(msg.Sticker),
+			MessageID:  strconv.Itoa(msg.ID),
+			ChannelKey: channelKey,
+			ReplyCtx:   rctx,
+		}, msg, delivery)
+		return
+	}
+
 	if len(msg.Photo) > 0 {
 		best := msg.Photo[len(msg.Photo)-1]
 		imgData, err := p.downloadAttachment(ctx, rctx, "photo", best.FileID, "", int64(best.FileSize))
@@ -853,6 +870,31 @@ func stripBotMention(text, botName string) string {
 	}
 	text = strings.ReplaceAll(text, "@"+botName, "")
 	return strings.TrimSpace(text)
+}
+
+// formatStickerContent describes a sticker as text instead of downloading it.
+// Stickers are often animated (.tgs) or video (.webm) and cannot be passed as
+// images directly, so the agent gets the emoji, the pack name and the file_id;
+// the file_id lets a tool that has the bot token download the sticker if needed.
+func formatStickerContent(sticker *models.Sticker) string {
+	var b strings.Builder
+	b.WriteString("[Telegram sticker]")
+	if emoji := strings.TrimSpace(sticker.Emoji); emoji != "" {
+		b.WriteString("\nemoji: " + emoji)
+	}
+	if set := strings.TrimSpace(sticker.SetName); set != "" {
+		b.WriteString("\nset: " + set)
+	}
+	switch {
+	case sticker.IsAnimated:
+		b.WriteString("\nformat: animated (tgs)")
+	case sticker.IsVideo:
+		b.WriteString("\nformat: video (webm)")
+	default:
+		b.WriteString("\nformat: static (webp)")
+	}
+	b.WriteString("\nfile_id: " + strings.TrimSpace(sticker.FileID))
+	return b.String()
 }
 
 // formatDiceContent renders a Telegram dice/animated-emoji message (🎲🎯🏀⚽🎳🎰)
