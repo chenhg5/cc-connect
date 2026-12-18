@@ -950,6 +950,9 @@ func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo
 
 	origText := ""
 	echo := "> " + command
+	if _, action, valid := core.ParsePermissionButton(data.CustomID); valid {
+		echo = "> " + strings.ReplaceAll(action, "_", " ")
+	}
 	if i.Message != nil {
 		origText = i.Message.Content
 		if strings.HasPrefix(data.CustomID, "askq:") {
@@ -1003,13 +1006,11 @@ func discordComponentCommand(customID string) (command string, isPermissionRespo
 	if strings.HasPrefix(customID, "askq:") {
 		return customID, false, true
 	}
-	if action, found := strings.CutPrefix(customID, "perm:"); found {
-		switch action {
-		case "allow", "deny":
-			return action, true, true
-		case "allow_all":
-			return "allow all", true, true
+	if request, action, ok := core.ParsePermissionButton(customID); ok {
+		if request != "" {
+			return customID, true, true
 		}
+		return strings.ReplaceAll(action, "_", " "), true, true
 	}
 	return "", false, false
 }
@@ -1093,8 +1094,13 @@ func appendDiscordSubtextFooter(content, footer string) string {
 // sendInteraction delivers a message through the Discord interaction response
 // mechanism. The first call edits the deferred "thinking" response; subsequent
 // calls create followup messages.
-func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string) error {
+func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string, components ...discordgo.MessageComponent) error {
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
+	if len(components) > 0 && len(chunks) > 1 {
+		// Let core fall back to chunked text before claiming the original
+		// response or sending an incomplete copy of the result.
+		return core.ErrNotSupported
+	}
 	for _, chunk := range chunks {
 		ictx.mu.Lock()
 		first := !ictx.firstDone
@@ -1105,15 +1111,22 @@ func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string) er
 
 		var err error
 		if first {
-			c := chunk
-			_, err = p.session.InteractionResponseEdit(ictx.interaction, &discordgo.WebhookEdit{Content: &c})
+			edit := &discordgo.WebhookEdit{Content: &chunk}
+			if len(components) > 0 {
+				edit.Components = &components
+			}
+			_, err = p.session.InteractionResponseEdit(ictx.interaction, edit)
 		} else {
-			_, err = p.session.FollowupMessageCreate(ictx.interaction, true, &discordgo.WebhookParams{Content: chunk})
+			_, err = p.session.FollowupMessageCreate(ictx.interaction, true, &discordgo.WebhookParams{
+				Content: chunk, Components: components,
+			})
 		}
 
 		if err != nil {
 			slog.Warn("discord: interaction response failed, falling back to channel message", "error", err)
-			_, err = p.session.ChannelMessageSend(ictx.channelID, chunk)
+			_, err = p.session.ChannelMessageSendComplex(ictx.channelID, &discordgo.MessageSend{
+				Content: chunk, Components: components,
+			})
 			if err != nil {
 				return fmt.Errorf("discord: send fallback: %w", err)
 			}
@@ -1292,6 +1305,8 @@ func buildDiscordActionRows(rows [][]core.ButtonOption) []discordgo.MessageCompo
 	return components
 }
 
+func (*Platform) SupportsScopedPermissionButtons() bool { return true }
+
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
 	if len(buttons) == 0 {
 		return fmt.Errorf("discord: no buttons provided")
@@ -1303,17 +1318,7 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		if err := p.sendInteraction(rc, content); err != nil {
-			return err
-		}
-		_, err := p.session.FollowupMessageCreate(rc.interaction, true, &discordgo.WebhookParams{
-			Content:    content,
-			Components: components,
-		})
-		if err != nil {
-			return fmt.Errorf("discord: send button followup: %w", err)
-		}
-		return nil
+		return p.sendInteraction(rc, content, components...)
 	case replyContext:
 		_, err := p.session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
 			Content:    content,
