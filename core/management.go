@@ -1162,32 +1162,75 @@ func compactSessionDisplayName(name string) string {
 	return strings.Join(strings.Fields(name), " ")
 }
 
+// managementAgentSessionsScanTimeout bounds one native session listing. A
+// request never waits longer than this (or its own deadline) for titles; when
+// the listing is not ready it falls back to the local session names.
+const managementAgentSessionsScanTimeout = 3 * time.Second
+
+// mgmtAgentSessionsScan is one in-flight native session listing shared by
+// the requests that arrive while it runs.
+type mgmtAgentSessionsScan struct {
+	done     chan struct{}
+	sessions []AgentSessionInfo
+}
+
 // managementAgentSessions returns the agent's native session listing, cached
-// per engine for managementAgentSessionsTTL. The lock is held across the scan
-// so concurrent requests wait for one listing instead of each starting their
-// own. Errors are not cached. Callers must not modify the returned slice.
-func (e *Engine) managementAgentSessions() []AgentSessionInfo {
+// per engine for managementAgentSessionsTTL. Concurrent requests share one
+// listing. The listing runs under the starting request's context, bounded by
+// managementAgentSessionsScanTimeout, so it is cancelled when that request
+// goes away or times out; each caller also stops waiting at its own deadline
+// or the timeout and then gets nil. Errors are not cached. Callers must not
+// modify the returned slice.
+func (e *Engine) managementAgentSessions(ctx context.Context) []AgentSessionInfo {
 	if e == nil || e.agent == nil {
 		return nil
 	}
 	e.mgmtAgentSessionsMu.Lock()
-	defer e.mgmtAgentSessionsMu.Unlock()
 	if !e.mgmtAgentSessionsAt.IsZero() && time.Since(e.mgmtAgentSessionsAt) < managementAgentSessionsTTL {
-		return e.mgmtAgentSessions
+		cached := e.mgmtAgentSessions
+		e.mgmtAgentSessionsMu.Unlock()
+		return cached
 	}
-	agentSessions, err := e.agent.ListSessions(e.ctx)
-	if err != nil {
+	scan := e.mgmtAgentSessionsScan
+	if scan == nil {
+		scan = &mgmtAgentSessionsScan{done: make(chan struct{})}
+		e.mgmtAgentSessionsScan = scan
+		scanCtx, cancel := context.WithTimeout(ctx, managementAgentSessionsScanTimeout)
+		go func() {
+			defer cancel()
+			agentSessions, err := e.agent.ListSessions(scanCtx)
+			if err == nil && scanCtx.Err() != nil {
+				err = scanCtx.Err() // a listing that ignored cancellation is not trusted
+			}
+			e.mgmtAgentSessionsMu.Lock()
+			if err == nil {
+				scan.sessions = agentSessions
+				e.mgmtAgentSessions = agentSessions
+				e.mgmtAgentSessionsAt = time.Now()
+			}
+			e.mgmtAgentSessionsScan = nil
+			e.mgmtAgentSessionsMu.Unlock()
+			close(scan.done)
+		}()
+	}
+	e.mgmtAgentSessionsMu.Unlock()
+
+	wait := time.NewTimer(managementAgentSessionsScanTimeout)
+	defer wait.Stop()
+	select {
+	case <-scan.done:
+		return scan.sessions
+	case <-ctx.Done():
+		return nil
+	case <-wait.C:
 		return nil
 	}
-	e.mgmtAgentSessions = agentSessions
-	e.mgmtAgentSessionsAt = time.Now()
-	return agentSessions
 }
 
 // managementNativeSessionNames maps agent session IDs to the agent's native
 // title (summary). Only IDs already recorded on cc-connect sessions are
 // included, so sessions created outside cc-connect never surface here.
-func (e *Engine) managementNativeSessionNames(stored []*Session) map[string]string {
+func (e *Engine) managementNativeSessionNames(ctx context.Context, stored []*Session) map[string]string {
 	tracked := make(map[string]struct{}, len(stored))
 	for _, s := range stored {
 		if id := s.GetAgentSessionID(); id != "" {
@@ -1197,7 +1240,7 @@ func (e *Engine) managementNativeSessionNames(stored []*Session) map[string]stri
 	if len(tracked) == 0 {
 		return nil
 	}
-	agentSessions := e.managementAgentSessions()
+	agentSessions := e.managementAgentSessions(ctx)
 	if len(agentSessions) == 0 {
 		return nil
 	}
@@ -1214,23 +1257,28 @@ func (e *Engine) managementNativeSessionNames(stored []*Session) map[string]stri
 }
 
 // managementSessionDisplayName picks the name shown in the web console: a
-// name set with /name first, then the agent's native title from
-// ListSessions, then the cc-connect session name. Unlike /current it does
+// name set with /name first, then a name given explicitly through the
+// management API, then the agent's native title from ListSessions, then the
+// cc-connect session name. Unlike /current it does
 // not ask SessionTitleProvider, because that may run an external lookup per
 // session (opencode shells out to sqlite3) and the list covers every session.
 func (e *Engine) managementSessionDisplayName(s *Session, nativeNames map[string]string) string {
 	if s == nil {
 		return ""
 	}
+	name, fromManagement := s.managementName()
 	if agentID := s.GetAgentSessionID(); agentID != "" {
-		if name := e.sessions.GetSessionName(agentID); name != "" {
+		if custom := e.sessions.GetSessionName(agentID); custom != "" {
+			return custom
+		}
+		if fromManagement && name != "" {
 			return name
 		}
-		if name := nativeNames[agentID]; name != "" {
-			return name
+		if native := nativeNames[agentID]; native != "" {
+			return native
 		}
 	}
-	return s.GetName()
+	return name
 }
 
 func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.Request, projName string, e *Engine, rest string) {
@@ -1259,7 +1307,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		idToKey, activeIDs := e.sessions.SessionKeyMap()
 		stored := e.sessions.AllSessions()
-		nativeNames := e.managementNativeSessionNames(stored)
+		nativeNames := e.managementNativeSessionNames(r.Context(), stored)
 		sessions := make([]map[string]any, 0, len(stored))
 		for _, s := range stored {
 			displayName := e.managementSessionDisplayName(s, nativeNames)
@@ -1336,7 +1384,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		s := e.sessions.GetOrCreateActive(body.SessionKey)
 		if body.Name != "" {
-			s.SetName(body.Name)
+			s.SetManagementName(body.Name)
 		}
 		e.sessions.Save()
 
@@ -1382,7 +1430,7 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 		_, live := e.interactiveStates[sessionKey]
 		e.interactiveMu.Unlock()
 
-		displayName := e.managementSessionDisplayName(s, e.managementNativeSessionNames([]*Session{s}))
+		displayName := e.managementSessionDisplayName(s, e.managementNativeSessionNames(r.Context(), []*Session{s}))
 		s.mu.Lock()
 		data := map[string]any{
 			"id":               s.ID,

@@ -36,6 +36,10 @@ type Session struct {
 	// work_dir (a custom agent command can cd anywhere).
 	AgentCwd            string   `json:"agent_cwd,omitempty"`
 	PastAgentSessionIDs []string `json:"past_agent_session_ids,omitempty"`
+	// NameFromManagement marks a Name supplied explicitly through the
+	// management API. The web console shows it before the agent's native
+	// session title; other names (default, /new, scheduled runs) do not.
+	NameFromManagement bool `json:"name_from_management,omitempty"`
 	// HiddenFromList marks a completed one-off scheduled run. Its transcript
 	// remains on disk, but it is omitted from the normal session picker.
 	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
@@ -343,6 +347,22 @@ func (s *Session) SetName(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Name = name
+	s.NameFromManagement = false
+}
+
+// SetManagementName sets a name given explicitly through the management API.
+func (s *Session) SetManagementName(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Name = name
+	s.NameFromManagement = true
+}
+
+// managementName returns the name and whether the management API set it.
+func (s *Session) managementName() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Name, s.NameFromManagement
 }
 
 // GetName atomically reads the session name.
@@ -1296,6 +1316,7 @@ func (sm *SessionManager) saveLocked() {
 		snapSessions[id] = &Session{
 			ID:                            s.ID,
 			Name:                          s.Name,
+			NameFromManagement:            s.NameFromManagement,
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
 			AgentCwd:                      s.AgentCwd,

@@ -518,9 +518,10 @@ type Engine struct {
 
 	// Short-lived cache of the agent's native session listing, used by the
 	// management API to resolve display names without a scan per request.
-	mgmtAgentSessionsMu sync.Mutex
-	mgmtAgentSessions   []AgentSessionInfo
-	mgmtAgentSessionsAt time.Time
+	mgmtAgentSessionsMu   sync.Mutex
+	mgmtAgentSessions     []AgentSessionInfo
+	mgmtAgentSessionsAt   time.Time
+	mgmtAgentSessionsScan *mgmtAgentSessionsScan // in-flight listing, nil when idle
 
 	// Interactive agent session management
 	interactiveMu     sync.Mutex

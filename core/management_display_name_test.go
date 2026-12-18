@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -151,5 +152,123 @@ func TestMgmt_Sessions_CachesAgentSessionListing(t *testing.T) {
 	}
 	if got := agent.listCalls.Load(); got != 2 {
 		t.Fatalf("ListSessions calls after expiry = %d, want 2", got)
+	}
+}
+
+// A name given in a management POST is an explicit choice, so a native title
+// that appears later must not replace it. /name still wins, as in chat.
+func TestMgmt_Sessions_PostedNameKeptOverNativeTitle(t *testing.T) {
+	agent := &mgmtListAgent{
+		sessions: []AgentSessionInfo{{ID: "agent-1", Summary: "native title"}},
+	}
+	ts, e := newDisplayNameTestServer(t, agent)
+
+	r := mgmtPost(t, ts.URL+"/api/v1/projects/test-project/sessions", "tok",
+		map[string]string{"session_key": "user1", "name": "Release notes"})
+	if !r.OK {
+		t.Fatalf("create session failed: %s", r.Error)
+	}
+	s := e.sessions.GetOrCreateActive("user1")
+	s.SetAgentSessionID("agent-1", "stub") // the session has now talked to the agent
+
+	if got := mgmtListNames(t, ts); len(got) != 1 || got[0] != "Release notes" {
+		t.Fatalf("list names = %q, want [Release notes]", got)
+	}
+	if got := mgmtDetailName(t, ts, s.ID); got != "Release notes" {
+		t.Fatalf("detail name = %q, want Release notes", got)
+	}
+
+	e.sessions.SetSessionName("agent-1", "custom name")
+	if got := mgmtDetailName(t, ts, s.ID); got != "custom name" {
+		t.Fatalf("detail name after /name = %q, want custom name", got)
+	}
+}
+
+func TestSession_ManagementNameSurvivesReload(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	sm := NewSessionManager(path)
+	sm.GetOrCreateActive("user1").SetManagementName("Release notes")
+	sm.Save()
+
+	reloaded := NewSessionManager(path)
+	name, fromManagement := reloaded.GetOrCreateActive("user1").managementName()
+	if name != "Release notes" || !fromManagement {
+		t.Fatalf("after reload name=%q fromManagement=%v, want Release notes/true", name, fromManagement)
+	}
+
+	// Any later non-management rename drops the mark.
+	s := reloaded.GetOrCreateActive("user1")
+	s.SetName("other")
+	if _, fromManagement := s.managementName(); fromManagement {
+		t.Fatal("SetName kept the management mark")
+	}
+}
+
+// blockingListAgent's listing never finishes on its own; it only returns when
+// its context is cancelled, and records that it was.
+type blockingListAgent struct {
+	stubAgent
+	started   chan struct{}
+	cancelled chan error
+}
+
+func (a *blockingListAgent) ListSessions(ctx context.Context) ([]AgentSessionInfo, error) {
+	close(a.started)
+	<-ctx.Done()
+	a.cancelled <- ctx.Err()
+	return []AgentSessionInfo{{ID: "agent-1", Summary: "late title"}}, nil
+}
+
+// The native-title scan runs under the request's deadline: when the request
+// times out the scan is cancelled and the response uses the local name.
+func TestMgmt_SessionDetail_TitleScanFollowsRequestDeadline(t *testing.T) {
+	agent := &blockingListAgent{started: make(chan struct{}), cancelled: make(chan error, 1)}
+	e := NewEngine("test-project", agent, nil, "", LangEnglish)
+	mgmt := NewManagementServer(0, "tok", nil)
+	mgmt.RegisterEngine("test-project", e)
+	s := e.sessions.GetOrCreateActive("user1")
+	s.SetName("local name")
+	s.SetAgentSessionID("agent-1", "stub")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/projects/test-project/sessions/"+s.ID, nil).WithContext(ctx)
+	req.Header.Set("Authorization", "Bearer tok")
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	mgmt.wrap(mgmt.handleProjectRoutes)(rec, req)
+	if elapsed := time.Since(start); elapsed > time.Second {
+		t.Fatalf("detail waited %v for a stuck title scan", elapsed)
+	}
+
+	var resp mgmtResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode response: %v (%s)", err, rec.Body.String())
+	}
+	var detail struct {
+		Name string `json:"name"`
+	}
+	if err := json.Unmarshal(resp.Data, &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detail.Name != "local name" {
+		t.Fatalf("detail name = %q, want the local fallback", detail.Name)
+	}
+
+	select {
+	case err := <-agent.cancelled:
+		if err == nil {
+			t.Fatal("scan context ended without an error")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("title scan was not cancelled with the request")
+	}
+
+	// A listing that only returned because it was cancelled is not cached.
+	e.mgmtAgentSessionsMu.Lock()
+	cached := !e.mgmtAgentSessionsAt.IsZero()
+	e.mgmtAgentSessionsMu.Unlock()
+	if cached {
+		t.Fatal("cancelled listing was cached")
 	}
 }
