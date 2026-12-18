@@ -810,13 +810,12 @@ func makeFiller(n int) string {
 // Cases covered:
 //   - string content (plain text result)
 //   - array content (Anthropic SDK multi-block: [{type:"text", text:"..."}])
-//   - is_error=true (exit code 1, success=false)
+//   - is_error=true (success=false, process exit code unavailable)
 func TestHandleUserEmitsToolResult(t *testing.T) {
 	cases := []struct {
 		name        string
 		raw         map[string]any
 		wantResult  string
-		wantCode    int
 		wantSuccess bool
 	}{
 		{
@@ -835,7 +834,6 @@ func TestHandleUserEmitsToolResult(t *testing.T) {
 				},
 			},
 			wantResult:  "command output here",
-			wantCode:    0,
 			wantSuccess: true,
 		},
 		{
@@ -857,7 +855,6 @@ func TestHandleUserEmitsToolResult(t *testing.T) {
 				},
 			},
 			wantResult:  "line one\nline two",
-			wantCode:    0,
 			wantSuccess: true,
 		},
 		{
@@ -876,7 +873,24 @@ func TestHandleUserEmitsToolResult(t *testing.T) {
 				},
 			},
 			wantResult:  "boom",
-			wantCode:    1,
+			wantSuccess: false,
+		},
+		{
+			name: "shell exit seven remains in tool output",
+			raw: map[string]any{
+				"type": "user",
+				"message": map[string]any{
+					"content": []any{
+						map[string]any{
+							"type":        "tool_result",
+							"tool_use_id": "toolu_exit_seven",
+							"is_error":    true,
+							"content":     "Exit code 7\nE2E_EXIT_CODE_SEVEN",
+						},
+					},
+				},
+			},
+			wantResult:  "Exit code 7\nE2E_EXIT_CODE_SEVEN",
 			wantSuccess: false,
 		},
 	}
@@ -902,12 +916,8 @@ func TestHandleUserEmitsToolResult(t *testing.T) {
 				if evt.ToolResult != tc.wantResult {
 					t.Errorf("ToolResult = %q, want %q", evt.ToolResult, tc.wantResult)
 				}
-				if evt.ToolExitCode == nil || *evt.ToolExitCode != tc.wantCode {
-					got := -1
-					if evt.ToolExitCode != nil {
-						got = *evt.ToolExitCode
-					}
-					t.Errorf("ToolExitCode = %d, want %d", got, tc.wantCode)
+				if evt.ToolExitCode != nil {
+					t.Errorf("ToolExitCode = %d, want unknown for a boolean error flag", *evt.ToolExitCode)
 				}
 				if evt.ToolSuccess == nil || *evt.ToolSuccess != tc.wantSuccess {
 					got := false
