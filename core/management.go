@@ -1396,8 +1396,7 @@ func (m *ManagementServer) handleProjectSend(w http.ResponseWriter, r *http.Requ
 // ── Provider endpoints ────────────────────────────────────────
 
 func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http.Request, e *Engine, rest string) {
-	ps, ok := e.agent.(ProviderSwitcher)
-	if !ok {
+	if _, ok := e.agent.(ProviderSwitcher); !ok {
 		mgmtError(w, http.StatusBadRequest, "agent does not support provider switching")
 		return
 	}
@@ -1411,25 +1410,16 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			action = parts[1]
 		}
 		if action == "activate" && r.Method == http.MethodPost {
-			found := false
-			for _, p := range ps.ListProviders() {
-				if p.Name == provName {
-					found = true
-					break
-				}
+			found, err := e.activateProviderFromMgmt(provName)
+			if err != nil {
+				slog.Error("failed to save active provider", "provider", provName, "error", err)
+				mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
+				return
 			}
 			if !found {
 				mgmtError(w, http.StatusNotFound, fmt.Sprintf("provider not found: %s", provName))
 				return
 			}
-			if e.providerSaveFunc != nil {
-				if err := e.providerSaveFunc(provName); err != nil {
-					slog.Error("failed to save active provider", "provider", provName, "error", err)
-					mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
-					return
-				}
-			}
-			ps.SetActiveProvider(provName)
 			e.resetAllSessions()
 			mgmtJSON(w, http.StatusOK, map[string]any{
 				"active_provider": provName,
@@ -1438,33 +1428,20 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			return
 		}
 		if r.Method == http.MethodDelete {
-			current := ps.GetActiveProvider()
-			if current != nil && current.Name == provName {
+			isActive, found, err := e.removeProviderFromMgmt(provName)
+			if isActive {
 				mgmtError(w, http.StatusBadRequest, "cannot remove active provider; switch to another first")
 				return
-			}
-			providers := ps.ListProviders()
-			var remaining []ProviderConfig
-			found := false
-			for _, p := range providers {
-				if p.Name == provName {
-					found = true
-					continue
-				}
-				remaining = append(remaining, p)
 			}
 			if !found {
 				mgmtError(w, http.StatusNotFound, fmt.Sprintf("provider not found: %s", provName))
 				return
 			}
-			if e.providerRemoveSaveFunc != nil {
-				if err := e.providerRemoveSaveFunc(provName); err != nil {
-					slog.Error("failed to persist provider removal", "provider", provName, "error", err)
-					mgmtError(w, http.StatusInternalServerError, "failed to persist provider removal: "+err.Error())
-					return
-				}
+			if err != nil {
+				slog.Error("failed to persist provider removal", "provider", provName, "error", err)
+				mgmtError(w, http.StatusInternalServerError, "failed to persist provider removal: "+err.Error())
+				return
 			}
-			ps.SetProviders(remaining)
 			mgmtOK(w, "provider removed")
 			return
 		}
@@ -1474,8 +1451,7 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 
 	switch r.Method {
 	case http.MethodGet:
-		providers := ps.ListProviders()
-		current := ps.GetActiveProvider()
+		providers, current, _ := e.providerSnapshot(e.agent)
 		provList := make([]map[string]any, len(providers))
 		activeName := ""
 		if current != nil {
@@ -1519,16 +1495,11 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			Thinking: body.Thinking,
 			Env:      body.Env,
 		}
-		if e.providerAddSaveFunc != nil {
-			if err := e.providerAddSaveFunc(prov); err != nil {
-				slog.Error("failed to persist provider", "provider", prov.Name, "error", err)
-				mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
-				return
-			}
+		if err := e.addProviderFromMgmt(prov); err != nil {
+			slog.Error("failed to persist provider", "provider", prov.Name, "error", err)
+			mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
+			return
 		}
-		providers := ps.ListProviders()
-		providers = append(providers, prov)
-		ps.SetProviders(providers)
 		mgmtJSON(w, http.StatusOK, map[string]any{
 			"name":    body.Name,
 			"message": "provider added",
@@ -1570,27 +1541,13 @@ func (m *ManagementServer) handleProjectProviderRefs(w http.ResponseWriter, r *h
 			return
 		}
 		// Reload providers into the running engine, resolving per-agent overrides
-		ps, ok := e.agent.(ProviderSwitcher)
-		if ok && m.listGlobalProviders != nil {
+		if _, ok := e.agent.(ProviderSwitcher); ok && m.listGlobalProviders != nil {
 			globals, _ := m.listGlobalProviders()
 			globalMap := make(map[string]GlobalProviderInfo, len(globals))
 			for _, g := range globals {
 				globalMap[g.Name] = g
 			}
-			existing := ps.ListProviders()
-			existingNames := make(map[string]bool, len(existing))
-			for _, p := range existing {
-				existingNames[p.Name] = true
-			}
-			agentType := e.agent.Name()
-			for _, ref := range body.ProviderRefs {
-				if existingNames[ref] {
-					continue
-				}
-				if g, ok := globalMap[ref]; ok {
-					ps.SetProviders(append(ps.ListProviders(), resolveGlobalProviderForAgent(g, agentType)))
-				}
-			}
+			e.addProviderFromRefsMgmt(body.ProviderRefs, globalMap)
 		}
 		mgmtOK(w, "provider refs updated")
 
@@ -1616,9 +1573,10 @@ func (m *ManagementServer) handleProjectModels(w http.ResponseWriter, r *http.Re
 	for i, m := range models {
 		names[i] = m.Name
 	}
+	currentModel, _, _ := e.runtimeConfigSnapshot(e.agent)
 	mgmtJSON(w, http.StatusOK, map[string]any{
 		"models":  names,
-		"current": ms.GetModel(),
+		"current": currentModel,
 	})
 }
 
@@ -2072,17 +2030,7 @@ func (m *ManagementServer) purgeProviderFromEngines(name string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, e := range m.engines {
-		ps, ok := e.agent.(ProviderSwitcher)
-		if !ok {
-			continue
-		}
-		providers := ps.ListProviders()
-		for i, p := range providers {
-			if p.Name == name {
-				ps.SetProviders(append(providers[:i], providers[i+1:]...))
-				break
-			}
-		}
+		e.purgeProvider(name)
 	}
 }
 

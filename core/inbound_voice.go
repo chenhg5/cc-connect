@@ -60,7 +60,9 @@ func (e *Engine) ReceiveAdmittedVoice(p Platform, msg *Message, token *InboundAd
 	if err != nil {
 		return err
 	}
-	interactiveKey := e.interactiveKeyForSessionKey(msg.SessionKey)
+	// Reserve the admission slot on the chat's live foreground lane state.
+	// After /bg the foreground lane key can differ from the platform chat key.
+	interactiveKey := e.interactiveKeyForSessionKey(e.foregroundLaneKeyForSession(msg.SessionKey))
 	receipt, err := a.claimVoice(lease, func() (func(), error) {
 		return e.reserveCommittedVoiceSlot(interactiveKey, p, msg.ReplyCtx, token)
 	})
