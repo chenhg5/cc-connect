@@ -307,6 +307,20 @@ func (s *processCardStreamer) labelForState(state cardState) string {
 	return label
 }
 
+// firstRowLabelForState returns the collapsible panel's fixed first-row
+// content. Feishu renders native emoji expressions for the working/completed
+// states (:Typing: / :DONE:) while the header title keeps its localized text
+// label from labelForState; other terminal states keep their text label.
+func (s *processCardStreamer) firstRowLabelForState(state cardState) string {
+	switch state {
+	case cardStateWorking:
+		return ":Typing:"
+	case cardStateCompleted:
+		return ":DONE:"
+	}
+	return s.labelForState(state)
+}
+
 func (s *processCardStreamer) stopButtonText() string {
 	if text := strings.TrimSpace(s.labels.StopButton); text != "" {
 		return text
@@ -315,13 +329,14 @@ func (s *processCardStreamer) stopButtonText() string {
 }
 
 // renderCard builds the live card JSON: a colored header with the localized
-// status label, a collapsible panel whose fixed first row is the status label
-// (running -> terminal), the appended entries, and a stop button whose value
+// status label, a collapsible panel whose fixed first row is the status (the
+// working/completed states use Feishu emoji expressions, others use their
+// localized label), the appended entries, and a stop button whose value
 // carries session_key + turn_id. The button is disabled in final states.
 func (s *processCardStreamer) renderCard(entries []string, state cardState) string {
 	label := s.labelForState(state)
 	elements := make([]map[string]any, 0, len(entries)+1)
-	elements = append(elements, processEntryElement(label))
+	elements = append(elements, processEntryElement(s.firstRowLabelForState(state)))
 	for _, e := range entries {
 		elements = append(elements, processEntryElement(e))
 	}

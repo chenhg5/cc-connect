@@ -151,21 +151,25 @@ func TestProcessCardStreamer_TitleHasNoSequenceNumber(t *testing.T) {
 	}
 }
 
-// The collapsible panel always carries a fixed first row: Running while the
-// turn works, then the terminal label matching FinishReason. The row order is
-// fixed-first-then-appended-entries.
+// The collapsible panel always carries a fixed first row: the Typing emoji
+// while the turn works, then the DONE emoji when completed (the header title
+// keeps the localized text label). Other terminal states keep their status
+// text. The row order is fixed-first-then-appended-entries.
 func TestProcessCardStreamer_FixedFirstEntryFollowsState(t *testing.T) {
 	c := &captureSeams{}
 	st := mustStartStreamer(t, c, "turn-1")
 	ctx := context.Background()
-	if !strings.Contains(c.created[0], `"content":"In progress"`) {
-		t.Fatalf("working card missing running first row: %s", c.created[0])
+	if !strings.Contains(c.created[0], `"content":":Typing:"`) {
+		t.Fatalf("working card first row is not Typing emoji: %s", c.created[0])
+	}
+	if !strings.Contains(c.created[0], `"content":"Codebuddy · In progress"`) {
+		t.Fatalf("working card header title changed: %s", c.created[0])
 	}
 	if err := st.Append(ctx, "step one"); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
 	card := c.updated[0]
-	first := strings.Index(card, `"content":"In progress"`)
+	first := strings.Index(card, `"content":":Typing:"`)
 	step := strings.Index(card, `"content":"step one"`)
 	if first < 0 || step < 0 || first > step {
 		t.Fatalf("running row must come before appended entries: %s", card)
@@ -174,11 +178,14 @@ func TestProcessCardStreamer_FixedFirstEntryFollowsState(t *testing.T) {
 		t.Fatalf("Finish: %v", err)
 	}
 	final := c.updated[1]
-	if !strings.Contains(final, `"content":"Completed"`) {
-		t.Fatalf("completed card missing terminal first row: %s", final)
+	if !strings.Contains(final, `"content":":DONE:"`) {
+		t.Fatalf("completed card first row is not DONE emoji: %s", final)
 	}
-	if strings.Contains(final, `"content":"In progress"`) {
-		t.Fatalf("completed card still shows running row: %s", final)
+	if !strings.Contains(final, `"content":"Codebuddy · Completed"`) {
+		t.Fatalf("completed card header title changed: %s", final)
+	}
+	if strings.Contains(final, `"content":":Typing:"`) {
+		t.Fatalf("completed card still shows Typing first row: %s", final)
 	}
 	if !strings.Contains(final, `"template":"green"`) {
 		t.Fatalf("completed card template wrong: %s", final)
@@ -289,7 +296,7 @@ func TestProcessCardStreamer_ResetClearsEntriesKeepsFirstRow(t *testing.T) {
 	if strings.Contains(last, "draft") {
 		t.Fatalf("reset card still contains draft entry: %s", last)
 	}
-	if !strings.Contains(last, `"content":"In progress"`) || !strings.Contains(last, "Process messages (1)") {
+	if !strings.Contains(last, `"content":":Typing:"`) || !strings.Contains(last, "Process messages (1)") {
 		t.Fatalf("reset card lost fixed first row/count: %s", last)
 	}
 }
