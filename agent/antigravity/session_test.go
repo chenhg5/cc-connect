@@ -803,3 +803,15 @@ func containsPair(args []string, flag, value string) bool {
 	}
 	return false
 }
+
+func TestCappedTailBuffer_RetainsTailAndCapsSize(t *testing.T) {
+	b := newCappedTailBuffer(10)
+	_, _ = b.Write([]byte("1234567890"))
+	if got := b.String(); got != "1234567890" {
+		t.Fatalf("exact maxBytes String() = %q, want 1234567890 without truncation banner", got)
+	}
+	_, _ = b.Write([]byte("XY"))
+	if got := b.String(); got != "...(stderr truncated)\n34567890XY" {
+		t.Fatalf("overflow String() = %q, want ...(stderr truncated)\\n34567890XY", got)
+	}
+}
