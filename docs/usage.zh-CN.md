@@ -45,11 +45,13 @@ cc-connect 完整功能使用指南。
 | `/usage` | 查看账号/模型限额使用情况 |
 | `/compress` | 压缩当前会话的上下文（需 Agent 支持） |
 | `/provider [...]` | 管理 API Provider |
-| `/model [switch <alias>]` | 列出可用模型或按别名切换 |
+| `/model` | 选择可用模型 |
+| `/model list` | 以文本显示完整模型列表 |
+| `/model switch <别名>` | 按模型名、别名或列表序号切换 |
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
 | `/show <引用>` | 按引用查看文件、目录或代码片段 |
 | `/allow <工具名>` | 预授权工具 |
-| `/reasoning [等级]` | 查看或切换推理强度（Codex）|
+| `/reasoning [等级]` | 查看或切换推理强度（例如 Codex 或支持 `--effort` 的 Antigravity）|
 | `/mode [名称]` | 查看或切换权限模式 |
 | `/retry [新内容]` | 撤回最新一轮并重新发送，可替换为新内容（OpenCode）。别名：`/redo` |
 | `/stop` | 停止当前执行 |
