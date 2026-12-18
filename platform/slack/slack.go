@@ -43,18 +43,25 @@ func (rc replyContext) reactionTS() string {
 }
 
 type Platform struct {
-	botToken         string
-	appToken         string
-	allowFrom        string
-	sessionScope     string // "user" (default) | "channel" | "thread"
-	apiURL           string // Web API root override (base_url); "" = SDK default
-	client           *slack.Client
-	socket           *socketmode.Client
-	handler          core.MessageHandler
-	cancel           context.CancelFunc
-	channelNameCache map[string]string
-	channelCacheMu   sync.RWMutex
-	userNameCache    sync.Map // userID -> display name
+	botToken                     string
+	appToken                     string
+	allowFrom                    string
+	strictInbound                bool
+	strictEngine                 *core.Engine
+	sessionScope                 string   // "user" (default) | "channel" | "thread"
+	apiURL                       string   // Web API root override (base_url); "" = SDK default
+	dmThreads                    bool     // dm_threads: thread top-level DMs like top-level channel messages
+	requireMention               bool     // channels reply only when @-mentioned (DMs always pass)
+	threadRequireExplicitMention bool     // if true, disable thread auto-follow (require @ on every msg)
+	botUserID                    string   // our own user id (auth.test), for <@bot> mention detection
+	participatedThreads          sync.Map // key "channel:thread_ts"; threads the bot has replied in
+	client                       *slack.Client
+	socket                       *socketmode.Client
+	handler                      core.MessageHandler
+	cancel                       context.CancelFunc
+	channelNameCache             map[string]string
+	channelCacheMu               sync.RWMutex
+	userNameCache                sync.Map // userID -> display name
 	// dedup drops the second delivery of a message that Slack reports through
 	// more than one subscription. A message that @-mentions the bot arrives as
 	// BOTH an app_mention event and a message event, and the two are handled
@@ -69,12 +76,21 @@ func New(opts map[string]any) (core.Platform, error) {
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("slack", allowFrom)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
+	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	if botToken == "" || appToken == "" {
 		return nil, fmt.Errorf("slack: bot_token and app_token are required")
 	}
 	apiURL, err := apiURLOption(opts)
 	if err != nil {
 		return nil, err
+	}
+	dmThreads := false
+	if v, present := opts["dm_threads"]; present && v != nil {
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("slack: dm_threads must be a boolean, got %T", v)
+		}
+		dmThreads = b
 	}
 	if apiURL != "" {
 		// Log where both tokens will go, so a typo in base_url is visible.
@@ -86,14 +102,122 @@ func New(opts map[string]any) (core.Platform, error) {
 			"if your agent runtime is tmux, also set window_per_session=true — " +
 			"without it, concurrent threads share a single pane and their output will interleave")
 	}
+	// require_mention (default true): in channels/groups the bot replies only when
+	// @-mentioned (or in a thread it already joined — see thread auto-follow); DMs
+	// are always answered. Set false to reply to every readable channel message.
+	requireMention := true
+	if v, ok := opts["require_mention"].(bool); ok {
+		requireMention = v
+	}
+	// thread_require_explicit_mention (default false): disables thread auto-follow,
+	// so every channel/thread message needs an explicit @ even after the bot joins.
+	threadRequireExplicitMention, _ := opts["thread_require_explicit_mention"].(bool)
 	return &Platform{
-		botToken:         botToken,
-		appToken:         appToken,
-		allowFrom:        allowFrom,
-		sessionScope:     scope,
-		apiURL:           apiURL,
-		channelNameCache: make(map[string]string),
+		botToken:                     botToken,
+		appToken:                     appToken,
+		allowFrom:                    allowFrom,
+		strictInbound:                strictInbound,
+		sessionScope:                 scope,
+		apiURL:                       apiURL,
+		dmThreads:                    dmThreads,
+		requireMention:               requireMention,
+		threadRequireExplicitMention: threadRequireExplicitMention,
+		channelNameCache:             make(map[string]string),
 	}, nil
+}
+
+func (p *Platform) RequiresStrictInboundAdmission() bool   { return p.strictInbound }
+func (p *Platform) BindStrictInboundEngine(e *core.Engine) { p.strictEngine = e }
+
+func (p *Platform) SessionIsShared(key string) bool {
+	if !p.strictInbound {
+		return false
+	}
+	parts := strings.Split(key, ":")
+	if len(parts) < 2 || parts[0] != "slack" || parts[1] == "" {
+		return false
+	}
+	switch p.sessionScope {
+	case "channel":
+		return len(parts) == 2
+	case "thread":
+		return len(parts) == 4 && parts[2] == "t" && parts[3] != ""
+	default:
+		return false
+	}
+}
+
+func (p *Platform) SessionActorAllowed(key, actor string) bool {
+	if !p.strictInbound {
+		return true
+	}
+	if actor == "" || !core.AllowList(p.allowFrom, actor) {
+		return false
+	}
+	if p.SessionIsShared(key) {
+		return true
+	}
+	parts := strings.Split(key, ":")
+	return len(parts) == 3 && parts[0] == "slack" && parts[1] != "" && parts[2] == actor && p.sessionScope != "channel"
+}
+
+// Slack message ts is seconds with six decimal digits. Keep the original ts
+// as provider ID and convert only its time component for Core's watermark.
+func slackMessageTimeMs(ts string) (int64, bool) {
+	parts := strings.Split(ts, ".")
+	if len(parts) != 2 || len(parts[1]) != 6 {
+		return 0, false
+	}
+	sec, err := strconv.ParseInt(parts[0], 10, 64)
+	if err != nil || sec <= 0 {
+		return 0, false
+	}
+	micro, err := strconv.ParseInt(parts[1], 10, 64)
+	if err != nil || micro < 0 || micro >= 1_000_000 {
+		return 0, false
+	}
+	return sec*1000 + micro/1000, true
+}
+
+func (p *Platform) admitSlackMessage(channel, session, actor, ts string) (*core.InboundAdmission, int64, error) {
+	if p.strictEngine == nil || p.handler == nil || channel == "" || actor == "" || ts == "" {
+		return nil, 0, core.ErrInboundUnavailable
+	}
+	created, ok := slackMessageTimeMs(ts)
+	if !ok || core.IsOldMessage(time.UnixMilli(created)) {
+		return nil, 0, core.ErrInboundUnavailable
+	}
+	token, err := p.strictEngine.AdmitInbound(core.InboundAdmissionRequest{
+		Platform: p, Namespace: channel, SessionKey: session, ActorID: actor,
+		MessageID: ts, CreateTimeMs: created, TTL: 25 * time.Hour,
+	})
+	return token, created, err
+}
+
+func (p *Platform) deliverSlackMessage(msg *core.Message, token *core.InboundAdmission, created int64, channel string) bool {
+	if created > 0 {
+		msg.SentAtMs = created
+	} else if ms, ok := slackMessageTimeMs(msg.MessageID); ok {
+		msg.SentAtMs = ms
+	}
+	if !p.strictInbound {
+		p.handler(p, msg)
+		return true
+	}
+	msg.ChatID = channel
+	msg.ChannelKey = channel
+	msg.UserMessageTimeMs = created
+	var err error
+	if msg.Audio != nil {
+		err = p.strictEngine.ReceiveAdmittedVoice(p, msg, token)
+	} else {
+		err = p.strictEngine.ReceiveAdmittedMessage(p, msg, []*core.InboundAdmission{token})
+	}
+	if err != nil {
+		slog.Warn("slack: strict inbound claim rejected", "message_id", msg.MessageID, "error", err)
+		return false
+	}
+	return true
 }
 
 // normalizeSessionScope resolves the configured session_scope option to one of
@@ -163,6 +287,63 @@ func threadRootTS(threadTS, msgTS string) string {
 	return msgTS
 }
 
+// mentionsSlackBot reports whether text contains an explicit <@BOT> mention of
+// this bot. Slack encodes a user mention as "<@U123ABC>".
+func mentionsSlackBot(text, botUserID string) bool {
+	return botUserID != "" && strings.Contains(text, "<@"+botUserID+">")
+}
+
+// threadParticipationKey identifies a Slack thread for auto-follow tracking.
+func threadParticipationKey(channel, threadTS string) string {
+	return channel + ":" + threadTS
+}
+
+// markThreadParticipated records that the bot is engaged in a thread (it was
+// @-mentioned there, or accepted a message in it), so later non-mention messages
+// in that thread are auto-followed — independent of how the bot replies (Send or
+// the streaming preview, which bypasses Send).
+func (p *Platform) markThreadParticipated(channel, threadTS string) {
+	if channel == "" || threadTS == "" {
+		return
+	}
+	p.participatedThreads.Store(threadParticipationKey(channel, threadTS), struct{}{})
+}
+
+// botInThread reports whether the bot has already replied in the given thread.
+func (p *Platform) botInThread(channel, threadTS string) bool {
+	if threadTS == "" {
+		return false
+	}
+	_, ok := p.participatedThreads.Load(threadParticipationKey(channel, threadTS))
+	return ok
+}
+
+// shouldForwardSlackMessage is the deterministic reply gate for inbound message.*
+// events (NOT app_mention, which is handled separately and is always relevant):
+//   - DMs (channel_type "im") always pass — a DM is 1:1 and addressed to us.
+//   - require_mention off => every channel/group message passes.
+//   - bot user id unknown => fail OPEN (don't mute the bot in every channel).
+//   - explicit <@bot> mention => pass.
+//   - otherwise pass only when autoFollow is set: the message is in a thread the
+//     bot has already replied in (and thread_require_explicit_mention is off), so a
+//     conversation continues in-thread without re-@-ing while unrelated channel
+//     cross-talk stays ignored.
+func shouldForwardSlackMessage(channelType, text, botUserID string, requireMention, autoFollow bool) bool {
+	if channelType == "im" {
+		return true
+	}
+	if !requireMention {
+		return true
+	}
+	if botUserID == "" {
+		return true
+	}
+	if mentionsSlackBot(text, botUserID) {
+		return true
+	}
+	return autoFollow
+}
+
 func (p *Platform) Name() string { return "slack" }
 
 func (p *Platform) Start(handler core.MessageHandler) error {
@@ -170,6 +351,16 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 
 	p.client = p.newClient()
 	p.socket = socketmode.New(p.client)
+
+	// Resolve our own bot user id so the mention gate can detect <@bot> mentions.
+	// On failure the gate fails open (see shouldForwardSlackMessage) rather than
+	// muting the bot in every channel.
+	if auth, err := p.client.AuthTest(); err != nil {
+		slog.Warn("slack: auth.test failed; mention gate will fail open", "error", err)
+	} else {
+		p.botUserID = auth.UserID
+		slog.Info("slack: resolved bot identity", "bot_user_id", auth.UserID)
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
@@ -252,6 +443,24 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 
 				threadTS := threadRootTS(ev.ThreadTimeStamp, ev.TimeStamp)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
+				var token *core.InboundAdmission
+				var created int64
+				var committed bool
+				if p.strictInbound {
+					var err error
+					token, created, err = p.admitSlackMessage(ev.Channel, sessionKey, ev.User, ev.TimeStamp)
+					if err != nil {
+						return
+					}
+					defer func() {
+						if !committed {
+							_ = p.strictEngine.CancelInbound(token)
+						}
+					}()
+				} else {
+					// Existing auto-follow behavior is unchanged when strict mode is off.
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 
 				var shareFiles []slackevents.File
 				var richExtra string
@@ -275,7 +484,10 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					MessageID: ev.TimeStamp,
 					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ev.TimeStamp},
 				}
-				p.handler(p, msg)
+				committed = p.deliverSlackMessage(msg, token, created, ev.Channel)
+				if p.strictInbound && committed {
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 
 			case *slackevents.AssistantThreadStartedEvent:
 				// User opened a Slack Assistant Chat thread for this app.
@@ -314,6 +526,17 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					return
 				}
 
+				// Deterministic mention gate. In channels/groups the bot replies
+				// only when explicitly @-mentioned, or (auto-follow) when the message
+				// is in a thread the bot has already replied in. DMs always pass;
+				// app_mention events are handled separately above.
+				autoFollow := !p.threadRequireExplicitMention && p.botInThread(ev.Channel, ev.ThreadTimeStamp)
+				if !shouldForwardSlackMessage(ev.ChannelType, ev.Text, p.botUserID, p.requireMention, autoFollow) {
+					slog.Info("slack: skipping channel message (not addressed to bot)",
+						"user", ev.User, "channel", ev.Channel, "thread_ts", ev.ThreadTimeStamp)
+					return
+				}
+
 				if p.dedup.IsDuplicate(dedupKey(ev.Channel, ev.TimeStamp)) {
 					slog.Debug("slack: duplicate message ignored", "source", "message",
 						"channel", ev.Channel, "ts", ev.TimeStamp)
@@ -323,10 +546,28 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 				// Use the same timestamp the reply will be routed to
 				// (assistantOrThreadTS): thread root in a thread, the message ts
 				// for a top-level channel message, and "" for a top-level DM —
-				// so DMs fall back to the user-scoped key and stay continuous.
-				threadTS := assistantOrThreadTS(ev)
+				// so DMs fall back to the user-scoped key and stay continuous,
+				// unless dm_threads is set, in which case they are threaded too.
+				threadTS := assistantOrThreadTS(ev, p.dmThreads)
 				sessionKey := p.buildSessionKey(ev.Channel, ev.User, threadTS)
 				ts := ev.TimeStamp
+				var token *core.InboundAdmission
+				var created int64
+				var committed bool
+				if p.strictInbound {
+					var err error
+					token, created, err = p.admitSlackMessage(ev.Channel, sessionKey, ev.User, ts)
+					if err != nil {
+						return
+					}
+					defer func() {
+						if !committed {
+							_ = p.strictEngine.CancelInbound(token)
+						}
+					}()
+				} else {
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 
 				images, audio, docFiles := p.processSlackFileShares(ev.Files)
 
@@ -348,7 +589,10 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 					MessageID: ts,
 					ReplyCtx:  replyContext{channel: ev.Channel, timestamp: threadTS, msgTS: ts},
 				}
-				p.handler(p, msg)
+				committed = p.deliverSlackMessage(msg, token, created, ev.Channel)
+				if p.strictInbound && committed {
+					p.markThreadParticipated(ev.Channel, threadTS)
+				}
 			}
 		}
 
@@ -364,6 +608,9 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 
 		if !core.AllowList(p.allowFrom, cmd.UserID) {
 			slog.Debug("slack: slash command from unauthorized user", "user", cmd.UserID)
+			return
+		}
+		if p.strictInbound && (cmd.TriggerID == "" || p.handler == nil) {
 			return
 		}
 
@@ -382,6 +629,15 @@ func (p *Platform) handleEvent(evt socketmode.Event) {
 			UserID: cmd.UserID, UserName: cmd.UserName,
 			Content:  content,
 			ReplyCtx: replyContext{channel: cmd.ChannelID},
+		}
+		if p.strictInbound {
+			// Slash commands have a unique provider trigger ID but no original
+			// user-message timestamp. Core's trusted single-entry path enforces
+			// actor binding and durable replay protection before the command.
+			msg.MessageID = cmd.TriggerID
+			msg.ChatID = cmd.ChannelID
+			msg.ChannelKey = cmd.ChannelID
+			msg.ProviderTimestampAbsent = true
 		}
 		slog.Debug("slack: slash command", "command", cmd.Command, "text_len", len(cmd.Text), "user", cmd.UserID)
 		p.handler(p, msg)
@@ -501,14 +757,17 @@ func slackFileDisplayName(f slackevents.File) string {
 // preserving the old behavior of keeping conversations in threads.
 //
 // For DM messages (channel_type=im) that are not in an Assistant thread:
-// return empty so replies go top-level (natural 1-on-1 conversation).
-func assistantOrThreadTS(ev *slackevents.MessageEvent) string {
+// return empty so replies go top-level (natural 1-on-1 conversation), unless
+// dmThreads is set (the dm_threads option): then a top-level DM is treated like
+// a top-level channel message, so the reply is threaded under it and, with
+// session_scope = "thread", that thread is its own session.
+func assistantOrThreadTS(ev *slackevents.MessageEvent, dmThreads bool) string {
 	if ev.ThreadTimeStamp != "" {
 		// Already in a thread (Assistant Chat tab or regular thread reply).
 		return ev.ThreadTimeStamp
 	}
-	// For non-DM channels, thread under the user's message.
-	if ev.ChannelType != "im" {
+	// For non-DM channels (and DMs when dm_threads is on), thread under the user's message.
+	if ev.ChannelType != "im" || dmThreads {
 		return ev.TimeStamp
 	}
 	// DM top-level: top-level reply is natural.
@@ -521,18 +780,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
-	}
-	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
-	}
-
-	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
-	if err != nil {
-		return fmt.Errorf("slack: send: %w", err)
-	}
-	return nil
+	return p.sendText(ctx, rc, content)
 }
 
 // Send sends a new message (or threaded reply if rctx has timestamp).
@@ -544,17 +792,7 @@ func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 		return fmt.Errorf("slack: invalid reply context type %T", rctx)
 	}
 
-	opts := []slack.MsgOption{
-		slack.MsgOptionText(core.MarkdownToSlackMrkdwn(content), false),
-	}
-	if rc.timestamp != "" {
-		opts = append(opts, slack.MsgOptionPostMessageParameters(slack.PostMessageParameters{ThreadTimestamp: rc.timestamp}))
-	}
-	_, _, err := p.client.PostMessageContext(ctx, rc.channel, opts...)
-	if err != nil {
-		return fmt.Errorf("slack: send: %w", err)
-	}
-	return nil
+	return p.sendText(ctx, rc, content)
 }
 
 // SendImage uploads and sends an image to the channel.
@@ -726,7 +964,7 @@ func (p *Platform) ResolveChannelName(channelID string) (string, error) {
 // FormattingInstructions returns Slack mrkdwn formatting guidance for the agent.
 func (p *Platform) FormattingInstructions() string {
 	return `You are responding in Slack. Use Slack's mrkdwn format, NOT standard Markdown:
-- Bold: *text* (single asterisks, not double)
+- Bold: *text* (single asterisks, not double; no spaces inside, and add spaces outside when adjacent to CJK text or full-width punctuation)
 - Italic: _text_
 - Strikethrough: ~text~
 - Code: ` + "`text`" + `
@@ -734,7 +972,9 @@ func (p *Platform) FormattingInstructions() string {
 - Blockquote: > text
 - Lists: use bullet (•) or numbered lists normally
 - Links: <url|display text>
-- Do NOT use ## headings — Slack does not render them. Use *bold text* on its own line instead.`
+- Do NOT use ## headings — Slack does not render them. Use *bold text* on its own line instead.
+- Do NOT use Markdown tables (| col | col |) — Slack does not render them. Use bullet points (•) instead.
+- Do NOT use file:// links — Slack does not render them as clickable links. Format local file paths as inline code (` + "`path/to/file`" + `).`
 }
 
 // StartTyping adds emoji reactions to the user's message as a heartbeat
@@ -751,6 +991,16 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	if !ok || rc.channel == "" || rc.reactionTS() == "" {
 		return func() {}
 	}
+
+	// Native AI status indicator ("is thinking…") via assistant.threads.setStatus
+	// — the hermes/Hopper pattern. Best-effort: if the app lacks the Agents & AI
+	// Apps feature or the scope, it silently no-ops and the emoji reactions below
+	// remain the visible "working" cue.
+	_ = p.client.SetAssistantThreadsStatus(slack.AssistantThreadsSetStatusParameters{
+		ChannelID: rc.channel,
+		ThreadTS:  rc.timestamp,
+		Status:    "is thinking…",
+	})
 
 	ref := slack.ItemRef{Channel: rc.channel, Timestamp: rc.reactionTS()}
 	var mu sync.Mutex
@@ -811,6 +1061,12 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	return func() {
 		close(done)
 		wg.Wait()
+		// Clear the "is thinking…" status (also auto-clears on reply / 2-min timeout).
+		_ = p.client.SetAssistantThreadsStatus(slack.AssistantThreadsSetStatusParameters{
+			ChannelID: rc.channel,
+			ThreadTS:  rc.timestamp,
+			Status:    "",
+		})
 		mu.Lock()
 		emojis := make([]string, len(added))
 		copy(emojis, added)

@@ -2,7 +2,6 @@ package antigravity
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,10 +14,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
+
+const agyMaxStderrBytes = 64 * 1024
+
+var agyKillGrace = 2 * time.Second
 
 // antigravitySession manages multi-turn conversations with the Antigravity CLI (agy).
 type antigravitySession struct {
@@ -26,6 +30,7 @@ type antigravitySession struct {
 	extraArgs        []string // extra args from cmd, prepended before agy args
 	workDir          string
 	model            string
+	effort           string
 	mode             string
 	timeout          time.Duration
 	extraEnv         []string
@@ -36,11 +41,14 @@ type antigravitySession struct {
 	cancel           context.CancelFunc
 	wg               sync.WaitGroup
 	alive            atomic.Bool
+	warnedModel      atomic.Bool
+	warnedEffort     atomic.Bool
 	permissionBridge *agyPermissionBridge
 }
 
-func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, resumeID string, extraEnv []string, timeout time.Duration) (*antigravitySession, error) {
+func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, workDir, model, effort, mode, resumeID string, extraEnv []string, timeout time.Duration) (*antigravitySession, error) {
 	as := newAntigravitySessionState(ctx, cmd, extraArgs, workDir, model, mode, resumeID, extraEnv, timeout)
+	as.effort = effort
 	if mode == "default" {
 		bridge, err := newAgyPermissionBridge(as.ctx, as.events)
 		if err != nil {
@@ -96,6 +104,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 			}
 		}
 	}
+	preConversations := snapshotAgyConversations()
 
 	// Save images and files into the workspace
 	attachDir := filepath.Join(as.workDir, ".cc-connect", "attachments")
@@ -147,10 +156,8 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	if as.permissionBridge != nil {
 		agyConfigDir = as.permissionBridge.AgyConfigDir()
 	}
-	args := as.buildAntigravityArgs(chatID, isResume, as.mode, agyConfigDir, fullPrompt)
-	if strings.TrimSpace(as.model) != "" {
-		slog.Warn("antigravitySession: model is configured but ignored because agy does not support --model yet", "model", as.model)
-	}
+	model, effort := as.supportedModelAndEffort()
+	args := as.buildAntigravityArgs(chatID, isResume, as.mode, agyConfigDir, model, effort, fullPrompt)
 
 	var ctx context.Context
 	var cancel context.CancelFunc
@@ -169,7 +176,14 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 
 	slog.Debug("antigravitySession: launching", "resume", isResume, "args", core.RedactArgs(args))
 	cmd := exec.CommandContext(ctx, as.cmd, args...)
-	cmd.WaitDelay = 1 * time.Second
+	turnDone := make(chan struct{})
+	grace := agyKillGrace
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error {
+		go terminateAgyProcess(cmd, turnDone, grace)
+		return nil
+	}
+	cmd.WaitDelay = grace + time.Second
 	cmd.Dir = as.workDir
 	env := os.Environ()
 	if len(as.extraEnv) > 0 {
@@ -187,8 +201,8 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		return fmt.Errorf("antigravitySession: stdout pipe: %w", err)
 	}
 
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := newCappedTailBuffer(agyMaxStderrBytes)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("antigravitySession: start: %w", err)
@@ -198,13 +212,49 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, time.Now())
+		as.readLoop(ctx, cmd, stdout, stderrBuf, turnDone, append(imageRefs, filePaths...), preEntries, preConversations, time.Now(), strings.TrimSpace(fullPrompt) == "/compact")
 	}()
 
 	return nil
 }
 
-func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool, mode, agyConfigDir, fullPrompt string) []string {
+// supportedModelAndEffort returns the model and effort that the installed agy
+// CLI accepts. A value the CLI does not support is dropped with a warning, so
+// an older agy keeps working with its default model instead of failing the
+// turn on an unknown flag.
+func (as *antigravitySession) supportedModelAndEffort() (model, effort string) {
+	model = strings.TrimSpace(as.model)
+	effort = strings.ToLower(strings.TrimSpace(as.effort))
+	if model == "" && effort == "" {
+		return "", ""
+	}
+
+	env := os.Environ()
+	if len(as.extraEnv) > 0 {
+		env = core.MergeEnv(env, as.extraEnv)
+	}
+	caps := agyCapabilitiesFor(as.ctx, as.cmd, as.extraArgs, env)
+
+	if model != "" && !caps.model {
+		if as.warnedModel.CompareAndSwap(false, true) {
+			slog.Warn("antigravitySession: model is configured but ignored because this agy does not support --model",
+				"model", model, "probed", caps.probed)
+		}
+		model = ""
+	}
+	if effort != "" && !caps.supportsEffort(effort) {
+		if as.warnedEffort.CompareAndSwap(false, true) {
+			slog.Warn("antigravitySession: reasoning effort is configured but ignored because this agy does not support it",
+				"effort", effort, "supported", caps.supportedEfforts(), "probed", caps.probed)
+		}
+		effort = ""
+	}
+	return model, effort
+}
+
+// buildAntigravityArgs builds the agy command line. model and effort must
+// already be checked against the CLI (see supportedModelAndEffort).
+func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool, mode, agyConfigDir, model, effort, fullPrompt string) []string {
 	// Prepend extra args from cmd so wrappers like "timeout 3600 agy" work.
 	// Keep "-p <prompt>" at the very end because agy consumes the immediate next arg.
 	args := append([]string{}, as.extraArgs...)
@@ -214,6 +264,12 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	}
 	if isResume {
 		args = append(args, "--conversation", chatID)
+	}
+	if model != "" {
+		args = append(args, "--model", model)
+	}
+	if effort != "" {
+		args = append(args, "--effort", effort)
 	}
 	args = append(args, "--output-format=stream-json")
 	switch mode {
@@ -226,27 +282,91 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	return args
 }
 
-func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries map[string]bool, sendStartedAt time.Time) {
+func terminateAgyProcess(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+	_ = signalProcessGroup(cmd, syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(grace):
+	}
+	_ = forceKillCmd(cmd)
+}
+
+type cappedTailBuffer struct {
+	mu        sync.Mutex
+	maxBytes  int
+	buf       []byte
+	truncated bool
+}
+
+func newCappedTailBuffer(maxBytes int) *cappedTailBuffer {
+	return &cappedTailBuffer{maxBytes: maxBytes}
+}
+
+func (b *cappedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxBytes <= 0 {
+		return len(p), nil
+	}
+	if len(p) > b.maxBytes {
+		b.buf = append(b.buf[:0], p[len(p)-b.maxBytes:]...)
+		b.truncated = true
+		return len(p), nil
+	}
+	excess := len(b.buf) + len(p) - b.maxBytes
+	if excess > 0 {
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:len(b.buf)-excess]
+		b.truncated = true
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *cappedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.buf) == 0 {
+		return ""
+	}
+	if b.truncated {
+		return "...(stderr truncated)\n" + string(b.buf)
+	}
+	return string(b.buf)
+}
+
+func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *cappedTailBuffer, turnDone chan struct{}, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time, compact bool) {
 	defer as.wg.Done()
 	hasResponse := false
+	reportedError := false
+	parser := newAgyOutputParser()
 	defer func() {
 		for _, f := range tempFiles {
 			_ = os.Remove(f)
 		}
 
 		err := cmd.Wait()
+		// Cancellation closes stdout before the process finishes its SIGTERM cleanup.
+		close(turnDone)
 
 		// Detect conversation ID if this was the first turn of a fresh session.
 		// agy may flush the chat file only while the process is exiting, so wait
 		// for process reaping before scanning the chat directory.
 		if as.CurrentSessionID() == "" {
-			var sid string
+			var sid, rejected string
+			exitedAt := time.Now()
 			for attempt := 0; attempt < 15; attempt++ {
-				sid = as.detectNewSessionID(preEntries, sendStartedAt)
+				sid, rejected = detectNewAgyConversation(preConversations, sendStartedAt, exitedAt)
+				if sid == "" {
+					sid = as.detectNewSessionID(preEntries, sendStartedAt)
+				}
 				if sid != "" {
 					break
 				}
 				time.Sleep(20 * time.Millisecond)
+			}
+			if sid == "" && rejected != "" {
+				slog.Debug("antigravitySession: conversation fallback did not pick a file", "reason", rejected)
 			}
 			if sid != "" {
 				as.chatID.Store(sid)
@@ -262,13 +382,16 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		sid := as.CurrentSessionID()
 		stderrMsg := redactAgyStderr(stderrBuf.String(), cmd.Env)
 		var processErr error
-		if err != nil {
+		// A successful native /compact can write a checkpoint without any text.
+		compacted := compact && parser.checkpointDone && parser.resultSucceeded
+		// Only a nonblank terminal response can override a late process error.
+		if err != nil && !reportedError && !parser.resultHasResponse {
 			if stderrMsg != "" {
 				processErr = fmt.Errorf("agy process failed (%w): %s", err, stderrMsg)
 			} else {
 				processErr = fmt.Errorf("agy process failed: %w", err)
 			}
-		} else if !hasResponse {
+		} else if !hasResponse && !compacted && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
 			if stderrMsg != "" {
 				processErr = fmt.Errorf("agy returned no response: %s", stderrMsg)
 			} else {
@@ -277,8 +400,13 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 		if processErr != nil {
 			slog.Error("antigravitySession: process failed", "error", processErr)
+			ev := core.Event{Type: core.EventError, Error: processErr}
+			if isAgyQuotaExhaustion(extractAgyStderrErrorLine(stderrMsg)) {
+				ev.Error = fmt.Errorf("quota exhausted")
+				ev.Metadata = map[string]any{"quota_exhausted": true}
+			}
 			select {
-			case as.events <- core.Event{Type: core.EventError, Error: processErr}:
+			case as.events <- ev:
 			case <-as.ctx.Done():
 			}
 		}
@@ -297,7 +425,6 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 32*1024*1024)
-	parser := newAgyOutputParser()
 	streamFormatDetected := false
 	for scanner.Scan() {
 		line := scanner.Bytes()
@@ -312,6 +439,14 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			continue
 		}
 		for _, event := range events {
+			// agy reports the conversation ID in its stream; remember it so the
+			// next turn passes --conversation instead of starting over.
+			if event.SessionID != "" && as.CurrentSessionID() == "" {
+				as.chatID.Store(event.SessionID)
+			}
+			if event.Type == core.EventError {
+				reportedError = true
+			}
 			if event.Type == core.EventText && strings.TrimSpace(event.Content) != "" {
 				hasResponse = true
 			}
@@ -322,7 +457,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			}
 		}
 	}
-	if err := scanner.Err(); err != nil && !strings.Contains(err.Error(), "file already closed") {
+	if err := scanner.Err(); err != nil && !strings.Contains(err.Error(), "file already closed") && !parser.resultReceived {
+		reportedError = true
 		slog.Error("antigravitySession: read error", "error", err)
 		select {
 		case as.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}:
@@ -443,6 +579,17 @@ func (as *antigravitySession) CurrentSessionID() string {
 func (as *antigravitySession) Alive() bool {
 	return as.alive.Load()
 }
+
+// SpawnsProcessPerTurn reports that each Send runs its own `agy -p` process.
+// Two of them on one conversation each keep their own copy of it: steps
+// written by both under the same index overwrite each other, and the later
+// process consumes the inbox notices (background task results) the earlier
+// one is waiting on, leaving it running until --print-timeout.
+func (as *antigravitySession) SpawnsProcessPerTurn() bool {
+	return true
+}
+
+var _ core.PerTurnProcessSession = (*antigravitySession)(nil)
 
 func (as *antigravitySession) Close() error {
 	as.alive.Store(false)

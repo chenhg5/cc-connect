@@ -704,3 +704,133 @@ func TestProviderPresetsIncludesStraitly(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesLLMTR(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var llmtr *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "llmtr" {
+			llmtr = &presets.Providers[i]
+			break
+		}
+	}
+	if llmtr == nil {
+		t.Fatal("llmtr preset not found")
+	}
+	if llmtr.InviteURL != "" {
+		t.Fatalf("llmtr invite_url = %q, want empty", llmtr.InviteURL)
+	}
+	if llmtr.Website != "https://llmtr.com" {
+		t.Fatalf("llmtr website = %q", llmtr.Website)
+	}
+
+	claude := llmtr.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("llmtr claudecode config missing")
+	}
+	if claude.BaseURL != "https://llmtr.com" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "anthropic/claude-sonnet-5.5" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := llmtr.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("llmtr codex config missing")
+	}
+	if codex.BaseURL != "https://llmtr.com/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "openai/gpt-6.2-sol" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := llmtr.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("llmtr opencode config missing")
+	}
+	if opencode.BaseURL != "https://llmtr.com/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "qwen/qwen3.8-flash" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}
+
+func TestProviderPresetsIncludesMorse(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var morse *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "morse" {
+			morse = &presets.Providers[i]
+			break
+		}
+	}
+	if morse == nil {
+		t.Fatal("morse preset not found")
+	}
+	if morse.InviteURL != "" {
+		t.Fatalf("morse invite_url = %q, want empty", morse.InviteURL)
+	}
+	if morse.Website != "https://trymorse.ai/inference" {
+		t.Fatalf("morse website = %q", morse.Website)
+	}
+
+	claude := morse.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("morse claudecode config missing")
+	}
+	if claude.BaseURL != "https://inference.trymorse.ai" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := morse.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("morse codex config missing")
+	}
+	if codex.BaseURL != "https://inference.trymorse.ai/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := morse.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("morse opencode config missing")
+	}
+	if opencode.BaseURL != "https://inference.trymorse.ai/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}

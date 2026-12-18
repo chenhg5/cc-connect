@@ -42,23 +42,29 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/current` | Show current session info |
 | `/history [n]` | Show last n messages (default 10; each entry follows `[display].history_max_len`, default 1000) |
 | `/usage` | Show account/model quota usage (if supported) |
+| `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
 | `/model [switch <alias>]` | List available models or switch by alias |
 | `/dir [path]` | Show or switch the agent work directory |
 | `/allow <tool>` | Pre-allow a tool (next session) |
 | `/reasoning [level]` | View or switch reasoning effort (Codex) |
 | `/mode [name]` | View or switch permission mode |
+| `/retry [new text]` | Revert the latest turn and resend it, optionally with new text (OpenCode). Alias: `/redo` |
 | `/stop` | Stop current execution |
 | `/ps <message>` / `/btw <message>` | Send a supplement to the running task |
 | `/help` | Show available commands |
 
 During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
 
+With Antigravity, `/usage` displays the remaining quota and reset times for all model groups reported by `agy usage`. `/compress` sends Antigravity's native `/compact` command in the current session (in print mode, `agy` CLI 1.2.15 or newer validates a completed checkpoint; on ACP-capable builds, `/compact` is forwarded directly to the active ACP session).
+
 Use `/ps` (or `/btw`) to add instructions while a task is running. An idle session rejects the command. The delivery confirmation means the bridge sent the request, not that the agent has finished processing it.
 
-With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement starts a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
+With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement is queued for a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
 
 Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
+
+Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
 
 cc-connect rotates to a fresh session automatically after long inactivity:
 
@@ -74,11 +80,51 @@ The next normal message after a long idle period starts in a fresh session autom
 
 To restore the previous behavior of always continuing, set `reset_on_idle_mins = 0`.
 
+### Default steering while busy
+
+Set `busy_message_mode = "steer"` at the project level to send ordinary text, files, and images as supplements to the same running task, without `/ps`. File-only and image-only messages are supported. Omitting it, or setting `"queue"`, keeps the default queue behavior. Values are case-insensitive and surrounding whitespace is ignored.
+
+```toml
+[[projects]]
+name = "my-pi-project"
+busy_message_mode = "steer"
+
+[projects.agent]
+type = "pi"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+rpc = true
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+token = "your-telegram-bot-token"
+```
+
+Automatic steering requires Pi RPC and Pi 0.99.0 or a newer stable release. `rpc = true` always uses the settled-turn lifecycle and correlated prompt acknowledgments; no additional completion option is needed. Other agents without the native capability and Pi JSON mode safely use the ordinary queue. Voice and location messages retain their existing behavior. Explicit `/ps` and `/btw` still reject idle sessions. For native Pi RPC, they share the ACK reservation: when another acknowledgment is outstanding, inputs are queued, or final delivery or reader handoff is in progress, they become ordinary queued follow-ups with a queue receipt. This applies in both `queue` and `steer` modes. An accepted supplement to the running task retains the P.S. success receipt. Unconfirmed delivery pauses both ordinary and explicit supplements until reset or stop.
+
+Inputs arriving while the session starts, or while a previous supplement awaits acknowledgment, wait in receive order and automatically steer once ready. Files and images do not create a permanent next-turn queue barrier. Images use Pi's native image input; other files are saved and passed as readable file references. Files are not inlined into the prompt, and later uploads do not overwrite earlier files. The waiting receipt means the input is buffered; only a subsequent acknowledgment confirms that Pi accepted it. If the input instead becomes an ordinary follow-up, a queue notice resolves the waiting receipt. Inputs arriving during final delivery or reader handoff receive the queue receipt immediately and remain ordinary follow-ups. Acceptance does not mean the model has already consumed it.
+
+Steering joins the same task at Pi's next supported processing boundary; it does not start a parallel agent. If the task has actually ended, the input legitimately continues as a new turn in the same session. A definitely unaccepted supplement falls back to the ordinary queue; ambiguous delivery is never replayed automatically.
+
+This is useful when a platform, such as private WeCom 3.x, delivers files and accompanying text as separate callbacks. The bridge processes callback arrival order; it does not group callbacks into a batch, wait for all attachments, or reconstruct the user's original sending order.
+Modern feedback distinguishes Pi accepting the request from completing the task, and reports explicit rejection. An ACK timeout or transport disconnection leaves acceptance uncertain: the bridge reports it as unconfirmed and does not automatically replay the message. The existing task may finish, but further normal input requires `/stop` or a new session first. Pending queued messages receive an explicit unable-to-deliver notification; retry them after resetting the session.
+
+RPC startup checks the configured executable with a bounded `--version` probe and reports upgrade guidance before starting an unsupported peer. There is no fallback to `agent_end`. An ordinary prompt can perform compaction before acknowledging input, so it waits for ACK, session cancellation, or process exit without a separate fixed ACK deadline. Automatic busy steering retains its bounded acknowledgment wait and uncertain-delivery protection. Subprocess fixtures do not validate real provider or private messaging deployments. Reloading applies `busy_message_mode`; changes to agent options require restarting cc-connect so Pi sessions use the new settings.
+
 ### Model switch preserves history
 
 `/model` preserves the current session — the agent resumes the conversation with the new model (no extra token cost). Model switching affects the shared agent instance — if multiple platforms use the same project, the model change applies to all of them.
 
 ---
+
+### Find a previous task
+
+Use `/list` to browse this project's sessions, or `/search postgres` to find a session by its name, ID, or messages saved by cc-connect in the current conversation and workspace. A matching history excerpt helps identify the task. Select the result's button where supported, or copy its full `/switch <id>` command, then use `/history` to read the conversation. Generated targets use an exact `id:` selector so numeric IDs cannot be mistaken for list positions. References expire when their session store is recreated or its working directory changes; refresh `/list` or `/search` to select again.
+
+`/new <name>` starts with an empty context and preserves the previous conversation for an explicit switch back. Search returns at most 20 results; use a more specific keyword for more matches. History search does not scan backend-only transcripts or other chats. Sessions hidden from the normal list are also excluded from search.
 
 ## Permission Modes
 
@@ -133,6 +179,23 @@ The profile replaces the mode's legacy sandbox selection for both new and resume
 
 `work_dir` and a read-only sandbox alone do not restrict reads to the project. Selective read access requires a compatible Codex sandbox; on Windows, use the [MXC sandbox configuration](https://learn.chatgpt.com/docs/windows/windows-sandbox). Permission profiles govern local sandboxed tools, not independent MCP/connectors, and approved escalations may grant additional access. See the [official permissions documentation](https://learn.chatgpt.com/docs/permissions).
 
+### Experimental Codex Goal continuation
+
+For `type = "codex"` with the default `exec` backend, enable automatic continuation of an existing native Codex Goal:
+
+```toml
+[projects.agent.options]
+goal_auto_continue = true
+# Optional: omit or use 0 for unlimited continuations per user turn.
+goal_max_continuations = 3
+# Optional internal prompt (Codex exec rejects empty stdin).
+goal_continuation_prompt = "Continue toward the active goal and stop when it is complete."
+```
+
+After a successful turn, cc-connect reads the latest recognized Goal snapshot from the Codex rollout. Only `active` starts another turn. Queued user messages take priority; internal continuation prompts do not appear in cc-connect user history. `/stop`, failed turns, terminal statuses, and unreadable state stop continuation.
+
+This experimental option uses version-sensitive rollout records, including native Goal events and serialized Goal tool-result snapshots. A snapshot can lag a Goal changed in another client; changes absent from the rollout cannot be detected. It creates no Goals and adds no `/goal` chat command. It applies only to the exec backend; app-server continuation is owned by Codex. Unlimited continuation can consume tokens until the observed status changes, so configure a positive cap when desired.
+
 ### Codex CLI discovery on macOS
 
 The Codex adapter resolves its executable in this order:
@@ -178,6 +241,77 @@ cp ~/.codex/auth.json ~/.codex/config.toml ~/.codex-cc-connect/
 
 Then set the absolute path under `[projects.agent.options]`, for example `/Users/you/.codex-cc-connect`. To reuse one isolated home across projects, set `CODEX_HOME` in the environment that starts cc-connect instead; an explicit `codex_home` wins over the environment variable.
 
+### Codex managed workspace dependencies (experimental)
+
+Codex artifact skills that call `load_workspace_dependencies` can use a
+locally installed managed runtime, including the bundled `@oai/artifact-tool`.
+This option is off by default and requires the local stdio transport for
+the Codex `app_server` backend.
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio://"
+workspace_dependencies = true
+# Optional override
+# workspace_dependencies_runtime = "/absolute/path/to/codex-primary-runtime"
+```
+
+cc-connect checks the configured runtime path first, then
+`CODEX_PRIMARY_RUNTIME` from the environment that starts cc-connect, then
+`~/.cache/codex-runtimes/codex-primary-runtime`. The runtime must already be
+installed for the host OS and architecture. cc-connect validates its manifest
+and required files and directories. It uses the installed files as-is.
+
+After enabling the option, use `/new` for threads that do not already have the
+tool registered. The tool returns absolute runtime paths to the Codex session.
+Enable it only for trusted projects and users.
+
+### Native Codex Goals
+
+Use a Codex CLI with the native `thread/goal/*` API (verified with 0.164.0):
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio"
+```
+
+| Chat command | Operation |
+|---|---|
+| `/goal` or `/goal show` | Read the objective, native status, token budget/usage and elapsed seconds |
+| `/goal set <objective> [--budget N]` or `/goal <objective>` | Create or replace a Goal and start native continuation |
+| `/goal edit <objective> [--budget N]` | Replace the objective, preserving its status and unspecified budget |
+| `/goal pause` | Pause continuation and interrupt the current turn |
+| `/goal resume` | Resume native continuation |
+| `/goal budget N` or `/goal budget none` | Set a positive token budget or remove it |
+| `/goal clear` | Remove the Goal and interrupt its current turn |
+
+Objectives are limited to 4,000 characters. Codex owns continuation, completion,
+usage and budget limits; cc-connect neither infers state from model text nor
+inserts continuation prompts. Changing the objective resets native usage
+accounting; updating status or budget preserves it. Lifecycle changes are sent
+to the chat; token-only updates do not produce messages. Regular messages during
+a running Goal steer the current turn, including attachments.
+
+`/stop` pauses the Goal before cancelling the turn. Active Goals prevent idle
+process cleanup. On restart, cc-connect reloads active Goals for each chat's
+selected session after its messaging platform becomes ready; Codex reconciles
+the persisted state. Paused/stopped Goals require `/goal resume`. Automatic
+recovery requires a platform that reconstructs reply contexts. A failed
+Goal-thread resume preserves the saved thread and reports failure instead of
+silently creating a new one.
+
+The `exec` backend is explicitly unsupported. This integration starts its own
+app-server, independently of the official desktop app. Use a separate
+`codex_home` if another client might load the same thread. A CLI without the
+required RPCs reports an error instead of treating `/goal` as a prompt. Goals
+must be enabled in Codex (`codex features enable goals` if needed). This path
+uses no rollout parser or `goal_auto_continue` setting.
+
+After budget exhaustion, a paused Goal may still report the native
+`budgetLimited` status. Increase or remove its budget before `/goal resume`.
+
 ### Cursor Agent Modes
 
 | Mode | Config Value | Behavior |
@@ -209,6 +343,18 @@ the turn explicitly. Leave it unset to keep the existing prompt behavior.
 |------|-------------|----------|
 | Default | `default` | Standard permissions |
 | YOLO | `yolo` | Skip all checks |
+
+> **OpenCode `question` tool:** `opencode run --format json` cannot forward or
+> answer OpenCode's native interactive `question` tool, so a model calling it
+> would hang the turn forever. cc-connect therefore denies that tool for its
+> OpenCode sessions (it sets `"question": "deny"` in `OPENCODE_PERMISSION`,
+> keeping any other permissions you configured there). When resuming an existing
+> session, it also checks the session's persisted permission rules through a
+> temporary loopback `opencode serve` and appends a wildcard deny for `question`
+> if needed. That resumed-session check is best effort: if it cannot be applied,
+> cc-connect logs a warning and still sends the message, and the turn can still
+> hang if the model calls `question`. The model can still ask for clarification
+> as ordinary chat text.
 
 ### Configuration
 
@@ -273,6 +419,8 @@ model = "MiniMax-M3.1-Flash"
 name = "bedrock"
 env = { CLAUDE_CODE_USE_BEDROCK = "1", AWS_PROFILE = "bedrock" }
 ```
+
+With either direct MiniMax preset, select `MiniMax-M4` using `/model`. Claude Code and Codex offer `low`, `medium`, `high`, `xhigh`, and `max` through `/reasoning`. M4 uses `max` when a saved level is unset or unsupported.
 
 When exactly one provider applies to the agent, cc-connect selects it automatically.
 If several apply, set `provider = "name"` under `[projects.agent.options]` to choose one;
@@ -1064,6 +1212,57 @@ cc-connect relay send --to gemini "What do you think about this architecture?"
 
 ## Daemon Mode
 
+### Compare terminal and daemon environments
+
+`cc-connect daemon doctor --config /path/to/config.toml --lang en` emits JSON
+without starting or changing a service. Add `--env NAME1,NAME2` for additional
+required environment variables; `${ENV_NAME}` references in TOML string values
+are discovered automatically (comments are ignored).
+
+Linux/systemd is currently supported. The command queries only service state and
+PID, verifies the running executable against installation metadata, and checks
+process start time before and after collecting a snapshot, then confirms the
+service still has the same active MainPID. A restart during collection remains
+unknown. Its service query has
+a five-second context deadline. It reads the process start environment, not an
+agent subprocess's environment. `run_as_user`, later environment changes and
+credential validity are outside this comparison.
+
+The report contains only names and comparison states. HOME/PATH are `same` or
+`different`; credential variables use `same_presence`, `daemon_missing`,
+`terminal_missing` or `both_missing`, without comparing or outputting their
+values. `config_file` compares current file identity rather than loaded content.
+Different contents at the same path, or a file modified after startup, require
+separate investigation. The command never prints raw service output or parser
+errors. No environment values are written to a report or to disk.
+
+On macOS and Windows, the optional `definition` section reads installation intent
+from the current user's launchd plist or the generated Task Scheduler launcher
+script. It never executes the script. Custom or ambiguous definitions stay
+`unknown`. `recorded_same` / `recorded_different` compare selected path candidates;
+`recorded_present` records only variable presence. `not_recorded` can mean the
+value is inherited, not that it is missing at runtime. Configuration and executable
+candidates compare current file identities, not startup contents.
+
+This does not query the running launchd/Task Scheduler process or prove the
+service uses that definition. Top-level process evidence remains `unknown` and
+exit 2 on these platforms. No credentials or environment values are output.
+
+Exit 0 means these comparisons match, **not that the bridge is healthy**. Exit 1
+means differences/missing prerequisites need review. Exit 2 means evidence is
+incomplete or usage is invalid. Stopped services, missing metadata, insufficient
+process access, unexpected process arguments and unsupported managers remain
+`unknown`. macOS and Windows runtime environment inspection is not yet supported;
+compilation on those platforms does not validate their daemon behavior.
+
+For HOME/PATH differences or missing variables, inspect the service definition as
+the service owner and compare it with the terminal's intended environment. Review
+the required variables before editing the service and restarting it manually.
+For `config_file` differences, verify the terminal `--config` and the installed
+`--work-dir`. This command never reinstalls or restarts a daemon automatically.
+
+
+
 Run as background service.
 
 ```bash
@@ -1075,6 +1274,8 @@ cc-connect daemon status
 cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
+
+The managed log (`daemon logs`, or any run with `CC_LOG_FILE` set or with stderr not attached to a terminal) is structural by design: each line keeps the time, level, source `function:line`, a fixed `startup_cause` classification, a per-process hashed `request_id` and numeric counters, while message text and every other field are written as `[redacted]`. To see the full error text, run `cc-connect` in the foreground in a terminal.
 
 ---
 
@@ -1102,6 +1303,8 @@ type = "claudecode"
 /workspace init <git-url>     Clone and bind repo
 /workspace unbind             Remove binding
 /workspace list               List all bindings
+/workspace recent             Projects/workspaces used in this conversation
+/workspace switch <id>        Return to a workspace from the recent list
 ```
 
 ### How It Works
@@ -1359,3 +1562,36 @@ tunneled through it.
 
 Full reference: [docs/telegram.md](./telegram.md#21-optional-use-a-proxy).
 This option was added in PR #389.
+
+### Offline five-stage doctor
+
+Run `cc-connect doctor --config /path/to/config.toml` before starting the bridge.
+Use `--project NAME` to limit agent/platform prerequisites, `--format json` for
+structured output, and `--lang en|zh|zh-TW|ja|es` for translated guidance.
+The five stable stage IDs are `authentication`, `permissions`, `connection`,
+`daemon`, and `delivery`. Each includes a status, evidence detail and next step.
+
+This preflight is offline and read-only: it does not construct agents/platforms,
+refresh authentication, run inference, send messages or change service settings.
+A configured token or installed CLI is not proof of authentication or delivery.
+Missing runtime evidence is `unknown`, never `pass`. Exit 1 means a failed
+prerequisite or invalid configuration; exit 2 means verification is incomplete
+(or command usage is invalid). Help exits 0. No offline result certifies that the
+bridge is healthy. Check `/doctor` in the running bridge for runtime evidence.
+
+The daemon stage also includes `daemon_environment` evidence from the same
+collector used by `cc-connect daemon doctor`. On Linux, a verified running
+process snapshot can establish whether HOME, PATH, required variable presence
+and the configuration file candidate match the terminal. A matching daemon
+stage certifies only those comparisons: authentication, permissions, connection
+and delivery still need runtime evidence, so the overall report remains incomplete.
+Missing or unsupported process evidence stays `unknown`. The command queries
+local service state with a deadline; it does not start or repair a service.
+Installation metadata remains a fallback prerequisite check and may be stale.
+Existing `doctor user-isolation` remains a separate Unix subcommand.
+
+### Return to a project from IM
+
+In multi-workspace mode, `/workspace recent` shows the current binding and up to five earlier workspaces for this conversation. Select a row or copy its `/workspace switch <id>` command to return and list that workspace's sessions. The reference remains stable when the list order changes; it is resolved again against this conversation's recent history, and a missing directory is rejected. Other channels' bindings are not included. Existing `/workspace list` remains the administrative binding overview.
+
+`/current` and `/status` include navigation to sessions and history. Administrators also get `/diff` and `/web` entries from status; the commands keep their existing authorization and Web login requirements. `/diff` uses the existing HTML attachment or text fallback. `/web` reports the configured Web address; it does not automatically expose a local service to the phone or add a token to a link.
