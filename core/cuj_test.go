@@ -922,6 +922,106 @@ func TestCUJ_B6_NameRenamesCurrentSession(t *testing.T) {
 }
 
 // ===========================================================================
+// CUJ-B17 · auto_name_sessions names sessions after chat/sender identity
+// (issue #2030), and an explicit /name still wins.
+// ===========================================================================
+
+func TestCUJ_B17_AutoNameSessionsFromIdentity(t *testing.T) {
+	env := newCUJEnv(t)
+	env.engine.SetAutoNameSessions(true)
+	key := "test:oc_release:ou_alice"
+	groupSends := func(userID, userName, content string) {
+		env.t.Helper()
+		env.engine.ReceiveMessage(plat(env.plat), &Message{
+			SessionKey: key,
+			Platform:   "test",
+			MessageID:  fmt.Sprintf("msg-%d", env.msgSeq.Add(1)),
+			UserID:     userID,
+			UserName:   userName,
+			ChatID:     "oc_release",
+			ChatName:   "Release team",
+			Content:    content,
+			ReplyCtx:   "ctx-group",
+		})
+	}
+
+	// 1. Alice's first message in the group starts a session named after
+	// the group and its sender.
+	groupSends("ou_alice", "Alice", "hello")
+	env.waitFor("first reply", 2*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 1
+	})
+	session := env.activeSession(key)
+	env.waitForSessionIdle(session)
+	if got := session.GetName(); got != "Release team · Alice" {
+		t.Fatalf("auto-named session = %q, want %q", got, "Release team · Alice")
+	}
+
+	// 2. A later sender in the same session does not rename it, and /status
+	// shows the user the generated name.
+	env.plat.clearSent()
+	groupSends("ou_bob", "Bob", "/status")
+	env.waitFor("/status reply", 2*time.Second, func() bool {
+		return env.sentContains("Release team · Alice")
+	})
+
+	// 3. An explicit /name replaces the generated name everywhere.
+	env.plat.clearSent()
+	groupSends("ou_alice", "Alice", "/name deploy fix")
+	env.waitFor("rename ack", 2*time.Second, func() bool {
+		return env.sentContains("deploy fix")
+	})
+	if got := env.activeSession(key).GetName(); got != "deploy fix" {
+		t.Fatalf("after /name, session name = %q, want %q", got, "deploy fix")
+	}
+}
+
+// TestEngine_AutoNameSessionsReloadRace toggles auto_name_sessions, as a
+// config reload does, while messages are processed. Run it with -race.
+func TestEngine_AutoNameSessionsReloadRace(t *testing.T) {
+	env := newCUJEnv(t)
+	stop := make(chan struct{})
+	toggled := make(chan struct{})
+	go func() {
+		defer close(toggled)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				env.engine.SetAutoNameSessions(i%2 == 0)
+			}
+		}
+	}()
+	const users = 8
+	keys := make([]string, 0, users)
+	for i := 0; i < users; i++ {
+		keys = append(keys, env.userSends(fmt.Sprintf("racer%d", i), "hello"))
+	}
+	env.waitFor("all replies", 5*time.Second, func() bool {
+		return len(env.plat.getSent()) >= users
+	})
+	close(stop)
+	<-toggled
+	for _, key := range keys {
+		env.waitForSessionIdle(env.activeSession(key))
+	}
+}
+
+func TestEngine_AutoNameSessionsDisabledLeavesNameEmpty(t *testing.T) {
+	env := newCUJEnv(t)
+	key := env.userSends("dave", "hello")
+	env.waitFor("first reply", 2*time.Second, func() bool {
+		return len(env.plat.getSent()) >= 1
+	})
+	session := env.activeSession(key)
+	env.waitForSessionIdle(session)
+	if got := session.GetName(); got != "" {
+		t.Fatalf("session name = %q with auto_name_sessions off, want empty", got)
+	}
+}
+
+// ===========================================================================
 // CUJ-B9 · /search finds keyword in history across past turns
 // ===========================================================================
 
@@ -1172,6 +1272,7 @@ func TestCUJ_G1_LLMFailureSurfacesErrorToUser(t *testing.T) {
 	agent.failNext.Set(true)
 	dir := t.TempDir()
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
 
 	msg := &Message{
 		SessionKey: "test:fred",
@@ -1355,6 +1456,7 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 		plat := &stubPlatformEngine{n: "test"}
 		agent := &cujAgent{}
 		e1 := NewEngine("test", agent, []Platform{plat}, storePath, LangEnglish)
+		t.Cleanup(func() { _ = e1.Stop() })
 		store, err := NewCronStore(cronDir)
 		if err != nil {
 			t.Fatalf("NewCronStore: %v", err)
@@ -1415,6 +1517,7 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 		plat := &stubPlatformEngine{n: "test"}
 		agent := &cujAgent{}
 		e2 := NewEngine("test", agent, []Platform{plat}, storePath, LangEnglish)
+		t.Cleanup(func() { _ = e2.Stop() })
 		store, err := NewCronStore(cronDir)
 		if err != nil {
 			t.Fatalf("run2 NewCronStore: %v", err)
@@ -1730,6 +1833,7 @@ func TestCUJ_A4_VoiceMessageWithoutSTTSurfacesClearMessage(t *testing.T) {
 	agent := &cujAgent{}
 	dir := t.TempDir()
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
 
 	msg := &Message{
 		SessionKey: "test:voice", Platform: "test", MessageID: "v1",
@@ -2320,6 +2424,7 @@ func TestCUJ_E4_TimerFiresAndDeliversToAgentAndUser(t *testing.T) {
 	plat := &cujReplyCtxPlatform{stubPlatformEngine: &stubPlatformEngine{n: "test"}}
 	agent := &cujAgent{}
 	e := NewEngine("test", agent, []Platform{plat}, dir+"/sessions.json", LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
 
 	timerDir := dir + "/timer"
 	if err := os.MkdirAll(timerDir, 0o755); err != nil {
@@ -3317,6 +3422,7 @@ func TestCUJ_H4_FeishuTopicsKeepWorkspaceBindingsIsolated(t *testing.T) {
 		filepath.Join(t.TempDir(), "sessions.json"),
 		LangEnglish,
 	)
+	t.Cleanup(func() { _ = engine.Stop() })
 	engine.SetMultiWorkspace(baseDir, filepath.Join(t.TempDir(), "bindings.json"))
 	engine.workspaceBindings.Bind(
 		"project:test",
