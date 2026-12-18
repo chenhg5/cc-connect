@@ -38,7 +38,7 @@ func (a *webTargetAgent) StartSession(_ context.Context, sessionID string) (Agen
 	return &webTargetAgentSession{resultAgentSession: newResultAgentSession("reply for " + sessionID), id: sessionID, agent: a}, nil
 }
 func (a *webTargetAgent) ListSessions(context.Context) ([]AgentSessionInfo, error) { return nil, nil }
-func (a *webTargetAgent) Stop() error                                               { return nil }
+func (a *webTargetAgent) Stop() error                                              { return nil }
 
 func (a *webTargetAgent) snapshot() (started []string, closed int) {
 	a.mu.Lock()
@@ -248,5 +248,131 @@ func TestBridgeMessage_SessionIDBecomesTargetSessionID(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("bridge message was not dispatched")
+	}
+}
+
+func putWaitingState(e *Engine, p Platform, key, reqID, cbID string) *recordingAgentSession {
+	rec := &recordingAgentSession{}
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: rec,
+		platform:     p,
+		replyCtx:     "ctx",
+		pending: &pendingPermission{
+			RequestID:  reqID,
+			CallbackID: cbID,
+			ToolInput:  map[string]any{"path": "/tmp/x"},
+			Resolved:   make(chan struct{}),
+		},
+	}
+	e.interactiveMu.Unlock()
+	return rec
+}
+
+func waitForCalls(t *testing.T, rec *recordingAgentSession, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && rec.calls < want {
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// A typed "allow" sent from the web with a non-active session picked answers
+// that session's prompt, not the one of the chat's active turn.
+func TestTargetSession_TypedAnswerGoesToPickedSession(t *testing.T) {
+	e, p, _, key, older, _ := newWebTargetEngine(t)
+	active := putWaitingState(e, p, key, "req-active", "cb-active")
+	side := putWaitingState(e, p, key+webSideRunMarker+older.ID, "req-web", "cb-web")
+
+	e.ReceiveMessage(p, &Message{SessionKey: key, Content: "allow", ReplyCtx: "ctx", TargetSessionID: older.ID})
+
+	waitForCalls(t, side, 1)
+	if side.calls != 1 || side.lastID != "req-web" {
+		t.Fatalf("picked session RespondPermission = (%d, %q), want one for req-web", side.calls, side.lastID)
+	}
+	if active.calls != 0 {
+		t.Fatalf("active turn's prompt was answered %d times, want 0", active.calls)
+	}
+}
+
+// A button click carries the prompt's callback ID; it reaches the side run
+// that owns that prompt even while the active turn is also waiting.
+func TestHandlePendingPermission_CallbackIDPicksOwningTurn(t *testing.T) {
+	e := newTestEngine()
+	p := &stubPlatformEngine{n: "test"}
+	key := "test:chat:user1"
+	active := putWaitingState(e, p, key, "req-active", "cb-active")
+	side := putWaitingState(e, p, key+webSideRunMarker+"s7", "req-web", "cb-web")
+
+	msg := &Message{SessionKey: key, ReplyCtx: "ctx", IsPermissionResponse: true}
+	if !e.handlePendingPermission(p, msg, "perm:cb-web:allow", "") {
+		t.Fatal("expected the click to be handled")
+	}
+	if side.calls != 1 || side.lastID != "req-web" || active.calls != 0 {
+		t.Fatalf("calls: side=(%d,%q) active=%d, want the side run answered only", side.calls, side.lastID, active.calls)
+	}
+}
+
+// /stop from the web with a non-active session picked stops that session's
+// turn and leaves the chat's active turn running.
+func TestTargetSession_StopStopsPickedSession(t *testing.T) {
+	e, p, _, key, older, _ := newWebTargetEngine(t)
+	putWaitingState(e, p, key, "req-active", "cb-active")
+	sideKey := key + webSideRunMarker + older.ID
+	putWaitingState(e, p, sideKey, "req-web", "cb-web")
+
+	e.ReceiveMessage(p, &Message{SessionKey: key, Content: "/stop", ReplyCtx: "ctx", TargetSessionID: older.ID})
+
+	sent := waitForPlatformSend(p, 1, 2*time.Second)
+	if len(sent) == 0 || sent[len(sent)-1] != e.i18n.T(MsgExecutionStopped) {
+		t.Fatalf("reply = %q, want the stopped notice", sent)
+	}
+	e.interactiveMu.Lock()
+	_, sideLeft := e.interactiveStates[sideKey]
+	_, activeLeft := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if sideLeft {
+		t.Fatal("picked session's turn is still running")
+	}
+	if !activeLeft {
+		t.Fatal("/stop for the picked session stopped the active turn")
+	}
+}
+
+// After /switch to a session whose web turn is still running, a chat message
+// is refused instead of queued behind a turn that never drains it.
+func TestTargetSession_SwitchedWhileWebTurnRunsRefusesQueue(t *testing.T) {
+	e, p, agent, key, older, _ := newWebTargetEngine(t)
+	gen, ok := older.TryLock()
+	if !ok {
+		t.Fatal("could not mark the session busy")
+	}
+	defer older.Unlock(gen)
+	e.interactiveMu.Lock()
+	e.interactiveStates[key+webSideRunMarker+older.ID] = &interactiveState{platform: p, replyCtx: "ctx"}
+	e.interactiveMu.Unlock()
+	if _, err := e.sessions.SwitchSession(key, older.ID); err != nil {
+		t.Fatalf("switch: %v", err)
+	}
+
+	e.ReceiveMessage(p, &Message{SessionKey: key, Content: "hi", ReplyCtx: "ctx"})
+
+	sent := waitForPlatformSend(p, 1, 2*time.Second)
+	if len(sent) != 1 || sent[0] != e.i18n.T(MsgPreviousProcessing) {
+		t.Fatalf("reply = %q, want the busy notice", sent)
+	}
+	if started, _ := agent.snapshot(); len(started) != 0 {
+		t.Fatalf("agent started for %v", started)
+	}
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[key]
+	e.interactiveMu.Unlock()
+	if state != nil {
+		state.mu.Lock()
+		queued := len(state.pendingMessages)
+		state.mu.Unlock()
+		if queued != 0 {
+			t.Fatalf("%d message(s) queued on the chat key", queued)
+		}
 	}
 }

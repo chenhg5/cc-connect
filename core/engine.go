@@ -3763,10 +3763,16 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 
 	// Permission responses bypass the session lock.
 	// Must be after workspace resolution so interactiveKey is correct.
+	// A web message aimed at a session that is not active answers that
+	// session's side run, never a prompt of the chat's active turn.
+	answerKey := interactiveKey
+	if msg.TargetSessionID != "" && msg.TargetSessionID != sessions.ActiveSessionID(msg.SessionKey) {
+		answerKey = interactiveKey + webSideRunMarker + msg.TargetSessionID
+	}
 	var userInputHandled bool
 	questionContent := content
 	if !strictVoicePrompt {
-		content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
+		content, userInputHandled = e.handleAsyncUserInput(p, msg, content, answerKey, sessions)
 	}
 	if userInputHandled {
 		return
@@ -3774,7 +3780,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 	if content != questionContent {
 		msg.Content = content
 	}
-	if !strictVoicePrompt && e.handlePendingPermission(p, msg, content, interactiveKey) {
+	if !strictVoicePrompt && e.handlePendingPermission(p, msg, content, answerKey) {
 		return
 	}
 
@@ -3843,6 +3849,13 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 	if gen, locked := session.TryLock(); locked {
 		lockGen = gen
 	} else {
+		// The session was picked in the web UI and made active (/switch)
+		// while its web turn runs. That turn drains only its own key, so a
+		// message queued here could wait for nobody.
+		if e.hasInteractiveState(interactiveKey + webSideRunMarker + session.ID) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			return
+		}
 		if e.stopCurrentMessageIfRecalled(interactiveKey) {
 			if g, ok := e.waitForSessionLock(session, recalledStopLockWait); ok {
 				lockGen = g
@@ -3987,6 +4000,14 @@ const webSideRunMarker = "#web:"
 // carry the chat's key, so they fall back to these.
 var sideRunMarkers = []string{"#cron:", webSideRunMarker}
 
+// hasInteractiveState reports whether a live interactive state exists for key.
+func (e *Engine) hasInteractiveState(key string) bool {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	_, ok := e.interactiveStates[key]
+	return ok
+}
+
 // runTargetSessionTurn runs msg in msg.TargetSessionID, a session of
 // msg.SessionKey that is not the active one. It works like a cron side run:
 // the turn gets its own agent process under "<key>#web:<sessionID>", so the
@@ -4007,6 +4028,15 @@ func (e *Engine) runTargetSessionTurn(p Platform, msg *Message, agent Agent, ses
 	}
 	lockGen, locked := target.TryLock()
 	if !locked {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	if sessions.ActiveSessionID(msg.SessionKey) == target.ID {
+		// Switched to this session between the check in processMessage and
+		// the lock. A side run would now hold the active session's lock
+		// before its state exists, so a chat message could queue behind a
+		// turn that never drains it. Rare; ask the user to send again.
+		target.Unlock(lockGen)
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
 	}
@@ -4429,6 +4459,16 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 	}
 
 	state, pending := e.lookupPending(iKey)
+	if cbID := permissionCallbackID(msg, content); cbID != "" && (pending == nil || pending.CallbackID != cbID) {
+		// The click belongs to another waiting turn of this chat (a cron or
+		// web side run); answer that prompt instead of the active one.
+		for _, k := range e.sideRunInteractiveKeys(iKey) {
+			if st, pd := e.lookupPending(k); st != nil && pd != nil && pd.CallbackID == cbID {
+				state, pending = st, pd
+				goto found
+			}
+		}
+	}
 
 	if state == nil || pending == nil {
 		// Fallback: cron new-per-run sessions and web side runs use
@@ -4657,11 +4697,19 @@ func parseAskQuestionCallback(content string) (qIdx int, hasQIdx bool, ok bool) 
 	return 0, false, false
 }
 
-// askQuestionCallbackLive reports whether an AskUserQuestion option click
-// would answer the question that is waiting now. It applies the same rules
-// as handlePendingPermission, so a platform can avoid rendering an answer
-// that the engine is about to drop. Content that is not an option click is
-// reported live.
+// permissionCallbackID returns the prompt callback ID of a permission button
+// click ("perm:<id>:<choice>"), or "" for anything else.
+func permissionCallbackID(msg *Message, content string) string {
+	if !msg.IsPermissionResponse || !strings.HasPrefix(content, "perm:") {
+		return ""
+	}
+	parts := strings.SplitN(content, ":", 3)
+	if len(parts) != 3 {
+		return ""
+	}
+	return parts[1]
+}
+
 // sideRunInteractiveKeys lists the live side-run keys (cron, web) of iKey in
 // a stable order.
 func (e *Engine) sideRunInteractiveKeys(iKey string) []string {
@@ -4680,6 +4728,11 @@ func (e *Engine) sideRunInteractiveKeys(iKey string) []string {
 	return keys
 }
 
+// askQuestionCallbackLive reports whether an AskUserQuestion option click
+// would answer the question that is waiting now. It applies the same rules
+// as handlePendingPermission, so a platform can avoid rendering an answer
+// that the engine is about to drop. Content that is not an option click is
+// reported live.
 func (e *Engine) askQuestionCallbackLive(sessionKey, content string) bool {
 	qIdx, hasQIdx, ok := parseAskQuestionCallback(content)
 	if !ok {
@@ -13797,6 +13850,19 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// session-tracking write-back keeps AgentSessionID pointing at Claude's
 	// latest forked session, so resuming after /stop is safe and no longer
 	// triggers the recycling loop from issue #830.
+	if msg.TargetSessionID != "" {
+		// From the web with a non-active session picked: stop that
+		// session's turn, not the chat's active one.
+		if _, sessions, interactiveKey, err := e.commandContext(p, msg); err == nil &&
+			msg.TargetSessionID != sessions.ActiveSessionID(msg.SessionKey) {
+			if e.stopInteractiveSession(interactiveKey+webSideRunMarker+msg.TargetSessionID, p, msg.ReplyCtx) {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			} else {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
+			}
+			return
+		}
+	}
 	iKey := e.interactiveKeyForSessionKey(msg.SessionKey)
 	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
 		// Fallback: try suffix scan in case interactiveKeyForSessionKey
