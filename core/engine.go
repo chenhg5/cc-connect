@@ -7645,6 +7645,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var textParts []string
 	var segmentStart int            // index into textParts: text before this has been sent/displayed
 	var silentBoundary int          // index into textParts marking latest hidden tool/thinking boundary
+	answerBoundary := 0             // index into textParts where the post-commentary final answer starts
+	answerBoundaryActive := false   // true once commentary or final_answer established an answer boundary
+	answerPhaseSeen := false        // true once final_answer phase text followed the boundary
+	answerAfterCommentary := false  // true while the latest text phase was commentary
 	var pendingSilentSegment string // hold a possible final marker until the next event
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
@@ -8064,6 +8068,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			textParts = nil
 			segmentStart = 0
 			silentBoundary = 0
+			answerBoundary = 0
+			answerBoundaryActive = false
+			answerPhaseSeen = false
+			answerAfterCommentary = false
 			lastNarration = ""
 			silentHold = false
 			commentaryFlushActive = false
@@ -8082,6 +8090,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// When thinking messages are suppressed, skip card creation.
 				if !e.display.ThinkingMessages {
 					silentBoundary = len(textParts)
+					if answerAfterCommentary {
+						answerBoundary = len(textParts)
+						answerBoundaryActive = true
+						answerPhaseSeen = false
+						answerAfterCommentary = false
+					}
 					break
 				}
 				if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
@@ -8113,23 +8127,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When thinking messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
-				silentBoundary = len(textParts)
-				if e.display.Mode == "quiet" {
-					if sp.canPreview() && sp.appendSeparator("\n\n") {
-						textParts = append(textParts, "\n\n")
-					}
-				} else {
-					if sp.canPreview() {
-						sp.freeze()
-						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
-					}
-					segmentStart = len(textParts)
+			if !e.display.ThinkingMessages {
+				if answerAfterCommentary {
+					answerBoundary = len(textParts)
+					answerBoundaryActive = true
+					answerPhaseSeen = false
+					answerAfterCommentary = false
 				}
-				silentHold = false
+				if len(textParts) > segmentStart {
+					silentBoundary = len(textParts)
+					if e.display.Mode == "quiet" {
+						if sp.canPreview() && sp.appendSeparator("\n\n") {
+							textParts = append(textParts, "\n\n")
+						}
+					} else {
+						if sp.canPreview() {
+							sp.freeze()
+							sp.detachPreview()
+						} else {
+							segment := strings.Join(textParts[segmentStart:], "")
+							sendSegment(p, replyCtx, segment)
+						}
+						segmentStart = len(textParts)
+					}
+					silentHold = false
+				}
 			}
 			if e.display.ThinkingMessages && event.Content != "" {
 				// --- StreamingCard path ---
@@ -8173,6 +8195,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// When tool messages are suppressed, skip card updates on tool events.
 				if !e.display.ToolMessages {
 					silentBoundary = len(textParts)
+					if answerAfterCommentary {
+						answerBoundary = len(textParts)
+						answerBoundaryActive = true
+						answerPhaseSeen = false
+						answerAfterCommentary = false
+					}
 					break
 				}
 				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
@@ -8197,23 +8225,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ToolMessages && len(textParts) > segmentStart {
-				silentBoundary = len(textParts)
-				if e.display.Mode == "quiet" {
-					if sp.canPreview() && sp.appendSeparator("\n\n") {
-						textParts = append(textParts, "\n\n")
-					}
-				} else {
-					if sp.canPreview() {
-						sp.freeze()
-						sp.detachPreview()
-					} else {
-						segment := strings.Join(textParts[segmentStart:], "")
-						sendSegment(p, replyCtx, segment)
-					}
-					segmentStart = len(textParts)
+			if !e.display.ToolMessages {
+				if answerAfterCommentary {
+					answerBoundary = len(textParts)
+					answerBoundaryActive = true
+					answerPhaseSeen = false
+					answerAfterCommentary = false
 				}
-				silentHold = false
+				if len(textParts) > segmentStart {
+					silentBoundary = len(textParts)
+					if e.display.Mode == "quiet" {
+						if sp.canPreview() && sp.appendSeparator("\n\n") {
+							textParts = append(textParts, "\n\n")
+						}
+					} else {
+						if sp.canPreview() {
+							sp.freeze()
+							sp.detachPreview()
+						} else {
+							segment := strings.Join(textParts[segmentStart:], "")
+							sendSegment(p, replyCtx, segment)
+						}
+						segmentStart = len(textParts)
+					}
+					silentHold = false
+				}
 			}
 			if e.display.ToolMessages {
 				// --- StreamingCard path ---
@@ -8375,6 +8411,22 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventText:
+			switch event.TextPhase {
+			case TextPhaseCommentary:
+				answerAfterCommentary = true
+			case TextPhaseFinalAnswer:
+				answerBoundary = len(textParts)
+				answerBoundaryActive = true
+				answerPhaseSeen = true
+				answerAfterCommentary = false
+			default:
+				if answerAfterCommentary {
+					answerBoundary = len(textParts)
+					answerBoundaryActive = true
+					answerPhaseSeen = false
+					answerAfterCommentary = false
+				}
+			}
 			content := event.Content
 			if e.display.HideAgentFooter {
 				content = stripAgentFooterLines(content)
@@ -8824,11 +8876,39 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					fullResponse = streamedText
 				}
 			}
-			// When tool progress is hidden, segmentStart stays 0 and textParts
-			// contains ALL text across tool boundaries. Prefer the full accumulated
-			// text over event.Content which only contains the last assistant segment.
+			// When tool progress is hidden, textParts may hold text the result
+			// does not repeat (an agent that ends with a partial EventResult).
+			// Prefer the accumulated text only when it still ends with the
+			// result: when per-step narration was buffered and the final answer
+			// arrived solely in EventResult, the accumulated text is a prefix of
+			// the answer, not a suffix, and must not replace it.
+			if answerAfterCommentary {
+				answerBoundary = len(textParts)
+				answerBoundaryActive = true
+				answerPhaseSeen = false
+			}
 			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
-				fullResponse = strings.Join(textParts, "")
+				if answerBoundaryActive {
+					candidate := strings.Join(textParts[min(answerBoundary, len(textParts)):], "")
+					switch {
+					case fullResponse == "":
+						fullResponse = strings.Join(textParts, "")
+					case strings.TrimSpace(candidate) != "" && strings.TrimSpace(candidate) == strings.TrimSpace(fullResponse):
+						fullResponse = candidate
+					case answerPhaseSeen && strings.HasSuffix(strings.TrimSpace(candidate), strings.TrimSpace(fullResponse)):
+						fullResponse = candidate
+					}
+				} else {
+					accumulated := strings.Join(textParts, "")
+					switch {
+					case fullResponse == "":
+						fullResponse = accumulated
+					case strings.TrimSpace(accumulated) != "" && strings.TrimSpace(accumulated) == strings.TrimSpace(fullResponse):
+						fullResponse = accumulated
+					case strings.HasSuffix(strings.TrimSpace(accumulated), strings.TrimSpace(fullResponse)):
+						fullResponse = accumulated
+					}
+				}
 			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
 				// came after it, else the last narration. Skip that fallback
@@ -9522,6 +9602,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				msgID = queued.messageID
 				textParts = nil
 				segmentStart = 0
+				answerBoundary = 0
+				answerBoundaryActive = false
+				answerPhaseSeen = false
+				answerAfterCommentary = false
 				commentaryFlushActive = false
 				commentaryTextSurfaced = false
 				toolCount = 0

@@ -55,6 +55,14 @@ type opencodeSession struct {
 	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
 	textPartsMu       sync.Mutex
 	seenTextParts     map[string]struct{} // completed text part IDs already emitted, to suppress replays
+
+	// stepMu guards stepTexts and finalTexts. Non-synthetic text parts are
+	// buffered per step: an intermediate step's narration is forwarded as
+	// EventText (folded into the process panel), while the final step's text
+	// is delivered via EventResult.Content after the CLI process exits.
+	stepMu     sync.Mutex
+	stepTexts  []core.Event
+	finalTexts []core.Event
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
@@ -855,8 +863,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		return
 	}
 
-	if s.textSent.Load() {
-		s.sendEventResult()
+	if s.sendFinalResult() {
 		return
 	}
 	s.alive.Store(false)
@@ -943,6 +950,9 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 		select {
 		case s.events <- evt:
 			if !synthetic {
+				s.stepMu.Lock()
+				s.stepTexts = append(s.stepTexts, evt)
+				s.stepMu.Unlock()
 				// A real answer after the marker means the same process
 				// continued, so its exit can now finish the turn.
 				s.expectingContinue.Store(false)
@@ -1107,6 +1117,10 @@ func extractErrorMessage(raw map[string]any) string {
 }
 
 func (s *opencodeSession) handleStepStart(raw map[string]any) {
+	s.stepMu.Lock()
+	s.stepTexts = nil
+	s.stepMu.Unlock()
+
 	sessionID, _ := raw["sessionID"].(string)
 	if sessionID == "" {
 		part, _ := raw["part"].(map[string]any)
@@ -1129,8 +1143,17 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
 
-	// A step is not a process boundary. The read loop emits the result
-	// after Wait so a queued turn cannot overlap this CLI process.
+	// A step is not a process boundary. Text has already been streamed as
+	// EventText; keep the final step's text for EventResult.Content and let
+	// the read loop emit the result after Wait so a queued turn cannot
+	// overlap this CLI process.
+	s.stepMu.Lock()
+	texts := s.stepTexts
+	s.stepTexts = nil
+	if reason == "stop" {
+		s.finalTexts = append(s.finalTexts, texts...)
+	}
+	s.stepMu.Unlock()
 }
 
 // ── ContextUsageReporter ─────────────────────────────────────
@@ -1209,13 +1232,41 @@ func intFromAny(v any) int {
 	return 0
 }
 
-func (s *opencodeSession) sendEventResult() {
+func (s *opencodeSession) sendEventResult(content string) {
 	sid := s.CurrentSessionID()
-	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
+	evt := core.Event{Type: core.EventResult, SessionID: sid, Content: content, Done: true}
 	select {
 	case s.events <- evt:
 	case <-s.ctx.Done():
 	}
+}
+
+// takeFinalContent collects the final step's buffered text (or an unfinished
+// step when the process exited cleanly without step_finish).
+func (s *opencodeSession) takeFinalContent() string {
+	s.stepMu.Lock()
+	defer s.stepMu.Unlock()
+	texts := s.finalTexts
+	if len(texts) == 0 {
+		texts = s.stepTexts
+	}
+	s.finalTexts = nil
+	s.stepTexts = nil
+	var b strings.Builder
+	for _, evt := range texts {
+		b.WriteString(evt.Content)
+	}
+	return b.String()
+}
+
+// sendFinalResult emits the terminal EventResult once the CLI process has
+// exited. It reports whether visible text was seen for this turn.
+func (s *opencodeSession) sendFinalResult() bool {
+	if !s.textSent.Load() {
+		return false
+	}
+	s.sendEventResult(s.takeFinalContent())
+	return true
 }
 
 // RespondPermission is a no-op — OpenCode handles permissions internally.

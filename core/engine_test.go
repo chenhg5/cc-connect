@@ -2321,6 +2321,98 @@ func TestProcessInteractiveEvents_ToolMessagesDisabledSuppressesToolProgressOnly
 	}
 }
 
+// TestProcessInteractiveEvents_StepBufferedNarrationKeepsFinalAnswer is the
+// engine-level half of the opencode step-buffering fix: the agent now releases
+// per-step narration as EventText *after* the tool event and delivers the real
+// answer only in EventResult.Content. With tool messages hidden the old
+// fallback replaced that answer with the accumulated narration.
+func TestProcessInteractiveEvents_StepBufferedNarrationKeepsFinalAnswer(t *testing.T) {
+	for _, mode := range []string{"full", "quiet"} {
+		t.Run(mode, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "telegram"}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{Mode: mode, ThinkingMessages: false, ToolMessages: false})
+			sessionKey := "telegram:user1"
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s1")
+			state := &interactiveState{
+				agentSession: agentSession,
+				platform:     p,
+				replyCtx:     "ctx-1",
+			}
+			e.interactiveStates[sessionKey] = state
+
+			agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo hi"}
+			agentSession.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "hi"}
+			agentSession.events <- Event{Type: EventText, Content: "I will check the config first."}
+			agentSession.events <- Event{Type: EventResult, Content: "The answer is 42.", Done: true}
+
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+			history := session.GetHistory(0)
+			if len(history) == 0 {
+				t.Fatal("no assistant history recorded")
+			}
+			final := history[len(history)-1].Content
+			if !strings.Contains(final, "The answer is 42.") {
+				t.Fatalf("final assistant text = %q, want the EventResult answer", final)
+			}
+		})
+	}
+}
+
+// TestProcessInteractiveEvents_HiddenToolsExcludeNarrationFromStreamedAnswer
+// covers the hidden-tool path where the final answer is also streamed as
+// EventText before a matching EventResult. Commentary narration must not leak
+// into either history or the outbound final reply.
+func TestProcessInteractiveEvents_HiddenToolsExcludeNarrationFromStreamedAnswer(t *testing.T) {
+	for _, mode := range []string{"full", "quiet"} {
+		t.Run(mode, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "telegram"}
+			e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+			e.SetDisplayConfig(DisplayCfg{Mode: mode, ThinkingMessages: false, ToolMessages: false})
+			sessionKey := "telegram:user1"
+			session := e.sessions.GetOrCreateActive(sessionKey)
+			agentSession := newControllableSession("s1")
+			state := &interactiveState{
+				agentSession: agentSession,
+				platform:     p,
+				replyCtx:     "ctx-1",
+			}
+			e.interactiveStates[sessionKey] = state
+
+			answer := "The answer is 42."
+			agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo hi"}
+			agentSession.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "hi"}
+			agentSession.events <- Event{Type: EventText, Content: "I will check the config first.", TextPhase: TextPhaseCommentary}
+			agentSession.events <- Event{Type: EventText, Content: answer, TextPhase: TextPhaseFinalAnswer}
+			agentSession.events <- Event{Type: EventResult, Content: answer, Done: true}
+
+			e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+			history := session.GetHistory(0)
+			if len(history) == 0 {
+				t.Fatal("no assistant history recorded")
+			}
+			final := history[len(history)-1].Content
+			if final != answer {
+				t.Fatalf("final assistant text = %q, want %q", final, answer)
+			}
+			sent := p.getSent()
+			if len(sent) == 0 {
+				t.Fatal("no outbound messages sent")
+			}
+			last := sent[len(sent)-1]
+			if strings.Contains(last, "I will check the config first.") {
+				t.Fatalf("outbound final reply leaked narration: %q", last)
+			}
+			if !strings.Contains(last, answer) {
+				t.Fatalf("outbound final reply = %q, want answer %q", last, answer)
+			}
+		})
+	}
+}
+
 func TestProcessInteractiveEvents_CompactProgressCoalescesThinkingAndToolUse(t *testing.T) {
 	p := &stubCompactProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
