@@ -46,6 +46,10 @@ type Session struct {
 	// work_dir (a custom agent command can cd anywhere).
 	AgentCwd            string   `json:"agent_cwd,omitempty"`
 	PastAgentSessionIDs []string `json:"past_agent_session_ids,omitempty"`
+	// NameFromManagement marks a Name supplied explicitly through the
+	// management API. The web console shows it before the agent's native
+	// session title; other names (default, /new, scheduled runs) do not.
+	NameFromManagement bool `json:"name_from_management,omitempty"`
 	// HiddenFromList marks a completed one-off scheduled run. Its transcript
 	// remains on disk, but it is omitted from the normal session picker.
 	HiddenFromList               bool   `json:"hidden_from_list,omitempty"`
@@ -89,6 +93,11 @@ type Session struct {
 
 	// ResumeGoal records continuation intent; native goal state stays authoritative.
 	ResumeGoal bool `json:"resume_goal,omitempty"`
+
+	// Model is the model pinned to this session by `/model switch` when the
+	// project uses model_scope = "session". Empty means "use the agent's
+	// default model". Never set under the default global scope.
+	Model string `json:"model,omitempty"`
 
 	mu                 sync.Mutex `json:"-"`
 	busy               bool       `json:"-"`
@@ -354,7 +363,24 @@ func (s *Session) SetName(name string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.Name = name
+	s.NameFromManagement = false
 	s.NameAuto = false
+}
+
+// SetManagementName sets a name given explicitly through the management API.
+func (s *Session) SetManagementName(name string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Name = name
+	s.NameFromManagement = true
+	s.NameAuto = false
+}
+
+// managementName returns the name and whether the management API set it.
+func (s *Session) managementName() (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Name, s.NameFromManagement
 }
 
 // LegacyDefaultSessionName is the placeholder name that older versions wrote
@@ -455,6 +481,23 @@ func (s *Session) GetActiveProvider() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ActiveProvider
+}
+
+// SetModel pins model to this session without changing the agent default.
+// Pass an empty string to fall back to the agent default. Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Model = strings.TrimSpace(model)
+}
+
+// GetModel atomically reads the model pinned to this session. Empty means
+// "use the agent default".
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.
@@ -685,6 +728,9 @@ type sessionSnapshot struct {
 	PastIDTracking bool                 `json:"past_id_tracking,omitempty"` // true once PastAgentSessionIDs is supported
 	LegacyData     bool                 `json:"legacy_data,omitempty"`      // true while pre-fix sessions exist
 	Version        int                  `json:"version,omitempty"`          // schema version for migration detection
+	// NameSourceTracked is true once sessions record NameFromManagement.
+	// Older snapshots cannot tell a management-set name from other names.
+	NameSourceTracked bool `json:"name_source_tracked,omitempty"`
 	// BackgroundLanes persists /bg lane metadata. Keyed by the platform chat
 	// key; lane 1 (the original conversation) is implicit and only written
 	// once the user actually rotates the conversation.
@@ -1509,11 +1555,13 @@ func (sm *SessionManager) saveLocked() {
 		snapSessions[id] = &Session{
 			ID:                            s.ID,
 			Name:                          s.Name,
+			NameFromManagement:            s.NameFromManagement,
 			NameAuto:                      s.NameAuto,
 			Implicit:                      s.Implicit,
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
 			AgentCwd:                      s.AgentCwd,
+			Model:                         s.Model,
 			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
 			HiddenFromList:                s.HiddenFromList,
 			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
@@ -1560,6 +1608,8 @@ func (sm *SessionManager) saveLocked() {
 		LegacyData:      sm.legacyData,
 		Version:         snapshotVersion,
 		BackgroundLanes: cloneChatLanesMap(sm.chatLanes),
+		// Every session written here carries its name source.
+		NameSourceTracked: true,
 	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
@@ -1625,6 +1675,22 @@ func (sm *SessionManager) load() {
 
 	if sm.sessions == nil {
 		sm.sessions = make(map[string]*Session)
+	}
+	if !snap.NameSourceTracked {
+		// Written before names recorded their source: a name set through
+		// the management API is indistinguishable from other names. Keep
+		// every real name ahead of the agent's native title, as before.
+		for _, s := range sm.sessions {
+			// Implicit is not a placeholder test here: a session created on
+			// demand keeps implicit=true after it is explicitly named.
+			if s != nil && !s.NameAuto {
+				switch s.Name {
+				case "", "session", LegacyDefaultSessionName:
+				default:
+					s.NameFromManagement = true
+				}
+			}
+		}
 	}
 	if sm.activeSession == nil {
 		sm.activeSession = make(map[string]string)
