@@ -192,6 +192,8 @@ func (i *I18n) SetLang(lang Language) {
 // Message keys
 type MsgKey string
 
+const MsgImageDeliveryIncomplete MsgKey = "image_delivery_incomplete"
+
 const (
 	MsgStarting                    MsgKey = "starting"
 	MsgThinking                    MsgKey = "thinking"
@@ -204,6 +206,7 @@ const (
 	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
 	MsgExecutionStopped            MsgKey = "execution_stopped"
 	MsgSessionCloseFailed          MsgKey = "session_close_failed"
+	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
@@ -384,6 +387,15 @@ const (
 	MsgCompressing          MsgKey = "compressing"
 	MsgCompressNoSession    MsgKey = "compress_no_session"
 	MsgCompressDone         MsgKey = "compress_done"
+	MsgRetryNotSupported    MsgKey = "retry_not_supported"
+	MsgRetryNoSession       MsgKey = "retry_no_session"
+	MsgRetryNoMessage       MsgKey = "retry_no_message"
+	MsgRetryToolBlocked     MsgKey = "retry_tool_blocked"
+	MsgRetryTurnMismatch    MsgKey = "retry_turn_mismatch"
+	MsgRetryTurnTooLong     MsgKey = "retry_turn_too_long"
+	MsgRetryFailed          MsgKey = "retry_failed"
+	MsgRetryHasAttachments  MsgKey = "retry_has_attachments"
+	MsgRetryResendFailed    MsgKey = "retry_resend_failed"
 
 	MsgMemoryNotSupported MsgKey = "memory_not_supported"
 	MsgMemoryShowProject  MsgKey = "memory_show_project"
@@ -613,8 +625,97 @@ const (
 	MsgPsSent            MsgKey = "ps_sent"
 	MsgPsSendFailed      MsgKey = "ps_send_failed"
 	MsgPsQueued          MsgKey = "ps_queued"
+	MsgGoalUsage         MsgKey = "goal_usage"
+	MsgGoalUnsupported   MsgKey = "goal_unsupported"
+	MsgGoalError         MsgKey = "goal_error"
+	MsgGoalCleared       MsgKey = "goal_cleared"
+	MsgGoalNone          MsgKey = "goal_none"
+	MsgGoalUnlimited     MsgKey = "goal_unlimited"
+	MsgGoalStatus        MsgKey = "goal_status"
 	MsgPsEmpty           MsgKey = "ps_empty"
 	MsgPsNoSession       MsgKey = "ps_no_session"
+
+	// Busy-steer delivery outcomes (busy_message_mode = "steer"): reported
+	// from the harness prompt ACK, not from the transport write succeeding.
+	MsgSteerDeliveryUnknown   MsgKey = "steer_delivery_unknown"
+	MsgSteerRunInterrupted    MsgKey = "steer_run_interrupted"
+	MsgSteerInputPaused       MsgKey = "steer_input_paused"
+	MsgSteerQueueNotDelivered MsgKey = "steer_queue_not_delivered"
+	MsgSteerWaiting           MsgKey = "steer_waiting"
+	MsgSteerQueued            MsgKey = "steer_queued"
+	MsgSteerStarted           MsgKey = "steer_started"
+	MsgSteerHandled           MsgKey = "steer_handled"
+	MsgSteerFallbackQueue     MsgKey = "steer_fallback_queue"
+
+	// Background conversation lanes (/bg, /fg).
+	MsgBgQuestionPrefix          MsgKey = "bg_question_prefix"
+	MsgTurnDeadlineExceeded      MsgKey = "turn_deadline_exceeded"
+	MsgFgPrevious                MsgKey = "fg_previous"
+	MsgBgStartHint               MsgKey = "bg_start_hint"
+	MsgBgWorkspaceHint           MsgKey = "bg_workspace_hint"
+	MsgBgResumeUnavailable       MsgKey = "bg_resume_unavailable"
+	MsgBgDoneHeading             MsgKey = "bg_done_heading"
+	MsgBgFailedHeading           MsgKey = "bg_failed_heading"
+	MsgBgInterruptedHeading      MsgKey = "bg_interrupted_heading"
+	MsgBgDuration                MsgKey = "bg_duration"
+	MsgBgSeconds                 MsgKey = "bg_seconds"
+	MsgBgUnderSecond             MsgKey = "bg_under_second"
+	MsgBgElapsed                 MsgKey = "bg_elapsed"
+	MsgBgResultQuestion          MsgKey = "bg_result_question"
+	MsgBgResultActions           MsgKey = "bg_result_actions"
+	MsgBgInterruptedHint         MsgKey = "bg_interrupted_hint"
+	MsgBgFailureEmpty            MsgKey = "bg_failure_empty"
+	MsgBgForeground              MsgKey = "bg_foreground"
+	MsgBgNeedsAttention          MsgKey = "bg_needs_attention"
+	MsgBgRunningGroup            MsgKey = "bg_running_group"
+	MsgBgWaitingInput            MsgKey = "bg_waiting_input"
+	MsgBgArchive                 MsgKey = "bg_archive"
+	MsgBgRecent                  MsgKey = "bg_recent"
+	MsgBgHistoryTitle            MsgKey = "bg_history_title"
+	MsgBgHistoryUsage            MsgKey = "bg_history_usage"
+	MsgBgShowUsage               MsgKey = "bg_show_usage"
+	MsgBgDeliveryUncertain       MsgKey = "bg_delivery_uncertain"
+	MsgBgDeliveryFailed          MsgKey = "bg_delivery_failed"
+	MsgBgActiveItem              MsgKey = "bg_active_item"
+	MsgBgDisabled                MsgKey = "bg_disabled"
+	MsgBgAgentNoConcurrency      MsgKey = "bg_agent_no_concurrency"
+	MsgBgNoRunningTask           MsgKey = "bg_no_running_task"
+	MsgBgTransferred             MsgKey = "bg_transferred"
+	MsgBgQueuedRetained          MsgKey = "bg_queued_retained"
+	MsgBgLimitReached            MsgKey = "bg_limit_reached"
+	MsgBgUsage                   MsgKey = "bg_usage"
+	MsgBgStopUsage               MsgKey = "bg_stop_usage"
+	MsgBgAllowUsage              MsgKey = "bg_allow_usage"
+	MsgBgListTitle               MsgKey = "bg_list_title"
+	MsgBgListEmpty               MsgKey = "bg_list_empty"
+	MsgBgListItem                MsgKey = "bg_list_item"
+	MsgBgNotFound                MsgKey = "bg_not_found"
+	MsgBgAlreadyForeground       MsgKey = "bg_already_foreground"
+	MsgBgStopped                 MsgKey = "bg_stopped"
+	MsgBgStopForeground          MsgKey = "bg_stop_foreground"
+	MsgBgNoLiveTask              MsgKey = "bg_no_live_task"
+	MsgBgNoPendingPermission     MsgKey = "bg_no_pending_permission"
+	MsgBgQuestionNeedsFg         MsgKey = "bg_question_needs_fg"
+	MsgBgAllowed                 MsgKey = "bg_allowed"
+	MsgBgDenied                  MsgKey = "bg_denied"
+	MsgFgUsage                   MsgKey = "fg_usage"
+	MsgFgSwitched                MsgKey = "fg_switched"
+	MsgFgQuestion                MsgKey = "fg_question"
+	MsgFgResumeHint              MsgKey = "fg_resume_hint"
+	MsgBgStatusRunning           MsgKey = "bg_status_running"
+	MsgBgStatusWaitingPermission MsgKey = "bg_status_waiting_permission"
+	MsgBgStatusCompleted         MsgKey = "bg_status_completed"
+	MsgBgStatusFailed            MsgKey = "bg_status_failed"
+	MsgBgStatusStopped           MsgKey = "bg_status_stopped"
+	MsgBgStatusInterrupted       MsgKey = "bg_status_interrupted"
+	MsgBgStatusIdle              MsgKey = "bg_status_idle"
+	MsgBgUnknownQuestion         MsgKey = "bg_unknown_question"
+	MsgBgContinueButton          MsgKey = "bg_continue_button"
+	MsgBgDetailsButton           MsgKey = "bg_details_button"
+	MsgBgResultEmpty             MsgKey = "bg_result_empty"
+	MsgBgPermissionPrefix        MsgKey = "bg_permission_prefix"
+	MsgBgMultiplePending         MsgKey = "bg_multiple_pending"
+	MsgBgSwitchOwnedByTask       MsgKey = "bg_switch_owned_by_task"
 
 	MsgWhoamiTitle     MsgKey = "whoami_title"
 	MsgWhoamiCardTitle MsgKey = "whoami_card_title"
@@ -665,8 +766,12 @@ const (
 	MsgBuiltinCmdMode      MsgKey = "mode"
 	MsgBuiltinCmdLang      MsgKey = "lang"
 	MsgBuiltinCmdQuiet     MsgKey = "quiet"
+	MsgBuiltinCmdGoal      MsgKey = "goal"
 	MsgBuiltinCmdCompress  MsgKey = "compress"
+	MsgBuiltinCmdRetry     MsgKey = "retry"
 	MsgBuiltinCmdStop      MsgKey = "stop"
+	MsgBuiltinCmdBg        MsgKey = "bg"
+	MsgBuiltinCmdFg        MsgKey = "fg"
 	MsgBuiltinCmdCron      MsgKey = "cron"
 	MsgBuiltinCmdCommands  MsgKey = "commands"
 	MsgBuiltinCmdAlias     MsgKey = "alias"
@@ -784,6 +889,13 @@ const (
 )
 
 var messages = map[MsgKey]map[Language]string{
+	MsgImageDeliveryIncomplete: {
+		LangEnglish:            "Image delivery incomplete: %d/%d confirmed. Check the failed group before retrying only the unconfirmed remainder: %v",
+		LangChinese:            "图片发送未完成：已确认 %d/%d 张。请核对失败批次后，仅补发未确认的剩余图片：%v",
+		LangTraditionalChinese: "圖片傳送未完成：已確認 %d/%d 張。請核對失敗批次後，僅補傳未確認的剩餘圖片：%v",
+		LangJapanese:           "画像送信未完了：%d/%d 枚を確認済み。失敗したグループを確認し、未確認の画像のみ再送してください：%v",
+		LangSpanish:            "Envío incompleto: %d/%d imágenes confirmadas. Comprueba el grupo fallido antes de reenviar solo las restantes sin confirmar: %v",
+	},
 	MsgDaemonDefinitionEvidence: {
 		LangEnglish:            "Service definitions record installation intent, not the active process or effective environment. not_recorded may be inherited. Check runtime, authentication and delivery separately as the service owner; nothing was modified.",
 		LangChinese:            "服务定义仅记录安装意图，不代表活动进程或实际环境。not_recorded 可能来自继承。请以服务所属用户另查运行时、认证和投递；未修改任何内容。",
@@ -998,6 +1110,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 警告：已停止會話的後台進程未能確認已終止，可能仍在運行並佔用原有憑證。",
 		LangJapanese:           "⚠️ 警告：停止したセッションのバックグラウンドプロセスの終了を確認できませんでした。まだ実行中で、以前の認証情報を使用している可能性があります。",
 		LangSpanish:            "⚠️ Advertencia: no se pudo confirmar que el proceso en segundo plano de la sesión detenida haya finalizado. Podría seguir en ejecución usando sus credenciales anteriores.",
+	},
+	MsgSessionResumeReset: {
+		LangEnglish:            "⚠️ Could not resume the previous session. Retrying once without its context.",
+		LangChinese:            "⚠️ 旧会话恢复失败，上下文已重置。正在用新会话重试一次。",
+		LangTraditionalChinese: "⚠️ 舊會話恢復失敗，已重設上下文。正在用新會話重試一次。",
+		LangJapanese:           "⚠️ 前のセッションを再開できませんでした。以前の文脈を引き継がずに一度だけ再試行します。",
+		LangSpanish:            "⚠️ No se pudo reanudar la sesión anterior. Se hará un único reintento sin el contexto anterior.",
 	},
 	MsgSessionResumeUnsafe: {
 		LangEnglish:            "⚠️ The previous process could not be confirmed stopped, so this conversation was NOT resumed — a brand-new session was started instead (earlier context is not carried over). This avoids two agents acting on the same conversation.",
@@ -1375,6 +1494,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [name]\n  View/switch permission mode\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  View/switch language\n\n" +
 			"/compress\n  Compress conversation context\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  Manage native goals\n\n" +
 			"/tts [always|voice_only]\n  View/switch text-to-speech mode\n\n" +
 			"/shell [--timeout <sec>] <command>\n  Run a shell command and return the output (! prefix shortcut: !cmd)\n\n" +
 			"/show <ref>\n  View a file, directory, or code snippet by reference\n\n" +
@@ -1419,6 +1539,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [名称]\n  查看/切换权限模式\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  查看/切换语言\n\n" +
 			"/compress\n  压缩会话上下文\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  管理原生 Goal\n\n" +
 			"/tts [always|voice_only]\n  查看/切换语音合成模式\n\n" +
 			"/shell [--timeout <秒>] <命令>\n  执行 Shell 命令并返回结果（快捷方式：!命令）\n\n" +
 			"/show <引用>\n  按引用查看文件、目录或代码片段\n\n" +
@@ -1463,6 +1584,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [名稱]\n  查看/切換權限模式\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  查看/切換語言\n\n" +
 			"/compress\n  壓縮會話上下文\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  管理原生 Goal\n\n" +
 			"/tts [always|voice_only]\n  查看/切換語音合成模式\n\n" +
 			"/shell [--timeout <秒>] <命令>\n  執行 Shell 命令並返回結果（快捷方式：!命令）\n\n" +
 			"/dir [路徑|reset]\n  查看、切換或重置 Agent 工作目錄\n\n" +
@@ -1505,6 +1627,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [名前]\n  権限モードの表示/切り替え\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  言語の表示/切り替え\n\n" +
 			"/compress\n  会話コンテキストを圧縮\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  ネイティブ Goal の管理\n\n" +
 			"/tts [always|voice_only]\n  音声合成モードの表示/切り替え\n\n" +
 			"/shell [--timeout <秒>] <コマンド>\n  シェルコマンドを実行して結果を返す（ショートカット：!コマンド）\n\n" +
 			"/dir [パス|reset]\n  エージェントの作業ディレクトリを表示/切り替え/リセット\n\n" +
@@ -1547,6 +1670,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/mode [nombre]\n  Ver/cambiar modo de permisos\n\n" +
 			"/lang [en|zh|zh-TW|ja|es|auto]\n  Ver/cambiar idioma\n\n" +
 			"/compress\n  Comprimir contexto de conversación\n\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget]\n  Gestionar objetivos nativos\n\n" +
 			"/tts [always|voice_only]\n  Ver/cambiar modo de síntesis de voz\n\n" +
 			"/shell [--timeout <seg>] <comando>\n  Ejecutar un comando shell y devolver la salida (atajo: !comando)\n\n" +
 			"/dir [ruta|reset]\n  Ver, cambiar o restablecer el directorio de trabajo del agente\n\n" +
@@ -1590,7 +1714,14 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <number>|1,2,3|3-7|1,3-5,8 — Delete session(s)\n" +
 			"/name [number] <text> — Name a session\n" +
 			"/current — Show active session\n" +
-			"/history [n] — Show last n messages",
+			"/history [n] — Show last n messages\n" +
+			"/bg — Move the running task to background\n" +
+			"/bg list [page] — List background tasks\n" +
+			"/bg history [page] — Browse previous conversations\n" +
+			"/bg show <n> — View the question and latest result\n" +
+			"/bg allow|deny <n> — Respond to a permission request\n" +
+			"/bg stop <n> — Stop a background task\n" +
+			"/fg [n] — Choose a conversation or bring it back",
 		LangChinese: "**会话管理**\n" +
 			"/new [名称] — 创建新会话\n" +
 			"/list — 列出会话列表\n" +
@@ -1599,7 +1730,14 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <序号>|1,2,3|3-7|1,3-5,8 — 删除会话\n" +
 			"/name [序号] <名称> — 命名会话\n" +
 			"/current — 查看当前会话\n" +
-			"/history [n] — 查看最近 n 条消息",
+			"/history [n] — 查看最近 n 条消息\n" +
+			"/bg — 把运行中的任务转入后台\n" +
+			"/bg list [页码] — 查看后台任务\n" +
+			"/bg history [页码] — 浏览历史会话\n" +
+			"/bg show <序号> — 查看问题和最近结果\n" +
+			"/bg allow|deny <序号> — 处理权限请求\n" +
+			"/bg stop <序号> — 停止后台任务\n" +
+			"/fg [序号] — 选择会话或切回前台",
 		LangTraditionalChinese: "**會話管理**\n" +
 			"/new [名稱] — 建立新會話\n" +
 			"/list — 列出會話列表\n" +
@@ -1608,7 +1746,14 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <序號>|1,2,3|3-7|1,3-5,8 — 刪除會話\n" +
 			"/name [序號] <名稱> — 命名會話\n" +
 			"/current — 查看當前會話\n" +
-			"/history [n] — 查看最近 n 條訊息",
+			"/history [n] — 查看最近 n 條訊息\n" +
+			"/bg — 把執行中的任務轉入背景\n" +
+			"/bg list [頁碼] — 查看背景任務\n" +
+			"/bg history [頁碼] — 瀏覽歷史會話\n" +
+			"/bg show <序號> — 查看問題和最近結果\n" +
+			"/bg allow|deny <序號> — 處理權限請求\n" +
+			"/bg stop <序號> — 停止背景任務\n" +
+			"/fg [序號] — 選擇會話或切回前景",
 		LangJapanese: "**セッション管理**\n" +
 			"/new [名前] — 新しいセッションを開始\n" +
 			"/list — セッション一覧\n" +
@@ -1617,7 +1762,14 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <番号>|1,2,3|3-7|1,3-5,8 — セッション削除\n" +
 			"/name [番号] <名前> — セッションに名前を付ける\n" +
 			"/current — 現在のセッションを表示\n" +
-			"/history [n] — 直近 n 件のメッセージを表示",
+			"/history [n] — 直近 n 件のメッセージを表示\n" +
+			"/bg — 実行中のタスクをバックグラウンドへ\n" +
+			"/bg list [ページ] — バックグラウンドタスク一覧\n" +
+			"/bg history [ページ] — 過去の会話を一覧表示\n" +
+			"/bg show <番号> — 質問と最新の結果を表示\n" +
+			"/bg allow|deny <番号> — 権限リクエストに応答\n" +
+			"/bg stop <番号> — バックグラウンドタスクを停止\n" +
+			"/fg [番号] — 会話を選択するか前面に戻す",
 		LangSpanish: "**Gestión de sesiones**\n" +
 			"/new [nombre] — Iniciar nueva sesión\n" +
 			"/list — Listar sesiones\n" +
@@ -1626,7 +1778,14 @@ var messages = map[MsgKey]map[Language]string{
 			"/delete <número>|1,2,3|3-7|1,3-5,8 — Eliminar sesión(es)\n" +
 			"/name [número] <texto> — Nombrar sesión\n" +
 			"/current — Mostrar sesión activa\n" +
-			"/history [n] — Mostrar últimos n mensajes",
+			"/history [n] — Mostrar últimos n mensajes\n" +
+			"/bg — Mover la tarea en ejecución a segundo plano\n" +
+			"/bg list [página] — Listar tareas en segundo plano\n" +
+			"/bg history [página] — Ver conversaciones anteriores\n" +
+			"/bg show <n> — Ver la pregunta y el último resultado\n" +
+			"/bg allow|deny <n> — Responder a una solicitud de permiso\n" +
+			"/bg stop <n> — Detener una tarea en segundo plano\n" +
+			"/fg [n] — Elegir o recuperar una conversación",
 	},
 	MsgHelpAgentSection: {
 		LangEnglish: "**Agent Configuration**\n" +
@@ -1676,6 +1835,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — Command aliases\n" +
 			"/skills — List agent skills\n" +
 			"/compress — Compress context\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — Manage native goals\n" +
 			"/stop — Stop current execution",
 		LangChinese: "**工具与自动化**\n" +
 			"/shell <命令> — 执行 Shell 命令（!快捷方式）\n" +
@@ -1687,6 +1847,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — 命令别名\n" +
 			"/skills — 列出 Agent Skills\n" +
 			"/compress — 压缩上下文\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — 管理原生 Goal\n" +
 			"/stop — 停止当前执行",
 		LangTraditionalChinese: "**工具與自動化**\n" +
 			"/shell <命令> — 執行 Shell 命令（!快捷方式）\n" +
@@ -1698,6 +1859,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — 命令別名\n" +
 			"/skills — 列出 Agent Skills\n" +
 			"/compress — 壓縮上下文\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — 管理原生 Goal\n" +
 			"/stop — 停止當前執行",
 		LangJapanese: "**ツール・自動化**\n" +
 			"/shell <コマンド> — シェルコマンド実行（!ショートカット）\n" +
@@ -1709,6 +1871,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — コマンドエイリアス\n" +
 			"/skills — エージェントスキル一覧\n" +
 			"/compress — コンテキスト圧縮\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — ネイティブ Goal の管理\n" +
 			"/stop — 現在の実行を停止",
 		LangSpanish: "**Herramientas y automatización**\n" +
 			"/shell <comando> — Ejecutar comando shell (! atajo)\n" +
@@ -1720,6 +1883,7 @@ var messages = map[MsgKey]map[Language]string{
 			"/alias [add|del] — Alias de comandos\n" +
 			"/skills — Listar skills del agente\n" +
 			"/compress — Comprimir contexto\n" +
+			"/goal [set|edit|show|pause|resume|clear|budget] — Gestionar objetivos nativos\n" +
 			"/stop — Detener ejecución actual",
 	},
 	MsgHelpSystemSection: {
@@ -2862,6 +3026,69 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "✅ コンテキスト圧縮完了。",
 		LangSpanish:            "✅ Contexto comprimido.",
 	},
+	MsgRetryNotSupported: {
+		LangEnglish:            "This agent does not support retrying the latest message.",
+		LangChinese:            "当前 Agent 不支持撤回并重试上一条消息。",
+		LangTraditionalChinese: "當前 Agent 不支援撤回並重試上一條訊息。",
+		LangJapanese:           "このエージェントは直前のメッセージの取り消しと再試行をサポートしていません。",
+		LangSpanish:            "Este agente no admite retirar y reintentar el último mensaje.",
+	},
+	MsgRetryHasAttachments: {
+		LangEnglish:            "The latest message has attachments, which /retry cannot resend yet. Send it again instead.",
+		LangChinese:            "上一条消息带有附件，/retry 暂时无法重发附件，请直接重新发送。",
+		LangTraditionalChinese: "上一條訊息帶有附件，/retry 暫時無法重發附件，請直接重新傳送。",
+		LangJapanese:           "直前のメッセージには添付ファイルがあり、/retry ではまだ再送できません。もう一度送信してください。",
+		LangSpanish:            "El último mensaje tiene adjuntos, que /retry aún no puede reenviar. Envíalo de nuevo.",
+	},
+	MsgRetryResendFailed: {
+		LangEnglish:            "The previous turn was rolled back, but resending failed. Send this message again to continue:\n\n%s",
+		LangChinese:            "上一轮已撤回，但重发失败。重新发送下面这条消息即可继续：\n\n%s",
+		LangTraditionalChinese: "上一輪已撤回，但重發失敗。重新傳送下面這則訊息即可繼續：\n\n%s",
+		LangJapanese:           "直前のターンは取り消されましたが、再送に失敗しました。続けるには次のメッセージをもう一度送信してください：\n\n%s",
+		LangSpanish:            "El turno anterior se retiró, pero el reenvío falló. Envía este mensaje de nuevo para continuar:\n\n%s",
+	},
+	MsgRetryNoSession: {
+		LangEnglish:            "No active session to retry.",
+		LangChinese:            "没有可重试的活跃会话。",
+		LangTraditionalChinese: "沒有可重試的活躍會話。",
+		LangJapanese:           "再試行できるアクティブなセッションがありません。",
+		LangSpanish:            "No hay una sesión activa para reintentar.",
+	},
+	MsgRetryNoMessage: {
+		LangEnglish:            "No previous user message to retry.",
+		LangChinese:            "没有可撤回重试的上一条用户消息。",
+		LangTraditionalChinese: "沒有可撤回重試的上一條使用者訊息。",
+		LangJapanese:           "再試行できる直前のユーザーメッセージがありません。",
+		LangSpanish:            "No hay un mensaje anterior del usuario para reintentar.",
+	},
+	MsgRetryToolBlocked: {
+		LangEnglish:            "The latest turn used tools, so it was not retried to avoid repeating side effects.",
+		LangChinese:            "上一轮已经执行过工具，为避免重复操作，不能撤回重试。",
+		LangTraditionalChinese: "上一輪已經執行過工具，為避免重複操作，不能撤回重試。",
+		LangJapanese:           "直前のターンではツールが実行されたため、副作用の重複を避けるため再試行できません。",
+		LangSpanish:            "El último turno usó herramientas; no se reintentó para evitar repetir efectos secundarios.",
+	},
+	MsgRetryTurnMismatch: {
+		LangEnglish:            "The agent's latest message does not match the last message here (it may not have reached the agent), so nothing was reverted. Send it again as a normal message.",
+		LangChinese:            "Agent 那边的最新消息和这里的上一条对不上（可能没送到 Agent），没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "Agent 那邊的最新訊息和這裡的上一條對不上（可能沒送到 Agent），沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "エージェント側の最新メッセージがここの直前のメッセージと一致しません（エージェントに届いていない可能性があります）。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último mensaje del agente no coincide con el último mensaje de aquí (puede que no le haya llegado), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryTurnTooLong: {
+		LangEnglish:            "The latest turn is too long for /retry to find its message (100 or more messages since you sent it), so nothing was reverted. Send the message again as a normal message.",
+		LangChinese:            "最新这一轮太长了（发出后已经有 100 条及以上消息），/retry 找不到你那条消息，没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "最新這一輪太長了（送出後已經有 100 則及以上訊息），/retry 找不到你那則訊息，沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "最新のターンが長すぎて（送信後のメッセージが 100 件以上あります）、/retry が元のメッセージを見つけられません。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último turno es demasiado largo para que /retry encuentre tu mensaje (100 mensajes o más desde que lo enviaste), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryFailed: {
+		LangEnglish:            "Failed to retry the latest message: %v",
+		LangChinese:            "撤回重试上一条消息失败：%v",
+		LangTraditionalChinese: "撤回重試上一條訊息失敗：%v",
+		LangJapanese:           "直前のメッセージを再試行できませんでした: %v",
+		LangSpanish:            "No se pudo reintentar el último mensaje: %v",
+	},
 
 	// Inline strings for engine.go commands
 	MsgStatusMode: {
@@ -3962,6 +4189,119 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "📬 このエージェントはタスク実行中の P.S. に対応していないため、キューに入れました。現在のタスク完了後に処理します。",
 		LangSpanish:            "📬 Este agente no admite un P.S. durante una tarea; quedó en cola y se procesará cuando termine la tarea actual.",
 	},
+	MsgGoalUsage: {
+		LangEnglish:            "Usage: /goal [set <objective> [--budget N] | edit <objective> | show | pause | resume | clear | budget <N|none>] (objective: 1–4000 characters; budget: positive tokens).",
+		LangChinese:            "用法：/goal [set <目标> [--budget N] | edit <目标> | show | pause | resume | clear | budget <N|none>]（目标 1–4000 字；预算为正整数 token）。",
+		LangTraditionalChinese: "用法：/goal [set <目標> [--budget N] | edit <目標> | show | pause | resume | clear | budget <N|none>]（目標 1–4000 字；預算為正整數 token）。",
+		LangJapanese:           "使い方: /goal [set <目標> [--budget N] | edit <目標> | show | pause | resume | clear | budget <N|none>]（目標 1–4000 文字、予算は正のトークン数）。",
+		LangSpanish:            "Uso: /goal [set <objetivo> [--budget N] | edit <objetivo> | show | pause | resume | clear | budget <N|none>] (1–4000 caracteres; presupuesto positivo).",
+	},
+	MsgGoalUnsupported: {
+		LangEnglish:            "Native goals are unavailable on this agent backend. Use a compatible agent with backend = \"app_server\".",
+		LangChinese:            "当前 agent 后端不支持原生 Goal。请使用兼容的 agent 并配置 backend = \"app_server\"。",
+		LangTraditionalChinese: "目前 agent 後端不支援原生 Goal。請使用相容的 agent 並設定 backend = \"app_server\"。",
+		LangJapanese:           "このバックエンドはネイティブ Goal に対応していません。対応エージェントで backend = \"app_server\" を設定してください。",
+		LangSpanish:            "Este backend no admite objetivos nativos. Utiliza un agente compatible con backend = \"app_server\".",
+	},
+	MsgGoalError: {
+		LangEnglish:            "Goal operation failed: %v",
+		LangChinese:            "Goal 操作失败：%v",
+		LangTraditionalChinese: "Goal 操作失敗：%v",
+		LangJapanese:           "Goal 操作に失敗しました: %v",
+		LangSpanish:            "Error al gestionar el objetivo: %v",
+	},
+	MsgGoalCleared: {
+		LangEnglish:            "Goal cleared.",
+		LangChinese:            "Goal 已清除。",
+		LangTraditionalChinese: "Goal 已清除。",
+		LangJapanese:           "Goal を削除しました。",
+		LangSpanish:            "Objetivo eliminado.",
+	},
+	MsgGoalNone: {
+		LangEnglish:            "No Goal is set. Use /goal set <objective> [--budget N].",
+		LangChinese:            "当前没有 Goal。使用 /goal set <目标> [--budget N] 设置。",
+		LangTraditionalChinese: "目前沒有 Goal。使用 /goal set <目標> [--budget N] 設定。",
+		LangJapanese:           "Goal はありません。/goal set <目標> [--budget N] で設定できます。",
+		LangSpanish:            "No hay objetivo. Usa /goal set <objetivo> [--budget N].",
+	},
+	MsgGoalUnlimited: {
+		LangEnglish:            "unlimited",
+		LangChinese:            "不限",
+		LangTraditionalChinese: "不限",
+		LangJapanese:           "無制限",
+		LangSpanish:            "sin límite",
+	},
+	MsgGoalStatus: {
+		LangEnglish:            "Goal: %s\n%s\nTokens: %d / %s · Elapsed: %d s",
+		LangChinese:            "Goal：%s\n%s\nToken：%d / %s · 已用时：%d 秒",
+		LangTraditionalChinese: "Goal：%s\n%s\nToken：%d / %s · 已用時：%d 秒",
+		LangJapanese:           "Goal: %s\n%s\nトークン: %d / %s · 経過: %d 秒",
+		LangSpanish:            "Objetivo: %s\n%s\nTokens: %d / %s · Tiempo: %d s",
+	},
+	MsgSteerRunInterrupted: {
+		LangEnglish:            "⚠️ The accepted input's agent process exited before its reply finished. The input will not be resent.",
+		LangChinese:            "⚠️ Agent 已接收输入，但在回复完成前退出；该输入不会自动重发。",
+		LangTraditionalChinese: "⚠️ Agent 已接收輸入，但在回覆完成前退出；該輸入不會自動重送。",
+		LangJapanese:           "⚠️ 入力は受理されましたが、応答完了前にエージェントが終了しました。自動再送はしません。",
+		LangSpanish:            "⚠️ El agente aceptó la entrada, pero salió antes de completar la respuesta. No se reenviará.",
+	},
+	MsgSteerDeliveryUnknown: {
+		LangEnglish:            "⚠️ Input delivery could not be confirmed. It will not be resent automatically. Use /stop or /new before sending more input; the current task may still finish.",
+		LangChinese:            "⚠️ 无法确认输入是否送达，不会自动重发。请先 /stop 或 /new 再发送后续消息；当前任务仍可能完成。",
+		LangTraditionalChinese: "⚠️ 無法確認輸入是否送達，不會自動重送。請先 /stop 或 /new 再傳送後續訊息；目前任務仍可能完成。",
+		LangJapanese:           "⚠️ 入力の配信を確認できず、自動再送はしません。追加の入力前に /stop または /new を実行してください。現在のタスクは完了する場合があります。",
+		LangSpanish:            "⚠️ No se pudo confirmar la entrega y no se reenviará automáticamente. Usa /stop o /new antes de enviar más; la tarea actual puede terminar.",
+	},
+	MsgSteerInputPaused: {
+		LangEnglish:            "⚠️ Earlier input has unconfirmed delivery. Use /stop or /new before sending more input; the current task may still finish.",
+		LangChinese:            "⚠️ 之前输入的送达状态未知。请先 /stop 或 /new，再发送后续消息；当前任务仍可能完成。",
+		LangTraditionalChinese: "⚠️ 先前輸入的送達狀態未知。請先 /stop 或 /new，再傳送後續訊息；目前任務仍可能完成。",
+		LangJapanese:           "⚠️ 前の入力の配信を確認できません。追加の入力前に /stop または /new を実行してください。現在のタスクは完了する場合があります。",
+		LangSpanish:            "⚠️ La entrega de una entrada anterior es incierta. Usa /stop o /new antes de enviar más; la tarea actual puede terminar.",
+	},
+	MsgSteerQueueNotDelivered: {
+		LangEnglish:            "⚠️ This queued message was not delivered because an earlier input has unconfirmed delivery. Use /stop or /new, then resend this message.",
+		LangChinese:            "⚠️ 之前输入的送达状态未知，这条排队消息尚未发送。请先 /stop 或 /new，再重发此消息。",
+		LangTraditionalChinese: "⚠️ 先前輸入的送達狀態未知，這則排隊訊息尚未傳送。請先 /stop 或 /new，再重新傳送此訊息。",
+		LangJapanese:           "⚠️ 前の入力の配信が不明なため、この予約メッセージは未送信です。/stop または /new の後で再送してください。",
+		LangSpanish:            "⚠️ Este mensaje en cola no se entregó porque una entrada anterior tiene entrega incierta. Usa /stop o /new y vuelve a enviarlo.",
+	},
+	MsgSteerWaiting: {
+		LangEnglish:            "📨 Received — waiting for the agent to accept this input.",
+		LangChinese:            "📨 已收到，正在等待 Agent 接收这条输入。",
+		LangTraditionalChinese: "📨 已收到，正在等待 Agent 接收這則輸入。",
+		LangJapanese:           "📨 受信しました。Agent がこの入力を受け付けるまで待機しています。",
+		LangSpanish:            "📨 Recibido; esperando a que el agente acepte esta entrada.",
+	},
+	MsgSteerQueued: {
+		LangEnglish:            "✅ Added to the running task.",
+		LangChinese:            "✅ 已插入当前任务。",
+		LangTraditionalChinese: "✅ 已插入目前任務。",
+		LangJapanese:           "✅ 実行中のタスクに追加しました。",
+		LangSpanish:            "✅ Añadido a la tarea en curso.",
+	},
+	MsgSteerStarted: {
+		LangEnglish:            "✅ Previous task had already finished — started a new turn with this instead.",
+		LangChinese:            "✅ 上一个任务已结束，这条已作为新一轮开始。",
+		LangTraditionalChinese: "✅ 上一個任務已結束，這則已作為新一輪開始。",
+		LangJapanese:           "✅ 前のタスクは既に終了していたため、この内容で新しいターンを開始しました。",
+		LangSpanish:            "✅ La tarea anterior ya había terminado; se inició un nuevo turno con esto.",
+	},
+	MsgSteerHandled: {
+		LangEnglish:            "✅ Handled by an extension (no model run).",
+		LangChinese:            "✅ 已由扩展接管（未走模型）。",
+		LangTraditionalChinese: "✅ 已由擴充接管（未走模型）。",
+		LangJapanese:           "✅ 拡張機能が処理しました（モデル実行なし）。",
+		LangSpanish:            "✅ Gestionado por una extensión (sin ejecución del modelo).",
+	},
+
+	MsgSteerFallbackQueue: {
+		LangEnglish:            "📨 Steer not available for this message — queued for the next turn.",
+		LangChinese:            "📨 当前消息无法 steer，已排入下一轮处理。",
+		LangTraditionalChinese: "📨 目前訊息無法 steer，已排入下一輪處理。",
+		LangJapanese:           "📨 このメッセージは steer できないため、次のターンに予約しました。",
+		LangSpanish:            "📨 Steer no disponible para este mensaje — encolado para el próximo turno.",
+	},
 	MsgPsEmpty: {
 		LangEnglish:            "Usage: `/ps <message>`",
 		LangChinese:            "用法：`/ps <消息>`",
@@ -3975,6 +4315,476 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "目前沒有正在執行的任務。",
 		LangJapanese:           "現在実行中のタスクはありません。",
 		LangSpanish:            "No hay ninguna tarea en ejecución.",
+	},
+	MsgBgQuestionPrefix: {
+		LangEnglish:            "💬 Background #%d needs an answer. Use /fg %d to reply.",
+		LangChinese:            "💬 后台任务 #%d 等你回答。用 /fg %d 切回后回复。",
+		LangTraditionalChinese: "💬 背景任務 #%d 等你回答。用 /fg %d 切回後回覆。",
+		LangJapanese:           "💬 バックグラウンド #%d が回答を待っています。/fg %d で戻って回答してください。",
+		LangSpanish:            "💬 La tarea #%d espera una respuesta. Vuelve con /fg %d para responder.",
+	},
+	MsgTurnDeadlineExceeded: {
+		LangEnglish:            "The turn exceeded its time limit (%v) and was stopped.",
+		LangChinese:            "本轮任务已超过时限（%v），已停止。",
+		LangTraditionalChinese: "本輪任務已超過時限（%v），已停止。",
+		LangJapanese:           "制限時間（%v）を超えたため、このターンを停止しました。",
+		LangSpanish:            "El turno superó el límite de tiempo (%v) y se detuvo.",
+	},
+	MsgFgPrevious: {
+		LangEnglish:            "Return to conversation #%[1]d with /fg %[1]d.",
+		LangChinese:            "用 /fg %[1]d 返回原会话 #%[1]d。",
+		LangTraditionalChinese: "用 /fg %[1]d 返回原會話 #%[1]d。",
+		LangJapanese:           "元の会話 #%[1]d には /fg %[1]d で戻れます。",
+		LangSpanish:            "Vuelve a la conversación #%[1]d con /fg %[1]d.",
+	},
+	MsgBgStartHint: {
+		LangEnglish:            "New foreground #%d. Return with /fg %d · View tasks with /bg list",
+		LangChinese:            "新会话 #%d 已就绪。/fg %d 返回 · /bg list 查看任务",
+		LangTraditionalChinese: "新會話 #%d 已就緒。/fg %d 返回 · /bg list 查看任務",
+		LangJapanese:           "新しい会話 #%d を開始しました。/fg %d で戻る · /bg list で一覧を表示",
+		LangSpanish:            "Nueva conversación #%d. Vuelve con /fg %d · Consulta las tareas con /bg list",
+	},
+	MsgBgWorkspaceHint: {
+		LangEnglish:            "Tasks may share a working directory. Avoid editing the same files concurrently.",
+		LangChinese:            "任务可能共用工作目录，请避免同时修改相同文件。",
+		LangTraditionalChinese: "任務可能共用工作目錄，請避免同時修改相同檔案。",
+		LangJapanese:           "作業ディレクトリを共有する場合があります。同じファイルの同時編集は避けてください。",
+		LangSpanish:            "Las tareas pueden compartir el directorio de trabajo. Evita editar los mismos archivos a la vez.",
+	},
+	MsgBgResumeUnavailable: {
+		LangEnglish:            "This conversation could not be resumed. A new agent session was started.",
+		LangChinese:            "无法恢复原会话，已启动新的 Agent 会话。",
+		LangTraditionalChinese: "無法恢復原會話，已啟動新的 Agent 會話。",
+		LangJapanese:           "元の会話を再開できなかったため、新しいエージェントセッションを開始しました。",
+		LangSpanish:            "No se pudo reanudar la conversación. Se inició una nueva sesión del agente.",
+	},
+	MsgBgDoneHeading: {
+		LangEnglish:            "✅ [Background #%d] Completed",
+		LangChinese:            "✅ [后台 #%d] 已完成",
+		LangTraditionalChinese: "✅ [背景 #%d] 已完成",
+		LangJapanese:           "✅ [バックグラウンド #%d] 完了",
+		LangSpanish:            "✅ [Segundo plano #%d] Completada",
+	},
+	MsgBgFailedHeading: {
+		LangEnglish:            "❌ [Background #%d] Task failed",
+		LangChinese:            "❌ [后台 #%d] 任务失败",
+		LangTraditionalChinese: "❌ [背景 #%d] 任務失敗",
+		LangJapanese:           "❌ [バックグラウンド #%d] タスク失敗",
+		LangSpanish:            "❌ [Segundo plano #%d] Tarea fallida",
+	},
+	MsgBgInterruptedHeading: {
+		LangEnglish:            "⏸ [Background #%d] Interrupted",
+		LangChinese:            "⏸ [后台 #%d] 已中断",
+		LangTraditionalChinese: "⏸ [背景 #%d] 已中斷",
+		LangJapanese:           "⏸ [バックグラウンド #%d] 中断",
+		LangSpanish:            "⏸ [Segundo plano #%d] Interrumpida",
+	},
+	MsgBgDuration: {
+		LangEnglish:            "Took %s",
+		LangChinese:            "用时 %s",
+		LangTraditionalChinese: "用時 %s",
+		LangJapanese:           "所要時間 %s",
+		LangSpanish:            "Duración de %s",
+	},
+	MsgBgSeconds: {
+		LangEnglish: "%ds", LangChinese: "%d 秒", LangTraditionalChinese: "%d 秒",
+		LangJapanese: "%d秒", LangSpanish: "%d s",
+	},
+	MsgBgUnderSecond: {
+		LangEnglish: "under 1s", LangChinese: "不足 1 秒", LangTraditionalChinese: "不到 1 秒",
+		LangJapanese: "1秒未満", LangSpanish: "menos de 1 s",
+	},
+	MsgBgElapsed: {
+		LangEnglish:            "Elapsed %s",
+		LangChinese:            "已运行 %s",
+		LangTraditionalChinese: "已執行 %s",
+		LangJapanese:           "%s 経過",
+		LangSpanish:            "Tiempo transcurrido %s",
+	},
+	MsgBgResultQuestion: {
+		LangEnglish:            "Question: %s",
+		LangChinese:            "原问题：%s",
+		LangTraditionalChinese: "原問題：%s",
+		LangJapanese:           "質問：%s",
+		LangSpanish:            "Pregunta: %s",
+	},
+	MsgBgResultActions: {
+		LangEnglish:            "Continue with /fg %[1]d · Details /bg show %[1]d",
+		LangChinese:            "/fg %[1]d 继续对话 · /bg show %[1]d 查看详情",
+		LangTraditionalChinese: "/fg %[1]d 繼續對話 · /bg show %[1]d 查看詳情",
+		LangJapanese:           "/fg %[1]d で会話を再開 · /bg show %[1]d で詳細を表示",
+		LangSpanish:            "Continúa con /fg %[1]d · Detalles con /bg show %[1]d",
+	},
+	MsgBgInterruptedHint: {
+		LangEnglish:            "The agent exited before returning a result. Continue from the saved conversation.",
+		LangChinese:            "Agent 在返回结果前已停止。你可以从保存的会话继续。",
+		LangTraditionalChinese: "Agent 在傳回結果前已停止。你可以從儲存的會話繼續。",
+		LangJapanese:           "結果を返す前にエージェントが停止しました。保存された会話から再開できます。",
+		LangSpanish:            "El agente se detuvo antes de devolver un resultado. Puedes continuar desde la conversación guardada.",
+	},
+	MsgBgFailureEmpty: {
+		LangEnglish:            "The agent reported a failure without further details.",
+		LangChinese:            "Agent 报告任务失败，未提供具体原因。",
+		LangTraditionalChinese: "Agent 回報任務失敗，未提供具體原因。",
+		LangJapanese:           "エージェントが失敗を報告しましたが、詳細はありません。",
+		LangSpanish:            "El agente informó de un fallo sin más detalles.",
+	},
+	MsgBgForeground: {
+		LangEnglish:            "Foreground #%d",
+		LangChinese:            "当前前台 #%d",
+		LangTraditionalChinese: "目前前景 #%d",
+		LangJapanese:           "現在の会話 #%d",
+		LangSpanish:            "En primer plano #%d",
+	},
+	MsgBgNeedsAttention: {
+		LangEnglish:            "Needs your attention",
+		LangChinese:            "等待处理",
+		LangTraditionalChinese: "等待處理",
+		LangJapanese:           "対応が必要です",
+		LangSpanish:            "Requieren tu atención",
+	},
+	MsgBgRunningGroup: {
+		LangEnglish:            "Running",
+		LangChinese:            "运行中",
+		LangTraditionalChinese: "執行中",
+		LangJapanese:           "実行中",
+		LangSpanish:            "En ejecución",
+	},
+	MsgBgWaitingInput: {
+		LangEnglish:            "waiting for an answer",
+		LangChinese:            "等待回答",
+		LangTraditionalChinese: "等待回答",
+		LangJapanese:           "回答待ち",
+		LangSpanish:            "esperando respuesta",
+	},
+	MsgBgArchive: {
+		LangEnglish:            "archived",
+		LangChinese:            "已归档",
+		LangTraditionalChinese: "已封存",
+		LangJapanese:           "アーカイブ済み",
+		LangSpanish:            "archivada",
+	},
+	MsgBgRecent: {
+		LangEnglish:            "Recent conversations",
+		LangChinese:            "最近会话",
+		LangTraditionalChinese: "最近會話",
+		LangJapanese:           "最近の会話",
+		LangSpanish:            "Conversaciones recientes",
+	},
+	MsgBgHistoryTitle: {
+		LangEnglish:            "Background history · %d/%d",
+		LangChinese:            "后台任务历史 · %d/%d",
+		LangTraditionalChinese: "背景任務歷史 · %d/%d",
+		LangJapanese:           "バックグラウンドの履歴 · %d/%d",
+		LangSpanish:            "Historial de tareas · %d/%d",
+	},
+	MsgBgHistoryUsage: {
+		LangEnglish:            "Usage: /bg history [page]",
+		LangChinese:            "用法：/bg history [页码]",
+		LangTraditionalChinese: "用法：/bg history [頁碼]",
+		LangJapanese:           "使い方：/bg history [ページ]",
+		LangSpanish:            "Uso: /bg history [página]",
+	},
+	MsgBgShowUsage: {
+		LangEnglish:            "Usage: /bg show <n>",
+		LangChinese:            "用法：/bg show <序号>",
+		LangTraditionalChinese: "用法：/bg show <序號>",
+		LangJapanese:           "使い方：/bg show <番号>",
+		LangSpanish:            "Uso: /bg show <n>",
+	},
+	MsgBgDeliveryUncertain: {
+		LangEnglish:            "delivery unconfirmed",
+		LangChinese:            "结果送达未确认",
+		LangTraditionalChinese: "結果送達未確認",
+		LangJapanese:           "結果の配信未確認",
+		LangSpanish:            "entrega sin confirmar",
+	},
+	MsgBgDeliveryFailed: {
+		LangEnglish:            "delivery failed",
+		LangChinese:            "结果发送失败",
+		LangTraditionalChinese: "結果傳送失敗",
+		LangJapanese:           "結果の送信失敗",
+		LangSpanish:            "error de entrega",
+	},
+	MsgBgActiveItem: {
+		LangEnglish:            "#%d [%s] %s elapsed · %s",
+		LangChinese:            "#%d [%s] 已运行 %s · %s",
+		LangTraditionalChinese: "#%d [%s] 已執行 %s · %s",
+		LangJapanese:           "#%d [%s] %s 経過 · %s",
+		LangSpanish:            "#%d [%s] tiempo transcurrido %s · %s",
+	},
+	MsgBgDisabled: {
+		LangEnglish:            "Background tasks are disabled in this deployment.",
+		LangChinese:            "当前部署已禁用后台任务功能。",
+		LangTraditionalChinese: "目前部署已停用背景任務功能。",
+		LangJapanese:           "この環境ではバックグラウンドタスクが無効です。",
+		LangSpanish:            "Las tareas en segundo plano están desactivadas en esta instalación.",
+	},
+	MsgBgAgentNoConcurrency: {
+		LangEnglish:            "This agent cannot keep the running task alive while starting a new session, so /bg is unavailable. Stop the task and use /new instead.",
+		LangChinese:            "当前 agent 无法在保留运行中任务的同时再开一个新会话，因此不能使用 /bg。请先停止任务，再用 /new。",
+		LangTraditionalChinese: "目前 agent 無法在保留執行中任務的同時再開一個新會話，因此無法使用 /bg。請先停止任務，再用 /new。",
+		LangJapanese:           "この agent は実行中のタスクを維持したまま新しいセッションを開始できないため、/bg は使用できません。タスクを停止してから /new を使ってください。",
+		LangSpanish:            "Este agente no puede mantener la tarea en ejecución mientras inicia una sesión nueva, así que /bg no está disponible. Detén la tarea y usa /new.",
+	},
+	MsgBgNoRunningTask: {
+		LangEnglish:            "There is no running task to move to the background. Use /new to start a fresh conversation.",
+		LangChinese:            "当前没有正在运行的任务可以转入后台。用 /new 开一个新会话。",
+		LangTraditionalChinese: "目前沒有正在執行的任務可以轉入背景。用 /new 開一個新會話。",
+		LangJapanese:           "バックグラウンドに移動できる実行中のタスクがありません。新しい会話を始めるには /new を使ってください。",
+		LangSpanish:            "No hay ninguna tarea en ejecución para pasar a segundo plano. Usa /new para iniciar una conversación nueva.",
+	},
+	MsgBgTransferred: {
+		LangEnglish:            "[Background #%d] Task moved to the background. You’ll be notified when it finishes.\n%s",
+		LangChinese:            "[后台 #%d] 任务已转入后台，完成后会通知你。\n%s",
+		LangTraditionalChinese: "[背景 #%d] 任務已轉入背景，完成後會通知你。\n%s",
+		LangJapanese:           "[バックグラウンド #%d] タスクを移動しました。完了時に通知します。\n%s",
+		LangSpanish:            "[Segundo plano #%d] Tarea en segundo plano. Recibirás un aviso cuando termine.\n%s",
+	},
+	MsgBgQueuedRetained: {
+		LangEnglish:            "%d queued message(s) stayed with background task #%d.",
+		LangChinese:            "%d 条排队消息保留在后台任务 #%d 中。",
+		LangTraditionalChinese: "%d 條排隊訊息保留在背景任務 #%d 中。",
+		LangJapanese:           "%d 件のキュー済みメッセージはバックグラウンドタスク #%d に残りました。",
+		LangSpanish:            "%d mensaje(s) en cola permanecen con la tarea en segundo plano #%d.",
+	},
+	MsgBgLimitReached: {
+		LangEnglish:            "Background task limit reached (%d). Check /bg list or stop a task with /bg stop <n>.",
+		LangChinese:            "后台任务已达上限（%d）。用 /bg list 查看，或用 /bg stop <序号> 停止一个任务。",
+		LangTraditionalChinese: "背景任務已達上限（%d）。用 /bg list 查看，或用 /bg stop <序號> 停止一個任務。",
+		LangJapanese:           "バックグラウンドタスクの上限（%d）に達しました。/bg list で確認し、/bg stop <番号> で停止できます。",
+		LangSpanish:            "Se alcanzó el límite de tareas en segundo plano (%d). Consulta /bg list o detén una tarea con /bg stop <n>.",
+	},
+	MsgBgUsage: {
+		LangEnglish:            "/bg · /bg list · /bg show <n> · /bg history [page] · /bg stop <n> · /bg allow|deny <n> · /fg [n]",
+		LangChinese:            "/bg · /bg list · /bg show <序号> · /bg history [页码] · /bg stop <序号> · /bg allow|deny <序号> · /fg [序号]",
+		LangTraditionalChinese: "/bg · /bg list · /bg show <序號> · /bg history [頁碼] · /bg stop <序號> · /bg allow|deny <序號> · /fg [序號]",
+		LangJapanese:           "/bg · /bg list · /bg show <番号> · /bg history [ページ] · /bg stop <番号> · /bg allow|deny <番号> · /fg [番号]",
+		LangSpanish:            "/bg · /bg list · /bg show <n> · /bg history [página] · /bg stop <n> · /bg allow|deny <n> · /fg [n]",
+	},
+	MsgBgStopUsage: {
+		LangEnglish:            "Usage: `/bg stop <n>`",
+		LangChinese:            "用法：`/bg stop <序号>`",
+		LangTraditionalChinese: "用法：`/bg stop <序號>`",
+		LangJapanese:           "使い方：`/bg stop <番号>`",
+		LangSpanish:            "Uso: `/bg stop <n>`",
+	},
+	MsgBgAllowUsage: {
+		LangEnglish:            "Usage: `/bg allow <n>` or `/bg deny <n>`",
+		LangChinese:            "用法：`/bg allow <序号>` 或 `/bg deny <序号>`",
+		LangTraditionalChinese: "用法：`/bg allow <序號>` 或 `/bg deny <序號>`",
+		LangJapanese:           "使い方：`/bg allow <番号>` または `/bg deny <番号>`",
+		LangSpanish:            "Uso: `/bg allow <n>` o `/bg deny <n>`",
+	},
+	MsgBgListTitle: {
+		LangEnglish:            "Background tasks · %s",
+		LangChinese:            "后台任务 · %s",
+		LangTraditionalChinese: "背景任務 · %s",
+		LangJapanese:           "バックグラウンドタスク · %s",
+		LangSpanish:            "Tareas en segundo plano · %s",
+	},
+	MsgBgListEmpty: {
+		LangEnglish:            "No background tasks. Use `/bg` while a task is running to move it to the background.",
+		LangChinese:            "没有后台任务。在任务运行中使用 `/bg` 可将其转入后台。",
+		LangTraditionalChinese: "沒有背景任務。在任務執行中使用 `/bg` 可將其轉入背景。",
+		LangJapanese:           "バックグラウンドタスクはありません。実行中に `/bg` を使うとバックグラウンドへ移動できます。",
+		LangSpanish:            "No hay tareas en segundo plano. Usa `/bg` mientras una tarea se ejecuta para moverla a segundo plano.",
+	},
+	MsgBgListItem: {
+		LangEnglish:            "#%d [%s] %s ago · %s",
+		LangChinese:            "#%d [%s] %s前 · %s",
+		LangTraditionalChinese: "#%d [%s] %s前 · %s",
+		LangJapanese:           "#%d [%s] %s前 · %s",
+		LangSpanish:            "#%d [%s] hace %s · %s",
+	},
+	MsgBgNotFound: {
+		LangEnglish:            "Background task #%d not found.",
+		LangChinese:            "未找到后台任务 #%d。",
+		LangTraditionalChinese: "找不到背景任務 #%d。",
+		LangJapanese:           "バックグラウンドタスク #%d が見つかりません。",
+		LangSpanish:            "No se encontró la tarea en segundo plano #%d.",
+	},
+	MsgBgAlreadyForeground: {
+		LangEnglish:            "Task #%d is already in the foreground.",
+		LangChinese:            "任务 #%d 已经在前台。",
+		LangTraditionalChinese: "任務 #%d 已經在前景。",
+		LangJapanese:           "タスク #%d はすでに前面にあります。",
+		LangSpanish:            "La tarea #%d ya está en primer plano.",
+	},
+	MsgBgStopped: {
+		LangEnglish:            "Background task #%d stopped. Use `/fg %d` to resume the conversation later.",
+		LangChinese:            "后台任务 #%d 已停止。之后可用 `/fg %d` 继续该会话。",
+		LangTraditionalChinese: "背景任務 #%d 已停止。之後可用 `/fg %d` 繼續該會話。",
+		LangJapanese:           "バックグラウンドタスク #%d を停止しました。後で `/fg %d` で会話を再開できます。",
+		LangSpanish:            "Tarea en segundo plano #%d detenida. Usa `/fg %d` para reanudar la conversación más tarde.",
+	},
+	MsgBgStopForeground: {
+		LangEnglish:            "That task is in the foreground. Use `/stop` instead.",
+		LangChinese:            "该任务在前台，请改用 `/stop`。",
+		LangTraditionalChinese: "該任務在前景，請改用 `/stop`。",
+		LangJapanese:           "そのタスクは前面にあります。代わりに `/stop` を使ってください。",
+		LangSpanish:            "Esa tarea está en primer plano. Usa `/stop` en su lugar.",
+	},
+	MsgBgNoLiveTask: {
+		LangEnglish:            "Background task #%d has no live process.",
+		LangChinese:            "后台任务 #%d 没有正在运行的进程。",
+		LangTraditionalChinese: "背景任務 #%d 沒有正在執行的程序。",
+		LangJapanese:           "バックグラウンドタスク #%d には実行中のプロセスがありません。",
+		LangSpanish:            "La tarea en segundo plano #%d no tiene un proceso activo.",
+	},
+	MsgBgNoPendingPermission: {
+		LangEnglish:            "No permission request is waiting for that task.",
+		LangChinese:            "该任务没有待处理的权限请求。",
+		LangTraditionalChinese: "該任務沒有待處理的權限請求。",
+		LangJapanese:           "そのタスクに保留中の権限リクエストはありません。",
+		LangSpanish:            "Esa tarea no tiene ninguna solicitud de permiso pendiente.",
+	},
+	MsgBgQuestionNeedsFg: {
+		LangEnglish:            "Task #%d is waiting for an answer. Use `/fg %d` and answer there.",
+		LangChinese:            "任务 #%d 正在等待回答，用 `/fg %d` 切回后回答。",
+		LangTraditionalChinese: "任務 #%d 正在等待回答，用 `/fg %d` 切回後回答。",
+		LangJapanese:           "タスク #%d は回答待ちです。`/fg %d` で戻って回答してください。",
+		LangSpanish:            "La tarea #%d espera una respuesta. Usa `/fg %d` y responde allí.",
+	},
+	MsgBgAllowed: {
+		LangEnglish:            "✅ Allowed for background task #%d.",
+		LangChinese:            "✅ 已允许后台任务 #%d。",
+		LangTraditionalChinese: "✅ 已允許背景任務 #%d。",
+		LangJapanese:           "✅ バックグラウンドタスク #%d を許可しました。",
+		LangSpanish:            "✅ Permitido para la tarea en segundo plano #%d.",
+	},
+	MsgBgDenied: {
+		LangEnglish:            "❌ Denied for background task #%d.",
+		LangChinese:            "❌ 已拒绝后台任务 #%d。",
+		LangTraditionalChinese: "❌ 已拒絕背景任務 #%d。",
+		LangJapanese:           "❌ バックグラウンドタスク #%d を拒否しました。",
+		LangSpanish:            "❌ Denegado para la tarea en segundo plano #%d.",
+	},
+	MsgFgUsage: {
+		LangEnglish:            "Usage: `/fg <n>` (see `/bg list`)",
+		LangChinese:            "用法：`/fg <序号>`（见 `/bg list`）",
+		LangTraditionalChinese: "用法：`/fg <序號>`（見 `/bg list`）",
+		LangJapanese:           "使い方：`/fg <番号>`（`/bg list` を参照）",
+		LangSpanish:            "Uso: `/fg <n>` (ver `/bg list`)",
+	},
+	MsgFgSwitched: {
+		LangEnglish:            "Switched to task #%d.",
+		LangChinese:            "已切回任务 #%d。",
+		LangTraditionalChinese: "已切回任務 #%d。",
+		LangJapanese:           "タスク #%d に切り替えました。",
+		LangSpanish:            "Cambiado a la tarea #%d.",
+	},
+	MsgFgQuestion: {
+		LangEnglish:            "Question: %s",
+		LangChinese:            "当时的问题：%s",
+		LangTraditionalChinese: "當時的問題：%s",
+		LangJapanese:           "質問: %s",
+		LangSpanish:            "Pregunta: %s",
+	},
+	MsgFgResumeHint: {
+		LangEnglish:            "The next message will resume this conversation.",
+		LangChinese:            "下一条消息会恢复该会话。",
+		LangTraditionalChinese: "下一條訊息會恢復該會話。",
+		LangJapanese:           "次のメッセージでこの会話を再開します。",
+		LangSpanish:            "El siguiente mensaje reanudará esta conversación.",
+	},
+	MsgBgStatusRunning: {
+		LangEnglish:            "running",
+		LangChinese:            "运行中",
+		LangTraditionalChinese: "執行中",
+		LangJapanese:           "実行中",
+		LangSpanish:            "en ejecución",
+	},
+	MsgBgStatusWaitingPermission: {
+		LangEnglish:            "waiting for permission",
+		LangChinese:            "等待权限",
+		LangTraditionalChinese: "等待權限",
+		LangJapanese:           "権限待ち",
+		LangSpanish:            "esperando permiso",
+	},
+	MsgBgStatusCompleted: {
+		LangEnglish:            "completed",
+		LangChinese:            "已完成",
+		LangTraditionalChinese: "已完成",
+		LangJapanese:           "完了",
+		LangSpanish:            "completada",
+	},
+	MsgBgStatusFailed: {
+		LangEnglish:            "failed",
+		LangChinese:            "失败",
+		LangTraditionalChinese: "失敗",
+		LangJapanese:           "失敗",
+		LangSpanish:            "fallida",
+	},
+	MsgBgStatusStopped: {
+		LangEnglish:            "stopped",
+		LangChinese:            "已停止",
+		LangTraditionalChinese: "已停止",
+		LangJapanese:           "停止済み",
+		LangSpanish:            "detenida",
+	},
+	MsgBgStatusInterrupted: {
+		LangEnglish:            "interrupted",
+		LangChinese:            "已中断",
+		LangTraditionalChinese: "已中斷",
+		LangJapanese:           "中断",
+		LangSpanish:            "interrumpida",
+	},
+	MsgBgStatusIdle: {
+		LangEnglish:            "idle",
+		LangChinese:            "空闲",
+		LangTraditionalChinese: "閒置",
+		LangJapanese:           "待機中",
+		LangSpanish:            "inactiva",
+	},
+	MsgBgUnknownQuestion: {
+		LangEnglish:            "(question unavailable)",
+		LangChinese:            "（问题不可用）",
+		LangTraditionalChinese: "（問題不可用）",
+		LangJapanese:           "（質問は利用できません）",
+		LangSpanish:            "(pregunta no disponible)",
+	},
+	MsgBgContinueButton: {
+		LangEnglish:            "Continue conversation",
+		LangChinese:            "继续对话",
+		LangTraditionalChinese: "繼續對話",
+		LangJapanese:           "会話を再開",
+		LangSpanish:            "Continuar conversación",
+	},
+	MsgBgDetailsButton: {
+		LangEnglish:            "View details",
+		LangChinese:            "查看详情",
+		LangTraditionalChinese: "查看詳情",
+		LangJapanese:           "詳細を表示",
+		LangSpanish:            "Ver detalles",
+	},
+	MsgBgResultEmpty: {
+		LangEnglish:            "The agent finished with no output.",
+		LangChinese:            "任务已结束，Agent 没有返回文字。",
+		LangTraditionalChinese: "任務已結束，Agent 沒有回傳文字。",
+		LangJapanese:           "（完了しましたが出力はありません）",
+		LangSpanish:            "(completada sin salida)",
+	},
+	MsgBgPermissionPrefix: {
+		LangEnglish:            "⚠️ Background task #%[1]d needs permission. Use /bg allow %[1]d or /bg deny %[1]d, or switch with /fg %[2]d.",
+		LangChinese:            "⚠️ 后台任务 #%[1]d 需要权限。用 /bg allow %[1]d 允许，/bg deny %[1]d 拒绝，或 /fg %[2]d 切回。",
+		LangTraditionalChinese: "⚠️ 背景任務 #%[1]d 需要權限。用 /bg allow %[1]d 允許，/bg deny %[1]d 拒絕，或 /fg %[2]d 切回。",
+		LangJapanese:           "⚠️ バックグラウンド #%[1]d が権限を要求しています。/bg allow %[1]d で許可、/bg deny %[1]d で拒否、/fg %[2]d で戻ります。",
+		LangSpanish:            "⚠️ La tarea #%[1]d necesita permiso. Usa /bg allow %[1]d para permitir, /bg deny %[1]d para denegar o /fg %[2]d para volver.",
+	},
+	MsgBgMultiplePending: {
+		LangEnglish:            "Multiple background tasks are waiting for permission. Use `/bg allow <n>` or `/bg deny <n>`.",
+		LangChinese:            "多个后台任务在等待权限。请用 `/bg allow <序号>` 或 `/bg deny <序号>`。",
+		LangTraditionalChinese: "多個背景任務在等待權限。請用 `/bg allow <序號>` 或 `/bg deny <序號>`。",
+		LangJapanese:           "複数のバックグラウンドタスクが権限を待っています。`/bg allow <番号>` または `/bg deny <番号>` を使ってください。",
+		LangSpanish:            "Varias tareas en segundo plano esperan permiso. Usa `/bg allow <n>` o `/bg deny <n>`.",
+	},
+	MsgBgSwitchOwnedByTask: {
+		LangEnglish:            "That session belongs to background task #%d. Use `/fg %d` instead.",
+		LangChinese:            "该会话属于后台任务 #%d，请改用 `/fg %d`。",
+		LangTraditionalChinese: "該會話屬於背景任務 #%d，請改用 `/fg %d`。",
+		LangJapanese:           "そのセッションはバックグラウンドタスク #%d に属します。代わりに `/fg %d` を使ってください。",
+		LangSpanish:            "Esa sesión pertenece a la tarea en segundo plano #%d. Usa `/fg %d` en su lugar.",
 	},
 	MsgWhoamiTitle: {
 		LangEnglish:            "🪪 **Your Identity**",
@@ -4275,6 +5085,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "思考/ツール進捗メッセージの表示切替, 引数: [global]",
 		LangSpanish:            "Alternar mensajes de progreso, arg: [global]",
 	},
+	MsgBuiltinCmdGoal: {
+		LangEnglish:            "Manage native goals: set/edit/show/pause/resume/clear/budget",
+		LangChinese:            "管理原生 Goal：设置/编辑/查看/暂停/恢复/清除/预算",
+		LangTraditionalChinese: "管理原生 Goal：設定/編輯/查看/暫停/恢復/清除/預算",
+		LangJapanese:           "ネイティブ Goal の設定・編集・表示・停止・再開・削除・予算",
+		LangSpanish:            "Gestionar objetivos nativos: crear/editar/ver/pausar/reanudar/eliminar/presupuesto",
+	},
 	MsgBuiltinCmdCompress: {
 		LangEnglish:            "Compress conversation context",
 		LangChinese:            "压缩会话上下文",
@@ -4282,12 +5099,33 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "会話コンテキストを圧縮",
 		LangSpanish:            "Comprimir contexto de conversación",
 	},
+	MsgBuiltinCmdRetry: {
+		LangEnglish:            "Retry or replace the latest user message, arg: [new text]",
+		LangChinese:            "撤回并重试上一条用户消息，参数：[新内容]",
+		LangTraditionalChinese: "撤回並重試上一條使用者訊息，參數：[新內容]",
+		LangJapanese:           "直前のユーザーメッセージを再試行・置換、引数: [新しい内容]",
+		LangSpanish:            "Reintentar o reemplazar el último mensaje, arg: [texto nuevo]",
+	},
 	MsgBuiltinCmdStop: {
 		LangEnglish:            "Stop current execution",
 		LangChinese:            "停止当前执行",
 		LangTraditionalChinese: "停止當前執行",
 		LangJapanese:           "現在の実行を停止",
 		LangSpanish:            "Detener ejecución actual",
+	},
+	MsgBuiltinCmdBg: {
+		LangEnglish:            "Keep the current task running in the background and start a new conversation",
+		LangChinese:            "让当前任务在后台继续运行，并开启新会话",
+		LangTraditionalChinese: "讓目前的任務在背景繼續執行，並開啟新會話",
+		LangJapanese:           "現在のタスクをバックグラウンドで続行し、新しい会話を開始",
+		LangSpanish:            "Mantén la tarea en segundo plano y comienza una conversación nueva",
+	},
+	MsgBuiltinCmdFg: {
+		LangEnglish:            "Choose a background conversation or return with /fg <n>",
+		LangChinese:            "选择后台会话，或用 /fg <序号> 切回",
+		LangTraditionalChinese: "選擇背景會話，或用 /fg <序號> 切回",
+		LangJapanese:           "会話を選択するか /fg <番号> で戻る",
+		LangSpanish:            "Elige una conversación o vuelve con /fg <n>",
 	},
 	MsgBuiltinCmdCron: {
 		LangEnglish:            "Manage scheduled tasks, arg: [add|list|exec|del|enable|disable]",
