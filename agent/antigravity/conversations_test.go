@@ -299,3 +299,26 @@ func TestListAgyConversations_WindowsDriveURIs(t *testing.T) {
 		t.Fatalf("sessions = %+v, want [lower-drive upper-drive]", sessions)
 	}
 }
+
+func TestDeleteSession_RejectsDotPath(t *testing.T) {
+	homeDir := t.TempDir()
+	t.Setenv("HOME", homeDir)
+	convDir := filepath.Join(homeDir, ".gemini", "antigravity-cli", "conversations")
+	if err := os.MkdirAll(convDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(convDir, "keep.db"), []byte("db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if found, err := deleteAgyConversation("."); found || err != nil {
+		t.Fatalf("deleteAgyConversation(\".\") = (%v, %v), want (false, nil)", found, err)
+	}
+	a := &Agent{workDir: t.TempDir()}
+	if err := a.DeleteSession(context.Background(), "."); err == nil {
+		t.Fatal("DeleteSession(\".\") error = nil, want invalid session id")
+	}
+	if _, err := os.Stat(filepath.Join(convDir, "keep.db")); err != nil {
+		t.Fatalf("keep.db was unexpectedly affected: %v", err)
+	}
+}

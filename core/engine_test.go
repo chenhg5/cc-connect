@@ -797,6 +797,22 @@ func waitDeleteModePhase(t *testing.T, e *Engine, sessionKey, targetPhase string
 	t.Fatalf("timed out waiting for delete mode phase %q", targetPhase)
 }
 
+// waitDeleteModeResultCard waits for the async delete-mode submission to push
+// its result card. The result phase is recorded just before RefreshCard, so
+// polling only the phase can observe the state before the card is stored.
+func waitDeleteModeResultCard(t *testing.T, p *stubCardPlatform) []*Card {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if cards := p.getRefreshedCards(); len(cards) > 0 {
+			return cards
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("timed out waiting for refreshed delete-mode result card")
+	return nil
+}
+
 type stubProviderAgent struct {
 	stubAgent
 	providers []ProviderConfig
@@ -4657,6 +4673,21 @@ func TestCmdHelp_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	}
 }
 
+func TestCmdHelp_AdvertisesBackgroundLanes(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangChinese)
+	e.SetBackgroundConfig(true, 3)
+	msg := &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}
+
+	e.cmdHelp(p, msg)
+
+	want := e.i18n.T(MsgHelp) + "\n\n/bg [list|show <n>|history [page]|stop <n>|allow|deny <n>]\n  " + e.i18n.T(MsgBuiltinCmdBg) +
+		"\n\n/fg [n]\n  " + e.i18n.T(MsgBuiltinCmdFg)
+	if len(p.sent) != 1 || p.sent[0] != want {
+		t.Fatalf("help text = %q, want the legacy help plus the /bg and /fg section", p.sent)
+	}
+}
+
 func TestCmdList_UsesLegacyTextOnPlatformWithoutCardSupport(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	sessions := []AgentSessionInfo{{ID: "session-a", Summary: "First session", MessageCount: 3, ModifiedAt: time.Date(2026, 3, 11, 2, 0, 0, 0, time.UTC)}}
@@ -5210,10 +5241,7 @@ func TestDeleteMode_ConfirmAndSubmitDeletesSelectedSessions(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
@@ -5246,10 +5274,7 @@ func TestDeleteMode_SubmitReportsMissingSelectedSessions(t *testing.T) {
 	}
 	// Wait for async deletion to complete.
 	waitDeleteModePhase(t, e, msg.SessionKey, "result")
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	resultText := pushedCard.RenderText()
 	if !strings.Contains(resultText, "Session deleted: One") {
@@ -5354,10 +5379,8 @@ func TestDeleteMode_SubmitBlocksActiveSession(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
-	if len(p.getRefreshedCards()) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
-	pushedCard := p.getRefreshedCards()[len(p.getRefreshedCards())-1]
+	refreshed := waitDeleteModeResultCard(t, p)
+	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Cannot delete the currently active session") {
 		t.Fatalf("result text = %q, want active-session warning", pushedCard.RenderText())
 	}
@@ -5463,10 +5486,7 @@ func TestDeleteMode_FormSubmitShowsConfirmThenDeletes(t *testing.T) {
 	if got, want := strings.Join(agent.deleted, ","), "session-1,session-3"; got != want {
 		t.Fatalf("deleted = %q, want %q", got, want)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected pushed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	pushedCard := refreshed[len(refreshed)-1]
 	if !strings.Contains(pushedCard.RenderText(), "Session deleted: One") {
 		t.Fatalf("result text = %q, want delete result", pushedCard.RenderText())
@@ -5556,6 +5576,73 @@ func TestCmdModel_UsesInlineButtonsOnButtonOnlyPlatform(t *testing.T) {
 	}
 	if got := p.buttonRows[0][0].Data; got != "cmd:/model switch 1" {
 		t.Fatalf("first /model button = %q, want %q", got, "cmd:/model switch 1")
+	}
+}
+
+func TestCmdModel_FiltersDiscoveredModelsToActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.5",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "deepseek/deepseek-v4-pro"},
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if len(p.buttonRows) != 1 || len(p.buttonRows[0]) != 2 {
+		t.Fatalf("button rows = %#v, want only two openai models", p.buttonRows)
+	}
+	if strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model reply should not include other provider models:\n%s", p.buttonContent)
+	}
+}
+
+func TestCmdModel_NumberSwitchUsesFilteredProviderModels(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.4",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "deepseek/deepseek-v4-pro"},
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"switch", "2"})
+
+	if got := agent.GetModel(); got != "openai/gpt-5.5" {
+		t.Fatalf("model = %q, want openai/gpt-5.5", got)
+	}
+}
+
+func TestCmdModel_KeepsCrossProviderListWithoutActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "anthropic/claude-sonnet-4.6"},
+		models: []ModelOption{
+			{Name: "anthropic/claude-sonnet-4.6"},
+			{Name: "openai/gpt-5.5", Alias: "gpt-5.5"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if !strings.Contains(p.buttonContent, "openai/gpt-5.5") {
+		t.Fatalf("/model without an active provider should keep every provider's models:\n%s", p.buttonContent)
 	}
 }
 
@@ -13130,10 +13217,123 @@ func TestBuildSenderPrompt_Enabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "")
+	result := e.buildSenderPrompt("hello world", "user123", "Alice", "feishu", "feishu:channel42:user123", "", 0)
 	expected := "[cc-connect sender_id=user123 sender_name=\"Alice\" platform=feishu chat_id=channel42]\nhello world"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtUsesConfiguredZone(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	loc, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e.SetInjectSentAt(true, loc)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", ms)
+	expected := "[cc-connect sender_id=u1 sender_name=\"Alice\" platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	if result != expected {
+		t.Fatalf("got %q, want %q", result, expected)
+	}
+
+	result = e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+	expected = "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	if result != expected {
+		t.Fatalf("no-name: got %q, want %q", result, expected)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtOffByDefault(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 1797424205000)
+	if strings.Contains(result, "sent_at") {
+		t.Fatalf("sent_at must be opt-in, got %q", result)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtSkippedWithoutTime(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, time.UTC)
+
+	result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 0)
+	if strings.Contains(result, "sent_at") {
+		t.Fatalf("no platform time should mean no sent_at, got %q", result)
+	}
+}
+
+func TestBuildSenderPrompt_SentAtNeedsInjectSender(t *testing.T) {
+	e := newTestEngine()
+	e.SetInjectSentAt(true, time.UTC)
+
+	if result := e.buildSenderPrompt("hi", "u1", "Alice", "telegram", "telegram:42:u1", "42", 1797424205000); result != "hi" {
+		t.Fatalf("inject_sender off must leave content raw, got %q", result)
+	}
+}
+
+// A config reload (SetInjectSentAt) can run while message goroutines build
+// prompts. Readers must never see half of an update: with the two configs below
+// a torn read would show sent_at in UTC (+0000), which neither config allows.
+// Run with -race to also catch unsynchronized access.
+func TestBuildSenderPrompt_SentAtReloadWhilePrompting(t *testing.T) {
+	shanghai, err := time.LoadLocation("Asia/Shanghai")
+	if err != nil {
+		t.Skipf("tzdata unavailable: %v", err)
+	}
+	e := newTestEngine()
+	e.SetInjectSender(true)
+	e.SetInjectSentAt(true, shanghai)
+
+	ms := time.Date(2026, 12, 16, 12, 30, 5, 0, time.UTC).UnixMilli()
+	withSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42 sent_at=\"2026-12-16 20:30:05 +0800\"]\nhi"
+	withoutSentAt := "[cc-connect sender_id=u1 platform=telegram chat_id=42]\nhi"
+
+	stop := make(chan struct{})
+	var reloads sync.WaitGroup
+	reloads.Add(1)
+	go func() {
+		defer reloads.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.SetInjectSentAt(false, time.UTC)
+			} else {
+				e.SetInjectSentAt(true, shanghai)
+			}
+		}
+	}()
+
+	var readers sync.WaitGroup
+	errs := make(chan string, 4)
+	for r := 0; r < 4; r++ {
+		readers.Add(1)
+		go func() {
+			defer readers.Done()
+			for i := 0; i < 2000; i++ {
+				got := e.buildSenderPrompt("hi", "u1", "", "telegram", "telegram:42:u1", "42", ms)
+				if got != withSentAt && got != withoutSentAt {
+					errs <- got
+					return
+				}
+			}
+		}()
+	}
+	readers.Wait()
+	close(stop)
+	reloads.Wait()
+	close(errs)
+	for got := range errs {
+		t.Fatalf("prompt built from a torn sent_at config: %q", got)
 	}
 }
 
@@ -13141,7 +13341,7 @@ func TestBuildSenderPrompt_Disabled(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(false)
 
-	result := e.buildSenderPrompt("hello", "user1", "Alice", "feishu", "feishu:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "user1", "Alice", "feishu", "feishu:ch:user1", "", 0)
 	if result != "hello" {
 		t.Fatalf("expected raw content when disabled, got %q", result)
 	}
@@ -13151,7 +13351,7 @@ func TestBuildSenderPrompt_EmptyUserID(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello", "", "Bob", "telegram", "telegram:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "", "Bob", "telegram", "telegram:ch:user1", "", 0)
 	if result != "hello" {
 		t.Fatalf("expected raw content when userID is empty, got %q", result)
 	}
@@ -13161,7 +13361,7 @@ func TestBuildSenderPrompt_EmptyUserName(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "")
+	result := e.buildSenderPrompt("hello", "user1", "", "feishu", "feishu:ch:user1", "", 0)
 	expected := "[cc-connect sender_id=user1 platform=feishu chat_id=ch]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -13172,7 +13372,7 @@ func TestBuildSenderPrompt_NameWithSpaces(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "")
+	result := e.buildSenderPrompt("hi", "U999", "Jim Tang", "slack", "slack:C012:U999", "", 0)
 	expected := "[cc-connect sender_id=U999 sender_name=\"Jim Tang\" platform=slack chat_id=C012]\nhi"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -13219,7 +13419,7 @@ func TestBuildSenderPrompt_DifferentPlatforms(t *testing.T) {
 		{"slack", "slack:C012345:carol", "C012345"},
 	}
 	for _, tc := range platforms {
-		result := e.buildSenderPrompt("msg", "uid", "TestUser", tc.platform, tc.sessionKey, "")
+		result := e.buildSenderPrompt("msg", "uid", "TestUser", tc.platform, tc.sessionKey, "", 0)
 		if !strings.Contains(result, "platform="+tc.platform) {
 			t.Errorf("missing platform=%s in %q", tc.platform, result)
 		}
@@ -13233,7 +13433,7 @@ func TestBuildSenderPrompt_SanitizesSpecialChars(t *testing.T) {
 	e := newTestEngine()
 	e.SetInjectSender(true)
 
-	result := e.buildSenderPrompt("hi", "U1", "Evil\"Name\nInject", "slack", "slack:C1:U1", "")
+	result := e.buildSenderPrompt("hi", "U1", "Evil\"Name\nInject", "slack", "slack:C1:U1", "", 0)
 	if strings.Contains(result, `"Name`) || strings.Contains(result, "\n"+`Inject`) {
 		t.Fatalf("quotes/newlines should be sanitized, got %q", result)
 	}
@@ -13248,7 +13448,7 @@ func TestBuildSenderPrompt_ChannelKeyOverridesSessionKey(t *testing.T) {
 
 	// When channelKey is provided, it should be used as chat_id instead of
 	// extracting from sessionKey (which would give "g" for dingtalk).
-	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX")
+	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "cidXXX", 0)
 	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -13261,7 +13461,7 @@ func TestBuildSenderPrompt_FallbackWithoutChannelKey(t *testing.T) {
 
 	// When channelKey is empty, extractChannelID heuristic should detect
 	// the 4-segment format and extract the correct channel.
-	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "")
+	result := e.buildSenderPrompt("hello", "staff1", "Alice", "dingtalk", "dingtalk:g:cidXXX:staff1", "", 0)
 	expected := "[cc-connect sender_id=staff1 sender_name=\"Alice\" platform=dingtalk chat_id=cidXXX]\nhello"
 	if result != expected {
 		t.Fatalf("got %q, want %q", result, expected)
@@ -16771,6 +16971,91 @@ func (p *slowSendPlatform) Send(ctx context.Context, rc any, content string) err
 	}
 	time.Sleep(p.sendDelay)
 	return p.stubPlatformEngine.Send(ctx, rc, content)
+}
+
+type deadlineBlockingPlatform struct {
+	stubPlatformEngine
+}
+
+func (p *deadlineBlockingPlatform) Send(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p *deadlineBlockingPlatform) Reply(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Every path that delivers the final answer — plain send, reply and the rich
+// card fallback that calls Send directly — must return when the platform does
+// not answer, instead of holding the turn's goroutine forever.
+func TestPlatformSendPaths_HonourDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &deadlineBlockingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"send", func() error { return e.sendWithError(p, "ctx", "text") }},
+		{"reply", func() error { return e.replyWithError(p, "ctx", "text") }},
+		{"rendered-card-send", func() error { return e.sendAlreadyRenderedWithError(p, "ctx", "text") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			err := tc.call()
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("call took %v; deadline was not applied", elapsed)
+			}
+		})
+	}
+}
+
+type footerDeadlinePlatform struct {
+	stubPlatformEngine
+	inlineSends int
+}
+
+func (p *footerDeadlinePlatform) SendWithStatusFooter(ctx context.Context, rc any, content, footer string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A footer send that times out may already have been delivered, so the
+// fallback that resends the same chunk inline must not run: it would use a
+// fresh deadline and show the user a duplicate message.
+func TestSendChunksWithStatusFooter_NoDuplicateAfterDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &footerDeadlinePlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	sendFn := func(Platform, any, string) error {
+		p.inlineSends++
+		return nil
+	}
+
+	start := time.Now()
+	if ok := sendChunksWithStatusFooter(context.Background(), p, "ctx", "body", "footer", sendFn); ok {
+		t.Fatal("sendChunksWithStatusFooter = true, want false after footer deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("call took %v; deadline was not applied", elapsed)
+	}
+	if p.inlineSends != 0 {
+		t.Fatalf("inline fallback ran %d time(s); resending after a timeout duplicates the chunk", p.inlineSends)
+	}
 }
 
 // startUnsolicitedReaderWithPartial starts a reader and feeds it a multi-chunk

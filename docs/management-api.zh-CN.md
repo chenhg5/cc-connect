@@ -449,6 +449,11 @@ GET /api/v1/status?token=mgmt-secret
 
 会话是项目内的对话上下文。会话由 `session_key`（格式：`platform:chatId:userId`）标识，命名会话还可通过内部 `id` 标识（例如 `/new work` 会创建命名会话）。
 
+> **后台任务** #1 保留基础 `session_key`，后续任务使用 `<session_key>#bg-<n>` 形式的内部会话标识。
+> `GET /sessions` 可能返回这些标识。请勿自行拼接或将其用于 `POST /switch`、`DELETE`，
+> 这些操作会直接影响对应任务的会话记录。请在聊天中通过 `/bg list`、`/bg history` 和
+> `/bg show <序号>` 查看任务和归档会话，用 `/fg <序号>` 切回前台。
+
 #### GET /api/v1/projects/{name}/sessions
 
 列出项目的会话列表。

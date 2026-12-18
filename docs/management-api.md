@@ -449,6 +449,13 @@ Updates project settings. Only provided fields are updated.
 
 Sessions are conversation contexts within a project. A session is identified by a `session_key` (format: `platform:chatId:userId`) and optionally by an internal `id` for named sessions (e.g. `/new work` creates a named session).
 
+> **Background tasks** keep the base `session_key` for task #1. Later tasks
+> use internal keys such as `<session_key>#bg-<n>`. `GET /sessions` may
+> return these keys. Avoid constructing them or using them with `POST /switch`
+> or `DELETE`, which act on a specific transcript. Use `/bg list`,
+> `/bg history` and `/bg show <n>` in chat to inspect tasks, including archived
+> conversations. Use `/fg <n>` to bring a conversation to the foreground.
+
 #### GET /api/v1/projects/{name}/sessions
 
 Lists sessions for a project with summary info including the last message preview.

@@ -63,6 +63,16 @@ func resolveResetOnIdle(configured *int) (time.Duration, bool) {
 	return time.Duration(defaultResetOnIdleMins) * time.Minute, true
 }
 
+// applyAgentSessionIdleTimeout distinguishes an omitted setting from zero
+// both at startup and after a live reload.
+func applyAgentSessionIdleTimeout(engine *core.Engine, configured *int) {
+	if configured == nil {
+		engine.ResetAgentSessionIdleTimeout()
+		return
+	}
+	engine.SetAgentSessionIdleTimeout(time.Duration(*configured) * time.Minute)
+}
+
 // logSizeSource describes where the resolved log size came from, so the
 // caller can log it and operators can audit the active setting without
 // grepping systemd/launchd definitions.
@@ -757,6 +767,9 @@ func main() {
 			engine.SetMaxQueuedMessages(*cfg.Queue.MaxDepth)
 		}
 
+		// Wire background conversation lanes (/bg, /fg).
+		engine.SetBackgroundConfig(cfg.Background.Resolve())
+
 		// Wire auto-compress settings
 		if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
 			minGap := 30 * time.Minute
@@ -774,23 +787,20 @@ func main() {
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
 		engine.SetModelScope(proj.ModelScope)
+		engine.SetAutoNameSessions(proj.AutoNameSessions)
 		if defaulted {
 			slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 				"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 		}
-		if proj.AgentSessionIdleTimeoutMins != nil {
-			mins := *proj.AgentSessionIdleTimeoutMins
-			if mins <= 0 {
-				engine.SetAgentSessionIdleTimeout(0)
-			} else {
-				engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
-			}
-		}
+		applyAgentSessionIdleTimeout(engine, proj.AgentSessionIdleTimeoutMins)
+
+		engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 		// Wire sender injection
 		if proj.InjectSender != nil {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
+		applySentAtConfig(engine, &proj)
 
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
@@ -1299,6 +1309,13 @@ func main() {
 			if v, ok := updates["rate_limit_window_secs"].(float64); ok {
 				iv := int(v)
 				u.RateLimitWindow = &iv
+			}
+			if v, ok := updates["background_enabled"].(bool); ok {
+				u.BackgroundEnabled = &v
+			}
+			if v, ok := updates["background_max_tasks"].(float64); ok {
+				iv := int(v)
+				u.BackgroundMaxTasks = &iv
 			}
 			return config.SaveGlobalSettings(u)
 		})
@@ -1975,22 +1992,14 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
 	engine.SetModelScope(proj.ModelScope)
+	engine.SetAutoNameSessions(proj.AutoNameSessions)
 	if defaulted {
 		slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 			"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 	}
-	if proj.AgentSessionIdleTimeoutMins != nil {
-		mins := *proj.AgentSessionIdleTimeoutMins
-		if mins <= 0 {
-			engine.SetAgentSessionIdleTimeout(0)
-		} else {
-			engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
-		}
-	} else {
-		// A reload may remove this option after timers were scheduled; reset
-		// explicitly so those stale idle-close timers cannot fire later.
-		engine.SetAgentSessionIdleTimeout(0)
-	}
+	applyAgentSessionIdleTimeout(engine, proj.AgentSessionIdleTimeoutMins)
+
+	engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 	// Reload instant reply
 	if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {
@@ -2011,8 +2020,13 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		engine.SetStopHookEvent(core.HookEventSessionEnded)
 	}
 
+	// Background lanes (/bg, /fg): reload enabled/max_tasks without a daemon
+	// restart, which would mark every running lane interrupted.
+	engine.SetBackgroundConfig(cfg.Background.Resolve())
+
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
+	applySentAtConfig(engine, proj)
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
@@ -2330,4 +2344,19 @@ func resolveAutoCompressOverheadTokens(configured *int) int {
 		return *configured
 	}
 	return core.DefaultAutoCompressOverheadTokens
+}
+
+// applySentAtConfig wires inject_sent_at / sent_at_timezone. An unknown zone
+// name is logged and falls back to the host's local time zone.
+func applySentAtConfig(engine *core.Engine, proj *config.ProjectConfig) {
+	var loc *time.Location
+	if name := strings.TrimSpace(proj.SentAtTimezone); name != "" {
+		l, err := time.LoadLocation(name)
+		if err != nil {
+			slog.Warn("invalid sent_at_timezone, using host local time", "project", proj.Name, "sent_at_timezone", name, "error", err)
+		} else {
+			loc = l
+		}
+	}
+	engine.SetInjectSentAt(proj.InjectSentAt != nil && *proj.InjectSentAt, loc)
 }
