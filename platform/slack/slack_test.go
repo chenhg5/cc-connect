@@ -1,13 +1,17 @@
 package slack
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/slack-go/slack"
 	"github.com/slack-go/slack/slackevents"
 	"github.com/slack-go/slack/socketmode"
 
@@ -405,5 +409,102 @@ func TestDedupKey(t *testing.T) {
 	// the empty string as a duplicate, so such events are never swallowed.
 	if got := dedupKey("C1", ""); got != "" {
 		t.Errorf("dedupKey with empty ts = %q, want empty", got)
+	}
+}
+
+func TestParseReconnectMaxBackoff(t *testing.T) {
+	if got, err := parseReconnectMaxBackoff(nil); err != nil || got != defaultSlackReconnectMaxBackoff {
+		t.Fatalf("nil -> (%v, %v), want (%v, nil)", got, err, defaultSlackReconnectMaxBackoff)
+	}
+	if got, err := parseReconnectMaxBackoff("5m"); err != nil || got != 5*time.Minute {
+		t.Fatalf("\"5m\" -> (%v, %v), want (5m, nil)", got, err)
+	}
+	if got, err := parseReconnectMaxBackoff("90s"); err != nil || got != 90*time.Second {
+		t.Fatalf("\"90s\" -> (%v, %v), want (90s, nil)", got, err)
+	}
+	if got, err := parseReconnectMaxBackoff(120); err != nil || got != 2*time.Minute {
+		t.Fatalf("120 -> (%v, %v), want (2m, nil)", got, err)
+	}
+	for _, bad := range []any{"0s", "-5m", "nope", 0, -10, true} {
+		if _, err := parseReconnectMaxBackoff(bad); err == nil {
+			t.Fatalf("expected error for invalid reconnect_max_backoff %#v", bad)
+		}
+	}
+}
+
+func TestRunSocketMode_CapsOversizedBackoffAndRestarts(t *testing.T) {
+	p := &Platform{reconnectMaxBackoff: 60 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancel = cancel
+
+	var runs atomic.Int32
+	restarted := make(chan struct{})
+	p.socketRunWG.Add(1)
+	go func() {
+		defer p.socketRunWG.Done()
+		p.runSocketMode(ctx, func(runCtx context.Context) error {
+			if runs.Add(1) == 1 {
+				p.handleEvent(socketmode.Event{
+					Type: socketmode.EventTypeConnectionError,
+					Data: &slack.ConnectionErrorEvent{
+						Attempt:  16,
+						Backoff:  2 * time.Hour,
+						ErrorObj: errors.New("dial tcp: network unreachable"),
+					},
+				})
+				<-runCtx.Done()
+				return runCtx.Err()
+			}
+			close(restarted)
+			<-runCtx.Done()
+			return runCtx.Err()
+		})
+	}()
+
+	select {
+	case <-restarted:
+	case <-time.After(2 * time.Second):
+		_ = p.Stop()
+		t.Fatalf("runSocketMode did not restart within cap (runs=%d)", runs.Load())
+	}
+
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+}
+
+func TestRunSocketMode_ConnectedClearsPendingCapTimer(t *testing.T) {
+	p := &Platform{reconnectMaxBackoff: 80 * time.Millisecond}
+	ctx, cancel := context.WithCancel(context.Background())
+	p.cancel = cancel
+
+	var runs atomic.Int32
+	firstEntered := make(chan struct{})
+	p.socketRunWG.Add(1)
+	go func() {
+		defer p.socketRunWG.Done()
+		p.runSocketMode(ctx, func(runCtx context.Context) error {
+			if runs.Add(1) == 1 {
+				close(firstEntered)
+			}
+			<-runCtx.Done()
+			return runCtx.Err()
+		})
+	}()
+
+	<-firstEntered
+	p.handleEvent(socketmode.Event{
+		Type: socketmode.EventTypeConnectionError,
+		Data: &slack.ConnectionErrorEvent{Attempt: 15, Backoff: time.Hour, ErrorObj: errors.New("blip")},
+	})
+	p.handleEvent(socketmode.Event{Type: socketmode.EventTypeConnected})
+
+	time.Sleep(160 * time.Millisecond)
+	if got := runs.Load(); got != 1 {
+		_ = p.Stop()
+		t.Fatalf("runs = %d, want 1 (EventTypeConnected must cancel pending cap timer)", got)
+	}
+	if err := p.Stop(); err != nil {
+		t.Fatalf("Stop: %v", err)
 	}
 }
