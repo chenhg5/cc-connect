@@ -83,16 +83,21 @@ func TestForegroundConfigErrorDetailsAreNotKeptInManagedLog(t *testing.T) {
 			var stdout bytes.Buffer
 			cmd.Stdout = &stdout
 			cmd.Stderr = slave
-			err = cmd.Run()
+			if err := cmd.Start(); err != nil {
+				t.Fatal(err)
+			}
 			_ = slave.Close()
+			// Drain the PTY while the helper is running, before the last
+			// slave close can discard unread output on macOS.
+			terminalOutput, readErr := io.ReadAll(master)
+			err = cmd.Wait()
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != 1 || stdout.Len() != 0 {
 				t.Fatalf("expected startup failure and empty stdout, got error %v, stdout length %d", err, stdout.Len())
 			}
-			terminalOutput, err := io.ReadAll(master)
 			// Linux reports EIO when the last slave closes; BSDs return EOF.
-			if err != nil && !errors.Is(err, syscall.EIO) {
-				t.Fatal(err)
+			if readErr != nil && !errors.Is(readErr, syscall.EIO) {
+				t.Fatal(readErr)
 			}
 
 			if !managedLog {
