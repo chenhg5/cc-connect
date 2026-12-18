@@ -18,7 +18,7 @@ func (p *Platform) SessionActorAllowed(key, actor string) bool {
 	if actor == "" || len(parts) < 2 || parts[0] != p.Name() || parts[1] == "" {
 		return false
 	}
-	if p.strictInbound && !core.AllowList(p.allowFrom, actor) {
+	if p.strictInbound && !core.AllowList(p.allowFromForChat(parts[1]), actor) {
 		return false
 	}
 	if len(parts) == 2 {
