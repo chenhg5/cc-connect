@@ -143,6 +143,11 @@ func New(opts map[string]any) (core.Agent, error) {
 
 func (a *Agent) Name() string { return "tmux" }
 
+// SupportsConcurrentSessions reports whether each lane gets its own tmux
+// window. With the default shared window, two lanes would type into the same
+// pane and read each other's scrollback.
+func (a *Agent) SupportsConcurrentSessions() bool { return a.windowPerSession }
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.RLock()
 	sessionName := a.sessionName

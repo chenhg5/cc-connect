@@ -2,7 +2,6 @@ package antigravity
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -15,10 +14,15 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
+
+const agyMaxStderrBytes = 64 * 1024
+
+var agyKillGrace = 2 * time.Second
 
 // antigravitySession manages multi-turn conversations with the Antigravity CLI (agy).
 type antigravitySession struct {
@@ -172,7 +176,14 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 
 	slog.Debug("antigravitySession: launching", "resume", isResume, "args", core.RedactArgs(args))
 	cmd := exec.CommandContext(ctx, as.cmd, args...)
-	cmd.WaitDelay = 1 * time.Second
+	turnDone := make(chan struct{})
+	grace := agyKillGrace
+	prepareCmdForKill(cmd)
+	cmd.Cancel = func() error {
+		go terminateAgyProcess(cmd, turnDone, grace)
+		return nil
+	}
+	cmd.WaitDelay = grace + time.Second
 	cmd.Dir = as.workDir
 	env := os.Environ()
 	if len(as.extraEnv) > 0 {
@@ -190,8 +201,8 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		return fmt.Errorf("antigravitySession: stdout pipe: %w", err)
 	}
 
-	var stderrBuf bytes.Buffer
-	cmd.Stderr = &stderrBuf
+	stderrBuf := newCappedTailBuffer(agyMaxStderrBytes)
+	cmd.Stderr = stderrBuf
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("antigravitySession: start: %w", err)
@@ -201,7 +212,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 	as.wg.Add(1)
 	go func() {
 		defer cancel()
-		as.readLoop(ctx, cmd, stdout, &stderrBuf, append(imageRefs, filePaths...), preEntries, preConversations, time.Now())
+		as.readLoop(ctx, cmd, stdout, stderrBuf, turnDone, append(imageRefs, filePaths...), preEntries, preConversations, time.Now(), strings.TrimSpace(fullPrompt) == "/compact")
 	}()
 
 	return nil
@@ -271,7 +282,60 @@ func (as *antigravitySession) buildAntigravityArgs(chatID string, isResume bool,
 	return args
 }
 
-func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time) {
+func terminateAgyProcess(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+	_ = signalProcessGroup(cmd, syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(grace):
+	}
+	_ = forceKillCmd(cmd)
+}
+
+type cappedTailBuffer struct {
+	mu        sync.Mutex
+	maxBytes  int
+	buf       []byte
+	truncated bool
+}
+
+func newCappedTailBuffer(maxBytes int) *cappedTailBuffer {
+	return &cappedTailBuffer{maxBytes: maxBytes}
+}
+
+func (b *cappedTailBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.maxBytes <= 0 {
+		return len(p), nil
+	}
+	if len(p) > b.maxBytes {
+		b.buf = append(b.buf[:0], p[len(p)-b.maxBytes:]...)
+		b.truncated = true
+		return len(p), nil
+	}
+	excess := len(b.buf) + len(p) - b.maxBytes
+	if excess > 0 {
+		copy(b.buf, b.buf[excess:])
+		b.buf = b.buf[:len(b.buf)-excess]
+		b.truncated = true
+	}
+	b.buf = append(b.buf, p...)
+	return len(p), nil
+}
+
+func (b *cappedTailBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.buf) == 0 {
+		return ""
+	}
+	if b.truncated {
+		return "...(stderr truncated)\n" + string(b.buf)
+	}
+	return string(b.buf)
+}
+
+func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *cappedTailBuffer, turnDone chan struct{}, tempFiles []string, preEntries, preConversations map[string]bool, sendStartedAt time.Time, compact bool) {
 	defer as.wg.Done()
 	hasResponse := false
 	reportedError := false
@@ -282,6 +346,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		}
 
 		err := cmd.Wait()
+		// Cancellation closes stdout before the process finishes its SIGTERM cleanup.
+		close(turnDone)
 
 		// Detect conversation ID if this was the first turn of a fresh session.
 		// agy may flush the chat file only while the process is exiting, so wait
@@ -316,6 +382,8 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 		sid := as.CurrentSessionID()
 		stderrMsg := redactAgyStderr(stderrBuf.String(), cmd.Env)
 		var processErr error
+		// A successful native /compact can write a checkpoint without any text.
+		compacted := compact && parser.checkpointDone && parser.resultSucceeded
 		// Only a nonblank terminal response can override a late process error.
 		if err != nil && !reportedError && !parser.resultHasResponse {
 			if stderrMsg != "" {
@@ -323,7 +391,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			} else {
 				processErr = fmt.Errorf("agy process failed: %w", err)
 			}
-		} else if !hasResponse && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
+		} else if !hasResponse && !compacted && !reportedError && as.ctx.Err() == nil && (parser.resultReceived || ctx.Err() == nil) {
 			if stderrMsg != "" {
 				processErr = fmt.Errorf("agy returned no response: %s", stderrMsg)
 			} else {
