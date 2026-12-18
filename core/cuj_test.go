@@ -894,6 +894,38 @@ func TestCUJ_B17_AutoNameSessionsFromIdentity(t *testing.T) {
 	}
 }
 
+// TestEngine_AutoNameSessionsReloadRace toggles auto_name_sessions, as a
+// config reload does, while messages are processed. Run it with -race.
+func TestEngine_AutoNameSessionsReloadRace(t *testing.T) {
+	env := newCUJEnv(t)
+	stop := make(chan struct{})
+	toggled := make(chan struct{})
+	go func() {
+		defer close(toggled)
+		for i := 0; ; i++ {
+			select {
+			case <-stop:
+				return
+			default:
+				env.engine.SetAutoNameSessions(i%2 == 0)
+			}
+		}
+	}()
+	const users = 8
+	keys := make([]string, 0, users)
+	for i := 0; i < users; i++ {
+		keys = append(keys, env.userSends(fmt.Sprintf("racer%d", i), "hello"))
+	}
+	env.waitFor("all replies", 5*time.Second, func() bool {
+		return len(env.plat.getSent()) >= users
+	})
+	close(stop)
+	<-toggled
+	for _, key := range keys {
+		env.waitForSessionIdle(env.activeSession(key))
+	}
+}
+
 func TestEngine_AutoNameSessionsDisabledLeavesNameEmpty(t *testing.T) {
 	env := newCUJEnv(t)
 	key := env.userSends("dave", "hello")

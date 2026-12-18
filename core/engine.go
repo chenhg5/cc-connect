@@ -460,8 +460,9 @@ type Engine struct {
 	autoCompressAllowHeuristic bool
 	resetOnIdle                time.Duration
 	// autoNameSessions names new sessions after the chat/sender identity of
-	// their first message (config: auto_name_sessions).
-	autoNameSessions bool
+	// their first message (config: auto_name_sessions). It is atomic because a
+	// config reload sets it while sessions read it in processMessage.
+	autoNameSessions atomic.Bool
 
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
@@ -1069,14 +1070,15 @@ func (e *Engine) SetAutoCompressOverheadTokens(tokens int) {
 	e.autoCompressOverheadTokens = max(0, tokens)
 }
 
-// SetResetOnIdle configures automatic session rotation after prolonged inactivity.
-// A zero or negative duration disables the behavior.
 // SetAutoNameSessions enables naming new sessions after the chat and sender
-// identity of their first message instead of leaving them unnamed.
+// identity of their first message instead of leaving them unnamed. It is safe
+// to call while messages are being processed.
 func (e *Engine) SetAutoNameSessions(enabled bool) {
-	e.autoNameSessions = enabled
+	e.autoNameSessions.Store(enabled)
 }
 
+// SetResetOnIdle configures automatic session rotation after prolonged inactivity.
+// A zero or negative duration disables the behavior.
 func (e *Engine) SetResetOnIdle(d time.Duration) {
 	if d <= 0 {
 		e.resetOnIdle = 0
@@ -3531,7 +3533,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		UserID: msg.UserID, UserName: msg.UserName, ChatID: chatID,
 		ChatName: msg.ChatName, ChatType: msg.ChatType,
 	})
-	if e.autoNameSessions {
+	if e.autoNameSessions.Load() {
 		sessions.ApplyAutoName(session, sessionAutoName(msg))
 	}
 	// Ensure an interactiveState entry exists before taking the session lock.
