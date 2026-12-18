@@ -142,6 +142,16 @@ func newCodexSession(ctx context.Context, cliBin string, cliExtraArgs []string, 
 	return cs, nil
 }
 
+// SpawnsProcessPerTurn reports that exec mode runs one codex process per turn,
+// so there is no live process to steer: /ps and other mid-turn input must be
+// queued as the next turn instead of being handed to the running one, which
+// would only fail with "turn already in progress".
+func (cs *codexSession) SpawnsProcessPerTurn() bool {
+	return true
+}
+
+var _ core.PerTurnProcessSession = (*codexSession)(nil)
+
 // Send launches a codex subprocess.
 // If a threadID exists (from a prior turn or resume), uses `codex exec resume <id> <prompt>`.
 // Otherwise uses `codex exec <prompt>` to start a new conversation.

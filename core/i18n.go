@@ -365,21 +365,23 @@ const (
 	MsgModelSessionDefault          MsgKey = "model_session_default"
 	MsgModelSessionScopeUnsupported MsgKey = "model_session_scope_unsupported"
 
-	MsgStatusTitle           MsgKey = "status_title"
-	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
-	MsgModelCurrent          MsgKey = "model_current"
-	MsgModelChanged          MsgKey = "model_changed"
-	MsgModelChangeFailed     MsgKey = "model_change_failed"
-	MsgModelChangeQueued     MsgKey = "model_change_queued"
-	MsgModelCardSwitching    MsgKey = "model_card_switching"
-	MsgModelCardSwitched     MsgKey = "model_card_switched"
-	MsgModelCardSwitchFailed MsgKey = "model_card_switch_failed"
-	MsgModelNotSupported     MsgKey = "model_not_supported"
-	MsgModelSwitchSession    MsgKey = "model_switch_session"
-	MsgModelSwitchResponse   MsgKey = "model_switch_response"
-	MsgReasoningCurrent      MsgKey = "reasoning_current"
-	MsgReasoningChanged      MsgKey = "reasoning_changed"
-	MsgReasoningNotSupported MsgKey = "reasoning_not_supported"
+	MsgStatusTitle                  MsgKey = "status_title"
+	MsgReplyFooterRemaining         MsgKey = "reply_footer_remaining"
+	MsgModelCurrent                 MsgKey = "model_current"
+	MsgModelChanged                 MsgKey = "model_changed"
+	MsgModelChangeFailed            MsgKey = "model_change_failed"
+	MsgModelChangeQueued            MsgKey = "model_change_queued"
+	MsgModelCardSwitching           MsgKey = "model_card_switching"
+	MsgModelCardSwitched            MsgKey = "model_card_switched"
+	MsgModelCardSwitchFailed        MsgKey = "model_card_switch_failed"
+	MsgModelNotSupported            MsgKey = "model_not_supported"
+	MsgModelSwitchSession           MsgKey = "model_switch_session"
+	MsgModelSwitchResponse          MsgKey = "model_switch_response"
+	MsgReasoningCurrent             MsgKey = "reasoning_current"
+	MsgReasoningChanged             MsgKey = "reasoning_changed"
+	MsgReasoningSessionChanged      MsgKey = "reasoning_session_changed"
+	MsgReasoningSessionChangeQueued MsgKey = "reasoning_session_change_queued"
+	MsgReasoningNotSupported        MsgKey = "reasoning_not_supported"
 
 	MsgCompressNotSupported MsgKey = "compress_not_supported"
 	MsgCompressing          MsgKey = "compressing"
@@ -2877,6 +2879,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "推理強度已切換為 `%s`，新會話將使用此設定。",
 		LangJapanese:           "推論強度を `%s` に切り替えました。新しいセッションで使用されます。",
 		LangSpanish:            "Esfuerzo de razonamiento cambiado a `%s`. Las nuevas sesiones usarán esta configuración.",
+	},
+	MsgReasoningSessionChanged: {
+		LangEnglish:            "Reasoning effort for this session switched to `%s`. Other sessions and the default effort for new sessions are unchanged.",
+		LangChinese:            "当前会话的推理强度已切换为 `%s`，其他会话和新会话的默认推理强度不变。",
+		LangTraditionalChinese: "當前會話的推理強度已切換為 `%s`，其他會話和新會話的預設推理強度不變。",
+		LangJapanese:           "このセッションの推論強度を `%s` に切り替えました。他のセッションと新規セッションのデフォルトは変わりません。",
+		LangSpanish:            "El esfuerzo de razonamiento de esta sesión cambió a `%s`. Las demás sesiones y el valor predeterminado de las sesiones nuevas no cambian.",
+	},
+	MsgReasoningSessionChangeQueued: {
+		LangEnglish:            "Reasoning effort for this session switched to `%s`. A reply is still in progress; the new effort takes effect once it finishes. Other sessions are unchanged.",
+		LangChinese:            "当前会话的推理强度已切换为 `%s`。当前回复仍在进行中，新推理强度将在其完成后生效；其他会话不受影响。",
+		LangTraditionalChinese: "當前會話的推理強度已切換為 `%s`。當前回覆仍在進行中，新推理強度將在其完成後生效；其他會話不受影響。",
+		LangJapanese:           "このセッションの推論強度を `%s` に切り替えました。応答がまだ進行中のため、完了後に新しい推論強度が適用されます。他のセッションは変わりません。",
+		LangSpanish:            "El esfuerzo de razonamiento de esta sesión cambió a `%s`. Aún hay una respuesta en curso; el nuevo valor se aplicará cuando termine. Las demás sesiones no cambian.",
 	},
 	MsgReasoningNotSupported: {
 		LangEnglish:            "This agent does not support reasoning effort switching.",
