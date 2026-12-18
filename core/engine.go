@@ -516,6 +516,12 @@ type Engine struct {
 	observeSessionKey string // e.g. "slack:C123:U456" — target for forwarding
 	observeCancel     context.CancelFunc
 
+	// Short-lived cache of the agent's native session listing, used by the
+	// management API to resolve display names without a scan per request.
+	mgmtAgentSessionsMu sync.Mutex
+	mgmtAgentSessions   []AgentSessionInfo
+	mgmtAgentSessionsAt time.Time
+
 	// Interactive agent session management
 	interactiveMu     sync.Mutex
 	interactiveStates map[string]*interactiveState // key = sessionKey
@@ -17454,8 +17460,7 @@ func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager
 	if err == nil {
 		for _, as := range agentSessions {
 			if as.ID == agentID {
-				displayName = strings.ReplaceAll(as.Summary, "\n", " ")
-				displayName = strings.Join(strings.Fields(displayName), " ")
+				displayName = compactSessionDisplayName(as.Summary)
 				break
 			}
 		}

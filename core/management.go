@@ -1150,6 +1150,88 @@ func validateWorkspacePath(baseDir, target string) (string, error) {
 
 // ── Session endpoints ─────────────────────────────────────────
 
+// managementAgentSessionsTTL bounds how stale the native session listing used
+// for display names may be. Agent-side listing can be a full transcript scan,
+// and the web console hits the session list and detail endpoints together, so
+// the listing is shared across requests for a short window.
+const managementAgentSessionsTTL = 15 * time.Second
+
+// compactSessionDisplayName collapses newlines and repeated whitespace in an
+// agent-provided session summary so it fits on one line.
+func compactSessionDisplayName(name string) string {
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// managementAgentSessions returns the agent's native session listing, cached
+// per engine for managementAgentSessionsTTL. The lock is held across the scan
+// so concurrent requests wait for one listing instead of each starting their
+// own. Errors are not cached. Callers must not modify the returned slice.
+func (e *Engine) managementAgentSessions() []AgentSessionInfo {
+	if e == nil || e.agent == nil {
+		return nil
+	}
+	e.mgmtAgentSessionsMu.Lock()
+	defer e.mgmtAgentSessionsMu.Unlock()
+	if !e.mgmtAgentSessionsAt.IsZero() && time.Since(e.mgmtAgentSessionsAt) < managementAgentSessionsTTL {
+		return e.mgmtAgentSessions
+	}
+	agentSessions, err := e.agent.ListSessions(e.ctx)
+	if err != nil {
+		return nil
+	}
+	e.mgmtAgentSessions = agentSessions
+	e.mgmtAgentSessionsAt = time.Now()
+	return agentSessions
+}
+
+// managementNativeSessionNames maps agent session IDs to the agent's native
+// title (summary). Only IDs already recorded on cc-connect sessions are
+// included, so sessions created outside cc-connect never surface here.
+func (e *Engine) managementNativeSessionNames(stored []*Session) map[string]string {
+	tracked := make(map[string]struct{}, len(stored))
+	for _, s := range stored {
+		if id := s.GetAgentSessionID(); id != "" {
+			tracked[id] = struct{}{}
+		}
+	}
+	if len(tracked) == 0 {
+		return nil
+	}
+	agentSessions := e.managementAgentSessions()
+	if len(agentSessions) == 0 {
+		return nil
+	}
+	names := make(map[string]string, len(tracked))
+	for _, info := range agentSessions {
+		if _, ok := tracked[info.ID]; !ok {
+			continue
+		}
+		if summary := compactSessionDisplayName(info.Summary); summary != "" {
+			names[info.ID] = summary
+		}
+	}
+	return names
+}
+
+// managementSessionDisplayName picks the name shown in the web console with
+// the same priority chat platforms use for /current and /list: a name set
+// with /name first, then the agent's native title, then the cc-connect
+// session name.
+func (e *Engine) managementSessionDisplayName(s *Session, nativeNames map[string]string) string {
+	if s == nil {
+		return ""
+	}
+	if agentID := s.GetAgentSessionID(); agentID != "" {
+		if name := e.sessions.GetSessionName(agentID); name != "" {
+			return name
+		}
+		if name := nativeNames[agentID]; name != "" {
+			return name
+		}
+	}
+	return s.GetName()
+}
+
 func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.Request, projName string, e *Engine, rest string) {
 	// sub-routes like /sessions/switch
 	if rest == "switch" {
@@ -1176,8 +1258,10 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		idToKey, activeIDs := e.sessions.SessionKeyMap()
 		stored := e.sessions.AllSessions()
+		nativeNames := e.managementNativeSessionNames(stored)
 		sessions := make([]map[string]any, 0, len(stored))
 		for _, s := range stored {
+			displayName := e.managementSessionDisplayName(s, nativeNames)
 			s.mu.Lock()
 			histCount := len(s.History)
 			var lastMsg map[string]any
@@ -1195,7 +1279,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 			}
 			info := map[string]any{
 				"id":               s.ID,
-				"name":             s.Name,
+				"name":             displayName,
 				"session_key":      idToKey[s.ID],
 				"agent_session_id": s.AgentSessionID,
 				"agent_type":       s.AgentType,
@@ -1297,10 +1381,11 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 		_, live := e.interactiveStates[sessionKey]
 		e.interactiveMu.Unlock()
 
+		displayName := e.managementSessionDisplayName(s, e.managementNativeSessionNames([]*Session{s}))
 		s.mu.Lock()
 		data := map[string]any{
 			"id":               s.ID,
-			"name":             s.Name,
+			"name":             displayName,
 			"session_key":      sessionKey,
 			"agent_session_id": s.AgentSessionID,
 			"agent_type":       s.AgentType,
