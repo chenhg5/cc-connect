@@ -150,9 +150,16 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 		close(accepted)
 		// Receipt IO is independent of native dispatch. Final feedback waits for
 		// this receipt, but the next file/text need not wait for platform latency.
-		go func() { e.reply(p, msg.ReplyCtx, e.i18n.T(notice)); close(receipt) }()
+		go func() {
+			if !msg.QuietQueueNotice {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
+			}
+			close(receipt)
+		}()
 	} else {
-		e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
+		if !msg.QuietQueueNotice {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
+		}
 		close(receipt)
 		close(accepted)
 	}
