@@ -1510,6 +1510,9 @@ func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
 	if got := a.GetReasoningEffort(); got != "low" {
 		t.Fatalf("agent default effort = %q, want unchanged low", got)
 	}
+	if got := session.(interface{ GetReasoningEffort() string }).GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("session effort = %q, want xhigh for the reply footer", got)
+	}
 
 	session2, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "openai/gpt-5-mini", "")
 	if err != nil {

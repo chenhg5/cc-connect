@@ -782,10 +782,11 @@ type interactiveState struct {
 	currentTurnUserMessageTimeMs int64
 	goalContinuations            int
 
-	// restartAfterTurn is set by /model when it arrives while a turn is in
-	// flight: instead of killing the running agent process (and losing its
-	// reply), drainPendingMessages restarts the session once the session
-	// goes idle so the next turn picks up the new model.
+	// restartAfterTurn is set by /model (and by session-scoped /reasoning)
+	// when it arrives while a turn is in flight: instead of killing the
+	// running agent process (and losing its reply), drainPendingMessages
+	// restarts the session once the session goes idle so the next turn picks
+	// up the new model or reasoning effort.
 	restartAfterTurn bool
 
 	// Runtime model/effort active when this state's agentSession was started;

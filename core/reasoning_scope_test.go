@@ -137,6 +137,31 @@ func TestReasoningScopeSession_ChangedEffortRecyclesLiveProcess(t *testing.T) {
 	if got := agent.startsWithEffort(); len(got) != 1 || got[0].effort != "medium" {
 		t.Fatalf("effort starts = %+v, want one start with medium", got)
 	}
+
+	// The pin is unchanged now: the recycled process must be reused.
+	state = e.getOrCreateInteractiveStateWith(key, p, "ctx", s, e.sessions, nil, "", key)
+	recycled := state.agentSession.(*controllableAgentSession)
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", s, e.sessions, nil, "", key)
+	if isClosed(recycled.closed) {
+		t.Fatal("process started with the pinned effort was recycled again")
+	}
+	if got := agent.startsWithEffort(); len(got) != 1 {
+		t.Fatalf("effort starts = %+v, want still one", got)
+	}
+}
+
+func TestReasoningScopeSession_PinnedModelAndEffortStartTogether(t *testing.T) {
+	e, p, agent := newReasoningScopeTestEngine(ModelScopeSession)
+	key := "test:user1"
+	s := e.sessions.GetOrCreateActive(key)
+	s.SetModel("gpt-4.1")
+	s.SetReasoningEffort("high")
+
+	e.getOrCreateInteractiveStateWith(key, p, "ctx", s, e.sessions, nil, "", key)
+
+	if got := agent.startsWithEffort(); len(got) != 1 || got[0].effort != "high" || got[0].model != "gpt-4.1" {
+		t.Fatalf("effort starts = %+v, want one start with model gpt-4.1 and effort high", got)
+	}
 }
 
 func TestReasoningScopeSession_DuringTurnDefersRestart(t *testing.T) {
