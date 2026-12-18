@@ -111,7 +111,7 @@ func (s *processCardStreamer) Start(ctx context.Context, replyCtx any, turnID, t
 // Caller holds s.mu.
 func (s *processCardStreamer) openCard(ctx context.Context) error {
 	index := len(s.cards) + 1
-	cardJSON := s.renderCard(nil, cardStateWorking)
+	cardJSON := s.renderCard(nil, cardStateWorking, true)
 	handle, err := s.createFn(ctx, cardJSON)
 	if err != nil {
 		return fmt.Errorf("feishu: process card create: %w", err)
@@ -147,7 +147,7 @@ func (s *processCardStreamer) Append(ctx context.Context, segment string) error 
 	// overflowing segment, open a fresh card and append the segment there.
 	// Keeping the segment out of the sealed card avoids a failed oversized
 	// update that would wedge the whole turn.
-	if len(cur.entries) > 0 && len(s.renderCard(candidate, cardStateWorking)) > maxRichCardJSONBytes-512 {
+	if len(cur.entries) > 0 && len(s.renderCard(candidate, cardStateWorking, true)) > maxRichCardJSONBytes-512 {
 		if err := s.updateCard(ctx, cur, cardStateWorking); err != nil {
 			return err
 		}
@@ -219,7 +219,8 @@ func (s *processCardStreamer) Finish(ctx context.Context, reason core.FinishReas
 }
 
 func (s *processCardStreamer) updateCard(ctx context.Context, c *liveProcessCard, state cardState) error {
-	cardJSON := s.renderCard(c.entries, state)
+	isLast := len(s.cards) > 0 && c == s.cards[len(s.cards)-1]
+	cardJSON := s.renderCard(c.entries, state, isLast)
 	if err := s.updateFn(ctx, c.handle, cardJSON); err != nil {
 		slog.Warn("feishu: process card update failed", "error", err, "index", c.index)
 		return err
@@ -311,11 +312,18 @@ func (s *processCardStreamer) labelForState(state cardState) string {
 // content. Feishu renders native emoji expressions for the working/completed
 // states (:Typing: / :DONE:) while the header title keeps its localized text
 // label from labelForState; other terminal states keep their text label.
-func (s *processCardStreamer) firstRowLabelForState(state cardState) string {
+//
+// A completed card that has process entries keeps the Typing row it started
+// with (the caller appends DONE after the last entry instead); a completed
+// single-row card swaps Typing for DONE.
+func (s *processCardStreamer) firstRowLabelForState(state cardState, hasEntries bool) string {
 	switch state {
 	case cardStateWorking:
 		return ":Typing:"
 	case cardStateCompleted:
+		if hasEntries {
+			return ":Typing:"
+		}
 		return ":DONE:"
 	}
 	return s.labelForState(state)
@@ -333,12 +341,19 @@ func (s *processCardStreamer) stopButtonText() string {
 // working/completed states use Feishu emoji expressions, others use their
 // localized label), the appended entries, and a stop button whose value
 // carries session_key + turn_id. The button is disabled in final states.
-func (s *processCardStreamer) renderCard(entries []string, state cardState) string {
+//
+// When a completed card carries process entries, its Typing first row stays
+// intact and DONE is appended after the entries; the DONE marker is only
+// appended on the final card so sealed earlier cards do not gain a fake tail.
+func (s *processCardStreamer) renderCard(entries []string, state cardState, isLast bool) string {
 	label := s.labelForState(state)
-	elements := make([]map[string]any, 0, len(entries)+1)
-	elements = append(elements, processEntryElement(s.firstRowLabelForState(state)))
+	elements := make([]map[string]any, 0, len(entries)+2)
+	elements = append(elements, processEntryElement(s.firstRowLabelForState(state, len(entries) > 0)))
 	for _, e := range entries {
 		elements = append(elements, processEntryElement(e))
+	}
+	if state == cardStateCompleted && len(entries) > 0 && isLast {
+		elements = append(elements, processEntryElement(":DONE:"))
 	}
 	baseTitle := stripProcessStatusSuffix(s.title)
 	panelElements := []map[string]any{buildRichPanel(fmt.Sprintf("%s (%d)", s.panelTitle, len(elements)), elements)}

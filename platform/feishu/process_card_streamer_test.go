@@ -151,11 +151,10 @@ func TestProcessCardStreamer_TitleHasNoSequenceNumber(t *testing.T) {
 	}
 }
 
-// The collapsible panel always carries a fixed first row: the Typing emoji
-// while the turn works, then the DONE emoji when completed (the header title
-// keeps the localized text label). Other terminal states keep their status
-// text. The row order is fixed-first-then-appended-entries.
-func TestProcessCardStreamer_FixedFirstEntryFollowsState(t *testing.T) {
+// A completed card that has process entries keeps its Typing first row intact
+// and appends the DONE emoji after the last entry; the header title keeps the
+// localized text label. The row order is Typing, entries, DONE.
+func TestProcessCardStreamer_CompletedWithEntriesKeepsTypingAndAppendsDone(t *testing.T) {
 	c := &captureSeams{}
 	st := mustStartStreamer(t, c, "turn-1")
 	ctx := context.Background()
@@ -168,27 +167,47 @@ func TestProcessCardStreamer_FixedFirstEntryFollowsState(t *testing.T) {
 	if err := st.Append(ctx, "step one"); err != nil {
 		t.Fatalf("Append: %v", err)
 	}
-	card := c.updated[0]
-	first := strings.Index(card, `"content":":Typing:"`)
-	step := strings.Index(card, `"content":"step one"`)
-	if first < 0 || step < 0 || first > step {
-		t.Fatalf("running row must come before appended entries: %s", card)
+	if err := st.Append(ctx, "step two"); err != nil {
+		t.Fatalf("Append 2: %v", err)
 	}
 	if err := st.Finish(ctx, core.FinishCompleted); err != nil {
 		t.Fatalf("Finish: %v", err)
 	}
-	final := c.updated[1]
-	if !strings.Contains(final, `"content":":DONE:"`) {
-		t.Fatalf("completed card first row is not DONE emoji: %s", final)
+	final := c.updated[len(c.updated)-1]
+	typing := strings.Index(final, `"content":":Typing:"`)
+	step1 := strings.Index(final, `"content":"step one"`)
+	step2 := strings.Index(final, `"content":"step two"`)
+	done := strings.Index(final, `"content":":DONE:"`)
+	if typing < 0 || step1 < 0 || step2 < 0 || done < 0 {
+		t.Fatalf("completed multi-entry card missing Typing/entries/DONE: %s", final)
+	}
+	if !(typing < step1 && step1 < step2 && step2 < done) {
+		t.Fatalf("completed card row order must be Typing, entries, DONE: %s", final)
 	}
 	if !strings.Contains(final, `"content":"Codebuddy · Completed"`) {
 		t.Fatalf("completed card header title changed: %s", final)
 	}
-	if strings.Contains(final, `"content":":Typing:"`) {
-		t.Fatalf("completed card still shows Typing first row: %s", final)
-	}
 	if !strings.Contains(final, `"template":"green"`) {
 		t.Fatalf("completed card template wrong: %s", final)
+	}
+}
+
+// A completed single-row card (no process entries) swaps Typing for DONE.
+func TestProcessCardStreamer_CompletedSingleRowSwapsTypingForDone(t *testing.T) {
+	c := &captureSeams{}
+	st := mustStartStreamer(t, c, "turn-1")
+	if err := st.Finish(context.Background(), core.FinishCompleted); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	final := c.updated[len(c.updated)-1]
+	if !strings.Contains(final, `"content":":DONE:"`) {
+		t.Fatalf("completed single-row card missing DONE emoji: %s", final)
+	}
+	if strings.Contains(final, `"content":":Typing:"`) {
+		t.Fatalf("completed single-row card still shows Typing: %s", final)
+	}
+	if !strings.Contains(final, `"content":"Codebuddy · Completed"`) {
+		t.Fatalf("completed card header title changed: %s", final)
 	}
 }
 
