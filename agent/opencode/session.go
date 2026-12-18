@@ -33,6 +33,7 @@ type opencodeSession struct {
 	extraArgs         []string // extra args from cmd, prepended before opencode args
 	workDir           string
 	model             string
+	variant           string // --variant; set by the agent before the first Send
 	mode              string
 	agentName         string
 	extraEnv          []string
@@ -735,6 +736,9 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	}
 	if s.model != "" {
 		args = append(args, "--model", s.model)
+	}
+	if s.variant != "" {
+		args = append(args, "--variant", s.variant)
 	}
 	// The working directory reaches opencode as the process cwd and $PWD in
 	// Send (see opencodeRunEnv). `opencode run` has no --dir flag in
