@@ -379,6 +379,7 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
+	sentAtCfg             atomic.Pointer[sentAtConfig]
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -604,6 +605,7 @@ type queuedMessage struct {
 	msgSessionKey           string // session key for extracting chat ID
 	channelKey              string // platform-provided channel identifier (preferred over sessionKey extraction)
 	userMessageTimeMs       int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	sentAtMs                int64  // display-only send time for the sender header; see Message.SentAtMs
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -1179,8 +1181,28 @@ func (e *Engine) SetSkipGit(skipGit bool) {
 //
 // This allows the agent to identify who sent the message and adjust behavior
 // accordingly (e.g. personal task views, role-based access control).
+// With SetInjectSentAt, sent_at="..." is appended to the same line.
 func (e *Engine) SetInjectSender(v bool) {
 	e.injectSender = v
+}
+
+// SetInjectSentAt controls whether the sender header also carries the time the
+// platform says the user sent the message (sent_at). It only applies when
+// sender injection is on and the platform supplied a send time. loc selects the
+// time zone used for display; nil means the host's local time zone.
+//
+// The switch and the zone are stored together as one immutable snapshot so a
+// config reload can run while message goroutines are building prompts: a
+// reader always sees a matching (enabled, zone) pair, never half of an update.
+func (e *Engine) SetInjectSentAt(v bool, loc *time.Location) {
+	e.sentAtCfg.Store(&sentAtConfig{enabled: v, loc: loc})
+}
+
+// sentAtConfig is the immutable inject_sent_at / sent_at_timezone snapshot.
+// A nil snapshot (never configured) means sent_at injection is off.
+type sentAtConfig struct {
+	enabled bool
+	loc     *time.Location
 }
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.
@@ -4142,6 +4164,7 @@ func (e *Engine) queueBusySessionMessage(p Platform, msg *Message, interactiveKe
 		msgSessionKey:           msg.SessionKey,
 		channelKey:              msg.ChannelKey,
 		userMessageTimeMs:       msg.UserMessageTimeMs,
+		sentAtMs:                msg.sentAtForPrompt(),
 	})
 	if msg.committedVoiceReceipt != nil && len(msg.committedVoiceReceipt.tokens) == 1 {
 		delete(state.committedVoiceSlots, msg.committedVoiceReceipt.tokens[0].key)
@@ -4277,7 +4300,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			Content: first.content, Images: first.images, Files: first.files,
 			FromVoice: first.fromVoice, SilentEmpty: first.silentEmpty,
 			UserID: first.userID, UserName: first.userName, ReplyCtx: first.replyCtx,
-			UserMessageTimeMs: first.userMessageTimeMs, committedVoiceReceipt: first.committedVoiceReceipt}
+			UserMessageTimeMs: first.userMessageTimeMs, SentAtMs: first.sentAtMs, committedVoiceReceipt: first.committedVoiceReceipt}
 		msg.committedInboundReceipt = first.committedInboundReceipt
 		e.processInteractiveMessageWith(first.platform, msg, session, agent, sessions, interactiveKey, workspaceDir, first.msgSessionKey, first.msgSessionKey, lockGen)
 		unlocked = true
@@ -5004,6 +5027,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	defer stopRecallMonitor()
 
 	if state.agentSession == nil {
+		// This turn is in local history but never reached the agent.
+		session.ClearAgentPrompt()
 		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
 		message := e.i18n.T(MsgFailedToStartAgentSession)
 		var userErr UserFacingError
@@ -5069,7 +5094,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		drainEvents(state.agentSession.Events())
 	}
 
-	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.sentAtForPrompt())
 	promptContent, bootstrapHistory := e.historyBootstrapPrompt(session, agent.Name(), promptContent)
 
 	sendStart := time.Now()
@@ -5087,11 +5112,27 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// EventPermissionRequest while blocked — the event loop must run in parallel.
 	sendDone := make(chan error, 1)
 	go func() {
+		session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
 		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
 			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
+		}
+		if err != nil && msg.retryResend {
+			// The agent-side turn is already reverted. Drop the resend's
+			// local entry too, so both sides stop before this turn, and
+			// hand the text back so the user can simply send it again.
+			if session.DropTrailingUserEntry(msg.Content) {
+				sessions.Save()
+				e.send(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryResendFailed, msg.Content))
+			} else {
+				session.ClearAgentPrompt()
+			}
+		} else if err != nil {
+			// The agent never got this turn, so the record must not
+			// point /retry at an earlier turn with the same text.
+			session.ClearAgentPrompt()
 		}
 		sendDone <- err
 	}()
@@ -8528,7 +8569,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				queuedPrompt := queued.content
 				if !synthetic {
-					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
 				}
 
 				state.mu.Lock()
@@ -8537,8 +8578,19 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				nextSend := make(chan error, 1)
 				go func() {
-					nextSend <- e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
+					if synthetic {
+						// Synthetic turns have no local user entry, so
+						// /retry must not roll them back.
+						session.ClearAgentPrompt()
+					} else {
+						session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
+					}
+					err := e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
 						queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+					if err != nil {
+						session.ClearAgentPrompt()
+					}
+					nextSend <- err
 				}()
 				pendingSend = nextSend
 
@@ -8975,7 +9027,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 
 		e.i18n.DetectAndSet(queued.content)
-		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
+		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
@@ -9016,8 +9068,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
 		session.AddHistoryWithMsgID("user", queued.content, queued.messageID)
 		go func() {
-			sendDone <- e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
+			session.RecordAgentPrompt(prompt, len(queued.images) > 0 || len(queued.files) > 0)
+			err := e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
 				queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+			if err != nil {
+				session.ClearAgentPrompt()
+			}
+			sendDone <- err
 		}()
 		state.mu.Unlock()
 		e.interactiveMu.Unlock()
@@ -9066,6 +9123,7 @@ var builtinCommands = []struct {
 	{[]string{"heartbeat", "hb"}, "heartbeat"},
 	{[]string{"compress", "compact"}, "compress"},
 	{[]string{"goal"}, "goal"},
+	{[]string{"retry", "redo"}, "retry"},
 	{[]string{"stop"}, "stop"},
 	{[]string{"cancel"}, "cancel"},
 	{[]string{"help"}, "help"},
@@ -9383,6 +9441,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdHeartbeat(p, msg, args)
 	case "compress":
 		e.cmdCompress(p, msg)
+	case "retry":
+		e.cmdRetry(p, msg, raw)
 	case "stop":
 		e.cmdStop(p, msg)
 	case "cancel":
@@ -9479,6 +9539,112 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		return false
 	}
 	return true
+}
+
+// retryReplacement returns the text after the command word, if any.
+func retryReplacement(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if idx := strings.IndexAny(raw, " \t\r\n"); idx >= 0 {
+		return strings.TrimSpace(raw[idx:])
+	}
+	return ""
+}
+
+// cmdRetry handles /retry [new text]: it asks the agent session to revert its
+// latest user turn, drops that turn from the local history and submits the
+// latest user message again (or the replacement text) as a normal turn.
+func (e *Engine) cmdRetry(p Platform, msg *Message, raw string) {
+	if len(msg.Images) > 0 || len(msg.Files) > 0 {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		return
+	}
+	agent, sessions, interactiveKey, workspaceDir, err := e.commandContextWithWorkspace(p, msg)
+	if err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+	session := sessions.GetOrCreateActive(msg.SessionKey)
+	lockGen, locked := session.TryLock()
+	if !locked {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	transferred := false
+	defer func() {
+		if !transferred {
+			session.UnlockWithoutUpdate(lockGen)
+		}
+	}()
+
+	latest, ok := session.LatestUserContent()
+	if !ok || strings.TrimSpace(latest) == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
+		return
+	}
+	replacement := retryReplacement(raw)
+	if replacement == "" {
+		replacement = latest
+	}
+	if session.GetAgentSessionID() == "" {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoSession))
+		return
+	}
+
+	var agentOverride Agent
+	if agent != e.agent {
+		agentOverride = agent
+	}
+	state := e.getOrCreateInteractiveStateWith(interactiveKey, p, msg.ReplyCtx, session, sessions, agentOverride, msg.SessionKey, msg.SessionKey)
+	if state == nil || state.agentSession == nil || !state.agentSession.Alive() {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoSession))
+		return
+	}
+	reverter, ok := state.agentSession.(SessionLatestTurnReverter)
+	if !ok {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNotSupported))
+		return
+	}
+	lastPrompt, hadAttachments := session.LastAgentPromptInfo()
+	if hadAttachments {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		return
+	}
+	if strings.TrimSpace(lastPrompt) == "" {
+		// No exact record of what the agent received (e.g. a session saved
+		// by an older version): refuse rather than guess which turn to revert.
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		return
+	}
+	if err := reverter.RevertLatestUserMessage(lastPrompt); err != nil {
+		switch {
+		case errors.Is(err, ErrNoRetryableMessage):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryNoMessage))
+		case errors.Is(err, ErrRetryTurnHasTools):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryToolBlocked))
+		case errors.Is(err, ErrRetryTurnMismatch):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnMismatch))
+		case errors.Is(err, ErrRetryTurnTooLong):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryTurnTooLong))
+		case errors.Is(err, ErrRetryTurnHasAttachments):
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRetryHasAttachments))
+		default:
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgRetryFailed, err))
+		}
+		return
+	}
+
+	session.RevertLatestTurn()
+	sessions.Save()
+	retryMsg := *msg
+	retryMsg.Content = replacement
+	retryMsg.Images = nil
+	retryMsg.Files = nil
+	retryMsg.Audio = nil
+	retryMsg.Location = nil
+	retryMsg.ExtraContent = ""
+	retryMsg.retryResend = true
+	transferred = true
+	go e.processInteractiveMessageWith(p, &retryMsg, session, agent, sessions, interactiveKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
 }
 
 func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string) {
@@ -12393,6 +12559,7 @@ func helpCardGroups() []helpCardGroup {
 				{command: "/skills", action: "nav:/skills"},
 				{command: "/compress", action: "cmd:/compress"},
 				{command: "/goal", action: "cmd:/goal"},
+				{command: "/retry", action: "cmd:/retry"},
 				{command: "/stop", action: "act:/stop"},
 				{command: "/ps", action: "cmd:/ps"},
 			},
@@ -20186,7 +20353,7 @@ func (e *Engine) cmdBindSetup(p Platform, msg *Message) {
 // injectSender is enabled and userID is non-empty. When userName is available
 // it is included as sender_name so the agent can identify who sent the message
 // by display name (useful in shared channel sessions with multiple users).
-func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string) string {
+func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string, sentAtMs int64) string {
 	if !e.injectSender || userID == "" {
 		return content
 	}
@@ -20194,11 +20361,25 @@ func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionK
 	if chatID == "" {
 		chatID = extractChannelID(sessionKey)
 	}
+	sentAt := ""
+	if cfg := e.sentAtCfg.Load(); cfg != nil && cfg.enabled && sentAtMs > 0 {
+		sentAt = fmt.Sprintf(" sent_at=\"%s\"", formatSentAt(sentAtMs, cfg.loc))
+	}
 	if userName != "" {
 		safeName := strings.NewReplacer(`"`, `'`, "\n", " ", "\r", "").Replace(userName)
-		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s]\n%s", userID, safeName, platform, chatID, content)
+		return fmt.Sprintf("[cc-connect sender_id=%s sender_name=\"%s\" platform=%s chat_id=%s%s]\n%s", userID, safeName, platform, chatID, sentAt, content)
 	}
-	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s]\n%s", userID, platform, chatID, content)
+	return fmt.Sprintf("[cc-connect sender_id=%s platform=%s chat_id=%s%s]\n%s", userID, platform, chatID, sentAt, content)
+}
+
+// formatSentAt renders a platform send time (Unix ms) in loc (nil means the
+// host's local zone), with the numeric offset so the agent never has to guess
+// the zone. loc comes from the same snapshot as the enabled switch.
+func formatSentAt(ms int64, loc *time.Location) string {
+	if loc == nil {
+		loc = time.Local
+	}
+	return time.UnixMilli(ms).In(loc).Format("2006-01-02 15:04:05 -0700")
 }
 
 func extractChannelID(sessionKey string) string {

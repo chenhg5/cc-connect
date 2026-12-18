@@ -375,6 +375,15 @@ const (
 	MsgCompressing          MsgKey = "compressing"
 	MsgCompressNoSession    MsgKey = "compress_no_session"
 	MsgCompressDone         MsgKey = "compress_done"
+	MsgRetryNotSupported    MsgKey = "retry_not_supported"
+	MsgRetryNoSession       MsgKey = "retry_no_session"
+	MsgRetryNoMessage       MsgKey = "retry_no_message"
+	MsgRetryToolBlocked     MsgKey = "retry_tool_blocked"
+	MsgRetryTurnMismatch    MsgKey = "retry_turn_mismatch"
+	MsgRetryTurnTooLong     MsgKey = "retry_turn_too_long"
+	MsgRetryFailed          MsgKey = "retry_failed"
+	MsgRetryHasAttachments  MsgKey = "retry_has_attachments"
+	MsgRetryResendFailed    MsgKey = "retry_resend_failed"
 
 	MsgMemoryNotSupported MsgKey = "memory_not_supported"
 	MsgMemoryShowProject  MsgKey = "memory_show_project"
@@ -665,6 +674,7 @@ const (
 	MsgBuiltinCmdQuiet     MsgKey = "quiet"
 	MsgBuiltinCmdGoal      MsgKey = "goal"
 	MsgBuiltinCmdCompress  MsgKey = "compress"
+	MsgBuiltinCmdRetry     MsgKey = "retry"
 	MsgBuiltinCmdStop      MsgKey = "stop"
 	MsgBuiltinCmdCron      MsgKey = "cron"
 	MsgBuiltinCmdCommands  MsgKey = "commands"
@@ -2808,6 +2818,69 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "✅ コンテキスト圧縮完了。",
 		LangSpanish:            "✅ Contexto comprimido.",
 	},
+	MsgRetryNotSupported: {
+		LangEnglish:            "This agent does not support retrying the latest message.",
+		LangChinese:            "当前 Agent 不支持撤回并重试上一条消息。",
+		LangTraditionalChinese: "當前 Agent 不支援撤回並重試上一條訊息。",
+		LangJapanese:           "このエージェントは直前のメッセージの取り消しと再試行をサポートしていません。",
+		LangSpanish:            "Este agente no admite retirar y reintentar el último mensaje.",
+	},
+	MsgRetryHasAttachments: {
+		LangEnglish:            "The latest message has attachments, which /retry cannot resend yet. Send it again instead.",
+		LangChinese:            "上一条消息带有附件，/retry 暂时无法重发附件，请直接重新发送。",
+		LangTraditionalChinese: "上一條訊息帶有附件，/retry 暫時無法重發附件，請直接重新傳送。",
+		LangJapanese:           "直前のメッセージには添付ファイルがあり、/retry ではまだ再送できません。もう一度送信してください。",
+		LangSpanish:            "El último mensaje tiene adjuntos, que /retry aún no puede reenviar. Envíalo de nuevo.",
+	},
+	MsgRetryResendFailed: {
+		LangEnglish:            "The previous turn was rolled back, but resending failed. Send this message again to continue:\n\n%s",
+		LangChinese:            "上一轮已撤回，但重发失败。重新发送下面这条消息即可继续：\n\n%s",
+		LangTraditionalChinese: "上一輪已撤回，但重發失敗。重新傳送下面這則訊息即可繼續：\n\n%s",
+		LangJapanese:           "直前のターンは取り消されましたが、再送に失敗しました。続けるには次のメッセージをもう一度送信してください：\n\n%s",
+		LangSpanish:            "El turno anterior se retiró, pero el reenvío falló. Envía este mensaje de nuevo para continuar:\n\n%s",
+	},
+	MsgRetryNoSession: {
+		LangEnglish:            "No active session to retry.",
+		LangChinese:            "没有可重试的活跃会话。",
+		LangTraditionalChinese: "沒有可重試的活躍會話。",
+		LangJapanese:           "再試行できるアクティブなセッションがありません。",
+		LangSpanish:            "No hay una sesión activa para reintentar.",
+	},
+	MsgRetryNoMessage: {
+		LangEnglish:            "No previous user message to retry.",
+		LangChinese:            "没有可撤回重试的上一条用户消息。",
+		LangTraditionalChinese: "沒有可撤回重試的上一條使用者訊息。",
+		LangJapanese:           "再試行できる直前のユーザーメッセージがありません。",
+		LangSpanish:            "No hay un mensaje anterior del usuario para reintentar.",
+	},
+	MsgRetryToolBlocked: {
+		LangEnglish:            "The latest turn used tools, so it was not retried to avoid repeating side effects.",
+		LangChinese:            "上一轮已经执行过工具，为避免重复操作，不能撤回重试。",
+		LangTraditionalChinese: "上一輪已經執行過工具，為避免重複操作，不能撤回重試。",
+		LangJapanese:           "直前のターンではツールが実行されたため、副作用の重複を避けるため再試行できません。",
+		LangSpanish:            "El último turno usó herramientas; no se reintentó para evitar repetir efectos secundarios.",
+	},
+	MsgRetryTurnMismatch: {
+		LangEnglish:            "The agent's latest message does not match the last message here (it may not have reached the agent), so nothing was reverted. Send it again as a normal message.",
+		LangChinese:            "Agent 那边的最新消息和这里的上一条对不上（可能没送到 Agent），没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "Agent 那邊的最新訊息和這裡的上一條對不上（可能沒送到 Agent），沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "エージェント側の最新メッセージがここの直前のメッセージと一致しません（エージェントに届いていない可能性があります）。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último mensaje del agente no coincide con el último mensaje de aquí (puede que no le haya llegado), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryTurnTooLong: {
+		LangEnglish:            "The latest turn is too long for /retry to find its message (100 or more messages since you sent it), so nothing was reverted. Send the message again as a normal message.",
+		LangChinese:            "最新这一轮太长了（发出后已经有 100 条及以上消息），/retry 找不到你那条消息，没有撤回任何内容。请直接重新发送这条消息。",
+		LangTraditionalChinese: "最新這一輪太長了（送出後已經有 100 則及以上訊息），/retry 找不到你那則訊息，沒有撤回任何內容。請直接重新傳送這則訊息。",
+		LangJapanese:           "最新のターンが長すぎて（送信後のメッセージが 100 件以上あります）、/retry が元のメッセージを見つけられません。何も取り消していません。通常のメッセージとして再送してください。",
+		LangSpanish:            "El último turno es demasiado largo para que /retry encuentre tu mensaje (100 mensajes o más desde que lo enviaste), así que no se revirtió nada. Envíalo de nuevo como un mensaje normal.",
+	},
+	MsgRetryFailed: {
+		LangEnglish:            "Failed to retry the latest message: %v",
+		LangChinese:            "撤回重试上一条消息失败：%v",
+		LangTraditionalChinese: "撤回重試上一條訊息失敗：%v",
+		LangJapanese:           "直前のメッセージを再試行できませんでした: %v",
+		LangSpanish:            "No se pudo reintentar el último mensaje: %v",
+	},
 
 	// Inline strings for engine.go commands
 	MsgStatusMode: {
@@ -4283,6 +4356,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "壓縮會話上下文",
 		LangJapanese:           "会話コンテキストを圧縮",
 		LangSpanish:            "Comprimir contexto de conversación",
+	},
+	MsgBuiltinCmdRetry: {
+		LangEnglish:            "Retry or replace the latest user message, arg: [new text]",
+		LangChinese:            "撤回并重试上一条用户消息，参数：[新内容]",
+		LangTraditionalChinese: "撤回並重試上一條使用者訊息，參數：[新內容]",
+		LangJapanese:           "直前のユーザーメッセージを再試行・置換、引数: [新しい内容]",
+		LangSpanish:            "Reintentar o reemplazar el último mensaje, arg: [texto nuevo]",
 	},
 	MsgBuiltinCmdStop: {
 		LangEnglish:            "Stop current execution",

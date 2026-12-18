@@ -830,6 +830,12 @@ name = "my-backend"
 #                                   # 隐藏 footer 第一行：model · [effort ·] out/in/cw/cr · ctx %（默认 true 显示）
 # show_workdir_indicator = false   # Hide the footer's second line: workspace directory (default: true)
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
+# inject_sender = true             # Prepend "[cc-connect sender_id=... platform=... chat_id=...]" to each message (default: false)
+#                                   # 每条消息前加发送者信息头（默认 false）
+# inject_sent_at = true            # With inject_sender, add sent_at="2026-12-16 20:30:05 +0800" (the platform's send time) to that header (default: false)
+#                                   # 配合 inject_sender，在信息头里加上平台给的发送时间 sent_at（默认 false）
+# sent_at_timezone = "Asia/Shanghai"  # IANA time zone for sent_at; empty = host local time
+#                                   # sent_at 用的时区，留空＝本机时区
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
 #
