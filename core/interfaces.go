@@ -384,6 +384,12 @@ type InlineButtonSender interface {
 	SendWithButtons(ctx context.Context, replyCtx any, content string, buttons [][]ButtonOption) error
 }
 
+// ScopedPermissionButtons identifies adapters that return the request ID in
+// inline permission callbacks. Older adapters only recognize perm:<action>.
+type ScopedPermissionButtons interface {
+	SupportsScopedPermissionButtons() bool
+}
+
 // CardSender is an optional interface for platforms that support sending
 // structured rich cards (e.g. Feishu Interactive Card). Platforms that do not
 // implement this interface will receive a plain-text fallback via Card.RenderText().
@@ -488,6 +494,16 @@ type Agent interface {
 type UserFacingError interface {
 	error
 	UserMessage() string
+}
+
+// ConcurrentSessionAgent is an optional capability interface for agents that
+// can maintain multiple independent AgentSessions at once. Background lanes
+// (/bg) start a second session while the first keeps running, so an agent that
+// multiplexes all sessions through one server, pane or global turn must return
+// false. Agents that do not implement this interface are assumed to support
+// concurrent sessions (backward compatible).
+type ConcurrentSessionAgent interface {
+	SupportsConcurrentSessions() bool
 }
 
 // AgentSession represents a running interactive agent session with a persistent process.
