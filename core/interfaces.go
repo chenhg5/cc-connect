@@ -308,6 +308,19 @@ type AtMentionSender interface {
 	ReplyWithAt(ctx context.Context, replyCtx any, content string, atUsers []string, atAll bool) error
 }
 
+// ImageBatchSender extends ImageSender to optionally group images into one
+// platform message while preserving the input order and reply context.
+// ImageBatchSize <= 1 disables grouping. Single-image requests use ImageSender;
+// the final group of a multi-image request may still contain one image.
+// SendImageBatch must upload the complete group before publishing it, reuse one
+// delivery ID across internal retries, and return nil only after confirmation.
+// An error can leave delivery uncertain: callers must stop, not replay confirmed
+// groups or fall back to individual images. A new call is a new delivery.
+type ImageBatchSender interface {
+	ImageBatchSize() int
+	SendImageBatch(ctx context.Context, replyCtx any, images []ImageAttachment) error
+}
+
 // ImageSender is an optional interface for platforms that support sending images.
 type ImageSender interface {
 	SendImage(ctx context.Context, replyCtx any, img ImageAttachment) error
@@ -369,6 +382,12 @@ type ButtonOption struct {
 // Buttons is a 2D slice: each inner slice is one row of buttons.
 type InlineButtonSender interface {
 	SendWithButtons(ctx context.Context, replyCtx any, content string, buttons [][]ButtonOption) error
+}
+
+// ScopedPermissionButtons identifies adapters that return the request ID in
+// inline permission callbacks. Older adapters only recognize perm:<action>.
+type ScopedPermissionButtons interface {
+	SupportsScopedPermissionButtons() bool
 }
 
 // CardSender is an optional interface for platforms that support sending
@@ -475,6 +494,16 @@ type Agent interface {
 type UserFacingError interface {
 	error
 	UserMessage() string
+}
+
+// ConcurrentSessionAgent is an optional capability interface for agents that
+// can maintain multiple independent AgentSessions at once. Background lanes
+// (/bg) start a second session while the first keeps running, so an agent that
+// multiplexes all sessions through one server, pane or global turn must return
+// false. Agents that do not implement this interface are assumed to support
+// concurrent sessions (backward compatible).
+type ConcurrentSessionAgent interface {
+	SupportsConcurrentSessions() bool
 }
 
 // AgentSession represents a running interactive agent session with a persistent process.

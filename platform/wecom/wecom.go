@@ -507,7 +507,7 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 	case "event":
 		if msg.Event == "template_card_event" {
 			slog.Info("wecom: template_card_event received", "user", msg.FromUserName, "event_key", msg.EventKey, "task_id", msg.TaskId)
-			responseText, isPerm := parseWeComPermissionResponse(msg.EventKey)
+			responseText, isPerm := parseWeComCardAction(msg.EventKey)
 			transferred = true
 			go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 				SessionKey:           sessionKey,

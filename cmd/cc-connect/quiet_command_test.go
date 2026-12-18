@@ -68,3 +68,65 @@ type = "test"
 	case <-time.After(400 * time.Millisecond):
 	}
 }
+
+func TestReloadConfig_AppliesBackgroundSettings(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.toml")
+	write := func(background string) {
+		raw := background + `
+[[projects]]
+name = "test"
+[projects.agent]
+type = "stub-main"
+[[projects.platforms]]
+type = "test"
+`
+		if err := os.WriteFile(cfgPath, []byte(raw), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	hasBackground := func(commands []core.BotCommandInfo) bool {
+		for _, c := range commands {
+			if c.Command == "background" {
+				return true
+			}
+		}
+		return false
+	}
+
+	p := &quietReloadPlatform{sent: make(chan string, 4)}
+	e := core.NewEngine("test", &stubMainAgent{}, []core.Platform{p}, "", core.LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+
+	write("")
+	if _, err := reloadConfig(cfgPath, "test", e); err != nil {
+		t.Fatalf("reloadConfig(unset): %v", err)
+	}
+	if hasBackground(e.GetAllCommands()) {
+		t.Fatal("unset background config must keep background lanes disabled")
+	}
+
+	write("[background]\nmax_tasks = 2\n")
+	if _, err := reloadConfig(cfgPath, "test", e); err != nil {
+		t.Fatalf("reloadConfig(max_tasks only): %v", err)
+	}
+	if hasBackground(e.GetAllCommands()) {
+		t.Fatal("max_tasks without enabled must keep background lanes disabled")
+	}
+
+	write("[background]\nenabled = true\nmax_tasks = 2\n")
+	if _, err := reloadConfig(cfgPath, "test", e); err != nil {
+		t.Fatalf("reloadConfig(enabled): %v", err)
+	}
+	if !hasBackground(e.GetAllCommands()) {
+		t.Fatal("reload did not enable background lanes")
+	}
+
+	write("[background]\nenabled = false\nmax_tasks = 1\n")
+	if _, err := reloadConfig(cfgPath, "test", e); err != nil {
+		t.Fatalf("reloadConfig(disabled): %v", err)
+	}
+	if hasBackground(e.GetAllCommands()) {
+		t.Fatal("reload did not disable background lanes")
+	}
+}

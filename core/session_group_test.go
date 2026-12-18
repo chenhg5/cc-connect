@@ -1,6 +1,8 @@
 package core
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -208,6 +210,9 @@ func TestNumberedCommands_CountGroupedLocalSessionLikeList(t *testing.T) {
 	if len(agent.deleted) != 0 {
 		t.Fatalf("/delete 3 (a local draft) must not delete an agent session, deleted %v", agent.deleted)
 	}
+	if e.sessions.FindByID(draft.ID) != nil {
+		t.Fatalf("/delete 3 should delete the local draft, reply %q", p.sent[len(p.sent)-1])
+	}
 	e.cmdDelete(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"2"})
 	if len(agent.deleted) != 1 || agent.deleted[0] != "agent-c" {
 		t.Fatalf("/delete 2 deleted %v, want [agent-c]", agent.deleted)
@@ -236,5 +241,120 @@ func TestCmdGroup_RefusedInSharedConversation(t *testing.T) {
 	e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: "test:shared", UserID: "alice", Content: "/group backend", ReplyCtx: "ctx"})
 	if !strings.Contains(strings.Join(p.getSent(), "\n"), e.i18n.T(MsgSessionCommandsShared)) {
 		t.Fatal("shared /group was not refused")
+	}
+}
+
+// Clearing the label of the session that now holds an agent ID must win over
+// a label another session recorded for that ID in PastAgentSessionIDs.
+func TestSessionProjects_ClearedCurrentLabelBeatsPast(t *testing.T) {
+	sm := NewSessionManager("")
+	old := sm.GetOrCreateActive("u")
+	old.mu.Lock()
+	old.PastAgentSessionIDs = []string{"agent-x"}
+	old.mu.Unlock()
+	sm.SetActiveSessionProject("u", "old")
+	cur := sm.NewSession("u", "cur")
+	cur.SetAgentSessionID("agent-x", "stub")
+	sm.SetActiveSessionProject("u", "new")
+	sm.SetActiveSessionProject("u", "")
+
+	byAgent, byLocal := sm.SessionProjects("u")
+	if got, ok := byAgent["agent-x"]; ok {
+		t.Fatalf("agent-x group = %q after clearing, want none", got)
+	}
+	if _, ok := byLocal[cur.ID]; ok {
+		t.Fatalf("cleared session still has a local group")
+	}
+
+	// A session that never had a label also keeps its agent ID ungrouped.
+	sm2 := NewSessionManager("")
+	old2 := sm2.GetOrCreateActive("u")
+	old2.mu.Lock()
+	old2.PastAgentSessionIDs = []string{"agent-y"}
+	old2.mu.Unlock()
+	sm2.SetActiveSessionProject("u", "old")
+	cur2 := sm2.NewSession("u", "cur")
+	cur2.SetAgentSessionID("agent-y", "stub")
+	if byAgent, _ := sm2.SessionProjects("u"); byAgent["agent-y"] != "" {
+		t.Fatalf("agent-y group = %q, want none (its current session is unlabeled)", byAgent["agent-y"])
+	}
+}
+
+func TestCmdGroup_ClearDoesNotBringBackOldGroupInList(t *testing.T) {
+	sessions := groupTestSessions()
+	e, p, userKey := newGroupTestEngine(t, &stubListAgent{sessions: sessions})
+	// Session a (holds agent-a) once ran agent-b, which session b now holds.
+	a := e.sessions.ListSessions(userKey)[0]
+	a.mu.Lock()
+	a.PastAgentSessionIDs = []string{"agent-b"}
+	a.mu.Unlock()
+	e.cmdGroup(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"legacy"})
+	b := e.sessions.ListSessions(userKey)[1]
+	if _, err := e.sessions.SwitchSession(userKey, b.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.cmdGroup(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, []string{"--clear"})
+
+	e.cmdList(p, &Message{SessionKey: userKey, ReplyCtx: "ctx"}, nil)
+	out := p.sent[len(p.sent)-1]
+	legacy := strings.Index(out, "📁 **legacy**")
+	ungrouped := strings.Index(out, "📁 Ungrouped")
+	login := strings.Index(out, "Fix login")
+	if legacy < 0 || ungrouped < 0 || login < ungrouped {
+		t.Fatalf("cleared agent-b should be listed as ungrouped, not under legacy:\n%s", out)
+	}
+}
+
+func TestDeleteMode_DeletesLocalDraftLikeDeleteCommand(t *testing.T) {
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: groupTestSessions()}}
+	e, _, userKey := newGroupTestEngine(t, agent)
+	draft := e.sessions.NewSession(userKey, "draft")
+	if _, err := e.sessions.SwitchSession(userKey, e.sessions.ListSessions(userKey)[0].ID); err != nil {
+		t.Fatal(err)
+	}
+
+	lines := e.submitDeleteModeSelection(userKey, map[string]struct{}{localSessionPrefix + draft.ID: {}})
+	if len(lines) != 1 || lines[0] != fmt.Sprintf(e.i18n.T(MsgDeleteSuccess), "draft") {
+		t.Fatalf("delete mode reply = %q, want success for the draft", lines)
+	}
+	if e.sessions.FindByID(draft.ID) != nil {
+		t.Fatal("delete mode left the local draft in place")
+	}
+	if len(agent.deleted) != 0 {
+		t.Fatalf("deleting a local draft called the agent deleter: %v", agent.deleted)
+	}
+}
+
+func TestCmdDelete_LocalDraftRules(t *testing.T) {
+	agent := &stubDeleteAgent{stubListAgent: stubListAgent{sessions: groupTestSessions()}}
+	e, p, userKey := newGroupTestEngine(t, agent)
+	msg := &Message{SessionKey: userKey, ReplyCtx: "ctx"}
+	draft := e.sessions.NewSession(userKey, "draft") // now the active session
+
+	// Rows: 1 agent-b, 2 agent-c (backend), 3 agent-a, 4 draft (ungrouped).
+	e.cmdDelete(p, msg, []string{"4"})
+	if got := p.sent[len(p.sent)-1]; got != e.i18n.T(MsgDeleteActiveDenied) {
+		t.Fatalf("deleting the active draft replied %q, want active-denied", got)
+	}
+	if e.sessions.FindByID(draft.ID) == nil {
+		t.Fatal("active draft was deleted")
+	}
+
+	other := e.sessions.ListSessions(userKey)[0]
+	if _, err := e.sessions.SwitchSession(userKey, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	e.cmdDelete(p, msg, []string{"2,4"})
+	if len(agent.deleted) != 1 || agent.deleted[0] != "agent-c" {
+		t.Fatalf("batch delete deleted %v, want [agent-c]", agent.deleted)
+	}
+	if e.sessions.FindByID(draft.ID) != nil {
+		t.Fatalf("batch delete left the draft, reply %q", p.sent[len(p.sent)-1])
+	}
+
+	// Another user's draft is never deletable through this user's lane.
+	foreign := e.sessions.NewSession("telegram:chat:other", "theirs")
+	if err := e.sessions.DeleteLocalDraftIfInactive(foreign.ID, userKey); !errors.Is(err, ErrLocalSessionNotDraft) {
+		t.Fatalf("foreign draft delete err = %v, want ErrLocalSessionNotDraft", err)
 	}
 }
