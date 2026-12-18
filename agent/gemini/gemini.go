@@ -611,104 +611,280 @@ func readGeminiSessionFile(path string) (*sessionFile, error) {
 	return &sf, nil
 }
 
-// parseGeminiJSONLSession reads the newer Gemini CLI session format: one JSON
-// object per line, with a metadata line carrying sessionId, message lines
-// carrying type/content, and "$set" lines updating metadata. Lines that do not
-// parse (for example a line still being written) are skipped so one bad line
-// does not hide the whole session.
+// parseGeminiJSONLSession reads the newer Gemini CLI session format, one JSON
+// record per line, the same way Gemini CLI's own loadConversationRecord does
+// (packages/core/src/services/chatRecordingService.ts):
+//
+//   - a metadata record (sessionId, projectHash, ...) may also carry messages;
+//   - a message record has a string "id"; a later record with the same id
+//     replaces the earlier one in place;
+//   - {"$set": {...}} merges metadata; a "messages" array in it is a full
+//     checkpoint that replaces all messages read so far;
+//   - {"$patch": {...}} updates message content by id ("id"/"content" or
+//     "updates"), removes messages ("removeIds") and moves the listed
+//     messages to the end in the given order ("orderIds");
+//   - {"$rewindTo": "<id>"} drops that message and everything after it, or
+//     all messages when the id is unknown.
+//
+// Lines that do not parse (for example a line still being written) are
+// skipped so one bad line does not hide the whole session.
 func parseGeminiJSONLSession(data []byte) (*sessionFile, error) {
 	var sf sessionFile
-	msgIndex := map[string]int{}
+	msgs := newGeminiMessageLog()
 	for _, rawLine := range strings.Split(string(data), "\n") {
 		line := strings.TrimSpace(rawLine)
 		if line == "" {
 			continue
 		}
-
 		var raw map[string]json.RawMessage
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
 			continue
 		}
 
-		if setRaw, ok := raw["$set"]; ok {
-			var set struct {
-				StartTime   time.Time `json:"startTime"`
-				LastUpdated time.Time `json:"lastUpdated"`
-				Kind        string    `json:"kind"`
-			}
-			if json.Unmarshal(setRaw, &set) == nil {
-				if !set.StartTime.IsZero() {
-					sf.StartTime = set.StartTime
-				}
-				if !set.LastUpdated.IsZero() {
-					sf.LastUpdated = set.LastUpdated
-				}
-				if set.Kind != "" {
-					sf.Kind = set.Kind
-				}
-			}
-			continue
-		}
-
-		if _, ok := raw["sessionId"]; ok {
-			var meta struct {
-				SessionID   string    `json:"sessionId"`
-				ProjectHash string    `json:"projectHash"`
-				StartTime   time.Time `json:"startTime"`
-				LastUpdated time.Time `json:"lastUpdated"`
-				Kind        string    `json:"kind"`
-			}
-			if err := json.Unmarshal([]byte(line), &meta); err != nil {
-				continue
-			}
-			if meta.SessionID != "" {
-				sf.SessionID = meta.SessionID
-			}
-			if meta.ProjectHash != "" {
-				sf.ProjectHash = meta.ProjectHash
-			}
-			if !meta.StartTime.IsZero() {
-				sf.StartTime = meta.StartTime
-			}
-			if !meta.LastUpdated.IsZero() {
-				sf.LastUpdated = meta.LastUpdated
-			}
-			if meta.Kind != "" {
-				sf.Kind = meta.Kind
-			}
-			continue
-		}
-
-		if _, ok := raw["type"]; ok {
-			var msg sessionMessage
-			if err := json.Unmarshal([]byte(line), &msg); err != nil || msg.Type == "" {
-				continue
-			}
-			// A message rewritten later (same id) replaces the earlier record.
+		if rewindRaw, ok := raw["$rewindTo"]; ok {
 			var id string
-			if idRaw, ok := raw["id"]; ok {
-				_ = json.Unmarshal(idRaw, &id)
+			if json.Unmarshal(rewindRaw, &id) == nil {
+				msgs.rewindTo(id)
 			}
-			if i, seen := msgIndex[id]; id != "" && seen {
-				sf.Messages[i] = msg
-			} else {
-				if id != "" {
-					msgIndex[id] = len(sf.Messages)
-				}
-				sf.Messages = append(sf.Messages, msg)
+			continue
+		}
+		if patchRaw, ok := raw["$patch"]; ok {
+			msgs.applyPatch(patchRaw)
+			continue
+		}
+		if id, ok := geminiRecordID(raw); ok {
+			var msg sessionMessage
+			if json.Unmarshal([]byte(line), &msg) != nil {
+				continue
 			}
-			// Parse the timestamp on its own so an empty or odd value only
-			// loses the timestamp, not the message.
+			msgs.set(id, msg)
 			if tsRaw, ok := raw["timestamp"]; ok {
+				// Parse the timestamp on its own so an empty or odd value
+				// only loses the timestamp, not the message.
 				var ts time.Time
 				if json.Unmarshal(tsRaw, &ts) == nil && ts.After(sf.LastUpdated) {
 					sf.LastUpdated = ts
 				}
 			}
+			continue
+		}
+		if setRaw, ok := raw["$set"]; ok {
+			var set map[string]json.RawMessage
+			if json.Unmarshal(setRaw, &set) != nil {
+				continue
+			}
+			mergeGeminiMetadata(&sf, set)
+			if messagesRaw, ok := set["messages"]; ok {
+				var checkpoint []json.RawMessage
+				if json.Unmarshal(messagesRaw, &checkpoint) == nil {
+					msgs.clear()
+					msgs.addAll(checkpoint)
+				}
+			}
+			continue
+		}
+		if _, ok := raw["sessionId"]; ok {
+			mergeGeminiMetadata(&sf, raw)
+			if messagesRaw, ok := raw["messages"]; ok {
+				var list []json.RawMessage
+				if json.Unmarshal(messagesRaw, &list) == nil {
+					msgs.addAll(list)
+				}
+			}
 		}
 	}
-
+	sf.Messages = msgs.messages()
 	return &sf, nil
+}
+
+// geminiRecordID returns the string "id" of a message record. Records with
+// a "$patch" key are patches, not messages, even if they carry an id.
+func geminiRecordID(raw map[string]json.RawMessage) (string, bool) {
+	if _, isPatch := raw["$patch"]; isPatch {
+		return "", false
+	}
+	idRaw, ok := raw["id"]
+	if !ok {
+		return "", false
+	}
+	var id string
+	if json.Unmarshal(idRaw, &id) != nil {
+		return "", false
+	}
+	return id, true
+}
+
+func mergeGeminiMetadata(sf *sessionFile, fields map[string]json.RawMessage) {
+	var meta struct {
+		SessionID   string    `json:"sessionId"`
+		ProjectHash string    `json:"projectHash"`
+		StartTime   time.Time `json:"startTime"`
+		LastUpdated time.Time `json:"lastUpdated"`
+		Kind        string    `json:"kind"`
+	}
+	for key, dst := range map[string]any{
+		"sessionId":   &meta.SessionID,
+		"projectHash": &meta.ProjectHash,
+		"startTime":   &meta.StartTime,
+		"lastUpdated": &meta.LastUpdated,
+		"kind":        &meta.Kind,
+	} {
+		if v, ok := fields[key]; ok {
+			_ = json.Unmarshal(v, dst)
+		}
+	}
+	if meta.SessionID != "" {
+		sf.SessionID = meta.SessionID
+	}
+	if meta.ProjectHash != "" {
+		sf.ProjectHash = meta.ProjectHash
+	}
+	if !meta.StartTime.IsZero() {
+		sf.StartTime = meta.StartTime
+	}
+	if !meta.LastUpdated.IsZero() {
+		sf.LastUpdated = meta.LastUpdated
+	}
+	if meta.Kind != "" {
+		sf.Kind = meta.Kind
+	}
+}
+
+// geminiMessageLog is an insertion-ordered map of messages keyed by id,
+// matching the JavaScript Map Gemini CLI uses: re-setting an existing id
+// keeps its position, deleting and re-adding moves it to the end.
+type geminiMessageLog struct {
+	order []string
+	byID  map[string]sessionMessage
+}
+
+func newGeminiMessageLog() *geminiMessageLog {
+	return &geminiMessageLog{byID: map[string]sessionMessage{}}
+}
+
+func (l *geminiMessageLog) set(id string, msg sessionMessage) {
+	if _, seen := l.byID[id]; !seen {
+		l.order = append(l.order, id)
+	}
+	l.byID[id] = msg
+}
+
+func (l *geminiMessageLog) remove(id string) {
+	if _, seen := l.byID[id]; !seen {
+		return
+	}
+	delete(l.byID, id)
+	for i, v := range l.order {
+		if v == id {
+			l.order = append(l.order[:i], l.order[i+1:]...)
+			return
+		}
+	}
+}
+
+func (l *geminiMessageLog) clear() {
+	l.order = nil
+	l.byID = map[string]sessionMessage{}
+}
+
+// addAll adds message records from a metadata or checkpoint "messages" array.
+func (l *geminiMessageLog) addAll(list []json.RawMessage) {
+	for _, item := range list {
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(item, &raw) != nil {
+			continue
+		}
+		id, ok := geminiRecordID(raw)
+		if !ok {
+			continue
+		}
+		var msg sessionMessage
+		if json.Unmarshal(item, &msg) == nil {
+			l.set(id, msg)
+		}
+	}
+}
+
+func (l *geminiMessageLog) rewindTo(id string) {
+	for i, v := range l.order {
+		if v == id {
+			for _, dropped := range l.order[i:] {
+				delete(l.byID, dropped)
+			}
+			l.order = l.order[:i]
+			return
+		}
+	}
+	l.clear()
+}
+
+func (l *geminiMessageLog) applyPatch(patchRaw json.RawMessage) {
+	var patch struct {
+		ID       *string           `json:"id"`
+		Content  json.RawMessage   `json:"content"`
+		Updates  []json.RawMessage `json:"updates"`
+		RemoveID []json.RawMessage `json:"removeIds"`
+		OrderIDs []json.RawMessage `json:"orderIds"`
+	}
+	if json.Unmarshal(patchRaw, &patch) != nil {
+		return
+	}
+	if patch.ID != nil {
+		l.patchContent(*patch.ID, patch.Content)
+	}
+	for _, updateRaw := range patch.Updates {
+		var update struct {
+			ID      *string         `json:"id"`
+			Content json.RawMessage `json:"content"`
+		}
+		if json.Unmarshal(updateRaw, &update) == nil && update.ID != nil {
+			l.patchContent(*update.ID, update.Content)
+		}
+	}
+	for _, idRaw := range patch.RemoveID {
+		var id string
+		if json.Unmarshal(idRaw, &id) == nil {
+			l.remove(id)
+		}
+	}
+	if len(patch.OrderIDs) > 0 {
+		var ordered []string
+		inOrder := map[string]bool{}
+		for _, idRaw := range patch.OrderIDs {
+			var id string
+			if json.Unmarshal(idRaw, &id) != nil || inOrder[id] {
+				continue
+			}
+			if _, seen := l.byID[id]; seen {
+				inOrder[id] = true
+				ordered = append(ordered, id)
+			}
+		}
+		var reordered []string
+		for _, id := range l.order {
+			if !inOrder[id] {
+				reordered = append(reordered, id)
+			}
+		}
+		l.order = append(reordered, ordered...)
+	}
+}
+
+func (l *geminiMessageLog) patchContent(id string, content json.RawMessage) {
+	msg, seen := l.byID[id]
+	if !seen || len(content) == 0 || string(content) == "null" {
+		return
+	}
+	msg.RawContent = content
+	l.byID[id] = msg
+}
+
+func (l *geminiMessageLog) messages() []sessionMessage {
+	out := make([]sessionMessage, 0, len(l.order))
+	for _, id := range l.order {
+		out = append(out, l.byID[id])
+	}
+	return out
 }
 
 // extractSessionSummary picks the first meaningful user text as the session summary.

@@ -684,3 +684,89 @@ func TestGeminiSession_ContinueSessionTreatedAsFresh(t *testing.T) {
 		t.Errorf("ContinueSession should be treated as fresh: chatID = %q, want empty", got)
 	}
 }
+
+// geminiJSONLHistory writes a .jsonl session in the Gemini CLI record format
+// and returns its history through GetSessionHistory.
+func geminiJSONLHistory(t *testing.T, lines ...string) []core.HistoryEntry {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	header := `{"sessionId":"sess-1","projectHash":"ph","startTime":"2026-06-01T10:00:00.000Z","lastUpdated":"2026-06-01T10:00:00.000Z","kind":"main"}`
+	writeGeminiChat(t, workDir, "session-2026-06-01T10-00-sess1.jsonl", strings.Join(append([]string{header}, lines...), "\n")+"\n")
+	history, err := (&Agent{workDir: workDir}).GetSessionHistory(context.Background(), "sess-1", 0)
+	if err != nil {
+		t.Fatalf("GetSessionHistory: %v", err)
+	}
+	return history
+}
+
+func historyContents(history []core.HistoryEntry) []string {
+	out := make([]string, 0, len(history))
+	for _, h := range history {
+		out = append(out, h.Role+":"+h.Content)
+	}
+	return out
+}
+
+func assertHistory(t *testing.T, history []core.HistoryEntry, want ...string) {
+	t.Helper()
+	got := historyContents(history)
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("history = %q, want %q", got, want)
+	}
+}
+
+const (
+	geminiU1 = `{"id":"u1","timestamp":"2026-06-01T10:00:01.000Z","type":"user","content":[{"text":"first question"}]}`
+	geminiG1 = `{"id":"g1","timestamp":"2026-06-01T10:00:02.000Z","type":"gemini","content":"first answer","thoughts":[],"tokens":{"input":10,"output":3,"total":13},"model":"gemini-2.5-pro"}`
+	geminiU2 = `{"id":"u2","timestamp":"2026-06-01T10:00:03.000Z","type":"user","content":[{"text":"second question"}]}`
+	geminiG2 = `{"id":"g2","timestamp":"2026-06-01T10:00:04.000Z","type":"gemini","content":"second answer","toolCalls":[{"id":"tc1","name":"read_file","args":{},"status":"success","timestamp":"2026-06-01T10:00:04.000Z"}]}`
+)
+
+func TestGetSessionHistory_JSONLMessageRewrittenInPlace(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1,
+		`{"id":"g1","timestamp":"2026-06-01T10:00:02.000Z","type":"gemini","content":""}`,
+		geminiU2,
+		geminiG1, // the streamed answer is re-recorded with the same id later
+	)
+	assertHistory(t, history, "user:first question", "assistant:first answer", "user:second question")
+}
+
+func TestGetSessionHistory_JSONLSetMessagesCheckpointReplacesEarlierMessages(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1,
+		`{"$set":{"lastUpdated":"2026-06-01T10:00:05.000Z","messages":[`+geminiU2+`,`+geminiG2+`]}}`,
+		`{"id":"u3","timestamp":"2026-06-01T10:00:06.000Z","type":"user","content":[{"text":"after checkpoint"}]}`,
+	)
+	assertHistory(t, history, "user:second question", "assistant:second answer", "user:after checkpoint")
+}
+
+func TestGetSessionHistory_JSONLPatchUpdatesRemovesAndReorders(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1, geminiU2, geminiG2,
+		`{"$patch":{"updates":[{"id":"g1","content":[{"text":"edited answer"}]}]}}`,
+		`{"$patch":{"id":"u1","content":[{"text":"edited question"}]}}`,
+		`{"$patch":{"removeIds":["u2"]}}`,
+		`{"$patch":{"orderIds":["g2","u1","g1"]}}`,
+	)
+	assertHistory(t, history, "assistant:second answer", "user:edited question", "assistant:edited answer")
+}
+
+func TestGetSessionHistory_JSONLRewindDropsTail(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1, geminiU2, geminiG2,
+		`{"$rewindTo":"u2"}`,
+		`{"id":"u2b","timestamp":"2026-06-01T10:00:07.000Z","type":"user","content":[{"text":"retried question"}]}`,
+	)
+	assertHistory(t, history, "user:first question", "assistant:first answer", "user:retried question")
+}
+
+func TestGetSessionHistory_JSONLRewindToUnknownIDClearsHistory(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1, `{"$rewindTo":"missing"}`)
+	assertHistory(t, history)
+}
+
+func TestGetSessionHistory_JSONLPatchWithIDIsNotAMessage(t *testing.T) {
+	// A $patch record is never read as a message, even next to an "id".
+	history := geminiJSONLHistory(t, geminiU1,
+		`{"id":"x","type":"user","content":"not a message","$patch":{"id":"u1","content":"patched"}}`,
+	)
+	assertHistory(t, history, "user:patched")
+}
