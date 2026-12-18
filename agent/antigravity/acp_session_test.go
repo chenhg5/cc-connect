@@ -1693,3 +1693,512 @@ func TestAgyACPTurnErrorClassifiesQuotaExhaustion(t *testing.T) {
 		t.Fatalf("expected sanitized quota_exhausted metadata event, got %+v", ev)
 	}
 }
+
+func setupUnitACPPromptPipe(t *testing.T) (*agyACPSession, <-chan json.RawMessage) {
+	t.Helper()
+	pr, pw := io.Pipe()
+	promptIDs := make(chan json.RawMessage, 16)
+	scanDone := make(chan struct{})
+	go func() {
+		defer close(scanDone)
+		scanner := bufio.NewScanner(pr)
+		scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &req) != nil || req.Method != "session/prompt" {
+				continue
+			}
+			promptIDs <- append(json.RawMessage(nil), req.ID...)
+		}
+	}()
+
+	s := newUnitAgyACPSession()
+	s.stdin = pw
+	t.Cleanup(func() {
+		s.cancel()
+		_ = pw.Close()
+		_ = pr.Close()
+		<-scanDone
+	})
+	return s, promptIDs
+}
+
+func waitACPPromptID(t *testing.T, ch <-chan json.RawMessage, label string) json.RawMessage {
+	t.Helper()
+	select {
+	case id := <-ch:
+		return id
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for %s prompt ID", label)
+		return nil
+	}
+}
+
+func mustMarshalACP(t *testing.T, v any) []byte {
+	t.Helper()
+	raw, err := json.Marshal(v)
+	if err != nil {
+		t.Fatalf("marshal %T: %v", v, err)
+	}
+	return raw
+}
+
+func TestAgyACPSoleMidTurnHandoverConfirmsOnTurnActivityAndRestoresTimeout(t *testing.T) {
+	cases := []struct {
+		name    string
+		payload func(sessionID string) map[string]any
+	}{
+		{
+			name: "agent_thought_chunk",
+			payload: func(sessionID string) map[string]any {
+				return map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_thought_chunk",
+							"content":       map[string]any{"type": "text", "text": "thinking on supplement"},
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "agent_message_chunk",
+			payload: func(sessionID string) map[string]any {
+				return map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "continuing after handover"},
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "tool_call",
+			payload: func(sessionID string) map[string]any {
+				return map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "tool_call",
+							"toolCallId":    "tc-handover-1",
+							"name":          "run_command",
+							"status":        "in_progress",
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "plan",
+			payload: func(sessionID string) map[string]any {
+				return map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"update": map[string]any{
+							"sessionUpdate": "plan",
+							"entries": []map[string]any{
+								{"content": "Verify fix", "status": "in_progress"},
+							},
+						},
+					},
+				}
+			},
+		},
+		{
+			name: "permission_request",
+			payload: func(sessionID string) map[string]any {
+				return map[string]any{
+					"jsonrpc": "2.0",
+					"id":      "perm-confirm-1",
+					"method":  "session/request_permission",
+					"params": map[string]any{
+						"sessionId": sessionID,
+						"toolCall": map[string]any{
+							"name":  "run_command",
+							"title": "confirm handover permission",
+						},
+						"options": []map[string]any{
+							{"optionId": "yes", "kind": "allow_once"},
+							{"optionId": "no", "kind": "reject_once"},
+						},
+					},
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, promptIDs := setupUnitACPPromptPipe(t)
+			if err := s.Send("primary", "", nil, nil); err != nil {
+				t.Fatalf("Send primary: %v", err)
+			}
+			p0ID := waitACPPromptID(t, promptIDs, "p0")
+
+			p1Err := make(chan error, 1)
+			go func() {
+				p1Err <- s.SendMidTurn("supplement-1", "", nil, nil)
+			}()
+			p1ID := waitACPPromptID(t, promptIDs, "p1")
+
+			// Predecessor end_turn makes p1 sole pending prompt under 45s settlement deadline,
+			// but must not resolve handover before p1 emits turn activity.
+			s.dispatchACP(mustMarshalACP(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      p0ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			}))
+			select {
+			case err := <-p1Err:
+				t.Fatalf("p1 handover resolved prematurely on predecessor end_turn: %v", err)
+			case <-time.After(20 * time.Millisecond):
+			}
+			s.stateMu.Lock()
+			settledRemaining := time.Until(s.turnDeadline)
+			s.stateMu.Unlock()
+			if settledRemaining <= 0 || settledRemaining > agyACPSettlementTimeout {
+				t.Fatalf("expected 45s settlement deadline before p1 activity, got %v", settledRemaining)
+			}
+
+			s.dispatchACP(mustMarshalACP(t, tc.payload(s.CurrentSessionID())))
+			select {
+			case err := <-p1Err:
+				if err != nil {
+					t.Fatalf("p1 handover failed on %s: %v", tc.name, err)
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatalf("p1 handover did not confirm on %s activity before terminal RPC reply", tc.name)
+			}
+			s.stateMu.Lock()
+			restoredRemaining := time.Until(s.turnDeadline)
+			s.stateMu.Unlock()
+			if restoredRemaining <= agyACPSettlementTimeout {
+				t.Fatalf("expected normal turn timeout restored above %v after %s confirmation, got %v", agyACPSettlementTimeout, tc.name, restoredRemaining)
+			}
+			if tc.name == "permission_request" {
+				if err := s.RespondPermission(`"perm-confirm-1"`, core.PermissionResult{Behavior: "allow"}); err != nil {
+					t.Fatalf("RespondPermission: %v", err)
+				}
+			}
+
+			// Chained follow-up while p1 stays open must proceed and confirm on p2 activity.
+			p2Err := make(chan error, 1)
+			go func() {
+				p2Err <- s.SendMidTurn("supplement-2", "", nil, nil)
+			}()
+			p2ID := waitACPPromptID(t, promptIDs, "p2")
+			s.dispatchACP(mustMarshalACP(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      p1ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			}))
+			s.dispatchACP(mustMarshalACP(t, map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "tool_call",
+						"toolCallId":    "tc-handover-2",
+						"name":          "run_command",
+						"status":        "in_progress",
+					},
+				},
+			}))
+			select {
+			case err := <-p2Err:
+				if err != nil {
+					t.Fatalf("p2 handover failed: %v", err)
+				}
+			case <-time.After(1 * time.Second):
+				t.Fatal("p2 handover did not confirm on p2 tool_call")
+			}
+
+			s.dispatchACP(mustMarshalACP(t, map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": "CHAIN_OK"},
+					},
+				},
+			}))
+			s.dispatchACP(mustMarshalACP(t, map[string]any{
+				"jsonrpc": "2.0",
+				"id":      p2ID,
+				"result":  map[string]any{"stopReason": "end_turn"},
+			}))
+
+			events := drainACPEvents(s.Events())
+			resultCount := 0
+			for _, ev := range events {
+				if ev.Type == core.EventResult {
+					resultCount++
+				}
+			}
+			if resultCount != 1 {
+				t.Fatalf("EventResult count = %d, want 1", resultCount)
+			}
+		})
+	}
+}
+
+func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.T) {
+	t.Run("non_turn_updates_do_not_confirm_and_delayed_reject_still_returns_error", func(t *testing.T) {
+		s, promptIDs := setupUnitACPPromptPipe(t)
+		if err := s.Send("primary", "", nil, nil); err != nil {
+			t.Fatalf("Send primary: %v", err)
+		}
+		p0ID := waitACPPromptID(t, promptIDs, "p0")
+
+		p1Err := make(chan error, 1)
+		go func() {
+			p1Err <- s.SendMidTurn("supplement-1", "", nil, nil)
+		}()
+		p1ID := waitACPPromptID(t, promptIDs, "p1")
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p0ID,
+			"result":  map[string]any{"stopReason": "end_turn"},
+		}))
+
+		nonConfirmPayloads := []map[string]any{
+			{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "usage_update",
+						"used":          50,
+						"size":          1000,
+					},
+				},
+			},
+			{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "tool_call_update",
+						"toolCallId":    "tc-old",
+						"status":        "completed",
+					},
+				},
+			},
+			{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "agent_thought_chunk",
+						"content":       map[string]any{"type": "text", "text": ""},
+					},
+				},
+			},
+			{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "agent_message_chunk",
+						"content":       map[string]any{"type": "text", "text": ""},
+					},
+				},
+			},
+			{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params": map[string]any{
+					"sessionId": s.CurrentSessionID(),
+					"update": map[string]any{
+						"sessionUpdate": "plan",
+						"entries":       []map[string]any{},
+					},
+				},
+			},
+			{
+				"jsonrpc": "2.0",
+				"id":      "perm-foreign",
+				"method":  "session/request_permission",
+				"params": map[string]any{
+					"sessionId": "other-session",
+					"toolCall":  map[string]any{"name": "run_command"},
+					"options":   []map[string]any{{"optionId": "yes", "kind": "allow_once"}},
+				},
+			},
+		}
+		for _, payload := range nonConfirmPayloads {
+			s.dispatchACP(mustMarshalACP(t, payload))
+		}
+		select {
+		case err := <-p1Err:
+			t.Fatalf("p1 handover unexpectedly confirmed on non-turn updates: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+
+		s.stateMu.Lock()
+		remaining := time.Until(s.turnDeadline)
+		s.stateMu.Unlock()
+		if remaining <= 0 || remaining > agyACPSettlementTimeout {
+			t.Fatalf("non-turn updates extended settlement deadline: %v", remaining)
+		}
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p1ID,
+			"error":   map[string]any{"code": -32603, "message": "input rejected"},
+		}))
+		select {
+		case err := <-p1Err:
+			if err == nil || !strings.Contains(err.Error(), "input rejected") {
+				t.Fatalf("p1 handover error = %v, want input rejected", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("delayed input rejected error did not resolve p1 handover")
+		}
+	})
+
+	t.Run("cancel_turn_blocks_late_activity_and_keeps_settlement_timeout", func(t *testing.T) {
+		s, promptIDs := setupUnitACPPromptPipe(t)
+		if err := s.Send("primary", "", nil, nil); err != nil {
+			t.Fatalf("Send primary: %v", err)
+		}
+		p0ID := waitACPPromptID(t, promptIDs, "p0")
+
+		p1Err := make(chan error, 1)
+		go func() {
+			p1Err <- s.SendMidTurn("supplement-1", "", nil, nil)
+		}()
+		p1ID := waitACPPromptID(t, promptIDs, "p1")
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p0ID,
+			"result":  map[string]any{"stopReason": "end_turn"},
+		}))
+
+		if err := s.CancelTurn(); err != nil {
+			t.Fatalf("CancelTurn: %v", err)
+		}
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": s.CurrentSessionID(),
+				"update": map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "tc-after-cancel",
+					"name":          "run_command",
+					"status":        "in_progress",
+				},
+			},
+		}))
+		select {
+		case err := <-p1Err:
+			t.Fatalf("p1 handover unexpectedly confirmed after CancelTurn: %v", err)
+		case <-time.After(30 * time.Millisecond):
+		}
+		s.stateMu.Lock()
+		remaining := time.Until(s.turnDeadline)
+		s.stateMu.Unlock()
+		if remaining <= 0 || remaining > agyACPSettlementTimeout {
+			t.Fatalf("CancelTurn settlement deadline unexpectedly extended to %v", remaining)
+		}
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p1ID,
+			"result":  map[string]any{"stopReason": "cancelled"},
+		}))
+		select {
+		case err := <-p1Err:
+			if err != nil {
+				t.Fatalf("p1 cancelled reply error = %v, want nil", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("p1 handover did not settle on cancelled reply")
+		}
+	})
+
+	t.Run("post_confirm_rpc_error_surfaces_as_turn_error", func(t *testing.T) {
+		s, promptIDs := setupUnitACPPromptPipe(t)
+		if err := s.Send("primary", "", nil, nil); err != nil {
+			t.Fatalf("Send primary: %v", err)
+		}
+		p0ID := waitACPPromptID(t, promptIDs, "p0")
+
+		p1Err := make(chan error, 1)
+		go func() {
+			p1Err <- s.SendMidTurn("supplement-1", "", nil, nil)
+		}()
+		p1ID := waitACPPromptID(t, promptIDs, "p1")
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p0ID,
+			"result":  map[string]any{"stopReason": "end_turn"},
+		}))
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": s.CurrentSessionID(),
+				"update": map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    "tc-confirmed",
+					"name":          "run_command",
+					"status":        "in_progress",
+				},
+			},
+		}))
+		select {
+		case err := <-p1Err:
+			if err != nil {
+				t.Fatalf("p1 handover failed on tool_call: %v", err)
+			}
+		case <-time.After(1 * time.Second):
+			t.Fatal("p1 handover did not confirm on tool_call")
+		}
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      p1ID,
+			"error":   map[string]any{"code": 404, "message": "model exploded"},
+		}))
+
+		var errCount, resultCount int
+		for _, ev := range drainACPEvents(s.Events()) {
+			if ev.Type == core.EventError && ev.Error != nil && strings.Contains(ev.Error.Error(), "model exploded") {
+				errCount++
+			}
+			if ev.Type == core.EventResult {
+				resultCount++
+			}
+		}
+		if errCount != 1 || resultCount != 1 {
+			t.Fatalf("got errCount=%d resultCount=%d, want 1 and 1", errCount, resultCount)
+		}
+	})
+}
