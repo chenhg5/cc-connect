@@ -166,6 +166,10 @@ type Platform struct {
 	attachmentStopCtx      context.Context
 	attachmentStopCancel   context.CancelFunc
 	attachmentWG           sync.WaitGroup
+
+	// displayMode defaults to "quiet" so ilink does not hit ret=-2 burst
+	// throttling from intermediate thinking/tool progress messages.
+	displayMode string
 }
 
 type typingTicketEntry struct {
@@ -294,6 +298,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	displayMode, err := parseDisplayModeOption(opts)
+	if err != nil {
+		return nil, err
+	}
 	attachmentStopCtx, attachmentStopCancel := context.WithCancel(context.Background())
 
 	p := &Platform{
@@ -323,6 +331,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		attachmentGens:        make(map[string]*attachmentGen),
 		attachmentStopCtx:     attachmentStopCtx,
 		attachmentStopCancel:  attachmentStopCancel,
+		displayMode:           displayMode,
 	}
 	p.api = newAPIClient(baseURL, token, routeTag, httpClient)
 
@@ -370,6 +379,36 @@ func pickBool(v any) bool {
 	default:
 		return false
 	}
+}
+
+func parseDisplayModeOption(opts map[string]any) (string, error) {
+	raw, ok := opts["display_mode"]
+	if !ok {
+		return "quiet", nil
+	}
+	s, isString := raw.(string)
+	if !isString {
+		return "", fmt.Errorf("weixin: display_mode must be a string, got %T", raw)
+	}
+	switch v := strings.ToLower(strings.TrimSpace(s)); v {
+	case "":
+		return "quiet", nil
+	case "quiet", "compact", "full":
+		return v, nil
+	case "inherit":
+		return "", nil
+	default:
+		return "", fmt.Errorf(`weixin: display_mode must be "quiet", "compact", "full", or "inherit", got %q`, s)
+	}
+}
+
+// DisplayModeOverride implements core.DisplayModeProvider so weixin defaults to
+// quiet progress suppression without affecting sibling platforms on the same project.
+func (p *Platform) DisplayModeOverride() string {
+	if p == nil {
+		return ""
+	}
+	return p.displayMode
 }
 
 func (p *Platform) Name() string { return "weixin" }
@@ -1178,4 +1217,5 @@ var (
 	_ core.FileSender                = (*Platform)(nil)
 	_ core.TypingIndicator           = (*Platform)(nil)
 	_ core.AsyncRecoverablePlatform  = (*Platform)(nil)
+	_ core.DisplayModeProvider       = (*Platform)(nil)
 )
