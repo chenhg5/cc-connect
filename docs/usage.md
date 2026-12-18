@@ -7,6 +7,7 @@ Complete guide to using cc-connect features.
 ## Table of Contents
 
 - [Session Management](#session-management)
+  - [Background tasks](#background-tasks)
 - [Permission Modes](#permission-modes)
 - [API Provider Management](#api-provider-management)
 - [Model Selection](#model-selection)
@@ -37,28 +38,151 @@ Each user gets an independent session with full conversation context. Manage ses
 | Command | Description |
 |---------|-------------|
 | `/new [name]` | Start a new session |
-| `/list` | List all agent sessions for this project |
+| `/list` | List sessions in the current conversation |
 | `/switch <id>` | Switch to a different session |
 | `/current` | Show current session info |
 | `/history [n]` | Show last n messages (default 10; each entry follows `[display].history_max_len`, default 1000) |
 | `/usage` | Show account/model quota usage (if supported) |
+| `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
 | `/model [switch <alias>]` | List available models or switch by alias |
 | `/dir [path]` | Show or switch the agent work directory |
 | `/allow <tool>` | Pre-allow a tool (next session) |
 | `/reasoning [level]` | View or switch reasoning effort (Codex) |
 | `/mode [name]` | View or switch permission mode |
+| `/retry [new text]` | Revert the latest turn and resend it, optionally with new text (OpenCode). Alias: `/redo` |
 | `/stop` | Stop current execution |
 | `/ps <message>` / `/btw <message>` | Send a supplement to the running task |
+| `/bg` | Move the running task to the background and open a new conversation. When idle, show existing tasks. |
+| `/bg list [page]` | Show the foreground number, quota, tasks needing attention, running tasks and recent results |
+| `/bg history [page]` | Browse current and archived background conversations, 10 per page |
+| `/bg show <n>` | Read the latest question and saved result without switching conversations |
+| `/bg stop <n>` | Stop task `n` and keep the conversation |
+| `/bg allow <n>` / `/bg deny <n>` | Decide a pending tool request for task `n` |
+| `/fg [n]` | Return to task `n` or show the overview if you omit the number |
 | `/help` | Show available commands |
 
-During a session, the agent may request tool permissions. Reply **allow** / **deny** / **allow all**.
+The `/bg` and `/fg` commands are opt-in. Enable `[background] enabled = true` before using them; see [Background tasks](#background-tasks).
+
+For a foreground tool request, reply **allow**, **deny** or **allow all**. Background approvals use the numbered commands above or the original prompt’s buttons.
+
+With Antigravity, `/usage` displays the remaining quota and reset times for all model groups reported by `agy usage`. `/compress` sends Antigravity's native `/compact` command in the current session (in print mode, `agy` CLI 1.2.15 or newer validates a completed checkpoint; on ACP-capable builds, `/compact` is forwarded directly to the active ACP session).
 
 Use `/ps` (or `/btw`) to add instructions while a task is running. An idle session rejects the command. The delivery confirmation means the bridge sent the request, not that the agent has finished processing it.
 
-With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement starts a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
+With Pi, enable `rpc = true` for native steering: the supplement is queued for the next model call, after the current assistant turn's tool calls. If Pi has already finished while the bridge is still delivering its reply, the supplement is queued for a follow-up turn. Pi's default JSON mode keeps its existing one-shot sending behavior; it cannot inject into an already running process.
 
 Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
+
+Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
+
+### Background tasks
+
+Background tasks are opt-in. Set `[background] enabled = true` and apply it
+with `/config reload` or a restart before using `/bg` or `/fg`. When `enabled`
+is unset or `false`, the feature is off and its four command names are not
+reserved or advertised.
+
+While a long task runs, send `/bg`. The bot gives it a number and opens a new
+foreground conversation in the same chat. The original task keeps its agent
+session, queue and permissions. **Tasks may share a working directory.**
+Avoid asking them to edit the same files concurrently.
+
+Send `/fg` to see the overview. Tasks waiting for your input appear first,
+followed by running tasks. The first page also shows up to three recently
+finished or idle conversations. Use `/bg list 2` for the next page, or
+`/bg history` to browse all retained tasks. `/fg 1` brings task #1 back
+and tells you how to return to the conversation you just left. If that
+conversation was busy, it continues in the background.
+
+#### Results and approvals
+
+Background tasks suppress intermediate text, thinking and tool progress.
+A typical completion looks like this on a text-only platform.
+
+```text
+✅ [Background #1] Completed · Took 2m
+Question: Check the failing tests
+
+The authentication tests now pass.
+
+Continue with /fg 1 · Details /bg show 1
+```
+
+Supported platforms show cards or action buttons. Long results may span
+several messages. If the agent returns no output, you still get a completion
+notice. Execution and delivery have separate statuses. If the platform may
+already have received a reply, cc-connect avoids resending it. Use
+`/bg show 1` to read the saved result without rerunning the task.
+
+- Ordinary messages go to the foreground, even if only one background task
+  needs approval. The original requester can use the approval buttons or
+  type `/bg allow 1` or `/bg deny 1` for task #1.
+- To answer a question, choose its option on the original prompt or switch
+  with `/fg 1` before typing an answer. A configured `max_turn_time_mins`
+  includes time spent waiting for approval. Expiration ends the turn and
+  invalidates its prompt.
+- If the platform marks the conversation as shared through `SessionAccessPolicy`,
+  creation, browsing, details and foreground switching are unavailable.
+  The requester can still stop their own task or respond to its pending approvals.
+
+#### Limits and recovery
+
+```toml
+[background]
+enabled = true   # required; false when unset
+max_tasks = 3
+```
+
+Once enabled, the limit applies separately to each chat (`max_tasks` defaults
+to 3). Running background turns and turns blocked on approval count toward it.
+Finished turns release their slots. A late answer that starts another
+background turn must fit within the limit. At capacity, you can swap two
+running tasks with `/fg <n>`. You cannot move a busy foreground task into an
+extra slot by switching to a completed conversation.
+
+- Set `max_tasks = -1` for unlimited concurrency. Set `max_tasks = 0` or
+  `enabled = false` to prevent new background work. Apply changes with
+  `/config reload`. Lowering the limit leaves running tasks intact.
+  Chats with existing tasks retain controls to inspect, stop, approve or
+  switch them, subject to the limit and chat policy.
+- When the index exceeds 50 conversations in one chat, cc-connect archives
+  the oldest inactive entries first and protects ongoing work. Archived
+  sessions remain available through `/bg history`, `/bg show <n>` and `/fg <n>`.
+  `/list` and `/switch` operate within the current conversation.
+- By default, an idle background process with a saved agent session ID
+  closes after 15 minutes. Foreground processes stay open. A positive
+  `agent_session_idle_timeout_mins` under `[[projects]]` overrides both
+  timeouts. An explicit `0` disables idle process cleanup for both.
+  Queued work, pending approvals and unanswered questions prevent cleanup.
+- Closing a process preserves its conversation. After a daemon restart,
+  in-flight tasks appear as interrupted. Return with `/fg <n>` and send
+  a follow-up to resume if the agent supports it. The interrupted task
+  does not run again automatically.
+- `/background` and `/foreground` are the full command names. Use them if a
+  custom command or agent skill shadows the exact `/bg` or `/fg` alias.
+  Leaving background tasks unset or disabled releases all four names in chats
+  without existing tasks.
+
+#### Adapter support
+
+A platform needs a stable chat key and a proactive `Send` that works after
+the original request ends. The suffix `#bg-<digits>` is reserved for internal
+conversation keys. For expiring reply contexts, implement
+`ReplyContextReconstructor` so a definite send failure can be retried once
+using the base chat key. Preserve request IDs in approval and question
+callbacks. Platforms without threads can use the numbered result label.
+
+Each agent session needs its own event stream and one terminal
+`EventResult{Done:true}` per turn. Agents that cannot run independent
+sessions should return `false` from `core.ConcurrentSessionAgent`, as
+Reasonix and shared-window tmux do. For interactive approvals with Pi,
+set `rpc = true`. Test delayed delivery and session resume with your adapter
+before relying on long-running tasks. QQBot ties delayed delivery to the
+inbound message ID. Copilot may emit a terminal result for each assistant
+message. These limits can affect long tasks and multi-step replies.
+
+### Automatic session rotation
 
 cc-connect rotates to a fresh session automatically after long inactivity:
 
@@ -88,6 +212,40 @@ relay_session_reset_mins = 120      # 0 or unset disables age-based rotation
 When either rule rotates a relay session, cc-connect clears the saved agent
 session ID before starting the next relay turn. Both normal and `--live` relay
 requests use the same policy.
+
+### Default steering while busy
+
+Set `busy_message_mode = "steer"` at the project level to send ordinary text, files, and images as supplements to the same running task, without `/ps`. File-only and image-only messages are supported. Omitting it, or setting `"queue"`, keeps the default queue behavior. Values are case-insensitive and surrounding whitespace is ignored.
+
+```toml
+[[projects]]
+name = "my-pi-project"
+busy_message_mode = "steer"
+
+[projects.agent]
+type = "pi"
+
+[projects.agent.options]
+work_dir = "/path/to/project"
+rpc = true
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+token = "your-telegram-bot-token"
+```
+
+Automatic steering requires Pi RPC and Pi 0.99.0 or a newer stable release. `rpc = true` always uses the settled-turn lifecycle and correlated prompt acknowledgments; no additional completion option is needed. Other agents without the native capability and Pi JSON mode safely use the ordinary queue. Voice and location messages retain their existing behavior. Explicit `/ps` and `/btw` still reject idle sessions. For native Pi RPC, they share the ACK reservation: when another acknowledgment is outstanding, inputs are queued, or final delivery or reader handoff is in progress, they become ordinary queued follow-ups with a queue receipt. This applies in both `queue` and `steer` modes. An accepted supplement to the running task retains the P.S. success receipt. Unconfirmed delivery pauses both ordinary and explicit supplements until reset or stop.
+
+Inputs arriving while the session starts, or while a previous supplement awaits acknowledgment, wait in receive order and automatically steer once ready. Files and images do not create a permanent next-turn queue barrier. Images use Pi's native image input; other files are saved and passed as readable file references. Files are not inlined into the prompt, and later uploads do not overwrite earlier files. The waiting receipt means the input is buffered; only a subsequent acknowledgment confirms that Pi accepted it. If the input instead becomes an ordinary follow-up, a queue notice resolves the waiting receipt. Inputs arriving during final delivery or reader handoff receive the queue receipt immediately and remain ordinary follow-ups. Acceptance does not mean the model has already consumed it.
+
+Steering joins the same task at Pi's next supported processing boundary; it does not start a parallel agent. If the task has actually ended, the input legitimately continues as a new turn in the same session. A definitely unaccepted supplement falls back to the ordinary queue; ambiguous delivery is never replayed automatically.
+
+This is useful when a platform, such as private WeCom 3.x, delivers files and accompanying text as separate callbacks. The bridge processes callback arrival order; it does not group callbacks into a batch, wait for all attachments, or reconstruct the user's original sending order.
+Modern feedback distinguishes Pi accepting the request from completing the task, and reports explicit rejection. An ACK timeout or transport disconnection leaves acceptance uncertain: the bridge reports it as unconfirmed and does not automatically replay the message. The existing task may finish, but further normal input requires `/stop` or a new session first. Pending queued messages receive an explicit unable-to-deliver notification; retry them after resetting the session.
+
+RPC startup checks the configured executable with a bounded `--version` probe and reports upgrade guidance before starting an unsupported peer. There is no fallback to `agent_end`. An ordinary prompt can perform compaction before acknowledging input, so it waits for ACK, session cancellation, or process exit without a separate fixed ACK deadline. Automatic busy steering retains its bounded acknowledgment wait and uncertain-delivery protection. Subprocess fixtures do not validate real provider or private messaging deployments. Reloading applies `busy_message_mode`; changes to agent options require restarting cc-connect so Pi sessions use the new settings.
 
 ### Model switch preserves history
 
@@ -241,6 +399,51 @@ and required files and directories. It uses the installed files as-is.
 After enabling the option, use `/new` for threads that do not already have the
 tool registered. The tool returns absolute runtime paths to the Codex session.
 Enable it only for trusted projects and users.
+
+### Native Codex Goals
+
+Use a Codex CLI with the native `thread/goal/*` API (verified with 0.164.0):
+
+```toml
+[projects.agent.options]
+backend = "app_server"
+app_server_url = "stdio"
+```
+
+| Chat command | Operation |
+|---|---|
+| `/goal` or `/goal show` | Read the objective, native status, token budget/usage and elapsed seconds |
+| `/goal set <objective> [--budget N]` or `/goal <objective>` | Create or replace a Goal and start native continuation |
+| `/goal edit <objective> [--budget N]` | Replace the objective, preserving its status and unspecified budget |
+| `/goal pause` | Pause continuation and interrupt the current turn |
+| `/goal resume` | Resume native continuation |
+| `/goal budget N` or `/goal budget none` | Set a positive token budget or remove it |
+| `/goal clear` | Remove the Goal and interrupt its current turn |
+
+Objectives are limited to 4,000 characters. Codex owns continuation, completion,
+usage and budget limits; cc-connect neither infers state from model text nor
+inserts continuation prompts. Changing the objective resets native usage
+accounting; updating status or budget preserves it. Lifecycle changes are sent
+to the chat; token-only updates do not produce messages. Regular messages during
+a running Goal steer the current turn, including attachments.
+
+`/stop` pauses the Goal before cancelling the turn. Active Goals prevent idle
+process cleanup. On restart, cc-connect reloads active Goals for each chat's
+selected session after its messaging platform becomes ready; Codex reconciles
+the persisted state. Paused/stopped Goals require `/goal resume`. Automatic
+recovery requires a platform that reconstructs reply contexts. A failed
+Goal-thread resume preserves the saved thread and reports failure instead of
+silently creating a new one.
+
+The `exec` backend is explicitly unsupported. This integration starts its own
+app-server, independently of the official desktop app. Use a separate
+`codex_home` if another client might load the same thread. A CLI without the
+required RPCs reports an error instead of treating `/goal` as a prompt. Goals
+must be enabled in Codex (`codex features enable goals` if needed). This path
+uses no rollout parser or `goal_auto_continue` setting.
+
+After budget exhaustion, a paused Goal may still report the native
+`budgetLimited` status. Increase or remove its budget before `/goal resume`.
 
 ### Cursor Agent Modes
 
@@ -1204,6 +1407,8 @@ cc-connect daemon status
 cc-connect daemon logs [-f]
 cc-connect daemon uninstall
 ```
+
+The managed log (`daemon logs`, or any run with `CC_LOG_FILE` set or with stderr not attached to a terminal) is structural by design: each line keeps the time, level, source `function:line`, a fixed `startup_cause` classification, a per-process hashed `request_id` and numeric counters, while message text and every other field are written as `[redacted]`. To see the full error text, run `cc-connect` in the foreground in a terminal.
 
 ---
 

@@ -279,6 +279,61 @@ func TestCUJ_A9_PsAndBtwSupplementRunningTask(t *testing.T) {
 	}
 }
 
+// CUJ: move a running task to the background, start a second task, background
+// that too, inspect the list, then bring the first task back and continue it.
+// Asserts what the user sees: quiet background runs, one labeled result per
+// task with its original question, and a working /fg round-trip.
+func TestCUJ_BG1_BackgroundMultipleTasksAndSwitch(t *testing.T) {
+	e, ag, p, key, send := newBackgroundTestEngine(t, 3)
+
+	// User action 1: start task A and move it to the background.
+	setNextSessionEvents(ag, []Event{{Type: EventResult, Content: "A done", Done: true}}, 300)
+	send("task A")
+	waitForAgentSessionCount(t, ag, 1)
+	waitForLaneBusy(t, e, key)
+	send("/bg")
+	waitForSentContaining(t, p, "[Background #1]", 2*time.Second)
+
+	// User action 2: start task B in the fresh foreground conversation and
+	// background it as well.
+	lane2 := LaneKeyForID(key, 2)
+	setNextSessionEvents(ag, []Event{{Type: EventResult, Content: "B done", Done: true}}, 300)
+	send("task B")
+	waitForAgentSessionCount(t, ag, 2)
+	waitForLaneBusy(t, e, lane2)
+	send("/bg")
+	waitForSentContaining(t, p, "[Background #2]", 2*time.Second)
+
+	// User action 3: inspect the background task list.
+	send("/bg list")
+	list := waitForSentContaining(t, p, "Background tasks", 2*time.Second)
+	for _, want := range []string{"#1", "#2", "task A", "task B"} {
+		if !strings.Contains(list, want) {
+			t.Fatalf("/bg list = %q, missing %q", list, want)
+		}
+	}
+
+	// Both background tasks finish with their own labeled result.
+	aMsg := waitForSentContaining(t, p, "A done", 5*time.Second)
+	bMsg := waitForSentContaining(t, p, "B done", 5*time.Second)
+	if !strings.Contains(aMsg, "[Background #1]") || !strings.Contains(aMsg, "Question: task A") {
+		t.Fatalf("A completion = %q", aMsg)
+	}
+	if !strings.Contains(bMsg, "[Background #2]") || !strings.Contains(bMsg, "Question: task B") {
+		t.Fatalf("B completion = %q", bMsg)
+	}
+
+	// User action 4: bring task A back and continue its conversation.
+	send("/fg 1")
+	waitForSentContaining(t, p, "Switched to task #1", 2*time.Second)
+	setSessionReply(ag, 0, "A follow-up answer")
+	send("continue A")
+	followUp := waitForSentContaining(t, p, "A follow-up answer", 5*time.Second)
+	if strings.Contains(followUp, "[Background") {
+		t.Fatalf("foreground follow-up still labeled background: %q", followUp)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Helper types: cujAgent + cujAgentSession give per-CUJ control over what the
 // agent "replies" for each user prompt, without bringing up a real LLM.
@@ -1327,6 +1382,16 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
+		// The turn goroutine appends history before it saves and releases the
+		// session. Wait for that boundary before the test mutates the same
+		// store from this goroutine.
+		busyDeadline := time.Now().Add(3 * time.Second)
+		for e1.sessions.GetOrCreateActive(sessionKey).Busy() {
+			if time.Now().After(busyDeadline) {
+				t.Fatal("run1: turn did not release the session")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		// Save agent session id explicitly so we can check it survives.
 		// IMPORTANT: agent name must match the agent in run2 — otherwise
 		// SessionManager intentionally invalidates the ID on load (cross-
@@ -1604,7 +1669,6 @@ func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
 // Each turn receives a reply, and only that turn's images reach the agent.
 func TestCUJ_A3_ImageReachesAgent(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() { _ = env.engine.Stop() })
 	turns := []struct {
 		content string
 		images  []ImageAttachment
@@ -2510,6 +2574,42 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 	}
 }
 
+// CUJ-G7 · A rejected resume resets context once. The next message uses
+// the new conversation without another warning or a manual /new.
+func TestCUJ_G7_RejectedResumeRetriesOnce(t *testing.T) {
+	env := newCUJEnv(t)
+	send := func(prompt, want string) {
+		t.Helper()
+		key := env.userSends("g7", prompt)
+		env.waitFor(want, 3*time.Second, func() bool { return env.sentContains(want) })
+		env.waitForSessionIdle(env.activeSession(key))
+	}
+	send("start a conversation", "ok")
+	env.agent.mu.Lock()
+	s := env.agent.sessions[0]
+	env.agent.mu.Unlock()
+	s.mu.Lock()
+	s.nextEventOverride = &Event{
+		Type: EventError, Error: errors.New("resume rejected"),
+		ResumeFailure: &ResumeFailure{SessionID: s.id, RetryFresh: func() error {
+			s.id = "fresh"
+			s.events <- Event{Type: EventResult, Content: "recovered answer", Done: true}
+			return nil
+		}},
+	}
+	s.reply = "continued answer"
+	s.mu.Unlock()
+
+	send("ask after a provider change", "recovered answer")
+	send("continue", "continued answer")
+	replies := strings.Join(env.plat.getSent(), "\n")
+	notice := env.engine.i18n.T(MsgSessionResumeReset)
+	if strings.Count(replies, notice) != 1 || strings.Index(replies, notice) > strings.Index(replies, "recovered answer") ||
+		strings.Count(replies, "recovered answer") != 1 || strings.Contains(replies, "resume rejected") {
+		t.Fatalf("expected a single reset notice before the new answer, got %q", replies)
+	}
+}
+
 // CUJ-G5 · Tool call failure: agent emits EventError mid-turn (e.g. bash
 // tool exits non-zero, file write permission denied). User must see the
 // error reflected in the platform reply — not silence.
@@ -2520,11 +2620,6 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 // reaches the user's screen.
 func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() {
-		if err := env.engine.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
 
 	// Establish a session.
 	env.userSends("g5", "hello")
@@ -2680,6 +2775,46 @@ func TestCUJ_I3_DisplayModesLinkedToIntegration(t *testing.T) {
 // for the next message.
 func TestCUJ_I4_StreamingToggleLinkedToIntegration(t *testing.T) {
 	t.Log("CUJ-I4: covered by release-gate TestCC_STREAM_01_off + TestCC_STREAM_02_on + core/streaming_test.go (14 unit tests)")
+}
+
+func TestCUJ_I6_UsageCardKeepsAllGroupsAfterLanguageSwitch(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	agent := &stubUsageAgent{report: &UsageReport{
+		ShowAllBuckets: true,
+		Buckets: []UsageBucket{
+			{Name: "Group A", Windows: []UsageWindow{
+				{UsedPercent: 23, WindowSeconds: 18000, ResetAfterSeconds: 3600},
+				{UsedPercent: 42, WindowSeconds: 604800, ResetAfterSeconds: 86400},
+			}},
+			{Name: "Group B", Windows: []UsageWindow{
+				{UsedPercent: 100, WindowSeconds: 18000, ResetAfterSeconds: 7200},
+				{Name: "Monthly limit", UsedPercent: 10},
+			}},
+		},
+	}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	send := func(command string) {
+		e.ReceiveMessage(p, &Message{SessionKey: "feishu:user1", Platform: p.Name(),
+			UserID: "user1", ReplyCtx: "ctx", Content: command})
+	}
+	checkCard := func(wantCount int, labels ...string) {
+		t.Helper()
+		if len(p.repliedCards) != wantCount {
+			t.Fatalf("replied with %d cards, want %d", len(p.repliedCards), wantCount)
+		}
+		got := p.repliedCards[wantCount-1].RenderText()
+		for _, want := range append(labels, "Group A", "Group B", "Monthly limit") {
+			if !strings.Contains(got, want) {
+				t.Fatalf("usage card = %q, missing %q", got, want)
+			}
+		}
+	}
+	send("/usage")
+	checkCard(1, "Remaining: 77%", "Remaining: 58%", "Remaining: 0%", "Resets: 2h", "Remaining: 90%")
+	send("/lang zh")
+	send("/usage")
+	checkCard(2, "剩余：77%", "剩余：58%", "剩余：0%", "重置：2小时", "剩余：90%")
 }
 
 type referenceRenderCUJAgent struct{ *cujAgent }
@@ -3304,6 +3439,46 @@ func TestCUJ_H5_WorkspaceSkillDiscoveryAndInvocation(t *testing.T) {
 	assertWorkspaceSkills(t, sent[len(sent)-1], "b", "a")
 }
 
+// User requests one image, then a ten-image gallery, then continues in another
+// topic. External Agent work is simulated by the same send-back API as the CLI.
+func TestCUJ_I6_ImageGallerySendBackKeepsTopicAndBatching(t *testing.T) {
+	p := &galleryTestPlatform{size: 5}
+	p.n = "test"
+	a := &cujAgent{}
+	e := NewEngine("test", a, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	env := &cujEnv{t: t, engine: e, plat: &p.stubPlatformEngine, agent: a}
+	for i, step := range []struct {
+		key, ctx string
+		count    int
+	}{
+		{"test:one", "topic-one", 1}, {"test:one", "topic-one", 10}, {"test:two", "topic-two", 6},
+	} {
+		before := len(p.getSent())
+		e.ReceiveMessage(p, &Message{Platform: "test", SessionKey: step.key, MessageID: fmt.Sprintf("request-%d", i), UserID: "owner", Content: fmt.Sprintf("send %d images", step.count), ReplyCtx: step.ctx})
+		env.waitFor("agent response", 2*time.Second, func() bool { return len(p.getSent()) > before && !e.sessions.GetOrCreateActive(step.key).Busy() })
+		groupBefore := len(p.groups)
+		if err := e.SendToSessionWithAttachments(step.key, "", galleryTestImages(step.count), nil, nil, false); err != nil {
+			t.Fatal(err)
+		}
+		if step.count == 1 {
+			if len(p.images) != 1 {
+				t.Fatal("single image was not delivered")
+			}
+			continue
+		}
+		visible := p.getSent()
+		if visible[len(visible)-2] != "gallery:5" || visible[len(visible)-1] != fmt.Sprintf("gallery:%d", step.count-5) {
+			t.Fatalf("wrong visible gallery messages: %v", visible)
+		}
+		for _, ctx := range p.contexts[groupBefore:] {
+			if ctx != step.ctx {
+				t.Fatalf("gallery escaped target topic: %v", ctx)
+			}
+		}
+	}
+}
+
 // Opening, changing, and reopening reasoning controls must stay in the
 // workspace selected by the platform session, including card callbacks.
 func TestCUJ_R1_ReasoningCardsPreserveWorkspaceIsolation(t *testing.T) {
@@ -3657,4 +3832,70 @@ func TestCUJ_B16_MissingWorkspaceCanReturnToSavedTask(t *testing.T) {
 	if got := send("/history 10"); !strings.Contains(got, "original task details") {
 		t.Fatalf("recovery lost saved history: %q", got)
 	}
+}
+
+func TestCUJ_A25_BusySteerRejectedImageFallsBackOnce(t *testing.T) {
+	env := newBusySteerCUJEnv(t, "")
+	env.send("original task")
+	env.input("original task")
+	env.awaitSteerReady()
+	images := []ImageAttachment{{FileName: "unknown.png", Data: []byte("image")}}
+	files := []FileAttachment{{FileName: "notes.txt", Data: []byte("notes")}}
+	env.sendMedia("keep this explanation", images, files, nil)
+	assertBusySteerCUJMedia(t, env.steer("keep this explanation"), images, files)
+	env.s.ackErr <- &SteerNotAcceptedError{Err: fmt.Errorf("invalid image metadata")}
+	env.visible(env.e.i18n.T(MsgSteerFallbackQueue))
+	env.assertNoOrdinaryInput()
+	env.finish("original task answer")
+	assertBusySteerCUJMedia(t, env.input("keep this explanation"), images, files)
+	env.finish("explanation answer")
+	env.wait("queued explanation completed", func() bool {
+		return !env.e.sessions.GetOrCreateActive("test:steer-user").Busy()
+	})
+	env.send("next task")
+	env.input("next task")
+	env.finish("next task answer")
+	env.wait("next task completed", func() bool {
+		return !env.e.sessions.GetOrCreateActive("test:steer-user").Busy()
+	})
+	env.send("/history")
+	env.visible("📜 History")
+	for _, reply := range env.p.getSent() {
+		if strings.Contains(reply, "📜 History") && strings.Count(reply, "keep this explanation") != 1 {
+			t.Fatalf("queued explanation must appear once in history: %s", reply)
+		}
+	}
+	env.assertNoOrdinaryInput()
+	env.assertNoNativeSteer()
+}
+
+// The user should be able to inspect a result without losing the foreground,
+// then return to an idle conversation without remembering its number.
+func TestCUJ_BG2_ShowAndReturnToIdleConversation(t *testing.T) {
+	e, ag, p, key, send := newBackgroundTestEngine(t, 1)
+	setNextSessionEvents(ag, []Event{{Type: EventResult, Content: "migration report", Done: true}}, 250)
+	send("check migrations")
+	reviewWaitForState(t, e, key)
+	send("/bg")
+	waitForSentContaining(t, p, "/fg 1", time.Second)
+	setNextSessionEvents(ag, []Event{{Type: EventResult, Content: "release notes", Done: true}}, 0)
+	send("write changelog")
+	waitForSentContaining(t, p, "release notes", 2*time.Second)
+	result := waitForSentContaining(t, p, "migration report", 3*time.Second)
+	if !strings.Contains(result, "/bg show 1") || !strings.Contains(result, "/fg 1") {
+		t.Fatalf("missing actions: %s", result)
+	}
+	p.clearSent()
+	send("/bg show 1")
+	waitForSentContaining(t, p, "migration report", time.Second)
+	send("/history")
+	waitForSentContaining(t, p, "release notes", time.Second)
+	p.clearSent()
+	send("/fg 1")
+	waitForSentContaining(t, p, "/fg 2", time.Second)
+	send("/bg list")
+	waitForSentContaining(t, p, "write changelog", time.Second)
+	send("/fg 2")
+	send("/history")
+	waitForSentContaining(t, p, "release notes", time.Second)
 }
