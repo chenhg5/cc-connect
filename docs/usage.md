@@ -657,6 +657,7 @@ With `model_scope = "session"`:
 - After `/provider switch`, if the new provider lists its models and the current session's pinned model is not among them, the reply warns you; switch the session model again, or the next turn may fail. Providers without a `models` list are not checked, and other sessions' pins are not checked. With `opencode`, which runs a pinned model on whichever configured provider serves it, the warning only appears when no configured provider serves the pin.
 - The management API `POST /api/v1/projects/{name}/model` changes the project default unless you pass `session_key`, which pins that session instead (see the management API docs).
 - Changing `model_scope` back to `global` keeps the stored pins (they apply again if you switch back to `session`); running sessions keep their pinned model until they restart.
+- `/reasoning <effort>` follows the same scope with the `opencode` agent: it pins the reasoning effort to the current session, keeps the agent session ID and the conversation history (a change sent while a reply is running applies after it finishes), and leaves the default effort for other and new sessions unchanged. `/reasoning` shows the current session's effort. Other agents keep the global `/reasoning` behaviour.
 
 ---
 

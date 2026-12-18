@@ -1244,6 +1244,10 @@ var _ core.PerTurnProcessSession = (*opencodeSession)(nil)
 // GetModel returns the model this session was started with.
 func (s *opencodeSession) GetModel() string { return s.model }
 
+// GetReasoningEffort returns the variant this session runs with, which can
+// differ from the agent default when the effort is pinned per session.
+func (s *opencodeSession) GetReasoningEffort() string { return s.variant }
+
 func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()
 }
