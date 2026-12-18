@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,18 +31,21 @@ func init() {
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
-	workDir      string
-	model        string
-	effort       string // passed as agy --effort
-	mode         string
-	cmd          string   // CLI binary name, default "agy"
-	cliExtraArgs []string // extra args from cmd after the binary name
-	configEnv    []string // env vars from [projects.agent.options.env]
-	timeout      time.Duration
-	providers    []core.ProviderConfig
-	activeIdx    int
-	sessionEnv   []string
-	mu           sync.RWMutex
+	workDir        string
+	model          string
+	effort         string // passed as agy --effort
+	mode           string
+	cmd            string   // CLI binary name, default "agy"
+	cliExtraArgs   []string // extra args from cmd after the binary name
+	configEnv      []string // env vars from [projects.agent.options.env]
+	timeout        time.Duration
+	providers      []core.ProviderConfig
+	activeIdx      int
+	sessionEnv     []string
+	warmStandby    bool
+	warmStandbyTTL time.Duration
+	standby        *agyACPStandbyPool
+	mu             sync.RWMutex
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -73,21 +77,86 @@ func New(opts map[string]any) (core.Agent, error) {
 		timeout = time.Duration(timeoutMins) * time.Minute
 	}
 
+	warmStandby, err := parseWarmStandbyOption(opts)
+	if err != nil {
+		return nil, err
+	}
+	warmStandbyTTL := parseWarmStandbyTTL(opts["agy_warm_standby_ttl_secs"])
+	var standby *agyACPStandbyPool
+	if warmStandby {
+		standby = newAgyACPStandbyPool(warmStandbyTTL)
+	}
+
 	if _, err := exec.LookPath(cmd); err != nil {
 		return nil, fmt.Errorf("antigravity: %q CLI not found in PATH, install from: https://antigravity.google/docs/cli-overview", cmd)
 	}
 
 	return &Agent{
-		workDir:      workDir,
-		model:        model,
-		effort:       normalizeEffort(effort),
-		mode:         mode,
-		cmd:          cmd,
-		cliExtraArgs: extraArgs,
-		configEnv:    core.ParseConfigEnv(opts),
-		timeout:      timeout,
-		activeIdx:    -1,
+		workDir:        workDir,
+		model:          model,
+		effort:         normalizeEffort(effort),
+		mode:           mode,
+		cmd:            cmd,
+		cliExtraArgs:   extraArgs,
+		configEnv:      core.ParseConfigEnv(opts),
+		timeout:        timeout,
+		activeIdx:      -1,
+		warmStandby:    warmStandby,
+		warmStandbyTTL: warmStandbyTTL,
+		standby:        standby,
 	}, nil
+}
+
+func parseWarmStandbyOption(opts map[string]any) (bool, error) {
+	raw, ok := opts["agy_warm_standby"]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, nil
+	case string:
+		enabled, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return false, fmt.Errorf("antigravity: agy_warm_standby must be a boolean")
+		}
+		return enabled, nil
+	default:
+		return false, fmt.Errorf("antigravity: agy_warm_standby must be a boolean")
+	}
+}
+
+func parseWarmStandbyTTL(raw any) time.Duration {
+	if raw == nil {
+		return defaultAgyWarmStandbyTTL
+	}
+	var secs int64
+	ok := true
+	switch v := raw.(type) {
+	case int:
+		secs = int64(v)
+	case int64:
+		secs = v
+	case float64:
+		secs = int64(v)
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		secs, ok = n, err == nil
+	default:
+		ok = false
+	}
+	if !ok || secs <= 0 {
+		slog.Warn("antigravity: invalid agy_warm_standby_ttl_secs, using default",
+			"value_type", fmt.Sprintf("%T", raw), "default_secs", int(defaultAgyWarmStandbyTTL/time.Second))
+		return defaultAgyWarmStandbyTTL
+	}
+	ttl := time.Duration(secs) * time.Second
+	if ttl < minAgyWarmStandbyTTL {
+		ttl = minAgyWarmStandbyTTL
+	} else if ttl > maxAgyWarmStandbyTTL {
+		ttl = maxAgyWarmStandbyTTL
+	}
+	return ttl
 }
 
 func normalizeMode(raw string) string {
@@ -103,6 +172,27 @@ func normalizeMode(raw string) string {
 
 func (a *Agent) Name() string { return "antigravity" }
 
+var _ core.WarmStandbyProvider = (*Agent)(nil)
+
+func (a *Agent) WarmStandbyStats() core.WarmStandbyStats {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby == nil {
+		return core.WarmStandbyStats{Enabled: false}
+	}
+	return standby.stats()
+}
+
+func (a *Agent) DrainWarmStandby() {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby != nil {
+		standby.drain()
+	}
+}
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -111,8 +201,8 @@ func (a *Agent) SetWorkDir(dir string) {
 }
 
 func (a *Agent) GetWorkDir() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.workDir
 }
 
@@ -304,6 +394,7 @@ func (a *Agent) SetSessionEnv(env []string) {
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.Lock()
+	standby := a.standby
 	model := a.model
 	effort := a.effort
 	mode := a.mode
@@ -320,21 +411,27 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
 	}
 	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+	workDir := a.GetWorkDir()
 	if cliDir, err := agyCLIDir(); err == nil {
-		if sessions, found, err := listAgyConversations(cliDir, a.GetWorkDir()); found {
+		if sessions, found, err := listAgyConversations(cliDir, workDir); found {
 			return sessions, err
 		}
 	}
-	return listAntigravitySessions(a.workDir)
+	return listAntigravitySessions(workDir)
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || sessionID == "." || filepath.Clean(sessionID) == "." ||
+		strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
+		return fmt.Errorf("invalid session id: %q", sessionID)
+	}
 	if found, err := deleteAgyConversation(sessionID); found {
 		return err
 	}
@@ -342,7 +439,7 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
 	}
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.workDir), "chats")
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.GetWorkDir()), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		return fmt.Errorf("session file not found: %s", sessionID)
@@ -377,7 +474,15 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	return fmt.Errorf("session file not found: %s", sessionID)
 }
 
-func (a *Agent) Stop() error { return nil }
+func (a *Agent) Stop() error {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby != nil {
+		standby.close()
+	}
+	return nil
+}
 
 func (a *Agent) SetMode(mode string) {
 	a.mu.Lock()
@@ -419,12 +524,17 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	}
 }
 
-func (a *Agent) CommandDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
+func (a *Agent) absWorkDir() string {
+	dir := a.GetWorkDir()
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		absDir = a.workDir
+		return dir
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "commands")}
+	return absDir
+}
+
+func (a *Agent) CommandDirs() []string {
+	dirs := []string{filepath.Join(a.absWorkDir(), ".gemini", "commands")}
 	if home, err := os.UserHomeDir(); err == nil {
 		dirs = append(dirs, filepath.Join(home, ".gemini", "commands"))
 	}
@@ -432,25 +542,33 @@ func (a *Agent) CommandDirs() []string {
 }
 
 func (a *Agent) SkillDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
+	absDir := a.absWorkDir()
+	candidates := []string{
+		filepath.Join(absDir, ".agents", "skills"),
+		filepath.Join(absDir, ".gemini", "skills"),
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "skills")}
 	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "skills"))
+		candidates = append(candidates,
+			filepath.Join(home, ".agents", "skills"),
+			filepath.Join(home, ".gemini", "skills"),
+		)
+	}
+	seen := make(map[string]bool, len(candidates))
+	dirs := make([]string, 0, len(candidates))
+	for _, d := range candidates {
+		cleaned := filepath.Clean(d)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			dirs = append(dirs, cleaned)
+		}
 	}
 	return dirs
 }
 
-func (a *Agent) CompressCommand() string { return "" }
+func (a *Agent) CompressCommand() string { return "/compact" }
 
 func (a *Agent) ProjectMemoryFile() string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
-	}
-	return filepath.Join(absDir, "GEMINI.md")
+	return filepath.Join(a.absWorkDir(), "GEMINI.md")
 }
 
 func (a *Agent) GlobalMemoryFile() string {

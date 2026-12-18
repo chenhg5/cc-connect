@@ -54,6 +54,14 @@ type opencodeSession struct {
 	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
 	textPartsMu       sync.Mutex
 	seenTextParts     map[string]struct{} // completed text part IDs already emitted, to suppress replays
+
+	// stepMu guards stepTexts and finalTexts. Non-synthetic text parts are
+	// buffered per step: an intermediate step's narration is forwarded as
+	// EventText (folded into the process panel), while the final step's text
+	// is delivered via EventResult.Content after the CLI process exits.
+	stepMu     sync.Mutex
+	stepTexts  []core.Event
+	finalTexts []core.Event
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
@@ -396,6 +404,196 @@ func sessionQuestionDenied(raw json.RawMessage) (bool, error) {
 	return false, nil
 }
 
+// openCodeRevertRequestTimeout bounds the message-list and revert API calls
+// made by RevertLatestUserMessage once the temporary server is up.
+const openCodeRevertRequestTimeout = 30 * time.Second
+
+// RevertLatestUserMessage reverts the latest real (non-synthetic) user message
+// of the current OpenCode session, together with every message after it,
+// through the temporary loopback server's native revert API. It is used by the
+// engine's /retry command so a resend does not duplicate the turn in the
+// agent-side context.
+//
+// It returns core.ErrNoRetryableMessage when there is no session or no user
+// message to revert, and core.ErrRetryTurnHasTools when the reply to that
+// message already called tools: reverting would roll back the conversation but
+// not the tools' external side effects, and resending would repeat them.
+// Unless the latest user message's non-synthetic text equals expectedText
+// (ignoring surrounding whitespace), it returns core.ErrRetryTurnMismatch
+// without reverting; a non-synthetic file part returns
+// core.ErrRetryTurnHasAttachments.
+// Only the latest retryMessageWindow messages are read. When none of them is
+// a real user message, it returns core.ErrRetryTurnHasTools if any of them
+// has a tool part, core.ErrRetryTurnTooLong if the window is full, and
+// core.ErrNoRetryableMessage otherwise.
+func (s *opencodeSession) RevertLatestUserMessage(expectedText string) error {
+	const maxMessagesResponseBytes = 8 << 20
+
+	sessionID := s.CurrentSessionID()
+	if sessionID == "" {
+		return core.ErrNoRetryableMessage
+	}
+
+	env := core.MergeEnv(os.Environ(), s.extraEnv)
+	baseURL, stopServer, err := startOpenCodeServer(s.ctx, s.cmd, s.extraArgs, s.workDir, env)
+	if err != nil {
+		return fmt.Errorf("opencode: start revert server: %w", err)
+	}
+	defer stopServer()
+
+	endpoint, err := url.Parse(baseURL)
+	if err != nil {
+		return fmt.Errorf("opencode: parse revert server URL: %w", err)
+	}
+	endpoint.Path = "/session/" + url.PathEscape(sessionID) + "/message"
+	query := endpoint.Query()
+	query.Set("directory", s.workDir)
+	// OpenCode v1 (MessageV2.page) answers limit=N with the latest N
+	// messages, ordered oldest to newest, so the search below walks the
+	// window backwards from its newest entry.
+	query.Set("limit", strconv.Itoa(retryMessageWindow))
+	endpoint.RawQuery = query.Encode()
+
+	requestCtx, cancelRequest := context.WithTimeout(s.ctx, openCodeRevertRequestTimeout)
+	defer cancelRequest()
+	req, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint.String(), nil)
+	if err != nil {
+		return fmt.Errorf("opencode: create message list request: %w", err)
+	}
+	setOpenCodeServerAuth(req, env)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("opencode: list messages for retry: %w", err)
+	}
+	responseBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxMessagesResponseBytes+1))
+	_ = resp.Body.Close()
+	if readErr != nil {
+		return fmt.Errorf("opencode: read messages for retry: %w", readErr)
+	}
+	if len(responseBody) > maxMessagesResponseBytes {
+		return fmt.Errorf("opencode: message list exceeds %d bytes", maxMessagesResponseBytes)
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("opencode: list messages for retry returned %s: %s", resp.Status, truncate(strings.TrimSpace(string(responseBody)), 300))
+	}
+
+	var messages []openCodeRetryMessage
+	if err := json.Unmarshal(responseBody, &messages); err != nil {
+		return fmt.Errorf("opencode: decode messages for retry: %w", err)
+	}
+
+	latestUser := -1
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Info.Role != "user" {
+			continue
+		}
+		// Skip user messages that OpenCode generated itself (every part is
+		// synthetic, e.g. compaction continuations).
+		synthetic := len(messages[i].Parts) > 0
+		for _, part := range messages[i].Parts {
+			if !part.Synthetic {
+				synthetic = false
+				break
+			}
+		}
+		if !synthetic {
+			latestUser = i
+			break
+		}
+	}
+	if latestUser < 0 {
+		// No real user message in the window. If the window is full, the
+		// latest turn is longer than the window: say so instead of
+		// claiming there is nothing to retry. A tool part anywhere in it
+		// still blocks the retry.
+		if windowHasToolParts(messages) {
+			return core.ErrRetryTurnHasTools
+		}
+		if len(messages) >= retryMessageWindow {
+			return core.ErrRetryTurnTooLong
+		}
+		return core.ErrNoRetryableMessage
+	}
+	if messages[latestUser].Info.ID == "" {
+		return core.ErrNoRetryableMessage
+	}
+	var text strings.Builder
+	for _, part := range messages[latestUser].Parts {
+		if part.Synthetic {
+			continue
+		}
+		switch part.Type {
+		case "file":
+			return core.ErrRetryTurnHasAttachments
+		case "text":
+			if text.Len() > 0 {
+				text.WriteString("\n")
+			}
+			text.WriteString(part.Text)
+		}
+	}
+	if windowHasToolParts(messages[latestUser+1:]) {
+		return core.ErrRetryTurnHasTools
+	}
+	want := strings.TrimSpace(expectedText)
+	if want == "" || strings.TrimSpace(text.String()) != want {
+		return core.ErrRetryTurnMismatch
+	}
+
+	body, err := json.Marshal(map[string]string{"messageID": messages[latestUser].Info.ID})
+	if err != nil {
+		return fmt.Errorf("opencode: encode revert request: %w", err)
+	}
+	endpoint.Path = "/session/" + url.PathEscape(sessionID) + "/revert"
+	query.Del("limit")
+	endpoint.RawQuery = query.Encode()
+	req, err = http.NewRequestWithContext(requestCtx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+	if err != nil {
+		return fmt.Errorf("opencode: create revert request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	setOpenCodeServerAuth(req, env)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		return fmt.Errorf("opencode: revert latest message: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	responseBody, _ = io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return fmt.Errorf("opencode: revert latest message returned %s: %s", resp.Status, truncate(strings.TrimSpace(string(responseBody)), 300))
+	}
+	return nil
+}
+
+// retryMessageWindow is how many of the latest messages /retry fetches when
+// looking for the turn to revert.
+const retryMessageWindow = 100
+
+// openCodeRetryMessage is the subset of an OpenCode message that /retry reads.
+type openCodeRetryMessage struct {
+	Info struct {
+		ID   string `json:"id"`
+		Role string `json:"role"`
+	} `json:"info"`
+	Parts []struct {
+		Type      string `json:"type"`
+		Text      string `json:"text"`
+		Synthetic bool   `json:"synthetic"`
+	} `json:"parts"`
+}
+
+// windowHasToolParts reports whether any message carries a tool part.
+func windowHasToolParts(messages []openCodeRetryMessage) bool {
+	for _, message := range messages {
+		for _, part := range message.Parts {
+			if strings.HasPrefix(strings.ToLower(part.Type), "tool") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func setOpenCodeServerAuth(req *http.Request, env []string) {
 	if password := envValue(env, "OPENCODE_SERVER_PASSWORD"); password != "" {
 		username := envValue(env, "OPENCODE_SERVER_USERNAME")
@@ -661,8 +859,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 		return
 	}
 
-	if s.textSent.Load() {
-		s.sendEventResult()
+	if s.sendFinalResult() {
 		return
 	}
 	s.alive.Store(false)
@@ -749,6 +946,9 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 		select {
 		case s.events <- evt:
 			if !synthetic {
+				s.stepMu.Lock()
+				s.stepTexts = append(s.stepTexts, evt)
+				s.stepMu.Unlock()
 				// A real answer after the marker means the same process
 				// continued, so its exit can now finish the turn.
 				s.expectingContinue.Store(false)
@@ -913,6 +1113,10 @@ func extractErrorMessage(raw map[string]any) string {
 }
 
 func (s *opencodeSession) handleStepStart(raw map[string]any) {
+	s.stepMu.Lock()
+	s.stepTexts = nil
+	s.stepMu.Unlock()
+
 	sessionID, _ := raw["sessionID"].(string)
 	if sessionID == "" {
 		part, _ := raw["part"].(map[string]any)
@@ -935,8 +1139,17 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
 
-	// A step is not a process boundary. The read loop emits the result
-	// after Wait so a queued turn cannot overlap this CLI process.
+	// A step is not a process boundary. Text has already been streamed as
+	// EventText; keep the final step's text for EventResult.Content and let
+	// the read loop emit the result after Wait so a queued turn cannot
+	// overlap this CLI process.
+	s.stepMu.Lock()
+	texts := s.stepTexts
+	s.stepTexts = nil
+	if reason == "stop" {
+		s.finalTexts = append(s.finalTexts, texts...)
+	}
+	s.stepMu.Unlock()
 }
 
 // ── ContextUsageReporter ─────────────────────────────────────
@@ -1015,13 +1228,41 @@ func intFromAny(v any) int {
 	return 0
 }
 
-func (s *opencodeSession) sendEventResult() {
+func (s *opencodeSession) sendEventResult(content string) {
 	sid := s.CurrentSessionID()
-	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
+	evt := core.Event{Type: core.EventResult, SessionID: sid, Content: content, Done: true}
 	select {
 	case s.events <- evt:
 	case <-s.ctx.Done():
 	}
+}
+
+// takeFinalContent collects the final step's buffered text (or an unfinished
+// step when the process exited cleanly without step_finish).
+func (s *opencodeSession) takeFinalContent() string {
+	s.stepMu.Lock()
+	defer s.stepMu.Unlock()
+	texts := s.finalTexts
+	if len(texts) == 0 {
+		texts = s.stepTexts
+	}
+	s.finalTexts = nil
+	s.stepTexts = nil
+	var b strings.Builder
+	for _, evt := range texts {
+		b.WriteString(evt.Content)
+	}
+	return b.String()
+}
+
+// sendFinalResult emits the terminal EventResult once the CLI process has
+// exited. It reports whether visible text was seen for this turn.
+func (s *opencodeSession) sendFinalResult() bool {
+	if !s.textSent.Load() {
+		return false
+	}
+	s.sendEventResult(s.takeFinalContent())
+	return true
 }
 
 // RespondPermission is a no-op — OpenCode handles permissions internally.

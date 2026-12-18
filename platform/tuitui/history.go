@@ -316,6 +316,9 @@ func formatPostTime(values ...any) string {
 	return ""
 }
 
+// maxRelativeTimeAmount is the largest N accepted in "last_N_<unit>".
+const maxRelativeTimeAmount = 1_000_000
+
 func parseRelativeTime(relativeTime string) (time.Time, time.Time, bool) {
 	now := time.Now()
 	end := now
@@ -335,7 +338,9 @@ func parseRelativeTime(relativeTime string) (time.Time, time.Time, bool) {
 		return time.Time{}, time.Time{}, false
 	}
 	amount, err := strconv.Atoi(parts[1])
-	if err != nil || amount <= 0 {
+	// The upper bound keeps amount * unit from overflowing time.Duration (and
+	// the AddDate arithmetic), which would otherwise give an arbitrary window.
+	if err != nil || amount <= 0 || amount > maxRelativeTimeAmount {
 		return time.Time{}, time.Time{}, false
 	}
 	start := end
