@@ -5626,6 +5626,87 @@ func TestCmdModel_KeepsCrossProviderListWithoutActiveProvider(t *testing.T) {
 	}
 }
 
+func newCrossProviderModelAgent() *stubStrictModelAgent {
+	return &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.5",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+			{Name: "deepseek/deepseek-v4-flash"},
+			{Name: "deepseek/deepseek-v4-pro"},
+		},
+	}
+}
+
+func TestCmdModel_AllListsEveryProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all"})
+
+	if !strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model all should include other providers' models:\n%s", p.buttonContent)
+	}
+	var count int
+	for _, row := range p.buttonRows {
+		count += len(row)
+	}
+	if count != 4 {
+		t.Fatalf("button count = %d, want 4 (rows %#v)", count, p.buttonRows)
+	}
+	if got := p.buttonRows[1][0].Data; got != "cmd:/model all switch 4" {
+		t.Fatalf("fourth button = %q, want cmd:/model all switch 4", got)
+	}
+}
+
+func TestCmdModel_PlainListStaysOnActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if strings.Contains(p.buttonContent, "deepseek/") {
+		t.Fatalf("/model should list only the active provider's models:\n%s", p.buttonContent)
+	}
+	if got := p.buttonRows[0][0].Data; got != "cmd:/model switch 1" {
+		t.Fatalf("first button = %q, want cmd:/model switch 1", got)
+	}
+}
+
+func TestCmdModel_AllListsAsTextOnCardPlatform(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all"})
+
+	if len(p.repliedCards) != 0 {
+		t.Fatalf("/model all should not reply with the provider-scoped model card")
+	}
+	sent := strings.Join(p.getSent(), "\n")
+	if !strings.Contains(sent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model all on a card platform should list every provider:\n%s", sent)
+	}
+}
+
+func TestCmdModel_AllSwitchNumberUsesFullList(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", "4"})
+
+	if got := agent.GetModel(); got != "deepseek/deepseek-v4-pro" {
+		t.Fatalf("model = %q, want deepseek/deepseek-v4-pro", got)
+	}
+}
+
 func TestCmdModel_UpdatesActiveProviderModel(t *testing.T) {
 	p := &stubPlatformEngine{n: "plain"}
 	agent := &stubModelModeAgent{

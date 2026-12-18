@@ -12808,66 +12808,33 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	if len(args) == 0 {
-		if !supportsCards(p) {
+	// "/model all" lists every model the agent reports, across providers;
+	// plain "/model" stays scoped to the active provider.
+	showAll := len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "all")
+	if len(args) == 0 || showAll {
+		if !supportsCards(p) || showAll {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
-			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-
-			var sb strings.Builder
+			models := switcher.AvailableModels(fetchCtx)
+			switchCommand := "/model all switch"
+			if !showAll {
+				models = modelOptionsForCurrentProvider(switcher, models)
+				switchCommand = "/model switch"
+			}
 			current, _, _ := e.runtimeConfigSnapshot(agent)
-			if current == "" {
-				sb.WriteString(e.i18n.T(MsgModelDefault))
-			} else {
-				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
-				sb.WriteString("\n")
-			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelListTitle))
-			var buttons [][]ButtonOption
-			var row []ButtonOption
-			for i, m := range models {
-				marker := "  "
-				if m.Name == current {
-					marker = "> "
-				}
-				var line string
-				if m.Alias != "" {
-					line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
-				} else {
-					desc := m.Desc
-					if desc != "" {
-						desc = " — " + desc
-					}
-					line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
-				}
-				sb.WriteString(line)
-
-				label := m.Name
-				if m.Alias != "" {
-					label = m.Alias
-				}
-				if m.Name == current {
-					label = "▶ " + label
-				}
-				row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:/model switch %d", i+1)})
-				if len(row) >= 3 {
-					buttons = append(buttons, row)
-					row = nil
-				}
-			}
-			if len(row) > 0 {
-				buttons = append(buttons, row)
-			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelUsage))
-			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			text, buttons := e.renderModelListText(current, models, switchCommand)
+			e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
 			return
 		}
 		e.replyWithCard(p, msg.ReplyCtx, e.renderModelCard(msg.SessionKey))
 		return
 	}
 
+	allModels := false
+	if len(args) >= 2 && strings.EqualFold(strings.TrimSpace(args[0]), "all") {
+		allModels = true
+		args = args[1:]
+	}
 	targetInput, ok := parseModelSwitchArgs(args)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelUsage))
@@ -12878,7 +12845,10 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
+		models := switcher.AvailableModels(fetchCtx)
+		if !allModels {
+			models = modelOptionsForCurrentProvider(switcher, models)
+		}
 		target = resolveModelSwitchTarget(target, models)
 	}
 
@@ -12903,6 +12873,59 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
+}
+
+// renderModelListText renders the plain-text /model list with one button per
+// model. switchCommand is the command the buttons run, e.g. "/model switch",
+// so the button numbers match the list they were rendered from.
+func (e *Engine) renderModelListText(current string, models []ModelOption, switchCommand string) (string, [][]ButtonOption) {
+	var sb strings.Builder
+	if current == "" {
+		sb.WriteString(e.i18n.T(MsgModelDefault))
+	} else {
+		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+	sb.WriteString(e.i18n.T(MsgModelListTitle))
+	var buttons [][]ButtonOption
+	var row []ButtonOption
+	for i, m := range models {
+		marker := "  "
+		if m.Name == current {
+			marker = "> "
+		}
+		var line string
+		if m.Alias != "" {
+			line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
+		} else {
+			desc := m.Desc
+			if desc != "" {
+				desc = " — " + desc
+			}
+			line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
+		}
+		sb.WriteString(line)
+
+		label := m.Name
+		if m.Alias != "" {
+			label = m.Alias
+		}
+		if m.Name == current {
+			label = "▶ " + label
+		}
+		row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:%s %d", switchCommand, i+1)})
+		if len(row) >= 3 {
+			buttons = append(buttons, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		buttons = append(buttons, row)
+	}
+	sb.WriteString("\n")
+	sb.WriteString(e.i18n.T(MsgModelUsage))
+	return sb.String(), buttons
 }
 
 // deferRestartIfTurnInFlight reports whether a turn is running on the live

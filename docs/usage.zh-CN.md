@@ -433,6 +433,8 @@ alias = "spark"
 /model              列出可用模型（格式：alias - model）
 /model switch <alias>      按别名切换模型
 /model switch <name>       按完整名称切换模型
+/model all                 列出所有 provider 的模型（不只当前 provider）
+/model all switch <n>      按 /model all 列表里的序号切换
 /model <alias>             兼容旧写法，仍然可用
 ```
 
