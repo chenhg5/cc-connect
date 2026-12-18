@@ -607,6 +607,12 @@ type UsageReporter interface {
 	GetUsage(ctx context.Context) (*UsageReport, error)
 }
 
+// ReplyFooterUsageOptOut lets an agent with a slow quota probe skip automatic
+// reply-footer lookups. The explicit /usage command still calls UsageReporter.
+type ReplyFooterUsageOptOut interface {
+	SkipReplyFooterUsage() bool
+}
+
 // UsageReport is a provider-neutral quota snapshot returned by UsageReporter.
 type UsageReport struct {
 	Provider  string
@@ -616,6 +622,8 @@ type UsageReport struct {
 	Plan      string
 	Buckets   []UsageBucket
 	Credits   *UsageCredits
+
+	ShowAllBuckets bool // Show independent quota groups in the full usage report.
 }
 
 // UsageBucket groups one logical quota, such as standard requests or code review.

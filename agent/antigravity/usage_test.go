@@ -2,8 +2,11 @@ package antigravity
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -21,6 +24,9 @@ func TestParseAgyUsage(t *testing.T) {
 	}
 	if report.Provider != "antigravity" {
 		t.Fatalf("Provider = %q, want antigravity", report.Provider)
+	}
+	if !report.ShowAllBuckets {
+		t.Fatal("ShowAllBuckets = false, want true")
 	}
 	if len(report.Buckets) != 2 {
 		t.Fatalf("buckets = %+v, want 2", report.Buckets)
@@ -96,6 +102,40 @@ func TestGetUsage_PropagatesCommandFailure(t *testing.T) {
 	a := &Agent{cmd: script, activeIdx: -1}
 	if _, err := a.GetUsage(context.Background()); err == nil {
 		t.Fatal("GetUsage succeeded, want error")
+	}
+}
+
+func TestGetUsage_SurfacesRedactedStderrAndOptsOutOfReplyFooter(t *testing.T) {
+	if os.Getenv("CC_AGY_USAGE_ERR_HELPER") == "1" {
+		if !slices.Equal(os.Args[3:], []string{"usage"}) {
+			os.Exit(2)
+		}
+		_, _ = fmt.Fprintln(os.Stderr, "account quota probe rejected token=secret-token-xyz")
+		os.Exit(1)
+	}
+
+	a := &Agent{
+		cmd:          os.Args[0],
+		cliExtraArgs: []string{"-test.run=^TestGetUsage_SurfacesRedactedStderrAndOptsOutOfReplyFooter$", "--"},
+		configEnv: []string{
+			"CC_AGY_USAGE_ERR_HELPER=1",
+			"AGY_API_TOKEN=secret-token-xyz",
+		},
+		activeIdx: -1,
+	}
+	if !a.SkipReplyFooterUsage() {
+		t.Fatal("SkipReplyFooterUsage() = false, want true")
+	}
+	_, err := a.GetUsage(context.Background())
+	if err == nil {
+		t.Fatal("GetUsage succeeded, want error")
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "account quota probe rejected") {
+		t.Fatalf("error = %q, want surfaced stderr reason", msg)
+	}
+	if strings.Contains(msg, "secret-token-xyz") {
+		t.Fatalf("error = %q, leaked secret token", msg)
 	}
 }
 
