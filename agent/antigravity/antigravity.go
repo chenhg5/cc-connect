@@ -35,6 +35,7 @@ type Agent struct {
 	model          string
 	effort         string // passed as agy --effort
 	mode           string
+	stepProgress   bool     // opt-in: surface update_steps checklist progress as text
 	cmd            string   // CLI binary name, default "agy"
 	cliExtraArgs   []string // extra args from cmd after the binary name
 	configEnv      []string // env vars from [projects.agent.options.env]
@@ -57,6 +58,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	effort, _ := opts["reasoning_effort"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
+	stepProgress, _ := opts["step_progress"].(bool)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "agy")
 
 	var timeoutMins int64
@@ -96,6 +98,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		model:          model,
 		effort:         normalizeEffort(effort),
 		mode:           mode,
+		stepProgress:   stepProgress,
 		cmd:            cmd,
 		cliExtraArgs:   extraArgs,
 		configEnv:      core.ParseConfigEnv(opts),
@@ -398,6 +401,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	model := a.model
 	effort := a.effort
 	mode := a.mode
+	stepProgress := a.stepProgress
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
@@ -413,7 +417,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
 		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
 	}
-	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	as, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	if err != nil {
+		return nil, err
+	}
+	as.stepProgress = stepProgress
+	return as, nil
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {

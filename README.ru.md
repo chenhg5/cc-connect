@@ -47,13 +47,9 @@
 <details open>
 <summary>Спонсоры</summary>
 
-[![Kimi](https://gcdn.moonshot.cn/growth-cdn/sponsor/kimi-en.png)](https://www.kimi.com/code/?aff=cc-connect)
+[![myco](assets/sponsors/myco-banner-en.png)](https://github.com/myco-ai/myco)
 
-Благодарим [Kimi](https://www.kimi.com/code/?aff=cc-connect) за поддержку проекта! [Kimi K3](https://www.kimi.com/blog/kimi-k3) — самая мощная модель Moonshot AI и первая в мире открытая модель класса 3T. Благодаря 2.8 триллиона параметров, встроенной поддержке изображений и контекстному окну в 1 миллион токенов K3 показывает передовые результаты в длительных задачах программирования, работе со знаниями и рассуждениях.
-
-С помощью cc-connect можно подключить Kimi CLI, работающий на вашем компьютере, к Feishu/Lark, DingTalk, Telegram, Slack, Discord, WeCom и другим мессенджерам. Где бы вы ни находились, вы можете продолжать работу над локальными проектами через чат: просить Kimi изучать и изменять код, находить причины неполадок, выполнять команды и автоматизировать задачи.
-
-cc-connect уже поддерживает Kimi CLI. Попробуйте **подписку Kimi Code** ([китайский сайт](https://www.kimi.com/code?aff=cc-connect) | [международный сайт](https://www.kimi.ai/code?aff=cc-connect)) или воспользуйтесь **API** на открытой платформе Kimi ([китайский сайт](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect) | [международный сайт](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)).
+**[myco](https://github.com/myco-ai/myco)** — новый проект автора cc-connect: одно приложение с открытым исходным кодом для Claude Code, Codex и других ваших агентов, на компьютере и на телефоне. cc-connect приводит агента в ваш мессенджер; myco объединяет всех ваших агентов и компьютеры в один проект с общей памятью. MIT, собственный хаб, без телеметрии.
 
 ---
 

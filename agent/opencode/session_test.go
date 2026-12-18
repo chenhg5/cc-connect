@@ -147,6 +147,16 @@ func TestOpencodeSessionBuildRunArgsIncludesImagesAsFiles(t *testing.T) {
 	}
 }
 
+func TestOpencodeSessionBuildRunArgsIncludesVariant(t *testing.T) {
+	s := &opencodeSession{model: "openai/gpt-5", variant: "high"}
+
+	got := s.buildRunArgs("hi", nil, "")
+	want := []string{"run", "--format", "json", "--model", "openai/gpt-5", "--variant", "high", "--thinking"}
+	if !reflect.DeepEqual(got[:len(want)], want) {
+		t.Fatalf("args = %#v, want prefix %#v", got, want)
+	}
+}
+
 // opencode v2's `run` rejects --dir, so the work dir must only reach opencode
 // as the process cwd (#2076).
 func TestOpencodeSessionBuildRunArgsOmitsDirFlag(t *testing.T) {
@@ -1430,5 +1440,87 @@ func TestOpencodeSessionRetryRefusesAttachments(t *testing.T) {
 	defer func() { _ = s.Close() }()
 	if err := s.RevertLatestUserMessage("what is in this picture"); !errors.Is(err, core.ErrRetryTurnHasAttachments) {
 		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasAttachments", err)
+	}
+}
+
+func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.ReasoningEffortSwitcher = a
+
+	if got := a.GetReasoningEffort(); got != "" {
+		t.Fatalf("default effort = %q, want empty", got)
+	}
+	a.SetReasoningEffort("X-High")
+	if got := a.GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("effort = %q, want xhigh", got)
+	}
+
+	session, err := a.StartSession(context.Background(), "ses_test")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test")
+	if !strings.Contains(strings.Join(args, " "), "--variant xhigh") {
+		t.Fatalf("run args = %#v, want --variant xhigh", args)
+	}
+
+	a.SetReasoningEffort("")
+	session2, err := a.StartSession(context.Background(), "ses_test")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	for _, arg := range session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test") {
+		if arg == "--variant" {
+			t.Fatal("empty effort should omit --variant")
+		}
+	}
+}
+
+func TestNewReadsVariantOption(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(map[string]any{"cmd": bin, "work_dir": dir, "variant": " Maximum "})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := ag.(*Agent).GetReasoningEffort(); got != "max" {
+		t.Fatalf("variant = %q, want max", got)
+	}
+}
+
+func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.SessionReasoningEffortStarter = a
+	a.SetReasoningEffort("low")
+
+	session, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "", "X-High")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := strings.Join(session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant xhigh") || !strings.Contains(args, "--model openai/gpt-5") {
+		t.Fatalf("run args = %q, want --model openai/gpt-5 --variant xhigh", args)
+	}
+	if got := a.GetReasoningEffort(); got != "low" {
+		t.Fatalf("agent default effort = %q, want unchanged low", got)
+	}
+	if got := session.(interface{ GetReasoningEffort() string }).GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("session effort = %q, want xhigh for the reply footer", got)
+	}
+
+	session2, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "openai/gpt-5-mini", "")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	args = strings.Join(session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant low") || !strings.Contains(args, "--model openai/gpt-5-mini") {
+		t.Fatalf("run args = %q, want the default variant with the session model", args)
 	}
 }

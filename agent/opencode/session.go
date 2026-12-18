@@ -33,6 +33,7 @@ type opencodeSession struct {
 	extraArgs         []string // extra args from cmd, prepended before opencode args
 	workDir           string
 	model             string
+	variant           string // --variant; set by the agent before the first Send
 	mode              string
 	agentName         string
 	extraEnv          []string
@@ -736,6 +737,9 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	if s.model != "" {
 		args = append(args, "--model", s.model)
 	}
+	if s.variant != "" {
+		args = append(args, "--variant", s.variant)
+	}
 	// The working directory reaches opencode as the process cwd and $PWD in
 	// Send (see opencodeRunEnv). `opencode run` has no --dir flag in
 	// opencode v2 and rejects it ("Unrecognized flag: --dir").
@@ -1236,6 +1240,13 @@ func (s *opencodeSession) SpawnsProcessPerTurn() bool {
 }
 
 var _ core.PerTurnProcessSession = (*opencodeSession)(nil)
+
+// GetModel returns the model this session was started with.
+func (s *opencodeSession) GetModel() string { return s.model }
+
+// GetReasoningEffort returns the variant this session runs with, which can
+// differ from the agent default when the effort is pinned per session.
+func (s *opencodeSession) GetReasoningEffort() string { return s.variant }
 
 func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()

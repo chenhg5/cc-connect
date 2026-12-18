@@ -47,13 +47,9 @@
 <details open>
 <summary>Sponsors</summary>
 
-[![Kimi](https://gcdn.moonshot.cn/growth-cdn/sponsor/kimi-en.png)](https://www.kimi.com/code/?aff=cc-connect)
+[![myco](assets/sponsors/myco-banner-en.png)](https://github.com/myco-ai/myco)
 
-Thanks to [Kimi](https://www.kimi.com/code/?aff=cc-connect) for sponsoring this project! [Kimi K3](https://www.kimi.com/blog/kimi-k3) is Moonshot AI's most capable model and the world's first open 3T-class model. With 2.8 trillion parameters, native vision, and a 1-million-token context window, K3 delivers frontier performance across long-horizon coding, knowledge work, and reasoning.
-
-With cc-connect, you can bring Kimi CLI from your local machine into Feishu/Lark, DingTalk, Telegram, Slack, Discord, WeCom, and other instant messaging tools. Wherever you are, you can continue working on local projects through chat and ask Kimi to inspect or modify code, troubleshoot issues, run commands, and handle automation tasks.
-
-cc-connect already supports Kimi CLI. Try a **Kimi Code plan** ([中文站](https://www.kimi.com/code?aff=cc-connect) | [Global](https://www.kimi.ai/code?aff=cc-connect)), or use the **API** through the Kimi Open Platform ([中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect) | [Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)).
+**[myco](https://github.com/myco-ai/myco)**, from the maker of cc-connect: one open-source app for Claude Code, Codex and your other agents, on your desktop and your phone. cc-connect brings an agent into your chat app; myco puts all your agents and machines into one project with shared memory. MIT, self-hosted, no telemetry.
 
 ---
 
@@ -437,12 +433,33 @@ cc-connect update --pre     # Include pre-releases
 ### 💬 Session Management
 
 ```
-/new [name]       Start a new session
-/list             List all sessions
-/switch <id>      Switch session
-/current          Show current session
-/dir [path|reset] Show, switch, or reset work directory
+/new [name]         Start a new session
+/list               List sessions in the current conversation
+/switch <id>        Switch session
+/current            Show current session
+/dir [path|reset]   Show, switch, or reset work directory
+/bg                 Move a running task to the background or view existing tasks when idle
+/bg list [page]     Show tasks that need attention, running tasks and recent results
+/bg history [page]  Browse earlier tasks, including archived conversations
+/bg show <n>        Read the latest question and result without switching
+/bg stop <n>        Stop a background task and keep its conversation
+/fg [n]             Return to task n or show the overview
 ```
+
+Background tasks are opt-in: set `[background] enabled = true` first. Use `/bg`
+while a long task runs to open a new conversation in the same chat. When enabled,
+up to **three background tasks per chat** run concurrently. Intermediate output
+stays quiet. Results include the task number, a question preview and commands
+to continue the conversation. Respond to a background approval with its button,
+`/bg allow 1` or `/bg deny 1`. Ordinary text stays in the foreground.
+
+Tasks can share a working directory. Avoid editing the same files concurrently.
+See [Background tasks](docs/usage.md#background-tasks) for limits and recovery.
+
+By default, cc-connect closes resumable background processes after 15 idle
+minutes and keeps their conversations. The project option
+`agent_session_idle_timeout_mins` overrides this timeout for all sessions.
+Set it to `0` to disable idle process cleanup.
 
 Project configs rotate to a fresh session automatically after long inactivity. This prevents "context drift" where stale chat history (failed commands, debugging noise) is repeatedly re-ingested via `--continue` and starts to dominate the model's attention. The previous session is preserved and remains accessible via `/list` and `/switch`.
 
