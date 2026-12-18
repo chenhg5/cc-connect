@@ -270,7 +270,9 @@ func detectNewAgyConversation(pre map[string]bool, since, until time.Time) (id, 
 // such file in the new layout.
 func deleteAgyConversation(sessionID string) (found bool, err error) {
 	dir := agyConversationsDir()
-	if dir == "" || sessionID == "" || strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
+	sessionID = strings.TrimSpace(sessionID)
+	if dir == "" || sessionID == "" || sessionID == "." || filepath.Clean(sessionID) == "." ||
+		strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
 		return false, nil
 	}
 	path := filepath.Join(dir, sessionID+".db")
