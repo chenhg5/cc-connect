@@ -28,3 +28,15 @@ func TestSameCodexPath_PosixPathsAreCaseSensitive(t *testing.T) {
 		t.Fatal("expected identical POSIX paths to match after cleaning")
 	}
 }
+
+func TestSameCodexPath_PosixBackslashIsAFilenameCharacter(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is a separator on Windows")
+	}
+	if sameCodexPath(`/srv/a\b`, "/srv/a/b") {
+		t.Fatal(`expected /srv/a\b and /srv/a/b to stay different on POSIX`)
+	}
+	if sameCodexPath(`/srv/A\b`, `/srv/a\b`) {
+		t.Fatal("expected a POSIX path with a backslash to stay case-sensitive")
+	}
+}

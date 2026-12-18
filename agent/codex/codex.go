@@ -860,25 +860,24 @@ func sameCodexPath(a, b string) bool {
 	return normalizeCodexPathForCompare(a) == normalizeCodexPathForCompare(b)
 }
 
-// normalizeCodexPathForCompare unifies separators and folds case only where
-// the filesystem is case-insensitive by convention: Windows-style paths (drive
-// letter or backslash separators) or a Windows runtime. Everything else is
-// compared exactly, since /srv/Proj and /srv/proj are different directories on
-// a case-sensitive filesystem.
+// normalizeCodexPathForCompare unifies separators and folds case only for
+// Windows paths: on a Windows runtime, or for paths that clearly are Windows
+// paths (a drive letter like "D:" or a UNC "\\server\share" prefix). On POSIX a
+// backslash is a legal filename character, so other paths are only cleaned
+// and compared exactly: /srv/a\b and /srv/a/b, or /srv/Proj and /srv/proj,
+// stay different directories.
 func normalizeCodexPathForCompare(path string) string {
-	foldCase := runtime.GOOS == "windows" || isWindowsStylePath(path)
-	clean := filepath.ToSlash(filepath.Clean(strings.ReplaceAll(path, "\\", "/")))
-	if foldCase {
-		clean = strings.ToLower(clean)
+	if runtime.GOOS != "windows" && !isWindowsStylePath(path) {
+		return filepath.Clean(path)
 	}
-	return clean
+	return strings.ToLower(filepath.ToSlash(filepath.Clean(strings.ReplaceAll(path, "\\", "/"))))
 }
 
 func isWindowsStylePath(path string) bool {
-	if strings.Contains(path, "\\") {
+	if strings.HasPrefix(path, `\\`) {
 		return true
 	}
-	if len(path) >= 2 && path[1] == ':' {
+	if len(path) >= 2 && path[1] == ':' && (len(path) == 2 || path[2] == '/' || path[2] == '\\') {
 		c := path[0]
 		return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 	}
