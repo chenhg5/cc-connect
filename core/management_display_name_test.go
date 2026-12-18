@@ -213,21 +213,27 @@ func TestMgmt_Sessions_LegacySnapshotKeepsStoredName(t *testing.T) {
 		{ID: "agent-1", Summary: "native one"},
 		{ID: "agent-2", Summary: "native two"},
 		{ID: "agent-3", Summary: "native three"},
+		{ID: "agent-4", Summary: "native four"},
+		{ID: "agent-5", Summary: "native five"},
 	}}
 	ts, e := newDisplayNameTestServer(t, agent)
 	path := filepath.Join(t.TempDir(), "sessions.json")
+	// s4 was created on demand (implicit) and later named explicitly; s5 is
+	// an implicit session that was never named.
 	legacy := `{"sessions":{
 		"s1":{"id":"s1","name":"Release notes","agent_session_id":"agent-1"},
 		"s2":{"id":"s2","name":"default","agent_session_id":"agent-2"},
-		"s3":{"id":"s3","name":"chat · bob","name_auto":true,"agent_session_id":"agent-3"}},
-		"active_session":{"user1":"s1"},"user_sessions":{"user1":["s1","s2","s3"]},
-		"counter":3,"past_id_tracking":true,"version":2}`
+		"s3":{"id":"s3","name":"chat · bob","name_auto":true,"agent_session_id":"agent-3"},
+		"s4":{"id":"s4","name":"Design review","implicit":true,"agent_session_id":"agent-4"},
+		"s5":{"id":"s5","name":"","implicit":true,"agent_session_id":"agent-5"}},
+		"active_session":{"user1":"s1"},"user_sessions":{"user1":["s1","s2","s3","s4","s5"]},
+		"counter":5,"past_id_tracking":true,"version":2}`
 	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	e.sessions = NewSessionManager(path)
 
-	for id, want := range map[string]string{"s1": "Release notes", "s2": "native two", "s3": "native three"} {
+	for id, want := range map[string]string{"s1": "Release notes", "s2": "native two", "s3": "native three", "s4": "Design review", "s5": "native five"} {
 		if got := mgmtDetailName(t, ts, id); got != want {
 			t.Fatalf("%s: detail name = %q, want %q", id, got, want)
 		}
@@ -237,13 +243,21 @@ func TestMgmt_Sessions_LegacySnapshotKeepsStoredName(t *testing.T) {
 	e.sessions.Save()
 	reloaded := NewSessionManager(path)
 	reloaded.mu.RLock()
-	s1, s2 := reloaded.sessions["s1"], reloaded.sessions["s2"]
-	reloaded.mu.RUnlock()
-	if _, from := s1.managementName(); !from {
-		t.Fatal("s1 lost its management mark after re-save")
+	marked := map[string]bool{"s1": true, "s2": false, "s3": false, "s4": true, "s5": false}
+	for id, want := range marked {
+		if _, from := reloaded.sessions[id].managementName(); from != want {
+			reloaded.mu.RUnlock()
+			t.Fatalf("%s: management mark after re-save = %v, want %v", id, from, want)
+		}
 	}
-	if _, from := s2.managementName(); from {
-		t.Fatal("placeholder s2 was marked as a management name")
+	reloaded.mu.RUnlock()
+
+	// Through the API on the reloaded manager too.
+	e.sessions = reloaded
+	for id, want := range map[string]string{"s1": "Release notes", "s4": "Design review", "s5": "native five"} {
+		if got := mgmtDetailName(t, ts, id); got != want {
+			t.Fatalf("after reload %s: detail name = %q, want %q", id, got, want)
+		}
 	}
 }
 

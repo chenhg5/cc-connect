@@ -1538,9 +1538,11 @@ func (sm *SessionManager) load() {
 		// the management API is indistinguishable from other names. Keep
 		// every real name ahead of the agent's native title, as before.
 		for _, s := range sm.sessions {
-			if s != nil && !s.NameAuto && !s.isPlaceholderLocked() {
+			// Implicit is not a placeholder test here: a session created on
+			// demand keeps implicit=true after it is explicitly named.
+			if s != nil && !s.NameAuto {
 				switch s.Name {
-				case "", "session":
+				case "", "session", LegacyDefaultSessionName:
 				default:
 					s.NameFromManagement = true
 				}
