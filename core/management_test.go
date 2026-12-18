@@ -90,7 +90,7 @@ func mgmtGet(t *testing.T, url, token string) mgmtResponse {
 	if err != nil {
 		t.Fatalf("GET %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode GET response: %v", err)
@@ -115,7 +115,7 @@ func mgmtPost(t *testing.T, url, token string, body any) mgmtResponse {
 	if err != nil {
 		t.Fatalf("POST %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode POST response: %v", err)
@@ -160,7 +160,7 @@ func mgmtPatch(t *testing.T, url, token string, body any) mgmtResponse {
 	if err != nil {
 		t.Fatalf("PATCH %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode PATCH response: %v", err)
@@ -178,7 +178,7 @@ func mgmtDelete(t *testing.T, url, token string) mgmtResponse {
 	if err != nil {
 		t.Fatalf("DELETE %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode DELETE response: %v", err)
@@ -529,7 +529,7 @@ func TestMgmt_Config(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != 200 {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
@@ -872,7 +872,7 @@ func TestMgmt_BridgeWebSocketPathProxiesToBridgeServer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("expected websocket upgrade, got %d", resp.StatusCode)
@@ -898,7 +898,7 @@ func TestMgmt_BridgeWebSocketPathWorksWhenBridgeServerSetAfterHandlerBuild(t *te
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("expected websocket upgrade after late bridge setup, got %d", resp.StatusCode)
@@ -1318,7 +1318,7 @@ func mgmtPut(t *testing.T, url, token string, body any) mgmtResponse {
 	if err != nil {
 		t.Fatalf("PUT %s: %v", url, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
 		t.Fatalf("decode PUT response: %v", err)
@@ -1700,7 +1700,7 @@ func TestMgmt_ProjectUsers_PatchInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2143,7 +2143,7 @@ func TestMgmt_GlobalSettings_PatchInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2181,7 +2181,7 @@ func TestMgmt_ProjectSend_InvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2210,7 +2210,7 @@ func TestMgmt_ProjectPatch_InvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2367,7 +2367,7 @@ func TestMgmt_ProjectDelete_LastProjectReturnsBadRequest(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusBadRequest)
@@ -2449,7 +2449,7 @@ func TestMgmt_SessionSwitch_InvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2493,7 +2493,7 @@ func TestMgmt_SessionCreate_InvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2528,7 +2528,7 @@ func TestMgmt_ProjectProviders_PostInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2591,7 +2591,7 @@ func TestMgmt_ProjectProviderRefs_PutInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2738,7 +2738,7 @@ func TestMgmt_GlobalProviders_PostInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2776,7 +2776,7 @@ func TestMgmt_GlobalProviders_UpdateInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2861,7 +2861,7 @@ func TestMgmt_Heartbeat_IntervalInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -2963,7 +2963,7 @@ func TestMgmt_Cron_PostInvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
@@ -3011,7 +3011,7 @@ func TestMgmt_CronPatch_InvalidJSON(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	var r mgmtResponse
 	json.NewDecoder(resp.Body).Decode(&r)
 	if r.OK {
