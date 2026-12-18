@@ -560,6 +560,12 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// RelaySessionMode controls whether relay turns reuse or replace the agent
+	// conversation. Empty means reuse for backwards compatibility.
+	RelaySessionMode string `toml:"relay_session_mode,omitempty"`
+	// RelaySessionResetMins rotates a relay agent conversation after it has not
+	// been updated for the configured number of minutes. Zero or nil disables it.
+	RelaySessionResetMins *int `toml:"relay_session_reset_mins,omitempty"`
 	// AutoNameSessions names new sessions after the chat and sender of their
 	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
 	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
@@ -1209,6 +1215,14 @@ func (c *Config) validateInternal(permissive bool) error {
 		}
 		if proj.ResetOnIdleMins != nil && *proj.ResetOnIdleMins < 0 {
 			return fmt.Errorf("config: %s.reset_on_idle_mins must be >= 0", prefix)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.RelaySessionMode)) {
+		case "", "reuse", "fresh":
+		default:
+			return fmt.Errorf("config: %s.relay_session_mode must be \"reuse\" or \"fresh\"", prefix)
+		}
+		if proj.RelaySessionResetMins != nil && *proj.RelaySessionResetMins < 0 {
+			return fmt.Errorf("config: %s.relay_session_reset_mins must be >= 0", prefix)
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
