@@ -12,6 +12,7 @@ import (
 	"math"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -140,6 +141,37 @@ type Platform struct {
 	newBot              botFactory
 	newBackoffTimer     func(time.Duration) backoffTimer
 	newTypingTicker     func(time.Duration) typingTicker
+
+	mediaGroupMu       sync.Mutex
+	mediaGroups        map[string]*telegramMediaGroup
+	mediaGroupDebounce time.Duration
+	// mediaGroupsStopped is set by Stop under mediaGroupMu; flushes check it
+	// under the same lock and register in mediaGroupFlushes, which Stop waits
+	// on, so no album is dispatched after Stop returns.
+	mediaGroupsStopped bool
+	mediaGroupFlushes  sync.WaitGroup
+}
+
+// defaultMediaGroupDebounce is how long to wait after the last part of a
+// Telegram album before dispatching it. Telegram delivers album parts as
+// separate updates, usually within a few hundred milliseconds.
+const defaultMediaGroupDebounce = 900 * time.Millisecond
+
+// telegramMediaGroup collects the parts of one Telegram album (media group)
+// so they reach the agent as a single turn.
+type telegramMediaGroup struct {
+	ctx        context.Context
+	sessionKey string
+	userID     string
+	userName   string
+	chatName   string
+	channelKey string
+	chatID     int64
+	threadID   int
+	isGroup    bool
+	messages   []*models.Message
+	timer      *time.Timer
+	seq        uint64
 }
 
 const (
@@ -551,6 +583,24 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		chatName = msg.Chat.Title
 	}
 
+	// Album parts arrive as separate updates and only one of them usually
+	// carries the caption (and the @mention in groups), so they are buffered
+	// and checked together. Strict inbound admission is per message, so
+	// albums keep the one-turn-per-part behaviour there.
+	if !p.strictInbound && isMediaGroupAttachment(msg) {
+		p.bufferMediaGroup(ctx, msg, &telegramMediaGroup{
+			sessionKey: sessionKey,
+			userID:     userID,
+			userName:   userName,
+			chatName:   chatName,
+			channelKey: channelKey,
+			chatID:     msg.Chat.ID,
+			threadID:   threadID,
+			isGroup:    isGroup,
+		})
+		return
+	}
+
 	if isGroup && !p.groupReplyAll {
 		slog.Debug("telegram: checking group message", "text_len", len(msg.Text), "is_command", isCommand(msg))
 		if !p.isDirectedAtBot(msg) {
@@ -722,6 +772,178 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 		ChannelKey: channelKey,
 		ReplyCtx:   rctx,
 	}, msg, delivery)
+}
+
+func isMediaGroupAttachment(msg *models.Message) bool {
+	return msg.MediaGroupID != "" && (len(msg.Photo) > 0 || msg.Document != nil)
+}
+
+// bufferMediaGroup adds msg to its album and (re)starts the debounce timer.
+// proto carries the per-chat context taken from the first part.
+func (p *Platform) bufferMediaGroup(ctx context.Context, msg *models.Message, proto *telegramMediaGroup) {
+	key := fmt.Sprintf("%s:%s:%s", proto.channelKey, proto.userID, msg.MediaGroupID)
+	delay := p.mediaGroupDebounce
+	if delay <= 0 {
+		delay = defaultMediaGroupDebounce
+	}
+
+	p.mediaGroupMu.Lock()
+	defer p.mediaGroupMu.Unlock()
+	if p.mediaGroupsStopped {
+		return
+	}
+	if p.mediaGroups == nil {
+		p.mediaGroups = make(map[string]*telegramMediaGroup)
+	}
+	group := p.mediaGroups[key]
+	if group == nil {
+		group = proto
+		group.ctx = ctx
+		p.mediaGroups[key] = group
+	}
+	group.messages = append(group.messages, msg)
+	group.seq++
+	seq := group.seq
+	if group.timer != nil {
+		group.timer.Stop()
+	}
+	group.timer = time.AfterFunc(delay, func() { p.flushMediaGroup(key, seq) })
+}
+
+func (p *Platform) flushMediaGroup(key string, seq uint64) {
+	p.mediaGroupMu.Lock()
+	group := p.mediaGroups[key]
+	if p.mediaGroupsStopped || group == nil || group.seq != seq {
+		p.mediaGroupMu.Unlock()
+		return
+	}
+	delete(p.mediaGroups, key)
+	p.mediaGroupFlushes.Add(1)
+	p.mediaGroupMu.Unlock()
+	defer p.mediaGroupFlushes.Done()
+
+	if p.isStopping() || group.ctx.Err() != nil {
+		return
+	}
+	p.dispatchMediaGroup(group)
+}
+
+// stopMediaGroups drops buffered albums and waits for albums that already
+// left the buffer: their downloads see the cancelled context and they
+// re-check the stopped flag before dispatching.
+func (p *Platform) stopMediaGroups() {
+	p.mediaGroupMu.Lock()
+	p.mediaGroupsStopped = true
+	for key, group := range p.mediaGroups {
+		if group.timer != nil {
+			group.timer.Stop()
+		}
+		delete(p.mediaGroups, key)
+	}
+	p.mediaGroupMu.Unlock()
+	p.mediaGroupFlushes.Wait()
+}
+
+func (p *Platform) mediaGroupDispatchAllowed(ctx context.Context) bool {
+	p.mediaGroupMu.Lock()
+	defer p.mediaGroupMu.Unlock()
+	return !p.mediaGroupsStopped && !p.isStopping() && ctx.Err() == nil
+}
+
+// dispatchMediaGroup sends a buffered album as one message: captions joined,
+// every photo as an image and every document as a file, in message order.
+func (p *Platform) dispatchMediaGroup(group *telegramMediaGroup) {
+	if len(group.messages) == 0 {
+		return
+	}
+	msgs := group.messages
+	sort.SliceStable(msgs, func(i, j int) bool { return msgs[i].ID < msgs[j].ID })
+
+	if group.isGroup && !p.groupReplyAll {
+		directed := false
+		for _, m := range msgs {
+			if p.isDirectedAtBot(m) {
+				directed = true
+				break
+			}
+		}
+		if !directed {
+			return
+		}
+	}
+
+	// Reply to (and react on) the part that carries the caption, if any.
+	anchor := msgs[0]
+	for _, m := range msgs {
+		if strings.TrimSpace(m.Caption) != "" {
+			anchor = m
+			break
+		}
+	}
+	ctx := group.ctx
+	rctx := replyContext{chatID: group.chatID, threadID: group.threadID, messageID: anchor.ID}
+	if p.enableReactions {
+		go p.reactToMessage(ctx, group.chatID, anchor.ID, "⚡")
+	}
+
+	botName := p.botUsername()
+	var captions []string
+	var images []core.ImageAttachment
+	var files []core.FileAttachment
+	for _, m := range msgs {
+		// Caption entity offsets refer to each part's own caption, so links
+		// are inlined per part before the captions are joined.
+		caption := enrichTextLinks(m.Caption, m.CaptionEntities)
+		if caption = stripBotMention(caption, botName); caption != "" {
+			captions = append(captions, caption)
+		}
+		partCtx := replyContext{chatID: group.chatID, threadID: group.threadID, messageID: m.ID}
+		// A failed part aborts the whole album: dispatching the rest under
+		// one message ID would lose media silently. downloadAttachment has
+		// already told the user which part failed.
+		if len(m.Photo) > 0 {
+			best := m.Photo[len(m.Photo)-1]
+			data, err := p.downloadAttachment(ctx, partCtx, "photo", best.FileID, "", int64(best.FileSize))
+			if err != nil {
+				slog.Warn("telegram: media group dropped, a part failed to download", "user", group.userName, "parts", len(msgs), "message_id", m.ID)
+				return
+			}
+			images = append(images, core.ImageAttachment{MimeType: "image/jpeg", Data: data})
+			continue
+		}
+		if m.Document != nil {
+			data, err := p.downloadAttachment(ctx, partCtx, "document", m.Document.FileID, m.Document.FileName, m.Document.FileSize)
+			if err != nil {
+				slog.Warn("telegram: media group dropped, a part failed to download", "user", group.userName, "parts", len(msgs), "message_id", m.ID)
+				return
+			}
+			files = append(files, core.FileAttachment{MimeType: m.Document.MimeType, Data: data, FileName: m.Document.FileName})
+		}
+	}
+
+	content := strings.Join(captions, "\n")
+	if content == "" && len(images) == 0 && len(files) == 0 {
+		return
+	}
+	if !p.mediaGroupDispatchAllowed(ctx) {
+		return
+	}
+	// Links were already inlined per caption above; clear the anchor's own
+	// entities so dispatchMessage does not apply them to the joined text.
+	tgMsg := *anchor
+	tgMsg.Entities = nil
+	tgMsg.CaptionEntities = nil
+	slog.Debug("telegram: media group received", "user", group.userName, "parts", len(msgs), "images", len(images), "files", len(files))
+	p.dispatchMessage(&core.Message{
+		SessionKey: group.sessionKey, Platform: "telegram",
+		UserID: group.userID, UserName: group.userName, ChatName: group.chatName,
+		Content:    content,
+		MessageID:  strconv.Itoa(msgs[0].ID),
+		ChannelKey: group.channelKey,
+		Images:     images,
+		Files:      files,
+		ReplyCtx:   rctx,
+	}, &tgMsg, nil)
 }
 
 func (p *Platform) logSkippedOfflineMessages() {
@@ -2160,6 +2382,7 @@ func (p *Platform) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
+	p.stopMediaGroups()
 	return nil
 }
 
