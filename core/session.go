@@ -579,6 +579,7 @@ type SessionManager struct {
 	counter       int64
 	storePath     string // empty = no persistence
 	pickerScope   string // runtime-only picker generation; never persisted
+	closed        bool   // set by Close; later writes are ignored (guarded by mu)
 
 	// Tombstones reject activation from a session list or agent event obtained
 	// before deletion. They need only live as long as this manager: stale work
@@ -1187,8 +1188,24 @@ func (sm *SessionManager) Save() {
 	sm.saveLocked()
 }
 
+// Close flushes the final state and makes the store reject all later writes.
+// It is the engine's shutdown barrier for persistence: because Close takes the
+// write lock, a Save already in flight completes before Close returns, and any
+// Save that starts afterwards is a no-op. This keeps a late turn or background
+// reader from recreating the store directory after t.TempDir() cleanup (or, in
+// production, after the daemon has begun exiting).
+func (sm *SessionManager) Close() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.closed {
+		return
+	}
+	sm.saveLocked()
+	sm.closed = true
+}
+
 func (sm *SessionManager) saveLocked() {
-	if sm.storePath == "" {
+	if sm.storePath == "" || sm.closed {
 		return
 	}
 

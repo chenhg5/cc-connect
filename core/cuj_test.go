@@ -1327,6 +1327,16 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
+		// The turn goroutine appends history before it saves and releases the
+		// session. Wait for that boundary before the test mutates the same
+		// store from this goroutine.
+		busyDeadline := time.Now().Add(3 * time.Second)
+		for e1.sessions.GetOrCreateActive(sessionKey).Busy() {
+			if time.Now().After(busyDeadline) {
+				t.Fatal("run1: turn did not release the session")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		// Save agent session id explicitly so we can check it survives.
 		// IMPORTANT: agent name must match the agent in run2 — otherwise
 		// SessionManager intentionally invalidates the ID on load (cross-
@@ -1604,7 +1614,6 @@ func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
 // Each turn receives a reply, and only that turn's images reach the agent.
 func TestCUJ_A3_ImageReachesAgent(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() { _ = env.engine.Stop() })
 	turns := []struct {
 		content string
 		images  []ImageAttachment
@@ -2556,11 +2565,6 @@ func TestCUJ_G7_RejectedResumeRetriesOnce(t *testing.T) {
 // reaches the user's screen.
 func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() {
-		if err := env.engine.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
 
 	// Establish a session.
 	env.userSends("g5", "hello")

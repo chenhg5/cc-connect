@@ -1263,3 +1263,28 @@ func TestSession_AddHistoryWithMsgID(t *testing.T) {
 		t.Fatalf("round-trip mismatch: %+v", decoded)
 	}
 }
+
+// Close is the engine's persistence shutdown barrier: once it returns, Save
+// (including one from a late turn goroutine) must not recreate the store
+// directory. This is the invariant that keeps t.TempDir() cleanup from racing
+// sessions.Save().
+func TestSessionManager_CloseBlocksLateSaves(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	sm.GetOrCreateActive("user")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected initial store: %v", err)
+	}
+
+	sm.Close()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove store dir: %v", err)
+	}
+
+	sm.Save()
+	sm.GetOrCreateActive("late-user")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("store directory recreated after Close: err=%v", err)
+	}
+}
