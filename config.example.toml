@@ -2273,6 +2273,10 @@ app_secret = "your-feishu-app-secret"
 # Optional: pass --agent to opencode (for plugin-defined agents) / 可选：传递 --agent 给 opencode（适用于插件定义的 agent）
 # agent = "Sisyphus - Ultraworker"
 #
+# Optional: model variant / reasoning level, passed as --variant (also switchable with /reasoning)
+# 可选：模型变体／推理强度，作为 --variant 传入（也可用 /reasoning 切换）
+# variant = "high"
+#
 # Optional: specify a model (provider/model format) / 可选：指定模型
 # model = "anthropic/claude-sonnet-4-20250514"
 #
