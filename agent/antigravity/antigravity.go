@@ -201,8 +201,8 @@ func (a *Agent) SetWorkDir(dir string) {
 }
 
 func (a *Agent) GetWorkDir() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.workDir
 }
 
@@ -417,15 +417,21 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+	workDir := a.GetWorkDir()
 	if cliDir, err := agyCLIDir(); err == nil {
-		if sessions, found, err := listAgyConversations(cliDir, a.GetWorkDir()); found {
+		if sessions, found, err := listAgyConversations(cliDir, workDir); found {
 			return sessions, err
 		}
 	}
-	return listAntigravitySessions(a.workDir)
+	return listAntigravitySessions(workDir)
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || sessionID == "." || filepath.Clean(sessionID) == "." ||
+		strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
+		return fmt.Errorf("invalid session id: %q", sessionID)
+	}
 	if found, err := deleteAgyConversation(sessionID); found {
 		return err
 	}
@@ -433,7 +439,7 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
 	}
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.workDir), "chats")
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.GetWorkDir()), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		return fmt.Errorf("session file not found: %s", sessionID)
@@ -518,12 +524,17 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	}
 }
 
-func (a *Agent) CommandDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
+func (a *Agent) absWorkDir() string {
+	dir := a.GetWorkDir()
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		absDir = a.workDir
+		return dir
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "commands")}
+	return absDir
+}
+
+func (a *Agent) CommandDirs() []string {
+	dirs := []string{filepath.Join(a.absWorkDir(), ".gemini", "commands")}
 	if home, err := os.UserHomeDir(); err == nil {
 		dirs = append(dirs, filepath.Join(home, ".gemini", "commands"))
 	}
@@ -531,13 +542,25 @@ func (a *Agent) CommandDirs() []string {
 }
 
 func (a *Agent) SkillDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
+	absDir := a.absWorkDir()
+	candidates := []string{
+		filepath.Join(absDir, ".agents", "skills"),
+		filepath.Join(absDir, ".gemini", "skills"),
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "skills")}
 	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "skills"))
+		candidates = append(candidates,
+			filepath.Join(home, ".agents", "skills"),
+			filepath.Join(home, ".gemini", "skills"),
+		)
+	}
+	seen := make(map[string]bool, len(candidates))
+	dirs := make([]string, 0, len(candidates))
+	for _, d := range candidates {
+		cleaned := filepath.Clean(d)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			dirs = append(dirs, cleaned)
+		}
 	}
 	return dirs
 }
@@ -545,11 +568,7 @@ func (a *Agent) SkillDirs() []string {
 func (a *Agent) CompressCommand() string { return "/compact" }
 
 func (a *Agent) ProjectMemoryFile() string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
-	}
-	return filepath.Join(absDir, "GEMINI.md")
+	return filepath.Join(a.absWorkDir(), "GEMINI.md")
 }
 
 func (a *Agent) GlobalMemoryFile() string {
