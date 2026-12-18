@@ -17,6 +17,9 @@ import (
 	"time"
 )
 
+// ErrLastProject is returned when attempting to delete the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
+
 // ProjectSettingsUpdate is passed to SetSaveProjectSettings to persist management API PATCH fields.
 // The implementation (typically in cmd/cc-connect) maps this to config.ProjectSettingsUpdate.
 type ProjectSettingsUpdate struct {
@@ -932,7 +935,14 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err := m.removeProject(name); err != nil {
-			mgmtError(w, http.StatusInternalServerError, err.Error())
+			switch {
+			case errors.Is(err, ErrLastProject) || strings.Contains(err.Error(), "last project"):
+				mgmtError(w, http.StatusBadRequest, err.Error())
+			case strings.Contains(err.Error(), "not found"):
+				mgmtError(w, http.StatusNotFound, err.Error())
+			default:
+				mgmtError(w, http.StatusInternalServerError, err.Error())
+			}
 			return
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
