@@ -503,6 +503,7 @@ func TestSessionManager_SaveAsyncCannotRevertNewerSnapshot(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("synchronous Save did not finish after the background write was released")
 	}
+	sm.FlushAsyncSave()
 
 	data, err := os.ReadFile(path)
 	if err != nil {
