@@ -133,8 +133,10 @@ func TestCheckInboundDecidesWithoutReserving(t *testing.T) {
 			t.Fatalf("probe %d consumed capacity: %v", i, err)
 		}
 	}
-	if _, err := e.AdmitInbound(inboundTestRequest(p, "after-probes", 3000)); err != nil {
-		t.Fatalf("probes consumed admission capacity: %v", err)
+	// Probed at 3000 but admitted at 2500: only possible if no probe raised
+	// the stale watermark or took capacity.
+	if _, err := e.AdmitInbound(inboundTestRequest(p, "after-probes", 2500)); err != nil {
+		t.Fatalf("probes reserved state (watermark or capacity): %v", err)
 	}
 }
 

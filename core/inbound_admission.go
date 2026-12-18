@@ -160,8 +160,8 @@ func (e *Engine) AdmitInbound(req InboundAdmissionRequest) (*InboundAdmission, e
 }
 
 // CheckInbound runs the same strict admission decision as AdmitInbound
-// (registration, identity, TTL, duplicate, stale watermark, capacity) but
-// reserves nothing. Adapters use it for provider messages they will never
+// (availability, registration, identity, TTL, duplicate, stale watermark,
+// capacity) but reserves nothing. Adapters use it for provider messages they will never
 // deliver yet still want to retain, e.g. undirected group text kept as
 // context: such a message must not outlive an engine refusal, and it must not
 // consume admission capacity or tombstone its ID either. nil means the engine
@@ -195,7 +195,8 @@ func sameInboundPlatformInstance(a, b Platform) bool {
 }
 
 // admit applies the admission decision; with reserve=false it stops after the
-// decision and changes no state beyond expiring records that are already due.
+// decision and changes no state beyond the same time-driven expiry sweep that
+// AdmitInbound runs.
 func (a *inboundAdmissions) admit(req InboundAdmissionRequest, reserve bool) (*InboundAdmission, error) {
 	registered := false
 	for _, p := range a.allowed {

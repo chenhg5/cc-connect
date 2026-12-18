@@ -145,9 +145,11 @@ group_context = true
 > mentions the bot, Alice's recent messages in that group go into Bob's agent
 > session as context, even though Alice never addressed the bot. Everything
 > the agent session keeps (history, logs, the model provider) may then contain
-> Alice's text. Only enable it in groups whose members accept that, and use
-> `allow_from` to limit whose messages can be collected at all. It is off by
-> default.
+> Alice's text, with her username. With `group_reply_all = true` and per-user
+> sessions, any message (not only a mention) carries the others' recent lines.
+> Only enable it in groups whose members accept that, and use `allow_from` to
+> limit whose messages can be collected at all; an empty `allow_from` means
+> every group member. It is off by default.
 
 - The context is kept in memory per group (or forum topic): the last 20 text or
   caption messages from users who pass `allow_from` (bot commands are skipped).
