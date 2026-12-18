@@ -706,6 +706,9 @@ type sessionSnapshot struct {
 	PastIDTracking bool                 `json:"past_id_tracking,omitempty"` // true once PastAgentSessionIDs is supported
 	LegacyData     bool                 `json:"legacy_data,omitempty"`      // true while pre-fix sessions exist
 	Version        int                  `json:"version,omitempty"`          // schema version for migration detection
+	// NameSourceTracked is true once sessions record NameFromManagement.
+	// Older snapshots cannot tell a management-set name from other names.
+	NameSourceTracked bool `json:"name_source_tracked,omitempty"`
 	// BackgroundLanes persists /bg lane metadata. Keyed by the platform chat
 	// key; lane 1 (the original conversation) is implicit and only written
 	// once the user actually rotates the conversation.
@@ -1471,6 +1474,8 @@ func (sm *SessionManager) saveLocked() {
 		LegacyData:      sm.legacyData,
 		Version:         snapshotVersion,
 		BackgroundLanes: cloneChatLanesMap(sm.chatLanes),
+		// Every session written here carries its name source.
+		NameSourceTracked: true,
 	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {
@@ -1527,6 +1532,20 @@ func (sm *SessionManager) load() {
 
 	if sm.sessions == nil {
 		sm.sessions = make(map[string]*Session)
+	}
+	if !snap.NameSourceTracked {
+		// Written before names recorded their source: a name set through
+		// the management API is indistinguishable from other names. Keep
+		// every real name ahead of the agent's native title, as before.
+		for _, s := range sm.sessions {
+			if s != nil && !s.NameAuto && !s.isPlaceholderLocked() {
+				switch s.Name {
+				case "", "session":
+				default:
+					s.NameFromManagement = true
+				}
+			}
+		}
 	}
 	if sm.activeSession == nil {
 		sm.activeSession = make(map[string]string)

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"sync/atomic"
 	"testing"
@@ -201,6 +202,48 @@ func TestSession_ManagementNameSurvivesReload(t *testing.T) {
 	s.SetName("other")
 	if _, fromManagement := s.managementName(); fromManagement {
 		t.Fatal("SetName kept the management mark")
+	}
+}
+
+// A snapshot written before names recorded their source must not let the
+// native title replace a name the user set through management after upgrade.
+// Placeholder and auto names still give way to the title.
+func TestMgmt_Sessions_LegacySnapshotKeepsStoredName(t *testing.T) {
+	agent := &mgmtListAgent{sessions: []AgentSessionInfo{
+		{ID: "agent-1", Summary: "native one"},
+		{ID: "agent-2", Summary: "native two"},
+		{ID: "agent-3", Summary: "native three"},
+	}}
+	ts, e := newDisplayNameTestServer(t, agent)
+	path := filepath.Join(t.TempDir(), "sessions.json")
+	legacy := `{"sessions":{
+		"s1":{"id":"s1","name":"Release notes","agent_session_id":"agent-1"},
+		"s2":{"id":"s2","name":"default","agent_session_id":"agent-2"},
+		"s3":{"id":"s3","name":"chat · bob","name_auto":true,"agent_session_id":"agent-3"}},
+		"active_session":{"user1":"s1"},"user_sessions":{"user1":["s1","s2","s3"]},
+		"counter":3,"past_id_tracking":true,"version":2}`
+	if err := os.WriteFile(path, []byte(legacy), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.sessions = NewSessionManager(path)
+
+	for id, want := range map[string]string{"s1": "Release notes", "s2": "native two", "s3": "native three"} {
+		if got := mgmtDetailName(t, ts, id); got != want {
+			t.Fatalf("%s: detail name = %q, want %q", id, got, want)
+		}
+	}
+
+	// Saved again, the snapshot is tracked and the mark survives a reload.
+	e.sessions.Save()
+	reloaded := NewSessionManager(path)
+	reloaded.mu.RLock()
+	s1, s2 := reloaded.sessions["s1"], reloaded.sessions["s2"]
+	reloaded.mu.RUnlock()
+	if _, from := s1.managementName(); !from {
+		t.Fatal("s1 lost its management mark after re-save")
+	}
+	if _, from := s2.managementName(); from {
+		t.Fatal("placeholder s2 was marked as a management name")
 	}
 }
 
