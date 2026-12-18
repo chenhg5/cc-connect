@@ -9,6 +9,25 @@ import (
 	"time"
 )
 
+func TestSessionRevertLatestTurn(t *testing.T) {
+	s := &Session{}
+	s.AddHistory("user", "first")
+	s.AddHistory("assistant", "answer")
+	s.AddHistory("user", "latest")
+	s.AddHistory("assistant", "failed")
+
+	if got, ok := s.LatestUserContent(); !ok || got != "latest" {
+		t.Fatalf("LatestUserContent() = %q, %v; want latest, true", got, ok)
+	}
+	if !s.RevertLatestTurn() {
+		t.Fatal("RevertLatestTurn() = false, want true")
+	}
+	history := s.GetHistory(0)
+	if len(history) != 2 || history[0].Content != "first" || history[1].Content != "answer" {
+		t.Fatalf("history after revert = %#v", history)
+	}
+}
+
 func TestSessionManager_GetOrCreateActive(t *testing.T) {
 	sm := NewSessionManager("")
 	s1 := sm.GetOrCreateActive("user1")
@@ -1261,5 +1280,30 @@ func TestSession_AddHistoryWithMsgID(t *testing.T) {
 	}
 	if decoded[0].PlatformMsgID != "" || decoded[1].PlatformMsgID != "msg-42" || decoded[2].PlatformMsgID != "msg-42" {
 		t.Fatalf("round-trip mismatch: %+v", decoded)
+	}
+}
+
+// Close is the engine's persistence shutdown barrier: once it returns, Save
+// (including one from a late turn goroutine) must not recreate the store
+// directory. This is the invariant that keeps t.TempDir() cleanup from racing
+// sessions.Save().
+func TestSessionManager_CloseBlocksLateSaves(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	sm.GetOrCreateActive("user")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("expected initial store: %v", err)
+	}
+
+	sm.Close()
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatalf("remove store dir: %v", err)
+	}
+
+	sm.Save()
+	sm.GetOrCreateActive("late-user")
+	if _, err := os.Stat(dir); !os.IsNotExist(err) {
+		t.Fatalf("store directory recreated after Close: err=%v", err)
 	}
 }

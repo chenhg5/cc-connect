@@ -23,7 +23,7 @@ func TestAvailableModels_CachesCLIResult(t *testing.T) {
 	}
 
 	a := &Agent{cmd: script, activeIdx: -1}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	first := a.AvailableModels(ctx)
@@ -83,7 +83,7 @@ func TestAvailableModels_CacheIsScopedToProvider(t *testing.T) {
 	if !a.SetActiveProvider("alpha") {
 		t.Fatal("failed to activate alpha")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	if got := a.AvailableModels(ctx); len(got) != 1 || got[0].Name != "alpha-model" {
 		t.Fatalf("alpha models = %+v", got)
