@@ -532,7 +532,7 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, "")
+	return a.startSession(ctx, sessionID, "", "")
 }
 
 // StartSessionWithModel starts or resumes a session with a per-session model
@@ -540,13 +540,23 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 // When the model belongs to a configured provider, that provider's env is
 // used for this session only; the shared active provider is unchanged.
 func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
 }
 
-func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
+// StartSessionWithReasoningEffort starts or resumes a session with a
+// per-session model and reasoning effort (passed as --variant) without
+// changing the agent defaults. An empty model or effort uses the default.
+func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, variantOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
 	variant := a.variant
+	if variantOverride != "" {
+		variant = variantOverride
+	}
 	mode := a.mode
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)

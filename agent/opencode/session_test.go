@@ -1492,3 +1492,32 @@ func TestNewReadsVariantOption(t *testing.T) {
 		t.Fatalf("variant = %q, want max", got)
 	}
 }
+
+func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.SessionReasoningEffortStarter = a
+	a.SetReasoningEffort("low")
+
+	session, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "", "X-High")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := strings.Join(session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant xhigh") || !strings.Contains(args, "--model openai/gpt-5") {
+		t.Fatalf("run args = %q, want --model openai/gpt-5 --variant xhigh", args)
+	}
+	if got := a.GetReasoningEffort(); got != "low" {
+		t.Fatalf("agent default effort = %q, want unchanged low", got)
+	}
+
+	session2, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "openai/gpt-5-mini", "")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	args = strings.Join(session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant low") || !strings.Contains(args, "--model openai/gpt-5-mini") {
+		t.Fatalf("run args = %q, want the default variant with the session model", args)
+	}
+}

@@ -675,6 +675,15 @@ type SessionModelStarter interface {
 	StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error)
 }
 
+// SessionReasoningEffortStarter is an optional interface for agents that can
+// start or resume a session with a per-session model and reasoning effort
+// without mutating the agent's defaults. It lets /reasoning pin an effort to
+// one session under model_scope = "session". An empty model or effort means
+// the agent default.
+type SessionReasoningEffortStarter interface {
+	StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (AgentSession, error)
+}
+
 // PinnedModelProviderResolver is an optional interface for SessionModelStarter
 // agents that start a pinned model on whichever configured provider serves it,
 // not only on the active provider. For them a provider switch only warns about

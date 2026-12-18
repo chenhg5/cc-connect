@@ -744,6 +744,10 @@ type interactiveState struct {
 	// was started with (model_scope = "session"); empty means the agent
 	// default. Used to recycle the process when the session's model changes.
 	sessionModel string
+	// sessionEffort is the per-session reasoning effort the live agent
+	// session was started with (model_scope = "session"); empty means the
+	// agent default. Used to recycle the process when it changes.
+	sessionEffort string
 
 	// Unsolicited event reader: a background goroutine that consumes agent
 	// events between user-initiated turns (e.g. background task completions).
@@ -6022,6 +6026,10 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 			// different per-session model than this session wants.
 			needRecycle = true
 		}
+		if !needRecycle && e.sessionModelScope() && state.sessionEffort != sessionReasoningEffortFor(liveAgent, session) {
+			// Same for a per-session reasoning effort.
+			needRecycle = true
+		}
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
@@ -6163,14 +6171,16 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// model_scope = "session": resume with the session's pinned model (if
 	// any) without touching the agent default shared by other sessions.
 	sessionModel := ""
+	sessionEffort := ""
 	if e.sessionModelScope() {
 		sessionModel = strings.TrimSpace(session.GetModel())
+		sessionEffort = sessionReasoningEffortFor(agent, session)
 	}
 
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	startedWith := startSessionID // the ID the harness that runs was started on
-	agentSession, err := startAgentSessionWithModel(sessionCtx, agent, startSessionID, sessionModel)
+	agentSession, err := startAgentSessionWithModel(sessionCtx, agent, startSessionID, sessionModel, sessionEffort)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -6184,7 +6194,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 			sessions.Save()
 			startAt = time.Now()
 			startedWith = ""
-			agentSession, err = startAgentSessionWithModel(sessionCtx, agent, "", sessionModel)
+			agentSession, err = startAgentSessionWithModel(sessionCtx, agent, "", sessionModel, sessionEffort)
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				if sessions.LaneByKey(sessionOwnerKey) != nil {
@@ -6257,6 +6267,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		spawnedEffort:        spawnedEffort,
 		spawnedConfigGen:     spawnedGen,
 		sessionModel:         sessionModel,
+		sessionEffort:        sessionEffort,
 	}
 	e.noteAgentSessionID(newState, knownID)
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
@@ -6329,8 +6340,15 @@ func (e *Engine) AbortTimerRun(jobID string) bool {
 
 // startAgentSessionWithModel starts or resumes an agent session. A non-empty
 // model is passed to agents implementing SessionModelStarter as a per-session
-// override; otherwise the agent's own default model is used.
-func startAgentSessionWithModel(ctx context.Context, agent Agent, sessionID, model string) (AgentSession, error) {
+// override; otherwise the agent's own default model is used. A non-empty
+// effort is passed, together with model, to agents implementing
+// SessionReasoningEffortStarter.
+func startAgentSessionWithModel(ctx context.Context, agent Agent, sessionID, model, effort string) (AgentSession, error) {
+	if effort != "" {
+		if starter, ok := agent.(SessionReasoningEffortStarter); ok {
+			return starter.StartSessionWithReasoningEffort(ctx, sessionID, model, effort)
+		}
+	}
 	if model != "" {
 		if starter, ok := agent.(SessionModelStarter); ok {
 			return starter.StartSessionWithModel(ctx, sessionID, model)
@@ -15088,6 +15106,83 @@ func (e *Engine) switchModelOnAgentLocked(agent Agent, target string, persistCon
 	return target, nil
 }
 
+// sessionReasoningEffortFor returns the reasoning effort pinned to session if
+// agent can start a session with it, or "" (agent default) otherwise.
+func sessionReasoningEffortFor(agent Agent, session *Session) string {
+	if session == nil {
+		return ""
+	}
+	if _, ok := agent.(SessionReasoningEffortStarter); !ok {
+		return ""
+	}
+	return session.GetReasoningEffort()
+}
+
+// sessionReasoningScope reports whether /reasoning pins the effort to the
+// current session for agent: the project uses model_scope = "session" and
+// agent can start a session with its own effort.
+func (e *Engine) sessionReasoningScope(agent Agent) bool {
+	if !e.sessionModelScope() {
+		return false
+	}
+	_, ok := agent.(SessionReasoningEffortStarter)
+	return ok
+}
+
+// sessionReasoningSnapshot is reasoningSnapshot for the active session of
+// sessionKey: under the session reasoning scope, an effort pinned to that
+// session is reported as the current one.
+func (e *Engine) sessionReasoningSnapshot(agent Agent, sessions *SessionManager, sessionKey string) ([]string, string, bool) {
+	efforts, current, ok := e.reasoningSnapshot(agent)
+	if ok && sessions != nil && e.sessionReasoningScope(agent) {
+		if session := sessions.FindByID(sessions.ActiveSessionID(sessionKey)); session != nil {
+			if pinned := session.GetReasoningEffort(); pinned != "" {
+				current = pinned
+			}
+		}
+	}
+	return efforts, current, ok
+}
+
+// resolveReasoningTarget maps rawTarget (a name or a 1-based index) to one of
+// efforts; ok is false when it matches none.
+func resolveReasoningTarget(efforts []string, rawTarget string) (string, bool) {
+	target := strings.ToLower(strings.TrimSpace(rawTarget))
+	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
+		target = efforts[idx-1]
+	}
+	for _, effort := range efforts {
+		if effort == target {
+			return target, true
+		}
+	}
+	return "", false
+}
+
+// pinSessionReasoning validates rawTarget against agent's efforts and pins it
+// to the active session of sessionKey, keeping the agent default and the
+// agent session ID, then restarts that session's live agent process
+// (deferred while a turn is running). It returns the pinned effort, the
+// valid efforts, whether the restart was deferred, and ok.
+func (e *Engine) pinSessionReasoning(agent Agent, sessions *SessionManager, sessionKey, interactiveKey, rawTarget string) (string, []string, bool, bool) {
+	efforts, _, ok := e.reasoningSnapshot(agent)
+	if !ok || len(efforts) == 0 {
+		return "", nil, false, false
+	}
+	target, ok := resolveReasoningTarget(efforts, rawTarget)
+	if !ok {
+		return "", efforts, false, false
+	}
+	session := sessions.GetOrCreateActive(sessionKey)
+	session.SetReasoningEffort(target)
+	sessions.Save()
+	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
+	if !deferred {
+		e.cleanupInteractiveState(interactiveKey)
+	}
+	return target, efforts, deferred, true
+}
+
 func (e *Engine) reasoningSnapshot(agent Agent) ([]string, string, bool) {
 	switcher, ok := agent.(ReasoningEffortSwitcher)
 	if !ok {
@@ -15113,17 +15208,7 @@ func (e *Engine) switchReasoningOnAgent(agent Agent, rawTarget string) (string, 
 	if len(efforts) == 0 {
 		return "", nil, false
 	}
-	target := strings.ToLower(strings.TrimSpace(rawTarget))
-	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
-		target = efforts[idx-1]
-	}
-	valid := false
-	for _, effort := range efforts {
-		if effort == target {
-			valid = true
-			break
-		}
-	}
+	target, valid := resolveReasoningTarget(efforts, rawTarget)
 	if !valid {
 		return "", efforts, false
 	}
@@ -15142,8 +15227,9 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	laneKey := e.messageLaneKey(msg)
 	if len(args) == 0 {
-		efforts, current, ok := e.reasoningSnapshot(agent)
+		efforts, current, ok := e.sessionReasoningSnapshot(agent, sessions, laneKey)
 		if !ok || len(efforts) == 0 {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
 			return
@@ -15185,7 +15271,25 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderReasoningCard(agent))
+		e.replyWithCard(p, msg.ReplyCtx, e.renderReasoningCardFor(agent, sessions, laneKey))
+		return
+	}
+
+	if e.sessionReasoningScope(agent) {
+		target, efforts, deferred, ok := e.pinSessionReasoning(agent, sessions, laneKey, e.interactiveKeyForMessage(msg), args[0])
+		if !ok {
+			if len(efforts) == 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
+				return
+			}
+			e.reply(p, msg.ReplyCtx, e.reasoningUsage(efforts))
+			return
+		}
+		if deferred {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningSessionChangeQueued, target))
+			return
+		}
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningSessionChanged, target))
 		return
 	}
 
@@ -15201,7 +15305,7 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 
 	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 
-	s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
+	s := sessions.GetOrCreateActive(laneKey)
 	s.SetAgentSessionID("", "")
 	s.ClearHistory()
 	sessions.Save()
@@ -17994,8 +18098,8 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	case "/model":
 		return e.renderModelCard(sessionKey)
 	case "/reasoning":
-		agent, _ := e.sessionContextForKey(sessionKey)
-		return e.renderReasoningCard(agent)
+		agent, sessions := e.sessionContextForKey(sessionKey)
+		return e.renderReasoningCardFor(agent, sessions, sessionKey)
 	case "/mode":
 		return e.renderModeCard()
 	case "/lang":
@@ -18242,6 +18346,10 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
+		if e.sessionReasoningScope(agent) {
+			e.pinSessionReasoning(agent, sessions, sessionKey, interactiveKey, args)
+			return
+		}
 		if _, _, ok := e.switchReasoningOnAgent(agent, args); ok {
 			e.cleanupInteractiveState(interactiveKey)
 			s := sessions.GetOrCreateActive(sessionKey)
@@ -19083,7 +19191,13 @@ func (e *Engine) renderModelSwitchResultCard(target string, err error) *Card {
 }
 
 func (e *Engine) renderReasoningCard(agent Agent) *Card {
-	efforts, current, ok := e.reasoningSnapshot(agent)
+	return e.renderReasoningCardFor(agent, nil, "")
+}
+
+// renderReasoningCardFor renders the /reasoning card; with sessions set, an
+// effort pinned to the active session of sessionKey is shown as current.
+func (e *Engine) renderReasoningCardFor(agent Agent, sessions *SessionManager, sessionKey string) *Card {
+	efforts, current, ok := e.sessionReasoningSnapshot(agent, sessions, sessionKey)
 	if !ok || len(efforts) == 0 {
 		return e.simpleCard(e.i18n.T(MsgCardTitleReasoning), "orange", e.i18n.T(MsgReasoningNotSupported))
 	}
