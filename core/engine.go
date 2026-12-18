@@ -484,6 +484,11 @@ type Engine struct {
 	// while message goroutines read it.
 	modelScopeSession atomic.Bool
 
+	// runModelSwitchAsync starts the asynchronous half of a card-driven model
+	// switch. Nil means a plain goroutine; tests replace it to run that half
+	// at a chosen moment.
+	runModelSwitchAsync func(run func())
+
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
 	//   line 2 — workspace directory                       (gated by showWorkdirIndicator)
@@ -16386,8 +16391,12 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			target = resolveModelSwitchTarget(target, models)
 		}
 		cancel()
+		// model_scope is hot-reloadable: read it once here and hand the same
+		// value to the async half, so a reload in between cannot turn a
+		// session pin into a global switch (or skip the global switch).
+		sessionScope := e.sessionModelScope()
 		var pinErr error
-		if e.sessionModelScope() {
+		if sessionScope {
 			// Pin before tearing the live process down, so a message that
 			// arrives before the result card is pushed already starts on the
 			// new model. An agent without per-session model support only gets
@@ -16412,7 +16421,14 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		state.mu.Lock()
 		state.modelSwitch = &modelSwitchState{phase: "switching", target: target}
 		state.mu.Unlock()
-		go e.performModelSwitchAsync(sessionKey, state, agent, sessions, target, pinErr, keepLive)
+		run := func() {
+			e.performModelSwitchAsync(sessionKey, state, agent, sessions, target, sessionScope, pinErr, keepLive)
+		}
+		if e.runModelSwitchAsync != nil {
+			e.runModelSwitchAsync(run)
+		} else {
+			go run()
+		}
 
 	case "/reasoning":
 		if args == "" {
@@ -16937,15 +16953,16 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 }
 
 // performModelSwitchAsync finishes a card-driven model switch and pushes the
-// result card. Under model_scope = "session" the caller has already pinned the
-// model (pinErr is the outcome), so only the global switch runs here.
+// result card. sessionScope is the model_scope the caller read when the card
+// action started. When it is set the caller has already pinned the model
+// (pinErr is the outcome), so only the global switch runs here.
 // keepLive is set when the pin failed and the caller kept the live process:
 // then only the model-switch card state is cleared at the end instead of
 // cleaning up the interactive state.
-func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string, pinErr error, keepLive bool) {
+func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string, sessionScope bool, pinErr error, keepLive bool) {
 	resolved := target
 	var err error
-	if e.sessionModelScope() {
+	if sessionScope {
 		err = pinErr
 	} else {
 		resolved, err = e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))

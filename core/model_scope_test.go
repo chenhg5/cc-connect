@@ -470,3 +470,63 @@ func TestModelScopeGlobal_ProviderSwitchNeverWarns(t *testing.T) {
 		}
 	}
 }
+
+// TestModelScopeCardActionUsesScopeFromDispatch reloads model_scope between
+// the synchronous card dispatch and its asynchronous half. The async half must
+// follow the scope the dispatch saw: a session pin stays a session pin, and a
+// global switch is still applied to the agent.
+func TestModelScopeCardActionUsesScopeFromDispatch(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		dispatchScope string
+		reloadScope   string
+		wantAgent     string
+		wantSession   string
+	}{
+		{"session then reload to global", ModelScopeSession, ModelScopeGlobal, "gpt-4.1-mini", "gpt-4.1"},
+		{"global then reload to session", ModelScopeGlobal, ModelScopeSession, "gpt-4.1", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e, p, agent := newModelScopeTestEngine(tc.dispatchScope)
+			var pending func()
+			e.runModelSwitchAsync = func(run func()) { pending = run }
+			key := "test:user1"
+			session := e.sessions.GetOrCreateActive(key)
+			live := &interactiveState{agentSession: newControllableSession("live"), platform: p, replyCtx: "ctx"}
+			e.interactiveMu.Lock()
+			e.interactiveStates[key] = live
+			e.interactiveMu.Unlock()
+
+			e.executeCardAction("/model", "switch gpt", key)
+			if pending == nil {
+				t.Fatal("card action did not queue the asynchronous switch")
+			}
+			e.interactiveMu.Lock()
+			state := e.interactiveStates[key]
+			e.interactiveMu.Unlock()
+			if state == nil {
+				t.Fatal("card action left no interactive state for the result card")
+			}
+
+			e.SetModelScope(tc.reloadScope)
+			pending()
+
+			state.mu.Lock()
+			var result string
+			if state.modelSwitch != nil {
+				result = state.modelSwitch.result
+			}
+			state.mu.Unlock()
+
+			if got := agent.GetModel(); got != tc.wantAgent {
+				t.Errorf("agent model = %q, want %q", got, tc.wantAgent)
+			}
+			if got := session.GetModel(); got != tc.wantSession {
+				t.Errorf("session model = %q, want %q", got, tc.wantSession)
+			}
+			if want := e.i18n.Tf(MsgModelCardSwitched, "gpt-4.1"); result != want {
+				t.Errorf("result card = %q, want %q", result, want)
+			}
+		})
+	}
+}
