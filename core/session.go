@@ -71,10 +71,26 @@ type Session struct {
 	// take manager.mu before s.mu and wait for any deletion of the target ID.
 	manager *SessionManager
 
-	mu        sync.Mutex `json:"-"`
-	busy      bool       `json:"-"`
-	busySince time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
-	lockGen   uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
+	// ResumeGoal records continuation intent; native goal state stays authoritative.
+	ResumeGoal bool `json:"resume_goal,omitempty"`
+
+	mu                 sync.Mutex `json:"-"`
+	busy               bool       `json:"-"`
+	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
+	lockGen            uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
+	goalStopGeneration uint64     // invalidates Goal commands that began before /stop
+}
+
+func (s *Session) SetResumeGoal(active bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ResumeGoal = active
+}
+
+func (s *Session) GetResumeGoal() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ResumeGoal
 }
 
 // TryLock acquires the busy lock for a new turn. It returns a generation
@@ -201,12 +217,19 @@ func (s *Session) ForceUnlock() bool {
 }
 
 func (s *Session) AddHistory(role, content string) {
+	s.AddHistoryWithMsgID(role, content, "")
+}
+
+// AddHistoryWithMsgID appends a conversation entry tagged with the originating
+// platform message ID so callers can correlate history entries without rewriting message text.
+func (s *Session) AddHistoryWithMsgID(role, content, platformMsgID string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.History = append(s.History, HistoryEntry{
-		Role:      role,
-		Content:   content,
-		Timestamp: time.Now(),
+		Role:          role,
+		Content:       content,
+		Timestamp:     time.Now(),
+		PlatformMsgID: platformMsgID,
 	})
 }
 
@@ -414,6 +437,22 @@ func (s *Session) SetAgentSessionID(id, agentType string) {
 	s.AgentType = agentType
 }
 
+// clearFailedResume only invalidates the binding that the current writer
+// tried to resume. A late error cannot clear a newer turn's thread.
+func (s *Session) clearFailedResume(f *ResumeFailure, gen uint64) bool {
+	if f == nil || f.RetryFresh == nil || f.SessionID == "" || f.SessionID == ContinueSession {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.AgentSessionID != f.SessionID || (gen != 0 && (!s.busy || s.lockGen != gen)) {
+		return false
+	}
+	s.recordPastAgentSessionID()
+	s.AgentSessionID = ""
+	return true
+}
+
 // CompareAndSetAgentSessionID sets the agent session ID only if it is currently
 // empty or still holds the erroneous persisted ContinueSession sentinel.
 // Returns true if the value was set, false if a real session ID was already stored.
@@ -540,6 +579,7 @@ type SessionManager struct {
 	counter       int64
 	storePath     string // empty = no persistence
 	pickerScope   string // runtime-only picker generation; never persisted
+	closed        bool   // set by Close; later writes are ignored (guarded by mu)
 
 	// Tombstones reject activation from a session list or agent event obtained
 	// before deletion. They need only live as long as this manager: stale work
@@ -1148,8 +1188,24 @@ func (sm *SessionManager) Save() {
 	sm.saveLocked()
 }
 
+// Close flushes the final state and makes the store reject all later writes.
+// It is the engine's shutdown barrier for persistence: because Close takes the
+// write lock, a Save already in flight completes before Close returns, and any
+// Save that starts afterwards is a no-op. This keeps a late turn or background
+// reader from recreating the store directory after t.TempDir() cleanup (or, in
+// production, after the daemon has begun exiting).
+func (sm *SessionManager) Close() {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	if sm.closed {
+		return
+	}
+	sm.saveLocked()
+	sm.closed = true
+}
+
 func (sm *SessionManager) saveLocked() {
-	if sm.storePath == "" {
+	if sm.storePath == "" || sm.closed {
 		return
 	}
 
@@ -1180,6 +1236,7 @@ func (sm *SessionManager) saveLocked() {
 			// restart; otherwise a /switch followed by a crash would lose the
 			// exemption and the next message after restart would be rotated.
 			ExplicitActivatedAt: s.ExplicitActivatedAt,
+			ResumeGoal:          s.ResumeGoal,
 		}
 		s.mu.Unlock()
 	}

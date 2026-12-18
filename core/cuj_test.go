@@ -1327,6 +1327,16 @@ func TestCUJ_B12_RestartRestoresEverything(t *testing.T) {
 				time.Sleep(10 * time.Millisecond)
 			}
 		}
+		// The turn goroutine appends history before it saves and releases the
+		// session. Wait for that boundary before the test mutates the same
+		// store from this goroutine.
+		busyDeadline := time.Now().Add(3 * time.Second)
+		for e1.sessions.GetOrCreateActive(sessionKey).Busy() {
+			if time.Now().After(busyDeadline) {
+				t.Fatal("run1: turn did not release the session")
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
 		// Save agent session id explicitly so we can check it survives.
 		// IMPORTANT: agent name must match the agent in run2 — otherwise
 		// SessionManager intentionally invalidates the ID on load (cross-
@@ -1604,7 +1614,6 @@ func TestCUJ_A2_MultiTurnAgentReceivesHistory(t *testing.T) {
 // Each turn receives a reply, and only that turn's images reach the agent.
 func TestCUJ_A3_ImageReachesAgent(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() { _ = env.engine.Stop() })
 	turns := []struct {
 		content string
 		images  []ImageAttachment
@@ -2510,6 +2519,42 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 	}
 }
 
+// CUJ-G7 · A rejected resume resets context once. The next message uses
+// the new conversation without another warning or a manual /new.
+func TestCUJ_G7_RejectedResumeRetriesOnce(t *testing.T) {
+	env := newCUJEnv(t)
+	send := func(prompt, want string) {
+		t.Helper()
+		key := env.userSends("g7", prompt)
+		env.waitFor(want, 3*time.Second, func() bool { return env.sentContains(want) })
+		env.waitForSessionIdle(env.activeSession(key))
+	}
+	send("start a conversation", "ok")
+	env.agent.mu.Lock()
+	s := env.agent.sessions[0]
+	env.agent.mu.Unlock()
+	s.mu.Lock()
+	s.nextEventOverride = &Event{
+		Type: EventError, Error: errors.New("resume rejected"),
+		ResumeFailure: &ResumeFailure{SessionID: s.id, RetryFresh: func() error {
+			s.id = "fresh"
+			s.events <- Event{Type: EventResult, Content: "recovered answer", Done: true}
+			return nil
+		}},
+	}
+	s.reply = "continued answer"
+	s.mu.Unlock()
+
+	send("ask after a provider change", "recovered answer")
+	send("continue", "continued answer")
+	replies := strings.Join(env.plat.getSent(), "\n")
+	notice := env.engine.i18n.T(MsgSessionResumeReset)
+	if strings.Count(replies, notice) != 1 || strings.Index(replies, notice) > strings.Index(replies, "recovered answer") ||
+		strings.Count(replies, "recovered answer") != 1 || strings.Contains(replies, "resume rejected") {
+		t.Fatalf("expected a single reset notice before the new answer, got %q", replies)
+	}
+}
+
 // CUJ-G5 · Tool call failure: agent emits EventError mid-turn (e.g. bash
 // tool exits non-zero, file write permission denied). User must see the
 // error reflected in the platform reply — not silence.
@@ -2520,11 +2565,6 @@ func TestCUJ_G4_AgentCrashReturnsErrorAndRecovers(t *testing.T) {
 // reaches the user's screen.
 func TestCUJ_G5_ToolFailureSurfacesToUser(t *testing.T) {
 	env := newCUJEnv(t)
-	t.Cleanup(func() {
-		if err := env.engine.Stop(); err != nil {
-			t.Error(err)
-		}
-	})
 
 	// Establish a session.
 	env.userSends("g5", "hello")

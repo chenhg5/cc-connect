@@ -138,6 +138,10 @@ type replyContext struct {
 	// receiveIDType selects which Feishu ID space chatID belongs to:
 	// "" or "chat_id" (default), "open_id", "union_id".
 	receiveIDType string
+	// backfillThreadID is the Feishu thread whose earlier attachments from
+	// the sender are forwarded with this explicit @bot message when
+	// attachment_wait = "mention" is active; see thread_files.go.
+	backfillThreadID string
 }
 
 type Platform struct {
@@ -164,6 +168,7 @@ type Platform struct {
 	ackEmoji                   string
 	doneEmoji                  string
 	allowFrom                  string
+	groupAllowFrom             map[string]string
 	allowChat                  string
 	groupOnly                  bool
 	groupReplyAll              bool
@@ -233,6 +238,10 @@ type Platform struct {
 	// without requiring another @bot mention. Value is the last @bot time; with
 	// attachment_wait = "mention" it doubles as the activity TTL.
 	activeThreadSessions sync.Map // sessionKey -> time.Time
+	// threadBackfillDenied remembers threads already told that listing them
+	// is denied, so a missing scope reaches the agent once per TTL, not every
+	// turn. Bounded; see deniedThreads.
+	threadBackfillDenied deniedThreads
 
 	// attachment_wait (issue #2186). In "mention" mode, unmentioned
 	// attachment-only messages in an active thread are staged per
@@ -461,6 +470,75 @@ func parseGroupReplyAllChats(raw any) (map[string]struct{}, error) {
 	return result, nil
 }
 
+func parseGroupAllowFrom(raw any) (map[string]string, error) {
+	if raw == nil {
+		return nil, nil
+	}
+
+	parseEntry := func(chatID string, val any) (string, error) {
+		switch typed := val.(type) {
+		case string:
+			return strings.TrimSpace(typed), nil
+		case []string:
+			parts := make([]string, 0, len(typed))
+			for _, item := range typed {
+				if trimmed := strings.TrimSpace(item); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			return strings.Join(parts, ","), nil
+		case []any:
+			parts := make([]string, 0, len(typed))
+			for i, item := range typed {
+				text, ok := item.(string)
+				if !ok {
+					return "", fmt.Errorf("chat %q entry %d must be a string, got %T", chatID, i, item)
+				}
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					parts = append(parts, trimmed)
+				}
+			}
+			return strings.Join(parts, ","), nil
+		default:
+			return "", fmt.Errorf("chat %q must be a comma-separated string or string array, got %T", chatID, val)
+		}
+	}
+
+	result := make(map[string]string)
+	switch typed := raw.(type) {
+	case map[string]string:
+		for k, v := range typed {
+			chatID := strings.TrimSpace(k)
+			if chatID == "" {
+				continue
+			}
+			if rule := strings.TrimSpace(v); rule != "" {
+				result[chatID] = rule
+			}
+		}
+	case map[string]any:
+		for k, v := range typed {
+			chatID := strings.TrimSpace(k)
+			if chatID == "" {
+				continue
+			}
+			rule, err := parseEntry(chatID, v)
+			if err != nil {
+				return nil, err
+			}
+			if rule != "" {
+				result[chatID] = rule
+			}
+		}
+	default:
+		return nil, fmt.Errorf("must be a map of chat_id to allow_from list, got %T", raw)
+	}
+	if len(result) == 0 {
+		return nil, nil
+	}
+	return result, nil
+}
+
 func newPlatform(name, domain string, opts map[string]any) (core.Platform, error) {
 	appID, _ := opts["app_id"].(string)
 	appSecret, _ := opts["app_secret"].(string)
@@ -501,6 +579,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	welcomeMessage, _ := opts["welcome_message"].(string)
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom(name, allowFrom)
+	groupAllowFrom, err := parseGroupAllowFrom(opts["group_allow_from"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid group_allow_from: %w", name, err)
+	}
 	allowChat, _ := opts["allow_chat"].(string)
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
@@ -692,6 +774,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		ackEmoji:                   ackEmoji,
 		doneEmoji:                  doneEmoji,
 		allowFrom:                  allowFrom,
+		groupAllowFrom:             groupAllowFrom,
 		allowChat:                  allowChat,
 		groupOnly:                  groupOnly,
 		groupReplyAll:              groupReplyAll,
@@ -757,6 +840,18 @@ func (p *Platform) groupReplyAllForChat(chatID string) bool {
 		return ok
 	}
 	return p.groupReplyAll
+}
+
+// allowFromForChat returns the effective per-user allowlist for chatID.
+// If group_allow_from defines a rule for chatID, it overrides the platform-wide
+// allow_from list for that chat; otherwise allow_from applies.
+func (p *Platform) allowFromForChat(chatID string) string {
+	if len(p.groupAllowFrom) > 0 {
+		if rule, ok := p.groupAllowFrom[strings.TrimSpace(chatID)]; ok {
+			return rule
+		}
+	}
+	return p.allowFrom
 }
 
 func (p *Platform) tag() string { return p.platformName }
@@ -1177,22 +1272,23 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		userID = event.Event.Operator.OpenID
 	}
 
-	// Check allow_from filter: skip card actions from users not authorized to
-	// command the agent. This mirrors the plain-text message handler's check so
-	// that clicking a card button (cmd:/perm:/nav:/act:/askq:) cannot bypass
-	// the per-user allowlist when the chat-level allow_chat filter admits the
-	// chat (Issue #1852).
-	if userID == "" || !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": card action from unauthorized user", "user", userID)
-		return nil, nil
-	}
-
 	chatID := ""
 	messageID := ""
 	if event.Event.Context != nil {
 		chatID = event.Event.Context.OpenChatID
 		messageID = event.Event.Context.OpenMessageID
 	}
+
+	// Check allow_from filter (with per-chat group_allow_from override): skip
+	// card actions from users not authorized to command the agent. This mirrors
+	// the plain-text message handler's check so that clicking a card button
+	// (cmd:/perm:/nav:/act:/askq:) cannot bypass the per-user allowlist when
+	// the chat-level allow_chat filter admits the chat (Issue #1852).
+	if userID == "" || !core.AllowList(p.allowFromForChat(chatID), userID) {
+		slog.Debug(p.tag()+": card action from unauthorized user", "user", userID, "chat_id", chatID)
+		return nil, nil
+	}
+
 	if chatID == "" {
 		chatID = userID
 	}
@@ -2332,7 +2428,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	soloChat := chatType == "group" && p.soloChatReplyAll && !groupReplyAllForChat && botOpenID != "" &&
 		!botMentioned && !atEveryone && len(msg.Mentions) == 0 && !legacyThreadAttachment &&
 		(!holdScoped || !canStageAttachment(msgType)) &&
-		core.AllowList(p.allowFrom, userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
+		core.AllowList(p.allowFromForChat(chatID), userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
 	triggered := botMentioned || atEveryone || soloChat
 
 	// When group_reply_all is enabled, optionally let another bot own messages
@@ -2353,7 +2449,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
 	stagedCandidate := false
 	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
-		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFrom, userID) {
+		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFromForChat(chatID), userID) {
 		stagedCandidate = p.hasStagedAttachments(sessionKey, userID)
 		if stagedCandidate {
 			triggered = true
@@ -2441,8 +2537,12 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 
-	if !core.AllowList(p.allowFrom, userID) {
-		slog.Debug(p.tag()+": message from unauthorized user", "user", userID)
+	effectiveAllowFrom := p.allowFrom
+	if chatType == "group" {
+		effectiveAllowFrom = p.allowFromForChat(chatID)
+	}
+	if !core.AllowList(effectiveAllowFrom, userID) {
+		slog.Debug(p.tag()+": message from unauthorized user", "user", userID, "chat_id", chatID)
 		// Announce the rejection only when the sender deliberately addressed
 		// the bot (p2p chat or explicit @mention). Group messages merely
 		// overheard via group_reply_all are dropped silently — replying to
@@ -2587,6 +2687,13 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	} else {
 		rctx.bootstrapThread = p.markThreadSessionActive(sessionKey) || rctx.bootstrapThread
 	}
+	// With attachment_wait = "mention" (#2186), also backfill earlier thread
+	// attachments from the same sender via the thread message list so files
+	// uploaded before bot engagement or before a process restart are recovered
+	// alongside in-memory staged attachments.
+	if p.attachmentWaitMentionEnabled() && p.threadIsolation && chatType == "group" && botMentioned && !groupReplyAllForChat && isThreadSessionKey(sessionKey) {
+		rctx.backfillThreadID = stringValue(msg.ThreadId)
+	}
 	if rctx.bootstrapThread && parentID == "" {
 		parentID = stringValue(msg.RootId)
 	}
@@ -2595,14 +2702,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	dispatchTimeMs := createTimeMs
-	if len(staged) > 0 && admittedBeforeDownload && !p.strictInbound {
-		// A later text may finish while these attachments download. The
-		// instruction was ordered at ingress, so its time is no longer a
-		// valid stale check after this asynchronous work.
-		dispatchTimeMs = 0
-	}
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, dispatchTimeMs, groupHistoryCtx, staged)
+	// Keep the original createTimeMs so thread attachment backfill can exclude
+	// messages newer than this trigger even when staged attachments are present;
+	// orderingTimeMs in dispatchMessageWithHistory drops the stale watermark
+	// once async staging or backfill has run for a non-strict admitted message.
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
 
 	return nil
 }
@@ -2738,6 +2842,15 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// Fetching staged media may finish after a later text was accepted.
 		orderingTimeMs = 0
 	}
+	textOrderingTimeMs := func(text string) int64 {
+		if p.strictInbound || !rctx.admittedBeforeAsync {
+			return orderingTimeMs
+		}
+		if len(staged) > 0 || (rctx.backfillThreadID != "" && userID != "" && !isEngineCommandText(text)) {
+			return 0
+		}
+		return orderingTimeMs
+	}
 
 	switch msgType {
 	case "text":
@@ -2757,8 +2870,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		// zero file-resource API calls.
 		approvedFileMetas := p.filterQuotedFilesForUser(quoted.files, mentions, userID)
 		quotedFiles := p.downloadQuotedFiles(ctx, approvedFileMetas)
-		if text == "" && historyText == "" && quoted.text == "" && len(quoted.images) == 0 && len(quotedFiles) == 0 &&
-			len(stagedImages) == 0 && len(stagedFiles) == 0 {
+		backfill := p.backfillThreadAttachments(ctx, rctx, messageID, userID, text, createTimeMs, forwardedAttachmentIDs(parentID, quoted, approvedFileMetas, staged))
+		allFiles := append(append(quotedFiles, backfill.files...), stagedFiles...)
+		allImages := append(append(quoted.images, backfill.images...), stagedImages...)
+		extraContent := joinFeishuExtraContent(append([]string{quotedExtra}, backfill.notices...)...)
+		if text == "" && historyText == "" && extraContent == "" && len(allImages) == 0 && len(allFiles) == 0 {
 			slog.Debug(p.tag()+": dropping empty text after mention stripping",
 				"message_id", messageID,
 				"raw_text_len", len(textBody.Text),
@@ -2774,9 +2890,9 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quotedExtra,
-			Images: append(quoted.images, stagedImages...), Files: append(quotedFiles, stagedFiles...), ReplyCtx: rctx,
-			UserMessageTimeMs: orderingTimeMs,
+			Content: text, ExtraContent: extraContent,
+			Images: allImages, Files: allFiles, ReplyCtx: rctx,
+			UserMessageTimeMs: textOrderingTimeMs(text),
 		})
 
 	case "image":
@@ -2885,11 +3001,14 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		textParts, images := p.extractPostParts(messageID, post, mentions...)
 		files, notices := p.downloadPostFiles(messageID, post.Files, strings.Join(textParts, "\n"))
 		textParts = append(textParts, notices...)
-		files = append(files, p.downloadQuotedFiles(ctx, p.filterQuotedFilesForUser(quoted.files, mentions, userID))...)
+		approvedFileMetas := p.filterQuotedFilesForUser(quoted.files, mentions, userID)
+		files = append(files, p.downloadQuotedFiles(ctx, approvedFileMetas)...)
 		text := stripMentions(strings.Join(textParts, "\n"), mentions, p.getBotOpenID())
-		images = append(images, stagedImages...)
-		files = append(files, stagedFiles...)
-		if text == "" && historyText == "" && len(images) == 0 && len(files) == 0 && quoted.text == "" && len(quoted.images) == 0 {
+		backfill := p.backfillThreadAttachments(ctx, rctx, messageID, userID, text, createTimeMs, forwardedAttachmentIDs(parentID, quoted, approvedFileMetas, staged))
+		images = append(append(images, backfill.images...), stagedImages...)
+		files = append(append(files, backfill.files...), stagedFiles...)
+		extraContent := joinFeishuExtraContent(append([]string{quotedExtra}, backfill.notices...)...)
+		if text == "" && historyText == "" && len(images) == 0 && len(files) == 0 && extraContent == "" && len(quoted.images) == 0 {
 			return
 		}
 		// Flush any image batch buffered earlier in this session (#1686 P1-B).
@@ -2898,9 +3017,9 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			SessionKey: sessionKey, Platform: p.platformName,
 			MessageID: messageID,
 			UserID:    userID, UserName: userName, ChatName: chatName,
-			Content: text, ExtraContent: quotedExtra, Images: append(quoted.images, images...), Files: files,
+			Content: text, ExtraContent: extraContent, Images: append(quoted.images, images...), Files: files,
 			ReplyCtx:          rctx,
-			UserMessageTimeMs: orderingTimeMs,
+			UserMessageTimeMs: textOrderingTimeMs(text),
 		})
 
 	case "file":
