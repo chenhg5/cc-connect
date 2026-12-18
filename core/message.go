@@ -443,6 +443,10 @@ type Message struct {
 	SilentEmpty      bool   // suppress fallback reply for an empty synthetic turn
 	ModeOverride     string // if set, temporarily override agent permission mode for this message
 	DeliveryLabel    string // displayed on an automated final reply; not sent to the agent
+	// TargetSessionID asks for this message to run in a specific session of
+	// SessionKey instead of the active one (set by the web chat when the user
+	// picked another session). The active session is left unchanged.
+	TargetSessionID string
 	// IsPermissionResponse is set by inline-button / card-action paths in
 	// platforms when a synthesized message is forwarded as a permission
 	// decision (e.g. Telegram handleCallbackQuery for perm:allow/deny,

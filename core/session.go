@@ -94,6 +94,11 @@ type Session struct {
 	// ResumeGoal records continuation intent; native goal state stays authoritative.
 	ResumeGoal bool `json:"resume_goal,omitempty"`
 
+	// Model is the model pinned to this session by `/model switch` when the
+	// project uses model_scope = "session". Empty means "use the agent's
+	// default model". Never set under the default global scope.
+	Model string `json:"model,omitempty"`
+
 	mu                 sync.Mutex `json:"-"`
 	busy               bool       `json:"-"`
 	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
@@ -478,6 +483,23 @@ func (s *Session) GetActiveProvider() string {
 	return s.ActiveProvider
 }
 
+// SetModel pins model to this session without changing the agent default.
+// Pass an empty string to fall back to the agent default. Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetModel(model string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.Model = strings.TrimSpace(model)
+}
+
+// GetModel atomically reads the model pinned to this session. Empty means
+// "use the agent default".
+func (s *Session) GetModel() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.Model
+}
+
 // SetAgentSessionID atomically sets the agent session ID and agent type.
 // The ContinueSession sentinel is never persisted — it is only used transiently
 // when starting an agent (see engine); storing it on disk breaks resume (#255).
@@ -739,6 +761,21 @@ type SessionManager struct {
 	deletingAgentSessions   map[string]chan struct{}
 	uncertainAgentDeletions map[string]error
 	deletionWaitTimeout     time.Duration // immutable after construction; tests may shorten before use
+
+	// saveMu serializes snapshot-and-rename. Save() is called synchronously on
+	// turn goroutines and asynchronously from SaveAsync; without this lock two
+	// overlapping writers could rename in the wrong order and revert the file
+	// to an older snapshot.
+	saveMu sync.Mutex
+
+	// asyncSave* coalesce background saves into a single writer goroutine. A
+	// request that arrives mid-write is folded into the next iteration, and
+	// each iteration re-snapshots, so the last write always reflects the
+	// newest state.
+	asyncSaveMu      sync.Mutex
+	asyncSaveQueued  bool
+	asyncSaveRunning bool
+	asyncSaveDone    chan struct{}
 
 	// chatLanes holds /bg lane metadata keyed by platform chat key.
 	// laneOwners maps a lane bucket key back to its chat for O(1) updates.
@@ -1383,10 +1420,106 @@ func (sm *SessionManager) deleteByIDLocked(id string) {
 }
 
 // Save persists current state to disk. Safe to call from outside (e.g. after message processing).
+// Concurrent callers are serialized so a snapshot taken earlier can never
+// overwrite a newer one.
 func (sm *SessionManager) Save() {
+	sm.saveMu.Lock()
+	defer sm.saveMu.Unlock()
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	sm.saveLocked()
+}
+
+// SaveAsync schedules a background Save without blocking the caller. Only one
+// writer goroutine runs at a time and repeated requests are coalesced; because
+// each iteration snapshots at write time (and Save holds saveMu), the file can
+// never end up holding an older snapshot than a previous write.
+func (sm *SessionManager) SaveAsync() {
+	if sm.storePath == "" {
+		return
+	}
+	sm.asyncSaveMu.Lock()
+	sm.asyncSaveQueued = true
+	if sm.asyncSaveRunning {
+		sm.asyncSaveMu.Unlock()
+		return
+	}
+	sm.asyncSaveRunning = true
+	done := make(chan struct{})
+	sm.asyncSaveDone = done
+	sm.asyncSaveMu.Unlock()
+	finished := false
+	finish := func() {
+		sm.asyncSaveMu.Lock()
+		sm.asyncSaveRunning = false
+		sm.asyncSaveDone = nil
+		close(done)
+		finished = true
+		sm.asyncSaveMu.Unlock()
+	}
+	go func() {
+		// A panic in the write path must not leave asyncSaveRunning set, or
+		// FlushAsyncSave would block forever and later SaveAsync calls would
+		// never start a writer.
+		defer func() {
+			if !finished {
+				finish()
+			}
+		}()
+		for {
+			sm.asyncSaveMu.Lock()
+			if !sm.asyncSaveQueued {
+				// Checking for queued work and clearing the running marker must
+				// be one critical section; otherwise SaveAsync can enqueue a new
+				// request between the check and the clear and lose its wakeup.
+				if hook := asyncSaveExitTransitionHook; hook != nil {
+					hook()
+				}
+				sm.asyncSaveRunning = false
+				sm.asyncSaveDone = nil
+				close(done)
+				finished = true
+				sm.asyncSaveMu.Unlock()
+				return
+			}
+			sm.asyncSaveQueued = false
+			sm.asyncSaveMu.Unlock()
+			sm.Save()
+		}
+	}()
+}
+
+// asyncSaveFlushTimeout bounds how long shutdown waits for a background write
+// before giving up (e.g. a wedged fsync) instead of hanging forever.
+const asyncSaveFlushTimeout = 10 * time.Second
+
+// FlushAsyncSave waits for the background writer, including anything queued
+// while it was running, so callers can shut down without leaving a write that
+// lands after their state is gone. It gives up after asyncSaveFlushTimeout.
+func (sm *SessionManager) FlushAsyncSave() {
+	deadline := time.Now().Add(asyncSaveFlushTimeout)
+	for {
+		sm.asyncSaveMu.Lock()
+		done := sm.asyncSaveDone
+		running := sm.asyncSaveRunning
+		sm.asyncSaveMu.Unlock()
+		if !running || done == nil {
+			return
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			slog.Warn("session: background save still running at shutdown deadline", "path", sm.storePath)
+			return
+		}
+		timer := time.NewTimer(remaining)
+		select {
+		case <-done:
+			timer.Stop()
+		case <-timer.C:
+			slog.Warn("session: background save still running at shutdown deadline", "path", sm.storePath)
+			return
+		}
+	}
 }
 
 // Close flushes the final state and makes the store reject all later writes.
@@ -1428,6 +1561,7 @@ func (sm *SessionManager) saveLocked() {
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
 			AgentCwd:                      s.AgentCwd,
+			Model:                         s.Model,
 			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
 			HiddenFromList:                s.HiddenFromList,
 			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
@@ -1486,10 +1620,19 @@ func (sm *SessionManager) saveLocked() {
 		slog.Error("session: failed to create dir", "error", err)
 		return
 	}
-	if err := AtomicWriteFile(sm.storePath, data, 0o644); err != nil {
+	if err := writeSessionFile(sm.storePath, data, 0o644); err != nil {
 		slog.Error("session: failed to write", "path", sm.storePath, "error", err)
 	}
 }
+
+// writeSessionFile is overridable in tests so they can hold a write open and
+// check that Save serializes writers instead of letting an older snapshot win.
+var writeSessionFile = AtomicWriteFile
+
+// asyncSaveExitTransitionHook runs while the async writer holds asyncSaveMu just
+// before it transitions from running to idle. Tests use it to deterministically
+// enqueue a save at the exit boundary.
+var asyncSaveExitTransitionHook func()
 
 func (sm *SessionManager) load() {
 	data, err := os.ReadFile(sm.storePath)

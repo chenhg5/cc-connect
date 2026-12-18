@@ -239,6 +239,7 @@ const (
 	MsgTelegramTooBigNoDetail      MsgKey = "telegram_attachment_too_big_no_detail"
 	MsgCardRequesterOnly           MsgKey = "card_requester_only"
 	MsgSessionNotFound             MsgKey = "session_not_found"
+	MsgTargetSessionNotFound       MsgKey = "target_session_not_found"
 	MsgSessionCommandsShared       MsgKey = "session_commands_shared"
 	MsgSessionOwnershipUnknown     MsgKey = "session_ownership_unknown"
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
@@ -356,6 +357,13 @@ const (
 	MsgCronBtnMute            MsgKey = "cron_btn_mute"
 	MsgCronBtnUnmute          MsgKey = "cron_btn_unmute"
 	MsgCronBtnDelete          MsgKey = "cron_btn_delete"
+
+	// Per-session model scope (model_scope = "session").
+	MsgModelSessionChanged          MsgKey = "model_session_changed"
+	MsgModelSessionPinNotOnProvider MsgKey = "model_session_pin_not_on_provider"
+	MsgModelSessionChangeQueued     MsgKey = "model_session_change_queued"
+	MsgModelSessionDefault          MsgKey = "model_session_default"
+	MsgModelSessionScopeUnsupported MsgKey = "model_session_scope_unsupported"
 
 	MsgStatusTitle           MsgKey = "status_title"
 	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
@@ -1275,6 +1283,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "無法確認此會話的歸屬。請使用 /new 開始私人會話。",
 		LangJapanese:           "このセッションの所有者を確認できません。/new で個人用セッションを開始してください。",
 		LangSpanish:            "No se puede verificar quién posee esta sesión. Usa /new para iniciar una sesión privada.",
+	},
+	MsgTargetSessionNotFound: {
+		LangEnglish:            "⚠️ The selected session no longer exists. Refresh the session list and pick another one.",
+		LangChinese:            "⚠️ 选中的会话已不存在，请刷新会话列表后重新选择",
+		LangTraditionalChinese: "⚠️ 選中的會話已不存在，請重新整理會話列表後重新選擇",
+		LangJapanese:           "⚠️ 選択したセッションはもう存在しません。セッション一覧を更新して選び直してください。",
+		LangSpanish:            "⚠️ La sesión seleccionada ya no existe. Actualiza la lista de sesiones y elige otra.",
 	},
 	MsgSessionNotFound: {
 		LangEnglish:            "⚠️ Session expired. Use /new to start a fresh conversation.",
@@ -2764,6 +2779,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "模型已切換為 `%s`。目前回覆仍在進行中，新模型將在其完成後生效。",
 		LangJapanese:           "モデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。",
 		LangSpanish:            "Modelo cambiado a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine.",
+	},
+	MsgModelSessionChanged: {
+		LangEnglish:            "Model for this session switched to `%s`. Other sessions and the default model for new sessions are unchanged.",
+		LangChinese:            "当前会话的模型已切换为 `%s`，其他会话和新会话的默认模型不变。",
+		LangTraditionalChinese: "當前會話的模型已切換為 `%s`，其他會話和新會話的預設模型不變。",
+		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。他のセッションと新規セッションのデフォルトモデルは変わりません。",
+		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Las demás sesiones y el modelo predeterminado de las sesiones nuevas no cambian.",
+	},
+	MsgModelSessionPinNotOnProvider: {
+		LangEnglish:            "Note: this session is pinned to model `%s`, which provider `%s` does not list. Use /model switch to pick one of its models, or the next turn may fail.",
+		LangChinese:            "注意：当前会话固定的模型 `%s` 不在 provider `%s` 的模型列表里，请用 /model switch 换一个它支持的模型，否则下一轮可能会报错。",
+		LangTraditionalChinese: "注意：當前會話固定的模型 `%s` 不在 provider `%s` 的模型列表裡，請用 /model switch 換一個它支援的模型，否則下一輪可能會報錯。",
+		LangJapanese:           "注意: このセッションに固定されたモデル `%s` はプロバイダー `%s` のモデル一覧にありません。/model switch で対応モデルに切り替えないと、次のターンが失敗する可能性があります。",
+		LangSpanish:            "Aviso: esta sesión tiene fijado el modelo `%s`, que el proveedor `%s` no incluye en su lista. Usa /model switch para elegir uno de sus modelos o el siguiente turno puede fallar.",
+	},
+	MsgModelSessionChangeQueued: {
+		LangEnglish:            "Model for this session switched to `%s`. A reply is still in progress; the new model takes effect once it finishes. Other sessions are unchanged.",
+		LangChinese:            "当前会话的模型已切换为 `%s`。当前回复仍在进行中，新模型将在其完成后生效；其他会话不受影响。",
+		LangTraditionalChinese: "當前會話的模型已切換為 `%s`。目前回覆仍在進行中，新模型將在其完成後生效；其他會話不受影響。",
+		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。他のセッションは変わりません。",
+		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine. Las demás sesiones no cambian.",
+	},
+	MsgModelSessionDefault: {
+		LangEnglish:            "Default model for new sessions: %s",
+		LangChinese:            "新会话默认模型: %s",
+		LangTraditionalChinese: "新會話預設模型: %s",
+		LangJapanese:           "新規セッションのデフォルトモデル: %s",
+		LangSpanish:            "Modelo predeterminado para sesiones nuevas: %s",
+	},
+	MsgModelSessionScopeUnsupported: {
+		LangEnglish:            "This agent does not support per-session model switching (model_scope = \"session\").",
+		LangChinese:            "当前 Agent 不支持按会话切换模型（model_scope = \"session\"）。",
+		LangTraditionalChinese: "當前 Agent 不支援按會話切換模型（model_scope = \"session\"）。",
+		LangJapanese:           "このエージェントはセッション単位のモデル切り替え（model_scope = \"session\"）をサポートしていません。",
+		LangSpanish:            "Este agente no soporta el cambio de modelo por sesión (model_scope = \"session\").",
 	},
 	MsgModelChangeFailed: {
 		LangEnglish:            "❌ Failed to change model: %v",

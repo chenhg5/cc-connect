@@ -1237,6 +1237,9 @@ func (s *opencodeSession) SpawnsProcessPerTurn() bool {
 
 var _ core.PerTurnProcessSession = (*opencodeSession)(nil)
 
+// GetModel returns the model this session was started with.
+func (s *opencodeSession) GetModel() string { return s.model }
+
 func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()
 }
