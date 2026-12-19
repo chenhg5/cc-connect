@@ -1232,6 +1232,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 	case "allow_all":
 		choiceLabel = "✅ Allow All"
 	}
+	choiceLabel = permissionCallbackDisplayLabel(data, choiceLabel, msg.ReplyMarkup)
 
 	origText := msg.Text
 	if origText == "" {
@@ -1274,6 +1275,27 @@ func (p *Platform) dispatchCallbackMessage(msg *core.Message, callbackID, channe
 	}
 	p.handler(p, msg)
 	return true
+}
+
+// permissionCallbackDisplayLabel reuses the actual button text from the
+// original message. This preserves the operator's selected language in the
+// confirmation without changing protocol values or duplicating translations.
+func permissionCallbackDisplayLabel(data, fallback string, markup *models.InlineKeyboardMarkup) string {
+	if markup == nil {
+		return fallback
+	}
+	for _, row := range markup.InlineKeyboard {
+		for _, button := range row {
+			if button.CallbackData == data && button.Text != "" {
+				icon := "✅ "
+				if data == "perm:deny" {
+					icon = "❌ "
+				}
+				return icon + button.Text
+			}
+		}
+	}
+	return fallback
 }
 
 // isDirectedAtBot checks whether a group message is directed at this bot:
