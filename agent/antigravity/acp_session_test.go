@@ -2202,3 +2202,82 @@ func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.
 		}
 	})
 }
+
+func TestAgyACPIdleTimeoutRenewAndExpire(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	// Check effectiveIdleTimeout defaults.
+	if got := s.effectiveIdleTimeout(5 * time.Minute); got != 0 {
+		t.Fatalf("effectiveIdleTimeout(5m) = %v, want 0", got)
+	}
+	if got := s.effectiveIdleTimeout(60 * time.Minute); got != agyACPDefaultIdleTimeout {
+		t.Fatalf("effectiveIdleTimeout(60m) = %v, want %v", got, agyACPDefaultIdleTimeout)
+	}
+
+	s.stateMu.Lock()
+	s.timeout = 2 * time.Second
+	s.turnIdleTimeout = 80 * time.Millisecond
+	s.prompts["1"] = &agyACPPrompt{}
+	s.turnSequence++
+	s.armACPTurnTimeout(s.timeout)
+	s.resetACPIdleTimeout(s.timeout)
+	s.stateMu.Unlock()
+
+	sendUpdate := func(text string) {
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "unit-session",
+				"update": map[string]any{
+					"sessionUpdate": "agent_thought_chunk",
+					"content":       map[string]any{"type": "text", "text": text},
+				},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.dispatchACP(raw)
+	}
+
+	// Renew 3 times at 40ms intervals (120ms total > 80ms idle timeout).
+	for i := 0; i < 3; i++ {
+		time.Sleep(40 * time.Millisecond)
+		sendUpdate(fmt.Sprintf("step %d ", i))
+	}
+	if !s.Alive() {
+		t.Fatal("session expired despite active session/update renewal")
+	}
+	for _, ev := range drainACPEvents(s.events) {
+		if ev.Type == core.EventError {
+			t.Fatalf("unexpected error during active renewal: %+v", ev)
+		}
+	}
+
+	// Now stop sending updates and wait for the 80ms inactivity timer to fire.
+	var gotErr, gotDone bool
+	deadline := time.After(600 * time.Millisecond)
+	for !gotErr || !gotDone {
+		select {
+		case ev := <-s.events:
+			switch ev.Type {
+			case core.EventError:
+				if ev.Error == nil || !strings.Contains(ev.Error.Error(), "inactivity") || !strings.Contains(ev.Error.Error(), "timed out") {
+					t.Fatalf("unexpected error event: %+v", ev)
+				}
+				gotErr = true
+			case core.EventResult:
+				if ev.Done {
+					gotDone = true
+				}
+			}
+		case <-deadline:
+			t.Fatalf("inactivity timeout did not fire (gotErr=%v, gotDone=%v)", gotErr, gotDone)
+		}
+	}
+	if s.Alive() {
+		t.Fatal("session still alive after inactivity timeout")
+	}
+}
