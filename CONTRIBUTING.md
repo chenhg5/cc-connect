@@ -45,6 +45,23 @@ go test ./...
 
 Always treat the [GitHub Releases](https://github.com/chenhg5/cc-connect/releases) page as the source of truth.
 
+### Signing official macOS releases
+
+On a macOS build host, import the release team's **Developer ID Application**
+certificate and its private key into the signing keychain. Set
+`MACOS_SIGN_IDENTITY` to that identity's name or fingerprint and run
+`make release-signed`. Both Darwin binaries are signed and verified before any
+archives or checksums are produced. Use the same Apple Developer team and retain
+the default identifier (`com.chenhg5.cc-connect`) across releases.
+
+The release owner must arrange access to the signing key and Apple's timestamp
+service, complete [notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow),
+and publish the signed artifacts for the release tag. Verify both architectures
+with `codesign --verify --strict` and compare the designated requirements
+(`codesign -d -r- <binary>`) against those of the preceding signed release.
+The first transition from an unsigned or ad hoc build can require users to grant
+macOS privacy permissions again.
+
 ## Community
 
 - Discord: <https://discord.gg/kHpwgaM4kq>

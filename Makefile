@@ -77,7 +77,7 @@ endif
 _BUILD_TAGS := $(strip $(_EXCLUDE_TAGS) goolm)
 _TAGS_FLAG  := $(if $(_BUILD_TAGS),-tags '$(_BUILD_TAGS)',)
 
-.PHONY: build run clean test test-fast test-full test-smoke test-e2e test-release test-release-local test-blackbox-smoke test-release-smoke test-performance pre-test lint release release-all web
+.PHONY: build run clean test test-fast test-full test-smoke test-e2e test-release test-release-local test-blackbox-smoke test-release-smoke test-performance pre-test lint release release-all release-signed web
 
 web:
 	@if [ ! -d web/node_modules ]; then cd web && npm install; fi
@@ -174,6 +174,15 @@ test:
 lint:
 	golangci-lint run ./...
 
+# Official macOS releases use a Developer ID Application identity in the CI
+# runner or maintainer's keychain. Cross-builds can still use release-all.
+release-signed:
+	@test "$$(uname -s)" = Darwin || { echo "release-signed requires macOS"; exit 1; }
+	@test -n "$$MACOS_SIGN_IDENTITY" && test "$$MACOS_SIGN_IDENTITY" != - || { \
+		echo "Set MACOS_SIGN_IDENTITY to a Developer ID Application identity"; exit 1; \
+	}
+	$(MAKE) release-all MACOS_SIGN=1
+
 release-all: web clean
 	@mkdir -p $(DIST)
 	@$(foreach platform,$(PLATFORMS), \
@@ -185,6 +194,16 @@ release-all: web clean
 		GOOS=$(GOOS) GOARCH=$(GOARCH) CGO_ENABLED=0 \
 			go build $(_TAGS_FLAG) -ldflags "$(LDFLAGS)" -o $(OUT) $(CMD) && \
 	) true
+ifeq ($(MACOS_SIGN),1)
+	@set -e; for arch in amd64 arm64; do \
+		binary="$(DIST)/$(APP)-$(VERSION)-darwin-$$arch"; \
+		codesign --force --sign "$$MACOS_SIGN_IDENTITY" --timestamp --options runtime \
+			--identifier com.chenhg5.cc-connect "$$binary"; \
+		codesign --verify --strict \
+			-R '=anchor apple generic and identifier "com.chenhg5.cc-connect" and certificate leaf[field.1.2.840.113635.100.6.1.13] exists' \
+			"$$binary"; \
+	done
+endif
 	@echo "Packaging archives..."
 	@cd $(DIST) && for f in $(APP)-*; do \
 		case "$$f" in \
@@ -193,7 +212,11 @@ release-all: web clean
 			*)     tar czf "$$f.tar.gz" "$$f" ;; \
 		esac; \
 	done
-	@cd $(DIST) && sha256sum * > checksums.txt
+	@cd $(DIST) && if command -v sha256sum >/dev/null; then \
+		sha256sum * > checksums.txt; \
+	else \
+		shasum -a 256 * > checksums.txt; \
+	fi
 	@echo "Done. Binaries and archives in $(DIST)/"
 
 release:
