@@ -398,6 +398,7 @@ type Engine struct {
 	tts                   *TTSCfg
 	display               DisplayCfg
 	injectSender          bool
+	promptContext         atomic.Pointer[promptContextConfig]
 	sentAtCfg             atomic.Pointer[sentAtConfig]
 	attachmentSendEnabled bool
 	startedAt             time.Time
@@ -1393,6 +1394,47 @@ func (e *Engine) SetSkipGit(skipGit bool) {
 // With SetInjectSentAt, sent_at="..." is appended to the same line.
 func (e *Engine) SetInjectSender(v bool) {
 	e.injectSender = v
+}
+
+// promptContextConfig is an immutable snapshot of the prompt context settings.
+// It is swapped atomically so config reloads never race with message handling.
+type promptContextConfig struct {
+	command string
+	timeout time.Duration
+}
+
+const (
+	defaultPromptContextTimeout = 3 * time.Second
+	// promptContextMaxOutputBytes caps how much command stdout is injected into
+	// the prompt; anything beyond it is discarded.
+	promptContextMaxOutputBytes = 16 * 1024
+	promptContextMaxStderrBytes = 4 * 1024
+)
+
+// promptContextGOOS is runtime.GOOS; tests override it.
+var promptContextGOOS = runtime.GOOS
+
+// SetPromptContextCommand configures an optional fail-open command whose stdout
+// is prepended to each user prompt before it is sent to the agent. The raw user
+// message is passed on stdin. An empty command disables the feature.
+//
+// The command runs via "sh -c", so it is not supported on Windows: there the
+// feature stays disabled and an error is returned.
+func (e *Engine) SetPromptContextCommand(command string, timeout time.Duration) error {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		e.promptContext.Store(nil)
+		return nil
+	}
+	if promptContextGOOS == "windows" {
+		e.promptContext.Store(nil)
+		return fmt.Errorf("prompt_context_command is not supported on Windows (it runs via sh -c); the option is ignored")
+	}
+	if timeout <= 0 {
+		timeout = defaultPromptContextTimeout
+	}
+	e.promptContext.Store(&promptContextConfig{command: command, timeout: timeout})
+	return nil
 }
 
 // SetInjectSentAt controls whether the sender header also carries the time the
@@ -5675,6 +5717,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.mu.Unlock()
 
 	promptContent := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.sentAtForPrompt())
+	promptContent = e.applyPromptContext(promptContent, msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
 	promptContent, bootstrapHistory := e.historyBootstrapPrompt(session, agent.Name(), promptContent)
 
 	sendStart := time.Now()
@@ -9479,6 +9522,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedPrompt := queued.content
 				if !synthetic {
 					queuedPrompt = e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
+					queuedPrompt = e.applyPromptContext(queuedPrompt, queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 				}
 
 				state.mu.Lock()
@@ -9981,6 +10025,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		}
 		e.i18n.DetectAndSet(queued.content)
 		prompt := e.buildSenderPrompt(queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey, queued.sentAtMs)
+		prompt = e.applyPromptContext(prompt, queued.content, queued.userID, queued.userName, queued.msgPlatform, queued.msgSessionKey, queued.channelKey)
 
 		state.mu.Lock()
 		as := state.agentSession // capture under lock to avoid race with cleanup (mirrors #1436)
@@ -22567,6 +22612,87 @@ func formatSentAt(ms int64, loc *time.Location) string {
 		loc = time.Local
 	}
 	return time.UnixMilli(ms).In(loc).Format("2006-01-02 15:04:05 -0700")
+}
+
+// applyPromptContext runs the configured prompt context command and prepends
+// its trimmed stdout to content (stderr is never injected). Stdout is capped at
+// promptContextMaxOutputBytes. It fails open: on error, timeout, or empty
+// output the original content is returned unchanged.
+func (e *Engine) applyPromptContext(content, rawContent, userID, userName, platform, sessionKey, channelKey string) string {
+	cfg := e.promptContext.Load()
+	if cfg == nil {
+		return content
+	}
+	ctx, cancel := context.WithTimeout(e.ctx, cfg.timeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "sh", "-c", cfg.command)
+	preparePromptContextCmd(cmd)
+	cmd.WaitDelay = time.Second
+	cmd.Stdin = strings.NewReader(rawContent)
+	cmd.Env = append(os.Environ(),
+		"CC_PROMPT_PROJECT="+e.name,
+		"CC_PROMPT_PLATFORM="+platform,
+		"CC_PROMPT_SESSION_KEY="+sessionKey,
+		"CC_PROMPT_CHANNEL_KEY="+channelKey,
+		"CC_PROMPT_USER_ID="+userID,
+		"CC_PROMPT_USER_NAME="+userName,
+	)
+	stdout := &cappedBuffer{max: promptContextMaxOutputBytes}
+	stderr := &cappedBuffer{max: promptContextMaxStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+	if err := cmd.Run(); err != nil {
+		slog.Warn("prompt context command failed", "project", e.name, "error", err,
+			"stderr", truncateStr(strings.TrimSpace(stderr.String()), 300))
+		return content
+	}
+	if stdout.truncated {
+		slog.Warn("prompt context command output truncated", "project", e.name, "limit_bytes", promptContextMaxOutputBytes)
+	}
+	contextText := strings.TrimSpace(stdout.String())
+	if contextText == "" {
+		return content
+	}
+	return contextText + "\n\n" + content
+}
+
+// cappedBuffer keeps at most max bytes and silently discards the rest, so a
+// chatty command can neither grow memory without bound nor block on a full pipe.
+type cappedBuffer struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if room := b.max - b.buf.Len(); room > 0 {
+		if len(p) > room {
+			b.buf.Write(p[:room])
+			b.truncated = true
+		} else {
+			b.buf.Write(p)
+		}
+	} else if len(p) > 0 {
+		b.truncated = true
+	}
+	return len(p), nil
+}
+
+// String returns the kept bytes. When the cap cut a multi-byte UTF-8
+// character, that trailing partial character is dropped; the rest of the
+// output is returned unchanged.
+func (b *cappedBuffer) String() string {
+	out := b.buf.Bytes()
+	if b.truncated {
+		for i := 0; i < utf8.UTFMax-1 && len(out) > 0; i++ {
+			r, size := utf8.DecodeLastRune(out)
+			if r != utf8.RuneError || size != 1 {
+				break
+			}
+			out = out[:len(out)-1]
+		}
+	}
+	return string(out)
 }
 
 func extractChannelID(sessionKey string) string {
