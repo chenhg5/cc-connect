@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -533,6 +534,54 @@ func TestNewRequiresToken(t *testing.T) {
 	_, err := New(map[string]any{})
 	if err == nil {
 		t.Fatal("expected error when token missing")
+	}
+}
+
+func TestNew_WebhookWithoutSecretFails(t *testing.T) {
+	_, err := New(map[string]any{"token": "t", "webhook_url": "https://example.com/webhook"})
+	if err == nil {
+		t.Fatal("expected error when webhook_url is set without webhook_secret")
+	}
+	for _, want := range []string{"webhook_secret", "webhook_insecure"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %s", err, want)
+		}
+	}
+}
+
+func TestNew_WebhookInsecureOptInSucceeds(t *testing.T) {
+	logs := &synchronizedLogBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+
+	_, err := New(map[string]any{
+		"token":            "t",
+		"webhook_url":      "https://example.com/webhook",
+		"webhook_insecure": true,
+	})
+	if err != nil {
+		t.Fatalf("New with webhook_insecure = true: %v", err)
+	}
+	warned := false
+	for _, line := range strings.Split(logs.String(), "\n") {
+		if strings.Contains(line, "level=WARN") && strings.Contains(line, "webhook_insecure") {
+			warned = true
+		}
+	}
+	if !warned {
+		t.Errorf("expected a startup warning about webhook_insecure, got logs: %q", logs.String())
+	}
+}
+
+func TestNew_WebhookSecretOrLongPollSucceeds(t *testing.T) {
+	for name, opts := range map[string]map[string]any{
+		"webhook with secret":    {"token": "t", "webhook_url": "https://example.com/webhook", "webhook_secret": "s3cret"},
+		"long-poll (no webhook)": {"token": "t"},
+	} {
+		if _, err := New(opts); err != nil {
+			t.Errorf("%s: unexpected error: %v", name, err)
+		}
 	}
 }
 
