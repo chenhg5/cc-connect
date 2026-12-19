@@ -31,5 +31,5 @@ Local session memory, BM25 transcript search, and cross-agent handoff for Claude
   - full-text BM25 search across local transcripts from 53 coding agents
   - MCP server and lifecycle hooks for session-start recall and compaction survival
   - structured `deja handoff` continuation briefs between agents
-  - local-only SQLite index with pattern secret redaction
+  - local-only inverted index with pattern secret redaction
 - Maintainer: [vshulcz](https://github.com/vshulcz)
