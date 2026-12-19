@@ -2830,10 +2830,10 @@ func (e *Engine) finishCronShell(p Platform, replyCtx any, cmd *exec.Cmd, mu *sy
 // ExecuteHeartbeat runs a heartbeat check by injecting a synthetic message
 // into the main session, similar to cron but designed for periodic awareness.
 func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error {
-	return e.executeHeartbeat(e.ctx, sessionKey, prompt, silent)
+	return e.executeHeartbeat(e.ctx, sessionKey, prompt, silent, false)
 }
 
-func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prompt string, silent bool) error {
+func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prompt string, silent, onlyWhenIdle bool) error {
 	// Same shutdown fence as ExecuteCronJob: heartbeats run in detached
 	// goroutines outside turn admission, so once Stop has closed admission the
 	// run can only fail later and noisier.
@@ -2881,7 +2881,7 @@ func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prom
 		return fmt.Errorf("reconstruct reply context: %w", err)
 	}
 
-	if !silent {
+	if !silent && !onlyWhenIdle {
 		e.send(targetPlatform, replyCtx, "💓 heartbeat")
 	}
 
@@ -2902,9 +2902,30 @@ func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prom
 	if agent == nil {
 		agent = e.agent
 	}
-	lane, session, lockGen, err := sessions.lockScheduledForeground(admissionCtx, sessionKey)
-	if err != nil {
-		return err
+	var lane *Lane
+	var session *Session
+	var lockGen uint64
+	if onlyWhenIdle {
+		// Test and acquire the current foreground turn in one operation.
+		lane = sessions.ForegroundLane(sessionKey)
+		session = sessions.GetOrCreateActive(lane.Key)
+		var locked bool
+		lockGen, locked = session.TryLock()
+		if !locked {
+			return errHeartbeatBusy
+		}
+		if err := admissionCtx.Err(); err != nil {
+			session.UnlockWithoutUpdate(lockGen)
+			return err
+		}
+		if !silent {
+			e.send(targetPlatform, replyCtx, "💓 heartbeat")
+		}
+	} else {
+		lane, session, lockGen, err = sessions.lockScheduledForeground(admissionCtx, sessionKey)
+		if err != nil {
+			return err
+		}
 	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey

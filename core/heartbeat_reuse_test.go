@@ -139,3 +139,73 @@ func TestExecuteHeartbeat_BusyWaitStops(t *testing.T) {
 		})
 	}
 }
+
+type heartbeatAdmissionPlatform struct {
+	silentEmptyPlatform
+	reconstructing chan struct{}
+	continueReply  chan struct{}
+}
+
+func (p *heartbeatAdmissionPlatform) ReconstructReplyCtx(sessionKey string) (any, error) {
+	close(p.reconstructing)
+	<-p.continueReply
+	return p.silentEmptyPlatform.ReconstructReplyCtx(sessionKey)
+}
+
+func TestHeartbeatScheduler_IdleOnlySkipsTurnStartedDuringSetup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const key = "test:chat:user"
+		p := &heartbeatAdmissionPlatform{
+			silentEmptyPlatform: silentEmptyPlatform{stubPlatformEngine{n: "test"}},
+			reconstructing:      make(chan struct{}),
+			continueReply:       make(chan struct{}),
+		}
+		agentSession := newResultAgentSession("heartbeat result")
+		e := NewEngine("test", &resultAgent{session: agentSession}, []Platform{p}, "", LangEnglish)
+		defer func() { _ = e.Stop() }()
+		hs := NewHeartbeatScheduler("")
+		defer hs.Stop()
+		hs.Register("test", HeartbeatConfig{
+			Enabled: true, SessionKey: key, Prompt: "check", OnlyWhenIdle: true,
+		}, e, "")
+
+		session := e.sessions.GetOrCreateActive(key)
+		if session.Busy() {
+			t.Fatal("expected an idle session at the start of heartbeat setup")
+		}
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			hs.execute(hs.entries["test"])
+		}()
+		<-p.reconstructing
+		// A user turn takes the same lock after reply-context setup has started.
+		gen, locked := session.TryLock()
+		close(p.continueReply)
+		if !locked {
+			t.Fatal("failed to acquire the user turn's lock during heartbeat setup")
+		}
+		defer session.Unlock(gen)
+		synctest.Wait()
+
+		if got := p.getSent(); len(got) != 0 {
+			t.Errorf("skipped heartbeat sent a start notice or result: %q", got)
+		}
+		select {
+		case <-done:
+		default:
+			t.Fatal("idle-only heartbeat kept waiting for the user turn")
+		}
+		if status := hs.Status("test"); status.SkippedBusy != 1 || status.RunCount != 0 || status.ErrorCount != 0 {
+			t.Fatalf("expected one busy skip, got %+v", status)
+		}
+		if !session.ownsBusyLock(gen) {
+			t.Fatal("heartbeat released the user turn's lock")
+		}
+		session.Unlock(gen)
+		synctest.Wait()
+		if len(agentSession.sentPrompts) != 0 || len(p.getSent()) != 0 {
+			t.Fatal("skipped heartbeat ran or sent a notice after the user turn finished")
+		}
+	})
+}
