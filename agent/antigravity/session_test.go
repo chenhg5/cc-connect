@@ -262,3 +262,17 @@ func contains(xs []string, want string) bool {
 	}
 	return false
 }
+
+func TestBuildAntigravityArgs_PassesModel(t *testing.T) {
+	s := &antigravitySession{model: "claude-sonnet-5-5-medium"}
+	args := s.buildAntigravityArgs("", false, "default", "", "hi")
+	found := false
+	for i, a := range args {
+		if a == "--model" && i+1 < len(args) && args[i+1] == "claude-sonnet-5-5-medium" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("--model missing: %v", args)
+	}
+}

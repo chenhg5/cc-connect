@@ -136,15 +136,60 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
+	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		return models
+	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
 		return models
 	}
 	return []core.ModelOption{
+		{Name: "gemini-4-neon-medium", Desc: "Gemini Neon (Medium)"},
+		{Name: "gemini-4-carbon-medium", Desc: "Gemini Carbon (Medium)"},
+		{Name: "claude-sonnet-5-5-medium", Desc: "Claude Sonnet 5.5 (Medium)"},
+		{Name: "claude-opus-5-5-medium", Desc: "Claude Opus 5.5 (Medium)"},
 		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
 		{Name: "gemini-3-flash-preview", Desc: "Gemini 3 Flash Preview"},
 		{Name: "gemini-2.5-pro", Desc: "Gemini 2.5 Pro"},
 		{Name: "gemini-2.5-flash", Desc: "Gemini 2.5 Flash"},
 	}
+}
+
+// fetchModelsFromCLI discovers models by running `agy models`, so new models
+// are picked up automatically without a cc-connect release.
+func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
+	a.mu.RLock()
+	cmdName := a.cmd
+	workDir := a.workDir
+	env := append([]string(nil), a.configEnv...)
+	env = append(env, a.providerEnvLocked()...)
+	a.mu.RUnlock()
+
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, cmdName, "models")
+	cmd.Dir = workDir
+	cmd.Env = append(os.Environ(), env...)
+	out, err := cmd.Output() // stdout only; progress text goes elsewhere
+	if err != nil {
+		slog.Debug("antigravity: agy models failed", "error", err)
+		return nil
+	}
+	return parseModelsOutput(string(out))
+}
+
+// parseModelsOutput parses "<id>\t<display name>" lines from `agy models`.
+func parseModelsOutput(out string) []core.ModelOption {
+	var models []core.ModelOption
+	for _, line := range strings.Split(out, "\n") {
+		line = strings.TrimSpace(line)
+		id, desc, ok := strings.Cut(line, "\t")
+		id = strings.TrimSpace(id)
+		if !ok || id == "" || strings.ContainsAny(id, " ") {
+			continue
+		}
+		models = append(models, core.ModelOption{Name: id, Desc: strings.TrimSpace(desc)})
+	}
+	return models
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {

@@ -55,3 +55,11 @@ func TestGetModel_PrefersActiveProviderModel(t *testing.T) {
 		t.Fatalf("GetModel() = %q, want gemini-2.5-pro", got)
 	}
 }
+
+func TestParseModelsOutput(t *testing.T) {
+	out := "Fetching available models...\ngemini-4-neon-high\tGemini Neon (High)\r\nclaude-sonnet-5-5-low\tClaude Sonnet 5.5 (Low)\n\n"
+	got := parseModelsOutput(out)
+	if len(got) != 2 || got[0].Name != "gemini-4-neon-high" || got[1].Desc != "Claude Sonnet 5.5 (Low)" {
+		t.Fatalf("parseModelsOutput() = %v", got)
+	}
+}
