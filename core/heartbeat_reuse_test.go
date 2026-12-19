@@ -25,7 +25,7 @@ func TestHeartbeatScheduler_BusyReuse(t *testing.T) {
 				p := &silentEmptyPlatform{stubPlatformEngine{n: "test"}}
 				agentSession := newResultAgentSession("heartbeat result")
 				e := NewEngine("test", &resultAgent{session: agentSession}, []Platform{p}, "", LangEnglish)
-				defer e.Stop()
+				defer func() { _ = e.Stop() }()
 				hs := NewHeartbeatScheduler("")
 				defer hs.Stop()
 				hs.Register("test", HeartbeatConfig{
@@ -104,7 +104,7 @@ func TestExecuteHeartbeat_BusyWaitStops(t *testing.T) {
 				p := &silentEmptyPlatform{stubPlatformEngine{n: "test"}}
 				e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
 				if !tc.stop {
-					defer e.Stop()
+					defer func() { _ = e.Stop() }()
 				}
 				session := e.sessions.GetOrCreateActive(key)
 				gen, locked := session.TryLock()
