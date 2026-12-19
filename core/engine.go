@@ -7569,6 +7569,24 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 	}
 }
 
+// relayUnsolicitedResult keeps an explicitly attributed terminal result out of
+// the active user's reply. The idle reader already owns background delivery.
+func (e *Engine) relayUnsolicitedResult(state *interactiveState, p Platform, replyCtx any, event Event) {
+	if p == nil || state.backgroundState() || state.userStopped() {
+		return
+	}
+	text, _ := resolveUnsolicitedReply(event.Content)
+	if event.Type == EventError && event.Error != nil {
+		text, _ = e.agentErrorReply(event.Error)
+	}
+	if text == "" {
+		return
+	}
+	for _, chunk := range SplitMessageCodeFenceAware(text, maxPlatformMessageLen) {
+		e.send(p, replyCtx, chunk)
+	}
+}
+
 // modelSwitchNotice renders the user-facing notice for an EventModelSwitch, or
 // "" when the event names no actual change of model.
 func (e *Engine) modelSwitchNotice(ms *ModelSwitch) string {
@@ -8000,6 +8018,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		if event.Type == EventGoal {
 			e.relayGoalEvent(state, session, sessions, event)
+			continue
+		}
+
+		if unsolicited, _ := event.Metadata[MetaUnsolicitedResult].(bool); unsolicited {
+			state.mu.Lock()
+			p := state.platform
+			state.mu.Unlock()
+			e.relayUnsolicitedResult(state, p, replyCtx, event)
 			continue
 		}
 
@@ -15976,6 +16002,11 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		if state.isStopped() {
 			logCompletion("stopped")
 			return
+		}
+
+		if unsolicited, _ := event.Metadata[MetaUnsolicitedResult].(bool); unsolicited {
+			e.relayUnsolicitedResult(state, p, replyCtx, event)
+			continue
 		}
 
 		if idleTimer != nil {

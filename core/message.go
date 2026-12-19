@@ -542,6 +542,10 @@ type UserQuestionOption struct {
 	Description string `json:"description"`
 }
 
+// MetaUnsolicitedResult marks a result for an agent-initiated turn. It must
+// not settle a simultaneous user turn.
+const MetaUnsolicitedResult = "unsolicited_result"
+
 // ResultStatus is explicit terminal outcome evidence from an agent protocol.
 // The zero value means the protocol did not establish success or failure.
 type ResultStatus string

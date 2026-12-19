@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
 )
 
 // claudeSession manages a long-running Claude Code process using
@@ -121,7 +122,8 @@ type claudeSession struct {
 	// interrupt" from "the session is already idle" — an idle session must not
 	// pay the cancel-confirmation timeout, because no result event is coming
 	// and there is nothing to interrupt.
-	turnActive atomic.Bool
+	turnActive     atomic.Bool
+	lastPromptUUID atomic.Value // string, set before writing a user frame
 
 	// cancelMu guards cancelWaiters. CancelTurn registers a waiter BEFORE
 	// writing the interrupt request, because the CLI can emit the terminating
@@ -717,10 +719,17 @@ func (cs *claudeSession) handleReadLoopLine(line string) {
 		}
 	case "system":
 		cs.handleSystem(raw)
-	case "assistant":
-		cs.handleAssistant(raw)
-	case "user":
-		cs.handleUser(raw)
+	case "assistant", "user":
+		// An older turn can still stream while the next prompt is queued.
+		// Its terminal summary is relayed separately.
+		if cs.turnActive.Load() && cs.isUnsolicitedTurnFrame(raw) {
+			return
+		}
+		if eventType == "assistant" {
+			cs.handleAssistant(raw)
+		} else {
+			cs.handleUser(raw)
+		}
 	case "result":
 		cs.handleResult(raw)
 	case "control_request":
@@ -752,15 +761,28 @@ func isCompactionResult(raw map[string]any) bool {
 // made no model call. Such results are never a reply to a prompt sent by
 // cc-connect (see handleResult).
 func isEmptyTaskNotificationResult(raw map[string]any, content string) bool {
-	if content != "" {
-		return false
-	}
-	origin, _ := raw["origin"].(map[string]any)
-	if kind, _ := origin["kind"].(string); kind != "task-notification" {
+	if content != "" || !isTaskNotificationResult(raw) {
 		return false
 	}
 	turns, ok := raw["num_turns"].(float64)
 	return ok && turns == 0
+}
+
+func isTaskNotificationResult(raw map[string]any) bool {
+	origin, _ := raw["origin"].(map[string]any)
+	kind, _ := origin["kind"].(string)
+	return kind == "task-notification"
+}
+
+func (cs *claudeSession) isUnsolicitedTurnFrame(raw map[string]any) bool {
+	if isTaskNotificationResult(raw) {
+		return true
+	}
+	// Older CLI builds and some local commands omit user_message_uuid.
+	// A missing identifier carries no evidence about turn ownership.
+	owner, _ := raw["user_message_uuid"].(string)
+	prompt, _ := cs.lastPromptUUID.Load().(string)
+	return owner != "" && prompt != "" && owner != prompt
 }
 
 // resultSubtype extracts the optional `subtype` field from a result
@@ -1346,6 +1368,29 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// early and drop the rest of the turn (issue #481).
 	status := sdkResultStatus(raw)
 	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
+	if !isCompaction && cs.isUnsolicitedTurnFrame(raw) {
+		// An older turn can finish after the CLI accepts a new prompt.
+		// Leave that prompt's interrupt and usage state alone.
+		evt := core.Event{
+			Type:         core.EventResult,
+			Content:      content,
+			SessionID:    cs.CurrentSessionID(),
+			Done:         true,
+			ResultStatus: status,
+			Metadata:     map[string]any{core.MetaUnsolicitedResult: true},
+		}
+		if status == core.ResultStatusError {
+			evt.Type = core.EventError
+			evt.Error = sdkResultError(raw)
+			evt.Content = evt.Error.Error()
+		}
+		select {
+		case cs.events <- evt:
+		case <-cs.ctx.Done():
+		}
+		return
+	}
+
 	cancelledByInterrupt := false
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
@@ -1698,19 +1743,29 @@ func (cs *claudeSession) writeJSON(v any) error {
 	cs.stdinMu.Lock()
 	defer cs.stdinMu.Unlock()
 
+	var promptUUID string
+	if m, ok := v.(map[string]any); ok && m["type"] == "user" {
+		promptUUID = uuid.NewString()
+		m["uuid"] = promptUUID
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
-	if _, err := cs.stdin.Write(append(data, '\n')); err != nil {
-		return fmt.Errorf("write stdin: %w", err)
+	var previousUUID string
+	var previousActive bool
+	if promptUUID != "" {
+		// Publish ownership before the write. The CLI can emit a result as
+		// soon as it has read the complete frame.
+		previousUUID, _ = cs.lastPromptUUID.Swap(promptUUID).(string)
+		previousActive = cs.turnActive.Swap(true)
 	}
-	// A successfully delivered user message opens a turn. Recorded here rather
-	// than in Send so both Send paths (plain text and attachment) are covered,
-	// and so a failed write never marks a turn that the CLI will never see.
-	// handleResult clears it when the turn terminates.
-	if m, ok := v.(map[string]any); ok && m["type"] == "user" {
-		cs.turnActive.Store(true)
+	if _, err := cs.stdin.Write(append(data, '\n')); err != nil {
+		if promptUUID != "" {
+			cs.lastPromptUUID.Store(previousUUID)
+			cs.turnActive.Store(previousActive)
+		}
+		return fmt.Errorf("write stdin: %w", err)
 	}
 	return nil
 }
