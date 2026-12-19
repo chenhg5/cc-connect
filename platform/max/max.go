@@ -141,11 +141,14 @@ type Platform struct {
 //	webhook_listen = ":8080"                       # optional, default ":8080"
 //	webhook_path   = "/webhook"                    # optional, default "/webhook";
 //	                                               # must match the path in webhook_url
-//	webhook_secret = "<random-string>"             # optional; if set, sent to MAX
-//	                                               # so MAX includes it in the
+//	webhook_secret = "<random-string>"             # required in webhook mode; sent to
+//	                                               # MAX so MAX includes it in the
 //	                                               # X-Max-Bot-Api-Secret header
 //	                                               # of every webhook POST (?s= also
 //	                                               # accepted for manual testing)
+//	webhook_insecure = false                       # optional; true allows webhook mode
+//	                                               # without webhook_secret (requests
+//	                                               # are then not authenticated)
 //	webhook_resubscribe_interval = "5m"            # optional, default 5m; cc-connect
 //	                                               # periodically re-POSTs the
 //	                                               # subscription because MAX has been
@@ -166,8 +169,20 @@ func New(opts map[string]any) (core.Platform, error) {
 	webhookListen, _ := opts["webhook_listen"].(string)
 	webhookPath, _ := opts["webhook_path"].(string)
 	webhookSecret, _ := opts["webhook_secret"].(string)
+	webhookInsecure, _ := opts["webhook_insecure"].(bool)
 	if webhookURL != "" && webhookListen == "" {
 		webhookListen = ":8080"
+	}
+	// Without a secret webhookHandler cannot authenticate requests, so anyone
+	// who can reach the webhook could forge updates (and the sender checked
+	// against allow_from). Require it unless the operator explicitly opts out.
+	if webhookURL != "" && webhookSecret == "" {
+		if !webhookInsecure {
+			return nil, fmt.Errorf("max: webhook_secret is required when webhook_url is set " +
+				"(or set webhook_insecure = true to accept unauthenticated webhook requests)")
+		}
+		slog.Warn("max: webhook_insecure is enabled and webhook_secret is not set; " +
+			"anyone who can reach the webhook can forge updates and sender identity")
 	}
 	if webhookPath == "" {
 		webhookPath = "/webhook"

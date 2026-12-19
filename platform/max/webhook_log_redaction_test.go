@@ -53,10 +53,11 @@ func TestWebhookLogsOmitURLSecretAndErrorBody(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	p, err := New(map[string]any{
-		"token":          "test",
-		"api_base":       api.URL,
-		"webhook_url":    "https://example.com/webhook?s=" + marker,
-		"webhook_listen": "127.0.0.1:0",
+		"token":            "test",
+		"api_base":         api.URL,
+		"webhook_url":      "https://example.com/webhook?s=" + marker,
+		"webhook_listen":   "127.0.0.1:0",
+		"webhook_insecure": true,
 	})
 	if err != nil {
 		t.Fatal(err)
