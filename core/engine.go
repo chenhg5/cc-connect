@@ -7382,7 +7382,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// Drop segments that are exactly the bare NO_REPLY marker before
 				// joining: a marker-only final segment would otherwise fuse with
 				// the preceding text (Join adds no separator) and defeat
-				// silentReplyTrailingRe's boundary match, relaying the literal
+				// the standalone-line check, relaying the literal
 				// marker to the platform.
 				deliverParts := make([]string, 0, len(textParts))
 				for _, part := range textParts {
@@ -23405,15 +23405,51 @@ func stripTrailingSilent(text string) (string, bool) {
 	return strings.TrimRight(stripped, " \t\r\n"), true
 }
 
-// resolveUnsolicitedReply applies NO_REPLY semantics to a background (unsolicited)
-// turn's final text: a bare marker means "deliver nothing" (silent=true); a
-// trailing marker is stripped from otherwise normal content.
+// Match a whole fenced block and capture both fences so they can be paired.
+var unsolicitedReplyFenceRe = regexp.MustCompile("(?s)^(```|~~~)[a-zA-Z0-9_.+-]*[ \t]*\r?\n(.*)\n[ \t]*(```|~~~)$")
+
+func isFormattedUnsolicitedMarker(text string) bool {
+	pairs := [...][2]string{
+		{"`", "`"}, {"*", "*"}, {"_", "_"}, {"'", "'"}, {"\"", "\""},
+		{"“", "”"}, {"‘", "’"},
+	}
+	for {
+		text = strings.TrimRight(strings.TrimSpace(text), ".!?,;:。！？")
+		if strings.EqualFold(text, "NO_REPLY") {
+			return true
+		}
+		previous := text
+		for _, pair := range pairs {
+			body, hasOpening := strings.CutPrefix(text, pair[0])
+			if body, hasClosing := strings.CutSuffix(body, pair[1]); hasOpening && hasClosing {
+				text = body
+				break
+			}
+		}
+		if text == previous {
+			return false
+		}
+	}
+}
+
+// resolveUnsolicitedReply suppresses a whole background marker and strips a
+// trailing marker on its own line. Same-line mentions are ordinary text.
 func resolveUnsolicitedReply(text string) (string, bool) {
-	if isSilentReply(text) {
+	trimmed := strings.TrimRightFunc(text, unicode.IsSpace)
+	// Keep accepting a whole marker preceded by unmatched asterisks.
+	if isFormattedUnsolicitedMarker(trimmed) ||
+		strings.EqualFold(strings.TrimLeft(strings.TrimSpace(trimmed), "*"), "NO_REPLY") {
 		return "", true
 	}
-	stripped, ok := stripTrailingSilent(text)
-	return stripped, ok && strings.TrimSpace(stripped) == ""
+	if fence := unsolicitedReplyFenceRe.FindStringSubmatch(strings.TrimLeftFunc(trimmed, unicode.IsSpace)); fence != nil &&
+		fence[1] == fence[3] && isFormattedUnsolicitedMarker(fence[2]) {
+		return "", true
+	}
+	if lineBreak := strings.LastIndexByte(trimmed, '\n'); lineBreak >= 0 &&
+		isFormattedUnsolicitedMarker(trimmed[lineBreak+1:]) {
+		return strings.TrimRight(trimmed[:lineBreak], " \t\r\n"), false
+	}
+	return text, false
 }
 
 // stripTrailingSilentWithBoundary strips a trailing NO_REPLY marker from
