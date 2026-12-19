@@ -369,16 +369,22 @@ func (hs *HeartbeatScheduler) execute(entry *heartbeatEntry) {
 	slog.Info("heartbeat: executing", "project", entry.project, "session_key", cfg.SessionKey, "prompt_len", len(prompt))
 
 	timeout := time.Duration(cfg.TimeoutMins) * time.Minute
+	admissionCtx, cancelAdmission := entry.engine.scheduledAdmissionContext()
+	defer cancelAdmission()
 	done := make(chan error, 1)
 	go func() {
-		done <- entry.engine.ExecuteHeartbeat(cfg.SessionKey, prompt, cfg.Silent)
+		done <- entry.engine.executeHeartbeat(admissionCtx, cfg.SessionKey, prompt, cfg.Silent)
 	}()
 
 	var err error
 	select {
 	case err = <-done:
 	case <-time.After(timeout):
+		cancelAdmission()
 		err = fmt.Errorf("heartbeat timed out after %v", timeout)
+	case <-hs.stopCh:
+		cancelAdmission()
+		err = fmt.Errorf("heartbeat interrupted by shutdown")
 	}
 
 	hs.mu.Lock()

@@ -2830,6 +2830,10 @@ func (e *Engine) finishCronShell(p Platform, replyCtx any, cmd *exec.Cmd, mu *sy
 // ExecuteHeartbeat runs a heartbeat check by injecting a synthetic message
 // into the main session, similar to cron but designed for periodic awareness.
 func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error {
+	return e.executeHeartbeat(e.ctx, sessionKey, prompt, silent)
+}
+
+func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prompt string, silent bool) error {
 	// Same shutdown fence as ExecuteCronJob: heartbeats run in detached
 	// goroutines outside turn admission, so once Stop has closed admission the
 	// run can only fail later and noisier.
@@ -2898,15 +2902,13 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	if agent == nil {
 		agent = e.agent
 	}
-	lane := sessions.ForegroundLane(sessionKey)
+	lane, session, lockGen, err := sessions.lockScheduledForeground(admissionCtx, sessionKey)
+	if err != nil {
+		return err
+	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey
 	msg.LaneID = lane.ID
-	session := sessions.GetOrCreateActive(laneKey)
-	lockGen, locked := session.TryLock()
-	if !locked {
-		return fmt.Errorf("session %q is busy", laneKey)
-	}
 
 	e.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions,
 		e.interactiveKeyForMessage(msg), "", sessionKey, laneKey, lockGen)
