@@ -2428,6 +2428,32 @@ app_secret = "your-feishu-app-secret"
 # token = "your-telegram-bot-token"
 
 # =============================================================================
+# Project: Rovo CLI (Atlassian) / 使用 Rovo CLI
+# =============================================================================
+# Check ACP support with `rovo acp --help`. If you haven't signed in yet,
+# run `rovo auth login` as the same user that runs cc-connect.
+# 运行 `rovo acp --help` 确认支持 ACP。如果尚未登录，请以运行 cc-connect
+# 的用户身份执行 `rovo auth login`。
+#
+# [[projects]]
+# name = "my-rovo-project"
+#
+# [projects.agent]
+# type = "rovo"
+#
+# [projects.agent.options]
+# work_dir = "/path/to/your/code"
+# # Defaults to `rovo acp`. Override cmd if rovo is not on PATH.
+# # 默认运行 `rovo acp`。如果 PATH 中没有 rovo，请指定可执行文件路径。
+# # cmd = "/absolute/path/to/rovo"
+#
+# [[projects.platforms]]
+# type = "telegram"
+#
+# [projects.platforms.options]
+# token = "your-telegram-bot-token"
+
+# =============================================================================
 # Project: ACP (Agent Client Protocol) agent / 使用 ACP 子进程
 # =============================================================================
 # Runs any binary that speaks ACP over stdio (newline-delimited JSON-RPC 2.0).

@@ -14,10 +14,6 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
-func init() {
-	core.RegisterAgent("acp", New)
-}
-
 // Agent runs an ACP (Agent Client Protocol) agent subprocess over stdio JSON-RPC.
 type Agent struct {
 	workDir      string

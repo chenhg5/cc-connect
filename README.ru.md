@@ -236,7 +236,7 @@
 ## ✨ Почему cc-connect?
 
 ### 🤖 Широкая поддержка ИИ-агентов
-**Более 10 ИИ-агентов** — Claude Code, Codex, Cursor Agent, Kimi CLI, Qoder CLI, Gemini CLI, OpenCode, iFlow CLI, Pi, Devin, Copilot, а также любые агенты с поддержкой [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents). Выберите подходящий для вашей работы или используйте все одновременно.
+**Более 10 ИИ-агентов** — Claude Code, Codex, Cursor Agent, Kimi CLI, Qoder CLI, Gemini CLI, OpenCode, iFlow CLI, Pi, Devin, Rovo, Copilot, а также любые агенты с поддержкой [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents). Выберите подходящий для вашей работы или используйте все одновременно.
 
 ### 📱 Выбор платформы
 **13 платформ для общения** — Feishu, WPS Xiezuo, DingTalk, Slack, Telegram, Discord, WeChat Work, Weibo, LINE, QQ, QQ Bot (официальный), Matrix, а также **Weixin (личный аккаунт через ilink)** для **личного WeChat**. Большинству платформ **не нужен публичный IP-адрес**.
@@ -459,6 +459,7 @@ cc-connect update --pre     # включая предварительные вы
 | Агент | Copilot (GitHub) | ✅ Поддерживается |
 | Агент | ACP (Agent Client Protocol) | ✅ Любой [агент с поддержкой ACP](https://agentclientprotocol.com/get-started/agents) |
 | Агент | Devin (Cognition) | ✅ Поддерживается (через ACP) |
+| Агент | Rovo (Atlassian) | ✅ Поддерживается (через ACP) |
 | Агент | Goose (Block) | 🔜 Запланировано |
 | Агент | Aider | 🔜 Запланировано |
 | Платформа | Feishu (Lark) | ✅ WebSocket — публичный IP-адрес не нужен |
