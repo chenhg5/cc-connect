@@ -32,10 +32,10 @@ type gatewayTransport struct {
 	caps              map[string]bool
 	attachmentHandles bool
 	client            *http.Client
-	server    *http.Server
-	listener  net.Listener
-	cancel    context.CancelFunc
-	onInbound inboundHandler
+	server            *http.Server
+	listener          net.Listener
+	cancel            context.CancelFunc
+	onInbound         inboundHandler
 
 	previewMu       sync.Mutex
 	previewRequests map[string]chan string
