@@ -338,6 +338,34 @@ func TestBuildReplyFooter_LegacyMasterToggleOff(t *testing.T) {
 	}
 }
 
+func TestAppendElapsedToLegacyFooter(t *testing.T) {
+	e := newLegacyFooterEngine()
+	e.i18n = NewI18n(LangEnglish)
+	base := "gpt-5.4 · xhigh · 100% left"
+	turnStart := time.Now().Add(-1500 * time.Millisecond)
+
+	got := e.appendElapsedToLegacyFooter(base, turnStart, false)
+	wantPrefix := "⏱ Elapsed 1.5s\n"
+	if !strings.HasPrefix(got, wantPrefix) {
+		t.Fatalf("legacy footer = %q, want prefix %q", got, wantPrefix)
+	}
+	if !strings.HasSuffix(got, "\n"+base) {
+		t.Fatalf("legacy footer = %q, want base footer %q preserved", got, base)
+	}
+
+	if got := e.appendElapsedToLegacyFooter(base, turnStart, true); got != base {
+		t.Errorf("rich footer = %q, want unchanged %q", got, base)
+	}
+	if got := e.appendElapsedToLegacyFooter("", turnStart, false); got != "" {
+		t.Errorf("empty footer = %q, want empty", got)
+	}
+
+	e.SetReplyFooterEnabled(false)
+	if got := e.appendElapsedToLegacyFooter(base, turnStart, false); got != base {
+		t.Errorf("disabled footer = %q, want unchanged %q", got, base)
+	}
+}
+
 // ── sendChunksWithStatusFooter helper ─────────────────────────────────────────
 
 // stubFooterSendingPlatform implements StatusFooterSender, capturing every
