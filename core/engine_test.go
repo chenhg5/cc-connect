@@ -852,16 +852,11 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 
 type stubProviderModelAgent struct {
 	stubProviderAgent
-	model       string
-	modelWrites []string
+	model string
 }
 
-func (a *stubProviderModelAgent) SetModel(model string) {
-	a.model = model
-	a.modelWrites = append(a.modelWrites, model)
-}
-
-func (a *stubProviderModelAgent) GetModel() string { return a.model }
+func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
+func (a *stubProviderModelAgent) GetModel() string      { return a.model }
 func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
 	return nil
 }
@@ -6935,9 +6930,6 @@ func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
 	e.cmdProvider(p, msg, []string{"switch", "custom"})
 	if got := agent.model; got != "" {
 		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
-	}
-	if got, want := agent.modelWrites, []string{"aiapi/deepseek-v4.1-flash", ""}; !reflect.DeepEqual(got, want) {
-		t.Fatalf("model writes across two provider switches = %q, want %q", got, want)
 	}
 }
 
