@@ -78,6 +78,10 @@ Codex `/ps` 中途引导要求 app-server 支持 `turn/steer`（codex-cli 0.166.
 
 最新一条回复失败或不理想时，可用 `/retry`（别名 `/redo`）。在 OpenCode 会话中，它会通过 OpenCode 原生 revert API 撤回最新一条用户消息及其回复，然后原样重新发送；`/retry <新内容>` 则改用新内容发送。只能重试最新一轮；如果该轮已经调用过工具，会拒绝重试，避免重复产生外部副作用；如果 OpenCode 的最新消息和 cc-connect 记录的上一条对不上，则不撤回任何内容。如果最新一轮在用户消息之后已有 100 条及以上消息，找不到那条用户消息，`/retry` 会直接说明而不撤回。附件不会重新发送，只发文字。不支持撤回的 Agent 会提示该命令不受支持。
 
+### 在终端恢复 Claude Code 会话
+
+对于已启动的 Claude Code 会话，`/current` 会显示可复制的 `claude --resume <会话 ID>` 命令。请使用有权访问 Claude Code 会话记录的账号，在该会话的项目目录下运行。也可以在 VS Code 的集成终端中执行。
+
 ### 后台任务
 
 后台任务默认关闭。使用 `/bg` 或 `/fg` 前，需设置 `[background] enabled = true`

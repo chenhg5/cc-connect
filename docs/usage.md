@@ -76,6 +76,10 @@ Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-
 
 Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
 
+### Resume a Claude Code session in a terminal
+
+For an active Claude Code session, `/current` includes a copyable `claude --resume <session-id>` command. Run it from the session’s project directory under the account that can access its Claude Code transcript, including in VS Code’s integrated terminal.
+
 ### Background tasks
 
 Background tasks are opt-in. Set `[background] enabled = true` and apply it

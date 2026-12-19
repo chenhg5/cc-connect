@@ -860,6 +860,12 @@ type SessionDeleter interface {
 	DeleteSession(ctx context.Context, sessionID string) error
 }
 
+// SessionResumeCommandProvider supplies a terminal command for a native session.
+// It returns an empty string when the session cannot be resumed by command.
+type SessionResumeCommandProvider interface {
+	SessionResumeCommand(sessionID string) string
+}
+
 type SessionTitleProvider interface {
 	GetSessionTitle(sessionID string) string
 }
