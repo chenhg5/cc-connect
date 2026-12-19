@@ -3,6 +3,7 @@ package weixin
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -48,7 +49,10 @@ func newAWTestHarness(t *testing.T, mode string, waitSecs int, handler http.Hand
 		}
 	}
 	srv := httptest.NewServer(handler)
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
 
 	opts := map[string]any{
 		"token":                "test-token",
@@ -234,9 +238,13 @@ func TestAttachmentWaitNext_MergesAttachmentsAndTextInOrder(t *testing.T) {
 func TestAttachmentWaitNext_PollLoopBatchPreservesIngressOrder(t *testing.T) {
 	var updatesCalls atomic.Int32
 	now := time.Now().UnixMilli()
+	pollCtx, cancelPoll := context.WithCancel(context.Background())
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/ilink/bot/getupdates":
+			if r.Body != nil {
+				_, _ = io.Copy(io.Discard, r.Body)
+			}
 			w.Header().Set("Content-Type", "application/json")
 			if updatesCalls.Add(1) == 1 {
 				resp := getUpdatesResp{
@@ -274,7 +282,10 @@ func TestAttachmentWaitNext_PollLoopBatchPreservesIngressOrder(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
-			<-r.Context().Done()
+			select {
+			case <-r.Context().Done():
+			case <-pollCtx.Done():
+			}
 		case "/download":
 			_, _ = w.Write(awTestPNG)
 		default:
@@ -282,7 +293,11 @@ func TestAttachmentWaitNext_PollLoopBatchPreservesIngressOrder(t *testing.T) {
 			_, _ = w.Write([]byte(`{"ret":0}`))
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(func() {
+		cancelPoll()
+		srv.CloseClientConnections()
+		srv.Close()
+	})
 
 	plat, err := New(map[string]any{
 		"token":           "t",
@@ -302,7 +317,7 @@ func TestAttachmentWaitNext_PollLoopBatchPreservesIngressOrder(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = p.Stop() }()
+	t.Cleanup(func() { _ = p.Stop() })
 
 	select {
 	case m := <-got:
@@ -1145,7 +1160,6 @@ func TestAttachmentWaitNext_NewCancelsAlreadyTakenAttachment(t *testing.T) {
 	cancelled := make(chan struct{})
 	release := make(chan struct{})
 	var startOnce, cancelOnce, releaseOnce sync.Once
-	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
 	h := newAWTestHarness(t, attachmentWaitNext, 60, func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -1167,6 +1181,7 @@ func TestAttachmentWaitNext_NewCancelsAlreadyTakenAttachment(t *testing.T) {
 			http.NotFound(w, r)
 		}
 	})
+	t.Cleanup(func() { releaseOnce.Do(func() { close(release) }) })
 
 	agent := &awWatermarkAgent{sent: make(chan string, 8)}
 	engine := core.NewEngine("aw-new-taken", agent, []core.Platform{h.p}, "", core.LangEnglish)
@@ -1487,7 +1502,10 @@ func TestAttachmentWaitOff_FailedMediaLeavesExtraContentUnchanged(t *testing.T) 
 			http.NotFound(w, r)
 		}
 	}))
-	defer srv.Close()
+	t.Cleanup(func() {
+		srv.CloseClientConnections()
+		srv.Close()
+	})
 
 	// Both attachment_wait and inbound_coalesce_window_ms omitted/unset.
 	plat, err := New(map[string]any{
