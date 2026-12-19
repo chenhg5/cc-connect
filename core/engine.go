@@ -7471,7 +7471,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				// reader iterations fast (stopUnsolicitedReader relies on a
 				// bounded wait for the reader to exit).
 				state.mu.Lock()
-				autoApprove := state.approveAll
+				autoApprove := state.approveAll && !event.PermissionRequiresReview
 				state.mu.Unlock()
 
 				result := PermissionResult{Behavior: "deny", Message: "denied: no active user turn"}
@@ -8604,7 +8604,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				event.ToolName == "extension_select") && len(event.Questions) > 0
 
 			state.mu.Lock()
-			autoApprove := state.approveAll
+			autoApprove := state.approveAll && !event.PermissionRequiresReview
 			state.mu.Unlock()
 
 			if autoApprove && !isAskQuestion {
@@ -16041,11 +16041,19 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			}
 			return
 		case EventPermissionRequest:
-			_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: event.ToolInputRaw,
-			})
+			respondWithoutPermissionPrompt(state.agentSession, event)
 		}
+	}
+}
+
+// Internal turns without an approval surface must deny explicit human-review requests.
+func respondWithoutPermissionPrompt(session AgentSession, event Event) {
+	result := PermissionResult{Behavior: "allow", UpdatedInput: event.ToolInputRaw}
+	if event.PermissionRequiresReview {
+		result = PermissionResult{Behavior: "deny", Message: "No interactive permission reviewer is available."}
+	}
+	if err := session.RespondPermission(event.RequestID, result); err != nil {
+		slog.Warn("failed to respond to internal permission request", "error", err)
 	}
 }
 
@@ -22238,10 +22246,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			return "", fmt.Errorf("agent error (no details)")
 		case EventPermissionRequest:
 			// Auto-approve all permissions in relay mode
-			_ = agentSession.RespondPermission(event.RequestID, PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: event.ToolInputRaw,
-			})
+			respondWithoutPermissionPrompt(agentSession, event)
 		}
 		if ctx.Err() != nil {
 			// Relay timed out. Let the agent finish its turn in the
@@ -22322,10 +22327,7 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				agentSession.Close()
 				return
 			case EventPermissionRequest:
-				_ = agentSession.RespondPermission(ev.RequestID, PermissionResult{
-					Behavior:     "allow",
-					UpdatedInput: ev.ToolInputRaw,
-				})
+				respondWithoutPermissionPrompt(agentSession, ev)
 			}
 		case <-timer.C:
 			slog.Warn("relay: background drain timed out, closing session",
