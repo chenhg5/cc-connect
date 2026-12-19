@@ -834,3 +834,48 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestXinduPreset(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var xindu *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "xindu" {
+			xindu = &presets.Providers[i]
+			break
+		}
+	}
+	if xindu == nil {
+		t.Fatal("xindu preset not found")
+	}
+	if xindu.InviteURL != "" || xindu.Featured || xindu.Tier != 3 {
+		t.Fatalf("unexpected xindu preset metadata: %+v", xindu)
+	}
+	if xindu.Website != "https://xindu.xyz/docs" {
+		t.Fatalf("xindu website = %q", xindu.Website)
+	}
+
+	codex := xindu.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("xindu codex config missing")
+	}
+	if codex.BaseURL != "https://xindu.xyz/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "gpt-6-astra" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if len(codex.Models) != 0 {
+		t.Fatalf("codex models = %v, want empty for key-scoped discovery", codex.Models)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+}

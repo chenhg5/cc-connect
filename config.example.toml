@@ -108,6 +108,22 @@ level = "info" # debug, info, warn, error
 # agent_types = ["codex"]
 # model = "MiniMax-M2.7"
 
+# Xindu (Codex): set XINDU_API_KEY locally and add "xindu" to the project's
+# provider_refs. Use a dedicated codex_home, as Codex writes auth.json there.
+# The example model may be absent from your key's group. Run /model before
+# the first paid turn, then /model switch <id> with a Responses-capable ID.
+# 星渡（Codex）：在本地设置 XINDU_API_KEY，把 "xindu" 加到项目的 provider_refs。
+# 请单独设置 codex_home，避免写入其他项目的 auth.json。示例模型因分组而异。
+# 首次请求前先用 /model 查询，再用 /model switch <id> 选择支持 Responses 的模型。
+# [[providers]]
+# name = "xindu"
+# api_key = "${XINDU_API_KEY}"
+# base_url = "https://xindu.xyz/v1"
+# agent_types = ["codex"]
+# model = "gpt-6-astra"
+# [providers.codex]
+# wire_api = "responses"
+
 # [[providers]]
 # name = "dashscope"
 # api_key = "${DASHSCOPE_API_KEY}"
