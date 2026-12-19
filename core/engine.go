@@ -14515,70 +14515,34 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	if len(args) == 0 {
-		if !supportsCards(p) {
+	// "/model all" lists every model the agent reports, across providers;
+	// plain "/model" stays scoped to the active provider.
+	showAll := len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "all")
+	if len(args) == 0 || showAll {
+		if !supportsCards(p) || showAll {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
-			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-
-			var sb strings.Builder
+			models := switcher.AvailableModels(fetchCtx)
+			active := modelOptionsForCurrentProvider(switcher, models)
+			switchCommand := "/model all switch"
+			if !showAll {
+				models = active
+				switchCommand = "/model switch"
+			}
 			current := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
-			if current == "" {
-				sb.WriteString(e.i18n.T(MsgModelDefault))
-			} else {
-				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
-				sb.WriteString("\n")
-			}
-			if e.sessionModelScope() {
-				sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, e.runtimeModel(agent)))
-				sb.WriteString("\n")
-			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelListTitle))
-			var buttons [][]ButtonOption
-			var row []ButtonOption
-			for i, m := range models {
-				marker := "  "
-				if m.Name == current {
-					marker = "> "
-				}
-				var line string
-				if m.Alias != "" {
-					line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
-				} else {
-					desc := m.Desc
-					if desc != "" {
-						desc = " — " + desc
-					}
-					line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
-				}
-				sb.WriteString(line)
-
-				label := m.Name
-				if m.Alias != "" {
-					label = m.Alias
-				}
-				if m.Name == current {
-					label = "▶ " + label
-				}
-				row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:/model switch %d", i+1)})
-				if len(row) >= 3 {
-					buttons = append(buttons, row)
-					row = nil
-				}
-			}
-			if len(row) > 0 {
-				buttons = append(buttons, row)
-			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelUsage))
-			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			text, buttons := e.renderModelListText(agent, current, models, switchCommand, modelNameSet(active))
+			e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
 			return
 		}
 		e.replyWithCard(p, msg.ReplyCtx, e.renderModelCard(e.messageLaneKey(msg)))
 		return
 	}
 
+	allModels := false
+	if len(args) >= 2 && strings.EqualFold(strings.TrimSpace(args[0]), "all") {
+		allModels = true
+		args = args[1:]
+	}
 	targetInput, ok := parseModelSwitchArgs(args)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelUsage))
@@ -14589,8 +14553,19 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	if modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
+		models := switcher.AvailableModels(fetchCtx)
+		active := modelOptionsForCurrentProvider(switcher, models)
+		if !allModels {
+			models = active
+		}
 		target = resolveModelSwitchTarget(target, models)
+		// /model all is read-only for other providers' models: switching
+		// would store the model on the active provider and keep sending
+		// requests to its endpoint with its credentials.
+		if allModels && modelOptionsContain(models, target) && !modelOptionsContain(active, target) {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelOtherProvider, target))
+			return
+		}
 	}
 
 	if e.sessionModelScope() {
@@ -14619,6 +14594,95 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
+}
+
+// modelNameSet returns the names of models.
+func modelNameSet(models []ModelOption) map[string]bool {
+	set := make(map[string]bool, len(models))
+	for _, m := range models {
+		set[m.Name] = true
+	}
+	return set
+}
+
+func modelOptionsContain(models []ModelOption, name string) bool {
+	for _, m := range models {
+		if m.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// renderModelListText renders the plain-text /model list with one button per
+// switchable model. switchCommand is the command the buttons run, e.g.
+// "/model switch", so the button numbers match the list they were rendered
+// from. Models not in switchable (other providers' models in /model all) are
+// listed without a button and marked as such.
+func (e *Engine) renderModelListText(agent Agent, current string, models []ModelOption, switchCommand string, switchable map[string]bool) (string, [][]ButtonOption) {
+	var sb strings.Builder
+	if current == "" {
+		sb.WriteString(e.i18n.T(MsgModelDefault))
+	} else {
+		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+		sb.WriteString("\n")
+	}
+	if e.sessionModelScope() {
+		sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, e.runtimeModel(agent)))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+	sb.WriteString(e.i18n.T(MsgModelListTitle))
+	var buttons [][]ButtonOption
+	var row []ButtonOption
+	hasOther := false
+	for i, m := range models {
+		marker := "  "
+		if m.Name == current {
+			marker = "> "
+		}
+		var line string
+		if m.Alias != "" {
+			line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
+		} else {
+			desc := m.Desc
+			if desc != "" {
+				desc = " — " + desc
+			}
+			line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
+		}
+		if !switchable[m.Name] {
+			line = strings.TrimSuffix(line, "\n") + e.i18n.T(MsgModelOtherProviderMark) + "\n"
+			hasOther = true
+		}
+		sb.WriteString(line)
+		if !switchable[m.Name] {
+			continue
+		}
+
+		label := m.Name
+		if m.Alias != "" {
+			label = m.Alias
+		}
+		if m.Name == current {
+			label = "▶ " + label
+		}
+		row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:%s %d", switchCommand, i+1)})
+		if len(row) >= 3 {
+			buttons = append(buttons, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		buttons = append(buttons, row)
+	}
+	sb.WriteString("\n")
+	if hasOther {
+		sb.WriteString(e.i18n.T(MsgModelOtherProviderHint))
+		sb.WriteString("\n")
+	}
+	sb.WriteString(e.i18n.T(MsgModelUsage))
+	return sb.String(), buttons
 }
 
 // switchCurrentSessionModel implements /model switch under
