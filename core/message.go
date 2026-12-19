@@ -563,6 +563,8 @@ type ResumeFailure struct {
 
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
+	// PermissionRequiresReview marks explicit asks that bypass and approve-all cannot grant.
+	PermissionRequiresReview bool
 	Goal                     *Goal // EventGoal; nil means cleared
 	Type                     EventType
 	Content                  string
