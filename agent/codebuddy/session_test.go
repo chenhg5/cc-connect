@@ -691,3 +691,84 @@ func TestHandleLine_MainSessionWithNullParentIsProcessed(t *testing.T) {
 		t.Fatalf("CurrentSessionID() = %q, want main-session", got)
 	}
 }
+
+// Regression: a sub-agent's system/init event arrives on the same stream-json
+// channel with a DIFFERENT session_id but WITHOUT parent_tool_use_id (confirmed
+// from a real capture: sub-agent user/assistant events carry parent_tool_use_id,
+// but its system/init events do not). Storing that sub-agent id makes the next
+// turn resume <subagent-id>, whose transcript lives under the parent session's
+// subagents/ directory, not the project directory -> SessionNotFoundError and
+// a hung process.
+//
+// Rule: once a main session id is established, ANY event carrying a different
+// session_id must be dropped entirely — no Store, no EventText emission, no
+// result-side effects. This covers system/init, result, and any future event
+// shape that reports a foreign session id.
+func TestHandleLine_ForeignSessionIDEventsAreDropped(t *testing.T) {
+	s := testSessionWithEvents(t)
+
+	// Main session init establishes the id.
+	s.handleLine(`{"type":"system","subtype":"init","model":"hy4flash","session_id":"main-session","parent_tool_use_id":null}`)
+	if got := s.CurrentSessionID(); got != "main-session" {
+		t.Fatalf("setup: CurrentSessionID() = %q, want main-session", got)
+	}
+	select {
+	case <-s.events: // drain the init event
+	case <-s.ctx.Done():
+	}
+
+	// Foreign session id events of every kind: system/init, result, user, assistant.
+	foreign := []string{
+		`{"type":"system","subtype":"init","model":"minimax-m4","session_id":"subagent-session"}`,
+		`{"type":"result","subtype":"success","session_id":"subagent-session","result":"sub done","usage":{"input_tokens":1,"output_tokens":1}}`,
+		`{"type":"user","session_id":"subagent-session","message":{"role":"user","content":[{"type":"text","text":"sub"}]}}`,
+		`{"type":"assistant","session_id":"subagent-session","message":{"role":"assistant","content":[{"type":"text","text":"sub"}]}}`,
+	}
+	for _, line := range foreign {
+		s.handleLine(line)
+	}
+
+	if got := s.CurrentSessionID(); got != "main-session" {
+		t.Fatalf("CurrentSessionID() = %q, want main-session", got)
+	}
+	if u := s.GetContextUsage(); u != nil {
+		t.Fatalf("foreign event usage leaked: %+v", u)
+	}
+	select {
+	case ev := <-s.events:
+		t.Fatalf("foreign event leaked to main conversation: %+v", ev)
+	default:
+	}
+}
+
+// A fresh session (no --resume) must latch its main id from the FIRST
+// non-empty system id; a later foreign id must not overwrite it.
+func TestHandleLine_FreshSessionLatchesFirstID(t *testing.T) {
+	s := testSessionWithEventsAndID(t, "") // fresh: no id yet
+	s.handleLine(`{"type":"system","subtype":"init","model":"hy4flash","session_id":"first-session","parent_tool_use_id":null}`)
+	if got := s.CurrentSessionID(); got != "first-session" {
+		t.Fatalf("CurrentSessionID() = %q, want first-session", got)
+	}
+	select {
+	case <-s.events:
+	default:
+	}
+	s.handleLine(`{"type":"system","subtype":"init","session_id":"foreign-session"}`)
+	if got := s.CurrentSessionID(); got != "first-session" {
+		t.Fatalf("CurrentSessionID() = %q, want first-session (foreign must not overwrite)", got)
+	}
+}
+
+// A resumed session starts with a known main id; foreign ids must be dropped.
+func TestHandleLine_ResumedSessionKeepsInitialID(t *testing.T) {
+	s := testSessionWithEventsAndID(t, "resumed-session")
+	s.handleLine(`{"type":"system","subtype":"init","session_id":"foreign-session"}`)
+	if got := s.CurrentSessionID(); got != "resumed-session" {
+		t.Fatalf("CurrentSessionID() = %q, want resumed-session", got)
+	}
+	select {
+	case ev := <-s.events:
+		t.Fatalf("foreign event leaked: %+v", ev)
+	default:
+	}
+}

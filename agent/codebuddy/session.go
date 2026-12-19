@@ -59,6 +59,7 @@ type session struct {
 	stdinMu         sync.Mutex
 	events          chan core.Event
 	sessionID       atomic.Value // stores string
+	mainSessionID   atomic.Value // stores string: latched main session id for this process
 	permissionMode  atomic.Value // stores string
 	autoApprove     atomic.Bool
 	acceptEditsOnly atomic.Bool
@@ -239,6 +240,12 @@ func newSession(ctx context.Context, opts sessionOpts) (*session, error) {
 	}
 	s.setPermissionMode(opts.mode)
 	s.sessionID.Store(opts.sessionID)
+	// Latch the main session id for this process. On resume opts.sessionID is a
+	// real id; on a fresh session it is "" or ContinueSession and the first
+	// system/init event establishes it (see handleLine).
+	if opts.sessionID != "" && opts.sessionID != core.ContinueSession {
+		s.mainSessionID.Store(opts.sessionID)
+	}
 	s.alive.Store(true)
 
 	go s.readLoop(stdout, &stderrBuf)
@@ -343,6 +350,21 @@ func (s *session) handleLine(line string) {
 	// out of the main conversation's text, model, session id and usage.
 	if pid, ok := raw["parent_tool_use_id"].(string); ok && pid != "" {
 		return
+	}
+	// A sub-agent's system/init event carries a DIFFERENT session_id but no
+	// parent_tool_use_id (confirmed from a real capture), so the check above
+	// cannot catch it. Latch the main session id from the first real id and
+	// drop ANY event that reports a foreign id entirely — no Store, no
+	// EventText, no result/usage side effects.
+	if sid, ok := raw["session_id"].(string); ok && sid != "" && sid != core.ContinueSession {
+		main, latched := s.mainSessionID.Load().(string)
+		if !latched || main == "" {
+			s.mainSessionID.Store(sid)
+		} else if sid != main {
+			slog.Info("codebuddy: dropping foreign session event",
+				"type", raw["type"], "session_id", sid, "main_session_id", main)
+			return
+		}
 	}
 	eventType, _ := raw["type"].(string)
 	switch eventType {
