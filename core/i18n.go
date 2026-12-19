@@ -246,6 +246,8 @@ const (
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionReviewDeadline    MsgKey = "permission_review_deadline"
+	MsgPermissionReviewCardOnly    MsgKey = "permission_review_card_only"
 	MsgPermissionPrompt            MsgKey = "permission_prompt"
 	MsgPermissionAllowed           MsgKey = "permission_allowed"
 	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
@@ -1342,6 +1344,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "(空回應)",
 		LangJapanese:           "（空のレスポンス）",
 		LangSpanish:            "(respuesta vacía)",
+	},
+	MsgPermissionReviewDeadline: {
+		LangEnglish:            "A designated approver can decide on this card until %s.",
+		LangChinese:            "指定审批人可在 %s 前通过此卡片审批。",
+		LangTraditionalChinese: "指定審批人可在 %s 前透過此卡片審批。",
+		LangJapanese:           "指定された承認者は %s までにこのカードで判断できます。",
+		LangSpanish:            "Una persona autorizada puede decidir en esta tarjeta hasta las %s.",
+	},
+	MsgPermissionReviewCardOnly: {
+		LangEnglish:            "Use the approval card to decide this request.",
+		LangChinese:            "请使用审批卡片处理此请求。",
+		LangTraditionalChinese: "請使用審批卡片處理此請求。",
+		LangJapanese:           "このリクエストは承認カードで判断してください。",
+		LangSpanish:            "Usa la tarjeta de aprobación para decidir esta solicitud.",
 	},
 	MsgPermissionPrompt: {
 		LangEnglish:            "⚠️ **Permission Request**\n\nAgent wants to use **%s**:\n\n```\n%s\n```\n\nReply **allow** / **deny** / **allow all** (skip all future prompts this session).",
