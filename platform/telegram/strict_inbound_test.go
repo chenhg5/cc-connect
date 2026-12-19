@@ -3,11 +3,14 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -265,5 +268,129 @@ func TestStrictTelegramPolicyAndDefaultOff(t *testing.T) {
 	p.shareSessionInChannel = true
 	if !p.SessionIsShared("telegram:123") || !p.SessionActorAllowed("telegram:123", "123") || p.SessionActorAllowed("telegram:123", "999") {
 		t.Fatal("shared actor policy failed")
+	}
+}
+
+func strictTelegramGroupMessage(id, date int, text string) *models.Message {
+	return &models.Message{ID: id, Date: date, From: &models.User{ID: 123, Username: "alice"}, Chat: models.Chat{ID: -100, Type: models.ChatTypeSupergroup, Title: "team"}, Text: text}
+}
+
+func strictTelegramGroupContextHarness(t *testing.T, store string) (*Platform, *strictTelegramAgent) {
+	t.Helper()
+	p, _, a := strictTelegramHarness(t, store)
+	p.groupContextEnabled = true
+	p.bot = newStubTelegramBot()
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+	return p, a
+}
+
+func TestStrictTelegramGroupContextAdmitsBeforeCaching(t *testing.T) {
+	p, a := strictTelegramGroupContextHarness(t, filepath.Join(t.TempDir(), "sessions.json"))
+	old := int(core.StartTime.Add(-time.Minute).Unix())
+	p.handleMessage(context.Background(), strictTelegramGroupMessage(1, old, "stale chatter"))
+	staleDirected := strictTelegramGroupMessage(2, old, "@mybot stale question")
+	staleDirected.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: 6}}
+	p.handleMessage(context.Background(), staleDirected)
+	p.handleMessage(context.Background(), strictTelegramGroupMessage(3, 0, "undated chatter"))
+	expectNoStrictTelegramSend(t, a)
+	p.groupContextMu.Lock()
+	cached := len(p.groupContext["-100"])
+	p.groupContextMu.Unlock()
+	if cached != 0 {
+		t.Fatalf("messages that fail strict admission were cached: %d", cached)
+	}
+}
+
+// Undirected group text is kept only if the engine itself would admit it. Bob
+// is allowed by the adapter and passes the local precheck, but the engine
+// refuses him (his admission scope is full); his chatter must never reach a
+// later directed message from Alice.
+func TestStrictTelegramGroupContextEngineRefusedMemberNeverEntersContext(t *testing.T) {
+	p, e, a := strictTelegramHarness(t, filepath.Join(t.TempDir(), "sessions.json"))
+	p.allowFrom = "123,456"
+	p.groupContextEnabled = true
+	p.bot = newStubTelegramBot()
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+
+	now := int(time.Now().Unix())
+	bobSession := p.buildSessionKey(-100, 0, 456)
+	var held []*core.InboundAdmission
+	for i := 0; ; i++ {
+		tok, err := e.AdmitInbound(core.InboundAdmissionRequest{
+			Platform: p, Namespace: "-100", SessionKey: bobSession, ActorID: "456",
+			MessageID: fmt.Sprintf("held-%d", i), CreateTimeMs: int64(now) * 1000, TTL: 25 * time.Hour,
+		})
+		if err != nil {
+			if !errors.Is(err, core.ErrInboundCapacity) {
+				t.Fatalf("filling bob's scope: %v", err)
+			}
+			break
+		}
+		held = append(held, tok)
+	}
+	t.Cleanup(func() {
+		for _, tok := range held {
+			_ = e.CancelInbound(tok)
+		}
+	})
+
+	bob := strictTelegramGroupMessage(10, now, "bob secret plan")
+	bob.From = &models.User{ID: 456, Username: "bob"}
+	p.handleMessage(context.Background(), bob)
+	p.handleMessage(context.Background(), strictTelegramGroupMessage(11, now, "alice status update"))
+
+	directed := strictTelegramGroupMessage(12, now, "@mybot summarize")
+	directed.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: 6}}
+	p.handleMessage(context.Background(), directed)
+	expectStrictTelegramSend(t, a, "12")
+
+	got := p.groupContextText("-100", "later-session", 13)
+	if strings.Contains(got, "bob secret plan") {
+		t.Fatalf("text from a member the engine refused entered context: %q", got)
+	}
+	if !strings.Contains(got, "@alice: alice status update") {
+		t.Fatalf("admissible chatter was not kept: %q", got)
+	}
+}
+
+func TestStrictTelegramGroupContextCursorWaitsForDelivery(t *testing.T) {
+	p, a := strictTelegramGroupContextHarness(t, filepath.Join(t.TempDir(), "sessions.json"))
+	now := int(time.Now().Unix())
+	p.handleMessage(context.Background(), strictTelegramGroupMessage(1, now, "deploy failed again"))
+	sessionKey := p.buildSessionKey(-100, 0, 123)
+	directed := strictTelegramGroupMessage(2, now, "@mybot what broke?")
+	msg := &core.Message{SessionKey: sessionKey, ChannelKey: "-100", Platform: "telegram", MessageID: "2", UserID: "123", Content: directed.Text}
+	// A token the engine never issued: the claim is rejected.
+	p.dispatchMessage(msg, directed, &strictTelegramDelivery{token: &core.InboundAdmission{}})
+	expectNoStrictTelegramSend(t, a)
+	if !strings.Contains(msg.ExtraContent, "@alice: deploy failed again") {
+		t.Fatalf("rejected delivery did not carry the context: %q", msg.ExtraContent)
+	}
+	p.groupContextMu.Lock()
+	cursor := p.groupContextLastSent[sessionKey]
+	p.groupContextMu.Unlock()
+	if cursor != 0 {
+		t.Fatalf("context cursor advanced to %d after a rejected delivery", cursor)
+	}
+	if got := p.groupContextText("-100", "other-session", 3); strings.Contains(got, "what broke") {
+		t.Fatalf("a refused delivery was kept as context: %q", got)
+	}
+	if got := p.groupContextText("-100", sessionKey, 3); !strings.Contains(got, "@alice: deploy failed again") {
+		t.Fatalf("next directed message lost the undelivered context: %q", got)
+	}
+
+	// A delivered message does advance the cursor.
+	retry := strictTelegramGroupMessage(4, now, "@mybot try again")
+	retry.Entities = []models.MessageEntity{{Type: models.MessageEntityTypeMention, Offset: 0, Length: 6}}
+	p.handleMessage(context.Background(), retry)
+	expectStrictTelegramSend(t, a, "4")
+	p.groupContextMu.Lock()
+	cursor = p.groupContextLastSent[sessionKey]
+	p.groupContextMu.Unlock()
+	if cursor != 4 {
+		t.Fatalf("context cursor = %d after a delivered message, want 4", cursor)
+	}
+	if got := p.groupContextText("-100", "other-session", 5); !strings.Contains(got, "@alice: @mybot try again") {
+		t.Fatalf("a delivered directed message was not kept as context: %q", got)
 	}
 }
