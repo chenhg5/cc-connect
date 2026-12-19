@@ -15,6 +15,7 @@ const AGENT_OPTIONS = [
   { key: 'antigravity', label: 'Antigravity CLI' },
   { key: 'cursor', label: 'Cursor' },
   { key: 'devin', label: 'Devin' },
+  { key: 'rovo', label: 'Rovo (Atlassian)' },
   { key: 'copilot', label: 'Copilot (GitHub)' },
   { key: 'acp', label: 'ACP (Generic)' },
   { key: 'acp:openclaw', label: 'OpenClaw (ACP)' },

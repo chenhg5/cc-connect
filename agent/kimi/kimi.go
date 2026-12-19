@@ -19,10 +19,6 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
-func init() {
-	core.RegisterAgent("kimi", New)
-}
-
 // Agent drives Kimi Code CLI in non-interactive mode via `--prompt` (and,
 // when supported by the installed binary, `--print --output-format stream-json`).
 //
