@@ -172,7 +172,7 @@
 **10+ 大 AI Agent** — Claude Code、Codex、Cursor Agent、Kimi CLI、Qoder CLI、Gemini CLI、OpenCode、iFlow CLI、Pi、Devin、Copilot，还可通过 [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents) 接入更多 Agent。按需选用，或同时使用全部。
 
 ### 📱 平台灵活性
-**13 大聊天平台** — 飞书、WPS 协作、钉钉、Slack、Telegram、Discord、企业微信、微博、LINE、QQ、QQ 官方机器人、Matrix，以及 **微信个人号（ilink）**。大部分平台**无需公网 IP**。
+**14 大聊天平台** — 飞书、WPS 协作、钉钉、Slack、Telegram、Discord、企业微信、如流、微博、LINE、QQ、QQ 官方机器人、Matrix，以及 **微信个人号（ilink）**。大部分平台**无需公网 IP**。
 
 ### 🔄 多 Agent 编排
 **多机器人中继** — 在群聊中绑定多个机器人，让它们相互协作。问 Claude，再听 Gemini 的见解 — 同一个对话搞定。
@@ -422,10 +422,27 @@ cc-connect update --pre     # 含预发布版本
 | Discord | [docs/discord.md](docs/discord.md) | Gateway | 不需要 |
 | 微博 | [docs/weibo.md](docs/weibo.md) | WebSocket | 不需要 |
 | 企业微信 | [docs/wecom.md](docs/wecom.md) | WebSocket / Webhook | 不需要 (WS) / 需要 (Webhook) |
+| 如流 | [docs/ruliu.md](docs/ruliu.md) | Webhook | 需要公网 URL 或企业网关 |
 | 微信个人号（ilink） | [docs/weixin.md](docs/weixin.md) | HTTP 长轮询（ilink） | 不需要 |
 | QQ / QQ 机器人 | [docs/qq.md](docs/qq.md) | WebSocket | 不需要 |
 | Matrix | [docs/matrix.md](docs/matrix.md) | /sync（长轮询） | 不需要 |
 
+### 如流多机器人配置
+
+在同一群聊接入多个机器人时，按[接入指南](docs/ruliu.md)为每个机器人配置独立的 `webhook`、`token`、`encoding_aes_key` 和监听端口 `port`。已有网关时，给每个机器人设置不同的 `callback_path`，让网关按路径转发到对应端口即可。
+
+如果只想对外暴露一个端口，又没有现成的网关，可以使用仓库中的示例代理。两个机器人都保留默认的 `callback_path = "/ruliu/callback"`，分别监听 8082 和 8083 端口。启动 cc-connect 后，另开终端，在源码仓库根目录运行以下命令。
+
+```bash
+go run scripts/ruliu-proxy.go
+```
+
+将外部 HTTPS 地址转发到代理的 8080 端口，在如流后台为两个机器人分别填写以下回调 URL。请将 `example.com` 替换为你的域名。
+
+| 机器人 | 回调 URL | 代理转发目标 |
+|--------|----------|--------------|
+| Codex | `https://example.com/ruliu/codex/callback` | `localhost:8082/ruliu/callback` |
+| Claude Code | `https://example.com/ruliu/cc/callback` | `localhost:8083/ruliu/callback` |
 
 ## 🎯 核心功能
 

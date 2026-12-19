@@ -172,7 +172,7 @@ High-level view of what each **built-in platform** can do in cc-connect.
 **10+ AI Agents** — Claude Code, Codex, Cursor Agent, Kimi CLI, Qoder CLI, Gemini CLI, OpenCode, iFlow CLI, Pi, Devin, Copilot — plus any agent that supports the [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents). Use whichever fits your workflow, or all of them at once.
 
 ### 📱 Platform Flexibility
-**13 Chat Platforms** — Feishu, WPS Xiezuo, DingTalk, Slack, Telegram, Discord, WeChat Work, Weibo, LINE, QQ, QQ Bot (Official), Matrix, plus **Weixin (personal ilink)** for **personal WeChat**. Most platforms need **zero public IP**.
+**14 Chat Platforms** — Feishu, WPS Xiezuo, DingTalk, Slack, Telegram, Discord, WeChat Work, Ruliu, Weibo, LINE, QQ, QQ Bot (Official), Matrix, plus **Weixin (personal ilink)** for **personal WeChat**. Most platforms need **zero public IP**.
 
 ### 🔄 Multi-Agent Orchestration
 **Multi-Bot Relay** — Bind multiple bots in a group chat and let them communicate with each other. Ask Claude, get insights from Gemini — all in one conversation.
@@ -404,6 +404,7 @@ cc-connect update --pre     # Include pre-releases
 | Platform | Weibo | ✅ WebSocket — no public IP needed |
 | Platform | LINE | ✅ Webhook — public URL required |
 | Platform | WeChat Work | ✅ WebSocket / Webhook |
+| Platform | Ruliu (Hi Enterprise) | ✅ Webhook — public URL or enterprise gateway required |
 | Platform | Weixin (personal, ilink) | ✅— HTTP long polling — no public IP needed |
 | Platform | QQ (NapCat/OneBot) | ✅ WebSocket |
 | Platform | QQ Bot (Official) | ✅ WebSocket — no public IP needed |
@@ -424,10 +425,27 @@ cc-connect update --pre     # Include pre-releases
 | Discord | [docs/discord.md](docs/discord.md) | Gateway | No |
 | Weibo | [docs/weibo.md](docs/weibo.md) | WebSocket | No |
 | WeChat Work | [docs/wecom.md](docs/wecom.md) | WebSocket / Webhook | No (WS) / Yes (Webhook) |
+| Ruliu (Hi Enterprise) | [docs/ruliu.md](docs/ruliu.md) | Webhook | Public URL or enterprise gateway |
 | Weixin (personal) | [docs/weixin.md](docs/weixin.md) | HTTP long polling (ilink) | No |
 | QQ / QQ Bot | [docs/qq.md](docs/qq.md) | WebSocket | No |
 | Matrix | [docs/matrix.md](docs/matrix.md) | /sync (Long Polling) | No |
 
+### Ruliu Multi-Bot Setup
+
+To run multiple bots in one group, follow the [Ruliu guide](docs/ruliu.md) and give each bot its own `webhook`, `token`, `encoding_aes_key`, and listening `port`. If you already have a gateway, set a different `callback_path` for each bot and route each path to its port.
+
+If you need to expose a single port and have no gateway, you can use the sample proxy. Keep the default `callback_path = "/ruliu/callback"` on both bots and set their ports to 8082 and 8083. Start cc-connect, then run this command in a separate terminal at the root of a source checkout.
+
+```bash
+go run scripts/ruliu-proxy.go
+```
+
+Forward your public HTTPS endpoint to the proxy on port 8080. In the Ruliu console, set the following callback URLs, replacing `example.com` with your domain.
+
+| Bot | Callback URL | Proxy destination |
+|-----|--------------|-------------------|
+| Codex | `https://example.com/ruliu/codex/callback` | `localhost:8082/ruliu/callback` |
+| Claude Code | `https://example.com/ruliu/cc/callback` | `localhost:8083/ruliu/callback` |
 
 ## 🎯 Key Features
 
