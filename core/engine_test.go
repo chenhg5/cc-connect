@@ -5402,12 +5402,16 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	if resultCard := e.handleCardNav("act:/delete-mode submit", msg.SessionKey); resultCard == nil {
 		t.Fatal("expected deleting card")
 	}
-	refreshed := waitDeleteModeResultCard(t, p)
+	waitDeleteModePhase(t, e, msg.SessionKey, "result")
 	if len(agent.deleted) != 0 {
 		t.Fatalf("deleted = %v, want none", agent.deleted)
 	}
 	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
 		t.Fatalf("other chat's session = %+v, want it untouched", got)
+	}
+	refreshed := p.getRefreshedCards()
+	if len(refreshed) == 0 {
+		t.Fatal("expected refreshed result card via RefreshCard")
 	}
 	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
 		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
