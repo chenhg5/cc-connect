@@ -385,6 +385,7 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	permissionReview      atomic.Pointer[permissionReviewPolicy]
 	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
 	runtimeConfigGen      atomic.Uint64
 	name                  string
@@ -1025,6 +1026,7 @@ type modelSwitchState struct {
 
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
+	review          *permissionReview
 	RequestID       string
 	ActorID         string     // authenticated sender captured for this prompt
 	CallbackID      string     // unique per prompt, including across agent restarts
@@ -4914,6 +4916,12 @@ found:
 	if !msg.IsPermissionResponse && !isQuestion && state.backgroundState() {
 		return false
 	}
+	if pending.review != nil {
+		if !msg.IsPermissionResponse {
+			return false
+		}
+		return e.acceptPermissionReview(p, msg, pending, requestID != "", content)
+	}
 	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return true
@@ -7463,15 +7471,15 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.showAsyncUserInput(state, p, replyCtx, event)
 
 			case EventPermissionRequest:
-				// If approveAll (/yolo) is set, grant the request. Otherwise
-				// deny — there is no active user turn to consult — and notify
+				// Grant only when approveAll is set and no review is required.
+				// Otherwise deny since there is no active user turn, and notify
 				// the user on the platform so a silently blocked background
 				// task is not invisible. RespondPermission may make a slow
 				// adapter call, so we run it in a detached goroutine to keep
 				// reader iterations fast (stopUnsolicitedReader relies on a
 				// bounded wait for the reader to exit).
 				state.mu.Lock()
-				autoApprove := state.approveAll && !event.PermissionRequiresReview
+				autoApprove := state.approveAll && e.permissionReview.Load() == nil && !event.PermissionRequiresReview
 				state.mu.Unlock()
 
 				result := PermissionResult{Behavior: "deny", Message: "denied: no active user turn"}
@@ -7817,8 +7825,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Prevents long-running tool calls from blocking the session forever (#1091).
 	var turnDeadlineCh <-chan time.Time
 	var turnDeadlineTimer *time.Timer
+	var turnDeadlineAt time.Time
 	if e.maxTurnTime > 0 {
-		turnDeadlineTimer = time.NewTimer(e.maxTurnTime)
+		turnDeadlineAt = time.Now().Add(e.maxTurnTime)
+		turnDeadlineTimer = time.NewTimer(time.Until(turnDeadlineAt))
 		defer turnDeadlineTimer.Stop()
 		turnDeadlineCh = turnDeadlineTimer.C
 	}
@@ -8603,8 +8613,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			isAskQuestion := (event.ToolName == "AskUserQuestion" ||
 				event.ToolName == "extension_select") && len(event.Questions) > 0
 
+			policy := e.permissionReview.Load()
 			state.mu.Lock()
-			autoApprove := state.approveAll && !event.PermissionRequiresReview
+			autoApprove := state.approveAll && policy == nil && !event.PermissionRequiresReview
 			state.mu.Unlock()
 
 			if autoApprove && !isAskQuestion {
@@ -8664,6 +8675,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				QuestionQuoteID: questionQuoteID(p, replyCtx),
 				Resolved:        make(chan struct{}),
 			}
+			if policy != nil && !isAskQuestion {
+				deadline := time.Now().Add(policy.timeout)
+				if !turnDeadlineAt.IsZero() && turnDeadlineAt.Before(deadline) {
+					deadline = turnDeadlineAt
+				}
+				pending.review = &permissionReview{
+					policy: policy, platform: p, deadline: deadline,
+					decision: make(chan string, 1),
+				}
+			}
 			state.mu.Lock()
 			pending.ActorID = state.currentActorID
 			state.pending = pending
@@ -8672,7 +8693,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if isAskQuestion {
 				e.sendLaneQuestion(state, p, replyCtx, event.Questions, 0, syncQuestionID(pending), pending.QuestionQuoteID)
-			} else {
+			} else if pending.review == nil {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
 					permLimit = permLimit * 8 / 5
@@ -8699,20 +8720,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			select {
-			case <-turnDeadlineCh:
-				// A blocked approval cannot finish during the usual grace
-				// period. Close the session without issuing a tool decision.
-				expireTurn()
-				e.cleanupInteractiveState(sessionKey, state)
-				return
-			case <-stopCh:
-				return
-			case <-e.ctx.Done():
-				return
-			case <-pending.Resolved:
-				if state.isStopped() || state.userStopped() || e.ctx.Err() != nil {
+			if pending.review != nil {
+				turnExpired, stopped := e.waitForPermissionReview(state, agentSession, p, replyCtx, pending, event.ToolInput, turnDeadlineCh, stopCh)
+				if turnExpired {
+					expireTurn()
+				}
+				if turnExpired || stopped {
+					e.cleanupInteractiveState(sessionKey, state)
 					return
+				}
+			} else {
+				select {
+				case <-turnDeadlineCh:
+					// A blocked approval cannot finish during the usual grace
+					// period. Close the session without issuing a tool decision.
+					expireTurn()
+					e.cleanupInteractiveState(sessionKey, state)
+					return
+				case <-stopCh:
+					return
+				case <-e.ctx.Done():
+					return
+				case <-pending.Resolved:
+					if state.isStopped() || state.userStopped() || e.ctx.Err() != nil {
+						return
+					}
 				}
 			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
@@ -10718,6 +10750,10 @@ func (e *Engine) cmdBgPermission(p Platform, msg *Message, action string, args [
 	// A background approval is still a permission decision for the turn's
 	// requester: in a shared conversation another member must not approve or
 	// abort someone else's tool call.
+	if pending.review != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionReviewCardOnly))
+		return
+	}
 	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return
@@ -16041,19 +16077,8 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			}
 			return
 		case EventPermissionRequest:
-			respondWithoutPermissionPrompt(state.agentSession, event)
+			e.respondToInternalPermission(state.agentSession, event)
 		}
-	}
-}
-
-// Internal turns without an approval surface must deny explicit human-review requests.
-func respondWithoutPermissionPrompt(session AgentSession, event Event) {
-	result := PermissionResult{Behavior: "allow", UpdatedInput: event.ToolInputRaw}
-	if event.PermissionRequiresReview {
-		result = PermissionResult{Behavior: "deny", Message: "No interactive permission reviewer is available."}
-	}
-	if err := session.RespondPermission(event.RequestID, result); err != nil {
-		slog.Warn("failed to respond to internal permission request", "error", err)
 	}
 }
 
@@ -22233,8 +22258,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			}
 			return "", fmt.Errorf("agent error (no details)")
 		case EventPermissionRequest:
-			// Auto-approve all permissions in relay mode
-			respondWithoutPermissionPrompt(agentSession, event)
+			e.respondToInternalPermission(agentSession, event)
 		}
 		if ctx.Err() != nil {
 			// Relay timed out. Let the agent finish its turn in the
@@ -22285,7 +22309,7 @@ func (e *Engine) relayPartialResponseOrError(ctxErr error, textParts []string, f
 
 // drainRelaySession runs in a goroutine after a relay timeout. It lets the
 // agent finish its current turn (saving the session ID for future resumption),
-// auto-approves any permission requests, and then closes the session. A 10-minute
+// responds to permission requests without a reviewer, and then closes the session. A 10-minute
 // safety timeout prevents the goroutine from leaking if the agent hangs.
 func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, sessions *SessionManager, agentName, relaySessionKey string) {
 	timer := time.NewTimer(10 * time.Minute)
@@ -22315,7 +22339,7 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				agentSession.Close()
 				return
 			case EventPermissionRequest:
-				respondWithoutPermissionPrompt(agentSession, ev)
+				e.respondToInternalPermission(agentSession, ev)
 			}
 		case <-timer.C:
 			slog.Warn("relay: background drain timed out, closing session",
