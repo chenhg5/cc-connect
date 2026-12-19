@@ -623,21 +623,32 @@ func (a *Agent) SetSessionEnv(env []string) {
 
 // StartSession starts or resumes a session using the configured backend and permissions.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, "")
+	return a.startSession(ctx, sessionID, "", "")
 }
 
 // StartSessionWithModel starts or resumes a session with a per-session model
 // override (model_scope = "session") without changing the agent default or
 // the active provider.
 func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
 }
 
-func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
+// StartSessionWithReasoningEffort starts or resumes a session with a
+// per-session model and reasoning effort (model_reasoning_effort) without
+// changing the agent defaults. An empty model or effort uses the default.
+func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeReasoningEffort(effort))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, effortOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	mode := a.mode
 	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
-	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
+	savedEffort := a.reasoningEffort
+	if effortOverride != "" {
+		savedEffort = effortOverride
+	}
+	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, savedEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
