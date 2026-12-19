@@ -449,6 +449,13 @@ Updates project settings. Only provided fields are updated.
 
 Sessions are conversation contexts within a project. A session is identified by a `session_key` (format: `platform:chatId:userId`) and optionally by an internal `id` for named sessions (e.g. `/new work` creates a named session).
 
+> **Background tasks** keep the base `session_key` for task #1. Later tasks
+> use internal keys such as `<session_key>#bg-<n>`. `GET /sessions` may
+> return these keys. Avoid constructing them or using them with `POST /switch`
+> or `DELETE`, which act on a specific transcript. Use `/bg list`,
+> `/bg history` and `/bg show <n>` in chat to inspect tasks, including archived
+> conversations. Use `/fg <n>` to bring a conversation to the foreground.
+
 #### GET /api/v1/projects/{name}/sessions
 
 Lists sessions for a project with summary info including the last message preview.
@@ -820,9 +827,12 @@ Sets the model for the project.
 
 ```json
 {
-  "model": "claude-3-5-sonnet-20241022"
+  "model": "claude-3-5-sonnet-20241022",
+  "session_key": "telegram:12345:67890"
 }
 ```
+
+`session_key` is optional. Without it the project's default model changes and is saved to the config file, as before. With `model_scope = "session"`, sessions without a pinned model use it from their next agent start; sessions that pinned a model keep it. With it, only that session's model is pinned, the same as `/model switch` in that chat. `session_key` requires `model_scope = "session"` (400 otherwise) and an existing session (404 otherwise). If a reply is running, the switch applies after it finishes (`deferred: true`).
 
 **Response:**
 
@@ -831,10 +841,13 @@ Sets the model for the project.
   "ok": true,
   "data": {
     "model": "claude-3-5-sonnet-20241022",
+    "scope": "global",
     "message": "model updated"
   }
 }
 ```
+
+With `session_key`, `scope` is `"session"` and the response also carries `session_key`, `deferred`, and `"message": "session model updated"`.
 
 ---
 
