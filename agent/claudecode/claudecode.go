@@ -19,6 +19,7 @@ import (
 
 	"github.com/chenhg5/cc-connect/agent/internal/skillroots"
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -378,6 +379,13 @@ func normalizePermissionMode(raw string) string {
 func (a *Agent) Name() string           { return "claudecode" }
 func (a *Agent) CLIBinaryName() string  { return a.cmd }
 func (a *Agent) CLIDisplayName() string { return "Claude" }
+
+func (a *Agent) SessionResumeCommand(sessionID string) string {
+	if len(sessionID) != 36 || uuid.Validate(sessionID) != nil {
+		return ""
+	}
+	return "claude --resume " + sessionID
+}
 
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()

@@ -220,6 +220,7 @@ const (
 	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
 	MsgCurrentTools                MsgKey = "current_tools"
 	MsgCurrentSession              MsgKey = "current_session"
+	MsgSessionResumeInTerminal     MsgKey = "session_resume_in_terminal"
 	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
 	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
@@ -1196,6 +1197,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📌 目前工作階段\n名稱: %s\n工作階段 ID: %s\n本機訊息數: %d",
 		LangJapanese:           "📌 現在のセッション\n名前: %s\nセッション ID: %s\nローカルメッセージ数: %d",
 		LangSpanish:            "📌 Sesión actual\nNombre: %s\nID de sesión: %s\nMensajes locales: %d",
+	},
+	MsgSessionResumeInTerminal: {
+		LangEnglish:            "Resume in a terminal with access to this session’s transcript.",
+		LangChinese:            "在可访问此会话记录的终端中恢复。",
+		LangTraditionalChinese: "在可存取此工作階段記錄的終端機中繼續。",
+		LangJapanese:           "このセッションの履歴にアクセスできるターミナルで再開できます。",
+		LangSpanish:            "Reanuda la sesión en un terminal con acceso a su historial.",
 	},
 	MsgToolAuthNotSupported: {
 		LangEnglish:            "This agent does not support tool authorization.",

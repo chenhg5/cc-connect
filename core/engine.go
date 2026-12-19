@@ -13370,12 +13370,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			return
 		}
 		s := sessions.GetOrCreateActive(laneKey)
-		agentID := s.GetAgentSessionID()
-		if agentID == "" {
-			agentID = e.i18n.T(MsgSessionNotStarted)
-		}
-		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-		text := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
+		text := e.currentSessionContent(agent, sessions, s)
 		if hint := e.recoveryHint(msg.UserID); hint != "" {
 			text += "\n\n" + hint
 		}
@@ -19501,17 +19496,26 @@ func (e *Engine) renderCurrentCard(sessionKey, userID string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
 	}
 	s := sessions.GetOrCreateActive(sessionKey)
-	agentID := s.GetAgentSessionID()
-	if agentID == "" {
-		agentID = e.i18n.T(MsgSessionNotStarted)
-	}
-	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
 	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
-		Markdown(content), userID).
+		Markdown(e.currentSessionContent(agent, sessions, s)), userID).
 		Buttons(e.cardBackButton()).
 		Build()
+}
+
+func (e *Engine) currentSessionContent(agent Agent, sessions *SessionManager, s *Session) string {
+	agentID := s.GetAgentSessionID()
+	if agentID == "" {
+		return e.i18n.Tf(MsgCurrentSession, e.i18n.T(MsgUntitled), e.i18n.T(MsgSessionNotStarted), s.HistoryLen())
+	}
+	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
+	content := e.i18n.Tf(MsgCurrentSession, displayName, agentID, s.HistoryLen())
+	if provider, ok := agent.(SessionResumeCommandProvider); ok {
+		if command := provider.SessionResumeCommand(agentID); command != "" {
+			content += "\n\n" + e.i18n.T(MsgSessionResumeInTerminal) + "\n```\n" + command + "\n```"
+		}
+	}
+	return content
 }
 
 func (e *Engine) renderHistoryCard(sessionKey string) *Card {
