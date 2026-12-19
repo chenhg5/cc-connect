@@ -834,3 +834,68 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesAirub(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var airub *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "airub" {
+			airub = &presets.Providers[i]
+			break
+		}
+	}
+	if airub == nil {
+		t.Fatal("airub preset not found")
+	}
+	if airub.InviteURL != "" {
+		t.Fatalf("airub invite_url = %q, want empty", airub.InviteURL)
+	}
+	if airub.Website != "https://airub.ru" {
+		t.Fatalf("airub website = %q", airub.Website)
+	}
+
+	claude := airub.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("airub claudecode config missing")
+	}
+	if claude.BaseURL != "https://api.airub.ru" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "claude-sonnet-5-5" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := airub.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("airub codex config missing")
+	}
+	if codex.BaseURL != "https://api.airub.ru/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "gpt-6-sol" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := airub.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("airub opencode config missing")
+	}
+	if opencode.BaseURL != "https://api.airub.ru/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "claude-sonnet-5-5" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}
