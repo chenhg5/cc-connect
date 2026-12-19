@@ -160,10 +160,13 @@ func (e *Engine) waitForPermissionReview(
 	return false, false
 }
 
+// Internal turns without an approval surface deny requests that require review.
 func (e *Engine) respondToInternalPermission(session AgentSession, event Event) {
 	result := PermissionResult{Behavior: "allow", UpdatedInput: event.ToolInputRaw}
 	if e.permissionReview.Load() != nil {
 		result = managedPermissionDenial()
+	} else if event.PermissionRequiresReview {
+		result = PermissionResult{Behavior: "deny", Message: "No interactive permission reviewer is available."}
 	}
 	if err := session.RespondPermission(event.RequestID, result); err != nil {
 		slog.Warn("failed to respond to internal permission request", "error", err)

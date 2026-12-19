@@ -930,6 +930,8 @@ fi
 
 cc-connect 启动 Claude Code 子进程时会在环境中设置 `CC_CONNECT_PERMISSION_HOOK_SKIP=1`。当你的 hook 检测到这个变量时，说明它运行在 Claude Code 内部（结果会被丢弃）——跳过昂贵的逻辑即可。cc-connect 在自己执行 hook 时会剥离这个变量，所以第二次执行会正常运行。
 
+如果 Claude Code 上报 hook 明确要求确认，cc-connect 会显示审批提示，跳过 hook 的重复执行。绕过模式和「全部允许」也遵循此规则。在 `dontAsk` 模式下，请求会被拒绝。
+
 ---
 
 ## 语音消息（语音转文字）

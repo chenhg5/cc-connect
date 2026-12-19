@@ -7471,15 +7471,15 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.showAsyncUserInput(state, p, replyCtx, event)
 
 			case EventPermissionRequest:
-				// If approveAll (/yolo) is set, grant the request. Otherwise
-				// deny — there is no active user turn to consult — and notify
+				// Grant only when approveAll is set and no review is required.
+				// Otherwise deny since there is no active user turn, and notify
 				// the user on the platform so a silently blocked background
 				// task is not invisible. RespondPermission may make a slow
 				// adapter call, so we run it in a detached goroutine to keep
 				// reader iterations fast (stopUnsolicitedReader relies on a
 				// bounded wait for the reader to exit).
 				state.mu.Lock()
-				autoApprove := state.approveAll && e.permissionReview.Load() == nil
+				autoApprove := state.approveAll && e.permissionReview.Load() == nil && !event.PermissionRequiresReview
 				state.mu.Unlock()
 
 				result := PermissionResult{Behavior: "deny", Message: "denied: no active user turn"}
@@ -8615,7 +8615,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			policy := e.permissionReview.Load()
 			state.mu.Lock()
-			autoApprove := state.approveAll && policy == nil
+			autoApprove := state.approveAll && policy == nil && !event.PermissionRequiresReview
 			state.mu.Unlock()
 
 			if autoApprove && !isAskQuestion {
@@ -22270,7 +22270,6 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			}
 			return "", fmt.Errorf("agent error (no details)")
 		case EventPermissionRequest:
-			// Relay has no reviewer; preserve its default only without a project policy.
 			e.respondToInternalPermission(agentSession, event)
 		}
 		if ctx.Err() != nil {
@@ -22322,7 +22321,7 @@ func (e *Engine) relayPartialResponseOrError(ctxErr error, textParts []string, f
 
 // drainRelaySession runs in a goroutine after a relay timeout. It lets the
 // agent finish its current turn (saving the session ID for future resumption),
-// auto-approves any permission requests, and then closes the session. A 10-minute
+// responds to permission requests without a reviewer, and then closes the session. A 10-minute
 // safety timeout prevents the goroutine from leaking if the agent hangs.
 func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, sessions *SessionManager, agentName, relaySessionKey string) {
 	timer := time.NewTimer(10 * time.Minute)

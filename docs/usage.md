@@ -1064,6 +1064,8 @@ fi
 
 cc-connect sets `CC_CONNECT_PERMISSION_HOOK_SKIP=1` in the Claude Code subprocess environment. When your hook sees this variable, it's running inside Claude Code (result will be discarded) — skip the expensive work. cc-connect strips this variable when it runs the hook itself, so the second execution proceeds normally.
 
+When Claude Code reports that a hook explicitly asked for approval, cc-connect shows the permission prompt without rerunning the hook. This applies in bypass mode and after **Allow All**. In `dontAsk` mode, the request is denied.
+
 ---
 
 ## Project permission review
