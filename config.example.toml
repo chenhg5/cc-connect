@@ -889,6 +889,16 @@ name = "my-backend"
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
+# Optional project-wide review for tool permission requests reported by the agent.
+# Reviewers must be able to use the card in the same conversation. For a
+# reviewer other than the requester, use a shared Feishu/Lark conversation.
+# The request is denied on expiry or when the approval card cannot be delivered.
+# Enable interactive cards and use an agent mode that reports permission asks.
+# Put [projects.permission_review] after the project's own scalar fields.
+# [projects.permission_review]
+# approvers = ["feishu:reviewer_id"]
+# timeout_secs = 120
+
 # admin_from controls who can run privileged commands (/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec).
 # admin_from 控制谁可以执行特权命令（/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec）。
 #

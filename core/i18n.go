@@ -220,6 +220,7 @@ const (
 	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
 	MsgCurrentTools                MsgKey = "current_tools"
 	MsgCurrentSession              MsgKey = "current_session"
+	MsgSessionResumeInTerminal     MsgKey = "session_resume_in_terminal"
 	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
 	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
@@ -245,6 +246,8 @@ const (
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionReviewDeadline    MsgKey = "permission_review_deadline"
+	MsgPermissionReviewCardOnly    MsgKey = "permission_review_card_only"
 	MsgPermissionPrompt            MsgKey = "permission_prompt"
 	MsgPermissionAllowed           MsgKey = "permission_allowed"
 	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
@@ -1195,6 +1198,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "📌 現在のセッション\n名前: %s\nセッション ID: %s\nローカルメッセージ数: %d",
 		LangSpanish:            "📌 Sesión actual\nNombre: %s\nID de sesión: %s\nMensajes locales: %d",
 	},
+	MsgSessionResumeInTerminal: {
+		LangEnglish:            "Resume in a terminal with access to this session’s transcript.",
+		LangChinese:            "在可访问此会话记录的终端中恢复。",
+		LangTraditionalChinese: "在可存取此工作階段記錄的終端機中繼續。",
+		LangJapanese:           "このセッションの履歴にアクセスできるターミナルで再開できます。",
+		LangSpanish:            "Reanuda la sesión en un terminal con acceso a su historial.",
+	},
 	MsgToolAuthNotSupported: {
 		LangEnglish:            "This agent does not support tool authorization.",
 		LangChinese:            "此代理不支持工具授权。",
@@ -1334,6 +1344,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "(空回應)",
 		LangJapanese:           "（空のレスポンス）",
 		LangSpanish:            "(respuesta vacía)",
+	},
+	MsgPermissionReviewDeadline: {
+		LangEnglish:            "A designated approver can decide on this card until %s.",
+		LangChinese:            "指定审批人可在 %s 前通过此卡片审批。",
+		LangTraditionalChinese: "指定審批人可在 %s 前透過此卡片審批。",
+		LangJapanese:           "指定された承認者は %s までにこのカードで判断できます。",
+		LangSpanish:            "Una persona autorizada puede decidir en esta tarjeta hasta las %s.",
+	},
+	MsgPermissionReviewCardOnly: {
+		LangEnglish:            "Use the approval card to decide this request.",
+		LangChinese:            "请使用审批卡片处理此请求。",
+		LangTraditionalChinese: "請使用審批卡片處理此請求。",
+		LangJapanese:           "このリクエストは承認カードで判断してください。",
+		LangSpanish:            "Usa la tarjeta de aprobación para decidir esta solicitud.",
 	},
 	MsgPermissionPrompt: {
 		LangEnglish:            "⚠️ **Permission Request**\n\nAgent wants to use **%s**:\n\n```\n%s\n```\n\nReply **allow** / **deny** / **allow all** (skip all future prompts this session).",

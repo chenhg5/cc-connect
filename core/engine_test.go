@@ -852,11 +852,16 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 
 type stubProviderModelAgent struct {
 	stubProviderAgent
-	model string
+	model       string
+	modelWrites []string
 }
 
-func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
-func (a *stubProviderModelAgent) GetModel() string      { return a.model }
+func (a *stubProviderModelAgent) SetModel(model string) {
+	a.model = model
+	a.modelWrites = append(a.modelWrites, model)
+}
+
+func (a *stubProviderModelAgent) GetModel() string { return a.model }
 func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
 	return nil
 }
@@ -5409,10 +5414,7 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
 		t.Fatalf("other chat's session = %+v, want it untouched", got)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
 		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
 	}
@@ -6930,6 +6932,9 @@ func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
 	e.cmdProvider(p, msg, []string{"switch", "custom"})
 	if got := agent.model; got != "" {
 		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
+	}
+	if got, want := agent.modelWrites, []string{"aiapi/deepseek-v4.1-flash", ""}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("model writes across two provider switches = %q, want %q", got, want)
 	}
 }
 

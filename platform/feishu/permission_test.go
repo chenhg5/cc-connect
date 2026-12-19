@@ -41,3 +41,21 @@ func TestPermissionCardCallback_MissingRequestBindingIsIgnored(t *testing.T) {
 	}
 	waitNoMessage(t, messages, 100*time.Millisecond, "unbound legacy permission card")
 }
+
+func TestPermissionCardCallback_SharedConversationUsesActualActor(t *testing.T) {
+	p, messages := newAllowFromTestPlatform(t, "*")
+	p.userNameCache.Store("reviewer", "Reviewer")
+	event := cardActionEvent("reviewer", "perm:allow")
+	chatID := event.Event.Context.OpenChatID
+	p.chatNameCache.Store(chatID, "Test")
+	key := "feishu:" + chatID + ":root:parent-message"
+	event.Event.Action.Value["session_key"] = key
+	event.Event.Action.Value["perm_request_id"] = "project-review"
+	if _, err := p.onCardAction(event); err != nil {
+		t.Fatal(err)
+	}
+	msg := waitAnyMessage(t, messages, time.Second, "shared permission card")
+	if msg.SessionKey != key || msg.UserID != "reviewer" || !msg.IsPermissionResponse || msg.Content != "perm:project-review:allow" {
+		t.Fatalf("callback = %+v, want scoped callback with authenticated reviewer", msg)
+	}
+}

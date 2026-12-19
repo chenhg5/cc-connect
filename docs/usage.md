@@ -76,6 +76,10 @@ Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-
 
 Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
 
+### Resume a Claude Code session in a terminal
+
+For an active Claude Code session, `/current` includes a copyable `claude --resume <session-id>` command. Run it from the session’s project directory under the account that can access its Claude Code transcript, including in VS Code’s integrated terminal.
+
 ### Background tasks
 
 Background tasks are opt-in. Set `[background] enabled = true` and apply it
@@ -1067,6 +1071,24 @@ cc-connect sets `CC_CONNECT_PERMISSION_HOOK_SKIP=1` in the Claude Code subproces
 When Claude Code reports that a hook explicitly asked for approval, cc-connect shows the permission prompt without rerunning the hook. This applies in bypass mode and after **Allow All**. In `dontAsk` mode, the request is denied.
 
 ---
+
+## Project permission review
+
+Enable `[projects.permission_review]` to require a named approver for each
+tool permission request reported to cc-connect. Set `approvers` to explicit
+`platform:user_id` entries and `timeout_secs` to a value from 1 to 86400.
+A reviewer needs the platform's normal access to the conversation. To let a
+different person review, send requests in a shared Feishu/Lark conversation
+with interactive cards enabled. Approvals on private cards still have the
+platform's requester restriction. Feishu/Lark interactive cards currently
+support this policy. Other delivery paths deny tool permission requests when
+the policy is enabled and a reviewer cannot be reached.
+
+Each card allows or denies only the displayed tool call. Text replies,
+background allow commands, and previous Allow All decisions cannot grant a
+managed request. The card stops accepting decisions at its displayed deadline.
+The policy covers requests reported by the agent. Select an agent permission
+mode that reports the actions you intend to review.
 
 ## Voice Messages (Speech-to-Text)
 
