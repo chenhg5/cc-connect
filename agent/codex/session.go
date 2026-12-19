@@ -30,6 +30,7 @@ type codexSession struct {
 	mode                   string
 	baseURL                string   // provider base URL; passed as -c openai_base_url=<url>
 	modelProvider          string   // Codex model_provider name; passed as -c model_provider=<name>
+	requireExplicitKeyErr  error    // blocks launching CLI against remote custom URL without provider key
 	cmd                    string   // CLI binary, default "codex"
 	cliExtraArgs           []string // extra args from cmd, prepended before exec args
 	extraEnv               []string
@@ -192,6 +193,9 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 // launchExec runs an already staged prompt under the current turn reservation.
 // A retry reuses attachment paths but rebuilds fresh-only flags and preamble.
 func (cs *codexSession) launchExec(prompt string, imagePaths []string) error {
+	if cs.requireExplicitKeyErr != nil {
+		return cs.requireExplicitKeyErr
+	}
 	resumeID := cs.CurrentSessionID()
 	isResume := resumeID != ""
 	if !isResume {

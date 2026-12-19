@@ -1034,6 +1034,22 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "xindu",
+      "display_name": "Xindu (星渡)",
+      "description": "Paid Codex gateway with key-scoped model groups. Use /model to choose a Responses model available to your API key's group.",
+      "description_zh": "按密钥分组的付费 Codex 网关。请用 /model 选择当前密钥分组可用且支持 Responses 的模型。",
+      "features": ["Responses API"],
+      "tier": 3,
+      "website": "https://xindu.xyz/docs",
+      "agents": {
+        "codex": {
+          "base_url": "https://xindu.xyz/v1",
+          "model": "gpt-6-astra",
+          "codex_config": { "wire_api": "responses" }
+        }
+      }
     }
   ]
 }
