@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -2201,4 +2202,355 @@ func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.
 			t.Fatalf("got errCount=%d resultCount=%d, want 1 and 1", errCount, resultCount)
 		}
 	})
+}
+
+func TestAgyACPFlushesTextOnUsageUpdateAndToolResult(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+
+	sendUpdate := func(upd map[string]any) {
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params":  map[string]any{"sessionId": "unit-session", "update": upd},
+		}))
+	}
+
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "call_1",
+		"name":          "run_command",
+		"status":        "in_progress",
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     "step-3",
+		"content":       map[string]any{"type": "text", "text": "Please open https://example.com"},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "usage_update",
+		"used":          9978,
+		"size":          1048576,
+	})
+
+	events := drainACPEvents(s.Events())
+	if len(events) != 2 || events[0].Type != core.EventToolUse || events[1].Type != core.EventText || events[1].Content != "Please open https://example.com" {
+		t.Fatalf("events before background tool completion = %+v, want [EventToolUse, EventText]", events)
+	}
+
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "call_1",
+		"name":          "run_command",
+		"status":        "completed",
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     "step-5",
+		"content":       map[string]any{"type": "text", "text": "\n\nLink expired."},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "usage_update",
+		"used":          10273,
+		"size":          1048576,
+	})
+	s.dispatchACP(mustMarshalACP(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 100, "cachedReadTokens": 50, "outputTokens": 20, "thoughtTokens": 5},
+		},
+	}))
+
+	rest := drainACPEvents(s.Events())
+	wantTypes := []core.EventType{core.EventToolResult, core.EventText, core.EventResult}
+	if len(rest) != len(wantTypes) {
+		t.Fatalf("rest event count = %d (%+v), want %v", len(rest), rest, wantTypes)
+	}
+	for i, want := range wantTypes {
+		if rest[i].Type != want {
+			t.Fatalf("rest[%d].Type = %s, want %s (%+v)", i, rest[i].Type, want, rest)
+		}
+	}
+	if rest[1].Content != "\n\nLink expired." {
+		t.Fatalf("second text = %q, want %q", rest[1].Content, "\n\nLink expired.")
+	}
+}
+
+func TestAgyACPFlushesTextOnToolCallUpdateWithoutUsageUpdate(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+
+	sendUpdate := func(upd map[string]any) {
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params":  map[string]any{"sessionId": "unit-session", "update": upd},
+		}))
+	}
+
+	sendUpdate(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "c1", "name": "run_command", "status": "in_progress"})
+	sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "step-3", "content": map[string]any{"type": "text", "text": "Waiting for tool..."}})
+	sendUpdate(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "c1", "name": "run_command", "status": "completed"})
+
+	events := drainACPEvents(s.Events())
+	wantTypes := []core.EventType{core.EventToolUse, core.EventText, core.EventToolResult}
+	if len(events) != len(wantTypes) {
+		t.Fatalf("events = %+v, want %v", events, wantTypes)
+	}
+	for i, want := range wantTypes {
+		if events[i].Type != want {
+			t.Fatalf("events[%d].Type = %s, want %s (%+v)", i, events[i].Type, want, events)
+		}
+	}
+	if events[1].Content != "Waiting for tool..." {
+		t.Fatalf("flushed text = %q, want %q", events[1].Content, "Waiting for tool...")
+	}
+}
+
+func TestAgyACPFlushesTextOnMessageIDChange(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+
+	sendUpdate := func(upd map[string]any) {
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params":  map[string]any{"sessionId": "unit-session", "update": upd},
+		}))
+	}
+
+	sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "step-1", "content": map[string]any{"type": "text", "text": "Part one"}})
+	if got := drainACPEvents(s.Events()); len(got) != 0 {
+		t.Fatalf("unexpected early flush within single message: %+v", got)
+	}
+	sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "step-2", "content": map[string]any{"type": "text", "text": "Part two"}})
+
+	got := drainACPEvents(s.Events())
+	if len(got) != 1 || got[0].Type != core.EventText || got[0].Content != "Part one" {
+		t.Fatalf("events on messageId change = %+v, want [EventText(Part one)]", got)
+	}
+
+	s.dispatchACP(mustMarshalACP(t, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result":  map[string]any{"stopReason": "end_turn"},
+	}))
+	rest := drainACPEvents(s.Events())
+	if len(rest) != 2 || rest[0].Type != core.EventText || rest[0].Content != "Part two" || rest[1].Type != core.EventResult {
+		t.Fatalf("rest events = %+v, want [EventText(Part two), EventResult]", rest)
+	}
+}
+
+func TestAgyACPFlushesTextAfterIdleDelayAndCancelsOnThought(t *testing.T) {
+	t.Run("flushes_after_idle_delay", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+
+		s.stateMu.Lock()
+		s.textFlushDelay = 30 * time.Millisecond
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": "unit-session",
+				"update": map[string]any{
+					"sessionUpdate": "agent_message_chunk",
+					"content":       map[string]any{"type": "text", "text": "Idle waiting..."},
+				},
+			},
+		}))
+
+		ev := nextAgyACPEvent(t, s, core.EventText)
+		if ev.Content != "Idle waiting..." {
+			t.Fatalf("idle flushed text = %q, want %q", ev.Content, "Idle waiting...")
+		}
+	})
+
+	t.Run("thought_cancels_idle_flush_and_keeps_coalescing", func(t *testing.T) {
+		s := newUnitAgyACPSession()
+		defer s.cancel()
+
+		s.stateMu.Lock()
+		s.textFlushDelay = 150 * time.Millisecond
+		s.prompts["1"] = &agyACPPrompt{}
+		s.stateMu.Unlock()
+
+		sendUpdate := func(upd map[string]any) {
+			s.dispatchACP(mustMarshalACP(t, map[string]any{
+				"jsonrpc": "2.0",
+				"method":  "session/update",
+				"params":  map[string]any{"sessionId": "unit-session", "update": upd},
+			}))
+		}
+
+		sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "Final answer: "}})
+		time.Sleep(15 * time.Millisecond)
+		sendUpdate(map[string]any{"sessionUpdate": "agent_thought_chunk", "content": map[string]any{"type": "text", "text": "double check\n\n\n"}})
+
+		time.Sleep(220 * time.Millisecond)
+		if got := drainACPEvents(s.Events()); len(got) != 0 {
+			t.Fatalf("thought chunk must cancel idle text flush, got %+v", got)
+		}
+
+		sendUpdate(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "52"}})
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"stopReason": "end_turn"},
+		}))
+
+		events := drainACPEvents(s.Events())
+		wantTypes := []core.EventType{core.EventThinking, core.EventText, core.EventResult}
+		if len(events) != len(wantTypes) {
+			t.Fatalf("events = %+v, want %v", events, wantTypes)
+		}
+		if events[0].Content != "double check" || events[1].Content != "Final answer: 52" {
+			t.Fatalf("unexpected coalesced events: %+v", events)
+		}
+	})
+}
+
+func TestAgyACPBackgroundTaskDeliversMidTurnTextBeforeCompletion(t *testing.T) {
+	if os.Getenv("CC_AGY_ACP_BG_HELPER") == "1" {
+		for _, arg := range os.Args {
+			if arg == "--version" {
+				fmt.Println("1.5.32")
+				os.Exit(0)
+			}
+		}
+		gateFile := os.Getenv("CC_AGY_ACP_BG_GATE")
+		encoder := json.NewEncoder(os.Stdout)
+		write := func(v any) { _ = encoder.Encode(v) }
+		update := func(value any) {
+			write(map[string]any{"jsonrpc": "2.0", "method": "session/update", "params": map[string]any{"sessionId": "bg-session", "update": value}})
+		}
+		scanner := bufio.NewScanner(os.Stdin)
+		for scanner.Scan() {
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(scanner.Bytes(), &req) != nil {
+				os.Exit(3)
+			}
+			switch req.Method {
+			case "initialize":
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": "bg-session"}})
+			case "session/set_model", "session/set_config_option", "session/set_mode":
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+			case "session/prompt":
+				update(map[string]any{"sessionUpdate": "tool_call", "toolCallId": "bg-1", "name": "run_command", "status": "in_progress"})
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "step-3", "content": map[string]any{"type": "text", "text": "Please authorize at https://example.com"}})
+				update(map[string]any{"sessionUpdate": "usage_update", "used": 1000, "size": 1000000})
+				deadline := time.Now().Add(5 * time.Second)
+				for time.Now().Before(deadline) {
+					if _, err := os.Stat(gateFile); err == nil {
+						break
+					}
+					time.Sleep(10 * time.Millisecond)
+				}
+				update(map[string]any{"sessionUpdate": "tool_call_update", "toolCallId": "bg-1", "name": "run_command", "status": "completed"})
+				update(map[string]any{"sessionUpdate": "agent_message_chunk", "messageId": "step-5", "content": map[string]any{"type": "text", "text": "\n\nLink expired."}})
+				update(map[string]any{"sessionUpdate": "usage_update", "used": 1200, "size": 1000000})
+				write(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		}
+		os.Exit(0)
+	}
+
+	for _, mode := range []string{"quiet", "compact"} {
+		t.Run(mode, func(t *testing.T) {
+			gateFile := filepath.Join(t.TempDir(), "release")
+			a := &Agent{
+				cmd:          os.Args[0],
+				cliExtraArgs: []string{"-test.run=^TestAgyACPBackgroundTaskDeliversMidTurnTextBeforeCompletion$", "--"},
+				workDir:      t.TempDir(),
+				model:        "gemini-4-neon-low",
+				mode:         "yolo",
+				activeIdx:    -1,
+				configEnv: []string{
+					"CC_AGY_ACP_BG_HELPER=1",
+					"CC_AGY_ACP_BG_GATE=" + gateFile,
+				},
+			}
+			plain := &agyBGPlainPlatform{sent: make(chan string, 16)}
+			e := core.NewEngine("acp-bg-"+mode, a, []core.Platform{plain}, "", core.LangEnglish)
+			e.SetDisplayConfig(core.DisplayCfg{
+				Mode:             mode,
+				CardMode:         "legacy",
+				ThinkingMessages: false,
+				ToolMessages:     false,
+			})
+			e.SetStreamPreviewCfg(core.StreamPreviewCfg{Enabled: false})
+			e.SetMidTurnTextIdleFlush(40 * time.Millisecond)
+			t.Cleanup(func() { _ = e.Stop() })
+
+			e.ReceiveMessage(plain, &core.Message{SessionKey: "test:bg:" + mode, Platform: "plain", UserID: "user", Content: "login", ReplyCtx: "ctx"})
+
+			var msg1 string
+			select {
+			case msg1 = <-plain.sent:
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for mid-turn message before background task completed")
+			}
+			if msg1 != "Please authorize at https://example.com" {
+				t.Fatalf("msg1 = %q, want %q", msg1, "Please authorize at https://example.com")
+			}
+
+			if err := os.WriteFile(gateFile, []byte("go"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			var msg2 string
+			select {
+			case msg2 = <-plain.sent:
+			case <-time.After(4 * time.Second):
+				t.Fatal("timed out waiting for completion message")
+			}
+			if msg2 != "Link expired." {
+				t.Fatalf("msg2 = %q, want %q", msg2, "Link expired.")
+			}
+
+			select {
+			case extra := <-plain.sent:
+				t.Fatalf("unexpected extra message: %q", extra)
+			case <-time.After(100 * time.Millisecond):
+			}
+		})
+	}
+}
+
+type agyBGPlainPlatform struct {
+	sent chan string
+}
+
+func (p *agyBGPlainPlatform) Name() string                    { return "plain" }
+func (p *agyBGPlainPlatform) Start(core.MessageHandler) error { return nil }
+func (p *agyBGPlainPlatform) Stop() error                     { return nil }
+func (p *agyBGPlainPlatform) Reply(_ context.Context, _ any, text string) error {
+	p.sent <- text
+	return nil
+}
+func (p *agyBGPlainPlatform) Send(_ context.Context, _ any, text string) error {
+	p.sent <- text
+	return nil
 }
