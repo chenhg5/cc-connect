@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "会话",
+    "unnamed": "未命名会话",
     "id": "编号",
     "sessionKey": "会话键",
     "userName": "用户名称",
@@ -114,6 +115,8 @@
     "bridgeConnecting": "连接中...",
     "bridgeDisconnected": "未连接",
     "bridgeNotAvailable": "Bridge 未启用。请在 config.toml 中启用 [bridge] 以支持网页聊天。",
+    "group": "群聊",
+    "direct": "私聊",
     "managementUnavailable": "无法连接管理 API，或鉴权失败。请检查 API 连接和令牌。",
     "bridgeStartFailed": "Bridge 启动失败{{detail}}。请检查服务端日志。"
   },
@@ -323,7 +326,10 @@
     "slashHint": "按 / 查看可用命令",
     "inputPlaceholder": "输入消息或按 / 使用命令...",
     "commands": "命令",
-    "defaultSession": "Web 会话"
+    "defaultSession": "Web 会话",
+    "searchSessions": "搜索会话...",
+    "filterAll": "全部",
+    "noMatchingSessions": "没有匹配的会话"
   },
   "cmd": {
     "search": "搜索命令...",

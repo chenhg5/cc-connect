@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "Sesiones",
+    "unnamed": "Sesión sin nombre",
     "id": "ID",
     "sessionKey": "Clave de sesión",
     "userName": "Nombre de usuario",
@@ -114,6 +115,8 @@
     "bridgeConnecting": "conectando...",
     "bridgeDisconnected": "desconectado",
     "bridgeNotAvailable": "Bridge no disponible. Habilite [bridge] en config.toml para chatear desde la web.",
+    "group": "Grupo",
+    "direct": "Directo",
     "managementUnavailable": "No se puede conectar con la API de administración o falló la autenticación. Compruebe la conexión y el token.",
     "bridgeStartFailed": "No se pudo iniciar el bridge{{detail}}. Consulte los registros del servidor."
   },
@@ -323,7 +326,10 @@
     "slashHint": "Presiona / para ver los comandos disponibles",
     "inputPlaceholder": "Escribe un mensaje o presiona / para comandos...",
     "commands": "Comandos",
-    "defaultSession": "Sesión Web"
+    "defaultSession": "Sesión Web",
+    "searchSessions": "Buscar sesiones...",
+    "filterAll": "Todo",
+    "noMatchingSessions": "No hay sesiones coincidentes"
   },
   "cmd": {
     "search": "Buscar comandos...",

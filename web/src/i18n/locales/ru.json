@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "Сессии",
+    "unnamed": "Сессия без названия",
     "id": "ID",
     "sessionKey": "Ключ сессии",
     "userName": "Имя пользователя",
@@ -114,6 +115,8 @@
     "bridgeConnecting": "подключение…",
     "bridgeDisconnected": "отключено",
     "bridgeNotAvailable": "Мост недоступен. Включите [bridge] в config.toml, чтобы общаться из веба.",
+    "group": "Группа",
+    "direct": "Личный",
     "managementUnavailable": "Не удалось подключиться к API управления или пройти проверку токена. Проверьте подключение и токен.",
     "bridgeStartFailed": "Не удалось запустить мост{{detail}}. Проверьте журналы сервера."
   },
@@ -323,7 +326,10 @@
     "slashHint": "Нажмите / для списка команд",
     "inputPlaceholder": "Введите сообщение или нажмите / для команд…",
     "commands": "Команды",
-    "defaultSession": "Веб-сессия"
+    "defaultSession": "Веб-сессия",
+    "searchSessions": "Поиск сессий...",
+    "filterAll": "Все",
+    "noMatchingSessions": "Нет подходящих сессий"
   },
   "cmd": {
     "search": "Поиск команд…",

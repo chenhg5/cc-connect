@@ -403,6 +403,35 @@ func splitSessionKey(key string) []string {
 	return strings.SplitN(key, ":", 3)
 }
 
+// chatTypeFromSessionKey maps the chat-type token platforms put in the session
+// key to the values the web UI renders. Unknown or untyped keys return "".
+func chatTypeFromSessionKey(key string) string {
+	parts := splitSessionKey(key)
+	if len(parts) < 2 {
+		return ""
+	}
+	switch parts[1] {
+	case "g", "group", "room":
+		return "group"
+	case "d", "direct", "p", "private", "u", "user", "dm":
+		return "direct"
+	default:
+		return ""
+	}
+}
+
+// chatScopeFromSessionKey distinguishes a group-wide session from a per-user
+// session inside a group. Direct chats and unknown formats return "".
+func chatScopeFromSessionKey(key string) string {
+	if chatTypeFromSessionKey(key) != "group" {
+		return ""
+	}
+	if len(strings.SplitN(key, ":", 4)) >= 4 {
+		return "user"
+	}
+	return "group"
+}
+
 func mgmtError(w http.ResponseWriter, status int, msg string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
@@ -1353,6 +1382,8 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 			sessionKey := idToKey[s.ID]
 			_, live := activeKeys[sessionKey]
 			info["live"] = live
+			info["chat_type"] = chatTypeFromSessionKey(sessionKey)
+			info["chat_scope"] = chatScopeFromSessionKey(sessionKey)
 			if p, ok := activeKeys[sessionKey]; ok {
 				info["platform"] = p
 			} else if len(sessionKey) > 0 {
@@ -1367,7 +1398,9 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 				info["user_name"] = meta.UserName
 				info["chat_id"] = meta.ChatID
 				info["chat_name"] = meta.ChatName
-				info["chat_type"] = meta.ChatType
+				if meta.ChatType != "" {
+					info["chat_type"] = meta.ChatType
+				}
 			}
 
 			sessions = append(sessions, info)
@@ -1462,13 +1495,17 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 			if len(parts) > 0 {
 				data["platform"] = parts[0]
 			}
+			data["chat_type"] = chatTypeFromSessionKey(sessionKey)
+			data["chat_scope"] = chatScopeFromSessionKey(sessionKey)
 		}
 		if meta := e.sessions.GetUserMeta(sessionKey); meta != nil {
 			data["user_id"] = meta.UserID
 			data["user_name"] = meta.UserName
 			data["chat_id"] = meta.ChatID
 			data["chat_name"] = meta.ChatName
-			data["chat_type"] = meta.ChatType
+			if meta.ChatType != "" {
+				data["chat_type"] = meta.ChatType
+			}
 		}
 
 		mgmtJSON(w, http.StatusOK, data)

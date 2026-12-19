@@ -409,6 +409,78 @@ func TestMgmt_Sessions(t *testing.T) {
 	}
 }
 
+func TestMgmt_SessionListExposesChatTypeAndGroupName(t *testing.T) {
+	_, ts, e := testManagementServer(t, "tok")
+
+	groupKey := "dingtalk:g:cid-group-1"
+	groupUserKey := "dingtalk:g:cid-group-2:u1"
+	directKey := "dingtalk:d:cid-direct-1:u2"
+	e.sessions.GetOrCreateActive(groupKey)
+	e.sessions.GetOrCreateActive(groupUserKey)
+	e.sessions.GetOrCreateActive(directKey)
+	e.sessions.UpdateUserMeta(groupKey, "冷进凯", "HIS通知DEMO")
+	e.sessions.UpdateUserMeta(groupUserKey, "冷进凯", "HIS通知DEMO")
+	e.sessions.UpdateUserMeta(directKey, "张三", "")
+
+	r := mgmtGet(t, ts.URL+"/api/v1/projects/test-project/sessions", "tok")
+	if !r.OK {
+		t.Fatalf("sessions list failed: %s", r.Error)
+	}
+
+	var data struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	if err := json.Unmarshal(r.Data, &data); err != nil {
+		t.Fatalf("unmarshal sessions: %v", err)
+	}
+	byKey := make(map[string]map[string]any, len(data.Sessions))
+	for _, s := range data.Sessions {
+		if key, ok := s["session_key"].(string); ok {
+			byKey[key] = s
+		}
+	}
+
+	group := byKey[groupKey]
+	if group == nil {
+		t.Fatalf("group session missing from list: %+v", data.Sessions)
+	}
+	if group["chat_type"] != "group" {
+		t.Errorf("group chat_type = %v, want group", group["chat_type"])
+	}
+	if group["chat_scope"] != "group" {
+		t.Errorf("group chat_scope = %v, want group", group["chat_scope"])
+	}
+	if group["chat_name"] != "HIS通知DEMO" {
+		t.Errorf("group chat_name = %v, want HIS通知DEMO", group["chat_name"])
+	}
+
+	groupUser := byKey[groupUserKey]
+	if groupUser == nil {
+		t.Fatalf("per-user group session missing from list: %+v", data.Sessions)
+	}
+	if groupUser["chat_type"] != "group" {
+		t.Errorf("per-user group chat_type = %v, want group", groupUser["chat_type"])
+	}
+	if groupUser["chat_scope"] != "user" {
+		t.Errorf("per-user group chat_scope = %v, want user", groupUser["chat_scope"])
+	}
+	if groupUser["chat_name"] != "HIS通知DEMO" || groupUser["user_name"] != "冷进凯" {
+		t.Errorf("per-user group names = (%v, %v), want (HIS通知DEMO, 冷进凯)",
+			groupUser["chat_name"], groupUser["user_name"])
+	}
+
+	direct := byKey[directKey]
+	if direct == nil {
+		t.Fatalf("direct session missing from list: %+v", data.Sessions)
+	}
+	if direct["chat_type"] != "direct" {
+		t.Errorf("direct chat_type = %v, want direct", direct["chat_type"])
+	}
+	if direct["user_name"] != "张三" {
+		t.Errorf("direct user_name = %v, want 张三", direct["user_name"])
+	}
+}
+
 func TestMgmt_SessionDetail(t *testing.T) {
 	_, ts, e := testManagementServer(t, "tok")
 

@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "Sessions",
+    "unnamed": "Unnamed session",
     "id": "ID",
     "sessionKey": "Session key",
     "userName": "User name",
@@ -114,6 +115,8 @@
     "bridgeConnecting": "connecting...",
     "bridgeDisconnected": "disconnected",
     "bridgeNotAvailable": "Bridge not available. Enable [bridge] in config.toml to chat from web.",
+    "group": "Group",
+    "direct": "Direct",
     "managementUnavailable": "Cannot reach the management API, or authentication failed. Check the API connection and token.",
     "bridgeStartFailed": "Bridge failed to start{{detail}}. Check the server logs."
   },
@@ -323,7 +326,10 @@
     "slashHint": "Press / to see available commands",
     "inputPlaceholder": "Type a message or press / for commands...",
     "commands": "Commands",
-    "defaultSession": "Web Session"
+    "defaultSession": "Web Session",
+    "searchSessions": "Search sessions...",
+    "filterAll": "All",
+    "noMatchingSessions": "No matching sessions"
   },
   "cmd": {
     "search": "Search commands...",

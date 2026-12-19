@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "세션",
+    "unnamed": "이름 없는 세션",
     "id": "ID",
     "sessionKey": "세션 키",
     "userName": "사용자 이름",
@@ -114,6 +115,8 @@
     "bridgeConnecting": "연결 중...",
     "bridgeDisconnected": "연결 끊김",
     "bridgeNotAvailable": "브리지를 사용할 수 없습니다. 웹에서 채팅하려면 config.toml에서 [bridge]를 사용 설정하세요.",
+    "group": "그룹",
+    "direct": "1:1",
     "managementUnavailable": "관리 API에 연결할 수 없거나 인증에 실패했습니다. 연결과 토큰을 확인하세요.",
     "bridgeStartFailed": "브리지 시작에 실패했습니다{{detail}}. 서버 로그를 확인하세요."
   },
@@ -323,7 +326,10 @@
     "slashHint": "/를 눌러 사용 가능한 명령어를 확인하세요",
     "inputPlaceholder": "메시지를 입력하거나 /로 명령어를 사용하세요...",
     "commands": "명령어",
-    "defaultSession": "웹 세션"
+    "defaultSession": "웹 세션",
+    "searchSessions": "세션 검색...",
+    "filterAll": "전체",
+    "noMatchingSessions": "일치하는 세션이 없습니다"
   },
   "cmd": {
     "search": "명령어 검색...",

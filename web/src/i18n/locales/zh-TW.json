@@ -82,6 +82,7 @@
   },
   "sessions": {
     "title": "工作階段",
+    "unnamed": "未命名工作階段",
     "id": "編號",
     "sessionKey": "工作階段金鑰",
     "userName": "使用者名稱",
@@ -114,6 +115,8 @@
     "bridgeConnecting": "連線中...",
     "bridgeDisconnected": "未連線",
     "bridgeNotAvailable": "Bridge 未啟用。請在 config.toml 中啟用 [bridge] 以支援網頁聊天。",
+    "group": "群聊",
+    "direct": "私聊",
     "managementUnavailable": "無法連線管理 API，或驗證失敗。請檢查 API 連線和權杖。",
     "bridgeStartFailed": "Bridge 啟動失敗{{detail}}。請檢查伺服器日誌。"
   },
@@ -323,7 +326,10 @@
     "slashHint": "按 / 查看可用命令",
     "inputPlaceholder": "輸入訊息或按 / 使用命令...",
     "commands": "命令",
-    "defaultSession": "Web 對話"
+    "defaultSession": "Web 對話",
+    "searchSessions": "搜尋工作階段...",
+    "filterAll": "全部",
+    "noMatchingSessions": "沒有符合的工作階段"
   },
   "cmd": {
     "search": "搜尋命令...",
