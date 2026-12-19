@@ -834,3 +834,39 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestRawModelsProviderRoutes(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatal(err)
+	}
+
+	const base = "https://www.rawmodels.ai"
+	for _, p := range presets.Providers {
+		if p.Name != "rawmodels" {
+			continue
+		}
+		for agent, url := range map[string]string{
+			"claudecode": base,
+			"codex":      base + "/v1",
+			"opencode":   base + "/v1",
+		} {
+			cfg := p.AgentConfig(agent)
+			if cfg == nil || cfg.BaseURL != url {
+				t.Fatalf("unexpected %s configuration: %+v", agent, cfg)
+			}
+			if cfg.Model != "glm-5.3-raw" || len(cfg.Models) < 2 || cfg.Models[0] != cfg.Model || cfg.Models[1] != "deepseek-v4.1-flash-uncensored" {
+				t.Errorf("%s: unexpected default or model list: %+v", agent, cfg)
+			}
+		}
+		if cfg := p.AgentConfig("codex").CodexConfig; cfg == nil || cfg.WireAPI != "responses" {
+			t.Errorf("unexpected Codex wire protocol: %+v", cfg)
+		}
+		return
+	}
+	t.Fatal("RawModels provider missing")
+}

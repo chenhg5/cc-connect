@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "rawmodels",
+      "display_name": "RawModels",
+      "description": "GLM-5.3 Raw and DeepSeek V4.1 Flash Uncensored for coding agents. Prepaid usage with separate cached input pricing.",
+      "description_zh": "为编程智能体提供 GLM-5.3 Raw 和 DeepSeek V4.1 Flash Uncensored，预付费按量计费，缓存输入单独计价。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://www.rawmodels.ai/docs",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://www.rawmodels.ai",
+          "model": "glm-5.3-raw",
+          "models": ["glm-5.3-raw", "deepseek-v4.1-flash-uncensored"]
+        },
+        "codex": {
+          "base_url": "https://www.rawmodels.ai/v1",
+          "model": "glm-5.3-raw",
+          "models": ["glm-5.3-raw", "deepseek-v4.1-flash-uncensored"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://www.rawmodels.ai/v1",
+          "model": "glm-5.3-raw",
+          "models": ["glm-5.3-raw", "deepseek-v4.1-flash-uncensored"]
+        }
+      }
     }
   ]
 }
