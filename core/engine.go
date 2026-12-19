@@ -14556,6 +14556,16 @@ func sanitizeTelegramMenuCommand(cmd string) string {
 	return result
 }
 
+// modelPickerSelection maps a saved variant to its displayed family.
+func modelPickerSelection(current string, models []ModelOption) string {
+	for _, model := range models {
+		if model.CurrentVariantID != "" && model.CurrentVariantID == current {
+			return model.Name
+		}
+	}
+	return current
+}
+
 func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
@@ -14569,14 +14579,16 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	if len(args) == 0 {
-		if !supportsCards(p) {
+	listOnly := len(args) == 1 && strings.EqualFold(args[0], "list")
+	if len(args) == 0 || listOnly {
+		if listOnly || !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
 			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 
 			var sb strings.Builder
-			current := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
+			currentModel := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
+			current := modelPickerSelection(currentModel, models)
 			if current == "" {
 				sb.WriteString(e.i18n.T(MsgModelDefault))
 			} else {
@@ -14607,6 +14619,9 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 					line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
 				}
 				sb.WriteString(line)
+				if listOnly {
+					continue
+				}
 
 				label := m.Name
 				if m.Alias != "" {
@@ -14626,6 +14641,10 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			}
 			sb.WriteString("\n")
 			sb.WriteString(e.i18n.T(MsgModelUsage))
+			if listOnly {
+				e.reply(p, msg.ReplyCtx, sb.String())
+				return
+			}
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
@@ -19171,7 +19190,8 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-	current := e.effectiveSessionModel(agent, sessions, sessionKey)
+	currentModel := e.effectiveSessionModel(agent, sessions, sessionKey)
+	current := modelPickerSelection(currentModel, models)
 
 	var sb strings.Builder
 	if current == "" {
