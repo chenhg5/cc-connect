@@ -46,11 +46,13 @@ cc-connect 完整功能使用指南。
 | `/usage` | 查看账号/模型限额使用情况 |
 | `/compress` | 压缩当前会话的上下文（需 Agent 支持） |
 | `/provider [...]` | 管理 API Provider |
-| `/model [switch <alias>]` | 列出可用模型或按别名切换 |
+| `/model` | 选择可用模型 |
+| `/model list` | 以文本显示完整模型列表 |
+| `/model switch <别名>` | 按模型名、别名或列表序号切换 |
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
 | `/show <引用>` | 按引用查看文件、目录或代码片段 |
 | `/allow <工具名>` | 预授权工具 |
-| `/reasoning [等级]` | 查看或切换推理强度（Codex）|
+| `/reasoning [等级]` | 查看或切换推理强度（例如 Codex 或支持 `--effort` 的 Antigravity）|
 | `/mode [名称]` | 查看或切换权限模式 |
 | `/retry [新内容]` | 撤回最新一轮并重新发送，可替换为新内容（OpenCode）。别名：`/redo` |
 | `/stop` | 停止当前执行 |
@@ -77,6 +79,10 @@ cc-connect 完整功能使用指南。
 Codex `/ps` 中途引导要求 app-server 支持 `turn/steer`（codex-cli 0.166.0 或更新版本）。旧版 CLI 会返回方法不支持错误；使用此功能前请升级 Codex CLI。
 
 最新一条回复失败或不理想时，可用 `/retry`（别名 `/redo`）。在 OpenCode 会话中，它会通过 OpenCode 原生 revert API 撤回最新一条用户消息及其回复，然后原样重新发送；`/retry <新内容>` 则改用新内容发送。只能重试最新一轮；如果该轮已经调用过工具，会拒绝重试，避免重复产生外部副作用；如果 OpenCode 的最新消息和 cc-connect 记录的上一条对不上，则不撤回任何内容。如果最新一轮在用户消息之后已有 100 条及以上消息，找不到那条用户消息，`/retry` 会直接说明而不撤回。附件不会重新发送，只发文字。不支持撤回的 Agent 会提示该命令不受支持。
+
+### 在终端恢复 Claude Code 会话
+
+对于已启动的 Claude Code 会话，`/current` 会显示可复制的 `claude --resume <会话 ID>` 命令。请使用有权访问 Claude Code 会话记录的账号，在该会话的项目目录下运行。也可以在 VS Code 的集成终端中执行。
 
 ### 后台任务
 
@@ -204,7 +210,7 @@ type = "telegram"
 token = "your-telegram-bot-token"
 ```
 
-自动 steer 需要 Pi RPC，以及 Pi 0.99.0 或更高的稳定版本。仅设置 `rpc = true` 就会使用 `agent_settled` 完成边界和关联 prompt ACK，无需额外完成模式选项。不具备原生能力的其他 Agent 和 Pi JSON 模式会安全回退普通队列。语音和位置消息保持原有处理方式。显式 `/ps` 和 `/btw` 仍拒绝空闲会话。对原生 Pi RPC，它们共用 ACK 预留机制：存在尚未确认的输入、排队消息，或处于最终回复发送和 reader 交接期间时，会进入普通后续队列并收到排队回执；这适用于 `queue` 和 `steer` 两种模式。成功加入运行中任务的显式补充保留原有 P.S. 成功回执。投递状态未知时，普通消息和显式补充均暂停，直至 /stop 或 /new。
+自动 steer 需要 Pi RPC，以及 Pi 0.99.0 或更高的稳定版本。仅设置 `rpc = true` 就会使用 `agent_settled` 完成边界和关联 prompt ACK，无需额外完成模式选项。Codex 的 app-server 模式同样支持原生 steer，走 Codex 自己的轮次内输入；Codex 的 exec 模式每轮新起一个进程，没有正在跑的任务可加入，仍使用普通队列。不具备原生能力的其他 Agent 和 Pi JSON 模式会安全回退普通队列。语音和位置消息保持原有处理方式。显式 `/ps` 和 `/btw` 仍拒绝空闲会话。对原生 Pi RPC，它们共用 ACK 预留机制：存在尚未确认的输入、排队消息，或处于最终回复发送和 reader 交接期间时，会进入普通后续队列并收到排队回执；这适用于 `queue` 和 `steer` 两种模式。成功加入运行中任务的显式补充保留原有 P.S. 成功回执。投递状态未知时，普通消息和显式补充均暂停，直至 /stop 或 /new。
 
 会话启动期间，或上一条补充仍在等待确认时，新输入按进入引擎的顺序暂存，准备好后自动 steer，无需等原任务结束。文件和图片不会因为是附件就永久排到下一轮。图片使用 Pi 原生图片输入；其他文件保存后传递可读取的文件引用，不把整个文件内容塞进提示词，后续上传也不会覆盖先前文件。“等待发送”回执表示输入已暂存；只有随后收到确认，才能说明 Pi 已接受输入。如果输入随后转为普通后续任务，会补发排队通知，结束等待状态。最终回复发送或 reader 交接期间到达的输入直接收到排队回执，并保持为普通后续任务。接受不代表模型已经读取。
 
@@ -446,6 +452,12 @@ Cursor 项目可在 `[projects.agent.options]` 中设置可选的 `instructions_
 > 会记录一条警告并照常发送消息，此时模型若调用 `question`，这一轮仍可能卡住。模型仍然
 > 可以用普通聊天文字向用户提问和确认。
 
+> **OpenCode 推理强度：** 在 `[projects.agent.options]` 里设 `variant`
+> （例如 `variant = "high"`）会给 `opencode run` 传 `--variant`，也可以运行时用
+> `/reasoning` 切换。可用的变体取决于 provider／模型（OpenAI 模型有 `minimal`
+> 到 `xhigh`，Anthropic 模型有 `high` 和 `max`）；不设 `variant` 就不传这个参数，
+> 由 OpenCode 用模型默认值。
+
 ### 配置示例
 
 ```toml
@@ -603,6 +615,7 @@ model_scope = "session"   # "global"（默认）或 "session"
 - `/provider switch` 之后，如果新 provider 配了 `models` 列表而当前会话固定的模型不在里面，回复里会提醒；请重新给会话切一次模型，否则下一轮可能失败。没配 `models` 的 provider 不检查，其他会话固定的模型也不检查。`opencode` 会把固定的模型放到提供它的那个 provider 上跑，所以只有所有已配置的 provider 都不提供它时才提醒。
 - 管理 API `POST /api/v1/projects/{name}/model` 默认改的是项目默认模型；带上 `session_key` 则只固定那个会话（见管理 API 文档）。
 - 把 `model_scope` 改回 `global` 后，已保存的固定模型会保留（再切回 `session` 时重新生效）；正在运行的会话在重启前继续用固定的模型。
+- 使用 `opencode` agent 时，`/reasoning <强度>` 也按这个范围生效：把推理强度固定到当前会话，保留 agent 会话 ID 和对话历史（回复进行中发的改动等这条回复结束后生效），其他会话和新会话的默认推理强度不变。`/reasoning` 显示当前会话的推理强度。其他 agent 的 `/reasoning` 仍是全局行为。
 
 ---
 
@@ -925,6 +938,8 @@ fi
 ```
 
 cc-connect 启动 Claude Code 子进程时会在环境中设置 `CC_CONNECT_PERMISSION_HOOK_SKIP=1`。当你的 hook 检测到这个变量时，说明它运行在 Claude Code 内部（结果会被丢弃）——跳过昂贵的逻辑即可。cc-connect 在自己执行 hook 时会剥离这个变量，所以第二次执行会正常运行。
+
+如果 Claude Code 上报 hook 明确要求确认，cc-connect 会显示审批提示，跳过 hook 的重复执行。绕过模式和「全部允许」也遵循此规则。在 `dontAsk` 模式下，请求会被拒绝。
 
 ---
 

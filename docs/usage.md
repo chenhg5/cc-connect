@@ -45,10 +45,12 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/usage` | Show account/model quota usage (if supported) |
 | `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
-| `/model [switch <alias>]` | List available models or switch by alias |
+| `/model` | Choose an available model |
+| `/model list` | Show the full model list as text |
+| `/model switch <alias>` | Switch by model name, alias, or list number |
 | `/dir [path]` | Show or switch the agent work directory |
 | `/allow <tool>` | Pre-allow a tool (next session) |
-| `/reasoning [level]` | View or switch reasoning effort (Codex) |
+| `/reasoning [level]` | View or switch reasoning effort (for example, Codex or Antigravity with `--effort`) |
 | `/mode [name]` | View or switch permission mode |
 | `/retry [new text]` | Revert the latest turn and resend it, optionally with new text (OpenCode). Alias: `/redo` |
 | `/stop` | Stop current execution |
@@ -75,6 +77,10 @@ With Pi, enable `rpc = true` for native steering: the supplement is queued for t
 Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
 
 Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
+
+### Resume a Claude Code session in a terminal
+
+For an active Claude Code session, `/current` includes a copyable `claude --resume <session-id>` command. Run it from the session’s project directory under the account that can access its Claude Code transcript, including in VS Code’s integrated terminal.
 
 ### Background tasks
 
@@ -233,7 +239,7 @@ type = "telegram"
 token = "your-telegram-bot-token"
 ```
 
-Automatic steering requires Pi RPC and Pi 0.99.0 or a newer stable release. `rpc = true` always uses the settled-turn lifecycle and correlated prompt acknowledgments; no additional completion option is needed. Other agents without the native capability and Pi JSON mode safely use the ordinary queue. Voice and location messages retain their existing behavior. Explicit `/ps` and `/btw` still reject idle sessions. For native Pi RPC, they share the ACK reservation: when another acknowledgment is outstanding, inputs are queued, or final delivery or reader handoff is in progress, they become ordinary queued follow-ups with a queue receipt. This applies in both `queue` and `steer` modes. An accepted supplement to the running task retains the P.S. success receipt. Unconfirmed delivery pauses both ordinary and explicit supplements until reset or stop.
+Automatic steering requires Pi RPC and Pi 0.99.0 or a newer stable release. `rpc = true` always uses the settled-turn lifecycle and correlated prompt acknowledgments; no additional completion option is needed. Codex in app-server mode also steers natively, through the harness's own mid-turn input; Codex in exec mode starts one process per turn, so there is no running task to join and it keeps the ordinary queue. Other agents without the native capability and Pi JSON mode safely use the ordinary queue. Voice and location messages retain their existing behavior. Explicit `/ps` and `/btw` still reject idle sessions. For native Pi RPC, they share the ACK reservation: when another acknowledgment is outstanding, inputs are queued, or final delivery or reader handoff is in progress, they become ordinary queued follow-ups with a queue receipt. This applies in both `queue` and `steer` modes. An accepted supplement to the running task retains the P.S. success receipt. Unconfirmed delivery pauses both ordinary and explicit supplements until reset or stop.
 
 Inputs arriving while the session starts, or while a previous supplement awaits acknowledgment, wait in receive order and automatically steer once ready. Files and images do not create a permanent next-turn queue barrier. Images use Pi's native image input; other files are saved and passed as readable file references. Files are not inlined into the prompt, and later uploads do not overwrite earlier files. The waiting receipt means the input is buffered; only a subsequent acknowledgment confirms that Pi accepted it. If the input instead becomes an ordinary follow-up, a queue notice resolves the waiting receipt. Inputs arriving during final delivery or reader handoff receive the queue receipt immediately and remain ordinary follow-ups. Acceptance does not mean the model has already consumed it.
 
@@ -488,6 +494,12 @@ the turn explicitly. Leave it unset to keep the existing prompt behavior.
 > hang if the model calls `question`. The model can still ask for clarification
 > as ordinary chat text.
 
+> **OpenCode reasoning level:** set `variant` in `[projects.agent.options]`
+> (for example `variant = "high"`) to pass `--variant` to `opencode run`, or
+> switch it at runtime with `/reasoning`. Variants are provider/model-specific
+> (OpenAI models offer `minimal` to `xhigh`, Anthropic models `high` and `max`);
+> without `variant` the flag is omitted and OpenCode uses the model's default.
+
 ### Configuration
 
 ```toml
@@ -654,6 +666,7 @@ With `model_scope = "session"`:
 - After `/provider switch`, if the new provider lists its models and the current session's pinned model is not among them, the reply warns you; switch the session model again, or the next turn may fail. Providers without a `models` list are not checked, and other sessions' pins are not checked. With `opencode`, which runs a pinned model on whichever configured provider serves it, the warning only appears when no configured provider serves the pin.
 - The management API `POST /api/v1/projects/{name}/model` changes the project default unless you pass `session_key`, which pins that session instead (see the management API docs).
 - Changing `model_scope` back to `global` keeps the stored pins (they apply again if you switch back to `session`); running sessions keep their pinned model until they restart.
+- `/reasoning <effort>` follows the same scope with the `opencode` agent: it pins the reasoning effort to the current session, keeps the agent session ID and the conversation history (a change sent while a reply is running applies after it finishes), and leaves the default effort for other and new sessions unchanged. `/reasoning` shows the current session's effort. Other agents keep the global `/reasoning` behaviour.
 
 ---
 
@@ -1060,7 +1073,27 @@ fi
 
 cc-connect sets `CC_CONNECT_PERMISSION_HOOK_SKIP=1` in the Claude Code subprocess environment. When your hook sees this variable, it's running inside Claude Code (result will be discarded) — skip the expensive work. cc-connect strips this variable when it runs the hook itself, so the second execution proceeds normally.
 
+When Claude Code reports that a hook explicitly asked for approval, cc-connect shows the permission prompt without rerunning the hook. This applies in bypass mode and after **Allow All**. In `dontAsk` mode, the request is denied.
+
 ---
+
+## Project permission review
+
+Enable `[projects.permission_review]` to require a named approver for each
+tool permission request reported to cc-connect. Set `approvers` to explicit
+`platform:user_id` entries and `timeout_secs` to a value from 1 to 86400.
+A reviewer needs the platform's normal access to the conversation. To let a
+different person review, send requests in a shared Feishu/Lark conversation
+with interactive cards enabled. Approvals on private cards still have the
+platform's requester restriction. Feishu/Lark interactive cards currently
+support this policy. Other delivery paths deny tool permission requests when
+the policy is enabled and a reviewer cannot be reached.
+
+Each card allows or denies only the displayed tool call. Text replies,
+background allow commands, and previous Allow All decisions cannot grant a
+managed request. The card stops accepting decisions at its displayed deadline.
+The policy covers requests reported by the agent. Select an agent permission
+mode that reports the actions you intend to review.
 
 ## Voice Messages (Speech-to-Text)
 

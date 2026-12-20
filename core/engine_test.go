@@ -852,11 +852,16 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 
 type stubProviderModelAgent struct {
 	stubProviderAgent
-	model string
+	model       string
+	modelWrites []string
 }
 
-func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
-func (a *stubProviderModelAgent) GetModel() string      { return a.model }
+func (a *stubProviderModelAgent) SetModel(model string) {
+	a.model = model
+	a.modelWrites = append(a.modelWrites, model)
+}
+
+func (a *stubProviderModelAgent) GetModel() string { return a.model }
 func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
 	return nil
 }
@@ -5409,10 +5414,7 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
 		t.Fatalf("other chat's session = %+v, want it untouched", got)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
 		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
 	}
@@ -5802,6 +5804,55 @@ func TestCmdModel_AllSwitchRefusesOtherProviderModel(t *testing.T) {
 	if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.4" {
 		t.Fatalf("next request model = %q, want gpt-5.4", model)
 	}
+}
+
+func TestCmdModel_ListShowsFullCatalogAsTextOnCardPlatform(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := &stubStrictModelAgent{models: []ModelOption{
+		{Name: "model-first"}, {Name: "model-second"}, {Name: "model-third"},
+		{Name: "model-fourth"}, {Name: "model-fifth"}, {Name: "model-sixth"},
+	}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.cmdModel(p, &Message{SessionKey: "card:user1", ReplyCtx: "ctx"}, []string{"list"})
+	sent := p.getSent()
+	if len(p.repliedCards) != 0 || len(sent) != 1 ||
+		!strings.Contains(sent[0], "1. model-first") || !strings.Contains(sent[0], "6. model-sixth") {
+		t.Fatalf("expected an untruncated text catalog, got %v and %d cards", sent, len(p.repliedCards))
+	}
+}
+
+func TestCmdModel_MarksSavedFamilyVariant(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "family-high"},
+		models: []ModelOption{
+			{Name: "other"},
+			{Name: "family", CurrentVariantID: "family-high"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	msg := &Message{SessionKey: "card:user1", ReplyCtx: "ctx"}
+
+	e.cmdModel(p, msg, []string{"list"})
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "> 2. family") || strings.Contains(sent[0], "family-high") {
+		t.Fatalf("expected the family to be displayed and marked, got %v", sent)
+	}
+	e.cmdModel(p, msg, nil)
+	if len(p.repliedCards) != 1 {
+		t.Fatalf("expected the model picker card, got %d cards", len(p.repliedCards))
+	}
+	for _, elem := range p.repliedCards[0].Elements {
+		if selectElem, ok := elem.(CardSelect); ok {
+			if selectElem.InitValue != "act:/model switch 2" || agent.GetModel() != "family-high" {
+				t.Fatalf("unexpected selection %q or stored model %q", selectElem.InitValue, agent.GetModel())
+			}
+			return
+		}
+	}
+	t.Fatal("model picker card is missing its selector")
 }
 
 func TestCmdModel_UpdatesActiveProviderModel(t *testing.T) {
@@ -7088,6 +7139,9 @@ func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
 	e.cmdProvider(p, msg, []string{"switch", "custom"})
 	if got := agent.model; got != "" {
 		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
+	}
+	if got, want := agent.modelWrites, []string{"aiapi/deepseek-v4.1-flash", ""}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("model writes across two provider switches = %q, want %q", got, want)
 	}
 }
 

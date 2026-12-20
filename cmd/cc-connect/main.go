@@ -593,6 +593,7 @@ func main() {
 
 		// Wire admin allowlist for privileged commands
 		engine.SetAdminFrom(proj.AdminFrom)
+		applyPermissionReview(engine, proj.PermissionReview)
 
 		// Wire per-user role-based policies
 		if proj.Users != nil {
@@ -1244,7 +1245,15 @@ func main() {
 			}
 			return config.AddPlatformToProject(projectName, config.PlatformConfig{Type: platType, Options: opts}, workDir, agentType)
 		})
-		mgmtSrv.SetRemoveProject(config.RemoveProject)
+		mgmtSrv.SetRemoveProject(func(projectName string) error {
+			if err := config.RemoveProject(projectName); err != nil {
+				if errors.Is(err, config.ErrLastProject) {
+					return core.ErrLastProject
+				}
+				return err
+			}
+			return nil
+		})
 		mgmtSrv.SetSaveProjectSettings(func(name string, u core.ProjectSettingsUpdate) error {
 			return config.SaveProjectSettings(name, config.ProjectSettingsUpdate{
 				Language:             u.Language,
@@ -2066,6 +2075,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload admin allowlist
 	engine.SetAdminFrom(proj.AdminFrom)
+	applyPermissionReview(engine, proj.PermissionReview)
 
 	// Reload per-user role-based policies
 	if proj.Users != nil {
@@ -2076,6 +2086,14 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	slog.Info("config reloaded", "project", projName)
 	return result, nil
+}
+
+func applyPermissionReview(engine *core.Engine, policy *config.PermissionReviewConfig) {
+	if policy == nil {
+		engine.SetPermissionReview(nil, 0)
+		return
+	}
+	engine.SetPermissionReview(policy.Approvers, time.Duration(policy.TimeoutSecs)*time.Second)
 }
 
 func buildUserRoleManager(uc *config.UsersConfig) *core.UserRoleManager {
