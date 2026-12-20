@@ -708,6 +708,8 @@ type interactiveState struct {
 	stopCh                   chan struct{}
 	stopped                  bool
 	turnCancelled            bool // set when a graceful ACP CancelTurn aborted the live turn
+	turnHooks                *turnHookScope
+	stoppedHookGeneration    uint64 // prevents late registration by a stopped turn
 	pending                  *pendingPermission
 	pendingUserInput         *pendingUserInput
 	pendingMessages          []queuedMessage  // messages queued while session was busy
@@ -1060,6 +1062,37 @@ func (s *interactiveState) isStopped() bool {
 	return s.stopped
 }
 
+type turnHookScope struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+}
+
+func (s *interactiveState) beginTurnHooks(parent context.Context, session *Session, generation uint64) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	scope := &turnHookScope{ctx: ctx, cancel: cancel}
+
+	s.mu.Lock()
+	if s.stopped || (generation != 0 && (generation == s.stoppedHookGeneration || !session.ownsBusyLock(generation))) {
+		s.mu.Unlock()
+		cancel()
+		return ctx, cancel
+	}
+	if s.turnHooks != nil {
+		s.turnHooks.cancel()
+	}
+	s.turnHooks = scope
+	s.mu.Unlock()
+
+	return ctx, func() {
+		cancel()
+		s.mu.Lock()
+		if s.turnHooks == scope {
+			s.turnHooks = nil
+		}
+		s.mu.Unlock()
+	}
+}
+
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1067,6 +1100,9 @@ func (s *interactiveState) markStopped() {
 		return
 	}
 	s.stopped = true
+	if s.turnHooks != nil {
+		s.turnHooks.cancel()
+	}
 	if s.stopCh == nil {
 		s.stopCh = make(chan struct{})
 	}
@@ -1999,7 +2035,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		return fmt.Errorf("cron job %q rejected: engine shutting down", job.ID)
 	}
 
-	e.hooks.Emit(HookEvent{
+	e.hooks.EmitContext(e.ctx, HookEvent{
 		Event:      HookEventCronTriggered,
 		SessionKey: job.SessionKey,
 		Content:    job.Prompt,
@@ -2234,7 +2270,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 		return fmt.Errorf("timer job %q rejected: engine shutting down", job.ID)
 	}
 
-	e.hooks.Emit(HookEvent{
+	e.hooks.EmitContext(e.ctx, HookEvent{
 		Event:      HookEventTimerTriggered,
 		SessionKey: job.SessionKey,
 		Content:    job.Prompt,
@@ -3844,7 +3880,7 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		)
 	}
 
-	e.hooks.Emit(HookEvent{
+	e.hooks.EmitContext(e.ctx, HookEvent{
 		Event:      HookEventMessageReceived,
 		SessionKey: msg.SessionKey,
 		Platform:   msg.Platform,
@@ -6239,7 +6275,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		unlockModel()
 		if err != nil {
 			slog.Error("failed to start interactive session", "error", err, "elapsed", startElapsed)
-			e.hooks.Emit(HookEvent{
+			e.hooks.EmitContext(e.ctx, HookEvent{
 				Event:      HookEventError,
 				SessionKey: sessionKey,
 				Platform:   p.Name(),
@@ -6308,7 +6344,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 
 	slog.Info("session spawned", "session_key", sessionKey, "agent_session", session.GetAgentSessionID(), "is_resume", isResume, "elapsed", startElapsed)
 
-	e.hooks.Emit(HookEvent{
+	e.hooks.EmitContext(e.ctx, HookEvent{
 		Event:      HookEventSessionStarted,
 		SessionKey: sessionKey,
 		Platform:   p.Name(),
@@ -7548,7 +7584,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					var class string
 					userMsg, class = e.agentErrorReply(event.Error)
 					slog.Error("unsolicited agent error", "error", event.Error, "error_class", class, "session", sessionKey)
-					e.hooks.Emit(HookEvent{
+					e.hooks.EmitContext(ctx, HookEvent{
 						Event:      HookEventError,
 						SessionKey: sessionKey,
 						Platform:   p.Name(),
@@ -7663,6 +7699,9 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 }
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
+	hookCtx, endHooks := state.beginTurnHooks(e.ctx, session, lockGen)
+	defer endHooks()
+
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
@@ -8722,14 +8761,24 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					permLimit = permLimit * 8 / 5
 				}
 				toolInput := truncateIf(event.ToolInput, permLimit)
+				prompt := e.i18n.Tf(MsgPermissionPrompt, event.ToolName, toolInput)
+				var labels []string
 				if state.backgroundState() {
 					laneID := state.laneIDSnapshot()
 					prefix := e.i18n.Tf(MsgBgPermissionPrefix, laneID, laneID)
-					prompt := prefix + "\n\n" + e.i18n.Tf(MsgPermCardBody, event.ToolName, toolInput)
-					e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID, prefix)
-				} else {
-					prompt := e.i18n.Tf(MsgPermissionPrompt, event.ToolName, toolInput)
-					e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID)
+					prompt = prefix + "\n\n" + e.i18n.Tf(MsgPermCardBody, event.ToolName, toolInput)
+					labels = append(labels, prefix)
+				}
+				permissionHookCtx := hookCtx
+				cancelPermissionHook := func() {}
+				if !turnDeadlineAt.IsZero() {
+					permissionHookCtx, cancelPermissionHook = context.WithDeadline(hookCtx, turnDeadlineAt)
+				}
+				e.emitPermissionHook(permissionHookCtx, p, prompt, event.ToolName)
+				ownerDone := permissionHookCtx.Err() != nil
+				cancelPermissionHook()
+				if !ownerDone {
+					e.sendPermissionPrompt(p, replyCtx, prompt, event.ToolName, toolInput, pending.CallbackID, labels...)
 				}
 			}
 			if state.backgroundState() {
@@ -8744,12 +8793,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			if pending.review != nil {
-				turnExpired, stopped := e.waitForPermissionReview(state, agentSession, p, replyCtx, pending, event.ToolInput, turnDeadlineCh, stopCh)
+				turnExpired, stopped := e.waitForPermissionReview(hookCtx, state, agentSession, p, replyCtx, pending, event.ToolInput, turnDeadlineCh, stopCh)
 				if turnExpired {
 					expireTurn()
 				}
-				if turnExpired || stopped {
+				if turnExpired || (stopped && hookCtx.Err() == nil) {
 					e.cleanupInteractiveState(sessionKey, state)
+				}
+				if turnExpired || stopped {
 					return
 				}
 			} else {
@@ -9383,7 +9434,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				if !isSilent {
-					e.hooks.Emit(HookEvent{
+					e.hooks.EmitContext(hookCtx, HookEvent{
 						Event:      HookEventMessageSent,
 						SessionKey: sessionKey,
 						Platform:   p.Name(),
@@ -9582,7 +9633,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				toolCount = 0
 				turnStart = time.Now()
 				if turnDeadlineTimer != nil {
-					turnDeadlineTimer.Reset(e.maxTurnTime)
+					turnDeadlineAt = turnStart.Add(e.maxTurnTime)
+					turnDeadlineTimer.Reset(time.Until(turnDeadlineAt))
 				}
 				firstEventLogged = false
 				waitStart = time.Now()
@@ -9735,7 +9787,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if event.Error != nil {
 				userMsg, class := e.agentErrorReply(event.Error)
 				slog.Error("agent error", "error", event.Error, "error_class", class)
-				e.hooks.Emit(HookEvent{
+				e.hooks.EmitContext(hookCtx, HookEvent{
 					Event:      HookEventError,
 					SessionKey: sessionKey,
 					Platform:   p.Name(),
@@ -15826,6 +15878,9 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 	e.stopUnsolicitedReader(state)
 
 	state.mu.Lock()
+	if state.busySession != nil {
+		state.stoppedHookGeneration, _ = state.busySession.busyLockSnapshot()
+	}
 	pending := state.pending
 	state.pending = nil
 	state.pendingUserInput = nil // a cancelled turn can no longer accept answers
@@ -15880,6 +15935,9 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		state.mu.Lock()
 		state.eventsNeedResync = true
 		state.turnCancelled = true
+		if state.turnHooks != nil {
+			state.turnHooks.cancel()
+		}
 		state.mu.Unlock()
 
 		cancelErr := canceller.CancelTurn()
@@ -17640,16 +17698,18 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 	return state, p, replyCtx, nil
 }
 
-// sendPermissionPrompt sends a permission prompt with interactive buttons when
-// the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
-func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string, label ...string) {
-	e.hooks.Emit(HookEvent{
+func (e *Engine) emitPermissionHook(ctx context.Context, p Platform, prompt, toolName string) {
+	e.hooks.EmitContext(ctx, HookEvent{
 		Event:    HookEventPermissionRequested,
 		Platform: p.Name(),
 		Content:  prompt,
 		Extra:    map[string]any{"tool_name": toolName},
 	})
+}
 
+// sendPermissionPrompt sends a permission prompt with interactive buttons when
+// the platform supports them. Fallback chain: InlineButtonSender → CardSender → plain text.
+func (e *Engine) sendPermissionPrompt(p Platform, replyCtx any, prompt, toolName, toolInput, callbackID string, label ...string) {
 	prefix := ""
 	if len(label) > 0 {
 		prefix = strings.TrimSpace(label[0])
