@@ -111,11 +111,15 @@ type botFactory func(token string, onUpdate func(context.Context, *models.Update
 type Platform struct {
 	token                  string
 	allowFrom              string
+	allowChat              string // group/supergroup chat IDs allowed to reach the bot; empty or "*" = all
 	strictInbound          bool
 	strictEngine           *core.Engine
 	groupReplyAll          bool
 	shareSessionInChannel  bool
 	enableReactions        bool
+	forwardStickers        bool
+	quietGroupQueueNotice  bool   // skip "message queued" acks in groups
+	reactionEmoji          string // emoji used when enableReactions is on; default ⚡
 	wakeWords              []string
 	expandAutoDetails      bool
 	progressStyle          string // "legacy" | "compact" — telegram has no rich card, so "card" is mapped to "compact"
@@ -153,6 +157,7 @@ func New(opts map[string]any) (core.Platform, error) {
 	}
 	allowFrom, _ := opts["allow_from"].(string)
 	core.CheckAllowFrom("telegram", allowFrom)
+	allowChat, _ := opts["allow_chat"].(string)
 
 	// Build HTTP client with optional proxy support.
 	// Timeout must exceed the server-side long-poll duration (pollTimeout − 1s = 59s)
@@ -220,6 +225,13 @@ func New(opts map[string]any) (core.Platform, error) {
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
 	enableReactions, _ := opts["enable_reactions"].(bool)
+	forwardStickers, _ := opts["forward_stickers"].(bool)
+	quietGroupQueueNotice, _ := opts["quiet_group_queue_notice"].(bool)
+	reactionEmoji, _ := opts["reaction_emoji"].(string)
+	reactionEmoji = strings.TrimSpace(reactionEmoji)
+	if reactionEmoji == "" {
+		reactionEmoji = defaultReactionEmoji
+	}
 	expandAutoDetails, _ := opts["expand_auto_details"].(bool)
 
 	// Default to "compact" so streaming edits work out of the box. Telegram has
@@ -248,10 +260,14 @@ func New(opts map[string]any) (core.Platform, error) {
 	return &Platform{
 		token:                 token,
 		allowFrom:             allowFrom,
+		allowChat:             allowChat,
 		strictInbound:         strictInbound,
 		groupReplyAll:         groupReplyAll,
 		shareSessionInChannel: shareSessionInChannel,
 		enableReactions:       enableReactions,
+		forwardStickers:       forwardStickers,
+		quietGroupQueueNotice: quietGroupQueueNotice,
+		reactionEmoji:         reactionEmoji,
 		wakeWords:             wakeWords,
 		expandAutoDetails:     expandAutoDetails,
 		progressStyle:         progressStyle,
@@ -520,6 +536,10 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 	if msg.Chat.IsForum || !isGroup {
 		threadID = msg.MessageThreadID
 	}
+	if isGroup && !p.groupChatAllowed(msg.Chat.ID) {
+		slog.Debug("telegram: message from unauthorized group chat", "chat", msg.Chat.ID)
+		return
+	}
 	sessionKey := p.buildSessionKey(msg.Chat.ID, threadID, msg.From.ID)
 	channelKey := buildChannelKey(msg.Chat.ID, threadID)
 
@@ -560,14 +580,14 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 				_ = p.strictEngine.CancelInbound(delivery.token)
 			} else if p.enableReactions {
 				// A strict delivery must be durably claimed before this outbound effect.
-				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
+				go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, p.incomingReactionEmoji())
 			}
 		}()
 	}
 
 	rctx := replyContext{chatID: msg.Chat.ID, threadID: threadID, messageID: msg.ID}
 	if p.enableReactions && delivery == nil {
-		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, "⚡")
+		go p.reactToMessage(ctx, msg.Chat.ID, msg.ID, p.incomingReactionEmoji())
 	}
 	botName := p.botUsername()
 
@@ -576,6 +596,20 @@ func (p *Platform) handleMessage(ctx context.Context, msg *models.Message) {
 			SessionKey: sessionKey, Platform: "telegram",
 			UserID: userID, UserName: userName, ChatName: chatName,
 			Content:    formatDiceContent(msg.Dice),
+			MessageID:  strconv.Itoa(msg.ID),
+			ChannelKey: channelKey,
+			ReplyCtx:   rctx,
+		}, msg, delivery)
+		return
+	}
+
+	// Stickers are ignored unless forward_stickers is set, so enabling this
+	// platform does not start agent turns for every sticker by default.
+	if msg.Sticker != nil && p.forwardStickers {
+		p.dispatchMessage(&core.Message{
+			SessionKey: sessionKey, Platform: "telegram",
+			UserID: userID, UserName: userName, ChatName: chatName,
+			Content:    formatStickerContent(msg.Sticker),
 			MessageID:  strconv.Itoa(msg.ID),
 			ChannelKey: channelKey,
 			ReplyCtx:   rctx,
@@ -731,6 +765,9 @@ func (p *Platform) dispatchMessage(msg *core.Message, tgMsg *models.Message, del
 	if len(extras) > 0 {
 		msg.ExtraContent = strings.Join(extras, "\n")
 	}
+	if p.quietGroupQueueNotice && (tgMsg.Chat.Type == models.ChatTypeGroup || tgMsg.Chat.Type == models.ChatTypeSupergroup) {
+		msg.QuietQueueNotice = true
+	}
 
 	handler := p.messageHandler()
 	if handler == nil {
@@ -766,6 +803,18 @@ func (p *Platform) messageHandler() core.MessageHandler {
 	return p.handler
 }
 
+// defaultReactionEmoji is the reaction added to incoming messages when
+// enable_reactions is on and reaction_emoji is not set.
+const defaultReactionEmoji = "⚡"
+
+// incomingReactionEmoji returns the configured reaction for incoming messages.
+func (p *Platform) incomingReactionEmoji() string {
+	if p.reactionEmoji == "" {
+		return defaultReactionEmoji
+	}
+	return p.reactionEmoji
+}
+
 // reactToMessage sets an emoji reaction on a Telegram message.
 // It is called asynchronously so it never blocks the message dispatch path.
 func (p *Platform) reactToMessage(ctx context.Context, chatID int64, messageID int, emoji string) {
@@ -783,6 +832,16 @@ func (p *Platform) reactToMessage(ctx context.Context, chatID int64, messageID i
 	}); err != nil {
 		slog.Debug("telegram: set reaction failed", "error", err)
 	}
+}
+
+// groupChatAllowed reports whether a group or supergroup chat passes the
+// allow_chat filter. Private chats are not filtered here; allow_from covers them.
+func (p *Platform) groupChatAllowed(chatID int64) bool {
+	return core.AllowList(p.allowChat, strconv.FormatInt(chatID, 10))
+}
+
+func isTelegramGroupChat(t models.ChatType) bool {
+	return t == models.ChatTypeGroup || t == models.ChatTypeSupergroup
 }
 
 func (p *Platform) buildSessionKey(chatID int64, threadID int, userID int64) string {
@@ -811,6 +870,31 @@ func stripBotMention(text, botName string) string {
 	}
 	text = strings.ReplaceAll(text, "@"+botName, "")
 	return strings.TrimSpace(text)
+}
+
+// formatStickerContent describes a sticker as text instead of downloading it.
+// Stickers are often animated (.tgs) or video (.webm) and cannot be passed as
+// images directly, so the agent gets the emoji, the pack name and the file_id;
+// the file_id lets a tool that has the bot token download the sticker if needed.
+func formatStickerContent(sticker *models.Sticker) string {
+	var b strings.Builder
+	b.WriteString("[Telegram sticker]")
+	if emoji := strings.TrimSpace(sticker.Emoji); emoji != "" {
+		b.WriteString("\nemoji: " + emoji)
+	}
+	if set := strings.TrimSpace(sticker.SetName); set != "" {
+		b.WriteString("\nset: " + set)
+	}
+	switch {
+	case sticker.IsAnimated:
+		b.WriteString("\nformat: animated (tgs)")
+	case sticker.IsVideo:
+		b.WriteString("\nformat: video (webm)")
+	default:
+		b.WriteString("\nformat: static (webp)")
+	}
+	b.WriteString("\nfile_id: " + strings.TrimSpace(sticker.FileID))
+	return b.String()
 }
 
 // formatDiceContent renders a Telegram dice/animated-emoji message (🎲🎯🏀⚽🎳🎰)
@@ -1017,6 +1101,10 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		slog.Debug("telegram: callback from unauthorized user", "user", userID)
 		return
 	}
+	if isTelegramGroupChat(msg.Chat.Type) && !p.groupChatAllowed(chatID) {
+		slog.Debug("telegram: callback from unauthorized group chat", "chat", chatID)
+		return
+	}
 
 	// Answer the callback to clear the loading indicator
 	if _, err := bot.AnswerCallbackQuery(ctx, &tgbot.AnswerCallbackQueryParams{CallbackQueryID: cb.ID}); err != nil {
@@ -1125,27 +1213,23 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		return
 	}
 
-	// Permission callbacks (perm:allow, perm:deny, perm:allow_all)
-	var responseText string
-	switch data {
-	case "perm:allow":
-		responseText = "allow"
-	case "perm:deny":
-		responseText = "deny"
-	case "perm:allow_all":
-		responseText = "allow all"
-	default:
+	request, action, ok := core.ParsePermissionButton(data)
+	if !ok {
 		slog.Debug("telegram: unknown callback data", "data_len", len(data))
 		return
 	}
+	responseText := strings.ReplaceAll(action, "_", " ")
+	if request != "" {
+		responseText = data
+	}
 
-	choiceLabel := responseText
-	switch data {
-	case "perm:allow":
+	var choiceLabel string
+	switch action {
+	case "allow":
 		choiceLabel = "✅ Allowed"
-	case "perm:deny":
+	case "deny":
 		choiceLabel = "❌ Denied"
-	case "perm:allow_all":
+	case "allow_all":
 		choiceLabel = "✅ Allow All"
 	}
 
@@ -1713,6 +1797,8 @@ func telegramAudioFileExt(format string) string {
 		return strings.ToLower(strings.TrimSpace(format))
 	}
 }
+
+func (*Platform) SupportsScopedPermissionButtons() bool { return true }
 
 // SendWithButtons sends a message with an inline keyboard.
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {

@@ -32,6 +32,7 @@ func init() {
 type Agent struct {
 	workDir              string
 	model                string
+	variant              string // passed as --variant (model variant / reasoning effort)
 	mode                 string
 	cmd                  string   // CLI binary name, default "opencode"
 	cliExtraArgs         []string // extra args from cmd after the binary name
@@ -69,6 +70,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir = "."
 	}
 	model, _ := opts["model"].(string)
+	variant, _ := opts["variant"].(string)
+	variant = normalizeVariant(variant)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "opencode")
@@ -88,6 +91,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	return &Agent{
 		workDir:              workDir,
 		model:                model,
+		variant:              variant,
 		mode:                 mode,
 		cmd:                  cmd,
 		cliExtraArgs:         extraArgs,
@@ -185,6 +189,33 @@ func normalizeModelOptions(models []core.ModelOption) []core.ModelOption {
 		return normalized[i].Name < normalized[j].Name
 	})
 	return normalized
+}
+
+// opencodeVariants are the reasoning levels offered by /reasoning. OpenCode
+// variants are provider/model-specific; these cover the common ones
+// (OpenAI minimal..xhigh, Anthropic high/max). Any other value can still be
+// set with the `variant` option.
+var opencodeVariants = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// normalizeVariant trims the value and maps common aliases to OpenCode's
+// variant names. Unknown values are kept as given, because variants are
+// provider-specific.
+func normalizeVariant(raw string) string {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "min":
+		return "minimal"
+	case "med":
+		return "medium"
+	case "x-high":
+		return "xhigh"
+	case "maximum":
+		return "max"
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(v)
+	default:
+		return v
+	}
 }
 
 func normalizeMode(raw string) string {
@@ -501,23 +532,56 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "", "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default.
+// When the model belongs to a configured provider, that provider's env is
+// used for this session only; the shared active provider is unchanged.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
+}
+
+// StartSessionWithReasoningEffort starts or resumes a session with a
+// per-session model and reasoning effort (passed as --variant) without
+// changing the agent defaults. An empty model or effort uses the default.
+func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, variantOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
+	variant := a.variant
+	if variantOverride != "" {
+		variant = variantOverride
+	}
 	mode := a.mode
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	if modelOverride != "" {
+		model = modelOverride
+		extraEnv = append(extraEnv, a.providerEnvForModelLocked(modelOverride)...)
+	} else {
+		extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	}
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
-	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+	if modelOverride == "" && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
-	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	s.variant = variant
+	return s, nil
 }
 
 // withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the
@@ -630,6 +694,28 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Standard mode", DescZh: "标准模式"},
 		{Key: "yolo", Name: "YOLO", NameZh: "全自动", Desc: "Auto-approve all tool calls", DescZh: "自动批准所有工具调用"},
 	}
+}
+
+// -- ReasoningEffortSwitcher --
+
+// SetReasoningEffort sets the OpenCode model variant passed as --variant to
+// sessions started afterwards. An empty effort drops the flag, so OpenCode
+// uses the model's default variant.
+func (a *Agent) SetReasoningEffort(effort string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.variant = normalizeVariant(effort)
+	slog.Info("opencode: variant changed", "variant", a.variant)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.variant
+}
+
+func (a *Agent) AvailableReasoningEfforts() []string {
+	return append([]string(nil), opencodeVariants...)
 }
 
 // -- ContextCompressor --
@@ -807,7 +893,50 @@ func (a *Agent) providerEnvLocked() []string {
 	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
 		return nil
 	}
-	p := a.providers[a.activeIdx]
+	return providerEnv(a.providers[a.activeIdx])
+}
+
+// ResolvesPinnedModelProvider reports that a pinned session model runs on the
+// provider that serves it (see providerEnvForModelLocked), not only on the
+// active provider.
+func (a *Agent) ResolvesPinnedModelProvider() bool { return true }
+
+// providerEnvForModelLocked returns the env of the provider serving model:
+// the active provider when it serves it, otherwise the first provider whose
+// model or model list contains it, otherwise the provider named by the
+// "<provider>/" prefix, otherwise the active provider.
+func (a *Agent) providerEnvForModelLocked(model string) []string {
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) && providerServesModel(a.providers[a.activeIdx], model) {
+		return providerEnv(a.providers[a.activeIdx])
+	}
+	for _, p := range a.providers {
+		if providerServesModel(p, model) {
+			return providerEnv(p)
+		}
+	}
+	if providerName, _, ok := strings.Cut(model, "/"); ok {
+		for _, p := range a.providers {
+			if strings.EqualFold(p.Name, providerName) {
+				return providerEnv(p)
+			}
+		}
+	}
+	return a.providerEnvLocked()
+}
+
+func providerServesModel(p core.ProviderConfig, model string) bool {
+	if p.Model == model {
+		return true
+	}
+	for _, option := range p.Models {
+		if option.Name == model {
+			return true
+		}
+	}
+	return false
+}
+
+func providerEnv(p core.ProviderConfig) []string {
 	var env []string
 	if p.APIKey != "" {
 		env = append(env, "ANTHROPIC_API_KEY="+p.APIKey)

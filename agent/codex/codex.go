@@ -4,12 +4,16 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,6 +40,8 @@ func init() {
 //   - "auto-edit": --sandbox workspace-write + approval_policy=never (alias of full-auto)
 //   - "full-auto": --sandbox workspace-write + approval_policy=never
 //   - "yolo":      --dangerously-bypass-approvals-and-sandbox
+var _ core.SessionModelStarter = (*Agent)(nil)
+
 type Agent struct {
 	workDir                string
 	model                  string
@@ -53,6 +59,8 @@ type Agent struct {
 	cmd                    string   // explicit CLI command; empty enables discovery
 	cliExtraArgs           []string // extra args parsed from cmd after the binary
 	providers              []core.ProviderConfig
+	discoveredModels       []core.ModelOption // runtime API catalog for active custom provider; never persisted
+	discoveryGen           uint64
 	activeIdx              int      // -1 = no provider set
 	configEnv              []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
 	sessionEnv             []string
@@ -307,9 +315,24 @@ func (a *Agent) SetModel(model string) {
 }
 
 func (a *Agent) GetModel() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.resolvedModelLocked()
+}
+
+// resolvedModelLocked resolves the effective model for the active provider.
+// For custom endpoints without a static model list, it lets workspace overrides
+// validate against the active key's discovered catalog without mutating config.
+func (a *Agent) resolvedModelLocked() string {
+	providers, idx := a.providers, a.activeIdx
+	if len(a.discoveredModels) > 0 && idx >= 0 && idx < len(providers) {
+		p := providers[idx]
+		if isCustomCodexEndpoint(p.BaseURL) && len(p.Models) == 0 {
+			p.Models = a.discoveredModels
+			providers, idx = []core.ProviderConfig{p}, 0
+		}
+	}
+	model, _ := core.ResolveModelForProvider(providers, idx, a.model)
 	return model
 }
 
@@ -321,16 +344,16 @@ func (a *Agent) SetReasoningEffort(effort string) {
 }
 
 func (a *Agent) GetReasoningEffort() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	model := a.resolvedModelLocked()
 	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	model := a.resolvedModelLocked()
 	if levels := core.MiniMaxM4ReasoningEfforts(a.providers, a.activeIdx, model); levels != nil {
 		return levels
 	}
@@ -343,6 +366,107 @@ func (a *Agent) configuredModels() []core.ModelOption {
 	return core.GetProviderModels(a.providers, a.activeIdx)
 }
 
+// isCustomCodexEndpoint reports whether baseURL points to a non-OpenAI endpoint.
+func isCustomCodexEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	return !strings.EqualFold(u.Hostname(), "api.openai.com")
+}
+
+func isLoopbackHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		return ip.IsLoopback()
+	}
+	return false
+}
+
+func isRemoteCustomCodexEndpoint(baseURL string) bool {
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	host := u.Hostname()
+	return !strings.EqualFold(host, "api.openai.com") && !isLoopbackHost(host)
+}
+
+func providerExplicitAPIKey(p core.ProviderConfig) string {
+	if k := strings.TrimSpace(p.APIKey); k != "" {
+		return k
+	}
+	if p.Env != nil {
+		if k := strings.TrimSpace(p.Env["OPENAI_API_KEY"]); k != "" {
+			return k
+		}
+	}
+	return ""
+}
+
+// discoverCustomProviderModels fetches /v1/models for an active custom-endpoint
+// provider that has no explicit static model list. For picker calls it always
+// refreshes so key-group changes are reflected; at session startup it only runs
+// when a restored model override is not yet known.
+func newCodexModelsHTTPClient() *http.Client {
+	return &http.Client{
+		Timeout: 5 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+func (a *Agent) discoverCustomProviderModels(ctx context.Context, forSession bool) ([]core.ModelOption, bool) {
+	a.mu.Lock()
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		a.mu.Unlock()
+		return nil, false
+	}
+	p := a.providers[a.activeIdx]
+	if !isCustomCodexEndpoint(p.BaseURL) || len(p.Models) > 0 {
+		a.mu.Unlock()
+		return nil, false
+	}
+	if len(core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)) > 0 {
+		a.mu.Unlock()
+		return nil, false
+	}
+	if forSession {
+		_, dropped := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+		if !dropped || len(a.discoveredModels) > 0 {
+			a.mu.Unlock()
+			return nil, true
+		}
+	}
+	apiKey := providerExplicitAPIKey(p)
+	allowNoKey := !isRemoteCustomCodexEndpoint(p.BaseURL)
+	a.discoveryGen++
+	generation := a.discoveryGen
+	a.mu.Unlock()
+
+	if apiKey == "" && !allowNoKey {
+		a.mu.Lock()
+		if generation == a.discoveryGen {
+			a.discoveredModels = nil
+		}
+		a.mu.Unlock()
+		return nil, true
+	}
+
+	models := requestCodexModels(ctx, newCodexModelsHTTPClient(), p.BaseURL, apiKey, allowNoKey)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if generation != a.discoveryGen {
+		// A provider change, key rotation or newer lookup superseded this one.
+		return nil, true
+	}
+	a.discoveredModels = slices.Clone(models)
+	return models, true
+}
+
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	a.mu.RLock()
 	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
@@ -351,6 +475,11 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 		return minimaxModels
 	}
 	if models := a.configuredModels(); len(models) > 0 {
+		return models
+	}
+	// Custom remote endpoints with no static list must query their own catalog
+	// rather than leaking unrelated models from a local CLI account or cache.
+	if models, handled := a.discoverCustomProviderModels(ctx, false); handled {
 		return models
 	}
 	if models, err := a.loadModelsFromCLI(ctx); err == nil && len(models) > 0 {
@@ -425,17 +554,24 @@ func isCodexChatModel(id string) bool {
 			return false
 		}
 	}
+	name := lower
+	if idx := strings.LastIndex(lower, "/"); idx >= 0 {
+		name = lower[idx+1:]
+	}
+	if name == "" {
+		return false
+	}
 	switch {
-	case strings.HasPrefix(lower, "gpt-"),
-		strings.HasPrefix(lower, "chatgpt-"),
-		strings.HasPrefix(lower, "codex-"),
-		strings.HasPrefix(lower, "o1-"),
-		strings.HasPrefix(lower, "o3-"),
-		strings.HasPrefix(lower, "o4-"),
-		strings.HasPrefix(lower, "o5-"):
+	case strings.HasPrefix(name, "gpt-"),
+		strings.HasPrefix(name, "chatgpt-"),
+		strings.HasPrefix(name, "codex-"),
+		strings.HasPrefix(name, "o1-"),
+		strings.HasPrefix(name, "o3-"),
+		strings.HasPrefix(name, "o4-"),
+		strings.HasPrefix(name, "o5-"):
 		return true
 	}
-	switch lower {
+	switch name {
 	case "o1", "o3", "o4", "o5":
 		return true
 	}
@@ -464,20 +600,29 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 	if baseURL == "" {
 		baseURL = "https://api.openai.com"
 	}
-	baseURL = strings.TrimRight(baseURL, "/")
+	return requestCodexModels(ctx, newCodexModelsHTTPClient(), baseURL, apiKey, false)
+}
 
-	req, err := http.NewRequestWithContext(ctx, "GET", baseURL+"/v1/models", nil)
+func requestCodexModels(ctx context.Context, client *http.Client, baseURL, apiKey string, allowEmptyKey bool) []core.ModelOption {
+	apiKey = strings.TrimSpace(apiKey)
+	if apiKey == "" && !allowEmptyKey {
+		return nil
+	}
+	baseURL = strings.TrimSuffix(strings.TrimRight(strings.TrimSpace(baseURL), "/"), "/v1")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/models", nil)
 	if err != nil {
 		return nil
 	}
-	req.Header.Set("Authorization", "Bearer "+apiKey)
+	if apiKey != "" {
+		req.Header.Set("Authorization", "Bearer "+apiKey)
+	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		slog.Debug("codex: failed to fetch models", "error", err)
 		return nil
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode != http.StatusOK {
 		return nil
 	}
@@ -487,13 +632,15 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&result); err != nil {
 		return nil
 	}
 
 	var models []core.ModelOption
+	seen := make(map[string]bool)
 	for _, m := range result.Data {
-		if isCodexChatModel(m.ID) {
+		if !seen[m.ID] && isCodexChatModel(m.ID) {
+			seen[m.ID] = true
 			models = append(models, core.ModelOption{Name: m.ID})
 		}
 	}
@@ -622,9 +769,23 @@ func (a *Agent) SetSessionEnv(env []string) {
 
 // StartSession starts or resumes a session using the configured backend and permissions.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default or
+// the active provider.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
+	if modelOverride == "" {
+		a.discoverCustomProviderModels(ctx, true)
+	}
 	a.mu.Lock()
 	mode := a.mode
-	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	model := a.resolvedModelLocked()
 	reasoningEffort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 	backend := a.backend
 	appServerURL := a.appServerURL
@@ -645,13 +806,29 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
-	var baseURL string
+	var activeProvName, baseURL, providerExplicitKey string
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		activeProvName = a.providers[a.activeIdx].Name
 		baseURL = a.providers[a.activeIdx].BaseURL
+		providerExplicitKey = providerExplicitAPIKey(a.providers[a.activeIdx])
+	}
+	if modelOverride != "" {
+		model = modelOverride
 	}
 	provName, provAPIKey, provWireAPI, provHeaders := a.activeProviderCodexConfig()
 	a.mu.Unlock()
 
+	// Keep existing keyless remote custom-endpoint setups working while logging
+	// a clear migration warning; model discovery above still avoids sending
+	// ambient host credentials to remote /v1/models endpoints.
+	if isRemoteCustomCodexEndpoint(baseURL) && providerExplicitKey == "" {
+		label := provName
+		if label == "" {
+			label = activeProvName
+		}
+		slog.Warn("codex: remote custom provider has no explicit api_key; relying on ambient OPENAI_API_KEY or auth.json is deprecated — set api_key or env.OPENAI_API_KEY on the provider entry",
+			"provider", label, "base_url", core.RedactURL(baseURL))
+	}
 	if provName != "" {
 		if err := ensureCodexProviderConfig(codexHome, provName, baseURL, provWireAPI, provHeaders); err != nil {
 			slog.Warn("codex: failed to write provider config", "provider", provName, "error", err)
@@ -929,18 +1106,28 @@ func (a *Agent) SetProviders(providers []core.ProviderConfig) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.providers = providers
+	a.resetDiscoveredModelsLocked()
+}
+
+func (a *Agent) resetDiscoveredModelsLocked() {
+	a.discoveryGen++
+	a.discoveredModels = nil
 }
 
 func (a *Agent) SetActiveProvider(name string) bool {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if name == "" {
+		a.resetDiscoveredModelsLocked()
 		a.activeIdx = -1
 		slog.Info("codex: provider cleared")
 		return true
 	}
 	for i, p := range a.providers {
 		if p.Name == name {
+			if i != a.activeIdx {
+				a.resetDiscoveredModelsLocked()
+			}
 			a.activeIdx = i
 			slog.Info("codex: provider switched", "provider", name)
 			return true
@@ -993,12 +1180,13 @@ func (a *Agent) activeProviderCodexConfig() (name string, apiKey string, wireAPI
 		return
 	}
 	p := a.providers[a.activeIdx]
+	explicitKey := providerExplicitAPIKey(p)
 	hasCodexConfig := p.CodexWireAPI != "" || len(p.CodexHTTPHeaders) > 0
-	isThirdParty := p.BaseURL != "" && p.APIKey != ""
+	isThirdParty := p.BaseURL != "" && explicitKey != ""
 	if !hasCodexConfig && !isThirdParty {
 		return
 	}
-	return p.Name, p.APIKey, p.CodexWireAPI, p.CodexHTTPHeaders
+	return p.Name, explicitKey, p.CodexWireAPI, p.CodexHTTPHeaders
 }
 
 // PermissionModes returns the supported codex permission modes.

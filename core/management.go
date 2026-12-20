@@ -17,6 +17,9 @@ import (
 	"time"
 )
 
+// ErrLastProject is returned when attempting to delete the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
+
 // ProjectSettingsUpdate is passed to SetSaveProjectSettings to persist management API PATCH fields.
 // The implementation (typically in cmd/cc-connect) maps this to config.ProjectSettingsUpdate.
 type ProjectSettingsUpdate struct {
@@ -932,7 +935,14 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err := m.removeProject(name); err != nil {
-			mgmtError(w, http.StatusInternalServerError, err.Error())
+			switch {
+			case errors.Is(err, ErrLastProject) || strings.Contains(err.Error(), "last project"):
+				mgmtError(w, http.StatusBadRequest, err.Error())
+			case strings.Contains(err.Error(), "not found"):
+				mgmtError(w, http.StatusNotFound, err.Error())
+			default:
+				mgmtError(w, http.StatusInternalServerError, err.Error())
+			}
 			return
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
@@ -1150,6 +1160,137 @@ func validateWorkspacePath(baseDir, target string) (string, error) {
 
 // ── Session endpoints ─────────────────────────────────────────
 
+// managementAgentSessionsTTL bounds how stale the native session listing used
+// for display names may be. Agent-side listing can be a full transcript scan,
+// and the web console hits the session list and detail endpoints together, so
+// the listing is shared across requests for a short window.
+const managementAgentSessionsTTL = 15 * time.Second
+
+// compactSessionDisplayName collapses newlines and repeated whitespace in an
+// agent-provided session summary so it fits on one line.
+func compactSessionDisplayName(name string) string {
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// managementAgentSessionsScanTimeout bounds one native session listing. A
+// request never waits longer than this (or its own deadline) for titles; when
+// the listing is not ready it falls back to the local session names.
+const managementAgentSessionsScanTimeout = 3 * time.Second
+
+// mgmtAgentSessionsScan is one in-flight native session listing shared by
+// the requests that arrive while it runs.
+type mgmtAgentSessionsScan struct {
+	done     chan struct{}
+	sessions []AgentSessionInfo
+}
+
+// managementAgentSessions returns the agent's native session listing, cached
+// per engine for managementAgentSessionsTTL. Concurrent requests share one
+// listing. The listing runs under the starting request's context, bounded by
+// managementAgentSessionsScanTimeout, so it is cancelled when that request
+// goes away or times out; each caller also stops waiting at its own deadline
+// or the timeout and then gets nil. Errors are not cached. Callers must not
+// modify the returned slice.
+func (e *Engine) managementAgentSessions(ctx context.Context) []AgentSessionInfo {
+	if e == nil || e.agent == nil {
+		return nil
+	}
+	e.mgmtAgentSessionsMu.Lock()
+	if !e.mgmtAgentSessionsAt.IsZero() && time.Since(e.mgmtAgentSessionsAt) < managementAgentSessionsTTL {
+		cached := e.mgmtAgentSessions
+		e.mgmtAgentSessionsMu.Unlock()
+		return cached
+	}
+	scan := e.mgmtAgentSessionsScan
+	if scan == nil {
+		scan = &mgmtAgentSessionsScan{done: make(chan struct{})}
+		e.mgmtAgentSessionsScan = scan
+		scanCtx, cancel := context.WithTimeout(ctx, managementAgentSessionsScanTimeout)
+		go func() {
+			defer cancel()
+			agentSessions, err := e.agent.ListSessions(scanCtx)
+			if err == nil && scanCtx.Err() != nil {
+				err = scanCtx.Err() // a listing that ignored cancellation is not trusted
+			}
+			e.mgmtAgentSessionsMu.Lock()
+			if err == nil {
+				scan.sessions = agentSessions
+				e.mgmtAgentSessions = agentSessions
+				e.mgmtAgentSessionsAt = time.Now()
+			}
+			e.mgmtAgentSessionsScan = nil
+			e.mgmtAgentSessionsMu.Unlock()
+			close(scan.done)
+		}()
+	}
+	e.mgmtAgentSessionsMu.Unlock()
+
+	wait := time.NewTimer(managementAgentSessionsScanTimeout)
+	defer wait.Stop()
+	select {
+	case <-scan.done:
+		return scan.sessions
+	case <-ctx.Done():
+		return nil
+	case <-wait.C:
+		return nil
+	}
+}
+
+// managementNativeSessionNames maps agent session IDs to the agent's native
+// title (summary). Only IDs already recorded on cc-connect sessions are
+// included, so sessions created outside cc-connect never surface here.
+func (e *Engine) managementNativeSessionNames(ctx context.Context, stored []*Session) map[string]string {
+	tracked := make(map[string]struct{}, len(stored))
+	for _, s := range stored {
+		if id := s.GetAgentSessionID(); id != "" {
+			tracked[id] = struct{}{}
+		}
+	}
+	if len(tracked) == 0 {
+		return nil
+	}
+	agentSessions := e.managementAgentSessions(ctx)
+	if len(agentSessions) == 0 {
+		return nil
+	}
+	names := make(map[string]string, len(tracked))
+	for _, info := range agentSessions {
+		if _, ok := tracked[info.ID]; !ok {
+			continue
+		}
+		if summary := compactSessionDisplayName(info.Summary); summary != "" {
+			names[info.ID] = summary
+		}
+	}
+	return names
+}
+
+// managementSessionDisplayName picks the name shown in the web console: a
+// name set with /name first, then a name given explicitly through the
+// management API, then the agent's native title from ListSessions, then the
+// cc-connect session name. Unlike /current it does
+// not ask SessionTitleProvider, because that may run an external lookup per
+// session (opencode shells out to sqlite3) and the list covers every session.
+func (e *Engine) managementSessionDisplayName(s *Session, nativeNames map[string]string) string {
+	if s == nil {
+		return ""
+	}
+	name, fromManagement := s.managementName()
+	if agentID := s.GetAgentSessionID(); agentID != "" {
+		if custom := e.sessions.GetSessionName(agentID); custom != "" {
+			return custom
+		}
+		if fromManagement && name != "" {
+			return name
+		}
+		if native := nativeNames[agentID]; native != "" {
+			return native
+		}
+	}
+	return name
+}
+
 func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.Request, projName string, e *Engine, rest string) {
 	// sub-routes like /sessions/switch
 	if rest == "switch" {
@@ -1176,8 +1317,10 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		idToKey, activeIDs := e.sessions.SessionKeyMap()
 		stored := e.sessions.AllSessions()
+		nativeNames := e.managementNativeSessionNames(r.Context(), stored)
 		sessions := make([]map[string]any, 0, len(stored))
 		for _, s := range stored {
+			displayName := e.managementSessionDisplayName(s, nativeNames)
 			s.mu.Lock()
 			histCount := len(s.History)
 			var lastMsg map[string]any
@@ -1195,7 +1338,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 			}
 			info := map[string]any{
 				"id":               s.ID,
-				"name":             s.Name,
+				"name":             displayName,
 				"session_key":      idToKey[s.ID],
 				"agent_session_id": s.AgentSessionID,
 				"agent_type":       s.AgentType,
@@ -1251,7 +1394,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		s := e.sessions.GetOrCreateActive(body.SessionKey)
 		if body.Name != "" {
-			s.SetName(body.Name)
+			s.SetManagementName(body.Name)
 		}
 		e.sessions.Save()
 
@@ -1297,10 +1440,11 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 		_, live := e.interactiveStates[sessionKey]
 		e.interactiveMu.Unlock()
 
+		displayName := e.managementSessionDisplayName(s, e.managementNativeSessionNames(r.Context(), []*Session{s}))
 		s.mu.Lock()
 		data := map[string]any{
 			"id":               s.ID,
-			"name":             s.Name,
+			"name":             displayName,
 			"session_key":      sessionKey,
 			"agent_session_id": s.AgentSessionID,
 			"agent_type":       s.AgentType,
@@ -1590,7 +1734,8 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var body struct {
-		Model string `json:"model"`
+		Model      string `json:"model"`
+		SessionKey string `json:"session_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -1600,6 +1745,33 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		mgmtError(w, http.StatusBadRequest, "model is required")
 		return
 	}
+	// With a session_key the switch follows model_scope = "session" and pins
+	// the model to that session only, like /model switch in the chat. Without
+	// one the request changes the project's default model (and the config
+	// file), which is the model every session without a pin uses.
+	if sessionKey := strings.TrimSpace(body.SessionKey); sessionKey != "" {
+		if !e.sessionModelScope() {
+			mgmtError(w, http.StatusBadRequest, `session_key requires model_scope = "session"`)
+			return
+		}
+		model, deferred, err := e.switchSessionModelForKey(r.Context(), sessionKey, body.Model)
+		if errors.Is(err, errNoActiveSessionForKey) {
+			mgmtError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mgmtJSON(w, http.StatusOK, map[string]any{
+			"model":       model,
+			"scope":       ModelScopeSession,
+			"session_key": sessionKey,
+			"deferred":    deferred,
+			"message":     "session model updated",
+		})
+		return
+	}
 	model, err := e.switchModel(body.Model)
 	if err != nil {
 		mgmtError(w, http.StatusInternalServerError, err.Error())
@@ -1607,6 +1779,7 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 	}
 	mgmtJSON(w, http.StatusOK, map[string]any{
 		"model":   model,
+		"scope":   ModelScopeGlobal,
 		"message": "model updated",
 	})
 }

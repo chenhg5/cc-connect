@@ -29,6 +29,7 @@ func TestActionJourneyContract(t *testing.T) {
 		{"command", "历史 📜", "cmd:/history stable-ref", "/history stable-ref", false},
 		{"question", "选项 B", "askq:0:1", "askq:0:1", false},
 		{"permission", "拒绝", "perm:deny", "deny", true},
+		{"scoped_permission", "拒绝", "perm:request:deny", "perm:request:deny", true},
 	}
 	routes := []struct {
 		name, session, channel string
