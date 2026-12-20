@@ -3628,21 +3628,32 @@ type groupHistoryContext struct {
 // when building a reply chain. This limits API calls per inbound reply.
 const maxReplyChainDepth = 5
 
+// quotedPartialNotice marks a reply chain that could only be read in part, so
+// the agent does not treat the oldest message it received as the root of the
+// conversation.
+const quotedPartialNotice = "[Earlier quoted messages unavailable]\n\n"
+
 // fetchQuotedMessage retrieves the content of a parent message that the user
 // is replying to, and returns formatted context plus downloaded attachments.
 // For multi-level reply chains, it traces parent_id links up to maxReplyChainDepth
 // levels and returns the full conversation chain.
 // Files in the chain are downloaded on-demand; the per-file sender_id is
 // kept so the dispatcher can enforce same-user privacy (issue #1560).
-// Returns empty content on any failure (graceful degradation — the user's own
-// message is still delivered without the quote).
+// Returns empty content when nothing could be read (graceful degradation —
+// the user's own message is still delivered without the quote). When part of
+// the chain was read and an older parent could not be, the readable part is
+// kept and the missing part is marked.
 func (p *Platform) fetchQuotedMessage(ctx context.Context, parentID string) quotedMessage {
-	chain := p.fetchReplyChain(ctx, parentID, maxReplyChainDepth)
+	chain, unreadable := p.fetchReplyChain(ctx, parentID, maxReplyChainDepth)
 	if len(chain) == 0 {
 		return quotedMessage{}
 	}
+	text := formatReplyChain(chain)
+	if unreadable {
+		text += quotedPartialNotice
+	}
 	return quotedMessage{
-		text:   formatReplyChain(chain),
+		text:   text,
 		images: collectReplyChainImages(chain),
 		files:  collectReplyChainFiles(chain),
 	}
@@ -3753,10 +3764,15 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 		var imgBody struct {
 			ImageKey string `json:"image_key"`
 		}
-		if err := json.Unmarshal([]byte(content), &imgBody); err == nil && imgBody.ImageKey != "" {
+		if err := json.Unmarshal([]byte(content), &imgBody); err != nil || imgBody.ImageKey == "" {
+			slog.Debug(p.tag()+": quoted image has no image_key", "message_id", messageID)
+			text = "[image unavailable]"
+		} else {
 			imgData, mimeType, err := p.downloadImage(messageID, imgBody.ImageKey)
 			if err != nil {
 				slog.Error(p.tag()+": download quoted image failed", "error", err, "message_id", messageID, "key", imgBody.ImageKey)
+				// A bare "[image]" reads as if the attachment were present.
+				text = "[image unavailable]"
 			} else {
 				images = append(images, core.ImageAttachment{MimeType: mimeType, Data: imgData})
 			}
@@ -3878,12 +3894,14 @@ func collectReplyChainFiles(chain []chainMessage) []quotedFileMeta {
 }
 
 // fetchReplyChain iteratively traverses parent_id links to build a reply chain.
-// Returns messages in chronological order (oldest first). Stops on any failure,
-// circular reference, or when maxDepth is reached.
-func (p *Platform) fetchReplyChain(ctx context.Context, parentID string, maxDepth int) []chainMessage {
+// Returns messages in chronological order (oldest first) and whether a parent
+// lookup failed before the chain ended. Stops on any failure, circular
+// reference, or when maxDepth is reached.
+func (p *Platform) fetchReplyChain(ctx context.Context, parentID string, maxDepth int) ([]chainMessage, bool) {
 	var chain []chainMessage
 	visited := make(map[string]struct{})
 	currentID := parentID
+	unreadable := false
 
 	for currentID != "" && len(chain) < maxDepth {
 		if _, seen := visited[currentID]; seen {
@@ -3894,6 +3912,7 @@ func (p *Platform) fetchReplyChain(ctx context.Context, parentID string, maxDept
 
 		msg := p.fetchSingleMessage(ctx, currentID)
 		if msg == nil {
+			unreadable = true
 			break
 		}
 		chain = append(chain, *msg)
@@ -3904,7 +3923,7 @@ func (p *Platform) fetchReplyChain(ctx context.Context, parentID string, maxDept
 	for i, j := 0, len(chain)-1; i < j; i, j = i+1, j-1 {
 		chain[i], chain[j] = chain[j], chain[i]
 	}
-	return chain
+	return chain, unreadable
 }
 
 // formatReplyChain formats a slice of chain messages into a readable string.
@@ -4110,6 +4129,7 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			Content   string            `json:"content"`
 			Text      json.RawMessage   `json:"text"`
 			Elements  []json.RawMessage `json:"elements"`
+			Columns   []json.RawMessage `json:"columns"`
 			Href      string            `json:"href"`
 			URL       string            `json:"url"`
 			Behaviors json.RawMessage   `json:"behaviors"`
@@ -4259,6 +4279,14 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			}
 		case "hr":
 			*parts = append(*parts, "---")
+		case "column_set":
+			// Column sets nest their content one level deeper than the
+			// element/elements traversal below reaches.
+			columns := elem.Columns
+			if len(elem.Property.Columns) != 0 {
+				_ = json.Unmarshal(elem.Property.Columns, &columns)
+			}
+			extractCardElements(columns, parts)
 		case "table":
 			extractCardTable(elem.Property.Columns, elem.Property.Rows, parts)
 		case "list":
