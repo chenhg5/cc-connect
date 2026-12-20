@@ -385,6 +385,7 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	permissionReview      atomic.Pointer[permissionReviewPolicy]
 	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
 	runtimeConfigGen      atomic.Uint64
 	name                  string
@@ -1025,6 +1026,7 @@ type modelSwitchState struct {
 
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
+	review          *permissionReview
 	RequestID       string
 	ActorID         string     // authenticated sender captured for this prompt
 	CallbackID      string     // unique per prompt, including across agent restarts
@@ -2830,6 +2832,10 @@ func (e *Engine) finishCronShell(p Platform, replyCtx any, cmd *exec.Cmd, mu *sy
 // ExecuteHeartbeat runs a heartbeat check by injecting a synthetic message
 // into the main session, similar to cron but designed for periodic awareness.
 func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error {
+	return e.executeHeartbeat(e.ctx, sessionKey, prompt, silent, false)
+}
+
+func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prompt string, silent, onlyWhenIdle bool) error {
 	// Same shutdown fence as ExecuteCronJob: heartbeats run in detached
 	// goroutines outside turn admission, so once Stop has closed admission the
 	// run can only fail later and noisier.
@@ -2877,7 +2883,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 		return fmt.Errorf("reconstruct reply context: %w", err)
 	}
 
-	if !silent {
+	if !silent && !onlyWhenIdle {
 		e.send(targetPlatform, replyCtx, "💓 heartbeat")
 	}
 
@@ -2898,15 +2904,34 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	if agent == nil {
 		agent = e.agent
 	}
-	lane := sessions.ForegroundLane(sessionKey)
+	var lane *Lane
+	var session *Session
+	var lockGen uint64
+	if onlyWhenIdle {
+		// Test and acquire the current foreground turn in one operation.
+		lane = sessions.ForegroundLane(sessionKey)
+		session = sessions.GetOrCreateActive(lane.Key)
+		var locked bool
+		lockGen, locked = session.TryLock()
+		if !locked {
+			return errHeartbeatBusy
+		}
+		if err := admissionCtx.Err(); err != nil {
+			session.UnlockWithoutUpdate(lockGen)
+			return err
+		}
+		if !silent {
+			e.send(targetPlatform, replyCtx, "💓 heartbeat")
+		}
+	} else {
+		lane, session, lockGen, err = sessions.lockScheduledForeground(admissionCtx, sessionKey)
+		if err != nil {
+			return err
+		}
+	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey
 	msg.LaneID = lane.ID
-	session := sessions.GetOrCreateActive(laneKey)
-	lockGen, locked := session.TryLock()
-	if !locked {
-		return fmt.Errorf("session %q is busy", laneKey)
-	}
 
 	e.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions,
 		e.interactiveKeyForMessage(msg), "", sessionKey, laneKey, lockGen)
@@ -4913,6 +4938,12 @@ found:
 	}
 	if !msg.IsPermissionResponse && !isQuestion && state.backgroundState() {
 		return false
+	}
+	if pending.review != nil {
+		if !msg.IsPermissionResponse {
+			return false
+		}
+		return e.acceptPermissionReview(p, msg, pending, requestID != "", content)
 	}
 	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
@@ -7463,15 +7494,15 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.showAsyncUserInput(state, p, replyCtx, event)
 
 			case EventPermissionRequest:
-				// If approveAll (/yolo) is set, grant the request. Otherwise
-				// deny — there is no active user turn to consult — and notify
+				// Grant only when approveAll is set and no review is required.
+				// Otherwise deny since there is no active user turn, and notify
 				// the user on the platform so a silently blocked background
 				// task is not invisible. RespondPermission may make a slow
 				// adapter call, so we run it in a detached goroutine to keep
 				// reader iterations fast (stopUnsolicitedReader relies on a
 				// bounded wait for the reader to exit).
 				state.mu.Lock()
-				autoApprove := state.approveAll
+				autoApprove := state.approveAll && e.permissionReview.Load() == nil && !event.PermissionRequiresReview
 				state.mu.Unlock()
 
 				result := PermissionResult{Behavior: "deny", Message: "denied: no active user turn"}
@@ -7817,8 +7848,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Prevents long-running tool calls from blocking the session forever (#1091).
 	var turnDeadlineCh <-chan time.Time
 	var turnDeadlineTimer *time.Timer
+	var turnDeadlineAt time.Time
 	if e.maxTurnTime > 0 {
-		turnDeadlineTimer = time.NewTimer(e.maxTurnTime)
+		turnDeadlineAt = time.Now().Add(e.maxTurnTime)
+		turnDeadlineTimer = time.NewTimer(time.Until(turnDeadlineAt))
 		defer turnDeadlineTimer.Stop()
 		turnDeadlineCh = turnDeadlineTimer.C
 	}
@@ -8603,8 +8636,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			isAskQuestion := (event.ToolName == "AskUserQuestion" ||
 				event.ToolName == "extension_select") && len(event.Questions) > 0
 
+			policy := e.permissionReview.Load()
 			state.mu.Lock()
-			autoApprove := state.approveAll
+			autoApprove := state.approveAll && policy == nil && !event.PermissionRequiresReview
 			state.mu.Unlock()
 
 			if autoApprove && !isAskQuestion {
@@ -8664,6 +8698,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				QuestionQuoteID: questionQuoteID(p, replyCtx),
 				Resolved:        make(chan struct{}),
 			}
+			if policy != nil && !isAskQuestion {
+				deadline := time.Now().Add(policy.timeout)
+				if !turnDeadlineAt.IsZero() && turnDeadlineAt.Before(deadline) {
+					deadline = turnDeadlineAt
+				}
+				pending.review = &permissionReview{
+					policy: policy, platform: p, deadline: deadline,
+					decision: make(chan string, 1),
+				}
+			}
 			state.mu.Lock()
 			pending.ActorID = state.currentActorID
 			state.pending = pending
@@ -8672,7 +8716,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if isAskQuestion {
 				e.sendLaneQuestion(state, p, replyCtx, event.Questions, 0, syncQuestionID(pending), pending.QuestionQuoteID)
-			} else {
+			} else if pending.review == nil {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
 					permLimit = permLimit * 8 / 5
@@ -8699,20 +8743,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			select {
-			case <-turnDeadlineCh:
-				// A blocked approval cannot finish during the usual grace
-				// period. Close the session without issuing a tool decision.
-				expireTurn()
-				e.cleanupInteractiveState(sessionKey, state)
-				return
-			case <-stopCh:
-				return
-			case <-e.ctx.Done():
-				return
-			case <-pending.Resolved:
-				if state.isStopped() || state.userStopped() || e.ctx.Err() != nil {
+			if pending.review != nil {
+				turnExpired, stopped := e.waitForPermissionReview(state, agentSession, p, replyCtx, pending, event.ToolInput, turnDeadlineCh, stopCh)
+				if turnExpired {
+					expireTurn()
+				}
+				if turnExpired || stopped {
+					e.cleanupInteractiveState(sessionKey, state)
 					return
+				}
+			} else {
+				select {
+				case <-turnDeadlineCh:
+					// A blocked approval cannot finish during the usual grace
+					// period. Close the session without issuing a tool decision.
+					expireTurn()
+					e.cleanupInteractiveState(sessionKey, state)
+					return
+				case <-stopCh:
+					return
+				case <-e.ctx.Done():
+					return
+				case <-pending.Resolved:
+					if state.isStopped() || state.userStopped() || e.ctx.Err() != nil {
+						return
+					}
 				}
 			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
@@ -10718,6 +10773,10 @@ func (e *Engine) cmdBgPermission(p Platform, msg *Message, action string, args [
 	// A background approval is still a permission decision for the turn's
 	// requester: in a shared conversation another member must not approve or
 	// abort someone else's tool call.
+	if pending.review != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionReviewCardOnly))
+		return
+	}
 	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return
@@ -13334,12 +13393,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			return
 		}
 		s := sessions.GetOrCreateActive(laneKey)
-		agentID := s.GetAgentSessionID()
-		if agentID == "" {
-			agentID = e.i18n.T(MsgSessionNotStarted)
-		}
-		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-		text := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
+		text := e.currentSessionContent(agent, sessions, s)
 		if hint := e.recoveryHint(msg.UserID); hint != "" {
 			text += "\n\n" + hint
 		}
@@ -14502,6 +14556,16 @@ func sanitizeTelegramMenuCommand(cmd string) string {
 	return result
 }
 
+// modelPickerSelection maps a saved variant to its displayed family.
+func modelPickerSelection(current string, models []ModelOption) string {
+	for _, model := range models {
+		if model.CurrentVariantID != "" && model.CurrentVariantID == current {
+			return model.Name
+		}
+	}
+	return current
+}
+
 func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
@@ -14515,70 +14579,53 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	if len(args) == 0 {
-		if !supportsCards(p) {
+	// "/model all" lists every model the agent reports, across providers;
+	// plain "/model" and "/model list" stay scoped to the active provider.
+	showAll := len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "all")
+	listOnly := len(args) == 1 && strings.EqualFold(args[0], "list")
+	if len(args) == 0 || showAll || listOnly {
+		if listOnly || showAll || !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
-			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-
-			var sb strings.Builder
-			current := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
-			if current == "" {
-				sb.WriteString(e.i18n.T(MsgModelDefault))
-			} else {
-				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
-				sb.WriteString("\n")
-			}
-			if e.sessionModelScope() {
-				sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, e.runtimeModel(agent)))
-				sb.WriteString("\n")
-			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelListTitle))
-			var buttons [][]ButtonOption
-			var row []ButtonOption
-			for i, m := range models {
-				marker := "  "
-				if m.Name == current {
-					marker = "> "
-				}
-				var line string
-				if m.Alias != "" {
-					line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
-				} else {
-					desc := m.Desc
-					if desc != "" {
-						desc = " — " + desc
+			models := switcher.AvailableModels(fetchCtx)
+			active, known := currentProviderModelOptions(switcher, models)
+			switchCommand := "/model all switch"
+			switchable, other := modelNameSet(active), map[string]bool{}
+			if showAll {
+				if known {
+					for _, m := range models {
+						if !switchable[m.Name] {
+							other[m.Name] = true
+						}
 					}
-					line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
+				} else {
+					// Which provider each model belongs to is unknown, so
+					// /model all lists them without switch buttons.
+					switchable = map[string]bool{}
 				}
-				sb.WriteString(line)
-
-				label := m.Name
-				if m.Alias != "" {
-					label = m.Alias
-				}
-				if m.Name == current {
-					label = "▶ " + label
-				}
-				row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:/model switch %d", i+1)})
-				if len(row) >= 3 {
-					buttons = append(buttons, row)
-					row = nil
-				}
+			} else {
+				models = active
+				switchCommand = "/model switch"
 			}
-			if len(row) > 0 {
-				buttons = append(buttons, row)
+			currentModel := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
+			current := modelPickerSelection(currentModel, models)
+			text, buttons := e.renderModelListText(agent, current, models, switchCommand, switchable, other)
+			if listOnly {
+				e.reply(p, msg.ReplyCtx, text)
+				return
 			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelUsage))
-			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
 			return
 		}
 		e.replyWithCard(p, msg.ReplyCtx, e.renderModelCard(e.messageLaneKey(msg)))
 		return
 	}
 
+	allModels := false
+	if len(args) >= 2 && strings.EqualFold(strings.TrimSpace(args[0]), "all") {
+		allModels = true
+		args = args[1:]
+	}
 	targetInput, ok := parseModelSwitchArgs(args)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelUsage))
@@ -14586,11 +14633,30 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	}
 
 	target := strings.TrimSpace(targetInput)
-	if modelSwitchNeedsLookup(target) {
+	if allModels || modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-		target = resolveModelSwitchTarget(target, models)
+		models := switcher.AvailableModels(fetchCtx)
+		active, known := currentProviderModelOptions(switcher, models)
+		if !allModels {
+			models = active
+		}
+		if modelSwitchNeedsLookup(target) {
+			target = resolveModelSwitchTarget(target, models)
+		}
+		// /model all only switches to models known to belong to the active
+		// provider. Anything else, including a qualified ID such as
+		// "deepseek/deepseek-v4-pro" or any model when the provider filter
+		// fell back to the full list, would be stored on the active provider
+		// and sent to its endpoint with its credentials.
+		if allModels && !known {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelProviderUnknown, target))
+			return
+		}
+		if allModels && !modelOptionsContain(active, target) {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelOtherProvider, target))
+			return
+		}
 	}
 
 	if e.sessionModelScope() {
@@ -14619,6 +14685,95 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
+}
+
+// modelNameSet returns the names of models.
+func modelNameSet(models []ModelOption) map[string]bool {
+	set := make(map[string]bool, len(models))
+	for _, m := range models {
+		set[m.Name] = true
+	}
+	return set
+}
+
+func modelOptionsContain(models []ModelOption, name string) bool {
+	for _, m := range models {
+		if m.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// renderModelListText renders the plain-text /model list with one button per
+// switchable model. switchCommand is the command the buttons run, e.g.
+// "/model switch", so the button numbers match the list they were rendered
+// from. Models not in switchable are listed without a button; models in
+// other (other providers' models in /model all) are also marked as such.
+func (e *Engine) renderModelListText(agent Agent, current string, models []ModelOption, switchCommand string, switchable, other map[string]bool) (string, [][]ButtonOption) {
+	var sb strings.Builder
+	if current == "" {
+		sb.WriteString(e.i18n.T(MsgModelDefault))
+	} else {
+		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+		sb.WriteString("\n")
+	}
+	if e.sessionModelScope() {
+		sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, e.runtimeModel(agent)))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+	sb.WriteString(e.i18n.T(MsgModelListTitle))
+	var buttons [][]ButtonOption
+	var row []ButtonOption
+	hasOther := false
+	for i, m := range models {
+		marker := "  "
+		if m.Name == current {
+			marker = "> "
+		}
+		var line string
+		if m.Alias != "" {
+			line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
+		} else {
+			desc := m.Desc
+			if desc != "" {
+				desc = " — " + desc
+			}
+			line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
+		}
+		if other[m.Name] {
+			line = strings.TrimSuffix(line, "\n") + e.i18n.T(MsgModelOtherProviderMark) + "\n"
+			hasOther = true
+		}
+		sb.WriteString(line)
+		if !switchable[m.Name] {
+			continue
+		}
+
+		label := m.Name
+		if m.Alias != "" {
+			label = m.Alias
+		}
+		if m.Name == current {
+			label = "▶ " + label
+		}
+		row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:%s %d", switchCommand, i+1)})
+		if len(row) >= 3 {
+			buttons = append(buttons, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		buttons = append(buttons, row)
+	}
+	sb.WriteString("\n")
+	if hasOther {
+		sb.WriteString(e.i18n.T(MsgModelOtherProviderHint))
+		sb.WriteString("\n")
+	}
+	sb.WriteString(e.i18n.T(MsgModelUsage))
+	return sb.String(), buttons
 }
 
 // switchCurrentSessionModel implements /model switch under
@@ -14780,20 +14935,35 @@ func resolveModelSwitchTarget(input string, models []ModelOption) string {
 // unchanged, so agents that deliberately list models across providers (e.g. pi)
 // keep their full catalog.
 func modelOptionsForCurrentProvider(switcher ModelSwitcher, models []ModelOption) []ModelOption {
+	scoped, _ := currentProviderModelOptions(switcher, models)
+	return scoped
+}
+
+// currentProviderModelOptions is modelOptionsForCurrentProvider plus whether
+// the result is known to belong to the active provider. It is false only when
+// there is an active provider but neither its own catalog nor a
+// "<provider>/" prefix matched, so the result is the unfiltered fallback and
+// says nothing about which provider a model belongs to. With no active
+// provider there is nothing to cross, so the result counts as known.
+func currentProviderModelOptions(switcher ModelSwitcher, models []ModelOption) ([]ModelOption, bool) {
+	providerSwitcher, ok := switcher.(ProviderSwitcher)
+	if !ok {
+		return models, true
+	}
+	active := providerSwitcher.GetActiveProvider()
+	if active == nil {
+		return models, true
+	}
+	if len(active.Models) > 0 {
+		return active.Models, true
+	}
 	if len(models) == 0 {
-		return models
+		return models, false
 	}
-	if providerSwitcher, ok := switcher.(ProviderSwitcher); ok {
-		if active := providerSwitcher.GetActiveProvider(); active != nil {
-			if len(active.Models) > 0 {
-				return active.Models
-			}
-			if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
-				return filtered
-			}
-		}
+	if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
+		return filtered, true
 	}
-	return models
+	return models, false
 }
 
 func filterModelOptionsByProvider(models []ModelOption, provider string) []ModelOption {
@@ -16041,10 +16211,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			}
 			return
 		case EventPermissionRequest:
-			_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: event.ToolInputRaw,
-			})
+			e.respondToInternalPermission(state.agentSession, event)
 		}
 	}
 }
@@ -16664,18 +16831,6 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 	if !e.switchProviderOnAgent(agent, sessions, name) {
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
 		return
-	}
-	// Switching provider means "run the new provider's default model". The
-	// agent's own model still holds the previous provider's choice, which
-	// transports fall back to when the new provider has no model of its own;
-	// reset it before the next turn so the switch cannot run model X against
-	// provider Y's endpoint.
-	if msw, ok := switcher.(ModelSwitcher); ok {
-		if active := switcher.GetActiveProvider(); active != nil {
-			msw.SetModel(active.Model)
-		} else {
-			msw.SetModel("")
-		}
 	}
 	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 
@@ -19132,7 +19287,8 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
 	defer cancel()
 	models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-	current := e.effectiveSessionModel(agent, sessions, sessionKey)
+	currentModel := e.effectiveSessionModel(agent, sessions, sessionKey)
+	current := modelPickerSelection(currentModel, models)
 
 	var sb strings.Builder
 	if current == "" {
@@ -19480,17 +19636,26 @@ func (e *Engine) renderCurrentCard(sessionKey, userID string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
 	}
 	s := sessions.GetOrCreateActive(sessionKey)
-	agentID := s.GetAgentSessionID()
-	if agentID == "" {
-		agentID = e.i18n.T(MsgSessionNotStarted)
-	}
-	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
 	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
-		Markdown(content), userID).
+		Markdown(e.currentSessionContent(agent, sessions, s)), userID).
 		Buttons(e.cardBackButton()).
 		Build()
+}
+
+func (e *Engine) currentSessionContent(agent Agent, sessions *SessionManager, s *Session) string {
+	agentID := s.GetAgentSessionID()
+	if agentID == "" {
+		return e.i18n.Tf(MsgCurrentSession, e.i18n.T(MsgUntitled), e.i18n.T(MsgSessionNotStarted), s.HistoryLen())
+	}
+	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
+	content := e.i18n.Tf(MsgCurrentSession, displayName, agentID, s.HistoryLen())
+	if provider, ok := agent.(SessionResumeCommandProvider); ok {
+		if command := provider.SessionResumeCommand(agentID); command != "" {
+			content += "\n\n" + e.i18n.T(MsgSessionResumeInTerminal) + "\n```\n" + command + "\n```"
+		}
+	}
+	return content
 }
 
 func (e *Engine) renderHistoryCard(sessionKey string) *Card {
@@ -22237,11 +22402,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			}
 			return "", fmt.Errorf("agent error (no details)")
 		case EventPermissionRequest:
-			// Auto-approve all permissions in relay mode
-			_ = agentSession.RespondPermission(event.RequestID, PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: event.ToolInputRaw,
-			})
+			e.respondToInternalPermission(agentSession, event)
 		}
 		if ctx.Err() != nil {
 			// Relay timed out. Let the agent finish its turn in the
@@ -22292,7 +22453,7 @@ func (e *Engine) relayPartialResponseOrError(ctxErr error, textParts []string, f
 
 // drainRelaySession runs in a goroutine after a relay timeout. It lets the
 // agent finish its current turn (saving the session ID for future resumption),
-// auto-approves any permission requests, and then closes the session. A 10-minute
+// responds to permission requests without a reviewer, and then closes the session. A 10-minute
 // safety timeout prevents the goroutine from leaking if the agent hangs.
 func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, sessions *SessionManager, agentName, relaySessionKey string) {
 	timer := time.NewTimer(10 * time.Minute)
@@ -22322,10 +22483,7 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				agentSession.Close()
 				return
 			case EventPermissionRequest:
-				_ = agentSession.RespondPermission(ev.RequestID, PermissionResult{
-					Behavior:     "allow",
-					UpdatedInput: ev.ToolInputRaw,
-				})
+				e.respondToInternalPermission(agentSession, ev)
 			}
 		case <-timer.C:
 			slog.Warn("relay: background drain timed out, closing session",

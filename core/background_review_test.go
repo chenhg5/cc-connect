@@ -255,6 +255,13 @@ func TestBackgroundReview_QueuedContinuationRefreshesLane(t *testing.T) {
 	ag.mu.Lock()
 	sess := ag.sessions[0]
 	ag.mu.Unlock()
+	// Busy is set before AgentSession.Send. Wait for the first Send to consume
+	// its fixture events before installing the follow-up's events.
+	reviewWait(t, 2*time.Second, "task A sent to agent", func() bool {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		return len(sess.sentPrompts) == 1
+	})
 	sess.mu.Lock()
 	sess.pendingEvents = []Event{{Type: EventResult, Content: "follow-up done", Done: true}}
 	sess.pendingDelayMs = 1500
@@ -301,6 +308,11 @@ func TestBackgroundReview_ForegroundCompletionSettlesLane(t *testing.T) {
 	s0.mu.Unlock()
 	send("task C")
 	waitForLaneBusy(t, e, key)
+	// The lane may still be Completed from task A while task C is queued.
+	// Observe C's actual completion before checking that the slot is free.
+	reviewWait(t, 3*time.Second, "task C reply", func() bool {
+		return reviewCountSent(p, "C done") > 0
+	})
 	reviewWait(t, 3*time.Second, "lane 1 idle after foreground turn", func() bool {
 		l := e.sessions.LaneByID(key, 1)
 		return l != nil && !l.Status.Active()

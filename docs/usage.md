@@ -45,10 +45,12 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/usage` | Show account/model quota usage (if supported) |
 | `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
-| `/model [switch <alias>]` | List available models or switch by alias |
+| `/model` | Choose an available model |
+| `/model list` | Show the full model list as text |
+| `/model switch <alias>` | Switch by model name, alias, or list number |
 | `/dir [path]` | Show or switch the agent work directory |
 | `/allow <tool>` | Pre-allow a tool (next session) |
-| `/reasoning [level]` | View or switch reasoning effort (Codex) |
+| `/reasoning [level]` | View or switch reasoning effort (for example, Codex or Antigravity with `--effort`) |
 | `/mode [name]` | View or switch permission mode |
 | `/retry [new text]` | Revert the latest turn and resend it, optionally with new text (OpenCode). Alias: `/redo` |
 | `/stop` | Stop current execution |
@@ -75,6 +77,10 @@ With Pi, enable `rpc = true` for native steering: the supplement is queued for t
 Codex `/ps` steering requires an app-server that implements `turn/steer` (codex-cli 0.166.0 or newer). Older CLIs return a method-not-supported error; upgrade the Codex CLI to use this feature.
 
 Use `/retry` (alias `/redo`) when the latest reply failed or went wrong. For OpenCode sessions it reverts the latest user message and its reply through OpenCode's native revert API, then sends the same text again; `/retry <new text>` sends the replacement text instead. Only the latest turn can be retried. A turn that already called tools is refused so external side effects are not repeated, and nothing is reverted if OpenCode's latest message does not match the last message in cc-connect's history. If the latest turn has 100 or more messages after the user message, its user message is out of reach and `/retry` says so instead of reverting. Attachments are not resent, only the text. Agents without a revert API reply that the command is not supported.
+
+### Resume a Claude Code session in a terminal
+
+For an active Claude Code session, `/current` includes a copyable `claude --resume <session-id>` command. Run it from the session’s project directory under the account that can access its Claude Code transcript, including in VS Code’s integrated terminal.
 
 ### Background tasks
 
@@ -629,6 +635,9 @@ alias = "spark"
 /model              List available models (format: alias - model)
 /model switch <alias>      Switch to the model matching the alias
 /model switch <name>       Switch to the model by its full name
+/model all                 List models from every provider, not just the active one
+/model all switch <n>      Switch by number from the /model all list (active provider's models only;
+                           use /provider switch first for the others)
 /model <alias>             Legacy syntax, still supported
 ```
 
@@ -1064,7 +1073,27 @@ fi
 
 cc-connect sets `CC_CONNECT_PERMISSION_HOOK_SKIP=1` in the Claude Code subprocess environment. When your hook sees this variable, it's running inside Claude Code (result will be discarded) — skip the expensive work. cc-connect strips this variable when it runs the hook itself, so the second execution proceeds normally.
 
+When Claude Code reports that a hook explicitly asked for approval, cc-connect shows the permission prompt without rerunning the hook. This applies in bypass mode and after **Allow All**. In `dontAsk` mode, the request is denied.
+
 ---
+
+## Project permission review
+
+Enable `[projects.permission_review]` to require a named approver for each
+tool permission request reported to cc-connect. Set `approvers` to explicit
+`platform:user_id` entries and `timeout_secs` to a value from 1 to 86400.
+A reviewer needs the platform's normal access to the conversation. To let a
+different person review, send requests in a shared Feishu/Lark conversation
+with interactive cards enabled. Approvals on private cards still have the
+platform's requester restriction. Feishu/Lark interactive cards currently
+support this policy. Other delivery paths deny tool permission requests when
+the policy is enabled and a reviewer cannot be reached.
+
+Each card allows or denies only the displayed tool call. Text replies,
+background allow commands, and previous Allow All decisions cannot grant a
+managed request. The card stops accepting decisions at its displayed deadline.
+The policy covers requests reported by the agent. Select an agent permission
+mode that reports the actions you intend to review.
 
 ## Voice Messages (Speech-to-Text)
 

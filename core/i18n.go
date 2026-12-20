@@ -220,6 +220,7 @@ const (
 	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
 	MsgCurrentTools                MsgKey = "current_tools"
 	MsgCurrentSession              MsgKey = "current_session"
+	MsgSessionResumeInTerminal     MsgKey = "session_resume_in_terminal"
 	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
 	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
@@ -245,6 +246,8 @@ const (
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionReviewDeadline    MsgKey = "permission_review_deadline"
+	MsgPermissionReviewCardOnly    MsgKey = "permission_review_card_only"
 	MsgPermissionPrompt            MsgKey = "permission_prompt"
 	MsgPermissionAllowed           MsgKey = "permission_allowed"
 	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
@@ -434,6 +437,10 @@ const (
 	MsgModelDefault               MsgKey = "model_default"
 	MsgModelListTitle             MsgKey = "model_list_title"
 	MsgModelUsage                 MsgKey = "model_usage"
+	MsgModelOtherProvider         MsgKey = "model_other_provider"
+	MsgModelProviderUnknown       MsgKey = "model_provider_unknown"
+	MsgModelOtherProviderMark     MsgKey = "model_other_provider_mark"
+	MsgModelOtherProviderHint     MsgKey = "model_other_provider_hint"
 	MsgReasoningDefault           MsgKey = "reasoning_default"
 	MsgReasoningListTitle         MsgKey = "reasoning_list_title"
 	MsgReasoningUsage             MsgKey = "reasoning_usage"
@@ -1195,6 +1202,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "📌 現在のセッション\n名前: %s\nセッション ID: %s\nローカルメッセージ数: %d",
 		LangSpanish:            "📌 Sesión actual\nNombre: %s\nID de sesión: %s\nMensajes locales: %d",
 	},
+	MsgSessionResumeInTerminal: {
+		LangEnglish:            "Resume in a terminal with access to this session’s transcript.",
+		LangChinese:            "在可访问此会话记录的终端中恢复。",
+		LangTraditionalChinese: "在可存取此工作階段記錄的終端機中繼續。",
+		LangJapanese:           "このセッションの履歴にアクセスできるターミナルで再開できます。",
+		LangSpanish:            "Reanuda la sesión en un terminal con acceso a su historial.",
+	},
 	MsgToolAuthNotSupported: {
 		LangEnglish:            "This agent does not support tool authorization.",
 		LangChinese:            "此代理不支持工具授权。",
@@ -1334,6 +1348,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "(空回應)",
 		LangJapanese:           "（空のレスポンス）",
 		LangSpanish:            "(respuesta vacía)",
+	},
+	MsgPermissionReviewDeadline: {
+		LangEnglish:            "A designated approver can decide on this card until %s.",
+		LangChinese:            "指定审批人可在 %s 前通过此卡片审批。",
+		LangTraditionalChinese: "指定審批人可在 %s 前透過此卡片審批。",
+		LangJapanese:           "指定された承認者は %s までにこのカードで判断できます。",
+		LangSpanish:            "Una persona autorizada puede decidir en esta tarjeta hasta las %s.",
+	},
+	MsgPermissionReviewCardOnly: {
+		LangEnglish:            "Use the approval card to decide this request.",
+		LangChinese:            "请使用审批卡片处理此请求。",
+		LangTraditionalChinese: "請使用審批卡片處理此請求。",
+		LangJapanese:           "このリクエストは承認カードで判断してください。",
+		LangSpanish:            "Usa la tarjeta de aprobación para decidir esta solicitud.",
 	},
 	MsgPermissionPrompt: {
 		LangEnglish:            "⚠️ **Permission Request**\n\nAgent wants to use **%s**:\n\n```\n%s\n```\n\nReply **allow** / **deny** / **allow all** (skip all future prompts this session).",
@@ -3179,12 +3207,40 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "利用可能なモデル:\n",
 		LangSpanish:            "Modelos disponibles:\n",
 	},
+	MsgModelOtherProvider: {
+		LangEnglish:            "`%s` belongs to another provider. Switch with `/provider switch <name>` first, then `/model switch`.",
+		LangChinese:            "`%s` 属于其他 provider，请先 `/provider switch <名称>` 切换，再 `/model switch`。",
+		LangTraditionalChinese: "`%s` 屬於其他 provider，請先 `/provider switch <名稱>` 切換，再 `/model switch`。",
+		LangJapanese:           "`%s` は別のプロバイダーのモデルです。先に `/provider switch <名前>` で切り替えてから `/model switch` してください。",
+		LangSpanish:            "`%s` pertenece a otro proveedor. Cambie primero con `/provider switch <nombre>` y luego use `/model switch`.",
+	},
+	MsgModelProviderUnknown: {
+		LangEnglish:            "Can't tell which provider `%s` belongs to, so `/model all` won't switch to it. Use `/model switch` if it belongs to the active provider.",
+		LangChinese:            "无法确定 `%s` 属于哪个 provider，`/model all` 不会切换到它。如果它属于当前 provider，请用 `/model switch`。",
+		LangTraditionalChinese: "無法確定 `%s` 屬於哪個 provider，`/model all` 不會切換到它。如果它屬於目前的 provider，請用 `/model switch`。",
+		LangJapanese:           "`%s` がどのプロバイダーのモデルか判別できないため、`/model all` では切り替えません。現在のプロバイダーのモデルなら `/model switch` を使ってください。",
+		LangSpanish:            "No se puede saber a qué proveedor pertenece `%s`, así que `/model all` no cambiará a él. Use `/model switch` si pertenece al proveedor activo.",
+	},
+	MsgModelOtherProviderMark: {
+		LangEnglish:            " (other provider)",
+		LangChinese:            "（其他 provider）",
+		LangTraditionalChinese: "（其他 provider）",
+		LangJapanese:           "（別のプロバイダー）",
+		LangSpanish:            " (otro proveedor)",
+	},
+	MsgModelOtherProviderHint: {
+		LangEnglish:            "Models marked (other provider) are listed for reference; use `/provider switch <name>` to use them.",
+		LangChinese:            "标注（其他 provider）的模型仅供查看，要用请先 `/provider switch <名称>`。",
+		LangTraditionalChinese: "標註（其他 provider）的模型僅供查看，要用請先 `/provider switch <名稱>`。",
+		LangJapanese:           "（別のプロバイダー）のモデルは参照用です。使うには `/provider switch <名前>` で切り替えてください。",
+		LangSpanish:            "Los modelos marcados (otro proveedor) son solo de referencia; use `/provider switch <nombre>` para usarlos.",
+	},
 	MsgModelUsage: {
-		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`",
-		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`",
-		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`",
-		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`",
-		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`",
+		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`. See all options with `/model list`; `/model all` lists models from every provider",
+		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`。查看完整列表请用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`。查看完整清單請用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`。一覧は `/model list` で表示します。`/model all` で全プロバイダーのモデルを表示",
+		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`. Consulta la lista completa con `/model list`; `/model all` lista los modelos de todos los proveedores",
 	},
 	MsgReasoningDefault: {
 		LangEnglish:            "Current reasoning effort: (not set, using default)\n",

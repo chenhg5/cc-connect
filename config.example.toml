@@ -889,6 +889,16 @@ name = "my-backend"
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
+# Optional project-wide review for tool permission requests reported by the agent.
+# Reviewers must be able to use the card in the same conversation. For a
+# reviewer other than the requester, use a shared Feishu/Lark conversation.
+# The request is denied on expiry or when the approval card cannot be delivered.
+# Enable interactive cards and use an agent mode that reports permission asks.
+# Put [projects.permission_review] after the project's own scalar fields.
+# [projects.permission_review]
+# approvers = ["feishu:reviewer_id"]
+# timeout_secs = 120
+
 # admin_from controls who can run privileged commands (/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec).
 # admin_from 控制谁可以执行特权命令（/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec）。
 #
@@ -952,6 +962,7 @@ name = "my-backend"
 # interval_mins = 30             # Interval in minutes (default: 30) / 间隔分钟数（默认 30）
 # session_key = "telegram:123:123"  # Target session key (required) / 目标会话 key（必填）
 # only_when_idle = true          # Skip if session is busy (default: true) / 会话忙碌时跳过（默认 true）
+# When false, wait up to 5 seconds for a busy session. / 设为 false 时，忙会话最多等候 5 秒。
 # silent = true                  # Suppress "💓" notification (default: true) / 不发送心跳通知（默认 true）
 # timeout_mins = 30              # Max execution time (default: 30) / 最大执行时间（默认 30 分钟）
 # prompt = "check inbox and tasks"  # Explicit prompt; if empty, reads HEARTBEAT.md from work_dir
@@ -1409,6 +1420,10 @@ app_secret = "your-feishu-app-secret"
 #                  # 群聊唤醒词（逗号分隔，不区分大小写，子串匹配），消息含任一词即视为在叫本机器人；命令仍按 @bot 路由；默认空＝关闭
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
+# forward_stickers = false  # If true, pass stickers to the agent as text (emoji, pack, format, file_id); default ignores them.
+#                           # 设为 true 时把贴纸以文字（emoji、贴纸包、格式、file_id）交给 agent；默认忽略贴纸
+# quiet_group_queue_notice = false  # If true, groups don't get the "message queued" reply while the agent is busy
+#                                   # (a full-queue notice is still sent) / 设为 true 群聊里 agent 忙时不回「消息已排队」（队列满仍会提示）
 # reaction_emoji = "⚡"     # Emoji used by enable_reactions; must be one of Telegram's standard reaction emoji (e.g. 👀 👍 🔥 🎉)
 #                           # enable_reactions 使用的表情，须是 Telegram 支持的标准回应表情（如 👀 👍 🔥 🎉）；默认 ⚡
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,

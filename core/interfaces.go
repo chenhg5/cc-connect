@@ -702,9 +702,10 @@ type ReasoningEffortSwitcher interface {
 
 // ModelOption describes a selectable model.
 type ModelOption struct {
-	Name  string // model identifier passed to CLI
-	Desc  string // short description (display_name or empty)
-	Alias string // optional short alias for the /model command (e.g. "codex" for "gpt-5.3-codex")
+	Name             string // model identifier passed to CLI
+	Desc             string // short description (display_name or empty)
+	Alias            string // optional short alias for the /model command (e.g. "codex" for "gpt-5.3-codex")
+	CurrentVariantID string // saved model ID represented by this option, if collapsed
 }
 
 // UsageReporter is an optional interface for agents that can report account or
@@ -858,6 +859,12 @@ var ErrSessionDeletionNotSupported = errors.New("agent does not support session 
 // that still exists.
 type SessionDeleter interface {
 	DeleteSession(ctx context.Context, sessionID string) error
+}
+
+// SessionResumeCommandProvider supplies a terminal command for a native session.
+// It returns an empty string when the session cannot be resumed by command.
+type SessionResumeCommandProvider interface {
+	SessionResumeCommand(sessionID string) string
 }
 
 type SessionTitleProvider interface {

@@ -46,11 +46,13 @@ cc-connect 完整功能使用指南。
 | `/usage` | 查看账号/模型限额使用情况 |
 | `/compress` | 压缩当前会话的上下文（需 Agent 支持） |
 | `/provider [...]` | 管理 API Provider |
-| `/model [switch <alias>]` | 列出可用模型或按别名切换 |
+| `/model` | 选择可用模型 |
+| `/model list` | 以文本显示完整模型列表 |
+| `/model switch <别名>` | 按模型名、别名或列表序号切换 |
 | `/dir [路径]` | 查看或切换 Agent 工作目录 |
 | `/show <引用>` | 按引用查看文件、目录或代码片段 |
 | `/allow <工具名>` | 预授权工具 |
-| `/reasoning [等级]` | 查看或切换推理强度（Codex）|
+| `/reasoning [等级]` | 查看或切换推理强度（例如 Codex 或支持 `--effort` 的 Antigravity）|
 | `/mode [名称]` | 查看或切换权限模式 |
 | `/retry [新内容]` | 撤回最新一轮并重新发送，可替换为新内容（OpenCode）。别名：`/redo` |
 | `/stop` | 停止当前执行 |
@@ -77,6 +79,10 @@ cc-connect 完整功能使用指南。
 Codex `/ps` 中途引导要求 app-server 支持 `turn/steer`（codex-cli 0.166.0 或更新版本）。旧版 CLI 会返回方法不支持错误；使用此功能前请升级 Codex CLI。
 
 最新一条回复失败或不理想时，可用 `/retry`（别名 `/redo`）。在 OpenCode 会话中，它会通过 OpenCode 原生 revert API 撤回最新一条用户消息及其回复，然后原样重新发送；`/retry <新内容>` 则改用新内容发送。只能重试最新一轮；如果该轮已经调用过工具，会拒绝重试，避免重复产生外部副作用；如果 OpenCode 的最新消息和 cc-connect 记录的上一条对不上，则不撤回任何内容。如果最新一轮在用户消息之后已有 100 条及以上消息，找不到那条用户消息，`/retry` 会直接说明而不撤回。附件不会重新发送，只发文字。不支持撤回的 Agent 会提示该命令不受支持。
+
+### 在终端恢复 Claude Code 会话
+
+对于已启动的 Claude Code 会话，`/current` 会显示可复制的 `claude --resume <会话 ID>` 命令。请使用有权访问 Claude Code 会话记录的账号，在该会话的项目目录下运行。也可以在 VS Code 的集成终端中执行。
 
 ### 后台任务
 
@@ -578,6 +584,9 @@ alias = "spark"
 /model              列出可用模型（格式：alias - model）
 /model switch <alias>      按别名切换模型
 /model switch <name>       按完整名称切换模型
+/model all                 列出所有 provider 的模型（不只当前 provider）
+/model all switch <n>      按 /model all 列表里的序号切换（只能切当前 provider 的模型，
+                           其他 provider 的先 /provider switch）
 /model <alias>             兼容旧写法，仍然可用
 ```
 
@@ -929,6 +938,8 @@ fi
 ```
 
 cc-connect 启动 Claude Code 子进程时会在环境中设置 `CC_CONNECT_PERMISSION_HOOK_SKIP=1`。当你的 hook 检测到这个变量时，说明它运行在 Claude Code 内部（结果会被丢弃）——跳过昂贵的逻辑即可。cc-connect 在自己执行 hook 时会剥离这个变量，所以第二次执行会正常运行。
+
+如果 Claude Code 上报 hook 明确要求确认，cc-connect 会显示审批提示，跳过 hook 的重复执行。绕过模式和「全部允许」也遵循此规则。在 `dontAsk` 模式下，请求会被拒绝。
 
 ---
 
