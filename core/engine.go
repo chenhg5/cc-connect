@@ -14588,15 +14588,28 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 			defer cancel()
 			models := switcher.AvailableModels(fetchCtx)
-			active := modelOptionsForCurrentProvider(switcher, models)
+			active, known := currentProviderModelOptions(switcher, models)
 			switchCommand := "/model all switch"
-			if !showAll {
+			switchable, other := modelNameSet(active), map[string]bool{}
+			if showAll {
+				if known {
+					for _, m := range models {
+						if !switchable[m.Name] {
+							other[m.Name] = true
+						}
+					}
+				} else {
+					// Which provider each model belongs to is unknown, so
+					// /model all lists them without switch buttons.
+					switchable = map[string]bool{}
+				}
+			} else {
 				models = active
 				switchCommand = "/model switch"
 			}
 			currentModel := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
 			current := modelPickerSelection(currentModel, models)
-			text, buttons := e.renderModelListText(agent, current, models, switchCommand, modelNameSet(active))
+			text, buttons := e.renderModelListText(agent, current, models, switchCommand, switchable, other)
 			if listOnly {
 				e.reply(p, msg.ReplyCtx, text)
 				return
@@ -14620,19 +14633,27 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	}
 
 	target := strings.TrimSpace(targetInput)
-	if modelSwitchNeedsLookup(target) {
+	if allModels || modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
 		models := switcher.AvailableModels(fetchCtx)
-		active := modelOptionsForCurrentProvider(switcher, models)
+		active, known := currentProviderModelOptions(switcher, models)
 		if !allModels {
 			models = active
 		}
-		target = resolveModelSwitchTarget(target, models)
-		// /model all is read-only for other providers' models: switching
-		// would store the model on the active provider and keep sending
-		// requests to its endpoint with its credentials.
-		if allModels && modelOptionsContain(models, target) && !modelOptionsContain(active, target) {
+		if modelSwitchNeedsLookup(target) {
+			target = resolveModelSwitchTarget(target, models)
+		}
+		// /model all only switches to models known to belong to the active
+		// provider. Anything else, including a qualified ID such as
+		// "deepseek/deepseek-v4-pro" or any model when the provider filter
+		// fell back to the full list, would be stored on the active provider
+		// and sent to its endpoint with its credentials.
+		if allModels && !known {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelProviderUnknown, target))
+			return
+		}
+		if allModels && !modelOptionsContain(active, target) {
 			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelOtherProvider, target))
 			return
 		}
@@ -14687,9 +14708,9 @@ func modelOptionsContain(models []ModelOption, name string) bool {
 // renderModelListText renders the plain-text /model list with one button per
 // switchable model. switchCommand is the command the buttons run, e.g.
 // "/model switch", so the button numbers match the list they were rendered
-// from. Models not in switchable (other providers' models in /model all) are
-// listed without a button and marked as such.
-func (e *Engine) renderModelListText(agent Agent, current string, models []ModelOption, switchCommand string, switchable map[string]bool) (string, [][]ButtonOption) {
+// from. Models not in switchable are listed without a button; models in
+// other (other providers' models in /model all) are also marked as such.
+func (e *Engine) renderModelListText(agent Agent, current string, models []ModelOption, switchCommand string, switchable, other map[string]bool) (string, [][]ButtonOption) {
 	var sb strings.Builder
 	if current == "" {
 		sb.WriteString(e.i18n.T(MsgModelDefault))
@@ -14721,7 +14742,7 @@ func (e *Engine) renderModelListText(agent Agent, current string, models []Model
 			}
 			line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
 		}
-		if !switchable[m.Name] {
+		if other[m.Name] {
 			line = strings.TrimSuffix(line, "\n") + e.i18n.T(MsgModelOtherProviderMark) + "\n"
 			hasOther = true
 		}
@@ -14914,20 +14935,35 @@ func resolveModelSwitchTarget(input string, models []ModelOption) string {
 // unchanged, so agents that deliberately list models across providers (e.g. pi)
 // keep their full catalog.
 func modelOptionsForCurrentProvider(switcher ModelSwitcher, models []ModelOption) []ModelOption {
+	scoped, _ := currentProviderModelOptions(switcher, models)
+	return scoped
+}
+
+// currentProviderModelOptions is modelOptionsForCurrentProvider plus whether
+// the result is known to belong to the active provider. It is false only when
+// there is an active provider but neither its own catalog nor a
+// "<provider>/" prefix matched, so the result is the unfiltered fallback and
+// says nothing about which provider a model belongs to. With no active
+// provider there is nothing to cross, so the result counts as known.
+func currentProviderModelOptions(switcher ModelSwitcher, models []ModelOption) ([]ModelOption, bool) {
+	providerSwitcher, ok := switcher.(ProviderSwitcher)
+	if !ok {
+		return models, true
+	}
+	active := providerSwitcher.GetActiveProvider()
+	if active == nil {
+		return models, true
+	}
+	if len(active.Models) > 0 {
+		return active.Models, true
+	}
 	if len(models) == 0 {
-		return models
+		return models, false
 	}
-	if providerSwitcher, ok := switcher.(ProviderSwitcher); ok {
-		if active := providerSwitcher.GetActiveProvider(); active != nil {
-			if len(active.Models) > 0 {
-				return active.Models
-			}
-			if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
-				return filtered
-			}
-		}
+	if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
+		return filtered, true
 	}
-	return models
+	return models, false
 }
 
 func filterModelOptionsByProvider(models []ModelOption, provider string) []ModelOption {

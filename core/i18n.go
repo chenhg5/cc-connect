@@ -438,6 +438,7 @@ const (
 	MsgModelListTitle             MsgKey = "model_list_title"
 	MsgModelUsage                 MsgKey = "model_usage"
 	MsgModelOtherProvider         MsgKey = "model_other_provider"
+	MsgModelProviderUnknown       MsgKey = "model_provider_unknown"
 	MsgModelOtherProviderMark     MsgKey = "model_other_provider_mark"
 	MsgModelOtherProviderHint     MsgKey = "model_other_provider_hint"
 	MsgReasoningDefault           MsgKey = "reasoning_default"
@@ -3212,6 +3213,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "`%s` 屬於其他 provider，請先 `/provider switch <名稱>` 切換，再 `/model switch`。",
 		LangJapanese:           "`%s` は別のプロバイダーのモデルです。先に `/provider switch <名前>` で切り替えてから `/model switch` してください。",
 		LangSpanish:            "`%s` pertenece a otro proveedor. Cambie primero con `/provider switch <nombre>` y luego use `/model switch`.",
+	},
+	MsgModelProviderUnknown: {
+		LangEnglish:            "Can't tell which provider `%s` belongs to, so `/model all` won't switch to it. Use `/model switch` if it belongs to the active provider.",
+		LangChinese:            "无法确定 `%s` 属于哪个 provider，`/model all` 不会切换到它。如果它属于当前 provider，请用 `/model switch`。",
+		LangTraditionalChinese: "無法確定 `%s` 屬於哪個 provider，`/model all` 不會切換到它。如果它屬於目前的 provider，請用 `/model switch`。",
+		LangJapanese:           "`%s` がどのプロバイダーのモデルか判別できないため、`/model all` では切り替えません。現在のプロバイダーのモデルなら `/model switch` を使ってください。",
+		LangSpanish:            "No se puede saber a qué proveedor pertenece `%s`, así que `/model all` no cambiará a él. Use `/model switch` si pertenece al proveedor activo.",
 	},
 	MsgModelOtherProviderMark: {
 		LangEnglish:            " (other provider)",

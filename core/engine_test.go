@@ -5806,6 +5806,111 @@ func TestCmdModel_AllSwitchRefusesOtherProviderModel(t *testing.T) {
 	}
 }
 
+// /model all must not switch to a qualified ID of another provider, whether
+// or not that ID is in the catalog: qualified IDs skip the catalog lookup, so
+// the guard has to run for them too.
+func TestCmdModel_AllSwitchRefusesQualifiedOtherProviderID(t *testing.T) {
+	for _, target := range []string{"deepseek/deepseek-v4-pro", "deepseek/not-in-catalog"} {
+		t.Run(target, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "plain"}
+			agent := &stubStrictModelAgent{
+				stubModelModeAgent: stubModelModeAgent{
+					model: "openai/gpt-5.5",
+					providers: []ProviderConfig{
+						{Name: "openai", Model: "openai/gpt-5.5"},
+						{Name: "deepseek", Model: "deepseek/deepseek-v4-flash"},
+					},
+					active: "openai",
+				},
+				models: []ModelOption{
+					{Name: "openai/gpt-5.4"}, {Name: "openai/gpt-5.5"},
+					{Name: "deepseek/deepseek-v4-flash"}, {Name: "deepseek/deepseek-v4-pro"},
+				},
+			}
+			e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+			var saved []string
+			e.SetProviderModelSaveFunc(func(providerName, model string) error {
+				saved = append(saved, providerName+"/"+model)
+				return nil
+			})
+
+			e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", target})
+
+			if got := agent.GetActiveProvider(); got == nil || got.Name != "openai" || got.Model != "openai/gpt-5.5" {
+				t.Fatalf("active provider = %#v, want openai with model openai/gpt-5.5", got)
+			}
+			if len(saved) != 0 {
+				t.Fatalf("saved provider models = %v, want none", saved)
+			}
+			if model, _, _ := e.runtimeConfigSnapshot(agent); model != "openai/gpt-5.5" {
+				t.Fatalf("next request model = %q, want openai/gpt-5.5", model)
+			}
+			if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "belongs to another provider") {
+				t.Fatalf("reply should explain the refusal:\n%s", sent)
+			}
+		})
+	}
+}
+
+// When the active provider has no catalog of its own and no model carries its
+// "<provider>/" prefix, the provider filter falls back to the full list. That
+// list says nothing about which provider a model belongs to, so /model all
+// neither offers switch buttons nor switches.
+func TestCmdModel_AllDoesNotTrustProviderFilterFallback(t *testing.T) {
+	newEngine := func() (*stubInlineButtonPlatform, *stubStrictModelAgent, *Engine, *[]string) {
+		p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+		agent := &stubStrictModelAgent{
+			stubModelModeAgent: stubModelModeAgent{
+				model: "gpt-5.5",
+				providers: []ProviderConfig{
+					{Name: "relay", Model: "gpt-5.5"},
+					{Name: "deepseek", Model: "deepseek-v4-flash"},
+				},
+				active: "relay",
+			},
+			models: []ModelOption{
+				{Name: "gpt-5.4"}, {Name: "gpt-5.5"}, {Name: "deepseek-v4-pro"},
+			},
+		}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		var saved []string
+		e.SetProviderModelSaveFunc(func(providerName, model string) error {
+			saved = append(saved, providerName+"/"+model)
+			return nil
+		})
+		return p, agent, e, &saved
+	}
+
+	for _, args := range [][]string{{"all", "switch", "3"}, {"all", "switch", "deepseek-v4-pro"}, {"all", "switch", "gpt-5.4"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			p, agent, e, saved := newEngine()
+			e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, args)
+
+			if got := agent.GetActiveProvider(); got == nil || got.Name != "relay" || got.Model != "gpt-5.5" {
+				t.Fatalf("active provider = %#v, want relay with model gpt-5.5", got)
+			}
+			if len(*saved) != 0 {
+				t.Fatalf("saved provider models = %v, want none", *saved)
+			}
+			if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.5" {
+				t.Fatalf("next request model = %q, want gpt-5.5", model)
+			}
+			if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "Can't tell which provider") {
+				t.Fatalf("reply should explain the refusal:\n%s", sent)
+			}
+		})
+	}
+
+	p, _, e, _ := newEngine()
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all"})
+	if len(p.buttonRows) != 0 {
+		t.Fatalf("/model all should offer no switch buttons when providers are unknown, got %#v", p.buttonRows)
+	}
+	if !strings.Contains(p.buttonContent, "deepseek-v4-pro") || strings.Contains(p.buttonContent, "(other provider)") {
+		t.Fatalf("/model all should list every model unmarked:\n%s", p.buttonContent)
+	}
+}
+
 func TestCmdModel_ListShowsFullCatalogAsTextOnCardPlatform(t *testing.T) {
 	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
 	agent := &stubStrictModelAgent{models: []ModelOption{
