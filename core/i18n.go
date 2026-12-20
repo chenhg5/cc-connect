@@ -437,6 +437,10 @@ const (
 	MsgModelDefault               MsgKey = "model_default"
 	MsgModelListTitle             MsgKey = "model_list_title"
 	MsgModelUsage                 MsgKey = "model_usage"
+	MsgModelOtherProvider         MsgKey = "model_other_provider"
+	MsgModelProviderUnknown       MsgKey = "model_provider_unknown"
+	MsgModelOtherProviderMark     MsgKey = "model_other_provider_mark"
+	MsgModelOtherProviderHint     MsgKey = "model_other_provider_hint"
 	MsgReasoningDefault           MsgKey = "reasoning_default"
 	MsgReasoningListTitle         MsgKey = "reasoning_list_title"
 	MsgReasoningUsage             MsgKey = "reasoning_usage"
@@ -3203,12 +3207,40 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "利用可能なモデル:\n",
 		LangSpanish:            "Modelos disponibles:\n",
 	},
+	MsgModelOtherProvider: {
+		LangEnglish:            "`%s` belongs to another provider. Switch with `/provider switch <name>` first, then `/model switch`.",
+		LangChinese:            "`%s` 属于其他 provider，请先 `/provider switch <名称>` 切换，再 `/model switch`。",
+		LangTraditionalChinese: "`%s` 屬於其他 provider，請先 `/provider switch <名稱>` 切換，再 `/model switch`。",
+		LangJapanese:           "`%s` は別のプロバイダーのモデルです。先に `/provider switch <名前>` で切り替えてから `/model switch` してください。",
+		LangSpanish:            "`%s` pertenece a otro proveedor. Cambie primero con `/provider switch <nombre>` y luego use `/model switch`.",
+	},
+	MsgModelProviderUnknown: {
+		LangEnglish:            "Can't tell which provider `%s` belongs to, so `/model all` won't switch to it. Use `/model switch` if it belongs to the active provider.",
+		LangChinese:            "无法确定 `%s` 属于哪个 provider，`/model all` 不会切换到它。如果它属于当前 provider，请用 `/model switch`。",
+		LangTraditionalChinese: "無法確定 `%s` 屬於哪個 provider，`/model all` 不會切換到它。如果它屬於目前的 provider，請用 `/model switch`。",
+		LangJapanese:           "`%s` がどのプロバイダーのモデルか判別できないため、`/model all` では切り替えません。現在のプロバイダーのモデルなら `/model switch` を使ってください。",
+		LangSpanish:            "No se puede saber a qué proveedor pertenece `%s`, así que `/model all` no cambiará a él. Use `/model switch` si pertenece al proveedor activo.",
+	},
+	MsgModelOtherProviderMark: {
+		LangEnglish:            " (other provider)",
+		LangChinese:            "（其他 provider）",
+		LangTraditionalChinese: "（其他 provider）",
+		LangJapanese:           "（別のプロバイダー）",
+		LangSpanish:            " (otro proveedor)",
+	},
+	MsgModelOtherProviderHint: {
+		LangEnglish:            "Models marked (other provider) are listed for reference; use `/provider switch <name>` to use them.",
+		LangChinese:            "标注（其他 provider）的模型仅供查看，要用请先 `/provider switch <名称>`。",
+		LangTraditionalChinese: "標註（其他 provider）的模型僅供查看，要用請先 `/provider switch <名稱>`。",
+		LangJapanese:           "（別のプロバイダー）のモデルは参照用です。使うには `/provider switch <名前>` で切り替えてください。",
+		LangSpanish:            "Los modelos marcados (otro proveedor) son solo de referencia; use `/provider switch <nombre>` para usarlos.",
+	},
 	MsgModelUsage: {
-		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`. See all options with `/model list`",
-		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`。查看完整列表请用 `/model list`",
-		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`。查看完整清單請用 `/model list`",
-		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`。一覧は `/model list` で表示します。",
-		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`. Consulta la lista completa con `/model list`",
+		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`. See all options with `/model list`; `/model all` lists models from every provider",
+		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`。查看完整列表请用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`。查看完整清單請用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`。一覧は `/model list` で表示します。`/model all` で全プロバイダーのモデルを表示",
+		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`. Consulta la lista completa con `/model list`; `/model all` lista los modelos de todos los proveedores",
 	},
 	MsgReasoningDefault: {
 		LangEnglish:            "Current reasoning effort: (not set, using default)\n",
