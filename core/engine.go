@@ -2016,6 +2016,10 @@ func (e *Engine) ActiveSessionKeys() []string {
 // It finds the platform that owns the session key, reconstructs a reply context,
 // and processes the message as if the user sent it.
 func (e *Engine) ExecuteCronJob(job *CronJob) error {
+	return e.executeCronJob(e.ctx, job)
+}
+
+func (e *Engine) executeCronJob(admissionCtx context.Context, job *CronJob) error {
 	// The scheduler runs jobs in detached goroutines that Stop does not wait
 	// for. Once admission is closed, refuse up front: workspace resolution
 	// below would be rejected by the shutdown fence anyway, and the turn would
@@ -2225,16 +2229,14 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 
 	// Reuse-mode jobs target the chat's current foreground lane after /bg;
 	// scheduled work belongs to the conversation the user is looking at.
-	lane := sessions.ForegroundLane(sessionKey)
+	lane, session, lockGen, err := sessions.lockScheduledForeground(admissionCtx, sessionKey)
+	if err != nil {
+		return err
+	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey
 	msg.LaneID = lane.ID
 	sessions.SetLaneQuestion(laneKey, content)
-	session := sessions.GetOrCreateActive(laneKey)
-	lockGen, locked := session.TryLock()
-	if !locked {
-		return fmt.Errorf("session %q is busy", laneKey)
-	}
 
 	iKey := laneKey
 	if workspaceDir != "" {
@@ -2253,6 +2255,10 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 // notification (unless muted), and either runs a shell command or injects a
 // synthetic message into the agent session.
 func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
+	return e.executeTimerJob(e.ctx, job)
+}
+
+func (e *Engine) executeTimerJob(admissionCtx context.Context, job *TimerJob) error {
 	// Same shutdown fence as ExecuteCronJob: timer jobs run in detached
 	// goroutines outside turn admission, so once Stop has closed admission the
 	// job can only fail later and noisier.
@@ -2435,16 +2441,14 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	}
 
 	// Reuse-mode timers target the chat's current foreground lane after /bg.
-	lane := sessions.ForegroundLane(sessionKey)
+	lane, session, lockGen, err := sessions.lockScheduledForeground(admissionCtx, sessionKey)
+	if err != nil {
+		return err
+	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey
 	msg.LaneID = lane.ID
 	sessions.SetLaneQuestion(laneKey, content)
-	session := sessions.GetOrCreateActive(laneKey)
-	lockGen, locked := session.TryLock()
-	if !locked {
-		return fmt.Errorf("session %q is busy", laneKey)
-	}
 
 	iKey := laneKey
 	if workspaceDir != "" {

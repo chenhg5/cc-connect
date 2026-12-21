@@ -904,9 +904,11 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 	quit := cs.quit
 	cs.mu.RUnlock()
 
+	admissionCtx, cancelAdmission := engine.scheduledAdmissionContext()
+	defer cancelAdmission()
 	done := make(chan error, 1)
 	go func() {
-		err := engine.ExecuteCronJob(job)
+		err := engine.executeCronJob(admissionCtx, job)
 		if errors.Is(err, ErrCronEmptyResponse) {
 			slog.Warn("cron: empty response, retrying job once", "id", job.ID, "manual", manual, "delay", cs.emptyRetryDelay)
 			timer := time.NewTimer(cs.emptyRetryDelay)
@@ -928,7 +930,7 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 			retryJob := *job
 			silent := true
 			retryJob.Silent = &silent
-			err = engine.ExecuteCronJob(&retryJob)
+			err = engine.executeCronJob(admissionCtx, &retryJob)
 		}
 		done <- err
 	}()
@@ -947,8 +949,10 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 	select {
 	case err = <-done:
 	case <-timeoutCh:
+		cancelAdmission()
 		err = fmt.Errorf("job timed out after %v", timeout)
 	case <-quit:
+		cancelAdmission()
 		err = errors.New("job interrupted by shutdown")
 	}
 

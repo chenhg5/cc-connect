@@ -408,9 +408,11 @@ func (ts *TimerScheduler) executeJob(jobID string) {
 
 	slog.Info("timer: executing job", "id", jobID, "project", job.Project, "prompt_len", len(job.Prompt))
 
+	admissionCtx, cancelAdmission := engine.scheduledAdmissionContext()
+	defer cancelAdmission()
 	done := make(chan error, 1)
 	go func() {
-		done <- engine.ExecuteTimerJob(job)
+		done <- engine.executeTimerJob(admissionCtx, job)
 	}()
 
 	var err error
@@ -419,6 +421,7 @@ func (ts *TimerScheduler) executeJob(jobID string) {
 		select {
 		case err = <-done:
 		case <-time.After(timeout):
+			cancelAdmission()
 			err = fmt.Errorf("job timed out after %v", timeout)
 			if !engine.AbortTimerRun(job.ID) {
 				err = fmt.Errorf("job timed out after %v; no running turn found to stop", timeout)
