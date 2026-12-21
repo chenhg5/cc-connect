@@ -32,6 +32,18 @@ async function loadFailedJobs(signal: AbortSignal): Promise<{ failed: CronJob[];
   }
 }
 
+/** One entry for each chat app. Several projects can use the same one, and the server lists it for each of them. */
+function byApp(degraded: { name: string; reason: string; since: string }[]) {
+  const apps = new Map<string, { name: string; reasons: Set<string>; since: string }>();
+  for (const { name, reason, since } of degraded) {
+    const app = apps.get(name) ?? { name, reasons: new Set(), since };
+    app.reasons.add(reason);
+    if (new Date(since) < new Date(app.since)) app.since = since;
+    apps.set(name, app);
+  }
+  return [...apps.values()].map(({ reasons, ...app }) => ({ ...app, reason: [...reasons].filter(Boolean).join('\n') }));
+}
+
 async function loadHome(signal: AbortSignal) {
   const [status, { projects }, jobs] = await Promise.all([getStatus(signal), listProjects(signal), loadFailedJobs(signal)]);
   const unreadable: { project: string; error: unknown }[] = [];
@@ -64,7 +76,7 @@ export default function Home() {
   }
   const { status, jobs, unreadable, projects, chats } = data;
   const apps = (status.connected_platforms || []).filter(isChatApp);
-  const degraded = status.degraded_platforms || [];
+  const degraded = byApp(status.degraded_platforms || []);
 
   return (
     <Page title={t('nav.home')} className="space-y-8">
@@ -135,8 +147,11 @@ function Section({ title, more, children }: { title: string; more?: ReactNode; c
   );
 }
 
+// On a phone it can be tapped in an area of 44px around the text.
+const moreClass = 'relative rounded text-ui text-ink-2 after:absolute after:-inset-x-2 after:-inset-y-3.5 hover:text-ink hover:underline md:after:hidden';
+
 function More({ to, children }: { to: string; children: ReactNode }) {
-  return <Link to={to} className="rounded text-ui text-ink-2 hover:text-ink hover:underline">{children}</Link>;
+  return <Link to={to} className={moreClass}>{children}</Link>;
 }
 
 function Retry({ onClick }: { onClick: () => void }) {
