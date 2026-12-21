@@ -4167,7 +4167,11 @@ func TestCUJ_BusyQueue_StalledTerminalRecovery(t *testing.T) {
 		}}
 		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
 		e.SetRecoverStalledTerminalTurn(true)
-		defer e.Stop()
+		defer func() {
+			if err := e.Stop(); err != nil {
+				t.Errorf("stop CUJ engine: %v", err)
+			}
+		}()
 		defer func() {
 			select {
 			case <-old.allowClose:
