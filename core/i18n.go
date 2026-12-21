@@ -316,6 +316,16 @@ const (
 	MsgProviderAddInviteHint       MsgKey = "provider_add_invite_hint"
 	MsgProviderLinkGlobal          MsgKey = "provider_link_global"
 	MsgProviderLinked              MsgKey = "provider_linked"
+	MsgGotoSwitched                MsgKey = "goto_switched"
+	MsgGotoSwitchedModel           MsgKey = "goto_switched_model"
+	MsgGotoCurrent                 MsgKey = "goto_current"
+	MsgGotoDefault                 MsgKey = "goto_default"
+	MsgGotoListTitle               MsgKey = "goto_list_title"
+	MsgGotoUsageHint               MsgKey = "goto_usage_hint"
+	MsgGotoInvalid                 MsgKey = "goto_invalid"
+	MsgGotoModelNotOffered         MsgKey = "goto_model_not_offered"
+	MsgGotoSelectPlaceholder       MsgKey = "goto_select_placeholder"
+	MsgCardTitleGoto               MsgKey = "card_title_goto"
 
 	MsgVoiceNotEnabled               MsgKey = "voice_not_enabled"
 	MsgVoiceUsingPlatformRecognition MsgKey = "voice_using_platform_recognition"
@@ -2176,6 +2186,76 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ Provider 已清除，新會話將使用預設 Provider。",
 		LangJapanese:           "✅ プロバイダをクリアしました。新しいセッションではデフォルトのプロバイダが使用されます。",
 		LangSpanish:            "✅ Proveedor eliminado. Las nuevas sesiones usarán el proveedor predeterminado.",
+	},
+	MsgGotoSwitched: {
+		LangEnglish:            "✅ Switched to **%s** (context preserved).",
+		LangChinese:            "✅ 已切换到 **%s**（保留上下文）。",
+		LangTraditionalChinese: "✅ 已切換到 **%s**（保留上下文）。",
+		LangJapanese:           "✅ **%s** に切り替えました（コンテキスト保持）。",
+		LangSpanish:            "✅ Cambiado a **%s** (contexto conservado).",
+	},
+	MsgGotoSwitchedModel: {
+		LangEnglish:            "✅ Switched to **%s** / **%s** (context preserved).",
+		LangChinese:            "✅ 已切换到 **%s** / **%s**（保留上下文）。",
+		LangTraditionalChinese: "✅ 已切換到 **%s** / **%s**（保留上下文）。",
+		LangJapanese:           "✅ **%s** / **%s** に切り替えました（コンテキスト保持）。",
+		LangSpanish:            "✅ Cambiado a **%s** / **%s** (contexto conservado).",
+	},
+	MsgGotoCurrent: {
+		LangEnglish:            "📡 Active: **%s**",
+		LangChinese:            "📡 当前：**%s**",
+		LangTraditionalChinese: "📡 目前：**%s**",
+		LangJapanese:           "📡 現在：**%s**",
+		LangSpanish:            "📡 Activo: **%s**",
+	},
+	MsgGotoDefault: {
+		LangEnglish:            "No active provider. Choose a target below:",
+		LangChinese:            "当前无 Provider。选择下面的目标：",
+		LangTraditionalChinese: "目前無 Provider。選擇下面的目標：",
+		LangJapanese:           "アクティブなプロバイダがありません。以下から選択してください：",
+		LangSpanish:            "Sin proveedor activo. Elige un destino abajo:",
+	},
+	MsgGotoListTitle: {
+		LangEnglish:            "Targets:",
+		LangChinese:            "目标：",
+		LangTraditionalChinese: "目標：",
+		LangJapanese:           "ターゲット：",
+		LangSpanish:            "Destinos:",
+	},
+	MsgGotoUsageHint: {
+		LangEnglish:            "Send `/providergoto <number>`, `/providergoto <provider>` or `/providergoto <provider>/<model>` to switch directly (context is preserved).",
+		LangChinese:            "发送 `/providergoto <编号>`、`/providergoto <provider>` 或 `/providergoto <provider>/<model>` 直接切换（保留上下文）。",
+		LangTraditionalChinese: "發送 `/providergoto <編號>`、`/providergoto <provider>` 或 `/providergoto <provider>/<model>` 直接切換（保留上下文）。",
+		LangJapanese:           "`/providergoto <番号>`、`/providergoto <provider>`、`/providergoto <provider>/<model>` で直接切り替え（コンテキスト保持）。",
+		LangSpanish:            "Envía `/providergoto <número>`, `/providergoto <provider>` o `/providergoto <provider>/<model>` para cambiar (contexto conservado).",
+	},
+	MsgGotoInvalid: {
+		LangEnglish:            "❌ Invalid `/providergoto` target. Send `/providergoto` to see the grouped list.",
+		LangChinese:            "❌ 无效的 `/providergoto` 目标。发送 `/providergoto` 查看分组列表。",
+		LangTraditionalChinese: "❌ 無效的 `/providergoto` 目標。發送 `/providergoto` 查看分組列表。",
+		LangJapanese:           "❌ `/providergoto` のターゲットが無効です。`/providergoto` で一覧を確認してください。",
+		LangSpanish:            "❌ Destino `/providergoto` no válido. Envía `/providergoto` para ver la lista.",
+	},
+	MsgGotoModelNotOffered: {
+		LangEnglish:            "❌ Provider **%s** does not offer model **%s**. Send `/providergoto` to pick from its list.",
+		LangChinese:            "❌ Provider **%s** 未提供模型 **%s**。发送 `/providergoto` 从列表中选择。",
+		LangTraditionalChinese: "❌ Provider **%s** 未提供模型 **%s**。發送 `/providergoto` 從清單中選擇。",
+		LangJapanese:           "❌ プロバイダ **%s** はモデル **%s** を提供していません。`/providergoto` で一覧から選択してください。",
+		LangSpanish:            "❌ El proveedor **%s** no ofrece el modelo **%s**. Envía `/providergoto` para elegir de la lista.",
+	},
+	MsgGotoSelectPlaceholder: {
+		LangEnglish:            "Select a target (provider + model)…",
+		LangChinese:            "选择目标（provider + 模型）…",
+		LangTraditionalChinese: "選擇目標（provider + 模型）…",
+		LangJapanese:           "ターゲットを選択（プロバイダ + モデル）…",
+		LangSpanish:            "Selecciona un destino (proveedor + modelo)…",
+	},
+	MsgCardTitleGoto: {
+		LangEnglish:            "Goto",
+		LangChinese:            "切换",
+		LangTraditionalChinese: "切換",
+		LangJapanese:           "切替",
+		LangSpanish:            "Ir a",
 	},
 	MsgProviderAdded: {
 		LangEnglish:            "✅ Provider **%s** added.\n\nUse `/provider switch %s` to activate.",
