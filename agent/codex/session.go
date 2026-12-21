@@ -757,14 +757,31 @@ func (cs *codexSession) handleEvent(raw map[string]any) {
 	case "turn.failed":
 		cs.markTurnCompleted()
 		errMsg := ""
+		var errInfoRaw json.RawMessage
 		if errObj, ok := raw["error"].(map[string]any); ok {
 			errMsg, _ = errObj["message"].(string)
+			if rawInfo, exists := errObj["codex_error_info"]; exists {
+				if encoded, err := json.Marshal(rawInfo); err == nil {
+					errInfoRaw = encoded
+				}
+			}
 		}
 		if errMsg == "" {
 			errMsg = "turn failed (no details)"
 		}
-		slog.Warn("codexSession: turn failed", "error", errMsg)
+		code, httpStatus := parseCodexErrorInfo(errInfoRaw)
+		slog.Warn("codexSession: turn failed", "error", errMsg, "codex_error_info", code, "http_status", httpStatus)
 		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
+		if code != "" || httpStatus != 0 {
+			meta := map[string]any{}
+			if code != "" {
+				meta["codex_error_info"] = code
+			}
+			if httpStatus != 0 {
+				meta["http_status"] = httpStatus
+			}
+			evt.Metadata = meta
+		}
 		select {
 		case cs.events <- evt:
 		case <-cs.ctx.Done():

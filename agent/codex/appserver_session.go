@@ -1463,12 +1463,15 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 					errMsg = "turn failed (no details)"
 				}
 				// TurnError.codexErrorInfo is the app-server v2 typed error;
-				// usageLimitExceeded is a unit variant, so it decodes as a string.
+				// unit variants decode as strings and HTTP variants as single-key objects.
 				if notif.Turn.Error != nil {
-					var code string
-					_ = json.Unmarshal(notif.Turn.Error.CodexErrorInfo, &code)
+					code, httpStatus := parseCodexErrorInfo(notif.Turn.Error.CodexErrorInfo)
 					if code == "usageLimitExceeded" {
 						s.failTurn(quotaError{})
+						break
+					}
+					if code != "" || httpStatus != 0 {
+						s.failTurn(&codexTurnError{message: errMsg, code: code, httpStatus: httpStatus})
 						break
 					}
 				}
@@ -1973,6 +1976,15 @@ type quotaError struct{}
 
 func (quotaError) Error() string { return "quota exhausted" }
 
+// codexTurnError retains sanitized structured fields from Codex error payloads.
+type codexTurnError struct {
+	message    string
+	code       string
+	httpStatus int
+}
+
+func (e *codexTurnError) Error() string { return e.message }
+
 func (s *appServerSession) emitError(err error) {
 	if err == nil {
 		return
@@ -1981,6 +1993,19 @@ func (s *appServerSession) emitError(err error) {
 	var quota quotaError
 	if errors.As(err, &quota) {
 		event.Metadata = map[string]any{"quota_exhausted": true}
+	}
+	var turnErr *codexTurnError
+	if errors.As(err, &turnErr) {
+		meta := map[string]any{}
+		if turnErr.code != "" {
+			meta["codex_error_info"] = turnErr.code
+		}
+		if turnErr.httpStatus != 0 {
+			meta["http_status"] = turnErr.httpStatus
+		}
+		if len(meta) > 0 {
+			event.Metadata = meta
+		}
 	}
 	s.emit(event)
 }
