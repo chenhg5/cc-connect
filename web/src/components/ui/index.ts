@@ -1,6 +1,8 @@
 export { Card } from './Card';
 export { Button } from './Button';
 export { Badge } from './Badge';
+export { Menu } from './Menu';
+export type { MenuItem } from './Menu';
 export { Modal, ModalFooter } from './Modal';
 export { ConfirmDialog } from './ConfirmDialog';
 export { Input, Textarea } from './Input';

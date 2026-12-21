@@ -94,7 +94,7 @@ test('failed jobs show in the navigation, and go away once they are fixed', asyn
   const page = await app.open('/schedule', { api: live });
   const failed = nav(page).getByText('1 failed');
   await failed.waitFor();
-  await page.getByRole('button', { name: 'Turn off: Morning' }).first().click();
+  await page.getByRole('switch', { name: 'Run Morning on schedule' }).first().click();
   await failed.waitFor({ state: 'detached' });
   await page.context().close();
 

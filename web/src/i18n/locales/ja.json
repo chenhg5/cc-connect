@@ -164,7 +164,6 @@
     "lastError": "最後のエラー",
     "add": "ジョブを追加",
     "trigger": "今すぐ実行",
-    "triggerPending": "実行を開始しました。まもなく結果が表示されます。",
     "delete": "削除",
     "noJobs": "スケジュールジョブがありません",
     "workDir": "作業ディレクトリ",
@@ -188,15 +187,22 @@
       "everyHours": "{{n}} 時間ごと",
       "daily": "毎日 {{time}}",
       "weekdays": "平日 {{time}}",
-      "mondays": "毎週月曜 {{time}}",
-      "monthlyFirst": "毎月 1 日"
+      "weekly": "毎週{{days}} {{time}}",
+      "monthly": "毎月 {{day}} 日 {{time}}"
     },
-    "turnOn": "有効にする",
-    "turnOff": "無効にする",
     "lastRunFailed": "前回の実行に失敗しました",
     "lastRunFailedHint": "次の予定時刻にもう一度実行されます。",
     "deleteTitle": "このジョブを削除しますか？",
-    "deleteBody": "「{{name}}」は今後実行されません。この操作は元に戻せません。"
+    "deleteBody": "「{{name}}」は今後実行されません。この操作は元に戻せません。",
+    "job": "ジョブ",
+    "succeeded": "成功",
+    "failed": "失敗",
+    "running": "実行中",
+    "neverRun": "未実行",
+    "moreActions": "その他の操作：{{name}}",
+    "noJobsHint": "ジョブは、指定した時刻にエージェントへプロンプトを送るか、コマンドを実行します。",
+    "runResult": "{{name}}：{{result}}",
+    "runOnSchedule": "スケジュールどおりに実行：{{name}}"
   },
   "heartbeat": {
     "title": "ハートビート",

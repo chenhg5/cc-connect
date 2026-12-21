@@ -167,7 +167,6 @@
     "lastError": "Last error",
     "add": "Add job",
     "trigger": "Run now",
-    "triggerPending": "Run started. The result appears here shortly.",
     "delete": "Delete",
     "noJobs": "No scheduled jobs",
     "workDir": "Working directory",
@@ -191,15 +190,22 @@
       "everyHours": "Every {{n}} hours",
       "daily": "Daily at {{time}}",
       "weekdays": "Weekdays at {{time}}",
-      "mondays": "Mondays at {{time}}",
-      "monthlyFirst": "Monthly on the 1st"
+      "weekly": "Every {{days}} at {{time}}",
+      "monthly": "Monthly on day {{day}} at {{time}}"
     },
-    "turnOn": "Turn on",
-    "turnOff": "Turn off",
     "lastRunFailed": "The last run failed",
     "lastRunFailedHint": "It runs again at the next scheduled time.",
     "deleteTitle": "Delete this job?",
-    "deleteBody": "“{{name}}” will no longer run. This can't be undone."
+    "deleteBody": "“{{name}}” will no longer run. This can't be undone.",
+    "job": "Job",
+    "succeeded": "Succeeded",
+    "failed": "Failed",
+    "running": "Running",
+    "neverRun": "Not run yet",
+    "moreActions": "More actions: {{name}}",
+    "noJobsHint": "A job sends a prompt to an agent or runs a command at the times you choose.",
+    "runResult": "{{name}}: {{result}}",
+    "runOnSchedule": "Run {{name}} on schedule"
   },
   "heartbeat": {
     "title": "Heartbeat",

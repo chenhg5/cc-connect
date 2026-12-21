@@ -1,8 +1,9 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
-import { findByText, moveHighlight, placePopup } from '@/lib/listbox';
+import { usePopupPlacement } from '@/hooks/usePopupPlacement';
+import { findByText, moveHighlight } from '@/lib/listbox';
 import { fieldClass, fieldHeight, hintClass, labelClass } from './Input';
 
 export interface SelectOption {
@@ -40,29 +41,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
   const items = value && !options.some((o) => o.value === value) ? [...options, { value, label: value }] : options;
   const selected = items.findIndex((o) => o.value === value);
 
-  useLayoutEffect(() => {
-    if (!open) return;
-    const button = buttonRef.current;
-    const list = listRef.current;
-    if (!button || !list) return;
-    const place = () => {
-      const anchor = button.getBoundingClientRect();
-      list.style.minWidth = `${anchor.width}px`;
-      list.style.maxHeight = '';
-      const spot = placePopup(anchor, { width: list.offsetWidth, height: list.offsetHeight }, { width: innerWidth, height: innerHeight });
-      list.style.left = `${spot.left}px`;
-      list.style.top = `${spot.top}px`;
-      if (spot.maxHeight < list.offsetHeight) list.style.maxHeight = `${spot.maxHeight}px`;
-    };
-    place();
-    const onScroll = (e: Event) => { if (e.target !== list) place(); };
-    addEventListener('resize', place);
-    addEventListener('scroll', onScroll, true);
-    return () => {
-      removeEventListener('resize', place);
-      removeEventListener('scroll', onScroll, true);
-    };
-  }, [open]);
+  usePopupPlacement(buttonRef, listRef, open);
 
   useEffect(() => {
     if (open) listRef.current?.children[active]?.scrollIntoView({ block: 'nearest' });

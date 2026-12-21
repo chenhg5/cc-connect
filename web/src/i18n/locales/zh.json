@@ -164,7 +164,6 @@
     "lastError": "上次错误",
     "add": "添加任务",
     "trigger": "立即执行",
-    "triggerPending": "已开始运行，稍后会显示结果。",
     "delete": "删除",
     "noJobs": "暂无定时任务",
     "workDir": "工作目录",
@@ -188,15 +187,22 @@
       "everyHours": "每 {{n}} 小时",
       "daily": "每天 {{time}}",
       "weekdays": "工作日 {{time}}",
-      "mondays": "每周一 {{time}}",
-      "monthlyFirst": "每月 1 号"
+      "weekly": "每{{days}} {{time}}",
+      "monthly": "每月 {{day}} 号 {{time}}"
     },
-    "turnOn": "启用",
-    "turnOff": "停用",
     "lastRunFailed": "上次运行失败",
     "lastRunFailedHint": "到下一个计划时间会再次运行。",
     "deleteTitle": "删除这个任务？",
-    "deleteBody": "“{{name}}”将不再运行。此操作无法撤销。"
+    "deleteBody": "“{{name}}”将不再运行。此操作无法撤销。",
+    "job": "任务",
+    "succeeded": "成功",
+    "failed": "失败",
+    "running": "运行中",
+    "neverRun": "尚未运行",
+    "moreActions": "更多操作：{{name}}",
+    "noJobsHint": "任务会在你选定的时间向编程助手发送提示，或运行一条命令。",
+    "runResult": "{{name}}：{{result}}",
+    "runOnSchedule": "按计划运行：{{name}}"
   },
   "heartbeat": {
     "title": "心跳",

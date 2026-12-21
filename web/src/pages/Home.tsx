@@ -14,7 +14,7 @@ import { getStatus } from '@/api/status';
 import { chatTitle, messagePreview } from '@/lib/chatText';
 import { formatDuration } from '@/lib/duration';
 import { agentName, appName, isChatApp } from '@/lib/names';
-import { chatPath, projectPath } from '@/lib/paths';
+import { chatPath, jobPath, projectPath } from '@/lib/paths';
 import { shortTime } from '@/lib/shortTime';
 
 const MAX_CHATS = 6;
@@ -102,7 +102,7 @@ export default function Home() {
               error={job.last_error}
               project={job.project}
               time={job.last_run}
-              action={<Link to="/schedule" className={buttonClass('secondary', 'sm')}>{t('home.openSchedule')}</Link>}
+              action={<Link to={jobPath(job.id)} className={buttonClass('secondary', 'sm')}>{t('home.openSchedule')}</Link>}
             />
           ))}
           {jobs.error !== undefined && (

@@ -10,7 +10,7 @@ import ProjectList from '@/pages/Projects/ProjectList';
 import ProjectDetail from '@/pages/Projects/ProjectDetail';
 import ChatList from '@/pages/Chat/ChatList';
 import ChatView from '@/pages/Chat/ChatView';
-import CronList from '@/pages/Cron/CronList';
+import Schedule from '@/pages/Schedule/Schedule';
 import SystemConfig from '@/pages/System/Config';
 import ProviderList from '@/pages/Providers/ProviderList';
 import SkillList from '@/pages/Skills/SkillList';
@@ -67,7 +67,7 @@ export default function App() {
           <Route index element={<Home />} />
           <Route path="chats" element={<ChatList />} />
           <Route path="chats/:name/:session?" element={<ChatPage />} />
-          <Route path="schedule" element={<CronList />} />
+          <Route path="schedule" element={<Schedule />} />
           <Route path="projects" element={<ProjectList />} />
           <Route path="projects/:name" element={<ProjectPage />} />
           <Route path="settings" element={<SettingsLayout />}>

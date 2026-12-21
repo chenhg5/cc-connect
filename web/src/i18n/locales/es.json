@@ -170,7 +170,6 @@
     "lastError": "Último error",
     "add": "Añadir tarea",
     "trigger": "Ejecutar ahora",
-    "triggerPending": "Ejecución iniciada. El resultado aparecerá en breve.",
     "delete": "Eliminar",
     "noJobs": "No hay tareas programadas",
     "workDir": "Directorio de trabajo",
@@ -194,15 +193,22 @@
       "everyHours": "Cada {{n}} horas",
       "daily": "Todos los días a las {{time}}",
       "weekdays": "De lunes a viernes a las {{time}}",
-      "mondays": "Los lunes a las {{time}}",
-      "monthlyFirst": "El día 1 de cada mes"
+      "weekly": "Cada {{days}} a las {{time}}",
+      "monthly": "El día {{day}} de cada mes a las {{time}}"
     },
-    "turnOn": "Activar",
-    "turnOff": "Desactivar",
     "lastRunFailed": "La última ejecución falló",
     "lastRunFailedHint": "Se ejecutará de nuevo a la próxima hora programada.",
     "deleteTitle": "¿Eliminar esta tarea?",
-    "deleteBody": "«{{name}}» dejará de ejecutarse. Esta acción no se puede deshacer."
+    "deleteBody": "«{{name}}» dejará de ejecutarse. Esta acción no se puede deshacer.",
+    "job": "Tarea",
+    "succeeded": "Correcta",
+    "failed": "Con error",
+    "running": "En curso",
+    "neverRun": "Aún sin ejecutar",
+    "moreActions": "Más acciones: {{name}}",
+    "noJobsHint": "Una tarea envía una instrucción a un agente o ejecuta un comando a las horas que elijas.",
+    "runResult": "{{name}}: {{result}}",
+    "runOnSchedule": "Ejecutar según el horario: {{name}}"
   },
   "heartbeat": {
     "title": "Latido",
