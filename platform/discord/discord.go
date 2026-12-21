@@ -1045,9 +1045,9 @@ func discordButtonLabel(components []discordgo.MessageComponent, customID string
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		return p.sendInteraction(rc, content)
+		return p.sendInteraction(ctx, rc, content)
 	case replyContext:
-		return p.sendChannelReply(rc, content)
+		return p.sendChannelReply(ctx, rc, content)
 	default:
 		return fmt.Errorf("discord: invalid reply context type %T", rctx)
 	}
@@ -1057,9 +1057,9 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		return p.sendInteraction(rc, content)
+		return p.sendInteraction(ctx, rc, content)
 	case replyContext:
-		return p.sendChannel(rc, content)
+		return p.sendChannel(ctx, rc, content)
 	default:
 		return fmt.Errorf("discord: invalid reply context type %T", rctx)
 	}
@@ -1094,7 +1094,7 @@ func appendDiscordSubtextFooter(content, footer string) string {
 // sendInteraction delivers a message through the Discord interaction response
 // mechanism. The first call edits the deferred "thinking" response; subsequent
 // calls create followup messages.
-func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string, components ...discordgo.MessageComponent) error {
+func (p *Platform) sendInteraction(ctx context.Context, ictx *interactionReplyCtx, content string, components ...discordgo.MessageComponent) error {
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
 	if len(components) > 0 && len(chunks) > 1 {
 		// Let core fall back to chunked text before claiming the original
@@ -1115,18 +1115,18 @@ func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string, co
 			if len(components) > 0 {
 				edit.Components = &components
 			}
-			_, err = p.session.InteractionResponseEdit(ictx.interaction, edit)
+			_, err = p.session.InteractionResponseEdit(ictx.interaction, edit, discordgo.WithContext(ctx))
 		} else {
 			_, err = p.session.FollowupMessageCreate(ictx.interaction, true, &discordgo.WebhookParams{
 				Content: chunk, Components: components,
-			})
+			}, discordgo.WithContext(ctx))
 		}
 
 		if err != nil {
 			slog.Warn("discord: interaction response failed, falling back to channel message", "error", err)
 			_, err = p.session.ChannelMessageSendComplex(ictx.channelID, &discordgo.MessageSend{
 				Content: chunk, Components: components,
-			})
+			}, discordgo.WithContext(ctx))
 			if err != nil {
 				return fmt.Errorf("discord: send fallback: %w", err)
 			}
@@ -1135,15 +1135,15 @@ func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string, co
 	return nil
 }
 
-func (p *Platform) sendChannelReply(rc replyContext, content string) error {
+func (p *Platform) sendChannelReply(ctx context.Context, rc replyContext, content string) error {
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
 	for _, chunk := range chunks {
 		var err error
 		if rc.useThreadChannel() || rc.messageID == "" {
-			_, err = p.session.ChannelMessageSend(rc.targetChannelID(), chunk)
+			_, err = p.session.ChannelMessageSend(rc.targetChannelID(), chunk, discordgo.WithContext(ctx))
 		} else {
 			ref := &discordgo.MessageReference{MessageID: rc.messageID}
-			_, err = p.session.ChannelMessageSendReply(rc.channelID, chunk, ref)
+			_, err = p.session.ChannelMessageSendReply(rc.channelID, chunk, ref, discordgo.WithContext(ctx))
 		}
 		if err != nil {
 			return fmt.Errorf("discord: send: %w", err)
@@ -1152,10 +1152,10 @@ func (p *Platform) sendChannelReply(rc replyContext, content string) error {
 	return nil
 }
 
-func (p *Platform) sendChannel(rc replyContext, content string) error {
+func (p *Platform) sendChannel(ctx context.Context, rc replyContext, content string) error {
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
 	for _, chunk := range chunks {
-		_, err := p.session.ChannelMessageSend(rc.targetChannelID(), chunk)
+		_, err := p.session.ChannelMessageSend(rc.targetChannelID(), chunk, discordgo.WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("discord: send: %w", err)
 		}
@@ -1318,12 +1318,12 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		return p.sendInteraction(rc, content, components...)
+		return p.sendInteraction(ctx, rc, content, components...)
 	case replyContext:
 		_, err := p.session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
 			Content:    content,
 			Components: components,
-		})
+		}, discordgo.WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("discord: send channel buttons: %w", err)
 		}
@@ -1432,7 +1432,7 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 		return func() {}
 	}
 
-	_ = p.session.ChannelTyping(channelID)
+	_ = p.session.ChannelTyping(channelID, discordgo.WithContext(ctx))
 
 	done := make(chan struct{})
 	go func() {
@@ -1445,7 +1445,7 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = p.session.ChannelTyping(channelID)
+				_ = p.session.ChannelTyping(channelID, discordgo.WithContext(ctx))
 			}
 		}
 	}()

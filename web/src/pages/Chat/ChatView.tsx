@@ -1,6 +1,7 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, Link, useSearchParams } from 'react-router-dom';
+import { createLatestLoadGuard } from './latestLoad';
 import {
   ArrowLeft, Send, User, Bot, Circle, WifiOff,
   Copy, Check, FileText, Image as ImageIcon, Loader2,
@@ -19,6 +20,7 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { cn } from '@/lib/utils';
+import { frameBelongsToView } from './bridgeFrameFilter';
 
 // ── Markdown renderers ───────────────────────────────────────
 
@@ -290,6 +292,8 @@ function MsgCopyButton({ text }: { text: string }) {
 export default function ChatView() {
   const { t } = useTranslation();
   const { name: projectName } = useParams<{ name: string }>();
+  const [searchParams] = useSearchParams();
+  const requestedSessionId = searchParams.get('session') || '';
 
   // Session state
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -303,6 +307,9 @@ export default function ChatView() {
   const bridgeCfg = bridgeAvailability.config;
   // Whether the user explicitly picked a session from the drawer
   const [userPickedSession, setUserPickedSession] = useState(false);
+  // Only the newest session load may update the view (see latestLoad.js).
+  const sessionLoadGuard = useRef(createLatestLoadGuard()).current;
+  const frameViewRef = useRef({ sessionKey: '', pickedSessionId: '', pickedIsActive: false });
 
   // UI state
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -324,17 +331,29 @@ export default function ChatView() {
   const sessionKey = userPickedSession && currentSession?.session_key
     ? currentSession.session_key
     : webSessionKey;
+  // Run messages in the session the user picked, even when another session
+  // of the same chat is active there; the engine leaves the active one alone.
+  const targetSessionId = userPickedSession && currentSession?.id
+    ? currentSession.id
+    : '';
   sessionKeyRef.current = sessionKey;
+  frameViewRef.current = {
+    sessionKey,
+    pickedSessionId: targetSessionId,
+    pickedIsActive: !!currentSession?.active,
+  };
 
   // Load project sessions and auto-select latest
   const fetchData = useCallback(async () => {
     if (!projectName) return;
+    const token = sessionLoadGuard.begin();
     setLoading(true);
     try {
       const [{ sessions: allSessions }, cfg] = await Promise.all([
         listSessions(projectName),
         fetchBridgeConfig(),
       ]);
+      if (!sessionLoadGuard.isCurrent(token)) return;
       setBridgeAvailability(cfg);
       const sorted = (allSessions || []).sort(
         (a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''),
@@ -342,9 +361,14 @@ export default function ChatView() {
       setSessions(sorted);
 
       if (sorted.length > 0) {
-        const latest = sorted[0];
-        const detail = await getSession(projectName, latest.id, 200);
+        const requested = requestedSessionId
+          ? sorted.find(s => s.id === requestedSessionId)
+          : undefined;
+        const selected = requested || sorted[0];
+        const detail = await getSession(projectName, selected.id, 200);
+        if (!sessionLoadGuard.isCurrent(token)) return;
         setCurrentSession(detail);
+        setUserPickedSession(!!requested);
         if (detail.history) {
           setMessages(detail.history.map((h, i) => ({
             id: `hist-${i}`,
@@ -359,9 +383,9 @@ export default function ChatView() {
         setMessages([]);
       }
     } finally {
-      setLoading(false);
+      if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
-  }, [projectName]);
+  }, [projectName, requestedSessionId, sessionLoadGuard]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -374,10 +398,12 @@ export default function ChatView() {
   const switchToSession = useCallback(async (s: Session) => {
     if (!projectName) return;
     setDrawerOpen(false);
+    const token = sessionLoadGuard.begin();
     setLoading(true);
     setUserPickedSession(true);
     try {
       const detail = await getSession(projectName, s.id, 200);
+      if (!sessionLoadGuard.isCurrent(token)) return;
       setCurrentSession(detail);
       if (detail.history) {
         setMessages(detail.history.map((h, i) => ({
@@ -391,14 +417,20 @@ export default function ChatView() {
         setMessages([]);
       }
     } finally {
-      setLoading(false);
+      if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
-  }, [projectName]);
+  }, [projectName, sessionLoadGuard]);
 
   // Handle bridge incoming messages — only process messages for the current session
   const handleBridgeMessage = useCallback((msg: BridgeIncoming) => {
-    const msgKey = (msg as any).session_key;
-    if (msgKey && sessionKeyRef.current && msgKey !== sessionKeyRef.current) {
+    // Keep output of other chats and other sessions of this chat out.
+    if (!frameBelongsToView(msg as any, frameViewRef.current)) {
+      // The engine waits for this ack before streaming; a turn of another
+      // session of this chat must not stall because it is not in view.
+      if (msg.type === 'preview_start' && (msg as any).session_key === frameViewRef.current.sessionKey) {
+        const ps = msg as Extract<BridgeIncoming, { type: 'preview_start' }>;
+        sendPreviewAck(ps.ref_id, `web-preview-${++previewHandleCounter.current}`);
+      }
       return;
     }
 
@@ -495,6 +527,7 @@ export default function ChatView() {
   const { status: bridgeStatus, sendMessage: bridgeSend, sendCardAction, sendPreviewAck } = useBridgeSocket({
     bridgeCfg,
     sessionKey,
+    sessionId: targetSessionId,
     projectName: projectName || '',
     onMessage: handleBridgeMessage,
   });
@@ -560,11 +593,14 @@ export default function ChatView() {
 
   const handleNewSession = useCallback(() => {
     if (bridgeStatus !== 'connected') return;
+    // Drop any session load still in flight so it cannot replace the new chat.
+    sessionLoadGuard.begin();
+    setLoading(false);
     setUserPickedSession(false);
     setMessages(prev => [...prev, { id: `user-${Date.now()}`, role: 'user', content: '/new' }]);
     bridgeSend('/new');
     setDrawerOpen(false);
-  }, [bridgeStatus, bridgeSend]);
+  }, [bridgeStatus, bridgeSend, sessionLoadGuard]);
 
   const canSend = bridgeStatus === 'connected';
 
