@@ -6,6 +6,7 @@ import { useAuthStore } from '@/store/auth';
 import { useThemeStore } from '@/store/theme';
 import { api } from '@/api/client';
 import { getStatus } from '@/api/status';
+import { loginErrorKey } from '@/lib/errorMessage';
 
 const languages = [
   { code: 'en', label: 'EN' },
@@ -42,9 +43,9 @@ export default function Login() {
         await getStatus();
         loginStore(qToken);
         navigate('/', { replace: true });
-      } catch {
+      } catch (e) {
         setToken(qToken);
-        setError(t('login.invalidToken'));
+        setError(t(loginErrorKey(e)));
         api.setToken('');
       } finally {
         setLoading(false);
@@ -62,8 +63,8 @@ export default function Login() {
       await getStatus();
       loginStore(token.trim(), serverUrl.trim());
       navigate('/');
-    } catch {
-      setError(t('login.invalidToken'));
+    } catch (e) {
+      setError(t(loginErrorKey(e)));
       api.setToken('');
     } finally {
       setLoading(false);
@@ -115,7 +116,7 @@ export default function Login() {
 
           {error && (
             <div className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded-lg px-4 py-3 mb-4">
-              <AlertCircle size={16} />
+              <AlertCircle size={16} className="shrink-0" />
               {error}
             </div>
           )}

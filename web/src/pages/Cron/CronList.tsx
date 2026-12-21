@@ -4,52 +4,21 @@ import {
   Clock, Play, Plus, Trash2, Terminal, MessageSquare, Power,
   ChevronDown,
 } from 'lucide-react';
-import { Button, Badge, Modal, Input, Textarea, EmptyState } from '@/components/ui';
+import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 import { formatTime, cn } from '@/lib/utils';
+import { CRON_PRESETS, describeCron } from '@/lib/cronPresets';
 
 const MODE_OPTIONS = ['bypassPermissions', 'acceptEdits', 'auto', 'plan', 'dontAsk'] as const;
-
-/* ── Cron presets ── */
-interface CronPreset {
-  label: string;
-  labelZh: string;
-  expr: string;
-}
-
-const PRESETS: CronPreset[] = [
-  { label: 'Every minute',  labelZh: '每分钟',     expr: '* * * * *'    },
-  { label: 'Every 5 min',   labelZh: '每 5 分钟',  expr: '*/5 * * * *'  },
-  { label: 'Every 15 min',  labelZh: '每 15 分钟', expr: '*/15 * * * *' },
-  { label: 'Every 30 min',  labelZh: '每 30 分钟', expr: '*/30 * * * *' },
-  { label: 'Every hour',    labelZh: '每小时',     expr: '0 * * * *'    },
-  { label: 'Every 2 hours', labelZh: '每 2 小时',  expr: '0 */2 * * *'  },
-  { label: 'Every 6 hours', labelZh: '每 6 小时',  expr: '0 */6 * * *'  },
-  { label: 'Daily 6:00',    labelZh: '每天 6:00',  expr: '0 6 * * *'    },
-  { label: 'Daily 9:00',    labelZh: '每天 9:00',  expr: '0 9 * * *'    },
-  { label: 'Daily 12:00',   labelZh: '每天 12:00', expr: '0 12 * * *'   },
-  { label: 'Daily 18:00',   labelZh: '每天 18:00', expr: '0 18 * * *'   },
-  { label: 'Daily 22:00',   labelZh: '每天 22:00', expr: '0 22 * * *'   },
-  { label: 'Weekdays 9:00', labelZh: '工作日 9:00',expr: '0 9 * * 1-5'  },
-  { label: 'Weekly Mon 9AM',labelZh: '每周一 9:00',expr: '0 9 * * 1'    },
-  { label: 'Monthly 1st',   labelZh: '每月 1 号',  expr: '0 0 1 * *'    },
-];
-
-function describeCron(expr: string): string {
-  const preset = PRESETS.find(p => p.expr === expr);
-  if (preset) return preset.labelZh;
-  return expr;
-}
 
 /* ── Cron Schedule Picker (dropdown + custom input) ── */
 const CUSTOM_VALUE = '__custom__';
 
 function CronPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const { i18n } = useTranslation();
-  const isZh = i18n.language?.startsWith('zh');
-  const isPreset = PRESETS.some(p => p.expr === value);
+  const { t } = useTranslation();
+  const isPreset = CRON_PRESETS.some(p => p.expr === value);
   const [custom, setCustom] = useState(!isPreset && !!value);
 
   const selectValue = custom ? CUSTOM_VALUE : value;
@@ -77,13 +46,13 @@ function CronPicker({ value, onChange }: { value: string; onChange: (v: string) 
             'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
           )}
         >
-          <option value="" disabled>{isZh ? '选择执行频率' : 'Select schedule'}</option>
-          {PRESETS.map(p => (
+          <option value="" disabled>{t('cron.selectSchedule')}</option>
+          {CRON_PRESETS.map(p => (
             <option key={p.expr} value={p.expr}>
-              {isZh ? p.labelZh : p.label} ({p.expr})
+              {t(p.key, p.vars)} ({p.expr})
             </option>
           ))}
-          <option value={CUSTOM_VALUE}>{isZh ? '✏ 自定义表达式' : '✏ Custom expression'}</option>
+          <option value={CUSTOM_VALUE}>{t('cron.customExpression')}</option>
         </select>
         <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
       </div>
@@ -181,6 +150,7 @@ export default function CronList() {
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const [editJob, setEditJob] = useState<CronJob | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -216,6 +186,9 @@ export default function CronList() {
       const [cronData, projData] = await Promise.all([listCronJobs(), listProjects()]);
       setJobs(cronData.jobs || []);
       setProjects(projData.projects || []);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
@@ -325,7 +298,9 @@ export default function CronList() {
         <Button onClick={openAdd}><Plus size={16} /> {t('cron.add')}</Button>
       </div>
 
-      {jobs.length === 0 ? (
+      {loadError ? (
+        <LoadError error={loadError} onRetry={fetchData} />
+      ) : jobs.length === 0 ? (
         <EmptyState message={t('cron.noJobs')} icon={Clock} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -357,7 +332,7 @@ export default function CronList() {
               <div className="flex items-center gap-2 mb-3">
                 <span className="inline-flex items-center gap-1 text-[11px] font-mono bg-accent/10 text-accent px-2 py-0.5 rounded-md">
                   <Clock size={10} />
-                  {describeCron(job.cron_expr)}
+                  {describeCron(job.cron_expr, t)}
                 </span>
                 {job.silent && <Badge variant="default" className="text-[10px] px-1.5 py-0">silent</Badge>}
                 <Badge variant="default" className="text-[10px] px-1.5 py-0">{job.mode || t('cron.modeDefault')}</Badge>

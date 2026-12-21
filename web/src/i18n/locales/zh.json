@@ -162,7 +162,19 @@
     "selectSessionKey": "选择会话（留空使用默认）",
     "taskType": "任务类型",
     "mode": "权限模式",
-    "modeDefault": "跟随项目默认"
+    "modeDefault": "跟随项目默认",
+    "selectSchedule": "选择执行频率",
+    "customExpression": "自定义表达式",
+    "presets": {
+      "everyMinute": "每分钟",
+      "everyMinutes": "每 {{n}} 分钟",
+      "everyHour": "每小时",
+      "everyHours": "每 {{n}} 小时",
+      "daily": "每天 {{time}}",
+      "weekdays": "工作日 {{time}}",
+      "mondays": "每周一 {{time}}",
+      "monthlyFirst": "每月 1 号"
+    }
   },
   "heartbeat": {
     "title": "心跳",
@@ -389,7 +401,8 @@
     "rlWindowSecs": "窗口时间（秒）",
     "rlWindowSecsHint": "时间窗口的秒数",
     "log": "日志",
-    "logLevel": "日志级别"
+    "logLevel": "日志级别",
+    "loadFailedHint": "当前设置加载成功前无法编辑，以免覆盖原有设置。"
   },
   "globalProviders": {
     "title": "服务商管理",
@@ -462,5 +475,17 @@
     "light": "浅色",
     "dark": "深色",
     "system": "跟随系统"
+  },
+  "errors": {
+    "loadTitle": "内容加载失败",
+    "unreachable": "无法连接 cc-connect。请确认它正在运行，然后重试。",
+    "server": "cc-connect 返回了错误。请重试；如果一直出现，请查看它的日志。",
+    "restart": "cc-connect 重启失败。请重试，或在服务器上手动重启。",
+    "details": "详情"
+  },
+  "notFound": {
+    "title": "页面不存在",
+    "hint": "CC-Connect 中没有这个地址。",
+    "home": "返回概览"
   }
 }

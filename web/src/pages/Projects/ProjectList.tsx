@@ -2,10 +2,11 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import { Server, Heart, ArrowRight, FolderKanban, Plus, Smartphone, Settings2 } from 'lucide-react';
-import { Card, Badge, Button, Input, Modal, EmptyState } from '@/components/ui';
+import { Card, Badge, Button, Input, Modal, EmptyState, LoadError } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
+import RestartRequiredModal from './RestartRequiredModal';
 import { platformMeta } from '@/lib/platformMeta';
 
 const AGENT_OPTIONS = [
@@ -44,6 +45,8 @@ export default function ProjectList() {
   const navigate = useNavigate();
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
+  const [showRestartModal, setShowRestartModal] = useState(false);
 
   // Add project wizard state
   const [showWizard, setShowWizard] = useState(false);
@@ -58,6 +61,9 @@ export default function ProjectList() {
       setLoading(true);
       const data = await listProjects();
       setProjects(data.projects || []);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
@@ -121,7 +127,9 @@ export default function ProjectList() {
         </Button>
       </div>
 
-      {projects.length === 0 ? (
+      {loadError ? (
+        <LoadError error={loadError} onRetry={fetch} />
+      ) : projects.length === 0 ? (
         <EmptyState message={t('projects.noProjects')} icon={FolderKanban} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
@@ -245,9 +253,10 @@ export default function ProjectList() {
             projectName={newProjName}
             workDir={newWorkDir}
             agentType={newAgentType}
-            onComplete={() => {
+            onComplete={(restartRequired) => {
               setShowWizard(false);
-              fetch();
+              if (restartRequired) setShowRestartModal(true);
+              else fetch();
             }}
             onCancel={() => setWizStep('platform')}
           />
@@ -265,6 +274,14 @@ export default function ProjectList() {
           </div>
         )}
       </Modal>
+
+      <RestartRequiredModal
+        open={showRestartModal}
+        onClose={() => {
+          setShowRestartModal(false);
+          fetch();
+        }}
+      />
     </div>
   );
 }

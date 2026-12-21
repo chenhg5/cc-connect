@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Save, Loader2 } from 'lucide-react';
-import { Card, Button, Input } from '@/components/ui';
+import { Card, Button, Input, LoadError } from '@/components/ui';
 import { getGlobalSettings, updateGlobalSettings, type GlobalSettings as GS } from '@/api/settings';
 import { cn } from '@/lib/utils';
 
@@ -70,6 +70,7 @@ export default function GlobalSettings() {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState('');
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const [language, setLanguage] = useState('en');
   const [attachmentSend, setAttachmentSend] = useState('');
@@ -86,6 +87,7 @@ export default function GlobalSettings() {
 
   const load = useCallback(async () => {
     setLoading(true);
+    setLoadError(null);
     try {
       const s = await getGlobalSettings();
       setLanguage(s.language || 'en');
@@ -100,8 +102,8 @@ export default function GlobalSettings() {
       setSpInterval(s.stream_preview_interval_ms ?? 1500);
       setRlMax(s.rate_limit_max_messages ?? 20);
       setRlWindow(s.rate_limit_window_secs ?? 60);
-    } catch {
-      // ignore
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
@@ -142,6 +144,15 @@ export default function GlobalSettings() {
         <div className="flex items-center gap-2 text-gray-400 animate-pulse py-8 justify-center">
           <Loader2 size={16} className="animate-spin" /> {t('common.loading', 'Loading...')}
         </div>
+      </Card>
+    );
+  }
+
+  // Without the current values the form would show defaults, and Save would write them.
+  if (loadError) {
+    return (
+      <Card>
+        <LoadError error={loadError} onRetry={load} hint={t('settings.loadFailedHint')} />
       </Card>
     );
   }

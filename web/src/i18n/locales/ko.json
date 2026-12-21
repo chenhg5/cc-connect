@@ -162,7 +162,19 @@
     "selectSessionKey": "세션 선택 (기본값은 비워두기)",
     "taskType": "작업 유형",
     "mode": "권한 모드",
-    "modeDefault": "프로젝트 기본값 사용"
+    "modeDefault": "프로젝트 기본값 사용",
+    "selectSchedule": "일정 선택",
+    "customExpression": "사용자 지정 표현식",
+    "presets": {
+      "everyMinute": "매분",
+      "everyMinutes": "{{n}}분마다",
+      "everyHour": "매시간",
+      "everyHours": "{{n}}시간마다",
+      "daily": "매일 {{time}}",
+      "weekdays": "평일 {{time}}",
+      "mondays": "매주 월요일 {{time}}",
+      "monthlyFirst": "매월 1일"
+    }
   },
   "heartbeat": {
     "title": "하트비트",
@@ -389,7 +401,8 @@
     "rlWindowSecs": "기간 (초)",
     "rlWindowSecsHint": "초 단위의 시간 기간",
     "log": "로그",
-    "logLevel": "로그 레벨"
+    "logLevel": "로그 레벨",
+    "loadFailedHint": "현재 설정을 덮어쓰지 않도록, 불러올 때까지 편집할 수 없습니다."
   },
   "globalProviders": {
     "title": "제공업체",
@@ -462,5 +475,17 @@
     "light": "라이트",
     "dark": "다크",
     "system": "시스템"
+  },
+  "errors": {
+    "loadTitle": "불러오지 못했습니다",
+    "unreachable": "cc-connect에 연결할 수 없습니다. 실행 중인지 확인한 후 다시 시도하세요.",
+    "server": "cc-connect에서 오류를 반환했습니다. 다시 시도하고, 계속되면 로그를 확인하세요.",
+    "restart": "cc-connect를 재시작하지 못했습니다. 다시 시도하거나 서버에서 재시작하세요.",
+    "details": "자세히"
+  },
+  "notFound": {
+    "title": "페이지를 찾을 수 없습니다",
+    "hint": "CC-Connect에 없는 주소입니다.",
+    "home": "대시보드로 이동"
   }
 }

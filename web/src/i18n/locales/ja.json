@@ -162,7 +162,19 @@
     "selectSessionKey": "セッションを選択（空=デフォルト）",
     "taskType": "タスク種別",
     "mode": "権限モード",
-    "modeDefault": "プロジェクトのデフォルトを使用"
+    "modeDefault": "プロジェクトのデフォルトを使用",
+    "selectSchedule": "スケジュールを選択",
+    "customExpression": "カスタム式",
+    "presets": {
+      "everyMinute": "毎分",
+      "everyMinutes": "{{n}} 分ごと",
+      "everyHour": "毎時",
+      "everyHours": "{{n}} 時間ごと",
+      "daily": "毎日 {{time}}",
+      "weekdays": "平日 {{time}}",
+      "mondays": "毎週月曜 {{time}}",
+      "monthlyFirst": "毎月 1 日"
+    }
   },
   "heartbeat": {
     "title": "ハートビート",
@@ -389,7 +401,8 @@
     "rlWindowSecs": "ウィンドウ（秒）",
     "rlWindowSecsHint": "タイムウィンドウの秒数",
     "log": "ログ",
-    "logLevel": "ログレベル"
+    "logLevel": "ログレベル",
+    "loadFailedHint": "現在の設定を上書きしないよう、読み込みが完了するまで編集できません。"
   },
   "globalProviders": {
     "title": "プロバイダー管理",
@@ -462,5 +475,17 @@
     "light": "ライト",
     "dark": "ダーク",
     "system": "システムに合わせる"
+  },
+  "errors": {
+    "loadTitle": "読み込めませんでした",
+    "unreachable": "cc-connect に接続できません。起動していることを確認してから、もう一度お試しください。",
+    "server": "cc-connect がエラーを返しました。もう一度試し、続く場合はログを確認してください。",
+    "restart": "cc-connect を再起動できませんでした。もう一度試すか、サーバー上で再起動してください。",
+    "details": "詳細"
+  },
+  "notFound": {
+    "title": "ページが見つかりません",
+    "hint": "このアドレスは CC-Connect にありません。",
+    "home": "ダッシュボードへ"
   }
 }

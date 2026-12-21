@@ -12,7 +12,7 @@ interface Props {
   projectName: string;
   workDir?: string;
   agentType?: string;
-  onComplete: () => void;
+  onComplete: (restartRequired: boolean) => void;
   onCancel: () => void;
 }
 
@@ -83,8 +83,8 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
           opts[f.key] = v;
         }
       }
-      await addPlatformToProject(projectName, { type: platformType, options: opts, work_dir: workDir, agent_type: agentType });
-      onComplete();
+      const res = await addPlatformToProject(projectName, { type: platformType, options: opts, work_dir: workDir, agent_type: agentType });
+      onComplete(res.restart_required);
     } catch (e: any) {
       setError(e?.message || String(e));
     } finally {

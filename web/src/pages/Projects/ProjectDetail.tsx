@@ -17,7 +17,9 @@ import { restartSystem } from '@/api/status';
 import { formatTime, cn } from '@/lib/utils';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
+import RestartRequiredModal from './RestartRequiredModal';
 import { platformMeta } from '@/lib/platformMeta';
+import { waitForService } from '@/lib/waitForService';
 
 const PLATFORM_OPTIONS: { key: string; label: string; color: string; abbr: string; qr?: boolean }[] = [
   { key: 'feishu', label: 'Feishu / Lark', abbr: 'FS', color: 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400', qr: true },
@@ -151,20 +153,6 @@ export default function ProjectDetail() {
       setDeleting(false);
     }
   };
-
-  const waitForService = (maxMs: number) =>
-    new Promise<void>((resolve) => {
-      const start = Date.now();
-      const poll = () => {
-        fetch('/api/v1/status')
-          .then((r) => { if (r.ok) resolve(); else throw new Error(); })
-          .catch(() => {
-            if (Date.now() - start > maxMs) { resolve(); return; }
-            setTimeout(poll, 500);
-          });
-      };
-      setTimeout(poll, 1500);
-    });
 
   const fetchAll = useCallback(async () => {
     if (!name) return;
@@ -918,22 +906,13 @@ export default function ProjectDetail() {
         )}
       </Modal>
 
-      {/* Restart Required Modal */}
-      <Modal open={showRestartModal} onClose={() => setShowRestartModal(false)} title={t('setup.restartRequired', 'Restart required')}>
-        <div className="space-y-4 py-2">
-          <p className="text-sm text-gray-600 dark:text-gray-400">
-            {t('setup.restartHint', 'Restart the service for the new platform to take effect.')}
-          </p>
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => { setShowRestartModal(false); setTimeout(fetchAll, 300); }}>
-              {t('setup.later', 'Later')}
-            </Button>
-            <Button onClick={async () => { await restartSystem(); setShowRestartModal(false); await waitForService(8000); await fetchAll(); }}>
-              {t('setup.restartNow', 'Restart now')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      <RestartRequiredModal
+        open={showRestartModal}
+        onClose={() => {
+          setShowRestartModal(false);
+          fetchAll();
+        }}
+      />
     </div>
   );
 }
