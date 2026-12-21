@@ -539,10 +539,10 @@ func randomServerPassword() (string, error) {
 func ensureLoopbackURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("opencode server: parse listen address (length %d): %w", len(raw), err)
+		return "", fmt.Errorf("opencode server: parse listen address host %q: %w", core.SafeURLHost(raw), err)
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
-		return "", fmt.Errorf("opencode server: listen address scheme %q is not http(s)", u.Scheme)
+		return "", fmt.Errorf("opencode server: listen address host %q is not http(s)", core.SafeURLHost(raw))
 	}
 	host := u.Hostname()
 	if host == "localhost" {

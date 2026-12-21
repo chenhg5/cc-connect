@@ -55,6 +55,30 @@ func TestBridgeServerStartStopListeningState(t *testing.T) {
 	}
 }
 
+func TestBridgeServerStopClosesUnregisteredConnection(t *testing.T) {
+	bs := NewBridgeServer(0, "test-token", "/bridge/ws", nil)
+	ts := httptest.NewServer(http.HandlerFunc(bs.handleWS))
+	t.Cleanup(ts.Close)
+	t.Cleanup(bs.Stop)
+
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "?token=test-token"
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	bs.Stop()
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := conn.ReadMessage(); err == nil {
+		t.Fatal("expected shutdown to close the unregistered connection")
+	} else if timeout, ok := err.(net.Error); ok && timeout.Timeout() {
+		t.Fatalf("connection remained open after shutdown: %v", err)
+	}
+}
+
 // helpers ------------------------------------------------------------------
 
 func startTestBridge(t *testing.T, token string) (*BridgeServer, string) {
@@ -955,5 +979,24 @@ func TestBridge_SessionMissingParams(t *testing.T) {
 	})
 	if r.OK {
 		t.Fatal("expected error without target in switch")
+	}
+}
+
+func TestBridgePlatformAddedWhileEngineReadsPlatforms(t *testing.T) {
+	bs := NewBridgeServer(0, "test-token", "/bridge/ws", nil)
+	engine := &Engine{}
+	platform := bs.NewPlatform("external")
+	var reader sync.WaitGroup
+	reader.Add(1)
+	go func() {
+		defer reader.Done()
+		for i := 0; i < 100; i++ {
+			engine.platformForName(platform.Name())
+		}
+	}()
+	engine.AddPlatform(platform)
+	reader.Wait()
+	if got := engine.platformForName(platform.Name()); got != platform {
+		t.Fatalf("platform lookup returned %v, want Bridge platform", got)
 	}
 }
