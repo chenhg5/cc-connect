@@ -90,6 +90,25 @@ token = "1234567890:ABCdefGHIjklMNOpqrsTUVwxyz-123456"
 #   "id1,id2" → only these Telegram user IDs can interact with the bot.
 # allow_from = "123456789"
 
+# quiet_group_queue_notice: in groups, skip the "message queued" reply sent
+# when a message arrives while the agent is still busy. The message is still
+# queued and answered in order; a "queue full" notice is still sent because
+# that message is dropped. Private chats are unaffected. Default false.
+# quiet_group_queue_notice = true
+
+# enable_reactions adds a reaction to each incoming message (default ⚡).
+# reaction_emoji picks the emoji; Telegram only accepts its standard reaction
+# set (e.g. 👀 👍 🔥 🎉), otherwise the reaction is skipped.
+# enable_reactions = true
+# reaction_emoji = "👀"
+
+# allow_chat: which groups the bot answers in (groups and supergroups only;
+# private chats are governed by allow_from alone).
+#   Not set (default) or "*" → every group the bot is in.
+#   "id1,id2" → only these chat IDs; messages and button clicks from other
+#   groups are ignored. Supergroup IDs usually look like -1001234567890.
+# allow_chat = "-1001234567890"
+
 # Optional proxy for Telegram Bot API access.
 # Supports URLs like:
 #   http://127.0.0.1:7890
@@ -127,6 +146,10 @@ Notes:
 ### 2.2 Optional: Expand Automatically Generated Details
 
 Add `expand_auto_details = true` to the Telegram `[projects.platforms.options]` table to start automatically generated Details blocks expanded in new and edited rich messages. The default is `false` (collapsed). Authored `<details>` blocks keep their own open state.
+
+### 2.3 Optional: Forward Stickers
+
+By default, stickers are ignored. Add `forward_stickers = true` to the Telegram `[projects.platforms.options]` table to pass each sticker to the agent as text: its emoji, sticker pack, format (static, animated or video) and `file_id`. The sticker file itself is not downloaded. Group chats still need a mention, a reply to the bot or `group_reply_all`, as with other messages.
 
 ---
 

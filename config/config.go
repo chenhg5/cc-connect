@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -194,6 +195,11 @@ type BridgeConfig struct {
 	Path        string   `toml:"path,omitempty"`         // URL path; default "/bridge/ws"
 	CORSOrigins []string `toml:"cors_origins,omitempty"` // allowed CORS origins; empty = no CORS
 	Insecure    *bool    `toml:"insecure,omitempty"`     // allow running without token (local dev only); default false
+}
+
+// IsEnabled reports whether the global Bridge transport is explicitly enabled.
+func (c BridgeConfig) IsEnabled() bool {
+	return c.Enabled != nil && *c.Enabled
 }
 
 // HookConfig is a single event hook rule.
@@ -541,11 +547,17 @@ type ReferenceConfig struct {
 }
 
 // ProjectConfig binds one agent (with a specific work_dir) to one or more platforms.
+type PermissionReviewConfig struct {
+	Approvers   []string `toml:"approvers"`
+	TimeoutSecs int      `toml:"timeout_secs"`
+}
+
 type ProjectConfig struct {
-	Name    string `toml:"name"`
-	Mode    string `toml:"mode,omitempty"`     // "" or "multi-workspace"
-	BaseDir string `toml:"base_dir,omitempty"` // parent dir for workspaces
-	SkipGit *bool  `toml:"skip_git,omitempty"`
+	PermissionReview *PermissionReviewConfig `toml:"permission_review,omitempty"`
+	Name             string                  `toml:"name"`
+	Mode             string                  `toml:"mode,omitempty"`     // "" or "multi-workspace"
+	BaseDir          string                  `toml:"base_dir,omitempty"` // parent dir for workspaces
+	SkipGit          *bool                   `toml:"skip_git,omitempty"`
 	// WorkspaceInitAllowLocalPaths allows /workspace init and the conversational
 	// init flow to bind existing local directories. Default false keeps init
 	// limited to git URLs; use /workspace bind or /workspace route for explicit
@@ -560,6 +572,19 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// ModelScope controls what `/model switch` changes. "global" (default,
+	// also used when empty) switches the agent's model for the current and
+	// all future sessions. "session" pins the model to the current session
+	// only; other sessions keep their model and new sessions start with the
+	// configured default model. "session" requires an agent that supports
+	// per-session model overrides (claudecode, codex, opencode).
+	ModelScope string `toml:"model_scope,omitempty"`
+
+	// AutoNameSessions names new sessions after the chat and sender of their
+	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
+	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
+	// names always win. Default false.
+	AutoNameSessions bool `toml:"auto_name_sessions,omitempty"`
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
@@ -743,7 +768,7 @@ func load(path string) (*Config, error) {
 }
 
 // LoadPermissive loads the config file and performs all validation except the
-// "at least one platform per project" check. Use this for commands (like
+// messaging transport requirement. Use this for commands (like
 // `cc-connect web`) that should work even before platforms are configured.
 func LoadPermissive(path string) (*Config, error) {
 	cfg, err := load(path)
@@ -1140,7 +1165,7 @@ func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
 	return "legacy"
 }
 
-// validatePermissive is like validate but skips the "at least one platform"
+// validatePermissive is like validate but skips the messaging transport
 // requirement so that commands like `cc-connect web` can operate on agent-only
 // configs before platforms have been set up.
 func (c *Config) validatePermissive() error {
@@ -1187,8 +1212,8 @@ func (c *Config) validateInternal(permissive bool) error {
 		if proj.Agent.Type == "" {
 			return fmt.Errorf("config: %s.agent.type is required", prefix)
 		}
-		if len(proj.Platforms) == 0 && !permissive {
-			return fmt.Errorf("config: %s needs at least one [[projects.platforms]]", prefix)
+		if len(proj.Platforms) == 0 && !c.Bridge.IsEnabled() && !permissive {
+			return fmt.Errorf("config: %s needs at least one [[projects.platforms]] or [bridge] enabled", prefix)
 		}
 		for j, p := range proj.Platforms {
 			if p.Type == "" {
@@ -1209,10 +1234,26 @@ func (c *Config) validateInternal(permissive bool) error {
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
 		}
+		switch strings.ToLower(strings.TrimSpace(proj.ModelScope)) {
+		case "", "global", "session":
+		default:
+			return fmt.Errorf("config: %s.model_scope must be \"global\" or \"session\", got %q", prefix, proj.ModelScope)
+		}
 		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
 		case "", "queue", "steer":
 		default:
 			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\" or \"steer\" (got %q)", prefix, proj.BusyMessageMode)
+		}
+		if policy := proj.PermissionReview; policy != nil {
+			if policy.TimeoutSecs < 1 || policy.TimeoutSecs > 86400 || len(policy.Approvers) == 0 {
+				return fmt.Errorf("config: %s.permission_review requires approvers and timeout_secs between 1 and 86400", prefix)
+			}
+			for _, approver := range policy.Approvers {
+				platform, actor, ok := strings.Cut(approver, ":")
+				if !ok || platform == "" || actor == "" || strings.ContainsAny(approver, "* \t\n\r") {
+					return fmt.Errorf("config: %s.permission_review.approvers must contain explicit platform:user_id entries", prefix)
+				}
+			}
 		}
 		if err := validateRunAsUser(prefix, proj.RunAsUser); err != nil {
 			return err
@@ -3832,6 +3873,9 @@ func SaveProviderRefs(projectName string, refs []string) error {
 	return fmt.Errorf("project %q not found", projectName)
 }
 
+// ErrLastProject is returned when attempting to remove the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
+
 // RemoveProject removes a project from the config file.
 func RemoveProject(projectName string) error {
 	configMu.Lock()
@@ -3842,10 +3886,10 @@ func RemoveProject(projectName string) error {
 	}
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
-			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
-			if len(cfg.Projects) == 0 {
-				cfg.Projects = nil
+			if len(cfg.Projects) <= 1 {
+				return ErrLastProject
 			}
+			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
 			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
 				return removeProjectBlock(raw, i)
 			})
@@ -4170,7 +4214,7 @@ func EnableWebAdmin(mgmtToken, bridgeToken string) (*WebSetupResult, error) {
 	}
 
 	mgmtEnabled := cfg.Management.Enabled != nil && *cfg.Management.Enabled
-	bridgeEnabled := cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled
+	bridgeEnabled := cfg.Bridge.IsEnabled()
 
 	if mgmtEnabled && bridgeEnabled {
 		return &WebSetupResult{
