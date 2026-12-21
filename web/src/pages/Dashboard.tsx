@@ -68,7 +68,7 @@ export default function Dashboard() {
     <div className="space-y-8 animate-fade-in ">
       {/* Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <StatCard label={t('dashboard.version')} value={status?.version || '-'} accent />
+        <StatCard label={t('dashboard.version')} value={status?.version || '-'} />
         <StatCard label={t('dashboard.uptime')} value={status ? formatUptime(status.uptime_seconds) : '-'} />
         <StatCard label={t('dashboard.platforms')} value={status?.connected_platforms?.length ?? 0} />
         <StatCard label={t('dashboard.projects')} value={status?.projects_count ?? 0} />

@@ -5,7 +5,7 @@ import {
   ArrowLeft, Plug, Heart, Settings, Layers, Zap, Pause, Play,
   Trash2, Plus, Check, Clock, ExternalLink, Link2, FolderTree, Folder,
 } from 'lucide-react';
-import { Card, Badge, Button, Input, Modal, EmptyState } from '@/components/ui';
+import { Card, Badge, Button, Input, Modal, EmptyState, SwitchField } from '@/components/ui';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
   listWorkspaces, bindWorkspace, unbindWorkspace,
@@ -21,21 +21,21 @@ import RestartRequiredModal from './RestartRequiredModal';
 import { platformMeta } from '@/lib/platformMeta';
 import { waitForService } from '@/lib/waitForService';
 
-const PLATFORM_OPTIONS: { key: string; label: string; color: string; abbr: string; qr?: boolean }[] = [
-  { key: 'feishu', label: 'Feishu / Lark', abbr: 'FS', color: 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400', qr: true },
-  { key: 'weixin', label: 'WeChat', abbr: 'WX', color: 'bg-green-50 dark:bg-green-900/30 text-green-600 dark:text-green-400', qr: true },
-  { key: 'telegram', label: 'Telegram', abbr: 'TG', color: 'bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400' },
-  { key: 'discord', label: 'Discord', abbr: 'DC', color: 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400' },
-  { key: 'slack', label: 'Slack', abbr: 'SK', color: 'bg-purple-50 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400' },
-  { key: 'dingtalk', label: 'DingTalk', abbr: 'DT', color: 'bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400' },
-  { key: 'wecom', label: 'WeChat Work', abbr: 'WC', color: 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400' },
-  { key: 'qq', label: 'QQ (OneBot)', abbr: 'QQ', color: 'bg-cyan-50 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400' },
-  { key: 'qqbot', label: 'QQ Bot (Official)', abbr: 'QB', color: 'bg-cyan-50 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400' },
-  { key: 'yuanbao', label: 'Yuanbao', abbr: 'YB', color: 'bg-rose-50 dark:bg-rose-900/30 text-rose-600 dark:text-rose-400' },
-  { key: 'line', label: 'LINE', abbr: 'LN', color: 'bg-lime-50 dark:bg-lime-900/30 text-lime-600 dark:text-lime-400' },
-  { key: 'weibo', label: 'Weibo (微博)', abbr: 'WB', color: 'bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400' },
-  { key: 'tuitui', label: 'TuiTui (推推)', abbr: 'TT', color: 'bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300' },
-  { key: 'cloud_web', label: 'Cloud Web (自建 IM)', abbr: 'CW', color: 'bg-violet-50 dark:bg-violet-900/30 text-violet-600 dark:text-violet-400' },
+const PLATFORM_OPTIONS: { key: string; label: string; abbr: string; qr?: boolean }[] = [
+  { key: 'feishu', label: 'Feishu / Lark', abbr: 'FS', qr: true },
+  { key: 'weixin', label: 'WeChat', abbr: 'WX', qr: true },
+  { key: 'telegram', label: 'Telegram', abbr: 'TG' },
+  { key: 'discord', label: 'Discord', abbr: 'DC' },
+  { key: 'slack', label: 'Slack', abbr: 'SK' },
+  { key: 'dingtalk', label: 'DingTalk', abbr: 'DT' },
+  { key: 'wecom', label: 'WeChat Work', abbr: 'WC' },
+  { key: 'qq', label: 'QQ (OneBot)', abbr: 'QQ' },
+  { key: 'qqbot', label: 'QQ Bot (Official)', abbr: 'QB' },
+  { key: 'yuanbao', label: 'Yuanbao', abbr: 'YB' },
+  { key: 'line', label: 'LINE', abbr: 'LN' },
+  { key: 'weibo', label: 'Weibo (微博)', abbr: 'WB' },
+  { key: 'tuitui', label: 'TuiTui (推推)', abbr: 'TT' },
+  { key: 'cloud_web', label: 'Cloud Web (自建 IM)', abbr: 'CW' },
 ];
 
 // Permission mode options per agent type. The values must match the keys
@@ -445,7 +445,7 @@ export default function ProjectDetail() {
                       <span className="text-sm font-medium text-gray-900 dark:text-white">{p.name}</span>
                       {p.active && <Badge variant="success">{t('providers.active')}</Badge>}
                       {isGlobal(p.name) && (
-                        <Link to="/providers" className="inline-flex items-center gap-0.5 text-[10px] text-gray-400 hover:text-accent transition-colors">
+                        <Link to="/providers" className="inline-flex items-center gap-0.5 text-xs text-gray-400 hover:text-accent transition-colors">
                           <Link2 size={10} /> {t('providers.global', 'global')}
                         </Link>
                       )}
@@ -605,18 +605,12 @@ export default function ProjectDetail() {
               {t('projects.workspaceModeHint', 'Route different chat channels to different working directories under a shared base directory.')}
             </p>
             <div className="space-y-4 max-w-lg">
-              <div className="flex items-center justify-between">
-                <div>
-                  <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{t('projects.workspaceModeEnable', 'Enable multi-workspace mode')}</label>
-                  <p className="text-[11px] text-amber-500 mt-0.5">{t('projects.workspaceModeWarning', 'Switching modes requires a restart. The single work_dir is not used while multi-workspace mode is on.')}</p>
-                </div>
-                <button
-                  onClick={() => setWorkspaceMode(workspaceMode === 'multi-workspace' ? '' : 'multi-workspace')}
-                  className={cn('w-10 h-6 rounded-full transition-colors shrink-0 ml-3', workspaceMode === 'multi-workspace' ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-700')}
-                >
-                  <div className={cn('w-4 h-4 bg-white rounded-full transition-transform mx-1', workspaceMode === 'multi-workspace' ? 'translate-x-4' : 'translate-x-0')} />
-                </button>
-              </div>
+              <SwitchField
+                label={t('projects.workspaceModeEnable', 'Enable multi-workspace mode')}
+                hint={<span className="text-warn">{t('projects.workspaceModeWarning', 'Switching modes requires a restart. The single work_dir is not used while multi-workspace mode is on.')}</span>}
+                checked={workspaceMode === 'multi-workspace'}
+                onChange={(on) => setWorkspaceMode(on ? 'multi-workspace' : '')}
+              />
               <Input
                 label={t('projects.workspaceBaseDir', 'Base directory')}
                 value={workspaceBaseDir}
@@ -671,7 +665,7 @@ export default function ProjectDetail() {
                   <Input label={t('projects.workspacePath', 'Workspace path')} value={newBindingPath} onChange={(e) => setNewBindingPath(e.target.value)} placeholder={workspaceBaseDir ? `${workspaceBaseDir}/...` : '/path/to/workspaces/...'} />
                   {workspaceSuggestions.length > 0 && (
                     <div>
-                      <p className="text-[11px] text-gray-400 mb-1.5">{t('projects.workspaceSuggestions', 'Unbound directories in base_dir:')}</p>
+                      <p className="text-xs text-gray-400 mb-1.5">{t('projects.workspaceSuggestions', 'Unbound directories in base_dir:')}</p>
                       <div className="flex flex-wrap gap-1.5">
                         {workspaceSuggestions.map((s) => (
                           <button
@@ -716,7 +710,7 @@ export default function ProjectDetail() {
                 )}
               </select>
               {selectedAgentType !== project.agent_type && (
-                <p className="text-[11px] text-amber-500 mt-1">{t('projects.agentTypeChangeHint', 'Changing agent type requires restart. Incompatible providers will be removed.')}</p>
+                <p className="text-xs text-amber-500 mt-1">{t('projects.agentTypeChangeHint', 'Changing agent type requires restart. Incompatible providers will be removed.')}</p>
               )}
             </div>
             <Input label={t('projects.workDir', 'Working directory')} value={workDir} onChange={(e) => setWorkDir(e.target.value)} placeholder="/path/to/project" />
@@ -744,54 +738,30 @@ export default function ProjectDetail() {
         <Card>
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-4">{t('projects.generalSettings', 'General')}</h3>
           <div className="space-y-4 max-w-lg">
-            <div className="flex items-center justify-between">
-              <div>
-                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{t('projects.replyFooter', 'Reply footer')}</label>
-                <p className="text-[11px] text-gray-400 mt-0.5">{t('projects.replyFooterHint', 'Master toggle for the per-turn reply footer')}</p>
-              </div>
-              <button
-                onClick={() => setReplyFooter(!replyFooter)}
-                className={cn('w-10 h-6 rounded-full transition-colors', replyFooter ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-700')}
-              >
-                <div className={cn('w-4 h-4 bg-white rounded-full transition-transform mx-1', replyFooter ? 'translate-x-4' : 'translate-x-0')} />
-              </button>
-            </div>
-            <div className="flex items-center justify-between">
-              <div>
-                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{t('projects.showCtxIndicator', 'Footer line 1: context')}</label>
-                <p className="text-[11px] text-gray-400 mt-0.5">{t('projects.showCtxIndicatorHint', 'Show model · effort · token usage · context % line in the reply footer')}</p>
-              </div>
-              <button
-                onClick={() => setShowCtxIndicator(!showCtxIndicator)}
-                className={cn('w-10 h-6 rounded-full transition-colors', showCtxIndicator ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-700')}
-              >
-                <div className={cn('w-4 h-4 bg-white rounded-full transition-transform mx-1', showCtxIndicator ? 'translate-x-4' : 'translate-x-0')} />
-              </button>
-            </div>
-            <div className="flex items-center justify-between">
-              <div>
-                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{t('projects.showWorkdirIndicator', 'Footer line 2: workdir')}</label>
-                <p className="text-[11px] text-gray-400 mt-0.5">{t('projects.showWorkdirIndicatorHint', 'Show workspace directory line in the reply footer')}</p>
-              </div>
-              <button
-                onClick={() => setShowWorkdirIndicator(!showWorkdirIndicator)}
-                className={cn('w-10 h-6 rounded-full transition-colors', showWorkdirIndicator ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-700')}
-              >
-                <div className={cn('w-4 h-4 bg-white rounded-full transition-transform mx-1', showWorkdirIndicator ? 'translate-x-4' : 'translate-x-0')} />
-              </button>
-            </div>
-            <div className="flex items-center justify-between">
-              <div>
-                <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{t('projects.injectSender', 'Inject sender')}</label>
-                <p className="text-[11px] text-gray-400 mt-0.5">{t('projects.injectSenderHint', 'Prepend sender identity to messages sent to agent')}</p>
-              </div>
-              <button
-                onClick={() => setInjectSender(!injectSender)}
-                className={cn('w-10 h-6 rounded-full transition-colors', injectSender ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-700')}
-              >
-                <div className={cn('w-4 h-4 bg-white rounded-full transition-transform mx-1', injectSender ? 'translate-x-4' : 'translate-x-0')} />
-              </button>
-            </div>
+            <SwitchField
+              label={t('projects.replyFooter', 'Reply footer')}
+              hint={t('projects.replyFooterHint', 'Master toggle for the per-turn reply footer')}
+              checked={replyFooter}
+              onChange={setReplyFooter}
+            />
+            <SwitchField
+              label={t('projects.showCtxIndicator', 'Footer line 1: context')}
+              hint={t('projects.showCtxIndicatorHint', 'Show model · effort · token usage · context % line in the reply footer')}
+              checked={showCtxIndicator}
+              onChange={setShowCtxIndicator}
+            />
+            <SwitchField
+              label={t('projects.showWorkdirIndicator', 'Footer line 2: workdir')}
+              hint={t('projects.showWorkdirIndicatorHint', 'Show workspace directory line in the reply footer')}
+              checked={showWorkdirIndicator}
+              onChange={setShowWorkdirIndicator}
+            />
+            <SwitchField
+              label={t('projects.injectSender', 'Inject sender')}
+              hint={t('projects.injectSenderHint', 'Prepend sender identity to messages sent to agent')}
+              checked={injectSender}
+              onChange={setInjectSender}
+            />
             <Input label={t('projects.language')} value={language} onChange={(e) => setLanguage(e.target.value)} placeholder="en, zh, ja..." />
             <Input label={t('projects.adminFrom')} value={adminFrom} onChange={(e) => setAdminFrom(e.target.value)} placeholder="user1,user2 or *" />
             <Input label={t('projects.disabledCommands')} value={disabledCmds} onChange={(e) => setDisabledCmds(e.target.value)} placeholder="restart, upgrade, cron" />
@@ -857,18 +827,18 @@ export default function ProjectDetail() {
               {t('setup.choosePlatform', 'Choose a platform to connect:')}
             </p>
             <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto">
-              {PLATFORM_OPTIONS.map(({ key, label, color, qr, abbr }) => (
+              {PLATFORM_OPTIONS.map(({ key, label, qr, abbr }) => (
                 <button
                   key={key}
                   onClick={() => setAddPlatType(key)}
                   className="flex items-center gap-2.5 p-3 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-accent/50 hover:bg-accent/5 transition-all text-left"
                 >
-                  <div className={`w-9 h-9 rounded-lg ${color} flex items-center justify-center shrink-0 font-bold text-xs`}>
+                  <div className="w-9 h-9 rounded-lg bg-hover text-ink-2 flex items-center justify-center shrink-0 font-bold text-xs">
                     {abbr}
                   </div>
                   <div className="min-w-0">
                     <div className="text-sm font-medium text-gray-900 dark:text-white truncate">{label}</div>
-                    <div className="text-[11px] text-gray-400">
+                    <div className="text-xs text-gray-400">
                       {qr ? t('setup.scanToConnect', 'Scan QR code') : t('setup.manualSetup', 'Manual setup')}
                     </div>
                   </div>

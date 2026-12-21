@@ -5,3 +5,4 @@ export { Modal } from './Modal';
 export { Input, Textarea } from './Input';
 export { EmptyState } from './EmptyState';
 export { LoadError } from './LoadError';
+export { Switch, SwitchField } from './Switch';

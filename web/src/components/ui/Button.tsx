@@ -3,29 +3,29 @@ import type { ButtonHTMLAttributes, ReactNode } from 'react';
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
   variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
+  /** `sm` is for buttons inside a row; `lg` has the same height as `md` with more room at the sides. */
   size?: 'sm' | 'md' | 'lg';
   children: ReactNode;
   loading?: boolean;
 }
 
 const variants = {
-  primary: 'bg-accent text-white dark:text-black hover:bg-accent-dim font-medium dark:shadow-[0_0_20px_-6px_rgba(66,255,156,0.55)]',
-  secondary:
-    'bg-gray-100/90 dark:bg-white/[0.08] text-gray-700 dark:text-gray-300 hover:bg-gray-200/90 dark:hover:bg-white/[0.12] border border-transparent dark:border-white/[0.06]',
-  danger: 'bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20',
-  ghost:
-    'text-gray-500 dark:text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06] hover:text-gray-700 dark:hover:text-gray-200',
+  primary: 'border-transparent bg-accent text-accent-on hover:bg-accent-dim active:bg-accent-press',
+  secondary: 'border-control-line bg-control text-ink hover:bg-group active:bg-gray-200 dark:hover:bg-gray-700/70 dark:active:bg-gray-700',
+  danger: 'border-control-line bg-control text-bad hover:bg-group active:bg-gray-200 dark:hover:bg-gray-700/70 dark:active:bg-gray-700',
+  ghost: 'border-transparent text-ink-2 hover:bg-hover hover:text-ink active:bg-press',
 };
 
 const sizes = {
-  sm: 'px-3 py-1.5 text-xs rounded-lg',
-  md: 'px-4 py-2 text-sm rounded-lg',
-  lg: 'px-6 py-2.5 text-sm rounded-xl',
+  sm: 'h-9 px-3 text-sm md:h-7 md:px-2.5 md:text-ui',
+  md: 'h-11 px-4 text-base md:h-8 md:px-3 md:text-ui',
+  lg: 'h-11 px-5 text-base md:h-8 md:px-4 md:text-ui',
 };
 
 export function Button({
   variant = 'primary',
   size = 'md',
+  type = 'button',
   className,
   children,
   loading,
@@ -34,32 +34,23 @@ export function Button({
 }: ButtonProps) {
   return (
     <button
+      type={type}
       className={cn(
-        'inline-flex items-center justify-center gap-2 font-medium transition-all duration-200 disabled:opacity-50 disabled:pointer-events-none',
+        'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium',
+        'transition-colors duration-100 disabled:pointer-events-none disabled:opacity-45',
         variants[variant],
         sizes[size],
         className
       )}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       {...props}
     >
       {loading && (
-        <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24" aria-hidden>
-          <circle
-            className="opacity-25"
-            cx="12"
-            cy="12"
-            r="10"
-            stroke="currentColor"
-            strokeWidth="4"
-            fill="none"
-          />
-          <path
-            className="opacity-75"
-            fill="currentColor"
-            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
-          />
-        </svg>
+        <span
+          aria-hidden="true"
+          className="h-4 w-4 animate-spin rounded-full border-2 border-current border-r-transparent"
+        />
       )}
       {children}
     </button>

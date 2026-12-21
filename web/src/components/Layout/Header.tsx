@@ -67,8 +67,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
     <header
       className={cn(
         'h-14 flex items-center justify-end gap-1 px-4 shrink-0 relative z-20',
-        'border-b border-gray-200/80 dark:border-white/[0.08]',
-        'bg-white/70 backdrop-blur-xl dark:bg-[rgba(0,0,0,0.72)]',
+        'border-b border-line bg-canvas',
       )}
     >
       {/* Mobile drawer trigger */}
@@ -102,8 +101,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
         {langOpen && (
           <div className={cn(
             'absolute right-0 top-full mt-1 w-36 rounded-xl py-1 z-50 overflow-hidden',
-            'bg-white/95 backdrop-blur-xl border border-gray-200/80 shadow-xl shadow-black/10',
-            'dark:bg-[rgba(0,0,0,0.88)] dark:border-white/[0.1] dark:shadow-black/40',
+            'bg-menu shadow-pop',
           )}>
             {languages.map(l => (
               <button

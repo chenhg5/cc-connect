@@ -4,7 +4,7 @@ import {
   Clock, Play, Plus, Trash2, Terminal, MessageSquare, Power,
   ChevronDown,
 } from 'lucide-react';
-import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError } from '@/components/ui';
+import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError, Switch } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
@@ -41,7 +41,7 @@ function CronPicker({ value, onChange }: { value: string; onChange: (v: string) 
           className={cn(
             'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 appearance-none pr-8',
             'border border-gray-300/90 dark:border-white/[0.1]',
-            'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)]',
+            'bg-control',
             'text-gray-900 dark:text-white',
             'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
           )}
@@ -86,7 +86,7 @@ function Select({ label, value, onChange, options, placeholder }: {
           className={cn(
             'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 appearance-none pr-8',
             'border border-gray-300/90 dark:border-white/[0.1]',
-            'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)]',
+            'bg-control',
             'text-gray-900 dark:text-white',
             'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
           )}
@@ -97,31 +97,6 @@ function Select({ label, value, onChange, options, placeholder }: {
         <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
       </div>
     </div>
-  );
-}
-
-/* ── Toggle ── */
-function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label?: string }) {
-  return (
-    <label className="inline-flex items-center gap-2 cursor-pointer">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={cn(
-          'relative w-9 h-5 rounded-full transition-colors duration-200 shrink-0',
-          checked ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-600',
-        )}
-      >
-        <span className={cn(
-          'block w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform duration-200',
-          checked ? 'translate-x-[18px]' : 'translate-x-[3px]',
-          'mt-[3px]',
-        )} />
-      </button>
-      {label && <span className="text-sm text-gray-700 dark:text-gray-300">{label}</span>}
-    </label>
   );
 }
 
@@ -330,12 +305,12 @@ export default function CronList() {
 
               {/* Schedule badge + mode badge */}
               <div className="flex items-center gap-2 mb-3">
-                <span className="inline-flex items-center gap-1 text-[11px] font-mono bg-accent/10 text-accent px-2 py-0.5 rounded-md">
+                <span className="inline-flex items-center gap-1 text-xs font-mono bg-accent/10 text-accent px-2 py-0.5 rounded-md">
                   <Clock size={10} />
                   {describeCron(job.cron_expr, t)}
                 </span>
-                {job.silent && <Badge variant="default" className="text-[10px] px-1.5 py-0">silent</Badge>}
-                <Badge variant="default" className="text-[10px] px-1.5 py-0">{job.mode || t('cron.modeDefault')}</Badge>
+                {job.silent && <Badge variant="default" className="text-xs px-1.5 py-0">silent</Badge>}
+                <Badge variant="default" className="text-xs px-1.5 py-0">{job.mode || t('cron.modeDefault')}</Badge>
               </div>
 
               {/* Info */}
@@ -353,7 +328,7 @@ export default function CronList() {
                 {job.exec && (
                   <div className="flex items-center gap-1.5">
                     <span className="font-medium w-12 shrink-0 text-gray-400">{t('cron.exec')}</span>
-                    <code className="truncate text-[11px]">{job.exec}</code>
+                    <code className="truncate text-xs">{job.exec}</code>
                   </div>
                 )}
                 {job.last_run && (
@@ -365,7 +340,7 @@ export default function CronList() {
               </div>
 
               {job.last_error && (
-                <p className="text-[11px] text-red-500 mt-2 line-clamp-1">{job.last_error}</p>
+                <p className="text-xs text-red-500 mt-2 line-clamp-1">{job.last_error}</p>
               )}
 
               {/* Action buttons (top right) */}
@@ -506,8 +481,14 @@ export default function CronList() {
           />
 
           <div className="flex items-center gap-6 pt-1">
-            <Toggle checked={form.enabled} onChange={v => setForm({ ...form, enabled: v })} label={t('cron.enabled')} />
-            <Toggle checked={form.silent} onChange={v => setForm({ ...form, silent: v })} label={t('cron.silent')} />
+            <label className="flex items-center gap-2 text-sm text-ink">
+              <Switch checked={form.enabled} onChange={v => setForm({ ...form, enabled: v })} />
+              {t('cron.enabled')}
+            </label>
+            <label className="flex items-center gap-2 text-sm text-ink">
+              <Switch checked={form.silent} onChange={v => setForm({ ...form, silent: v })} />
+              {t('cron.silent')}
+            </label>
           </div>
 
           <div className="flex justify-end gap-2 pt-3 border-t border-gray-100 dark:border-white/[0.06]">

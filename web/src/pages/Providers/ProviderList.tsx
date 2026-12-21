@@ -98,7 +98,7 @@ export default function ProviderList() {
   return (
     <div className="space-y-6 ">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-gray-900 dark:text-white">
             {t('globalProviders.title')}
@@ -107,7 +107,7 @@ export default function ProviderList() {
             {t('globalProviders.subtitle')}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="secondary" onClick={() => setShowCCSwitchModal(true)}>
             <Download size={16} className="mr-1.5" /> {t('globalProviders.importCCSwitch')}
           </Button>
@@ -302,7 +302,7 @@ function PresetGrid({
         return (
           <Card key={p.name} className="relative overflow-hidden flex flex-col">
             {p.featured && (
-              <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-[10px] font-bold px-2 py-0.5 rounded-bl-lg">
+              <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-xs font-bold px-2 py-0.5 rounded-bl-lg">
                 <Star size={10} className="inline mr-0.5 -mt-0.5" />
               </div>
             )}
@@ -378,7 +378,7 @@ function ModelBadges({ models, limit = 3 }: { models: string[]; limit?: number }
       {remaining > 0 && !expanded && (
         <button
           onClick={() => setExpanded(true)}
-          className="text-[11px] text-accent hover:underline"
+          className="text-xs text-accent hover:underline"
         >
           +{remaining} more
         </button>
@@ -386,7 +386,7 @@ function ModelBadges({ models, limit = 3 }: { models: string[]; limit?: number }
       {expanded && remaining > 0 && (
         <button
           onClick={() => setExpanded(false)}
-          className="text-[11px] text-gray-400 hover:text-gray-600 hover:underline"
+          className="text-xs text-gray-400 hover:text-gray-600 hover:underline"
         >
           less
         </button>

@@ -76,10 +76,10 @@ export default function Login() {
   const ThemeIcon = themeIcons[theme];
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-gradient-to-b from-gray-100 to-white dark:from-gray-950 dark:to-gray-900 p-4">
+    <div className="min-h-screen flex items-center justify-center bg-side p-4">
       {/* Top right controls */}
       <div className="fixed top-4 right-4 flex items-center gap-2">
-        <div className="flex bg-white/80 dark:bg-gray-800/80 backdrop-blur rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
+        <div className="flex bg-white/80 dark:bg-gray-800/80 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
           {languages.map(l => (
             <button
               key={l.code}
@@ -96,18 +96,18 @@ export default function Login() {
         </div>
         <button
           onClick={() => setTheme(nextTheme[theme])}
-          className="p-2 rounded-lg bg-white/80 dark:bg-gray-800/80 backdrop-blur border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
+          className="p-2 rounded-lg bg-white/80 dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
         >
           <ThemeIcon size={16} />
         </button>
       </div>
 
       <div className="w-full max-w-md animate-fade-in">
-        <div className="bg-white/90 dark:bg-[rgba(15,15,20,0.9)] backdrop-blur-xl border border-gray-200/50 dark:border-gray-800 rounded-2xl shadow-2xl shadow-black/10 dark:shadow-black/40 p-8">
+        <div className="bg-menu rounded-2xl shadow-pop p-8">
           {/* Logo */}
           <div className="flex justify-center mb-6">
-            <div className="w-14 h-14 rounded-2xl bg-gray-900 dark:bg-white/5 flex items-center justify-center shadow-lg">
-              <div className="w-5 h-5 rounded-full bg-accent dark:shadow-[0_0_20px_rgba(66,255,156,0.4)]" />
+            <div className="w-14 h-14 rounded-2xl bg-accent flex items-center justify-center">
+              <div className="w-5 h-5 rounded-full bg-accent-on" />
             </div>
           </div>
           
@@ -148,7 +148,7 @@ export default function Login() {
             <button
               type="submit"
               disabled={loading || !token.trim()}
-              className="w-full py-2.5 rounded-xl bg-accent text-black font-semibold text-sm hover:bg-accent-dim transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
+              className="w-full py-2.5 rounded-xl bg-accent text-accent-on font-semibold text-sm hover:bg-accent-dim transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
               {loading ? (
                 <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">

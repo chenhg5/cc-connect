@@ -51,12 +51,12 @@ function PreBlock({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) 
   return (
     <div className="not-prose relative group my-4">
       {lang && (
-        <div className="absolute top-0 left-0 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 rounded-tl-lg rounded-br-lg border-b border-r border-gray-200 dark:border-gray-700 font-mono">
+        <div className="absolute top-0 left-0 px-2.5 py-1 text-xs font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 rounded-tl-lg rounded-br-lg border-b border-r border-gray-200 dark:border-gray-700 font-mono">
           {lang}
         </div>
       )}
       <CopyButton code={code} />
-      <pre className="overflow-x-auto rounded-lg bg-[#fafafa] dark:bg-[#0d1117] border border-gray-200 dark:border-gray-700/60 p-4 pt-8 text-[13px] leading-[1.6] font-mono" {...props}>
+      <pre className="overflow-x-auto rounded-lg bg-group dark:bg-group border border-gray-200 dark:border-gray-700/60 p-4 pt-8 text-ui font-mono" {...props}>
         {children}
       </pre>
     </div>
@@ -66,7 +66,7 @@ function PreBlock({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) 
 function InlineCode({ children, className, ...props }: React.HTMLAttributes<HTMLElement>) {
   if (className) return <code className={className} {...props}>{children}</code>;
   return (
-    <code className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-gray-800 text-pink-600 dark:text-pink-400 text-[0.875em] font-mono border border-gray-200/60 dark:border-gray-700/40" {...props}>
+    <code className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-gray-800 text-ink text-xs font-mono border border-gray-200/60 dark:border-gray-700/40" {...props}>
       {children}
     </code>
   );
@@ -155,14 +155,14 @@ function CardBlock({ card, onAction }: { card: any; onAction: (v: string) => voi
 function CardElement({ el, onAction }: { el: any; onAction: (v: string) => void }) {
   if (el.type === 'markdown') return <RenderMarkdown content={el.content} />;
   if (el.type === 'divider') return <div className="border-t border-gray-200/60 dark:border-gray-700/40" />;
-  if (el.type === 'note') return <p className="text-[11px] text-gray-400 dark:text-gray-500">{el.text}</p>;
+  if (el.type === 'note') return <p className="text-xs text-gray-400 dark:text-gray-500">{el.text}</p>;
   if (el.type === 'actions') {
     return (
       <div className="flex flex-wrap gap-2">
         {el.buttons?.map((btn: any, j: number) => (
           <button key={j} onClick={() => onAction(btn.value)} className={cn(
             'px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150',
-            btn.btn_type === 'primary' ? 'bg-accent text-black hover:bg-accent-dim shadow-sm' :
+            btn.btn_type === 'primary' ? 'bg-accent text-accent-on hover:bg-accent-dim shadow-sm' :
             btn.btn_type === 'danger' ? 'bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20' :
             'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700',
           )}>
@@ -191,7 +191,7 @@ function CardElement({ el, onAction }: { el: any; onAction: (v: string) => void 
           </span>
         )}
         <span className={cn(
-          'shrink-0 px-2 py-0.5 rounded-md text-[11px] font-medium transition-all',
+          'shrink-0 px-2 py-0.5 rounded-md text-xs font-medium transition-all',
           el.btn_type === 'primary'
             ? 'bg-accent/15 text-accent group-hover:bg-accent/25'
             : 'text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 group-hover:bg-accent/15 group-hover:text-accent',
@@ -224,7 +224,7 @@ function ButtonsBlock({ content, buttons, onAction }: { content: string; buttons
       {buttons.map((row, i) => (
         <div key={i} className="flex flex-wrap gap-2">
           {row.map((btn, j) => (
-            <button key={j} onClick={() => onAction(btn.data)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-accent text-black hover:bg-accent-dim transition-colors">
+            <button key={j} onClick={() => onAction(btn.data)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-accent text-accent-on hover:bg-accent-dim transition-colors">
               {btn.text}
             </button>
           ))}
@@ -254,20 +254,20 @@ function StatusBadge({ status }: { status: BridgeStatus }) {
   const { t } = useTranslation();
   if (status === 'connected') {
     return (
-      <span className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/20 px-1.5 py-0.5 rounded-full">
+      <span className="flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/20 px-1.5 py-0.5 rounded-full">
         <Circle size={5} className="fill-current" /> {t('sessions.bridgeConnected')}
       </span>
     );
   }
   if (status === 'connecting' || status === 'registering') {
     return (
-      <span className="flex items-center gap-1 text-[10px] text-yellow-600 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/20 px-1.5 py-0.5 rounded-full">
+      <span className="flex items-center gap-1 text-xs text-yellow-600 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/20 px-1.5 py-0.5 rounded-full">
         <Loader2 size={9} className="animate-spin" /> {t('sessions.bridgeConnecting')}
       </span>
     );
   }
   return (
-    <span className="flex items-center gap-1 text-[10px] text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded-full">
+    <span className="flex items-center gap-1 text-xs text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded-full">
       <WifiOff size={9} /> {t('sessions.bridgeDisconnected')}
     </span>
   );
@@ -664,7 +664,7 @@ export default function ChatView() {
               <div className={cn(
                 'group/msg relative rounded-2xl px-5 py-3.5 text-sm',
                 isUser
-                  ? 'max-w-[70%] bg-accent text-black rounded-br-md'
+                  ? 'max-w-[70%] bg-gray-100 dark:bg-control text-ink rounded-br-md'
                   : 'max-w-[85%] bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700/60 text-gray-900 dark:text-gray-100 rounded-bl-md shadow-sm',
                 msg.streaming && 'animate-pulse-subtle',
               )}>
@@ -760,7 +760,7 @@ export default function ChatView() {
               type="button"
               onClick={handleSend}
               disabled={sending || !input.trim()}
-              className="p-3 rounded-xl bg-accent text-black hover:bg-accent-dim transition-colors disabled:opacity-50 flex items-center"
+              className="p-3 rounded-xl bg-accent text-accent-on hover:bg-accent-dim transition-colors disabled:opacity-50 flex items-center"
             >
               {sending ? <Loader2 size={18} className="animate-spin" /> : <Send size={18} />}
             </button>

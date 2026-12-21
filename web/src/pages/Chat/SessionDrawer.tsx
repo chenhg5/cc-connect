@@ -40,8 +40,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
       <div
         className={cn(
           'fixed top-0 right-0 h-full w-80 z-50 flex flex-col transition-transform duration-300 ease-out',
-          'bg-white/95 backdrop-blur-xl border-l border-gray-200/80 shadow-2xl shadow-black/15',
-          'dark:bg-[rgba(15,15,15,0.97)] dark:border-white/[0.08] dark:shadow-black/50',
+          'bg-menu shadow-pop',
           open ? 'translate-x-0' : 'translate-x-full',
         )}
       >
@@ -99,7 +98,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                       </span>
                       {s.live && <Circle size={4} className="fill-emerald-500 text-emerald-500 shrink-0" />}
                     </div>
-                    <span className="text-[10px] text-gray-400 shrink-0 mt-0.5">
+                    <span className="text-xs text-gray-400 shrink-0 mt-0.5">
                       {timeAgo(s.updated_at || s.created_at)}
                     </span>
                   </div>
@@ -116,8 +115,8 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                   )}
 
                   <div className="flex items-center gap-1.5 pl-5">
-                    {s.platform && <Badge variant="info" className="text-[9px] px-1 py-0">{s.platform}</Badge>}
-                    <span className="text-[10px] text-gray-400 ml-auto">{s.history_count} msgs</span>
+                    {s.platform && <Badge variant="info" className="text-xs px-1 py-0">{s.platform}</Badge>}
+                    <span className="text-xs text-gray-400 ml-auto">{s.history_count} msgs</span>
                   </div>
                 </button>
               );
