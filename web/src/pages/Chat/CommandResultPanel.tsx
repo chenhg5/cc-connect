@@ -183,6 +183,7 @@ export default function CommandResultPanel({ result, onClose, onCardAction }: Pr
           <button
             type="button"
             onClick={onClose}
+            aria-label={t('common.close')}
             className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06] transition-colors"
           >
             <XIcon size={16} />

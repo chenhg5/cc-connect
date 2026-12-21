@@ -100,7 +100,13 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
 
       {/* Language */}
       <div className="relative" ref={langRef}>
-        <button type="button" onClick={() => setLangOpen(!langOpen)} className={cn(btnCls, 'flex items-center gap-1')}>
+        <button
+          type="button"
+          onClick={() => setLangOpen(!langOpen)}
+          className={cn(btnCls, 'flex items-center gap-1')}
+          aria-label={t('nav.language')}
+          aria-expanded={langOpen}
+        >
           <TranslateIcon size={16} />
           <span className="text-xs hidden sm:inline">{languages.find(l => l.code === i18n.language)?.label}</span>
         </button>
@@ -129,7 +135,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
       </div>
 
       {/* Theme */}
-      <button type="button" onClick={() => setTheme(nextTheme[theme])} className={btnCls} aria-label="Theme">
+      <button type="button" onClick={() => setTheme(nextTheme[theme])} className={btnCls} aria-label={t(`nav.theme.${theme}`)}>
         <ThemeIcon size={16} />
       </button>
 

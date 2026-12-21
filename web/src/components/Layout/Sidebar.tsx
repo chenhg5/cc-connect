@@ -146,7 +146,7 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
             }
           >
             <Icon size={18} className="shrink-0" />
-            <span className={cn(collapsed && 'md:hidden')}>{t(`nav.${key}`)}</span>
+            <span className={cn(collapsed && 'md:sr-only')}>{t(`nav.${key}`)}</span>
           </NavLink>
         ))}
       </nav>
@@ -156,6 +156,8 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
         <button
           type="button"
           onClick={() => setCollapsed(!collapsed)}
+          aria-label={t(collapsed ? 'nav.expand' : 'nav.collapse')}
+          aria-expanded={!collapsed}
           className={cn(
             'flex items-center justify-center w-full px-3 py-2 rounded-xl transition-colors duration-200',
             'text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06]',

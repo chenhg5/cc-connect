@@ -37,6 +37,7 @@ import { frameBelongsToView } from './bridgeFrameFilter';
 // ── Markdown renderers ───────────────────────────────────────
 
 function CopyButton({ code }: { code: string }) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
     if (!await copyText(code)) return;
@@ -46,6 +47,7 @@ function CopyButton({ code }: { code: string }) {
   return (
     <button
       onClick={handleCopy}
+      aria-label={t(copied ? 'common.copied' : 'sessions.copy')}
       className="absolute top-2 right-2 p-1.5 rounded-md bg-gray-200/80 dark:bg-gray-700/80 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-500 dark:text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity z-10"
     >
       {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
@@ -271,6 +273,7 @@ function StatusBadge({ status }: { status: BridgeStatus }) {
 }
 
 function MsgCopyButton({ text }: { text: string }) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const handleCopy = async () => {
     if (!await copyText(text)) return;
@@ -280,8 +283,8 @@ function MsgCopyButton({ text }: { text: string }) {
   return (
     <button
       onClick={handleCopy}
+      aria-label={t(copied ? 'common.copied' : 'sessions.copy')}
       className="absolute -bottom-3 right-2 p-1 rounded-md bg-gray-100/90 dark:bg-gray-700/90 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 opacity-0 group-hover/msg:opacity-100 transition-opacity shadow-sm"
-      title="Copy"
     >
       {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
     </button>
@@ -615,7 +618,7 @@ export default function ChatView() {
       {/* Header */}
       <div className="flex items-center justify-between pb-3 border-b border-gray-200 dark:border-gray-800 shrink-0">
         <div className="flex items-center gap-3">
-          <Link to="/chat" className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
+          <Link to="/chat" aria-label={t('common.back')} className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
             <ArrowLeftIcon size={18} className="text-gray-400" />
           </Link>
           <div>
@@ -729,6 +732,8 @@ export default function ChatView() {
                     : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
                 )}
                 title={t('chat.commands')}
+                aria-label={t('chat.commands')}
+                aria-expanded={cmdOpen}
               >
                 <TerminalWindowIcon size={18} />
               </button>
@@ -747,6 +752,7 @@ export default function ChatView() {
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={t('chat.inputPlaceholder')}
+                aria-label={t('sessions.messageInput')}
                 className="w-full px-4 py-3 text-sm rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent transition-colors placeholder:text-gray-400"
                 disabled={sending}
               />
@@ -757,6 +763,7 @@ export default function ChatView() {
               type="button"
               onClick={handleSend}
               disabled={sending || !input.trim()}
+              aria-label={t('sessions.send')}
               className="p-3 rounded-xl bg-accent text-accent-on hover:bg-accent-dim transition-colors disabled:opacity-50 flex items-center"
             >
               {sending ? <CircleNotchIcon size={18} className="animate-spin" /> : <PaperPlaneRightIcon size={18} />}

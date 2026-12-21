@@ -317,6 +317,7 @@ export default function CronList() {
                     'text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 disabled:opacity-50 disabled:cursor-wait',
                   )}
                   title={t('cron.trigger')}
+                  aria-label={`${t('cron.trigger')}: ${job.description || job.id}`}
                 >
                   <PlayIcon size={16} />
                 </button>
@@ -328,7 +329,8 @@ export default function CronList() {
                       ? 'text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-900/20'
                       : 'text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
                   )}
-                  title={job.enabled ? 'Disable' : 'Enable'}
+                  title={t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}
+                  aria-label={`${t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}: ${job.description || job.id}`}
                 >
                   <PowerIcon size={16} />
                 </button>
@@ -336,6 +338,7 @@ export default function CronList() {
                   onClick={() => handleDelete(job.id)}
                   className="p-1.5 rounded-lg text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
                   title={t('cron.delete')}
+                  aria-label={`${t('cron.delete')}: ${job.description || job.id}`}
                 >
                   <TrashIcon size={16} />
                 </button>

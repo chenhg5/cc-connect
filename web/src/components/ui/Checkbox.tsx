@@ -12,9 +12,7 @@ export function Checkbox({ className, ...props }: InputHTMLAttributes<HTMLInputE
         {...props}
       />
       <CheckIcon
-        aria-hidden
-        weight="bold"
-        className="pointer-events-none invisible absolute inset-0 h-full w-full p-0.5 text-accent-on peer-checked:visible"
+        className="pointer-events-none invisible absolute inset-0 h-full w-full text-accent-on peer-checked:visible"
       />
     </span>
   );

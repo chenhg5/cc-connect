@@ -164,6 +164,7 @@ export default function CommandPalette({ open, onClose, onSelect, anchorRef }: P
             onChange={(e) => { setQuery(e.target.value); setActiveIdx(0); }}
             onKeyDown={handleKeyDown}
             placeholder={t('cmd.search', 'Search commands...')}
+            aria-label={t('cmd.search', 'Search commands...')}
             className="flex-1 bg-transparent text-sm text-gray-900 dark:text-white placeholder:text-gray-400 outline-none"
           />
         </div>

@@ -11,7 +11,15 @@
     "system": "Sistema",
     "openMenu": "Abrir menú",
     "closeMenu": "Cerrar menú",
-    "navigation": "Navegación"
+    "navigation": "Navegación",
+    "collapse": "Contraer la barra lateral",
+    "expand": "Expandir la barra lateral",
+    "language": "Idioma",
+    "theme": {
+      "light": "Tema: claro",
+      "dark": "Tema: oscuro",
+      "system": "Tema: igual que el dispositivo"
+    }
   },
   "dashboard": {
     "title": "Panel",
@@ -174,7 +182,9 @@
       "weekdays": "De lunes a viernes a las {{time}}",
       "mondays": "Los lunes a las {{time}}",
       "monthlyFirst": "El día 1 de cada mes"
-    }
+    },
+    "turnOn": "Activar",
+    "turnOff": "Desactivar"
   },
   "heartbeat": {
     "title": "Latido",
@@ -238,7 +248,9 @@
     "confirmDelete": "¿Seguro que desea eliminar esto?",
     "close": "Cerrar",
     "saving": "Guardando…",
-    "showPassword": "Mostrar contraseña"
+    "showPassword": "Mostrar contraseña",
+    "copied": "Copiado",
+    "edit": "Editar"
   },
   "setup": {
     "addPlatform": "Añadir plataforma",
@@ -435,7 +447,9 @@
       "perAgentHint": "Cada tipo de agente puede usar diferente Base URL / modelos. Configura por tipo abajo.",
       "defaultConfig": "Predeterminado",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "Usar como predeterminado",
+      "addModel": "Añadir modelo"
     },
     "ccSwitch": {
       "title": "Importar desde CC-Switch",

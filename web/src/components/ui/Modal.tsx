@@ -2,6 +2,7 @@ import { cn } from '@/lib/utils';
 import { XIcon } from '@phosphor-icons/react';
 import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
+import { useTranslation } from 'react-i18next';
 
 interface ModalProps {
   open: boolean;
@@ -12,6 +13,7 @@ interface ModalProps {
 }
 
 export function Modal({ open, onClose, title, children, className }: ModalProps) {
+  const { t } = useTranslation();
   if (!open) return null;
   return createPortal(
     <div className="fixed inset-0 z-[9999] flex items-center justify-center p-4">
@@ -35,7 +37,7 @@ export function Modal({ open, onClose, title, children, className }: ModalProps)
               'p-1 rounded-lg transition-colors duration-200',
               'text-gray-400 hover:bg-gray-100/90 dark:hover:bg-white/[0.08]'
             )}
-            aria-label="Close"
+            aria-label={t('common.close')}
           >
             <XIcon size={18} />
           </button>

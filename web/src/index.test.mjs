@@ -64,6 +64,10 @@ test('icons come from one set, in three sizes, and never from emoji', () => {
     for (const [tag, size] of source.matchAll(/<\w*Icon\b[^>]*?\bsize=\{(\d+)\}/g)) {
       assert.ok(['16', '18', '22'].includes(size), `${file}: ${tag}`);
     }
+    // Only the ellipsis may be bold: it is too faint otherwise.
+    for (const [tag, name, weight] of source.matchAll(/<(\w*Icon)\b[^>]*?\bweight=["{']+(\w+)/g)) {
+      assert.ok(weight === 'regular' || (weight === 'bold' && name === 'DotsThreeIcon'), `${file}: ${tag}`);
+    }
     assert.equal(source.match(/[\u2600-\u27bf\u{1f300}-\u{1faff}]/u)?.[0], undefined, `${file} contains an emoji`);
   }
 });

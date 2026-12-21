@@ -358,7 +358,7 @@ export default function ProjectDetail() {
     <div className="space-y-6 animate-fade-in ">
       {/* Back + title */}
       <div className="flex items-center gap-3">
-        <Link to="/projects" className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
+        <Link to="/projects" aria-label={t('common.back')} className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
           <ArrowLeftIcon size={18} className="text-gray-400" />
         </Link>
         <h2 className="text-xl font-bold text-gray-900 dark:text-white">{name}</h2>
@@ -398,8 +398,9 @@ export default function ProjectDetail() {
               {project.platforms?.map((p) => (
                 <Badge key={p.type} variant={p.connected ? 'success' : 'danger'}>
                   <PlugIcon size={16} className="mr-1" /> {p.type} {p.connected
-                    ? <CheckIcon size={16} className="ml-1" aria-label={t('sessions.bridgeConnected')} />
-                    : <XIcon size={16} className="ml-1" aria-label={t('sessions.bridgeDisconnected')} />}
+                    ? <CheckIcon size={16} className="ml-1" />
+                    : <XIcon size={16} className="ml-1" />}
+                  <span className="sr-only">{t(p.connected ? 'sessions.bridgeConnected' : 'sessions.bridgeDisconnected')}</span>
                 </Badge>
               ))}
             </div>
@@ -483,6 +484,7 @@ export default function ProjectDetail() {
                           size="sm"
                           variant="ghost"
                           className="text-gray-400 hover:text-red-500"
+                          aria-label={`${t('providers.remove')}: ${p.name}`}
                           onClick={async () => {
                             const next = providerRefs.filter(r => r !== p.name);
                             setSavingRefs(true);
@@ -495,7 +497,7 @@ export default function ProjectDetail() {
                           <TrashIcon size={16} />
                         </Button>
                       ) : (
-                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" onClick={() => { removeProvider(name!, p.name).then(fetchAll); }}>
+                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" aria-label={`${t('providers.remove')}: ${p.name}`} onClick={() => { removeProvider(name!, p.name).then(fetchAll); }}>
                           <TrashIcon size={16} />
                         </Button>
                       )
@@ -665,7 +667,7 @@ export default function ProjectDetail() {
                             <FolderIcon size={16} className="inline mr-1" />{b.workspace}
                           </p>
                         </div>
-                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500 shrink-0 ml-3" onClick={() => handleUnbindWorkspace(b.channel_key)}>
+                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500 shrink-0 ml-3" aria-label={`${t('providers.remove')}: ${b.channel_name || b.channel_key}`} onClick={() => handleUnbindWorkspace(b.channel_key)}>
                           <TrashIcon size={16} />
                         </Button>
                       </div>

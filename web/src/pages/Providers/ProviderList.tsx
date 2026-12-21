@@ -262,12 +262,14 @@ function ProviderGrid({
             <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
               <button
                 onClick={() => onEdit(p)}
+                aria-label={`${t('common.edit')}: ${p.name}`}
                 className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-white/[0.06] text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
               >
                 <PencilSimpleIcon size={16} />
               </button>
               <button
                 onClick={() => onDelete(p.name)}
+                aria-label={`${t('common.delete')}: ${p.name}`}
                 className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-500/10 text-gray-400 hover:text-red-500"
               >
                 <TrashIcon size={16} />
@@ -415,6 +417,7 @@ function ModelListEditor({
   defaultModel?: string;
   onSetDefault?: (model: string) => void;
 }) {
+  const { t } = useTranslation();
   const [input, setInput] = useState('');
 
   const addModel = () => {
@@ -449,7 +452,8 @@ function ModelListEditor({
                     type="button"
                     onClick={() => onSetDefault(m.model)}
                     className="text-gray-400 hover:text-accent transition-colors"
-                    title="Set as default"
+                    title={t('globalProviders.form.setDefault')}
+                    aria-label={`${t('globalProviders.form.setDefault')}: ${m.model}`}
                   >
                     <CheckIcon size={16} />
                   </button>
@@ -459,6 +463,7 @@ function ModelListEditor({
                 <button
                   type="button"
                   onClick={() => removeModel(m.model)}
+                  aria-label={`${t('providers.remove')}: ${m.model}`}
                   className="text-gray-400 hover:text-red-500 transition-colors"
                 >
                   <XIcon size={16} />
@@ -474,9 +479,10 @@ function ModelListEditor({
           onChange={e => setInput(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } }}
           placeholder="model-name"
+          aria-label={t('globalProviders.form.addModel')}
           className="flex-1"
         />
-        <Button type="button" variant="ghost" size="sm" onClick={addModel} disabled={!input.trim()}>
+        <Button type="button" variant="ghost" size="sm" onClick={addModel} disabled={!input.trim()} aria-label={t('globalProviders.form.addModel')}>
           <PlusIcon size={16} />
         </Button>
       </div>
@@ -695,6 +701,8 @@ function ProviderFormModal({
               <button
                 type="button"
                 onClick={() => setShowKey(!showKey)}
+                aria-label={t('common.showPassword')}
+                aria-pressed={showKey}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
               >
                 {showKey ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}

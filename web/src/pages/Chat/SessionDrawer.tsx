@@ -36,6 +36,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
 
       {/* Drawer */}
       <div
+        inert={!open}
         className={cn(
           'fixed top-0 right-0 h-full w-80 z-50 flex flex-col transition-transform duration-300 ease-out',
           'bg-menu shadow-pop',
@@ -52,6 +53,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                 onClick={onNewSession}
                 className="p-1.5 rounded-lg text-gray-400 hover:text-accent hover:bg-accent/10 transition-colors"
                 title={t('cmd.new')}
+                aria-label={t('cmd.new')}
               >
                 <PlusIcon size={16} />
               </button>
@@ -59,6 +61,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
             <button
               type="button"
               onClick={onClose}
+              aria-label={t('common.close')}
               className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06] transition-colors"
             >
               <XIcon size={16} />
