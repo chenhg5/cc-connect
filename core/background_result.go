@@ -83,14 +83,14 @@ func (e *Engine) sendBackgroundResult(p Platform, replyCtx any, workspace string
 
 // deliverBackgroundCompletion claims a single terminal notification per turn.
 // A cancelled turn and a late duplicate EventResult must stay silent.
-func (e *Engine) deliverBackgroundCompletion(state *interactiveState, sessions *SessionManager, session *Session, response string, isSilent bool, status LaneStatus, errText string) {
+func (e *Engine) deliverBackgroundCompletion(state *interactiveState, sessions *SessionManager, session *Session, response string, isSilent bool, status LaneStatus, errText string) bool {
 	if state == nil {
-		return
+		return false
 	}
 	state.mu.Lock()
 	if state.stoppedByUser || state.completionDelivered {
 		state.mu.Unlock()
-		return
+		return false
 	}
 	state.completionDelivered = true
 	id, question := max(1, state.laneID), state.currentQuestion
@@ -144,4 +144,5 @@ func (e *Engine) deliverBackgroundCompletion(state *interactiveState, sessions *
 		sessions.finishLane(key, status, HTTPErrorMessage(errText), outcome, finished, waiting)
 	}
 	slog.Info("background completion", "lane", id, "session", base, "status", status, "delivery", outcome, "response_len", len(response))
+	return outcome == DeliveryDelivered
 }
