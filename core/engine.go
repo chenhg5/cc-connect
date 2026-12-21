@@ -2016,6 +2016,10 @@ func (e *Engine) ActiveSessionKeys() []string {
 // It finds the platform that owns the session key, reconstructs a reply context,
 // and processes the message as if the user sent it.
 func (e *Engine) ExecuteCronJob(job *CronJob) error {
+	return e.executeCronJob(job, nil)
+}
+
+func (e *Engine) executeCronJob(job *CronJob, target *cronTarget) error {
 	// The scheduler runs jobs in detached goroutines that Stop does not wait
 	// for. Once admission is closed, refuse up front: workspace resolution
 	// below would be rejected by the shutdown fence anyway, and the turn would
@@ -2032,36 +2036,15 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		Extra:      map[string]any{"job_id": job.ID, "job_description": job.Description},
 	})
 
-	sessionKey := job.SessionKey
-	platformName := ""
-	if idx := strings.Index(sessionKey, ":"); idx > 0 {
-		platformName = sessionKey[:idx]
-	}
-
-	var targetPlatform Platform
-	for _, p := range e.platformSnapshot() {
-		if p.Name() == platformName {
-			targetPlatform = p
-			break
+	if target == nil {
+		platform, key, err := e.cronPlatform(job.SessionKey)
+		if err != nil {
+			return err
 		}
+		target = &cronTarget{platform: platform, sessionKey: key}
 	}
-	// Fallback: in multi-workspace mode the stored session key may be prefixed
-	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
-	// Search for a known platform name within the key and strip the prefix.
-	if targetPlatform == nil {
-		for _, p := range e.platformSnapshot() {
-			needle := ":" + p.Name() + ":"
-			if idx := strings.Index(sessionKey, needle); idx >= 0 {
-				targetPlatform = p
-				platformName = p.Name()
-				sessionKey = sessionKey[idx+1:] // strip workspace prefix
-				break
-			}
-		}
-	}
-	if targetPlatform == nil {
-		return fmt.Errorf("platform %q not found for session %q", platformName, sessionKey)
-	}
+	targetPlatform, sessionKey := target.platform, target.sessionKey
+	platformName := targetPlatform.Name()
 
 	rc, ok := targetPlatform.(ReplyContextReconstructor)
 	if !ok {
@@ -2141,37 +2124,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		DeliveryLabel: cronDeliveryLabel(job),
 	}
 
-	// Resolve workspace-specific agent and sessions for multi-workspace mode.
-	// Priority: job.WorkDir (explicit) > workspace binding > global agent fallback.
-	agent := e.agent
-	sessions := e.sessions
-	workspaceDir := ""
-
-	if e.multiWorkspace {
-		channelID := extractChannelID(sessionKey)
-		if channelID != "" {
-			workspace, _, err := e.resolveWorkspace(targetPlatform, channelID)
-			if err == nil && workspace != "" {
-				wsAgent, wsSessions, _, effectiveDir, err := e.workspaceContext(workspace, sessionKey)
-				if err == nil {
-					agent = wsAgent
-					sessions = wsSessions
-					workspaceDir = effectiveDir
-				}
-			}
-		}
-	}
-
-	if job.WorkDir != "" {
-		wsAgent, wsSessions, err := e.getOrCreateWorkspaceAgent(job.WorkDir)
-		if err == nil {
-			agent = wsAgent
-			sessions = wsSessions
-			workspaceDir = job.WorkDir
-		} else {
-			slog.Warn("cron: workspace agent creation failed, using global",
-				"work_dir", job.WorkDir, "session_key", sessionKey, "error", err)
-		}
+	agent, sessions, workspaceDir := target.agent, target.sessions, target.workspaceDir
+	if sessions == nil {
+		agent, sessions, workspaceDir = e.cronWorkspace(targetPlatform, sessionKey, job.WorkDir)
 	}
 
 	if strings.HasPrefix(content, "/") {
@@ -2185,11 +2140,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 	}
 	msg.Content = content
 
-	useNewSession := false
-	if e.cronScheduler != nil {
-		useNewSession = e.cronScheduler.UsesNewSession(job)
-	} else {
-		useNewSession = job.UsesNewSessionPerRun()
+	useNewSession := target.newSession
+	if target.sessions == nil {
+		useNewSession = e.cronUsesNewSession(job)
 	}
 
 	if useNewSession {
@@ -2225,7 +2178,10 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 
 	// Reuse-mode jobs target the chat's current foreground lane after /bg;
 	// scheduled work belongs to the conversation the user is looking at.
-	lane := sessions.ForegroundLane(sessionKey)
+	lane := target.lane
+	if lane == nil {
+		lane = sessions.ForegroundLane(sessionKey)
+	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey
 	msg.LaneID = lane.ID
@@ -2247,6 +2203,86 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		return fmt.Errorf("cron job %q %w", job.ID, ErrCronEmptyResponse)
 	}
 	return nil
+}
+
+// cronPlatform resolves the stored key in the same way for serial runs and
+// concurrent admission, including keys with a workspace prefix.
+func (e *Engine) cronPlatform(key string) (Platform, string, error) {
+	sessionKey := key
+	platformName := ""
+	if idx := strings.Index(sessionKey, ":"); idx > 0 {
+		platformName = sessionKey[:idx]
+	}
+
+	var targetPlatform Platform
+	for _, p := range e.platformSnapshot() {
+		if p.Name() == platformName {
+			targetPlatform = p
+			break
+		}
+	}
+	// Fallback: in multi-workspace mode the stored session key may be prefixed
+	// with the workspace path.
+	// Search for a known platform name within the key and strip the prefix.
+	if targetPlatform == nil {
+		for _, p := range e.platformSnapshot() {
+			needle := ":" + p.Name() + ":"
+			if idx := strings.Index(sessionKey, needle); idx >= 0 {
+				targetPlatform = p
+				sessionKey = sessionKey[idx+1:] // strip workspace prefix
+				break
+			}
+		}
+	}
+	if targetPlatform == nil {
+		return nil, "", fmt.Errorf("platform %q not found for session %q", platformName, sessionKey)
+	}
+
+	return targetPlatform, sessionKey, nil
+}
+
+func (e *Engine) cronWorkspace(targetPlatform Platform, sessionKey, workDir string) (Agent, *SessionManager, string) {
+	// Resolve workspace-specific agent and sessions for multi-workspace mode.
+	// Priority: workDir (explicit) > workspace binding > global agent fallback.
+	agent := e.agent
+	sessions := e.sessions
+	workspaceDir := ""
+
+	if e.multiWorkspace {
+		channelID := extractChannelID(sessionKey)
+		if channelID != "" {
+			workspace, _, err := e.resolveWorkspace(targetPlatform, channelID)
+			if err == nil && workspace != "" {
+				wsAgent, wsSessions, _, effectiveDir, err := e.workspaceContext(workspace, sessionKey)
+				if err == nil {
+					agent = wsAgent
+					sessions = wsSessions
+					workspaceDir = effectiveDir
+				}
+			}
+		}
+	}
+
+	if workDir != "" {
+		wsAgent, wsSessions, err := e.getOrCreateWorkspaceAgent(workDir)
+		if err == nil {
+			agent = wsAgent
+			sessions = wsSessions
+			workspaceDir = workDir
+		} else {
+			slog.Warn("cron: workspace agent creation failed, using global",
+				"work_dir", workDir, "session_key", sessionKey, "error", err)
+		}
+	}
+
+	return agent, sessions, workspaceDir
+}
+
+func (e *Engine) cronUsesNewSession(job *CronJob) bool {
+	if e.cronScheduler != nil {
+		return e.cronScheduler.UsesNewSession(job)
+	}
+	return job.UsesNewSessionPerRun()
 }
 
 // ExecuteTimerJob fires a one-shot timer job: resolves the platform, sends a

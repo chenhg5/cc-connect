@@ -462,6 +462,11 @@ level = "info" # debug, info, warn, error
 # 控制定时任务行为。
 
 # [cron]
+# max_concurrent = 1         # Concurrent cron runs. Values above 1 enable parallel dispatch.
+#                            # Full capacity queues jobs. A job already queued or running skips repeat triggers.
+#                            # Reused sessions run one cron job at a time. The limit includes manual runs when enabled.
+#                            # 定时任务并发上限，默认 1。大于 1 时允许并行，满载时排队。
+#                            # 已排队或运行的任务跳过重复触发，复用同一会话的任务串行。启用后也限制手动触发。
 # silent = false             # Suppress "⏰ task name" notification when cron starts (default: false)
 #                            # 静默模式：不发送定时任务开始执行的通知消息（默认 false）
 # session_mode = "reuse"     # Default session mode for all cron jobs: "reuse" (default) or "new_per_run"
