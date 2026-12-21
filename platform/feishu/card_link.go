@@ -30,13 +30,28 @@ func cardTextContent(raw json.RawMessage) string {
 		return text
 	}
 	var elem struct {
-		Content  string `json:"content"`
+		Content  string            `json:"content"`
+		Elements []json.RawMessage `json:"elements"`
 		Property struct {
-			Content string `json:"content"`
+			Content  string            `json:"content"`
+			Elements []json.RawMessage `json:"elements"`
 		} `json:"property"`
 	}
 	if json.Unmarshal(raw, &elem) != nil {
 		return ""
+	}
+	// A div's text can itself be a markdown node. Its inline children carry
+	// link destinations that a flat content string does not preserve.
+	children := elem.Property.Elements
+	if len(children) == 0 {
+		children = elem.Elements
+	}
+	if len(children) > 0 {
+		var parts []string
+		extractCardElements(children, &parts)
+		if inline := strings.Join(parts, ""); strings.TrimSpace(inline) != "" {
+			return inline
+		}
 	}
 	if elem.Property.Content != "" {
 		return elem.Property.Content
