@@ -23,21 +23,21 @@ const AGENT_OPTIONS = [
   { key: 'qoder', label: 'Qoder' },
 ];
 
-const PLATFORM_OPTIONS: { key: string; label: string; color: string; qr?: boolean }[] = [
-  { key: 'feishu', label: 'Feishu / Lark', color: 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400', qr: true },
-  { key: 'weixin', label: 'WeChat', color: 'bg-green-50 dark:bg-green-900/30 text-green-600 dark:text-green-400', qr: true },
-  { key: 'telegram', label: 'Telegram', color: 'bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400' },
-  { key: 'discord', label: 'Discord', color: 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400' },
-  { key: 'slack', label: 'Slack', color: 'bg-purple-50 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400' },
-  { key: 'dingtalk', label: 'DingTalk', color: 'bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400' },
-  { key: 'wecom', label: 'WeChat Work', color: 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400' },
-  { key: 'qq', label: 'QQ (OneBot)', color: 'bg-cyan-50 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400' },
-  { key: 'qqbot', label: 'QQ Bot (Official)', color: 'bg-cyan-50 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400' },
-  { key: 'yuanbao', label: 'Yuanbao', color: 'bg-rose-50 dark:bg-rose-900/30 text-rose-600 dark:text-rose-400' },
-  { key: 'line', label: 'LINE', color: 'bg-lime-50 dark:bg-lime-900/30 text-lime-600 dark:text-lime-400' },
-  { key: 'weibo', label: 'Weibo (微博)', color: 'bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400' },
-  { key: 'tuitui', label: 'TuiTui (推推)', color: 'bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300' },
-  { key: 'cloud_web', label: 'Cloud Web (自建 IM)', color: 'bg-violet-50 dark:bg-violet-900/30 text-violet-600 dark:text-violet-400' },
+const PLATFORM_OPTIONS: { key: string; label: string; qr?: boolean }[] = [
+  { key: 'feishu', label: 'Feishu / Lark', qr: true },
+  { key: 'weixin', label: 'WeChat', qr: true },
+  { key: 'telegram', label: 'Telegram' },
+  { key: 'discord', label: 'Discord' },
+  { key: 'slack', label: 'Slack' },
+  { key: 'dingtalk', label: 'DingTalk' },
+  { key: 'wecom', label: 'WeChat Work' },
+  { key: 'qq', label: 'QQ (OneBot)' },
+  { key: 'qqbot', label: 'QQ Bot (Official)' },
+  { key: 'yuanbao', label: 'Yuanbao' },
+  { key: 'line', label: 'LINE' },
+  { key: 'weibo', label: 'Weibo (微博)' },
+  { key: 'tuitui', label: 'TuiTui (推推)' },
+  { key: 'cloud_web', label: 'Cloud Web (自建 IM)' },
 ];
 
 export default function ProjectList() {
@@ -212,13 +212,13 @@ export default function ProjectList() {
               {t('setup.choosePlatform', 'Choose a platform to connect:')}
             </p>
             <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto">
-              {PLATFORM_OPTIONS.map(({ key, label, color, qr }) => (
+              {PLATFORM_OPTIONS.map(({ key, label, qr }) => (
                 <button
                   key={key}
                   onClick={() => handlePlatformSelect(key)}
                   className="flex items-center gap-2.5 p-3 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-accent/50 hover:bg-accent/5 transition-all text-left"
                 >
-                  <div className={`w-9 h-9 rounded-lg ${color} flex items-center justify-center shrink-0`}>
+                  <div className="w-9 h-9 rounded-lg bg-hover text-ink-2 flex items-center justify-center shrink-0">
                     {qr ? <Smartphone size={16} /> : <Settings2 size={16} />}
                   </div>
                   <div className="min-w-0">

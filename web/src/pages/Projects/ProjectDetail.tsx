@@ -21,21 +21,21 @@ import RestartRequiredModal from './RestartRequiredModal';
 import { platformMeta } from '@/lib/platformMeta';
 import { waitForService } from '@/lib/waitForService';
 
-const PLATFORM_OPTIONS: { key: string; label: string; color: string; abbr: string; qr?: boolean }[] = [
-  { key: 'feishu', label: 'Feishu / Lark', abbr: 'FS', color: 'bg-blue-50 dark:bg-blue-900/30 text-blue-600 dark:text-blue-400', qr: true },
-  { key: 'weixin', label: 'WeChat', abbr: 'WX', color: 'bg-green-50 dark:bg-green-900/30 text-green-600 dark:text-green-400', qr: true },
-  { key: 'telegram', label: 'Telegram', abbr: 'TG', color: 'bg-sky-50 dark:bg-sky-900/30 text-sky-600 dark:text-sky-400' },
-  { key: 'discord', label: 'Discord', abbr: 'DC', color: 'bg-indigo-50 dark:bg-indigo-900/30 text-indigo-600 dark:text-indigo-400' },
-  { key: 'slack', label: 'Slack', abbr: 'SK', color: 'bg-purple-50 dark:bg-purple-900/30 text-purple-600 dark:text-purple-400' },
-  { key: 'dingtalk', label: 'DingTalk', abbr: 'DT', color: 'bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400' },
-  { key: 'wecom', label: 'WeChat Work', abbr: 'WC', color: 'bg-emerald-50 dark:bg-emerald-900/30 text-emerald-600 dark:text-emerald-400' },
-  { key: 'qq', label: 'QQ (OneBot)', abbr: 'QQ', color: 'bg-cyan-50 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400' },
-  { key: 'qqbot', label: 'QQ Bot (Official)', abbr: 'QB', color: 'bg-cyan-50 dark:bg-cyan-900/30 text-cyan-600 dark:text-cyan-400' },
-  { key: 'yuanbao', label: 'Yuanbao', abbr: 'YB', color: 'bg-rose-50 dark:bg-rose-900/30 text-rose-600 dark:text-rose-400' },
-  { key: 'line', label: 'LINE', abbr: 'LN', color: 'bg-lime-50 dark:bg-lime-900/30 text-lime-600 dark:text-lime-400' },
-  { key: 'weibo', label: 'Weibo (微博)', abbr: 'WB', color: 'bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400' },
-  { key: 'tuitui', label: 'TuiTui (推推)', abbr: 'TT', color: 'bg-teal-50 dark:bg-teal-900/30 text-teal-700 dark:text-teal-300' },
-  { key: 'cloud_web', label: 'Cloud Web (自建 IM)', abbr: 'CW', color: 'bg-violet-50 dark:bg-violet-900/30 text-violet-600 dark:text-violet-400' },
+const PLATFORM_OPTIONS: { key: string; label: string; abbr: string; qr?: boolean }[] = [
+  { key: 'feishu', label: 'Feishu / Lark', abbr: 'FS', qr: true },
+  { key: 'weixin', label: 'WeChat', abbr: 'WX', qr: true },
+  { key: 'telegram', label: 'Telegram', abbr: 'TG' },
+  { key: 'discord', label: 'Discord', abbr: 'DC' },
+  { key: 'slack', label: 'Slack', abbr: 'SK' },
+  { key: 'dingtalk', label: 'DingTalk', abbr: 'DT' },
+  { key: 'wecom', label: 'WeChat Work', abbr: 'WC' },
+  { key: 'qq', label: 'QQ (OneBot)', abbr: 'QQ' },
+  { key: 'qqbot', label: 'QQ Bot (Official)', abbr: 'QB' },
+  { key: 'yuanbao', label: 'Yuanbao', abbr: 'YB' },
+  { key: 'line', label: 'LINE', abbr: 'LN' },
+  { key: 'weibo', label: 'Weibo (微博)', abbr: 'WB' },
+  { key: 'tuitui', label: 'TuiTui (推推)', abbr: 'TT' },
+  { key: 'cloud_web', label: 'Cloud Web (自建 IM)', abbr: 'CW' },
 ];
 
 // Permission mode options per agent type. The values must match the keys
@@ -827,13 +827,13 @@ export default function ProjectDetail() {
               {t('setup.choosePlatform', 'Choose a platform to connect:')}
             </p>
             <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto">
-              {PLATFORM_OPTIONS.map(({ key, label, color, qr, abbr }) => (
+              {PLATFORM_OPTIONS.map(({ key, label, qr, abbr }) => (
                 <button
                   key={key}
                   onClick={() => setAddPlatType(key)}
                   className="flex items-center gap-2.5 p-3 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-accent/50 hover:bg-accent/5 transition-all text-left"
                 >
-                  <div className={`w-9 h-9 rounded-lg ${color} flex items-center justify-center shrink-0 font-bold text-xs`}>
+                  <div className="w-9 h-9 rounded-lg bg-hover text-ink-2 flex items-center justify-center shrink-0 font-bold text-xs">
                     {abbr}
                   </div>
                   <div className="min-w-0">
