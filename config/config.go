@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -16,6 +17,27 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
+
+// RedactedConfigView returns only safe aggregate metadata for the web config
+// page. It parses the file rather than copying lines, because TOML comments,
+// table names, and multi-line strings can contain credentials.
+func RedactedConfigView(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var cfg Config
+	if err := toml.Unmarshal(data, &cfg); err != nil {
+		return "", err
+	}
+	providerKeysSet := 0
+	for _, provider := range cfg.Providers {
+		if provider.APIKey != "" {
+			providerKeysSet++
+		}
+	}
+	return fmt.Sprintf("# Configuration values are hidden. Edit the local file to change them.\n[summary]\nprojects = %d\nproviders = %d\nprovider_keys_set = %d\nbridge_enabled = %t\nbridge_token_set = %t\nmanagement_enabled = %t\nmanagement_token_set = %t\n", len(cfg.Projects), len(cfg.Providers), providerKeysSet, cfg.Bridge.IsEnabled(), cfg.Bridge.Token != "", cfg.Management.Enabled != nil && *cfg.Management.Enabled, cfg.Management.Token != ""), nil
+}
 
 // validRunAsUserName is the portable-username character set plus digits.
 // POSIX does not require a specific pattern, but every mainstream Linux and
@@ -1712,6 +1734,73 @@ func UpdateGlobalProvider(name string, provider ProviderConfig) error {
 				return patchProviderUpdate(raw, -1, i, old, provider)
 			})
 		}
+	}
+	return fmt.Errorf("global provider %q not found", name)
+}
+
+// ProviderUpdatePresence marks write-only fields supplied by an update. A
+// missing field keeps the value currently on disk, including a concurrent
+// rotation or clear that finished before this update acquired configMu.
+type ProviderUpdatePresence struct {
+	APIKey, Env, BaseURL, Endpoints      bool
+	Codex, CodexHTTPHeaders, CodexEnvKey bool
+}
+
+func redactProviderURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Scheme == "" || u.Host == "" {
+		return "[invalid URL]"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+// UpdateGlobalProviderWithPresence atomically merges write-only fields with
+// the latest stored provider before saving the full update.
+func UpdateGlobalProviderWithPresence(name string, provider ProviderConfig, presence ProviderUpdatePresence) error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	data, cfg, err := loadDocumentConfigLocked()
+	if err != nil {
+		return err
+	}
+	for i := range cfg.Providers {
+		if cfg.Providers[i].Name != name {
+			continue
+		}
+		old := cfg.Providers[i]
+		provider.Name = name
+		if !presence.APIKey {
+			provider.APIKey = old.APIKey
+		}
+		if !presence.Env {
+			provider.Env = old.Env
+		}
+		if !presence.BaseURL || (provider.BaseURL != "" && provider.BaseURL == redactProviderURL(old.BaseURL)) {
+			provider.BaseURL = old.BaseURL
+		}
+		if !presence.Endpoints {
+			provider.Endpoints = old.Endpoints
+		} else {
+			for key, value := range provider.Endpoints {
+				if previous := old.Endpoints[key]; previous != "" && value == redactProviderURL(previous) {
+					provider.Endpoints[key] = previous
+				}
+			}
+		}
+		if !presence.Codex {
+			provider.Codex = old.Codex
+		} else if provider.Codex != nil && old.Codex != nil {
+			if !presence.CodexHTTPHeaders {
+				provider.Codex.HTTPHeaders = old.Codex.HTTPHeaders
+			}
+			if !presence.CodexEnvKey {
+				provider.Codex.EnvKey = old.Codex.EnvKey
+			}
+		}
+		cfg.Providers[i] = provider
+		return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+			return patchProviderUpdate(raw, -1, i, old, provider)
+		})
 	}
 	return fmt.Errorf("global provider %q not found", name)
 }
