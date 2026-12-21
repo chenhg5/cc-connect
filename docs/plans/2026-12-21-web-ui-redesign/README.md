@@ -7,11 +7,11 @@ The proposal changes how the UI is organised, not only how it looks:
 - **Five places instead of seven**, each with one job: Home, Chats, Schedule, Projects, Settings.
 - **A project becomes one hub** for its chat apps, access, agent, jobs and skills.
 - **Adding a project ends when the bot answers**, not when a form closes.
-- **It lands in 14 small PRs.** The existing API and old links keep working throughout.
+- **It lands in 15 small PRs.** The existing API and old links keep working throughout.
 
-Three decisions are needed; they are [near the end](#decisions-for-the-maintainer).
+Four decisions are needed; they are [near the end](#decisions-for-the-maintainer).
 
-All screenshots use the real binary built from `main` with invented demo data, at 1440 px and 390 px wide. `current/` has today's pages, `proposed/` has the mockups in both themes and sizes, and `mockups/` has their HTML (add `?theme=dark`).
+All screenshots use the real binary built from `main` with invented demo data, at 1440 px and 390 px wide. `current/` has today's pages, `proposed/` has the mockups in both themes and sizes, `share/` has overview images, and `mockups/` has the clickable HTML.
 
 ## What people come here to do
 
@@ -83,6 +83,77 @@ Found by reading the code: the login field "Server URL" is saved but never used,
 - Cron cards can't be opened from the keyboard.
 - Several icon buttons have no name, and the System page has 9 fields without a linked label.
 
+## Direction
+
+**A quiet, native-feeling app.** Flat surfaces, compact controls, thin separators instead of cards, and colour only where it means something. There is no green anywhere: things that work stay neutral, and only problems get colour.
+
+This is the second version. The first used a green accent, which the maintainer rejected.
+
+### Colour: three options
+
+![Three palettes on the Schedule page](share/palettes-schedule.png)
+
+| | A. Graphite (recommended) | B. System blue | C. Petrol |
+|---|---|---|---|
+| Main buttons | near-black, near-white in dark | blue | muted blue-green |
+| Selected item | grey | light blue | light petrol |
+| Links, focus, switches | blue | blue | petrol |
+| Character | calmest | closest to a native desktop app | most distinctive |
+
+I recommend **A**. Content and problems stand out most, and the logos of the many chat apps don't compete with a brand colour. B is the safe second choice. Switching between them only changes the colour tokens, not the layout or components.
+
+More comparisons: [chats](share/palettes-chats.png), [settings](share/palettes-settings.png), [phone](share/palettes-mobile.png).
+
+**Graphite tokens**
+
+| Token | Light | Dark | Use |
+|---|---|---|---|
+| background | `#ffffff` | `#1b1c1e` | content |
+| sidebar | `#f4f4f5` | `#232427` | navigation |
+| group | `#f6f6f7` | `#242528` | form groups, code |
+| line | `#e3e3e6` | `#333438` | separators |
+| text | `#1c1d1f` | `#ececee` | main text |
+| text-2 | `#585a61` | `#b3b4ba` | supporting text |
+| text-3 | `#66686f` | `#9b9da4` | times, hints |
+| primary | `#2a2c31` | `#e4e4e7` | main button |
+| tint | `#2a62cc` | `#8ab1f7` | links, focus, switches |
+| danger | `#b3261e` | `#ff9d94` | failures, delete |
+| warning | `#855200` | `#e9b865` | open access |
+
+Enabled text in the mockups measures at least 4.5:1 in both themes, in all three palettes on the screens checked.
+
+### Native interactions
+
+The mockups are a small clickable prototype. Open `mockups/home.html` in a browser; add `?theme=dark` or `?p=system` / `?p=petrol`.
+
+- **System controls.** The device's own font, dropdown menus and time picker. Dialogs use the browser's `<dialog>`, which provides focus trapping and Escape.
+- **Search and commands** with ⌘K or Ctrl K, for chats, projects and actions.
+- **One menu, two ways in:** the "…" button and right-click open the same menu.
+- **Every control has** hover, pressed, focused and disabled states. The focus ring appears for keyboard use.
+- **Motion** is 100 to 160 ms, only on things that open or switch, and is turned off when the device asks for reduced motion.
+- **Shadows** appear only on things that float: menus, dialogs and messages.
+- **On a phone:** a tab bar at the bottom, a back button, forms and menus that rise from the bottom, and 44 px touch targets.
+
+| Search and commands | Item menu |
+|---|---|
+| ![](proposed/command-desktop-light.webp) | ![](proposed/schedule-menu-desktop-light.webp) |
+
+![Control states and keyboard shortcuts](proposed/controls-desktop-light.webp)
+
+Single-letter shortcuts are ignored while typing and need an off switch in Settings, which isn't drawn yet. The browser keeps ⌘N, ⌘T, ⌘W and ⌘1 to ⌘9, so the UI doesn't use them.
+
+### Details
+
+- **Spacing:** 4 px steps, 8 px inside a group, 32 px between sections. Titles, lists and buttons share the same left and right edges.
+- **Type:** 15 px titles and chat text, 14 body, 13 supporting, 12 smallest. Phones use 22 px page titles and 16 px inputs, so iOS doesn't zoom in.
+- **Controls:** 28 px buttons and 30 px fields on desktop, 44 px on phones. Buttons inside phone rows are 36 px tall with a larger touch area.
+- **Icons:** one set and one line weight, 14 to 16 px beside text.
+- **Times:** `Now`, `16:02`, `Yesterday`, `7 Dec`, then the year for older ones, in the reader's language. Digits are equal width so columns line up.
+- **Long names** end in "…" and show in full on hover or in the detail page. Error text wraps and is never cut.
+- **Loading** shows the shape of the list. **Empty** says what belongs there and offers the first action. **Errors** say what failed and offer Try again, and never look like an empty list.
+
+![Loading, empty, error and long content](proposed/states-desktop-light.webp)
+
 ## New structure
 
 | Place | The question it answers | Replaces |
@@ -92,6 +163,8 @@ Found by reading the code: the login field "Server URL" is saved but never used,
 | **Schedule** | What runs by itself, and did it work? | Cron |
 | **Projects** | How is each agent connected and set up? | Projects |
 | **Settings** | What applies to everything? | System, Providers, Skills |
+
+On desktop the sidebar also lists each project, so one click opens it. On a phone the five places are a tab bar.
 
 **A project has four tabs:**
 
@@ -155,7 +228,7 @@ Chats from every project sit beside the conversation, with search and a project 
 
 ### 4. Schedule work, or fix a failed job
 
-One row per job: on or off, the schedule in words, the last result, and Run now always visible. The error sits under the job that failed.
+One row per job: on or off, the schedule in words and the last result. Run now is always visible on desktop; on a phone, tap the job to open it. The error sits under the job that failed.
 
 | Today | Proposed |
 |---|---|
@@ -169,7 +242,7 @@ The form asks three questions: what, when and where. "Where" lists real chats by
 
 ### 5. Change access or how the agent works
 
-Both are on the project's first tab. Each chat app says in words who can use it and warns when that is anyone. "Change" on the provider row offers every global provider and links the one you choose.
+Both are on the project's first tab. Each chat app says in words who can use it and warns when that is anyone. The provider list offers every global provider and links the one you choose.
 
 | Today | Proposed |
 |---|---|
@@ -177,7 +250,7 @@ Both are on the project's first tab. Each chat app says in words who can use it 
 
 ### Settings
 
-Label and explanation on the left, control on the right. Unsaved changes stay in view with Save and Discard.
+Label and explanation on the left, control on the right, in groups. Unsaved changes stay in view with Save and Discard.
 
 | Today | Proposed |
 |---|---|
@@ -191,41 +264,7 @@ Label and explanation on the left, control on the right. Unsaved changes stay in
 
 ### Phone
 
-| Home | Chats | New job | Project |
-|---|---|---|---|
-| ![](proposed/home-mobile-light.webp) | ![](proposed/chats-mobile-light.webp) | ![](proposed/schedule-new-mobile-light.webp) | ![](proposed/project-mobile-dark.webp) |
-
-## Direction
-
-**A quiet control panel.** Flat neutral surfaces, readable lists, and one green used only for the main action, the current item and "working". Red appears only when something needs attention.
-
-### Colour
-
-| Token | Light | Dark | Use |
-|---|---|---|---|
-| canvas | `#f5f6f5` | `#0f1211` | page |
-| surface | `#ffffff` | `#161a18` | lists, forms, conversation |
-| sunken | `#eceeec` | `#202622` | selected item, inline code |
-| line | `#dfe3e0` | `#2b322e` | borders |
-| text | `#18211c` | `#e7ece9` | main text |
-| muted | `#535e57` | `#a8b2ac` | supporting text |
-| subtle | `#606a64` | `#8c968f` | times, hints |
-| accent | `#0f7a3d` | `#4ade80` | main action, links, active state |
-| accent-soft | `#e2f2e7` | `#17301f` | your own chat messages |
-| danger | `#b42318` | `#ff9b8f` | failures, destructive actions |
-
-All text in the mockups measures at least 4.5:1 in both themes.
-
-### Type, spacing and shape
-
-- System fonts, including the Chinese and Japanese ones. No font downloads, so it works offline.
-- Five sizes: 22 page title, 15 section title and chat text, 14 body, 13 supporting, 12 smallest. Weight and colour do the rest.
-- 4 px spacing grid. 6 px corners on controls, 10 px on panels. Shadows only on things that float.
-- Touch targets are 44 px on phones, except where a control sits inside a list row (40 px).
-
-### Shared components
-
-Button, icon button, field, select, switch, tabs, list row, status, dialog, confirm dialog, toast, page header, and loading, empty and error states. Each replaces the copies now spread across pages.
+![Phone screens in light and dark](share/overview-mobile.png)
 
 ## Refactor scope
 
@@ -247,10 +286,10 @@ Each PR can be reviewed and released alone, updates all seven languages, adds te
 | # | PR | Reviewer focus |
 |---|---|---|
 | 1 | Bug fixes only: 1, 3 to 6, 8 to 11 | Behaviour, no visual change |
-| 2 | Colour tokens, type, shared controls, focus styles | Look only, nothing moves |
-| 3 | Dialogs, confirmations, toasts, loading and error states (bug 7) | Keyboard and phone use |
+| 2 | Colour tokens, type, shared controls and their states | Look only, nothing moves |
+| 3 | Dialogs, menus, confirmations, toasts, loading and error states (bug 7) | Keyboard and phone use |
 | 4 | Shared data loading hook, applied to existing pages | Failure cases |
-| 5 | New navigation, addresses, redirects, not-found page | Old links |
+| 5 | New navigation, phone tab bar, addresses, redirects, not-found page | Old links |
 | 6 | Home | Failures shown first |
 | 7 | Schedule list | |
 | 8 | Job form | Same request as today |
@@ -259,15 +298,17 @@ Each PR can be reviewed and released alone, updates all seven languages, adds te
 | 11 | Project hub: Overview, Schedule, Skills, Settings | Every current setting still reachable |
 | 12 | New project flow | QR and manual setup, restart |
 | 13 | Settings: general, providers, skills, config file, and login | Unsaved changes, secrets hidden on screen |
-| 14 | Clean-up of unused pages and styles | Deletions only |
+| 14 | Search and commands, keyboard shortcuts | No conflict with browser or typing |
+| 15 | Clean-up of unused pages and styles | Deletions only |
 
 PR 1 is useful even if the rest changes. The riskiest are 9, 11 and 12, so they come after the shared parts have settled.
 
 ## Decisions for the maintainer
 
-1. **Direction.** Is the five-place structure and the look above right?
-2. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
-3. **"Server URL" on login.** It has no effect. I suggest removing it.
+1. **Palette.** A (Graphite, recommended), B or C?
+2. **Direction.** Are the five-place structure and the native-feeling interactions right?
+3. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
+4. **"Server URL" on login.** It has no effect. I suggest removing it.
 
 ## Outside the UI
 
