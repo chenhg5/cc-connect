@@ -3851,3 +3851,30 @@ func TestSaveConfig_PreservesBusyMessageMode(t *testing.T) {
 		t.Fatalf("language = %q, want zh", reloaded.Language)
 	}
 }
+
+func TestLoad_ProjectPermissionReview(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy string
+		valid  bool
+	}{
+		{"explicit reviewer", "approvers = [\"feishu:reviewer_id\"]\ntimeout_secs = 120", true},
+		{"wildcard reviewer", "approvers = [\"feishu:*\"]\ntimeout_secs = 120", false},
+		{"missing deadline", "approvers = [\"feishu:reviewer_id\"]", false},
+		{"missing reviewer", "timeout_secs = 120", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfigFixture(t, projectWithoutFeishuFixture+"\n[projects.permission_review]\n"+tc.policy+"\n")
+			cfg, err := Load(path)
+			if (err == nil) != tc.valid {
+				t.Fatalf("Load error = %v, want valid = %v", err, tc.valid)
+			}
+			if tc.valid {
+				policy := cfg.Projects[0].PermissionReview
+				if policy == nil || policy.TimeoutSecs != 120 || len(policy.Approvers) != 1 || policy.Approvers[0] != "feishu:reviewer_id" {
+					t.Fatalf("policy = %#v", policy)
+				}
+			}
+		})
+	}
+}

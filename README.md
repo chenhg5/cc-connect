@@ -47,13 +47,9 @@
 <details open>
 <summary>Sponsors</summary>
 
-[![Kimi](https://gcdn.moonshot.cn/growth-cdn/sponsor/kimi-en.png)](https://www.kimi.com/code/?aff=cc-connect)
+[![myco](assets/sponsors/myco-banner-en.png)](https://github.com/myco-ai/myco)
 
-Thanks to [Kimi](https://www.kimi.com/code/?aff=cc-connect) for sponsoring this project! [Kimi K3](https://www.kimi.com/blog/kimi-k3) is Moonshot AI's most capable model and the world's first open 3T-class model. With 2.8 trillion parameters, native vision, and a 1-million-token context window, K3 delivers frontier performance across long-horizon coding, knowledge work, and reasoning.
-
-With cc-connect, you can bring Kimi CLI from your local machine into Feishu/Lark, DingTalk, Telegram, Slack, Discord, WeCom, and other instant messaging tools. Wherever you are, you can continue working on local projects through chat and ask Kimi to inspect or modify code, troubleshoot issues, run commands, and handle automation tasks.
-
-cc-connect already supports Kimi CLI. Try a **Kimi Code plan** ([中文站](https://www.kimi.com/code?aff=cc-connect) | [Global](https://www.kimi.ai/code?aff=cc-connect)), or use the **API** through the Kimi Open Platform ([中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect) | [Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)).
+**[myco](https://github.com/myco-ai/myco)**, from the maker of cc-connect: one open-source app for Claude Code, Codex and your other agents, on your desktop and your phone. cc-connect brings an agent into your chat app; myco puts all your agents and machines into one project with shared memory. MIT, self-hosted, no telemetry.
 
 ---
 
@@ -71,6 +67,11 @@ cc-connect already supports Kimi CLI. Try a **Kimi Code plan** ([中文站](http
 <tr>
 <td width="150"><a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ"><img src="assets/sponsors/fenno.png" alt="Fenno.ai" width="120"></a></td>
 <td>Thanks to Fenno.ai for sponsoring this project! Fenno.ai is a stable, efficient API relay service currently providing Codex relay with full OpenAI and Anthropic protocol compatibility. It flexibly integrates with mainstream coding tools like Codex, Claude Code, and OpenCode, reliably supporting enterprise-level demands of hundreds of billions of tokens per day. Fenno.ai supports domestic and overseas entity-to-entity settlement and invoicing. Exclusive offer for cc-connect users: subscribe via <a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ">this link</a> for an unbeatable Coding Plan at ¥9.9 / $150 credit, and earn up to 20% bonus for each friend you refer.</td>
+</tr>
+
+<tr>
+<td width="150"><a href="https://khala.online/"><img src="assets/sponsors/khala.jpg" alt="Khala" width="120"></a></td>
+<td>Thanks to Khala for sponsoring this project! Khala is an all-in-one LLM API platform: one API key connects you to GPT, Claude, DeepSeek, Codex, and other leading models for AI coding, Agent development, and image and video generation. GPT models start at 6% of official prices, while DeepSeek and Claude models start at 10%. AI image generation starts at approximately US$0.0021 per image, with top-ups from approximately US$0.14 (converted from ¥0.015 and ¥1 at ¥7 per US$1). Khala supports the OpenAI protocol, multi-route load balancing, and automatic failover, with pay-as-you-go billing, refunds, and invoicing. <a href="https://khala.online/">Sign up here</a>.</td>
 </tr>
 
 <tr>
@@ -98,10 +99,6 @@ cc-connect already supports Kimi CLI. Try a **Kimi Code plan** ([中文站](http
 <td>Thanks to Shengsuanyun for sponsoring this project! Shengsuanyun is a super factory dedicated to serving AI Native Teams, an industrial-grade AI task parallel execution platform, and a model marketplace that aggregates and supplies computing power from domestic and international LLM and image/video multimedia models such as Claude, Chatgpt, and Gemini. It guarantees no reverse engineering or data manipulation, boasts a 99.7% SLA availability across the entire site, and its <a href="https://watch.shengsuanyun.com/status/shengsuanyun">monitoring interface</a> is consistently green. Furthermore, it offers an enterprise-grade customized gateway for refined cost and access control, featuring intelligent routing, security protection, and BYOK enterprise-provided key hosting. The platform is billed on a pay-as-you-go basis and with a tokens plan (coming soon), and invoices are available. New users who register using <a href="https://www.shengsuanyun.com/?from=CH_67XCLZGS">this link</a> will receive 10 yuan in model power and a 10% bonus on their first deposit.</td>
 </tr>
 
-<tr>
-<td width="150"><a href="https://visioncoder.cn"><img src="assets/sponsors/visioncoder.png" alt="VisionCoder" width="120"></a></td>
-<td>Thanks to VisionCoder for supporting this project. <a href="https://visioncoder.cn">VisionCoder Developer Platform</a> is a reliable and efficient API relay service provider, offering access to mainstream AI models such as Claude Code, Codex, and Gemini. It helps developers and teams integrate AI capabilities more easily and improve productivity. Additionally, VisionCoder now offers retail channels for <strong>Claude Max 200</strong> and <strong>GPT Pro 200</strong> <strong>premium accounts</strong>, providing users with instant access to top-tier AI computing power and features.</td>
-</tr>
 </table>
 
 </details>
