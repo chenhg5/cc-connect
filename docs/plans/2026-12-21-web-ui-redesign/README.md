@@ -85,22 +85,50 @@ Found by reading the code: the login field "Server URL" is saved but never used,
 
 ## Direction
 
-**A quiet, native-feeling app.** Flat surfaces, compact controls, thin separators instead of cards, and colour only where it means something. There is no green anywhere: things that work stay neutral, and only problems get colour.
+**A quiet, native-feeling app.** Flat surfaces, compact controls and thin separators instead of cards. The interface is black, white and grey; colour appears only when something needs attention.
 
-This is the second version. The first used a green accent, which the maintainer rejected.
+### Design rules
+
+Every later PR is checked against these.
+
+1. **Icons:** one set, [Phosphor](https://phosphoricons.com) Regular (MIT licence), at three sizes only: 16 px inside controls, 18 px beside text, 22 px for phone navigation. No hand-drawn or mixed-in SVGs, and no icon used as decoration. The "…" icon uses the bold weight, because its dots disappear otherwise.
+2. **No emoji** anywhere in the UI, including labels, translations and empty states. Text symbols such as ✓, ✗ and ✏ used as icons are replaced too.
+3. **No highly saturated colours.** The base is black, white and grey. The accent is quiet and used for focus rings and links inside text. Red and amber are muted and mean "failed" and "check this".
+4. **Colour is never the only signal.** Failures also have an icon and a word.
+5. **Native first:** the device's font, dropdowns and time picker, plus hover, pressed, focused and disabled states on every control.
+6. **Quiet motion:** 160 ms at most, and none when the device asks for reduced motion.
+7. **Lists before cards.** Shadows only on things that float.
+8. **Readable:** text contrast of at least 4.5:1, 44 px touch targets on phones, and nothing that works only on hover.
+
+**Why Phosphor.** The UI uses Lucide today, at 19 different sizes from 4 to 200 px. Compared side by side at the sizes we need, Lucide looks heavier and Phosphor's lines are finer and more even. It adds one npm package, and only the icons used are bundled. Staying with Lucide at fixed sizes is the fallback if a new package isn't wanted.
+
+![The icons used](proposed/icons-desktop-light.webp)
+
+### Reference: what we take from it
+
+The maintainer shared [a post of six sidebar designs by Dobroslav Radosavljevič](https://x.com/dobroslav_dev/status/2133953775572595088). Only the post's public embed was readable, and it shows cropped previews. The designer's profile on X needs a login, and their Dribbble page didn't show enough detail to learn from.
+
+| Seen in the preview | How it's used here |
+|---|---|
+| Near-black, white and warm off-white surfaces, with almost no colour | All three palettes, and dark ink switches instead of blue ones |
+| Fine, even line icons | Phosphor Regular |
+| Counts and times lined up on the right of each row | Project rows in the sidebar show their last activity; lists do the same |
+| Two-line rows: a name, then a quieter detail | Chats, projects and jobs |
+| A sidebar that shows live state, not only links | Failed jobs and recent activity |
+
+Not taken: its layouts, uppercase monospaced headings (they don't work in Chinese or Japanese), company logos, cards and background photos.
 
 ### Colour: three options
 
 ![Three palettes on the Schedule page](share/palettes-schedule.png)
 
-| | A. Graphite (recommended) | B. System blue | C. Petrol |
+| | A. Graphite (recommended) | B. Paper | C. Mist |
 |---|---|---|---|
-| Main buttons | near-black, near-white in dark | blue | muted blue-green |
-| Selected item | grey | light blue | light petrol |
-| Links, focus, switches | blue | blue | petrol |
-| Character | calmest | closest to a native desktop app | most distinctive |
+| Surfaces | white and neutral grey | warm off-white | white and cool grey |
+| Main buttons and switches | near-black, near-white in dark | warm ink | quiet slate blue |
+| Character | clearest and most neutral | softest | the only one with a visible accent |
 
-I recommend **A**. Content and problems stand out most, and the logos of the many chat apps don't compete with a brand colour. B is the safe second choice. Switching between them only changes the colour tokens, not the layout or components.
+I recommend **A**. Failures stand out most on it, and it follows the "black, white and grey" rule most closely. Switching only changes the colour tokens, not the layout or components.
 
 More comparisons: [chats](share/palettes-chats.png), [settings](share/palettes-settings.png), [phone](share/palettes-mobile.png).
 
@@ -108,30 +136,29 @@ More comparisons: [chats](share/palettes-chats.png), [settings](share/palettes-s
 
 | Token | Light | Dark | Use |
 |---|---|---|---|
-| background | `#ffffff` | `#1b1c1e` | content |
-| sidebar | `#f4f4f5` | `#232427` | navigation |
-| group | `#f6f6f7` | `#242528` | form groups, code |
-| line | `#e3e3e6` | `#333438` | separators |
-| text | `#1c1d1f` | `#ececee` | main text |
-| text-2 | `#585a61` | `#b3b4ba` | supporting text |
-| text-3 | `#66686f` | `#9b9da4` | times, hints |
-| primary | `#2a2c31` | `#e4e4e7` | main button |
-| tint | `#2a62cc` | `#8ab1f7` | links, focus, switches |
-| danger | `#b3261e` | `#ff9d94` | failures, delete |
-| warning | `#855200` | `#e9b865` | open access |
+| background | `#ffffff` | `#1a1a1b` | content |
+| sidebar | `#f5f5f5` | `#212122` | navigation |
+| group | `#f6f6f6` | `#232324` | form groups, code |
+| line | `#e4e4e4` | `#323234` | separators |
+| text | `#1d1d1e` | `#ebebec` | main text |
+| text-2 | `#58585a` | `#b3b3b5` | supporting text |
+| text-3 | `#676769` | `#9b9b9e` | times, hints |
+| primary | `#262627` | `#e6e6e7` | main button |
+| switch | `#2c2c2e` | `#d9d9db` | switches |
+| accent | `#465264` | `#b3bfce` | focus, links inside text |
+| danger | `#9c443c` | `#dfa199` | failures, delete |
+| warning | `#7a5c28` | `#cfb58a` | open access |
 
 Enabled text in the mockups measures at least 4.5:1 in both themes, in all three palettes on the screens checked.
 
 ### Native interactions
 
-The mockups are a small clickable prototype. Open `mockups/home.html` in a browser; add `?theme=dark` or `?p=system` / `?p=petrol`.
+The mockups are a small clickable prototype. Open `mockups/home.html` in a browser; add `?theme=dark` or `?p=paper` / `?p=mist`.
 
 - **System controls.** The device's own font, dropdown menus and time picker. Dialogs use the browser's `<dialog>`, which provides focus trapping and Escape.
 - **Search and commands** with ⌘K or Ctrl K, for chats, projects and actions.
 - **One menu, two ways in:** the "…" button and right-click open the same menu.
 - **Every control has** hover, pressed, focused and disabled states. The focus ring appears for keyboard use.
-- **Motion** is 100 to 160 ms, only on things that open or switch, and is turned off when the device asks for reduced motion.
-- **Shadows** appear only on things that float: menus, dialogs and messages.
 - **On a phone:** a tab bar at the bottom, a back button, forms and menus that rise from the bottom, and 44 px touch targets.
 
 | Search and commands | Item menu |
@@ -147,7 +174,6 @@ Single-letter shortcuts are ignored while typing and need an off switch in Setti
 - **Spacing:** 4 px steps, 8 px inside a group, 32 px between sections. Titles, lists and buttons share the same left and right edges.
 - **Type:** 15 px titles and chat text, 14 body, 13 supporting, 12 smallest. Phones use 22 px page titles and 16 px inputs, so iOS doesn't zoom in.
 - **Controls:** 28 px buttons and 30 px fields on desktop, 44 px on phones. Buttons inside phone rows are 36 px tall with a larger touch area.
-- **Icons:** one set and one line weight, 14 to 16 px beside text.
 - **Times:** `Now`, `16:02`, `Yesterday`, `7 Dec`, then the year for older ones, in the reader's language. Digits are equal width so columns line up.
 - **Long names** end in "…" and show in full on hover or in the detail page. Error text wraps and is never cut.
 - **Loading** shows the shape of the list. **Empty** says what belongs there and offers the first action. **Errors** say what failed and offer Try again, and never look like an empty list.
@@ -164,7 +190,7 @@ Single-letter shortcuts are ignored while typing and need an off switch in Setti
 | **Projects** | How is each agent connected and set up? | Projects |
 | **Settings** | What applies to everything? | System, Providers, Skills |
 
-On desktop the sidebar also lists each project, so one click opens it. On a phone the five places are a tab bar.
+On desktop the sidebar also lists each project, with its last activity, so one click opens it. On a phone the five places are a tab bar.
 
 **A project has four tabs:**
 
@@ -268,7 +294,7 @@ Label and explanation on the left, control on the right, in groups. Unsaved chan
 
 ## Refactor scope
 
-**Stays:** React, Vite, Tailwind, the router, the state and translation libraries, the `web/src/api` client and every server endpoint. No new runtime dependencies are planned.
+**Stays:** React, Vite, Tailwind, the router, the state and translation libraries, the `web/src/api` client and every server endpoint. The icon package is the only dependency that changes.
 
 **Changes:**
 
@@ -286,7 +312,7 @@ Each PR can be reviewed and released alone, updates all seven languages, adds te
 | # | PR | Reviewer focus |
 |---|---|---|
 | 1 | Bug fixes only: 1, 3 to 6, 8 to 11 | Behaviour, no visual change |
-| 2 | Colour tokens, type, shared controls and their states | Look only, nothing moves |
+| 2 | Colour tokens, type, icons, shared controls and their states | Look only, nothing moves |
 | 3 | Dialogs, menus, confirmations, toasts, loading and error states (bug 7) | Keyboard and phone use |
 | 4 | Shared data loading hook, applied to existing pages | Failure cases |
 | 5 | New navigation, phone tab bar, addresses, redirects, not-found page | Old links |
@@ -305,8 +331,8 @@ PR 1 is useful even if the rest changes. The riskiest are 9, 11 and 12, so they 
 
 ## Decisions for the maintainer
 
-1. **Palette.** A (Graphite, recommended), B or C?
-2. **Direction.** Are the five-place structure and the native-feeling interactions right?
+1. **Palette.** A (Graphite, recommended), B (Paper) or C (Mist)?
+2. **Direction.** Are the five-place structure, the design rules and the native-feeling interactions right?
 3. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
 4. **"Server URL" on login.** It has no effect. I suggest removing it.
 
