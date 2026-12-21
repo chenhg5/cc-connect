@@ -98,3 +98,31 @@ test('without projects, home says what a project is and leads to adding one', as
   await page.waitForURL('**/projects');
   await page.context().close();
 });
+
+test('a chat app with a problem in several projects is listed once, and goes away when it recovers', async () => {
+  const problem = (name, reason, day) => ({ name, reason, since: `2020-03-${day}T12:00:00Z` });
+  let degraded = [problem('feishu', 'token expired', '07'), problem('feishu', 'app disabled', '05'), problem('cloud_web', 'no answer', '06')];
+  const page = await app.open('/', { api: { ...api, '/status': () => ({ ...api['/status'], degraded_platforms: degraded }) } });
+  const attention = section(page, 'Needs attention');
+  await attention.waitFor();
+  const titles = async () => (await rows(attention)).map((row) => [row[0], row.at(-1)]);
+  assert.deepEqual(await titles(), [["Feishu isn't working properly", 'Mar 5, 2020'], ["Cloud Web isn't working properly", 'Mar 6, 2020']]);
+  await attention.getByText('Details').first().click();
+  assert.equal(await attention.getByText('token expired app disabled').isVisible(), true);
+
+  degraded = [degraded[2]];
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await attention.getByText('Feishu').waitFor({ state: 'detached' });
+  assert.deepEqual(await titles(), [["Cloud Web isn't working properly", 'Mar 6, 2020']]);
+  await page.context().close();
+});
+
+test('the small links are easy to tap on a phone', async () => {
+  const page = await app.open('/', { ...phone, api });
+  const link = page.getByRole('link', { name: 'All chats' });
+  const box = await link.boundingBox();
+  const at = { x: box.x + box.width / 2, y: box.y + box.height / 2 };
+  const hits = (dy) => link.evaluate((n, [x, y]) => n === document.elementFromPoint(x, y), [at.x, at.y + dy]);
+  assert.deepEqual([await hits(-21.5), await hits(21.5)], [true, true]);
+  await page.context().close();
+});
