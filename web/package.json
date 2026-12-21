@@ -10,11 +10,11 @@
     "test": "node --test src"
   },
   "dependencies": {
+    "@phosphor-icons/react": "2.1.10",
     "@tailwindcss/typography": "^0.5.19",
     "clsx": "^2.1.1",
     "highlight.js": "^11.11.1",
     "i18next": "^25.1.2",
-    "lucide-react": "^0.487.0",
     "qrcode.react": "^4.2.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",

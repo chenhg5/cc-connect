@@ -1,6 +1,6 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
-import { Check, ChevronDown } from 'lucide-react';
+import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { findByText, moveHighlight, placePopup } from '@/lib/listbox';
 import { fieldClass, fieldHeight, hintClass, labelClass } from './Input';
@@ -142,7 +142,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
         <span className={cn('min-w-0 flex-1 truncate', selected < 0 && 'text-ink-3')}>
           {selected < 0 ? placeholder : items[selected].label}
         </span>
-        <ChevronDown size={16} className="shrink-0 text-ink-2" aria-hidden />
+        <CaretDownIcon size={16} className="shrink-0 text-ink-2" aria-hidden />
       </button>
       <div
         ref={listRef}
@@ -171,7 +171,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
             )}
           >
             <span className="flex-1 truncate">{item.label}</span>
-            {i === selected && <Check size={16} className="shrink-0 text-ink-2" aria-hidden />}
+            {i === selected && <CheckIcon size={16} className="shrink-0 text-ink-2" aria-hidden />}
           </div>
         ))}
       </div>

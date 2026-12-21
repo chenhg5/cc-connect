@@ -1,8 +1,14 @@
 import { useTranslation } from 'react-i18next';
 import { useState, useRef, useEffect, type RefObject } from 'react';
 import {
-  RefreshCw, Sun, Moon, Monitor, LogOut, Languages, ChevronDown, Menu,
-} from 'lucide-react';
+  ArrowClockwiseIcon,
+  ListIcon,
+  MonitorIcon,
+  MoonIcon,
+  SignOutIcon,
+  SunIcon,
+  TranslateIcon,
+} from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useThemeStore } from '@/store/theme';
 import { useAuthStore } from '@/store/auth';
@@ -46,7 +52,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
     setTimeout(() => setSpinning(false), 1000);
   };
 
-  const themeIcons = { light: Sun, dark: Moon, system: Monitor };
+  const themeIcons = { light: SunIcon, dark: MoonIcon, system: MonitorIcon };
   const nextTheme = { light: 'dark' as const, dark: 'system' as const, system: 'light' as const };
   const ThemeIcon = themeIcons[theme];
 
@@ -81,7 +87,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
           aria-expanded={menuOpen}
           aria-controls={menuControlsId}
         >
-          <Menu size={18} />
+          <ListIcon size={18} />
         </button>
         <span className="hidden min-[420px]:inline text-sm font-bold tracking-tight text-gray-900 dark:text-white">
           CC<span className="text-accent">-</span>Connect
@@ -89,13 +95,19 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
       </div>
 
       <button type="button" onClick={handleRefresh} className={btnCls} aria-label={t('common.refresh')}>
-        <RefreshCw size={16} className={spinning ? 'animate-spin' : ''} />
+        <ArrowClockwiseIcon size={16} className={spinning ? 'animate-spin' : ''} />
       </button>
 
       {/* Language */}
       <div className="relative" ref={langRef}>
-        <button type="button" onClick={() => setLangOpen(!langOpen)} className={cn(btnCls, 'flex items-center gap-1')}>
-          <Languages size={16} />
+        <button
+          type="button"
+          onClick={() => setLangOpen(!langOpen)}
+          className={cn(btnCls, 'flex items-center gap-1')}
+          aria-label={t('nav.language')}
+          aria-expanded={langOpen}
+        >
+          <TranslateIcon size={16} />
           <span className="text-xs hidden sm:inline">{languages.find(l => l.code === i18n.language)?.label}</span>
         </button>
         {langOpen && (
@@ -123,7 +135,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
       </div>
 
       {/* Theme */}
-      <button type="button" onClick={() => setTheme(nextTheme[theme])} className={btnCls} aria-label="Theme">
+      <button type="button" onClick={() => setTheme(nextTheme[theme])} className={btnCls} aria-label={t(`nav.theme.${theme}`)}>
         <ThemeIcon size={16} />
       </button>
 
@@ -137,7 +149,7 @@ export default function Header({ menuButtonRef, menuOpen, menuControlsId, onMenu
         )}
         aria-label={t('login.logout')}
       >
-        <LogOut size={16} />
+        <SignOutIcon size={16} />
       </button>
     </header>
   );

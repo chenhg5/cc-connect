@@ -11,7 +11,15 @@
     "system": "Система",
     "openMenu": "Открыть меню",
     "closeMenu": "Закрыть меню",
-    "navigation": "Навигация"
+    "navigation": "Навигация",
+    "collapse": "Свернуть боковую панель",
+    "expand": "Развернуть боковую панель",
+    "language": "Язык",
+    "theme": {
+      "light": "Тема: светлая",
+      "dark": "Тема: тёмная",
+      "system": "Тема: как на устройстве"
+    }
   },
   "dashboard": {
     "title": "Панель",
@@ -174,7 +182,9 @@
       "weekdays": "По будням в {{time}}",
       "mondays": "По понедельникам в {{time}}",
       "monthlyFirst": "1-го числа каждого месяца"
-    }
+    },
+    "turnOn": "Включить",
+    "turnOff": "Выключить"
   },
   "heartbeat": {
     "title": "Периодический запуск",
@@ -238,7 +248,9 @@
     "confirmDelete": "Вы уверены, что хотите это удалить?",
     "close": "Закрыть",
     "saving": "Сохранение…",
-    "showPassword": "Показать пароль"
+    "showPassword": "Показать пароль",
+    "copied": "Скопировано",
+    "edit": "Изменить"
   },
   "setup": {
     "addPlatform": "Добавить платформу",
@@ -435,7 +447,9 @@
       "perAgentHint": "Разные агенты могут использовать разные Base URL / модели. Настройте по типу агента ниже.",
       "defaultConfig": "По умолчанию",
       "baseUrl": "Базовый URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "Сделать моделью по умолчанию",
+      "addModel": "Добавить модель"
     },
     "ccSwitch": {
       "title": "Импорт из CC-Switch",

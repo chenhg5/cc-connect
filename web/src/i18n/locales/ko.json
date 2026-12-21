@@ -11,7 +11,15 @@
     "system": "시스템",
     "openMenu": "메뉴 열기",
     "closeMenu": "메뉴 닫기",
-    "navigation": "내비게이션"
+    "navigation": "내비게이션",
+    "collapse": "사이드바 접기",
+    "expand": "사이드바 펼치기",
+    "language": "언어",
+    "theme": {
+      "light": "테마: 밝게",
+      "dark": "테마: 어둡게",
+      "system": "테마: 기기 설정에 맞춤"
+    }
   },
   "dashboard": {
     "title": "대시보드",
@@ -174,7 +182,9 @@
       "weekdays": "평일 {{time}}",
       "mondays": "매주 월요일 {{time}}",
       "monthlyFirst": "매월 1일"
-    }
+    },
+    "turnOn": "켜기",
+    "turnOff": "끄기"
   },
   "heartbeat": {
     "title": "하트비트",
@@ -238,7 +248,9 @@
     "confirmDelete": "정말 삭제하시겠습니까?",
     "close": "닫기",
     "saving": "저장 중…",
-    "showPassword": "비밀번호 표시"
+    "showPassword": "비밀번호 표시",
+    "copied": "복사했습니다",
+    "edit": "편집"
   },
   "setup": {
     "addPlatform": "플랫폼 추가",
@@ -435,7 +447,9 @@
       "perAgentHint": "에이전트마다 다른 기본 URL/모델을 사용할 수 있습니다. 아래에서 에이전트 유형별로 설정하세요.",
       "defaultConfig": "기본값",
       "baseUrl": "기본 URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "기본값으로 설정",
+      "addModel": "모델 추가"
     },
     "ccSwitch": {
       "title": "CC-Switch에서 가져오기",

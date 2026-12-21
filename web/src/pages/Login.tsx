@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Zap, AlertCircle, Languages, Sun, Moon, Monitor } from 'lucide-react';
+import { CircleNotchIcon, LightningIcon, MonitorIcon, MoonIcon, SunIcon, WarningCircleIcon } from '@phosphor-icons/react';
 import { useAuthStore } from '@/store/auth';
 import { useThemeStore } from '@/store/theme';
 import { api } from '@/api/client';
@@ -71,7 +71,7 @@ export default function Login() {
     }
   };
 
-  const themeIcons = { light: Sun, dark: Moon, system: Monitor };
+  const themeIcons = { light: SunIcon, dark: MoonIcon, system: MonitorIcon };
   const nextTheme: Record<string, 'light' | 'dark' | 'system'> = { light: 'dark', dark: 'system', system: 'light' };
   const ThemeIcon = themeIcons[theme];
 
@@ -96,6 +96,7 @@ export default function Login() {
         </div>
         <button
           onClick={() => setTheme(nextTheme[theme])}
+          aria-label={t(`nav.theme.${theme}`)}
           className="p-2 rounded-lg bg-white/80 dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
         >
           <ThemeIcon size={16} />
@@ -116,7 +117,7 @@ export default function Login() {
 
           {error && (
             <div className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded-lg px-4 py-3 mb-4">
-              <AlertCircle size={16} className="shrink-0" />
+              <WarningCircleIcon size={16} className="shrink-0" />
               {error}
             </div>
           )}
@@ -151,12 +152,9 @@ export default function Login() {
               className="w-full py-2.5 rounded-xl bg-accent text-accent-on font-semibold text-sm hover:bg-accent-dim transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
             >
               {loading ? (
-                <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24">
-                  <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4" fill="none"/>
-                  <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/>
-                </svg>
+                <CircleNotchIcon size={16} className="animate-spin" />
               ) : (
-                <Zap size={16} />
+                <LightningIcon size={16} />
               )}
               {t('login.connect')}
             </button>

@@ -11,7 +11,15 @@
     "system": "系统",
     "openMenu": "打开菜单",
     "closeMenu": "关闭菜单",
-    "navigation": "导航菜单"
+    "navigation": "导航菜单",
+    "collapse": "收起侧边栏",
+    "expand": "展开侧边栏",
+    "language": "语言",
+    "theme": {
+      "light": "主题：浅色",
+      "dark": "主题：深色",
+      "system": "主题：跟随设备"
+    }
   },
   "dashboard": {
     "title": "概览",
@@ -174,7 +182,9 @@
       "weekdays": "工作日 {{time}}",
       "mondays": "每周一 {{time}}",
       "monthlyFirst": "每月 1 号"
-    }
+    },
+    "turnOn": "启用",
+    "turnOff": "停用"
   },
   "heartbeat": {
     "title": "心跳",
@@ -238,7 +248,9 @@
     "confirmDelete": "确定要删除吗？",
     "close": "关闭",
     "saving": "保存中…",
-    "showPassword": "显示密码"
+    "showPassword": "显示密码",
+    "copied": "已复制",
+    "edit": "编辑"
   },
   "setup": {
     "addPlatform": "添加平台",
@@ -435,7 +447,9 @@
       "perAgentHint": "不同 Agent 可能使用不同的 Base URL / 模型，可按 Agent 类型分别配置。",
       "defaultConfig": "默认",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "设为默认",
+      "addModel": "添加模型"
     },
     "ccSwitch": {
       "title": "从 CC-Switch 导入",

@@ -1,5 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import { X } from 'lucide-react';
+import { XIcon } from '@phosphor-icons/react';
 import CardSelect from './CardSelect';
 import { cn } from '@/lib/utils';
 import { slashCommands } from './CommandPalette';
@@ -172,7 +172,7 @@ export default function CommandResultPanel({ result, onClose, onCardAction }: Pr
           <div className="flex items-center gap-2.5 min-w-0">
             {Icon && (
               <div className="w-7 h-7 rounded-lg bg-accent/10 flex items-center justify-center shrink-0">
-                <Icon size={14} className="text-accent" />
+                <Icon size={16} className="text-accent" />
               </div>
             )}
             <div className="min-w-0">
@@ -183,9 +183,10 @@ export default function CommandResultPanel({ result, onClose, onCardAction }: Pr
           <button
             type="button"
             onClick={onClose}
+            aria-label={t('common.close')}
             className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06] transition-colors"
           >
-            <X size={16} />
+            <XIcon size={16} />
           </button>
         </div>
 

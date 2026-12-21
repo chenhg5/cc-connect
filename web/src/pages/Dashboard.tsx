@@ -2,8 +2,13 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import {
-  Activity, Server, Layers, MessageSquare, Clock, ChevronRight,
-} from 'lucide-react';
+  CaretRightIcon,
+  ChatCircleIcon,
+  ClockIcon,
+  FolderIcon,
+  PulseIcon,
+  StackIcon,
+} from '@phosphor-icons/react';
 import { StatCard, Badge, EmptyState } from '@/components/ui';
 import { getStatus, type SystemStatus } from '@/api/status';
 import { listProjects, type ProjectSummary } from '@/api/projects';
@@ -57,7 +62,7 @@ export default function Dashboard() {
   }, [fetchData]);
 
   if (loading && !status) {
-    return <div className="flex items-center justify-center h-64 text-gray-400"><Activity className="animate-pulse" size={24} /></div>;
+    return <div className="flex items-center justify-center h-64 text-gray-400"><PulseIcon className="animate-pulse" size={22} /></div>;
   }
 
   if (error) {
@@ -78,16 +83,16 @@ export default function Dashboard() {
       <section>
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
-            <Server size={14} className="text-gray-400" />
+            <FolderIcon size={16} className="text-gray-400" />
             {t('nav.projects')}
           </h3>
           <Link to="/projects" className="text-xs text-accent hover:underline flex items-center gap-0.5">
-            {t('common.viewAll')} <ChevronRight size={12} />
+            {t('common.viewAll')} <CaretRightIcon size={16} />
           </Link>
         </div>
         {projects.length === 0 ? (
           <div className="rounded-xl border border-gray-200/80 dark:border-white/[0.06] bg-white dark:bg-white/[0.02] p-8">
-            <EmptyState message={t('projects.noProjects')} icon={Layers} />
+            <EmptyState message={t('projects.noProjects')} icon={StackIcon} />
           </div>
         ) : (
           <div className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-4 gap-3">
@@ -99,7 +104,7 @@ export default function Dashboard() {
               >
                 <div className="flex items-center gap-2.5 mb-3">
                   <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0">
-                    <Server size={14} className="text-accent" />
+                    <FolderIcon size={16} className="text-accent" />
                   </div>
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-semibold text-gray-900 dark:text-white truncate">{p.name}</p>
@@ -125,11 +130,11 @@ export default function Dashboard() {
       <section>
         <div className="flex items-center justify-between mb-3">
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white flex items-center gap-1.5">
-            <MessageSquare size={14} className="text-gray-400" />
+            <ChatCircleIcon size={16} className="text-gray-400" />
             {t('dashboard.recentSessions')}
           </h3>
           <Link to="/chat" className="text-xs text-accent hover:underline flex items-center gap-0.5">
-            {t('common.viewAll')} <ChevronRight size={12} />
+            {t('common.viewAll')} <CaretRightIcon size={16} />
           </Link>
         </div>
         {recentSessions.length === 0 ? (
@@ -157,7 +162,7 @@ export default function Dashboard() {
                   </p>
                 )}
                 <div className="flex items-center gap-1 text-xs text-gray-400">
-                  <Clock size={10} />
+                  <ClockIcon size={16} />
                   {formatTime(sess.updated_at)}
                 </div>
               </Link>

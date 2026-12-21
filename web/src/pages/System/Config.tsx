@@ -1,6 +1,13 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { FileCode, RefreshCw, RotateCcw, Settings2, ChevronDown, ChevronRight } from 'lucide-react';
+import {
+  ArrowClockwiseIcon,
+  ArrowCounterClockwiseIcon,
+  CaretDownIcon,
+  CaretRightIcon,
+  FileCodeIcon,
+  SlidersHorizontalIcon,
+} from '@phosphor-icons/react';
 import { Card, Button } from '@/components/ui';
 import { restartSystem, reloadConfig } from '@/api/status';
 import api from '@/api/client';
@@ -71,8 +78,8 @@ export default function SystemConfig() {
     <div className="space-y-6 animate-fade-in ">
       {/* Actions */}
       <div className="flex flex-wrap gap-3">
-        <Button variant="secondary" onClick={handleReload}><RefreshCw size={16} /> {t('system.reload')}</Button>
-        <Button variant="danger" onClick={handleRestart}><RotateCcw size={16} /> {t('system.restart')}</Button>
+        <Button variant="secondary" onClick={handleReload}><ArrowClockwiseIcon size={16} /> {t('system.reload')}</Button>
+        <Button variant="danger" onClick={handleRestart}><ArrowCounterClockwiseIcon size={16} /> {t('system.restart')}</Button>
       </div>
 
       {actionMsg && (
@@ -82,7 +89,7 @@ export default function SystemConfig() {
       {/* Global Settings */}
       <div>
         <div className="flex items-center gap-2 mb-4">
-          <Settings2 size={16} className="text-gray-400" />
+          <SlidersHorizontalIcon size={16} className="text-gray-400" />
           <h2 className="text-sm font-semibold text-gray-900 dark:text-white">{t('settings.title', 'Global Settings')}</h2>
         </div>
         <GlobalSettings />
@@ -95,8 +102,8 @@ export default function SystemConfig() {
           onClick={() => setShowRaw(!showRaw)}
           className="flex items-center gap-2 w-full text-left"
         >
-          {showRaw ? <ChevronDown size={16} className="text-gray-400" /> : <ChevronRight size={16} className="text-gray-400" />}
-          <FileCode size={16} className="text-gray-400" />
+          {showRaw ? <CaretDownIcon size={16} className="text-gray-400" /> : <CaretRightIcon size={16} className="text-gray-400" />}
+          <FileCodeIcon size={16} className="text-gray-400" />
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white">{t('system.rawConfig', 'Raw Config')}</h3>
           <span className="text-xs font-mono text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded uppercase">
             {format}

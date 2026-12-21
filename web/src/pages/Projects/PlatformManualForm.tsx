@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Eye, EyeOff, ChevronDown, AlertCircle } from 'lucide-react';
+import { CaretDownIcon, EyeIcon, EyeSlashIcon, WarningCircleIcon } from '@phosphor-icons/react';
 import { Button, Input, Select, SwitchField } from '@/components/ui';
 import { addPlatformToProject } from '@/api/projects';
 import { validateCloudWebForm } from '@/lib/cloudWebFormValidation';
@@ -109,7 +109,7 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
             onClick={() => setShowAdvanced(!showAdvanced)}
             className="flex items-center gap-1 text-xs text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
           >
-            <ChevronDown size={12} className={cn('transition-transform', showAdvanced && 'rotate-180')} />
+            <CaretDownIcon size={16} className={cn('transition-transform', showAdvanced && 'rotate-180')} />
             {t('setup.advancedOptions', 'Advanced options')} ({advancedFields.length})
           </button>
           {showAdvanced && advancedFields.map(f => (
@@ -120,7 +120,7 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
 
       {error && (
         <div className="flex items-center gap-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20 rounded-lg p-3">
-          <AlertCircle size={14} className="shrink-0" /> {error}
+          <WarningCircleIcon size={16} className="shrink-0" /> {error}
         </div>
       )}
 
@@ -180,7 +180,7 @@ function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any
         aria-pressed={showPwd}
         className="absolute right-2 top-[30px] flex h-9 w-7 items-center justify-center rounded text-ink-3 hover:text-ink md:top-[28px] md:h-7"
       >
-        {showPwd ? <EyeOff size={16} /> : <Eye size={16} />}
+        {showPwd ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}
       </button>
     </div>
   );

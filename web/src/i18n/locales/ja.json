@@ -11,7 +11,15 @@
     "system": "システム",
     "openMenu": "メニューを開く",
     "closeMenu": "メニューを閉じる",
-    "navigation": "ナビゲーション"
+    "navigation": "ナビゲーション",
+    "collapse": "サイドバーを折りたたむ",
+    "expand": "サイドバーを開く",
+    "language": "言語",
+    "theme": {
+      "light": "テーマ：ライト",
+      "dark": "テーマ：ダーク",
+      "system": "テーマ：デバイスに合わせる"
+    }
   },
   "dashboard": {
     "title": "ダッシュボード",
@@ -174,7 +182,9 @@
       "weekdays": "平日 {{time}}",
       "mondays": "毎週月曜 {{time}}",
       "monthlyFirst": "毎月 1 日"
-    }
+    },
+    "turnOn": "有効にする",
+    "turnOff": "無効にする"
   },
   "heartbeat": {
     "title": "ハートビート",
@@ -238,7 +248,9 @@
     "confirmDelete": "本当に削除しますか？",
     "close": "閉じる",
     "saving": "保存中…",
-    "showPassword": "パスワードを表示"
+    "showPassword": "パスワードを表示",
+    "copied": "コピーしました",
+    "edit": "編集"
   },
   "setup": {
     "addPlatform": "プラットフォームを追加",
@@ -435,7 +447,9 @@
       "perAgentHint": "エージェントごとに異なる Base URL やモデルを設定できます。",
       "defaultConfig": "デフォルト",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "デフォルトに設定",
+      "addModel": "モデルを追加"
     },
     "ccSwitch": {
       "title": "CC-Switch からインポート",

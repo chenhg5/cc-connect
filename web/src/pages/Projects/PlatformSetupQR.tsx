@@ -1,7 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { QRCodeSVG } from 'qrcode.react';
-import { Loader2, CheckCircle2, XCircle, RefreshCw, Smartphone, RotateCcw } from 'lucide-react';
+import {
+  ArrowClockwiseIcon,
+  ArrowCounterClockwiseIcon,
+  CheckCircleIcon,
+  CircleNotchIcon,
+  DeviceMobileIcon,
+  XCircleIcon,
+} from '@phosphor-icons/react';
 import { Button } from '@/components/ui';
 import {
   setupFeishuBegin, setupFeishuPoll, setupFeishuSave,
@@ -193,7 +200,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
     <div className="flex flex-col items-center gap-4 py-4">
       {phase === 'idle' && (
         <>
-          <Smartphone size={48} className="text-gray-400" />
+          <DeviceMobileIcon size={22} className="text-gray-400" />
           <p className="text-sm text-gray-600 dark:text-gray-400 text-center">
             {t('setup.qrDescription', 'Scan a QR code with your phone to quickly connect {{platform}}.', { platform: platformLabel })}
           </p>
@@ -205,7 +212,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === 'loading' && (
         <div className="flex flex-col items-center gap-3 py-8">
-          <Loader2 size={32} className="animate-spin text-accent" />
+          <CircleNotchIcon size={22} className="animate-spin text-accent" />
           <p className="text-sm text-gray-500">{t('setup.generating', 'Generating QR code...')}</p>
         </div>
       )}
@@ -224,19 +231,19 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
           </p>
           {phase === 'scanning' && (
             <div className="flex items-center gap-2 text-xs text-gray-400">
-              <Loader2 size={12} className="animate-spin" />
+              <CircleNotchIcon size={16} className="animate-spin" />
               {t('setup.waitingScan', 'Waiting for scan...')}
             </div>
           )}
           {phase === 'scanned' && (
             <div className="flex items-center gap-2 text-xs text-accent">
-              <Loader2 size={12} className="animate-spin" />
+              <CircleNotchIcon size={16} className="animate-spin" />
               {t('setup.waitingConfirm', 'Waiting for confirmation...')}
             </div>
           )}
           {phase === 'saving' && (
             <div className="flex items-center gap-2 text-xs text-accent">
-              <Loader2 size={12} className="animate-spin" />
+              <CircleNotchIcon size={16} className="animate-spin" />
               {t('setup.savingConfig', 'Saving configuration...')}
             </div>
           )}
@@ -245,7 +252,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === 'completed' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <CheckCircle2 size={48} className="text-green-500" />
+          <CheckCircleIcon size={22} className="text-green-500" />
           <p className="text-sm font-medium text-green-700 dark:text-green-400">
             {t('setup.completed', 'Platform connected successfully!')}
           </p>
@@ -265,7 +272,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
                 }
               }}
             >
-              <RotateCcw size={14} /> {t('setup.restartNow', 'Restart Now')}
+              <ArrowCounterClockwiseIcon size={16} /> {t('setup.restartNow', 'Restart Now')}
             </Button>
             <Button onClick={onComplete}>{t('setup.later', 'Later')}</Button>
           </div>
@@ -274,7 +281,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === ('restarting' as Phase) && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <Loader2 size={32} className="animate-spin text-accent" />
+          <CircleNotchIcon size={22} className="animate-spin text-accent" />
           <p className="text-sm text-gray-600 dark:text-gray-400">
             {t('setup.restarting', 'Restarting service...')}
           </p>
@@ -283,34 +290,34 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === 'expired' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <XCircle size={48} className="text-amber-500" />
+          <XCircleIcon size={22} className="text-amber-500" />
           <p className="text-sm text-amber-700 dark:text-amber-400">
             {t('setup.expired', 'QR code expired.')}
           </p>
           <Button onClick={handleRetry}>
-            <RefreshCw size={14} /> {t('setup.retry', 'Retry')}
+            <ArrowClockwiseIcon size={16} /> {t('setup.retry', 'Retry')}
           </Button>
         </div>
       )}
 
       {phase === 'denied' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <XCircle size={48} className="text-red-500" />
+          <XCircleIcon size={22} className="text-red-500" />
           <p className="text-sm text-red-700 dark:text-red-400">
             {t('setup.denied', 'Authorization was denied.')}
           </p>
           <Button onClick={handleRetry}>
-            <RefreshCw size={14} /> {t('setup.retry', 'Retry')}
+            <ArrowClockwiseIcon size={16} /> {t('setup.retry', 'Retry')}
           </Button>
         </div>
       )}
 
       {phase === 'error' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <XCircle size={48} className="text-red-500" />
+          <XCircleIcon size={22} className="text-red-500" />
           <p className="text-sm text-red-700 dark:text-red-400">{error}</p>
           <Button onClick={handleRetry}>
-            <RefreshCw size={14} /> {t('setup.retry', 'Retry')}
+            <ArrowClockwiseIcon size={16} /> {t('setup.retry', 'Retry')}
           </Button>
         </div>
       )}

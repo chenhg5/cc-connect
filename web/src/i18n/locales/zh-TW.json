@@ -11,7 +11,15 @@
     "system": "系統",
     "openMenu": "開啟選單",
     "closeMenu": "關閉選單",
-    "navigation": "導覽選單"
+    "navigation": "導覽選單",
+    "collapse": "收合側邊欄",
+    "expand": "展開側邊欄",
+    "language": "語言",
+    "theme": {
+      "light": "主題：淺色",
+      "dark": "主題：深色",
+      "system": "主題：跟隨裝置"
+    }
   },
   "dashboard": {
     "title": "總覽",
@@ -174,7 +182,9 @@
       "weekdays": "工作日 {{time}}",
       "mondays": "每週一 {{time}}",
       "monthlyFirst": "每月 1 號"
-    }
+    },
+    "turnOn": "啟用",
+    "turnOff": "停用"
   },
   "heartbeat": {
     "title": "心跳",
@@ -238,7 +248,9 @@
     "confirmDelete": "確定要刪除嗎？",
     "close": "關閉",
     "saving": "儲存中…",
-    "showPassword": "顯示密碼"
+    "showPassword": "顯示密碼",
+    "copied": "已複製",
+    "edit": "編輯"
   },
   "setup": {
     "addPlatform": "新增平台",
@@ -435,7 +447,9 @@
       "perAgentHint": "不同 Agent 可能使用不同的 Base URL / 模型，可按 Agent 類型分別設定。",
       "defaultConfig": "預設",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "設為預設",
+      "addModel": "新增模型"
     },
     "ccSwitch": {
       "title": "從 CC-Switch 匯入",
