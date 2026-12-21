@@ -237,7 +237,8 @@
     "optional": "任意",
     "confirmDelete": "本当に削除しますか？",
     "close": "閉じる",
-    "saving": "保存中…"
+    "saving": "保存中…",
+    "showPassword": "パスワードを表示"
   },
   "setup": {
     "addPlatform": "プラットフォームを追加",

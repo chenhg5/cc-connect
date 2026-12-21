@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
 import { X } from 'lucide-react';
+import CardSelect from './CardSelect';
 import { cn } from '@/lib/utils';
 import { slashCommands } from './CommandPalette';
 import Markdown from 'react-markdown';
@@ -139,19 +140,7 @@ function ElementRenderer({ el, onAction }: { el: any; onAction?: (v: string) => 
     );
   }
 
-  if (el.type === 'select') {
-    return (
-      <select
-        defaultValue={el.init_value}
-        onChange={(e) => onAction?.(e.target.value)}
-        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800/80 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/40 focus:border-accent transition-colors"
-      >
-        {el.options?.map((opt: any, j: number) => (
-          <option key={j} value={opt.value}>{opt.text}</option>
-        ))}
-      </select>
-    );
-  }
+  if (el.type === 'select') return <CardSelect element={el} onAction={onAction} />;
 
   return null;
 }

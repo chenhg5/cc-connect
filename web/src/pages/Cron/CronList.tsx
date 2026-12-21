@@ -2,9 +2,8 @@ import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   Clock, Play, Plus, Trash2, Terminal, MessageSquare, Power,
-  ChevronDown,
 } from 'lucide-react';
-import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError, Switch } from '@/components/ui';
+import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError, Switch, Select } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
@@ -16,7 +15,7 @@ const MODE_OPTIONS = ['bypassPermissions', 'acceptEdits', 'auto', 'plan', 'dontA
 /* ── Cron Schedule Picker (dropdown + custom input) ── */
 const CUSTOM_VALUE = '__custom__';
 
-function CronPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+function CronPicker({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
   const { t } = useTranslation();
   const isPreset = CRON_PRESETS.some(p => p.expr === value);
   const [custom, setCustom] = useState(!isPreset && !!value);
@@ -34,28 +33,16 @@ function CronPicker({ value, onChange }: { value: string; onChange: (v: string) 
 
   return (
     <div className="space-y-2">
-      <div className="relative">
-        <select
-          value={selectValue}
-          onChange={e => handleSelect(e.target.value)}
-          className={cn(
-            'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 appearance-none pr-8',
-            'border border-gray-300/90 dark:border-white/[0.1]',
-            'bg-control',
-            'text-gray-900 dark:text-white',
-            'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          )}
-        >
-          <option value="" disabled>{t('cron.selectSchedule')}</option>
-          {CRON_PRESETS.map(p => (
-            <option key={p.expr} value={p.expr}>
-              {t(p.key, p.vars)} ({p.expr})
-            </option>
-          ))}
-          <option value={CUSTOM_VALUE}>{t('cron.customExpression')}</option>
-        </select>
-        <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-      </div>
+      <Select
+        label={label}
+        value={selectValue}
+        onChange={handleSelect}
+        placeholder={t('cron.selectSchedule')}
+        options={[
+          ...CRON_PRESETS.map(p => ({ value: p.expr, label: `${t(p.key, p.vars)} (${p.expr})` })),
+          { value: CUSTOM_VALUE, label: t('cron.customExpression') },
+        ]}
+      />
       {custom && (
         <Input
           placeholder="0 9 * * 1-5"
@@ -64,38 +51,6 @@ function CronPicker({ value, onChange }: { value: string; onChange: (v: string) 
           className="font-mono text-xs"
         />
       )}
-    </div>
-  );
-}
-
-/* ── Select dropdown ── */
-function Select({ label, value, onChange, options, placeholder }: {
-  label?: string;
-  value: string;
-  onChange: (v: string) => void;
-  options: { value: string; label: string }[];
-  placeholder?: string;
-}) {
-  return (
-    <div className="space-y-1.5">
-      {label && <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
-      <div className="relative">
-        <select
-          value={value}
-          onChange={e => onChange(e.target.value)}
-          className={cn(
-            'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 appearance-none pr-8',
-            'border border-gray-300/90 dark:border-white/[0.1]',
-            'bg-control',
-            'text-gray-900 dark:text-white',
-            'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          )}
-        >
-          {placeholder && <option value="">{placeholder}</option>}
-          {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-        </select>
-        <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-      </div>
     </div>
   );
 }
@@ -400,12 +355,7 @@ export default function CronList() {
             placeholder={t('cron.selectProject')}
           />
 
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
-              {t('cron.schedule')}
-            </label>
-            <CronPicker value={form.cron_expr} onChange={v => setForm({ ...form, cron_expr: v })} />
-          </div>
+          <CronPicker label={t('cron.schedule')} value={form.cron_expr} onChange={v => setForm({ ...form, cron_expr: v })} />
 
           <Input
             label={t('cron.description')}
@@ -468,16 +418,14 @@ export default function CronList() {
             label={t('cron.sessionKey')}
             value={form.session_key}
             onChange={v => setForm({ ...form, session_key: v })}
-            options={sessionKeys.map(k => ({ value: k, label: k }))}
-            placeholder={t('cron.selectSessionKey')}
+            options={[{ value: '', label: t('cron.selectSessionKey') }, ...sessionKeys.map(k => ({ value: k, label: k }))]}
           />
 
           <Select
             label={t('cron.mode')}
             value={form.mode}
             onChange={v => setForm({ ...form, mode: v })}
-            options={MODE_OPTIONS.map(m => ({ value: m, label: m }))}
-            placeholder={t('cron.modeDefault')}
+            options={[{ value: '', label: t('cron.modeDefault') }, ...MODE_OPTIONS.map(m => ({ value: m, label: m }))]}
           />
 
           <div className="flex items-center gap-6 pt-1">
