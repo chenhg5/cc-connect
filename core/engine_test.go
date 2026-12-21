@@ -852,11 +852,16 @@ func (a *stubProviderAgent) SetActiveProvider(name string) bool {
 
 type stubProviderModelAgent struct {
 	stubProviderAgent
-	model string
+	model       string
+	modelWrites []string
 }
 
-func (a *stubProviderModelAgent) SetModel(model string) { a.model = model }
-func (a *stubProviderModelAgent) GetModel() string      { return a.model }
+func (a *stubProviderModelAgent) SetModel(model string) {
+	a.model = model
+	a.modelWrites = append(a.modelWrites, model)
+}
+
+func (a *stubProviderModelAgent) GetModel() string { return a.model }
 func (a *stubProviderModelAgent) AvailableModels(context.Context) []ModelOption {
 	return nil
 }
@@ -5409,10 +5414,7 @@ func TestDeleteMode_SubmitBlocksAnotherChatsActiveSession(t *testing.T) {
 	if got := e.sessions.FindByID(other.ID); got == nil || got.GetAgentSessionID() != "session-2" {
 		t.Fatalf("other chat's session = %+v, want it untouched", got)
 	}
-	refreshed := p.getRefreshedCards()
-	if len(refreshed) == 0 {
-		t.Fatal("expected refreshed result card via RefreshCard")
-	}
+	refreshed := waitDeleteModeResultCard(t, p)
 	if text := refreshed[len(refreshed)-1].RenderText(); !strings.Contains(text, fmt.Sprintf(e.i18n.T(MsgDeleteModeMissingSession), "session-2")) || strings.Contains(text, "Two") {
 		t.Fatalf("result text = %q, want missing/isolated refusal without disclosing summary", text)
 	}
@@ -5644,6 +5646,318 @@ func TestCmdModel_KeepsCrossProviderListWithoutActiveProvider(t *testing.T) {
 	if !strings.Contains(p.buttonContent, "openai/gpt-5.5") {
 		t.Fatalf("/model without an active provider should keep every provider's models:\n%s", p.buttonContent)
 	}
+}
+
+func newCrossProviderModelAgent() *stubStrictModelAgent {
+	return &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{
+			model:     "openai/gpt-5.5",
+			providers: []ProviderConfig{{Name: "openai"}},
+			active:    "openai",
+		},
+		models: []ModelOption{
+			{Name: "openai/gpt-5.4"},
+			{Name: "openai/gpt-5.5"},
+			{Name: "deepseek/deepseek-v4-flash"},
+			{Name: "deepseek/deepseek-v4-pro"},
+		},
+	}
+}
+
+func TestCmdModel_AllListsEveryProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all"})
+
+	if !strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model all should include other providers' models:\n%s", p.buttonContent)
+	}
+	var count int
+	for _, row := range p.buttonRows {
+		count += len(row)
+	}
+	// Only the active provider's models get a switch button; the others are
+	// listed for reference and marked.
+	if count != 2 {
+		t.Fatalf("button count = %d, want 2 (rows %#v)", count, p.buttonRows)
+	}
+	for _, row := range p.buttonRows {
+		for _, b := range row {
+			if strings.Contains(b.Text, "deepseek") {
+				t.Fatalf("other provider's model got a switch button: %#v", b)
+			}
+		}
+	}
+	if got := p.buttonRows[0][1].Data; got != "cmd:/model all switch 2" {
+		t.Fatalf("second button = %q, want cmd:/model all switch 2", got)
+	}
+	if !strings.Contains(p.buttonContent, "deepseek/deepseek-v4-pro (other provider)") {
+		t.Fatalf("other provider's model should be marked:\n%s", p.buttonContent)
+	}
+}
+
+func TestCmdModel_PlainListStaysOnActiveProvider(t *testing.T) {
+	p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, nil)
+
+	if strings.Contains(p.buttonContent, "deepseek/") {
+		t.Fatalf("/model should list only the active provider's models:\n%s", p.buttonContent)
+	}
+	if got := p.buttonRows[0][0].Data; got != "cmd:/model switch 1" {
+		t.Fatalf("first button = %q, want cmd:/model switch 1", got)
+	}
+}
+
+func TestCmdModel_AllListsAsTextOnCardPlatform(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all"})
+
+	if len(p.repliedCards) != 0 {
+		t.Fatalf("/model all should not reply with the provider-scoped model card")
+	}
+	sent := strings.Join(p.getSent(), "\n")
+	if !strings.Contains(sent, "deepseek/deepseek-v4-pro") {
+		t.Fatalf("/model all on a card platform should list every provider:\n%s", sent)
+	}
+}
+
+func TestCmdModel_AllSwitchNumberUsesFullList(t *testing.T) {
+	p := &stubPlatformEngine{n: "plain"}
+	agent := newCrossProviderModelAgent()
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+
+	// Number 1 in the /model all list is openai/gpt-5.4 (active provider).
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", "1"})
+
+	if got := agent.GetModel(); got != "openai/gpt-5.4" {
+		t.Fatalf("model = %q, want openai/gpt-5.4", got)
+	}
+}
+
+// Picking another provider's model from /model all must not store it on the
+// active provider: the active provider, its saved model and the model the
+// next request runs with all stay as they were.
+func TestCmdModel_AllSwitchRefusesOtherProviderModel(t *testing.T) {
+	newEngine := func() (*stubPlatformEngine, *stubStrictModelAgent, *Engine, *[]string) {
+		p := &stubPlatformEngine{n: "plain"}
+		agent := &stubStrictModelAgent{
+			stubModelModeAgent: stubModelModeAgent{
+				model: "gpt-5.5",
+				providers: []ProviderConfig{
+					{Name: "openai", Model: "gpt-5.5", Models: []ModelOption{{Name: "gpt-5.4"}, {Name: "gpt-5.5"}}},
+					{Name: "deepseek", Model: "deepseek-v4-flash", Models: []ModelOption{{Name: "deepseek-v4-flash"}, {Name: "deepseek-v4-pro"}}},
+				},
+				active: "openai",
+			},
+			models: []ModelOption{
+				{Name: "gpt-5.4"}, {Name: "gpt-5.5"},
+				{Name: "deepseek-v4-flash"}, {Name: "deepseek-v4-pro"},
+			},
+		}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		var saved []string
+		e.SetProviderModelSaveFunc(func(providerName, model string) error {
+			saved = append(saved, providerName+"/"+model)
+			return nil
+		})
+		return p, agent, e, &saved
+	}
+
+	for _, args := range [][]string{{"all", "switch", "4"}, {"all", "switch", "deepseek-v4-pro"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			p, agent, e, saved := newEngine()
+			e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, args)
+
+			if got := agent.GetActiveProvider(); got == nil || got.Name != "openai" || got.Model != "gpt-5.5" {
+				t.Fatalf("active provider = %#v, want openai with model gpt-5.5", got)
+			}
+			if len(*saved) != 0 {
+				t.Fatalf("saved provider models = %v, want none", *saved)
+			}
+			if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.5" {
+				t.Fatalf("next request model = %q, want gpt-5.5", model)
+			}
+			if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "belongs to another provider") {
+				t.Fatalf("reply should explain the refusal:\n%s", sent)
+			}
+		})
+	}
+
+	// A model of the active provider picked from /model all still switches
+	// and is saved on that provider.
+	p, agent, e, saved := newEngine()
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", "1"})
+	if got := agent.GetActiveProvider(); got == nil || got.Name != "openai" || got.Model != "gpt-5.4" {
+		t.Fatalf("active provider = %#v, want openai with model gpt-5.4", got)
+	}
+	if len(*saved) != 1 || (*saved)[0] != "openai/gpt-5.4" {
+		t.Fatalf("saved provider models = %v, want [openai/gpt-5.4]", *saved)
+	}
+	if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.4" {
+		t.Fatalf("next request model = %q, want gpt-5.4", model)
+	}
+}
+
+// /model all must not switch to a qualified ID of another provider, whether
+// or not that ID is in the catalog: qualified IDs skip the catalog lookup, so
+// the guard has to run for them too.
+func TestCmdModel_AllSwitchRefusesQualifiedOtherProviderID(t *testing.T) {
+	for _, target := range []string{"deepseek/deepseek-v4-pro", "deepseek/not-in-catalog"} {
+		t.Run(target, func(t *testing.T) {
+			p := &stubPlatformEngine{n: "plain"}
+			agent := &stubStrictModelAgent{
+				stubModelModeAgent: stubModelModeAgent{
+					model: "openai/gpt-5.5",
+					providers: []ProviderConfig{
+						{Name: "openai", Model: "openai/gpt-5.5"},
+						{Name: "deepseek", Model: "deepseek/deepseek-v4-flash"},
+					},
+					active: "openai",
+				},
+				models: []ModelOption{
+					{Name: "openai/gpt-5.4"}, {Name: "openai/gpt-5.5"},
+					{Name: "deepseek/deepseek-v4-flash"}, {Name: "deepseek/deepseek-v4-pro"},
+				},
+			}
+			e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+			var saved []string
+			e.SetProviderModelSaveFunc(func(providerName, model string) error {
+				saved = append(saved, providerName+"/"+model)
+				return nil
+			})
+
+			e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all", "switch", target})
+
+			if got := agent.GetActiveProvider(); got == nil || got.Name != "openai" || got.Model != "openai/gpt-5.5" {
+				t.Fatalf("active provider = %#v, want openai with model openai/gpt-5.5", got)
+			}
+			if len(saved) != 0 {
+				t.Fatalf("saved provider models = %v, want none", saved)
+			}
+			if model, _, _ := e.runtimeConfigSnapshot(agent); model != "openai/gpt-5.5" {
+				t.Fatalf("next request model = %q, want openai/gpt-5.5", model)
+			}
+			if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "belongs to another provider") {
+				t.Fatalf("reply should explain the refusal:\n%s", sent)
+			}
+		})
+	}
+}
+
+// When the active provider has no catalog of its own and no model carries its
+// "<provider>/" prefix, the provider filter falls back to the full list. That
+// list says nothing about which provider a model belongs to, so /model all
+// neither offers switch buttons nor switches.
+func TestCmdModel_AllDoesNotTrustProviderFilterFallback(t *testing.T) {
+	newEngine := func() (*stubInlineButtonPlatform, *stubStrictModelAgent, *Engine, *[]string) {
+		p := &stubInlineButtonPlatform{stubPlatformEngine: stubPlatformEngine{n: "inline-only"}}
+		agent := &stubStrictModelAgent{
+			stubModelModeAgent: stubModelModeAgent{
+				model: "gpt-5.5",
+				providers: []ProviderConfig{
+					{Name: "relay", Model: "gpt-5.5"},
+					{Name: "deepseek", Model: "deepseek-v4-flash"},
+				},
+				active: "relay",
+			},
+			models: []ModelOption{
+				{Name: "gpt-5.4"}, {Name: "gpt-5.5"}, {Name: "deepseek-v4-pro"},
+			},
+		}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		var saved []string
+		e.SetProviderModelSaveFunc(func(providerName, model string) error {
+			saved = append(saved, providerName+"/"+model)
+			return nil
+		})
+		return p, agent, e, &saved
+	}
+
+	for _, args := range [][]string{{"all", "switch", "3"}, {"all", "switch", "deepseek-v4-pro"}, {"all", "switch", "gpt-5.4"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			p, agent, e, saved := newEngine()
+			e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, args)
+
+			if got := agent.GetActiveProvider(); got == nil || got.Name != "relay" || got.Model != "gpt-5.5" {
+				t.Fatalf("active provider = %#v, want relay with model gpt-5.5", got)
+			}
+			if len(*saved) != 0 {
+				t.Fatalf("saved provider models = %v, want none", *saved)
+			}
+			if model, _, _ := e.runtimeConfigSnapshot(agent); model != "gpt-5.5" {
+				t.Fatalf("next request model = %q, want gpt-5.5", model)
+			}
+			if sent := strings.Join(p.getSent(), "\n"); !strings.Contains(sent, "Can't tell which provider") {
+				t.Fatalf("reply should explain the refusal:\n%s", sent)
+			}
+		})
+	}
+
+	p, _, e, _ := newEngine()
+	e.cmdModel(p, &Message{SessionKey: "test:user1", ReplyCtx: "ctx"}, []string{"all"})
+	if len(p.buttonRows) != 0 {
+		t.Fatalf("/model all should offer no switch buttons when providers are unknown, got %#v", p.buttonRows)
+	}
+	if !strings.Contains(p.buttonContent, "deepseek-v4-pro") || strings.Contains(p.buttonContent, "(other provider)") {
+		t.Fatalf("/model all should list every model unmarked:\n%s", p.buttonContent)
+	}
+}
+
+func TestCmdModel_ListShowsFullCatalogAsTextOnCardPlatform(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := &stubStrictModelAgent{models: []ModelOption{
+		{Name: "model-first"}, {Name: "model-second"}, {Name: "model-third"},
+		{Name: "model-fourth"}, {Name: "model-fifth"}, {Name: "model-sixth"},
+	}}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	e.cmdModel(p, &Message{SessionKey: "card:user1", ReplyCtx: "ctx"}, []string{"list"})
+	sent := p.getSent()
+	if len(p.repliedCards) != 0 || len(sent) != 1 ||
+		!strings.Contains(sent[0], "1. model-first") || !strings.Contains(sent[0], "6. model-sixth") {
+		t.Fatalf("expected an untruncated text catalog, got %v and %d cards", sent, len(p.repliedCards))
+	}
+}
+
+func TestCmdModel_MarksSavedFamilyVariant(t *testing.T) {
+	p := &stubCardPlatform{stubPlatformEngine: stubPlatformEngine{n: "card"}}
+	agent := &stubStrictModelAgent{
+		stubModelModeAgent: stubModelModeAgent{model: "family-high"},
+		models: []ModelOption{
+			{Name: "other"},
+			{Name: "family", CurrentVariantID: "family-high"},
+		},
+	}
+	e := NewEngine("test", agent, []Platform{p}, t.TempDir(), LangEnglish)
+	t.Cleanup(func() { _ = e.Stop() })
+	msg := &Message{SessionKey: "card:user1", ReplyCtx: "ctx"}
+
+	e.cmdModel(p, msg, []string{"list"})
+	sent := p.getSent()
+	if len(sent) != 1 || !strings.Contains(sent[0], "> 2. family") || strings.Contains(sent[0], "family-high") {
+		t.Fatalf("expected the family to be displayed and marked, got %v", sent)
+	}
+	e.cmdModel(p, msg, nil)
+	if len(p.repliedCards) != 1 {
+		t.Fatalf("expected the model picker card, got %d cards", len(p.repliedCards))
+	}
+	for _, elem := range p.repliedCards[0].Elements {
+		if selectElem, ok := elem.(CardSelect); ok {
+			if selectElem.InitValue != "act:/model switch 2" || agent.GetModel() != "family-high" {
+				t.Fatalf("unexpected selection %q or stored model %q", selectElem.InitValue, agent.GetModel())
+			}
+			return
+		}
+	}
+	t.Fatal("model picker card is missing its selector")
 }
 
 func TestCmdModel_UpdatesActiveProviderModel(t *testing.T) {
@@ -6930,6 +7244,9 @@ func TestSwitchProvider_ResetsAgentModelToProviderDefault(t *testing.T) {
 	e.cmdProvider(p, msg, []string{"switch", "custom"})
 	if got := agent.model; got != "" {
 		t.Fatalf("agent model after switching to a provider without a default = %q, want empty", got)
+	}
+	if got, want := agent.modelWrites, []string{"aiapi/deepseek-v4.1-flash", ""}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("model writes across two provider switches = %q, want %q", got, want)
 	}
 }
 
@@ -17155,6 +17472,91 @@ func (p *slowSendPlatform) Send(ctx context.Context, rc any, content string) err
 	}
 	time.Sleep(p.sendDelay)
 	return p.stubPlatformEngine.Send(ctx, rc, content)
+}
+
+type deadlineBlockingPlatform struct {
+	stubPlatformEngine
+}
+
+func (p *deadlineBlockingPlatform) Send(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func (p *deadlineBlockingPlatform) Reply(ctx context.Context, rc any, content string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Every path that delivers the final answer — plain send, reply and the rich
+// card fallback that calls Send directly — must return when the platform does
+// not answer, instead of holding the turn's goroutine forever.
+func TestPlatformSendPaths_HonourDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &deadlineBlockingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer func() { _ = e.Stop() }()
+
+	cases := []struct {
+		name string
+		call func() error
+	}{
+		{"send", func() error { return e.sendWithError(p, "ctx", "text") }},
+		{"reply", func() error { return e.replyWithError(p, "ctx", "text") }},
+		{"rendered-card-send", func() error { return e.sendAlreadyRenderedWithError(p, "ctx", "text") }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			start := time.Now()
+			err := tc.call()
+			elapsed := time.Since(start)
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("err = %v, want context.DeadlineExceeded", err)
+			}
+			if elapsed > 2*time.Second {
+				t.Fatalf("call took %v; deadline was not applied", elapsed)
+			}
+		})
+	}
+}
+
+type footerDeadlinePlatform struct {
+	stubPlatformEngine
+	inlineSends int
+}
+
+func (p *footerDeadlinePlatform) SendWithStatusFooter(ctx context.Context, rc any, content, footer string) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// A footer send that times out may already have been delivered, so the
+// fallback that resends the same chunk inline must not run: it would use a
+// fresh deadline and show the user a duplicate message.
+func TestSendChunksWithStatusFooter_NoDuplicateAfterDeadline(t *testing.T) {
+	old := platformSendTimeout
+	platformSendTimeout = 80 * time.Millisecond
+	t.Cleanup(func() { platformSendTimeout = old })
+
+	p := &footerDeadlinePlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}}
+	sendFn := func(Platform, any, string) error {
+		p.inlineSends++
+		return nil
+	}
+
+	start := time.Now()
+	if ok := sendChunksWithStatusFooter(context.Background(), p, "ctx", "body", "footer", sendFn); ok {
+		t.Fatal("sendChunksWithStatusFooter = true, want false after footer deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("call took %v; deadline was not applied", elapsed)
+	}
+	if p.inlineSends != 0 {
+		t.Fatalf("inline fallback ran %d time(s); resending after a timeout duplicates the chunk", p.inlineSends)
+	}
 }
 
 // startUnsolicitedReaderWithPartial starts a reader and feeds it a multi-chunk

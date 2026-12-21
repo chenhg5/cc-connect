@@ -32,10 +32,13 @@ type BridgeServer struct {
 	insecure    bool // allow running without token (local dev only)
 	stateMu     sync.RWMutex
 	server      *http.Server
+	serveDone   chan struct{}
 	listening   bool
 	lastError   string
 
 	mu       sync.RWMutex
+	stopping bool
+	conns    map[*websocket.Conn]struct{}
 	adapters map[string]*bridgeAdapter // platform name → adapter
 
 	enginesMu sync.RWMutex
@@ -64,6 +67,9 @@ type bridgeReplyCtx struct {
 	Platform   string `json:"platform"`
 	SessionKey string `json:"session_key"`
 	ReplyCtx   string `json:"reply_ctx"`
+	// SessionID is the session the web user picked when sending; frames
+	// carry it so the web chat only shows output for that session.
+	SessionID string `json:"session_id,omitempty"`
 
 	progressStyle               string `json:"-"`
 	supportsProgressCardPayload bool   `json:"-"`
@@ -113,6 +119,7 @@ type bridgeMessage struct {
 	Type       string            `json:"type"`
 	MsgID      string            `json:"msg_id"`
 	SessionKey string            `json:"session_key"`
+	SessionID  string            `json:"session_id,omitempty"` // run in this session of SessionKey, not the active one
 	UserID     string            `json:"user_id"`
 	UserName   string            `json:"user_name,omitempty"`
 	Content    string            `json:"content"`
@@ -127,6 +134,7 @@ type bridgeCardAction struct {
 	UserID     string `json:"user_id,omitempty"`
 	Type       string `json:"type"`
 	SessionKey string `json:"session_key"`
+	SessionID  string `json:"session_id,omitempty"` // session the clicked card belongs to
 	Action     string `json:"action"`
 	ReplyCtx   string `json:"reply_ctx"`
 	Project    string `json:"project,omitempty"`
@@ -195,6 +203,7 @@ func newBridgeServer(port int, token, path string, corsOrigins []string, insecur
 		corsOrigins: corsOrigins,
 		insecure:    insecure,
 		adapters:    make(map[string]*bridgeAdapter),
+		conns:       make(map[*websocket.Conn]struct{}),
 		engines:     make(map[string]*bridgeEngineRef),
 	}
 }
@@ -215,33 +224,50 @@ func (bs *BridgeServer) RegisterEngine(projectName string, engine *Engine, bp *B
 	bs.engines[projectName] = &bridgeEngineRef{engine: engine, platform: bp}
 }
 
-// Start binds the HTTP/WebSocket endpoint before reporting success.
-func (bs *BridgeServer) Start() error {
-	mux := http.NewServeMux()
+// bridgeMux returns invalid or conflicting ServeMux patterns as startup errors.
+func (bs *BridgeServer) bridgeMux() (mux *http.ServeMux, err error) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err = fmt.Errorf("bridge: invalid WebSocket path %q: %v", bs.path, recovered)
+		}
+	}()
+	mux = http.NewServeMux()
 	mux.HandleFunc(bs.path, bs.handleWS)
-
-	// Session management REST endpoints (with CORS support)
 	mux.HandleFunc("/bridge/sessions", bs.corsHTTP(bs.authHTTP(bs.handleSessions)))
 	mux.HandleFunc("/bridge/sessions/", bs.corsHTTP(bs.authHTTP(bs.handleSessionRoutes)))
+	return mux, nil
+}
+
+// Start binds the HTTP/WebSocket endpoint before reporting success.
+func (bs *BridgeServer) Start() error {
+	mux, err := bs.bridgeMux()
+	if err != nil {
+		bs.recordStartError(err)
+		return err
+	}
 
 	addr := fmt.Sprintf(":%d", bs.port)
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
-		bs.stateMu.Lock()
-		bs.listening = false
-		bs.lastError = err.Error()
-		bs.stateMu.Unlock()
-		return fmt.Errorf("bridge: listen on %s: %w", addr, err)
+		err = fmt.Errorf("bridge: listen on %s: %w", addr, err)
+		bs.recordStartError(err)
+		return err
 	}
 	server := &http.Server{Addr: addr, Handler: mux}
+	bs.mu.Lock()
+	bs.stopping = false
+	bs.mu.Unlock()
+	done := make(chan struct{})
 	bs.stateMu.Lock()
 	bs.server = server
+	bs.serveDone = done
 	bs.listening = true
 	bs.lastError = ""
 	bs.stateMu.Unlock()
 
 	go func() {
-		slog.Info("bridge: server started", "startup_cause", "bridge_started", "addr", addr, "path", bs.path)
+		defer close(done)
+		slog.Info("bridge: server started", "startup_cause", "bridge_started", "addr", ln.Addr(), "path", bs.path)
 		serveErr := server.Serve(ln)
 		bs.stateMu.Lock()
 		bs.listening = false
@@ -254,6 +280,13 @@ func (bs *BridgeServer) Start() error {
 		}
 	}()
 	return nil
+}
+
+func (bs *BridgeServer) recordStartError(err error) {
+	bs.stateMu.Lock()
+	defer bs.stateMu.Unlock()
+	bs.listening = false
+	bs.lastError = err.Error()
 }
 
 // Listening reports whether the bridge endpoint is accepting connections.
@@ -302,14 +335,16 @@ func (bs *BridgeServer) setCORS(w http.ResponseWriter, r *http.Request) {
 // Stop shuts down the server and closes all adapter connections.
 func (bs *BridgeServer) Stop() {
 	bs.mu.Lock()
-	for _, a := range bs.adapters {
-		a.conn.Close()
+	bs.stopping = true
+	for conn := range bs.conns {
+		_ = conn.Close()
 	}
-	bs.adapters = make(map[string]*bridgeAdapter)
+	clear(bs.conns)
+	clear(bs.adapters)
 	bs.mu.Unlock()
 
 	bs.stateMu.RLock()
-	server := bs.server
+	server, done := bs.server, bs.serveDone
 	bs.stateMu.RUnlock()
 	if server != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -317,9 +352,7 @@ func (bs *BridgeServer) Stop() {
 		if err := server.Shutdown(ctx); err != nil && err != http.ErrServerClosed {
 			slog.Debug("bridge: server shutdown failed", "error", err)
 		}
-		bs.stateMu.Lock()
-		bs.listening = false
-		bs.stateMu.Unlock()
+		<-done
 	}
 }
 
@@ -381,7 +414,7 @@ func (bp *BridgePlatform) Reply(ctx context.Context, replyCtx any, content strin
 	if !ok {
 		return fmt.Errorf("bridge: invalid reply context type %T", replyCtx)
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "reply",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -411,6 +444,15 @@ func (bp *BridgePlatform) ReconstructReplyCtx(sessionKey string) (any, error) {
 		return nil, err
 	}
 	return newBridgeReplyCtx(a, sessionKey, replyCtx), nil
+}
+
+// sendFrame sends an outbound frame for rc, tagged with the session the
+// web user picked so replies from different sessions never mix.
+func (bp *BridgePlatform) sendFrame(rc *bridgeReplyCtx, frame map[string]any) error {
+	if rc.SessionID != "" {
+		frame["session_id"] = rc.SessionID
+	}
+	return bp.server.sendToAdapter(rc.Platform, frame)
 }
 
 func newBridgeReplyCtx(a *bridgeAdapter, sessionKey, replyCtx string) *bridgeReplyCtx {
@@ -524,7 +566,7 @@ func (bp *BridgePlatform) SendCard(ctx context.Context, replyCtx any, card *Card
 	if a == nil || !a.capabilities["card"] {
 		return bp.Reply(ctx, replyCtx, card.RenderText())
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "card",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -545,7 +587,7 @@ func (bp *BridgePlatform) SendWithButtons(ctx context.Context, replyCtx any, con
 	if a == nil || !a.capabilities["buttons"] {
 		return bp.Reply(ctx, replyCtx, content)
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "buttons",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -563,7 +605,7 @@ func (bp *BridgePlatform) UpdateMessage(ctx context.Context, replyCtx any, conte
 	if a == nil || !a.capabilities["update_message"] {
 		return ErrNotSupported
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":           "update_message",
 		"session_key":    rc.SessionKey,
 		"preview_handle": rc.ReplyCtx,
@@ -588,7 +630,7 @@ func (bp *BridgePlatform) SendPreviewStart(ctx context.Context, replyCtx any, co
 	a.previewRequests[refID] = ch
 	a.previewMu.Unlock()
 
-	if err := bp.server.sendToAdapter(rc.Platform, map[string]any{
+	if err := bp.sendFrame(rc, map[string]any{
 		"type":        "preview_start",
 		"ref_id":      refID,
 		"session_key": rc.SessionKey,
@@ -603,7 +645,9 @@ func (bp *BridgePlatform) SendPreviewStart(ctx context.Context, replyCtx any, co
 
 	select {
 	case handle := <-ch:
-		return newBridgeReplyCtx(a, rc.SessionKey, handle), nil
+		h := newBridgeReplyCtx(a, rc.SessionKey, handle)
+		h.SessionID = rc.SessionID
+		return h, nil
 	case <-time.After(10 * time.Second):
 		a.previewMu.Lock()
 		delete(a.previewRequests, refID)
@@ -626,7 +670,7 @@ func (bp *BridgePlatform) DeletePreviewMessage(ctx context.Context, previewHandl
 	if a == nil || !a.capabilities["delete_message"] {
 		return ErrNotSupported
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":           "delete_message",
 		"session_key":    rc.SessionKey,
 		"preview_handle": rc.ReplyCtx,
@@ -642,13 +686,13 @@ func (bp *BridgePlatform) StartTyping(ctx context.Context, replyCtx any) (stop f
 	if a == nil || !a.capabilities["typing"] {
 		return func() {}
 	}
-	_ = bp.server.sendToAdapter(rc.Platform, map[string]any{
+	_ = bp.sendFrame(rc, map[string]any{
 		"type":        "typing_start",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
 	})
 	return func() {
-		_ = bp.server.sendToAdapter(rc.Platform, map[string]any{
+		_ = bp.sendFrame(rc, map[string]any{
 			"type":        "typing_stop",
 			"session_key": rc.SessionKey,
 			"reply_ctx":   rc.ReplyCtx,
@@ -665,7 +709,7 @@ func (bp *BridgePlatform) SendAudio(ctx context.Context, replyCtx any, audio []b
 	if a == nil || !a.capabilities["audio"] {
 		return ErrNotSupported
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "audio",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -683,7 +727,7 @@ func (bp *BridgePlatform) SendVideo(ctx context.Context, replyCtx any, video []b
 	if a == nil || !a.capabilities["video"] {
 		return ErrNotSupported
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "video",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -702,7 +746,7 @@ func (bp *BridgePlatform) SendImage(ctx context.Context, replyCtx any, img Image
 	if a == nil || !a.capabilities["image"] {
 		return ErrNotSupported
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "image",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -721,7 +765,7 @@ func (bp *BridgePlatform) SendFile(ctx context.Context, replyCtx any, file FileA
 	if a == nil || !a.capabilities["file"] {
 		return ErrNotSupported
 	}
-	return bp.server.sendToAdapter(rc.Platform, map[string]any{
+	return bp.sendFrame(rc, map[string]any{
 		"type":        "file",
 		"session_key": rc.SessionKey,
 		"reply_ctx":   rc.ReplyCtx,
@@ -815,6 +859,19 @@ func (bs *BridgeServer) handleWS(w http.ResponseWriter, r *http.Request) {
 func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	defer conn.Close()
 
+	bs.mu.Lock()
+	if bs.stopping {
+		bs.mu.Unlock()
+		return
+	}
+	bs.conns[conn] = struct{}{}
+	bs.mu.Unlock()
+	defer func() {
+		bs.mu.Lock()
+		delete(bs.conns, conn)
+		bs.mu.Unlock()
+	}()
+
 	if err := conn.SetReadDeadline(time.Now().Add(90 * time.Second)); err != nil {
 		slog.Debug("bridge: set read deadline failed", "error", err)
 		return
@@ -861,12 +918,25 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	}
 
 	bs.mu.Lock()
+	if _, tracked := bs.conns[conn]; !tracked {
+		bs.mu.Unlock()
+		return
+	}
 	if old, exists := bs.adapters[reg.Platform]; exists {
 		old.conn.Close()
 		slog.Info("bridge: replaced existing adapter", "platform", reg.Platform)
 	}
 	bs.adapters[reg.Platform] = adapter
 	bs.mu.Unlock()
+
+	defer func() {
+		bs.mu.Lock()
+		if bs.adapters[reg.Platform] == adapter {
+			delete(bs.adapters, reg.Platform)
+		}
+		bs.mu.Unlock()
+		slog.Info("bridge: adapter disconnected", "platform", reg.Platform)
+	}()
 
 	if err := writeJSON(conn, &adapter.writeMu, map[string]any{"type": "register_ack", "ok": true}); err != nil {
 		slog.Debug("bridge: write register ack failed", "error", err)
@@ -881,15 +951,6 @@ func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
 	}
 
 	slog.Info("bridge: adapter registered", "platform", reg.Platform, "capabilities", reg.Capabilities)
-
-	defer func() {
-		bs.mu.Lock()
-		if bs.adapters[reg.Platform] == adapter {
-			delete(bs.adapters, reg.Platform)
-		}
-		bs.mu.Unlock()
-		slog.Info("bridge: adapter disconnected", "platform", reg.Platform)
-	}()
 
 	for {
 		if err := conn.SetReadDeadline(time.Now().Add(90 * time.Second)); err != nil {
@@ -958,7 +1019,10 @@ func (a *bridgeAdapter) handleMessage(raw json.RawMessage) {
 		UserName:   m.UserName,
 		Content:    m.Content,
 		ReplyCtx:   newBridgeReplyCtx(a, m.SessionKey, m.ReplyCtx),
+
+		TargetSessionID: m.SessionID,
 	}
+	msg.ReplyCtx.(*bridgeReplyCtx).SessionID = m.SessionID
 
 	for _, img := range m.Images {
 		data, err := base64.StdEncoding.DecodeString(img.Data)
@@ -1033,20 +1097,28 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 		default:
 			return
 		}
-		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.ReplyCtx, responseText, actor)
+		a.dispatchAsPermissionResponse(ref, ca.SessionKey, ca.SessionID, ca.ReplyCtx, responseText, actor)
 		return
 	}
 
 	// askq: — AskUserQuestion answer; forward as a regular message
 	if strings.HasPrefix(ca.Action, "askq:") {
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, ca.Action, actor)
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.SessionID, ca.ReplyCtx, ca.Action, actor)
 		return
 	}
 
 	// cmd: — command shortcut from a card button; forward as a message
 	if strings.HasPrefix(ca.Action, "cmd:") {
 		cmdText := strings.TrimPrefix(ca.Action, "cmd:")
-		a.dispatchAsMessage(ref, ca.SessionKey, ca.ReplyCtx, cmdText, actor)
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.SessionID, ca.ReplyCtx, cmdText, actor)
+		return
+	}
+
+	// A stop button on a card shown in a picked web session must stop that
+	// session's turn; the nav handler only knows the chat key, so route it
+	// through /stop, which honors the picked session.
+	if ca.SessionID != "" && ca.Action == "act:/stop" {
+		a.dispatchAsMessage(ref, ca.SessionKey, ca.SessionID, ca.ReplyCtx, "/stop", actor)
 		return
 	}
 
@@ -1065,22 +1137,23 @@ func (a *bridgeAdapter) handleCardAction(raw json.RawMessage) {
 		return
 	}
 
+	rc := newBridgeReplyCtx(a, ca.SessionKey, ca.ReplyCtx)
+	rc.SessionID = ca.SessionID
 	if a.capabilities["card"] {
-		_ = a.server.sendToAdapter(a.platform, map[string]any{
+		_ = ref.platform.sendFrame(rc, map[string]any{
 			"type":        "card",
 			"session_key": ca.SessionKey,
 			"reply_ctx":   ca.ReplyCtx,
 			"card":        serializeCard(card),
 		})
 	} else {
-		rc := newBridgeReplyCtx(a, ca.SessionKey, ca.ReplyCtx)
 		_ = ref.platform.Reply(context.Background(), rc, card.RenderText())
 	}
 }
 
 // dispatchAsMessage converts a card action into a regular user message
 // and dispatches it to the engine's message handler.
-func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, replyCtx, content, actor string) {
+func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, sessionID, replyCtx, content, actor string) {
 	if ref.platform.handler == nil {
 		return
 	}
@@ -1091,7 +1164,10 @@ func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, repl
 		UserName:   actor,
 		Content:    content,
 		ReplyCtx:   newBridgeReplyCtx(a, sessionKey, replyCtx),
+
+		TargetSessionID: sessionID,
 	}
+	msg.ReplyCtx.(*bridgeReplyCtx).SessionID = sessionID
 	go ref.platform.handler(ref.platform, msg)
 }
 
@@ -1101,7 +1177,7 @@ func (a *bridgeAdapter) dispatchAsMessage(ref *bridgeEngineRef, sessionKey, repl
 // (e.g. user tapped an old "Allow" card after the session was reset) —
 // preventing the literal "allow"/"deny" string from reaching the agent's
 // prompt stream (issue #826).
-func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessionKey, replyCtx, content, actor string) {
+func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessionKey, sessionID, replyCtx, content, actor string) {
 	if ref.platform.handler == nil {
 		return
 	}
@@ -1113,7 +1189,9 @@ func (a *bridgeAdapter) dispatchAsPermissionResponse(ref *bridgeEngineRef, sessi
 		Content:              content,
 		ReplyCtx:             newBridgeReplyCtx(a, sessionKey, replyCtx),
 		IsPermissionResponse: true,
+		TargetSessionID:      sessionID,
 	}
+	msg.ReplyCtx.(*bridgeReplyCtx).SessionID = sessionID
 	go ref.platform.handler(ref.platform, msg)
 }
 
