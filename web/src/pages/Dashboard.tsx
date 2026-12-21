@@ -7,7 +7,7 @@ import {
   FolderIcon,
   StackIcon,
 } from '@phosphor-icons/react';
-import { StatCard, Badge, EmptyState, LoadError, Loading } from '@/components/ui';
+import { StatCard, Badge, EmptyState, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { getStatus } from '@/api/status';
 import { listProjects } from '@/api/projects';
@@ -16,10 +16,10 @@ import { formatUptime, formatTime } from '@/lib/utils';
 
 const MAX_ITEMS = 4;
 
-async function loadDashboard() {
-  const [status, { projects }] = await Promise.all([getStatus(), listProjects()]);
+async function loadDashboard(signal: AbortSignal) {
+  const [status, { projects }] = await Promise.all([getStatus(signal), listProjects(signal)]);
   const lists = await Promise.allSettled((projects || []).map(async ({ name }) => (
-    ((await listSessions(name)).sessions || []).map((session) => ({ ...session, project: name }))
+    ((await listSessions(name, signal)).sessions || []).map((session) => ({ ...session, project: name }))
   )));
   const recentSessions = lists
     .flatMap((list) => (list.status === 'fulfilled' ? list.value : []))
@@ -30,13 +30,14 @@ async function loadDashboard() {
 
 export default function Dashboard() {
   const { t } = useTranslation();
-  const { data, error, reload } = useLoad(loadDashboard);
+  const { data, error, stale, reload } = useLoad(loadDashboard);
 
   if (!data) return error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />;
   const { status, projects, recentSessions } = data;
 
   return (
     <div className="space-y-8 animate-fade-in ">
+      {stale && <StaleNotice onRetry={reload} />}
       {/* Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <StatCard label={t('dashboard.version')} value={status?.version || '-'} />

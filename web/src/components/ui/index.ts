@@ -5,7 +5,7 @@ export { Modal, ModalFooter } from './Modal';
 export { ConfirmDialog } from './ConfirmDialog';
 export { Input, Textarea } from './Input';
 export { EmptyState } from './EmptyState';
-export { LoadError } from './LoadError';
+export { LoadError, StaleNotice } from './LoadError';
 export { Switch, SwitchField } from './Switch';
 export { Select } from './Select';
 export type { SelectOption } from './Select';

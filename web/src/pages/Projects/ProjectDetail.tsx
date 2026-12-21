@@ -20,7 +20,7 @@ import {
   TreeStructureIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, SwitchField } from '@/components/ui';
+import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, StaleNotice, SwitchField } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
@@ -222,7 +222,7 @@ export default function ProjectDetail() {
     return () => window.removeEventListener('cc:refresh', handler);
   }, [fetchAll]);
 
-  const loadWorkspaces = useCallback(() => listWorkspaces(name!), [name]);
+  const loadWorkspaces = useCallback((signal: AbortSignal) => listWorkspaces(name!, signal), [name]);
   const workspaces = useLoad(loadWorkspaces, tab === 'workspaces' && workspaceMode === 'multi-workspace');
   const workspaceBindings = workspaces.data?.bindings || [];
   const workspaceSuggestions = workspaces.data?.suggestions || [];
@@ -652,6 +652,7 @@ export default function ProjectDetail() {
             <>
               <Card>
                 <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{t('projects.workspaceBindings', 'Channel bindings')}</h3>
+                {workspaces.stale && <div className="mb-3"><StaleNotice onRetry={workspaces.reload} /></div>}
                 {!workspaces.data ? (
                   workspaces.error === undefined ? <Loading className="py-8" /> : <LoadError error={workspaces.error} onRetry={workspaces.reload} />
                 ) : workspaceBindings.length === 0 ? (

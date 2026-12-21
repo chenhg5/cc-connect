@@ -503,6 +503,7 @@
   },
   "errors": {
     "loadTitle": "This couldn't be loaded",
+    "stale": "This may be out of date: the last refresh failed.",
     "unreachable": "Can't reach cc-connect. Check that it is running, then try again.",
     "server": "cc-connect answered with an error. Try again, and check its log if this keeps happening.",
     "restart": "cc-connect couldn't be restarted. Try again, or restart it on the server.",

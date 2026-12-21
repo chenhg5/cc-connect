@@ -9,7 +9,7 @@ import {
   PlusIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, Input, Modal, ModalFooter, EmptyState, LoadError, Loading, Select } from '@/components/ui';
+import { Card, Badge, Button, Input, Modal, ModalFooter, EmptyState, LoadError, Loading, StaleNotice, Select } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listProjects } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
@@ -51,7 +51,7 @@ const PLATFORM_OPTIONS: { key: string; label: string; qr?: boolean }[] = [
 export default function ProjectList() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { data, error, reload } = useLoad(listProjects);
+  const { data, error, stale, reload } = useLoad(listProjects);
   const projects = data?.projects || [];
   const [restartTitle, setRestartTitle] = useState('');
 
@@ -111,6 +111,7 @@ export default function ProjectList() {
           <PlusIcon size={16} /> {t('setup.addProject', 'Add project')}
         </Button>
       </div>
+      {stale && <StaleNotice onRetry={reload} />}
 
       {!data ? (
         <LoadError error={error} onRetry={reload} />

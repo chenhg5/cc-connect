@@ -8,7 +8,7 @@ import {
   FileCodeIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, ConfirmDialog, LoadError, Loading } from '@/components/ui';
+import { Card, Button, ConfirmDialog, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { reloadConfig } from '@/api/status';
 import { toast } from '@/store/toast';
@@ -16,8 +16,8 @@ import RestartDialog from '@/components/RestartDialog';
 import api from '@/api/client';
 import GlobalSettings from './GlobalSettings';
 
-async function loadRawConfig() {
-  const text = await api.raw('/config');
+async function loadRawConfig(signal: AbortSignal) {
+  const text = await api.raw('/config', signal);
   if (/^\s*[{[]/.test(text)) {
     try {
       return { format: 'json', content: JSON.stringify(JSON.parse(text), null, 2) };
@@ -31,7 +31,7 @@ async function loadRawConfig() {
 export default function SystemConfig() {
   const { t } = useTranslation();
   const [showRaw, setShowRaw] = useState(false);
-  const { data: raw, error, reload } = useLoad(loadRawConfig, showRaw);
+  const { data: raw, error, stale, reload } = useLoad(loadRawConfig, showRaw);
   const [asking, setAsking] = useState<'restart' | 'reload' | null>(null);
 
   const handleReload = async () => {
@@ -74,7 +74,8 @@ export default function SystemConfig() {
           )}
         </button>
         {showRaw && (
-          <div className="mt-3">
+          <div className="mt-3 space-y-3">
+            {stale && <StaleNotice onRetry={reload} />}
             {!raw ? (
               error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />
             ) : (
