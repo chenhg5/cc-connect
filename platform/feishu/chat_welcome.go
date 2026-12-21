@@ -53,7 +53,7 @@ func (p *Platform) queueChatEntered(event *larkim.P2ChatAccessEventBotP2pChatEnt
 		return
 	}
 	p.mu.RLock()
-	ctx, stopping := p.welcomeCtx, p.lifecycleStopping
+	ctx, stopping := p.eventCtx, p.lifecycleStopping
 	p.mu.RUnlock()
 	if stopping {
 		return

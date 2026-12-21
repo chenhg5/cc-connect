@@ -147,8 +147,10 @@ type replyContext struct {
 type Platform struct {
 	strictInbound              bool
 	strictEngine               *core.Engine // bound by Engine before Start; immutable while running
-	welcomeCtx                 context.Context
-	welcomeCancel              context.CancelFunc
+	eventCtx                   context.Context
+	eventCancel                context.CancelFunc
+	groupVoiceTranscripts      map[string]*groupVoiceTranscriptQueue
+	voiceTranscriber           func(context.Context, *core.AudioAttachment) (string, error)
 	welcomeWorkers             atomic.Int32
 	mu                         sync.RWMutex
 	localizer                  atomic.Pointer[core.Localizer]
@@ -429,11 +431,9 @@ func New(opts map[string]any) (core.Platform, error) {
 	return newPlatform("feishu", lark.FeishuBaseUrl, opts)
 }
 
-// parseGroupReplyAllChats parses the optional comma-separated chat allowlist
-// used to bypass the Feishu @mention gate for selected group chats. TOML
-// arrays are accepted as well so callers can use either a compact string or
-// an explicit list.
-func parseGroupReplyAllChats(raw any) (map[string]struct{}, error) {
+// parseGroupChatList parses a chat allowlist from a comma-separated
+// string or an explicit TOML array.
+func parseGroupChatList(raw any) (map[string]struct{}, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -588,9 +588,13 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	skipWhenMentionOthers, _ := opts["skip_when_mention_others"].(bool)
-	groupReplyAllChats, err := parseGroupReplyAllChats(opts["group_reply_all_chats"])
+	groupReplyAllChats, err := parseGroupChatList(opts["group_reply_all_chats"])
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid group_reply_all_chats: %w", name, err)
+	}
+	groupVoiceChats, err := parseGroupChatList(opts["group_voice_transcript_chats"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid group_voice_transcript_chats: %w", name, err)
 	}
 	// require_mention = false is equivalent to group_reply_all = true:
 	// both mean "respond to all group messages without needing an @mention".
@@ -713,6 +717,9 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if strictInbound && groupChatHistoryShare {
 		return nil, fmt.Errorf("%s: strict_inbound_admission cannot be combined with group_chat_history_share", name)
 	}
+	if strictInbound && len(groupVoiceChats) != 0 {
+		return nil, fmt.Errorf("%s: strict_inbound_admission cannot be combined with group_voice_transcript_chats", name)
+	}
 	if _, ok := opts["strict_inbound_admission"]; ok {
 		if _, valid := opts["strict_inbound_admission"].(bool); !valid {
 			return nil, fmt.Errorf("%s: strict_inbound_admission must be a boolean", name)
@@ -762,11 +769,12 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 
 	clientOpts := feishuClientOptions(domain)
 
-	welcomeCtx, welcomeCancel := context.WithCancel(context.Background())
+	eventCtx, eventCancel := context.WithCancel(context.Background())
 	base := &Platform{
 		strictInbound:              strictInbound,
-		welcomeCtx:                 welcomeCtx,
-		welcomeCancel:              welcomeCancel,
+		eventCtx:                   eventCtx,
+		eventCancel:                eventCancel,
+		groupVoiceTranscripts:      newGroupVoiceTranscriptQueues(groupVoiceChats),
 		welcomeDisabled:            hasWelcomeSetting && !welcomeEnabled,
 		welcomeMessage:             welcomeMessage,
 		platformName:               name,
@@ -963,8 +971,8 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	p.inboundCoalesceMu.Unlock()
 	p.mu.Lock()
 	p.handler = handler
-	if p.welcomeCtx == nil || p.welcomeCtx.Err() != nil {
-		p.welcomeCtx, p.welcomeCancel = context.WithCancel(context.Background())
+	if p.eventCtx == nil || p.eventCtx.Err() != nil {
+		p.eventCtx, p.eventCancel = context.WithCancel(context.Background())
 	}
 	p.lifecycleStopping = false
 	p.lifecycleReady = false
@@ -2387,7 +2395,11 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 
-	if p.dedup.IsDuplicate(messageID) {
+	chatType := stringValue(msg.ChatType)
+	// Transcript-only audio deduplicates at queue admission, after obtaining
+	// a slot. Other events retain the normal ingress deduplication.
+	transcriptAudio := chatType == "group" && msgType == "audio" && p.groupVoiceTranscripts[chatID] != nil
+	if !transcriptAudio && p.dedup.IsDuplicate(messageID) {
 		slog.Debug(p.tag()+": duplicate message ignored", "message_id", messageID)
 		return nil
 	}
@@ -2404,9 +2416,8 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		}
 	}
 
-	chatType := ""
-	if msg.ChatType != nil {
-		chatType = *msg.ChatType
+	if chatType == "group" && p.handleGroupVoiceTranscript(msg, chatID, userID, senderType, createTimeMs) {
+		return nil
 	}
 	groupReplyAllForChat := p.groupReplyAllForChat(chatID)
 	mentionCount := len(msg.Mentions)
@@ -6882,8 +6893,8 @@ func (p *Platform) updateCardEntity(ctx context.Context, h *feishuPreviewHandle,
 func (p *Platform) Stop() error {
 	p.mu.Lock()
 	p.lifecycleStopping = true
-	if p.welcomeCancel != nil {
-		p.welcomeCancel()
+	if p.eventCancel != nil {
+		p.eventCancel()
 	}
 	p.mu.Unlock()
 	if p.isWSPrimary && p.sharedGroup != nil {

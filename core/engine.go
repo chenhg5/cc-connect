@@ -2996,6 +2996,9 @@ func (e *Engine) Start() error {
 		if async, ok := p.(AsyncRecoverablePlatform); ok {
 			async.SetLifecycleHandler(e)
 		}
+		if voice, ok := p.(voiceTranscriberAware); ok {
+			voice.SetVoiceTranscriber(e.speech.transcriber())
+		}
 		if err := p.Start(e.handleMessage); err != nil {
 			if IsAddrInUseError(err) {
 				slog.Warn("platform start failed", "startup_cause", "listener_addr_in_use", "project", e.name, "platform", p.Name(), "error", err)

@@ -112,6 +112,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 # enable_image_gallery = false # 可选：多图回传时每 5 张合成一条图集卡片，需要开启卡片
 # thread_isolation = true    # 可选：按飞书 thread/root 隔离群聊会话
 # group_reply_all_chats = ["oc_group_a", "oc_group_b"] # 可选：仅指定群无需 @机器人
+# group_voice_transcript_chats = ["oc_group_a"] # 可选：指定群的语音只回复转录
 # [projects.platforms.options.group_allow_from] # 可选：按群覆盖 allow_from（未列出的群沿用全局 allow_from）
 # oc_group_a = "ou_admin_open_id"
 # oc_group_b = ["ou_user_1", "ou_user_2"]
@@ -129,6 +130,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > 如果应用没有交互卡片权限，或后台未配置卡片回调，可将 `enable_feishu_card = false`，让所有命令统一走纯文本回复，避免卡片发送失败后用户看不到内容。
 > `group_reply_all_chats` 可使用逗号分隔字符串（如 `"oc_group_a,oc_group_b"`）或字符串数组。非空列表仅让指定群绕过 @ 过滤，并优先于全局 `group_reply_all` 和 `require_mention`；其他群保留原有提及、@all 和已参与话题的附件规则。未配置或为空时沿用原有默认行为。此设置不放宽 `allow_from`、`allow_chat` 或 `group_only`，私聊行为不变。
 > `group_allow_from` 可按群聊 `chat_id` 单独覆盖全局 `allow_from`（值为逗号分隔字符串或字符串数组，支持 `"*"`），同时作用于群消息、交互卡片回调和单人群免 @；未列出的群与私聊仍沿用全局 `allow_from`。
+> `group_voice_transcript_chats` 接受逗号分隔字符串或字符串数组，省略或留空时保留原有消息路由。请配置 `[speech]`，同一群只在一个平台条目开启。指定群中获准用户的语音（含 @ 机器人的语音）在原语音下收到带发送者归属的文字回复，转录失败时会尝试回复一条文字提示。群和发送者仍须通过 `allow_chat`、`group_allow_from` / `allow_from`。群内按入队顺序串行回复，等待队列满时等空位。若语音时间戳早于此前已接纳消息的最新时间戳，该条仍会转录，并在同一条回复中注明迟到处理和原发送时间（UTC）。一小时内的重试去重从接纳时起算。该模式不能与 `strict_inbound_admission` 同时开启。
 > 如果开启 `thread_isolation = true`，群聊里每个根消息 / reply thread 会对应一个独立 agent session；私聊行为保持原样。
 > `group_chat_history_share = true` 时，cc-connect 只在内存中保留当前进程观察到的、允许访问的群聊 text/post 消息，并在下一次明确 @ 机器人且真正进入 agent turn 时注入；未 @ 的消息不会触发回复。`/status` 等由 cc-connect 处理的命令不会消费这段待处理上下文，`/new` 会清空对应主频道或话题的上下文。
 > `solo_chat_reply_all = true` 时，群成员恰好是一个人和这个机器人的群里，没有 @ 任何人的消息也会交给 agent；@ 了别人却没 @ 机器人的消息仍不触发。详见 [飞书单人群免 @](feishu-solo-chat.md)（[English](feishu-solo-chat.en.md) · [Русский](feishu-solo-chat.ru.md)）。
@@ -241,7 +243,7 @@ Each group is uploaded completely before publication. Internal network/token-ref
 
 配置完权限后，点击「申请发布」使权限生效。
 
-如果启用了 `group_reply_all`、`group_reply_all_chats`、`group_chat_history_share` 或 `solo_chat_reply_all`，必须为应用申请并发布 `im:message.group_msg`，否则飞书只会向机器人推送被 @ 的群消息，免 @ 回复及未提及消息的共享上下文无法生效。本地配置不会自动授予权限或补齐飞书未推送的事件。群上下文共享不会回溯 cc-connect 启动前的历史，也不会持久化待处理消息。`solo_chat_reply_all` 还需要 `im:chat:readonly` 来读取群成员数。
+群内免 @ 回复、群上下文共享、单人群免 @ 和未 @ 的语音转录均需要为应用申请并发布 `im:message.group_msg`。本地配置不会自动授予权限或补齐飞书未推送的事件。群上下文共享不会回溯 cc-connect 启动前的历史，也不会持久化待处理消息。`solo_chat_reply_all` 还需要 `im:chat:readonly` 来读取群成员数。
 
 ---
 

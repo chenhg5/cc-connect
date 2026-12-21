@@ -318,6 +318,9 @@ const (
 	MsgProviderLinkGlobal          MsgKey = "provider_link_global"
 	MsgProviderLinked              MsgKey = "provider_linked"
 
+	MsgGroupVoiceTranscriptTitle     MsgKey = "group_voice_transcript_title"
+	MsgGroupVoiceTranscriptFailed    MsgKey = "group_voice_transcript_failed"
+	MsgGroupVoiceTranscriptLate      MsgKey = "group_voice_transcript_late"
 	MsgVoiceNotEnabled               MsgKey = "voice_not_enabled"
 	MsgVoiceUsingPlatformRecognition MsgKey = "voice_using_platform_recognition"
 	MsgVoiceNoFFmpeg                 MsgKey = "voice_no_ffmpeg"
@@ -2274,6 +2277,24 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "✅ 已關聯服務商 **%s** 到目前專案。",
 		LangJapanese:           "✅ プロバイダー **%s** をこのプロジェクトにリンクしました。",
 		LangSpanish:            "✅ Proveedor **%s** vinculado a este proyecto.",
+	},
+	MsgGroupVoiceTranscriptTitle: {
+		LangEnglish: "🎙 Group voice transcript", LangChinese: "🎙 群语音转录", LangTraditionalChinese: "🎙 群語音轉錄",
+		LangJapanese: "🎙 グループ音声の文字起こし", LangSpanish: "🎙 Transcripción de voz del grupo",
+	},
+	MsgGroupVoiceTranscriptFailed: {
+		LangEnglish:            "Could not transcribe this voice note.",
+		LangChinese:            "无法转录这条语音。",
+		LangTraditionalChinese: "無法轉錄這則語音。",
+		LangJapanese:           "この音声メッセージを文字起こしできませんでした。",
+		LangSpanish:            "No se pudo transcribir este mensaje de voz.",
+	},
+	MsgGroupVoiceTranscriptLate: {
+		LangEnglish:            "This voice note arrived out of order and was processed late (original send time: %s).",
+		LangChinese:            "这条语音迟到，已按接纳顺序处理（原发送时间：%s）。",
+		LangTraditionalChinese: "這則語音遲到，已按接納順序處理（原傳送時間：%s）。",
+		LangJapanese:           "この音声メッセージは順序が前後して届いたため、受け付けた順に処理しました（元の送信時刻：%s）。",
+		LangSpanish:            "Este mensaje de voz llegó fuera de orden y se procesó más tarde (hora de envío original: %s).",
 	},
 	MsgVoiceNotEnabled: {
 		LangEnglish:            "🎙 Voice messages are not enabled. Please configure `[speech]` in config.toml.",
@@ -6063,6 +6084,16 @@ func (i *I18n) T(key MsgKey) string {
 func (i *I18n) Tf(key MsgKey, args ...interface{}) string {
 	template := i.T(key)
 	return fmt.Sprintf(template, args...)
+}
+
+// IsGroupVoiceTranscriptTitle recognizes a transcript reply across bot locales.
+func IsGroupVoiceTranscriptTitle(title string) bool {
+	for _, translated := range messages[MsgGroupVoiceTranscriptTitle] {
+		if title == translated {
+			return true
+		}
+	}
+	return false
 }
 
 func formatDurationI18n(d time.Duration, lang Language) string {
