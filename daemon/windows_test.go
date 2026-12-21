@@ -121,6 +121,73 @@ func TestWindowsTaskMatchesActionRequiresExactAction(t *testing.T) {
 	}
 }
 
+func TestWindowsTaskCreateDisablesTimeLimitAndBatteryStop(t *testing.T) {
+	orig := runPowerShell
+	t.Cleanup(func() { runPowerShell = orig })
+
+	var script string
+	runPowerShell = func(s string) (string, error) {
+		script = s
+		return "", nil
+	}
+
+	if err := createWindowsTask(`C:\Users\me\.cc-connect\cc-connect-daemon.vbs`); err != nil {
+		t.Fatalf("createWindowsTask() error = %v", err)
+	}
+	for _, want := range []string{
+		`New-ScheduledTaskSettingsSet`,
+		`-ExecutionTimeLimit (New-TimeSpan -Seconds 0)`,
+		`-AllowStartIfOnBatteries`,
+		`-DontStopIfGoingOnBatteries`,
+		`-Settings $settings`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("create script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+func TestWindowsTaskRepairSettingsAppliesTheSameSettings(t *testing.T) {
+	orig := runPowerShell
+	t.Cleanup(func() { runPowerShell = orig })
+
+	var script string
+	runPowerShell = func(s string) (string, error) {
+		script = s
+		return "", nil
+	}
+
+	if err := repairWindowsTaskSettings(); err != nil {
+		t.Fatalf("repairWindowsTaskSettings() error = %v", err)
+	}
+	for _, want := range []string{
+		windowsTaskSettingsExpr,
+		`Set-ScheduledTask -TaskName`,
+		`-Settings $settings`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("repair script missing %q:\n%s", want, script)
+		}
+	}
+}
+
+func TestWindowsTaskRepairSettingsReportsFailure(t *testing.T) {
+	orig := runPowerShell
+	t.Cleanup(func() { runPowerShell = orig })
+
+	runPowerShell = func(string) (string, error) {
+		return "Access is denied.", os.ErrPermission
+	}
+
+	err := repairWindowsTaskSettings()
+	if err == nil {
+		t.Fatal("repairWindowsTaskSettings() error = nil for a failing PowerShell call")
+	}
+	if !strings.Contains(err.Error(), "Access is denied.") {
+		t.Fatalf("error = %v, want the PowerShell output included", err)
+	}
+}
+
 func TestPowerShellLiteralEscapesSingleQuotes(t *testing.T) {
 	got := powerShellLiteral(`C:\Users\O'Brien\.cc-connect`)
 	want := `'C:\Users\O''Brien\.cc-connect'`

@@ -671,6 +671,30 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// SessionModelStarter is an optional interface for agents that can start or
+// resume a session with a model override without mutating the agent's default
+// model. It is required for model_scope = "session".
+type SessionModelStarter interface {
+	StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error)
+}
+
+// SessionReasoningEffortStarter is an optional interface for agents that can
+// start or resume a session with a per-session model and reasoning effort
+// without mutating the agent's defaults. It lets /reasoning pin an effort to
+// one session under model_scope = "session". An empty model or effort means
+// the agent default.
+type SessionReasoningEffortStarter interface {
+	StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (AgentSession, error)
+}
+
+// PinnedModelProviderResolver is an optional interface for SessionModelStarter
+// agents that start a pinned model on whichever configured provider serves it,
+// not only on the active provider. For them a provider switch only warns about
+// a pin that no configured provider serves.
+type PinnedModelProviderResolver interface {
+	ResolvesPinnedModelProvider() bool
+}
+
 // ReasoningEffortSwitcher is an optional interface for agents that support
 // runtime switching of reasoning effort.
 type ReasoningEffortSwitcher interface {
@@ -681,9 +705,10 @@ type ReasoningEffortSwitcher interface {
 
 // ModelOption describes a selectable model.
 type ModelOption struct {
-	Name  string // model identifier passed to CLI
-	Desc  string // short description (display_name or empty)
-	Alias string // optional short alias for the /model command (e.g. "codex" for "gpt-5.3-codex")
+	Name             string // model identifier passed to CLI
+	Desc             string // short description (display_name or empty)
+	Alias            string // optional short alias for the /model command (e.g. "codex" for "gpt-5.3-codex")
+	CurrentVariantID string // saved model ID represented by this option, if collapsed
 }
 
 // UsageReporter is an optional interface for agents that can report account or
@@ -837,6 +862,12 @@ var ErrSessionDeletionNotSupported = errors.New("agent does not support session 
 // that still exists.
 type SessionDeleter interface {
 	DeleteSession(ctx context.Context, sessionID string) error
+}
+
+// SessionResumeCommandProvider supplies a terminal command for a native session.
+// It returns an empty string when the session cannot be resumed by command.
+type SessionResumeCommandProvider interface {
+	SessionResumeCommand(sessionID string) string
 }
 
 type SessionTitleProvider interface {

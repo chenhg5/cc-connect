@@ -35,7 +35,7 @@ func TestOpenCodeReasoningEffortSwitcher(t *testing.T) {
 	}
 
 	agent.(*Agent).SetModel("aiapi/deepseek-v4.1-flash")
-	want := []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+	want := []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 	if got := switcher.AvailableReasoningEfforts(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("available reasoning efforts = %v, want %v", got, want)
 	}

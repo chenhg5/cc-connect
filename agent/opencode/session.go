@@ -29,38 +29,40 @@ import (
 // Each Send() launches a new `opencode run --format json` process
 // with --session for conversation continuity.
 type opencodeSession struct {
-	cmd               string
-	extraArgs         []string // extra args from cmd, prepended before opencode args
-	workDir           string
-	model             string
-	reasoningEffort   string
-	mode              string
-	agentName         string
-	extraEnv          []string
-	events            chan core.Event
-	chatID            atomic.Value // stores string — OpenCode session ID
-	ctx               context.Context
-	cancel            context.CancelFunc
-	wg                sync.WaitGroup
-	turnMu            sync.Mutex // held from Send through the matching readLoop exit
-	launchMu          sync.Mutex // excludes Close while cmd.Start and wg.Add run
-	closeOnce         sync.Once  // concurrent Close calls share one shutdown
-	alive             atomic.Bool
-	expectingContinue atomic.Bool // true when compaction_continue received, waiting for next step
-	resultSent        atomic.Bool // true when EventResult has been sent for this turn
-	errorSent         atomic.Bool // true when an explicit agent error has been sent for this turn
-	textSent          atomic.Bool // true when this turn streamed visible answer text
-	prepareMu         sync.Mutex
-	prepared          bool // true once the resumed session's question permission is settled (applied or given up)
-	prepareAttempts   int  // preparation attempts made so far; guarded by prepareMu, like prepared
-	usageMu           sync.Mutex
-	lastUsage         *core.ContextUsage // most recent step-finish usage, see GetContextUsage
-	textPartsMu       sync.Mutex
-	seenTextParts     map[string]struct{} // completed text part IDs already emitted, to suppress replays
-	dedupeTextParts   bool                // run transport dedupes part IDs; server transport tracks tails itself
+	cmd                string
+	extraArgs          []string // extra args from cmd, prepended before opencode args
+	workDir            string
+	model              string
+	variant            string // --variant; set by the agent before the first Send
+	mode               string
+	agentName          string
+	extraEnv           []string
+	events             chan core.Event
+	chatID             atomic.Value // stores string — OpenCode session ID
+	ctx                context.Context
+	cancel             context.CancelFunc
+	wg                 sync.WaitGroup
+	turnMu             sync.Mutex // held from Send through the matching readLoop exit
+	launchMu           sync.Mutex // excludes Close while cmd.Start and wg.Add run
+	permissionFlagOnce sync.Once
+	permissionFlag     string
+	closeOnce          sync.Once // concurrent Close calls share one shutdown
+	alive              atomic.Bool
+	expectingContinue  atomic.Bool // true when compaction_continue received, waiting for next step
+	resultSent         atomic.Bool // true when EventResult has been sent for this turn
+	errorSent          atomic.Bool // true when an explicit agent error has been sent for this turn
+	textSent           atomic.Bool // true when this turn streamed visible answer text
+	prepareMu          sync.Mutex
+	prepared           bool // true once the resumed session's question permission is settled (applied or given up)
+	prepareAttempts    int  // preparation attempts made so far; guarded by prepareMu, like prepared
+	usageMu            sync.Mutex
+	lastUsage          *core.ContextUsage // most recent step-finish usage, see GetContextUsage
+	textPartsMu        sync.Mutex
+	seenTextParts      map[string]struct{} // completed text part IDs already emitted, to suppress replays
+	dedupeTextParts    bool                // run transport dedupes part IDs; server transport tracks tails itself
 }
 
-func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, reasoningEffort, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
+func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	s := &opencodeSession{
@@ -68,7 +70,6 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 		extraArgs:       extraArgs,
 		workDir:         workDir,
 		model:           model,
-		reasoningEffort: reasoningEffort,
 		mode:            mode,
 		agentName:       agentName,
 		extraEnv:        extraEnv,
@@ -744,8 +745,8 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	if s.model != "" {
 		args = append(args, "--model", s.model)
 	}
-	if s.reasoningEffort != "" {
-		args = append(args, "--variant", s.reasoningEffort)
+	if s.variant != "" {
+		args = append(args, "--variant", s.variant)
 	}
 	// The working directory reaches opencode as the process cwd and $PWD in
 	// Send (see opencodeRunEnv). `opencode run` has no --dir flag in
@@ -754,10 +755,12 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	// Enable thinking blocks.
 	args = append(args, "--thinking")
 
-	// In yolo/auto mode, skip permission prompts entirely so headless
-	// runs don't get stuck with auto-rejected external-directory ops.
+	// Current clients auto-approve requests subject to explicit deny rules.
 	if s.mode == "yolo" {
-		args = append(args, "--dangerously-skip-permissions")
+		s.permissionFlagOnce.Do(func() {
+			s.permissionFlag = s.detectRunPermissionFlag()
+		})
+		args = append(args, s.permissionFlag)
 	}
 
 	for _, imagePath := range imagePaths {
@@ -768,6 +771,26 @@ func (s *opencodeSession) buildRunArgs(prompt string, imagePaths []string, chatI
 	}
 
 	return args
+}
+
+// detectRunPermissionFlag preserves the legacy option for older CLI builds.
+func (s *opencodeSession) detectRunPermissionFlag() string {
+	ctx, cancel := context.WithTimeout(s.ctx, 3*time.Second)
+	defer cancel()
+	args := append(append([]string(nil), s.extraArgs...), "run", "--help")
+	cmd := exec.CommandContext(ctx, s.cmd, args...)
+	cmd.Dir = s.workDir
+	cmd.Env = opencodeRunEnv(s.workDir, s.extraEnv)
+	cmd.WaitDelay = time.Second
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		for _, field := range strings.Fields(string(out)) {
+			if strings.TrimRight(field, ",") == "--auto" {
+				return "--auto"
+			}
+		}
+	}
+	return "--dangerously-skip-permissions"
 }
 
 func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
@@ -831,7 +854,7 @@ func (s *opencodeSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBu
 	}
 
 	stderrMsg := stderrBuf.String()
-	if waitErr != nil {
+	if waitErr != nil && !errors.Is(waitErr, exec.ErrWaitDelay) {
 		s.alive.Store(false)
 		slog.Error("opencodeSession: process error", "error", waitErr, "stderr", truncate(stderrMsg, 500))
 		if strings.Contains(stderrMsg, "Session not found") {
@@ -1265,6 +1288,13 @@ func (s *opencodeSession) SpawnsProcessPerTurn() bool {
 }
 
 var _ core.PerTurnProcessSession = (*opencodeSession)(nil)
+
+// GetModel returns the model this session was started with.
+func (s *opencodeSession) GetModel() string { return s.model }
+
+// GetReasoningEffort returns the variant this session runs with, which can
+// differ from the agent default when the effort is pinned per session.
+func (s *opencodeSession) GetReasoningEffort() string { return s.variant }
 
 func (s *opencodeSession) Alive() bool {
 	return s.alive.Load()

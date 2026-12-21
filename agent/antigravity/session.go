@@ -32,6 +32,7 @@ type antigravitySession struct {
 	model            string
 	effort           string
 	mode             string
+	stepProgress     bool
 	timeout          time.Duration
 	extraEnv         []string
 	events           chan core.Event
@@ -340,6 +341,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 	hasResponse := false
 	reportedError := false
 	parser := newAgyOutputParser()
+	parser.stepProgress = as.stepProgress
 	defer func() {
 		for _, f := range tempFiles {
 			_ = os.Remove(f)
@@ -447,7 +449,9 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			if event.Type == core.EventError {
 				reportedError = true
 			}
-			if event.Type == core.EventText && strings.TrimSpace(event.Content) != "" {
+			// Stream text counts as an answer only when the model wrote it;
+			// synthetic update_steps progress must not mask an empty response.
+			if event.Type == core.EventText && strings.TrimSpace(event.Content) != "" && (!isStreamEvent || parser.hasText) {
 				hasResponse = true
 			}
 			select {

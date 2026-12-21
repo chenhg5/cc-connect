@@ -1055,18 +1055,19 @@ type serverSession struct {
 // started by the first turn (see acquireTurnServer): a conversation that never
 // runs a prompt must not keep an `opencode serve` process alive, and a
 // conversation that goes idle releases its process again.
-func newServerSession(ctx context.Context, serveCfg opencodeServeConfig, model, reasoningEffort, mode, agentName, resumeID string) (*serverSession, error) {
-	return newServerSessionOn(ctx, nil, serveCfg, model, reasoningEffort, mode, agentName, resumeID)
+func newServerSession(ctx context.Context, serveCfg opencodeServeConfig, model, variant, mode, agentName, resumeID string) (*serverSession, error) {
+	return newServerSessionOn(ctx, nil, serveCfg, model, variant, mode, agentName, resumeID)
 }
 
 // newServerSessionOn builds a session around srv, which may be nil: the first
 // turn then attaches one. Split out from newServerSession so tests can drive the
 // session against a stub server.
-func newServerSessionOn(ctx context.Context, srv *opencodeServer, serveCfg opencodeServeConfig, model, reasoningEffort, mode, agentName, resumeID string) (*serverSession, error) {
-	inner, err := newOpencodeSession(ctx, serveCfg.cmd, serveCfg.extraArgs, serveCfg.workDir, model, reasoningEffort, mode, agentName, resumeID, serveCfg.extraEnv)
+func newServerSessionOn(ctx context.Context, srv *opencodeServer, serveCfg opencodeServeConfig, model, variant, mode, agentName, resumeID string) (*serverSession, error) {
+	inner, err := newOpencodeSession(ctx, serveCfg.cmd, serveCfg.extraArgs, serveCfg.workDir, model, mode, agentName, resumeID, serveCfg.extraEnv)
 	if err != nil {
 		return nil, err
 	}
+	inner.variant = variant
 	// The server transport tracks cumulative part text and replay tails itself
 	// (partText/seenParts); a replay deliberately re-dispatches a known part id
 	// with only the missing tail, which the run transport's duplicate-id guard
@@ -1220,10 +1221,10 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 			if model == nil {
 				model = srv.lastAssistantModel(s.inner.ctx, sessionID, s.workDir)
 			}
-			done <- srv.summarizeSession(s.inner.ctx, sessionID, model, s.inner.reasoningEffort)
+			done <- srv.summarizeSession(s.inner.ctx, sessionID, model, s.inner.variant)
 			return
 		}
-		err := srv.sendMessage(s.inner.ctx, sessionID, parts, s.agentName, s.model, s.inner.reasoningEffort)
+		err := srv.sendMessage(s.inner.ctx, sessionID, parts, s.agentName, s.model, s.inner.variant)
 		if isSessionMissing(err) {
 			slog.Warn("opencode server session: stored session no longer exists, starting a fresh one",
 				"session_id", sessionID)
@@ -1233,7 +1234,7 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 				done <- cerr
 				return
 			}
-			err = srv.sendMessage(s.inner.ctx, fresh, parts, s.agentName, s.model, s.inner.reasoningEffort)
+			err = srv.sendMessage(s.inner.ctx, fresh, parts, s.agentName, s.model, s.inner.variant)
 		}
 		done <- err
 	}()

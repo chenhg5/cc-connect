@@ -32,11 +32,11 @@ const defaultOpencodeBin = "opencode"
 //
 // Modes:
 //   - "default": standard mode
-//   - "yolo":    auto mode (opencode run is auto by default in non-interactive mode)
+//   - "yolo":    auto mode (uses the permission flag supported by the installed CLI)
 type Agent struct {
 	workDir              string
 	model                string
-	reasoningEffort      string
+	variant              string // passed as --variant (model variant / reasoning effort)
 	mode                 string
 	transport            string        // "run" (default) or "server" — see server_session.go
 	stallTimeout         time.Duration // server transport: silence before a turn is aborted (0 = default, negative = off)
@@ -77,8 +77,13 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir = "."
 	}
 	model, _ := opts["model"].(string)
-	reasoningEffort, _ := opts["reasoning_effort"].(string)
-	reasoningEffort = normalizeOpencodeReasoningEffort(reasoningEffort)
+	variant, _ := opts["variant"].(string)
+	if strings.TrimSpace(variant) == "" {
+		variant, _ = opts["reasoning_effort"].(string)
+		variant = normalizeOpencodeReasoningEffort(variant)
+	} else {
+		variant = normalizeVariant(variant)
+	}
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	transport, _ := opts["opencode_transport"].(string)
@@ -109,13 +114,13 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 
 	if _, err := exec.LookPath(cmd); err != nil {
-		return nil, fmt.Errorf("opencode: %q CLI not found in PATH, install from: https://github.com/opencode-ai/opencode", cmd)
+		return nil, fmt.Errorf("opencode: %q CLI not found in PATH, install from: https://opencode.ai/download", cmd)
 	}
 
 	return &Agent{
 		workDir:              workDir,
 		model:                model,
-		reasoningEffort:      reasoningEffort,
+		variant:              variant,
 		mode:                 mode,
 		transport:            transport,
 		stallTimeout:         stallTimeout,
@@ -131,21 +136,28 @@ func New(opts map[string]any) (core.Agent, error) {
 }
 
 func (a *Agent) SetReasoningEffort(effort string) {
+	if strings.TrimSpace(effort) == "" {
+		a.mu.Lock()
+		a.variant = ""
+		a.mu.Unlock()
+		slog.Info("opencode: variant cleared")
+		return
+	}
 	normalized := normalizeOpencodeReasoningEffort(effort)
 	if normalized == "" {
 		slog.Warn("opencode: ignoring unknown reasoning effort", "reasoning_effort", effort)
 		return
 	}
 	a.mu.Lock()
-	a.reasoningEffort = normalized
+	a.variant = normalized
 	a.mu.Unlock()
-	slog.Info("opencode: reasoning effort changed", "reasoning_effort", normalized)
+	slog.Info("opencode: variant changed", "variant", normalized)
 }
 
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
-	return a.reasoningEffort
+	return a.variant
 }
 
 // AvailableReasoningEfforts lists the levels /reasoning may switch to. OpenCode
@@ -248,6 +260,29 @@ func normalizeModelOptions(models []core.ModelOption) []core.ModelOption {
 	return normalized
 }
 
+// normalizeVariant trims the value and maps common aliases to OpenCode's
+// variant names. Unknown values are kept as given, because variants are
+// provider-specific.
+func normalizeVariant(raw string) string {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "off", "disabled", "disable":
+		return "none"
+	case "min":
+		return "minimal"
+	case "med":
+		return "medium"
+	case "x-high", "extra-high", "extra_high":
+		return "xhigh"
+	case "maximum":
+		return "max"
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(v)
+	default:
+		return v
+	}
+}
+
 func normalizeMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "yolo", "auto", "force", "bypasspermissions":
@@ -302,8 +337,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	if a.model != "" {
 		opts["model"] = a.model
 	}
-	if a.reasoningEffort != "" {
-		opts["reasoning_effort"] = a.reasoningEffort
+	if a.variant != "" {
+		opts["variant"] = a.variant
+		opts["reasoning_effort"] = a.variant
 	}
 	if a.agentName != "" {
 		opts["agent"] = a.agentName
@@ -591,9 +627,31 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "", "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default.
+// When the model belongs to a configured provider, that provider's env is
+// used for this session only; the shared active provider is unchanged.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
+}
+
+// StartSessionWithReasoningEffort starts or resumes a session with a
+// per-session model and reasoning effort (passed as --variant) without
+// changing the agent defaults. An empty model or effort uses the default.
+func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, variantOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
-	reasoningEffort := a.reasoningEffort
+	variant := a.variant
+	if variantOverride != "" {
+		variant = variantOverride
+	}
 	mode := a.mode
 	transport := a.transport
 	cmd := a.cmd
@@ -601,14 +659,19 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	workDir := a.workDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	if modelOverride != "" {
+		model = modelOverride
+		extraEnv = append(extraEnv, a.providerEnvForModelLocked(modelOverride)...)
+	} else {
+		extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	}
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	// OpenCode only applies --variant (and the API's model.variant) to models
 	// that declare `variants`; a custom openai-compatible model declares none,
 	// so annotate the provider config with one variant per level.
-	extraEnv = injectReasoningVariants(extraEnv, reasoningEffort)
+	extraEnv = injectReasoningVariants(extraEnv, variant)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
-	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+	if modelOverride == "" && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
@@ -627,10 +690,15 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 			providerScope: a.providerScope(),
 			stallTimeout:  a.stallTimeout,
 			serverIdleTTL: a.serverIdleTTL,
-		}, model, reasoningEffort, mode, agentName, sessionID)
+		}, model, variant, mode, agentName, sessionID)
 	}
 
-	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, reasoningEffort, mode, agentName, sessionID, extraEnv)
+	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	s.variant = variant
+	return s, nil
 }
 
 // withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the
@@ -765,7 +833,7 @@ func (a *Agent) ProjectMemoryFile() string {
 	if err != nil {
 		absDir = workDir
 	}
-	return filepath.Join(absDir, "OPENCODE.md")
+	return filepath.Join(absDir, "AGENTS.md")
 }
 
 func (a *Agent) GlobalMemoryFile() string {
@@ -773,7 +841,11 @@ func (a *Agent) GlobalMemoryFile() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(homeDir, ".opencode", "OPENCODE.md")
+	configDir := filepath.Join(homeDir, ".config")
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		configDir = xdg
+	}
+	return filepath.Join(configDir, "opencode", "AGENTS.md")
 }
 
 // -- SkillProvider --
@@ -990,7 +1062,50 @@ func (a *Agent) providerEnvLocked() []string {
 	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
 		return nil
 	}
-	p := a.providers[a.activeIdx]
+	return providerEnv(a.providers[a.activeIdx])
+}
+
+// ResolvesPinnedModelProvider reports that a pinned session model runs on the
+// provider that serves it (see providerEnvForModelLocked), not only on the
+// active provider.
+func (a *Agent) ResolvesPinnedModelProvider() bool { return true }
+
+// providerEnvForModelLocked returns the env of the provider serving model:
+// the active provider when it serves it, otherwise the first provider whose
+// model or model list contains it, otherwise the provider named by the
+// "<provider>/" prefix, otherwise the active provider.
+func (a *Agent) providerEnvForModelLocked(model string) []string {
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) && providerServesModel(a.providers[a.activeIdx], model) {
+		return providerEnv(a.providers[a.activeIdx])
+	}
+	for _, p := range a.providers {
+		if providerServesModel(p, model) {
+			return providerEnv(p)
+		}
+	}
+	if providerName, _, ok := strings.Cut(model, "/"); ok {
+		for _, p := range a.providers {
+			if strings.EqualFold(p.Name, providerName) {
+				return providerEnv(p)
+			}
+		}
+	}
+	return a.providerEnvLocked()
+}
+
+func providerServesModel(p core.ProviderConfig, model string) bool {
+	if p.Model == model {
+		return true
+	}
+	for _, option := range p.Models {
+		if option.Name == model {
+			return true
+		}
+	}
+	return false
+}
+
+func providerEnv(p core.ProviderConfig) []string {
 	var env []string
 	if p.APIKey != "" {
 		env = append(env, "ANTHROPIC_API_KEY="+p.APIKey)
@@ -1108,14 +1223,24 @@ func querySessionMessageCounts() map[string]int {
 }
 
 func opencodeDBPath() string {
+	if dbPath := os.Getenv("OPENCODE_DB"); dbPath != "" {
+		if dbPath == ":memory:" || filepath.IsAbs(dbPath) {
+			return dbPath
+		}
+		return filepath.Join(opencodeDataDir(), dbPath)
+	}
+	return filepath.Join(opencodeDataDir(), "opencode.db")
+}
+
+func opencodeDataDir() string {
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-		return filepath.Join(xdg, "opencode", "opencode.db")
+		return filepath.Join(xdg, "opencode")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	return filepath.Join(home, ".local", "share", "opencode")
 }
 
 func (a *Agent) GetSessionTitle(sessionID string) string {

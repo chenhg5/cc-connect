@@ -9,23 +9,13 @@ import (
 // switch can pick. OpenCode maps each name to a model "variant"; a variant is a
 // partial model config merged over the base model, so {"reasoningEffort": X}
 // turns into the openai-compatible `reasoning_effort` request field.
-var opencodeReasoningEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh"}
+var opencodeReasoningEfforts = []string{"none", "minimal", "low", "medium", "high", "xhigh", "max"}
 
 // normalizeOpencodeReasoningEffort maps user/command input onto one of
 // opencodeReasoningEfforts, returning "" for anything that is not a valid level
 // (the caller keeps the previous value then).
 func normalizeOpencodeReasoningEffort(raw string) string {
-	effort := strings.ToLower(strings.TrimSpace(raw))
-	switch effort {
-	case "off", "disabled", "disable":
-		effort = "none"
-	case "min":
-		effort = "minimal"
-	case "med":
-		effort = "medium"
-	case "x-high", "extra-high", "extra_high":
-		effort = "xhigh"
-	}
+	effort := normalizeVariant(raw)
 	for _, valid := range opencodeReasoningEfforts {
 		if effort == valid {
 			return effort

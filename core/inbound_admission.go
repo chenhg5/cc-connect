@@ -132,7 +132,7 @@ func (e *Engine) EnableStrictInboundAdmission() error {
 	e.admissions = &inboundAdmissions{
 		engine: e, records: make(map[string]*InboundAdmission),
 		generation: make(map[string]uint64), now: time.Now,
-		allowed: append([]Platform(nil), e.platforms...),
+		allowed: append([]Platform(nil), e.platformSnapshot()...),
 	}
 	return nil
 }
