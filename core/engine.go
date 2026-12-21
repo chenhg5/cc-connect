@@ -689,8 +689,9 @@ type interactiveState struct {
 
 	// harnessIDs records the agent session IDs the engine saved for this
 	// state's harness (see noteAgentSessionID).
-	harnessIDs harnessIDs
-	startErr   error
+	harnessIDs   harnessIDs
+	startErr     error
+	resumeChoice *resumeChoice
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -4076,6 +4077,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + laneKey
 	}
 
+	if !strictVoicePrompt && strings.HasPrefix(content, ResumeChoicePrefix) {
+		e.handleResumeChoice(p, msg, content, interactiveKey, resolvedWorkspace, sessions, agent)
+		return
+	}
+
 	if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
@@ -5616,6 +5622,14 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.mu.Unlock()
 	state.background.Store(laneBackground)
 
+	if !sideRun && state.startErr != nil && session.GetAgentSessionID() != "" && supportsResumeChoices(p) && msg.UserID != "" {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
+		e.notifyDroppedQueuedMessages(state, state.startErr)
+		session.Unlock(lockGen)
+		unlocked = true
+		e.offerResumeChoice(p, msg, state, session)
+		return
+	}
 	// Persist only accepted messages. A turn retired during startup must not
 	// leave an unanswered user entry in the old transcript. Save asynchronously
 	// so disk I/O (fsync) does not block the critical path from user input to
@@ -6226,7 +6240,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" && allowFresh {
+		if startSessionID != "" && allowFresh && (isSideRun || !supportsResumeChoices(p)) {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)

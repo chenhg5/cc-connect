@@ -209,6 +209,12 @@ const (
 	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
+	MsgResumeChoice                MsgKey = "resume_choice"
+	MsgResumeRetry                 MsgKey = "resume_retry"
+	MsgResumeFresh                 MsgKey = "resume_fresh"
+	MsgResumeDiscard               MsgKey = "resume_discard"
+	MsgResumeExpired               MsgKey = "resume_expired"
+	MsgResumeDiscarded             MsgKey = "resume_discarded"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
 	MsgAgentTurnReleaseReset       MsgKey = "agent_turn_release_reset"
 	MsgNoExecution                 MsgKey = "no_execution"
@@ -1313,6 +1319,48 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "⚠️ 會話已過期，請發送 /new 開始新會話",
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
+	},
+	MsgResumeChoice: {
+		LangEnglish:            "Could not resume. Your message was not sent. Retry or send it in a new session. Buttons expire in 10 minutes.",
+		LangChinese:            "恢复失败，消息尚未发送。可重试或在新会话中发送，按钮 10 分钟内有效。",
+		LangTraditionalChinese: "恢復失敗，訊息尚未送出。可重試或在新對話中送出，按鈕 10 分鐘內有效。",
+		LangJapanese:           "再開できず、メッセージは未送信です。再試行するか新しいセッションで送信してください。ボタンは10分間有効です。",
+		LangSpanish:            "No se pudo reanudar. Tu mensaje no se envió. Reintenta o envíalo en una sesión nueva. Los botones caducan en 10 minutos.",
+	},
+	MsgResumeRetry: {
+		LangEnglish:            "Retry original",
+		LangChinese:            "重试原会话",
+		LangTraditionalChinese: "重試原對話",
+		LangJapanese:           "元の会話で再試行",
+		LangSpanish:            "Reintentar",
+	},
+	MsgResumeFresh: {
+		LangEnglish:            "Send in new session",
+		LangChinese:            "新开会话并发送",
+		LangTraditionalChinese: "開新對話並送出",
+		LangJapanese:           "新しい会話で送信",
+		LangSpanish:            "Enviar en sesión nueva",
+	},
+	MsgResumeDiscard: {
+		LangEnglish:            "Cancel send",
+		LangChinese:            "取消发送",
+		LangTraditionalChinese: "取消傳送",
+		LangJapanese:           "送信をキャンセル",
+		LangSpanish:            "Cancelar envío",
+	},
+	MsgResumeExpired: {
+		LangEnglish:            "This choice is no longer available.",
+		LangChinese:            "此操作已失效。",
+		LangTraditionalChinese: "此操作已失效。",
+		LangJapanese:           "この操作は無効です。",
+		LangSpanish:            "Esta opción ya no está disponible.",
+	},
+	MsgResumeDiscarded: {
+		LangEnglish:            "Message discarded. The original session is still selected.",
+		LangChinese:            "已取消发送，仍保留原会话。",
+		LangTraditionalChinese: "已取消傳送，仍保留原對話。",
+		LangJapanese:           "送信を取り消しました。元の会話を保持します。",
+		LangSpanish:            "Envío cancelado. Se mantiene la sesión original.",
 	},
 	MsgThreadWriterConflict: {
 		LangEnglish:            "This conversation is open in another client. Close it there and retry, or start a new session.",

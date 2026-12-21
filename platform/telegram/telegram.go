@@ -1144,8 +1144,19 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		command := strings.TrimPrefix(data, "cmd:")
 
 		origText := msg.Text
-		if origText == "" {
-			origText = ""
+		label := command
+		if strings.HasPrefix(command, core.ResumeChoicePrefix) {
+			// Never echo the opaque, single-use callback token into chat.
+			label = ""
+			if msg.ReplyMarkup != nil {
+				for _, row := range msg.ReplyMarkup.InlineKeyboard {
+					for _, b := range row {
+						if b.CallbackData == data {
+							label = b.Text
+						}
+					}
+				}
+			}
 		}
 		callbackMsg := &core.Message{
 			SessionKey: sessionKey, Platform: "telegram", UserID: userID,
@@ -1158,7 +1169,7 @@ func (p *Platform) handleCallbackQuery(ctx context.Context, cb *models.CallbackQ
 		if _, err := bot.EditMessageText(ctx, &tgbot.EditMessageTextParams{
 			ChatID:      chatID,
 			MessageID:   msgID,
-			Text:        origText + "\n\n> " + command,
+			Text:        origText + "\n\n> " + label,
 			ReplyMarkup: emptyMarkup,
 		}); err != nil {
 			slog.Debug("telegram: callback edit failed", "error", err)
@@ -1798,6 +1809,7 @@ func telegramAudioFileExt(format string) string {
 	}
 }
 
+func (*Platform) SupportsResumeChoices() bool           { return true }
 func (*Platform) SupportsScopedPermissionButtons() bool { return true }
 
 // SendWithButtons sends a message with an inline keyboard.
