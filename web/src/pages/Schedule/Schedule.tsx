@@ -26,7 +26,7 @@ export default function Schedule() {
   // The open form: a job, null for a new one, or undefined when it is closed.
   const [editing, setEditing] = useState<CronJob | null>();
   const [deleting, setDeleting] = useState<CronJob | null>(null);
-  const { run, message, isRunning, isUnknown } = useJobRuns(reload);
+  const { run, message, isRunning, isUnknown, asking, runAgain, closeQuestion } = useJobRuns(reload);
 
   // Home links to a failed job.
   const loaded = data !== undefined;
@@ -86,6 +86,16 @@ export default function Schedule() {
           onSaved={() => { setEditing(undefined); reload(); }}
         />
       )}
+      <ConfirmDialog
+        open={asking !== null}
+        title={t('cron.runAgainTitle')}
+        confirmLabel={t('cron.runAgain')}
+        danger
+        onConfirm={async () => runAgain()}
+        onClose={closeQuestion}
+      >
+        {t('cron.runAgainBody', { name: asking && jobName(asking) })}
+      </ConfirmDialog>
       <ConfirmDialog
         open={deleting !== null}
         title={t('cron.deleteTitle')}

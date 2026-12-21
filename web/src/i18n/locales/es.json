@@ -209,6 +209,9 @@
     "noJobsHint": "Una tarea envía una instrucción a un agente o ejecuta un comando a las horas que elijas.",
     "runResult": "{{name}}: {{result}}",
     "resultUnknown": "No se pudo confirmar el resultado. Actualiza para comprobarlo.",
+    "runAgainTitle": "¿Ejecutar de nuevo esta tarea?",
+    "runAgainBody": "Puede que la ejecución anterior de «{{name}}» siga en curso. Otra podría repetir el mismo trabajo.",
+    "runAgain": "Ejecutar igualmente",
     "runOnSchedule": "Ejecutar según el horario: {{name}}"
   },
   "heartbeat": {

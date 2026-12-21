@@ -203,6 +203,9 @@
     "noJobsHint": "工作會在你選定的時間向程式助理傳送提示，或執行一條命令。",
     "runResult": "{{name}}：{{result}}",
     "resultUnknown": "無法確認執行結果，請重新整理查看。",
+    "runAgainTitle": "再次執行這個工作？",
+    "runAgainBody": "「{{name}}」的上一次執行可能還沒結束，再執行一次可能會重複執行。",
+    "runAgain": "仍要執行",
     "runOnSchedule": "依排程執行：{{name}}"
   },
   "heartbeat": {

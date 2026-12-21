@@ -203,6 +203,9 @@
     "noJobsHint": "작업은 정한 시간에 에이전트에게 프롬프트를 보내거나 명령을 실행합니다.",
     "runResult": "{{name}}: {{result}}",
     "resultUnknown": "결과를 확인하지 못했습니다. 새로고침해서 확인하세요.",
+    "runAgainTitle": "이 작업을 다시 실행할까요?",
+    "runAgainBody": "‘{{name}}’의 이전 실행이 아직 끝나지 않았을 수 있습니다. 다시 실행하면 같은 작업이 중복될 수 있습니다.",
+    "runAgain": "그래도 실행",
     "runOnSchedule": "예약대로 실행: {{name}}"
   },
   "heartbeat": {
