@@ -2,9 +2,24 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
-  ArrowLeft, Plug, Heart, Settings, Layers, Zap, Pause, Play,
-  Trash2, Plus, Check, Clock, ExternalLink, Link2, FolderTree, Folder,
-} from 'lucide-react';
+  ArrowLeftIcon,
+  ArrowSquareOutIcon,
+  CheckIcon,
+  ClockIcon,
+  FolderIcon,
+  GearSixIcon,
+  HeartbeatIcon,
+  LightningIcon,
+  LinkSimpleIcon,
+  PauseIcon,
+  PlayIcon,
+  PlugIcon,
+  PlusIcon,
+  StackIcon,
+  TrashIcon,
+  TreeStructureIcon,
+  XIcon,
+} from '@phosphor-icons/react';
 import { Card, Badge, Button, Input, Select, Modal, EmptyState, SwitchField } from '@/components/ui';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
@@ -328,11 +343,11 @@ export default function ProjectDetail() {
   };
 
   const tabs: { key: Tab; icon: React.ElementType }[] = [
-    { key: 'overview', icon: Layers },
-    { key: 'providers', icon: Zap },
-    { key: 'heartbeat', icon: Heart },
-    { key: 'workspaces', icon: FolderTree },
-    { key: 'settings', icon: Settings },
+    { key: 'overview', icon: StackIcon },
+    { key: 'providers', icon: LightningIcon },
+    { key: 'heartbeat', icon: HeartbeatIcon },
+    { key: 'workspaces', icon: TreeStructureIcon },
+    { key: 'settings', icon: GearSixIcon },
   ];
 
   if (loading && !project) {
@@ -344,7 +359,7 @@ export default function ProjectDetail() {
       {/* Back + title */}
       <div className="flex items-center gap-3">
         <Link to="/projects" className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
-          <ArrowLeft size={18} className="text-gray-400" />
+          <ArrowLeftIcon size={18} className="text-gray-400" />
         </Link>
         <h2 className="text-xl font-bold text-gray-900 dark:text-white">{name}</h2>
         {project && <Badge variant="info">{project.agent_type}</Badge>}
@@ -376,13 +391,15 @@ export default function ProjectDetail() {
             <div className="flex items-center justify-between mb-3">
               <h3 className="text-sm font-semibold text-gray-900 dark:text-white">{t('projects.platforms')}</h3>
               <Button size="sm" onClick={() => { setShowAddPlatform(true); setAddPlatType(''); }}>
-                <Plus size={14} /> {t('setup.addPlatform', 'Add platform')}
+                <PlusIcon size={16} /> {t('setup.addPlatform', 'Add platform')}
               </Button>
             </div>
             <div className="flex flex-wrap gap-2">
               {project.platforms?.map((p) => (
                 <Badge key={p.type} variant={p.connected ? 'success' : 'danger'}>
-                  <Plug size={12} className="mr-1" /> {p.type} {p.connected ? '✓' : '✗'}
+                  <PlugIcon size={16} className="mr-1" /> {p.type} {p.connected
+                    ? <CheckIcon size={16} className="ml-1" aria-label={t('sessions.bridgeConnected')} />
+                    : <XIcon size={16} className="ml-1" aria-label={t('sessions.bridgeDisconnected')} />}
                 </Badge>
               ))}
             </div>
@@ -416,14 +433,14 @@ export default function ProjectDetail() {
           {/* Header */}
           <div className="flex justify-between items-center">
             <h3 className="text-sm font-semibold text-gray-900 dark:text-white">{t('providers.title')}</h3>
-            <Button size="sm" onClick={() => { setAddMode('pick'); setShowAddProvider(true); }}><Plus size={14} /> {t('providers.add')}</Button>
+            <Button size="sm" onClick={() => { setAddMode('pick'); setShowAddProvider(true); }}><PlusIcon size={16} /> {t('providers.add')}</Button>
           </div>
 
           {/* Unified provider list */}
           {providers.length === 0 ? (
             <Card>
               <div className="py-6 text-center">
-                <Plug size={32} className="mx-auto text-gray-300 dark:text-gray-600 mb-2" />
+                <PlugIcon size={22} className="mx-auto text-ink-3 mb-2" />
                 <p className="text-sm text-gray-500 dark:text-gray-400">{t('providers.emptyProject', 'No providers configured for this project.')}</p>
                 <p className="text-xs text-gray-400 dark:text-gray-500 mt-1">{t('providers.emptyProjectHint', 'Link a global provider or add a custom one.')}</p>
               </div>
@@ -446,7 +463,7 @@ export default function ProjectDetail() {
                       {p.active && <Badge variant="success">{t('providers.active')}</Badge>}
                       {isGlobal(p.name) && (
                         <Link to="/providers" className="inline-flex items-center gap-0.5 text-xs text-gray-400 hover:text-accent transition-colors">
-                          <Link2 size={10} /> {t('providers.global', 'global')}
+                          <LinkSimpleIcon size={16} /> {t('providers.global', 'global')}
                         </Link>
                       )}
                     </div>
@@ -457,7 +474,7 @@ export default function ProjectDetail() {
                   <div className="flex items-center gap-1.5 shrink-0 ml-3">
                     {!p.active && (
                       <Button size="sm" variant="ghost" onClick={() => { activateProvider(name!, p.name).then(fetchAll); }}>
-                        <Zap size={14} /> {t('providers.activate')}
+                        <LightningIcon size={16} /> {t('providers.activate')}
                       </Button>
                     )}
                     {!p.active && (
@@ -475,11 +492,11 @@ export default function ProjectDetail() {
                             } finally { setSavingRefs(false); }
                           }}
                         >
-                          <Trash2 size={14} />
+                          <TrashIcon size={16} />
                         </Button>
                       ) : (
                         <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" onClick={() => { removeProvider(name!, p.name).then(fetchAll); }}>
-                          <Trash2 size={14} />
+                          <TrashIcon size={16} />
                         </Button>
                       )
                     )}
@@ -509,7 +526,7 @@ export default function ProjectDetail() {
                   <div className="py-4 text-center">
                     <p className="text-sm text-gray-500 dark:text-gray-400">{t('providers.allLinked', 'All global providers are already linked.')}</p>
                     <Link to="/providers" className="inline-flex items-center gap-1 mt-2 text-xs text-accent hover:underline">
-                      {t('providers.manageGlobal', 'Manage global providers')} <ExternalLink size={11} />
+                      {t('providers.manageGlobal', 'Manage global providers')} <ArrowSquareOutIcon size={16} />
                     </Link>
                   </div>
                 ) : (
@@ -532,7 +549,7 @@ export default function ProjectDetail() {
                           <div className="text-sm font-medium text-gray-900 dark:text-white">{gp.name}</div>
                           <div className="text-xs text-gray-500 dark:text-gray-400 truncate">{gp.model}{gp.base_url ? ` · ${gp.base_url}` : ''}</div>
                         </div>
-                        <Plus size={16} className="shrink-0 text-gray-400" />
+                        <PlusIcon size={16} className="shrink-0 text-gray-400" />
                       </button>
                     ))}
                   </div>
@@ -576,12 +593,12 @@ export default function ProjectDetail() {
               </Card>
               <div className="flex gap-2">
                 {heartbeat.paused ? (
-                  <Button onClick={() => { resumeHeartbeat(name!).then(fetchAll); }}><Play size={14} /> {t('heartbeat.resume')}</Button>
+                  <Button onClick={() => { resumeHeartbeat(name!).then(fetchAll); }}><PlayIcon size={16} /> {t('heartbeat.resume')}</Button>
                 ) : (
-                  <Button variant="secondary" onClick={() => { pauseHeartbeat(name!).then(fetchAll); }}><Pause size={14} /> {t('heartbeat.pause')}</Button>
+                  <Button variant="secondary" onClick={() => { pauseHeartbeat(name!).then(fetchAll); }}><PauseIcon size={16} /> {t('heartbeat.pause')}</Button>
                 )}
-                <Button variant="secondary" onClick={() => { triggerHeartbeat(name!).then(fetchAll); }}><Heart size={14} /> {t('heartbeat.trigger')}</Button>
-                <Button variant="secondary" onClick={() => setShowInterval(true)}><Clock size={14} /> {t('heartbeat.setInterval')}</Button>
+                <Button variant="secondary" onClick={() => { triggerHeartbeat(name!).then(fetchAll); }}><HeartbeatIcon size={16} /> {t('heartbeat.trigger')}</Button>
+                <Button variant="secondary" onClick={() => setShowInterval(true)}><ClockIcon size={16} /> {t('heartbeat.setInterval')}</Button>
               </div>
             </>
           )}
@@ -645,11 +662,11 @@ export default function ProjectDetail() {
                             </Badge>
                           </div>
                           <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5 truncate">
-                            <Folder size={11} className="inline mr-1" />{b.workspace}
+                            <FolderIcon size={16} className="inline mr-1" />{b.workspace}
                           </p>
                         </div>
                         <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500 shrink-0 ml-3" onClick={() => handleUnbindWorkspace(b.channel_key)}>
-                          <Trash2 size={14} />
+                          <TrashIcon size={16} />
                         </Button>
                       </div>
                     ))}
@@ -680,7 +697,7 @@ export default function ProjectDetail() {
                     </div>
                   )}
                   <Button loading={bindingWorkspace} onClick={handleBindWorkspace} disabled={!newBindingChannelKey.trim() || !newBindingPath.trim()}>
-                    <Plus size={14} /> {t('projects.workspaceBind', 'Bind')}
+                    <PlusIcon size={16} /> {t('projects.workspaceBind', 'Bind')}
                   </Button>
                 </div>
               </Card>
@@ -777,7 +794,7 @@ export default function ProjectDetail() {
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">{t('projects.deleteHint', 'Remove this project from config. Requires restart.')}</p>
             </div>
             <Button variant="danger" size="sm" onClick={() => setShowDeleteConfirm(true)}>
-              <Trash2 size={14} /> {t('common.delete')}
+              <TrashIcon size={16} /> {t('common.delete')}
             </Button>
           </div>
         </Card>

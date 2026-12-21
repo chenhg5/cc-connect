@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { Zap, AlertCircle, Languages, Sun, Moon, Monitor } from 'lucide-react';
+import { LightningIcon, MonitorIcon, MoonIcon, SunIcon, WarningCircleIcon } from '@phosphor-icons/react';
 import { useAuthStore } from '@/store/auth';
 import { useThemeStore } from '@/store/theme';
 import { api } from '@/api/client';
@@ -71,7 +71,7 @@ export default function Login() {
     }
   };
 
-  const themeIcons = { light: Sun, dark: Moon, system: Monitor };
+  const themeIcons = { light: SunIcon, dark: MoonIcon, system: MonitorIcon };
   const nextTheme: Record<string, 'light' | 'dark' | 'system'> = { light: 'dark', dark: 'system', system: 'light' };
   const ThemeIcon = themeIcons[theme];
 
@@ -116,7 +116,7 @@ export default function Login() {
 
           {error && (
             <div className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded-lg px-4 py-3 mb-4">
-              <AlertCircle size={16} className="shrink-0" />
+              <WarningCircleIcon size={16} className="shrink-0" />
               {error}
             </div>
           )}
@@ -156,7 +156,7 @@ export default function Login() {
                   <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"/>
                 </svg>
               ) : (
-                <Zap size={16} />
+                <LightningIcon size={16} />
               )}
               {t('login.connect')}
             </button>

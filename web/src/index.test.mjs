@@ -47,12 +47,23 @@ test('both themes define the same tokens', () => {
   assert.deepEqual(Object.keys(tokens(':root')).sort(), Object.keys(tokens('.dark')).sort());
 });
 
+const root = new URL('./', import.meta.url);
+const components = readdirSync(root, { recursive: true })
+  .filter((file) => file.endsWith('.tsx'))
+  .map((file) => [file, readFileSync(new URL(file, root), 'utf8')]);
+
 test('components use only the shared type scale', () => {
-  const root = new URL('./', import.meta.url);
-  for (const file of readdirSync(root, { recursive: true })) {
-    // pages/Sessions is unused and goes away in #2803.
-    if (!file.endsWith('.tsx') || file.startsWith('pages/Sessions')) continue;
-    const found = readFileSync(new URL(file, root), 'utf8').match(/\btext-\[[\d.]+(?:px|r?em)\]/);
-    assert.equal(found?.[0], undefined, `${file} sets its own font size`);
+  for (const [file, source] of components) {
+    assert.equal(source.match(/\btext-\[[\d.]+(?:px|r?em)\]/)?.[0], undefined, `${file} sets its own font size`);
+  }
+});
+
+test('icons come from one set, in three sizes, and never from emoji', () => {
+  for (const [file, source] of components) {
+    assert.ok(!source.includes('lucide-react'), `${file} uses the old icon set`);
+    for (const [tag, size] of source.matchAll(/<\w*Icon\b[^>]*?\bsize=\{(\d+)\}/g)) {
+      assert.ok(['16', '18', '22'].includes(size), `${file}: ${tag}`);
+    }
+    assert.equal(source.match(/[\u2600-\u27bf\u{1f300}-\u{1faff}]/u)?.[0], undefined, `${file} contains an emoji`);
   }
 });

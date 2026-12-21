@@ -1,6 +1,6 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Save, Loader2 } from 'lucide-react';
+import { CircleNotchIcon, FloppyDiskIcon } from '@phosphor-icons/react';
 import { Card, Button, Input, LoadError, SwitchField, Select } from '@/components/ui';
 import { getGlobalSettings, updateGlobalSettings, type GlobalSettings as GS } from '@/api/settings';
 import { cn } from '@/lib/utils';
@@ -98,7 +98,7 @@ export default function GlobalSettings() {
     return (
       <Card>
         <div className="flex items-center gap-2 text-gray-400 animate-pulse py-8 justify-center">
-          <Loader2 size={16} className="animate-spin" /> {t('common.loading', 'Loading...')}
+          <CircleNotchIcon size={16} className="animate-spin" /> {t('common.loading', 'Loading...')}
         </div>
       </Card>
     );
@@ -227,7 +227,7 @@ export default function GlobalSettings() {
       {/* Save */}
       <div className="max-w-lg">
         <Button loading={saving} onClick={handleSave}>
-          <Save size={16} /> {t('common.save')}
+          <FloppyDiskIcon size={16} /> {t('common.save')}
         </Button>
         {msg && (
           <p className={cn('text-sm mt-2', msg === t('common.success') ? 'text-accent' : 'text-red-500')}>{msg}</p>

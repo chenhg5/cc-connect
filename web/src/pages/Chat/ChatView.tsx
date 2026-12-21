@@ -3,10 +3,18 @@ import { useTranslation } from 'react-i18next';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { createLatestLoadGuard } from './latestLoad';
 import {
-  ArrowLeft, Send, User, Bot, Circle, WifiOff,
-  Copy, Check, FileText, Image as ImageIcon, Loader2,
-  Slash, ChevronDown,
-} from 'lucide-react';
+  ArrowLeftIcon,
+  CaretDownIcon,
+  CheckIcon,
+  CircleNotchIcon,
+  CopyIcon,
+  FileTextIcon,
+  PaperPlaneRightIcon,
+  RobotIcon,
+  TerminalWindowIcon,
+  UserIcon,
+  WifiSlashIcon,
+} from '@phosphor-icons/react';
 import { Badge, Button } from '@/components/ui';
 import { listSessions, getSession, type Session, type SessionDetail } from '@/api/sessions';
 import {
@@ -40,7 +48,7 @@ function CopyButton({ code }: { code: string }) {
       onClick={handleCopy}
       className="absolute top-2 right-2 p-1.5 rounded-md bg-gray-200/80 dark:bg-gray-700/80 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-500 dark:text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity z-10"
     >
-      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
     </button>
   );
 }
@@ -226,7 +234,7 @@ function ButtonsBlock({ content, buttons, onAction }: { content: string; buttons
 function FileBlock({ name, size }: { name: string; size?: number }) {
   return (
     <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700">
-      <FileText size={16} className="text-gray-400 shrink-0" />
+      <FileTextIcon size={16} className="text-gray-400 shrink-0" />
       <div className="min-w-0">
         <div className="text-sm font-medium text-gray-900 dark:text-white truncate">{name}</div>
         {size !== undefined && <div className="text-xs text-gray-400">{(size / 1024).toFixed(1)} KB</div>}
@@ -244,20 +252,20 @@ function StatusBadge({ status }: { status: BridgeStatus }) {
   if (status === 'connected') {
     return (
       <span className="flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/20 px-1.5 py-0.5 rounded-full">
-        <Circle size={5} className="fill-current" /> {t('sessions.bridgeConnected')}
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" /> {t('sessions.bridgeConnected')}
       </span>
     );
   }
   if (status === 'connecting' || status === 'registering') {
     return (
       <span className="flex items-center gap-1 text-xs text-yellow-600 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/20 px-1.5 py-0.5 rounded-full">
-        <Loader2 size={9} className="animate-spin" /> {t('sessions.bridgeConnecting')}
+        <CircleNotchIcon size={16} className="animate-spin" /> {t('sessions.bridgeConnecting')}
       </span>
     );
   }
   return (
     <span className="flex items-center gap-1 text-xs text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded-full">
-      <WifiOff size={9} /> {t('sessions.bridgeDisconnected')}
+      <WifiSlashIcon size={16} /> {t('sessions.bridgeDisconnected')}
     </span>
   );
 }
@@ -275,7 +283,7 @@ function MsgCopyButton({ text }: { text: string }) {
       className="absolute -bottom-3 right-2 p-1 rounded-md bg-gray-100/90 dark:bg-gray-700/90 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 opacity-0 group-hover/msg:opacity-100 transition-opacity shadow-sm"
       title="Copy"
     >
-      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
     </button>
   );
 }
@@ -608,7 +616,7 @@ export default function ChatView() {
       <div className="flex items-center justify-between pb-3 border-b border-gray-200 dark:border-gray-800 shrink-0">
         <div className="flex items-center gap-3">
           <Link to="/chat" className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
-            <ArrowLeft size={18} className="text-gray-400" />
+            <ArrowLeftIcon size={18} className="text-gray-400" />
           </Link>
           <div>
             <div className="flex items-center gap-2">
@@ -623,7 +631,7 @@ export default function ChatView() {
               <span>{userPickedSession && currentSession
                 ? (currentSession.name || currentSession.id.slice(0, 8))
                 : t('chat.defaultSession')}</span>
-              <ChevronDown size={12} />
+              <CaretDownIcon size={16} />
             </button>
           </div>
         </div>
@@ -634,7 +642,7 @@ export default function ChatView() {
         {messages.length === 0 && !loading && (
           <div className="flex flex-col items-center justify-center h-full text-center py-12">
             <div className="w-16 h-16 rounded-2xl bg-accent/10 flex items-center justify-center mb-4">
-              <Bot size={32} className="text-accent" />
+              <RobotIcon size={22} className="text-accent" />
             </div>
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-1">{t('chat.emptyHint')}</p>
             <p className="text-xs text-gray-400 dark:text-gray-500">{t('chat.slashHint')}</p>
@@ -647,7 +655,7 @@ export default function ChatView() {
             <div key={msg.id} className={cn('flex gap-3', isUser ? 'justify-end' : 'justify-start')}>
               {!isUser && (
                 <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 mt-1">
-                  <Bot size={16} className="text-accent" />
+                  <RobotIcon size={16} className="text-accent" />
                 </div>
               )}
               <div className={cn(
@@ -681,7 +689,7 @@ export default function ChatView() {
               </div>
               {isUser && (
                 <div className="w-8 h-8 rounded-lg bg-gray-200 dark:bg-gray-700 flex items-center justify-center shrink-0 mt-1">
-                  <User size={16} className="text-gray-500" />
+                  <UserIcon size={16} className="text-gray-500" />
                 </div>
               )}
             </div>
@@ -690,7 +698,7 @@ export default function ChatView() {
         {typing && !messages.some(m => m.streaming) && (
           <div className="flex gap-3 justify-start">
             <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 mt-1">
-              <Bot size={16} className="text-accent" />
+              <RobotIcon size={16} className="text-accent" />
             </div>
             <div className="rounded-2xl px-5 py-3.5 text-sm bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700/60 rounded-bl-md shadow-sm">
               <div className="flex gap-1.5">
@@ -722,7 +730,7 @@ export default function ChatView() {
                 )}
                 title={t('chat.commands')}
               >
-                <Slash size={18} />
+                <TerminalWindowIcon size={18} />
               </button>
               <CommandPalette
                 open={cmdOpen}
@@ -751,12 +759,12 @@ export default function ChatView() {
               disabled={sending || !input.trim()}
               className="p-3 rounded-xl bg-accent text-accent-on hover:bg-accent-dim transition-colors disabled:opacity-50 flex items-center"
             >
-              {sending ? <Loader2 size={18} className="animate-spin" /> : <Send size={18} />}
+              {sending ? <CircleNotchIcon size={18} className="animate-spin" /> : <PaperPlaneRightIcon size={18} />}
             </button>
           </div>
         ) : !bridgeCfg ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 rounded-xl">
-            <WifiOff size={14} />
+            <WifiSlashIcon size={16} />
             <span>{bridgeAvailability.unavailable === 'management-error'
               ? t('sessions.managementUnavailable')
               : bridgeAvailability.unavailable === 'start-failed'
@@ -765,12 +773,12 @@ export default function ChatView() {
           </div>
         ) : bridgeStatus === 'disconnected' || bridgeStatus === 'error' ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 rounded-xl">
-            <WifiOff size={14} />
+            <WifiSlashIcon size={16} />
             <span>{t('sessions.bridgeDisconnected')}</span>
           </div>
         ) : (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-gray-400 bg-gray-50 dark:bg-gray-800/50 rounded-xl">
-            <Loader2 size={14} className="animate-spin" />
+            <CircleNotchIcon size={16} className="animate-spin" />
             <span>{t('sessions.bridgeConnecting')}</span>
           </div>
         )}

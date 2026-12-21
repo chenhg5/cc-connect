@@ -1,8 +1,14 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Clock, Play, Plus, Trash2, Terminal, MessageSquare, Power,
-} from 'lucide-react';
+  ChatCircleIcon,
+  ClockIcon,
+  PlayIcon,
+  PlusIcon,
+  PowerIcon,
+  TerminalWindowIcon,
+  TrashIcon,
+} from '@phosphor-icons/react';
 import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError, Switch, Select } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
@@ -225,13 +231,13 @@ export default function CronList() {
     <div className="space-y-4 animate-fade-in ">
       <div className="flex justify-between items-center">
         <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{t('cron.title')}</h2>
-        <Button onClick={openAdd}><Plus size={16} /> {t('cron.add')}</Button>
+        <Button onClick={openAdd}><PlusIcon size={16} /> {t('cron.add')}</Button>
       </div>
 
       {loadError ? (
         <LoadError error={loadError} onRetry={fetchData} />
       ) : jobs.length === 0 ? (
-        <EmptyState message={t('cron.noJobs')} icon={Clock} />
+        <EmptyState message={t('cron.noJobs')} icon={ClockIcon} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {jobs.map(job => (
@@ -249,9 +255,9 @@ export default function CronList() {
               {/* Header */}
               <div className="flex items-center gap-2 mb-2">
                 {job.prompt ? (
-                  <MessageSquare size={14} className="text-blue-400 shrink-0" />
+                  <ChatCircleIcon size={16} className="text-blue-400 shrink-0" />
                 ) : (
-                  <Terminal size={14} className="text-amber-400 shrink-0" />
+                  <TerminalWindowIcon size={16} className="text-amber-400 shrink-0" />
                 )}
                 <span className="font-medium text-sm text-gray-900 dark:text-white truncate">
                   {job.description || job.id}
@@ -261,7 +267,7 @@ export default function CronList() {
               {/* Schedule badge + mode badge */}
               <div className="flex items-center gap-2 mb-3">
                 <span className="inline-flex items-center gap-1 text-xs font-mono bg-accent/10 text-accent px-2 py-0.5 rounded-md">
-                  <Clock size={10} />
+                  <ClockIcon size={16} />
                   {describeCron(job.cron_expr, t)}
                 </span>
                 {job.silent && <Badge variant="default" className="text-xs px-1.5 py-0">silent</Badge>}
@@ -312,7 +318,7 @@ export default function CronList() {
                   )}
                   title={t('cron.trigger')}
                 >
-                  <Play size={14} />
+                  <PlayIcon size={16} />
                 </button>
                 <button
                   onClick={() => handleToggleEnabled(job)}
@@ -324,14 +330,14 @@ export default function CronList() {
                   )}
                   title={job.enabled ? 'Disable' : 'Enable'}
                 >
-                  <Power size={14} />
+                  <PowerIcon size={16} />
                 </button>
                 <button
                   onClick={() => handleDelete(job.id)}
                   className="p-1.5 rounded-lg text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
                   title={t('cron.delete')}
                 >
-                  <Trash2 size={14} />
+                  <TrashIcon size={16} />
                 </button>
               </div>
             </div>
@@ -380,7 +386,7 @@ export default function CronList() {
                     : 'bg-gray-50 dark:bg-white/[0.04] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.08]',
                 )}
               >
-                <MessageSquare size={14} /> {t('cron.prompt')}
+                <ChatCircleIcon size={16} /> {t('cron.prompt')}
               </button>
               <button
                 type="button"
@@ -392,7 +398,7 @@ export default function CronList() {
                     : 'bg-gray-50 dark:bg-white/[0.04] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.08]',
                 )}
               >
-                <Terminal size={14} /> {t('cron.exec')}
+                <TerminalWindowIcon size={16} /> {t('cron.exec')}
               </button>
             </div>
           </div>

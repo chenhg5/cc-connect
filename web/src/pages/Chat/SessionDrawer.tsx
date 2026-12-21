@@ -1,7 +1,5 @@
 import { useTranslation } from 'react-i18next';
-import {
-  X, MessageSquare, Circle, User, Bot, Plus,
-} from 'lucide-react';
+import { ChatCircleIcon, PlusIcon, RobotIcon, UserIcon, XIcon } from '@phosphor-icons/react';
 import { Badge } from '@/components/ui';
 import type { Session } from '@/api/sessions';
 import { cn } from '@/lib/utils';
@@ -55,7 +53,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                 className="p-1.5 rounded-lg text-gray-400 hover:text-accent hover:bg-accent/10 transition-colors"
                 title={t('cmd.new')}
               >
-                <Plus size={16} />
+                <PlusIcon size={16} />
               </button>
             )}
             <button
@@ -63,7 +61,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
               onClick={onClose}
               className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06] transition-colors"
             >
-              <X size={16} />
+              <XIcon size={16} />
             </button>
           </div>
         </div>
@@ -89,14 +87,14 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                 >
                   <div className="flex items-start justify-between gap-2 mb-1">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <MessageSquare
-                        size={13}
+                      <ChatCircleIcon
+                        size={16}
                         className={cn(s.live ? 'text-accent' : 'text-gray-400', 'shrink-0')}
                       />
                       <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
                         {s.name || s.user_name || s.id.slice(0, 8)}
                       </span>
-                      {s.live && <Circle size={4} className="fill-emerald-500 text-emerald-500 shrink-0" />}
+                      {s.live && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />}
                     </div>
                     <span className="text-xs text-gray-400 shrink-0 mt-0.5">
                       {timeAgo(s.updated_at || s.created_at)}
@@ -106,9 +104,9 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                   {s.last_message && (
                     <p className="text-xs text-gray-500 dark:text-gray-400 line-clamp-1 leading-relaxed mb-1.5 pl-5">
                       {s.last_message.role === 'user' ? (
-                        <User size={9} className="inline mr-0.5 -mt-0.5 opacity-60" />
+                        <UserIcon size={16} className="inline mr-0.5 -mt-0.5 opacity-60" />
                       ) : (
-                        <Bot size={9} className="inline mr-0.5 -mt-0.5 opacity-60" />
+                        <RobotIcon size={16} className="inline mr-0.5 -mt-0.5 opacity-60" />
                       )}
                       {s.last_message.content.replace(/\n/g, ' ').slice(0, 80)}
                     </p>

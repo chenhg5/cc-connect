@@ -1,5 +1,5 @@
 import { cn } from '@/lib/utils';
-import { X } from 'lucide-react';
+import { XIcon } from '@phosphor-icons/react';
 import { createPortal } from 'react-dom';
 import type { ReactNode } from 'react';
 
@@ -37,7 +37,7 @@ export function Modal({ open, onClose, title, children, className }: ModalProps)
             )}
             aria-label="Close"
           >
-            <X size={18} />
+            <XIcon size={18} />
           </button>
         </div>
         {children}

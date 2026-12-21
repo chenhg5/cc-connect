@@ -1,9 +1,19 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Plug, Plus, Trash2, Pencil, ExternalLink, Star, Sparkles, X, Eye, EyeOff, Check,
-  Download,
-} from 'lucide-react';
+  ArrowSquareOutIcon,
+  CheckIcon,
+  DownloadSimpleIcon,
+  EyeIcon,
+  EyeSlashIcon,
+  PencilSimpleIcon,
+  PlugIcon,
+  PlusIcon,
+  SparkleIcon,
+  StarIcon,
+  TrashIcon,
+  XIcon,
+} from '@phosphor-icons/react';
 import { Card, Button, Badge, Modal, Input, Select, Checkbox } from '@/components/ui';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
@@ -109,10 +119,10 @@ export default function ProviderList() {
         </div>
         <div className="flex flex-wrap gap-2">
           <Button variant="secondary" onClick={() => setShowCCSwitchModal(true)}>
-            <Download size={16} className="mr-1.5" /> {t('globalProviders.importCCSwitch')}
+            <DownloadSimpleIcon size={16} /> {t('globalProviders.importCCSwitch')}
           </Button>
           <Button onClick={() => { setEditProvider(null); setShowAddModal(true); }}>
-            <Plus size={16} className="mr-1.5" /> {t('globalProviders.add')}
+            <PlusIcon size={16} /> {t('globalProviders.add')}
           </Button>
         </div>
       </div>
@@ -213,7 +223,7 @@ function ProviderGrid({
   if (providers.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
-        <Plug size={40} className="text-gray-300 dark:text-gray-600 mb-3" />
+        <PlugIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.empty')}</p>
         <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.emptyHint')}</p>
       </div>
@@ -226,7 +236,7 @@ function ProviderGrid({
           <div className="flex items-start justify-between">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <Plug size={16} className="text-accent shrink-0" />
+                <PlugIcon size={16} className="text-accent shrink-0" />
                 <h3 className="font-medium text-gray-900 dark:text-white truncate">{p.name}</h3>
               </div>
               {p.base_url && (
@@ -254,13 +264,13 @@ function ProviderGrid({
                 onClick={() => onEdit(p)}
                 className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-white/[0.06] text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
               >
-                <Pencil size={14} />
+                <PencilSimpleIcon size={16} />
               </button>
               <button
                 onClick={() => onDelete(p.name)}
                 className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-500/10 text-gray-400 hover:text-red-500"
               >
-                <Trash2 size={14} />
+                <TrashIcon size={16} />
               </button>
             </div>
           </div>
@@ -287,7 +297,7 @@ function PresetGrid({
   if (presets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
-        <Sparkles size={40} className="text-gray-300 dark:text-gray-600 mb-3" />
+        <SparkleIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.noPresets')}</p>
         <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.noPresetsHint')}</p>
         <Button variant="ghost" onClick={onRefresh} className="mt-3">{t('common.refresh')}</Button>
@@ -303,7 +313,7 @@ function PresetGrid({
           <Card key={p.name} className="relative overflow-hidden flex flex-col">
             {p.featured && (
               <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-xs font-bold px-2 py-0.5 rounded-bl-lg">
-                <Star size={10} className="inline mr-0.5 -mt-0.5" />
+                <StarIcon size={16} className="inline mr-0.5 -mt-0.5" />
               </div>
             )}
             <div className="space-y-3 flex-1">
@@ -344,7 +354,7 @@ function PresetGrid({
                   rel="noopener noreferrer"
                   className="text-xs text-accent hover:underline inline-flex items-center gap-1"
                 >
-                  {t('globalProviders.register')} <ExternalLink size={11} />
+                  {t('globalProviders.register')} <ArrowSquareOutIcon size={16} />
                 </a>
               ) : <span />}
               <Button
@@ -441,17 +451,17 @@ function ModelListEditor({
                     className="text-gray-400 hover:text-accent transition-colors"
                     title="Set as default"
                   >
-                    <Check size={12} />
+                    <CheckIcon size={16} />
                   </button>
                 )}
-                {isDefault && <Check size={12} className="text-accent" />}
+                {isDefault && <CheckIcon size={16} className="text-accent" />}
                 {m.model}
                 <button
                   type="button"
                   onClick={() => removeModel(m.model)}
                   className="text-gray-400 hover:text-red-500 transition-colors"
                 >
-                  <X size={12} />
+                  <XIcon size={16} />
                 </button>
               </span>
             );
@@ -467,7 +477,7 @@ function ModelListEditor({
           className="flex-1"
         />
         <Button type="button" variant="ghost" size="sm" onClick={addModel} disabled={!input.trim()}>
-          <Plus size={14} />
+          <PlusIcon size={16} />
         </Button>
       </div>
     </div>
@@ -687,7 +697,7 @@ function ProviderFormModal({
                 onClick={() => setShowKey(!showKey)}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
               >
-                {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                {showKey ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}
               </button>
             </div>
             {isEdit && provider?.api_key_set && (

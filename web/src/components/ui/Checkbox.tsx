@@ -1,5 +1,5 @@
 import type { InputHTMLAttributes } from 'react';
-import { Check } from 'lucide-react';
+import { CheckIcon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 
 /** A real checkbox with our own look. Put it inside a label. */
@@ -11,9 +11,9 @@ export function Checkbox({ className, ...props }: InputHTMLAttributes<HTMLInputE
         className="peer h-full w-full appearance-none rounded border border-control-line bg-control checked:border-accent checked:bg-accent disabled:opacity-45"
         {...props}
       />
-      <Check
+      <CheckIcon
         aria-hidden
-        strokeWidth={3}
+        weight="bold"
         className="pointer-events-none invisible absolute inset-0 h-full w-full p-0.5 text-accent-on peer-checked:visible"
       />
     </span>
