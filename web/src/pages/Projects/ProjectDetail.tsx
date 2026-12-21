@@ -5,7 +5,7 @@ import {
   ArrowLeft, Plug, Heart, Settings, Layers, Zap, Pause, Play,
   Trash2, Plus, Check, Clock, ExternalLink, Link2, FolderTree, Folder,
 } from 'lucide-react';
-import { Card, Badge, Button, Input, Modal, EmptyState, SwitchField } from '@/components/ui';
+import { Card, Badge, Button, Input, Select, Modal, EmptyState, SwitchField } from '@/components/ui';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
   listWorkspaces, bindWorkspace, unbindWorkspace,
@@ -695,42 +695,22 @@ export default function ProjectDetail() {
         <Card>
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-4">{t('projects.agentSettings', 'Agent')}</h3>
           <div className="space-y-4 max-w-lg">
-            <div>
-              <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
-                {t('projects.agentType', 'Agent type')}
-              </label>
-              <select
-                value={selectedAgentType}
-                onChange={(e) => setSelectedAgentType(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
-              >
-                {agentTypes.map(a => <option key={a} value={a}>{a}</option>)}
-                {selectedAgentType && !agentTypes.includes(selectedAgentType) && (
-                  <option value={selectedAgentType}>{selectedAgentType}</option>
-                )}
-              </select>
-              {selectedAgentType !== project.agent_type && (
-                <p className="text-xs text-amber-500 mt-1">{t('projects.agentTypeChangeHint', 'Changing agent type requires restart. Incompatible providers will be removed.')}</p>
+            <Select
+              label={t('projects.agentType', 'Agent type')}
+              value={selectedAgentType}
+              onChange={setSelectedAgentType}
+              options={agentTypes.map(a => ({ value: a, label: a }))}
+              hint={selectedAgentType !== project.agent_type && (
+                <span className="text-warn">{t('projects.agentTypeChangeHint', 'Changing agent type requires restart. Incompatible providers will be removed.')}</span>
               )}
-            </div>
+            />
             <Input label={t('projects.workDir', 'Working directory')} value={workDir} onChange={(e) => setWorkDir(e.target.value)} placeholder="/path/to/project" />
-            <div>
-              <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
-                {t('projects.agentMode', 'Permission mode')}
-              </label>
-              <select
-                value={agentMode}
-                onChange={(e) => setAgentMode(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
-              >
-                {modeOptions.map((opt) => (
-                  <option key={opt.value} value={opt.value}>{opt.label}</option>
-                ))}
-                {agentMode && !modeOptions.some((o) => o.value === agentMode) && (
-                  <option value={agentMode}>{agentMode}</option>
-                )}
-              </select>
-            </div>
+            <Select
+              label={t('projects.agentMode', 'Permission mode')}
+              value={agentMode}
+              onChange={setAgentMode}
+              options={modeOptions}
+            />
           </div>
         </Card>
 

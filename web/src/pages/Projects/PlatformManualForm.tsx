@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Eye, EyeOff, ChevronDown, AlertCircle } from 'lucide-react';
-import { Button } from '@/components/ui';
+import { Button, Input, Select, SwitchField } from '@/components/ui';
 import { addPlatformToProject } from '@/api/projects';
 import { validateCloudWebForm } from '@/lib/cloudWebFormValidation';
 import { platformMeta, type FieldDef } from '@/lib/platformMeta';
@@ -134,70 +134,54 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
 
 function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any; onChange: (v: any) => void; t: (key: string) => string }) {
   const [showPwd, setShowPwd] = useState(false);
-  const label = t(field.labelKey);
+  const label = field.required
+    ? <>{t(field.labelKey)} <span className="text-bad" aria-hidden="true">*</span></>
+    : t(field.labelKey);
   const hint = field.hintKey ? t(field.hintKey) : undefined;
 
   if (field.type === 'select' && field.options?.length) {
     return (
-      <div>
-        <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
-          {label} {field.required && <span className="text-red-400">*</span>}
-        </label>
-        <select
-          value={value || field.options[0]}
-          onChange={e => onChange(e.target.value)}
-          className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
-        >
-          {field.options.map(opt => (
-            <option key={opt} value={opt}>{opt}</option>
-          ))}
-        </select>
-        {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
-      </div>
+      <Select
+        label={label}
+        hint={hint}
+        value={value || field.options[0]}
+        onChange={onChange}
+        options={field.options.map(opt => ({ value: opt, label: opt }))}
+      />
     );
   }
 
   if (field.type === 'boolean') {
-    return (
-      <label className="flex items-center gap-2 cursor-pointer">
-        <input
-          type="checkbox"
-          checked={!!value}
-          onChange={e => onChange(e.target.checked)}
-          className="w-4 h-4 rounded border-gray-300 text-accent focus:ring-accent"
-        />
-        <span className="text-sm text-gray-700 dark:text-gray-300">{label}</span>
-        {hint && <span className="text-xs text-gray-400">({hint})</span>}
-      </label>
-    );
+    return <SwitchField label={t(field.labelKey)} hint={hint} checked={!!value} onChange={onChange} />;
   }
 
   const isPassword = field.type === 'password';
+  const input = (
+    <Input
+      label={label}
+      hint={hint}
+      type={isPassword && !showPwd ? 'password' : field.type === 'number' ? 'number' : 'text'}
+      value={value || ''}
+      onChange={e => onChange(field.type === 'number' ? (e.target.value ? Number(e.target.value) : '') : e.target.value)}
+      placeholder={field.placeholder}
+      aria-required={field.required || undefined}
+      className={isPassword ? 'pr-10' : undefined}
+    />
+  );
+  if (!isPassword) return input;
 
   return (
-    <div>
-      <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
-        {label} {field.required && <span className="text-red-400">*</span>}
-      </label>
-      <div className="relative">
-        <input
-          type={isPassword && !showPwd ? 'password' : field.type === 'number' ? 'number' : 'text'}
-          value={value || ''}
-          onChange={e => onChange(field.type === 'number' ? (e.target.value ? Number(e.target.value) : '') : e.target.value)}
-          placeholder={field.placeholder}
-          className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50 placeholder:text-gray-400"
-        />
-        {isPassword && (
-          <button
-            type="button"
-            onClick={() => setShowPwd(!showPwd)}
-            className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-gray-400 hover:text-gray-600"
-          >
-            {showPwd ? <EyeOff size={14} /> : <Eye size={14} />}
-          </button>
-        )}
-      </div>
-      {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
+    <div className="relative">
+      {input}
+      <button
+        type="button"
+        onClick={() => setShowPwd(!showPwd)}
+        aria-label={t('common.showPassword')}
+        aria-pressed={showPwd}
+        className="absolute right-2 top-[30px] flex h-9 w-7 items-center justify-center rounded text-ink-3 hover:text-ink md:top-[28px] md:h-7"
+      >
+        {showPwd ? <EyeOff size={16} /> : <Eye size={16} />}
+      </button>
     </div>
   );
 }

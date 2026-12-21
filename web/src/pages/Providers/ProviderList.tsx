@@ -4,7 +4,7 @@ import {
   Plug, Plus, Trash2, Pencil, ExternalLink, Star, Sparkles, X, Eye, EyeOff, Check,
   Download,
 } from 'lucide-react';
-import { Card, Button, Badge, Modal, Input } from '@/components/ui';
+import { Card, Button, Badge, Modal, Input, Select, Checkbox } from '@/components/ui';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
   fetchProviderPresets, listCCSwitchProviders, importCCSwitchProviders,
@@ -573,25 +573,16 @@ function AgentConfigEditor({
         />
       </div>
       {agentType === 'codex' && (
-        <div>
-          <label className="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-            {t('globalProviders.form.codexWireApi')}
-          </label>
-          <select
-            value={config.wire_api || ''}
-            onChange={e => onChange({ ...config, wire_api: e.target.value || undefined })}
-            className={cn(
-              'w-full rounded-xl border px-3 py-2 text-sm outline-none transition-colors',
-              'border-gray-200 bg-white text-gray-900',
-              'dark:border-white/10 dark:bg-white/[0.04] dark:text-white',
-              'focus:border-accent focus:ring-1 focus:ring-accent/30',
-            )}
-          >
-            <option value="">default</option>
-            <option value="responses">responses</option>
-            <option value="chat">chat</option>
-          </select>
-        </div>
+        <Select
+          label={t('globalProviders.form.codexWireApi')}
+          value={config.wire_api || ''}
+          onChange={v => onChange({ ...config, wire_api: v || undefined })}
+          options={[
+            { value: '', label: 'default' },
+            { value: 'responses', label: 'responses' },
+            { value: 'chat', label: 'chat' },
+          ]}
+        />
       )}
     </div>
   );
@@ -812,25 +803,16 @@ function ProviderFormModal({
           )}
 
           {/* Thinking */}
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-              Thinking
-            </label>
-            <select
-              value={form.thinking || ''}
-              onChange={e => set('thinking', e.target.value)}
-              className={cn(
-                'w-full rounded-xl border px-3 py-2 text-sm outline-none transition-colors',
-                'border-gray-200 bg-white text-gray-900',
-                'dark:border-white/10 dark:bg-white/[0.04] dark:text-white',
-                'focus:border-accent focus:ring-1 focus:ring-accent/30',
-              )}
-            >
-              <option value="">{t('globalProviders.form.thinkingDefault')}</option>
-              <option value="enabled">enabled</option>
-              <option value="disabled">disabled</option>
-            </select>
-          </div>
+          <Select
+            label="Thinking"
+            value={form.thinking || ''}
+            onChange={v => set('thinking', v)}
+            options={[
+              { value: '', label: t('globalProviders.form.thinkingDefault') },
+              { value: 'enabled', label: 'enabled' },
+              { value: 'disabled', label: 'disabled' },
+            ]}
+          />
         </div>
 
         <div className="flex justify-end gap-2 pt-2">
@@ -948,12 +930,10 @@ function CCSwitchImportModal({
                           : 'hover:bg-gray-50 dark:hover:bg-white/[0.04]',
                     )}
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={selected.has(p.id)}
                       disabled={exists}
                       onChange={() => !exists && toggle(p.id)}
-                      className="rounded border-gray-300 dark:border-white/20 text-accent focus:ring-accent/30"
                     />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2">

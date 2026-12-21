@@ -19,6 +19,7 @@ import CommandResultPanel, { type CommandResult } from './CommandResultPanel';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
+import CardSelect from './CardSelect';
 import { cn } from '@/lib/utils';
 import { codeLanguage, nodeText } from '@/lib/codeBlock';
 import { copyText } from '@/lib/clipboard';
@@ -201,19 +202,7 @@ function CardElement({ el, onAction }: { el: any; onAction: (v: string) => void 
       </button>
     );
   }
-  if (el.type === 'select') {
-    return (
-      <select
-        defaultValue={el.init_value}
-        onChange={(e) => onAction(e.target.value)}
-        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800/80 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/40"
-      >
-        {el.options?.map((opt: any, j: number) => (
-          <option key={j} value={opt.value}>{opt.text}</option>
-        ))}
-      </select>
-    );
-  }
+  if (el.type === 'select') return <CardSelect element={el} onAction={onAction} />;
   return null;
 }
 

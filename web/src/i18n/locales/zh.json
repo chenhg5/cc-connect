@@ -237,7 +237,8 @@
     "optional": "可选",
     "confirmDelete": "确定要删除吗？",
     "close": "关闭",
-    "saving": "保存中…"
+    "saving": "保存中…",
+    "showPassword": "显示密码"
   },
   "setup": {
     "addPlatform": "添加平台",
