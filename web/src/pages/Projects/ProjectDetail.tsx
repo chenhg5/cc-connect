@@ -21,10 +21,11 @@ import {
   XIcon,
 } from '@phosphor-icons/react';
 import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, SwitchField } from '@/components/ui';
+import { useLoad } from '@/hooks/useLoad';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
   listWorkspaces, bindWorkspace, unbindWorkspace,
-  type ProjectDetail as ProjectDetailType, type WorkspaceBinding,
+  type ProjectDetail as ProjectDetailType,
 } from '@/api/projects';
 import { listProviders, addProvider, removeProvider, activateProvider, type Provider, listGlobalProviders, type GlobalProvider, saveProviderRefs } from '@/api/providers';
 import { getHeartbeat, pauseHeartbeat, resumeHeartbeat, triggerHeartbeat, setHeartbeatInterval, type HeartbeatStatus } from '@/api/heartbeat';
@@ -108,9 +109,6 @@ export default function ProjectDetail() {
   const [workspaceBaseDir, setWorkspaceBaseDir] = useState('');
   const [baseDirMissing, setBaseDirMissing] = useState(false);
   const [savingWorkspaceMode, setSavingWorkspaceMode] = useState(false);
-  const [workspaceBindings, setWorkspaceBindings] = useState<WorkspaceBinding[]>([]);
-  const [workspaceSuggestions, setWorkspaceSuggestions] = useState<string[]>([]);
-  const [loadingWorkspaces, setLoadingWorkspaces] = useState(false);
   const [newBindingChannelKey, setNewBindingChannelKey] = useState('');
   const [newBindingChannelName, setNewBindingChannelName] = useState('');
   const [newBindingPath, setNewBindingPath] = useState('');
@@ -224,26 +222,10 @@ export default function ProjectDetail() {
     return () => window.removeEventListener('cc:refresh', handler);
   }, [fetchAll]);
 
-  const fetchWorkspaces = useCallback(async () => {
-    if (!name) return;
-    setLoadingWorkspaces(true);
-    try {
-      const res = await listWorkspaces(name);
-      setWorkspaceBindings(res.bindings || []);
-      setWorkspaceSuggestions(res.suggestions || []);
-    } catch {
-      setWorkspaceBindings([]);
-      setWorkspaceSuggestions([]);
-    } finally {
-      setLoadingWorkspaces(false);
-    }
-  }, [name]);
-
-  useEffect(() => {
-    if (tab === 'workspaces' && workspaceMode === 'multi-workspace') {
-      fetchWorkspaces();
-    }
-  }, [tab, workspaceMode, fetchWorkspaces]);
+  const loadWorkspaces = useCallback(() => listWorkspaces(name!), [name]);
+  const workspaces = useLoad(loadWorkspaces, tab === 'workspaces' && workspaceMode === 'multi-workspace');
+  const workspaceBindings = workspaces.data?.bindings || [];
+  const workspaceSuggestions = workspaces.data?.suggestions || [];
 
   const handleSaveSettings = async () => {
     if (!name) return;
@@ -311,7 +293,7 @@ export default function ProjectDetail() {
       setNewBindingChannelKey('');
       setNewBindingChannelName('');
       setNewBindingPath('');
-      await fetchWorkspaces();
+      await workspaces.reload();
     } catch (e) {
       toastError(t('errors.save'), e);
     } finally {
@@ -321,7 +303,7 @@ export default function ProjectDetail() {
 
   const handleUnbindWorkspace = async (channelKey: string) => {
     if (!name) return;
-    if (await attempt(() => unbindWorkspace(name, channelKey), t('errors.delete'))) await fetchWorkspaces();
+    if (await attempt(() => unbindWorkspace(name, channelKey), t('errors.delete'))) await workspaces.reload();
   };
 
   /** For the buttons that change one thing: the page shows the new state, or a message says it didn't work. */
@@ -670,8 +652,8 @@ export default function ProjectDetail() {
             <>
               <Card>
                 <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{t('projects.workspaceBindings', 'Channel bindings')}</h3>
-                {loadingWorkspaces ? (
-                  <Loading className="py-8" />
+                {!workspaces.data ? (
+                  workspaces.error === undefined ? <Loading className="py-8" /> : <LoadError error={workspaces.error} onRetry={workspaces.reload} />
                 ) : workspaceBindings.length === 0 ? (
                   <EmptyState message={t('projects.workspaceNoBindings', 'No channels are bound to a workspace yet.')} />
                 ) : (

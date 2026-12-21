@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowSquareOutIcon,
@@ -14,7 +14,8 @@ import {
   TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, Loading } from '@/components/ui';
+import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, LoadError, Loading } from '@/components/ui';
+import { useLoad } from '@/hooks/useLoad';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
   fetchProviderPresets, listCCSwitchProviders, importCCSwitchProviders,
@@ -27,37 +28,14 @@ type Tab = 'providers' | 'presets';
 export default function ProviderList() {
   const { t, i18n } = useTranslation();
   const [tab, setTab] = useState<Tab>('providers');
-  const [providers, setProviders] = useState<GlobalProvider[]>([]);
-  const [presets, setPresets] = useState<ProviderPreset[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [presetsLoading, setPresetsLoading] = useState(false);
+  const own = useLoad(listGlobalProviders);
+  const suggested = useLoad(fetchProviderPresets, tab === 'presets');
+  const providers = own.data?.providers || [];
+  const refresh = own.reload;
   const [showAddModal, setShowAddModal] = useState(false);
   const [editProvider, setEditProvider] = useState<GlobalProvider | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [showCCSwitchModal, setShowCCSwitchModal] = useState(false);
-
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await listGlobalProviders();
-      setProviders(data.providers || []);
-    } catch { /* empty */ }
-    setLoading(false);
-  }, []);
-
-  const loadPresets = useCallback(async () => {
-    setPresetsLoading(true);
-    try {
-      const data = await fetchProviderPresets();
-      setPresets(data.providers || []);
-    } catch { /* empty */ }
-    setPresetsLoading(false);
-  }, []);
-
-  useEffect(() => { refresh(); }, [refresh]);
-  useEffect(() => {
-    if (tab === 'presets' && presets.length === 0) loadPresets();
-  }, [tab, presets.length, loadPresets]);
 
   const handleAddFromPreset = (preset: ProviderPreset) => {
     const agentTypes = Object.keys(preset.agents || {});
@@ -137,26 +115,29 @@ export default function ProviderList() {
       </div>
 
       {/* Content */}
-      {tab === 'providers' && (
+      {tab === 'providers' && (!own.data ? (
+        own.error === undefined ? <Loading /> : <LoadError error={own.error} onRetry={own.reload} />
+      ) : (
         <ProviderGrid
           providers={providers}
-          loading={loading}
           onEdit={p => { setEditProvider(p); setShowAddModal(true); }}
           onDelete={name => setDeleteTarget(name)}
           t={t}
         />
-      )}
-      {tab === 'presets' && (
+      ))}
+      {tab === 'presets' && (!suggested.data ? (
+        suggested.error === undefined
+          ? <Loading />
+          : <LoadError error={suggested.error} hint={t('globalProviders.noPresetsHint')} onRetry={suggested.reload} />
+      ) : (
         <PresetGrid
-          presets={presets}
-          loading={presetsLoading}
+          presets={suggested.data.providers || []}
           existingNames={new Set(providers.map(p => p.name))}
           onAdd={handleAddFromPreset}
-          onRefresh={loadPresets}
           t={t}
           lang={i18n.language || 'en'}
         />
-      )}
+      ))}
 
       {/* Add/Edit Modal */}
       {showAddModal && (
@@ -203,15 +184,13 @@ export default function ProviderList() {
 /* ── Provider Grid ── */
 
 function ProviderGrid({
-  providers, loading, onEdit, onDelete, t,
+  providers, onEdit, onDelete, t,
 }: {
   providers: GlobalProvider[];
-  loading: boolean;
   onEdit: (p: GlobalProvider) => void;
   onDelete: (name: string) => void;
   t: (k: string) => string;
 }) {
-  if (loading) return <Loading />;
   if (providers.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
@@ -277,24 +256,19 @@ function ProviderGrid({
 /* ── Presets Grid ── */
 
 function PresetGrid({
-  presets, loading, existingNames, onAdd, onRefresh, t, lang,
+  presets, existingNames, onAdd, t, lang,
 }: {
   presets: ProviderPreset[];
-  loading: boolean;
   existingNames: Set<string>;
   onAdd: (p: ProviderPreset) => void;
-  onRefresh: () => void;
   t: (k: string, opts?: any) => string;
   lang: string;
 }) {
-  if (loading) return <p className="text-sm text-gray-400">{t('common.loading')}</p>;
   if (presets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
         <SparkleIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.noPresets')}</p>
-        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.noPresetsHint')}</p>
-        <Button variant="ghost" onClick={onRefresh} className="mt-3">{t('common.refresh')}</Button>
       </div>
     );
   }

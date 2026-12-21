@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowClockwiseIcon,
@@ -8,57 +8,36 @@ import {
   FileCodeIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, ConfirmDialog, Loading } from '@/components/ui';
+import { Card, Button, ConfirmDialog, LoadError, Loading } from '@/components/ui';
+import { useLoad } from '@/hooks/useLoad';
 import { reloadConfig } from '@/api/status';
 import { toast } from '@/store/toast';
 import RestartDialog from '@/components/RestartDialog';
 import api from '@/api/client';
 import GlobalSettings from './GlobalSettings';
 
+async function loadRawConfig() {
+  const text = await api.raw('/config');
+  if (/^\s*[{[]/.test(text)) {
+    try {
+      return { format: 'json', content: JSON.stringify(JSON.parse(text), null, 2) };
+    } catch {
+      // TOML can start with a bracket too.
+    }
+  }
+  return { format: 'toml', content: text };
+}
+
 export default function SystemConfig() {
   const { t } = useTranslation();
-  const [content, setContent] = useState('');
-  const [format, setFormat] = useState<'toml' | 'json'>('toml');
-  const [loading, setLoading] = useState(true);
   const [showRaw, setShowRaw] = useState(false);
+  const { data: raw, error, reload } = useLoad(loadRawConfig, showRaw);
   const [asking, setAsking] = useState<'restart' | 'reload' | null>(null);
-
-  const fetchConfig = useCallback(async () => {
-    setLoading(true);
-    try {
-      const text = await api.raw('/config');
-      const trimmed = text.trim();
-      if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
-        try {
-          const obj = JSON.parse(trimmed);
-          setContent(JSON.stringify(obj, null, 2));
-          setFormat('json');
-        } catch {
-          setContent(text);
-          setFormat('toml');
-        }
-      } else {
-        setContent(text);
-        setFormat('toml');
-      }
-    } catch {
-      setContent('');
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchConfig();
-    const handler = () => fetchConfig();
-    window.addEventListener('cc:refresh', handler);
-    return () => window.removeEventListener('cc:refresh', handler);
-  }, [fetchConfig]);
 
   const handleReload = async () => {
     await reloadConfig();
     toast(t('system.reloaded'));
-    fetchConfig();
+    reload();
   };
 
   return (
@@ -88,17 +67,19 @@ export default function SystemConfig() {
           {showRaw ? <CaretDownIcon size={16} className="text-gray-400" /> : <CaretRightIcon size={16} className="text-gray-400" />}
           <FileCodeIcon size={16} className="text-gray-400" />
           <h3 className="text-sm font-semibold text-gray-900 dark:text-white">{t('system.rawConfig', 'Raw Config')}</h3>
-          <span className="text-xs font-mono text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded uppercase">
-            {format}
-          </span>
+          {raw && (
+            <span className="text-xs font-mono text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded uppercase">
+              {raw.format}
+            </span>
+          )}
         </button>
         {showRaw && (
           <div className="mt-3">
-            {loading ? (
-              <Loading />
+            {!raw ? (
+              error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />
             ) : (
               <pre className="text-xs text-gray-700 dark:text-gray-300 bg-gray-50 dark:bg-gray-900/50 rounded-lg p-4 overflow-auto max-h-[65vh] font-mono leading-relaxed whitespace-pre">
-                {content || t('common.noData')}
+                {raw.content || t('common.noData')}
               </pre>
             )}
           </div>

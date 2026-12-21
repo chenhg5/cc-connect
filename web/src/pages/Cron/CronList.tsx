@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ChatCircleIcon,
@@ -10,9 +10,10 @@ import {
   TrashIcon,
 } from '@phosphor-icons/react';
 import { Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, Switch, Select } from '@/components/ui';
+import { useLoad } from '@/hooks/useLoad';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
-import { listProjects, type ProjectSummary } from '@/api/projects';
-import { listSessions, type Session } from '@/api/sessions';
+import { listProjects } from '@/api/projects';
+import { listSessions } from '@/api/sessions';
 import { formatTime, cn } from '@/lib/utils';
 import { attempt, toast } from '@/store/toast';
 import { CRON_PRESETS, describeCron } from '@/lib/cronPresets';
@@ -83,13 +84,17 @@ const emptyForm: JobForm = {
 
 const jobName = (job: CronJob) => job.description || job.id;
 
+async function loadCron() {
+  const [{ jobs }, { projects }] = await Promise.all([listCronJobs(), listProjects()]);
+  return { jobs, projects };
+}
+
 /* ── Main page ── */
 export default function CronList() {
   const { t } = useTranslation();
-  const [jobs, setJobs] = useState<CronJob[]>([]);
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<unknown>(null);
+  const { data, error, reload } = useLoad(loadCron);
+  const jobs = data?.jobs || [];
+  const projects = data?.projects;
 
   const [editJob, setEditJob] = useState<CronJob | null>(null);
   const [showForm, setShowForm] = useState(false);
@@ -103,7 +108,7 @@ export default function CronList() {
   const isEdit = !!editJob;
 
   const projectOptions = useMemo(
-    () => projects.map(p => ({ value: p.name, label: p.name })),
+    () => (projects || []).map(p => ({ value: p.name, label: p.name })),
     [projects],
   );
 
@@ -120,27 +125,6 @@ export default function CronList() {
     }).catch(() => { if (!cancelled) setSessionKeys([]); });
     return () => { cancelled = true; };
   }, [form.project]);
-
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [cronData, projData] = await Promise.all([listCronJobs(), listProjects()]);
-      setJobs(cronData.jobs || []);
-      setProjects(projData.projects || []);
-      setLoadError(null);
-    } catch (e) {
-      setLoadError(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchData();
-    const handler = () => fetchData();
-    window.addEventListener('cc:refresh', handler);
-    return () => window.removeEventListener('cc:refresh', handler);
-  }, [fetchData]);
 
   const openAdd = () => {
     setEditJob(null);
@@ -195,7 +179,7 @@ export default function CronList() {
         await createCronJob(body);
       }
       setShowForm(false);
-      fetchData();
+      reload();
     } catch (e) {
       setSaveError(e);
     } finally {
@@ -204,21 +188,19 @@ export default function CronList() {
   };
 
   const handleToggleEnabled = async (job: CronJob) => {
-    if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) fetchData();
+    if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) reload();
   };
 
   const handleTrigger = async (job: CronJob) => {
     setTriggeringId(job.id);
     if (await attempt(() => triggerCronJob(job.id), t('errors.action'))) {
       toast(t('cron.triggerPending'));
-      fetchData();
+      reload();
     }
     setTriggeringId(null);
   };
 
-  if (loading && jobs.length === 0) {
-    return <Loading />;
-  }
+  if (!data && error === undefined) return <Loading />;
 
   return (
     <div className="space-y-4 animate-fade-in ">
@@ -227,8 +209,8 @@ export default function CronList() {
         <Button onClick={openAdd}><PlusIcon size={16} /> {t('cron.add')}</Button>
       </div>
 
-      {loadError ? (
-        <LoadError error={loadError} onRetry={fetchData} />
+      {!data ? (
+        <LoadError error={error} onRetry={reload} />
       ) : jobs.length === 0 ? (
         <EmptyState message={t('cron.noJobs')} icon={ClockIcon} />
       ) : (
@@ -466,7 +448,7 @@ export default function CronList() {
         confirmLabel={t('common.delete')}
         danger
         failedTitle={t('errors.delete')}
-        onConfirm={async () => { await deleteCronJob(deleteJob!.id); fetchData(); }}
+        onConfirm={async () => { await deleteCronJob(deleteJob!.id); reload(); }}
         onClose={() => setDeleteJob(null)}
       >
         {t('cron.deleteBody', { name: deleteJob && jobName(deleteJob) })}

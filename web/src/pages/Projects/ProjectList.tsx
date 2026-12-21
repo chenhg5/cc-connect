@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
 import {
@@ -10,7 +10,8 @@ import {
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
 import { Card, Badge, Button, Input, Modal, ModalFooter, EmptyState, LoadError, Loading, Select } from '@/components/ui';
-import { listProjects, type ProjectSummary } from '@/api/projects';
+import { useLoad } from '@/hooks/useLoad';
+import { listProjects } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
 import RestartDialog from '@/components/RestartDialog';
@@ -50,9 +51,8 @@ const PLATFORM_OPTIONS: { key: string; label: string; qr?: boolean }[] = [
 export default function ProjectList() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<unknown>(null);
+  const { data, error, reload } = useLoad(listProjects);
+  const projects = data?.projects || [];
   const [restartTitle, setRestartTitle] = useState('');
 
   // Add project wizard state
@@ -62,26 +62,6 @@ export default function ProjectList() {
   const [newWorkDir, setNewWorkDir] = useState('');
   const [newAgentType, setNewAgentType] = useState('claudecode');
   const [selectedPlat, setSelectedPlat] = useState('');
-
-  const fetch = useCallback(async () => {
-    try {
-      setLoading(true);
-      const data = await listProjects();
-      setProjects(data.projects || []);
-      setLoadError(null);
-    } catch (e) {
-      setLoadError(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetch();
-    const handler = () => fetch();
-    window.addEventListener('cc:refresh', handler);
-    return () => window.removeEventListener('cc:refresh', handler);
-  }, [fetch]);
 
   const openWizard = () => {
     setShowWizard(true);
@@ -116,13 +96,11 @@ export default function ProjectList() {
     // We use the feishu save endpoint with empty credentials just to create the project.
     // Actually, let's guide the user to the project detail page to configure.
     setShowWizard(false);
-    fetch();
+    reload();
     navigate(`/projects/${newProjName}`);
   };
 
-  if (loading && projects.length === 0) {
-    return <Loading />;
-  }
+  if (!data && error === undefined) return <Loading />;
 
   return (
     <div className="animate-fade-in space-y-4 ">
@@ -134,8 +112,8 @@ export default function ProjectList() {
         </Button>
       </div>
 
-      {loadError ? (
-        <LoadError error={loadError} onRetry={fetch} />
+      {!data ? (
+        <LoadError error={error} onRetry={reload} />
       ) : projects.length === 0 ? (
         <EmptyState message={t('projects.noProjects')} icon={FolderIcon} />
       ) : (
@@ -254,7 +232,7 @@ export default function ProjectList() {
             onComplete={(restartRequired) => {
               setShowWizard(false);
               if (restartRequired) setRestartTitle(t('setup.restartRequired'));
-              else fetch();
+              else reload();
             }}
             onCancel={() => setWizStep('platform')}
           />
@@ -280,7 +258,7 @@ export default function ProjectList() {
         laterLabel={t('setup.later')}
         onClose={() => {
           setRestartTitle('');
-          fetch();
+          reload();
         }}
       />
     </div>
