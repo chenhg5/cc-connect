@@ -82,6 +82,7 @@ type stubTelegramBot struct {
 	setMyCommandsCalls   int
 	getFileCalls         int
 	setReactionCalls     int
+	lastReactionEmoji    string
 
 	sendErr    error
 	getFileErr error
@@ -205,9 +206,12 @@ func (b *stubTelegramBot) FileDownloadLink(f *models.File) string {
 	return "https://test.example.com/file/" + f.FilePath
 }
 
-func (b *stubTelegramBot) SetMessageReaction(_ context.Context, _ *tgbot.SetMessageReactionParams) (bool, error) {
+func (b *stubTelegramBot) SetMessageReaction(_ context.Context, params *tgbot.SetMessageReactionParams) (bool, error) {
 	b.mu.Lock()
 	b.setReactionCalls++
+	if params != nil && len(params.Reaction) > 0 && params.Reaction[0].ReactionTypeEmoji != nil {
+		b.lastReactionEmoji = params.Reaction[0].ReactionTypeEmoji.Emoji
+	}
 	b.mu.Unlock()
 	return true, nil
 }

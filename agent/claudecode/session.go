@@ -1507,8 +1507,11 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 	toolName, _ := request["tool_name"].(string)
 	input, _ := request["input"].(map[string]any)
 	isAskUserQuestion := toolName == "AskUserQuestion"
+	// An explicit hook ask takes precedence over automatic allows.
+	reasonType, _ := request["decision_reason_type"].(string)
+	requiresReview := reasonType == "hook"
 
-	if cs.autoApprove.Load() && !isAskUserQuestion {
+	if cs.autoApprove.Load() && !isAskUserQuestion && !requiresReview {
 		slog.Debug("claudeSession: auto-approving", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior:     "allow",
@@ -1524,7 +1527,7 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		})
 		return
 	}
-	if cs.acceptEditsOnly.Load() && isClaudeEditTool(toolName) {
+	if cs.acceptEditsOnly.Load() && isClaudeEditTool(toolName) && !requiresReview {
 		slog.Debug("claudeSession: auto-approving edit tool", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior:     "allow",
@@ -1533,36 +1536,39 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		return
 	}
 
-	// Check Claude Code's PermissionRequest hooks before forwarding to platform.
-	hctx := hookContext{
-		sessionID:      cs.CurrentSessionID(),
-		toolName:       toolName,
-		toolInput:      input,
-		cwd:            cs.workDir,
-		permissionMode: cs.permissionModeValue(),
-		transcriptPath: cs.transcriptPath(),
-	}
-	if decision, ok := cs.ccHooks.tryHook(cs.ctx, hctx); ok {
-		slog.Info("claudeSession: hook decided",
-			"request_id", requestID, "tool", toolName, "behavior", decision.Behavior)
-		result := core.PermissionResult{
-			Behavior:     decision.Behavior,
-			UpdatedInput: input,
+	// Do not replay hooks after Claude Code has already explicitly requested review.
+	if !requiresReview {
+		hctx := hookContext{
+			sessionID:      cs.CurrentSessionID(),
+			toolName:       toolName,
+			toolInput:      input,
+			cwd:            cs.workDir,
+			permissionMode: cs.permissionModeValue(),
+			transcriptPath: cs.transcriptPath(),
 		}
-		if decision.Behavior == "deny" && decision.Message != "" {
-			result.Message = decision.Message
+		if decision, ok := cs.ccHooks.tryHook(cs.ctx, hctx); ok {
+			slog.Info("claudeSession: hook decided",
+				"request_id", requestID, "tool", toolName, "behavior", decision.Behavior)
+			result := core.PermissionResult{
+				Behavior:     decision.Behavior,
+				UpdatedInput: input,
+			}
+			if decision.Behavior == "deny" && decision.Message != "" {
+				result.Message = decision.Message
+			}
+			_ = cs.RespondPermission(requestID, result)
+			return
 		}
-		_ = cs.RespondPermission(requestID, result)
-		return
 	}
 
 	slog.Info("claudeSession: permission request", "request_id", requestID, "tool", toolName)
 	evt := core.Event{
-		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
-		ToolName:     toolName,
-		ToolInput:    summarizeInput(toolName, input),
-		ToolInputRaw: input,
+		Type:                     core.EventPermissionRequest,
+		PermissionRequiresReview: requiresReview,
+		RequestID:                requestID,
+		ToolName:                 toolName,
+		ToolInput:                summarizeInput(toolName, input),
+		ToolInputRaw:             input,
 	}
 
 	if isAskUserQuestion {
