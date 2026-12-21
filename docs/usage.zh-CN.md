@@ -44,6 +44,7 @@ cc-connect 完整功能使用指南。
 | `/current` | 查看当前会话 |
 | `/history [n]` | 查看最近 n 条消息；单条长度受 `[display].history_max_len` 控制，默认 1000 |
 | `/usage` | 查看账号/模型限额使用情况 |
+| `/context` | 查看当前选中 Codex 线程最近报告的上下文用量及模型窗口（App Server） |
 | `/compress` | 压缩当前会话的上下文（需 Agent 支持） |
 | `/provider [...]` | 管理 API Provider |
 | `/model` | 选择可用模型 |
@@ -261,6 +262,8 @@ RPC 启动前会对配置的可执行程序进行有时限的 `--version` 探测
 以上沙箱选项适用于未设置 `permission_profile` 的情况。设置命名权限配置后，所有模式均优先使用该配置的文件系统和网络规则。
 
 ### Codex 权限配置
+
+Codex 项目配置 `backend = "app_server"` 后，可用 `/context` 查看当前选中线程最近报告的用量及模型窗口，用 `/compress` 或 `/compact` 压缩该线程。命令会分别报告受理和完成。使用默认 exec 后端时，压缩命令会提示需要 App Server。
 
 使用 `backend = "app_server"` 时，可通过 `permission_profile` 选择该 Codex 进程配置中的命名权限配置：
 

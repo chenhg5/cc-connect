@@ -62,14 +62,14 @@ func (e *Engine) GetBridgePublishedCommands() []bridgePublishedCommand {
 	seen := make(map[string]bool)
 	var commands []bridgePublishedCommand
 
-	for _, c := range builtinCommands {
-		if len(c.names) == 0 || disabledCmds[c.id] {
-			continue
-		}
-		if seen[c.id] {
+	for _, c := range e.builtinCommandsForMenu() {
+		if len(c.names) == 0 || seen[c.id] {
 			continue
 		}
 		seen[c.id] = true
+		if disabledCmds[c.id] || disabledCmds["*"] {
+			continue
+		}
 		commands = append(commands, bridgePublishedCommand{
 			Name:              c.id,
 			Description:       e.i18n.T(MsgKey(c.id)),

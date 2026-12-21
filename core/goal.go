@@ -147,7 +147,7 @@ func (e *Engine) cmdGoal(p Platform, msg *Message, args []string) {
 			state.mu.Unlock()
 			e.drainOrphanedQueue(session, sessions, key, agent, workspace, gen)
 		}()
-		state = e.getOrCreateInteractiveStateWithResumePolicy(key, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey, msg.SessionKey, false)
+		state = e.getOrCreateInteractiveStateWithResumePolicy(key, p, msg.ReplyCtx, session, sessions, agent, msg.SessionKey, msg.SessionKey, false, "")
 	} else {
 		e.interactiveMu.Lock()
 		state = e.interactiveStates[key]

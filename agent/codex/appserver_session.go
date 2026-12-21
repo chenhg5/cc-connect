@@ -241,6 +241,8 @@ type appServerSession struct {
 	stateMu      sync.Mutex
 	pendingMsgs  []string
 	currentTurn  string
+	turnStarting bool
+	compaction   *appServerCompaction
 	turnRevision uint64 // terminal notifications can precede the turn/start response
 	preambleSent bool
 
@@ -623,8 +625,20 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 	}
 
 	s.stateMu.Lock()
+	if s.compaction != nil || s.turnStarting {
+		s.stateMu.Unlock()
+		return fmt.Errorf("codex app-server thread already has an operation starting")
+	}
 	turnRevision := s.turnRevision
 	activeTurn := s.currentTurn
+	if activeTurn == "" {
+		s.turnStarting = true
+		defer func() {
+			s.stateMu.Lock()
+			s.turnStarting = false
+			s.stateMu.Unlock()
+		}()
+	}
 	if activeTurn == "" && !s.preambleSent {
 		prompt = prependCodexPromptPreamble(prompt, s.promptPreamble)
 		s.preambleSent = true
@@ -1339,7 +1353,11 @@ func (s *appServerSession) waitLoop() {
 func (s *appServerSession) finishTransport(err error) {
 	s.stateMu.Lock()
 	s.alive.Store(false)
-	active := s.currentTurn != ""
+	compacting := s.compaction != nil
+	active := s.currentTurn != "" && !compacting
+	if compacting {
+		s.finishContextCompaction(core.ErrContextCompactionUnknown)
+	}
 	if active {
 		s.currentTurn = ""
 		s.pendingMsgs = s.pendingMsgs[:0]
@@ -1410,6 +1428,9 @@ func (s *appServerSession) previewDelta(raw json.RawMessage) {
 }
 
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
+	if s.handleContextCompactionNotification(method, paramsRaw) {
+		return
+	}
 	switch method {
 	case "thread/goal/updated", "thread/goal/cleared":
 		s.handleGoalNotification(method, paramsRaw)

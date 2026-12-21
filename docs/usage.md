@@ -43,6 +43,7 @@ Each user gets an independent session with full conversation context. Manage ses
 | `/current` | Show current session info |
 | `/history [n]` | Show last n messages (default 10; each entry follows `[display].history_max_len`, default 1000) |
 | `/usage` | Show account/model quota usage (if supported) |
+| `/context` | Show the selected Codex thread’s last reported context usage and model window (App Server) |
 | `/compress` | Compact the current conversation (if supported) |
 | `/provider [...]` | Manage API providers |
 | `/model` | Choose an available model |
@@ -290,6 +291,8 @@ All agents support permission modes switchable at runtime via `/mode`.
 These sandbox selections apply when `permission_profile` is unset. With a named profile, its filesystem and network rules take precedence in every mode.
 
 ### Codex permission profiles
+
+In a Codex project with `backend = "app_server"`, use `/context` to inspect the selected thread’s last reported usage and window. Use `/compress` or `/compact` to compact that thread. The bridge reports acceptance and completion separately. On the default exec backend, the compaction commands explain the App Server requirement.
 
 With `backend = "app_server"`, set `permission_profile` to select a named profile from the Codex configuration used by that process:
 

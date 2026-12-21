@@ -4116,3 +4116,80 @@ func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
 		waitForReply(t, p, "second decision: deny")
 	})
 }
+
+type cujCompactionAgent struct {
+	controllableAgent
+	enabled bool
+}
+
+func (a *cujCompactionAgent) SupportsNativeContextCompaction() bool { return a.enabled }
+
+type cujCompactionSession struct {
+	*cujAgentSession
+	outcome chan error
+}
+
+func (s *cujCompactionSession) GetContextUsage() *ContextUsage {
+	return &ContextUsage{UsedTokens: 40, ContextWindow: 100}
+}
+
+func (s *cujCompactionSession) StartContextCompaction(id string) (<-chan error, error) {
+	if id != s.CurrentSessionID() {
+		return nil, ErrContextCompactionFailed
+	}
+	return s.outcome, nil
+}
+
+func TestCUJ_B18_ContextCompactionKeepsConversation(t *testing.T) {
+	p := &stubPlatformEngine{n: "test"}
+	live := &cujCompactionSession{
+		cujAgentSession: &cujAgentSession{
+			id: "fixture-thread", events: make(chan Event, 8), reply: "same-thread reply",
+			nextEventOverride: &Event{Type: EventResult, SessionID: "fixture-thread", Content: "initial reply", Done: true},
+		},
+		outcome: make(chan error, 1),
+	}
+	starts := make(chan string, 4)
+	a := &cujCompactionAgent{enabled: true, controllableAgent: controllableAgent{
+		startSessionFn: func(_ context.Context, thread string) (AgentSession, error) {
+			starts <- thread
+			return live, nil
+		},
+	}}
+	e := NewEngine("test", a, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+	registerCUJEngineCleanup(t, e)
+	env := &cujEnv{t: t, engine: e, plat: p}
+	const user = "fixture-user"
+
+	key := env.userSends(user, "initial question")
+	env.waitFor("initial reply", 2*time.Second, func() bool { return env.sentContains("initial reply") })
+	session := env.activeSession(key)
+	env.waitForSessionIdle(session)
+	env.userSends(user, "/context")
+	if !env.sentContains("40 used, 60 remaining, 100 capacity") {
+		t.Fatalf("missing context report: %v", p.getSent())
+	}
+
+	env.userSends(user, "/compact")
+	env.waitFor("compaction acknowledgement", 2*time.Second, func() bool {
+		return env.sentContains("Context compaction accepted")
+	})
+	env.userSends(user, "/compress")
+	if !env.sentContains(e.i18n.T(MsgPreviousProcessing)) || env.sentContains("Context compressed") {
+		t.Fatalf("in-flight compaction was treated as complete or idle: %v", p.getSent())
+	}
+	env.userSends(user, "follow-up question")
+	if got := live.getSentPrompts(); len(got) != 1 {
+		t.Fatalf("prompt crossed the compaction boundary: %v", got)
+	}
+
+	live.outcome <- nil
+	env.waitFor("queued reply", 2*time.Second, func() bool { return env.sentContains("same-thread reply") })
+	env.waitForSessionIdle(session)
+	if !env.sentContains("Context compressed") || session.GetAgentSessionID() != "fixture-thread" || len(starts) != 1 {
+		t.Fatalf("compaction lost the selected thread or completion: replies=%v starts=%d", p.getSent(), len(starts))
+	}
+	if prompts := live.getSentPrompts(); len(prompts) != 2 || !strings.Contains(prompts[1], "follow-up question") {
+		t.Fatalf("got prompts %v, want the initial and follow-up questions only", prompts)
+	}
+}

@@ -1598,6 +1598,7 @@ func resolveDisabledCmds(cmds []string) map[string]bool {
 			for _, bc := range builtinCommands {
 				m[bc.id] = true
 			}
+			m["*"] = true // Also disable commands registered conditionally.
 			return m
 		}
 		if id := matchBuiltinCommand(c); id != "" {
@@ -1615,7 +1616,9 @@ func (e *Engine) GetDisabledCommands() []string {
 	defer e.userRolesMu.RUnlock()
 	out := make([]string, 0, len(e.disabledCmds))
 	for k := range e.disabledCmds {
-		out = append(out, k)
+		if k != "*" {
+			out = append(out, k)
+		}
 	}
 	sort.Strings(out)
 	return out
@@ -6029,11 +6032,11 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 // sessionOwnerKey is the SessionManager active bucket that supplied session;
 // it can differ from both sessionKey and ccSessionKey in multi-workspace mode.
 func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string) *interactiveState {
-	return e.getOrCreateInteractiveStateWithResumePolicy(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, true)
+	return e.getOrCreateInteractiveStateWithResumePolicy(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, true, "")
 }
 
-// Native goal operations must preserve the saved thread when resuming fails.
-func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string, allowFresh bool) *interactiveState {
+// Native operations can forbid a fresh thread when resuming fails.
+func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string, allowFresh bool, requiredThreadID string) *interactiveState {
 	// /stop removes the state from the map immediately but tears the process
 	// down in the background. Wait that teardown out *before* taking the lock:
 	// spawning now would start a second process on the same agent session ID
@@ -6069,6 +6072,10 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 			slog.Info("discarding message for retired session", "session_key", sessionOwnerKey, "retired_session", session.ID)
 			return nil
 		}
+	}
+
+	if requiredThreadID != "" && session.GetAgentSessionID() != requiredThreadID {
+		return nil
 	}
 
 	state, ok := e.interactiveStates[sessionKey]
@@ -6196,6 +6203,9 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// is unbound, force a fresh start instead of attaching to whichever CLI
 	// conversation happens to be "latest" in this workspace.
 	startSessionID := session.GetAgentSessionID()
+	if requiredThreadID != "" && startSessionID != requiredThreadID {
+		return nil
+	}
 	// Cross-project session leakage guard (issue #599): if a session ID was
 	// inherited from a different project's workspace (e.g. another
 	// cc-connect project that happens to share a Session row), the agent
@@ -6253,6 +6263,10 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	startAt := time.Now()
 	startedWith := startSessionID // the ID the harness that runs was started on
 	agentSession, err := startAgentSessionWithModel(sessionCtx, agent, startSessionID, sessionModel, sessionEffort)
+	if err == nil && requiredThreadID != "" && (agentSession == nil || agentSession.CurrentSessionID() != requiredThreadID) {
+		_ = e.closeAgentSessionWithTimeout(sessionKey, agentSession, nil, p, replyCtx)
+		err = errors.New("agent did not resume the requested thread")
+	}
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
@@ -10176,10 +10190,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 
 // builtinCommands maps canonical command names to their aliases/full names.
 // The first entry is the canonical name used for prefix matching.
-var builtinCommands = []struct {
-	names []string
-	id    string
-}{
+var builtinCommands = []builtinCommand{
 	{[]string{"new"}, "new"},
 	{[]string{"list", "sessions"}, "list"},
 	{[]string{"switch"}, "switch"},
@@ -10234,6 +10245,18 @@ var builtinCommands = []struct {
 	// unconditional escape hatches.
 	{[]string{"background", "bg"}, "bg"},
 	{[]string{"foreground", "fg"}, "fg"},
+}
+
+type builtinCommand = struct {
+	names []string
+	id    string
+}
+
+func (e *Engine) builtinCommandsForMenu() []builtinCommand {
+	if supportsContextCommand(e.agent) {
+		return slices.Concat(builtinCommands, []builtinCommand{{[]string{"context"}, "context"}})
+	}
+	return builtinCommands
 }
 
 // isCanonicalBuiltinCommand reports whether name is the canonical (first)
@@ -11122,6 +11145,16 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	args := parts[1:]
 
 	cmdID := e.resolveBuiltinCommandID(p, msg, cmd)
+	var contextSessions *SessionManager
+	var contextKey string
+	// Reserve the exact spelling only in chats whose configured backend can
+	// serve it. Keeping it out of prefix matching preserves existing shortcuts.
+	if cmd == "context" {
+		contextSessions, contextKey = e.contextCommandTarget(p, msg)
+		if contextSessions != nil {
+			cmdID = "context"
+		}
+	}
 
 	// An existing shared task must still be stoppable and its owner must
 	// still be able to decide a pending request after policy changes.
@@ -11133,7 +11166,7 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	}
 	disabledCmds := e.disabledCmdsFor(msg.UserID)
 
-	if cmdID != "" && disabledCmds[cmdID] {
+	if cmdID != "" && (disabledCmds[cmdID] || disabledCmds["*"]) {
 		slog.Info("audit: command_blocked",
 			"user_id", msg.UserID, "platform", msg.Platform,
 			"project", e.name, "command", cmdID, "reason", "disabled")
@@ -11196,6 +11229,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 		e.cmdTimer(p, msg, args)
 	case "heartbeat":
 		e.cmdHeartbeat(p, msg, args)
+	case "context":
+		e.cmdContext(p, msg, contextSessions, contextKey)
 	case "compress":
 		e.cmdCompress(p, msg)
 	case "retry":
@@ -14260,8 +14295,14 @@ func langDisplayName(lang Language) string {
 }
 
 func (e *Engine) cmdHelp(p Platform, msg *Message) {
+	disabled := e.disabledCmdsFor(msg.UserID)
+	contextSessions, _ := e.contextCommandTarget(p, msg)
+	showContext := contextSessions != nil && !disabled["context"] && !disabled["*"]
 	if !supportsCards(p) {
 		text := e.i18n.T(MsgHelp)
+		if showContext {
+			text += "\n\n/context\n  " + e.i18n.T(MsgBuiltinCmdContext)
+		}
 		if e.backgroundCommandsAvailable() {
 			text += "\n\n/bg [list|show <n>|history [page]|stop <n>|allow|deny <n>]\n  " + e.i18n.T(MsgBuiltinCmdBg) +
 				"\n\n/fg [n]\n  " + e.i18n.T(MsgBuiltinCmdFg)
@@ -14269,7 +14310,7 @@ func (e *Engine) cmdHelp(p Platform, msg *Message) {
 		e.reply(p, msg.ReplyCtx, text)
 		return
 	}
-	e.replyWithCard(p, msg.ReplyCtx, e.renderHelpGroupCardFor(defaultHelpGroup, e.disabledCmdsFor(msg.UserID)))
+	e.replyWithCard(p, msg.ReplyCtx, e.renderHelpGroupCardFor(defaultHelpGroup, disabled, showContext))
 }
 
 // cmdStart handles the `/start` slash command.
@@ -14396,7 +14437,7 @@ func splitHelpTabRows(useMultiRow bool, tabs []CardButton) [][]CardButton {
 
 // renderHelpGroupCardFor renders the help card without the commands in
 // disabled, so it offers no button that would only be refused.
-func (e *Engine) renderHelpGroupCardFor(groupKey string, disabled map[string]bool) *Card {
+func (e *Engine) renderHelpGroupCardFor(groupKey string, disabled map[string]bool, showContext bool) *Card {
 	sectionTitle := func(key MsgKey) string {
 		section := e.i18n.T(key)
 		if idx := strings.IndexByte(section, '\n'); idx >= 0 {
@@ -14442,6 +14483,9 @@ func (e *Engine) renderHelpGroupCardFor(groupKey string, disabled map[string]boo
 		}
 		cb.ListItem(commandText(item.command), "▶", item.action)
 	}
+	if current.key == "tools" && showContext {
+		cb.ListItem(commandText("/context"), "▶", "cmd:/context")
+	}
 	cb.Note(e.i18n.T(MsgHelpTip))
 	return cb.Build()
 }
@@ -14459,7 +14503,7 @@ func (e *Engine) GetAllCommands() []BotCommandInfo {
 	// an alias so a custom/agent command that shadows the alias (e.g. "bg") can
 	// still be listed alongside the builtin ("background").
 	seenCmds := make(map[string]bool)
-	for _, c := range builtinCommands {
+	for _, c := range e.builtinCommandsForMenu() {
 		if len(c.names) == 0 {
 			continue
 		}
@@ -14470,7 +14514,7 @@ func (e *Engine) GetAllCommands() []BotCommandInfo {
 		seenCmds[canonicalName] = true
 
 		// Skip disabled commands
-		if disabledCmds[c.id] {
+		if disabledCmds[c.id] || disabledCmds["*"] {
 			continue
 		}
 		// Do not advertise /bg and /fg when the feature is off; their names
@@ -16079,9 +16123,18 @@ normalCleanup:
 }
 
 func (e *Engine) cmdCompress(p Platform, msg *Message) {
-	agent, sessions, _, err := e.commandContext(p, msg)
+	agent, sessions, key, workspace, err := e.commandContextWithWorkspace(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
+		return
+	}
+
+	if native, ok := agent.(NativeContextCompactionSupporter); ok {
+		if !native.SupportsNativeContextCompaction() {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgContextCompactionUnavailable))
+			return
+		}
+		e.cmdNativeContextCompaction(p, msg, agent, sessions, key, workspace)
 		return
 	}
 
@@ -18356,7 +18409,10 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 
 	switch cmd {
 	case "/help":
-		return e.renderHelpGroupCardFor(args, e.disabledCmdsFor(userID))
+		agent, _ := e.sessionContextForKey(sessionKey)
+		disabled := e.disabledCmdsFor(userID)
+		showContext := supportsContextCommand(agent) && !disabled["context"] && !disabled["*"]
+		return e.renderHelpGroupCardFor(args, disabled, showContext)
 	case "/model":
 		return e.renderModelCard(sessionKey)
 	case "/reasoning":

@@ -175,7 +175,9 @@ func (m *UserRoleManager) Snapshot() map[string]any {
 
 		disabledCmds := make([]string, 0, len(role.DisabledCmds))
 		for cmd := range role.DisabledCmds {
-			disabledCmds = append(disabledCmds, cmd)
+			if cmd != "*" {
+				disabledCmds = append(disabledCmds, cmd)
+			}
 		}
 		sort.Strings(disabledCmds)
 

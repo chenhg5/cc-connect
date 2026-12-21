@@ -296,6 +296,15 @@ func (s *appServerSession) ClearGoal() error {
 // CancelTurn pauses a native goal before interrupting: a later resume must not
 // silently restart work that the user explicitly stopped.
 func (s *appServerSession) CancelTurn() error {
+	s.stateMu.Lock()
+	compacting := s.compaction != nil
+	s.stateMu.Unlock()
+	if compacting {
+		// The start ACK contains no turn ID, and an interrupt ACK does
+		// not prove the compaction is finished. Let the engine close and
+		// reap the process before the next turn resumes the thread.
+		return core.ErrContextCompactionUnknown
+	}
 	if s.GoalActive() {
 		_, err := s.SetGoal(core.GoalUpdate{Status: "paused"})
 		return err
