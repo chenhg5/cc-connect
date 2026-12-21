@@ -8,16 +8,44 @@ import { build, preview } from 'vite';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
-/** Builds and serves the app. `open` returns a page; `outDir` has the built files. */
-export async function startApp() {
-  const outDir = await mkdtemp(path.join(tmpdir(), 'cc-connect-web-'));
-  await build({ root, logLevel: 'silent', build: { outDir, emptyOutDir: true } });
-  const server = await preview({ root, logLevel: 'silent', build: { outDir }, preview: { port: 0, host: '127.0.0.1' } });
-  const url = `http://127.0.0.1:${server.httpServer.address().port}`;
-  const browser = await chromium.launch({ channel: 'chrome' });
+async function launchChrome() {
+  const executablePath = process.env.CHROME_PATH;
+  try {
+    return await chromium.launch(executablePath ? { executablePath } : { channel: 'chrome' });
+  } catch (cause) {
+    throw new Error(
+      `The browser tests need Google Chrome, and ${executablePath ? `CHROME_PATH (${executablePath})` : 'it'} couldn't be started. `
+      + 'Install it, or set CHROME_PATH to the program file of a Chrome or Chromium.',
+      { cause },
+    );
+  }
+}
 
+/**
+ * Builds and serves the app. `open` returns a page; `outDir` has the built files.
+ * When something can't be started, the parts already running are stopped, so that the test run ends with the error.
+ */
+export async function startApp() {
+  const started = [];
+  const close = () => Promise.allSettled(started.splice(0).map((stop) => stop()));
+  try {
+    // First, because it is the part that may be missing.
+    const browser = await launchChrome();
+    started.push(() => browser.close());
+    const outDir = await mkdtemp(path.join(tmpdir(), 'cc-connect-web-'));
+    started.push(() => rm(outDir, { recursive: true, force: true }));
+    await build({ root, logLevel: 'silent', build: { outDir, emptyOutDir: true } });
+    const server = await preview({ root, logLevel: 'silent', build: { outDir }, preview: { port: 0, host: '127.0.0.1' } });
+    started.push(() => server.close());
+    return { ...appIn(browser, `http://127.0.0.1:${server.httpServer.address().port}`), outDir, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+function appIn(browser, url) {
   return {
-    outDir,
     url,
     /**
      * Opens a page that is signed in. `api` maps a path such as '/projects' to its data; other paths answer `{}`.
@@ -37,11 +65,6 @@ export async function startApp() {
       await prepare?.(page);
       await page.goto(url + route, { waitUntil });
       return page;
-    },
-    async close() {
-      await browser.close();
-      await server.close();
-      await rm(outDir, { recursive: true, force: true });
     },
   };
 }
