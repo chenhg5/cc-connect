@@ -20,10 +20,12 @@ export interface CodexConfig {
 export interface GlobalProvider {
   name: string;
   api_key?: string;
+  api_key_set?: boolean;
   base_url?: string;
   model?: string;
   thinking?: string;
   env?: Record<string, string>;
+  env_keys?: string[];
   agent_types?: string[];
   models?: ProviderModel[];
   endpoints?: Record<string, string>;
@@ -93,6 +95,7 @@ export interface CCSwitchProvider {
   import_name: string;
   app_type: string;
   api_key?: string;
+  api_key_set?: boolean;
   base_url?: string;
   model?: string;
   is_current: boolean;
