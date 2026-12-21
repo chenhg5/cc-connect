@@ -111,6 +111,85 @@ func TestRemoveProjectPreservesDocument(t *testing.T) {
 	}
 }
 
+func TestRemoveProjectRejectsLastProject(t *testing.T) {
+	const singleProjectConfig = `language = "en"
+
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[[projects.platforms]]
+type = "telegram"
+`
+
+	t.Run("single project config", func(t *testing.T) {
+		path := writeConfigFixture(t, singleProjectConfig)
+		patchConfigPath(t, path)
+
+		err := RemoveProject("alpha")
+		if err == nil {
+			t.Fatal("expected error when removing the last project, got nil")
+		}
+		if !strings.Contains(err.Error(), "last project") {
+			t.Fatalf("error = %q, want mention of last project", err.Error())
+		}
+
+		got, readErr := os.ReadFile(path)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		if string(got) != singleProjectConfig {
+			t.Fatalf("config file modified on rejected delete:\n%s", got)
+		}
+		cfg, loadErr := Load(path)
+		if loadErr != nil {
+			t.Fatalf("Load after rejected delete failed: %v", loadErr)
+		}
+		if len(cfg.Projects) != 1 || cfg.Projects[0].Name != "alpha" {
+			t.Fatalf("projects = %+v, want [alpha]", cfg.Projects)
+		}
+	})
+
+	t.Run("deleting second-to-last succeeds then deleting last fails", func(t *testing.T) {
+		path := writeConfigFixture(t, preservedProjectFixture)
+		patchConfigPath(t, path)
+
+		if err := RemoveProject("alpha"); err != nil {
+			t.Fatalf("RemoveProject(alpha) failed: %v", err)
+		}
+		err := RemoveProject("beta")
+		if err == nil {
+			t.Fatal("expected error when removing the remaining last project, got nil")
+		}
+		if !strings.Contains(err.Error(), "last project") {
+			t.Fatalf("error = %q, want mention of last project", err.Error())
+		}
+
+		cfg, loadErr := Load(path)
+		if loadErr != nil {
+			t.Fatalf("Load after rejected delete failed: %v", loadErr)
+		}
+		if len(cfg.Projects) != 1 || cfg.Projects[0].Name != "beta" {
+			t.Fatalf("projects = %+v, want [beta]", cfg.Projects)
+		}
+	})
+
+	t.Run("unknown project still reports not found on single-project config", func(t *testing.T) {
+		path := writeConfigFixture(t, singleProjectConfig)
+		patchConfigPath(t, path)
+
+		err := RemoveProject("nonexistent")
+		if err == nil {
+			t.Fatal("expected error for nonexistent project")
+		}
+		if !strings.Contains(err.Error(), "not found") {
+			t.Fatalf("error = %q, want not found", err.Error())
+		}
+	})
+}
+
 func TestAddPlatformWithoutOptionsPreservesDocument(t *testing.T) {
 	path := writeConfigFixture(t, preservedProjectFixture)
 	patchConfigPath(t, path)
