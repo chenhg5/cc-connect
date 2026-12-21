@@ -481,6 +481,7 @@
     "unreachable": "无法连接 cc-connect。请确认它正在运行，然后重试。",
     "server": "cc-connect 返回了错误。请重试；如果一直出现，请查看它的日志。",
     "restart": "cc-connect 重启失败。请重试，或在服务器上手动重启。",
+    "restartNoAnswer": "cc-connect 重启后还没有恢复。请稍等片刻再重试；如果仍无响应，请在服务器上手动启动。",
     "details": "详情"
   },
   "notFound": {

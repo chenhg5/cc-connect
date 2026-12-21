@@ -5,4 +5,12 @@ export function waitForService(
     firstDelay?: number;
     interval?: number;
   },
-): Promise<void>;
+): Promise<boolean>;
+
+export type RestartResult = 'done' | 'rejected' | 'no-answer';
+
+export function restartAndWait(
+  restart: () => Promise<unknown>,
+  wait: () => Promise<boolean>,
+  options?: { accepted?: boolean },
+): Promise<RestartResult>;

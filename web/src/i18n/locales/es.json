@@ -481,6 +481,7 @@
     "unreachable": "No se puede conectar con cc-connect. Comprueba que esté en ejecución e inténtalo de nuevo.",
     "server": "cc-connect respondió con un error. Inténtalo de nuevo y, si se repite, revisa su registro.",
     "restart": "No se pudo reiniciar cc-connect. Inténtalo de nuevo o reinícialo en el servidor.",
+    "restartNoAnswer": "cc-connect no ha vuelto a responder tras el reinicio. Espera un momento e inténtalo de nuevo. Si sigue sin responder, inícialo en el servidor.",
     "details": "Detalles"
   },
   "notFound": {

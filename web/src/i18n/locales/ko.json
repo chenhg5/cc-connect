@@ -481,6 +481,7 @@
     "unreachable": "cc-connect에 연결할 수 없습니다. 실행 중인지 확인한 후 다시 시도하세요.",
     "server": "cc-connect에서 오류를 반환했습니다. 다시 시도하고, 계속되면 로그를 확인하세요.",
     "restart": "cc-connect를 재시작하지 못했습니다. 다시 시도하거나 서버에서 재시작하세요.",
+    "restartNoAnswer": "재시작 후 cc-connect가 아직 응답하지 않습니다. 잠시 기다린 뒤 다시 시도하세요. 계속 응답하지 않으면 서버에서 직접 시작하세요.",
     "details": "자세히"
   },
   "notFound": {
