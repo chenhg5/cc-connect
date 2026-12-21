@@ -1,28 +1,27 @@
-import { cn } from '@/lib/utils';
+import { useId } from 'react';
 import type { InputHTMLAttributes, TextareaHTMLAttributes } from 'react';
+import { cn } from '@/lib/utils';
+
+/** Shared look of every field. Phones get 16px text, which also stops iOS from zooming in on focus. */
+export const fieldClass = cn(
+  'w-full rounded-md border border-control-line bg-control text-base text-ink md:text-sm',
+  'placeholder:text-ink-3 hover:border-ink-3 disabled:pointer-events-none disabled:opacity-45',
+  'focus:border-tint focus:outline focus:outline-2 focus:outline-offset-0 focus:outline-tint/35',
+  'aria-[invalid=true]:border-bad',
+);
+export const fieldHeight = 'h-11 px-2.5 md:h-8';
+export const labelClass = 'block text-sm font-medium text-ink md:text-ui';
 
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: string;
 }
 
-export function Input({ label, className, ...props }: InputProps) {
+export function Input({ label, className, id, ...props }: InputProps) {
+  const autoId = useId();
   return (
     <div className="space-y-1.5">
-      {label && (
-        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>
-      )}
-      <input
-        className={cn(
-          'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200',
-          'border border-gray-300/90 dark:border-white/[0.1]',
-          'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)] dark:backdrop-blur-md',
-          'text-gray-900 dark:text-white',
-          'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          'placeholder:text-gray-400 dark:placeholder:text-gray-500',
-          className
-        )}
-        {...props}
-      />
+      {label && <label htmlFor={id ?? autoId} className={labelClass}>{label}</label>}
+      <input id={id ?? autoId} className={cn(fieldClass, fieldHeight, className)} {...props} />
     </div>
   );
 }
@@ -31,22 +30,14 @@ interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label?: string;
 }
 
-export function Textarea({ label, className, ...props }: TextareaProps) {
+export function Textarea({ label, className, id, ...props }: TextareaProps) {
+  const autoId = useId();
   return (
     <div className="space-y-1.5">
-      {label && (
-        <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>
-      )}
+      {label && <label htmlFor={id ?? autoId} className={labelClass}>{label}</label>}
       <textarea
-        className={cn(
-          'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 resize-none',
-          'border border-gray-300/90 dark:border-white/[0.1]',
-          'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)] dark:backdrop-blur-md',
-          'text-gray-900 dark:text-white',
-          'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          'placeholder:text-gray-400 dark:placeholder:text-gray-500',
-          className
-        )}
+        id={id ?? autoId}
+        className={cn(fieldClass, 'resize-none px-2.5 py-2.5 md:py-1.5', className)}
         {...props}
       />
     </div>

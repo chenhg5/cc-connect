@@ -9,30 +9,38 @@ interface ThemeState {
   init: () => void;
 }
 
+const STORAGE_KEY = 'cc_theme';
+const DARK_QUERY = '(prefers-color-scheme: dark)';
+
 function resolveTheme(theme: Theme): 'light' | 'dark' {
-  if (theme === 'system') {
-    return window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
-  }
+  if (theme === 'system') return window.matchMedia(DARK_QUERY).matches ? 'dark' : 'light';
   return theme;
 }
 
-function applyTheme(resolved: 'light' | 'dark') {
-  document.documentElement.classList.toggle('dark', resolved === 'dark');
+function savedTheme(): Theme {
+  const saved = localStorage.getItem(STORAGE_KEY);
+  return saved === 'light' || saved === 'dark' ? saved : 'system';
 }
 
-export const useThemeStore = create<ThemeState>((set) => ({
-  theme: 'dark',
-  resolved: 'dark',
-  setTheme: (theme: Theme) => {
+export const useThemeStore = create<ThemeState>((set, get) => {
+  const apply = (theme: Theme) => {
     const resolved = resolveTheme(theme);
-    localStorage.setItem('cc_theme', theme);
-    applyTheme(resolved);
+    document.documentElement.classList.toggle('dark', resolved === 'dark');
     set({ theme, resolved });
-  },
-  init: () => {
-    const saved = (localStorage.getItem('cc_theme') as Theme) || 'dark';
-    const resolved = resolveTheme(saved);
-    applyTheme(resolved);
-    set({ theme: saved, resolved });
-  },
-}));
+  };
+  return {
+    theme: 'system',
+    resolved: 'light',
+    setTheme: (theme) => {
+      localStorage.setItem(STORAGE_KEY, theme);
+      apply(theme);
+    },
+    // Called once at startup, so the listener lives as long as the page.
+    init: () => {
+      apply(savedTheme());
+      window.matchMedia(DARK_QUERY).addEventListener('change', () => {
+        if (get().theme === 'system') apply('system');
+      });
+    },
+  };
+});

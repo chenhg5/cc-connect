@@ -223,7 +223,7 @@ export default function ProjectList() {
                   </div>
                   <div className="min-w-0">
                     <div className="text-sm font-medium text-gray-900 dark:text-white truncate">{label}</div>
-                    <div className="text-[11px] text-gray-400">
+                    <div className="text-xs text-gray-400">
                       {qr ? t('setup.scanToConnect', 'Scan QR code') : t('setup.manualSetup', 'Manual setup')}
                     </div>
                   </div>

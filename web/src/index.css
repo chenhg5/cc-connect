@@ -1,95 +1,152 @@
-@import 'highlight.js/styles/github.css';
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
+/* Colour tokens, as RGB channels so Tailwind can add an alpha. */
 :root {
-  --color-accent: 22 163 74;
-  --color-accent-dim: 21 128 61;
+  --canvas: 255 255 255; /* #ffffff */
+  --side: 245 245 245; /* #f5f5f5 */
+  --group: 246 246 246; /* #f6f6f6 */
+  --control: 255 255 255; /* #ffffff */
+  --control-line: 209 209 210; /* #d1d1d2 */
+  --menu: 255 255 255; /* #ffffff */
+  --line: 228 228 228; /* #e4e4e4 */
+  --ink: 29 29 30; /* #1d1d1e */
+  --ink-2: 88 88 90; /* #58585a */
+  --ink-3: 103 103 105; /* #676769 */
+  --accent: 38 38 39; /* #262627 */
+  --accent-dim: 58 58 60; /* #3a3a3c */
+  --accent-press: 18 18 19; /* #121213 */
+  --accent-on: 255 255 255; /* #ffffff */
+  --tint: 70 82 100; /* #465264 */
+  --switch-off: 189 189 191; /* #bdbdbf */
+  --bad: 156 68 60; /* #9c443c */
+  --warn: 122 92 40; /* #7a5c28 */
+  --gray-50: 246 246 246; /* #f6f6f6 */
+  --gray-100: 239 239 239; /* #efefef */
+  --gray-200: 228 228 228; /* #e4e4e4 */
+  --gray-300: 209 209 210; /* #d1d1d2 */
+  --gray-400: 103 103 105; /* #676769 */
+  --gray-500: 88 88 90; /* #58585a */
+  --gray-600: 88 88 90; /* #58585a */
+  --gray-700: 58 58 60; /* #3a3a3c */
+  --gray-800: 43 43 45; /* #2b2b2d */
+  --gray-900: 29 29 30; /* #1d1d1e */
+  --gray-950: 18 18 19; /* #121213 */
+  --hover: rgb(20 20 22 / 0.045);
+  --press: rgb(20 20 22 / 0.1);
+  --selected: rgb(20 20 22 / 0.075);
+  --scrim: rgb(20 20 22 / 0.26);
+  --shadow-pop: 0 0 0 0.5px rgb(0 0 0 / 0.16), 0 8px 24px rgb(0 0 0 / 0.12);
+  --code-keyword: #6c5272;
+  --code-name: #4a6078;
+  --code-string: #71603d;
+  color-scheme: light;
 }
 .dark {
-  --color-accent: 66 255 156;
-  --color-accent-dim: 43 200 122;
+  --canvas: 26 26 27; /* #1a1a1b */
+  --side: 33 33 34; /* #212122 */
+  --group: 35 35 36; /* #232324 */
+  --control: 43 43 45; /* #2b2b2d */
+  --control-line: 70 70 72; /* #464648 */
+  --menu: 41 41 43; /* #29292b */
+  --line: 50 50 52; /* #323234 */
+  --ink: 235 235 236; /* #ebebec */
+  --ink-2: 179 179 181; /* #b3b3b5 */
+  --ink-3: 155 155 158; /* #9b9b9e */
+  --accent: 230 230 231; /* #e6e6e7 */
+  --accent-dim: 246 246 246; /* #f6f6f6 */
+  --accent-press: 201 201 203; /* #c9c9cb */
+  --accent-on: 26 26 27; /* #1a1a1b */
+  --tint: 179 191 206; /* #b3bfce */
+  --switch-off: 89 89 92; /* #59595c */
+  --bad: 223 161 153; /* #dfa199 */
+  --warn: 207 181 138; /* #cfb58a */
+  --gray-50: 246 246 246; /* #f6f6f6 */
+  --gray-100: 235 235 236; /* #ebebec */
+  --gray-200: 217 217 219; /* #d9d9db */
+  --gray-300: 207 207 209; /* #cfcfd1 */
+  --gray-400: 179 179 181; /* #b3b3b5 */
+  --gray-500: 155 155 158; /* #9b9b9e */
+  --gray-600: 138 138 141; /* #8a8a8d */
+  --gray-700: 70 70 72; /* #464648 */
+  --gray-800: 43 43 45; /* #2b2b2d */
+  --gray-900: 33 33 34; /* #212122 */
+  --gray-950: 26 26 27; /* #1a1a1b */
+  --hover: rgb(255 255 255 / 0.05);
+  --press: rgb(255 255 255 / 0.12);
+  --selected: rgb(255 255 255 / 0.09);
+  --scrim: rgb(0 0 0 / 0.5);
+  --shadow-pop: 0 0 0 0.5px rgb(255 255 255 / 0.18), 0 8px 24px rgb(0 0 0 / 0.5);
+  --code-keyword: #c8b0cd;
+  --code-name: #adc0d4;
+  --code-string: #cdbb96;
+  color-scheme: dark;
 }
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+@layer base {
+  body {
+    @apply m-0 bg-canvas font-sans text-sm text-ink antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  :focus-visible {
+    outline: 2px solid rgb(var(--tint));
+    outline-offset: 1px;
+  }
 }
 
-pre code.hljs {
-  background: transparent;
-  padding: 0;
+/* Code colours */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag {
+  color: var(--code-keyword);
 }
-
-/* Dark mode: override highlight.js colors for github-dark feel */
-.dark .hljs {
-  color: #e6edf3;
+.hljs-title,
+.hljs-built_in,
+.hljs-type,
+.hljs-name,
+.hljs-section,
+.hljs-attr,
+.hljs-attribute,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: var(--code-name);
 }
-.dark .hljs-keyword,
-.dark .hljs-selector-tag {
-  color: #ff7b72;
+.hljs-string,
+.hljs-number,
+.hljs-regexp,
+.hljs-symbol,
+.hljs-link {
+  color: var(--code-string);
 }
-.dark .hljs-string,
-.dark .hljs-attr {
-  color: #a5d6ff;
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: rgb(var(--ink-3));
 }
-.dark .hljs-comment,
-.dark .hljs-quote {
-  color: #8b949e;
+.hljs-addition {
+  background: rgb(var(--tint) / 0.12);
+}
+.hljs-deletion {
+  background: rgb(var(--bad) / 0.12);
+}
+.hljs-emphasis {
   font-style: italic;
 }
-.dark .hljs-number,
-.dark .hljs-literal {
-  color: #79c0ff;
-}
-.dark .hljs-title,
-.dark .hljs-title\.class_,
-.dark .hljs-title\.function_ {
-  color: #d2a8ff;
-}
-.dark .hljs-built_in {
-  color: #ffa657;
-}
-.dark .hljs-type,
-.dark .hljs-params {
-  color: #ffa657;
-}
-.dark .hljs-variable,
-.dark .hljs-template-variable {
-  color: #ffa657;
-}
-.dark .hljs-addition {
-  color: #aff5b4;
-  background-color: rgba(46, 160, 67, 0.15);
-}
-.dark .hljs-deletion {
-  color: #ffdcd7;
-  background-color: rgba(248, 81, 73, 0.15);
-}
-.dark .hljs-meta {
-  color: #79c0ff;
-}
-.dark .hljs-selector-class,
-.dark .hljs-selector-id {
-  color: #7ee787;
+.hljs-strong {
+  font-weight: 600;
 }
 
-/* Responsive font scaling for larger screens */
-html {
-  font-size: 16px;
-}
-@media (min-width: 1536px) {
-  html { font-size: 17px; }
-}
-@media (min-width: 1920px) {
-  html { font-size: 18px; }
-}
-@media (min-width: 2560px) {
-  html { font-size: 20px; }
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition: none !important;
+  }
 }
 
 ::-webkit-scrollbar {

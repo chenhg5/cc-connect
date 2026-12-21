@@ -1,7 +1,7 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Save, Loader2 } from 'lucide-react';
-import { Card, Button, Input, LoadError } from '@/components/ui';
+import { Card, Button, Input, LoadError, SwitchField } from '@/components/ui';
 import { getGlobalSettings, updateGlobalSettings, type GlobalSettings as GS } from '@/api/settings';
 import { cn } from '@/lib/utils';
 
@@ -9,32 +9,11 @@ const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
 const ATTACHMENT_OPTS = ['', 'on', 'off'];
 const LANGUAGES = ['en', 'zh', 'zh-TW', 'ja', 'ko', 'es'];
 
-function Toggle({ value, onChange, label, hint }: { value: boolean; onChange: (v: boolean) => void; label: string; hint?: string }) {
-  return (
-    <div className="flex items-center justify-between">
-      <div>
-        <label className="text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>
-        {hint && <p className="text-[11px] text-gray-400 mt-0.5">{hint}</p>}
-      </div>
-      <button
-        type="button"
-        onClick={() => onChange(!value)}
-        className={cn(
-          'w-10 h-6 rounded-full transition-colors shrink-0',
-          value ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-700',
-        )}
-      >
-        <div className={cn('w-4 h-4 bg-white rounded-full transition-transform mx-1', value ? 'translate-x-4' : 'translate-x-0')} />
-      </button>
-    </div>
-  );
-}
-
 function Select({ value, onChange, label, options, hint }: { value: string; onChange: (v: string) => void; label: string; options: { value: string; label: string }[]; hint?: string }) {
   return (
     <div>
       <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">{label}</label>
-      {hint && <p className="text-[11px] text-gray-400 mb-1.5">{hint}</p>}
+      {hint && <p className="text-xs text-gray-400 mb-1.5">{hint}</p>}
       <select
         value={value}
         onChange={(e) => onChange(e.target.value)}
@@ -52,7 +31,7 @@ function NumberInput({ value, onChange, label, hint, min, max }: { value: number
   return (
     <div>
       <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">{label}</label>
-      {hint && <p className="text-[11px] text-gray-400 mb-1.5">{hint}</p>}
+      {hint && <p className="text-xs text-gray-400 mb-1.5">{hint}</p>}
       <input
         type="number"
         value={value}
@@ -190,9 +169,9 @@ export default function GlobalSettings() {
       <Card>
         <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-4">{t('settings.display', 'Display')}</h3>
         <div className="space-y-4 max-w-lg">
-          <Toggle
+          <SwitchField
             label={t('settings.thinkingMessages', 'Thinking messages')}
-            value={thinkingMessages}
+            checked={thinkingMessages}
             onChange={setThinkingMessages}
             hint={t('settings.thinkingMessagesHint', 'Show or hide intermediate thinking messages')}
           />
@@ -203,9 +182,9 @@ export default function GlobalSettings() {
             min={0}
             hint={t('settings.thinkingMaxLenHint', 'Max characters for thinking messages; 0 = no truncation')}
           />
-          <Toggle
+          <SwitchField
             label={t('settings.toolMessages', 'Tool progress')}
-            value={toolMessages}
+            checked={toolMessages}
             onChange={setToolMessages}
             hint={t('settings.toolMessagesHint', 'Show or hide tool progress messages')}
           />
@@ -223,7 +202,7 @@ export default function GlobalSettings() {
       <Card>
         <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-4">{t('settings.streamPreview', 'Stream preview')}</h3>
         <div className="space-y-4 max-w-lg">
-          <Toggle label={t('settings.streamPreviewEnabled', 'Enable')} value={spEnabled} onChange={setSpEnabled} hint={t('settings.streamPreviewEnabledHint', 'Show real-time streaming updates in IM')} />
+          <SwitchField label={t('settings.streamPreviewEnabled', 'Enable')} checked={spEnabled} onChange={setSpEnabled} hint={t('settings.streamPreviewEnabledHint', 'Show real-time streaming updates in IM')} />
           <NumberInput
             label={t('settings.streamPreviewInterval', 'Interval (ms)')}
             value={spInterval}

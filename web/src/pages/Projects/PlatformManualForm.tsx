@@ -152,7 +152,7 @@ function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any
             <option key={opt} value={opt}>{opt}</option>
           ))}
         </select>
-        {hint && <p className="text-[11px] text-gray-400 mt-1">{hint}</p>}
+        {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
       </div>
     );
   }
@@ -167,7 +167,7 @@ function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any
           className="w-4 h-4 rounded border-gray-300 text-accent focus:ring-accent"
         />
         <span className="text-sm text-gray-700 dark:text-gray-300">{label}</span>
-        {hint && <span className="text-[11px] text-gray-400">({hint})</span>}
+        {hint && <span className="text-xs text-gray-400">({hint})</span>}
       </label>
     );
   }
@@ -197,7 +197,7 @@ function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any
           </button>
         )}
       </div>
-      {hint && <p className="text-[11px] text-gray-400 mt-1">{hint}</p>}
+      {hint && <p className="text-xs text-gray-400 mt-1">{hint}</p>}
     </div>
   );
 }
