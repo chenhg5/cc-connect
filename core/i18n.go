@@ -210,6 +210,12 @@ const (
 	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
+	MsgResumeChoice                MsgKey = "resume_choice"
+	MsgResumeRetry                 MsgKey = "resume_retry"
+	MsgResumeFresh                 MsgKey = "resume_fresh"
+	MsgResumeDiscard               MsgKey = "resume_discard"
+	MsgResumeExpired               MsgKey = "resume_expired"
+	MsgResumeDiscarded             MsgKey = "resume_discarded"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
 	MsgAgentTurnReleaseReset       MsgKey = "agent_turn_release_reset"
 	MsgNoExecution                 MsgKey = "no_execution"
@@ -221,6 +227,7 @@ const (
 	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
 	MsgCurrentTools                MsgKey = "current_tools"
 	MsgCurrentSession              MsgKey = "current_session"
+	MsgSessionResumeInTerminal     MsgKey = "session_resume_in_terminal"
 	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
 	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
@@ -240,11 +247,14 @@ const (
 	MsgTelegramTooBigNoDetail      MsgKey = "telegram_attachment_too_big_no_detail"
 	MsgCardRequesterOnly           MsgKey = "card_requester_only"
 	MsgSessionNotFound             MsgKey = "session_not_found"
+	MsgTargetSessionNotFound       MsgKey = "target_session_not_found"
 	MsgSessionCommandsShared       MsgKey = "session_commands_shared"
 	MsgSessionOwnershipUnknown     MsgKey = "session_ownership_unknown"
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionReviewDeadline    MsgKey = "permission_review_deadline"
+	MsgPermissionReviewCardOnly    MsgKey = "permission_review_card_only"
 	MsgPermissionPrompt            MsgKey = "permission_prompt"
 	MsgPermissionAllowed           MsgKey = "permission_allowed"
 	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
@@ -358,21 +368,30 @@ const (
 	MsgCronBtnUnmute          MsgKey = "cron_btn_unmute"
 	MsgCronBtnDelete          MsgKey = "cron_btn_delete"
 
-	MsgStatusTitle           MsgKey = "status_title"
-	MsgReplyFooterRemaining  MsgKey = "reply_footer_remaining"
-	MsgModelCurrent          MsgKey = "model_current"
-	MsgModelChanged          MsgKey = "model_changed"
-	MsgModelChangeFailed     MsgKey = "model_change_failed"
-	MsgModelChangeQueued     MsgKey = "model_change_queued"
-	MsgModelCardSwitching    MsgKey = "model_card_switching"
-	MsgModelCardSwitched     MsgKey = "model_card_switched"
-	MsgModelCardSwitchFailed MsgKey = "model_card_switch_failed"
-	MsgModelNotSupported     MsgKey = "model_not_supported"
-	MsgModelSwitchSession    MsgKey = "model_switch_session"
-	MsgModelSwitchResponse   MsgKey = "model_switch_response"
-	MsgReasoningCurrent      MsgKey = "reasoning_current"
-	MsgReasoningChanged      MsgKey = "reasoning_changed"
-	MsgReasoningNotSupported MsgKey = "reasoning_not_supported"
+	// Per-session model scope (model_scope = "session").
+	MsgModelSessionChanged          MsgKey = "model_session_changed"
+	MsgModelSessionPinNotOnProvider MsgKey = "model_session_pin_not_on_provider"
+	MsgModelSessionChangeQueued     MsgKey = "model_session_change_queued"
+	MsgModelSessionDefault          MsgKey = "model_session_default"
+	MsgModelSessionScopeUnsupported MsgKey = "model_session_scope_unsupported"
+
+	MsgStatusTitle                  MsgKey = "status_title"
+	MsgReplyFooterRemaining         MsgKey = "reply_footer_remaining"
+	MsgModelCurrent                 MsgKey = "model_current"
+	MsgModelChanged                 MsgKey = "model_changed"
+	MsgModelChangeFailed            MsgKey = "model_change_failed"
+	MsgModelChangeQueued            MsgKey = "model_change_queued"
+	MsgModelCardSwitching           MsgKey = "model_card_switching"
+	MsgModelCardSwitched            MsgKey = "model_card_switched"
+	MsgModelCardSwitchFailed        MsgKey = "model_card_switch_failed"
+	MsgModelNotSupported            MsgKey = "model_not_supported"
+	MsgModelSwitchSession           MsgKey = "model_switch_session"
+	MsgModelSwitchResponse          MsgKey = "model_switch_response"
+	MsgReasoningCurrent             MsgKey = "reasoning_current"
+	MsgReasoningChanged             MsgKey = "reasoning_changed"
+	MsgReasoningSessionChanged      MsgKey = "reasoning_session_changed"
+	MsgReasoningSessionChangeQueued MsgKey = "reasoning_session_change_queued"
+	MsgReasoningNotSupported        MsgKey = "reasoning_not_supported"
 
 	MsgCompressNotSupported MsgKey = "compress_not_supported"
 	MsgCompressing          MsgKey = "compressing"
@@ -425,6 +444,10 @@ const (
 	MsgModelDefault               MsgKey = "model_default"
 	MsgModelListTitle             MsgKey = "model_list_title"
 	MsgModelUsage                 MsgKey = "model_usage"
+	MsgModelOtherProvider         MsgKey = "model_other_provider"
+	MsgModelProviderUnknown       MsgKey = "model_provider_unknown"
+	MsgModelOtherProviderMark     MsgKey = "model_other_provider_mark"
+	MsgModelOtherProviderHint     MsgKey = "model_other_provider_hint"
 	MsgReasoningDefault           MsgKey = "reasoning_default"
 	MsgReasoningListTitle         MsgKey = "reasoning_list_title"
 	MsgReasoningUsage             MsgKey = "reasoning_usage"
@@ -1193,6 +1216,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "📌 現在のセッション\n名前: %s\nセッション ID: %s\nローカルメッセージ数: %d",
 		LangSpanish:            "📌 Sesión actual\nNombre: %s\nID de sesión: %s\nMensajes locales: %d",
 	},
+	MsgSessionResumeInTerminal: {
+		LangEnglish:            "Resume in a terminal with access to this session’s transcript.",
+		LangChinese:            "在可访问此会话记录的终端中恢复。",
+		LangTraditionalChinese: "在可存取此工作階段記錄的終端機中繼續。",
+		LangJapanese:           "このセッションの履歴にアクセスできるターミナルで再開できます。",
+		LangSpanish:            "Reanuda la sesión en un terminal con acceso a su historial.",
+	},
 	MsgToolAuthNotSupported: {
 		LangEnglish:            "This agent does not support tool authorization.",
 		LangChinese:            "此代理不支持工具授权。",
@@ -1284,12 +1314,61 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "このセッションの所有者を確認できません。/new で個人用セッションを開始してください。",
 		LangSpanish:            "No se puede verificar quién posee esta sesión. Usa /new para iniciar una sesión privada.",
 	},
+	MsgTargetSessionNotFound: {
+		LangEnglish:            "⚠️ The selected session no longer exists. Refresh the session list and pick another one.",
+		LangChinese:            "⚠️ 选中的会话已不存在，请刷新会话列表后重新选择",
+		LangTraditionalChinese: "⚠️ 選中的會話已不存在，請重新整理會話列表後重新選擇",
+		LangJapanese:           "⚠️ 選択したセッションはもう存在しません。セッション一覧を更新して選び直してください。",
+		LangSpanish:            "⚠️ La sesión seleccionada ya no existe. Actualiza la lista de sesiones y elige otra.",
+	},
 	MsgSessionNotFound: {
 		LangEnglish:            "⚠️ Session expired. Use /new to start a fresh conversation.",
 		LangChinese:            "⚠️ 会话已过期，请发送 /new 开始新会话",
 		LangTraditionalChinese: "⚠️ 會話已過期，請發送 /new 開始新會話",
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
+	},
+	MsgResumeChoice: {
+		LangEnglish:            "Could not resume. Your message was not sent. Retry or send it in a new session. Buttons expire in 10 minutes.",
+		LangChinese:            "恢复失败，消息尚未发送。可重试或在新会话中发送，按钮 10 分钟内有效。",
+		LangTraditionalChinese: "恢復失敗，訊息尚未送出。可重試或在新對話中送出，按鈕 10 分鐘內有效。",
+		LangJapanese:           "再開できず、メッセージは未送信です。再試行するか新しいセッションで送信してください。ボタンは10分間有効です。",
+		LangSpanish:            "No se pudo reanudar. Tu mensaje no se envió. Reintenta o envíalo en una sesión nueva. Los botones caducan en 10 minutos.",
+	},
+	MsgResumeRetry: {
+		LangEnglish:            "Retry original",
+		LangChinese:            "重试原会话",
+		LangTraditionalChinese: "重試原對話",
+		LangJapanese:           "元の会話で再試行",
+		LangSpanish:            "Reintentar",
+	},
+	MsgResumeFresh: {
+		LangEnglish:            "Send in new session",
+		LangChinese:            "新开会话并发送",
+		LangTraditionalChinese: "開新對話並送出",
+		LangJapanese:           "新しい会話で送信",
+		LangSpanish:            "Enviar en sesión nueva",
+	},
+	MsgResumeDiscard: {
+		LangEnglish:            "Cancel send",
+		LangChinese:            "取消发送",
+		LangTraditionalChinese: "取消傳送",
+		LangJapanese:           "送信をキャンセル",
+		LangSpanish:            "Cancelar envío",
+	},
+	MsgResumeExpired: {
+		LangEnglish:            "This choice is no longer available.",
+		LangChinese:            "此操作已失效。",
+		LangTraditionalChinese: "此操作已失效。",
+		LangJapanese:           "この操作は無効です。",
+		LangSpanish:            "Esta opción ya no está disponible.",
+	},
+	MsgResumeDiscarded: {
+		LangEnglish:            "Message discarded. The original session is still selected.",
+		LangChinese:            "已取消发送，仍保留原会话。",
+		LangTraditionalChinese: "已取消傳送，仍保留原對話。",
+		LangJapanese:           "送信を取り消しました。元の会話を保持します。",
+		LangSpanish:            "Envío cancelado. Se mantiene la sesión original.",
 	},
 	MsgThreadWriterConflict: {
 		LangEnglish:            "This conversation is open in another client. Close it there and retry, or start a new session.",
@@ -1325,6 +1404,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "(空回應)",
 		LangJapanese:           "（空のレスポンス）",
 		LangSpanish:            "(respuesta vacía)",
+	},
+	MsgPermissionReviewDeadline: {
+		LangEnglish:            "A designated approver can decide on this card until %s.",
+		LangChinese:            "指定审批人可在 %s 前通过此卡片审批。",
+		LangTraditionalChinese: "指定審批人可在 %s 前透過此卡片審批。",
+		LangJapanese:           "指定された承認者は %s までにこのカードで判断できます。",
+		LangSpanish:            "Una persona autorizada puede decidir en esta tarjeta hasta las %s.",
+	},
+	MsgPermissionReviewCardOnly: {
+		LangEnglish:            "Use the approval card to decide this request.",
+		LangChinese:            "请使用审批卡片处理此请求。",
+		LangTraditionalChinese: "請使用審批卡片處理此請求。",
+		LangJapanese:           "このリクエストは承認カードで判断してください。",
+		LangSpanish:            "Usa la tarjeta de aprobación para decidir esta solicitud.",
 	},
 	MsgPermissionPrompt: {
 		LangEnglish:            "⚠️ **Permission Request**\n\nAgent wants to use **%s**:\n\n```\n%s\n```\n\nReply **allow** / **deny** / **allow all** (skip all future prompts this session).",
@@ -2773,6 +2866,41 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "モデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。",
 		LangSpanish:            "Modelo cambiado a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine.",
 	},
+	MsgModelSessionChanged: {
+		LangEnglish:            "Model for this session switched to `%s`. Other sessions and the default model for new sessions are unchanged.",
+		LangChinese:            "当前会话的模型已切换为 `%s`，其他会话和新会话的默认模型不变。",
+		LangTraditionalChinese: "當前會話的模型已切換為 `%s`，其他會話和新會話的預設模型不變。",
+		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。他のセッションと新規セッションのデフォルトモデルは変わりません。",
+		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Las demás sesiones y el modelo predeterminado de las sesiones nuevas no cambian.",
+	},
+	MsgModelSessionPinNotOnProvider: {
+		LangEnglish:            "Note: this session is pinned to model `%s`, which provider `%s` does not list. Use /model switch to pick one of its models, or the next turn may fail.",
+		LangChinese:            "注意：当前会话固定的模型 `%s` 不在 provider `%s` 的模型列表里，请用 /model switch 换一个它支持的模型，否则下一轮可能会报错。",
+		LangTraditionalChinese: "注意：當前會話固定的模型 `%s` 不在 provider `%s` 的模型列表裡，請用 /model switch 換一個它支援的模型，否則下一輪可能會報錯。",
+		LangJapanese:           "注意: このセッションに固定されたモデル `%s` はプロバイダー `%s` のモデル一覧にありません。/model switch で対応モデルに切り替えないと、次のターンが失敗する可能性があります。",
+		LangSpanish:            "Aviso: esta sesión tiene fijado el modelo `%s`, que el proveedor `%s` no incluye en su lista. Usa /model switch para elegir uno de sus modelos o el siguiente turno puede fallar.",
+	},
+	MsgModelSessionChangeQueued: {
+		LangEnglish:            "Model for this session switched to `%s`. A reply is still in progress; the new model takes effect once it finishes. Other sessions are unchanged.",
+		LangChinese:            "当前会话的模型已切换为 `%s`。当前回复仍在进行中，新模型将在其完成后生效；其他会话不受影响。",
+		LangTraditionalChinese: "當前會話的模型已切換為 `%s`。目前回覆仍在進行中，新模型將在其完成後生效；其他會話不受影響。",
+		LangJapanese:           "このセッションのモデルを `%s` に切り替えました。現在の応答が進行中のため、完了後に新しいモデルが適用されます。他のセッションは変わりません。",
+		LangSpanish:            "El modelo de esta sesión cambió a `%s`. Hay una respuesta en curso; el nuevo modelo se aplicará cuando termine. Las demás sesiones no cambian.",
+	},
+	MsgModelSessionDefault: {
+		LangEnglish:            "Default model for new sessions: %s",
+		LangChinese:            "新会话默认模型: %s",
+		LangTraditionalChinese: "新會話預設模型: %s",
+		LangJapanese:           "新規セッションのデフォルトモデル: %s",
+		LangSpanish:            "Modelo predeterminado para sesiones nuevas: %s",
+	},
+	MsgModelSessionScopeUnsupported: {
+		LangEnglish:            "This agent does not support per-session model switching (model_scope = \"session\").",
+		LangChinese:            "当前 Agent 不支持按会话切换模型（model_scope = \"session\"）。",
+		LangTraditionalChinese: "當前 Agent 不支援按會話切換模型（model_scope = \"session\"）。",
+		LangJapanese:           "このエージェントはセッション単位のモデル切り替え（model_scope = \"session\"）をサポートしていません。",
+		LangSpanish:            "Este agente no soporta el cambio de modelo por sesión (model_scope = \"session\").",
+	},
 	MsgModelChangeFailed: {
 		LangEnglish:            "❌ Failed to change model: %v",
 		LangChinese:            "❌ 切换模型失败: %v",
@@ -2835,6 +2963,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "推理強度已切換為 `%s`，新會話將使用此設定。",
 		LangJapanese:           "推論強度を `%s` に切り替えました。新しいセッションで使用されます。",
 		LangSpanish:            "Esfuerzo de razonamiento cambiado a `%s`. Las nuevas sesiones usarán esta configuración.",
+	},
+	MsgReasoningSessionChanged: {
+		LangEnglish:            "Reasoning effort for this session switched to `%s`. Other sessions and the default effort for new sessions are unchanged.",
+		LangChinese:            "当前会话的推理强度已切换为 `%s`，其他会话和新会话的默认推理强度不变。",
+		LangTraditionalChinese: "當前會話的推理強度已切換為 `%s`，其他會話和新會話的預設推理強度不變。",
+		LangJapanese:           "このセッションの推論強度を `%s` に切り替えました。他のセッションと新規セッションのデフォルトは変わりません。",
+		LangSpanish:            "El esfuerzo de razonamiento de esta sesión cambió a `%s`. Las demás sesiones y el valor predeterminado de las sesiones nuevas no cambian.",
+	},
+	MsgReasoningSessionChangeQueued: {
+		LangEnglish:            "Reasoning effort for this session switched to `%s`. A reply is still in progress; the new effort takes effect once it finishes. Other sessions are unchanged.",
+		LangChinese:            "当前会话的推理强度已切换为 `%s`。当前回复仍在进行中，新推理强度将在其完成后生效；其他会话不受影响。",
+		LangTraditionalChinese: "當前會話的推理強度已切換為 `%s`。當前回覆仍在進行中，新推理強度將在其完成後生效；其他會話不受影響。",
+		LangJapanese:           "このセッションの推論強度を `%s` に切り替えました。応答がまだ進行中のため、完了後に新しい推論強度が適用されます。他のセッションは変わりません。",
+		LangSpanish:            "El esfuerzo de razonamiento de esta sesión cambió a `%s`. Aún hay una respuesta en curso; el nuevo valor se aplicará cuando termine. Las demás sesiones no cambian.",
 	},
 	MsgReasoningNotSupported: {
 		LangEnglish:            "This agent does not support reasoning effort switching.",
@@ -3121,12 +3263,40 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "利用可能なモデル:\n",
 		LangSpanish:            "Modelos disponibles:\n",
 	},
+	MsgModelOtherProvider: {
+		LangEnglish:            "`%s` belongs to another provider. Switch with `/provider switch <name>` first, then `/model switch`.",
+		LangChinese:            "`%s` 属于其他 provider，请先 `/provider switch <名称>` 切换，再 `/model switch`。",
+		LangTraditionalChinese: "`%s` 屬於其他 provider，請先 `/provider switch <名稱>` 切換，再 `/model switch`。",
+		LangJapanese:           "`%s` は別のプロバイダーのモデルです。先に `/provider switch <名前>` で切り替えてから `/model switch` してください。",
+		LangSpanish:            "`%s` pertenece a otro proveedor. Cambie primero con `/provider switch <nombre>` y luego use `/model switch`.",
+	},
+	MsgModelProviderUnknown: {
+		LangEnglish:            "Can't tell which provider `%s` belongs to, so `/model all` won't switch to it. Use `/model switch` if it belongs to the active provider.",
+		LangChinese:            "无法确定 `%s` 属于哪个 provider，`/model all` 不会切换到它。如果它属于当前 provider，请用 `/model switch`。",
+		LangTraditionalChinese: "無法確定 `%s` 屬於哪個 provider，`/model all` 不會切換到它。如果它屬於目前的 provider，請用 `/model switch`。",
+		LangJapanese:           "`%s` がどのプロバイダーのモデルか判別できないため、`/model all` では切り替えません。現在のプロバイダーのモデルなら `/model switch` を使ってください。",
+		LangSpanish:            "No se puede saber a qué proveedor pertenece `%s`, así que `/model all` no cambiará a él. Use `/model switch` si pertenece al proveedor activo.",
+	},
+	MsgModelOtherProviderMark: {
+		LangEnglish:            " (other provider)",
+		LangChinese:            "（其他 provider）",
+		LangTraditionalChinese: "（其他 provider）",
+		LangJapanese:           "（別のプロバイダー）",
+		LangSpanish:            " (otro proveedor)",
+	},
+	MsgModelOtherProviderHint: {
+		LangEnglish:            "Models marked (other provider) are listed for reference; use `/provider switch <name>` to use them.",
+		LangChinese:            "标注（其他 provider）的模型仅供查看，要用请先 `/provider switch <名称>`。",
+		LangTraditionalChinese: "標註（其他 provider）的模型僅供查看，要用請先 `/provider switch <名稱>`。",
+		LangJapanese:           "（別のプロバイダー）のモデルは参照用です。使うには `/provider switch <名前>` で切り替えてください。",
+		LangSpanish:            "Los modelos marcados (otro proveedor) son solo de referencia; use `/provider switch <nombre>` para usarlos.",
+	},
 	MsgModelUsage: {
-		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`",
-		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`",
-		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`",
-		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`",
-		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`",
+		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`. See all options with `/model list`; `/model all` lists models from every provider",
+		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`。查看完整列表请用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`。查看完整清單請用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`。一覧は `/model list` で表示します。`/model all` で全プロバイダーのモデルを表示",
+		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`. Consulta la lista completa con `/model list`; `/model all` lista los modelos de todos los proveedores",
 	},
 	MsgReasoningDefault: {
 		LangEnglish:            "Current reasoning effort: (not set, using default)\n",

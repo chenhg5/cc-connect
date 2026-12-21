@@ -245,6 +245,21 @@ level = "info" # debug, info, warn, error
 # [[projects]]
 # agent_session_idle_timeout_mins = 30
 
+# Scope of /model switch. "global" (default) changes the project's agent model
+# for every session and saves it to this config, same as before. "session" pins
+# the model to the current chat session only: other sessions keep their own
+# model, new sessions start with the configured default model, and the pinned
+# model survives restarts. "session" is supported by claudecode, codex and opencode.
+# The management API / web console model switch changes the default model unless
+# it is given a session_key.
+# /model switch 的作用范围。"global"（默认）修改整个项目的 agent 模型，对所有会话生效
+# 并写回本配置，与原有行为一致。"session" 只把模型固定到当前聊天会话：其他会话保留各自
+# 的模型，新会话使用配置的默认模型，固定的模型重启后依然有效。
+# "session" 支持 claudecode、codex、opencode。
+# 管理 API／网页控制台切模型时，不带 session_key 改的是默认模型。
+# [[projects]]
+# model_scope = "global"   # "global" (default) or "session" / 默认 "global"，可选 "session"
+
 # Background tasks (/bg, /fg) are disabled by default. Set enabled = true to
 # opt in; changes apply on restart or /config reload. The global limit applies
 # to each chat separately. Running tasks and turns blocked on approval count
@@ -493,6 +508,8 @@ level = "info" # debug, info, warn, error
 # =============================================================================
 # Allow external adapters written in any language to connect at runtime.
 # 允许使用任何语言编写的外部适配器在运行时动态接入。
+# When enabled, projects may omit [[projects.platforms]] and use Bridge alone.
+# 启用后，项目可省略 [[projects.platforms]]，仅通过 Bridge 收发消息。
 # See docs/bridge-protocol.md for the full protocol specification.
 # 完整协议规范请参阅 docs/bridge-protocol.md。
 #
@@ -874,6 +891,16 @@ name = "my-backend"
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
+# Optional project-wide review for tool permission requests reported by the agent.
+# Reviewers must be able to use the card in the same conversation. For a
+# reviewer other than the requester, use a shared Feishu/Lark conversation.
+# The request is denied on expiry or when the approval card cannot be delivered.
+# Enable interactive cards and use an agent mode that reports permission asks.
+# Put [projects.permission_review] after the project's own scalar fields.
+# [projects.permission_review]
+# approvers = ["feishu:reviewer_id"]
+# timeout_secs = 120
+
 # admin_from controls who can run privileged commands (/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec).
 # admin_from 控制谁可以执行特权命令（/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec）。
 #
@@ -937,6 +964,7 @@ name = "my-backend"
 # interval_mins = 30             # Interval in minutes (default: 30) / 间隔分钟数（默认 30）
 # session_key = "telegram:123:123"  # Target session key (required) / 目标会话 key（必填）
 # only_when_idle = true          # Skip if session is busy (default: true) / 会话忙碌时跳过（默认 true）
+# When false, wait up to 5 seconds for a busy session. / 设为 false 时，忙会话最多等候 5 秒。
 # silent = true                  # Suppress "💓" notification (default: true) / 不发送心跳通知（默认 true）
 # timeout_mins = 30              # Max execution time (default: 30) / 最大执行时间（默认 30 分钟）
 # prompt = "check inbox and tasks"  # Explicit prompt; if empty, reads HEARTBEAT.md from work_dir
@@ -1378,6 +1406,8 @@ app_secret = "your-feishu-app-secret"
 # token = "123456:ABC-DEF1234ghIkl-zyx57W2v1u123ew11"
 # allow_from = "*"  # Allowed Telegram user IDs, e.g. "123456789,987654321"; "*" = all
 #                   # 允许的 Telegram 用户 ID，如 "123456789,987654321"；"*" 表示所有
+# allow_chat = "*"  # Allowed group/supergroup chat IDs, e.g. "-1001234567890"; "*" or empty = all groups. Private chats are not filtered.
+#                   # 允许的群聊 ID，如 "-1001234567890"；"*" 或留空表示所有群；私聊不受此项限制
 # proxy = "http://127.0.0.1:7890"  # Optional HTTP/SOCKS5 proxy for Telegram Bot API / 可选 HTTP/SOCKS5 代理
 # proxy_username = ""              # Optional proxy auth username / 代理用户名
 # proxy_password = ""              # Optional proxy auth password / 代理密码
@@ -1392,6 +1422,12 @@ app_secret = "your-feishu-app-secret"
 #                  # 群聊唤醒词（逗号分隔，不区分大小写，子串匹配），消息含任一词即视为在叫本机器人；命令仍按 @bot 路由；默认空＝关闭
 # share_session_in_channel = false  # If true, all users in a group share one agent session / 群聊共享会话
 # enable_reactions = false  # If true, add ⚡ reaction to incoming messages / 设为 true 收到消息时添加 ⚡ 表情
+# forward_stickers = false  # If true, pass stickers to the agent as text (emoji, pack, format, file_id); default ignores them.
+#                           # 设为 true 时把贴纸以文字（emoji、贴纸包、格式、file_id）交给 agent；默认忽略贴纸
+# quiet_group_queue_notice = false  # If true, groups don't get the "message queued" reply while the agent is busy
+#                                   # (a full-queue notice is still sent) / 设为 true 群聊里 agent 忙时不回「消息已排队」（队列满仍会提示）
+# reaction_emoji = "⚡"     # Emoji used by enable_reactions; must be one of Telegram's standard reaction emoji (e.g. 👀 👍 🔥 🎉)
+#                           # enable_reactions 使用的表情，须是 Telegram 支持的标准回应表情（如 👀 👍 🔥 🎉）；默认 ⚡
 # progress_style = "compact"  # Progress rendering: legacy | compact (default). Telegram has no rich card UI,
 #                             # so "card" is normalized to "compact". Set "legacy" to disable streaming edits.
 #                             # 进度展示：legacy | compact（默认）。Telegram 不支持富卡片，"card" 会被规整为 "compact"。
@@ -2236,7 +2272,7 @@ app_secret = "your-feishu-app-secret"
 # =============================================================================
 # Project 6: Using OpenCode / 项目 6：使用 OpenCode (uncomment to enable / 取消注释以启用)
 # =============================================================================
-# Requires: OpenCode CLI — https://github.com/opencode-ai/opencode
+# Requires: OpenCode CLI — https://opencode.ai/download
 # 需要安装：OpenCode CLI
 # Uses `opencode run --format json` under the hood.
 # 底层使用 `opencode run --format json` 命令。
@@ -2253,10 +2289,15 @@ app_secret = "your-feishu-app-secret"
 #
 # Mode options / 模式说明:
 # - "default": Standard mode / 标准模式
-# - "yolo":    Auto-approve all tool calls / 自动批准所有工具调用
+# - "yolo":    Auto-approve with --auto (honors explicit denies), with legacy CLI flag support.
+#              使用 --auto 自动批准（仍遵守显式拒绝规则），兼容旧版 CLI 参数。
 #
 # Optional: pass --agent to opencode (for plugin-defined agents) / 可选：传递 --agent 给 opencode（适用于插件定义的 agent）
 # agent = "Sisyphus - Ultraworker"
+#
+# Optional: model variant / reasoning level, passed as --variant (also switchable with /reasoning)
+# 可选：模型变体／推理强度，作为 --variant 传入（也可用 /reasoning 切换）
+# variant = "high"
 #
 # Optional: specify a model (provider/model format) / 可选：指定模型
 # model = "anthropic/claude-sonnet-4-20250514"
@@ -2673,6 +2714,7 @@ app_secret = "your-feishu-app-secret"
 # mode = "default"  # "default" | "yolo" | "plan"
 # cmd = "agy"      # CLI binary name (default: "agy") / CLI 二进制名称（默认 "agy"）
 # timeout_mins = 30  # Timeout per conversation turn (minutes) / 每次对话超时时间（分钟）
+# step_progress = false  # Show agy update_steps checklist progress as text (default: false; print mode only) / 把 agy 的 update_steps 步骤进度作为文本显示（默认关闭；仅 print 模式）
 #
 # Mode options / 模式说明:
 # - "default":   Respect CLI permissions; headless confirmation may be denied / 遵循 CLI 权限，无头确认可能被拒绝
