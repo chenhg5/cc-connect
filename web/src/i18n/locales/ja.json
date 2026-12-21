@@ -459,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "CC-Switch からインポート",
-      "notFound": "CC-Switch データベースが見つかりません。CC-Switch がインストールされているか確認してください。",
+      "notFound": "cc-connect を実行しているコンピューターに CC-Switch がインストールされているか確認してから、もう一度お試しください。",
       "empty": "CC-Switch にプロバイダーが設定されていません。",
       "hint": "CC-Switch で {{count}} 件のプロバイダーが見つかりました。インポートするものを選択：",
       "active": "アクティブ",
       "exists": "既存",
       "import": "インポート ({{count}})",
-      "result": "インポート完了：{{imported}} 件成功、{{skipped}} 件スキップ。"
+      "result": "インポート完了：{{imported}} 件成功、{{skipped}} 件スキップ。",
+      "failed": "CC-Switch のプロバイダーを読み込めませんでした"
     }
   },
   "skills": {
@@ -509,7 +510,10 @@
     "action": "操作を完了できませんでした",
     "rejected": "cc-connect に受け付けられませんでした。入力内容を確認してください。理由は「詳細」にあります。",
     "copyDetails": "詳細をコピー",
-    "copied": "詳細をコピーしました"
+    "copied": "詳細をコピーしました",
+    "forbidden": "この操作を行う権限がありません。cc-connect の管理者に依頼してください。",
+    "notFound": "cc-connect で見つかりません。削除または名前変更された可能性があります。ページを再読み込みしてください。",
+    "tooMany": "短時間にリクエストが多すぎます。しばらく待ってからもう一度お試しください。"
   },
   "notFound": {
     "title": "ページが見つかりません",

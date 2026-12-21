@@ -459,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "Import from CC-Switch",
-      "notFound": "CC-Switch database not found. Make sure CC-Switch is installed.",
+      "notFound": "Check that CC-Switch is installed on the computer that runs cc-connect, then try again.",
       "empty": "No providers configured in CC-Switch.",
       "hint": "Found {{count}} providers in CC-Switch. Select which to import:",
       "active": "active",
       "exists": "exists",
       "import": "Import ({{count}})",
-      "result": "Import complete: {{imported}} imported, {{skipped}} skipped."
+      "result": "Import complete: {{imported}} imported, {{skipped}} skipped.",
+      "failed": "The CC-Switch providers couldn't be read"
     }
   },
   "skills": {
@@ -509,7 +510,10 @@
     "action": "This didn't work",
     "rejected": "cc-connect didn't accept this. Check what you entered. Details has the reason.",
     "copyDetails": "Copy details",
-    "copied": "Details copied"
+    "copied": "Details copied",
+    "forbidden": "You don't have permission for this. Ask whoever runs cc-connect for access.",
+    "notFound": "cc-connect can't find this. It may have been deleted or renamed. Refresh the page.",
+    "tooMany": "Too many requests in a short time. Wait a moment, then try again."
   },
   "notFound": {
     "title": "Page not found",

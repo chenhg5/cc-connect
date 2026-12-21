@@ -459,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "Importar desde CC-Switch",
-      "notFound": "No se encontró la base de datos de CC-Switch. Asegúrese de que CC-Switch esté instalado.",
+      "notFound": "Comprueba que CC-Switch esté instalado en el equipo donde se ejecuta cc-connect y vuelve a intentarlo.",
       "empty": "No hay proveedores configurados en CC-Switch.",
       "hint": "Se encontraron {{count}} proveedores en CC-Switch. Seleccione cuáles importar:",
       "active": "activo",
       "exists": "existente",
       "import": "Importar ({{count}})",
-      "result": "Importación completa: {{imported}} importados, {{skipped}} omitidos."
+      "result": "Importación completa: {{imported}} importados, {{skipped}} omitidos.",
+      "failed": "No se pudieron leer los proveedores de CC-Switch"
     }
   },
   "skills": {
@@ -509,7 +510,10 @@
     "action": "No se pudo completar",
     "rejected": "cc-connect no aceptó la solicitud. Revisa lo que escribiste. El motivo está en Detalles.",
     "copyDetails": "Copiar detalles",
-    "copied": "Detalles copiados"
+    "copied": "Detalles copiados",
+    "forbidden": "No tienes permiso para esto. Pide acceso a quien administra cc-connect.",
+    "notFound": "cc-connect no lo encuentra. Puede que se haya eliminado o renombrado. Actualiza la página.",
+    "tooMany": "Demasiadas solicitudes en poco tiempo. Espera un momento y vuelve a intentarlo."
   },
   "notFound": {
     "title": "Página no encontrada",

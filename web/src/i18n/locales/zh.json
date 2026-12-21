@@ -459,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "从 CC-Switch 导入",
-      "notFound": "未找到 CC-Switch 数据库，请确认已安装 CC-Switch。",
+      "notFound": "请确认运行 cc-connect 的电脑上已安装 CC-Switch，然后重试。",
       "empty": "CC-Switch 中没有已配置的服务商。",
       "hint": "在 CC-Switch 中找到 {{count}} 个服务商，选择要导入的：",
       "active": "当前",
       "exists": "已存在",
       "import": "导入 ({{count}})",
-      "result": "导入完成：成功 {{imported}} 个，跳过 {{skipped}} 个。"
+      "result": "导入完成：成功 {{imported}} 个，跳过 {{skipped}} 个。",
+      "failed": "无法读取 CC-Switch 的服务商"
     }
   },
   "skills": {
@@ -509,7 +510,10 @@
     "action": "操作没有成功",
     "rejected": "cc-connect 没有接受这次操作。请检查填写的内容，具体原因见“详情”。",
     "copyDetails": "复制详情",
-    "copied": "已复制详情"
+    "copied": "已复制详情",
+    "forbidden": "你没有权限执行此操作。请联系 cc-connect 的管理者开通权限。",
+    "notFound": "cc-connect 找不到它，可能已被删除或重命名。请刷新页面。",
+    "tooMany": "短时间内请求过多。请稍等片刻再试。"
   },
   "notFound": {
     "title": "页面不存在",

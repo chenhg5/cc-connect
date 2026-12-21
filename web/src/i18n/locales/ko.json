@@ -459,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "CC-Switch에서 가져오기",
-      "notFound": "CC-Switch 데이터베이스를 찾을 수 없습니다. CC-Switch가 설치되어 있는지 확인하세요.",
+      "notFound": "cc-connect를 실행하는 컴퓨터에 CC-Switch가 설치되어 있는지 확인한 후 다시 시도하세요.",
       "empty": "CC-Switch에 설정된 제공업체가 없습니다.",
       "hint": "CC-Switch에서 {{count}}개의 제공업체를 찾았습니다. 가져올 항목을 선택하세요:",
       "active": "활성",
       "exists": "이미 존재함",
       "import": "가져오기 ({{count}})",
-      "result": "가져오기 완료: {{imported}}개 가져옴, {{skipped}}개 건너뜀."
+      "result": "가져오기 완료: {{imported}}개 가져옴, {{skipped}}개 건너뜀.",
+      "failed": "CC-Switch 제공업체를 읽을 수 없습니다"
     }
   },
   "skills": {
@@ -509,7 +510,10 @@
     "action": "작업을 완료하지 못했습니다",
     "rejected": "cc-connect가 요청을 받아들이지 않았습니다. 입력한 내용을 확인하세요. 이유는 ‘자세히’에 있습니다.",
     "copyDetails": "자세한 내용 복사",
-    "copied": "자세한 내용을 복사했습니다"
+    "copied": "자세한 내용을 복사했습니다",
+    "forbidden": "이 작업을 할 권한이 없습니다. cc-connect 관리자에게 권한을 요청하세요.",
+    "notFound": "cc-connect에서 찾을 수 없습니다. 삭제되었거나 이름이 바뀌었을 수 있습니다. 페이지를 새로 고치세요.",
+    "tooMany": "짧은 시간에 요청이 너무 많았습니다. 잠시 후 다시 시도하세요."
   },
   "notFound": {
     "title": "페이지를 찾을 수 없습니다",
