@@ -13,6 +13,8 @@ export interface MenuItem {
   danger?: boolean;
   /** Only on phones, where the button for it doesn't fit beside the menu. */
   phoneOnly?: boolean;
+  /** Can't be chosen now. It keeps its place in the list, also for the keyboard. */
+  disabled?: boolean;
 }
 
 interface MenuProps {
@@ -103,11 +105,17 @@ export function Menu({ label, items }: MenuProps) {
             role="menuitem"
             tabIndex={-1}
             onMouseMove={(e) => { if (e.movementX || e.movementY) e.currentTarget.focus(); }}
-            onClick={() => { close(); item.onSelect(); }}
+            aria-disabled={item.disabled || undefined}
+            onClick={() => {
+              if (item.disabled) return;
+              close();
+              item.onSelect();
+            }}
             className={cn(
               'flex h-11 w-full items-center gap-2.5 rounded px-3 text-left text-base outline-none focus:bg-selected md:h-7 md:px-2 md:text-ui',
               item.danger && 'text-bad',
               item.phoneOnly && 'md:hidden',
+              item.disabled && 'cursor-default opacity-45',
             )}
           >
             {item.icon}

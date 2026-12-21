@@ -202,6 +202,7 @@
     "moreActions": "更多操作：{{name}}",
     "noJobsHint": "工作會在你選定的時間向程式助理傳送提示，或執行一條命令。",
     "runResult": "{{name}}：{{result}}",
+    "resultUnknown": "無法確認執行結果，請重新整理查看。",
     "runOnSchedule": "依排程執行：{{name}}"
   },
   "heartbeat": {

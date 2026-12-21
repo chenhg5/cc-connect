@@ -202,6 +202,7 @@
     "moreActions": "更多操作：{{name}}",
     "noJobsHint": "任务会在你选定的时间向编程助手发送提示，或运行一条命令。",
     "runResult": "{{name}}：{{result}}",
+    "resultUnknown": "没能确认运行结果，请刷新查看。",
     "runOnSchedule": "按计划运行：{{name}}"
   },
   "heartbeat": {

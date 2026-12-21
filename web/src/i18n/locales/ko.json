@@ -202,6 +202,7 @@
     "moreActions": "추가 작업: {{name}}",
     "noJobsHint": "작업은 정한 시간에 에이전트에게 프롬프트를 보내거나 명령을 실행합니다.",
     "runResult": "{{name}}: {{result}}",
+    "resultUnknown": "결과를 확인하지 못했습니다. 새로고침해서 확인하세요.",
     "runOnSchedule": "예약대로 실행: {{name}}"
   },
   "heartbeat": {

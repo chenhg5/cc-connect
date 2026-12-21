@@ -202,6 +202,7 @@
     "moreActions": "その他の操作：{{name}}",
     "noJobsHint": "ジョブは、指定した時刻にエージェントへプロンプトを送るか、コマンドを実行します。",
     "runResult": "{{name}}：{{result}}",
+    "resultUnknown": "結果を確認できませんでした。更新して確認してください。",
     "runOnSchedule": "スケジュールどおりに実行：{{name}}"
   },
   "heartbeat": {

@@ -4,21 +4,20 @@ import { useLocation } from 'react-router-dom';
 import { PlusIcon } from '@phosphor-icons/react';
 import Page from '@/components/Layout/Page';
 import { Button, ConfirmDialog, LoadError, Loading, StaleNotice } from '@/components/ui';
+import { useJobRuns } from '@/hooks/useJobRuns';
 import { useLoad } from '@/hooks/useLoad';
-import { deleteCronJob, listCronJobs, triggerCronJob, updateCronJob, type CronJob } from '@/api/cron';
+import { deleteCronJob, listCronJobs, updateCronJob, type CronJob } from '@/api/cron';
 import { listProjects } from '@/api/projects';
-import { serverChanged } from '@/lib/refresh';
+import { jobName } from '@/lib/jobName';
 import { cn } from '@/lib/utils';
 import { attempt } from '@/store/toast';
 import JobForm from './JobForm';
-import JobRow, { columns, jobName } from './JobRow';
+import JobRow, { columns } from './JobRow';
 
 async function loadJobs(signal: AbortSignal) {
   const [{ jobs }, { projects }] = await Promise.all([listCronJobs(undefined, signal), listProjects(signal)]);
   return { jobs: jobs || [], projects: (projects || []).map((p) => p.name).sort((a, b) => a.localeCompare(b)) };
 }
-
-const CHECK_EVERY_MS = 3000;
 
 export default function Schedule() {
   const { t } = useTranslation();
@@ -27,7 +26,7 @@ export default function Schedule() {
   // The open form: a job, null for a new one, or undefined when it is closed.
   const [editing, setEditing] = useState<CronJob | null>();
   const [deleting, setDeleting] = useState<CronJob | null>(null);
-  const { running, finished, run } = useRuns(reload);
+  const { run, message, isRunning, isUnknown } = useJobRuns(reload);
 
   // Home links to a failed job.
   const loaded = data !== undefined;
@@ -64,7 +63,8 @@ export default function Schedule() {
               <JobRow
                 key={job.id}
                 job={job}
-                running={job.id in running}
+                running={isRunning(job)}
+                unknown={isUnknown(job)}
                 onEdit={() => setEditing(job)}
                 onRun={() => run(job)}
                 onDelete={() => setDeleting(job)}
@@ -76,7 +76,7 @@ export default function Schedule() {
           </ul>
         </>
       )}
-      <p role="status" className="sr-only">{finished}</p>
+      <p role="status" className="sr-only">{message} {data.jobs.some(isUnknown) && t('cron.resultUnknown')}</p>
 
       {editing !== undefined && (
         <JobForm
@@ -99,46 +99,4 @@ export default function Schedule() {
       </ConfirmDialog>
     </Page>
   );
-}
-
-/** Starts jobs and watches them until the server has written down the end of the run. */
-function useRuns(reload: () => Promise<void>) {
-  const { t } = useTranslation();
-  // The last run of each running job before it was started: a different one means that it has finished.
-  const [running, setRunning] = useState<Record<string, string>>({});
-  const [finished, setFinished] = useState('');
-
-  useEffect(() => {
-    if (Object.keys(running).length === 0) return;
-    const stop = new AbortController();
-    const check = async () => {
-      if (document.hidden) return;
-      try {
-        const jobs = (await listCronJobs(undefined, stop.signal)).jobs || [];
-        const still = Object.entries(running).filter(([id, before]) => jobs.some((job) => job.id === id && job.last_run === before));
-        if (stop.signal.aborted || still.length === Object.keys(running).length) return;
-        await reload();
-        serverChanged();
-        const done = jobs.filter((job) => job.id in running && job.last_run !== running[job.id]);
-        setFinished(done.map((job) => t('cron.runResult', { name: jobName(job), result: t(job.last_error ? 'cron.failed' : 'cron.succeeded') })).join(' '));
-        setRunning(({ ...now }) => {
-          for (const id of Object.keys(running)) if (!still.some(([other]) => other === id)) delete now[id];
-          return now;
-        });
-      } catch {
-        // Only the watching failed; the next check may work.
-      }
-    };
-    const timer = setInterval(check, CHECK_EVERY_MS);
-    return () => { stop.abort(); clearInterval(timer); };
-  }, [running, reload, t]);
-
-  const run = async (job: CronJob) => {
-    setFinished('');
-    setRunning((now) => ({ ...now, [job.id]: job.last_run }));
-    if (await attempt(() => triggerCronJob(job.id), t('errors.action'))) return;
-    setRunning(({ [job.id]: _, ...rest }) => rest);
-  };
-
-  return { running, finished, run };
 }

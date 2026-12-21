@@ -4,11 +4,10 @@ import { CircleNotchIcon, PencilSimpleIcon, PlayIcon, TrashIcon, WarningCircleIc
 import { Button, ErrorDetails, Menu, Switch } from '@/components/ui';
 import type { CronJob } from '@/api/cron';
 import { describeCron } from '@/lib/cronPresets';
+import { jobName } from '@/lib/jobName';
 import { jobAnchor } from '@/lib/paths';
 import { shortTime } from '@/lib/shortTime';
 import { cn } from '@/lib/utils';
-
-export const jobName = (job: CronJob) => job.description || job.id;
 
 // Side by side when there is room: switch, job, schedule, project, last run, buttons.
 export const columns = 'lg:grid-cols-[34px_minmax(0,1fr)_minmax(0,176px)_minmax(0,112px)_104px_116px]';
@@ -16,6 +15,8 @@ export const columns = 'lg:grid-cols-[34px_minmax(0,1fr)_minmax(0,176px)_minmax(
 interface Props {
   job: CronJob;
   running: boolean;
+  /** It was started, but nobody knows how it ended. */
+  unknown: boolean;
   onEdit: () => void;
   onRun: () => void;
   onDelete: () => void;
@@ -23,7 +24,7 @@ interface Props {
 }
 
 /** One job. A click anywhere but on its controls opens it. */
-export default function JobRow({ job, running, onEdit, onRun, onDelete, onToggle }: Props) {
+export default function JobRow({ job, running, unknown, onEdit, onRun, onDelete, onToggle }: Props) {
   const { t, i18n } = useTranslation();
   const toggling = useRef(false);
   const name = jobName(job);
@@ -61,12 +62,12 @@ export default function JobRow({ job, running, onEdit, onRun, onDelete, onToggle
             <span>{schedule}</span>
             <span className="truncate">{job.project}</span>
           </p>
-          <div className="mt-0.5 lg:hidden"><LastRun job={job} running={running} time={lastRun} /></div>
+          <div className="mt-0.5 lg:hidden">{!unknown && <LastRun job={job} running={running} time={lastRun} />}</div>
         </div>
 
         <span className={cn('hidden text-ui lg:block', !job.enabled && 'text-ink-2')}>{schedule}</span>
         <span className="hidden truncate text-ui text-ink-2 lg:block">{job.project}</span>
-        <div className="hidden lg:block"><LastRun job={job} running={running} time={lastRun} /></div>
+        <div className="hidden lg:block">{!unknown && <LastRun job={job} running={running} time={lastRun} />}</div>
 
         <div className="relative z-10 flex items-center justify-end gap-1 self-start lg:self-center">
           <Button variant="secondary" size="sm" disabled={running} onClick={onRun} aria-label={`${t('cron.trigger')}: ${name}`} className="max-md:hidden">
@@ -75,14 +76,17 @@ export default function JobRow({ job, running, onEdit, onRun, onDelete, onToggle
           <Menu
             label={t('cron.moreActions', { name })}
             items={[
-              { label: t('cron.trigger'), icon: <PlayIcon size={16} />, onSelect: onRun, phoneOnly: true },
+              { label: t('cron.trigger'), icon: <PlayIcon size={16} />, onSelect: onRun, phoneOnly: true, disabled: running },
               { label: t('common.edit'), icon: <PencilSimpleIcon size={16} />, onSelect: onEdit },
               { label: t('common.delete'), icon: <TrashIcon size={16} />, onSelect: onDelete, danger: true },
             ]}
           />
         </div>
 
-        {job.last_error && !running && (
+        {unknown && (
+          <p className="col-start-2 text-ui text-ink-2 lg:col-end-[-1]">{t('cron.resultUnknown')}</p>
+        )}
+        {job.last_error && !running && !unknown && (
           <div className="relative z-10 col-start-2 justify-self-start lg:col-end-[-1]">
             <ErrorDetails error={job.last_error} />
           </div>

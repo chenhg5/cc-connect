@@ -116,6 +116,134 @@ test('a job that could not be started is not shown as running', async () => {
   await page.context().close();
 });
 
+// Opens the page with a clock that the test moves, and counts the reads of the jobs and the starts.
+async function openWithClock(answer, options = {}) {
+  const calls = { reads: 0, runs: 0 };
+  const page = await app.open('/schedule', {
+    ...options,
+    api: {
+      '/cron': () => { calls.reads++; return answer(calls); },
+      '/cron/j1/exec': () => { calls.runs++; return {}; },
+    },
+    prepare: (p) => p.clock.install(),
+  });
+  const pass = async (seconds) => {
+    for (let i = 0; i < seconds; i++) {
+      await page.clock.runFor(1000);
+      // Lets the answers in.
+      if (i % 3 === 0) await page.evaluate(() => fetch('/').then((r) => r.text()));
+    }
+  };
+  return { page, calls, pass };
+}
+const unknownResult = "Couldn't confirm the result. Refresh to check.";
+const runNow = (page) => page.getByRole('button', { name: 'Run now: Morning' });
+
+test('the watching ends when the result can\'t be read, and says so', async () => {
+  const { page, calls, pass } = await openWithClock(({ runs }) => (runs ? refusal(500, 'broken') : { jobs: [job] }));
+  await runNow(page).click();
+  await visible(page, 'Running').waitFor();
+  await pass(20);
+  await visible(page, unknownResult).first().waitFor();
+  assert.equal(await page.getByRole('status').getByText(unknownResult).count(), 1);
+  assert.equal(await runNow(page).isEnabled(), true);
+  const { reads } = calls;
+  await pass(60);
+  // The navigation reads the jobs once a minute.
+  assert.ok(calls.reads <= reads + 1, `${calls.reads} reads after ${reads}`);
+  await page.context().close();
+});
+
+test('the watching ends when there is no result for a long time, and Refresh shows a later one', async () => {
+  let current = { ...job, last_run: '2020-03-07T12:00:00Z' };
+  const { page, calls, pass } = await openWithClock(() => ({ jobs: [current] }));
+  await runNow(page).click();
+  await pass(500);
+  assert.equal(await visible(page, 'Running').count(), 1);
+  await pass(150);
+  await visible(page, unknownResult).first().waitFor();
+  const { reads } = calls;
+  await pass(60);
+  // The navigation reads the jobs once a minute.
+  assert.ok(calls.reads <= reads + 1, `${calls.reads} reads after ${reads}`);
+  assert.ok(reads < 90, `${reads} reads`);
+
+  current = { ...current, last_run: '2020-03-08T12:00:00Z' };
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await visible(page, 'Succeeded').waitFor();
+  assert.equal(await visible(page, unknownResult).count(), 0);
+  await page.context().close();
+});
+
+test('a slow answer is waited for before the next check', async () => {
+  const { page, calls, pass } = await openWithClock(() => ({ jobs: [job] }));
+  await runNow(page).click();
+  // The navigation reads the jobs after the start.
+  await pass(1);
+  let now = 0;
+  let most = 0;
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route('**/api/v1/cron*', async (route) => {
+    most = Math.max(most, ++now);
+    await held;
+    now--;
+    await route.fallback();
+  });
+  await pass(12);
+  assert.deepEqual([now, most], [1, 1]);
+  const { reads } = calls;
+  release();
+  await pass(4);
+  assert.ok(calls.reads > reads);
+  await page.context().close();
+});
+
+test('nothing is checked while the page is hidden, and that time doesn\'t count', async () => {
+  const { page, calls, pass } = await openWithClock(() => ({ jobs: [job] }));
+  const setHidden = (hidden) => page.evaluate((value) => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value });
+    document.dispatchEvent(new Event('visibilitychange'));
+  }, hidden);
+  await runNow(page).click();
+  await pass(4);
+  await setHidden(true);
+  await pass(4);
+  const { reads } = calls;
+  await page.clock.fastForward('20:00');
+  await pass(4);
+  assert.equal(calls.reads, reads);
+  await setHidden(false);
+  await pass(5);
+  assert.ok(calls.reads > reads);
+  assert.equal(await visible(page, 'Running').count(), 1);
+  await page.context().close();
+});
+
+test('a running job can\'t be started again, from the button or the menu', async () => {
+  for (const options of [{}, phone]) {
+    const { page, calls } = await openWithClock(() => ({ jobs: [job] }), options);
+    if (options === phone) {
+      await page.getByRole('button', { name: 'More actions: Morning' }).tap();
+      const item = page.getByRole('menuitem', { name: 'Run now' });
+      // Twice before anything is drawn again.
+      await item.evaluate((n) => { n.click(); n.click(); });
+      await visible(page, 'Running').waitFor();
+      await page.getByRole('button', { name: 'More actions: Morning' }).tap();
+      assert.equal(await item.getAttribute('aria-disabled'), 'true');
+      await item.tap({ force: true });
+      assert.equal(await page.getByRole('menu').isVisible(), true);
+    } else {
+      await runNow(page).evaluate((n) => { n.click(); n.click(); });
+      await visible(page, 'Running').waitFor();
+      assert.equal(await runNow(page).isDisabled(), true);
+    }
+    await page.waitForTimeout(200);
+    assert.equal(calls.runs, 1);
+    await page.context().close();
+  }
+});
+
 test('the link from home scrolls to the job', async () => {
   const jobs = Array.from({ length: 40 }, (_, i) => ({ ...job, id: `j/${i}`, description: `Job ${i}.` }));
   jobs[35].last_error = 'exit 1';
