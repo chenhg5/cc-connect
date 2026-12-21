@@ -438,11 +438,19 @@ type Message struct {
 	// older workspace-binding scope. When both keys are set, multi-workspace
 	// routing atomically migrates the legacy binding to ChannelKey.
 	LegacyChannelKey string
-	ReplyCtx         any    // platform-specific context needed for replying
-	FromVoice        bool   // true if message originated from voice transcription
-	SilentEmpty      bool   // suppress fallback reply for an empty synthetic turn
+	ReplyCtx         any  // platform-specific context needed for replying
+	FromVoice        bool // true if message originated from voice transcription
+	SilentEmpty      bool // suppress fallback reply for an empty synthetic turn
+	// QuietQueueNotice skips the "message queued" acknowledgement when the
+	// message waits for a busy session. A full-queue rejection is still sent,
+	// because that message is dropped.
+	QuietQueueNotice bool
 	ModeOverride     string // if set, temporarily override agent permission mode for this message
 	DeliveryLabel    string // displayed on an automated final reply; not sent to the agent
+	// TargetSessionID asks for this message to run in a specific session of
+	// SessionKey instead of the active one (set by the web chat when the user
+	// picked another session). The active session is left unchanged.
+	TargetSessionID string
 	// IsPermissionResponse is set by inline-button / card-action paths in
 	// platforms when a synthesized message is forwarded as a permission
 	// decision (e.g. Telegram handleCallbackQuery for perm:allow/deny,
@@ -555,6 +563,8 @@ type ResumeFailure struct {
 
 // Event represents a single piece of agent output streamed back to the engine.
 type Event struct {
+	// PermissionRequiresReview marks explicit asks that bypass and approve-all cannot grant.
+	PermissionRequiresReview bool
 	Goal                     *Goal // EventGoal; nil means cleared
 	Type                     EventType
 	Content                  string

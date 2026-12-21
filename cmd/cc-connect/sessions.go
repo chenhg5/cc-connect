@@ -40,6 +40,15 @@ type sessionData struct {
 }
 
 // sessionRecord is a flattened view of one session with its project context.
+// sessionHeader renders "Session: <id> (<name>)", omitting the parentheses
+// for unnamed sessions.
+func sessionHeader(r sessionRecord) string {
+	if r.Name == "" {
+		return "Session: " + r.GlobalID
+	}
+	return fmt.Sprintf("Session: %s (%s)", r.GlobalID, r.Name)
+}
+
 type sessionRecord struct {
 	Project    string
 	SessionID  string
@@ -332,7 +341,7 @@ func runSessionsShow(dataDir, id string, limit int) {
 	}
 
 	// Print header
-	fmt.Printf("Session: %s (%s)\n", record.GlobalID, record.Name)
+	fmt.Println(sessionHeader(*record))
 	fmt.Printf("Platform: %s | User: %s | Group: %s | Messages: %d\n\n",
 		record.Platform, displayUser(*record), displayGroup(*record), record.Messages)
 

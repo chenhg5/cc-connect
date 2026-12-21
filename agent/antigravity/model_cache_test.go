@@ -39,8 +39,9 @@ func TestAvailableModels_CachesCLIResult(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read counter: %v", err)
 	}
-	if got := strings.Count(strings.TrimSpace(string(calls)), "\n") + 1; got != 1 {
-		t.Fatalf("CLI invoked %d times, want 1 (second call must hit cache): %q", got, calls)
+	got := strings.Count(string(calls), "models\n")
+	if got != 1 {
+		t.Fatalf("models command invoked %d times, want 1 (second call must hit cache): %q", got, calls)
 	}
 }
 
@@ -110,7 +111,8 @@ func TestAvailableModels_CacheIsScopedToProvider(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read counter: %v", err)
 	}
-	if got := strings.Count(strings.TrimSpace(string(calls)), "\n") + 1; got != 2 {
-		t.Fatalf("CLI invoked %d times, want 2 (one per provider, cached on switches): %q", got, calls)
+	got := strings.Count(string(calls), "models\n")
+	if got != 2 {
+		t.Fatalf("models command invoked %d times, want 2 (one per provider, cached on switches): %q", got, calls)
 	}
 }

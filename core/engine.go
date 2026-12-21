@@ -77,6 +77,14 @@ const (
 	slowAgentFirstEvent = 15 * time.Second // time from send to first agent event
 )
 
+// platformSendTimeout bounds how long a single platform Send/Reply may take
+// before the engine gives up. This prevents an unresponsive platform API from
+// blocking the agent event loop (backpressure through the events channel into
+// readLoop and eventually into the agent process itself). 15 s allows for one
+// resolveMentions cache-miss (≤10 s internally) plus the actual HTTP reply
+// with retries. It is a var so tests can drive the deadline quickly.
+var platformSendTimeout = 15 * time.Second
+
 // closeTimeout bounds a single agent session teardown. It must cover the
 // agent's own graceful shutdown sequence: stdin close → Stop hooks
 // (claude-mem summary etc.) → SIGTERM → SIGKILL (with retries). Claude Code's
@@ -331,8 +339,18 @@ func (e *Engine) dispatchRestartNotify(req *RestartRequest) error {
 				"platform", req.Platform, "attempt", attempt+1, "error", err)
 			continue
 		}
-		if err := p.Send(e.ctx, rctx, text); err != nil {
+		sendCtx, cancel := e.platformCallContext()
+		err := p.Send(sendCtx, rctx, text)
+		ctxErr := sendCtx.Err()
+		cancel()
+		if err != nil {
 			lastErr = err
+			if ctxErr != nil {
+				// The platform may still have delivered the notification, so a
+				// retry would duplicate it. Report and stop.
+				logPlatformSendError("send", p, ctxErr, err, len(text))
+				return err
+			}
 			slog.Warn("restart notify: send failed, will retry",
 				"platform", req.Platform, "session", req.SessionKey,
 				"attempt", attempt+1, "max_attempts", len(backoffs), "error", err)
@@ -380,10 +398,12 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	permissionReview      atomic.Pointer[permissionReviewPolicy]
 	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
 	runtimeConfigGen      atomic.Uint64
 	name                  string
 	agent                 Agent
+	platformsMu           sync.RWMutex
 	platforms             []Platform
 	sessions              *SessionManager
 	ctx                   context.Context
@@ -493,7 +513,23 @@ type Engine struct {
 	// processInteractiveEvents.
 	autoCompressAllowHeuristic bool
 	resetOnIdle                time.Duration
-	busyMessageSteer           atomic.Bool
+	// autoNameSessions names new sessions after the chat/sender identity of
+	// their first message (config: auto_name_sessions). It is atomic because a
+	// config reload sets it while sessions read it in processMessage.
+	autoNameSessions atomic.Bool
+	busyMessageSteer atomic.Bool
+
+	// modelScopeSession reports whether /model switch pins the model to the
+	// current session only (model_scope = "session"). When false (the
+	// default, ModelScopeGlobal) it switches the shared agent model for the
+	// current and future sessions. Atomic because config reload writes it
+	// while message goroutines read it.
+	modelScopeSession atomic.Bool
+
+	// runModelSwitchAsync starts the asynchronous half of a card-driven model
+	// switch. Nil means a plain goroutine; tests replace it to run that half
+	// at a chosen moment.
+	runModelSwitchAsync func(run func())
 
 	// Reply footer composition flags. The footer renders up to two lines:
 	//   line 1 — model · [effort ·] out/in/cw/cr · ctx%   (gated by showContextIndicator)
@@ -531,6 +567,13 @@ type Engine struct {
 	observeProjectDir string // ~/.claude/projects/{projectKey}
 	observeSessionKey string // e.g. "slack:C123:U456" — target for forwarding
 	observeCancel     context.CancelFunc
+
+	// Short-lived cache of the agent's native session listing, used by the
+	// management API to resolve display names without a scan per request.
+	mgmtAgentSessionsMu   sync.Mutex
+	mgmtAgentSessions     []AgentSessionInfo
+	mgmtAgentSessionsAt   time.Time
+	mgmtAgentSessionsScan *mgmtAgentSessionsScan // in-flight listing, nil when idle
 
 	// Interactive agent session management
 	interactiveMu     sync.Mutex
@@ -659,8 +702,9 @@ type interactiveState struct {
 
 	// harnessIDs records the agent session IDs the engine saved for this
 	// state's harness (see noteAgentSessionID).
-	harnessIDs harnessIDs
-	startErr   error
+	harnessIDs   harnessIDs
+	startErr     error
+	resumeChoice *resumeChoice
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -712,6 +756,15 @@ type interactiveState struct {
 	lastAutoCompressAt     time.Time
 	lastAutoCompressTokens int
 
+	// sessionModel is the per-session model override the live agent session
+	// was started with (model_scope = "session"); empty means the agent
+	// default. Used to recycle the process when the session's model changes.
+	sessionModel string
+	// sessionEffort is the per-session reasoning effort the live agent
+	// session was started with (model_scope = "session"); empty means the
+	// agent default. Used to recycle the process when it changes.
+	sessionEffort string
+
 	// Unsolicited event reader: a background goroutine that consumes agent
 	// events between user-initiated turns (e.g. background task completions).
 	// Cancel unsolicitedCancel to stop the reader; wait on unsolicitedDone
@@ -745,10 +798,11 @@ type interactiveState struct {
 	currentTurnUserMessageTimeMs int64
 	goalContinuations            int
 
-	// restartAfterTurn is set by /model when it arrives while a turn is in
-	// flight: instead of killing the running agent process (and losing its
-	// reply), drainPendingMessages restarts the session once the session
-	// goes idle so the next turn picks up the new model.
+	// restartAfterTurn is set by /model (and by session-scoped /reasoning)
+	// when it arrives while a turn is in flight: instead of killing the
+	// running agent process (and losing its reply), drainPendingMessages
+	// restarts the session once the session goes idle so the next turn picks
+	// up the new model or reasoning effort.
 	restartAfterTurn bool
 
 	// Runtime model/effort active when this state's agentSession was started;
@@ -987,6 +1041,7 @@ type modelSwitchState struct {
 
 // pendingPermission represents a permission request waiting for user response.
 type pendingPermission struct {
+	review          *permissionReview
 	RequestID       string
 	ActorID         string     // authenticated sender captured for this prompt
 	CallbackID      string     // unique per prompt, including across agent restarts
@@ -1264,6 +1319,34 @@ func (e *Engine) SetAutoCompressOverheadTokens(tokens int) {
 	e.autoCompressOverheadTokens = max(0, tokens)
 }
 
+// Model scopes accepted by SetModelScope (project option model_scope).
+const (
+	// ModelScopeGlobal makes /model switch change the agent's model, so the
+	// current session and every future session use it. This is the default.
+	ModelScopeGlobal = "global"
+	// ModelScopeSession makes /model switch pin the model to the current
+	// session only. Other sessions keep their model and new sessions start
+	// with the agent's configured default model.
+	ModelScopeSession = "session"
+)
+
+// SetModelScope configures whether /model switch applies globally (default)
+// or only to the current session. Unknown values fall back to global.
+func (e *Engine) SetModelScope(scope string) {
+	e.modelScopeSession.Store(strings.EqualFold(strings.TrimSpace(scope), ModelScopeSession))
+}
+
+func (e *Engine) sessionModelScope() bool {
+	return e.modelScopeSession.Load()
+}
+
+// SetAutoNameSessions enables naming new sessions after the chat and sender
+// identity of their first message instead of leaving them unnamed. It is safe
+// to call while messages are being processed.
+func (e *Engine) SetAutoNameSessions(enabled bool) {
+	e.autoNameSessions.Store(enabled)
+}
+
 // SetResetOnIdle configures automatic session rotation after prolonged inactivity.
 // A zero or negative duration disables the behavior.
 func (e *Engine) SetResetOnIdle(d time.Duration) {
@@ -1369,7 +1452,7 @@ func (e *Engine) SetLanguageSaveFunc(fn func(Language) error) {
 // findObserverTarget returns the first platform that implements ObserverTarget,
 // or nil if none do.
 func (e *Engine) findObserverTarget() ObserverTarget {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if ot, ok := p.(ObserverTarget); ok {
 			return ot
 		}
@@ -1405,11 +1488,19 @@ func (e *Engine) SetModelSaveFunc(fn func(model string) error) {
 	e.modelSaveFunc = fn
 }
 
-// AddPlatform appends a platform to the engine after construction.
-// The platform is started and wired during the next Engine.Start call,
-// or if the engine is already running, it is started immediately.
+// AddPlatform appends an already configured platform to the engine.
 func (e *Engine) AddPlatform(p Platform) {
+	e.platformsMu.Lock()
+	defer e.platformsMu.Unlock()
 	e.platforms = append(e.platforms, p)
+}
+
+// platformSnapshot returns a read-only view. AddPlatform only appends, so
+// concurrent readers can continue to use the existing elements.
+func (e *Engine) platformSnapshot() []Platform {
+	e.platformsMu.RLock()
+	defer e.platformsMu.RUnlock()
+	return e.platforms
 }
 
 func (e *Engine) SetCronScheduler(cs *CronScheduler) {
@@ -1945,7 +2036,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 	}
 
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -1955,7 +2046,7 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
 	// Search for a known platform name within the key and strip the prefix.
 	if targetPlatform == nil {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			needle := ":" + p.Name() + ":"
 			if idx := strings.Index(sessionKey, needle); idx >= 0 {
 				targetPlatform = p
@@ -2180,7 +2271,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	}
 
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -2188,7 +2279,7 @@ func (e *Engine) ExecuteTimerJob(job *TimerJob) error {
 	}
 	// Multi-workspace fallback: strip workspace prefix from session key.
 	if targetPlatform == nil {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			needle := ":" + p.Name() + ":"
 			if idx := strings.Index(sessionKey, needle); idx >= 0 {
 				targetPlatform = p
@@ -2764,6 +2855,10 @@ func (e *Engine) finishCronShell(p Platform, replyCtx any, cmd *exec.Cmd, mu *sy
 // ExecuteHeartbeat runs a heartbeat check by injecting a synthetic message
 // into the main session, similar to cron but designed for periodic awareness.
 func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error {
+	return e.executeHeartbeat(e.ctx, sessionKey, prompt, silent, false)
+}
+
+func (e *Engine) executeHeartbeat(admissionCtx context.Context, sessionKey, prompt string, silent, onlyWhenIdle bool) error {
 	// Same shutdown fence as ExecuteCronJob: heartbeats run in detached
 	// goroutines outside turn admission, so once Stop has closed admission the
 	// run can only fail later and noisier.
@@ -2777,7 +2872,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	}
 
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -2787,7 +2882,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	// with the workspace path (e.g. "/home/user/project:slack:C123:U456").
 	// Search for a known platform name within the key and strip the prefix.
 	if targetPlatform == nil {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			needle := ":" + p.Name() + ":"
 			if idx := strings.Index(sessionKey, needle); idx >= 0 {
 				targetPlatform = p
@@ -2811,7 +2906,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 		return fmt.Errorf("reconstruct reply context: %w", err)
 	}
 
-	if !silent {
+	if !silent && !onlyWhenIdle {
 		e.send(targetPlatform, replyCtx, "💓 heartbeat")
 	}
 
@@ -2832,15 +2927,34 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 	if agent == nil {
 		agent = e.agent
 	}
-	lane := sessions.ForegroundLane(sessionKey)
+	var lane *Lane
+	var session *Session
+	var lockGen uint64
+	if onlyWhenIdle {
+		// Test and acquire the current foreground turn in one operation.
+		lane = sessions.ForegroundLane(sessionKey)
+		session = sessions.GetOrCreateActive(lane.Key)
+		var locked bool
+		lockGen, locked = session.TryLock()
+		if !locked {
+			return errHeartbeatBusy
+		}
+		if err := admissionCtx.Err(); err != nil {
+			session.UnlockWithoutUpdate(lockGen)
+			return err
+		}
+		if !silent {
+			e.send(targetPlatform, replyCtx, "💓 heartbeat")
+		}
+	} else {
+		lane, session, lockGen, err = sessions.lockScheduledForeground(admissionCtx, sessionKey)
+		if err != nil {
+			return err
+		}
+	}
 	laneKey := lane.Key
 	msg.LaneKey = laneKey
 	msg.LaneID = lane.ID
-	session := sessions.GetOrCreateActive(laneKey)
-	lockGen, locked := session.TryLock()
-	if !locked {
-		return fmt.Errorf("session %q is busy", laneKey)
-	}
 
 	e.processInteractiveMessageWith(targetPlatform, msg, session, agent, sessions,
 		e.interactiveKeyForMessage(msg), "", sessionKey, laneKey, lockGen)
@@ -2848,6 +2962,7 @@ func (e *Engine) ExecuteHeartbeat(sessionKey, prompt string, silent bool) error 
 }
 
 func (e *Engine) Start() error {
+	platforms := e.platformSnapshot()
 	e.coordMu.Lock()
 	isolationEnabled := e.processIsolationEnabled
 	rc := e.coord
@@ -2855,7 +2970,7 @@ func (e *Engine) Start() error {
 	if isolationEnabled && rc != nil {
 		rc.startupReap(e.ctx)
 	}
-	for _, p := range e.platforms {
+	for _, p := range platforms {
 		if strict, ok := p.(StrictInboundAdmissionPlatform); ok && strict.RequiresStrictInboundAdmission() {
 			if e.admissions == nil {
 				if err := e.EnableStrictInboundAdmission(); err != nil {
@@ -2873,7 +2988,7 @@ func (e *Engine) Start() error {
 	var startErrs []error
 	readyCount := 0
 	pendingCount := 0
-	for _, p := range e.platforms {
+	for _, p := range platforms {
 		_, isAsync := p.(AsyncRecoverablePlatform)
 		if async, ok := p.(AsyncRecoverablePlatform); ok {
 			async.SetLifecycleHandler(e)
@@ -2905,11 +3020,11 @@ func (e *Engine) Start() error {
 			"pending", pendingCount,
 			"failed", len(startErrs))
 	} else {
-		slog.Info("engine started", "project", e.name, "agent", e.agent.Name(), "platforms", len(e.platforms))
+		slog.Info("engine started", "project", e.name, "agent", e.agent.Name(), "platforms", len(platforms))
 	}
 
 	// Only return error if ALL platforms failed
-	if len(startErrs) == len(e.platforms) && len(e.platforms) > 0 {
+	if len(startErrs) == len(platforms) && len(platforms) > 0 {
 		return startErrs[0] // Return first error
 	}
 
@@ -2991,7 +3106,7 @@ func (e *Engine) Stop() error {
 	// Stop platforms after cancellation so they can unwind against the closed
 	// context. This also unblocks turns sitting in a platform Send.
 	var errs []error
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if err := p.Stop(); err != nil {
 			errs = append(errs, fmt.Errorf("stop platform %s: %w", p.Name(), err))
 		}
@@ -3103,6 +3218,26 @@ func (e *Engine) Stop() error {
 		rc.currentScope().Close()
 		if rc.ledger != nil {
 			rc.ledger.Close()
+		}
+	}
+	// Drain background session writes so shutdown cannot be followed by a
+	// late save that rewrites a directory the caller is already tearing down.
+	// Workspace-scoped managers use the same async writer and must be drained
+	// too, otherwise multi-workspace sessions can still write after Stop.
+	if e.sessions != nil {
+		e.sessions.FlushAsyncSave()
+	}
+	e.interactiveMu.Lock()
+	pool := e.workspacePool
+	e.interactiveMu.Unlock()
+	if pool != nil {
+		for _, ws := range pool.All() {
+			ws.mu.Lock()
+			sm := ws.sessions
+			ws.mu.Unlock()
+			if sm != nil {
+				sm.FlushAsyncSave()
+			}
 		}
 	}
 	if len(errs) > 0 {
@@ -3955,6 +4090,11 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		interactiveKey = resolvedWorkspace + ":" + laneKey
 	}
 
+	if !strictVoicePrompt && strings.HasPrefix(content, ResumeChoicePrefix) {
+		e.handleResumeChoice(p, msg, content, interactiveKey, resolvedWorkspace, sessions, agent)
+		return
+	}
+
 	if !strictVoicePrompt && strings.HasPrefix(content, "/") {
 		if e.handleCommand(p, msg, content) {
 			return
@@ -3969,10 +4109,21 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 
 	// Permission responses bypass the session lock.
 	// Must be after workspace resolution so interactiveKey is correct.
+	// A web message aimed at a session that is not active answers that
+	// session's side run, never a prompt of the chat's active turn.
+	// After a /switch to that session its web turn still runs under the
+	// side-run key, so answers sent with it picked keep going there.
+	answerKey := interactiveKey
+	if msg.TargetSessionID != "" {
+		webKey := interactiveKey + webSideRunMarker + msg.TargetSessionID
+		if msg.TargetSessionID != sessions.ActiveSessionID(laneKey) || e.hasInteractiveState(webKey) {
+			answerKey = webKey
+		}
+	}
 	var userInputHandled bool
 	questionContent := content
 	if !strictVoicePrompt {
-		content, userInputHandled = e.handleAsyncUserInput(p, msg, content, interactiveKey, sessions)
+		content, userInputHandled = e.handleAsyncUserInput(p, msg, content, answerKey, sessions)
 	}
 	if userInputHandled {
 		return
@@ -3984,7 +4135,7 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		e.dispatchAgentMessage(p, msg, agent, sessions, interactiveKey, resolvedWorkspace)
 		return
 	}
-	if !strictVoicePrompt && e.handlePendingPermission(p, msg, content, interactiveKey) {
+	if !strictVoicePrompt && e.handlePendingPermission(p, msg, content, answerKey) {
 		return
 	}
 
@@ -4038,6 +4189,11 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 		return
 	}
 
+	if msg.TargetSessionID != "" && msg.TargetSessionID != sessions.ActiveSessionID(laneKey) {
+		e.runTargetSessionTurn(p, msg, agent, sessions, interactiveKey, resolvedWorkspace)
+		return
+	}
+
 	session := sessions.GetOrCreateActive(laneKey)
 	chatID := msg.ChatID
 	if chatID == "" {
@@ -4047,6 +4203,9 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 		UserID: msg.UserID, UserName: msg.UserName, ChatID: chatID,
 		ChatName: msg.ChatName, ChatType: msg.ChatType,
 	})
+	if e.autoNameSessions.Load() {
+		sessions.ApplyAutoName(session, sessionAutoName(msg))
+	}
 	// Ensure an interactiveState entry exists before taking the session lock.
 	// Without this, concurrent messages can observe the session as busy during
 	// startup but still find no state to queue into.
@@ -4055,6 +4214,13 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 	if gen, locked := session.TryLock(); locked {
 		lockGen = gen
 	} else {
+		// The session was picked in the web UI and made active (/switch)
+		// while its web turn runs. That turn drains only its own key, so a
+		// message queued here could wait for nobody.
+		if e.hasInteractiveState(interactiveKey + webSideRunMarker + session.ID) {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+			return
+		}
 		if e.stopCurrentMessageIfRecalled(interactiveKey) {
 			if g, ok := e.waitForSessionLock(session, recalledStopLockWait); ok {
 				lockGen = g
@@ -4198,6 +4364,76 @@ sessionLocked:
 		msg.committedInboundReceipt.inboundTransferred = true
 	}
 	go e.processInteractiveMessageWith(p, msg, session, agent, sessions, interactiveKey, resolvedWorkspace, msg.SessionKey, laneKey, lockGen)
+}
+
+// webSideRunMarker separates the interactive key of a web side run from the
+// chat's own key: "<interactiveKey>#web:<sessionID>".
+const webSideRunMarker = "#web:"
+
+// sideRunMarkers are the interactive-key suffix markers of turns that run
+// beside a chat's active session. Permission and question callbacks only
+// carry the chat's key, so they fall back to these.
+var sideRunMarkers = []string{"#cron:", webSideRunMarker}
+
+// hasInteractiveState reports whether a live interactive state exists for key.
+func (e *Engine) hasInteractiveState(key string) bool {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	_, ok := e.interactiveStates[key]
+	return ok
+}
+
+// runTargetSessionTurn runs msg in msg.TargetSessionID, a session of
+// msg.SessionKey that is not the active one. It works like a cron side run:
+// the turn gets its own agent process under "<key>#web:<sessionID>", so the
+// active session and its process stay untouched, and the process is closed
+// when the turn ends. A second message for the same session while it is busy
+// is refused, not queued.
+func (e *Engine) runTargetSessionTurn(p Platform, msg *Message, agent Agent, sessions *SessionManager, interactiveKey, workspaceDir string) {
+	var target *Session
+	for _, s := range sessions.ListSessions(msg.SessionKey) {
+		if s.ID == msg.TargetSessionID {
+			target = s
+			break
+		}
+	}
+	if target == nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgTargetSessionNotFound))
+		return
+	}
+	lockGen, locked := target.TryLock()
+	if !locked {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	if sessions.ActiveSessionID(e.messageLaneKey(msg)) == target.ID {
+		// Switched to this session between the check in processMessage and
+		// the lock. A side run would now hold the active session's lock
+		// before its state exists, so a chat message could queue behind a
+		// turn that never drains it. Rare; ask the user to send again.
+		target.Unlock(lockGen)
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
+		return
+	}
+	if msg.MessageID != "" && !e.taskStatuses.TransitionForActor(msg.SessionKey, msg.MessageID, msg.UserID, TaskReceived) {
+		target.Unlock(lockGen)
+		return
+	}
+	target.TouchUserActivity()
+	runMessageAccepted(msg)
+	if msg.committedVoiceReceipt != nil {
+		msg.committedVoiceReceipt.voiceTransferred = true
+	}
+	if msg.committedInboundReceipt != nil {
+		msg.committedInboundReceipt.inboundTransferred = true
+	}
+	iKey := interactiveKey + webSideRunMarker + target.ID
+	slog.Info("processing message in selected session",
+		"platform", msg.Platform, "session_key", msg.SessionKey, "session", target.ID)
+	go func() {
+		e.processInteractiveMessageWith(p, msg, target, agent, sessions, iKey, workspaceDir, msg.SessionKey, msg.SessionKey, lockGen)
+		e.cleanupInteractiveState(iKey)
+	}()
 }
 
 // scheduleDeadQueueRecovery covers a dead foreground turn that never releases
@@ -4637,27 +4873,37 @@ func (e *Engine) handlePendingPermission(p Platform, msg *Message, content strin
 		content = strings.ReplaceAll(action, "_", " ")
 		goto found
 	}
+	if msg.TargetSessionID != "" && !strings.Contains(iKey, webSideRunMarker) {
+		// A click from the web carries the session it was shown in; a
+		// turn of that session started from the web runs under its
+		// side-run key, even after the session became the active one.
+		// (For a non-active pick iKey already is that side-run key.)
+		if st, pd := e.lookupPending(iKey + webSideRunMarker + msg.TargetSessionID); st != nil && pd != nil {
+			state, pending = st, pd
+			goto found
+		}
+	}
 	state, pending = e.lookupPending(iKey)
 
 	if state == nil || pending == nil {
-		// Fallback: cron new-per-run sessions use composite keys like
-		// "key#cron:sid" which won't match the plain sessionKey from
-		// platform permission button callbacks.
-		e.interactiveMu.Lock()
-		prefix := iKey + "#cron:"
-		var cronKeys []string
-		for k := range e.interactiveStates {
-			if strings.HasPrefix(k, prefix) {
-				cronKeys = append(cronKeys, k)
-			}
-		}
-		e.interactiveMu.Unlock()
+		// Fallback: cron new-per-run sessions and web side runs use
+		// composite keys like "key#cron:sid" / "key#web:sid" which won't
+		// match the plain sessionKey from platform permission button
+		// callbacks.
+		cronKeys := e.sideRunInteractiveKeys(iKey)
 		// If multiple cron runs coexist for the same session, pick
 		// the first with a pending permission. In practice only one
 		// cron run per session should be in the pending state at a
 		// time, so this loop is bounded and deterministic for the
 		// expected case.
 		for _, k := range cronKeys {
+			// A web side run's prompt is shown only in the web view of
+			// its own session (handled above via TargetSessionID). Plain
+			// text typed elsewhere ("ok", "fix the bug") belongs to the
+			// current conversation and must not answer it.
+			if strings.Contains(k, webSideRunMarker) && !msg.IsPermissionResponse && !isQuestion {
+				continue
+			}
 			state, pending = e.lookupPending(k)
 			if state != nil && pending != nil {
 				goto found
@@ -4721,6 +4967,12 @@ found:
 	}
 	if !msg.IsPermissionResponse && !isQuestion && state.backgroundState() {
 		return false
+	}
+	if pending.review != nil {
+		if !msg.IsPermissionResponse {
+			return false
+		}
+		return e.acceptPermissionReview(p, msg, pending, requestID != "", content)
 	}
 	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
@@ -4964,6 +5216,24 @@ func pendingQuestionMatches(pending *pendingPermission, content string, index in
 	}
 	_, ok := selectedAskQuestionOption(pending.Questions[pending.CurrentQuestion], content)
 	return ok
+}
+
+// sideRunInteractiveKeys lists the live side-run keys (cron, web) of iKey in
+// a stable order.
+func (e *Engine) sideRunInteractiveKeys(iKey string) []string {
+	e.interactiveMu.Lock()
+	var keys []string
+	for k := range e.interactiveStates {
+		for _, m := range sideRunMarkers {
+			if strings.HasPrefix(k, iKey+m) {
+				keys = append(keys, k)
+				break
+			}
+		}
+	}
+	e.interactiveMu.Unlock()
+	sort.Strings(keys)
+	return keys
 }
 
 // askQuestionCallbackLive reports whether an AskUserQuestion option click
@@ -5341,7 +5611,8 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	// Stamp the /bg lane context. Side runs (#cron:/#timer:) are not lanes even
 	// when the chat uses /bg, so they must never be muted as "background",
 	// marked interrupted, or attributed to a lane on cleanup.
-	sideRun := strings.HasSuffix(interactiveKey, "#cron:"+session.ID) || strings.HasSuffix(interactiveKey, "#timer:"+session.ID)
+	sideRun := strings.HasSuffix(interactiveKey, "#cron:"+session.ID) || strings.HasSuffix(interactiveKey, "#timer:"+session.ID) ||
+		strings.HasSuffix(interactiveKey, webSideRunMarker+session.ID)
 	laneBackground := false
 	laneID := 0
 	if !sideRun {
@@ -5364,10 +5635,22 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.mu.Unlock()
 	state.background.Store(laneBackground)
 
+	if !sideRun && state.startErr != nil && session.GetAgentSessionID() != "" && supportsResumeChoices(p) && msg.UserID != "" {
+		e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskFailed)
+		e.notifyDroppedQueuedMessages(state, state.startErr)
+		session.Unlock(lockGen)
+		unlocked = true
+		e.offerResumeChoice(p, msg, state, session)
+		return
+	}
 	// Persist only accepted messages. A turn retired during startup must not
-	// leave an unanswered user entry in the old transcript.
+	// leave an unanswered user entry in the old transcript. Save asynchronously
+	// so disk I/O (fsync) does not block the critical path from user input to
+	// agent.Send; SaveAsync serializes the snapshot-and-rename under the
+	// manager's save lock, so a background write can never land after (and
+	// revert) a newer snapshot.
 	session.AddHistoryWithMsgID("user", msg.Content, msg.MessageID)
-	sessions.Save()
+	sessions.SaveAsync()
 
 	// Set workspaceDir on the state for idle reaper identification
 	if workspaceDir != "" {
@@ -5442,21 +5725,6 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		}
 	}
 
-	// Start typing indicator if platform supports it.
-	// Ownership is transferred to processInteractiveEvents which manages
-	// stopping/restarting it across queued message turns.
-	var stopTyping func()
-	if ti, ok := p.(TypingIndicator); ok && !state.backgroundState() {
-		stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, msg.ReplyCtx))
-	}
-	defer func() {
-		// Stop typing if ownership was NOT transferred to processInteractiveEvents
-		// (i.e. an early return before that call).
-		if stopTyping != nil {
-			stopTyping()
-		}
-	}()
-
 	// Stop the unsolicited reader (if running) and hand off event channel
 	// ownership to this foreground turn. Only drain events when the previous
 	// turn ended abnormally (eventsNeedResync=true, the default).
@@ -5515,6 +5783,21 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			session.ClearAgentPrompt()
 		}
 		sendDone <- err
+	}()
+
+	// Start typing indicator AFTER Send has been dispatched to the agent, so
+	// Ownership is transferred to processInteractiveEvents which manages
+	// stopping/restarting it across queued message turns.
+	var stopTyping func()
+	if ti, ok := p.(TypingIndicator); ok && !state.backgroundState() {
+		stopTyping = state.wrapTypingStop(ti.StartTyping(e.ctx, msg.ReplyCtx))
+	}
+	defer func() {
+		// Stop typing if ownership was NOT transferred to processInteractiveEvents
+		// (i.e. an early return before that call).
+		if stopTyping != nil {
+			stopTyping()
+		}
 	}()
 
 	e.processInteractiveEvents(state, session, sessions, interactiveKey, msg.MessageID, turnStart, stopTyping, sendDone, msg.ReplyCtx, lockGen)
@@ -5775,7 +6058,8 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// lock, otherwise an old turn can install a process after /new or /cancel.
 	// One-off cron/timer sessions are side sessions, not the active chat.
 	isSideRun := strings.HasSuffix(sessionKey, "#cron:"+session.ID) ||
-		strings.HasSuffix(sessionKey, "#timer:"+session.ID)
+		strings.HasSuffix(sessionKey, "#timer:"+session.ID) ||
+		strings.HasSuffix(sessionKey, webSideRunMarker+session.ID)
 	if !isSideRun {
 		activeID := sessions.ActiveSessionID(sessionOwnerKey)
 		if activeID != "" && activeID != session.ID {
@@ -5806,6 +6090,15 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		// If wantID is empty (/new, cleared session) but the process already has
 		// a concrete ID, reusing would keep --resume context — recycle (#238).
 		needRecycle := (currentID != "" && (wantID == "" || wantID != currentID)) || modelOrEffortChanged
+		if !needRecycle && e.sessionModelScope() && state.sessionModel != strings.TrimSpace(session.GetModel()) {
+			// model_scope = "session": the live process was started with a
+			// different per-session model than this session wants.
+			needRecycle = true
+		}
+		if !needRecycle && e.sessionModelScope() && state.sessionEffort != sessionReasoningEffortFor(liveAgent, session) {
+			// Same for a per-session reasoning effort.
+			needRecycle = true
+		}
 		if !needRecycle {
 			state.mu.Lock()
 			state.busySession = session
@@ -5944,14 +6237,23 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		sessionCtx = context.WithValue(sessionCtx, cardPreviewKey{}, true)
 	}
 	spawnedModel, spawnedEffort, spawnedGen := e.runtimeConfigSnapshotLocked(agent)
+	// model_scope = "session": resume with the session's pinned model (if
+	// any) without touching the agent default shared by other sessions.
+	sessionModel := ""
+	sessionEffort := ""
+	if e.sessionModelScope() {
+		sessionModel = strings.TrimSpace(session.GetModel())
+		sessionEffort = sessionReasoningEffortFor(agent, session)
+	}
+
 	isResume := startSessionID != ""
 	startAt := time.Now()
 	startedWith := startSessionID // the ID the harness that runs was started on
-	agentSession, err := agent.StartSession(sessionCtx, startSessionID)
+	agentSession, err := startAgentSessionWithModel(sessionCtx, agent, startSessionID, sessionModel, sessionEffort)
 	startElapsed := time.Since(startAt)
 	if err != nil {
 		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" && allowFresh {
+		if startSessionID != "" && allowFresh && (isSideRun || !supportsResumeChoices(p)) {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -5961,7 +6263,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 			sessions.Save()
 			startAt = time.Now()
 			startedWith = ""
-			agentSession, err = agent.StartSession(sessionCtx, "")
+			agentSession, err = startAgentSessionWithModel(sessionCtx, agent, "", sessionModel, sessionEffort)
 			startElapsed = time.Since(startAt)
 			if err == nil {
 				if sessions.LaneByKey(sessionOwnerKey) != nil {
@@ -6011,8 +6313,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		if session.GetAgentSessionID() != newID {
 			session.SetAgentSessionID(newID, agent.Name())
 			if wasEmpty {
-				pendingName := session.GetName()
-				if pendingName != "" && pendingName != "session" && pendingName != "default" {
+				if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 					sessions.SetSessionName(newID, pendingName)
 				}
 			}
@@ -6034,6 +6335,8 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		spawnedModel:         spawnedModel,
 		spawnedEffort:        spawnedEffort,
 		spawnedConfigGen:     spawnedGen,
+		sessionModel:         sessionModel,
+		sessionEffort:        sessionEffort,
 	}
 	e.noteAgentSessionID(newState, knownID)
 	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
@@ -6102,6 +6405,25 @@ func (e *Engine) AbortTimerRun(jobID string) bool {
 		}
 		time.Sleep(timerAbortRegisterPoll)
 	}
+}
+
+// startAgentSessionWithModel starts or resumes an agent session. A non-empty
+// model is passed to agents implementing SessionModelStarter as a per-session
+// override; otherwise the agent's own default model is used. A non-empty
+// effort is passed, together with model, to agents implementing
+// SessionReasoningEffortStarter.
+func startAgentSessionWithModel(ctx context.Context, agent Agent, sessionID, model, effort string) (AgentSession, error) {
+	if effort != "" {
+		if starter, ok := agent.(SessionReasoningEffortStarter); ok {
+			return starter.StartSessionWithReasoningEffort(ctx, sessionID, model, effort)
+		}
+	}
+	if model != "" {
+		if starter, ok := agent.(SessionModelStarter); ok {
+			return starter.StartSessionWithModel(ctx, sessionID, model)
+		}
+	}
+	return agent.StartSession(ctx, sessionID)
 }
 
 // cleanupInteractiveState removes the interactive state for the given session key
@@ -6674,8 +6996,10 @@ func (e *Engine) notifySessionCloseFailure(sessionKey string, platform Platform,
 	if err := e.waitOutgoing(platform); err != nil {
 		slog.Warn("notifySessionCloseFailure: wait outgoing failed", "session", sessionKey, "error", err)
 	}
-	if err := platform.Send(e.ctx, replyCtx, text); err != nil {
-		slog.Error("notifySessionCloseFailure: send failed", "session", sessionKey, "error", err)
+	ctx, cancel := e.platformCallContext()
+	defer cancel()
+	if err := platform.Send(ctx, replyCtx, text); err != nil {
+		logPlatformSendError("send", platform, ctx.Err(), err, len(text))
 	}
 }
 
@@ -7207,15 +7531,15 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				e.showAsyncUserInput(state, p, replyCtx, event)
 
 			case EventPermissionRequest:
-				// If approveAll (/yolo) is set, grant the request. Otherwise
-				// deny — there is no active user turn to consult — and notify
+				// Grant only when approveAll is set and no review is required.
+				// Otherwise deny since there is no active user turn, and notify
 				// the user on the platform so a silently blocked background
 				// task is not invisible. RespondPermission may make a slow
 				// adapter call, so we run it in a detached goroutine to keep
 				// reader iterations fast (stopUnsolicitedReader relies on a
 				// bounded wait for the reader to exit).
 				state.mu.Lock()
-				autoApprove := state.approveAll
+				autoApprove := state.approveAll && e.permissionReview.Load() == nil && !event.PermissionRequiresReview
 				state.mu.Unlock()
 
 				result := PermissionResult{Behavior: "deny", Message: "denied: no active user turn"}
@@ -7434,6 +7758,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 	state.mu.Lock()
 	workspaceDir := state.workspaceDir
+	agentSession := state.agentSession
 	replyAgent := state.agent
 	if replyAgent == nil {
 		replyAgent = e.agent
@@ -7532,6 +7857,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 	}
 	state.mu.Unlock()
+	if agentSession == nil {
+		return
+	}
 
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
@@ -7557,8 +7885,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Prevents long-running tool calls from blocking the session forever (#1091).
 	var turnDeadlineCh <-chan time.Time
 	var turnDeadlineTimer *time.Timer
+	var turnDeadlineAt time.Time
 	if e.maxTurnTime > 0 {
-		turnDeadlineTimer = time.NewTimer(e.maxTurnTime)
+		turnDeadlineAt = time.Now().Add(e.maxTurnTime)
+		turnDeadlineTimer = time.NewTimer(time.Until(turnDeadlineAt))
 		defer turnDeadlineTimer.Stop()
 		turnDeadlineCh = turnDeadlineTimer.C
 	}
@@ -7587,7 +7917,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 	}
 
-	events := state.agentSession.Events()
+	events := agentSession.Events()
 	stopCh := state.stopSignal()
 	for {
 		var event Event
@@ -7644,7 +7974,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// any native ACK reservation before recovering the queue.
 				e.sealBusySteerHandoff(state)
 				state.mu.Lock()
-				dead := state.agentSession == nil || !state.agentSession.Alive()
+				dead := !agentSession.Alive()
 				state.mu.Unlock()
 				if dead {
 					// Recover only the unsent queue: the restart keeps the turns
@@ -7833,7 +8163,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					})
 				}
 				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
@@ -7843,7 +8173,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusThinking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update thinking card", "platform", p.Name(), "error", err)
 					}
@@ -7917,7 +8247,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
 				if cardMessageID == nil {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
 						handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 						if err != nil {
@@ -7927,7 +8257,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						}
 					}
 				} else if updater, ok := p.(MessageUpdater); ok {
-					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 						slog.Debug("rich card: failed to update tool card", "platform", p.Name(), "error", err)
 					}
@@ -8060,7 +8390,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if hasRichCard {
 						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
 						if cardMessageID == nil {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 							if starter, ok := p.(PreviewStarter); ok {
 								handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 								if err != nil {
@@ -8070,7 +8400,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								}
 							}
 						} else if updater, ok := p.(MessageUpdater); ok {
-							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to update tool-result card", "platform", p.Name(), "error", err)
 							}
@@ -8230,7 +8560,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if len(textParts) == 0 {
 						if hasRichCard {
 							if cardMessageID == nil && !silentHold {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
@@ -8254,7 +8584,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							// here using the accumulated partialText so the card emerges
 							// with the post-prefix content already in body.
 							if cardMessageID == nil {
-								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+								card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 								if starter, ok := p.(PreviewStarter); ok {
 									handle, err := starter.SendPreviewStart(e.ctx, replyCtx, card)
 									if err != nil {
@@ -8289,7 +8619,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 									}
 								}
 								if !streamed {
-									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, state.agentSession, state.workspaceDir))
+									card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 									if updater, ok := p.(MessageUpdater); ok {
 										if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err == nil {
 											lastRichCardUpdate = time.Now()
@@ -8318,8 +8648,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if session.GetAgentSessionID() != event.SessionID {
 					session.SetAgentSessionID(event.SessionID, e.agent.Name())
 					if wasEmpty {
-						pendingName := session.GetName()
-						if pendingName != "" && pendingName != "session" && pendingName != "default" {
+						if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 							sessions.SetSessionName(event.SessionID, pendingName)
 						}
 					}
@@ -8344,13 +8673,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			isAskQuestion := (event.ToolName == "AskUserQuestion" ||
 				event.ToolName == "extension_select") && len(event.Questions) > 0
 
+			policy := e.permissionReview.Load()
 			state.mu.Lock()
-			autoApprove := state.approveAll
+			autoApprove := state.approveAll && policy == nil && !event.PermissionRequiresReview
 			state.mu.Unlock()
 
 			if autoApprove && !isAskQuestion {
 				slog.Debug("auto-approving (approve-all)", "request_id", event.RequestID, "tool", event.ToolName)
-				_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
+				_ = agentSession.RespondPermission(event.RequestID, PermissionResult{
 					Behavior:     "allow",
 					UpdatedInput: event.ToolInputRaw,
 				})
@@ -8372,7 +8702,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// open a new card while retaining partialText for turn history.
 			if hasRichCard {
 				if cardMessageID != nil {
-					card := buildResolvedRichCard(CardStatusDone, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+					card := buildResolvedRichCard(CardStatusDone, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, agentSession, state.workspaceDir))
 					if updater, ok := p.(MessageUpdater); ok {
 						if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 							slog.Debug("rich card: failed to freeze before permission", "platform", p.Name(), "error", err)
@@ -8405,6 +8735,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				QuestionQuoteID: questionQuoteID(p, replyCtx),
 				Resolved:        make(chan struct{}),
 			}
+			if policy != nil && !isAskQuestion {
+				deadline := time.Now().Add(policy.timeout)
+				if !turnDeadlineAt.IsZero() && turnDeadlineAt.Before(deadline) {
+					deadline = turnDeadlineAt
+				}
+				pending.review = &permissionReview{
+					policy: policy, platform: p, deadline: deadline,
+					decision: make(chan string, 1),
+				}
+			}
 			state.mu.Lock()
 			pending.ActorID = state.currentActorID
 			state.pending = pending
@@ -8413,7 +8753,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			if isAskQuestion {
 				e.sendLaneQuestion(state, p, replyCtx, event.Questions, 0, syncQuestionID(pending), pending.QuestionQuoteID)
-			} else {
+			} else if pending.review == nil {
 				permLimit := e.display.ToolMaxLen
 				if permLimit > 0 {
 					permLimit = permLimit * 8 / 5
@@ -8440,20 +8780,31 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				idleTimer.Stop()
 			}
 
-			select {
-			case <-turnDeadlineCh:
-				// A blocked approval cannot finish during the usual grace
-				// period. Close the session without issuing a tool decision.
-				expireTurn()
-				e.cleanupInteractiveState(sessionKey, state)
-				return
-			case <-stopCh:
-				return
-			case <-e.ctx.Done():
-				return
-			case <-pending.Resolved:
-				if state.isStopped() || state.userStopped() || e.ctx.Err() != nil {
+			if pending.review != nil {
+				turnExpired, stopped := e.waitForPermissionReview(state, agentSession, p, replyCtx, pending, event.ToolInput, turnDeadlineCh, stopCh)
+				if turnExpired {
+					expireTurn()
+				}
+				if turnExpired || stopped {
+					e.cleanupInteractiveState(sessionKey, state)
 					return
+				}
+			} else {
+				select {
+				case <-turnDeadlineCh:
+					// A blocked approval cannot finish during the usual grace
+					// period. Close the session without issuing a tool decision.
+					expireTurn()
+					e.cleanupInteractiveState(sessionKey, state)
+					return
+				case <-stopCh:
+					return
+				case <-e.ctx.Done():
+					return
+				case <-pending.Resolved:
+					if state.isStopped() || state.userStopped() || e.ctx.Err() != nil {
+						return
+					}
 				}
 			}
 			e.taskStatuses.Transition(taskSessionKey, msgID, TaskRunning)
@@ -8514,18 +8865,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			pendingSilentSegment = ""
 			e.finishBusySteerAdmission(state)
 			cp.Finalize(ProgressCardStateCompleted)
-			// Use state.agentSession.CurrentSessionID() instead of event.SessionID.
+			// Use agentSession.CurrentSessionID() instead of event.SessionID.
 			// event.SessionID may be empty in some cases, causing the agent_session_id
 			// to not be persisted to disk, breaking session resume on next startup.
-			if state != nil && state.agentSession != nil {
-				if currentID := state.agentSession.CurrentSessionID(); currentID != "" {
+			if state != nil && agentSession != nil {
+				if currentID := agentSession.CurrentSessionID(); currentID != "" {
 					e.noteAgentSessionID(state, currentID)
 					wasEmpty := session.GetAgentSessionID() == ""
 					if session.GetAgentSessionID() != currentID {
 						session.SetAgentSessionID(currentID, e.agent.Name())
 						if wasEmpty {
-							pendingName := session.GetName()
-							if pendingName != "" && pendingName != "session" && pendingName != "default" {
+							if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 								sessions.SetSessionName(currentID, pendingName)
 							}
 						}
@@ -8536,7 +8886,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					// gating cwd capture on an id change would miss it. SetAgentCwd
 					// ignores empty and is idempotent, so running it each turn is safe.
 					// Resume validation reads it back (issue #599 + restart resume).
-					if c, ok := state.agentSession.(interface{ CurrentCwd() string }); ok {
+					if c, ok := agentSession.(interface{ CurrentCwd() string }); ok {
 						session.SetAgentCwd(c.CurrentCwd())
 					}
 					sessions.Save()
@@ -8649,9 +8999,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// and "the agent reported nothing and we guessed from text"
 				// used to look identical here, which is what kept the original
 				// bug invisible.
-				usage, hasReporter := replyFooterContextUsage(state.agentSession)
+				usage, hasReporter := replyFooterContextUsage(agentSession)
 				usageSource := ""
-				if src, ok := state.agentSession.(UsageSourceReporter); ok {
+				if src, ok := agentSession.(UsageSourceReporter); ok {
 					usageSource = src.GetUsageSource()
 				}
 				estimate := contextEstimate + e.autoCompressOverheadTokens
@@ -8759,7 +9109,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var statusFooter string
 			var legacyStatusFooter string
 			if !isSilent {
-				contextUsage := replyFooterSessionContextUsage(state.agentSession)
+				contextUsage := replyFooterSessionContextUsage(agentSession)
 				footerContext := replyFooterContextText(contextUsage, e.i18n)
 				if e.showContextIndicator {
 					if sdkPlausible {
@@ -8777,9 +9127,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
 					}
 				}
-				if status := e.buildClaudeStatusLineFooter(replyAgent, state.agentSession, workspaceDir); status != "" {
+				if status := e.buildClaudeStatusLineFooter(replyAgent, agentSession, workspaceDir); status != "" {
 					statusFooter = status
-				} else if footer := e.buildReplyFooter(replyAgent, state.agentSession, workspaceDir, footerContext); footer != "" {
+				} else if footer := e.buildReplyFooter(replyAgent, agentSession, workspaceDir, footerContext); footer != "" {
 					statusFooter = footer
 					legacyStatusFooter = footer
 				}
@@ -8922,14 +9272,14 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							silentBody = strings.TrimRight(stripped, " \t\r\n")
 						}
 						if silentBody != "" || len(toolSteps) > 0 {
-							card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusDone, "", toolSteps, silentBody, false, e.composeRichStatusFooter(false, turnStart, e.agent, agentSession, state.workspaceDir))
 							if updater, ok := p.(MessageUpdater); ok {
 								if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 									slog.Debug("rich card: failed to finalize card on silent reply", "platform", p.Name(), "error", err)
 								}
 							}
 						} else if updater, ok := p.(MessageUpdater); ok {
-							card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+							card := buildResolvedRichCard(CardStatusDone, "", nil, "", false, e.composeRichStatusFooter(false, turnStart, e.agent, agentSession, state.workspaceDir))
 							if err := updater.UpdateMessage(e.ctx, cardMessageID, card); err != nil {
 								slog.Debug("rich card: failed to finalize empty card on silent reply", "platform", p.Name(), "error", err)
 							}
@@ -8955,7 +9305,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					if splitter, ok := p.(MarkdownTableSplitter); ok {
 						parts = splitter.SplitMarkdownByTables(cardResponse)
 					}
-					richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir)
+					richStatusFooter := e.composeRichStatusFooter(false, turnStart, e.agent, agentSession, state.workspaceDir)
 					if legacyStatusFooter != "" {
 						richStatusFooter = formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + legacyStatusFooter
 					}
@@ -8981,7 +9331,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 								}
 								slog.Debug("rich card: final update failed, falling back to send", "platform", p.Name(), "error", err)
 								deliveryOutcome = DeliveryUnknown
-								if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+								if err := e.sendAlreadyRenderedWithError(p, replyCtx, finalCard); err != nil {
 									slog.Error("failed to send rich card reply", "error", err)
 									recordDelivery(deliveryOutcomeForSend(err))
 									return
@@ -8989,7 +9339,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							}
 						}
 					} else {
-						if err := p.Send(e.ctx, replyCtx, finalCard); err != nil {
+						if err := e.sendAlreadyRenderedWithError(p, replyCtx, finalCard); err != nil {
 							slog.Error("failed to send rich card reply", "error", err)
 							recordDelivery(deliveryOutcomeForSend(err))
 							return
@@ -8998,7 +9348,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					for _, overflow := range parts[1:] {
 						overflowBody := resolveRichCardMarkdown(overflow, true)
 						overflowCard := richCardSupporter.BuildRichCard(CardStatusDone, "", nil, overflowBody, false, richStatusFooter)
-						if err := p.Send(e.ctx, replyCtx, overflowCard); err != nil {
+						if err := e.sendAlreadyRenderedWithError(p, replyCtx, overflowCard); err != nil {
 							slog.Error("failed to send overflow rich card", "error", err)
 							recordDelivery(DeliveryUnknown) // earlier card parts were already accepted
 							return
@@ -9152,7 +9502,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					"dropped", droppedStale,
 				)
 			}
-			if len(state.pendingMessages) > 0 && (state.agentSession == nil || !state.agentSession.Alive()) {
+			if len(state.pendingMessages) > 0 && !agentSession.Alive() {
 				state.mu.Unlock()
 				// Let the outer drain classify and restart unsent work.
 				return
@@ -9204,7 +9554,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// EventResult and Send(), the only buffered events would be
 				// stale leftovers (e.g. a deferred EventError from cmd.Wait()).
 				if !queued.alreadySent {
-					drainEvents(state.agentSession.Events())
+					drainEvents(agentSession.Events())
 				}
 
 				if pendingSend != nil {
@@ -9224,7 +9574,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				state.mu.Lock()
-				as := state.agentSession // capture under lock to avoid race with cleanup
+				as := agentSession // capture under lock to avoid race with cleanup
 				state.mu.Unlock()
 
 				state.mu.Lock()
@@ -9397,8 +9747,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// that ID here as well as from event.SessionID so the retry reuses the
 			// conversation that already contains the user's original prompt.
 			// Never restore the rejected ID from a stale resume event.
-			if event.ResumeFailure == nil && state.agentSession != nil {
-				if currentID := state.agentSession.CurrentSessionID(); currentID != "" && session.GetAgentSessionID() != currentID {
+			if event.ResumeFailure == nil && agentSession != nil {
+				if currentID := agentSession.CurrentSessionID(); currentID != "" && session.GetAgentSessionID() != currentID {
 					e.noteAgentSessionID(state, currentID)
 					session.SetAgentSessionID(currentID, e.agent.Name())
 					sessions.Save()
@@ -9408,11 +9758,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// A per-turn error does not invalidate a live session's event
 			// stream. Hand it to the unsolicited reader so background output
 			// is delivered rather than drained on the next user message.
-			state.eventsNeedResync = state.agentSession == nil || !state.agentSession.Alive() || state.stopped
+			state.eventsNeedResync = agentSession == nil || !agentSession.Alive() || state.stopped
 			state.mu.Unlock()
 			sendUnsurfacedCommentaryText(p, replyCtx)
 			if hasRichCard && cardMessageID != nil && !state.backgroundState() {
-				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, state.agentSession, state.workspaceDir))
+				errCard := buildResolvedRichCard(CardStatusError, "", toolSteps, richCardText(), false, e.composeRichStatusFooter(false, turnStart, e.agent, agentSession, state.workspaceDir))
 				if updater, ok := p.(MessageUpdater); ok {
 					if err := updater.UpdateMessage(e.ctx, cardMessageID, errCard); err != nil {
 						slog.Debug("rich card: failed to update error card", "platform", p.Name(), "error", err)
@@ -9437,7 +9787,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Only drop queued messages if the agent session is dead.
 			// Some agents (e.g. Codex) emit EventError for per-turn failures
 			// while keeping the session alive for subsequent turns.
-			if state.agentSession == nil || !state.agentSession.Alive() {
+			if agentSession == nil || !agentSession.Alive() {
 				e.cleanupInteractiveStateForRestart(sessionKey, state)
 			}
 			return
@@ -10460,6 +10810,10 @@ func (e *Engine) cmdBgPermission(p Platform, msg *Message, action string, args [
 	// A background approval is still a permission decision for the turn's
 	// requester: in a shared conversation another member must not approve or
 	// abort someone else's tool call.
+	if pending.review != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPermissionReviewCardOnly))
+		return
+	}
 	if !promptActorAllowed(p, pending.ActorID, msg.UserID) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgCardRequesterOnly))
 		return
@@ -11444,10 +11798,11 @@ func (e *Engine) listCommandSessions(agent Agent, sessions *SessionManager, sess
 		local.mu.Lock()
 		id, name, agentID := local.ID, local.Name, local.AgentSessionID
 		hide := local.HiddenFromList
+		placeholder := local.isPlaceholderLocked()
 		hadTranscript := len(local.PastAgentSessionIDs) > 0
 		count, modified := len(local.History), local.UpdatedAt
 		local.mu.Unlock()
-		if hide || agentID != "" || hadTranscript || (name == "default" && count == 0) {
+		if hide || agentID != "" || hadTranscript || (placeholder && count == 0) {
 			continue
 		}
 		agentSessions = append(agentSessions, AgentSessionInfo{
@@ -12284,7 +12639,11 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 		isLast := i == len(chunks)-1
 		if isLast && statusFooter != "" {
 			if sfs, ok := p.(StatusFooterSender); ok {
-				if err := sfs.SendWithStatusFooter(ctx, replyCtx, chunk, statusFooter); err == nil {
+				footerCtx, cancel := context.WithTimeout(ctx, platformSendTimeout)
+				err := sfs.SendWithStatusFooter(footerCtx, replyCtx, chunk, statusFooter)
+				ctxErr := footerCtx.Err()
+				cancel()
+				if err == nil {
 					continue
 				} else if errors.Is(err, ErrMaybeDelivered) {
 					// The footer send reported a failure but the message may
@@ -12294,9 +12653,15 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 					slog.Error("platform send failed (may have been delivered)",
 						"platform", p.Name(), "error", err, "content_len", len(chunk))
 					return err
-				} else {
-					slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 				}
+				if ctxErr != nil {
+					// The footer call may have been delivered before its
+					// deadline expired; resending the same chunk inline would
+					// duplicate the message. Report and let the caller bail.
+					logPlatformSendError("send", p, ctxErr, err, len(chunk))
+					return err
+				}
+				slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 			}
 			chunk = appendReplyFooter(chunk, statusFooter)
 		}
@@ -13065,12 +13430,7 @@ func (e *Engine) cmdCurrent(p Platform, msg *Message) {
 			return
 		}
 		s := sessions.GetOrCreateActive(laneKey)
-		agentID := s.GetAgentSessionID()
-		if agentID == "" {
-			agentID = e.i18n.T(MsgSessionNotStarted)
-		}
-		displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-		text := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
+		text := e.currentSessionContent(agent, sessions, s)
 		if hint := e.recoveryHint(msg.UserID); hint != "" {
 			text += "\n\n" + hint
 		}
@@ -13092,8 +13452,9 @@ func (e *Engine) cmdStatus(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSessionOwnershipUnknown))
 			return
 		}
-		platNames := make([]string, len(e.platforms))
-		for i, pl := range e.platforms {
+		platforms := e.platformSnapshot()
+		platNames := make([]string, len(platforms))
+		for i, pl := range platforms {
 			platNames[i] = pl.Name()
 		}
 		platformStr := strings.Join(platNames, ", ")
@@ -13556,9 +13917,10 @@ func (e *Engine) renderStatusCardForActor(sessionKey, displayUserID, actorID str
 	if !e.activeSessionOwned(sessions, sessionKey) {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
 	}
-	platNames := make([]string, len(e.platforms))
+	platforms := e.platformSnapshot()
+	platNames := make([]string, len(platforms))
 	var degraded []string
-	for i, pl := range e.platforms {
+	for i, pl := range platforms {
 		name := pl.Name()
 		// Issue #1618: surface per-platform degraded state (e.g. Lark
 		// bot open_id unresolved) inline in the platform list and as
@@ -14233,6 +14595,16 @@ func sanitizeTelegramMenuCommand(cmd string) string {
 	return result
 }
 
+// modelPickerSelection maps a saved variant to its displayed family.
+func modelPickerSelection(current string, models []ModelOption) string {
+	for _, model := range models {
+		if model.CurrentVariantID != "" && model.CurrentVariantID == current {
+			return model.Name
+		}
+	}
+	return current
+}
+
 func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	agent, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
@@ -14246,66 +14618,53 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 
-	if len(args) == 0 {
-		if !supportsCards(p) {
+	// "/model all" lists every model the agent reports, across providers;
+	// plain "/model" and "/model list" stay scoped to the active provider.
+	showAll := len(args) == 1 && strings.EqualFold(strings.TrimSpace(args[0]), "all")
+	listOnly := len(args) == 1 && strings.EqualFold(args[0], "list")
+	if len(args) == 0 || showAll || listOnly {
+		if listOnly || showAll || !supportsCards(p) {
 			fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, 10*time.Second))
 			defer cancel()
-			models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-
-			var sb strings.Builder
-			current, _, _ := e.runtimeConfigSnapshot(agent)
-			if current == "" {
-				sb.WriteString(e.i18n.T(MsgModelDefault))
-			} else {
-				sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
-				sb.WriteString("\n")
-			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelListTitle))
-			var buttons [][]ButtonOption
-			var row []ButtonOption
-			for i, m := range models {
-				marker := "  "
-				if m.Name == current {
-					marker = "> "
-				}
-				var line string
-				if m.Alias != "" {
-					line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
-				} else {
-					desc := m.Desc
-					if desc != "" {
-						desc = " — " + desc
+			models := switcher.AvailableModels(fetchCtx)
+			active, known := currentProviderModelOptions(switcher, models)
+			switchCommand := "/model all switch"
+			switchable, other := modelNameSet(active), map[string]bool{}
+			if showAll {
+				if known {
+					for _, m := range models {
+						if !switchable[m.Name] {
+							other[m.Name] = true
+						}
 					}
-					line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
+				} else {
+					// Which provider each model belongs to is unknown, so
+					// /model all lists them without switch buttons.
+					switchable = map[string]bool{}
 				}
-				sb.WriteString(line)
-
-				label := m.Name
-				if m.Alias != "" {
-					label = m.Alias
-				}
-				if m.Name == current {
-					label = "▶ " + label
-				}
-				row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:/model switch %d", i+1)})
-				if len(row) >= 3 {
-					buttons = append(buttons, row)
-					row = nil
-				}
+			} else {
+				models = active
+				switchCommand = "/model switch"
 			}
-			if len(row) > 0 {
-				buttons = append(buttons, row)
+			currentModel := e.effectiveSessionModel(agent, sessions, msg.SessionKey)
+			current := modelPickerSelection(currentModel, models)
+			text, buttons := e.renderModelListText(agent, current, models, switchCommand, switchable, other)
+			if listOnly {
+				e.reply(p, msg.ReplyCtx, text)
+				return
 			}
-			sb.WriteString("\n")
-			sb.WriteString(e.i18n.T(MsgModelUsage))
-			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
+			e.replyWithButtons(p, msg.ReplyCtx, text, buttons)
 			return
 		}
 		e.replyWithCard(p, msg.ReplyCtx, e.renderModelCard(e.messageLaneKey(msg)))
 		return
 	}
 
+	allModels := false
+	if len(args) >= 2 && strings.EqualFold(strings.TrimSpace(args[0]), "all") {
+		allModels = true
+		args = args[1:]
+	}
 	targetInput, ok := parseModelSwitchArgs(args)
 	if !ok {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgModelUsage))
@@ -14313,11 +14672,35 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	}
 
 	target := strings.TrimSpace(targetInput)
-	if modelSwitchNeedsLookup(target) {
+	if allModels || modelSwitchNeedsLookup(target) {
 		fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
 		defer cancel()
-		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-		target = resolveModelSwitchTarget(target, models)
+		models := switcher.AvailableModels(fetchCtx)
+		active, known := currentProviderModelOptions(switcher, models)
+		if !allModels {
+			models = active
+		}
+		if modelSwitchNeedsLookup(target) {
+			target = resolveModelSwitchTarget(target, models)
+		}
+		// /model all only switches to models known to belong to the active
+		// provider. Anything else, including a qualified ID such as
+		// "deepseek/deepseek-v4-pro" or any model when the provider filter
+		// fell back to the full list, would be stored on the active provider
+		// and sent to its endpoint with its credentials.
+		if allModels && !known {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelProviderUnknown, target))
+			return
+		}
+		if allModels && !modelOptionsContain(active, target) {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelOtherProvider, target))
+			return
+		}
+	}
+
+	if e.sessionModelScope() {
+		e.switchCurrentSessionModel(p, msg, agent, sessions, interactiveKey, target)
+		return
 	}
 
 	target, err = e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
@@ -14341,6 +14724,197 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 		return
 	}
 	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChanged, target))
+}
+
+// modelNameSet returns the names of models.
+func modelNameSet(models []ModelOption) map[string]bool {
+	set := make(map[string]bool, len(models))
+	for _, m := range models {
+		set[m.Name] = true
+	}
+	return set
+}
+
+func modelOptionsContain(models []ModelOption, name string) bool {
+	for _, m := range models {
+		if m.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+// renderModelListText renders the plain-text /model list with one button per
+// switchable model. switchCommand is the command the buttons run, e.g.
+// "/model switch", so the button numbers match the list they were rendered
+// from. Models not in switchable are listed without a button; models in
+// other (other providers' models in /model all) are also marked as such.
+func (e *Engine) renderModelListText(agent Agent, current string, models []ModelOption, switchCommand string, switchable, other map[string]bool) (string, [][]ButtonOption) {
+	var sb strings.Builder
+	if current == "" {
+		sb.WriteString(e.i18n.T(MsgModelDefault))
+	} else {
+		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+		sb.WriteString("\n")
+	}
+	if e.sessionModelScope() {
+		sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, e.runtimeModel(agent)))
+		sb.WriteString("\n")
+	}
+	sb.WriteString("\n")
+	sb.WriteString(e.i18n.T(MsgModelListTitle))
+	var buttons [][]ButtonOption
+	var row []ButtonOption
+	hasOther := false
+	for i, m := range models {
+		marker := "  "
+		if m.Name == current {
+			marker = "> "
+		}
+		var line string
+		if m.Alias != "" {
+			line = fmt.Sprintf("%s%d. %s - %s\n", marker, i+1, m.Alias, m.Name)
+		} else {
+			desc := m.Desc
+			if desc != "" {
+				desc = " — " + desc
+			}
+			line = fmt.Sprintf("%s%d. %s%s\n", marker, i+1, m.Name, desc)
+		}
+		if other[m.Name] {
+			line = strings.TrimSuffix(line, "\n") + e.i18n.T(MsgModelOtherProviderMark) + "\n"
+			hasOther = true
+		}
+		sb.WriteString(line)
+		if !switchable[m.Name] {
+			continue
+		}
+
+		label := m.Name
+		if m.Alias != "" {
+			label = m.Alias
+		}
+		if m.Name == current {
+			label = "▶ " + label
+		}
+		row = append(row, ButtonOption{Text: label, Data: fmt.Sprintf("cmd:%s %d", switchCommand, i+1)})
+		if len(row) >= 3 {
+			buttons = append(buttons, row)
+			row = nil
+		}
+	}
+	if len(row) > 0 {
+		buttons = append(buttons, row)
+	}
+	sb.WriteString("\n")
+	if hasOther {
+		sb.WriteString(e.i18n.T(MsgModelOtherProviderHint))
+		sb.WriteString("\n")
+	}
+	sb.WriteString(e.i18n.T(MsgModelUsage))
+	return sb.String(), buttons
+}
+
+// switchCurrentSessionModel implements /model switch under
+// model_scope = "session": the model is pinned to the active session only and
+// the agent default (used by other and new sessions) is left untouched. The
+// agent session ID is kept, so the next turn resumes the same conversation
+// with the new model.
+func (e *Engine) switchCurrentSessionModel(p Platform, msg *Message, agent Agent, sessions *SessionManager, interactiveKey, target string) {
+	if err := e.pinSessionModel(agent, sessions, msg.SessionKey, target); err != nil {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelChangeFailed, err))
+		return
+	}
+	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
+	if !deferred {
+		e.cleanupInteractiveState(interactiveKey)
+	}
+	if deferred {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelSessionChangeQueued, target))
+		return
+	}
+	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelSessionChanged, target))
+}
+
+// errNoActiveSessionForKey is returned by switchSessionModelForKey when the
+// session key has no active cc-connect session to pin a model on.
+var errNoActiveSessionForKey = errors.New("no active session for this session key")
+
+// switchSessionModelForKey pins target on the active session of sessionKey
+// under model_scope = "session" and restarts that session's live agent
+// process, deferring the restart while a turn is running. It is the
+// management API counterpart of /model switch in the chat. It returns the
+// pinned model and whether the restart was deferred.
+func (e *Engine) switchSessionModelForKey(ctx context.Context, sessionKey, target string) (string, bool, error) {
+	agent, sessions := e.sessionContextForKey(sessionKey)
+	switcher, ok := agent.(ModelSwitcher)
+	if !ok {
+		return "", false, errors.New(e.i18n.T(MsgModelNotSupported))
+	}
+	if _, ok := agent.(SessionModelStarter); !ok {
+		return "", false, errors.New(e.i18n.T(MsgModelSessionScopeUnsupported))
+	}
+	session := sessions.FindByID(sessions.ActiveSessionID(sessionKey))
+	if session == nil {
+		return "", false, errNoActiveSessionForKey
+	}
+	target = strings.TrimSpace(target)
+	if modelSwitchNeedsLookup(target) {
+		fetchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		target = resolveModelSwitchTarget(target, switcher.AvailableModels(fetchCtx))
+		cancel()
+	}
+	if target == "" {
+		return "", false, errors.New(e.i18n.T(MsgModelUsage))
+	}
+	// Pin the session found above rather than via GetOrCreateActive, so a
+	// session deleted meanwhile is not silently recreated.
+	session.SetModel(target)
+	sessions.Save()
+	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
+	if !deferred {
+		e.cleanupInteractiveState(interactiveKey)
+	}
+	return target, deferred, nil
+}
+
+// pinSessionModel stores target as the model of the active session for
+// sessionKey (model_scope = "session"). The caller must restart the live
+// agent session so the change takes effect.
+func (e *Engine) pinSessionModel(agent Agent, sessions *SessionManager, sessionKey, target string) error {
+	if _, ok := agent.(SessionModelStarter); !ok {
+		return errors.New(e.i18n.T(MsgModelSessionScopeUnsupported))
+	}
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return errors.New(e.i18n.T(MsgModelUsage))
+	}
+	session := sessions.GetOrCreateActive(sessionKey)
+	session.SetModel(target)
+	sessions.Save()
+	return nil
+}
+
+// effectiveSessionModel returns the model the active session for sessionKey
+// uses: under model_scope = "session" its pinned model if any, otherwise the
+// agent's current model (always the case under the default global scope).
+func (e *Engine) effectiveSessionModel(agent Agent, sessions *SessionManager, sessionKey string) string {
+	if e.sessionModelScope() && sessions != nil {
+		if session := sessions.FindByID(sessions.ActiveSessionID(sessionKey)); session != nil {
+			if model := strings.TrimSpace(session.GetModel()); model != "" {
+				return model
+			}
+		}
+	}
+	return e.runtimeModel(agent)
+}
+
+// runtimeModel returns agent's current default model, read under the same
+// lock that runtime model switches hold.
+func (e *Engine) runtimeModel(agent Agent) string {
+	model, _, _ := e.runtimeConfigSnapshot(agent)
+	return model
 }
 
 // deferRestartIfTurnInFlight reports whether a turn is running on the live
@@ -14400,20 +14974,35 @@ func resolveModelSwitchTarget(input string, models []ModelOption) string {
 // unchanged, so agents that deliberately list models across providers (e.g. pi)
 // keep their full catalog.
 func modelOptionsForCurrentProvider(switcher ModelSwitcher, models []ModelOption) []ModelOption {
+	scoped, _ := currentProviderModelOptions(switcher, models)
+	return scoped
+}
+
+// currentProviderModelOptions is modelOptionsForCurrentProvider plus whether
+// the result is known to belong to the active provider. It is false only when
+// there is an active provider but neither its own catalog nor a
+// "<provider>/" prefix matched, so the result is the unfiltered fallback and
+// says nothing about which provider a model belongs to. With no active
+// provider there is nothing to cross, so the result counts as known.
+func currentProviderModelOptions(switcher ModelSwitcher, models []ModelOption) ([]ModelOption, bool) {
+	providerSwitcher, ok := switcher.(ProviderSwitcher)
+	if !ok {
+		return models, true
+	}
+	active := providerSwitcher.GetActiveProvider()
+	if active == nil {
+		return models, true
+	}
+	if len(active.Models) > 0 {
+		return active.Models, true
+	}
 	if len(models) == 0 {
-		return models
+		return models, false
 	}
-	if providerSwitcher, ok := switcher.(ProviderSwitcher); ok {
-		if active := providerSwitcher.GetActiveProvider(); active != nil {
-			if len(active.Models) > 0 {
-				return active.Models
-			}
-			if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
-				return filtered
-			}
-		}
+	if filtered := filterModelOptionsByProvider(models, active.Name); len(filtered) > 0 {
+		return filtered, true
 	}
-	return models
+	return models, false
 }
 
 func filterModelOptionsByProvider(models []ModelOption, provider string) []ModelOption {
@@ -14727,6 +15316,83 @@ func (e *Engine) switchModelOnAgentLocked(agent Agent, target string, persistCon
 	return target, nil
 }
 
+// sessionReasoningEffortFor returns the reasoning effort pinned to session if
+// agent can start a session with it, or "" (agent default) otherwise.
+func sessionReasoningEffortFor(agent Agent, session *Session) string {
+	if session == nil {
+		return ""
+	}
+	if _, ok := agent.(SessionReasoningEffortStarter); !ok {
+		return ""
+	}
+	return session.GetReasoningEffort()
+}
+
+// sessionReasoningScope reports whether /reasoning pins the effort to the
+// current session for agent: the project uses model_scope = "session" and
+// agent can start a session with its own effort.
+func (e *Engine) sessionReasoningScope(agent Agent) bool {
+	if !e.sessionModelScope() {
+		return false
+	}
+	_, ok := agent.(SessionReasoningEffortStarter)
+	return ok
+}
+
+// sessionReasoningSnapshot is reasoningSnapshot for the active session of
+// sessionKey: under the session reasoning scope, an effort pinned to that
+// session is reported as the current one.
+func (e *Engine) sessionReasoningSnapshot(agent Agent, sessions *SessionManager, sessionKey string) ([]string, string, bool) {
+	efforts, current, ok := e.reasoningSnapshot(agent)
+	if ok && sessions != nil && e.sessionReasoningScope(agent) {
+		if session := sessions.FindByID(sessions.ActiveSessionID(sessionKey)); session != nil {
+			if pinned := session.GetReasoningEffort(); pinned != "" {
+				current = pinned
+			}
+		}
+	}
+	return efforts, current, ok
+}
+
+// resolveReasoningTarget maps rawTarget (a name or a 1-based index) to one of
+// efforts; ok is false when it matches none.
+func resolveReasoningTarget(efforts []string, rawTarget string) (string, bool) {
+	target := strings.ToLower(strings.TrimSpace(rawTarget))
+	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
+		target = efforts[idx-1]
+	}
+	for _, effort := range efforts {
+		if effort == target {
+			return target, true
+		}
+	}
+	return "", false
+}
+
+// pinSessionReasoning validates rawTarget against agent's efforts and pins it
+// to the active session of sessionKey, keeping the agent default and the
+// agent session ID, then restarts that session's live agent process
+// (deferred while a turn is running). It returns the pinned effort, the
+// valid efforts, whether the restart was deferred, and ok.
+func (e *Engine) pinSessionReasoning(agent Agent, sessions *SessionManager, sessionKey, interactiveKey, rawTarget string) (string, []string, bool, bool) {
+	efforts, _, ok := e.reasoningSnapshot(agent)
+	if !ok || len(efforts) == 0 {
+		return "", nil, false, false
+	}
+	target, ok := resolveReasoningTarget(efforts, rawTarget)
+	if !ok {
+		return "", efforts, false, false
+	}
+	session := sessions.GetOrCreateActive(sessionKey)
+	session.SetReasoningEffort(target)
+	sessions.Save()
+	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
+	if !deferred {
+		e.cleanupInteractiveState(interactiveKey)
+	}
+	return target, efforts, deferred, true
+}
+
 func (e *Engine) reasoningSnapshot(agent Agent) ([]string, string, bool) {
 	switcher, ok := agent.(ReasoningEffortSwitcher)
 	if !ok {
@@ -14752,17 +15418,7 @@ func (e *Engine) switchReasoningOnAgent(agent Agent, rawTarget string) (string, 
 	if len(efforts) == 0 {
 		return "", nil, false
 	}
-	target := strings.ToLower(strings.TrimSpace(rawTarget))
-	if idx, err := strconv.Atoi(target); err == nil && idx >= 1 && idx <= len(efforts) {
-		target = efforts[idx-1]
-	}
-	valid := false
-	for _, effort := range efforts {
-		if effort == target {
-			valid = true
-			break
-		}
-	}
+	target, valid := resolveReasoningTarget(efforts, rawTarget)
 	if !valid {
 		return "", efforts, false
 	}
@@ -14781,8 +15437,9 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 		return
 	}
 
+	laneKey := e.messageLaneKey(msg)
 	if len(args) == 0 {
-		efforts, current, ok := e.reasoningSnapshot(agent)
+		efforts, current, ok := e.sessionReasoningSnapshot(agent, sessions, laneKey)
 		if !ok || len(efforts) == 0 {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
 			return
@@ -14824,7 +15481,25 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 			e.replyWithButtons(p, msg.ReplyCtx, sb.String(), buttons)
 			return
 		}
-		e.replyWithCard(p, msg.ReplyCtx, e.renderReasoningCard(agent))
+		e.replyWithCard(p, msg.ReplyCtx, e.renderReasoningCardFor(agent, sessions, laneKey))
+		return
+	}
+
+	if e.sessionReasoningScope(agent) {
+		target, efforts, deferred, ok := e.pinSessionReasoning(agent, sessions, laneKey, e.interactiveKeyForMessage(msg), args[0])
+		if !ok {
+			if len(efforts) == 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgReasoningNotSupported))
+				return
+			}
+			e.reply(p, msg.ReplyCtx, e.reasoningUsage(efforts))
+			return
+		}
+		if deferred {
+			e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningSessionChangeQueued, target))
+			return
+		}
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgReasoningSessionChanged, target))
 		return
 	}
 
@@ -14840,7 +15515,7 @@ func (e *Engine) cmdReasoning(p Platform, msg *Message, args []string) {
 
 	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 
-	s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
+	s := sessions.GetOrCreateActive(laneKey)
 	s.SetAgentSessionID("", "")
 	s.ClearHistory()
 	sessions.Save()
@@ -15054,6 +15729,26 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// latest forked session, so resuming after /stop is safe and no longer
 	// triggers the recycling loop from issue #830.
 	iKey := e.interactiveKeyForMessage(msg)
+	sideStopped := false
+	if _, sessions, interactiveKey, err := e.commandContext(p, msg); err == nil {
+		activeID := sessions.ActiveSessionID(e.messageLaneKey(msg))
+		if msg.TargetSessionID != "" && msg.TargetSessionID != activeID {
+			// From the web with a non-active session picked: stop that
+			// session's turn, not the chat's active one.
+			if e.stopInteractiveSession(interactiveKey+webSideRunMarker+msg.TargetSessionID, p, msg.ReplyCtx) {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			} else {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
+			}
+			return
+		}
+		// A turn started from the web while this session was not active
+		// keeps its side-run key after the user switches to it; /stop on
+		// the now-active session must reach it too.
+		if activeID != "" {
+			sideStopped = e.stopInteractiveSession(interactiveKey+webSideRunMarker+activeID, p, msg.ReplyCtx)
+		}
+	}
 	if !e.stopInteractiveSession(iKey, p, msg.ReplyCtx) {
 		// Fallback: try suffix scan in case interactiveKeyForSessionKey
 		// resolved a different key than the one used to store the state
@@ -15063,6 +15758,10 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
 				return
 			}
+		}
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
@@ -15551,10 +16250,7 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 			}
 			return
 		case EventPermissionRequest:
-			_ = state.agentSession.RespondPermission(event.RequestID, PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: event.ToolInputRaw,
-			})
+			e.respondToInternalPermission(state.agentSession, event)
 		}
 	}
 }
@@ -16175,18 +16871,6 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 		e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderNotFound), name))
 		return
 	}
-	// Switching provider means "run the new provider's default model". The
-	// agent's own model still holds the previous provider's choice, which
-	// transports fall back to when the new provider has no model of its own;
-	// reset it before the next turn so the switch cannot run model X against
-	// provider Y's endpoint.
-	if msw, ok := switcher.(ModelSwitcher); ok {
-		if active := switcher.GetActiveProvider(); active != nil {
-			msw.SetModel(active.Model)
-		} else {
-			msw.SetModel("")
-		}
-	}
 	e.cleanupInteractiveState(e.interactiveKeyForMessage(msg))
 
 	s := sessions.GetOrCreateActive(e.messageLaneKey(msg))
@@ -16202,6 +16886,53 @@ func (e *Engine) switchProvider(p Platform, msg *Message, sessions *SessionManag
 	sessions.Save()
 
 	e.reply(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgProviderSwitched), name))
+	if pinned := e.pinnedModelMissingFromProvider(s, switcher.GetActiveProvider()); pinned != "" && !pinnedModelServedElsewhere(switcher, pinned) {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgModelSessionPinNotOnProvider, pinned, name))
+	}
+}
+
+// pinnedModelMissingFromProvider returns the model pinned on s under
+// model_scope = "session" when provider lists its models and the pinned one
+// is not among them, so a provider switch can warn instead of letting the
+// next turn fail with an opaque upstream error. It returns "" when nothing is
+// pinned, the scope is global, or the provider does not list its models.
+func (e *Engine) pinnedModelMissingFromProvider(s *Session, provider *ProviderConfig) string {
+	if !e.sessionModelScope() || s == nil || provider == nil || len(provider.Models) == 0 {
+		return ""
+	}
+	pinned := strings.TrimSpace(s.GetModel())
+	if pinned == "" || strings.EqualFold(pinned, strings.TrimSpace(provider.Model)) {
+		return ""
+	}
+	for _, m := range provider.Models {
+		if strings.EqualFold(pinned, strings.TrimSpace(m.Name)) ||
+			(m.Alias != "" && strings.EqualFold(pinned, strings.TrimSpace(m.Alias))) {
+			return ""
+		}
+	}
+	return pinned
+}
+
+// pinnedModelServedElsewhere reports whether the agent resolves a pinned model
+// to its own provider (PinnedModelProviderResolver) and some configured
+// provider serves it, either by listing it or by a "<provider>/" prefix.
+func pinnedModelServedElsewhere(switcher ProviderSwitcher, pinned string) bool {
+	resolver, ok := switcher.(PinnedModelProviderResolver)
+	if !ok || !resolver.ResolvesPinnedModelProvider() {
+		return false
+	}
+	prefix, _, hasPrefix := strings.Cut(pinned, "/")
+	for _, p := range switcher.ListProviders() {
+		if p.Model == pinned || (hasPrefix && strings.EqualFold(p.Name, prefix)) {
+			return true
+		}
+		for _, m := range p.Models {
+			if m.Name == pinned {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // handlePendingProviderAdd checks for a pending provider add state (from the
@@ -16446,20 +17177,20 @@ func (e *Engine) SendToSessionWithOptions(sessionKey, message string, images []I
 			return err
 		}
 		// Use AtMentionSender when @users specified and platform supports it
+		sendCtx, cancel := e.platformCallContext()
+		var err error
 		if len(opts.AtUsers) > 0 || opts.AtAll {
 			if atSender, ok := p.(AtMentionSender); ok {
-				if err := atSender.ReplyWithAt(e.ctx, replyCtx, message, opts.AtUsers, opts.AtAll); err != nil {
-					return err
-				}
+				err = atSender.ReplyWithAt(sendCtx, replyCtx, message, opts.AtUsers, opts.AtAll)
 			} else {
-				if err := p.Send(e.ctx, replyCtx, message); err != nil {
-					return err
-				}
+				err = p.Send(sendCtx, replyCtx, message)
 			}
 		} else {
-			if err := p.Send(e.ctx, replyCtx, message); err != nil {
-				return err
-			}
+			err = p.Send(sendCtx, replyCtx, message)
+		}
+		cancel()
+		if err != nil {
+			return err
 		}
 		if state != nil {
 			state.mu.Lock()
@@ -16537,18 +17268,20 @@ func (e *Engine) SendToSessionInWorkDir(sessionKey, message string, images []Ima
 		if err := e.waitOutgoing(target.platform); err != nil {
 			return err
 		}
+		sendCtx, cancel := e.platformCallContext()
+		var err error
 		if len(atUsers) > 0 || atAll {
 			if atSender, ok := target.platform.(AtMentionSender); ok {
-				if err := atSender.ReplyWithAt(e.ctx, target.replyCtx, message, atUsers, atAll); err != nil {
-					return err
-				}
-			} else if err := target.platform.Send(e.ctx, target.replyCtx, message); err != nil {
-				return err
+				err = atSender.ReplyWithAt(sendCtx, target.replyCtx, message, atUsers, atAll)
+			} else {
+				err = target.platform.Send(sendCtx, target.replyCtx, message)
 			}
 		} else {
-			if err := target.platform.Send(e.ctx, target.replyCtx, message); err != nil {
-				return err
-			}
+			err = target.platform.Send(sendCtx, target.replyCtx, message)
+		}
+		cancel()
+		if err != nil {
+			return err
 		}
 		if target.state != nil {
 			target.state.mu.Lock()
@@ -16619,14 +17352,14 @@ func (e *Engine) resolveSendTarget(sessionKey string, attachments bool) (sendTar
 			platformName = strippedKey[:idx]
 		}
 		var targetPlatform Platform
-		for _, candidate := range e.platforms {
+		for _, candidate := range e.platformSnapshot() {
 			if candidate.Name() == platformName {
 				targetPlatform = candidate
 				break
 			}
 		}
 		if targetPlatform == nil {
-			for _, candidate := range e.platforms {
+			for _, candidate := range e.platformSnapshot() {
 				needle := ":" + candidate.Name() + ":"
 				if idx := strings.Index(strippedKey, needle); idx >= 0 {
 					targetPlatform = candidate
@@ -16908,7 +17641,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 			platformName = strippedKey[:idx]
 		}
 		var targetPlatform Platform
-		for _, candidate := range e.platforms {
+		for _, candidate := range e.platformSnapshot() {
 			if candidate.Name() == platformName {
 				targetPlatform = candidate
 				break
@@ -16917,7 +17650,7 @@ func (e *Engine) resolveOutboundSessionTarget(sessionKey string, hasAttachments 
 		// Fallback: multi-workspace mode may prefix the session key with the
 		// workspace path (same heuristic as ExecuteCronJob / ExecuteHeartbeat).
 		if targetPlatform == nil {
-			for _, candidate := range e.platforms {
+			for _, candidate := range e.platformSnapshot() {
 				needle := ":" + candidate.Name() + ":"
 				if idx := strings.Index(strippedKey, needle); idx >= 0 {
 					targetPlatform = candidate
@@ -17287,19 +18020,45 @@ func (e *Engine) sendWithError(p Platform, replyCtx any, content string) error {
 	return e.sendAlreadyRenderedWithError(p, replyCtx, content)
 }
 
+// platformCallContext derives the deadline for a single platform round-trip
+// from the engine context.
+func (e *Engine) platformCallContext() (context.Context, context.CancelFunc) {
+	return context.WithTimeout(e.ctx, platformSendTimeout)
+}
+
+// logPlatformSendError records a failed platform call. A call that failed
+// because its own deadline expired is reported as delivery-unknown rather than
+// as a failure: the platform may have accepted the message and only been slow
+// to answer, so a retry can duplicate it.
+func logPlatformSendError(op string, p Platform, ctxErr, err error, contentLen int) {
+	if ctxErr != nil {
+		if errors.Is(ctxErr, context.DeadlineExceeded) {
+			slog.Warn("platform "+op+" outcome unknown: deadline expired; the platform may still have delivered it, a retry can duplicate the message",
+				"platform", p.Name(), "error", err, "content_len", contentLen)
+			return
+		}
+		slog.Warn("platform "+op+" interrupted by shutdown; outcome unknown",
+			"platform", p.Name(), "error", err, "content_len", contentLen)
+		return
+	}
+	// Check for context_token missing error (common for Weixin platform)
+	if strings.Contains(err.Error(), "missing context_token") {
+		slog.Error("platform send failed: context_token missing",
+			"platform", p.Name(),
+			"error", err,
+			"content_len", contentLen,
+			"hint", "user needs to send a message to the bot first so a context_token can be captured")
+		return
+	}
+	slog.Error("platform send failed", "platform", p.Name(), "error", err, "content_len", contentLen)
+}
+
 func (e *Engine) sendAlreadyRenderedWithError(p Platform, replyCtx any, content string) error {
 	start := time.Now()
-	if err := p.Send(e.ctx, replyCtx, content); err != nil {
-		// Check for context_token missing error (common for Weixin platform)
-		if strings.Contains(err.Error(), "missing context_token") {
-			slog.Error("platform send failed: context_token missing",
-				"platform", p.Name(),
-				"error", err,
-				"content_len", len(content),
-				"hint", "user needs to send a message to the bot first so a context_token can be captured")
-		} else {
-			slog.Error("platform send failed", "platform", p.Name(), "error", err, "content_len", len(content))
-		}
+	ctx, cancel := e.platformCallContext()
+	defer cancel()
+	if err := p.Send(ctx, replyCtx, content); err != nil {
+		logPlatformSendError("send", p, ctx.Err(), err, len(content))
 		return err
 	}
 	if elapsed := time.Since(start); elapsed >= slowPlatformSend {
@@ -17353,8 +18112,10 @@ func (e *Engine) replyWithError(p Platform, replyCtx any, content string) error 
 		return err
 	}
 	start := time.Now()
-	if err := p.Reply(e.ctx, replyCtx, content); err != nil {
-		slog.Error("platform reply failed", "platform", p.Name(), "error", err, "content_len", len(content))
+	ctx, cancel := e.platformCallContext()
+	defer cancel()
+	if err := p.Reply(ctx, replyCtx, content); err != nil {
+		logPlatformSendError("reply", p, ctx.Err(), err, len(content))
 		return err
 	}
 	if elapsed := time.Since(start); elapsed >= slowPlatformSend {
@@ -17532,8 +18293,8 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 	case "/model":
 		return e.renderModelCard(sessionKey)
 	case "/reasoning":
-		agent, _ := e.sessionContextForKey(sessionKey)
-		return e.renderReasoningCard(agent)
+		agent, sessions := e.sessionContextForKey(sessionKey)
+		return e.renderReasoningCardFor(agent, sessions, sessionKey)
 	case "/mode":
 		return e.renderModeCard()
 	case "/lang":
@@ -17622,6 +18383,17 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 		target = resolveModelSwitchTarget(target, models)
 		cancel()
+	}
+
+	if e.sessionModelScope() {
+		err := e.pinSessionModel(agent, sessions, sessionKey, target)
+		if err == nil {
+			interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+			if !e.deferRestartIfTurnInFlight(interactiveKey) {
+				e.cleanupInteractiveState(interactiveKey)
+			}
+		}
+		return e.renderModelSwitchResultCard(target, err)
 	}
 
 	resolved, err := e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
@@ -17725,9 +18497,28 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 			target = resolveModelSwitchTarget(target, models)
 		}
 		cancel()
-		e.cleanupInteractiveState(interactiveKey)
+		// model_scope is hot-reloadable: read it once here and hand the same
+		// value to the async half, so a reload in between cannot turn a
+		// session pin into a global switch (or skip the global switch).
+		sessionScope := e.sessionModelScope()
+		var pinErr error
+		if sessionScope {
+			// Pin before tearing the live process down, so a message that
+			// arrives before the result card is pushed already starts on the
+			// new model. An agent without per-session model support only gets
+			// an "unsupported" result, so its live process is kept.
+			pinErr = e.pinSessionModel(agent, sessions, sessionKey, target)
+			if pinErr == nil {
+				e.cleanupInteractiveState(interactiveKey)
+			}
+		} else {
+			e.cleanupInteractiveState(interactiveKey)
+		}
 		e.interactiveMu.Lock()
 		state := e.interactiveStates[interactiveKey]
+		// When a failed pin kept the live process, the async switch must not
+		// tear it down afterwards; otherwise it cleans up as before.
+		keepLive := pinErr != nil
 		if state == nil {
 			state = &interactiveState{}
 			e.interactiveStates[interactiveKey] = state
@@ -17736,13 +18527,24 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		state.mu.Lock()
 		state.modelSwitch = &modelSwitchState{phase: "switching", target: target}
 		state.mu.Unlock()
-		go e.performModelSwitchAsync(sessionKey, state, agent, sessions, target)
+		run := func() {
+			e.performModelSwitchAsync(sessionKey, state, agent, sessions, target, sessionScope, pinErr, keepLive)
+		}
+		if e.runModelSwitchAsync != nil {
+			e.runModelSwitchAsync(run)
+		} else {
+			go run()
+		}
 
 	case "/reasoning":
 		if args == "" {
 			return
 		}
 		agent, sessions := e.sessionContextForKey(sessionKey)
+		if e.sessionReasoningScope(agent) {
+			e.pinSessionReasoning(agent, sessions, sessionKey, interactiveKey, args)
+			return
+		}
 		if _, _, ok := e.switchReasoningOnAgent(agent, args); ok {
 			e.cleanupInteractiveState(interactiveKey)
 			s := sessions.GetOrCreateActive(sessionKey)
@@ -18226,7 +19028,7 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 
 	platformName := extractPlatformName(sessionKey)
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -18260,12 +19062,25 @@ func (e *Engine) pushDeleteModeResultCard(sessionKey string) {
 	e.sendWithCard(targetPlatform, rctx, card)
 }
 
-func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string) {
-	resolved, err := e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
-	if err == nil {
-		interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-		e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
-		sessions.Save()
+// performModelSwitchAsync finishes a card-driven model switch and pushes the
+// result card. sessionScope is the model_scope the caller read when the card
+// action started. When it is set the caller has already pinned the model
+// (pinErr is the outcome), so only the global switch runs here.
+// keepLive is set when the pin failed and the caller kept the live process:
+// then only the model-switch card state is cleared at the end instead of
+// cleaning up the interactive state.
+func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveState, agent Agent, sessions *SessionManager, target string, sessionScope bool, pinErr error, keepLive bool) {
+	resolved := target
+	var err error
+	if sessionScope {
+		err = pinErr
+	} else {
+		resolved, err = e.switchModelOnAgent(agent, target, e.isPrimaryAgent(agent))
+		if err == nil {
+			interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+			e.persistWorkspaceModelOverride(interactiveKey, sessionKey, agent, resolved)
+			sessions.Save()
+		}
 	}
 
 	resultCard := e.renderModelSwitchResultCard(resolved, err)
@@ -18283,13 +19098,19 @@ func (e *Engine) performModelSwitchAsync(sessionKey string, state *interactiveSt
 		state.mu.Unlock()
 	}
 	e.pushModelSwitchResultCard(sessionKey, resultCard)
-	e.cleanupInteractiveState(e.interactiveKeyForSessionKey(sessionKey), state)
+	if !keepLive {
+		e.cleanupInteractiveState(e.interactiveKeyForSessionKey(sessionKey), state)
+	} else if state != nil {
+		state.mu.Lock()
+		state.modelSwitch = nil
+		state.mu.Unlock()
+	}
 }
 
 func (e *Engine) pushModelSwitchResultCard(sessionKey string, card *Card) {
 	platformName := extractPlatformName(sessionKey)
 	var targetPlatform Platform
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == platformName {
 			targetPlatform = p
 			break
@@ -18492,8 +19313,9 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	}
 
 	agent := e.agent
+	sessions := e.sessions
 	if sessionKey != "" {
-		agent, _ = e.sessionContextForKey(sessionKey)
+		agent, sessions = e.sessionContextForKey(sessionKey)
 	}
 
 	switcher, ok := agent.(ModelSwitcher)
@@ -18504,13 +19326,18 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 	fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 	defer cancel()
 	models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
-	current, _, _ := e.runtimeConfigSnapshot(agent)
+	currentModel := e.effectiveSessionModel(agent, sessions, sessionKey)
+	current := modelPickerSelection(currentModel, models)
 
 	var sb strings.Builder
 	if current == "" {
 		sb.WriteString(e.i18n.T(MsgModelDefault))
 	} else {
 		sb.WriteString(e.i18n.Tf(MsgModelCurrent, current))
+	}
+	if e.sessionModelScope() {
+		sb.WriteString("\n")
+		sb.WriteString(e.i18n.Tf(MsgModelSessionDefault, e.runtimeModel(agent)))
 	}
 
 	var opts []CardSelectOption
@@ -18560,7 +19387,13 @@ func (e *Engine) renderModelSwitchResultCard(target string, err error) *Card {
 }
 
 func (e *Engine) renderReasoningCard(agent Agent) *Card {
-	efforts, current, ok := e.reasoningSnapshot(agent)
+	return e.renderReasoningCardFor(agent, nil, "")
+}
+
+// renderReasoningCardFor renders the /reasoning card; with sessions set, an
+// effort pinned to the active session of sessionKey is shown as current.
+func (e *Engine) renderReasoningCardFor(agent Agent, sessions *SessionManager, sessionKey string) *Card {
+	efforts, current, ok := e.sessionReasoningSnapshot(agent, sessions, sessionKey)
 	if !ok || len(efforts) == 0 {
 		return e.simpleCard(e.i18n.T(MsgCardTitleReasoning), "orange", e.i18n.T(MsgReasoningNotSupported))
 	}
@@ -18820,8 +19653,7 @@ func (e *Engine) currentSessionDisplayName(agent Agent, sessions *SessionManager
 	if err == nil {
 		for _, as := range agentSessions {
 			if as.ID == agentID {
-				displayName = strings.ReplaceAll(as.Summary, "\n", " ")
-				displayName = strings.Join(strings.Fields(displayName), " ")
+				displayName = compactSessionDisplayName(as.Summary)
 				break
 			}
 		}
@@ -18843,17 +19675,26 @@ func (e *Engine) renderCurrentCard(sessionKey, userID string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleCurrentSession), "red", e.i18n.T(MsgSessionOwnershipUnknown))
 	}
 	s := sessions.GetOrCreateActive(sessionKey)
-	agentID := s.GetAgentSessionID()
-	if agentID == "" {
-		agentID = e.i18n.T(MsgSessionNotStarted)
-	}
-	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
-	content := fmt.Sprintf(e.i18n.T(MsgCurrentSession), displayName, agentID, len(s.History))
 	return e.addRecoveryButtons(NewCard().
 		Title(e.i18n.T(MsgCardTitleCurrentSession), "turquoise").
-		Markdown(content), userID).
+		Markdown(e.currentSessionContent(agent, sessions, s)), userID).
 		Buttons(e.cardBackButton()).
 		Build()
+}
+
+func (e *Engine) currentSessionContent(agent Agent, sessions *SessionManager, s *Session) string {
+	agentID := s.GetAgentSessionID()
+	if agentID == "" {
+		return e.i18n.Tf(MsgCurrentSession, e.i18n.T(MsgUntitled), e.i18n.T(MsgSessionNotStarted), s.HistoryLen())
+	}
+	displayName := e.currentSessionDisplayName(agent, sessions, agentID)
+	content := e.i18n.Tf(MsgCurrentSession, displayName, agentID, s.HistoryLen())
+	if provider, ok := agent.(SessionResumeCommandProvider); ok {
+		if command := provider.SessionResumeCommand(agentID); command != "" {
+			content += "\n\n" + e.i18n.T(MsgSessionResumeInTerminal) + "\n```\n" + command + "\n```"
+		}
+	}
+	return content
 }
 
 func (e *Engine) renderHistoryCard(sessionKey string) *Card {
@@ -19321,7 +20162,7 @@ func (e *Engine) renderSkillsCard(registry *SkillRegistry) *Card {
 }
 
 func (e *Engine) renderDoctorCard() *Card {
-	results := RunDoctorChecks(e.ctx, e.agent, e.platforms, e.dataDir)
+	results := RunDoctorChecks(e.ctx, e.agent, e.platformSnapshot(), e.dataDir)
 	report := FormatDoctorResults(results, e.i18n)
 	return NewCard().
 		Title(e.i18n.T(MsgCardTitleDoctor), "orange").
@@ -20841,7 +21682,7 @@ func (e *Engine) renderWhoamiCard(msg *Message) *Card {
 // ── /doctor command ─────────────────────────────────────────
 
 func (e *Engine) cmdDoctor(p Platform, msg *Message) {
-	results := RunDoctorChecks(e.ctx, e.agent, e.platforms, e.dataDir)
+	results := RunDoctorChecks(e.ctx, e.agent, e.platformSnapshot(), e.dataDir)
 	report := FormatDoctorResults(results, e.i18n)
 	e.reply(p, msg.ReplyCtx, report)
 }
@@ -21409,7 +22250,7 @@ func relayConversationKey(fromProject, platformName, chatID string) string {
 }
 
 func (e *Engine) platformForName(name string) Platform {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if strings.EqualFold(p.Name(), name) {
 			return p
 		}
@@ -21507,8 +22348,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		if !changed {
 			return
 		}
-		pendingName := session.GetName()
-		if pendingName != "" && pendingName != "session" && pendingName != "default" {
+		if pendingName := session.PendingAgentSessionName(); pendingName != "" {
 			sessions.SetSessionName(id, pendingName)
 		}
 		sessions.Save()
@@ -21601,11 +22441,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 			}
 			return "", fmt.Errorf("agent error (no details)")
 		case EventPermissionRequest:
-			// Auto-approve all permissions in relay mode
-			_ = agentSession.RespondPermission(event.RequestID, PermissionResult{
-				Behavior:     "allow",
-				UpdatedInput: event.ToolInputRaw,
-			})
+			e.respondToInternalPermission(agentSession, event)
 		}
 		if ctx.Err() != nil {
 			// Relay timed out. Let the agent finish its turn in the
@@ -21656,7 +22492,7 @@ func (e *Engine) relayPartialResponseOrError(ctxErr error, textParts []string, f
 
 // drainRelaySession runs in a goroutine after a relay timeout. It lets the
 // agent finish its current turn (saving the session ID for future resumption),
-// auto-approves any permission requests, and then closes the session. A 10-minute
+// responds to permission requests without a reviewer, and then closes the session. A 10-minute
 // safety timeout prevents the goroutine from leaking if the agent hangs.
 func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, sessions *SessionManager, agentName, relaySessionKey string) {
 	timer := time.NewTimer(10 * time.Minute)
@@ -21686,10 +22522,7 @@ func (e *Engine) drainRelaySession(agentSession AgentSession, session *Session, 
 				agentSession.Close()
 				return
 			case EventPermissionRequest:
-				_ = agentSession.RespondPermission(ev.RequestID, PermissionResult{
-					Behavior:     "allow",
-					UpdatedInput: ev.ToolInputRaw,
-				})
+				e.respondToInternalPermission(agentSession, ev)
 			}
 		case <-timer.C:
 			slog.Warn("relay: background drain timed out, closing session",

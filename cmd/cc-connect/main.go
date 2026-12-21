@@ -395,6 +395,13 @@ func main() {
 
 	engines := make([]*core.Engine, 0, len(cfg.Projects))
 	effectiveWorkDirs := make([]string, 0, len(cfg.Projects))
+	cleanupStartup := func() {
+		stopEngines(engines)
+		instanceLock.Release()
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
+	}
 
 	for _, proj := range cfg.Projects {
 		// Inject project-level run_as_user / run_as_env into the agent's
@@ -494,6 +501,11 @@ func main() {
 			}
 			if err := os.MkdirAll(baseDir, 0o755); err != nil {
 				slog.Error("failed to create base_dir", "path", baseDir, "err", err)
+				if len(proj.Platforms) == 0 {
+					stopEngines([]*core.Engine{engine})
+					cleanupStartup()
+					os.Exit(1)
+				}
 				continue
 			}
 			bindingStore := filepath.Join(cfg.DataDir, "workspace_bindings.json")
@@ -593,6 +605,7 @@ func main() {
 
 		// Wire admin allowlist for privileged commands
 		engine.SetAdminFrom(proj.AdminFrom)
+		applyPermissionReview(engine, proj.PermissionReview)
 
 		// Wire per-user role-based policies
 		if proj.Users != nil {
@@ -786,6 +799,8 @@ func main() {
 		applyHistoryBootstrapConfig(&proj, engine)
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
+		engine.SetModelScope(proj.ModelScope)
+		engine.SetAutoNameSessions(proj.AutoNameSessions)
 		if defaulted {
 			slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 				"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
@@ -1118,40 +1133,22 @@ func main() {
 
 	heartbeatSched.Start()
 
-	// Start bridge server if enabled
-	var bridgeSrv *core.BridgeServer
-	if cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled {
-		port := cfg.Bridge.Port
-		if port <= 0 {
-			port = 9810
+	stopSchedulers := func() {
+		heartbeatSched.Stop()
+		if timerSched != nil {
+			timerSched.Stop()
 		}
-		path := cfg.Bridge.Path
-		if path == "" {
-			path = "/bridge/ws"
+		if cronSched != nil {
+			cronSched.Stop()
 		}
-		// Check insecure flag for local development mode
-		insecure := cfg.Bridge.Insecure != nil && *cfg.Bridge.Insecure
-		if insecure {
-			bridgeSrv = core.NewBridgeServerInsecure(port, cfg.Bridge.Token, path, cfg.Bridge.CORSOrigins)
-		} else {
-			bridgeSrv = core.NewBridgeServer(port, cfg.Bridge.Token, path, cfg.Bridge.CORSOrigins)
-		}
-		if bridgeSrv == nil {
-			slog.Error("bridge: failed to create server - token is required (or set insecure=true for local dev)")
-			os.Exit(1)
-		}
-		for i, e := range engines {
-			bp := bridgeSrv.NewPlatform(cfg.Projects[i].Name)
-			bridgeSrv.RegisterEngine(cfg.Projects[i].Name, e, bp)
-			e.AddPlatform(bp)
-		}
-		if err := bridgeSrv.Start(); err != nil {
-			if core.IsAddrInUseError(err) {
-				slog.Error("bridge: failed to start server", "startup_cause", "bridge_addr_in_use", "addr", fmt.Sprintf(":%d", port), "error", err)
-			} else {
-				slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
-			}
-		}
+	}
+
+	bridgeSrv, err := startBridge(cfg, engines)
+	if err != nil {
+		logBridgeStartError(err)
+		stopSchedulers()
+		cleanupStartup()
+		os.Exit(1)
 	}
 
 	// Start webhook server if enabled
@@ -1242,7 +1239,15 @@ func main() {
 			}
 			return config.AddPlatformToProject(projectName, config.PlatformConfig{Type: platType, Options: opts}, workDir, agentType)
 		})
-		mgmtSrv.SetRemoveProject(config.RemoveProject)
+		mgmtSrv.SetRemoveProject(func(projectName string) error {
+			if err := config.RemoveProject(projectName); err != nil {
+				if errors.Is(err, config.ErrLastProject) {
+					return core.ErrLastProject
+				}
+				return err
+			}
+			return nil
+		})
 		mgmtSrv.SetSaveProjectSettings(func(name string, u core.ProjectSettingsUpdate) error {
 			return config.SaveProjectSettings(name, config.ProjectSettingsUpdate{
 				Language:             u.Language,
@@ -1425,21 +1430,11 @@ func main() {
 	if webhookSrv != nil {
 		webhookSrv.Stop()
 	}
-	heartbeatSched.Stop()
-	if timerSched != nil {
-		timerSched.Stop()
-	}
-	if cronSched != nil {
-		cronSched.Stop()
-	}
+	stopSchedulers()
 	if apiSrv != nil {
 		apiSrv.Stop()
 	}
-	for _, e := range engines {
-		if err := e.Stop(); err != nil {
-			slog.Error("shutdown error", "error", err)
-		}
-	}
+	stopEngines(engines)
 	if logCloser != nil {
 		logCloser.Close()
 	}
@@ -1470,6 +1465,14 @@ func main() {
 	}
 
 	slog.Info("bye")
+}
+
+func stopEngines(engines []*core.Engine) {
+	for _, e := range engines {
+		if err := e.Stop(); err != nil {
+			slog.Error("shutdown error", "error", err)
+		}
+	}
 }
 
 func runTopLevelCommand(args []string) bool {
@@ -1725,7 +1728,7 @@ work_dir = "/path/to/your/project"
 mode = "default"
 # model = "claude-sonnet-4-20250514"
 
-# --- Choose at least one platform below ---
+# --- Choose a messaging platform below, or enable [bridge] ---
 
 # Feishu / Lark (WebSocket, no public IP needed)
 [[projects.platforms]]
@@ -1989,6 +1992,8 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	applyHistoryBootstrapConfig(proj, engine)
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
+	engine.SetModelScope(proj.ModelScope)
+	engine.SetAutoNameSessions(proj.AutoNameSessions)
 	if defaulted {
 		slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 			"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
@@ -2062,6 +2067,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload admin allowlist
 	engine.SetAdminFrom(proj.AdminFrom)
+	applyPermissionReview(engine, proj.PermissionReview)
 
 	// Reload per-user role-based policies
 	if proj.Users != nil {
@@ -2072,6 +2078,14 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	slog.Info("config reloaded", "project", projName)
 	return result, nil
+}
+
+func applyPermissionReview(engine *core.Engine, policy *config.PermissionReviewConfig) {
+	if policy == nil {
+		engine.SetPermissionReview(nil, 0)
+		return
+	}
+	engine.SetPermissionReview(policy.Approvers, time.Duration(policy.TimeoutSecs)*time.Second)
 }
 
 func buildUserRoleManager(uc *config.UsersConfig) *core.UserRoleManager {
