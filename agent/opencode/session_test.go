@@ -152,8 +152,8 @@ func TestOpencodeSessionBuildRunArgsIncludesVariant(t *testing.T) {
 	s := &opencodeSession{model: "openai/gpt-5", variant: "high"}
 
 	got := s.buildRunArgs("hi", nil, "")
-	want := []string{"run", "--format", "json", "--model", "openai/gpt-5", "--variant", "high", "--thinking"}
-	if !reflect.DeepEqual(got[:len(want)], want) {
+	want := []string{"run", "--format", "json", "--model", "openai/gpt-5#high", "--thinking"}
+	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %#v, want prefix %#v", got, want)
 	}
 }
@@ -1462,8 +1462,8 @@ func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
 	}
 	defer func() { _ = session.Close() }()
 	args := session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test")
-	if !strings.Contains(strings.Join(args, " "), "--variant xhigh") {
-		t.Fatalf("run args = %#v, want --variant xhigh", args)
+	if !strings.Contains(strings.Join(args, " "), "--model openai/gpt-5#xhigh") {
+		t.Fatalf("run args = %#v, want --model openai/gpt-5#xhigh", args)
 	}
 
 	a.SetReasoningEffort("")
@@ -1472,10 +1472,9 @@ func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
 		t.Fatalf("StartSession: %v", err)
 	}
 	defer func() { _ = session2.Close() }()
-	for _, arg := range session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test") {
-		if arg == "--variant" {
-			t.Fatal("empty effort should omit --variant")
-		}
+	resetArgs := session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test")
+	if !containsString(resetArgs, "openai/gpt-5") || containsString(resetArgs, "--variant") {
+		t.Fatalf("reset effort should restore the unmodified model, got %v", resetArgs)
 	}
 }
 
@@ -1505,8 +1504,8 @@ func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
 	}
 	defer func() { _ = session.Close() }()
 	args := strings.Join(session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
-	if !strings.Contains(args, "--variant xhigh") || !strings.Contains(args, "--model openai/gpt-5") {
-		t.Fatalf("run args = %q, want --model openai/gpt-5 --variant xhigh", args)
+	if !strings.Contains(args, "--model openai/gpt-5#xhigh") {
+		t.Fatalf("run args = %q, want --model openai/gpt-5#xhigh", args)
 	}
 	if got := a.GetReasoningEffort(); got != "low" {
 		t.Fatalf("agent default effort = %q, want unchanged low", got)
@@ -1521,25 +1520,25 @@ func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
 	}
 	defer func() { _ = session2.Close() }()
 	args = strings.Join(session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
-	if !strings.Contains(args, "--variant low") || !strings.Contains(args, "--model openai/gpt-5-mini") {
+	if !strings.Contains(args, "--model openai/gpt-5-mini#low") {
 		t.Fatalf("run args = %q, want the default variant with the session model", args)
 	}
 }
-func TestOpencodeSessionBuildRunArgsYoloUsesSupportedPermissionFlag(t *testing.T) {
-	for _, tc := range []struct {
-		fixture, want, unwanted string
-	}{
-		{"current-help", "--auto", "--dangerously-skip-permissions"},
-		{"legacy-help", "--dangerously-skip-permissions", "--auto"},
-	} {
-		t.Run(tc.fixture, func(t *testing.T) {
-			s := newExecutableFixtureSession(t, t.TempDir(), tc.fixture)
-			s.mode = "yolo"
-			args := s.buildRunArgs("run automatically", nil, "")
-			if !containsString(args, tc.want) || containsString(args, tc.unwanted) {
-				t.Fatalf("args = %#v, want %s and no %s", args, tc.want, tc.unwanted)
-			}
-		})
+
+func TestOpenCodeVariantRequiresModel(t *testing.T) {
+	a := &Agent{variant: "high", activeIdx: -1}
+	if _, err := a.StartSession(context.Background(), ""); err == nil || !strings.Contains(err.Error(), "/model") {
+		t.Fatalf("expected model selection error, got %v", err)
+	}
+}
+
+func TestOpenCodeVariantOverride(t *testing.T) {
+	for _, tc := range []struct{ effort, want string }{{"", "local/model#low"}, {"high", "local/model#high"}} {
+		s := &opencodeSession{model: "local/model#low", variant: tc.effort, mode: "yolo"}
+		args := s.buildRunArgs("hi", nil, "")
+		if !containsString(args, tc.want) || !containsString(args, "--auto") {
+			t.Fatalf("args = %v", args)
+		}
 	}
 }
 
@@ -1653,10 +1652,6 @@ func TestOpenCodeExecutableFixture(t *testing.T) {
 		return
 	}
 	switch mode {
-	case "current-help":
-		fmt.Println("  --auto  Auto-approve permissions")
-	case "legacy-help":
-		fmt.Println("  --dangerously-skip-permissions  Skip permission checks")
 	case "cwd":
 		cwd, err := os.Getwd()
 		if err != nil {

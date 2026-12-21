@@ -452,11 +452,11 @@ Cursor 项目可在 `[projects.agent.options]` 中设置可选的 `instructions_
 > 会记录一条警告并照常发送消息，此时模型若调用 `question`，这一轮仍可能卡住。模型仍然
 > 可以用普通聊天文字向用户提问和确认。
 
-> **OpenCode 推理强度：** 在 `[projects.agent.options]` 里设 `variant`
-> （例如 `variant = "high"`）会给 `opencode run` 传 `--variant`，也可以运行时用
-> `/reasoning` 切换。可用的变体取决于 provider／模型（OpenAI 模型有 `minimal`
-> 到 `xhigh`，Anthropic 模型有 `high` 和 `max`）；不设 `variant` 就不传这个参数，
-> 由 OpenCode 用模型默认值。
+> **OpenCode 推理强度（已验证 v2.6.6）：** 先用 `/model` 选择模型，或在
+> `[projects.agent.options]` 中设置 `model = "openai/gpt-5.2"`。
+> 设置 `variant = "high"` 或用 `/reasoning` 切换后，命令会传入 `--model openai/gpt-5.2#high`。
+> 显式设置的强度会覆盖模型原有的后缀，未设置时保留原值。可用强度取决于提供商和模型。
+> YOLO 模式需要 `--auto`，旧版 CLI 如不支持此参数，请先升级。
 
 ### 配置示例
 

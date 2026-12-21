@@ -494,11 +494,12 @@ the turn explicitly. Leave it unset to keep the existing prompt behavior.
 > hang if the model calls `question`. The model can still ask for clarification
 > as ordinary chat text.
 
-> **OpenCode reasoning level:** set `variant` in `[projects.agent.options]`
-> (for example `variant = "high"`) to pass `--variant` to `opencode run`, or
-> switch it at runtime with `/reasoning`. Variants are provider/model-specific
-> (OpenAI models offer `minimal` to `xhigh`, Anthropic models `high` and `max`);
-> without `variant` the flag is omitted and OpenCode uses the model's default.
+> **OpenCode reasoning level (tested with v2.6.6):** select a model with
+> `/model` or set `model = "openai/gpt-5.2"` in `[projects.agent.options]`.
+> Set `variant = "high"` or use `/reasoning` to pass `--model openai/gpt-5.2#high`.
+> An explicit effort replaces an existing suffix. Otherwise the model is passed
+> unchanged. Available variants depend on the provider and model.
+> YOLO mode requires `--auto`. Upgrade older CLIs that lack this flag.
 
 ### Configuration
 
