@@ -8,4 +8,4 @@ export function placePopup(
   viewport: Size,
   gap?: number,
   margin?: number,
-): { top: number; left: number };
+): { top: number; left: number; maxHeight: number };

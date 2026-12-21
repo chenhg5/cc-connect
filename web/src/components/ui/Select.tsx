@@ -33,7 +33,8 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
   const listRef = useRef<HTMLDivElement>(null);
   const typed = useRef({ text: '', at: 0 });
   const [open, setOpen] = useState(false);
-  const [active, setActive] = useState(0);
+  // The highlighted option; -1 while nothing is chosen, so leaving the list then changes nothing.
+  const [active, setActive] = useState(-1);
 
   // Keep a saved value the server knows but this page doesn't.
   const items = value && !options.some((o) => o.value === value) ? [...options, { value, label: value }] : options;
@@ -47,9 +48,11 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
     const place = () => {
       const anchor = button.getBoundingClientRect();
       list.style.minWidth = `${anchor.width}px`;
+      list.style.maxHeight = '';
       const spot = placePopup(anchor, { width: list.offsetWidth, height: list.offsetHeight }, { width: innerWidth, height: innerHeight });
       list.style.left = `${spot.left}px`;
       list.style.top = `${spot.top}px`;
+      if (spot.maxHeight < list.offsetHeight) list.style.maxHeight = `${spot.maxHeight}px`;
     };
     place();
     const onScroll = (e: Event) => { if (e.target !== list) place(); };
@@ -148,7 +151,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
         role="listbox"
         aria-labelledby={label ? id : undefined}
         aria-label={label ? undefined : ariaLabel}
-        onBeforeToggle={(e) => { if (e.newState === 'open') setActive(Math.max(selected, 0)); }}
+        onBeforeToggle={(e) => { if (e.newState === 'open') setActive(selected); }}
         onToggle={(e) => setOpen(e.newState === 'open')}
         // Hidden until it has been placed, so it never flashes in the wrong spot.
         className={cn('popup max-h-[264px] overflow-auto rounded-lg bg-menu p-1 text-ink shadow-pop', !open && 'invisible')}

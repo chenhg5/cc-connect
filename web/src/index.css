@@ -117,7 +117,7 @@
   .popup {
     inset: auto 8px max(8px, env(safe-area-inset-bottom)) 8px !important;
     width: auto;
-    max-height: 60dvh;
+    max-height: 60dvh !important;
     border-radius: 14px;
     padding: 6px;
   }

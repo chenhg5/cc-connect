@@ -8,13 +8,13 @@ interface CardSelectProps {
 
 /** The dropdown of a card sent by the agent. Choosing an option runs its action. */
 export default function CardSelect({ element, onAction }: CardSelectProps) {
-  const [value, setValue] = useState(element.init_value ?? '');
   const options = (element.options ?? []).map((o) => ({ value: o.value, label: o.text }));
-  const placeholder = element.placeholder || options[0]?.label;
+  // Like a native select: without a known first value, the first option is the chosen one and doesn't run by itself.
+  const initial = options.find((o) => o.value === element.init_value) ?? options[0];
+  const [value, setValue] = useState(initial?.value ?? '');
   return (
     <Select
-      aria-label={placeholder}
-      placeholder={placeholder}
+      aria-label={element.placeholder || initial?.label}
       value={value}
       options={options}
       onChange={(next) => {

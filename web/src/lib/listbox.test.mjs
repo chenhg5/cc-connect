@@ -25,10 +25,31 @@ test('typing finds an option by its first letters', () => {
   assert.equal(findByText([], 'c', 0), -1);
 });
 
-test('a popup opens below, above when needed, and stays on screen', () => {
+test('without a highlight, the arrow keys start at either end', () => {
+  assert.equal(moveHighlight('ArrowDown', -1, 3), 0);
+  assert.equal(moveHighlight('ArrowUp', -1, 3), 2);
+});
+
+test('a popup opens below, or above when it only fits there', () => {
   const popup = { width: 200, height: 100 };
   const viewport = { width: 400, height: 300 };
-  assert.deepEqual(placePopup({ top: 10, bottom: 42, left: 20 }, popup, viewport), { top: 46, left: 20 });
-  assert.deepEqual(placePopup({ top: 220, bottom: 252, left: 20 }, popup, viewport), { top: 116, left: 20 });
-  assert.deepEqual(placePopup({ top: 60, bottom: 250, left: 380 }, popup, viewport), { top: 254, left: 192 });
+  assert.deepEqual(placePopup({ top: 10, bottom: 42, left: 20 }, popup, viewport), { top: 46, left: 20, maxHeight: 246 });
+  assert.deepEqual(placePopup({ top: 220, bottom: 252, left: 20 }, popup, viewport), { top: 116, left: 20, maxHeight: 208 });
+  assert.equal(placePopup({ top: 10, bottom: 42, left: 380 }, popup, viewport).left, 192);
+});
+
+test('a popup that fits on neither side shrinks into the roomier one', () => {
+  const popup = { width: 200, height: 264 };
+  const viewport = { width: 1000, height: 500 };
+  assert.deepEqual(placePopup({ top: 226, bottom: 258, left: 20 }, popup, viewport), { top: 262, left: 20, maxHeight: 230 });
+  assert.deepEqual(placePopup({ top: 250, bottom: 282, left: 20 }, popup, viewport), { top: 8, left: 20, maxHeight: 238 });
+});
+
+test('a popup stays on screen when its field is scrolled away', () => {
+  const popup = { width: 200, height: 264 };
+  const viewport = { width: 1000, height: 500 };
+  for (const top of [-900, -40, 490, 900]) {
+    const spot = placePopup({ top, bottom: top + 32, left: 20 }, popup, viewport);
+    assert.ok(spot.top >= 8 && spot.top + Math.min(popup.height, spot.maxHeight) <= 492, `field at ${top}`);
+  }
 });
