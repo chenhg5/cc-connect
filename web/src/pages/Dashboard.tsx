@@ -6,7 +6,6 @@ import {
   ChatCircleIcon,
   ClockIcon,
   FolderIcon,
-  PulseIcon,
   StackIcon,
 } from '@phosphor-icons/react';
 import { StatCard, Badge, EmptyState, LoadError, Loading } from '@/components/ui';

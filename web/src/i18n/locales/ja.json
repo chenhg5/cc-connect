@@ -76,7 +76,6 @@
     "workspaceModeWarning": "モードの切り替えには再起動が必要です。マルチワークスペースモードが有効な間は単一の work_dir は使用されません。",
     "workspaceBaseDir": "ベースディレクトリ",
     "workspaceBaseDirRequired": "マルチワークスペースモードを有効にするにはベースディレクトリが必要です。",
-    "workspaceModeConfirm": "ワークスペースモードの変更にはサービスの再起動が必要です。続行しますか？",
     "workspaceBindings": "チャンネルの紐付け",
     "workspaceNoBindings": "まだワークスペースに紐付けられたチャンネルはありません。",
     "workspaceActive": "実行中",
@@ -142,7 +141,9 @@
     "linkGlobal": "グローバルをリンク",
     "addCustom": "カスタム追加",
     "allLinked": "すべてのグローバルプロバイダーがリンク済みです。",
-    "manageGlobal": "グローバルプロバイダーの管理"
+    "manageGlobal": "グローバルプロバイダーの管理",
+    "removeTitle": "このプロバイダーを削除しますか？",
+    "removeBody": "「{{name}}」と保存されたキーがこのプロジェクトから削除されます。"
   },
   "cron": {
     "title": "スケジュールジョブ",
@@ -186,7 +187,9 @@
     "turnOn": "有効にする",
     "turnOff": "無効にする",
     "lastRunFailed": "前回の実行に失敗しました",
-    "lastRunFailedHint": "次の予定時刻にもう一度実行されます。"
+    "lastRunFailedHint": "次の予定時刻にもう一度実行されます。",
+    "deleteTitle": "このジョブを削除しますか？",
+    "deleteBody": "「{{name}}」は今後実行されません。この操作は元に戻せません。"
   },
   "heartbeat": {
     "title": "ハートビート",
@@ -223,7 +226,7 @@
     "limit": "行数の上限",
     "rawConfig": "生の設定",
     "reloaded": "設定を再読み込みしました",
-    "restarting": "再起動しています。数秒かかります。"
+    "restarted": "cc-connect が再び動作しています"
   },
   "login": {
     "title": "CC-Connect 管理コンソール",
@@ -249,7 +252,6 @@
     "actions": "操作",
     "viewAll": "すべて表示",
     "optional": "任意",
-    "confirmDelete": "本当に削除しますか？",
     "close": "閉じる",
     "saving": "保存中…",
     "showPassword": "パスワードを表示",
@@ -299,7 +301,8 @@
       "invalidWsUrl": "WebSocket URL は ws:// または wss:// で始める必要があります",
       "publicUrlRequiredGateway": "登録 URL を設定する場合は公開 Webhook URL が必須です"
     },
-    "fillIn": "入力してください：{{fields}}"
+    "fillIn": "入力してください：{{fields}}",
+    "restartAfterSave": "保存しました。変更は再起動後に反映されます。"
   },
   "fields": {
     "botToken": "ボットトークン",
@@ -431,7 +434,7 @@
     "edit": "プロバイダーを編集",
     "empty": "プロバイダーが設定されていません",
     "emptyHint": "グローバルプロバイダーを追加するか、プリセットからインポートしてください。",
-    "deleteHint": "プロバイダー「{{name}}」を削除しますか？参照しているプロジェクトはアクセスできなくなります。",
+    "deleteHint": "「{{name}}」を使用しているプロジェクトは利用できなくなります。",
     "noPresets": "プリセットなし",
     "noPresetsHint": "プリセット一覧を読み込めませんでした。ネットワーク接続をご確認ください。",
     "register": "登録",

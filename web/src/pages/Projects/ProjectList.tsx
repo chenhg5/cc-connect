@@ -9,11 +9,11 @@ import {
   PlusIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, Input, Modal, EmptyState, LoadError, Loading, Select } from '@/components/ui';
+import { Card, Badge, Button, Input, Modal, ModalFooter, EmptyState, LoadError, Loading, Select } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
-import RestartRequiredModal from './RestartRequiredModal';
+import RestartDialog from '@/components/RestartDialog';
 import { platformMeta } from '@/lib/platformMeta';
 
 const AGENT_OPTIONS = [
@@ -53,7 +53,7 @@ export default function ProjectList() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState<unknown>(null);
-  const [showRestartModal, setShowRestartModal] = useState(false);
+  const [restartTitle, setRestartTitle] = useState('');
 
   // Add project wizard state
   const [showWizard, setShowWizard] = useState(false);
@@ -107,7 +107,7 @@ export default function ProjectList() {
 
   const handleQRComplete = () => {
     setShowWizard(false);
-    fetch();
+    setRestartTitle(t('setup.completed'));
   };
 
   const handleManualDone = async () => {
@@ -176,13 +176,12 @@ export default function ProjectList() {
         title={t('setup.addProject', 'Add project')}
       >
         {wizStep === 'name' && (
-          <div className="space-y-4 py-2">
+          <form noValidate onSubmit={(e) => { e.preventDefault(); setWizStep('platform'); }} className="space-y-4">
             <Input
               label={t('setup.projectName', 'Project name')}
               value={newProjName}
               onChange={(e) => setNewProjName(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))}
               placeholder="my-project"
-              autoFocus
             />
             <Input
               label={t('setup.workDir', 'Working directory')}
@@ -196,21 +195,21 @@ export default function ProjectList() {
               onChange={setNewAgentType}
               options={AGENT_OPTIONS.map(a => ({ value: a.key, label: a.label }))}
             />
-            <div className="flex justify-end gap-2 pt-2">
+            <ModalFooter>
               <Button variant="secondary" onClick={() => setShowWizard(false)}>{t('common.cancel')}</Button>
-              <Button disabled={!newProjName.trim() || !newWorkDir.trim()} onClick={() => setWizStep('platform')}>
+              <Button type="submit" disabled={!newProjName.trim() || !newWorkDir.trim()}>
                 {t('setup.next', 'Next')}
               </Button>
-            </div>
-          </div>
+            </ModalFooter>
+          </form>
         )}
 
         {wizStep === 'platform' && (
-          <div className="space-y-3 py-2">
+          <div className="space-y-3">
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-2">
               {t('setup.choosePlatform', 'Choose a platform to connect:')}
             </p>
-            <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto">
+            <div className="grid grid-cols-2 gap-2">
               {PLATFORM_OPTIONS.map(({ key, label, qr }) => (
                 <button
                   key={key}
@@ -229,9 +228,9 @@ export default function ProjectList() {
                 </button>
               ))}
             </div>
-            <div className="flex justify-start pt-2">
-              <Button variant="secondary" size="sm" onClick={() => setWizStep('name')}>{t('common.back')}</Button>
-            </div>
+            <ModalFooter>
+              <Button variant="secondary" onClick={() => setWizStep('name')}>{t('common.back')}</Button>
+            </ModalFooter>
           </div>
         )}
 
@@ -254,7 +253,7 @@ export default function ProjectList() {
             agentType={newAgentType}
             onComplete={(restartRequired) => {
               setShowWizard(false);
-              if (restartRequired) setShowRestartModal(true);
+              if (restartRequired) setRestartTitle(t('setup.restartRequired'));
               else fetch();
             }}
             onCancel={() => setWizStep('platform')}
@@ -274,10 +273,13 @@ export default function ProjectList() {
         )}
       </Modal>
 
-      <RestartRequiredModal
-        open={showRestartModal}
+      <RestartDialog
+        open={restartTitle !== ''}
+        title={restartTitle}
+        message={t('setup.restartHint')}
+        laterLabel={t('setup.later')}
         onClose={() => {
-          setShowRestartModal(false);
+          setRestartTitle('');
           fetch();
         }}
       />

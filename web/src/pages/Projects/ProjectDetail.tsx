@@ -20,7 +20,7 @@ import {
   TreeStructureIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, Input, Select, Modal, EmptyState, ErrorNotice, LoadError, Loading, SwitchField } from '@/components/ui';
+import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, SwitchField } from '@/components/ui';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
   listWorkspaces, bindWorkspace, unbindWorkspace,
@@ -28,14 +28,12 @@ import {
 } from '@/api/projects';
 import { listProviders, addProvider, removeProvider, activateProvider, type Provider, listGlobalProviders, type GlobalProvider, saveProviderRefs } from '@/api/providers';
 import { getHeartbeat, pauseHeartbeat, resumeHeartbeat, triggerHeartbeat, setHeartbeatInterval, type HeartbeatStatus } from '@/api/heartbeat';
-import { restartSystem } from '@/api/status';
 import { formatTime, cn } from '@/lib/utils';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
-import RestartRequiredModal from './RestartRequiredModal';
+import RestartDialog from '@/components/RestartDialog';
 import { platformMeta } from '@/lib/platformMeta';
 import { attempt, toast, toastError } from '@/store/toast';
-import { waitForService } from '@/lib/waitForService';
 
 const PLATFORM_OPTIONS: { key: string; label: string; abbr: string; qr?: boolean }[] = [
   { key: 'feishu', label: 'Feishu / Lark', abbr: 'FS', qr: true },
@@ -137,17 +135,20 @@ export default function ProjectDetail() {
   // Interval modal
   const [showInterval, setShowInterval] = useState(false);
   const [newInterval, setNewInterval] = useState('30');
+  const [intervalError, setIntervalError] = useState<unknown>(null);
 
   // Add platform
   const [showAddPlatform, setShowAddPlatform] = useState(false);
   const [addPlatType, setAddPlatType] = useState('');
-  const [showRestartModal, setShowRestartModal] = useState(false);
+  // What has been changed that only works after a restart.
+  const [restart, setRestart] = useState<'platform' | 'scanned' | 'settings' | 'deleted' | null>(null);
 
   // Delete project
   const navigate = useNavigate();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
-  const [deleting, setDeleting] = useState(false);
-  const [deleteError, setDeleteError] = useState<unknown>(null);
+
+  // The provider to be removed
+  const [removing, setRemoving] = useState('');
 
   // Permission mode options track the *effective* agent type: a freshly-picked
   // type overrides the saved one so the dropdown matches what would be saved.
@@ -157,23 +158,11 @@ export default function ProjectDetail() {
   const modeOptions = MODE_OPTIONS_BY_AGENT[effectiveAgentType] || CLAUDECODE_MODE_OPTIONS;
 
   const handleDeleteProject = async () => {
-    if (!name) return;
-    setDeleting(true);
-    setDeleteError(null);
-    try {
-      const res = await deleteProject(name);
-      setShowDeleteConfirm(false);
-      if (res.restart_required && window.confirm(t('setup.restartAfterDelete'))) {
-        await restartSystem();
-        // Wait for service to come back up before navigating
-        await waitForService(8000);
-      }
-      navigate('/projects');
-    } catch (e) {
-      setDeleteError(e);
-    } finally {
-      setDeleting(false);
-    }
+    const res = await deleteProject(name!);
+    // Both at once, so that the second dialog never opens on top of the first.
+    setShowDeleteConfirm(false);
+    if (res.restart_required) setRestart('deleted');
+    else navigate('/projects');
   };
 
   const fetchAll = useCallback(async () => {
@@ -275,7 +264,7 @@ export default function ProjectDetail() {
         platform_allow_from: platformAllowFrom,
       });
       if (res && (res as any).restart_required) {
-        setShowRestartModal(true);
+        setRestart('settings');
         return;
       }
       toast(t('common.saved'));
@@ -294,18 +283,14 @@ export default function ProjectDetail() {
       setBaseDirMissing(true);
       return;
     }
-    if (!window.confirm(t('projects.workspaceModeConfirm', 'Changing workspace mode requires a service restart. Continue?'))) {
-      return;
-    }
     setSavingWorkspaceMode(true);
     try {
       const res: any = await updateProject(name, {
         workspace_mode: workspaceMode,
         workspace_base_dir: workspaceBaseDir,
       });
-      if (res && res.restart_required) {
-        setShowRestartModal(true);
-      }
+      if (res && res.restart_required) setRestart('settings');
+      else toast(t('common.saved'));
       await fetchAll();
     } catch (e) {
       toastError(t('errors.save'), e);
@@ -345,12 +330,17 @@ export default function ProjectDetail() {
   };
 
   /** Links or unlinks global providers. */
-  const saveRefs = async (next: string[]) => {
+  const saveRefs = async (next: string[], onError: (e: unknown) => void) => {
     setSavingRefs(true);
-    const saved = await attempt(() => saveProviderRefs(name!, next), t('errors.save'));
-    if (saved) await fetchAll();
-    setSavingRefs(false);
-    return saved;
+    try {
+      await saveProviderRefs(name!, next);
+      setShowAddProvider(false);
+      await fetchAll();
+    } catch (e) {
+      onError(e);
+    } finally {
+      setSavingRefs(false);
+    }
   };
 
   const handleAddProvider = async () => {
@@ -370,10 +360,15 @@ export default function ProjectDetail() {
   const handleSetInterval = async () => {
     if (!name) return;
     const minutes = parseInt(newInterval, 10);
-    if (await attempt(() => setHeartbeatInterval(name, minutes), t('errors.save'))) {
-      setShowInterval(false);
-      fetchAll();
+    setIntervalError(null);
+    try {
+      await setHeartbeatInterval(name, minutes);
+    } catch (e) {
+      setIntervalError(e);
+      return;
     }
+    setShowInterval(false);
+    fetchAll();
   };
 
   const tabs: { key: Tab; icon: React.ElementType }[] = [
@@ -520,12 +515,12 @@ export default function ProjectDetail() {
                           variant="ghost"
                           className="text-gray-400 hover:text-red-500"
                           aria-label={`${t('providers.remove')}: ${p.name}`}
-                          onClick={() => saveRefs(providerRefs.filter(r => r !== p.name))}
+                          onClick={() => saveRefs(providerRefs.filter(r => r !== p.name), e => toastError(t('errors.save'), e))}
                         >
                           <TrashIcon size={16} />
                         </Button>
                       ) : (
-                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" aria-label={`${t('providers.remove')}: ${p.name}`} onClick={() => act(() => removeProvider(name!, p.name))}>
+                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" aria-label={`${t('providers.remove')}: ${p.name}`} onClick={() => setRemoving(p.name)}>
                           <TrashIcon size={16} />
                         </Button>
                       )
@@ -560,14 +555,13 @@ export default function ProjectDetail() {
                     </Link>
                   </div>
                 ) : (
-                  <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                  <div className="space-y-1.5">
                     {unlinkedGlobals.map(gp => (
                       <button
                         key={gp.name}
                         className="flex items-center justify-between w-full px-3 py-2.5 rounded-lg border border-gray-200 dark:border-gray-700 hover:border-accent/40 hover:bg-accent/5 transition-all text-left"
-                        onClick={async () => {
-                          if (await saveRefs([...providerRefs, gp.name])) setShowAddProvider(false);
-                        }}
+                        disabled={savingRefs}
+                        onClick={() => { setProviderError(null); saveRefs([...providerRefs, gp.name], setProviderError); }}
                       >
                         <div className="min-w-0">
                           <div className="text-sm font-medium text-gray-900 dark:text-white">{gp.name}</div>
@@ -576,20 +570,21 @@ export default function ProjectDetail() {
                         <PlusIcon size={16} className="shrink-0 text-gray-400" />
                       </button>
                     ))}
+                    {providerError !== null && <ErrorNotice title={t('errors.save')} error={providerError} className="pt-2" />}
                   </div>
                 )
               ) : (
-                <div className="space-y-3">
+                <form noValidate onSubmit={(e) => { e.preventDefault(); handleAddProvider(); }} className="space-y-4">
                   <Input label={t('providers.name')} value={newProvider.name} onChange={(e) => setNewProvider({...newProvider, name: e.target.value})} />
                   <Input label="API Key" type="password" value={newProvider.api_key} onChange={(e) => setNewProvider({...newProvider, api_key: e.target.value})} />
                   <Input label={t('providers.baseUrl')} value={newProvider.base_url} onChange={(e) => setNewProvider({...newProvider, base_url: e.target.value})} placeholder="https://api.example.com" />
                   <Input label={t('providers.model')} value={newProvider.model} onChange={(e) => setNewProvider({...newProvider, model: e.target.value})} />
                   {providerError !== null && <ErrorNotice title={t('errors.save')} error={providerError} />}
-                  <div className="flex justify-end gap-2 pt-1">
+                  <ModalFooter>
                     <Button variant="secondary" onClick={() => setShowAddProvider(false)}>{t('common.cancel')}</Button>
-                    <Button onClick={handleAddProvider}>{t('providers.add')}</Button>
-                  </div>
-                </div>
+                    <Button type="submit" disabled={!newProvider.name.trim()}>{t('providers.add')}</Button>
+                  </ModalFooter>
+                </form>
               )}
             </div>
           </Modal>
@@ -625,18 +620,19 @@ export default function ProjectDetail() {
                   <Button variant="secondary" onClick={() => act(() => pauseHeartbeat(name!))}><PauseIcon size={16} /> {t('heartbeat.pause')}</Button>
                 )}
                 <Button variant="secondary" onClick={() => act(() => triggerHeartbeat(name!))}><HeartbeatIcon size={16} /> {t('heartbeat.trigger')}</Button>
-                <Button variant="secondary" onClick={() => setShowInterval(true)}><ClockIcon size={16} /> {t('heartbeat.setInterval')}</Button>
+                <Button variant="secondary" onClick={() => { setIntervalError(null); setShowInterval(true); }}><ClockIcon size={16} /> {t('heartbeat.setInterval')}</Button>
               </div>
             </>
           )}
           <Modal open={showInterval} onClose={() => setShowInterval(false)} title={t('heartbeat.setInterval')}>
-            <div className="space-y-3">
+            <form noValidate onSubmit={(e) => { e.preventDefault(); handleSetInterval(); }} className="space-y-4">
               <Input label={`${t('heartbeat.interval')} (min)`} type="number" value={newInterval} onChange={(e) => setNewInterval(e.target.value)} />
-              <div className="flex justify-end gap-2 pt-2">
+              {intervalError !== null && <ErrorNotice title={t('errors.save')} error={intervalError} />}
+              <ModalFooter>
                 <Button variant="secondary" onClick={() => setShowInterval(false)}>{t('common.cancel')}</Button>
-                <Button onClick={handleSetInterval}>{t('common.save')}</Button>
-              </div>
-            </div>
+                <Button type="submit" disabled={!(parseInt(newInterval, 10) > 0)}>{t('common.save')}</Button>
+              </ModalFooter>
+            </form>
           </Modal>
         </div>
       )}
@@ -824,7 +820,7 @@ export default function ProjectDetail() {
               <p className="text-sm text-gray-700 dark:text-gray-300">{t('projects.deleteTitle')}</p>
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">{t('projects.deleteHint', 'Remove this project from config. Requires restart.')}</p>
             </div>
-            <Button variant="danger" size="sm" onClick={() => { setDeleteError(null); setShowDeleteConfirm(true); }}>
+            <Button variant="danger" size="sm" onClick={() => setShowDeleteConfirm(true)}>
               <TrashIcon size={16} /> {t('common.delete')}
             </Button>
           </div>
@@ -832,30 +828,38 @@ export default function ProjectDetail() {
         </div>
       )}
 
-      {/* Delete confirmation */}
-      <Modal open={showDeleteConfirm} onClose={() => setShowDeleteConfirm(false)} title={t('projects.deleteTitle')}>
-        <div className="space-y-4 py-2">
-          <p className="text-sm text-gray-600 dark:text-gray-400">
-            {t('projects.deleteConfirm', { name })}
-          </p>
-          {deleteError !== null && <ErrorNotice title={t('errors.delete')} error={deleteError} />}
-          <div className="flex justify-end gap-2">
-            <Button variant="secondary" onClick={() => setShowDeleteConfirm(false)}>{t('common.cancel')}</Button>
-            <Button variant="danger" onClick={handleDeleteProject} disabled={deleting}>
-              {deleting ? t('common.deleting', 'Deleting...') : t('common.delete')}
-            </Button>
-          </div>
-        </div>
-      </Modal>
+      <ConfirmDialog
+        open={showDeleteConfirm}
+        title={t('projects.deleteTitle')}
+        confirmLabel={t('common.delete')}
+        danger
+        failedTitle={t('errors.delete')}
+        onConfirm={handleDeleteProject}
+        onClose={() => setShowDeleteConfirm(false)}
+      >
+        {t('projects.deleteConfirm', { name })}
+      </ConfirmDialog>
+
+      <ConfirmDialog
+        open={removing !== ''}
+        title={t('providers.removeTitle')}
+        confirmLabel={t('providers.remove')}
+        danger
+        failedTitle={t('errors.delete')}
+        onConfirm={async () => { await removeProvider(name!, removing); fetchAll(); }}
+        onClose={() => setRemoving('')}
+      >
+        {t('providers.removeBody', { name: removing })}
+      </ConfirmDialog>
 
       {/* Add Platform Modal */}
       <Modal open={showAddPlatform} onClose={() => setShowAddPlatform(false)} title={t('setup.addPlatform', 'Add platform')}>
         {!addPlatType ? (
-          <div className="space-y-3 py-2">
+          <div className="space-y-3">
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-2">
               {t('setup.choosePlatform', 'Choose a platform to connect:')}
             </p>
-            <div className="grid grid-cols-2 gap-2 max-h-80 overflow-y-auto">
+            <div className="grid grid-cols-2 gap-2">
               {PLATFORM_OPTIONS.map(({ key, label, qr, abbr }) => (
                 <button
                   key={key}
@@ -881,7 +885,7 @@ export default function ProjectDetail() {
             projectName={name!}
             onComplete={() => {
               setShowAddPlatform(false);
-              setShowRestartModal(true);
+              setRestart('scanned');
             }}
             onCancel={() => setAddPlatType('')}
           />
@@ -891,7 +895,7 @@ export default function ProjectDetail() {
             projectName={name!}
             onComplete={() => {
               setShowAddPlatform(false);
-              setShowRestartModal(true);
+              setRestart('platform');
             }}
             onCancel={() => setAddPlatType('')}
           />
@@ -905,11 +909,15 @@ export default function ProjectDetail() {
         )}
       </Modal>
 
-      <RestartRequiredModal
-        open={showRestartModal}
+      <RestartDialog
+        open={restart !== null}
+        title={t(restart === 'scanned' ? 'setup.completed' : 'setup.restartRequired')}
+        message={t(restart === 'deleted' ? 'setup.restartAfterDelete' : restart === 'settings' ? 'setup.restartAfterSave' : 'setup.restartHint')}
+        laterLabel={t('setup.later')}
         onClose={() => {
-          setShowRestartModal(false);
-          fetchAll();
+          setRestart(null);
+          if (restart === 'deleted') navigate('/projects');
+          else fetchAll();
         }}
       />
     </div>
