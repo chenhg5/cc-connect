@@ -239,9 +239,10 @@ test('a run is still known after a visit to another page', async () => {
 
 test('a slow answer is waited for before the next check', async () => {
   const { page, calls, pass } = await openWithClock(() => ({ jobs: [job] }));
+  // The navigation reads the jobs after the start. That is not one of the checks.
+  const before = calls.reads;
   await runNow(page).click();
-  // The navigation reads the jobs after the start.
-  await pass(1);
+  while (calls.reads === before) await page.waitForTimeout(20);
   let now = 0;
   let most = 0;
   let release;
