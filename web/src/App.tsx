@@ -5,7 +5,7 @@ import { Toaster } from '@/components/ui';
 import { chatPath } from '@/lib/paths';
 import Layout from '@/components/Layout/Layout';
 import Login from '@/pages/Login';
-import Dashboard from '@/pages/Dashboard';
+import Home from '@/pages/Home';
 import ProjectList from '@/pages/Projects/ProjectList';
 import ProjectDetail from '@/pages/Projects/ProjectDetail';
 import ChatList from '@/pages/Chat/ChatList';
@@ -64,7 +64,7 @@ export default function App() {
       <Routes>
         <Route path="/login" element={isAuthenticated ? <Navigate to="/" replace /> : <Login />} />
         <Route element={<ProtectedRoute><Layout /></ProtectedRoute>}>
-          <Route index element={<Dashboard />} />
+          <Route index element={<Home />} />
           <Route path="chats" element={<ChatList />} />
           <Route path="chats/:name/:session?" element={<ChatPage />} />
           <Route path="schedule" element={<CronList />} />

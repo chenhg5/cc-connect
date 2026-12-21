@@ -5,6 +5,8 @@ export interface SystemStatus {
   uptime_seconds: number;
   connected_platforms: string[];
   projects_count: number;
+  /** Chat apps that report a problem. */
+  degraded_platforms?: { name: string; reason: string; since: string }[] | null;
   bridge_adapters: { platform: string; project: string; capabilities: string[] }[];
 }
 

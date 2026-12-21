@@ -22,6 +22,15 @@ const sizes = {
   lg: 'h-11 px-5 text-base md:h-8 md:px-4 md:text-ui',
 };
 
+/** For a link that looks like a button. */
+export const buttonClass = (variant: keyof typeof variants, size: keyof typeof sizes, className?: string) => cn(
+  'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium',
+  'transition-colors duration-100 disabled:pointer-events-none disabled:opacity-45',
+  variants[variant],
+  sizes[size],
+  className,
+);
+
 export function Button({
   variant = 'primary',
   size = 'md',
@@ -35,13 +44,7 @@ export function Button({
   return (
     <button
       type={type}
-      className={cn(
-        'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium',
-        'transition-colors duration-100 disabled:pointer-events-none disabled:opacity-45',
-        variants[variant],
-        sizes[size],
-        className
-      )}
+      className={buttonClass(variant, size, className)}
       disabled={disabled || loading}
       aria-busy={loading || undefined}
       {...props}

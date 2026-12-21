@@ -20,15 +20,31 @@
       "system": "Tema: igual que el dispositivo"
     }
   },
-  "dashboard": {
-    "title": "Panel",
-    "version": "Versión",
-    "uptime": "Tiempo activo",
-    "platforms": "Plataformas",
-    "projects": "Proyectos",
-    "bridgeAdapters": "Adaptadores de puente",
-    "noData": "No hay datos disponibles",
-    "recentSessions": "Sesiones recientes"
+  "home": {
+    "running": "En marcha desde hace {{time}}, con {{projects}} y {{apps}}.",
+    "attention": "Requiere atención",
+    "jobFailed": "«{{name}}» ha fallado",
+    "jobsUnknown": "No se han podido comprobar las tareas programadas",
+    "chatsUnknown": "No se han podido cargar los chats de {{project}}",
+    "appProblem": "{{app}} no funciona correctamente",
+    "appProblemHint": "Puede que no lleguen los mensajes de esta aplicación.",
+    "openSchedule": "Abrir tareas",
+    "recentChats": "Chats recientes",
+    "allChats": "Todos los chats",
+    "allProjects": "Todos los proyectos",
+    "noChats": "Aún no hay chats. Envía un mensaje a tu bot y aparecerá aquí.",
+    "noProjects": "Aún no hay proyectos",
+    "noProjectsHint": "Un proyecto conecta un agente de programación de una carpeta con una aplicación de chat, para que puedas usarlo desde allí.",
+    "agentOnApps": "{{agent}} en {{apps}}",
+    "projects_one": "{{count}} proyecto",
+    "projects_many": "{{count}} de proyectos",
+    "projects_other": "{{count}} proyectos",
+    "apps_one": "{{count}} aplicación de chat",
+    "apps_many": "{{count}} de aplicaciones de chat",
+    "apps_other": "{{count}} aplicaciones de chat",
+    "chats_one": "{{count}} chat",
+    "chats_many": "{{count}} de chats",
+    "chats_other": "{{count}} chats"
   },
   "projects": {
     "name": "Nombre",

@@ -20,15 +20,25 @@
       "system": "テーマ：デバイスに合わせる"
     }
   },
-  "dashboard": {
-    "title": "ダッシュボード",
-    "version": "バージョン",
-    "uptime": "稼働時間",
-    "platforms": "プラットフォーム",
-    "projects": "プロジェクト",
-    "bridgeAdapters": "ブリッジアダプター",
-    "noData": "データがありません",
-    "recentSessions": "最近のセッション"
+  "home": {
+    "running": "稼働時間：{{time}}。{{projects}}、{{apps}}。",
+    "attention": "確認が必要",
+    "jobFailed": "「{{name}}」が失敗しました",
+    "jobsUnknown": "スケジュールジョブを確認できませんでした",
+    "chatsUnknown": "{{project}} のチャットを読み込めませんでした",
+    "appProblem": "{{app}} が正常に動作していません",
+    "appProblemHint": "このアプリからのメッセージが届かないことがあります。",
+    "openSchedule": "スケジュールを開く",
+    "recentChats": "最近のチャット",
+    "allChats": "すべてのチャット",
+    "allProjects": "すべてのプロジェクト",
+    "noChats": "まだチャットはありません。ボットにメッセージを送ると、ここに表示されます。",
+    "noProjects": "まだプロジェクトがありません",
+    "noProjectsHint": "プロジェクトは、フォルダー内のコーディングエージェントをチャットアプリにつなぎ、チャットから使えるようにします。",
+    "agentOnApps": "{{agent}}（{{apps}}）",
+    "projects_other": "プロジェクト {{count}} 件",
+    "apps_other": "チャットアプリ {{count}} 個",
+    "chats_other": "チャット {{count}} 件"
   },
   "projects": {
     "name": "名前",

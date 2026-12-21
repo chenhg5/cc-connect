@@ -20,15 +20,25 @@
       "system": "主题：跟随设备"
     }
   },
-  "dashboard": {
-    "title": "概览",
-    "version": "版本",
-    "uptime": "运行时间",
-    "platforms": "平台",
-    "projects": "项目",
-    "bridgeAdapters": "桥接适配器",
-    "noData": "暂无数据",
-    "recentSessions": "最近会话"
+  "home": {
+    "running": "已运行 {{time}}，共有 {{projects}}和 {{apps}}。",
+    "attention": "需要处理",
+    "jobFailed": "“{{name}}”运行失败",
+    "jobsUnknown": "无法检查定时任务",
+    "chatsUnknown": "无法加载 {{project}} 的对话",
+    "appProblem": "{{app}} 工作不正常",
+    "appProblemHint": "来自这个应用的消息可能收不到。",
+    "openSchedule": "打开定时任务",
+    "recentChats": "最近的对话",
+    "allChats": "全部对话",
+    "allProjects": "全部项目",
+    "noChats": "还没有对话。给机器人发一条消息，就会显示在这里。",
+    "noProjects": "还没有项目",
+    "noProjectsHint": "项目把某个文件夹里的编程助手接到聊天应用，之后就可以在聊天里使用它。",
+    "agentOnApps": "{{agent}}，接入 {{apps}}",
+    "projects_other": "{{count}} 个项目",
+    "apps_other": "{{count}} 个聊天应用",
+    "chats_other": "{{count}} 个对话"
   },
   "projects": {
     "name": "名称",
