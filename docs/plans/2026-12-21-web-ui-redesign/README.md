@@ -95,10 +95,13 @@ Every later PR is checked against these.
 2. **No emoji** anywhere in the UI, including labels, translations and empty states. Text symbols such as ✓, ✗ and ✏ used as icons are replaced too.
 3. **No highly saturated colours.** The base is black, white and grey. The accent is quiet and used for focus rings and links inside text. Red and amber are muted and mean "failed" and "check this".
 4. **Colour is never the only signal.** Failures also have an icon and a word.
-5. **Native first:** the device's font, dropdowns and time picker, plus hover, pressed, focused and disabled states on every control.
+5. **Native feel:** the device's font, familiar behaviour, and hover, pressed, focused and disabled states on every control. The controls themselves are ours, see rule 10.
 6. **Quiet motion:** 160 ms at most, and none when the device asks for reduced motion.
 7. **Lists before cards.** Shadows only on things that float.
 8. **Readable:** text contrast of at least 4.5:1, 44 px touch targets on phones, and nothing that works only on hover.
+9. **Friendly errors.** Say what happened and what to do next, in plain words. Raw output is never the message: it sits behind "Details", with a copy button. The style is calm: normal text on a grey surface, with only a small icon in muted red. No blocks of red text.
+10. **Our own controls.** No browser-drawn dropdowns, time or date pickers, number spinners, checkboxes or `alert` and `confirm` boxes. Each custom control must match the native one for keyboard, focus, screen readers and phones before it replaces it.
+11. **One scale, aligned.** Five text sizes: 12, 13, 14, 16 and 20 px. Two control heights: 32 px standard and 28 px in rows, or 44 and 36 px on phones. Things in the same column share an edge, and things in the same row share a height.
 
 **Why Phosphor.** The UI uses Lucide today, at 19 different sizes from 4 to 200 px. Compared side by side at the sizes we need, Lucide looks heavier and Phosphor's lines are finer and more even. It adds one npm package, and only the icons used are bundled. Staying with Lucide at fixed sizes is the fallback if a new package isn't wanted.
 
@@ -118,17 +121,47 @@ The maintainer shared [a post of six sidebar designs by Dobroslav Radosavljevič
 
 Not taken: its layouts, uppercase monospaced headings (they don't work in Chinese or Japanese), company logos, cards and background photos.
 
-### Colour: three options
+### Errors
+
+![Errors: an action, a page, a field](proposed/errors-desktop-light.webp)
+
+| Where | What people see |
+|---|---|
+| An action failed | A notice beside the action. What they typed stays |
+| A page could not load | The reason and Try again, never an empty list |
+| A field needs a change | One sentence under the field |
+| A job failed | A plain sentence in its row, with Details for the output |
+
+![A failed job with its details open](proposed/schedule-error-desktop-light.webp)
+
+One small function in the UI turns known failures (no connection, wrong token, timeout, not found, not allowed) into these sentences in all seven languages. Anything else gets a general sentence, with the server's text under Details.
+
+### Dropdowns, time and buttons
+
+| Dropdown | Time |
+|---|---|
+| ![](proposed/schedule-select-desktop-light.webp) | ![](proposed/schedule-time-desktop-light.webp) |
+
+![Buttons, fields and text sizes](proposed/buttons-desktop-light.webp)
+
+- **Dropdown:** arrow keys, Home, End, Enter and Escape work, and typing a name jumps to it. On phones the list rises from the bottom with 44 px rows.
+- **Time:** type it (`9`, `930` and `9:30` all work), step it with the arrow keys, or pick it from the two lists. An impossible time goes back to the last good one.
+- **Date:** no screen needs one today. If one does, its picker follows the same pattern.
+- **Buttons:** main, other, quiet and delete, in two sizes. At most one main button per view.
+
+They are built on the browser's popover and dialog features, which provide layering and Escape, so no component library is added.
+
+### Colour: Graphite
+
+The maintainer chose **A. Graphite**. The other two stay here for the record.
 
 ![Three palettes on the Schedule page](share/palettes-schedule.png)
 
-| | A. Graphite (recommended) | B. Paper | C. Mist |
+| | A. Graphite (chosen) | B. Paper | C. Mist |
 |---|---|---|---|
 | Surfaces | white and neutral grey | warm off-white | white and cool grey |
 | Main buttons and switches | near-black, near-white in dark | warm ink | quiet slate blue |
 | Character | clearest and most neutral | softest | the only one with a visible accent |
-
-I recommend **A**. Failures stand out most on it, and it follows the "black, white and grey" rule most closely. Switching only changes the colour tokens, not the layout or components.
 
 More comparisons: [chats](share/palettes-chats.png), [settings](share/palettes-settings.png), [phone](share/palettes-mobile.png).
 
@@ -155,7 +188,7 @@ Enabled text in the mockups measures at least 4.5:1 in both themes, in all three
 
 The mockups are a small clickable prototype. Open `mockups/home.html` in a browser; add `?theme=dark` or `?p=paper` / `?p=mist`.
 
-- **System controls.** The device's own font, dropdown menus and time picker. Dialogs use the browser's `<dialog>`, which provides focus trapping and Escape.
+- **Familiar controls.** Custom dropdowns and time picker that behave like the device's own. Dialogs are styled `<dialog>` elements, which provide focus trapping and Escape.
 - **Search and commands** with ⌘K or Ctrl K, for chats, projects and actions.
 - **One menu, two ways in:** the "…" button and right-click open the same menu.
 - **Every control has** hover, pressed, focused and disabled states. The focus ring appears for keyboard use.
@@ -172,10 +205,10 @@ Single-letter shortcuts are ignored while typing and need an off switch in Setti
 ### Details
 
 - **Spacing:** 4 px steps, 8 px inside a group, 32 px between sections. Titles, lists and buttons share the same left and right edges.
-- **Type:** 15 px titles and chat text, 14 body, 13 supporting, 12 smallest. Phones use 22 px page titles and 16 px inputs, so iOS doesn't zoom in.
-- **Controls:** 28 px buttons and 30 px fields on desktop, 44 px on phones. Buttons inside phone rows are 36 px tall with a larger touch area.
+- **Type:** 16 px page and dialog titles, 14 body and chat text, 13 buttons and supporting text, 12 captions. Phones use 20 px page titles and 16 px inputs, so iOS doesn't zoom in.
+- **Controls:** buttons and fields are 32 px, or 28 px inside rows; 44 and 36 px on phones, with a larger touch area around the 36 px ones.
 - **Times:** `Now`, `16:02`, `Yesterday`, `7 Dec`, then the year for older ones, in the reader's language. Digits are equal width so columns line up.
-- **Long names** end in "…" and show in full on hover or in the detail page. Error text wraps and is never cut.
+- **Long names** end in "…" and show in full on hover or in the detail page. Error details wrap and are never cut.
 - **Loading** shows the shape of the list. **Empty** says what belongs there and offers the first action. **Errors** say what failed and offer Try again, and never look like an empty list.
 
 ![Loading, empty, error and long content](proposed/states-desktop-light.webp)
@@ -312,8 +345,8 @@ Each PR can be reviewed and released alone, updates all seven languages, adds te
 | # | PR | Reviewer focus |
 |---|---|---|
 | 1 | Bug fixes only: 1, 3 to 6, 8 to 11 | Behaviour, no visual change |
-| 2 | Colour tokens, type, icons, shared controls and their states | Look only, nothing moves |
-| 3 | Dialogs, menus, confirmations, toasts, loading and error states (bug 7) | Keyboard and phone use |
+| 2 | Colour tokens, text and control sizes, icons, buttons, dropdown and time picker | Look only, nothing moves |
+| 3 | Dialogs, menus, confirmations, toasts, loading states and friendly errors (bug 7) | Keyboard and phone use |
 | 4 | Shared data loading hook, applied to existing pages | Failure cases |
 | 5 | New navigation, phone tab bar, addresses, redirects, not-found page | Old links |
 | 6 | Home | Failures shown first |
@@ -331,10 +364,12 @@ PR 1 is useful even if the rest changes. The riskiest are 9, 11 and 12, so they 
 
 ## Decisions for the maintainer
 
-1. **Palette.** A (Graphite, recommended), B (Paper) or C (Mist)?
-2. **Direction.** Are the five-place structure, the design rules and the native-feeling interactions right?
-3. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
-4. **"Server URL" on login.** It has no effect. I suggest removing it.
+**Decided:** palette A (Graphite); rules 9 to 11; PR 1 can start.
+
+**Open:**
+
+1. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
+2. **"Server URL" on login.** It has no effect. I suggest removing it.
 
 ## Outside the UI
 
