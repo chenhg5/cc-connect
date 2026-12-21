@@ -20,14 +20,17 @@ import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
 import { cn } from '@/lib/utils';
+import { codeLanguage, nodeText } from '@/lib/codeBlock';
+import { copyText } from '@/lib/clipboard';
+import { isComposing } from '@/lib/ime';
 import { frameBelongsToView } from './bridgeFrameFilter';
 
 // ── Markdown renderers ───────────────────────────────────────
 
 function CopyButton({ code }: { code: string }) {
   const [copied, setCopied] = useState(false);
-  const handleCopy = () => {
-    navigator.clipboard.writeText(code);
+  const handleCopy = async () => {
+    if (!await copyText(code)) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -43,8 +46,8 @@ function CopyButton({ code }: { code: string }) {
 
 function PreBlock({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) {
   const codeEl = (children as any)?.props;
-  const lang = codeEl?.className?.replace(/^language-/, '') || '';
-  const code = typeof codeEl?.children === 'string' ? codeEl.children.replace(/\n$/, '') : '';
+  const lang = codeLanguage(codeEl?.className);
+  const code = nodeText(codeEl?.children).replace(/\n$/, '');
   return (
     <div className="not-prose relative group my-4">
       {lang && (
@@ -84,6 +87,7 @@ function RenderMarkdown({ content }: { content: string }) {
       'prose-blockquote:border-l-[3px] prose-blockquote:border-accent/40 prose-blockquote:bg-accent/[0.03] prose-blockquote:rounded-r-lg prose-blockquote:py-0.5 prose-blockquote:px-4 prose-blockquote:my-3 prose-blockquote:not-italic prose-blockquote:text-gray-600 dark:prose-blockquote:text-gray-300',
       'prose-hr:my-5 prose-hr:border-gray-200 dark:prose-hr:border-gray-700',
       'prose-table:text-sm prose-th:bg-gray-50 dark:prose-th:bg-gray-800 prose-th:px-3 prose-th:py-2 prose-td:px-3 prose-td:py-2',
+      'prose-code:before:content-none prose-code:after:content-none',
       'prose-img:rounded-lg prose-img:shadow-sm',
     )}>
       <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} components={{ pre: PreBlock as any, code: InlineCode as any }}>
@@ -271,8 +275,8 @@ function StatusBadge({ status }: { status: BridgeStatus }) {
 
 function MsgCopyButton({ text }: { text: string }) {
   const [copied, setCopied] = useState(false);
-  const handleCopy = () => {
-    navigator.clipboard.writeText(text);
+  const handleCopy = async () => {
+    if (!await copyText(text)) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
@@ -556,6 +560,7 @@ export default function ChatView() {
   }, [input, bridgeStatus, bridgeSend]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposing(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();

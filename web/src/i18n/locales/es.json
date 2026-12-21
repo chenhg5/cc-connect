@@ -162,7 +162,19 @@
     "selectSessionKey": "Seleccionar sesión (vacío = predeterminada)",
     "taskType": "Tipo de tarea",
     "mode": "Modo de permisos",
-    "modeDefault": "Usar predeterminado del proyecto"
+    "modeDefault": "Usar predeterminado del proyecto",
+    "selectSchedule": "Seleccionar horario",
+    "customExpression": "Expresión personalizada",
+    "presets": {
+      "everyMinute": "Cada minuto",
+      "everyMinutes": "Cada {{n}} min",
+      "everyHour": "Cada hora",
+      "everyHours": "Cada {{n}} horas",
+      "daily": "Todos los días a las {{time}}",
+      "weekdays": "De lunes a viernes a las {{time}}",
+      "mondays": "Los lunes a las {{time}}",
+      "monthlyFirst": "El día 1 de cada mes"
+    }
   },
   "heartbeat": {
     "title": "Latido",
@@ -389,7 +401,8 @@
     "rlWindowSecs": "Ventana (seg)",
     "rlWindowSecsHint": "Ventana de tiempo en segundos",
     "log": "Registro",
-    "logLevel": "Nivel de registro"
+    "logLevel": "Nivel de registro",
+    "loadFailedHint": "No se puede editar hasta que se carguen los ajustes actuales, para no sobrescribirlos."
   },
   "globalProviders": {
     "title": "Gestión de proveedores",
@@ -462,5 +475,18 @@
     "light": "Claro",
     "dark": "Oscuro",
     "system": "Sistema"
+  },
+  "errors": {
+    "loadTitle": "No se pudo cargar",
+    "unreachable": "No se puede conectar con cc-connect. Comprueba que esté en ejecución e inténtalo de nuevo.",
+    "server": "cc-connect respondió con un error. Inténtalo de nuevo y, si se repite, revisa su registro.",
+    "restart": "No se pudo reiniciar cc-connect. Inténtalo de nuevo o reinícialo en el servidor.",
+    "restartNoAnswer": "cc-connect no ha vuelto a responder tras el reinicio. Espera un momento e inténtalo de nuevo. Si sigue sin responder, inícialo en el servidor.",
+    "details": "Detalles"
+  },
+  "notFound": {
+    "title": "Página no encontrada",
+    "hint": "Esta dirección no existe en CC-Connect.",
+    "home": "Ir al panel"
   }
 }

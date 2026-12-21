@@ -7,6 +7,7 @@ import {
   FolderOpen, HelpCircle, User, BookOpen,
 } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { isComposing } from '@/lib/ime';
 
 export interface SlashCommand {
   cmd: string;
@@ -98,6 +99,7 @@ export default function CommandPalette({ open, onClose, onSelect, anchorRef }: P
   }, [open, onClose, anchorRef]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposing(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setActiveIdx((i) => Math.min(i + 1, filtered.length - 1));

@@ -162,7 +162,19 @@
     "selectSessionKey": "Select session (empty for default)",
     "taskType": "Task type",
     "mode": "Permission mode",
-    "modeDefault": "Use project default"
+    "modeDefault": "Use project default",
+    "selectSchedule": "Select schedule",
+    "customExpression": "Custom expression",
+    "presets": {
+      "everyMinute": "Every minute",
+      "everyMinutes": "Every {{n}} min",
+      "everyHour": "Every hour",
+      "everyHours": "Every {{n}} hours",
+      "daily": "Daily at {{time}}",
+      "weekdays": "Weekdays at {{time}}",
+      "mondays": "Mondays at {{time}}",
+      "monthlyFirst": "Monthly on the 1st"
+    }
   },
   "heartbeat": {
     "title": "Heartbeat",
@@ -389,7 +401,8 @@
     "rlWindowSecs": "Window (sec)",
     "rlWindowSecsHint": "Time window in seconds",
     "log": "Log",
-    "logLevel": "Log level"
+    "logLevel": "Log level",
+    "loadFailedHint": "Editing is off until your current settings load, so nothing gets overwritten."
   },
   "globalProviders": {
     "title": "Providers",
@@ -462,5 +475,18 @@
     "light": "Light",
     "dark": "Dark",
     "system": "System"
+  },
+  "errors": {
+    "loadTitle": "This couldn't be loaded",
+    "unreachable": "Can't reach cc-connect. Check that it is running, then try again.",
+    "server": "cc-connect answered with an error. Try again, and check its log if this keeps happening.",
+    "restart": "cc-connect couldn't be restarted. Try again, or restart it on the server.",
+    "restartNoAnswer": "cc-connect hasn't come back after the restart. Wait a moment and try again. If it still doesn't answer, start it on the server.",
+    "details": "Details"
+  },
+  "notFound": {
+    "title": "Page not found",
+    "hint": "This address doesn't exist in CC-Connect.",
+    "home": "Go to the dashboard"
   }
 }

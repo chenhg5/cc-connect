@@ -2,7 +2,7 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { MessageSquare, Bot, User, Circle, ArrowRight } from 'lucide-react';
-import { Card, EmptyState, Badge } from '@/components/ui';
+import { Card, EmptyState, Badge, LoadError } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 
@@ -26,11 +26,13 @@ export default function ChatList() {
   const { t } = useTranslation();
   const [entries, setEntries] = useState<ChatEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
       const { projects: projs } = await listProjects();
+      setLoadError(null);
       if (!projs?.length) {
         setEntries([]);
         return;
@@ -54,6 +56,8 @@ export default function ChatList() {
         return tb.localeCompare(ta);
       });
       setEntries(results);
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
@@ -74,7 +78,9 @@ export default function ChatList() {
     <div className="animate-fade-in space-y-4 ">
       <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('nav.chat')}</h2>
 
-      {entries.length === 0 ? (
+      {loadError ? (
+        <LoadError error={loadError} onRetry={fetchData} />
+      ) : entries.length === 0 ? (
         <EmptyState message={t('chat.noChats')} icon={MessageSquare} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
