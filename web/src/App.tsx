@@ -1,4 +1,4 @@
-import { Routes, Route, Navigate, useParams, useSearchParams } from 'react-router-dom';
+import { Routes, Route, Navigate, useLocation, useParams, useSearchParams } from 'react-router-dom';
 import { useAuthStore } from '@/store/auth';
 import { IconContext } from '@phosphor-icons/react';
 import { Toaster } from '@/components/ui';
@@ -30,10 +30,21 @@ function ProtectedRoute({ children }: { children: React.ReactNode }) {
 const ProjectPage = () => <ProjectDetail key={useParams().name} />;
 const ChatPage = () => <ChatView key={useParams().name} />;
 
+/** Leads to a new address and keeps what follows the path. */
+function Moved({ to }: { to: string }) {
+  const { search, hash } = useLocation();
+  return <Navigate to={{ pathname: to, search, hash }} replace />;
+}
+
+/** The chat used to be the `session` parameter. */
 function OldChatAddress() {
   const { name = '' } = useParams();
   const [params] = useSearchParams();
-  return <Navigate to={chatPath(name, params.get('session') || undefined)} replace />;
+  const { hash } = useLocation();
+  const session = params.get('session') || undefined;
+  const others = new URLSearchParams(params);
+  others.delete('session');
+  return <Navigate to={{ pathname: chatPath(name, session), search: others.toString(), hash }} replace />;
 }
 
 /** Where the pages were before; bookmarks and shared links still work. */
@@ -65,7 +76,7 @@ export default function App() {
             <Route path="skills" element={<SkillList />} />
           </Route>
           {Object.entries(oldAddresses).map(([from, to]) => (
-            <Route key={from} path={from} element={<Navigate to={to} replace />} />
+            <Route key={from} path={from} element={<Moved to={to} />} />
           ))}
           <Route path="chat/:name" element={<OldChatAddress />} />
           <Route path="*" element={<NotFound />} />

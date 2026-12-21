@@ -18,6 +18,12 @@ interface PageProps {
   children: ReactNode;
 }
 
+// On phones the buttons are 36px high, and an area of at least 44px takes the tap.
+const actionsClass = cn(
+  '[&_button]:relative [&_button]:h-9 [&_button]:min-w-11 md:[&_button]:h-8 md:[&_button]:min-w-0',
+  '[&_button]:after:absolute [&_button]:after:-inset-x-px [&_button]:after:-inset-y-[5px] md:[&_button]:after:hidden',
+);
+
 /** A page: a bar with its title and actions, and the content below it. */
 export default function Page({ title, back, actions, fill, className, children }: PageProps) {
   const { t } = useTranslation();
@@ -36,9 +42,9 @@ export default function Page({ title, back, actions, fill, className, children }
             <CaretLeftIcon size={22} />
           </Link>
         )}
-        <h1 className={cn('min-w-0 flex-1 truncate font-semibold md:text-base', back ? 'text-base' : 'text-xl')}>{title}</h1>
+        <h1 tabIndex={-1} className={cn('min-w-0 flex-1 truncate font-semibold outline-none md:text-base', back ? 'text-base' : 'text-xl')}>{title}</h1>
         <RefreshButton />
-        {actions && <div className="flex shrink-0 items-center gap-2 [&_button]:h-9 md:[&_button]:h-8">{actions}</div>}
+        {actions && <div className={cn('flex shrink-0 items-center gap-2', actionsClass)}>{actions}</div>}
       </header>
       <div className={cn(
         'min-h-0 flex-1 px-4 md:px-8',
