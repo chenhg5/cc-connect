@@ -2,6 +2,7 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -108,6 +109,7 @@ type Config struct {
 	Relay              RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
 	Cron               CronConfig              `toml:"cron"`
 	Queue              QueueConfig             `toml:"queue"`
+	Background         BackgroundConfig        `toml:"background"`
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
@@ -159,6 +161,22 @@ type CronConfig struct {
 // QueueConfig controls the per-session message queue.
 type QueueConfig struct {
 	MaxDepth *int `toml:"max_depth"` // max queued messages per session; default 5
+}
+
+// BackgroundConfig controls the /bg and /fg background conversation lanes.
+type BackgroundConfig struct {
+	Enabled  *bool `toml:"enabled"`   // default false
+	MaxTasks *int  `toml:"max_tasks"` // max concurrently running background tasks per chat; default 3, 0 disables, -1 = unlimited
+}
+
+// Resolve keeps startup, live reload and the management API on the same defaults.
+func (c BackgroundConfig) Resolve() (enabled bool, maxTasks int) {
+	enabled = c.Enabled != nil && *c.Enabled
+	maxTasks = 3
+	if c.MaxTasks != nil {
+		maxTasks = *c.MaxTasks
+	}
+	return enabled, maxTasks
 }
 
 // WebhookConfig controls the external HTTP webhook endpoint.
@@ -524,11 +542,17 @@ type ReferenceConfig struct {
 }
 
 // ProjectConfig binds one agent (with a specific work_dir) to one or more platforms.
+type PermissionReviewConfig struct {
+	Approvers   []string `toml:"approvers"`
+	TimeoutSecs int      `toml:"timeout_secs"`
+}
+
 type ProjectConfig struct {
-	Name    string `toml:"name"`
-	Mode    string `toml:"mode,omitempty"`     // "" or "multi-workspace"
-	BaseDir string `toml:"base_dir,omitempty"` // parent dir for workspaces
-	SkipGit *bool  `toml:"skip_git,omitempty"`
+	PermissionReview *PermissionReviewConfig `toml:"permission_review,omitempty"`
+	Name             string                  `toml:"name"`
+	Mode             string                  `toml:"mode,omitempty"`     // "" or "multi-workspace"
+	BaseDir          string                  `toml:"base_dir,omitempty"` // parent dir for workspaces
+	SkipGit          *bool                   `toml:"skip_git,omitempty"`
 	// WorkspaceInitAllowLocalPaths allows /workspace init and the conversational
 	// init flow to bind existing local directories. Default false keeps init
 	// limited to git URLs; use /workspace bind or /workspace route for explicit
@@ -543,6 +567,19 @@ type ProjectConfig struct {
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// ModelScope controls what `/model switch` changes. "global" (default,
+	// also used when empty) switches the agent's model for the current and
+	// all future sessions. "session" pins the model to the current session
+	// only; other sessions keep their model and new sessions start with the
+	// configured default model. "session" requires an agent that supports
+	// per-session model overrides (claudecode, codex, opencode).
+	ModelScope string `toml:"model_scope,omitempty"`
+
+	// AutoNameSessions names new sessions after the chat and sender of their
+	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
+	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
+	// names always win. Default false.
+	AutoNameSessions bool `toml:"auto_name_sessions,omitempty"`
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
@@ -571,6 +608,8 @@ type ProjectConfig struct {
 	// entirely (the per-line indicator flags above become no-ops).
 	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
 	InjectSender     *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	InjectSentAt     *bool        `toml:"inject_sent_at,omitempty"`    // with inject_sender, also add the platform send time (sent_at) to the sender header
+	SentAtTimezone   string       `toml:"sent_at_timezone,omitempty"`  // IANA zone for sent_at, e.g. "Asia/Shanghai"; empty = host local time
 	DisabledCommands []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
 	AdminFrom        string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
 	Users            *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior
@@ -609,6 +648,10 @@ type ProjectConfig struct {
 	Shell string `toml:"shell,omitempty"`
 	// ShellProfile overrides the global shell_profile for this project.
 	ShellProfile string `toml:"shell_profile,omitempty"`
+	// BusyMessageMode controls plain-text messages received during a running task.
+	// Empty or "queue" preserves FIFO queuing; "steer" uses native steering
+	// when the agent supports it, falling back to the queue otherwise.
+	BusyMessageMode string `toml:"busy_message_mode,omitempty"`
 }
 
 type AgentConfig struct {
@@ -1139,6 +1182,9 @@ func (c *Config) validateInternal(permissive bool) error {
 	if c.Relay.TimeoutSecs != nil && *c.Relay.TimeoutSecs < 0 {
 		return fmt.Errorf("config: relay.timeout_secs must be >= 0")
 	}
+	if c.Background.MaxTasks != nil && *c.Background.MaxTasks < -1 {
+		return fmt.Errorf("config: background.max_tasks must be >= -1 (-1 = unlimited, 0 = disabled)")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Relay.Visibility)) {
 	case "", "full", "summary", "none":
 	default:
@@ -1181,6 +1227,27 @@ func (c *Config) validateInternal(permissive bool) error {
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.ModelScope)) {
+		case "", "global", "session":
+		default:
+			return fmt.Errorf("config: %s.model_scope must be \"global\" or \"session\", got %q", prefix, proj.ModelScope)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
+		case "", "queue", "steer":
+		default:
+			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\" or \"steer\" (got %q)", prefix, proj.BusyMessageMode)
+		}
+		if policy := proj.PermissionReview; policy != nil {
+			if policy.TimeoutSecs < 1 || policy.TimeoutSecs > 86400 || len(policy.Approvers) == 0 {
+				return fmt.Errorf("config: %s.permission_review requires approvers and timeout_secs between 1 and 86400", prefix)
+			}
+			for _, approver := range policy.Approvers {
+				platform, actor, ok := strings.Cut(approver, ":")
+				if !ok || platform == "" || actor == "" || strings.ContainsAny(approver, "* \t\n\r") {
+					return fmt.Errorf("config: %s.permission_review.approvers must contain explicit platform:user_id entries", prefix)
+				}
+			}
 		}
 		if err := validateRunAsUser(prefix, proj.RunAsUser); err != nil {
 			return err
@@ -3800,6 +3867,9 @@ func SaveProviderRefs(projectName string, refs []string) error {
 	return fmt.Errorf("project %q not found", projectName)
 }
 
+// ErrLastProject is returned when attempting to remove the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
+
 // RemoveProject removes a project from the config file.
 func RemoveProject(projectName string) error {
 	configMu.Lock()
@@ -3810,10 +3880,10 @@ func RemoveProject(projectName string) error {
 	}
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
-			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
-			if len(cfg.Projects) == 0 {
-				cfg.Projects = nil
+			if len(cfg.Projects) <= 1 {
+				return ErrLastProject
 			}
+			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
 			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
 				return removeProjectBlock(raw, i)
 			})
@@ -4025,6 +4095,7 @@ func GetGlobalSettings() map[string]any {
 		queueMax = *cfg.Queue.MaxDepth
 	}
 	result["queue_max_depth"] = queueMax
+	result["background_enabled"], result["background_max_tasks"] = cfg.Background.Resolve()
 	return result
 }
 
@@ -4043,6 +4114,8 @@ type GlobalSettingsUpdate struct {
 	RateLimitMax       *int    `json:"rate_limit_max_messages"`
 	RateLimitWindow    *int    `json:"rate_limit_window_secs"`
 	QueueMaxDepth      *int    `json:"queue_max_depth"`
+	BackgroundEnabled  *bool   `json:"background_enabled"`
+	BackgroundMaxTasks *int    `json:"background_max_tasks"`
 }
 
 // SaveGlobalSettings persists global settings to config.toml.
@@ -4098,6 +4171,12 @@ func SaveGlobalSettings(u GlobalSettingsUpdate) error {
 	}
 	if u.QueueMaxDepth != nil {
 		cfg.Queue.MaxDepth = u.QueueMaxDepth
+	}
+	if u.BackgroundEnabled != nil {
+		cfg.Background.Enabled = u.BackgroundEnabled
+	}
+	if u.BackgroundMaxTasks != nil {
+		cfg.Background.MaxTasks = u.BackgroundMaxTasks
 	}
 	return saveSettingsDocument(data, cfg, globalSettingsEdits(u))
 }

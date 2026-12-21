@@ -161,3 +161,37 @@ func TestCUJResumeChoicesRetryStillLocked(t *testing.T) {
 		t.Fatal("retry must renew controls without changing history or starting fresh")
 	}
 }
+
+func TestResumeChoicesRejectQueueAfterFailure(t *testing.T) {
+	e, p, s, _ := failedChoice(t)
+	m := &Message{SessionKey: "test:chat:topic", Content: "later", UserID: "owner"}
+	if e.enqueueBusyInput(p, m, m.SessionKey, true, MsgMessageQueued, s, e.sessions) {
+		t.Fatal("accepted more input into a failed session")
+	}
+}
+
+func TestResumeChoicesNewInForegroundLane(t *testing.T) {
+	e, p, base, a := failedChoice(t)
+	const key = "test:chat:topic"
+	_, lane, err := e.sessions.RotateForeground(key, key, "next", LaneStatusIdle, "", "", 4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := e.sessions.GetOrCreateActive(lane.Key)
+	a.failIDs["lane-saved"] = errors.New("locked")
+	s.SetAgentSessionID("lane-saved", a.Name())
+	gen, _ := s.TryLock()
+	m := &Message{SessionKey: key, LaneKey: lane.Key, LaneID: lane.ID, Platform: "test", UserID: "owner", MessageID: "lane", Content: "run in lane"}
+	e.processInteractiveMessage(p, m, s, gen)
+	turn := newCUJAgentSession()
+	e.agent = &recoveringAgent{a, turn}
+	e.handleMessage(p, choiceClick(p, 0, 1, "fresh-lane"))
+	next := e.sessions.GetOrCreateActive(lane.Key)
+	deadline := time.Now().Add(5 * time.Second)
+	for next.Busy() && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if next.Busy() || next == s || e.sessions.GetOrCreateActive(key) != base || next.HistoryLen() == 0 {
+		t.Fatalf("wrong lane: same=%v history=%d replies=%v", next == s, next.HistoryLen(), p.getSent())
+	}
+}

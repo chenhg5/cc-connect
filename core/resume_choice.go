@@ -83,7 +83,7 @@ func (e *Engine) claimResumeChoice(key string, sm *SessionManager, msg *Message,
 	}
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	s := sm.sessions[sm.activeSession[msg.SessionKey]]
+	s := sm.sessions[sm.activeSession[e.messageLaneKey(msg)]]
 	if s == nil || s != state.busySession || s.GetAgentSessionID() != c.backendID {
 		return nil, nil, 0
 	}
@@ -97,7 +97,7 @@ func (e *Engine) claimResumeChoice(key string, sm *SessionManager, msg *Message,
 	}
 	if action == "new" {
 		s.UnlockWithoutUpdate(gen)
-		s = sm.createLocked(msg.SessionKey, "")
+		s = sm.createLocked(e.messageLaneKey(msg), "")
 		gen, _ = s.TryLock()
 		sm.saveLocked()
 	}
@@ -107,7 +107,7 @@ func (e *Engine) claimResumeChoice(key string, sm *SessionManager, msg *Message,
 func (e *Engine) handleResumeChoice(p Platform, msg *Message, content, key, workspace string, sm *SessionManager, agent Agent) {
 	action, token, _ := strings.Cut(strings.TrimPrefix(content, ResumeChoicePrefix), " ")
 	if !supportsResumeChoices(p) || (action != "retry" && action != "new" && action != "cancel") ||
-		!e.activeSessionOwned(sm, msg.SessionKey) || (action == "new" && (e.disabledCmdsFor(msg.UserID)["new"] || sharedSessionCommand(p, msg.SessionKey, "new"))) {
+		!e.activeSessionOwned(sm, e.messageLaneKey(msg)) || (action == "new" && (e.disabledCmdsFor(msg.UserID)["new"] || sharedSessionCommand(p, msg.SessionKey, "new"))) {
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgResumeExpired))
 		return
 	}
@@ -136,5 +136,5 @@ func (e *Engine) handleResumeChoice(p Platform, msg *Message, content, key, work
 	s.TouchUserActivity()
 	e.noteUserMessageAccepted(key, msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
-	go e.processInteractiveMessageWith(p, msg, s, agent, sm, key, workspace, msg.SessionKey, msg.SessionKey, gen)
+	go e.processInteractiveMessageWith(p, msg, s, agent, sm, key, workspace, msg.SessionKey, e.messageLaneKey(msg), gen)
 }
