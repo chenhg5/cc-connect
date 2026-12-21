@@ -1,4 +1,4 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   ArrowClockwiseIcon,
@@ -8,7 +8,8 @@ import {
   SparkleIcon,
   StarIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, Loading } from '@/components/ui';
+import { Card, Badge, Button, LoadError, Loading } from '@/components/ui';
+import { useLoad } from '@/hooks/useLoad';
 import {
   listSkills, fetchSkillPresets,
   type ProjectSkills, type SkillPreset,
@@ -20,37 +21,12 @@ type Tab = 'local' | 'recommended';
 export default function SkillList() {
   const { t, i18n } = useTranslation();
   const [tab, setTab] = useState<Tab>('local');
-  const [projects, setProjects] = useState<ProjectSkills[]>([]);
-  const [presets, setPresets] = useState<SkillPreset[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [presetsLoading, setPresetsLoading] = useState(false);
-  const [activeProject, setActiveProject] = useState('');
+  const [chosenProject, setChosenProject] = useState('');
+  const local = useLoad(listSkills);
+  const recommended = useLoad(fetchSkillPresets, tab === 'recommended');
 
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await listSkills();
-      const ps = data.projects || [];
-      setProjects(ps);
-      if (ps.length > 0 && !activeProject) setActiveProject(ps[0].project);
-    } catch { /* empty */ }
-    setLoading(false);
-  }, [activeProject]);
-
-  const loadPresets = useCallback(async () => {
-    setPresetsLoading(true);
-    try {
-      const data = await fetchSkillPresets();
-      setPresets(data.skills || []);
-    } catch { /* empty */ }
-    setPresetsLoading(false);
-  }, []);
-
-  useEffect(() => { refresh(); }, []);
-  useEffect(() => {
-    if (tab === 'recommended' && presets.length === 0) loadPresets();
-  }, [tab, presets.length, loadPresets]);
-
+  const projects = local.data?.projects || [];
+  const activeProject = projects.some((p) => p.project === chosenProject) ? chosenProject : projects[0]?.project || '';
   const current = projects.find(p => p.project === activeProject);
   const lang = i18n.language || 'en';
 
@@ -84,32 +60,31 @@ export default function SkillList() {
           ))}
         </div>
         {tab === 'recommended' && (
-          <Button variant="ghost" size="sm" onClick={loadPresets}>
+          <Button variant="ghost" size="sm" onClick={recommended.reload}>
             <ArrowClockwiseIcon size={16} />
             {t('common.refresh')}
           </Button>
         )}
       </div>
 
-      {tab === 'local' && (
+      {tab === 'local' && (!local.data ? (
+        local.error === undefined ? <Loading /> : <LoadError error={local.error} onRetry={local.reload} />
+      ) : (
         <LocalSkills
           projects={projects}
           current={current}
           activeProject={activeProject}
-          onSelectProject={setActiveProject}
-          loading={loading}
+          onSelectProject={setChosenProject}
           t={t}
         />
-      )}
-      {tab === 'recommended' && (
-        <RecommendedSkills
-          presets={presets}
-          loading={presetsLoading}
-          onRefresh={loadPresets}
-          t={t}
-          lang={lang}
-        />
-      )}
+      ))}
+      {tab === 'recommended' && (!recommended.data ? (
+        recommended.error === undefined
+          ? <Loading />
+          : <LoadError error={recommended.error} hint={t('skills.noPresetsHint')} onRetry={recommended.reload} />
+      ) : (
+        <RecommendedSkills presets={recommended.data.skills || []} t={t} lang={lang} />
+      ))}
     </div>
   );
 }
@@ -117,19 +92,14 @@ export default function SkillList() {
 /* ── Local Skills ── */
 
 function LocalSkills({
-  projects, current, activeProject, onSelectProject, loading, t,
+  projects, current, activeProject, onSelectProject, t,
 }: {
   projects: ProjectSkills[];
   current?: ProjectSkills;
   activeProject: string;
   onSelectProject: (name: string) => void;
-  loading: boolean;
   t: (k: string, opts?: any) => string;
 }) {
-  if (loading) {
-    return <Loading />;
-  }
-
   if (projects.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
@@ -239,28 +209,17 @@ function LocalSkills({
 /* ── Recommended Skills ── */
 
 function RecommendedSkills({
-  presets, loading, onRefresh, t, lang,
+  presets, t, lang,
 }: {
   presets: SkillPreset[];
-  loading: boolean;
-  onRefresh: () => void;
   t: (k: string, opts?: any) => string;
   lang: string;
 }) {
-  if (loading) {
-    return <Loading />;
-  }
-
   if (presets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
         <SparkleIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('skills.noPresets')}</p>
-        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('skills.noPresetsHint')}</p>
-        <Button variant="ghost" onClick={onRefresh} className="mt-3">
-          <ArrowClockwiseIcon size={16} />
-          {t('common.refresh')}
-        </Button>
       </div>
     );
   }

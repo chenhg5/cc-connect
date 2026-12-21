@@ -1,4 +1,3 @@
-import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import {
@@ -9,64 +8,32 @@ import {
   StackIcon,
 } from '@phosphor-icons/react';
 import { StatCard, Badge, EmptyState, LoadError, Loading } from '@/components/ui';
-import { getStatus, type SystemStatus } from '@/api/status';
-import { listProjects, type ProjectSummary } from '@/api/projects';
-import { listSessions, type Session } from '@/api/sessions';
+import { useLoad } from '@/hooks/useLoad';
+import { getStatus } from '@/api/status';
+import { listProjects } from '@/api/projects';
+import { listSessions } from '@/api/sessions';
 import { formatUptime, formatTime } from '@/lib/utils';
 
 const MAX_ITEMS = 4;
 
+async function loadDashboard() {
+  const [status, { projects }] = await Promise.all([getStatus(), listProjects()]);
+  const lists = await Promise.allSettled((projects || []).map(async ({ name }) => (
+    ((await listSessions(name)).sessions || []).map((session) => ({ ...session, project: name }))
+  )));
+  const recentSessions = lists
+    .flatMap((list) => (list.status === 'fulfilled' ? list.value : []))
+    .sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime())
+    .slice(0, MAX_ITEMS);
+  return { status, projects: projects || [], recentSessions };
+}
+
 export default function Dashboard() {
   const { t } = useTranslation();
-  const [status, setStatus] = useState<SystemStatus | null>(null);
-  const [projects, setProjects] = useState<ProjectSummary[]>([]);
-  const [recentSessions, setRecentSessions] = useState<(Session & { project: string })[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<unknown>(null);
+  const { data, error, reload } = useLoad(loadDashboard);
 
-  const fetchData = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError(null);
-      const [s, p] = await Promise.all([getStatus(), listProjects()]);
-      setStatus(s);
-      const projs = p.projects || [];
-      setProjects(projs);
-
-      const sessResults = await Promise.allSettled(
-        projs.map(proj => listSessions(proj.name).then(r => ({ project: proj.name, sessions: r.sessions || [] })))
-      );
-      const allSessions: (Session & { project: string })[] = [];
-      for (const r of sessResults) {
-        if (r.status === 'fulfilled') {
-          for (const sess of r.value.sessions) {
-            allSessions.push({ ...sess, project: r.value.project });
-          }
-        }
-      }
-      allSessions.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
-      setRecentSessions(allSessions.slice(0, MAX_ITEMS));
-    } catch (e) {
-      setError(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchData();
-    const handler = () => fetchData();
-    window.addEventListener('cc:refresh', handler);
-    return () => window.removeEventListener('cc:refresh', handler);
-  }, [fetchData]);
-
-  if (loading && !status) {
-    return <Loading />;
-  }
-
-  if (error !== null) {
-    return <LoadError error={error} onRetry={fetchData} />;
-  }
+  if (!data) return error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />;
+  const { status, projects, recentSessions } = data;
 
   return (
     <div className="space-y-8 animate-fade-in ">

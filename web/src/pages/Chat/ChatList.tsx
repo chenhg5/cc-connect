@@ -1,8 +1,8 @@
-import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { ArrowRightIcon, ChatCircleIcon, RobotIcon, UserIcon } from '@phosphor-icons/react';
 import { Card, EmptyState, Badge, LoadError, Loading } from '@/components/ui';
+import { useLoad } from '@/hooks/useLoad';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 
@@ -22,64 +22,34 @@ function timeAgo(iso: string, t: (k: string) => string): string {
   return `${Math.floor(hours / 24)}d`;
 }
 
+const lastActive = (session: Session | null) => session?.updated_at || session?.created_at || '';
+
+async function loadChats(): Promise<ChatEntry[]> {
+  const { projects } = await listProjects();
+  const entries = await Promise.all((projects || []).map(async (project) => {
+    try {
+      const { sessions } = await listSessions(project.name);
+      const sorted = (sessions || []).sort((a, b) => lastActive(b).localeCompare(lastActive(a)));
+      return { project, latestSession: sorted[0] || null };
+    } catch {
+      return { project, latestSession: null };
+    }
+  }));
+  return entries.sort((a, b) => lastActive(b.latestSession).localeCompare(lastActive(a.latestSession)));
+}
+
 export default function ChatList() {
   const { t } = useTranslation();
-  const [entries, setEntries] = useState<ChatEntry[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<unknown>(null);
+  const { data: entries, error, reload } = useLoad(loadChats);
 
-  const fetchData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const { projects: projs } = await listProjects();
-      setLoadError(null);
-      if (!projs?.length) {
-        setEntries([]);
-        return;
-      }
-      const results = await Promise.all(
-        projs.map(async (p) => {
-          try {
-            const { sessions } = await listSessions(p.name);
-            const sorted = (sessions || []).sort(
-              (a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''),
-            );
-            return { project: p, latestSession: sorted[0] || null };
-          } catch {
-            return { project: p, latestSession: null };
-          }
-        }),
-      );
-      results.sort((a, b) => {
-        const ta = a.latestSession?.updated_at || a.latestSession?.created_at || '';
-        const tb = b.latestSession?.updated_at || b.latestSession?.created_at || '';
-        return tb.localeCompare(ta);
-      });
-      setEntries(results);
-    } catch (e) {
-      setLoadError(e);
-    } finally {
-      setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    fetchData();
-    const handler = () => fetchData();
-    window.addEventListener('cc:refresh', handler);
-    return () => window.removeEventListener('cc:refresh', handler);
-  }, [fetchData]);
-
-  if (loading && entries.length === 0) {
-    return <Loading />;
-  }
+  if (!entries && error === undefined) return <Loading />;
 
   return (
     <div className="animate-fade-in space-y-4 ">
       <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('nav.chat')}</h2>
 
-      {loadError ? (
-        <LoadError error={loadError} onRetry={fetchData} />
+      {!entries ? (
+        <LoadError error={error} onRetry={reload} />
       ) : entries.length === 0 ? (
         <EmptyState message={t('chat.noChats')} icon={ChatCircleIcon} />
       ) : (
@@ -87,7 +57,7 @@ export default function ChatList() {
           {entries.map(({ project, latestSession }) => {
             const hasLive = latestSession?.live;
             const lastMsg = latestSession?.last_message;
-            const ts = latestSession?.updated_at || latestSession?.created_at || '';
+            const ts = lastActive(latestSession);
 
             return (
               <Link key={project.name} to={`/chat/${project.name}`}>
