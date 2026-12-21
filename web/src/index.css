@@ -203,6 +203,12 @@ html:has(dialog[open]) {
   color: inherit;
   pointer-events: none;
 }
+@media (max-width: 767px) {
+  /* Above the tab bar */
+  .toaster {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+}
 .toaster:popover-open {
   display: flex;
   flex-direction: column;

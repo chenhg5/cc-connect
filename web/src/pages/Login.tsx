@@ -30,6 +30,8 @@ export default function Login() {
   const [loading, setLoading] = useState(false);
   const autoLoginAttempted = useRef(false);
 
+  useEffect(() => { document.title = 'CC-Connect'; }, []);
+
   useEffect(() => {
     if (autoLoginAttempted.current) return;
     const qToken = searchParams.get('token');

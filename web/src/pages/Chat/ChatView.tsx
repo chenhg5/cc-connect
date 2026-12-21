@@ -1,9 +1,8 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useParams, Link, useSearchParams } from 'react-router-dom';
+import { useParams } from 'react-router-dom';
 import { createLatestLoadGuard } from './latestLoad';
 import {
-  ArrowLeftIcon,
   CaretDownIcon,
   CheckIcon,
   CircleNotchIcon,
@@ -15,7 +14,10 @@ import {
   UserIcon,
   WifiSlashIcon,
 } from '@phosphor-icons/react';
+import Page from '@/components/Layout/Page';
 import { Badge, Button, Loading } from '@/components/ui';
+import { onRefresh } from '@/lib/refresh';
+import { toastError } from '@/store/toast';
 import { listSessions, getSession, type Session, type SessionDetail } from '@/api/sessions';
 import {
   useBridgeSocket, fetchBridgeConfig,
@@ -295,9 +297,7 @@ function MsgCopyButton({ text }: { text: string }) {
 
 export default function ChatView() {
   const { t } = useTranslation();
-  const { name: projectName } = useParams<{ name: string }>();
-  const [searchParams] = useSearchParams();
-  const requestedSessionId = searchParams.get('session') || '';
+  const { name: projectName, session: requestedSessionId } = useParams<{ name: string; session: string }>();
 
   // Session state
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -424,6 +424,14 @@ export default function ChatView() {
       if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
   }, [projectName, sessionLoadGuard]);
+
+  // Refresh loads what is on screen again: the picked session, or else the latest one.
+  const reload = useCallback(
+    () => (userPickedSession && currentSession ? switchToSession(currentSession) : fetchData())
+      .catch((error) => toastError(t('errors.loadTitle'), error)),
+    [userPickedSession, currentSession, switchToSession, fetchData, t],
+  );
+  useEffect(() => onRefresh(reload), [reload]);
 
   // Handle bridge incoming messages — only process messages for the current session
   const handleBridgeMessage = useCallback((msg: BridgeIncoming) => {
@@ -610,34 +618,23 @@ export default function ChatView() {
   const canSend = bridgeStatus === 'connected';
 
   if (loading && !currentSession && sessions.length === 0) {
-    return <Loading />;
+    return <Page title={projectName!} back="/chats"><Loading /></Page>;
   }
 
   return (
-    <div className="flex flex-col h-[calc(100vh-8rem)] animate-fade-in">
-      {/* Header */}
-      <div className="flex items-center justify-between pb-3 border-b border-gray-200 dark:border-gray-800 shrink-0">
-        <div className="flex items-center gap-3">
-          <Link to="/chat" aria-label={t('common.back')} className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
-            <ArrowLeftIcon size={18} className="text-gray-400" />
-          </Link>
-          <div>
-            <div className="flex items-center gap-2">
-              <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{projectName}</h2>
-              <StatusBadge status={bridgeStatus} />
-            </div>
-            <button
-              type="button"
-              onClick={() => setDrawerOpen(true)}
-              className="flex items-center gap-1 text-xs text-gray-500 hover:text-accent transition-colors mt-0.5"
-            >
-              <span>{userPickedSession && currentSession
-                ? (currentSession.name || currentSession.id.slice(0, 8))
-                : t('chat.defaultSession')}</span>
-              <CaretDownIcon size={16} />
-            </button>
-          </div>
-        </div>
+    <Page title={projectName!} back="/chats" fill>
+      <div className="-mx-2 flex shrink-0 items-center justify-between gap-3 py-1">
+        <button
+          type="button"
+          onClick={() => setDrawerOpen(true)}
+          className="flex h-11 min-w-0 items-center gap-1 rounded-md px-2 text-ui text-ink-2 hover:bg-hover hover:text-ink md:h-8"
+        >
+          <span className="truncate">{userPickedSession && currentSession
+            ? (currentSession.name || currentSession.id.slice(0, 8))
+            : t('chat.defaultSession')}</span>
+          <CaretDownIcon size={16} className="shrink-0" />
+        </button>
+        <div className="shrink-0 px-2"><StatusBadge status={bridgeStatus} /></div>
       </div>
 
       {/* Messages */}
@@ -716,7 +713,7 @@ export default function ChatView() {
       </div>
 
       {/* Input area */}
-      <div className="border-t border-gray-200 dark:border-gray-800 pt-3 shrink-0">
+      <div className="shrink-0 border-t border-line pb-[max(12px,env(safe-area-inset-bottom))] pt-3">
         {canSend ? (
           <div className="relative flex items-end gap-2">
             {/* Command palette trigger */}
@@ -807,6 +804,6 @@ export default function ChatView() {
         onClose={() => setCmdResult(null)}
         onCardAction={handleCardAction}
       />
-    </div>
+    </Page>
   );
 }

@@ -1,14 +1,13 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  ArrowClockwiseIcon,
   ArrowSquareOutIcon,
   FolderOpenIcon,
   PuzzlePieceIcon,
   SparkleIcon,
   StarIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, LoadError, Loading, StaleNotice } from '@/components/ui';
+import { Card, Badge, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   listSkills, fetchSkillPresets,
@@ -32,39 +31,23 @@ export default function SkillList() {
 
   return (
     <div className="space-y-6">
-      <div>
-        <h1 className="text-xl font-semibold text-gray-900 dark:text-white">
-          {t('skills.title')}
-        </h1>
-        <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-          {t('skills.subtitle')}
-        </p>
-      </div>
+      <p className="text-sm text-ink-2">{t('skills.subtitle')}</p>
 
-      {/* Tabs + refresh on the same row */}
-      <div className="flex items-center justify-between">
-        <div className="flex gap-1 p-1 rounded-xl bg-gray-100 dark:bg-white/[0.06] w-fit">
-          {(['local', 'recommended'] as const).map(key => (
-            <button
-              key={key}
-              onClick={() => setTab(key)}
-              className={cn(
-                'px-4 py-1.5 rounded-lg text-sm font-medium transition-all',
-                tab === key
-                  ? 'bg-white dark:bg-white/10 text-gray-900 dark:text-white shadow-sm'
-                  : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300',
-              )}
-            >
-              {t(`skills.tab.${key}`)}
-            </button>
-          ))}
-        </div>
-        {tab === 'recommended' && (
-          <Button variant="ghost" size="sm" onClick={recommended.reload}>
-            <ArrowClockwiseIcon size={16} />
-            {t('common.refresh')}
-          </Button>
-        )}
+      <div className="flex gap-1 p-1 rounded-xl bg-gray-100 dark:bg-white/[0.06] w-fit">
+        {(['local', 'recommended'] as const).map(key => (
+          <button
+            key={key}
+            onClick={() => setTab(key)}
+            className={cn(
+              'px-4 py-1.5 rounded-lg text-sm font-medium transition-all',
+              tab === key
+                ? 'bg-white dark:bg-white/10 text-gray-900 dark:text-white shadow-sm'
+                : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300',
+            )}
+          >
+            {t(`skills.tab.${key}`)}
+          </button>
+        ))}
       </div>
 
       {tab === 'local' && local.stale && <StaleNotice onRetry={local.reload} />}

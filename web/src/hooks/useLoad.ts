@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { onRefresh } from '@/lib/refresh';
 import { toastError } from '@/store/toast';
 
 type Load<T> = (signal: AbortSignal) => Promise<T>;
@@ -12,7 +13,7 @@ interface Loaded<T> {
 }
 
 /**
- * Loads what a page shows: at first, when `load` changes, on `reload` and when the header's Refresh is pressed.
+ * Loads what a page shows: at first, when `load` changes, on `reload` and when Refresh is pressed.
  * Wrap `load` in `useCallback`; what an older `load` returned is never shown for a newer one.
  * The signal is for the requests: they are cancelled when their answer is no longer needed.
  *
@@ -66,10 +67,7 @@ export function useLoad<T>(load: Load<T>, enabled = true) {
     };
   }, [reload, enabled]);
 
-  useEffect(() => {
-    window.addEventListener('cc:refresh', reload);
-    return () => window.removeEventListener('cc:refresh', reload);
-  }, [reload]);
+  useEffect(() => onRefresh(reload), [reload]);
 
   return { data: current.data, error: current.error, stale: current.stale ?? false, reload };
 }

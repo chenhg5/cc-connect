@@ -1,20 +1,19 @@
 {
   "nav": {
-    "dashboard": "대시보드",
+    "home": "홈",
+    "chats": "채팅",
+    "schedule": "예약 작업",
     "projects": "프로젝트",
-    "providers": "제공업체",
+    "settings": "설정",
+    "general": "일반",
+    "providers": "모델 제공업체",
+    "skills": "스킬 목록",
+    "navigation": "주 메뉴",
+    "settingsSections": "설정 항목",
+    "failed": "{{count}}건 실패",
+    "skip": "본문으로 건너뛰기",
+    "version": "버전 {{version}}",
     "sessions": "세션",
-    "chat": "채팅",
-    "cron": "예약 작업",
-    "bridge": "브리지",
-    "skills": "스킬",
-    "system": "시스템",
-    "openMenu": "메뉴 열기",
-    "closeMenu": "메뉴 닫기",
-    "navigation": "내비게이션",
-    "collapse": "사이드바 접기",
-    "expand": "사이드바 펼치기",
-    "language": "언어",
     "theme": {
       "light": "테마: 밝게",
       "dark": "테마: 어둡게",
@@ -32,7 +31,6 @@
     "recentSessions": "최근 세션"
   },
   "projects": {
-    "title": "프로젝트",
     "name": "이름",
     "agent": "에이전트",
     "platforms": "플랫폼",
@@ -146,7 +144,6 @@
     "removeBody": "“{{name}}” 및 저장된 키가 이 프로젝트에서 제거됩니다."
   },
   "cron": {
-    "title": "예약 작업",
     "expression": "Cron 표현식",
     "prompt": "프롬프트",
     "exec": "실행",
@@ -424,10 +421,17 @@
     "rlWindowSecsHint": "초 단위의 시간 기간",
     "log": "로그",
     "logLevel": "로그 레벨",
-    "loadFailedHint": "현재 설정을 덮어쓰지 않도록, 불러올 때까지 편집할 수 없습니다."
+    "loadFailedHint": "현재 설정을 덮어쓰지 않도록, 불러올 때까지 편집할 수 없습니다.",
+    "appearance": "화면 모드",
+    "theme": "테마",
+    "interfaceLanguage": "화면 언어",
+    "themes": {
+      "system": "기기 설정에 맞춤",
+      "light": "밝게",
+      "dark": "어둡게"
+    }
   },
   "globalProviders": {
-    "title": "제공업체",
     "subtitle": "모든 프로젝트에서 공유되는 API 제공업체를 관리합니다",
     "add": "제공업체 추가",
     "importCCSwitch": "CC-Switch에서 가져오기",
@@ -473,7 +477,6 @@
     }
   },
   "skills": {
-    "title": "스킬",
     "subtitle": "에이전트 스킬을 관리하고 새로운 스킬을 탐색합니다",
     "tab": {
       "local": "로컬 스킬",
@@ -522,6 +525,6 @@
   "notFound": {
     "title": "페이지를 찾을 수 없습니다",
     "hint": "CC-Connect에 없는 주소입니다.",
-    "home": "대시보드로 이동"
+    "home": "홈으로 이동"
   }
 }

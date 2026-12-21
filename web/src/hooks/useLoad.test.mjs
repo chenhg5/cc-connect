@@ -14,12 +14,12 @@ const project = { name: 'demo', settings: {}, workspace_mode: 'multi-workspace',
 for (const { what, route, path, go, good, shows, empty } of [
   { what: 'home', route: '/', path: '/status', good: { version: 'v9' }, shows: 'v9' },
   { what: 'projects', route: '/projects', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay', empty: 'No projects configured' },
-  { what: 'chats', route: '/chat', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay' },
-  { what: 'jobs', route: '/cron', path: '/cron', good: { jobs: [job('Morning')] }, shows: 'Morning', empty: 'No scheduled jobs' },
-  { what: 'providers', route: '/providers', path: '/providers', good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No providers configured' },
-  { what: 'suggested providers', route: '/providers', path: '/providers/presets', go: (p) => press(p, 'Presets'), good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No presets available' },
-  { what: 'skills', route: '/skills', path: '/skills', good: { projects: [{ project: 'relay', skills: [] }] }, shows: 'relay' },
-  { what: 'raw configuration', route: '/system', path: '/config', go: (p) => press(p, /Raw Config/), good: { log: 'debug' }, shows: '"log": "debug"' },
+  { what: 'chats', route: '/chats', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay' },
+  { what: 'jobs', route: '/schedule', path: '/cron', good: { jobs: [job('Morning')] }, shows: 'Morning', empty: 'No scheduled jobs' },
+  { what: 'providers', route: '/settings/providers', path: '/providers', good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No providers configured' },
+  { what: 'suggested providers', route: '/settings/providers', path: '/providers/presets', go: (p) => press(p, 'Presets'), good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No presets available' },
+  { what: 'skills', route: '/settings/skills', path: '/skills', good: { projects: [{ project: 'relay', skills: [] }] }, shows: 'relay' },
+  { what: 'raw configuration', route: '/settings', path: '/config', go: (p) => press(p, /Raw Config/), good: { log: 'debug' }, shows: '"log": "debug"' },
   { what: 'channel bindings', route: '/projects/demo', path: '/projects/demo/workspaces', go: (p) => press(p, 'Workspaces'), good: { bindings: [{ channel_key: 'k', channel_name: 'relay', workspace: '/w/a' }] }, shows: 'relay', empty: 'No channels are bound' },
 ]) {
   test(`a failure to load the ${what} is not shown as empty, and Retry loads them`, async () => {
@@ -39,7 +39,7 @@ for (const { what, route, path, go, good, shows, empty } of [
 
 test('after a failed refresh the list is marked as out of date until a refresh works', async () => {
   let answer = { jobs: [job('Morning')] };
-  const page = await app.open('/cron', { api: { '/cron': () => answer } });
+  const page = await app.open('/schedule', { api: { '/cron': () => answer } });
   const refresh = () => page.getByRole('button', { name: 'Refresh' }).click();
   const message = page.getByRole('status').getByText("This couldn't be loaded");
   const mark = main(page).getByText('This may be out of date');
@@ -78,21 +78,22 @@ async function hold(page, path) {
 }
 
 test('a newer load cancels the older one', async () => {
-  const page = await app.open('/cron', { api: { '/cron': { jobs: [job('First')] } } });
+  const page = await app.open('/schedule', { api: { '/cron': { jobs: [job('First')] } } });
   const held = await hold(page, '/cron');
   const refresh = page.getByRole('button', { name: 'Refresh' });
+  // The page and the navigation both ask.
   await refresh.click();
-  await held.arrive(1);
-  await refresh.click();
-  await held.cancel(1);
   await held.arrive(2);
-  await held.arrived[1].fulfill({ json: { ok: true, data: { jobs: [job('New')] } } });
+  await refresh.click();
+  await held.cancel(2);
+  await held.arrive(4);
+  for (const route of held.arrived.slice(2)) await route.fulfill({ json: { ok: true, data: { jobs: [job('New')] } } });
   await page.getByText('New').waitFor();
   await page.context().close();
 });
 
 test('leaving the page cancels its requests without a message', async () => {
-  const page = await app.open('/cron', { api: { '/cron': { jobs: [job('First')] } } });
+  const page = await app.open('/schedule', { api: { '/cron': { jobs: [job('First')] } } });
   const held = await hold(page, '/cron');
   await page.getByRole('button', { name: 'Refresh' }).click();
   await held.arrive(1);
@@ -115,13 +116,14 @@ test('another project cancels the requests for the one before it', async () => {
     dispatchEvent(new PopStateEvent('popstate'));
   });
   await held.cancel(1);
+  await press(page, 'Workspaces');
   await main(page).getByText('relay').waitFor();
   await page.context().close();
 });
 
 test('a refresh cancelled by closing a section is made up for when it opens again', async () => {
   let log = 'debug';
-  const page = await app.open('/system', { api: { '/config': () => ({ log }) } });
+  const page = await app.open('/settings', { api: { '/config': () => ({ log }) } });
   await press(page, /Raw Config/);
   await page.getByText('"log": "debug"').waitFor();
   log = 'warn';
@@ -140,7 +142,7 @@ test('suggestions and the raw configuration are only loaded once they are opened
   const asked = [];
   const note = (name) => () => { asked.push(name); return {}; };
   const api = { '/providers/presets': note('presets'), '/config': note('config') };
-  const providers = await app.open('/providers', { api });
+  const providers = await app.open('/settings/providers', { api });
   assert.deepEqual(asked, []);
   await press(providers, 'Presets');
   await providers.getByText('No presets available').waitFor();
@@ -150,7 +152,7 @@ test('suggestions and the raw configuration are only loaded once they are opened
   assert.deepEqual(asked, ['presets']);
   await providers.context().close();
 
-  const system = await app.open('/system', { api });
+  const system = await app.open('/settings', { api });
   assert.deepEqual(asked, ['presets']);
   await press(system, /Raw Config/);
   await main(system).locator('pre').waitFor();
@@ -160,10 +162,12 @@ test('suggestions and the raw configuration are only loaded once they are opened
 
 test('changing the language does not load everything again', async () => {
   let calls = 0;
-  const page = await app.open('/cron', { api: { '/cron': () => { calls++; return { jobs: [job('Morning')] }; } } });
-  await page.getByRole('button', { name: 'Language' }).click();
-  await page.getByRole('button', { name: 'ES', exact: true }).click();
-  await page.getByText('Tareas programadas').first().waitFor();
+  const page = await app.open('/settings', { api: { '/config': () => { calls++; return { log: 'debug' }; } } });
+  await press(page, /Raw Config/);
+  await page.getByText('"log": "debug"').waitFor();
+  await page.getByRole('combobox', { name: 'Interface language' }).click();
+  await page.getByRole('option', { name: 'Español' }).click();
+  await page.getByRole('heading', { name: 'Ajustes', exact: true }).waitFor();
   assert.equal(calls, 1);
   await page.context().close();
 });

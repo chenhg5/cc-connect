@@ -39,8 +39,8 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
         inert={!open}
         className={cn(
           'fixed top-0 right-0 h-full w-80 z-50 flex flex-col transition-transform duration-300 ease-out',
-          'bg-menu shadow-pop',
-          open ? 'translate-x-0' : 'translate-x-full',
+          'bg-menu',
+          open ? 'translate-x-0 shadow-pop' : 'translate-x-full',
         )}
       >
         {/* Header */}

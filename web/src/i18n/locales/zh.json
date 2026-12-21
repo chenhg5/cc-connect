@@ -1,20 +1,19 @@
 {
   "nav": {
-    "dashboard": "概览",
+    "home": "首页",
+    "chats": "对话",
+    "schedule": "定时任务",
     "projects": "项目",
-    "providers": "服务商",
+    "settings": "设置",
+    "general": "通用",
+    "providers": "模型服务商",
+    "skills": "技能目录",
+    "navigation": "主导航",
+    "settingsSections": "设置分类",
+    "failed": "{{count}} 个失败",
+    "skip": "跳到内容",
+    "version": "版本 {{version}}",
     "sessions": "会话",
-    "chat": "对话",
-    "cron": "定时任务",
-    "bridge": "桥接",
-    "skills": "技能",
-    "system": "系统",
-    "openMenu": "打开菜单",
-    "closeMenu": "关闭菜单",
-    "navigation": "导航菜单",
-    "collapse": "收起侧边栏",
-    "expand": "展开侧边栏",
-    "language": "语言",
     "theme": {
       "light": "主题：浅色",
       "dark": "主题：深色",
@@ -32,7 +31,6 @@
     "recentSessions": "最近会话"
   },
   "projects": {
-    "title": "项目",
     "name": "名称",
     "agent": "智能体",
     "platforms": "平台",
@@ -146,7 +144,6 @@
     "removeBody": "“{{name}}”及其保存的密钥将从此项目中移除。"
   },
   "cron": {
-    "title": "定时任务",
     "expression": "Cron 表达式",
     "prompt": "提示词",
     "exec": "执行",
@@ -424,10 +421,17 @@
     "rlWindowSecsHint": "时间窗口的秒数",
     "log": "日志",
     "logLevel": "日志级别",
-    "loadFailedHint": "当前设置加载成功前无法编辑，以免覆盖原有设置。"
+    "loadFailedHint": "当前设置加载成功前无法编辑，以免覆盖原有设置。",
+    "appearance": "外观",
+    "theme": "主题",
+    "interfaceLanguage": "界面语言",
+    "themes": {
+      "system": "跟随设备",
+      "light": "浅色",
+      "dark": "深色"
+    }
   },
   "globalProviders": {
-    "title": "服务商管理",
     "subtitle": "管理全局共享的 API 服务商，可被所有项目引用",
     "add": "添加服务商",
     "importCCSwitch": "从 CC-Switch 导入",
@@ -473,7 +477,6 @@
     }
   },
   "skills": {
-    "title": "技能",
     "subtitle": "管理 Agent 技能，发现更多推荐技能",
     "tab": {
       "local": "本地技能",
@@ -522,6 +525,6 @@
   "notFound": {
     "title": "页面不存在",
     "hint": "CC-Connect 中没有这个地址。",
-    "home": "返回概览"
+    "home": "回到首页"
   }
 }

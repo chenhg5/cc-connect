@@ -1,6 +1,7 @@
 import { ArrowClockwiseIcon, CloudSlashIcon, WarningIcon } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { errorMessageKey } from '@/lib/errorMessage';
+import { cn } from '@/lib/utils';
 import { Button } from './Button';
 import { ErrorDetails } from './ErrorNotice';
 
@@ -30,10 +31,10 @@ export function LoadError({ error, onRetry, hint }: LoadErrorProps) {
 }
 
 /** Stays beside content that couldn't be loaded again, for as long as it may be out of date. */
-export function StaleNotice({ onRetry }: { onRetry: () => void }) {
+export function StaleNotice({ onRetry, className }: { onRetry: () => void; className?: string }) {
   const { t } = useTranslation();
   return (
-    <div className="flex items-center gap-2 rounded-lg bg-group py-2 pl-3 pr-2 text-ui text-ink-2">
+    <div className={cn('flex items-center gap-2 rounded-lg bg-group py-2 pl-3 pr-2 text-ui text-ink-2', className)}>
       <WarningIcon size={16} className="shrink-0 text-warn" />
       <p className="min-w-0 flex-1">{t('errors.stale')}</p>
       <Button variant="secondary" size="sm" onClick={onRetry}>{t('setup.retry')}</Button>

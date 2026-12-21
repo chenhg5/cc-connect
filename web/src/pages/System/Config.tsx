@@ -6,14 +6,18 @@ import {
   CaretDownIcon,
   CaretRightIcon,
   FileCodeIcon,
+  SignOutIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
 import { Card, Button, ConfirmDialog, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { reloadConfig } from '@/api/status';
+import { useAuthStore } from '@/store/auth';
 import { toast } from '@/store/toast';
 import RestartDialog from '@/components/RestartDialog';
 import api from '@/api/client';
+import About from '@/components/Layout/About';
+import Appearance from '@/pages/Settings/Appearance';
 import GlobalSettings from './GlobalSettings';
 
 async function loadRawConfig(signal: AbortSignal) {
@@ -30,6 +34,7 @@ async function loadRawConfig(signal: AbortSignal) {
 
 export default function SystemConfig() {
   const { t } = useTranslation();
+  const logout = useAuthStore((s) => s.logout);
   const [showRaw, setShowRaw] = useState(false);
   const { data: raw, error, stale, reload } = useLoad(loadRawConfig, showRaw);
   const [asking, setAsking] = useState<'restart' | 'reload' | null>(null);
@@ -46,7 +51,10 @@ export default function SystemConfig() {
       <div className="flex flex-wrap gap-3">
         <Button variant="secondary" onClick={() => setAsking('reload')}><ArrowClockwiseIcon size={16} /> {t('system.reload')}</Button>
         <Button variant="danger" onClick={() => setAsking('restart')}><ArrowCounterClockwiseIcon size={16} /> {t('system.restart')}</Button>
+        <Button variant="ghost" onClick={logout}><SignOutIcon size={16} /> {t('login.logout')}</Button>
       </div>
+
+      <Appearance />
 
       {/* Global Settings */}
       <div>
@@ -86,6 +94,8 @@ export default function SystemConfig() {
           </div>
         )}
       </Card>
+
+      <About className="md:hidden" />
 
       <ConfirmDialog
         open={asking === 'reload'}

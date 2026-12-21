@@ -34,10 +34,10 @@ const places = {
     workspaces: (p) => p.locator('main').getByRole('button', { name: 'Workspaces' }).click(),
     settings: (p) => p.locator('main').getByRole('button', { name: 'Settings' }).click(),
   },
-  '/providers': { 'edit form': (p) => click(p, 'button', 'Edit: relay') },
-  '/skills': {},
-  '/chat': {},
-  '/chat/demo': {
+  '/settings/providers': { 'edit form': (p) => click(p, 'button', 'Edit: relay') },
+  '/settings/skills': {},
+  '/chats': {},
+  '/chats/demo': {
     'command list': (p) => click(p, 'button', 'Commands'),
     'command result': async (p) => {
       await p.keyboard.press('Escape');
@@ -46,8 +46,9 @@ const places = {
       await p.getByText('Pick a model').waitFor();
     },
   },
-  '/cron': { 'job form': (p) => click(p, 'button', 'Add job') },
-  '/system': { 'language list': (p) => click(p, 'button', 'Language') },
+  '/schedule': { 'job form': (p) => click(p, 'button', 'Add job') },
+  '/settings': { 'language list': (p) => click(p, 'combobox', 'Interface language') },
+  '/no/such/page': {},
 };
 
 const devices = {
@@ -91,20 +92,11 @@ for (const [device, options] of Object.entries(devices)) {
   });
 }
 
-test('the menu, the collapsed sidebar and the login page have names too', async () => {
-  const phone = await app.open('/', { ...devices.phone, api });
-  await click(phone, 'button', 'Open menu');
-  await phone.getByRole('button', { name: 'Close menu' }).waitFor();
-  await check(phone, 'the phone menu');
-  await phone.context().close();
-
-  const desktop = await app.open('/', { api });
-  await click(desktop, 'button', 'Collapse sidebar');
-  await desktop.getByRole('button', { name: 'Expand sidebar' }).waitFor();
-  await check(desktop, 'the collapsed sidebar');
-  assert.equal(await desktop.getByRole('link', { name: 'Projects', exact: true }).count(), 1);
-  await desktop.getByRole('button', { name: 'Log out' }).click();
-  await desktop.waitForURL('**/login');
-  await check(desktop, 'the login page');
-  await desktop.context().close();
+test('logging out leads to a login page with names too', async () => {
+  const page = await app.open('/settings', { api });
+  await click(page, 'button', 'Log out');
+  await page.waitForURL('**/login');
+  await page.waitForFunction(() => document.title === 'CC-Connect');
+  await check(page, 'the login page');
+  await page.context().close();
 });

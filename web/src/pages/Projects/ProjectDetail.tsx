@@ -2,7 +2,6 @@ import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useParams, Link, useNavigate } from 'react-router-dom';
 import {
-  ArrowLeftIcon,
   ArrowSquareOutIcon,
   CheckIcon,
   ClockIcon,
@@ -20,6 +19,7 @@ import {
   TreeStructureIcon,
   XIcon,
 } from '@phosphor-icons/react';
+import Page from '@/components/Layout/Page';
 import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, StaleNotice, SwitchField } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
@@ -29,6 +29,7 @@ import {
 } from '@/api/projects';
 import { listProviders, addProvider, removeProvider, activateProvider, type Provider, listGlobalProviders, type GlobalProvider, saveProviderRefs } from '@/api/providers';
 import { getHeartbeat, pauseHeartbeat, resumeHeartbeat, triggerHeartbeat, setHeartbeatInterval, type HeartbeatStatus } from '@/api/heartbeat';
+import { onRefresh } from '@/lib/refresh';
 import { formatTime, cn } from '@/lib/utils';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
@@ -217,9 +218,7 @@ export default function ProjectDetail() {
 
   useEffect(() => {
     fetchAll();
-    const handler = () => fetchAll();
-    window.addEventListener('cc:refresh', handler);
-    return () => window.removeEventListener('cc:refresh', handler);
+    return onRefresh(fetchAll);
   }, [fetchAll]);
 
   const loadWorkspaces = useCallback((signal: AbortSignal) => listWorkspaces(name!, signal), [name]);
@@ -362,20 +361,16 @@ export default function ProjectDetail() {
   ];
 
   if (loading && !project) {
-    return <Loading />;
+    return <Page title={name!} back="/projects"><Loading /></Page>;
   }
 
   return (
-    <div className="space-y-6 animate-fade-in ">
-      {/* Back + title */}
-      <div className="flex items-center gap-3">
-        <Link to="/projects" aria-label={t('common.back')} className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
-          <ArrowLeftIcon size={18} className="text-gray-400" />
-        </Link>
-        <h2 className="text-xl font-bold text-gray-900 dark:text-white">{name}</h2>
-        {project && <Badge variant="info">{project.agent_type}</Badge>}
-      </div>
-
+    <Page
+      title={name!}
+      back="/projects"
+      actions={project && <Badge variant="info">{project.agent_type}</Badge>}
+      className="space-y-6"
+    >
       {/* Tabs */}
       <div className="flex gap-2">
         {tabs.map(({ key, icon: Icon }) => (
@@ -475,7 +470,7 @@ export default function ProjectDetail() {
                       <span className="text-sm font-medium text-gray-900 dark:text-white">{p.name}</span>
                       {p.active && <Badge variant="success">{t('providers.active')}</Badge>}
                       {isGlobal(p.name) && (
-                        <Link to="/providers" className="inline-flex items-center gap-0.5 text-xs text-gray-400 hover:text-accent transition-colors">
+                        <Link to="/settings/providers" className="inline-flex items-center gap-0.5 text-xs text-gray-400 hover:text-accent transition-colors">
                           <LinkSimpleIcon size={16} /> {t('providers.global', 'global')}
                         </Link>
                       )}
@@ -532,7 +527,7 @@ export default function ProjectDetail() {
                 unlinkedGlobals.length === 0 ? (
                   <div className="py-4 text-center">
                     <p className="text-sm text-gray-500 dark:text-gray-400">{t('providers.allLinked', 'All global providers are already linked.')}</p>
-                    <Link to="/providers" className="inline-flex items-center gap-1 mt-2 text-xs text-accent hover:underline">
+                    <Link to="/settings/providers" className="inline-flex items-center gap-1 mt-2 text-xs text-accent hover:underline">
                       {t('providers.manageGlobal', 'Manage global providers')} <ArrowSquareOutIcon size={16} />
                     </Link>
                   </div>
@@ -903,6 +898,6 @@ export default function ProjectDetail() {
           else fetchAll();
         }}
       />
-    </div>
+    </Page>
   );
 }

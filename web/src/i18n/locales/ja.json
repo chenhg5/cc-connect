@@ -1,20 +1,19 @@
 {
   "nav": {
-    "dashboard": "ダッシュボード",
+    "home": "ホーム",
+    "chats": "チャット",
+    "schedule": "スケジュール",
     "projects": "プロジェクト",
-    "providers": "プロバイダー",
+    "settings": "設定",
+    "general": "一般",
+    "providers": "モデルプロバイダー",
+    "skills": "スキル一覧",
+    "navigation": "メイン",
+    "settingsSections": "設定の項目",
+    "failed": "{{count}} 件失敗",
+    "skip": "本文へ移動",
+    "version": "バージョン {{version}}",
     "sessions": "セッション",
-    "chat": "チャット",
-    "cron": "スケジュールジョブ",
-    "bridge": "ブリッジ",
-    "skills": "スキル",
-    "system": "システム",
-    "openMenu": "メニューを開く",
-    "closeMenu": "メニューを閉じる",
-    "navigation": "ナビゲーション",
-    "collapse": "サイドバーを折りたたむ",
-    "expand": "サイドバーを開く",
-    "language": "言語",
     "theme": {
       "light": "テーマ：ライト",
       "dark": "テーマ：ダーク",
@@ -32,7 +31,6 @@
     "recentSessions": "最近のセッション"
   },
   "projects": {
-    "title": "プロジェクト",
     "name": "名前",
     "agent": "エージェント",
     "platforms": "プラットフォーム",
@@ -146,7 +144,6 @@
     "removeBody": "「{{name}}」と保存されたキーがこのプロジェクトから削除されます。"
   },
   "cron": {
-    "title": "スケジュールジョブ",
     "expression": "Cron 式",
     "prompt": "プロンプト",
     "exec": "実行",
@@ -424,10 +421,17 @@
     "rlWindowSecsHint": "タイムウィンドウの秒数",
     "log": "ログ",
     "logLevel": "ログレベル",
-    "loadFailedHint": "現在の設定を上書きしないよう、読み込みが完了するまで編集できません。"
+    "loadFailedHint": "現在の設定を上書きしないよう、読み込みが完了するまで編集できません。",
+    "appearance": "外観",
+    "theme": "テーマ",
+    "interfaceLanguage": "表示言語",
+    "themes": {
+      "system": "デバイスに合わせる",
+      "light": "ライト",
+      "dark": "ダーク"
+    }
   },
   "globalProviders": {
-    "title": "プロバイダー管理",
     "subtitle": "全プロジェクトで共有できるグローバル API プロバイダーを管理",
     "add": "プロバイダーを追加",
     "importCCSwitch": "CC-Switch からインポート",
@@ -473,7 +477,6 @@
     }
   },
   "skills": {
-    "title": "スキル",
     "subtitle": "エージェントスキルの管理とおすすめスキルの発見",
     "tab": {
       "local": "ローカルスキル",
@@ -522,6 +525,6 @@
   "notFound": {
     "title": "ページが見つかりません",
     "hint": "このアドレスは CC-Connect にありません。",
-    "home": "ダッシュボードへ"
+    "home": "ホームへ戻る"
   }
 }
