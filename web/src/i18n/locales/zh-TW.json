@@ -459,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "從 CC-Switch 匯入",
-      "notFound": "未找到 CC-Switch 資料庫，請確認已安裝 CC-Switch。",
+      "notFound": "請確認執行 cc-connect 的電腦上已安裝 CC-Switch，然後重試。",
       "empty": "CC-Switch 中沒有已設定的服務商。",
       "hint": "在 CC-Switch 中找到 {{count}} 個服務商，選擇要匯入的：",
       "active": "目前",
       "exists": "已存在",
       "import": "匯入 ({{count}})",
-      "result": "匯入完成：成功 {{imported}} 個，跳過 {{skipped}} 個。"
+      "result": "匯入完成：成功 {{imported}} 個，跳過 {{skipped}} 個。",
+      "failed": "無法讀取 CC-Switch 的服務商"
     }
   },
   "skills": {
@@ -509,7 +510,10 @@
     "action": "操作沒有成功",
     "rejected": "cc-connect 沒有接受這次操作。請檢查填寫的內容，具體原因見「詳細資訊」。",
     "copyDetails": "複製詳細資訊",
-    "copied": "已複製詳細資訊"
+    "copied": "已複製詳細資訊",
+    "forbidden": "你沒有權限執行此操作。請聯絡 cc-connect 的管理者開通權限。",
+    "notFound": "cc-connect 找不到它，可能已被刪除或重新命名。請重新整理頁面。",
+    "tooMany": "短時間內請求過多。請稍候再試。"
   },
   "notFound": {
     "title": "找不到頁面",

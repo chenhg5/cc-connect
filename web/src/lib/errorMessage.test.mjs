@@ -15,10 +15,22 @@ test('a reply that is not from cc-connect counts as unreachable', () => {
   assert.equal(errorMessageKey(undefined), 'errors.unreachable');
 });
 
-test('an action refused with a 4xx answer points at the input', () => {
-  assert.equal(actionErrorKey(answered(400)), 'errors.rejected');
-  assert.equal(actionErrorKey(answered(500)), 'errors.server');
+test('an action points at the input only when that was refused', () => {
+  for (const status of [400, 409, 422]) assert.equal(actionErrorKey(answered(status)), 'errors.rejected');
+  for (const status of [405, 500, 501, 503]) assert.equal(actionErrorKey(answered(status)), 'errors.server');
   assert.equal(actionErrorKey(new TypeError('Failed to fetch')), 'errors.unreachable');
+});
+
+test('missing rights, a missing item and too many requests have their own advice', () => {
+  for (const key of [errorMessageKey, actionErrorKey]) {
+    assert.equal(key(answered(403)), 'errors.forbidden');
+    assert.equal(key(answered(404)), 'errors.notFound');
+    assert.equal(key(answered(429)), 'errors.tooMany');
+  }
+});
+
+test('a problem that cc-connect reports as text does not count as unreachable', () => {
+  assert.equal(actionErrorKey('app was not approved'), 'errors.server');
 });
 
 test('the details are the original text, and empty when there is none', () => {

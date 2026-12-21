@@ -3,11 +3,10 @@ import { create } from 'zustand';
 export interface ToastItem {
   id: number;
   text: string;
-  /** What went wrong. A toast with an error stays until it is closed. */
+  /** What went wrong. A message with an error stays until it is closed; the others go away by themselves. */
   error?: unknown;
 }
 
-const SHOW_MS = 5000;
 let nextId = 1;
 
 interface ToastState {
@@ -22,7 +21,6 @@ export const useToastStore = create<ToastState>((set, get) => ({
     const id = nextId++;
     // The same message again replaces the first one, so repeated clicks don't pile up.
     set({ items: [...get().items.filter((item) => item.text !== text), { id, text, error }].slice(-3) });
-    if (error === undefined) setTimeout(() => get().dismiss(id), SHOW_MS);
   },
   dismiss: (id) => set({ items: get().items.filter((item) => item.id !== id) }),
 }));

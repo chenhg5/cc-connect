@@ -16,22 +16,17 @@ before(async () => {
   ({ useToastStore: store, attempt, toast } = await server.ssrLoadModule('/src/store/toast.ts'));
 });
 after(async () => { await server?.close(); });
-beforeEach((t) => {
-  t.mock.timers.enable({ apis: ['setTimeout'] });
-  store.setState({ items: [] });
-});
+beforeEach(() => { store.setState({ items: [] }); });
 
 const texts = () => store.getState().items.map((item) => item.text);
 
-test('a message goes away by itself, an error stays until it is closed', async (t) => {
+test('a failed action keeps its error, and closing one message leaves the others', async () => {
   toast('Saved');
   assert.equal(await attempt(async () => { throw new Error('disk full'); }, 'Not saved'), false);
   assert.deepEqual(texts(), ['Saved', 'Not saved']);
-  t.mock.timers.tick(5000);
-  assert.deepEqual(texts(), ['Not saved']);
-  assert.equal(store.getState().items[0].error.message, 'disk full');
+  assert.equal(store.getState().items[1].error.message, 'disk full');
   store.getState().dismiss(store.getState().items[0].id);
-  assert.deepEqual(texts(), []);
+  assert.deepEqual(texts(), ['Not saved']);
 });
 
 test('an action that works shows nothing', async () => {
@@ -45,13 +40,10 @@ test('an expired sign-in shows nothing, because the login page opens', async () 
   assert.deepEqual(texts(), []);
 });
 
-test('repeating a message keeps its full time and shows it once', (t) => {
+test('repeating a message shows it once, as a new one', () => {
   toast('Saved');
-  t.mock.timers.tick(3000);
+  const [first] = store.getState().items;
   toast('Saved');
   assert.deepEqual(texts(), ['Saved']);
-  t.mock.timers.tick(3000);
-  assert.deepEqual(texts(), ['Saved']);
-  t.mock.timers.tick(2000);
-  assert.deepEqual(texts(), []);
+  assert.notEqual(store.getState().items[0].id, first.id);
 });

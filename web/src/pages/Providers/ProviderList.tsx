@@ -864,7 +864,8 @@ function CCSwitchImportModal({
   const { i18n } = useTranslation();
   const [providers, setProviders] = useState<CCSwitchProvider[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  // What cc-connect or the connection reported; undefined when nothing went wrong.
+  const [error, setError] = useState<unknown>();
   const [importError, setImportError] = useState<unknown>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
@@ -875,14 +876,14 @@ function CCSwitchImportModal({
       try {
         const data = await listCCSwitchProviders();
         if (!data.available) {
-          setError(data.error || t('globalProviders.ccSwitch.notFound'));
+          setError(data.error || '');
         } else {
           setProviders(data.providers || []);
           const selectable = (data.providers || []).filter(p => !existingNames.has(p.import_name));
           setSelected(new Set(selectable.map(p => p.id)));
         }
-      } catch {
-        setError(t('globalProviders.ccSwitch.notFound'));
+      } catch (e) {
+        setError(e);
       }
       setLoading(false);
     })();
@@ -916,16 +917,22 @@ function CCSwitchImportModal({
       <div className="space-y-4">
         {loading && <Loading className="py-8" />}
 
-        {error && <ErrorNotice title={error} message="" announce={false} />}
+        {error !== undefined && (
+          <ErrorNotice
+            title={t('globalProviders.ccSwitch.failed')}
+            message={typeof error === 'string' ? t('globalProviders.ccSwitch.notFound') : undefined}
+            error={error}
+          />
+        )}
         {importError !== null && <ErrorNotice title={t('errors.save')} error={importError} />}
 
-        {!loading && !error && providers.length === 0 && (
+        {!loading && error === undefined && providers.length === 0 && (
           <p className="text-sm text-gray-500 dark:text-gray-400 text-center py-4">
             {t('globalProviders.ccSwitch.empty')}
           </p>
         )}
 
-        {!loading && !error && providers.length > 0 && !result && (
+        {!loading && error === undefined && providers.length > 0 && !result && (
           <>
             <p className="text-sm text-gray-500 dark:text-gray-400">
               {t('globalProviders.ccSwitch.hint', { count: providers.length })}
