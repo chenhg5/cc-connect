@@ -1,6 +1,8 @@
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { ArrowRightIcon, ChatCircleIcon, RobotIcon, UserIcon } from '@phosphor-icons/react';
+import Page from '@/components/Layout/Page';
+import { chatPath } from '@/lib/paths';
 import { Card, EmptyState, Badge, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listProjects, type ProjectSummary } from '@/api/projects';
@@ -42,15 +44,11 @@ export default function ChatList() {
   const { t } = useTranslation();
   const { data: entries, error, stale, reload } = useLoad(loadChats);
 
-  if (!entries && error === undefined) return <Loading />;
-
   return (
-    <div className="animate-fade-in space-y-4 ">
-      <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('nav.chat')}</h2>
-      {stale && <StaleNotice onRetry={reload} />}
-
+    <Page title={t('nav.chats')}>
+      {stale && <StaleNotice className="mb-4" onRetry={reload} />}
       {!entries ? (
-        <LoadError error={error} onRetry={reload} />
+        error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />
       ) : entries.length === 0 ? (
         <EmptyState message={t('chat.noChats')} icon={ChatCircleIcon} />
       ) : (
@@ -61,7 +59,7 @@ export default function ChatList() {
             const ts = lastActive(latestSession);
 
             return (
-              <Link key={project.name} to={`/chat/${project.name}`}>
+              <Link key={project.name} to={chatPath(project.name)}>
                 <Card hover className="h-full flex flex-col">
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2">
@@ -108,6 +106,6 @@ export default function ChatList() {
           })}
         </div>
       )}
-    </div>
+    </Page>
   );
 }

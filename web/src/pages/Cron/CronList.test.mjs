@@ -11,7 +11,7 @@ const reason = 'open /data/crons.json: no space left on device';
 
 async function open(api) {
   let nativeDialogs = 0;
-  const page = await app.open('/cron', {
+  const page = await app.open('/schedule', {
     api: { '/projects': { projects: [{ name: 'demo' }] }, '/cron': { jobs: [job] }, ...api },
     prepare: (p) => p.on('dialog', (d) => { nativeDialogs++; return d.dismiss(); }),
   });

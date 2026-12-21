@@ -1,20 +1,19 @@
 {
   "nav": {
-    "dashboard": "總覽",
+    "home": "首頁",
+    "chats": "對話",
+    "schedule": "排程工作",
     "projects": "專案",
-    "providers": "服務商",
+    "settings": "設定",
+    "general": "一般",
+    "providers": "模型服務商",
+    "skills": "技能目錄",
+    "navigation": "主導覽",
+    "settingsSections": "設定分類",
+    "failed": "{{count}} 個失敗",
+    "skip": "跳到內容",
+    "version": "版本 {{version}}",
     "sessions": "工作階段",
-    "chat": "對話",
-    "cron": "排程工作",
-    "bridge": "橋接",
-    "skills": "技能",
-    "system": "系統",
-    "openMenu": "開啟選單",
-    "closeMenu": "關閉選單",
-    "navigation": "導覽選單",
-    "collapse": "收合側邊欄",
-    "expand": "展開側邊欄",
-    "language": "語言",
     "theme": {
       "light": "主題：淺色",
       "dark": "主題：深色",
@@ -32,7 +31,6 @@
     "recentSessions": "最近會話"
   },
   "projects": {
-    "title": "專案",
     "name": "名稱",
     "agent": "智慧代理",
     "platforms": "平台",
@@ -146,7 +144,6 @@
     "removeBody": "「{{name}}」及其儲存的金鑰將從此專案中移除。"
   },
   "cron": {
-    "title": "排程工作",
     "expression": "Cron 運算式",
     "prompt": "提示詞",
     "exec": "執行",
@@ -424,10 +421,17 @@
     "rlWindowSecsHint": "時間視窗的秒數",
     "log": "記錄",
     "logLevel": "記錄層級",
-    "loadFailedHint": "目前的設定載入成功前無法編輯，以免覆寫原有設定。"
+    "loadFailedHint": "目前的設定載入成功前無法編輯，以免覆寫原有設定。",
+    "appearance": "外觀",
+    "theme": "主題",
+    "interfaceLanguage": "介面語言",
+    "themes": {
+      "system": "跟隨裝置",
+      "light": "淺色",
+      "dark": "深色"
+    }
   },
   "globalProviders": {
-    "title": "服務商管理",
     "subtitle": "管理全域共用的 API 服務商，可被所有專案引用",
     "add": "新增服務商",
     "importCCSwitch": "從 CC-Switch 匯入",
@@ -473,7 +477,6 @@
     }
   },
   "skills": {
-    "title": "技能",
     "subtitle": "管理 Agent 技能，探索更多推薦技能",
     "tab": {
       "local": "本地技能",
@@ -522,6 +525,6 @@
   "notFound": {
     "title": "找不到頁面",
     "hint": "CC-Connect 中沒有這個網址。",
-    "home": "返回總覽"
+    "home": "回到首頁"
   }
 }

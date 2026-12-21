@@ -1,20 +1,19 @@
 {
   "nav": {
-    "dashboard": "Dashboard",
+    "home": "Home",
+    "chats": "Chats",
+    "schedule": "Schedule",
     "projects": "Projects",
-    "providers": "Providers",
+    "settings": "Settings",
+    "general": "General",
+    "providers": "Model providers",
+    "skills": "Skill catalogue",
+    "navigation": "Main",
+    "settingsSections": "Settings sections",
+    "failed": "{{count}} failed",
+    "skip": "Skip to content",
+    "version": "Version {{version}}",
     "sessions": "Sessions",
-    "chat": "Chat",
-    "cron": "Cron",
-    "bridge": "Bridge",
-    "skills": "Skills",
-    "system": "System",
-    "openMenu": "Open menu",
-    "closeMenu": "Close menu",
-    "navigation": "Navigation",
-    "collapse": "Collapse sidebar",
-    "expand": "Expand sidebar",
-    "language": "Language",
     "theme": {
       "light": "Theme: light",
       "dark": "Theme: dark",
@@ -32,7 +31,6 @@
     "recentSessions": "Recent sessions"
   },
   "projects": {
-    "title": "Projects",
     "name": "Name",
     "agent": "Agent",
     "platforms": "Platforms",
@@ -146,7 +144,6 @@
     "removeBody": "“{{name}}” and its saved key will be removed from this project."
   },
   "cron": {
-    "title": "Scheduled jobs",
     "expression": "Cron expression",
     "prompt": "Prompt",
     "exec": "Execute",
@@ -424,10 +421,17 @@
     "rlWindowSecsHint": "Time window in seconds",
     "log": "Log",
     "logLevel": "Log level",
-    "loadFailedHint": "Editing is off until your current settings load, so nothing gets overwritten."
+    "loadFailedHint": "Editing is off until your current settings load, so nothing gets overwritten.",
+    "appearance": "Appearance",
+    "theme": "Theme",
+    "interfaceLanguage": "Interface language",
+    "themes": {
+      "system": "Same as device",
+      "light": "Light",
+      "dark": "Dark"
+    }
   },
   "globalProviders": {
-    "title": "Providers",
     "subtitle": "Manage shared API providers across all projects",
     "add": "Add Provider",
     "importCCSwitch": "Import from CC-Switch",
@@ -473,7 +477,6 @@
     }
   },
   "skills": {
-    "title": "Skills",
     "subtitle": "Manage agent skills and discover new ones",
     "tab": {
       "local": "Local Skills",
@@ -522,6 +525,6 @@
   "notFound": {
     "title": "Page not found",
     "hint": "This address doesn't exist in CC-Connect.",
-    "home": "Go to the dashboard"
+    "home": "Go to Home"
   }
 }

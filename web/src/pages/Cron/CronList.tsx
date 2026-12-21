@@ -9,6 +9,7 @@ import {
   TerminalWindowIcon,
   TrashIcon,
 } from '@phosphor-icons/react';
+import Page from '@/components/Layout/Page';
 import { Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, StaleNotice, Switch, Select } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
@@ -200,18 +201,14 @@ export default function CronList() {
     setTriggeringId(null);
   };
 
-  if (!data && error === undefined) return <Loading />;
-
   return (
-    <div className="space-y-4 animate-fade-in ">
-      <div className="flex justify-between items-center">
-        <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{t('cron.title')}</h2>
-        <Button onClick={openAdd}><PlusIcon size={16} /> {t('cron.add')}</Button>
-      </div>
-      {stale && <StaleNotice onRetry={reload} />}
-
+    <Page
+      title={t('nav.schedule')}
+      actions={<Button onClick={openAdd}><PlusIcon size={16} /> {t('cron.add')}</Button>}
+    >
+      {stale && <StaleNotice className="mb-4" onRetry={reload} />}
       {!data ? (
-        <LoadError error={error} onRetry={reload} />
+        error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />
       ) : jobs.length === 0 ? (
         <EmptyState message={t('cron.noJobs')} icon={ClockIcon} />
       ) : (
@@ -454,6 +451,6 @@ export default function CronList() {
       >
         {t('cron.deleteBody', { name: deleteJob && jobName(deleteJob) })}
       </ConfirmDialog>
-    </div>
+    </Page>
   );
 }

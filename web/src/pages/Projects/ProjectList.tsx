@@ -9,6 +9,8 @@ import {
   PlusIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
+import Page from '@/components/Layout/Page';
+import { projectPath } from '@/lib/paths';
 import { Card, Badge, Button, Input, Modal, ModalFooter, EmptyState, LoadError, Loading, StaleNotice, Select } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listProjects } from '@/api/projects';
@@ -97,30 +99,23 @@ export default function ProjectList() {
     // Actually, let's guide the user to the project detail page to configure.
     setShowWizard(false);
     reload();
-    navigate(`/projects/${newProjName}`);
+    navigate(projectPath(newProjName));
   };
 
-  if (!data && error === undefined) return <Loading />;
-
   return (
-    <div className="animate-fade-in space-y-4 ">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('projects.title')}</h2>
-        <Button size="sm" onClick={openWizard}>
-          <PlusIcon size={16} /> {t('setup.addProject', 'Add project')}
-        </Button>
-      </div>
-      {stale && <StaleNotice onRetry={reload} />}
-
+    <Page
+      title={t('nav.projects')}
+      actions={<Button onClick={openWizard}><PlusIcon size={16} /> {t('setup.addProject', 'Add project')}</Button>}
+    >
+      {stale && <StaleNotice className="mb-4" onRetry={reload} />}
       {!data ? (
-        <LoadError error={error} onRetry={reload} />
+        error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />
       ) : projects.length === 0 ? (
         <EmptyState message={t('projects.noProjects')} icon={FolderIcon} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {projects.map((p) => (
-            <Link key={p.name} to={`/projects/${p.name}`}>
+            <Link key={p.name} to={projectPath(p.name)}>
               <Card hover className="h-full flex flex-col">
                 <div className="flex items-start justify-between mb-3">
                   <div className="flex items-center gap-2">
@@ -262,6 +257,6 @@ export default function ProjectList() {
           reload();
         }}
       />
-    </div>
+    </Page>
   );
 }

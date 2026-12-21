@@ -1,3 +1,5 @@
+import { serverChanged } from '@/lib/refresh';
+
 const API_BASE = '/api/v1';
 
 type UnauthorizedHandler = () => void;
@@ -44,6 +46,7 @@ class ApiClient {
     if (!json.ok) {
       throw new ApiError(json.error || 'Unknown error', res.status);
     }
+    if (method !== 'GET') serverChanged();
     return json.data as T;
   }
 

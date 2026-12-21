@@ -78,14 +78,7 @@ export default function ProviderList() {
     <div className="space-y-6 ">
       {/* Header */}
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-gray-900 dark:text-white">
-            {t('globalProviders.title')}
-          </h1>
-          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            {t('globalProviders.subtitle')}
-          </p>
-        </div>
+        <p className="text-sm text-ink-2">{t('globalProviders.subtitle')}</p>
         <div className="flex flex-wrap gap-2">
           <Button variant="secondary" onClick={() => setShowCCSwitchModal(true)}>
             <DownloadSimpleIcon size={16} /> {t('globalProviders.importCCSwitch')}

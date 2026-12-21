@@ -7,6 +7,8 @@ import {
   FolderIcon,
   StackIcon,
 } from '@phosphor-icons/react';
+import Page from '@/components/Layout/Page';
+import { chatPath } from '@/lib/paths';
 import { StatCard, Badge, EmptyState, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { getStatus } from '@/api/status';
@@ -32,11 +34,13 @@ export default function Dashboard() {
   const { t } = useTranslation();
   const { data, error, stale, reload } = useLoad(loadDashboard);
 
-  if (!data) return error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />;
+  if (!data) {
+    return <Page title={t('nav.home')}>{error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />}</Page>;
+  }
   const { status, projects, recentSessions } = data;
 
   return (
-    <div className="space-y-8 animate-fade-in ">
+    <Page title={t('nav.home')} className="space-y-8">
       {stale && <StaleNotice onRetry={reload} />}
       {/* Stats */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -66,7 +70,7 @@ export default function Dashboard() {
             {projects.slice(0, MAX_ITEMS).map((p) => (
               <Link
                 key={p.name}
-                to={`/chat/${p.name}`}
+                to={chatPath(p.name)}
                 className="block p-4 rounded-xl border border-gray-200/80 dark:border-white/[0.06] bg-white dark:bg-white/[0.02] hover:border-accent/40 hover:shadow-md hover:shadow-accent/5 transition-all"
               >
                 <div className="flex items-center gap-2.5 mb-3">
@@ -100,7 +104,7 @@ export default function Dashboard() {
             <ChatCircleIcon size={16} className="text-gray-400" />
             {t('dashboard.recentSessions')}
           </h3>
-          <Link to="/chat" className="text-xs text-accent hover:underline flex items-center gap-0.5">
+          <Link to="/chats" className="text-xs text-accent hover:underline flex items-center gap-0.5">
             {t('common.viewAll')} <CaretRightIcon size={16} />
           </Link>
         </div>
@@ -113,7 +117,7 @@ export default function Dashboard() {
             {recentSessions.map((sess) => (
               <Link
                 key={`${sess.project}-${sess.id}`}
-                to={`/chat/${sess.project}?session=${encodeURIComponent(sess.id)}`}
+                to={chatPath(sess.project, sess.id)}
                 className="block p-4 rounded-xl border border-gray-200/80 dark:border-white/[0.06] bg-white dark:bg-white/[0.02] hover:border-accent/40 hover:shadow-md hover:shadow-accent/5 transition-all"
               >
                 <div className="flex items-center gap-2.5 mb-3">
@@ -137,6 +141,6 @@ export default function Dashboard() {
           </div>
         )}
       </section>
-    </div>
+    </Page>
   );
 }

@@ -1,20 +1,19 @@
 {
   "nav": {
-    "dashboard": "Panel",
+    "home": "Inicio",
+    "chats": "Chats",
+    "schedule": "Tareas",
     "projects": "Proyectos",
-    "providers": "Proveedores",
+    "settings": "Ajustes",
+    "general": "General",
+    "providers": "Proveedores de modelos",
+    "skills": "Catálogo de habilidades",
+    "navigation": "Principal",
+    "settingsSections": "Secciones de ajustes",
+    "failed": "{{count}} con error",
+    "skip": "Saltar al contenido",
+    "version": "Versión {{version}}",
     "sessions": "Sesiones",
-    "chat": "Chat",
-    "cron": "Tareas programadas",
-    "bridge": "Puente",
-    "skills": "Habilidades",
-    "system": "Sistema",
-    "openMenu": "Abrir menú",
-    "closeMenu": "Cerrar menú",
-    "navigation": "Navegación",
-    "collapse": "Contraer la barra lateral",
-    "expand": "Expandir la barra lateral",
-    "language": "Idioma",
     "theme": {
       "light": "Tema: claro",
       "dark": "Tema: oscuro",
@@ -32,7 +31,6 @@
     "recentSessions": "Sesiones recientes"
   },
   "projects": {
-    "title": "Proyectos",
     "name": "Nombre",
     "agent": "Agente",
     "platforms": "Plataformas",
@@ -146,7 +144,6 @@
     "removeBody": "«{{name}}» y su clave guardada se quitarán de este proyecto."
   },
   "cron": {
-    "title": "Tareas programadas",
     "expression": "Expresión cron",
     "prompt": "Indicación",
     "exec": "Ejecutar",
@@ -424,10 +421,17 @@
     "rlWindowSecsHint": "Ventana de tiempo en segundos",
     "log": "Registro",
     "logLevel": "Nivel de registro",
-    "loadFailedHint": "No se puede editar hasta que se carguen los ajustes actuales, para no sobrescribirlos."
+    "loadFailedHint": "No se puede editar hasta que se carguen los ajustes actuales, para no sobrescribirlos.",
+    "appearance": "Apariencia",
+    "theme": "Tema",
+    "interfaceLanguage": "Idioma de la interfaz",
+    "themes": {
+      "system": "Igual que el dispositivo",
+      "light": "Claro",
+      "dark": "Oscuro"
+    }
   },
   "globalProviders": {
-    "title": "Gestión de proveedores",
     "subtitle": "Administra proveedores de API compartidos globalmente entre todos los proyectos",
     "add": "Agregar proveedor",
     "importCCSwitch": "Importar desde CC-Switch",
@@ -473,7 +477,6 @@
     }
   },
   "skills": {
-    "title": "Habilidades",
     "subtitle": "Gestiona las habilidades del agente y descubre nuevas",
     "tab": {
       "local": "Locales",
@@ -522,6 +525,6 @@
   "notFound": {
     "title": "Página no encontrada",
     "hint": "Esta dirección no existe en CC-Connect.",
-    "home": "Ir al panel"
+    "home": "Ir a Inicio"
   }
 }

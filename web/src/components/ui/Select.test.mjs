@@ -10,7 +10,7 @@ const list = (page) => page.locator('.popup:popover-open');
 const projects = { projects: [{ name: 'demo', agent_type: 'codex', platforms: [], sessions_count: 0 }] };
 
 async function openJobForm(options) {
-  const page = await app.open('/cron', { api: { '/projects': projects, '/cron': { jobs: [] } }, ...options });
+  const page = await app.open('/schedule', { api: { '/projects': projects, '/cron': { jobs: [] } }, ...options });
   await page.getByRole('button', { name: 'Add job' }).first().click();
   return page;
 }

@@ -1,96 +1,29 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { Outlet, useLocation } from 'react-router-dom';
+import { Outlet, useMatch } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { useNavStatus } from '@/hooks/useNavStatus';
 import Sidebar from './Sidebar';
-import Header from './Header';
-import Footer from './Footer';
-import { cn } from '@/lib/utils';
+import TabBar from './TabBar';
 
-const SIDEBAR_DRAWER_ID = 'app-sidebar-drawer';
-const DESKTOP_QUERY = '(min-width: 768px)';
-
+/** The frame around every page: the navigation and the page itself, which is built from `Page`. */
 export default function Layout() {
-  const { pathname } = useLocation();
-  const [mobileOpen, setMobileOpen] = useState(false);
-  const menuButtonRef = useRef<HTMLButtonElement>(null);
-  const restoreFocusRef = useRef(false);
-  const wasOpenRef = useRef(false);
-
-  const closeDrawer = useCallback((restoreFocus = false) => {
-    restoreFocusRef.current = restoreFocus;
-    setMobileOpen(false);
-  }, []);
-
-  // Post-commit focus restore: runs after `inert` has been removed from the content area.
-  useEffect(() => {
-    if (wasOpenRef.current && !mobileOpen && restoreFocusRef.current) {
-      menuButtonRef.current?.focus();
-    }
-    wasOpenRef.current = mobileOpen;
-    if (!mobileOpen) restoreFocusRef.current = false;
-  }, [mobileOpen]);
-
-  // Close on route change.
-  useEffect(() => {
-    closeDrawer(false);
-  }, [pathname, closeDrawer]);
-
-  // Close when the viewport crosses into desktop so no stale drawer/backdrop lingers.
-  useEffect(() => {
-    const mql = window.matchMedia(DESKTOP_QUERY);
-    const onChange = (e: MediaQueryListEvent) => {
-      if (e.matches) closeDrawer(false);
-    };
-    mql.addEventListener('change', onChange);
-    return () => mql.removeEventListener('change', onChange);
-  }, [closeDrawer]);
-
-  // Close on Escape while open.
-  useEffect(() => {
-    if (!mobileOpen) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') closeDrawer(true);
-    };
-    document.addEventListener('keydown', onKeyDown);
-    return () => document.removeEventListener('keydown', onKeyDown);
-  }, [mobileOpen, closeDrawer]);
+  const { t } = useTranslation();
+  const { projects, failedJobs } = useNavStatus();
+  // An open chat needs the height, above all with the keyboard on screen. Its back button leads out.
+  const inChat = useMatch('/chats/:name/*');
 
   return (
-    <div
-      className={cn(
-        'flex h-screen supports-[height:100dvh]:h-dvh overflow-hidden',
-        'bg-canvas',
-      )}
-    >
-      {/* Mobile drawer backdrop */}
-      <div
-        aria-hidden="true"
-        onClick={() => closeDrawer(false)}
-        className={cn(
-          'fixed inset-0 z-[60] touch-none md:hidden bg-scrim',
-          'transition-opacity duration-300 ease-out',
-          mobileOpen ? 'opacity-100' : 'opacity-0 pointer-events-none',
-        )}
-      />
-      <Sidebar
-        id={SIDEBAR_DRAWER_ID}
-        mobileOpen={mobileOpen}
-        onClose={() => closeDrawer(true)}
-        onNavigate={(isActiveRoute) => closeDrawer(isActiveRoute)}
-      />
-      <div inert={mobileOpen} className="flex-1 flex flex-col overflow-hidden min-w-0">
-        <Header
-          menuButtonRef={menuButtonRef}
-          menuOpen={mobileOpen}
-          menuControlsId={SIDEBAR_DRAWER_ID}
-          onMenuClick={() => setMobileOpen((open) => !open)}
-        />
-        <main className="flex-1 overflow-y-auto p-4 md:p-6 flex flex-col min-h-0">
-          <div className="flex-1 flex flex-col">
-            <Outlet />
-          </div>
-          <Footer />
-        </main>
-      </div>
+    <div className="flex h-screen flex-col overflow-hidden bg-canvas pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] supports-[height:100dvh]:h-dvh md:flex-row">
+      <a
+        href="#content"
+        className="fixed left-2 top-2 z-50 -translate-y-16 rounded-md bg-menu px-3 py-2 text-sm font-medium shadow-pop focus:translate-y-0"
+      >
+        {t('nav.skip')}
+      </a>
+      <Sidebar projects={projects} failedJobs={failedJobs} />
+      <main id="content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
+        <Outlet />
+      </main>
+      {!inChat && <TabBar failedJobs={failedJobs} />}
     </div>
   );
 }
