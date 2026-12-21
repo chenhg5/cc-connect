@@ -206,6 +206,9 @@
     "noJobsHint": "A job sends a prompt to an agent or runs a command at the times you choose.",
     "runResult": "{{name}}: {{result}}",
     "resultUnknown": "Couldn't confirm the result. Refresh to check.",
+    "runAgainTitle": "Run this job again?",
+    "runAgainBody": "The previous run of “{{name}}” may still be going. Another one could do the same work twice.",
+    "runAgain": "Run anyway",
     "runOnSchedule": "Run {{name}} on schedule"
   },
   "heartbeat": {

@@ -203,6 +203,9 @@
     "noJobsHint": "任务会在你选定的时间向编程助手发送提示，或运行一条命令。",
     "runResult": "{{name}}：{{result}}",
     "resultUnknown": "没能确认运行结果，请刷新查看。",
+    "runAgainTitle": "再次运行这个任务？",
+    "runAgainBody": "“{{name}}”的上一次运行可能还没结束，再运行一次可能会重复执行。",
+    "runAgain": "仍然运行",
     "runOnSchedule": "按计划运行：{{name}}"
   },
   "heartbeat": {

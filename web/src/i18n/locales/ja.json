@@ -203,6 +203,9 @@
     "noJobsHint": "ジョブは、指定した時刻にエージェントへプロンプトを送るか、コマンドを実行します。",
     "runResult": "{{name}}：{{result}}",
     "resultUnknown": "結果を確認できませんでした。更新して確認してください。",
+    "runAgainTitle": "このジョブをもう一度実行しますか？",
+    "runAgainBody": "「{{name}}」の前回の実行がまだ続いている可能性があります。もう一度実行すると、同じ処理が重複することがあります。",
+    "runAgain": "それでも実行",
     "runOnSchedule": "スケジュールどおりに実行：{{name}}"
   },
   "heartbeat": {

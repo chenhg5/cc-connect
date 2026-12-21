@@ -146,7 +146,6 @@ test('the watching ends when the result can\'t be read, and says so', async () =
   await pass(20);
   await visible(page, unknownResult).first().waitFor();
   assert.equal(await page.getByRole('status').getByText(unknownResult).count(), 1);
-  assert.equal(await runNow(page).isEnabled(), true);
   const { reads } = calls;
   await pass(60);
   // The navigation reads the jobs once a minute.
@@ -172,6 +171,69 @@ test('the watching ends when there is no result for a long time, and Refresh sho
   await page.getByRole('button', { name: 'Refresh' }).click();
   await visible(page, 'Succeeded').waitFor();
   assert.equal(await visible(page, unknownResult).count(), 0);
+  await page.context().close();
+});
+
+// The two ways in which the watching ends without a result, and what makes them happen.
+for (const [why, seconds, answer] of [
+  ['failed checks', 20, ({ runs }) => (runs ? refusal(500, 'broken') : { jobs: [job] })],
+  ['a long time', 650, () => ({ jobs: [job] })],
+]) {
+  test(`after ${why} without a result, another run has to be confirmed`, async () => {
+    for (const options of [{}, phone]) {
+      const { page, calls, pass } = await openWithClock(answer, options);
+      const start = async () => {
+        if (options !== phone) return runNow(page).click();
+        await page.getByRole('button', { name: 'More actions: Morning' }).tap();
+        await page.getByRole('menuitem', { name: 'Run now' }).tap();
+      };
+      const question = page.getByRole('alertdialog', { name: 'Run this job again?' });
+      await start();
+      await pass(seconds);
+      await visible(page, unknownResult).first().waitFor();
+
+      await start();
+      await question.waitFor();
+      await question.getByRole('button', { name: 'Cancel' }).click();
+      await question.waitFor({ state: 'detached' });
+      assert.equal(calls.runs, 1);
+      assert.equal(await visible(page, unknownResult).count() > 0, true);
+
+      await start();
+      await question.getByRole('button', { name: 'Run anyway' }).evaluate((n) => { n.click(); n.click(); });
+      await visible(page, 'Running').waitFor();
+      await question.waitFor({ state: 'detached' });
+      assert.equal(calls.runs, 2);
+      await page.context().close();
+    }
+  });
+}
+
+test('a second run that is refused doesn\'t hide that the first may still be going', async () => {
+  const { page, pass } = await openWithClock(() => ({ jobs: [job] }));
+  await runNow(page).click();
+  await pass(650);
+  await visible(page, unknownResult).first().waitFor();
+  await page.route('**/cron/j1/exec', (route) => route.fulfill({ status: 500, json: { ok: false, error: 'busy' } }));
+  await runNow(page).click();
+  await page.getByRole('button', { name: 'Run anyway' }).click();
+  await page.getByRole('alert').getByText("This didn't work").waitFor();
+  assert.ok(await visible(page, unknownResult).count() > 0);
+  await page.context().close();
+});
+
+test('a run is still known after a visit to another page', async () => {
+  const { page, calls, pass } = await openWithClock(() => ({ jobs: [job] }));
+  await runNow(page).click();
+  await visible(page, 'Running').waitFor();
+  const places = page.getByRole('navigation');
+  await places.getByRole('link', { name: 'Home' }).click();
+  await places.getByRole('link', { name: 'Schedule' }).click();
+  await visible(page, 'Running').waitFor();
+  assert.equal(await runNow(page).isDisabled(), true);
+  const { reads } = calls;
+  await pass(7);
+  assert.ok(calls.reads > reads);
   await page.context().close();
 });
 
