@@ -472,6 +472,9 @@ type Engine struct {
 	eventIdleTimeout    time.Duration
 	staleLockBreakAfter time.Duration // busy-lock stale-break threshold; 0 disables
 	maxTurnTime         time.Duration // absolute wall-clock cap per turn (0 = disabled)
+
+	recoverStalledTerminalTurn bool
+
 	// agentSessionIdleTimeoutNanos 在单轮正常结束后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下次继续恢复。
 	agentSessionIdleTimeoutNanos atomic.Int64
@@ -757,6 +760,9 @@ type interactiveState struct {
 	pendingProviderAdd     *pendingProviderAddState
 	lastAutoCompressAt     time.Time
 	lastAutoCompressTokens int
+
+	terminalTurn           *terminalTurn // guarded by mu
+	recoveringTerminalTurn bool          // guarded by mu
 
 	// sessionModel is the per-session model override the live agent session
 	// was started with (model_scope = "session"); empty means the agent
@@ -1080,6 +1086,10 @@ func (s *interactiveState) isStopped() bool {
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.markStoppedLocked()
+}
+
+func (s *interactiveState) markStoppedLocked() {
 	if s.stopped {
 		return
 	}
@@ -4232,6 +4242,19 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 			return
 		}
+		if retirement, recovering := e.claimStalledTerminalTurn(interactiveKey, session); recovering {
+			if retirement != nil {
+				slog.Warn("stalled foreground event loop retired after its terminal result was queued")
+				err := e.closeStalledTerminalTurn(interactiveKey, retirement)
+				if err == nil && session.ownsBusyLock(retirement.generation) {
+					lockGen = retirement.generation
+					goto sessionLocked
+				}
+				session.Unlock(retirement.generation)
+			}
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgStalledTerminalTurnResend))
+			return
+		}
 		// ── busy stale-lock self-heal (custom 2026-09-12) ──────────────────
 		// Agent process dead + busy flag still held = black-hole turn (leaked
 		// lock). Break it and process this message in a fresh turn instead of
@@ -4303,6 +4326,10 @@ func (e *Engine) dispatchAgentMessage(p Platform, msg *Message, agent Agent, ses
 		if g, ok := session.TryLock(); ok {
 			lockGen = g
 			goto sessionLocked
+		}
+		if st != nil && st.isRecoveringTerminalTurn() {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgStalledTerminalTurnResend))
+			return
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgPreviousProcessing))
 		return
@@ -4619,11 +4646,11 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 	defer e.interactiveMu.Unlock()
 	if state := e.interactiveStates[key]; state != nil {
 		state.mu.Lock()
-		// A dead-process restart keeps its queue. An explicit reset drops
-		// it, so messages for the new session need a separate placeholder.
-		acceptsQueued := !state.stopped || state.restartQueuedOnExit
+		// A dead-process restart keeps its queue. A terminal-stall
+		// recovery keeps its state installed until teardown completes.
+		keepState := !state.stopped || state.restartQueuedOnExit || state.recoveringTerminalTurn
 		state.mu.Unlock()
-		if acceptsQueued {
+		if keepState {
 			return
 		}
 	}
@@ -5756,6 +5783,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	state.silentEmpty = msg.SilentEmpty
 	state.sideText = ""
 	as := state.agentSession // capture under lock to avoid race with cleanup
+	terminal := e.beginTerminalTurnLocked(state, lockGen, !sideRun)
 	state.mu.Unlock()
 
 	// Run Send concurrently with processInteractiveEvents. Some agents block inside
@@ -5765,7 +5793,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	go func() {
 		session.RecordAgentPrompt(promptContent, len(msg.Images) > 0 || len(msg.Files) > 0)
 		err := e.sendInteractiveAgent(as, promptContent, msg.MessageID, msg.Images, msg.Files,
-			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID)
+			msg.committedVoiceReceipt, msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID, terminal)
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
@@ -6512,12 +6540,18 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 		state.mu.Lock()
 		pending := state.pending
 		state.pending = nil
+		recoveringTerminalTurn := state.recoveringTerminalTurn
+		taskSessionKey, taskMessageID := state.currentTaskSessionKey, state.currentMessageID
 		state.mu.Unlock()
 		if pending != nil {
 			pending.resolve()
 		}
 
-		if !preserveQueued || e.ctx.Err() != nil {
+		if recoveringTerminalTurn {
+			e.taskStatuses.Transition(taskSessionKey, taskMessageID, TaskFailed)
+			// A queued message's platform delivery must not delay recovery.
+			go e.notifyDroppedQueuedMessagesWithText(state, e.i18n.T(MsgStalledTerminalTurnResend))
+		} else if !preserveQueued || e.ctx.Err() != nil {
 			e.notifyDroppedQueuedMessages(state, fmt.Errorf("session reset"))
 		}
 	}
@@ -7706,7 +7740,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
+	_, supportsTerminalDelivery := state.agentSession.(terminalDeliverySender)
+	trackTerminal := e.recoverStalledTerminalTurn && supportsTerminalDelivery && state.laneKey != "" && !e.busyMessageSteer.Load()
 	state.mu.Unlock()
+	if trackTerminal {
+		state.tickTerminalTurn(lockGen, false)
+		defer state.tickTerminalTurn(lockGen, true)
+	}
 	if msgID != "" {
 		state.mu.Lock()
 		state.currentMessageID = msgID
@@ -7922,7 +7962,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 	events := agentSession.Events()
 	stopCh := state.stopSignal()
+	var heartbeat <-chan time.Time
+	if trackTerminal {
+		ticker := time.NewTicker(terminalTurnHeartbeat)
+		defer ticker.Stop()
+		heartbeat = ticker.C
+	}
 	for {
+		if trackTerminal && !state.tickTerminalTurn(lockGen, false) {
+			sp.discard()
+			return
+		}
 		var event Event
 		var ok bool
 
@@ -7934,6 +7984,8 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		}
 
 		select {
+		case <-heartbeat:
+			continue
 		case <-heldEditCh:
 			cp.flushHeldEdit()
 			continue
@@ -7948,6 +8000,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		case event, ok = <-events:
 			if !ok {
 				goto channelClosed
+			}
+			if trackTerminal {
+				state.tickTerminalTurn(lockGen, event.Type == EventError || (event.Type == EventResult && event.Done))
 			}
 		case err := <-pendingSend:
 			pendingSend = nil
@@ -9584,6 +9639,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				state.steerStarting = true
 				state.steerAdmissionClosed = true
 				state.steerHandoff = true
+				terminal := e.beginTerminalTurnLocked(state, lockGen, !synthetic && !queued.alreadySent)
 				state.mu.Unlock()
 				nextSend := make(chan error, 1)
 				if queued.alreadySent {
@@ -9598,7 +9654,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 							session.RecordAgentPrompt(queuedPrompt, len(queued.images) > 0 || len(queued.files) > 0)
 						}
 						err := e.sendInteractiveAgent(as, queuedPrompt, queued.messageID, queued.images, queued.files,
-							queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+							queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID, terminal)
 						if err != nil {
 							session.ClearAgentPrompt()
 						}
@@ -10122,6 +10178,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			return false
 		}
 		state.queuedDispatch = nil
+		terminal := e.beginTerminalTurnLocked(state, lockGen, !queued.alreadySent)
 		e.taskStatuses.Transition(queued.msgSessionKey, queued.messageID, TaskRunning)
 		if queued.alreadySent {
 			sendDone <- nil
@@ -10130,7 +10187,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 			go func() {
 				session.RecordAgentPrompt(prompt, len(queued.images) > 0 || len(queued.files) > 0)
 				err := e.sendInteractiveAgent(as, prompt, queued.messageID, queued.images, queued.files,
-					queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID)
+					queued.committedVoiceReceipt, queued.committedInboundReceipt, queued.platform, queued.msgSessionKey, queued.userID, terminal)
 				if err != nil {
 					session.ClearAgentPrompt()
 				}
@@ -10417,6 +10474,9 @@ func (e *Engine) cmdPs(p Platform, msg *Message, args []string) {
 		e.kickBusySteerDispatcher(state, session, sessions)
 		return
 	}
+	// An explicit supplement can start more work on this process. The
+	// original prompt's result can no longer certify that it has finished.
+	state.terminalTurn = nil
 	state.mu.Unlock()
 	// A per-turn session would spawn a second process on the same conversation
 	// if Send ran now, so queue the P.S. as the next turn instead. Native steer
@@ -10584,7 +10644,7 @@ func (e *Engine) settleLaneAfterTurn(state *interactiveState, sessions *SessionM
 	}
 	state.mu.Lock()
 	laneKey := state.laneKey
-	stopped := state.stoppedByUser
+	stopped := state.stoppedByUser || state.recoveringTerminalTurn
 	state.mu.Unlock()
 	if laneKey == "" || stopped {
 		return
@@ -15935,6 +15995,7 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 	pending := state.pending
 	state.pending = nil
 	state.pendingUserInput = nil // a cancelled turn can no longer accept answers
+	state.terminalTurn = nil
 	agentSession := state.agentSession
 	closePlatform := state.platform
 	closeReplyCtx := state.replyCtx

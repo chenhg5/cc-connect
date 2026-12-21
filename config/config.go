@@ -117,6 +117,9 @@ type Config struct {
 	IdleTimeoutMins    *int                    `toml:"idle_timeout_mins,omitempty"`  // max minutes between consecutive agent events; 0 = no timeout; default 120
 	BusyTimeoutMins    *int                    `toml:"busy_timeout_mins,omitempty"`  // minutes a dead agent's session busy lock may be held before the next message breaks it; 0 = disable; default 2
 	MaxTurnTimeMins    *int                    `toml:"max_turn_time_mins,omitempty"` // absolute wall-clock cap per turn in minutes; 0 = disabled (default)
+
+	RecoverStalledTerminalTurn bool `toml:"recover_stalled_terminal_turn,omitempty"`
+
 	// StopHookEvent selects the hook event emitted when /stop ends an agent
 	// turn. Accepted values:
 	//
@@ -4040,6 +4043,9 @@ func GetGlobalSettings() map[string]any {
 		result["idle_timeout_mins"] = *cfg.IdleTimeoutMins
 	} else {
 		result["idle_timeout_mins"] = 120
+	}
+	if cfg.RecoverStalledTerminalTurn {
+		result["recover_stalled_terminal_turn"] = true
 	}
 	if cfg.MaxTurnTimeMins != nil {
 		result["max_turn_time_mins"] = *cfg.MaxTurnTimeMins

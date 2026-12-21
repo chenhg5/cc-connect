@@ -1,11 +1,14 @@
 package core
 
-import "errors"
+import (
+	"errors"
+	"time"
+)
 
 // sendInteractiveAgent is the sole AgentSession.Send handoff for an accepted
 // interactive message. A committed voice retains its generation while it is
 // queued; every send path must consume or abandon that receipt here.
-func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, voiceReceipt, inboundReceipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, voiceReceipt, inboundReceipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string, terminal *terminalTurn) error {
 	if voiceReceipt != nil {
 		defer e.admissions.abandonVoice(voiceReceipt)
 	}
@@ -24,6 +27,14 @@ func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string,
 		if err := e.admissions.handoffInbound(inboundReceipt, p, sessionKey, actorID); err != nil {
 			return err
 		}
+	}
+	if sender, ok := as.(terminalDeliverySender); terminal != nil && ok {
+		err := sender.SendWithTerminalDelivery(prompt, messageID, images, files, func() {
+			delivered := time.Now()
+			terminal.deliveredAt.CompareAndSwap(nil, &delivered)
+		})
+		terminal.sent.Store(err == nil)
+		return err
 	}
 	return as.Send(prompt, messageID, images, files)
 }

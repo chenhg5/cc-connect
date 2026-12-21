@@ -74,6 +74,11 @@
 # 默认 2（略高于 120 秒优雅停止等待）。设 0 关闭该自愈。
 # busy_timeout_mins = 2
 
+# Optional recovery when a foreground event loop stalls with its attributed
+# terminal result queued. The next incoming message can recover the session
+# after two minutes without loop progress. Requires adapter support.
+# recover_stalled_terminal_turn = false
+
 [log]
 level = "info" # debug, info, warn, error
 
