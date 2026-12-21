@@ -1,9 +1,9 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CircleNotchIcon, FloppyDiskIcon } from '@phosphor-icons/react';
-import { Card, Button, Input, LoadError, SwitchField, Select } from '@/components/ui';
+import { FloppyDiskIcon } from '@phosphor-icons/react';
+import { Card, Button, Input, LoadError, Loading, SwitchField, Select } from '@/components/ui';
 import { getGlobalSettings, updateGlobalSettings, type GlobalSettings as GS } from '@/api/settings';
-import { cn } from '@/lib/utils';
+import { attempt, toast } from '@/store/toast';
 
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
 const ATTACHMENT_OPTS = ['', 'on', 'off'];
@@ -25,7 +25,6 @@ export default function GlobalSettings() {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [msg, setMsg] = useState('');
   const [loadError, setLoadError] = useState<unknown>(null);
 
   const [language, setLanguage] = useState('en');
@@ -69,37 +68,28 @@ export default function GlobalSettings() {
 
   const handleSave = async () => {
     setSaving(true);
-    setMsg('');
-    try {
-      await updateGlobalSettings({
-        language,
-        attachment_send: attachmentSend,
-        log_level: logLevel,
-        idle_timeout_mins: idleTimeout,
-        thinking_messages: thinkingMessages,
-        thinking_max_len: thinkingMaxLen,
-        tool_messages: toolMessages,
-        tool_max_len: toolMaxLen,
-        stream_preview_enabled: spEnabled,
-        stream_preview_interval_ms: spInterval,
-        rate_limit_max_messages: rlMax,
-        rate_limit_window_secs: rlWindow,
-      });
-      setMsg(t('common.success'));
-      setTimeout(() => setMsg(''), 3000);
-    } catch (e: any) {
-      setMsg(e.message || 'Error');
-    } finally {
-      setSaving(false);
-    }
+    const saved = await attempt(() => updateGlobalSettings({
+      language,
+      attachment_send: attachmentSend,
+      log_level: logLevel,
+      idle_timeout_mins: idleTimeout,
+      thinking_messages: thinkingMessages,
+      thinking_max_len: thinkingMaxLen,
+      tool_messages: toolMessages,
+      tool_max_len: toolMaxLen,
+      stream_preview_enabled: spEnabled,
+      stream_preview_interval_ms: spInterval,
+      rate_limit_max_messages: rlMax,
+      rate_limit_window_secs: rlWindow,
+    }), t('errors.save'));
+    setSaving(false);
+    if (saved) toast(t('common.saved'));
   };
 
   if (loading) {
     return (
       <Card>
-        <div className="flex items-center gap-2 text-gray-400 animate-pulse py-8 justify-center">
-          <CircleNotchIcon size={16} className="animate-spin" /> {t('common.loading', 'Loading...')}
-        </div>
+        <Loading />
       </Card>
     );
   }
@@ -229,9 +219,6 @@ export default function GlobalSettings() {
         <Button loading={saving} onClick={handleSave}>
           <FloppyDiskIcon size={16} /> {t('common.save')}
         </Button>
-        {msg && (
-          <p className={cn('text-sm mt-2', msg === t('common.success') ? 'text-accent' : 'text-red-500')}>{msg}</p>
-        )}
       </div>
     </div>
   );

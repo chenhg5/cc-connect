@@ -8,7 +8,7 @@ import {
   SparkleIcon,
   StarIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button } from '@/components/ui';
+import { Card, Badge, Button, Loading } from '@/components/ui';
 import {
   listSkills, fetchSkillPresets,
   type ProjectSkills, type SkillPreset,
@@ -127,11 +127,7 @@ function LocalSkills({
   t: (k: string, opts?: any) => string;
 }) {
   if (loading) {
-    return (
-      <div className="flex justify-center py-16">
-        <div className="animate-spin rounded-full h-6 w-6 border-2 border-accent border-t-transparent" />
-      </div>
-    );
+    return <Loading />;
   }
 
   if (projects.length === 0) {
@@ -252,11 +248,7 @@ function RecommendedSkills({
   lang: string;
 }) {
   if (loading) {
-    return (
-      <div className="flex justify-center py-16">
-        <div className="animate-spin rounded-full h-6 w-6 border-2 border-accent border-t-transparent" />
-      </div>
-    );
+    return <Loading />;
   }
 
   if (presets.length === 0) {

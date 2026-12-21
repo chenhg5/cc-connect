@@ -126,6 +126,36 @@
   }
 }
 
+/* Holds the toasts: above everything, and only the toasts themselves take clicks. */
+.toaster {
+  position: fixed;
+  inset: auto 16px max(16px, env(safe-area-inset-bottom));
+  margin: 0 auto !important;
+  width: auto;
+  max-width: 440px;
+  border: 0;
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+  pointer-events: none;
+}
+.toaster:popover-open {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.loading {
+  animation: appear 0.15s 0.3s both;
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
 /* Code colours */
 .hljs-keyword,
 .hljs-selector-tag,

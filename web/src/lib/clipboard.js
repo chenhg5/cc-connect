@@ -16,8 +16,9 @@ export async function copyText(text) {
   area.setAttribute('readonly', '');
   area.style.position = 'fixed';
   area.style.opacity = '0';
-  document.body.appendChild(area);
   const focused = document.activeElement;
+  // Everything outside an open dialog is inert, so the text can only be selected inside it.
+  (focused?.closest?.('dialog') ?? document.body).appendChild(area);
   area.select();
   try {
     return document.execCommand('copy');

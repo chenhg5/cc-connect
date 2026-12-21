@@ -9,12 +9,13 @@ import {
   DeviceMobileIcon,
   XCircleIcon,
 } from '@phosphor-icons/react';
-import { Button } from '@/components/ui';
+import { Button, ErrorNotice } from '@/components/ui';
 import {
   setupFeishuBegin, setupFeishuPoll, setupFeishuSave,
   setupWeixinBegin, setupWeixinPoll, setupWeixinSave,
 } from '@/api/setup';
 import { restartSystem } from '@/api/status';
+import { attempt } from '@/store/toast';
 
 type PlatformKind = 'feishu' | 'lark' | 'weixin';
 type Phase = 'idle' | 'loading' | 'scanning' | 'scanned' | 'completed' | 'expired' | 'denied' | 'error' | 'saving';
@@ -32,7 +33,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>('idle');
   const [qrUrl, setQrUrl] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const cancelledRef = useRef(false);
   const pollingRef = useRef(false);
 
@@ -49,7 +50,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
   const startFeishuFlow = useCallback(async () => {
     setPhase('loading');
-    setError('');
+    setError(null);
     cancelledRef.current = false;
     pollingRef.current = false;
     try {
@@ -62,8 +63,8 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
       setQrUrl(res.qr_url);
       setPhase('scanning');
       pollFeishu();
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e) {
+      setError(e);
       setPhase('error');
     }
   }, []);
@@ -104,14 +105,14 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
               pollingRef.current = false;
               return;
             case 'error':
-              setError(res.error || 'Unknown error');
+              setError(res.error || '');
               setPhase('error');
               pollingRef.current = false;
               return;
           }
-        } catch (e: any) {
+        } catch (e) {
           if (cancelledRef.current) break;
-          setError(e?.message || String(e));
+          setError(e);
           setPhase('error');
           pollingRef.current = false;
           return;
@@ -125,7 +126,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
   const startWeixinFlow = useCallback(async () => {
     setPhase('loading');
-    setError('');
+    setError(null);
     cancelledRef.current = false;
     pollingRef.current = false;
     try {
@@ -163,19 +164,19 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
               setPhase('expired');
               return;
           }
-        } catch (e: any) {
+        } catch (e) {
           if (cancelledRef.current) break;
           consecutiveErrors++;
           if (consecutiveErrors >= 5) {
-            setError(e?.message || String(e));
+            setError(e);
             setPhase('error');
             return;
           }
         }
         await sleep(500);
       }
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e) {
+      setError(e);
       setPhase('error');
     }
   }, [projectName]);
@@ -263,13 +264,9 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
             <Button
               variant="secondary"
               onClick={async () => {
-                try {
-                  await restartSystem();
-                  setPhase('restarting' as Phase);
-                  setTimeout(() => onComplete(), 3000);
-                } catch (e: any) {
-                  setError(e?.message || String(e));
-                }
+                if (!(await attempt(restartSystem, t('errors.action')))) return;
+                setPhase('restarting' as Phase);
+                setTimeout(() => onComplete(), 3000);
               }}
             >
               <ArrowCounterClockwiseIcon size={16} /> {t('setup.restartNow', 'Restart Now')}
@@ -290,8 +287,8 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === 'expired' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <XCircleIcon size={22} className="text-amber-500" />
-          <p className="text-sm text-amber-700 dark:text-amber-400">
+          <XCircleIcon size={22} className="text-ink-3" />
+          <p className="text-sm text-ink">
             {t('setup.expired', 'QR code expired.')}
           </p>
           <Button onClick={handleRetry}>
@@ -302,8 +299,8 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === 'denied' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <XCircleIcon size={22} className="text-red-500" />
-          <p className="text-sm text-red-700 dark:text-red-400">
+          <XCircleIcon size={22} className="text-ink-3" />
+          <p className="text-sm text-ink">
             {t('setup.denied', 'Authorization was denied.')}
           </p>
           <Button onClick={handleRetry}>
@@ -314,8 +311,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
       {phase === 'error' && (
         <div className="flex flex-col items-center gap-3 py-4">
-          <XCircleIcon size={22} className="text-red-500" />
-          <p className="text-sm text-red-700 dark:text-red-400">{error}</p>
+          <ErrorNotice title={t('errors.action')} error={error} className="max-w-sm" />
           <Button onClick={handleRetry}>
             <ArrowClockwiseIcon size={16} /> {t('setup.retry', 'Retry')}
           </Button>

@@ -9,11 +9,12 @@ import {
   TerminalWindowIcon,
   TrashIcon,
 } from '@phosphor-icons/react';
-import { Button, Badge, Modal, Input, Textarea, EmptyState, LoadError, Switch, Select } from '@/components/ui';
+import { Button, Badge, Modal, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, Switch, Select } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 import { formatTime, cn } from '@/lib/utils';
+import { attempt, toast } from '@/store/toast';
 import { CRON_PRESETS, describeCron } from '@/lib/cronPresets';
 
 const MODE_OPTIONS = ['bypassPermissions', 'acceptEdits', 'auto', 'plan', 'dontAsk'] as const;
@@ -92,6 +93,7 @@ export default function CronList() {
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<JobForm>({ ...emptyForm });
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
   const [sessionKeys, setSessionKeys] = useState<string[]>([]);
 
@@ -139,12 +141,14 @@ export default function CronList() {
 
   const openAdd = () => {
     setEditJob(null);
+    setSaveError(null);
     setForm({ ...emptyForm });
     setShowForm(true);
   };
 
   const openEdit = (job: CronJob) => {
     setEditJob(job);
+    setSaveError(null);
     setForm({
       project: job.project,
       session_key: job.session_key,
@@ -162,6 +166,7 @@ export default function CronList() {
 
   const handleSave = async () => {
     setSaving(true);
+    setSaveError(null);
     const activePrompt = form._type === 'prompt' ? form.prompt : '';
     const activeExec   = form._type === 'exec'   ? form.exec   : '';
     try {
@@ -188,8 +193,8 @@ export default function CronList() {
       }
       setShowForm(false);
       fetchData();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setSaveError(e);
     } finally {
       setSaving(false);
     }
@@ -197,34 +202,24 @@ export default function CronList() {
 
   const handleDelete = async (id: string) => {
     if (!confirm(t('common.confirmDelete'))) return;
-    await deleteCronJob(id);
-    fetchData();
+    if (await attempt(() => deleteCronJob(id), t('errors.delete'))) fetchData();
   };
 
   const handleToggleEnabled = async (job: CronJob) => {
-    try {
-      await updateCronJob(job.id, { enabled: !job.enabled });
-      fetchData();
-    } catch (e: any) {
-      alert(e.message);
-    }
+    if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) fetchData();
   };
 
   const handleTrigger = async (job: CronJob) => {
     setTriggeringId(job.id);
-    try {
-      await triggerCronJob(job.id);
-      alert(t('cron.triggerPending'));
+    if (await attempt(() => triggerCronJob(job.id), t('errors.action'))) {
+      toast(t('cron.triggerPending'));
       fetchData();
-    } catch (e: any) {
-      alert(e.message);
-    } finally {
-      setTriggeringId(null);
     }
+    setTriggeringId(null);
   };
 
   if (loading && jobs.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
@@ -301,7 +296,15 @@ export default function CronList() {
               </div>
 
               {job.last_error && (
-                <p className="text-xs text-red-500 mt-2 line-clamp-1">{job.last_error}</p>
+                <div onClick={e => e.stopPropagation()}>
+                  <ErrorNotice
+                    title={t('cron.lastRunFailed')}
+                    message={job.enabled ? t('cron.lastRunFailedHint') : ''}
+                    error={job.last_error}
+                    announce={false}
+                    className="mt-3"
+                  />
+                </div>
               )}
 
               {/* Action buttons (top right) */}
@@ -447,6 +450,8 @@ export default function CronList() {
               {t('cron.silent')}
             </label>
           </div>
+
+          {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
 
           <div className="flex justify-end gap-2 pt-3 border-t border-gray-100 dark:border-white/[0.06]">
             <Button variant="secondary" onClick={() => setShowForm(false)}>{t('common.cancel')}</Button>

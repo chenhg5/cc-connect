@@ -156,7 +156,7 @@
     "lastError": "Último error",
     "add": "Añadir tarea",
     "trigger": "Ejecutar ahora",
-    "triggerPending": "Se activó. Los resultados se actualizarán en breve.",
+    "triggerPending": "Ejecución iniciada. El resultado aparecerá en breve.",
     "delete": "Eliminar",
     "noJobs": "No hay tareas programadas",
     "workDir": "Directorio de trabajo",
@@ -184,7 +184,9 @@
       "monthlyFirst": "El día 1 de cada mes"
     },
     "turnOn": "Activar",
-    "turnOff": "Desactivar"
+    "turnOff": "Desactivar",
+    "lastRunFailed": "La última ejecución falló",
+    "lastRunFailedHint": "Se ejecutará de nuevo a la próxima hora programada."
   },
   "heartbeat": {
     "title": "Latido",
@@ -219,7 +221,9 @@
     "reloadConfirm": "¿Recargar la configuración desde el disco?",
     "level": "Nivel de registro",
     "limit": "Límite de líneas",
-    "rawConfig": "Config. sin procesar"
+    "rawConfig": "Config. sin procesar",
+    "reloaded": "Configuración recargada",
+    "restarting": "Reiniciando. Tarda unos segundos."
   },
   "login": {
     "title": "CC-Connect Admin",
@@ -250,7 +254,8 @@
     "saving": "Guardando…",
     "showPassword": "Mostrar contraseña",
     "copied": "Copiado",
-    "edit": "Editar"
+    "edit": "Editar",
+    "saved": "Guardado"
   },
   "setup": {
     "addPlatform": "Añadir plataforma",
@@ -293,7 +298,8 @@
       "invalidHttpUrl": "{{field}} debe ser una URL http(s) válida o host[:puerto]",
       "invalidWsUrl": "La URL de WebSocket debe comenzar con ws:// o wss://",
       "publicUrlRequiredGateway": "La URL pública del webhook es obligatoria cuando se establece la URL de registro"
-    }
+    },
+    "fillIn": "Completa: {{fields}}"
   },
   "fields": {
     "botToken": "Token del bot",
@@ -453,13 +459,14 @@
     },
     "ccSwitch": {
       "title": "Importar desde CC-Switch",
-      "notFound": "No se encontró la base de datos de CC-Switch. Asegúrese de que CC-Switch esté instalado.",
+      "notFound": "Comprueba que CC-Switch esté instalado en el equipo donde se ejecuta cc-connect y vuelve a intentarlo.",
       "empty": "No hay proveedores configurados en CC-Switch.",
       "hint": "Se encontraron {{count}} proveedores en CC-Switch. Seleccione cuáles importar:",
       "active": "activo",
       "exists": "existente",
       "import": "Importar ({{count}})",
-      "result": "Importación completa: {{imported}} importados, {{skipped}} omitidos."
+      "result": "Importación completa: {{imported}} importados, {{skipped}} omitidos.",
+      "failed": "No se pudieron leer los proveedores de CC-Switch"
     }
   },
   "skills": {
@@ -497,7 +504,16 @@
     "server": "cc-connect respondió con un error. Inténtalo de nuevo y, si se repite, revisa su registro.",
     "restart": "No se pudo reiniciar cc-connect. Inténtalo de nuevo o reinícialo en el servidor.",
     "restartNoAnswer": "cc-connect no ha vuelto a responder tras el reinicio. Espera un momento e inténtalo de nuevo. Si sigue sin responder, inícialo en el servidor.",
-    "details": "Detalles"
+    "details": "Detalles",
+    "save": "No se pudo guardar",
+    "delete": "No se pudo eliminar",
+    "action": "No se pudo completar",
+    "rejected": "cc-connect no aceptó la solicitud. Revisa lo que escribiste. El motivo está en Detalles.",
+    "copyDetails": "Copiar detalles",
+    "copied": "Detalles copiados",
+    "forbidden": "No tienes permiso para esto. Pide acceso a quien administra cc-connect.",
+    "notFound": "cc-connect no lo encuentra. Puede que se haya eliminado o renombrado. Actualiza la página.",
+    "tooMany": "Demasiadas solicitudes en poco tiempo. Espera un momento y vuelve a intentarlo."
   },
   "notFound": {
     "title": "Página no encontrada",
