@@ -26,7 +26,7 @@ const nav = (page) => page.getByRole('navigation', { name: 'Main' });
 const current = (page) => nav(page).locator('[aria-current=page]:visible');
 const address = (page) => page.url().slice(app.url.length);
 
-test('every old address leads to its new one', async () => {
+test('every old address leads to its new one, with the rest of the address', async () => {
   for (const [old, now] of Object.entries({
     '/chat': '/chats',
     '/chat/demo': '/chats/demo',
@@ -35,6 +35,14 @@ test('every old address leads to its new one', async () => {
     '/providers': '/settings/providers',
     '/skills': '/settings/skills',
     '/system': '/settings',
+    '/chat?a=1&b=2#last': '/chats?a=1&b=2#last',
+    '/chat/demo?view=history#last': '/chats/demo?view=history#last',
+    '/chat/demo?session=s%2F1&view=history#last': '/chats/demo/s%2F1?view=history#last',
+    '/chat/demo?view=a%26b&session=s2': '/chats/demo/s2?view=a%26b',
+    '/cron?a=1#j1': '/schedule?a=1#j1',
+    '/providers?a=1#x': '/settings/providers?a=1#x',
+    '/skills?a=1#x': '/settings/skills?a=1#x',
+    '/system?a=1#x': '/settings?a=1#x',
   })) {
     const page = await app.open(old, { api });
     assert.equal(address(page), now);
@@ -154,6 +162,52 @@ test('the first Tab offers a way past the navigation', async () => {
   await page.keyboard.press('Enter');
   assert.equal(await page.evaluate(() => document.activeElement.id), 'content');
   await page.context().close();
+});
+
+test('opening a page moves the focus to its title, also with Back and Forward', async () => {
+  const page = await app.open('/', { api });
+  const focused = () => page.evaluate(() => `${document.activeElement.tagName} ${document.activeElement.innerText}`);
+  const title = (name) => page.waitForFunction((text) => document.activeElement.tagName === 'H1' && document.activeElement.innerText === text, name);
+  assert.match(await focused(), /^BODY/);
+
+  await nav(page).getByRole('link', { name: 'Settings' }).focus();
+  await page.keyboard.press('Enter');
+  await title('Settings');
+  await page.keyboard.press('Tab');
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Refresh');
+  // Refreshing is not opening.
+  await page.keyboard.press('Enter');
+  await page.locator('button[aria-busy]').waitFor();
+  await page.locator('button[aria-busy]').waitFor({ state: 'detached' });
+  assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Refresh');
+
+  await page.getByRole('link', { name: 'Model providers' }).click();
+  await title('Model providers');
+  await page.goBack();
+  await title('Settings');
+  await page.goForward();
+  await title('Model providers');
+  await nav(page).getByRole('link', { name: 'webshop' }).click();
+  await title('webshop');
+  await nav(page).getByRole('link', { name: 'demo' }).click();
+  await title('demo');
+  await page.locator('main').getByRole('button', { name: 'Settings' }).click();
+  assert.equal(await focused(), 'BUTTON Settings');
+  await page.context().close();
+});
+
+test('the buttons beside a title take a tap in at least 44 by 44 pixels on a phone', async () => {
+  for (const [route, name] of [['/schedule', 'Add job'], ['/projects', 'Add project'], ['/schedule', 'Refresh'], ['/chats/demo', 'Back']]) {
+    const page = await app.open(route, { ...phone, api });
+    const target = page.locator('header').getByRole(name === 'Back' ? 'link' : 'button', { name });
+    const box = await target.boundingBox();
+    const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+    for (const [dx, dy] of [[0, -21.5], [0, 21.5], [-21.5, 0], [21.5, 0]]) {
+      const hit = await target.evaluate((n, [a, b]) => n.contains(document.elementFromPoint(a, b)), [x + dx, y + dy]);
+      assert.ok(hit, `${name} at ${dx}, ${dy}`);
+    }
+    await page.context().close();
+  }
 });
 
 test('theme and language are chosen in Settings and stay', async () => {

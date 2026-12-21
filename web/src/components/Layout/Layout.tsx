@@ -1,12 +1,14 @@
 import { Outlet, useMatch } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { useNavStatus } from '@/hooks/useNavStatus';
+import { usePageFocus } from '@/hooks/usePageFocus';
 import Sidebar from './Sidebar';
 import TabBar from './TabBar';
 
 /** The frame around every page: the navigation and the page itself, which is built from `Page`. */
 export default function Layout() {
   const { t } = useTranslation();
+  usePageFocus();
   const { projects, failedJobs } = useNavStatus();
   // An open chat needs the height, above all with the keyboard on screen. Its back button leads out.
   const inChat = useMatch('/chats/:name/*');
