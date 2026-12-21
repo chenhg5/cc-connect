@@ -28,7 +28,7 @@ func init() {
 //
 // Modes:
 //   - "default": standard mode
-//   - "yolo":    auto mode (uses OpenCode's --auto flag)
+//   - "yolo":    auto mode (uses the permission flag supported by the installed CLI)
 type Agent struct {
 	workDir              string
 	model                string

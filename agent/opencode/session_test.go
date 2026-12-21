@@ -1525,15 +1525,21 @@ func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
 		t.Fatalf("run args = %q, want the default variant with the session model", args)
 	}
 }
-func TestOpencodeSessionBuildRunArgsYoloUsesAuto(t *testing.T) {
-	s := &opencodeSession{workDir: "/repo", mode: "yolo"}
-
-	args := s.buildRunArgs("run automatically", nil, "")
-	if !containsString(args, "--auto") {
-		t.Fatalf("args = %#v, want --auto", args)
-	}
-	if containsString(args, "--dangerously-skip-permissions") {
-		t.Fatalf("args = %#v, contains removed legacy permission flag", args)
+func TestOpencodeSessionBuildRunArgsYoloUsesSupportedPermissionFlag(t *testing.T) {
+	for _, tc := range []struct {
+		fixture, want, unwanted string
+	}{
+		{"current-help", "--auto", "--dangerously-skip-permissions"},
+		{"legacy-help", "--dangerously-skip-permissions", "--auto"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			s := newExecutableFixtureSession(t, t.TempDir(), tc.fixture)
+			s.mode = "yolo"
+			args := s.buildRunArgs("run automatically", nil, "")
+			if !containsString(args, tc.want) || containsString(args, tc.unwanted) {
+				t.Fatalf("args = %#v, want %s and no %s", args, tc.want, tc.unwanted)
+			}
+		})
 	}
 }
 
@@ -1647,6 +1653,10 @@ func TestOpenCodeExecutableFixture(t *testing.T) {
 		return
 	}
 	switch mode {
+	case "current-help":
+		fmt.Println("  --auto  Auto-approve permissions")
+	case "legacy-help":
+		fmt.Println("  --dangerously-skip-permissions  Skip permission checks")
 	case "cwd":
 		cwd, err := os.Getwd()
 		if err != nil {

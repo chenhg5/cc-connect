@@ -542,6 +542,8 @@ cc-connect supports scheduled tasks (cron jobs). You can always create them via 
 | OpenCode | `AGENTS.md` |
 | iFlow CLI | `IFLOW.md` |
 
+For OpenCode, copy instructions you still use from the old project `OPENCODE.md` into the project's `AGENTS.md`. For user-wide instructions, merge content from `~/.opencode/OPENCODE.md` into `$XDG_CONFIG_HOME/opencode/AGENTS.md` (default `~/.config/opencode/AGENTS.md`). Keep existing `AGENTS.md` content when merging. cc-connect leaves both legacy files on disk.
+
 **Content to add** (copy-paste into the file):
 
 ```markdown
