@@ -20,15 +20,28 @@
       "system": "Theme: same as device"
     }
   },
-  "dashboard": {
-    "title": "Dashboard",
-    "version": "Version",
-    "uptime": "Uptime",
-    "platforms": "Platforms",
-    "projects": "Projects",
-    "bridgeAdapters": "Bridge adapters",
-    "noData": "No data available",
-    "recentSessions": "Recent sessions"
+  "home": {
+    "running": "Running for {{time}} with {{projects}} and {{apps}}.",
+    "attention": "Needs attention",
+    "jobFailed": "{{name}} failed",
+    "jobsUnknown": "Scheduled jobs couldn't be checked",
+    "chatsUnknown": "The chats of {{project}} couldn't be loaded",
+    "appProblem": "{{app}} isn't working properly",
+    "appProblemHint": "Messages from this app may not arrive.",
+    "openSchedule": "Open schedule",
+    "recentChats": "Recent chats",
+    "allChats": "All chats",
+    "allProjects": "All projects",
+    "noChats": "No chats yet. Send your bot a message and it shows up here.",
+    "noProjects": "No projects yet",
+    "noProjectsHint": "A project connects a coding agent in a folder to a chat app, so you can work with it from there.",
+    "agentOnApps": "{{agent}} on {{apps}}",
+    "projects_one": "{{count}} project",
+    "projects_other": "{{count}} projects",
+    "apps_one": "{{count}} chat app",
+    "apps_other": "{{count}} chat apps",
+    "chats_one": "{{count}} chat",
+    "chats_other": "{{count}} chats"
   },
   "projects": {
     "name": "Name",

@@ -20,15 +20,34 @@
       "system": "Тема: как на устройстве"
     }
   },
-  "dashboard": {
-    "title": "Панель",
-    "version": "Версия",
-    "uptime": "Время работы",
-    "platforms": "Платформы",
-    "projects": "Проекты",
-    "bridgeAdapters": "Адаптеры моста",
-    "noData": "Нет данных",
-    "recentSessions": "Недавние сессии"
+  "home": {
+    "running": "Работает {{time}}: {{projects}}, {{apps}}.",
+    "attention": "Требует внимания",
+    "jobFailed": "Ошибка: «{{name}}»",
+    "jobsUnknown": "Не удалось проверить запланированные задачи",
+    "chatsUnknown": "Не удалось загрузить чаты проекта {{project}}",
+    "appProblem": "{{app}} работает с ошибками",
+    "appProblemHint": "Сообщения из этого приложения могут не приходить.",
+    "openSchedule": "Открыть расписание",
+    "recentChats": "Недавние чаты",
+    "allChats": "Все чаты",
+    "allProjects": "Все проекты",
+    "noChats": "Чатов пока нет. Напишите боту, и чат появится здесь.",
+    "noProjects": "Проектов пока нет",
+    "noProjectsHint": "Проект связывает агента для программирования в папке с приложением для чатов, чтобы работать с ним оттуда.",
+    "agentOnApps": "{{agent}} в {{apps}}",
+    "projects_one": "{{count}} проект",
+    "projects_few": "{{count}} проекта",
+    "projects_many": "{{count}} проектов",
+    "projects_other": "{{count}} проекта",
+    "apps_one": "{{count}} приложение для чатов",
+    "apps_few": "{{count}} приложения для чатов",
+    "apps_many": "{{count}} приложений для чатов",
+    "apps_other": "{{count}} приложения для чатов",
+    "chats_one": "{{count}} чат",
+    "chats_few": "{{count}} чата",
+    "chats_many": "{{count}} чатов",
+    "chats_other": "{{count}} чата"
   },
   "projects": {
     "name": "Название",

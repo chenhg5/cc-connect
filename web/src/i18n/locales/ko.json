@@ -20,15 +20,25 @@
       "system": "테마: 기기 설정에 맞춤"
     }
   },
-  "dashboard": {
-    "title": "대시보드",
-    "version": "버전",
-    "uptime": "가동 시간",
-    "platforms": "플랫폼",
-    "projects": "프로젝트",
-    "bridgeAdapters": "브리지 어댑터",
-    "noData": "데이터가 없습니다",
-    "recentSessions": "최근 세션"
+  "home": {
+    "running": "실행 시간: {{time}}. {{projects}}, {{apps}}.",
+    "attention": "확인 필요",
+    "jobFailed": "‘{{name}}’ 실패",
+    "jobsUnknown": "예약 작업을 확인할 수 없습니다",
+    "chatsUnknown": "{{project}}의 채팅을 불러올 수 없습니다",
+    "appProblem": "{{app}}이(가) 제대로 작동하지 않습니다",
+    "appProblemHint": "이 앱의 메시지가 도착하지 않을 수 있습니다.",
+    "openSchedule": "예약 작업 열기",
+    "recentChats": "최근 채팅",
+    "allChats": "모든 채팅",
+    "allProjects": "모든 프로젝트",
+    "noChats": "아직 채팅이 없습니다. 봇에게 메시지를 보내면 여기에 표시됩니다.",
+    "noProjects": "아직 프로젝트가 없습니다",
+    "noProjectsHint": "프로젝트는 폴더의 코딩 에이전트를 채팅 앱에 연결해 채팅에서 사용할 수 있게 합니다.",
+    "agentOnApps": "{{agent}} ({{apps}})",
+    "projects_other": "프로젝트 {{count}}개",
+    "apps_other": "채팅 앱 {{count}}개",
+    "chats_other": "채팅 {{count}}개"
   },
   "projects": {
     "name": "이름",

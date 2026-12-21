@@ -12,7 +12,7 @@ const press = (page, name) => main(page).getByRole('button', { name }).click();
 const project = { name: 'demo', settings: {}, workspace_mode: 'multi-workspace', workspace_base_dir: '/w' };
 
 for (const { what, route, path, go, good, shows, empty } of [
-  { what: 'home', route: '/', path: '/status', good: { version: 'v9' }, shows: 'v9' },
+  { what: 'home', route: '/', path: '/status', good: { uptime_seconds: 7200 }, shows: 'Running for 2 hours' },
   { what: 'projects', route: '/projects', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay', empty: 'No projects configured' },
   { what: 'chats', route: '/chats', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay' },
   { what: 'jobs', route: '/schedule', path: '/cron', good: { jobs: [job('Morning')] }, shows: 'Morning', empty: 'No scheduled jobs' },

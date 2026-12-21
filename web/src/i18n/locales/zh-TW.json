@@ -20,15 +20,25 @@
       "system": "主題：跟隨裝置"
     }
   },
-  "dashboard": {
-    "title": "總覽",
-    "version": "版本",
-    "uptime": "運作時間",
-    "platforms": "平台",
-    "projects": "專案",
-    "bridgeAdapters": "橋接介接器",
-    "noData": "尚無資料",
-    "recentSessions": "最近會話"
+  "home": {
+    "running": "已執行 {{time}}，共有 {{projects}}和 {{apps}}。",
+    "attention": "需要處理",
+    "jobFailed": "「{{name}}」執行失敗",
+    "jobsUnknown": "無法檢查排程工作",
+    "chatsUnknown": "無法載入 {{project}} 的對話",
+    "appProblem": "{{app}} 運作不正常",
+    "appProblemHint": "來自這個應用程式的訊息可能收不到。",
+    "openSchedule": "開啟排程工作",
+    "recentChats": "最近的對話",
+    "allChats": "全部對話",
+    "allProjects": "全部專案",
+    "noChats": "還沒有對話。傳一則訊息給機器人，就會顯示在這裡。",
+    "noProjects": "還沒有專案",
+    "noProjectsHint": "專案把某個資料夾裡的程式助理接到聊天應用程式，之後就能在聊天中使用它。",
+    "agentOnApps": "{{agent}}，接入 {{apps}}",
+    "projects_other": "{{count}} 個專案",
+    "apps_other": "{{count}} 個聊天應用程式",
+    "chats_other": "{{count}} 個對話"
   },
   "projects": {
     "name": "名稱",

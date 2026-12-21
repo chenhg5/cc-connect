@@ -20,17 +20,3 @@ export function Card({ children, className, hover }: CardProps) {
     </div>
   );
 }
-
-interface StatCardProps {
-  label: string;
-  value: string | number;
-}
-
-export function StatCard({ label, value }: StatCardProps) {
-  return (
-    <Card>
-      <p className="text-ui text-ink-2">{label}</p>
-      <p className="mt-1 text-xl font-semibold text-ink">{value}</p>
-    </Card>
-  );
-}
