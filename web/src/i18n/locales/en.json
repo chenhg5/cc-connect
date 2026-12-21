@@ -156,7 +156,7 @@
     "lastError": "Last error",
     "add": "Add job",
     "trigger": "Run now",
-    "triggerPending": "Triggered. Results will update shortly.",
+    "triggerPending": "Run started. The result appears here shortly.",
     "delete": "Delete",
     "noJobs": "No scheduled jobs",
     "workDir": "Working directory",
@@ -184,7 +184,9 @@
       "monthlyFirst": "Monthly on the 1st"
     },
     "turnOn": "Turn on",
-    "turnOff": "Turn off"
+    "turnOff": "Turn off",
+    "lastRunFailed": "The last run failed",
+    "lastRunFailedHint": "It runs again at the next scheduled time."
   },
   "heartbeat": {
     "title": "Heartbeat",
@@ -219,7 +221,9 @@
     "reloadConfirm": "Reload configuration from disk?",
     "level": "Log level",
     "limit": "Line limit",
-    "rawConfig": "Raw Config"
+    "rawConfig": "Raw Config",
+    "reloaded": "Configuration reloaded",
+    "restarting": "Restarting. This takes a few seconds."
   },
   "login": {
     "title": "CC-Connect Admin",
@@ -250,7 +254,8 @@
     "saving": "Saving…",
     "showPassword": "Show password",
     "copied": "Copied",
-    "edit": "Edit"
+    "edit": "Edit",
+    "saved": "Saved"
   },
   "setup": {
     "addPlatform": "Add platform",
@@ -293,7 +298,8 @@
       "invalidHttpUrl": "{{field}} must be a valid http(s) URL or host[:port]",
       "invalidWsUrl": "WebSocket URL must start with ws:// or wss://",
       "publicUrlRequiredGateway": "Public webhook URL is required when Register URL is set"
-    }
+    },
+    "fillIn": "Fill in: {{fields}}"
   },
   "fields": {
     "botToken": "Bot Token",
@@ -497,7 +503,13 @@
     "server": "cc-connect answered with an error. Try again, and check its log if this keeps happening.",
     "restart": "cc-connect couldn't be restarted. Try again, or restart it on the server.",
     "restartNoAnswer": "cc-connect hasn't come back after the restart. Wait a moment and try again. If it still doesn't answer, start it on the server.",
-    "details": "Details"
+    "details": "Details",
+    "save": "This couldn't be saved",
+    "delete": "This couldn't be deleted",
+    "action": "This didn't work",
+    "rejected": "cc-connect didn't accept this. Check what you entered. Details has the reason.",
+    "copyDetails": "Copy details",
+    "copied": "Details copied"
   },
   "notFound": {
     "title": "Page not found",

@@ -156,7 +156,7 @@
     "lastError": "最後のエラー",
     "add": "ジョブを追加",
     "trigger": "今すぐ実行",
-    "triggerPending": "実行を開始しました。結果はまもなく更新されます。",
+    "triggerPending": "実行を開始しました。まもなく結果が表示されます。",
     "delete": "削除",
     "noJobs": "スケジュールジョブがありません",
     "workDir": "作業ディレクトリ",
@@ -184,7 +184,9 @@
       "monthlyFirst": "毎月 1 日"
     },
     "turnOn": "有効にする",
-    "turnOff": "無効にする"
+    "turnOff": "無効にする",
+    "lastRunFailed": "前回の実行に失敗しました",
+    "lastRunFailedHint": "次の予定時刻にもう一度実行されます。"
   },
   "heartbeat": {
     "title": "ハートビート",
@@ -219,7 +221,9 @@
     "reloadConfirm": "ディスクから設定を再読み込みしますか？",
     "level": "ログレベル",
     "limit": "行数の上限",
-    "rawConfig": "生の設定"
+    "rawConfig": "生の設定",
+    "reloaded": "設定を再読み込みしました",
+    "restarting": "再起動しています。数秒かかります。"
   },
   "login": {
     "title": "CC-Connect 管理コンソール",
@@ -250,7 +254,8 @@
     "saving": "保存中…",
     "showPassword": "パスワードを表示",
     "copied": "コピーしました",
-    "edit": "編集"
+    "edit": "編集",
+    "saved": "保存しました"
   },
   "setup": {
     "addPlatform": "プラットフォームを追加",
@@ -293,7 +298,8 @@
       "invalidHttpUrl": "{{field}} は有効な http(s) URL または host[:port] である必要があります",
       "invalidWsUrl": "WebSocket URL は ws:// または wss:// で始める必要があります",
       "publicUrlRequiredGateway": "登録 URL を設定する場合は公開 Webhook URL が必須です"
-    }
+    },
+    "fillIn": "入力してください：{{fields}}"
   },
   "fields": {
     "botToken": "ボットトークン",
@@ -497,7 +503,13 @@
     "server": "cc-connect がエラーを返しました。もう一度試し、続く場合はログを確認してください。",
     "restart": "cc-connect を再起動できませんでした。もう一度試すか、サーバー上で再起動してください。",
     "restartNoAnswer": "再起動後、cc-connect がまだ応答していません。少し待ってから再試行してください。それでも応答しない場合は、サーバー上で起動してください。",
-    "details": "詳細"
+    "details": "詳細",
+    "save": "保存できませんでした",
+    "delete": "削除できませんでした",
+    "action": "操作を完了できませんでした",
+    "rejected": "cc-connect に受け付けられませんでした。入力内容を確認してください。理由は「詳細」にあります。",
+    "copyDetails": "詳細をコピー",
+    "copied": "詳細をコピーしました"
   },
   "notFound": {
     "title": "ページが見つかりません",

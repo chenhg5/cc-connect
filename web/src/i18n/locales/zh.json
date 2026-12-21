@@ -156,7 +156,7 @@
     "lastError": "上次错误",
     "add": "添加任务",
     "trigger": "立即执行",
-    "triggerPending": "已触发，结果稍后更新。",
+    "triggerPending": "已开始运行，稍后会显示结果。",
     "delete": "删除",
     "noJobs": "暂无定时任务",
     "workDir": "工作目录",
@@ -184,7 +184,9 @@
       "monthlyFirst": "每月 1 号"
     },
     "turnOn": "启用",
-    "turnOff": "停用"
+    "turnOff": "停用",
+    "lastRunFailed": "上次运行失败",
+    "lastRunFailedHint": "到下一个计划时间会再次运行。"
   },
   "heartbeat": {
     "title": "心跳",
@@ -219,7 +221,9 @@
     "reloadConfirm": "从磁盘重新加载配置？",
     "level": "日志级别",
     "limit": "行数限制",
-    "rawConfig": "原始配置"
+    "rawConfig": "原始配置",
+    "reloaded": "已重新加载配置",
+    "restarting": "正在重启，需要几秒钟。"
   },
   "login": {
     "title": "CC-Connect 管理后台",
@@ -250,7 +254,8 @@
     "saving": "保存中…",
     "showPassword": "显示密码",
     "copied": "已复制",
-    "edit": "编辑"
+    "edit": "编辑",
+    "saved": "已保存"
   },
   "setup": {
     "addPlatform": "添加平台",
@@ -293,7 +298,8 @@
       "invalidHttpUrl": "{{field}} 必须是有效的 http(s) URL 或 host[:port]",
       "invalidWsUrl": "WebSocket 地址必须以 ws:// 或 wss:// 开头",
       "publicUrlRequiredGateway": "设置注册 URL 时必须提供公开 Webhook 地址"
-    }
+    },
+    "fillIn": "请填写：{{fields}}"
   },
   "fields": {
     "botToken": "机器人 Token",
@@ -497,7 +503,13 @@
     "server": "cc-connect 返回了错误。请重试；如果一直出现，请查看它的日志。",
     "restart": "cc-connect 重启失败。请重试，或在服务器上手动重启。",
     "restartNoAnswer": "cc-connect 重启后还没有恢复。请稍等片刻再重试；如果仍无响应，请在服务器上手动启动。",
-    "details": "详情"
+    "details": "详情",
+    "save": "没能保存",
+    "delete": "没能删除",
+    "action": "操作没有成功",
+    "rejected": "cc-connect 没有接受这次操作。请检查填写的内容，具体原因见“详情”。",
+    "copyDetails": "复制详情",
+    "copied": "已复制详情"
   },
   "notFound": {
     "title": "页面不存在",

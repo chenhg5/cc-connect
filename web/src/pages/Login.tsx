@@ -116,8 +116,8 @@ export default function Login() {
           <p className="text-sm text-center text-gray-500 dark:text-gray-400 mb-8">{t('login.subtitle')}</p>
 
           {error && (
-            <div className="flex items-center gap-2 text-sm text-red-600 dark:text-red-400 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800/50 rounded-lg px-4 py-3 mb-4">
-              <WarningCircleIcon size={16} className="shrink-0" />
+            <div role="alert" className="mb-4 flex items-start gap-2 text-sm text-ink">
+              <WarningCircleIcon size={18} className="mt-px shrink-0 text-bad" />
               {error}
             </div>
           )}

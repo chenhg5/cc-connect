@@ -9,7 +9,7 @@ import {
   PlusIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, Input, Modal, EmptyState, LoadError, Select } from '@/components/ui';
+import { Card, Badge, Button, Input, Modal, EmptyState, LoadError, Loading, Select } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
@@ -121,7 +121,7 @@ export default function ProjectList() {
   };
 
   if (loading && projects.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (

@@ -31,3 +31,11 @@ test('reports failure when nothing was copied', async (t) => {
   stubBrowser(t, { clipboard: { writeText: async () => { throw new Error('denied'); } }, execCommand: () => false });
   assert.equal(await copyText('hello'), false);
 });
+
+test('copies from inside an open dialog, because the rest of the page is inert', async (t) => {
+  const area = stubBrowser(t, { clipboard: undefined, execCommand: () => true });
+  let parent;
+  document.activeElement = { closest: () => ({ appendChild(node) { parent = node; } }), focus() {} };
+  assert.equal(await copyText('hello'), true);
+  assert.equal(parent, area);
+});

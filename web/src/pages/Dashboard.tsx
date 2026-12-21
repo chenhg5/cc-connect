@@ -9,7 +9,7 @@ import {
   PulseIcon,
   StackIcon,
 } from '@phosphor-icons/react';
-import { StatCard, Badge, EmptyState } from '@/components/ui';
+import { StatCard, Badge, EmptyState, LoadError, Loading } from '@/components/ui';
 import { getStatus, type SystemStatus } from '@/api/status';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
@@ -23,12 +23,12 @@ export default function Dashboard() {
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [recentSessions, setRecentSessions] = useState<(Session & { project: string })[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
 
   const fetchData = useCallback(async () => {
     try {
       setLoading(true);
-      setError('');
+      setError(null);
       const [s, p] = await Promise.all([getStatus(), listProjects()]);
       setStatus(s);
       const projs = p.projects || [];
@@ -47,8 +47,8 @@ export default function Dashboard() {
       }
       allSessions.sort((a, b) => new Date(b.updated_at).getTime() - new Date(a.updated_at).getTime());
       setRecentSessions(allSessions.slice(0, MAX_ITEMS));
-    } catch (e: any) {
-      setError(e.message);
+    } catch (e) {
+      setError(e);
     } finally {
       setLoading(false);
     }
@@ -62,11 +62,11 @@ export default function Dashboard() {
   }, [fetchData]);
 
   if (loading && !status) {
-    return <div className="flex items-center justify-center h-64 text-gray-400"><PulseIcon className="animate-pulse" size={22} /></div>;
+    return <Loading />;
   }
 
-  if (error) {
-    return <div className="text-center py-16 text-red-500">{error}</div>;
+  if (error !== null) {
+    return <LoadError error={error} onRetry={fetchData} />;
   }
 
   return (
