@@ -19,6 +19,7 @@ import (
 
 	"github.com/chenhg5/cc-connect/agent/internal/skillroots"
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
 	"golang.org/x/text/unicode/norm"
 )
 
@@ -35,6 +36,8 @@ func init() {
 //   - "plan":              plan only, no execution until approved
 //   - "auto":              Claude's automatic permission classifier
 //   - "bypassPermissions": auto-approve everything (alias: yolo)
+var _ core.SessionModelStarter = (*Agent)(nil)
+
 type Agent struct {
 	workDir             string
 	cmd                 string   // CLI binary name (default: "claude")
@@ -377,6 +380,13 @@ func (a *Agent) Name() string           { return "claudecode" }
 func (a *Agent) CLIBinaryName() string  { return a.cmd }
 func (a *Agent) CLIDisplayName() string { return "Claude" }
 
+func (a *Agent) SessionResumeCommand(sessionID string) string {
+	if len(sessionID) != 36 || uuid.Validate(sessionID) != nil {
+		return ""
+	}
+	return "claude --resume " + sessionID
+}
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -400,7 +410,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) SetReasoningEffort(effort string) {
@@ -413,7 +424,8 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
@@ -645,6 +657,17 @@ func validateSessionIDInProject(configHome, workDir, sessionID string) bool {
 
 // StartSession creates a persistent interactive Claude Code session.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default or
+// the active provider.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	tools := make([]string, len(a.allowedTools))
 	copy(tools, a.allowedTools)
@@ -653,21 +676,21 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	maxTok := a.maxContextTokens
 	ctxWin := a.contextWindowTokens
 	toolResultMaxLen := a.toolResultMaxLen
-	model := a.model
-	effort := core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, a.model, a.reasoningEffort)
+	activeIdx := a.activeIdx
+	model, _ := core.ResolveModelForProvider(a.providers, activeIdx, a.model)
+	effort := core.EffectiveMiniMaxEffort(a.providers, activeIdx, model, a.reasoningEffort)
 	workDir := a.workDir
 	mode := a.mode
 	pluginDirs := make([]string, len(a.pluginDirs))
 	copy(pluginDirs, a.pluginDirs)
 	extraEnv := a.runtimeEnvLocked()
 
-	activeIdx := a.activeIdx
 	var activeProviderName string
 	if activeIdx >= 0 && activeIdx < len(a.providers) {
 		activeProviderName = a.providers[activeIdx].Name
-		if m := a.providers[activeIdx].Model; m != "" {
-			model = m
-		}
+	}
+	if modelOverride != "" {
+		model = modelOverride
 	}
 	slog.Debug("claudecode: StartSession provider state",
 		"activeIdx", activeIdx,

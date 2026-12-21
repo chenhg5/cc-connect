@@ -47,13 +47,9 @@
 <details open>
 <summary>赞助商</summary>
 
-[![Kimi](https://gcdn.moonshot.cn/growth-cdn/sponsor/kimi-zh.png)](https://www.kimi.com/code/?aff=cc-connect)
+[![myco](assets/sponsors/myco-banner-zh.png)](https://github.com/myco-ai/myco)
 
-感谢 [Kimi](https://www.kimi.com/code/?aff=cc-connect) 赞助本项目！[Kimi K3](https://www.kimi.com/blog/kimi-k3) 是 Moonshot AI 迄今能力最强的模型，也是全球首个开源 3T 级模型。K3 拥有 2.8T 参数、原生视觉能力与 100 万 Token 上下文，在长程编码、知识工作和推理任务中展现前沿性能。
-
-通过 cc-connect，你可以将本地运行的 Kimi CLI 连接到飞书、钉钉、Telegram、Slack、Discord、企业微信等即时通讯工具，随时让 Kimi 阅读和修改代码、排查问题、执行命令与处理自动化任务。
-
-cc-connect 已支持 Kimi CLI。立即体验 **Kimi Code 订阅**（[中文站](https://www.kimi.com/code?aff=cc-connect)｜[Global](https://www.kimi.ai/code?aff=cc-connect)），或前往 Kimi 开放平台（[中文站](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect)｜[Global](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)）使用 API。
+**[myco](https://github.com/myco-ai/myco)**：cc-connect 作者的新项目，一个开源 App 管好 Claude Code、Codex 和你所有的 agent，电脑和手机上都能用。cc-connect 把 agent 带进聊天软件；myco 把你所有的 agent 和电脑放进同一个项目，共享记忆。MIT 开源，自建 Hub，无遥测。
 
 ---
 
@@ -71,6 +67,11 @@ cc-connect 已支持 Kimi CLI。立即体验 **Kimi Code 订阅**（[中文站](
 <tr>
 <td width="150"><a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ"><img src="assets/sponsors/fenno.png" alt="Fenno.ai" width="120"></a></td>
 <td>感谢 Fenno.ai 赞助本项目！Fenno.ai 是一家稳定、高效的 API 中转服务商，目前主要提供 Codex 中转服务，兼容 OpenAI 及 Anthropic 协议，可灵活接入 Codex、Claude Code、OpenCode 等主流编程工具，可稳定支撑千亿 Token/日的企业级调用需求，支持国内及海外主体公对公结算、开票。Fenno.ai 为 CC-Connect 的用户提供了专属福利：通过 <a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ">此链接</a> 即可订阅 9.9 元/150 刀额度的超值 Coding Plan，邀请好友最高可享 20% 奖励，多邀多得！</td>
+</tr>
+
+<tr>
+<td width="150"><a href="https://khala.online/"><img src="assets/sponsors/khala.jpg" alt="Khala" width="120"></a></td>
+<td>感谢卡拉 Khala 赞助本项目！卡拉是一站式大模型 API 聚合平台，一个 Key 即可接入 GPT、Claude、DeepSeek、Codex 等主流模型，支持 AI 编程、Agent 开发以及图片、视频生成。GPT 系列低至官方价格的 0.06 倍，DeepSeek、Claude 系列低至 0.1 倍，AI 生图低至 ¥0.015/张。兼容 OpenAI 协议，提供多线路负载均衡与故障自动切换。¥1 起充，按量计费，支持退款及开票。<a href="https://khala.online/">点击注册体验</a>。</td>
 </tr>
 
 <tr>
@@ -98,10 +99,6 @@ cc-connect 已支持 Kimi CLI。立即体验 **Kimi Code 订阅**（[中文站](
 <td>感谢胜算云赞助了本项目！胜算云是专为 AI Native Teams 服务的超级工厂，工业级 AI 任务并行执行平台，模型商城集采直供聚合接入了 Claude、Chatgpt、Gemini 等海内外 LLM 及图片视频多媒体模型算力，绝无逆向掺水、全站模型 SLA 可用性高达 99.7%、<a href="https://watch.shengsuanyun.com/status/shengsuanyun">监测接口</a>日常全绿。更有企业级专属定制网关，实现团队精细化成本与权限管控，智能路由+安全防护+BYOK 企业自带密钥托管。平台按量及 tokens plan（即将上线）计费，可开票，使用<a href="https://www.shengsuanyun.com/?from=CH_67XCLZGS">此链接</a>注册新用户可获 10 元模力及首充 10% 赠送。</td>
 </tr>
 
-<tr>
-<td width="150"><a href="https://visioncoder.cn"><img src="assets/sponsors/visioncoder.png" alt="VisionCoder" width="120"></a></td>
-<td>感谢 VisionCoder 对本项目的支持。<a href="https://visioncoder.cn">VisionCoder 开发平台</a> 是一个可靠高效的 API 中继服务提供商，提供 Claude Code、Codex、Gemini 等主流 AI 模型，帮助开发者和团队更轻松地集成 AI 功能，提升工作效率。此外，VisionCoder 还提供 <strong>Claude Max 200</strong> 与 <strong>GPT Pro 200</strong> <strong>高级成品号</strong>的独家售卖渠道，助力体验全网顶配 AI 的算力与体验。</td>
-</tr>
 </table>
 
 </details>
@@ -436,11 +433,27 @@ cc-connect update --pre     # 含预发布版本
 
 ```
 /new [名称]            创建新会话
-/list                  列出所有会话
+/list                  列出当前对话下的会话
 /switch <id>           切换会话
 /current               查看当前会话
 /dir [路径|reset]      查看、切换或重置工作目录
+/bg                    把运行中的任务转入后台，空闲时查看已有任务
+/bg list [页码]        查看待处理、运行中和最近结束的任务
+/bg history [页码]     浏览历史任务和已归档的对话
+/bg show <序号>        查看最近的问题和结果，保持当前对话不变
+/bg stop <序号>        停止后台任务并保留会话
+/fg [序号]             切回指定任务，省略编号时显示概览
 ```
+
+后台任务为按需开启功能，需先设置 `[background] enabled = true`。长任务运行时发送 `/bg`，
+就能在同一个聊天里开始新对话。开启后每个聊天最多可同时运行 **3 个后台任务**。
+后台省略中间过程，结束时显示任务编号、原问题摘要和结果。
+普通消息只发给前台。后台任务需要授权时，请使用对应按钮、`/bg allow 1` 或 `/bg deny 1`。
+
+多个任务可能共用工作目录，请避免同时修改相同文件。详见[后台任务](docs/usage.zh-CN.md#后台任务)。
+
+默认情况下，可恢复的后台进程空闲 15 分钟后会关闭，对话记录仍然保留。
+项目选项 `agent_session_idle_timeout_mins` 对前后台会话都生效，显式设为 `0` 可关闭进程回收。
 
 项目配置也可以开启“长时间空闲后自动切到新会话”：
 

@@ -636,3 +636,7 @@ func simpleCard2(title, markdown, color string) map[string]any {
 		}},
 	}
 }
+
+// SupportsManagedPermissionCards advertises the shared-conversation card
+// path. Callbacks still pass the chat, actor and inbound admission checks.
+func (*interactivePlatform) SupportsManagedPermissionCards() bool { return true }
