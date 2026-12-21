@@ -59,7 +59,7 @@ for (const [device, options] of Object.entries({ desktop: {}, phone })) {
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
 
     await attention.getByRole('link', { name: 'Open schedule' }).click();
-    await page.waitForURL('**/schedule');
+    await page.waitForURL('**/schedule#job-Backup');
     await page.context().close();
   });
 }

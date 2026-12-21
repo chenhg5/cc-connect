@@ -164,7 +164,6 @@
     "lastError": "上次錯誤",
     "add": "新增工作",
     "trigger": "立即執行",
-    "triggerPending": "已開始執行，稍後會顯示結果。",
     "delete": "刪除",
     "noJobs": "尚無排程工作",
     "workDir": "工作目錄",
@@ -188,15 +187,22 @@
       "everyHours": "每 {{n}} 小時",
       "daily": "每天 {{time}}",
       "weekdays": "工作日 {{time}}",
-      "mondays": "每週一 {{time}}",
-      "monthlyFirst": "每月 1 號"
+      "weekly": "每{{days}} {{time}}",
+      "monthly": "每月 {{day}} 號 {{time}}"
     },
-    "turnOn": "啟用",
-    "turnOff": "停用",
     "lastRunFailed": "上次執行失敗",
     "lastRunFailedHint": "到下一個排定時間會再次執行。",
     "deleteTitle": "刪除這個工作？",
-    "deleteBody": "「{{name}}」將不再執行。此操作無法復原。"
+    "deleteBody": "「{{name}}」將不再執行。此操作無法復原。",
+    "job": "工作",
+    "succeeded": "成功",
+    "failed": "失敗",
+    "running": "執行中",
+    "neverRun": "尚未執行",
+    "moreActions": "更多操作：{{name}}",
+    "noJobsHint": "工作會在你選定的時間向程式助理傳送提示，或執行一條命令。",
+    "runResult": "{{name}}：{{result}}",
+    "runOnSchedule": "依排程執行：{{name}}"
   },
   "heartbeat": {
     "title": "心跳",

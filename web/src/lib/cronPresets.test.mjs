@@ -12,20 +12,49 @@ const resources = Object.fromEntries(languages.map((code) => [
 const i18n = i18next.createInstance();
 await i18n.init({ resources, lng: 'en', interpolation: { escapeValue: false } });
 
+const describe = (expr, code = 'en') => describeCron(expr, i18n.getFixedT(code), code);
+
 test('schedules are described in the selected language', () => {
-  assert.equal(describeCron('0 9 * * 1-5', i18n.getFixedT('en')), 'Weekdays at 9:00');
-  assert.equal(describeCron('*/5 * * * *', i18n.getFixedT('zh')), '每 5 分钟');
-  assert.equal(describeCron('0 */6 * * *', i18n.getFixedT('ru')), 'Каждые 6 ч');
+  for (const [expr, text] of Object.entries({
+    '* * * * *': 'Every minute',
+    '*/1 * * * *': 'Every minute',
+    '*/15 * * * *': 'Every 15 min',
+    '0 * * * *': 'Every hour',
+    '0 */6 * * *': 'Every 6 hours',
+    '5 7 * * *': 'Daily at 07:05',
+    '0 9 * * 1-5': 'Weekdays at 09:00',
+    '0 9 * * MON-FRI': 'Weekdays at 09:00',
+    '17 3 * * 0': 'Every Sunday at 03:17',
+    '0 9 * * 0,1,3': 'Every Monday, Wednesday, and Sunday at 09:00',
+    '30 8 31 * *': 'Monthly on day 31 at 08:30',
+  })) assert.equal(describe(expr), text);
+  assert.equal(describe('*/5 * * * *', 'zh'), '每 5 分钟');
+  assert.equal(describe('0 9 * * 1', 'zh'), '每星期一 09:00');
+  assert.equal(describe('0 */6 * * *', 'ru'), 'Каждые 6 ч');
+});
+
+test('a schedule that words would describe wrongly is shown as it is', () => {
+  for (const expr of [
+    '*/7 * * * *', // Starts again at every full hour.
+    '0 */5 * * *',
+    '0 9 1 * 1', // On the 1st and on Mondays.
+    '0 9 * 1 *',
+    '15 * * * *',
+    '0 9-17 * * *',
+    '0 9 * * 1#2',
+    '0 9 * * 5-1',
+    '0 9 0 * *',
+    '@daily',
+    '@every 1h30m',
+    'CRON_TZ=UTC 0 9 * * *',
+    '',
+  ]) assert.equal(describe(expr), expr);
 });
 
 test('every preset has a distinct description in every language', () => {
   for (const code of languages) {
-    const labels = CRON_PRESETS.map((p) => describeCron(p.expr, i18n.getFixedT(code)));
+    const labels = CRON_PRESETS.map((expr) => describe(expr, code));
     assert.equal(new Set(labels).size, CRON_PRESETS.length, code);
-    for (const label of labels) assert.doesNotMatch(label, /cron\.presets|\{\{/, code);
+    for (const label of labels) assert.doesNotMatch(label, /cron\.presets|\{\{|\*/, code);
   }
-});
-
-test('an unknown expression is shown as it is', () => {
-  assert.equal(describeCron('7 3 * * 2', i18n.getFixedT('en')), '7 3 * * 2');
 });

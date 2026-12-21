@@ -164,7 +164,6 @@
     "lastError": "마지막 오류",
     "add": "작업 추가",
     "trigger": "지금 실행",
-    "triggerPending": "실행을 시작했습니다. 곧 결과가 표시됩니다.",
     "delete": "삭제",
     "noJobs": "예약된 작업이 없습니다",
     "workDir": "작업 디렉터리",
@@ -188,15 +187,22 @@
       "everyHours": "{{n}}시간마다",
       "daily": "매일 {{time}}",
       "weekdays": "평일 {{time}}",
-      "mondays": "매주 월요일 {{time}}",
-      "monthlyFirst": "매월 1일"
+      "weekly": "매주 {{days}} {{time}}",
+      "monthly": "매월 {{day}}일 {{time}}"
     },
-    "turnOn": "켜기",
-    "turnOff": "끄기",
     "lastRunFailed": "마지막 실행에 실패했습니다",
     "lastRunFailedHint": "다음 예정 시간에 다시 실행됩니다.",
     "deleteTitle": "이 작업을 삭제할까요?",
-    "deleteBody": "“{{name}}” 작업이 더 이상 실행되지 않습니다. 되돌릴 수 없습니다."
+    "deleteBody": "“{{name}}” 작업이 더 이상 실행되지 않습니다. 되돌릴 수 없습니다.",
+    "job": "작업",
+    "succeeded": "성공",
+    "failed": "실패",
+    "running": "실행 중",
+    "neverRun": "아직 실행 안 됨",
+    "moreActions": "추가 작업: {{name}}",
+    "noJobsHint": "작업은 정한 시간에 에이전트에게 프롬프트를 보내거나 명령을 실행합니다.",
+    "runResult": "{{name}}: {{result}}",
+    "runOnSchedule": "예약대로 실행: {{name}}"
   },
   "heartbeat": {
     "title": "하트비트",

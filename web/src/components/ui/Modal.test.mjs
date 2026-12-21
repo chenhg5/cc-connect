@@ -138,8 +138,8 @@ test('deleting asks first with the focus on Cancel, and says there when it fails
   await on('/schedule', { api }, async (page) => {
     const dialog = page.getByRole('alertdialog', { name: 'Delete this job?' });
     const ask = async () => {
-      await page.getByText('Morning').hover();
-      await page.getByRole('button', { name: 'Delete: Morning' }).click();
+      await page.getByRole('button', { name: 'More actions: Morning' }).click();
+      await page.getByRole('menuitem', { name: 'Delete' }).click();
       await dialog.getByText('“Morning” will no longer run.').waitFor();
     };
     await ask();

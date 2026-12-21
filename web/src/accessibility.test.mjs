@@ -46,7 +46,7 @@ const places = {
       await p.getByText('Pick a model').waitFor();
     },
   },
-  '/schedule': { 'job form': (p) => click(p, 'button', 'Add job') },
+  '/schedule': { 'job actions': (p) => click(p, 'button', 'More actions: Morning'), 'job form': async (p) => { await p.keyboard.press('Escape'); await click(p, 'button', 'Add job'); } },
   '/settings': { 'language list': (p) => click(p, 'combobox', 'Interface language') },
   '/no/such/page': {},
 };
