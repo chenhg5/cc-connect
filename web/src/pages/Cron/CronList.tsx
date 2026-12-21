@@ -9,7 +9,7 @@ import {
   TerminalWindowIcon,
   TrashIcon,
 } from '@phosphor-icons/react';
-import { Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, Switch, Select } from '@/components/ui';
+import { Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, StaleNotice, Switch, Select } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects } from '@/api/projects';
@@ -84,15 +84,15 @@ const emptyForm: JobForm = {
 
 const jobName = (job: CronJob) => job.description || job.id;
 
-async function loadCron() {
-  const [{ jobs }, { projects }] = await Promise.all([listCronJobs(), listProjects()]);
+async function loadCron(signal: AbortSignal) {
+  const [{ jobs }, { projects }] = await Promise.all([listCronJobs(undefined, signal), listProjects(signal)]);
   return { jobs, projects };
 }
 
 /* ── Main page ── */
 export default function CronList() {
   const { t } = useTranslation();
-  const { data, error, reload } = useLoad(loadCron);
+  const { data, error, stale, reload } = useLoad(loadCron);
   const jobs = data?.jobs || [];
   const projects = data?.projects;
 
@@ -208,6 +208,7 @@ export default function CronList() {
         <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{t('cron.title')}</h2>
         <Button onClick={openAdd}><PlusIcon size={16} /> {t('cron.add')}</Button>
       </div>
+      {stale && <StaleNotice onRetry={reload} />}
 
       {!data ? (
         <LoadError error={error} onRetry={reload} />

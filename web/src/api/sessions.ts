@@ -31,8 +31,8 @@ export interface SessionDetail extends Session {
   history: { role: string; content: string; timestamp: string }[];
 }
 
-export const listSessions = (project: string) =>
-  api.get<{ sessions: Session[]; active_keys: Record<string, string> }>(`/projects/${project}/sessions`);
+export const listSessions = (project: string, signal?: AbortSignal) =>
+  api.get<{ sessions: Session[]; active_keys: Record<string, string> }>(`/projects/${project}/sessions`, undefined, signal);
 export const getSession = (project: string, id: string, historyLimit?: number) =>
   api.get<SessionDetail>(`/projects/${project}/sessions/${id}`, historyLimit ? { history_limit: String(historyLimit) } : undefined);
 export const createSession = (project: string, body: { session_key: string; name?: string }) =>

@@ -37,41 +37,102 @@ for (const { what, route, path, go, good, shows, empty } of [
   });
 }
 
-test('when a refresh fails, the list stays and a message says so', async () => {
+test('after a failed refresh the list is marked as out of date until a refresh works', async () => {
   let answer = { jobs: [job('Morning')] };
   const page = await app.open('/cron', { api: { '/cron': () => answer } });
+  const refresh = () => page.getByRole('button', { name: 'Refresh' }).click();
+  const message = page.getByRole('status').getByText("This couldn't be loaded");
+  const mark = main(page).getByText('This may be out of date');
   await page.getByText('Morning').waitFor();
+  assert.equal(await mark.count(), 0);
+
   answer = refusal(500, 'disk error');
-  await page.getByRole('button', { name: 'Refresh' }).click();
-  await page.getByRole('status').getByText("This couldn't be loaded").waitFor();
+  await refresh();
+  await message.waitFor();
   assert.equal(await page.getByText('Morning').isVisible(), true);
+  await page.getByRole('status').getByRole('button', { name: 'Close' }).click();
+  await message.waitFor({ state: 'detached' });
+  assert.equal(await mark.isVisible(), true);
+
+  await main(page).getByRole('button', { name: 'Retry' }).click();
+  await message.waitFor();
+  assert.equal(await mark.isVisible(), true);
+
   answer = { jobs: [job('Evening')] };
-  await page.getByRole('button', { name: 'Refresh' }).click();
+  await main(page).getByRole('button', { name: 'Retry' }).click();
   await page.getByText('Evening').waitFor();
+  assert.equal(await mark.count(), 0);
   await page.context().close();
 });
 
-test('an older answer that arrives late does not replace a newer one', async () => {
-  const page = await app.open('/cron', { api: { '/cron': { jobs: [job('First')] } } });
-  await page.getByText('First').waitFor();
-  let releaseOld;
-  const old = new Promise((resolve) => { releaseOld = resolve; });
-  let calls = 0;
-  await page.route('**/api/v1/cron', async (route) => {
-    const name = ++calls === 1 ? 'Old' : 'New';
-    if (name === 'Old') await old;
-    await route.fulfill({ json: { ok: true, data: { jobs: [job(name)] } } });
+/** Holds the requests for a path. Returns those that arrived and those the page cancelled. */
+async function hold(page, path) {
+  const arrived = [];
+  const cancelled = [];
+  page.on('requestfailed', (request) => {
+    if (request.url().endsWith(path) && request.failure().errorText === 'net::ERR_ABORTED') cancelled.push(request);
   });
+  await page.route(`**/api/v1${path}`, (route) => { arrived.push(route); });
+  const until = async (list, count) => { while (list.length < count) await page.waitForTimeout(20); };
+  return { arrived, arrive: (count) => until(arrived, count), cancel: (count) => until(cancelled, count) };
+}
+
+test('a newer load cancels the older one', async () => {
+  const page = await app.open('/cron', { api: { '/cron': { jobs: [job('First')] } } });
+  const held = await hold(page, '/cron');
   const refresh = page.getByRole('button', { name: 'Refresh' });
   await refresh.click();
+  await held.arrive(1);
   await refresh.click();
+  await held.cancel(1);
+  await held.arrive(2);
+  await held.arrived[1].fulfill({ json: { ok: true, data: { jobs: [job('New')] } } });
   await page.getByText('New').waitFor();
-  const late = page.waitForResponse('**/api/v1/cron');
-  releaseOld();
-  await (await late).finished();
+  await page.context().close();
+});
+
+test('leaving the page cancels its requests without a message', async () => {
+  const page = await app.open('/cron', { api: { '/cron': { jobs: [job('First')] } } });
+  const held = await hold(page, '/cron');
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await held.arrive(1);
+  await page.getByRole('link', { name: 'Projects', exact: true }).click();
+  await held.cancel(1);
   await page.waitForTimeout(100);
-  assert.equal(await page.getByText('New').isVisible(), true);
-  assert.equal(await page.getByText('Old').count(), 0);
+  assert.equal(await page.getByRole('status').getByRole('button').count(), 0);
+  await page.context().close();
+});
+
+test('another project cancels the requests for the one before it', async () => {
+  const page = await app.open('/projects/demo', {
+    api: { '/projects/demo': project, '/projects/other': { ...project, name: 'other' }, '/projects/other/workspaces': { bindings: [{ channel_key: 'k', channel_name: 'relay', workspace: '/w' }] } },
+  });
+  const held = await hold(page, '/projects/demo/workspaces');
+  await press(page, 'Workspaces');
+  await held.arrive(1);
+  await page.evaluate(() => {
+    history.pushState({}, '', '/projects/other');
+    dispatchEvent(new PopStateEvent('popstate'));
+  });
+  await held.cancel(1);
+  await main(page).getByText('relay').waitFor();
+  await page.context().close();
+});
+
+test('a refresh cancelled by closing a section is made up for when it opens again', async () => {
+  let log = 'debug';
+  const page = await app.open('/system', { api: { '/config': () => ({ log }) } });
+  await press(page, /Raw Config/);
+  await page.getByText('"log": "debug"').waitFor();
+  log = 'warn';
+  const held = await hold(page, '/config');
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await held.arrive(1);
+  await press(page, /Raw Config/);
+  await held.cancel(1);
+  await page.unroute('**/api/v1/config');
+  await press(page, /Raw Config/);
+  await page.getByText('"log": "warn"').waitFor();
   await page.context().close();
 });
 

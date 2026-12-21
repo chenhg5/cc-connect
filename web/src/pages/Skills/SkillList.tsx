@@ -8,7 +8,7 @@ import {
   SparkleIcon,
   StarIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, LoadError, Loading } from '@/components/ui';
+import { Card, Badge, Button, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   listSkills, fetchSkillPresets,
@@ -67,6 +67,7 @@ export default function SkillList() {
         )}
       </div>
 
+      {tab === 'local' && local.stale && <StaleNotice onRetry={local.reload} />}
       {tab === 'local' && (!local.data ? (
         local.error === undefined ? <Loading /> : <LoadError error={local.error} onRetry={local.reload} />
       ) : (
@@ -78,6 +79,7 @@ export default function SkillList() {
           t={t}
         />
       ))}
+      {tab === 'recommended' && recommended.stale && <StaleNotice onRetry={recommended.reload} />}
       {tab === 'recommended' && (!recommended.data ? (
         recommended.error === undefined
           ? <Loading />

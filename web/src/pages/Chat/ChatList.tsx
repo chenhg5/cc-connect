@@ -1,7 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { ArrowRightIcon, ChatCircleIcon, RobotIcon, UserIcon } from '@phosphor-icons/react';
-import { Card, EmptyState, Badge, LoadError, Loading } from '@/components/ui';
+import { Card, EmptyState, Badge, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
@@ -24,11 +24,11 @@ function timeAgo(iso: string, t: (k: string) => string): string {
 
 const lastActive = (session: Session | null) => session?.updated_at || session?.created_at || '';
 
-async function loadChats(): Promise<ChatEntry[]> {
-  const { projects } = await listProjects();
+async function loadChats(signal: AbortSignal): Promise<ChatEntry[]> {
+  const { projects } = await listProjects(signal);
   const entries = await Promise.all((projects || []).map(async (project) => {
     try {
-      const { sessions } = await listSessions(project.name);
+      const { sessions } = await listSessions(project.name, signal);
       const sorted = (sessions || []).sort((a, b) => lastActive(b).localeCompare(lastActive(a)));
       return { project, latestSession: sorted[0] || null };
     } catch {
@@ -40,13 +40,14 @@ async function loadChats(): Promise<ChatEntry[]> {
 
 export default function ChatList() {
   const { t } = useTranslation();
-  const { data: entries, error, reload } = useLoad(loadChats);
+  const { data: entries, error, stale, reload } = useLoad(loadChats);
 
   if (!entries && error === undefined) return <Loading />;
 
   return (
     <div className="animate-fade-in space-y-4 ">
       <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('nav.chat')}</h2>
+      {stale && <StaleNotice onRetry={reload} />}
 
       {!entries ? (
         <LoadError error={error} onRetry={reload} />

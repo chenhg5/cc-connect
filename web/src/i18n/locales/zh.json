@@ -503,6 +503,7 @@
   },
   "errors": {
     "loadTitle": "内容加载失败",
+    "stale": "这里的内容可能不是最新的：上次刷新失败了。",
     "unreachable": "无法连接 cc-connect。请确认它正在运行，然后重试。",
     "server": "cc-connect 返回了错误。请重试；如果一直出现，请查看它的日志。",
     "restart": "cc-connect 重启失败。请重试，或在服务器上手动重启。",

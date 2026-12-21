@@ -503,6 +503,7 @@
   },
   "errors": {
     "loadTitle": "No se pudo cargar",
+    "stale": "Puede que esto no esté al día: la última actualización falló.",
     "unreachable": "No se puede conectar con cc-connect. Comprueba que esté en ejecución e inténtalo de nuevo.",
     "server": "cc-connect respondió con un error. Inténtalo de nuevo y, si se repite, revisa su registro.",
     "restart": "No se pudo reiniciar cc-connect. Inténtalo de nuevo o reinícialo en el servidor.",

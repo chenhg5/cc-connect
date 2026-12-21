@@ -14,7 +14,7 @@ import {
   TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, LoadError, Loading } from '@/components/ui';
+import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
@@ -115,6 +115,7 @@ export default function ProviderList() {
       </div>
 
       {/* Content */}
+      {tab === 'providers' && own.stale && <StaleNotice onRetry={own.reload} />}
       {tab === 'providers' && (!own.data ? (
         own.error === undefined ? <Loading /> : <LoadError error={own.error} onRetry={own.reload} />
       ) : (
@@ -125,6 +126,7 @@ export default function ProviderList() {
           t={t}
         />
       ))}
+      {tab === 'presets' && suggested.stale && <StaleNotice onRetry={suggested.reload} />}
       {tab === 'presets' && (!suggested.data ? (
         suggested.error === undefined
           ? <Loading />
