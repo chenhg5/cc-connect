@@ -11,7 +11,15 @@
     "system": "System",
     "openMenu": "Open menu",
     "closeMenu": "Close menu",
-    "navigation": "Navigation"
+    "navigation": "Navigation",
+    "collapse": "Collapse sidebar",
+    "expand": "Expand sidebar",
+    "language": "Language",
+    "theme": {
+      "light": "Theme: light",
+      "dark": "Theme: dark",
+      "system": "Theme: same as device"
+    }
   },
   "dashboard": {
     "title": "Dashboard",
@@ -148,7 +156,7 @@
     "lastError": "Last error",
     "add": "Add job",
     "trigger": "Run now",
-    "triggerPending": "Triggered. Results will update shortly.",
+    "triggerPending": "Run started. The result appears here shortly.",
     "delete": "Delete",
     "noJobs": "No scheduled jobs",
     "workDir": "Working directory",
@@ -174,7 +182,11 @@
       "weekdays": "Weekdays at {{time}}",
       "mondays": "Mondays at {{time}}",
       "monthlyFirst": "Monthly on the 1st"
-    }
+    },
+    "turnOn": "Turn on",
+    "turnOff": "Turn off",
+    "lastRunFailed": "The last run failed",
+    "lastRunFailedHint": "It runs again at the next scheduled time."
   },
   "heartbeat": {
     "title": "Heartbeat",
@@ -209,7 +221,9 @@
     "reloadConfirm": "Reload configuration from disk?",
     "level": "Log level",
     "limit": "Line limit",
-    "rawConfig": "Raw Config"
+    "rawConfig": "Raw Config",
+    "reloaded": "Configuration reloaded",
+    "restarting": "Restarting. This takes a few seconds."
   },
   "login": {
     "title": "CC-Connect Admin",
@@ -237,7 +251,11 @@
     "optional": "optional",
     "confirmDelete": "Are you sure you want to delete this?",
     "close": "Close",
-    "saving": "Saving…"
+    "saving": "Saving…",
+    "showPassword": "Show password",
+    "copied": "Copied",
+    "edit": "Edit",
+    "saved": "Saved"
   },
   "setup": {
     "addPlatform": "Add platform",
@@ -280,7 +298,8 @@
       "invalidHttpUrl": "{{field}} must be a valid http(s) URL or host[:port]",
       "invalidWsUrl": "WebSocket URL must start with ws:// or wss://",
       "publicUrlRequiredGateway": "Public webhook URL is required when Register URL is set"
-    }
+    },
+    "fillIn": "Fill in: {{fields}}"
   },
   "fields": {
     "botToken": "Bot Token",
@@ -434,17 +453,20 @@
       "perAgentHint": "Different agents may use different Base URL / models. Configure per agent type below.",
       "defaultConfig": "Default",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "Set as default",
+      "addModel": "Add model"
     },
     "ccSwitch": {
       "title": "Import from CC-Switch",
-      "notFound": "CC-Switch database not found. Make sure CC-Switch is installed.",
+      "notFound": "Check that CC-Switch is installed on the computer that runs cc-connect, then try again.",
       "empty": "No providers configured in CC-Switch.",
       "hint": "Found {{count}} providers in CC-Switch. Select which to import:",
       "active": "active",
       "exists": "exists",
       "import": "Import ({{count}})",
-      "result": "Import complete: {{imported}} imported, {{skipped}} skipped."
+      "result": "Import complete: {{imported}} imported, {{skipped}} skipped.",
+      "failed": "The CC-Switch providers couldn't be read"
     }
   },
   "skills": {
@@ -482,7 +504,16 @@
     "server": "cc-connect answered with an error. Try again, and check its log if this keeps happening.",
     "restart": "cc-connect couldn't be restarted. Try again, or restart it on the server.",
     "restartNoAnswer": "cc-connect hasn't come back after the restart. Wait a moment and try again. If it still doesn't answer, start it on the server.",
-    "details": "Details"
+    "details": "Details",
+    "save": "This couldn't be saved",
+    "delete": "This couldn't be deleted",
+    "action": "This didn't work",
+    "rejected": "cc-connect didn't accept this. Check what you entered. Details has the reason.",
+    "copyDetails": "Copy details",
+    "copied": "Details copied",
+    "forbidden": "You don't have permission for this. Ask whoever runs cc-connect for access.",
+    "notFound": "cc-connect can't find this. It may have been deleted or renamed. Refresh the page.",
+    "tooMany": "Too many requests in a short time. Wait a moment, then try again."
   },
   "notFound": {
     "title": "Page not found",

@@ -11,7 +11,15 @@
     "system": "系統",
     "openMenu": "開啟選單",
     "closeMenu": "關閉選單",
-    "navigation": "導覽選單"
+    "navigation": "導覽選單",
+    "collapse": "收合側邊欄",
+    "expand": "展開側邊欄",
+    "language": "語言",
+    "theme": {
+      "light": "主題：淺色",
+      "dark": "主題：深色",
+      "system": "主題：跟隨裝置"
+    }
   },
   "dashboard": {
     "title": "總覽",
@@ -148,7 +156,7 @@
     "lastError": "上次錯誤",
     "add": "新增工作",
     "trigger": "立即執行",
-    "triggerPending": "已觸發，結果稍後更新。",
+    "triggerPending": "已開始執行，稍後會顯示結果。",
     "delete": "刪除",
     "noJobs": "尚無排程工作",
     "workDir": "工作目錄",
@@ -174,7 +182,11 @@
       "weekdays": "工作日 {{time}}",
       "mondays": "每週一 {{time}}",
       "monthlyFirst": "每月 1 號"
-    }
+    },
+    "turnOn": "啟用",
+    "turnOff": "停用",
+    "lastRunFailed": "上次執行失敗",
+    "lastRunFailedHint": "到下一個排定時間會再次執行。"
   },
   "heartbeat": {
     "title": "心跳",
@@ -209,7 +221,9 @@
     "reloadConfirm": "從磁碟重新載入設定？",
     "level": "記錄層級",
     "limit": "筆數上限",
-    "rawConfig": "原始設定"
+    "rawConfig": "原始設定",
+    "reloaded": "已重新載入設定",
+    "restarting": "正在重新啟動，需要幾秒鐘。"
   },
   "login": {
     "title": "CC-Connect 管理後台",
@@ -237,7 +251,11 @@
     "optional": "選填",
     "confirmDelete": "確定要刪除嗎？",
     "close": "關閉",
-    "saving": "儲存中…"
+    "saving": "儲存中…",
+    "showPassword": "顯示密碼",
+    "copied": "已複製",
+    "edit": "編輯",
+    "saved": "已儲存"
   },
   "setup": {
     "addPlatform": "新增平台",
@@ -280,7 +298,8 @@
       "invalidHttpUrl": "{{field}} 必須是有效的 http(s) URL 或 host[:port]",
       "invalidWsUrl": "WebSocket 位址必須以 ws:// 或 wss:// 開頭",
       "publicUrlRequiredGateway": "設定註冊 URL 時必須提供公開 Webhook 位址"
-    }
+    },
+    "fillIn": "請填寫：{{fields}}"
   },
   "fields": {
     "botToken": "機器人 Token",
@@ -434,17 +453,20 @@
       "perAgentHint": "不同 Agent 可能使用不同的 Base URL / 模型，可按 Agent 類型分別設定。",
       "defaultConfig": "預設",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "設為預設",
+      "addModel": "新增模型"
     },
     "ccSwitch": {
       "title": "從 CC-Switch 匯入",
-      "notFound": "未找到 CC-Switch 資料庫，請確認已安裝 CC-Switch。",
+      "notFound": "請確認執行 cc-connect 的電腦上已安裝 CC-Switch，然後重試。",
       "empty": "CC-Switch 中沒有已設定的服務商。",
       "hint": "在 CC-Switch 中找到 {{count}} 個服務商，選擇要匯入的：",
       "active": "目前",
       "exists": "已存在",
       "import": "匯入 ({{count}})",
-      "result": "匯入完成：成功 {{imported}} 個，跳過 {{skipped}} 個。"
+      "result": "匯入完成：成功 {{imported}} 個，跳過 {{skipped}} 個。",
+      "failed": "無法讀取 CC-Switch 的服務商"
     }
   },
   "skills": {
@@ -482,7 +504,16 @@
     "server": "cc-connect 傳回錯誤。請重試；如果一直發生，請查看它的日誌。",
     "restart": "cc-connect 重新啟動失敗。請重試，或在伺服器上手動重新啟動。",
     "restartNoAnswer": "cc-connect 重新啟動後還沒有恢復。請稍候再重試；如果仍無回應，請在伺服器上手動啟動。",
-    "details": "詳細資訊"
+    "details": "詳細資訊",
+    "save": "無法儲存",
+    "delete": "無法刪除",
+    "action": "操作沒有成功",
+    "rejected": "cc-connect 沒有接受這次操作。請檢查填寫的內容，具體原因見「詳細資訊」。",
+    "copyDetails": "複製詳細資訊",
+    "copied": "已複製詳細資訊",
+    "forbidden": "你沒有權限執行此操作。請聯絡 cc-connect 的管理者開通權限。",
+    "notFound": "cc-connect 找不到它，可能已被刪除或重新命名。請重新整理頁面。",
+    "tooMany": "短時間內請求過多。請稍候再試。"
   },
   "notFound": {
     "title": "找不到頁面",

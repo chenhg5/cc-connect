@@ -1,8 +1,8 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { MessageSquare, Bot, User, Circle, ArrowRight } from 'lucide-react';
-import { Card, EmptyState, Badge, LoadError } from '@/components/ui';
+import { ArrowRightIcon, ChatCircleIcon, RobotIcon, UserIcon } from '@phosphor-icons/react';
+import { Card, EmptyState, Badge, LoadError, Loading } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 
@@ -71,7 +71,7 @@ export default function ChatList() {
   }, [fetchData]);
 
   if (loading && entries.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
@@ -81,7 +81,7 @@ export default function ChatList() {
       {loadError ? (
         <LoadError error={loadError} onRetry={fetchData} />
       ) : entries.length === 0 ? (
-        <EmptyState message={t('chat.noChats')} icon={MessageSquare} />
+        <EmptyState message={t('chat.noChats')} icon={ChatCircleIcon} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {entries.map(({ project, latestSession }) => {
@@ -94,20 +94,20 @@ export default function ChatList() {
                 <Card hover className="h-full flex flex-col">
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2">
-                      <MessageSquare size={18} className="text-accent" />
+                      <ChatCircleIcon size={18} className="text-accent" />
                       <h3 className="font-semibold text-gray-900 dark:text-white">{project.name}</h3>
-                      {hasLive && <Circle size={6} className="fill-emerald-500 text-emerald-500" />}
+                      {hasLive && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />}
                     </div>
-                    <ArrowRight size={16} className="text-gray-300 dark:text-gray-600" />
+                    <ArrowRightIcon size={16} className="text-ink-3" />
                   </div>
 
                   <div className="flex-1 min-h-[2rem] mb-3">
                     {lastMsg ? (
                       <p className="text-xs text-gray-500 dark:text-gray-400 line-clamp-2 leading-relaxed">
                         {lastMsg.role === 'user' ? (
-                          <User size={10} className="inline mr-1 -mt-0.5 opacity-60" />
+                          <UserIcon size={16} className="inline mr-1 -mt-0.5 opacity-60" />
                         ) : (
-                          <Bot size={10} className="inline mr-1 -mt-0.5 opacity-60" />
+                          <RobotIcon size={16} className="inline mr-1 -mt-0.5 opacity-60" />
                         )}
                         {lastMsg.content.replace(/\n/g, ' ').slice(0, 120)}
                       </p>

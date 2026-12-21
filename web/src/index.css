@@ -89,9 +89,70 @@
     @apply m-0 bg-canvas font-sans text-sm text-ink antialiased;
     font-variant-numeric: tabular-nums;
   }
+  /* The browser's own number arrows; the arrow keys still work. */
+  input[type='number'] {
+    appearance: textfield;
+  }
+  input[type='number']::-webkit-inner-spin-button {
+    display: none;
+  }
   :focus-visible {
     outline: 2px solid rgb(var(--tint));
     outline-offset: 1px;
+  }
+}
+
+/* A list or menu in the top layer. Script sets left and top; on phones it is a sheet at the bottom instead. */
+.popup {
+  position: fixed;
+  inset: auto;
+  margin: 0 !important;
+  border: 0;
+  scrollbar-width: thin;
+}
+.popup::backdrop {
+  background: transparent;
+}
+@media (max-width: 767px) {
+  .popup {
+    inset: auto 8px max(8px, env(safe-area-inset-bottom)) 8px !important;
+    width: auto;
+    max-height: 60dvh !important;
+    border-radius: 14px;
+    padding: 6px;
+  }
+  .popup::backdrop {
+    background: var(--scrim);
+  }
+}
+
+/* Holds the toasts: above everything, and only the toasts themselves take clicks. */
+.toaster {
+  position: fixed;
+  inset: auto 16px max(16px, env(safe-area-inset-bottom));
+  margin: 0 auto !important;
+  width: auto;
+  max-width: 440px;
+  border: 0;
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+  pointer-events: none;
+}
+.toaster:popover-open {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.loading {
+  animation: appear 0.15s 0.3s both;
+}
+@keyframes appear {
+  from {
+    opacity: 0;
   }
 }
 

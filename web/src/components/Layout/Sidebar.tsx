@@ -1,28 +1,28 @@
 import { NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
-  LayoutDashboard,
-  FolderKanban,
-  MessageSquare,
-  Clock,
-  Settings,
-  ChevronLeft,
-  ChevronRight,
-  Plug,
-  Puzzle,
-  X,
-} from 'lucide-react';
+  CaretLeftIcon,
+  CaretRightIcon,
+  ChatCircleIcon,
+  ClockIcon,
+  FolderIcon,
+  GearSixIcon,
+  HouseIcon,
+  PlugIcon,
+  PuzzlePieceIcon,
+  XIcon,
+} from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 const navItems = [
-  { key: 'dashboard', path: '/', icon: LayoutDashboard },
-  { key: 'projects', path: '/projects', icon: FolderKanban },
-  { key: 'providers', path: '/providers', icon: Plug },
-  { key: 'skills', path: '/skills', icon: Puzzle },
-  { key: 'chat', path: '/chat', icon: MessageSquare },
-  { key: 'cron', path: '/cron', icon: Clock },
-  { key: 'system', path: '/system', icon: Settings },
+  { key: 'dashboard', path: '/', icon: HouseIcon },
+  { key: 'projects', path: '/projects', icon: FolderIcon },
+  { key: 'providers', path: '/providers', icon: PlugIcon },
+  { key: 'skills', path: '/skills', icon: PuzzlePieceIcon },
+  { key: 'chat', path: '/chat', icon: ChatCircleIcon },
+  { key: 'cron', path: '/cron', icon: ClockIcon },
+  { key: 'system', path: '/system', icon: GearSixIcon },
 ];
 
 interface SidebarProps {
@@ -124,7 +124,7 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
             'hover:bg-gray-100/90 dark:hover:bg-white/[0.08] hover:text-gray-800 dark:hover:text-white',
           )}
         >
-          <X size={18} />
+          <XIcon size={18} />
         </button>
       </div>
 
@@ -146,7 +146,7 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
             }
           >
             <Icon size={18} className="shrink-0" />
-            <span className={cn(collapsed && 'md:hidden')}>{t(`nav.${key}`)}</span>
+            <span className={cn(collapsed && 'md:sr-only')}>{t(`nav.${key}`)}</span>
           </NavLink>
         ))}
       </nav>
@@ -156,12 +156,14 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
         <button
           type="button"
           onClick={() => setCollapsed(!collapsed)}
+          aria-label={t(collapsed ? 'nav.expand' : 'nav.collapse')}
+          aria-expanded={!collapsed}
           className={cn(
             'flex items-center justify-center w-full px-3 py-2 rounded-xl transition-colors duration-200',
             'text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06]',
           )}
         >
-          {collapsed ? <ChevronRight size={18} /> : <ChevronLeft size={18} />}
+          {collapsed ? <CaretRightIcon size={18} /> : <CaretLeftIcon size={18} />}
         </button>
       </div>
     </aside>

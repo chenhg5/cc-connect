@@ -1,8 +1,15 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link, useNavigate } from 'react-router-dom';
-import { Server, Heart, ArrowRight, FolderKanban, Plus, Smartphone, Settings2 } from 'lucide-react';
-import { Card, Badge, Button, Input, Modal, EmptyState, LoadError } from '@/components/ui';
+import {
+  ArrowRightIcon,
+  DeviceMobileIcon,
+  FolderIcon,
+  HeartbeatIcon,
+  PlusIcon,
+  SlidersHorizontalIcon,
+} from '@phosphor-icons/react';
+import { Card, Badge, Button, Input, Modal, EmptyState, LoadError, Loading, Select } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
@@ -114,7 +121,7 @@ export default function ProjectList() {
   };
 
   if (loading && projects.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
@@ -123,14 +130,14 @@ export default function ProjectList() {
       <div className="flex items-center justify-between">
         <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('projects.title')}</h2>
         <Button size="sm" onClick={openWizard}>
-          <Plus size={14} /> {t('setup.addProject', 'Add project')}
+          <PlusIcon size={16} /> {t('setup.addProject', 'Add project')}
         </Button>
       </div>
 
       {loadError ? (
         <LoadError error={loadError} onRetry={fetch} />
       ) : projects.length === 0 ? (
-        <EmptyState message={t('projects.noProjects')} icon={FolderKanban} />
+        <EmptyState message={t('projects.noProjects')} icon={FolderIcon} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {projects.map((p) => (
@@ -138,10 +145,10 @@ export default function ProjectList() {
               <Card hover className="h-full flex flex-col">
                 <div className="flex items-start justify-between mb-3">
                   <div className="flex items-center gap-2">
-                    <Server size={18} className="text-gray-400" />
+                    <FolderIcon size={18} className="text-gray-400" />
                     <h3 className="font-semibold text-gray-900 dark:text-white">{p.name}</h3>
                   </div>
-                  <ArrowRight size={16} className="text-gray-300 dark:text-gray-600" />
+                  <ArrowRightIcon size={16} className="text-ink-3" />
                 </div>
                 <div className="flex flex-wrap gap-1.5 mb-3">
                   <Badge variant="info">{p.agent_type}</Badge>
@@ -153,7 +160,7 @@ export default function ProjectList() {
                 <div className="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400 mt-auto pt-3 border-t border-gray-100 dark:border-gray-800">
                   <span>{p.sessions_count} {t('nav.sessions').toLowerCase()}</span>
                   {p.heartbeat_enabled && (
-                    <span className="flex items-center gap-1 text-emerald-500"><Heart size={12} /> {t('heartbeat.title')}</span>
+                    <span className="flex items-center gap-1 text-emerald-500"><HeartbeatIcon size={16} /> {t('heartbeat.title')}</span>
                   )}
                 </div>
               </Card>
@@ -183,20 +190,12 @@ export default function ProjectList() {
               onChange={(e) => setNewWorkDir(e.target.value)}
               placeholder="/path/to/project"
             />
-            <div>
-              <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">
-                {t('setup.agentType', 'Agent type')}
-              </label>
-              <select
-                value={newAgentType}
-                onChange={(e) => setNewAgentType(e.target.value)}
-                className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
-              >
-                {AGENT_OPTIONS.map(a => (
-                  <option key={a.key} value={a.key}>{a.label}</option>
-                ))}
-              </select>
-            </div>
+            <Select
+              label={t('setup.agentType', 'Agent type')}
+              value={newAgentType}
+              onChange={setNewAgentType}
+              options={AGENT_OPTIONS.map(a => ({ value: a.key, label: a.label }))}
+            />
             <div className="flex justify-end gap-2 pt-2">
               <Button variant="secondary" onClick={() => setShowWizard(false)}>{t('common.cancel')}</Button>
               <Button disabled={!newProjName.trim() || !newWorkDir.trim()} onClick={() => setWizStep('platform')}>
@@ -219,7 +218,7 @@ export default function ProjectList() {
                   className="flex items-center gap-2.5 p-3 rounded-xl border border-gray-200 dark:border-gray-700 hover:border-accent/50 hover:bg-accent/5 transition-all text-left"
                 >
                   <div className="w-9 h-9 rounded-lg bg-hover text-ink-2 flex items-center justify-center shrink-0">
-                    {qr ? <Smartphone size={16} /> : <Settings2 size={16} />}
+                    {qr ? <DeviceMobileIcon size={16} /> : <SlidersHorizontalIcon size={16} />}
                   </div>
                   <div className="min-w-0">
                     <div className="text-sm font-medium text-gray-900 dark:text-white truncate">{label}</div>
@@ -264,7 +263,7 @@ export default function ProjectList() {
 
         {wizStep === 'done' && !isQRPlatform(selectedPlat) && (
           <div className="space-y-4 py-4 text-center">
-            <Settings2 size={40} className="mx-auto text-gray-400" />
+            <SlidersHorizontalIcon size={22} className="mx-auto text-gray-400" />
             <p className="text-sm text-gray-600 dark:text-gray-400">
               {t('setup.manualHint', 'For {{platform}}, please configure credentials in config.toml or via the project detail page after creating the project.', { platform: PLATFORM_OPTIONS.find(o => o.key === selectedPlat)?.label || selectedPlat })}
             </p>

@@ -1,54 +1,30 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { Save, Loader2 } from 'lucide-react';
-import { Card, Button, Input, LoadError, SwitchField } from '@/components/ui';
+import { FloppyDiskIcon } from '@phosphor-icons/react';
+import { Card, Button, Input, LoadError, Loading, SwitchField, Select } from '@/components/ui';
 import { getGlobalSettings, updateGlobalSettings, type GlobalSettings as GS } from '@/api/settings';
-import { cn } from '@/lib/utils';
+import { attempt, toast } from '@/store/toast';
 
 const LOG_LEVELS = ['debug', 'info', 'warn', 'error'];
 const ATTACHMENT_OPTS = ['', 'on', 'off'];
 const LANGUAGES = ['en', 'zh', 'zh-TW', 'ja', 'ko', 'es'];
 
-function Select({ value, onChange, label, options, hint }: { value: string; onChange: (v: string) => void; label: string; options: { value: string; label: string }[]; hint?: string }) {
-  return (
-    <div>
-      <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">{label}</label>
-      {hint && <p className="text-xs text-gray-400 mb-1.5">{hint}</p>}
-      <select
-        value={value}
-        onChange={(e) => onChange(e.target.value)}
-        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
-      >
-        {options.map((o) => (
-          <option key={o.value} value={o.value}>{o.label}</option>
-        ))}
-      </select>
-    </div>
-  );
+interface NumberInputProps {
+  value: number;
+  onChange: (v: number) => void;
+  label: string;
+  hint?: string;
+  min?: number;
 }
 
-function NumberInput({ value, onChange, label, hint, min, max }: { value: number; onChange: (v: number) => void; label: string; hint?: string; min?: number; max?: number }) {
-  return (
-    <div>
-      <label className="block text-xs font-medium text-gray-600 dark:text-gray-400 mb-1">{label}</label>
-      {hint && <p className="text-xs text-gray-400 mb-1.5">{hint}</p>}
-      <input
-        type="number"
-        value={value}
-        min={min}
-        max={max}
-        onChange={(e) => onChange(parseInt(e.target.value, 10) || 0)}
-        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50"
-      />
-    </div>
-  );
+function NumberInput({ value, onChange, ...props }: NumberInputProps) {
+  return <Input type="number" value={value} onChange={(e) => onChange(parseInt(e.target.value, 10) || 0)} {...props} />;
 }
 
 export default function GlobalSettings() {
   const { t } = useTranslation();
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
-  const [msg, setMsg] = useState('');
   const [loadError, setLoadError] = useState<unknown>(null);
 
   const [language, setLanguage] = useState('en');
@@ -92,37 +68,28 @@ export default function GlobalSettings() {
 
   const handleSave = async () => {
     setSaving(true);
-    setMsg('');
-    try {
-      await updateGlobalSettings({
-        language,
-        attachment_send: attachmentSend,
-        log_level: logLevel,
-        idle_timeout_mins: idleTimeout,
-        thinking_messages: thinkingMessages,
-        thinking_max_len: thinkingMaxLen,
-        tool_messages: toolMessages,
-        tool_max_len: toolMaxLen,
-        stream_preview_enabled: spEnabled,
-        stream_preview_interval_ms: spInterval,
-        rate_limit_max_messages: rlMax,
-        rate_limit_window_secs: rlWindow,
-      });
-      setMsg(t('common.success'));
-      setTimeout(() => setMsg(''), 3000);
-    } catch (e: any) {
-      setMsg(e.message || 'Error');
-    } finally {
-      setSaving(false);
-    }
+    const saved = await attempt(() => updateGlobalSettings({
+      language,
+      attachment_send: attachmentSend,
+      log_level: logLevel,
+      idle_timeout_mins: idleTimeout,
+      thinking_messages: thinkingMessages,
+      thinking_max_len: thinkingMaxLen,
+      tool_messages: toolMessages,
+      tool_max_len: toolMaxLen,
+      stream_preview_enabled: spEnabled,
+      stream_preview_interval_ms: spInterval,
+      rate_limit_max_messages: rlMax,
+      rate_limit_window_secs: rlWindow,
+    }), t('errors.save'));
+    setSaving(false);
+    if (saved) toast(t('common.saved'));
   };
 
   if (loading) {
     return (
       <Card>
-        <div className="flex items-center gap-2 text-gray-400 animate-pulse py-8 justify-center">
-          <Loader2 size={16} className="animate-spin" /> {t('common.loading', 'Loading...')}
-        </div>
+        <Loading />
       </Card>
     );
   }
@@ -250,11 +217,8 @@ export default function GlobalSettings() {
       {/* Save */}
       <div className="max-w-lg">
         <Button loading={saving} onClick={handleSave}>
-          <Save size={16} /> {t('common.save')}
+          <FloppyDiskIcon size={16} /> {t('common.save')}
         </Button>
-        {msg && (
-          <p className={cn('text-sm mt-2', msg === t('common.success') ? 'text-accent' : 'text-red-500')}>{msg}</p>
-        )}
       </div>
     </div>
   );

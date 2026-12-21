@@ -8,6 +8,16 @@ import { build, preview } from 'vite';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 
+class Refusal {
+  constructor(status, message) {
+    this.status = status;
+    this.message = message;
+  }
+}
+
+/** An error answer from the API. */
+export const refusal = (status, message) => new Refusal(status, message);
+
 async function launchChrome() {
   const executablePath = process.env.CHROME_PATH;
   try {
@@ -48,7 +58,8 @@ function appIn(browser, url) {
   return {
     url,
     /**
-     * Opens a page that is signed in. `api` maps a path such as '/projects' to its data; other paths answer `{}`.
+     * Opens a page that is signed in. `api` maps a path such as '/projects' to its data, or to a function of the
+     * method that returns the data or a `refusal`. Other paths answer `{}`.
      * `storage` is saved in the browser first, and `prepare` runs before the page loads.
      */
     async open(route, { api = {}, storage = {}, prepare, waitUntil = 'networkidle', ...options } = {}) {
@@ -60,7 +71,11 @@ function appIn(browser, url) {
       }, { cc_token: 'test', cc_lang: 'en', ...storage });
       await page.route('**/api/v1/**', (request) => {
         const name = new URL(request.request().url()).pathname.replace('/api/v1', '');
-        return request.fulfill({ json: { ok: true, data: api[name] ?? {} } });
+        const answer = typeof api[name] === 'function' ? api[name](request.request().method()) : api[name];
+        if (answer instanceof Refusal) {
+          return request.fulfill({ status: answer.status, json: { ok: false, error: answer.message } });
+        }
+        return request.fulfill({ json: { ok: true, data: answer ?? {} } });
       });
       await prepare?.(page);
       await page.goto(url + route, { waitUntil });
