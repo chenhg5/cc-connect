@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -144,6 +145,16 @@ func TestOpencodeSessionBuildRunArgsIncludesImagesAsFiles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %#v, want %#v", got, want)
+	}
+}
+
+func TestOpencodeSessionBuildRunArgsIncludesVariant(t *testing.T) {
+	s := &opencodeSession{model: "openai/gpt-5", variant: "high"}
+
+	got := s.buildRunArgs("hi", nil, "")
+	want := []string{"run", "--format", "json", "--model", "openai/gpt-5", "--variant", "high", "--thinking"}
+	if !reflect.DeepEqual(got[:len(want)], want) {
+		t.Fatalf("args = %#v, want prefix %#v", got, want)
 	}
 }
 
@@ -1431,4 +1442,316 @@ func TestOpencodeSessionRetryRefusesAttachments(t *testing.T) {
 	if err := s.RevertLatestUserMessage("what is in this picture"); !errors.Is(err, core.ErrRetryTurnHasAttachments) {
 		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasAttachments", err)
 	}
+}
+
+func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.ReasoningEffortSwitcher = a
+
+	if got := a.GetReasoningEffort(); got != "" {
+		t.Fatalf("default effort = %q, want empty", got)
+	}
+	a.SetReasoningEffort("X-High")
+	if got := a.GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("effort = %q, want xhigh", got)
+	}
+
+	session, err := a.StartSession(context.Background(), "ses_test")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test")
+	if !strings.Contains(strings.Join(args, " "), "--variant xhigh") {
+		t.Fatalf("run args = %#v, want --variant xhigh", args)
+	}
+
+	a.SetReasoningEffort("")
+	session2, err := a.StartSession(context.Background(), "ses_test")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	for _, arg := range session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test") {
+		if arg == "--variant" {
+			t.Fatal("empty effort should omit --variant")
+		}
+	}
+}
+
+func TestNewReadsVariantOption(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(map[string]any{"cmd": bin, "work_dir": dir, "variant": " Maximum "})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := ag.(*Agent).GetReasoningEffort(); got != "max" {
+		t.Fatalf("variant = %q, want max", got)
+	}
+}
+
+func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.SessionReasoningEffortStarter = a
+	a.SetReasoningEffort("low")
+
+	session, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "", "X-High")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := strings.Join(session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant xhigh") || !strings.Contains(args, "--model openai/gpt-5") {
+		t.Fatalf("run args = %q, want --model openai/gpt-5 --variant xhigh", args)
+	}
+	if got := a.GetReasoningEffort(); got != "low" {
+		t.Fatalf("agent default effort = %q, want unchanged low", got)
+	}
+	if got := session.(interface{ GetReasoningEffort() string }).GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("session effort = %q, want xhigh for the reply footer", got)
+	}
+
+	session2, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "openai/gpt-5-mini", "")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	args = strings.Join(session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant low") || !strings.Contains(args, "--model openai/gpt-5-mini") {
+		t.Fatalf("run args = %q, want the default variant with the session model", args)
+	}
+}
+func TestOpencodeSessionBuildRunArgsYoloUsesSupportedPermissionFlag(t *testing.T) {
+	for _, tc := range []struct {
+		fixture, want, unwanted string
+	}{
+		{"current-help", "--auto", "--dangerously-skip-permissions"},
+		{"legacy-help", "--dangerously-skip-permissions", "--auto"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			s := newExecutableFixtureSession(t, t.TempDir(), tc.fixture)
+			s.mode = "yolo"
+			args := s.buildRunArgs("run automatically", nil, "")
+			if !containsString(args, tc.want) || containsString(args, tc.unwanted) {
+				t.Fatalf("args = %#v, want %s and no %s", args, tc.want, tc.unwanted)
+			}
+		})
+	}
+}
+
+func TestOpencodeSessionBuildRunArgsNonYoloOmitsAuto(t *testing.T) {
+	for _, mode := range []string{"", "default"} {
+		s := &opencodeSession{workDir: "/repo", mode: mode}
+		args := s.buildRunArgs("run normally", nil, "")
+		if containsString(args, "--auto") {
+			t.Fatalf("mode %q args = %#v, must not contain --auto", mode, args)
+		}
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+func TestOpencodeSessionUsesCommandWorkingDirectory(t *testing.T) {
+	workDir := t.TempDir()
+	staleDir := t.TempDir()
+	t.Setenv("PWD", staleDir)
+	s := newExecutableFixtureSession(t, workDir, "cwd")
+	if err := s.Send("check cwd", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	events := collectFixtureEvents(t, s)
+	var got struct{ CWD, PWD string }
+	for _, event := range events {
+		if event.Type == core.EventError {
+			t.Fatalf("cwd fixture error: %v", event.Error)
+		}
+		if event.Type == core.EventText {
+			if err := json.Unmarshal([]byte(event.Content), &got); err != nil {
+				t.Fatalf("decode cwd: %v", err)
+			}
+		}
+	}
+	assertTerminalEvents(t, events, core.EventResult)
+	want := resolvedPath(t, workDir)
+	if resolvedPath(t, got.CWD) != want {
+		t.Errorf("actual cwd = %q, want %q", got.CWD, workDir)
+	}
+	if runtime.GOOS != "windows" && resolvedPath(t, got.PWD) != want {
+		t.Errorf("PWD = %q, want %q (parent PWD was %q)", got.PWD, workDir, staleDir)
+	}
+}
+
+func TestOpencodeSessionNonzeroExitWithoutStderrEmitsOneError(t *testing.T) {
+	s := newExecutableFixtureSession(t, t.TempDir(), "exit7")
+	if err := s.Send("fail", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertTerminalEvents(t, collectFixtureEvents(t, s), core.EventError)
+}
+
+func TestOpencodeSessionJSONErrorEmitsOneTerminalEvent(t *testing.T) {
+	s := newExecutableFixtureSession(t, t.TempDir(), "json-error")
+	if err := s.Send("fail", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertTerminalEvents(t, collectFixtureEvents(t, s), core.EventError)
+}
+
+func TestOpencodeSessionSuccessfulTurnEmitsOneResult(t *testing.T) {
+	s := newExecutableFixtureSession(t, t.TempDir(), "success")
+	if err := s.Send("succeed", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertTerminalEvents(t, collectFixtureEvents(t, s), core.EventResult)
+}
+
+// A descendant keeps only stderr open after the CLI exits. WaitDelay must
+// bound the drain without turning a successful exit into an error.
+func TestOpencodeSessionWaitDelayPreservesTerminalEvent(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want core.EventType
+	}{
+		{"stderr-descendant", core.EventResult},
+		{"stderr-descendant-exit7", core.EventError},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			s := newExecutableFixtureSession(t, t.TempDir(), tc.mode)
+			if err := s.Send("finish", "", nil, nil); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			events := collectFixtureEvents(t, s)
+			assertTerminalEvents(t, events, tc.want)
+			if tc.want == core.EventError {
+				for _, event := range events {
+					if event.Type == core.EventError {
+						var exitErr *exec.ExitError
+						if !errors.As(event.Error, &exitErr) || exitErr.ExitCode() != 7 {
+							t.Errorf("error = %v, want exit status 7", event.Error)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestOpenCodeExecutableFixture is run as a child executable by Send.
+func TestOpenCodeExecutableFixture(t *testing.T) {
+	mode := os.Getenv("CC_OPENCODE_TEST_FIXTURE")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "current-help":
+		fmt.Println("  --auto  Auto-approve permissions")
+	case "legacy-help":
+		fmt.Println("  --dangerously-skip-permissions  Skip permission checks")
+	case "cwd":
+		cwd, err := os.Getwd()
+		if err != nil {
+			os.Exit(2)
+		}
+		content, _ := json.Marshal(struct{ CWD, PWD string }{cwd, os.Getenv("PWD")})
+		line, _ := json.Marshal(map[string]any{"type": "text", "part": map[string]string{"text": string(content)}})
+		fmt.Println(string(line))
+	case "hold-stderr":
+		time.Sleep(10 * time.Second)
+	case "stderr-descendant", "stderr-descendant-exit7":
+		child := exec.Command(os.Args[0], "-test.run=^TestOpenCodeExecutableFixture$")
+		child.Env = append(os.Environ(), "CC_OPENCODE_TEST_FIXTURE=hold-stderr")
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		if err := child.Process.Release(); err != nil {
+			os.Exit(2)
+		}
+		// No step_finish: the result must come from readLoop after cmd.Wait.
+		fmt.Println(`{"type":"text","part":{"text":"done"}}`)
+		if mode == "stderr-descendant-exit7" {
+			os.Exit(7)
+		}
+	case "exit7":
+		os.Exit(7)
+	case "json-error":
+		fmt.Println(`{"type":"error","error":"fixture failure"}`)
+		os.Exit(1)
+	case "success":
+		fmt.Println(`{"type":"text","part":{"text":"done"}}`)
+		fmt.Println(`{"type":"step_finish","part":{"reason":"stop"}}`)
+	default:
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func newExecutableFixtureSession(t *testing.T, workDir, mode string) *opencodeSession {
+	t.Helper()
+	cliPath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("test executable: %v", err)
+	}
+	s, err := newOpencodeSession(context.Background(), cliPath, []string{"-test.run=^TestOpenCodeExecutableFixture$"}, workDir, "", "default", "", "", []string{"CC_OPENCODE_TEST_FIXTURE=" + mode})
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return s
+}
+
+func collectFixtureEvents(t *testing.T, s *opencodeSession) []core.Event {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { s.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fixture process")
+	}
+	var events []core.Event
+	for len(s.events) > 0 {
+		events = append(events, <-s.events)
+	}
+	return events
+}
+
+func assertTerminalEvents(t *testing.T, events []core.Event, want core.EventType) {
+	t.Helper()
+	var terminal []core.Event
+	for _, event := range events {
+		if event.Type == core.EventError || event.Type == core.EventResult {
+			terminal = append(terminal, event)
+		}
+	}
+	if len(terminal) != 1 || terminal[0].Type != want {
+		t.Errorf("terminal events = %v, want exactly one %s (all events: %v)", terminal, want, events)
+	}
+}
+
+func resolvedPath(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("absolute path %q: %v", path, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		t.Fatalf("resolve path %q: %v", path, err)
+	}
+	return resolved
 }
