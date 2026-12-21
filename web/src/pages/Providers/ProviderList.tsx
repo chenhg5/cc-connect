@@ -14,12 +14,13 @@ import {
   TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, Badge, Modal, Input, Select, Checkbox } from '@/components/ui';
+import { Card, Button, Badge, Modal, Input, Select, Checkbox, ErrorNotice, Loading } from '@/components/ui';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
   fetchProviderPresets, listCCSwitchProviders, importCCSwitchProviders,
   type GlobalProvider, type ProviderPreset, type ProviderModel, type CCSwitchProvider,
 } from '@/api/providers';
+import { attempt } from '@/store/toast';
 import { cn } from '@/lib/utils';
 
 type Tab = 'providers' | 'presets';
@@ -61,10 +62,7 @@ export default function ProviderList() {
 
   const handleDelete = async () => {
     if (!deleteTarget) return;
-    try {
-      await removeGlobalProvider(deleteTarget);
-      await refresh();
-    } catch { /* empty */ }
+    if (await attempt(() => removeGlobalProvider(deleteTarget), t('errors.delete'))) await refresh();
     setDeleteTarget(null);
   };
 
@@ -219,7 +217,7 @@ function ProviderGrid({
   onDelete: (name: string) => void;
   t: (k: string) => string;
 }) {
-  if (loading) return <p className="text-sm text-gray-400">{t('common.loading')}</p>;
+  if (loading) return <Loading />;
   if (providers.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
@@ -617,6 +615,7 @@ function ProviderFormModal({
   const isEdit = !!provider?.name;
   const [form, setForm] = useState<GlobalProvider>(provider || { name: '' });
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
   const [showKey, setShowKey] = useState(false);
   const [apiKeyChanged, setApiKeyChanged] = useState(false);
   const [perAgent, setPerAgent] = useState<Record<string, AgentConfigEntry>>(() =>
@@ -660,12 +659,15 @@ function ProviderFormModal({
   const handleSubmit = async () => {
     if (!form.name) return;
     setSaving(true);
+    setSaveError(null);
     try {
       const final = { ...(multiAgent ? mergePerAgentToForm(form, perAgent) : form) };
       if (isEdit && !apiKeyChanged) delete final.api_key;
       await onSave(final);
-    } catch { /* empty */ }
-    setSaving(false);
+    } catch (e) {
+      setSaveError(e);
+      setSaving(false);
+    }
   };
 
   return (
@@ -833,6 +835,8 @@ function ProviderFormModal({
           />
         </div>
 
+        {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
+
         <div className="flex justify-end gap-2 pt-2">
           <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
           <Button onClick={handleSubmit} disabled={!form.name || saving}>
@@ -861,7 +865,7 @@ function CCSwitchImportModal({
   const [providers, setProviders] = useState<CCSwitchProvider[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [importError, setImportError] = useState('');
+  const [importError, setImportError] = useState<unknown>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<{ imported: string[]; skipped: string[] } | null>(null);
@@ -894,14 +898,14 @@ function CCSwitchImportModal({
   };
 
   const handleImport = async () => {
-    setImportError('');
+    setImportError(null);
     setImporting(true);
     try {
       const res = await importCCSwitchProviders([...selected], i18n.language);
       setResult(res);
       onImported();
-    } catch (e: any) {
-      setImportError(e?.message || String(e));
+    } catch (e) {
+      setImportError(e);
     } finally {
       setImporting(false);
     }
@@ -910,17 +914,10 @@ function CCSwitchImportModal({
   return (
     <Modal open onClose={onClose} title={t('globalProviders.ccSwitch.title')}>
       <div className="space-y-4">
-        {loading && (
-          <div className="flex justify-center py-8">
-            <div className="animate-spin rounded-full h-6 w-6 border-2 border-accent border-t-transparent" />
-          </div>
-        )}
+        {loading && <Loading className="py-8" />}
 
-        {(error || importError) && (
-          <div className="rounded-xl border border-amber-200 dark:border-amber-500/20 bg-amber-50 dark:bg-amber-900/10 p-4 text-sm text-amber-700 dark:text-amber-400">
-            {error || importError}
-          </div>
-        )}
+        {error && <ErrorNotice title={error} message="" announce={false} />}
+        {importError !== null && <ErrorNotice title={t('errors.save')} error={importError} />}
 
         {!loading && !error && providers.length === 0 && (
           <p className="text-sm text-gray-500 dark:text-gray-400 text-center py-4">

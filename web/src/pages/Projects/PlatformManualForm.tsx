@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretDownIcon, EyeIcon, EyeSlashIcon, WarningCircleIcon } from '@phosphor-icons/react';
-import { Button, Input, Select, SwitchField } from '@/components/ui';
+import { CaretDownIcon, EyeIcon, EyeSlashIcon } from '@phosphor-icons/react';
+import { Button, ErrorNotice, Input, Select, SwitchField } from '@/components/ui';
 import { addPlatformToProject } from '@/api/projects';
 import { validateCloudWebForm } from '@/lib/cloudWebFormValidation';
 import { platformMeta, type FieldDef } from '@/lib/platformMeta';
@@ -30,7 +30,8 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
   });
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
-  const [error, setError] = useState('');
+  const [problem, setProblem] = useState('');
+  const [saveError, setSaveError] = useState<unknown>(null);
 
   if (!meta) {
     return (
@@ -57,9 +58,11 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
   const advancedFields = visibleFields(meta.fields.filter(f => f.group === 'advanced'));
 
   const handleSave = async () => {
+    setSaveError(null);
+    setProblem('');
     const missing = meta.fields.filter(f => fieldVisible(f) && f.required && !values[f.key]);
     if (missing.length > 0) {
-      setError(missing.map(f => t(f.labelKey)).join(', ') + ' required');
+      setProblem(t('setup.fillIn', { fields: missing.map(f => t(f.labelKey)).join(', ') }));
       return;
     }
 
@@ -67,13 +70,12 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
       const issue = validateCloudWebForm(values);
       if (issue) {
         const field = issue.fieldLabelKey ? t(issue.fieldLabelKey) : undefined;
-        setError(t(issue.messageKey, field ? { field } : undefined));
+        setProblem(t(issue.messageKey, field ? { field } : undefined));
         return;
       }
     }
 
     setSaving(true);
-    setError('');
     try {
       const opts: Record<string, any> = {};
       for (const f of meta.fields) {
@@ -85,8 +87,8 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
       }
       const res = await addPlatformToProject(projectName, { type: platformType, options: opts, work_dir: workDir, agent_type: agentType });
       onComplete(res.restart_required);
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e) {
+      setSaveError(e);
     } finally {
       setSaving(false);
     }
@@ -118,11 +120,8 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
         </>
       )}
 
-      {error && (
-        <div className="flex items-center gap-2 text-sm text-red-500 bg-red-50 dark:bg-red-900/20 rounded-lg p-3">
-          <WarningCircleIcon size={16} className="shrink-0" /> {error}
-        </div>
-      )}
+      {problem && <ErrorNotice title={problem} message="" />}
+      {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
 
       <div className="flex justify-between pt-2">
         <Button variant="secondary" size="sm" onClick={onCancel}>{t('common.back')}</Button>

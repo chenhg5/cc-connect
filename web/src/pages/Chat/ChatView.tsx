@@ -15,7 +15,7 @@ import {
   UserIcon,
   WifiSlashIcon,
 } from '@phosphor-icons/react';
-import { Badge, Button } from '@/components/ui';
+import { Badge, Button, Loading } from '@/components/ui';
 import { listSessions, getSession, type Session, type SessionDetail } from '@/api/sessions';
 import {
   useBridgeSocket, fetchBridgeConfig,
@@ -610,7 +610,7 @@ export default function ChatView() {
   const canSend = bridgeStatus === 'connected';
 
   if (loading && !currentSession && sessions.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (

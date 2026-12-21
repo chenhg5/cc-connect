@@ -20,7 +20,7 @@ import {
   TreeStructureIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, Button, Input, Select, Modal, EmptyState, SwitchField } from '@/components/ui';
+import { Card, Badge, Button, Input, Select, Modal, EmptyState, ErrorNotice, LoadError, Loading, SwitchField } from '@/components/ui';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
   listWorkspaces, bindWorkspace, unbindWorkspace,
@@ -34,6 +34,7 @@ import PlatformSetupQR from './PlatformSetupQR';
 import PlatformManualForm from './PlatformManualForm';
 import RestartRequiredModal from './RestartRequiredModal';
 import { platformMeta } from '@/lib/platformMeta';
+import { attempt, toast, toastError } from '@/store/toast';
 import { waitForService } from '@/lib/waitForService';
 
 const PLATFORM_OPTIONS: { key: string; label: string; abbr: string; qr?: boolean }[] = [
@@ -89,6 +90,7 @@ export default function ProjectDetail() {
   const [activeProvider, setActiveProvider] = useState('');
   const [heartbeat, setHeartbeatState] = useState<HeartbeatStatus | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   // Settings form
   const [language, setLanguage] = useState('');
@@ -106,6 +108,7 @@ export default function ProjectDetail() {
   // Workspace mode (multi-workspace) settings
   const [workspaceMode, setWorkspaceMode] = useState('');
   const [workspaceBaseDir, setWorkspaceBaseDir] = useState('');
+  const [baseDirMissing, setBaseDirMissing] = useState(false);
   const [savingWorkspaceMode, setSavingWorkspaceMode] = useState(false);
   const [workspaceBindings, setWorkspaceBindings] = useState<WorkspaceBinding[]>([]);
   const [workspaceSuggestions, setWorkspaceSuggestions] = useState<string[]>([]);
@@ -129,6 +132,8 @@ export default function ProjectDetail() {
   const [addMode, setAddMode] = useState<'pick' | 'custom'>('pick');
   const [newProvider, setNewProvider] = useState({ name: '', api_key: '', base_url: '', model: '' });
 
+  const [providerError, setProviderError] = useState<unknown>(null);
+
   // Interval modal
   const [showInterval, setShowInterval] = useState(false);
   const [newInterval, setNewInterval] = useState('30');
@@ -142,6 +147,7 @@ export default function ProjectDetail() {
   const navigate = useNavigate();
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const [deleteError, setDeleteError] = useState<unknown>(null);
 
   // Permission mode options track the *effective* agent type: a freshly-picked
   // type overrides the saved one so the dropdown matches what would be saved.
@@ -153,6 +159,7 @@ export default function ProjectDetail() {
   const handleDeleteProject = async () => {
     if (!name) return;
     setDeleting(true);
+    setDeleteError(null);
     try {
       const res = await deleteProject(name);
       setShowDeleteConfirm(false);
@@ -162,8 +169,8 @@ export default function ProjectDetail() {
         await waitForService(8000);
       }
       navigate('/projects');
-    } catch (e: any) {
-      alert(e?.message || String(e));
+    } catch (e) {
+      setDeleteError(e);
     } finally {
       setDeleting(false);
     }
@@ -180,6 +187,7 @@ export default function ProjectDetail() {
         listGlobalProviders(),
         listAgentTypes(),
       ]);
+      setLoadError(proj.status === 'rejected' ? proj.reason : null);
       if (proj.status === 'fulfilled') {
         setProject(proj.value);
         setLanguage(proj.value.settings?.language || '');
@@ -270,7 +278,10 @@ export default function ProjectDetail() {
         setShowRestartModal(true);
         return;
       }
+      toast(t('common.saved'));
       await fetchAll();
+    } catch (e) {
+      toastError(t('errors.save'), e);
     } finally {
       setSaving(false);
     }
@@ -280,7 +291,7 @@ export default function ProjectDetail() {
     if (!name) return;
     const enabling = workspaceMode === 'multi-workspace';
     if (enabling && !workspaceBaseDir.trim()) {
-      alert(t('projects.workspaceBaseDirRequired', 'Base directory is required to enable multi-workspace mode.'));
+      setBaseDirMissing(true);
       return;
     }
     if (!window.confirm(t('projects.workspaceModeConfirm', 'Changing workspace mode requires a service restart. Continue?'))) {
@@ -296,6 +307,8 @@ export default function ProjectDetail() {
         setShowRestartModal(true);
       }
       await fetchAll();
+    } catch (e) {
+      toastError(t('errors.save'), e);
     } finally {
       setSavingWorkspaceMode(false);
     }
@@ -314,8 +327,8 @@ export default function ProjectDetail() {
       setNewBindingChannelName('');
       setNewBindingPath('');
       await fetchWorkspaces();
-    } catch (e: any) {
-      alert(e?.message || String(e));
+    } catch (e) {
+      toastError(t('errors.save'), e);
     } finally {
       setBindingWorkspace(false);
     }
@@ -323,13 +336,32 @@ export default function ProjectDetail() {
 
   const handleUnbindWorkspace = async (channelKey: string) => {
     if (!name) return;
-    await unbindWorkspace(name, channelKey);
-    await fetchWorkspaces();
+    if (await attempt(() => unbindWorkspace(name, channelKey), t('errors.delete'))) await fetchWorkspaces();
+  };
+
+  /** For the buttons that change one thing: the page shows the new state, or a message says it didn't work. */
+  const act = async (action: () => Promise<unknown>) => {
+    if (await attempt(action, t('errors.action'))) await fetchAll();
+  };
+
+  /** Links or unlinks global providers. */
+  const saveRefs = async (next: string[]) => {
+    setSavingRefs(true);
+    const saved = await attempt(() => saveProviderRefs(name!, next), t('errors.save'));
+    if (saved) await fetchAll();
+    setSavingRefs(false);
+    return saved;
   };
 
   const handleAddProvider = async () => {
     if (!name || !newProvider.name) return;
-    await addProvider(name, newProvider);
+    setProviderError(null);
+    try {
+      await addProvider(name, newProvider);
+    } catch (e) {
+      setProviderError(e);
+      return;
+    }
     setShowAddProvider(false);
     setNewProvider({ name: '', api_key: '', base_url: '', model: '' });
     fetchAll();
@@ -337,9 +369,11 @@ export default function ProjectDetail() {
 
   const handleSetInterval = async () => {
     if (!name) return;
-    await setHeartbeatInterval(name, parseInt(newInterval));
-    setShowInterval(false);
-    fetchAll();
+    const minutes = parseInt(newInterval, 10);
+    if (await attempt(() => setHeartbeatInterval(name, minutes), t('errors.save'))) {
+      setShowInterval(false);
+      fetchAll();
+    }
   };
 
   const tabs: { key: Tab; icon: React.ElementType }[] = [
@@ -351,7 +385,7 @@ export default function ProjectDetail() {
   ];
 
   if (loading && !project) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
@@ -385,6 +419,7 @@ export default function ProjectDetail() {
       </div>
 
       {/* Tab content */}
+      {!project && loadError !== null && <LoadError error={loadError} onRetry={fetchAll} />}
       {tab === 'overview' && project && (
         <div className="space-y-4">
           <Card>
@@ -474,7 +509,7 @@ export default function ProjectDetail() {
                   </div>
                   <div className="flex items-center gap-1.5 shrink-0 ml-3">
                     {!p.active && (
-                      <Button size="sm" variant="ghost" onClick={() => { activateProvider(name!, p.name).then(fetchAll); }}>
+                      <Button size="sm" variant="ghost" onClick={() => act(() => activateProvider(name!, p.name))}>
                         <LightningIcon size={16} /> {t('providers.activate')}
                       </Button>
                     )}
@@ -485,19 +520,12 @@ export default function ProjectDetail() {
                           variant="ghost"
                           className="text-gray-400 hover:text-red-500"
                           aria-label={`${t('providers.remove')}: ${p.name}`}
-                          onClick={async () => {
-                            const next = providerRefs.filter(r => r !== p.name);
-                            setSavingRefs(true);
-                            try {
-                              await saveProviderRefs(name!, next);
-                              await fetchAll();
-                            } finally { setSavingRefs(false); }
-                          }}
+                          onClick={() => saveRefs(providerRefs.filter(r => r !== p.name))}
                         >
                           <TrashIcon size={16} />
                         </Button>
                       ) : (
-                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" aria-label={`${t('providers.remove')}: ${p.name}`} onClick={() => { removeProvider(name!, p.name).then(fetchAll); }}>
+                        <Button size="sm" variant="ghost" className="text-gray-400 hover:text-red-500" aria-label={`${t('providers.remove')}: ${p.name}`} onClick={() => act(() => removeProvider(name!, p.name))}>
                           <TrashIcon size={16} />
                         </Button>
                       )
@@ -538,13 +566,7 @@ export default function ProjectDetail() {
                         key={gp.name}
                         className="flex items-center justify-between w-full px-3 py-2.5 rounded-lg border border-gray-200 dark:border-gray-700 hover:border-accent/40 hover:bg-accent/5 transition-all text-left"
                         onClick={async () => {
-                          const next = [...providerRefs, gp.name];
-                          setSavingRefs(true);
-                          try {
-                            await saveProviderRefs(name!, next);
-                            await fetchAll();
-                          } finally { setSavingRefs(false); }
-                          setShowAddProvider(false);
+                          if (await saveRefs([...providerRefs, gp.name])) setShowAddProvider(false);
                         }}
                       >
                         <div className="min-w-0">
@@ -562,6 +584,7 @@ export default function ProjectDetail() {
                   <Input label="API Key" type="password" value={newProvider.api_key} onChange={(e) => setNewProvider({...newProvider, api_key: e.target.value})} />
                   <Input label={t('providers.baseUrl')} value={newProvider.base_url} onChange={(e) => setNewProvider({...newProvider, base_url: e.target.value})} placeholder="https://api.example.com" />
                   <Input label={t('providers.model')} value={newProvider.model} onChange={(e) => setNewProvider({...newProvider, model: e.target.value})} />
+                  {providerError !== null && <ErrorNotice title={t('errors.save')} error={providerError} />}
                   <div className="flex justify-end gap-2 pt-1">
                     <Button variant="secondary" onClick={() => setShowAddProvider(false)}>{t('common.cancel')}</Button>
                     <Button onClick={handleAddProvider}>{t('providers.add')}</Button>
@@ -590,16 +613,18 @@ export default function ProjectDetail() {
                 <div className="space-y-2 text-sm">
                   <p className="text-gray-500">{t('heartbeat.lastRun')}: <span className="text-gray-900 dark:text-white">{formatTime(heartbeat.last_run)}</span></p>
                   <p className="text-gray-500">{t('heartbeat.skippedBusy')}: <span className="text-gray-900 dark:text-white">{heartbeat.skipped_busy}</span></p>
-                  {heartbeat.last_error && <p className="text-red-500">{heartbeat.last_error}</p>}
+                  {heartbeat.last_error && (
+                    <ErrorNotice title={t('cron.lastRunFailed')} message="" error={heartbeat.last_error} announce={false} />
+                  )}
                 </div>
               </Card>
               <div className="flex gap-2">
                 {heartbeat.paused ? (
-                  <Button onClick={() => { resumeHeartbeat(name!).then(fetchAll); }}><PlayIcon size={16} /> {t('heartbeat.resume')}</Button>
+                  <Button onClick={() => act(() => resumeHeartbeat(name!))}><PlayIcon size={16} /> {t('heartbeat.resume')}</Button>
                 ) : (
-                  <Button variant="secondary" onClick={() => { pauseHeartbeat(name!).then(fetchAll); }}><PauseIcon size={16} /> {t('heartbeat.pause')}</Button>
+                  <Button variant="secondary" onClick={() => act(() => pauseHeartbeat(name!))}><PauseIcon size={16} /> {t('heartbeat.pause')}</Button>
                 )}
-                <Button variant="secondary" onClick={() => { triggerHeartbeat(name!).then(fetchAll); }}><HeartbeatIcon size={16} /> {t('heartbeat.trigger')}</Button>
+                <Button variant="secondary" onClick={() => act(() => triggerHeartbeat(name!))}><HeartbeatIcon size={16} /> {t('heartbeat.trigger')}</Button>
                 <Button variant="secondary" onClick={() => setShowInterval(true)}><ClockIcon size={16} /> {t('heartbeat.setInterval')}</Button>
               </div>
             </>
@@ -633,10 +658,14 @@ export default function ProjectDetail() {
               <Input
                 label={t('projects.workspaceBaseDir', 'Base directory')}
                 value={workspaceBaseDir}
-                onChange={(e) => setWorkspaceBaseDir(e.target.value)}
+                onChange={(e) => { setWorkspaceBaseDir(e.target.value); setBaseDirMissing(false); }}
+                aria-invalid={baseDirMissing || undefined}
                 placeholder="/path/to/workspaces"
                 disabled={workspaceMode !== 'multi-workspace'}
               />
+              {baseDirMissing && workspaceMode === 'multi-workspace' && (
+                <ErrorNotice title={t('projects.workspaceBaseDirRequired', 'Base directory is required to enable multi-workspace mode.')} message="" />
+              )}
               <Button loading={savingWorkspaceMode} onClick={handleSaveWorkspaceMode}>{t('common.save')}</Button>
             </div>
           </Card>
@@ -646,7 +675,7 @@ export default function ProjectDetail() {
               <Card>
                 <h3 className="text-sm font-semibold text-gray-900 dark:text-white mb-3">{t('projects.workspaceBindings', 'Channel bindings')}</h3>
                 {loadingWorkspaces ? (
-                  <p className="text-sm text-gray-400">{t('common.loading', 'Loading...')}</p>
+                  <Loading className="py-8" />
                 ) : workspaceBindings.length === 0 ? (
                   <EmptyState message={t('projects.workspaceNoBindings', 'No channels are bound to a workspace yet.')} />
                 ) : (
@@ -795,7 +824,7 @@ export default function ProjectDetail() {
               <p className="text-sm text-gray-700 dark:text-gray-300">{t('projects.deleteTitle')}</p>
               <p className="text-xs text-gray-500 dark:text-gray-400 mt-0.5">{t('projects.deleteHint', 'Remove this project from config. Requires restart.')}</p>
             </div>
-            <Button variant="danger" size="sm" onClick={() => setShowDeleteConfirm(true)}>
+            <Button variant="danger" size="sm" onClick={() => { setDeleteError(null); setShowDeleteConfirm(true); }}>
               <TrashIcon size={16} /> {t('common.delete')}
             </Button>
           </div>
@@ -809,6 +838,7 @@ export default function ProjectDetail() {
           <p className="text-sm text-gray-600 dark:text-gray-400">
             {t('projects.deleteConfirm', { name })}
           </p>
+          {deleteError !== null && <ErrorNotice title={t('errors.delete')} error={deleteError} />}
           <div className="flex justify-end gap-2">
             <Button variant="secondary" onClick={() => setShowDeleteConfirm(false)}>{t('common.cancel')}</Button>
             <Button variant="danger" onClick={handleDeleteProject} disabled={deleting}>
