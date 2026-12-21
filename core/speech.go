@@ -339,6 +339,41 @@ func ConvertAudioToMP3(ctx context.Context, audio []byte, srcFormat string) ([]b
 	return stdout.Bytes(), nil
 }
 
+// ConvertAudioToWav uses ffmpeg to convert audio to 16 kHz mono PCM WAV,
+// resampling and downmixing as needed without an additional lossy encode.
+// Returns the wav bytes. If ffmpeg is not installed, returns an error.
+// The ctx is honored: cancellation kills the ffmpeg subprocess, matching the
+// behavior of the other Convert* helpers in this file.
+func ConvertAudioToWav(ctx context.Context, audio []byte, srcFormat string) ([]byte, error) {
+	ffmpegPath, err := exec.LookPath("ffmpeg")
+	if err != nil {
+		return nil, fmt.Errorf("ffmpeg not found in PATH: install ffmpeg to enable voice message support")
+	}
+
+	args := []string{
+		"-i", "pipe:0",
+		"-c:a", "pcm_s16le",
+		"-f", "wav",
+		"-ac", "1",
+		"-ar", "16000",
+		"-y",
+		"pipe:1",
+	}
+	if srcFormat == "amr" || srcFormat == "silk" {
+		args = append([]string{"-f", srcFormat}, args...)
+	}
+	cmd := exec.CommandContext(ctx, ffmpegPath, args...)
+	cmd.Stdin = bytes.NewReader(audio)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("ffmpeg conversion failed: %w (stderr: %s)", err, stderr.String())
+	}
+	return stdout.Bytes(), nil
+}
+
 // ConvertAudioToOpus uses ffmpeg to convert audio to opus format (ogg container).
 // Returns the opus bytes. If ffmpeg is not installed, returns an error.
 func ConvertAudioToOpus(ctx context.Context, audio []byte, srcFormat string) ([]byte, error) {
@@ -491,6 +526,94 @@ func NeedsConversion(format string) bool {
 	}
 }
 
+// STTFormatAware is an optional capability interface. A SpeechToText provider
+// may implement it to declare which audio formats it accepts directly.
+//
+// Providers that do not implement it, or that return no nonempty formats, use
+// the existing pass-through list and MP3 conversion.
+type STTFormatAware interface {
+	// AcceptedFormats returns the format hints the provider takes as-is, for
+	// example []string{"ogg", "wav", "mp3"}.
+	AcceptedFormats() []string
+}
+
+// maxSTTWavBytes bounds the size of a converted PCM WAV sent to a provider.
+// Above the bound, conversion can fall back to MP3 if the provider accepts it.
+const maxSTTWavBytes = 16 << 20
+
+// canonicalAudioFormat groups format hints that name the same container, so a
+// provider that declares "ogg" also receives audio a platform labelled "opus".
+// Raw AAC remains separate from AAC in an MP4 container.
+func canonicalAudioFormat(format string) string {
+	f := strings.ToLower(strings.TrimSpace(format))
+	switch f {
+	case "ogg", "oga", "opus":
+		return "ogg"
+	case "mp3", "mpeg", "mpga":
+		return "mp3"
+	case "m4a", "mp4":
+		return "m4a"
+	default:
+		return f
+	}
+}
+
+func declaredSTTFormats(stt SpeechToText) map[string]bool {
+	aware, ok := stt.(STTFormatAware)
+	if !ok {
+		return nil
+	}
+	accepted := make(map[string]bool)
+	for _, f := range aware.AcceptedFormats() {
+		if canonical := canonicalAudioFormat(f); canonical != "" {
+			accepted[canonical] = true
+		}
+	}
+	return accepted
+}
+
+// planSTTInput returns an empty target for pass-through and reports whether
+// a WAV conversion can fall back to MP3. It requires a nonempty declaration.
+func planSTTInput(accepted map[string]bool, format string) (target string, allowMP3Fallback bool, err error) {
+	switch {
+	case accepted[canonicalAudioFormat(format)]:
+		return "", false, nil
+	case accepted["wav"]:
+		return "wav", accepted["mp3"], nil
+	case accepted["mp3"]:
+		return "mp3", false, nil
+	default:
+		return "", false, fmt.Errorf("speech: no compatible STT format for %q (provider accepts neither the source nor WAV or MP3)", format)
+	}
+}
+
+// convertAudioForSTT returns the converted bytes and their actual format.
+func convertAudioForSTT(ctx context.Context, audio []byte, srcFormat, target string, allowMP3Fallback bool) ([]byte, string, error) {
+	switch target {
+	case "wav":
+		wav, err := ConvertAudioToWav(ctx, audio, srcFormat)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(wav) <= maxSTTWavBytes {
+			return wav, "wav", nil
+		}
+		if !allowMP3Fallback {
+			return nil, "", fmt.Errorf("speech: converted WAV is %d bytes, exceeding the %d-byte limit, and the provider does not accept MP3", len(wav), maxSTTWavBytes)
+		}
+		slog.Debug("speech: wav payload too large, falling back to mp3", "size", len(wav))
+		audio, srcFormat = wav, "wav"
+	case "mp3":
+	default:
+		return nil, "", fmt.Errorf("speech: unsupported STT conversion target %q", target)
+	}
+	mp3, err := ConvertAudioToMP3(ctx, audio, srcFormat)
+	if err != nil {
+		return nil, "", err
+	}
+	return mp3, "mp3", nil
+}
+
 // HasFFmpeg checks if ffmpeg is available.
 func HasFFmpeg() bool {
 	_, err := exec.LookPath("ffmpeg")
@@ -537,11 +660,26 @@ func formatToAudioMIME(format string) string {
 
 // TranscribeAudio is a convenience function used by the Engine.
 // It handles format conversion (if needed) and calls the STT provider.
+// Providers with a format declaration receive their choice of supported
+// source, WAV or MP3. Other providers keep the existing conversion path.
 func TranscribeAudio(ctx context.Context, stt SpeechToText, audio *AudioAttachment, lang string) (string, error) {
 	data := audio.Data
 	format := strings.ToLower(audio.Format)
 
-	if NeedsConversion(format) {
+	if accepted := declaredSTTFormats(stt); len(accepted) > 0 {
+		format = strings.TrimSpace(format)
+		target, allowMP3Fallback, err := planSTTInput(accepted, format)
+		if err != nil {
+			return "", err
+		}
+		if target != "" {
+			slog.Debug("speech: converting audio", "from", format, "to", target)
+			data, format, err = convertAudioForSTT(ctx, data, format, target, allowMP3Fallback)
+			if err != nil {
+				return "", err
+			}
+		}
+	} else if NeedsConversion(format) {
 		slog.Debug("speech: converting audio", "from", format, "to", "mp3")
 		converted, err := ConvertAudioToMP3(ctx, data, format)
 		if err != nil {
