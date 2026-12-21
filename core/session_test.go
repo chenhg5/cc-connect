@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -445,6 +446,259 @@ func TestSessionManager_Save_StripsContinueSentinel(t *testing.T) {
 	s2 := sm2.GetOrCreateActive("u1")
 	if got := s2.GetAgentSessionID(); got != "" {
 		t.Fatalf("after save+reload want empty agent_session_id, got %q", got)
+	}
+}
+
+// A background save must never land after a newer snapshot: the earlier
+// implementation used `go sessions.Save()` while Save() held only a read lock,
+// so two writers could rename out of order and the older one could win,
+// rolling the file (and every session in it) back to a pre-reply snapshot.
+func TestSessionManager_SaveAsyncCannotRevertNewerSnapshot(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	s := sm.GetOrCreateActive("u1")
+	s.AddHistory("user", "first-message")
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	orig := writeSessionFile
+	writeSessionFile = func(p string, data []byte, perm os.FileMode) error {
+		if p == path {
+			blocked := false
+			once.Do(func() { blocked = true })
+			if blocked {
+				entered <- struct{}{}
+				<-release
+			}
+		}
+		return AtomicWriteFile(p, data, perm)
+	}
+	t.Cleanup(func() { writeSessionFile = orig })
+
+	sm.SaveAsync()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background save did not reach the write")
+	}
+
+	s.AddHistory("user", "second-message")
+	syncDone := make(chan struct{})
+	go func() {
+		sm.Save()
+		close(syncDone)
+	}()
+
+	select {
+	case <-syncDone:
+		t.Fatal("synchronous Save overlapped the background write instead of waiting for it")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-syncDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("synchronous Save did not finish after the background write was released")
+	}
+	sm.FlushAsyncSave()
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "second-message") {
+		t.Fatalf("session file was reverted by the background write; contents=%s", data)
+	}
+}
+
+func TestSessionManager_FlushAsyncSaveWaitsForBackgroundWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	sm.GetOrCreateActive("u1")
+
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var once sync.Once
+	orig := writeSessionFile
+	writeSessionFile = func(p string, data []byte, perm os.FileMode) error {
+		if p == path {
+			blocked := false
+			once.Do(func() { blocked = true })
+			if blocked {
+				entered <- struct{}{}
+				<-release
+			}
+		}
+		return AtomicWriteFile(p, data, perm)
+	}
+	t.Cleanup(func() { writeSessionFile = orig })
+
+	sm.SaveAsync()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background save did not reach the write")
+	}
+
+	flushed := make(chan struct{})
+	go func() {
+		sm.FlushAsyncSave()
+		close(flushed)
+	}()
+	select {
+	case <-flushed:
+		t.Fatal("FlushAsyncSave returned while the background write was still running")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FlushAsyncSave did not return after the write finished")
+	}
+}
+
+// A SaveAsync call arriving just as the writer decides to exit must not be
+// lost. The idle check and running-state reset share asyncSaveMu, so the
+// caller blocks on that lock and then starts a fresh writer instead of
+// observing stale "running" state after the old worker has left.
+func TestSessionManager_SaveAsyncQueuedAtExitBoundaryIsNotLost(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	s := sm.GetOrCreateActive("u1")
+	s.AddHistory("user", "first-message")
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	origHook := asyncSaveExitTransitionHook
+	asyncSaveExitTransitionHook = func() {
+		once.Do(func() {
+			close(entered)
+			<-release
+		})
+	}
+	t.Cleanup(func() { asyncSaveExitTransitionHook = origHook })
+
+	sm.SaveAsync()
+	select {
+	case <-entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background save did not reach the exit boundary")
+	}
+
+	queued := make(chan struct{})
+	go func() {
+		s.AddHistory("user", "second-message")
+		sm.SaveAsync()
+		close(queued)
+	}()
+	select {
+	case <-queued:
+		t.Fatal("SaveAsync returned while the worker still held the exit transition lock")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	select {
+	case <-queued:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued SaveAsync did not complete after the worker released the transition lock")
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		data, err := os.ReadFile(path)
+		if err == nil && strings.Contains(string(data), "second-message") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("save queued at the exit boundary was lost; contents=%s", data)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	sm.FlushAsyncSave()
+}
+
+func TestSessionManager_FlushAsyncSaveWaitsForQueuedWrite(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "sessions.json")
+	sm := NewSessionManager(path)
+	s := sm.GetOrCreateActive("u1")
+	s.AddHistory("user", "first-message")
+
+	firstEntered := make(chan struct{})
+	firstRelease := make(chan struct{})
+	secondEntered := make(chan struct{})
+	secondRelease := make(chan struct{})
+	var writeMu sync.Mutex
+	calls := 0
+	orig := writeSessionFile
+	writeSessionFile = func(p string, data []byte, perm os.FileMode) error {
+		if p == path {
+			writeMu.Lock()
+			calls++
+			call := calls
+			writeMu.Unlock()
+			switch call {
+			case 1:
+				close(firstEntered)
+				<-firstRelease
+			case 2:
+				close(secondEntered)
+				<-secondRelease
+			}
+		}
+		return AtomicWriteFile(p, data, perm)
+	}
+	t.Cleanup(func() { writeSessionFile = orig })
+
+	sm.SaveAsync()
+	select {
+	case <-firstEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("background save did not reach the first write")
+	}
+
+	s.AddHistory("user", "second-message")
+	sm.SaveAsync()
+	flushed := make(chan struct{})
+	go func() {
+		sm.FlushAsyncSave()
+		close(flushed)
+	}()
+
+	close(firstRelease)
+	select {
+	case <-secondEntered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("queued background save did not start")
+	}
+	select {
+	case <-flushed:
+		t.Fatal("FlushAsyncSave returned before the queued write finished")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(secondRelease)
+	select {
+	case <-flushed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("FlushAsyncSave did not return after the queued write finished")
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), "second-message") {
+		t.Fatalf("session file does not contain the queued write; contents=%s", data)
 	}
 }
 

@@ -470,6 +470,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		if resp.Thread.ID == "" {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
+		if resp.Thread.ID != resumeID {
+			return fmt.Errorf("codex app-server resumed a different thread")
+		}
 		if err := s.validatePermissionProfile(resp.ActivePermissionProfile); err != nil {
 			return err
 		}
@@ -633,6 +636,17 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("codex app-server thread id is empty")
 	}
 
+	input := codexTurnInput(prompt, imagePaths)
+
+	if activeTurn != "" {
+		return s.steerTurn(threadID, activeTurn, input)
+	}
+	return s.startTurn(threadID, input, turnRevision)
+}
+
+// codexTurnInput builds the app-server input array for a prompt and its staged
+// images. Every path that sends a turn uses it, so the shape stays in one place.
+func codexTurnInput(prompt string, imagePaths []string) []map[string]any {
 	input := make([]map[string]any, 0, 1+len(imagePaths))
 	input = append(input, map[string]any{
 		"type":          "text",
@@ -645,11 +659,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 			"path": path,
 		})
 	}
-
-	if activeTurn != "" {
-		return s.steerTurn(threadID, activeTurn, input)
-	}
-	return s.startTurn(threadID, input, turnRevision)
+	return input
 }
 
 func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
