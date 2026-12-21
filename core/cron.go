@@ -48,8 +48,9 @@ func (j *CronJob) IsShellJob() bool {
 const defaultCronJobTimeout = 30 * time.Minute
 
 var (
-	ErrCronJobNotFound     = errors.New("cron job not found")
-	ErrCronProjectNotFound = errors.New("cron project not found")
+	ErrCronJobNotFound      = errors.New("cron job not found")
+	ErrCronProjectNotFound  = errors.New("cron project not found")
+	ErrCronSchedulerStopped = errors.New("cron scheduler stopped")
 	// ErrCronEmptyResponse identifies an agent turn without an assistant
 	// history entry; only this outcome is eligible for one retry.
 	ErrCronEmptyResponse = errors.New("produced an empty response")
@@ -276,6 +277,19 @@ func (s *CronStore) ListBySessionKey(sessionKey string) []*CronJob {
 	return out
 }
 
+// snapshot copies a job while the store lock protects it from updates and writeback.
+func (s *CronStore) snapshot(id string) *CronJob {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, job := range s.jobs {
+		if job.ID == id {
+			snapshot := *job
+			return &snapshot
+		}
+	}
+	return nil
+}
+
 func (s *CronStore) Get(id string) *CronJob {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -451,6 +465,7 @@ type CronScheduler struct {
 	mu                 sync.RWMutex
 	defaultSilent      bool          // global default for suppressing cron start notifications
 	defaultSessionMode string        // global default session mode; "" = reuse, "new_per_run" = fresh session each run
+	concurrent         *cronDispatch // installed before use, nil preserves legacy dispatch
 	emptyRetryDelay    time.Duration // wait before retrying an empty agent response once
 	// Set before starting work, so tests can observe dispatch and completed persistence.
 	dispatchJob func(*CronJob, bool)
@@ -463,9 +478,11 @@ type CronScheduler struct {
 	stop    chan struct{}
 	done    chan struct{}
 	running bool
-	// quit is closed by Stop so a job that is still running stops being
-	// waited on; shutdown must not block until the job finishes (#2313).
-	quit chan struct{}
+	// In parallel mode, an open quit before Start allows manual runs.
+	// Stop closes it to fence admission and interrupt result waits.
+	// It stays closed until Start, while old executors may still drain.
+	quit        chan struct{}
+	lifecycleMu sync.Mutex
 }
 
 func NewCronScheduler(store *CronStore) *CronScheduler {
@@ -509,6 +526,9 @@ func (cs *CronScheduler) UsesNewSession(job *CronJob) bool {
 }
 
 func (cs *CronScheduler) Start() error {
+	cs.lifecycleMu.Lock()
+	defer cs.lifecycleMu.Unlock()
+
 	cs.mu.Lock()
 	if cs.running {
 		cs.mu.Unlock()
@@ -522,7 +542,12 @@ func (cs *CronScheduler) Start() error {
 	cs.wakeUp = make(chan struct{}, 1)
 	cs.stop = make(chan struct{}, 1)
 	cs.done = make(chan struct{})
-	cs.quit = make(chan struct{})
+	if cs.concurrent == nil || cs.quit == nil || cronDispatchStopped(cs.quit) {
+		cs.quit = make(chan struct{})
+		if cs.concurrent != nil {
+			cs.concurrent.writes = &sync.WaitGroup{}
+		}
+	}
 	cs.mu.Unlock()
 
 	jobs := cs.store.List()
@@ -538,11 +563,14 @@ func (cs *CronScheduler) Start() error {
 	return nil
 }
 
-// Stop signals the runLoop to exit and waits for it to return. Safe to call
-// when Start was never invoked.
+// Stop waits for the run loop, if started. In parallel mode it also
+// closes admission and waits for registered results even before Start.
 func (cs *CronScheduler) Stop() {
+	cs.lifecycleMu.Lock()
+	defer cs.lifecycleMu.Unlock()
+
 	cs.mu.Lock()
-	if !cs.running {
+	if !cs.running && (cs.concurrent == nil || cronDispatchStopped(cs.quit)) {
 		cs.mu.Unlock()
 		return
 	}
@@ -550,13 +578,22 @@ func (cs *CronScheduler) Stop() {
 	stopCh := cs.stop
 	doneCh := cs.done
 	close(cs.quit)
+	var writes *sync.WaitGroup
+	if cs.concurrent != nil {
+		writes = cs.concurrent.writes
+	}
 	cs.mu.Unlock()
 
-	select {
-	case stopCh <- struct{}{}:
-	default:
+	if doneCh != nil {
+		select {
+		case stopCh <- struct{}{}:
+		default:
+		}
+		<-doneCh
 	}
-	<-doneCh
+	if writes != nil {
+		writes.Wait()
+	}
 }
 
 // stopping reports whether Stop has been called since the last Start.
@@ -671,10 +708,12 @@ func (cs *CronScheduler) fireDueJobs() {
 		if cs.stopping() {
 			return
 		}
-		job := cs.store.Get(e.jobID)
+		job := cs.jobForRun(e.jobID)
 		if job != nil {
 			if cs.dispatchJob != nil {
 				cs.dispatchJob(job, false)
+			} else if cs.concurrent != nil {
+				_ = cs.queueCronRun(job, false)
 			} else {
 				cs.runJob(job, false)
 			}
@@ -861,20 +900,39 @@ func (cs *CronScheduler) scheduleJob(job *CronJob) error {
 	return nil
 }
 
+// jobForRun preserves the serial dispatcher's live lookup. Parallel
+// dispatch keeps a snapshot across asynchronous admission and execution.
+func (cs *CronScheduler) jobForRun(id string) *CronJob {
+	if cs.concurrent != nil {
+		return cs.store.snapshot(id)
+	}
+	return cs.store.Get(id)
+}
+
 // RunJobNow triggers a persisted cron job immediately in the background.
 // Disabled jobs are allowed to run manually; only scheduled executions enforce Enabled.
 func (cs *CronScheduler) RunJobNow(id string) error {
-	job := cs.store.Get(id)
+	job := cs.jobForRun(id)
 	if job == nil {
 		return fmt.Errorf("%w: %q", ErrCronJobNotFound, id)
 	}
 	cs.mu.RLock()
-	_, ok := cs.engines[job.Project]
+	cs.store.mu.Lock()
+	project := job.Project
+	cs.store.mu.Unlock()
+	_, ok := cs.engines[project]
 	cs.mu.RUnlock()
 	if !ok {
-		return fmt.Errorf("%w: %q", ErrCronProjectNotFound, job.Project)
+		return fmt.Errorf("%w: %q", ErrCronProjectNotFound, project)
 	}
+	if cs.concurrent != nil {
+		return cs.queueCronRun(job, true)
+	}
+
+	// Keep the serial manual copy after checking the project.
+	cs.store.mu.Lock()
 	snapshot := *job
+	cs.store.mu.Unlock()
 	go cs.runJob(&snapshot, true)
 	return nil
 }
@@ -898,37 +956,55 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 		return
 	}
 
+	cs.runCronResult(job, manual, nil, job.ExecutionTimeout, engine.ExecuteCronJob)
+}
+
+// runCronResult records one result, even when the executor outlives timeout or
+// shutdown. The returned channel closes when execution itself has returned.
+func (cs *CronScheduler) runCronResult(job *CronJob, manual bool, quit <-chan struct{}, executionTimeout func() time.Duration, execute func(*CronJob) error) <-chan struct{} {
 	slog.Info("cron: executing job", "id", job.ID, "project", job.Project, "manual", manual, "prompt_len", len(job.Prompt))
 
-	cs.mu.RLock()
-	quit := cs.quit
-	cs.mu.RUnlock()
-
 	done := make(chan error, 1)
+	finished := make(chan struct{})
+	var settled chan struct{}
+	if cs.concurrent != nil {
+		settled = make(chan struct{})
+	} else {
+		cs.mu.RLock()
+		quit = cs.quit
+		cs.mu.RUnlock()
+	}
 	go func() {
-		err := engine.ExecuteCronJob(job)
+		defer close(finished)
+		err := execute(job)
 		if errors.Is(err, ErrCronEmptyResponse) {
 			slog.Warn("cron: empty response, retrying job once", "id", job.ID, "manual", manual, "delay", cs.emptyRetryDelay)
 			timer := time.NewTimer(cs.emptyRetryDelay)
 			select {
 			case <-timer.C:
+			case <-settled:
+				timer.Stop()
+				return
 			case <-quit:
 				timer.Stop()
 				done <- errors.New("job interrupted by shutdown")
 				return
 			}
 			if !manual {
-				current := cs.store.Get(job.ID)
+				current := cs.jobForRun(job.ID)
 				if current == nil || !current.Enabled {
 					done <- err
 					return
 				}
 			}
+			if cronDispatchStopped(settled) {
+				return
+			}
 			// The first attempt already sent the start notice.
 			retryJob := *job
 			silent := true
 			retryJob.Silent = &silent
-			err = engine.ExecuteCronJob(&retryJob)
+			err = execute(&retryJob)
 		}
 		done <- err
 	}()
@@ -936,7 +1012,7 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 	// A nil timeout channel blocks forever, so a job without a timeout
 	// waits only for completion or shutdown.
 	var timeoutCh <-chan time.Time
-	timeout := job.ExecutionTimeout()
+	timeout := executionTimeout()
 	if timeout > 0 {
 		timer := time.NewTimer(timeout)
 		defer timer.Stop()
@@ -952,6 +1028,9 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 		err = errors.New("job interrupted by shutdown")
 	}
 
+	if settled != nil {
+		close(settled)
+	}
 	cs.finishRun(job.ID, err)
 
 	if err != nil {
@@ -959,6 +1038,7 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 	} else {
 		slog.Info("cron: job completed", "id", job.ID, "manual", manual)
 	}
+	return finished
 }
 
 func (cs *CronScheduler) finishRun(id string, runErr error) {
