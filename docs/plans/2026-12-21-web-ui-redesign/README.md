@@ -2,7 +2,28 @@
 
 Status: waiting for approval. Nothing in `web/` has changed yet.
 
-All screenshots use the real binary built from `main` with invented demo data, at 1440 px and 390 px wide. `current/` has every page in both themes; `proposed/` has the mockups; `mockups/` has their HTML (add `?theme=dark`).
+The proposal changes how the UI is organised, not only how it looks:
+
+- **Five places instead of seven**, each with one job: Home, Chats, Schedule, Projects, Settings.
+- **A project becomes one hub** for its chat apps, access, agent, jobs and skills.
+- **Adding a project ends when the bot answers**, not when a form closes.
+- **It lands in 14 small PRs.** The existing API and old links keep working throughout.
+
+Three decisions are needed; they are [near the end](#decisions-for-the-maintainer).
+
+All screenshots use the real binary built from `main` with invented demo data, at 1440 px and 390 px wide. `current/` has today's pages, `proposed/` has the mockups in both themes and sizes, and `mockups/` has their HTML (add `?theme=dark`).
+
+## What people come here to do
+
+cc-connect is mostly used from a chat app. People open the web UI to set it up, to check on it, or to change something.
+
+| Task | What makes it hard today |
+|---|---|
+| **1. Connect an agent to a chat app** | A bad folder is only rejected after the credentials are typed in. Manual setup closes without mentioning the restart it needs, and the new project is missing from the list. Nothing confirms that the bot answers |
+| **2. Check that everything works** | The dashboard's largest text is the version number. A failed job isn't mentioned, and a failed request can look like an empty page |
+| **3. Read or continue a conversation** | Choose a project card, then open a hidden drawer. There is no list across projects, so you must remember which project a chat was in |
+| **4. Schedule work, or fix a failed job** | The form asks for a cron expression and a raw session key. On a phone its Save button can be out of reach |
+| **5. Change who can use a bot, or how the agent works** | Access is a text field among the project's settings. Providers are defined on one page and linked on another, so a project can say "none configured" while providers exist |
 
 ## How the web UI works today
 
@@ -28,6 +49,7 @@ Each was reproduced in a browser.
 | 8 | Cron schedules are always labelled in Chinese | Unreadable in the other languages |
 | 9 | Code blocks are labelled "HLJS LANGUAGE-GO", and inline code shows its backticks | Looks broken |
 | 10 | An unknown address shows a blank page | No way back |
+| 11 | After adding a project by typing in the credentials, the server answers that a restart is needed, but the window just closes | The new project isn't in the list and nothing says why |
 
 Found by reading the code: the login field "Server URL" is saved but never used, and the header Refresh button does nothing on Providers, Skills or an open chat.
 
@@ -61,6 +83,118 @@ Found by reading the code: the login field "Server URL" is saved but never used,
 - Cron cards can't be opened from the keyboard.
 - Several icon buttons have no name, and the System page has 9 fields without a linked label.
 
+## New structure
+
+| Place | The question it answers | Replaces |
+|---|---|---|
+| **Home** | Is it working, and does anything need me? | Dashboard |
+| **Chats** | What was said, and what's next? | Chat list and chat view |
+| **Schedule** | What runs by itself, and did it work? | Cron |
+| **Projects** | How is each agent connected and set up? | Projects |
+| **Settings** | What applies to everything? | System, Providers, Skills |
+
+**A project has four tabs:**
+
+- **Overview:** chat apps and who can use them, recent chats, and the agent, provider, model and permissions.
+- **Schedule:** this project's jobs, plus its heartbeat.
+- **Skills:** the skills this project's agent has.
+- **Settings:** folder, workspaces, display options, delete.
+
+**Settings has four sections:** General, Model providers, Skill catalogue, Config file.
+
+Labels use the reader's words: "chat app" instead of platform, "chat" instead of session, "who can use this bot" instead of `allow_from`. The config file keeps its own names.
+
+### Old links
+
+| Today | New address |
+|---|---|
+| `/` | `/` |
+| `/chat` | `/chats` |
+| `/chat/:name?session=:id` | `/chats/:name/:id` |
+| `/cron` | `/schedule` |
+| `/projects/:name` | unchanged, with `/schedule`, `/skills` and `/settings` below it |
+| `/providers` | `/settings/providers` |
+| `/skills` | `/settings/skills` |
+| `/system` | `/settings` |
+| anything else | a "page not found" page with a link home |
+
+Every old address redirects.
+
+## Redesigned flows
+
+### 1. Connect an agent to a chat app
+
+A full page with four steps: **Folder and agent → Chat app → Connect → Try it.**
+
+- Each step says what to do in the other app, and typed values survive going back.
+- Leaving "who can use this bot" empty says plainly that anyone can use it.
+- The button says it restarts cc-connect, before you press it.
+- If the server rejects the folder, you return to that field with everything else kept. Rejecting it in step 1 would need a small new API check.
+- The last step waits for your first message, using the existing sessions API. This is the moment you know it works.
+
+| Today | Proposed |
+|---|---|
+| ![](current/setup-3-desktop-light.webp) | ![](proposed/setup-connect-desktop-light.webp) |
+| ![](current/setup-done-desktop-light.webp) | ![](proposed/setup-try-desktop-light.webp) |
+
+### 2. Check that everything works
+
+One status line, then anything that failed with a button to fix it, then recent chats and projects. If the server can't be reached, the page says so instead of showing zeros.
+
+| Today | Proposed |
+|---|---|
+| ![](current/dashboard-desktop-light.webp) | ![](proposed/home-desktop-light.webp) |
+
+### 3. Read or continue a conversation
+
+Chats from every project sit beside the conversation, with search and a project filter. On a phone the list is one tap away. Replies use the full reading width, Copy works, and Enter is safe with Chinese, Japanese and Korean input.
+
+| Today | Proposed |
+|---|---|
+| ![](current/chat-view-desktop-light.webp) | ![](proposed/chats-desktop-light.webp) |
+
+### 4. Schedule work, or fix a failed job
+
+One row per job: on or off, the schedule in words, the last result, and Run now always visible. The error sits under the job that failed.
+
+| Today | Proposed |
+|---|---|
+| ![](current/cron-desktop-light.webp) | ![](proposed/schedule-desktop-light.webp) |
+
+The form asks three questions: what, when and where. "Where" lists real chats by name instead of raw session keys. A cron expression is still possible, and rarely used options are folded away.
+
+| Today | Proposed |
+|---|---|
+| ![](current/cron-modal-desktop-light.webp) | ![](proposed/schedule-new-desktop-light.webp) |
+
+### 5. Change access or how the agent works
+
+Both are on the project's first tab. Each chat app says in words who can use it and warns when that is anyone. "Change" on the provider row offers every global provider and links the one you choose.
+
+| Today | Proposed |
+|---|---|
+| ![](current/project-detail-desktop-light.webp) | ![](proposed/project-desktop-light.webp) |
+
+### Settings
+
+Label and explanation on the left, control on the right. Unsaved changes stay in view with Save and Discard.
+
+| Today | Proposed |
+|---|---|
+| ![](current/system-desktop-light.webp) | ![](proposed/settings-desktop-light.webp) |
+
+### Dark
+
+| Home | Chats | Project |
+|---|---|---|
+| ![](proposed/home-desktop-dark.webp) | ![](proposed/chats-desktop-dark.webp) | ![](proposed/project-desktop-dark.webp) |
+
+### Phone
+
+| Home | Chats | New job | Project |
+|---|---|---|---|
+| ![](proposed/home-mobile-light.webp) | ![](proposed/chats-mobile-light.webp) | ![](proposed/schedule-new-mobile-light.webp) | ![](proposed/project-mobile-dark.webp) |
+
 ## Direction
 
 **A quiet control panel.** Flat neutral surfaces, readable lists, and one green used only for the main action, the current item and "working". Red appears only when something needs attention.
@@ -93,72 +227,47 @@ All text in the mockups measures at least 4.5:1 in both themes.
 
 Button, icon button, field, select, switch, tabs, list row, status, dialog, confirm dialog, toast, page header, and loading, empty and error states. Each replaces the copies now spread across pages.
 
-## Before and after
+## Refactor scope
 
-### Dashboard
+**Stays:** React, Vite, Tailwind, the router, the state and translation libraries, the `web/src/api` client and every server endpoint. No new runtime dependencies are planned.
 
-The status line says whether it's running, failures come first, and recent sessions are readable.
+**Changes:**
 
-| Before | After |
-|---|---|
-| ![](current/dashboard-desktop-light.webp) | ![](proposed/dashboard-desktop-light.webp) |
-| ![](current/dashboard-desktop-dark.webp) | ![](proposed/dashboard-desktop-dark.webp) |
+- **Three large files are split.** Provider list (993 lines), project detail (939) and chat view (803) each mix loading, state and layout. Each becomes a small page, a data hook and separate components.
+- **One way to load data.** A shared hook gives every page the same loading, empty, error and retry behaviour. This removes the cause of bugs 4 and 5.
+- **Logic moves out of components** into plain functions: schedule wording, access wording, chat merging and sorting, old-link mapping. The existing `node --test` setup can test these.
+- **Unused pages are removed:** the old Sessions pages (about 770 lines), Bridge and `preview.html`.
 
-### Chat
-
-Sessions from every project sit beside the conversation. The agent's replies use the full reading width, code has a working Copy button, and the message box grows with the text.
-
-| Before | After |
-|---|---|
-| ![](current/chat-view-desktop-light.webp) | ![](proposed/chat-desktop-light.webp) |
-| ![](current/chat-view-desktop-dark.webp) | ![](proposed/chat-desktop-dark.webp) |
-
-### Cron
-
-One row per job: on or off, schedule in words, last result, and Run now always visible. The error appears under the job that failed.
-
-| Before | After |
-|---|---|
-| ![](current/cron-desktop-light.webp) | ![](proposed/cron-desktop-light.webp) |
-| ![](current/cron-desktop-dark.webp) | ![](proposed/cron-desktop-dark.webp) |
-
-### System
-
-Label and explanation on the left, control on the right. Unsaved changes stay in view with Save and Discard.
-
-| Before | After |
-|---|---|
-| ![](current/system-desktop-light.webp) | ![](proposed/system-desktop-light.webp) |
-| ![](current/system-desktop-dark.webp) | ![](proposed/system-desktop-dark.webp) |
-
-### Mobile, before then after
-
-| Dashboard | Chat | Cron | System |
-|---|---|---|---|
-| ![](current/dashboard-mobile-light.webp) | ![](current/chat-view-mobile-light.webp) | ![](current/cron-mobile-light.webp) | ![](current/system-mobile-light.webp) |
-| ![](proposed/dashboard-mobile-light.webp) | ![](proposed/chat-mobile-light.webp) | ![](proposed/cron-mobile-light.webp) | ![](proposed/system-mobile-light.webp) |
+**Not tested automatically today:** clicking through pages. I suggest checking each PR in a real browser with a script, and leaving a browser test suite in CI as a separate decision.
 
 ## Plan
 
-Each PR can be reviewed and released alone, uses only the existing APIs, updates all seven languages, adds tests, and includes before and after screenshots.
+Each PR can be reviewed and released alone, updates all seven languages, adds tests, and shows before and after screenshots. The app stays usable after every merge, and each PR can be reverted separately until the clean-up.
 
-1. **Bug fixes, no redesign:** items 1, 3 to 6 and 8 to 10.
-2. **Foundations:** colour tokens, type, shared controls and focus styles. Restyles every page without moving anything.
-3. **Dialogs and feedback:** accessible dialogs that scroll (item 7), confirm dialogs and toasts instead of browser boxes, shared loading, empty and error states.
-4. **Navigation shell:** grouped sidebar, no desktop top bar, page headers, mobile bar.
-5. **Dashboard.**
-6. **Cron:** list and form.
-7. **Chat, conversation:** messages, code blocks, tables and message box.
-8. **Chat, session list:** sessions beside the conversation. Existing `/chat/:name?session=` links keep working.
-9. **System:** new form layout, unsaved changes, config file tab.
-10. **Projects:** list, detail tabs and the add-project steps.
-11. **Providers, Skills and Login.**
-12. **Clean-up:** remove the unused Sessions and Bridge pages and `preview.html`.
+| # | PR | Reviewer focus |
+|---|---|---|
+| 1 | Bug fixes only: 1, 3 to 6, 8 to 11 | Behaviour, no visual change |
+| 2 | Colour tokens, type, shared controls, focus styles | Look only, nothing moves |
+| 3 | Dialogs, confirmations, toasts, loading and error states (bug 7) | Keyboard and phone use |
+| 4 | Shared data loading hook, applied to existing pages | Failure cases |
+| 5 | New navigation, addresses, redirects, not-found page | Old links |
+| 6 | Home | Failures shown first |
+| 7 | Schedule list | |
+| 8 | Job form | Same request as today |
+| 9 | Chats: conversation and message box | Sending, reconnecting |
+| 10 | Chats: list across projects | Many projects and chats |
+| 11 | Project hub: Overview, Schedule, Skills, Settings | Every current setting still reachable |
+| 12 | New project flow | QR and manual setup, restart |
+| 13 | Settings: general, providers, skills, config file, and login | Unsaved changes, secrets hidden on screen |
+| 14 | Clean-up of unused pages and styles | Deletions only |
+
+PR 1 is useful even if the rest changes. The riskiest are 9, 11 and 12, so they come after the shared parts have settled.
 
 ## Decisions for the maintainer
 
-1. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
-2. **"Server URL" on login.** It has no effect. I suggest removing it.
+1. **Direction.** Is the five-place structure and the look above right?
+2. **Default theme.** It is dark today. I suggest following the device setting for new visitors; saved choices stay.
+3. **"Server URL" on login.** It has no effect. I suggest removing it.
 
 ## Outside the UI
 
