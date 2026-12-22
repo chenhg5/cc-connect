@@ -834,3 +834,68 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesAtlara(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var atlara *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "atlara" {
+			atlara = &presets.Providers[i]
+			break
+		}
+	}
+	if atlara == nil {
+		t.Fatal("atlara preset not found")
+	}
+	if atlara.InviteURL != "" {
+		t.Fatalf("atlara invite_url = %q, want empty", atlara.InviteURL)
+	}
+	if atlara.Website != "https://atlara.ai" {
+		t.Fatalf("atlara website = %q", atlara.Website)
+	}
+
+	claude := atlara.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("atlara claudecode config missing")
+	}
+	if claude.BaseURL != "https://api.atlara.ai" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := atlara.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("atlara codex config missing")
+	}
+	if codex.BaseURL != "https://api.atlara.ai/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := atlara.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("atlara opencode config missing")
+	}
+	if opencode.BaseURL != "https://api.atlara.ai/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "DeepSeek-V4.1-Flash" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}
