@@ -281,6 +281,17 @@ test('a chat that is gone says so instead of showing another one', async () => {
   await page.context().close();
 });
 
+test('single line breaks of an answer stay, also in lists and next to bold text, but not in code', async () => {
+  const { page, emit, log } = await openChat();
+  emit({ type: 'reply', content: '**Project:** demo\nMode: default\n\n- one\n  two\n\n```\na\nb\n```' });
+  await log.getByText('Mode: default').waitFor();
+  assert.equal(await log.locator('p', { hasText: 'Mode: default' }).innerText(), 'Project: demo\nMode: default');
+  assert.equal(await log.locator('li').innerText(), 'one\ntwo');
+  assert.equal(await log.locator('pre').innerText(), 'a\nb\n');
+  assert.equal(await log.locator('pre br').count(), 0);
+  await page.context().close();
+});
+
 test('code and wide tables scroll by themselves on a phone, and code can be copied', async () => {
   const code = `const line = '${'x'.repeat(200)}';`;
   const wide = `| ${'a | '.repeat(12)}\n|${' --- |'.repeat(12)}\n| ${'long words | '.repeat(12)}`;

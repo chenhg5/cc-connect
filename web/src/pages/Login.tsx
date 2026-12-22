@@ -51,8 +51,8 @@ export default function Login() {
   return (
     <main className="flex min-h-dvh flex-col bg-side px-4 text-sm text-ink">
       <div className="flex justify-end gap-2 py-4">
-        <div className="w-32"><Select aria-label={t('settings.interfaceLanguage')} {...language} /></div>
-        <div className="w-40"><Select aria-label={t('settings.theme')} {...theme} /></div>
+        <div className="w-36"><Select aria-label={t('settings.interfaceLanguage')} {...language} /></div>
+        <div className="w-44"><Select aria-label={t('settings.theme')} {...theme} /></div>
       </div>
       <div className="flex flex-1 items-center justify-center pb-[16vh] pt-8">
         <form

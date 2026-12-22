@@ -56,11 +56,25 @@ const components: Components = {
   a: ({ children, href, title }) => <a href={href} title={title} target="_blank" rel="noreferrer">{children}</a>,
 };
 
+interface TextNode { type: string; value?: string; children?: TextNode[] }
+
+/** Keeps single line breaks, as chat apps do. Markdown would join the lines. */
+function keepLineBreaks() {
+  const split = (node: TextNode) => {
+    node.children = node.children?.flatMap((child) => {
+      split(child);
+      if (child.type !== 'text' || !child.value?.includes('\n')) return [child];
+      return child.value.split('\n').flatMap((value, i) => [...(i ? [{ type: 'break' }] : []), ...(value ? [{ type: 'text', value }] : [])]);
+    });
+  };
+  return split;
+}
+
 /** What an agent writes. Lines of text stay short enough to read; code and tables have the whole width. */
 export default function Markdown({ children }: { children: string }) {
   return (
     <div className="chat-text prose max-w-none text-base md:text-sm [&>:is(p,ul,ol,blockquote)]:max-w-[720px]">
-      <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} components={components}>{children}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={[remarkGfm, keepLineBreaks]} rehypePlugins={[rehypeHighlight]} components={components}>{children}</ReactMarkdown>
     </div>
   );
 }
