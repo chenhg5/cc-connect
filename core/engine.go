@@ -7457,7 +7457,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			state.mu.Lock()
 			p := state.platform
 			replyCtx := state.replyCtx
+			replyAgent := state.agent
 			state.mu.Unlock()
+			if replyAgent == nil {
+				replyAgent = e.agent
+			}
 
 			switch event.Type {
 			case EventText:
@@ -7490,6 +7494,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 				}
 
 			case EventResult:
+				if !event.Done {
+					continue
+				}
 				// Prefer the full accumulated text over event.Content, which only
 				// contains the last assistant segment. Unlike the foreground reader
 				// this path never streams mid-turn text, so preferring textParts
@@ -7517,12 +7524,31 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
-				outbound, silent := resolveUnsolicitedReply(fullResponse)
+				var silent bool
 				if state.backgroundState() {
+					var outbound string
+					outbound, silent = resolveUnsolicitedReply(fullResponse)
 					e.deliverBackgroundCompletion(state, sessions, session, outbound, silent, LaneStatusCompleted, "")
-				} else if outbound != "" {
-					for _, chunk := range SplitMessageCodeFenceAware(outbound, maxPlatformMessageLen) {
-						e.send(p, replyCtx, chunk)
+				} else {
+					// Only normalize agent metadata when a footer will be emitted. When
+					// it is disabled or empty, preserve the original unsolicited body.
+					statusFooter, _ := e.composeEventReplyFooter(replyAgent, agentSession, workspaceDir, event, fullResponse)
+					footerResponse := fullResponse
+					if statusFooter != "" && e.display.HideAgentFooter {
+						footerResponse = stripAgentFooterLines(footerResponse)
+					}
+					visibleResponse := footerResponse
+					if statusFooter != "" {
+						visibleResponse = strings.TrimRight(ctxSelfReportRe.ReplaceAllString(footerResponse, ""), "\n ")
+					}
+
+					var outbound string
+					outbound, silent = resolveUnsolicitedReply(visibleResponse)
+					if !silent && outbound != "" {
+						sendWorkspaceWithError := func(p Platform, replyCtx any, content string) error {
+							return e.sendWithErrorForWorkspace(p, replyCtx, content, workspaceDir)
+						}
+						_ = sendUnsolicitedChunksWithStatusFooter(e.ctx, p, replyCtx, outbound, statusFooter, sendWorkspaceWithError)
 					}
 				}
 
@@ -9026,8 +9052,6 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// Strip any agent-self-reported "[ctx: ~XX%]" marker so it does not
 			// leak into the delivered text. The on-screen ctx indicator is now
 			// rendered exclusively in the reply footer.
-			sdkPlausible := event.InputTokens >= 100
-			selfPct := parseSelfReportedCtx(fullResponse)
 			cleanResponse := ctxSelfReportRe.ReplaceAllString(fullResponse, "")
 			cleanResponse = strings.TrimRight(cleanResponse, "\n ")
 			baseResponse := cleanResponse
@@ -9161,29 +9185,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			var legacyStatusFooter string
 			if !isSilent {
 				contextUsage := replyFooterSessionContextUsage(agentSession)
-				footerContext := replyFooterContextText(contextUsage, e.i18n)
-				if e.showContextIndicator {
-					if sdkPlausible {
-						contextTokens, contextWindow := event.InputTokens, modelContextWindow
-						if contextUsage != nil && contextUsage.ContextWindow > 0 {
-							contextWindow = contextUsage.ContextWindow
-							if contextUsage.UsedTokens > 0 {
-								contextTokens = contextUsage.UsedTokens
-							}
-						}
-						if text := contextIndicatorText(contextTokens, contextWindow); text != "" {
-							footerContext = text
-						}
-					} else if selfPct > 0 {
-						footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
-					}
-				}
-				if status := e.buildClaudeStatusLineFooter(replyAgent, agentSession, workspaceDir); status != "" {
-					statusFooter = status
-				} else if footer := e.buildReplyFooter(replyAgent, agentSession, workspaceDir, footerContext); footer != "" {
-					statusFooter = footer
-					legacyStatusFooter = footer
-				}
+				statusFooter, legacyStatusFooter = e.composeEventReplyFooter(replyAgent, agentSession, workspaceDir, event, fullResponse)
 				footerReason := "built"
 				switch {
 				case !e.replyFooterEnabled:
@@ -12182,6 +12184,48 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 	return strings.Join(parts, " · ")
 }
 
+// composeEventReplyFooter builds the final-reply footer from the current
+// session, turn event, and workspace. It returns the structured footer and the
+// legacy single-line form when that form supplied the structured value.
+// Missing per-turn token counts fall back to session usage, then quota usage;
+// zero or absent values are omitted rather than rendered as 0/NaN.
+func (e *Engine) composeEventReplyFooter(agent Agent, session AgentSession, workspaceDir string, event Event, response string) (statusFooter, legacyFooter string) {
+	if !e.replyFooterEnabled {
+		return "", ""
+	}
+
+	if agent == nil {
+		agent = e.agent
+	}
+	contextUsage := replyFooterSessionContextUsage(session)
+	footerContext := replyFooterContextText(contextUsage, e.i18n)
+	if e.showContextIndicator {
+		if event.InputTokens >= 100 {
+			contextTokens, contextWindow := event.InputTokens, modelContextWindow
+			if contextUsage != nil && contextUsage.ContextWindow > 0 {
+				contextWindow = contextUsage.ContextWindow
+				if contextUsage.UsedTokens > 0 {
+					contextTokens = contextUsage.UsedTokens
+				}
+			}
+			if text := contextIndicatorText(contextTokens, contextWindow); text != "" {
+				footerContext = text
+			}
+		} else if selfPct := parseSelfReportedCtx(response); selfPct > 0 {
+			footerContext = fmt.Sprintf("[ctx: ~%d%%]", selfPct)
+		}
+	}
+
+	if status := e.buildClaudeStatusLineFooter(agent, session, workspaceDir); status != "" {
+		return status, ""
+	}
+	footer := e.buildReplyFooter(agent, session, workspaceDir, footerContext)
+	if footer == "" {
+		return "", ""
+	}
+	return footer, footer
+}
+
 // composeRichStatusFooter assembles the multi-line statusFooter passed to
 // RichCardSupporter.BuildRichCard. Layout (skipping any empty line):
 //
@@ -12685,7 +12729,40 @@ func sendChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, b
 }
 
 func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) error {
+	return sendChunksWithStatusFooterMode(ctx, p, replyCtx, body, statusFooter, sendFn, false)
+}
+
+// Unsolicited delivery historically attempts every chunk after a definite failure.
+// Only an ambiguous send stops it, to avoid duplicating a possibly delivered chunk.
+func sendUnsolicitedChunksWithStatusFooter(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error) error {
+	return sendChunksWithStatusFooterMode(ctx, p, replyCtx, body, statusFooter, sendFn, true)
+}
+
+func sendChunksWithStatusFooterMode(ctx context.Context, p Platform, replyCtx any, body, statusFooter string, sendFn func(Platform, any, string) error, continueOnFailure bool) error {
 	chunks := SplitMessageCodeFenceAware(body, maxPlatformMessageLen)
+	// sentAny tracks whether any message already reached the platform so a
+	// later send failure is reported as possible partial delivery, including
+	// when the final chunk was split to keep an inline footer within limits.
+	sentAny := false
+	partialErr := func(err error) error {
+		if sentAny {
+			return fmt.Errorf("reply partially delivered: %w; send error: %w", ErrMaybeDelivered, err)
+		}
+		return err
+	}
+	var sendErr error
+	sendChunk := func(chunk string) bool {
+		if err := sendFn(p, replyCtx, chunk); err != nil {
+			if errors.Is(err, ErrMaybeDelivered) || !continueOnFailure {
+				sendErr = errors.Join(sendErr, partialErr(err))
+				return false
+			}
+			sendErr = errors.Join(sendErr, err)
+			return true
+		}
+		sentAny = true
+		return true
+	}
 	for i, chunk := range chunks {
 		isLast := i == len(chunks)-1
 		if isLast && statusFooter != "" {
@@ -12695,6 +12772,7 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 				ctxErr := footerCtx.Err()
 				cancel()
 				if err == nil {
+					sentAny = true
 					continue
 				} else if errors.Is(err, ErrMaybeDelivered) {
 					// The footer send reported a failure but the message may
@@ -12703,25 +12781,43 @@ func sendChunksWithStatusFooterErr(ctx context.Context, p Platform, replyCtx any
 					// report the failure and let the caller bail.
 					slog.Error("platform send failed (may have been delivered)",
 						"platform", p.Name(), "error", err, "content_len", len(chunk))
-					return err
+					return errors.Join(sendErr, partialErr(err))
 				}
 				if ctxErr != nil {
 					// The footer call may have been delivered before its
 					// deadline expired; resending the same chunk inline would
 					// duplicate the message. Report and let the caller bail.
 					logPlatformSendError("send", p, ctxErr, err, len(chunk))
-					return err
+					return errors.Join(sendErr, partialErr(err))
 				}
 				slog.Warn("SendWithStatusFooter failed, falling back to inline footer", "error", err)
 			}
-			chunk = appendReplyFooter(chunk, statusFooter)
-		}
-		if err := sendFn(p, replyCtx, chunk); err != nil {
-			if i > 0 {
-				return fmt.Errorf("reply partially delivered: %w; send error: %v", ErrMaybeDelivered, err)
+			inline := appendReplyFooter(chunk, statusFooter)
+			if utf8.RuneCountInString(inline) <= maxPlatformMessageLen {
+				chunk = inline
+			} else {
+				footerSuffix := "\n\n*" + statusFooter + "*"
+				contentLimit := maxPlatformMessageLen - utf8.RuneCountInString(footerSuffix)
+				if contentLimit <= 0 {
+					slog.Warn("status footer exceeds platform message limit, sending body without it",
+						"platform", p.Name(), "footer_len", utf8.RuneCountInString(statusFooter))
+				} else {
+					tailChunks := SplitMessageCodeFenceAware(chunk, contentLimit)
+					for _, tailChunk := range tailChunks[:len(tailChunks)-1] {
+						if !sendChunk(tailChunk) {
+							return sendErr
+						}
+					}
+					chunk = appendReplyFooter(tailChunks[len(tailChunks)-1], statusFooter)
+				}
 			}
-			return err
 		}
+		if !sendChunk(chunk) {
+			return sendErr
+		}
+	}
+	if sendErr != nil {
+		return partialErr(sendErr)
 	}
 	return nil
 }
