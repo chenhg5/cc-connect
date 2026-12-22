@@ -109,6 +109,7 @@ type Session struct {
 	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
 	lockGen            uint64     `json:"-"` // custom 2026-09-12: lock generation, invalidates late unlocks after BreakStaleLock
 	goalStopGeneration uint64     // invalidates Goal commands that began before /stop
+	silentEmptyTurn    bool       `json:"-"` // set when a SilentEmpty turn completed cleanly without persisting synthetic NO_REPLY
 }
 
 func (s *Session) SetResumeGoal(active bool) {
@@ -121,6 +122,20 @@ func (s *Session) GetResumeGoal() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ResumeGoal
+}
+
+func (s *Session) setSilentEmptyTurn(completed bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.silentEmptyTurn = completed
+}
+
+func (s *Session) takeSilentEmptyTurn() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	completed := s.silentEmptyTurn
+	s.silentEmptyTurn = false
+	return completed
 }
 
 // TryLock acquires the busy lock for a new turn. It returns a generation
