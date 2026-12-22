@@ -1,0 +1,39 @@
+# /: 840px wide at 496, title 22px/28px 600, buttons 28, fields , rows 92,60,60
+# /chats: 840px wide at 496, title 22px/28px 600, buttons 32, fields , rows 60
+# /schedule: 840px wide at 496, title 22px/28px 600, buttons 28,32, fields , rows 88
+# /projects: 840px wide at 496, title 22px/28px 600, buttons 32, fields , rows 60
+# /projects/demo: 840px wide at 496, title 22px/28px 600, buttons 28,32, fields , rows 44,60
+# /projects/demo Providers: 840px wide at 496, title 22px/28px 600, buttons 28,32, fields , rows 60,60
+# /projects/demo Heartbeat: 840px wide at 496, title 22px/28px 600, buttons 28,32, fields , rows 
+# /projects/demo Workspaces: 840px wide at 496, title 22px/28px 600, buttons 28,32, fields 32, rows 60
+# /projects/demo Settings: 840px wide at 496, title 22px/28px 600, buttons 28,32, fields 32, rows 
+# /settings: 840px wide at 496, title 22px/28px 600, buttons 28, fields 32, rows 
+# /settings/providers: 840px wide at 496, title 22px/28px 600, buttons 28, fields , rows 60,80
+# /settings/skills: 840px wide at 496, title 22px/28px 600, buttons 28, fields , rows 80,60
+# /no/such/page: 840px wide at 496, title 22px/28px 600, buttons 32, fields , rows 
+# /: 698px wide at 279, title 22px/28px 600, buttons 28, fields , rows 92,60,60
+# /chats: 698px wide at 279, title 22px/28px 600, buttons 32, fields , rows 60
+# /schedule: 698px wide at 279, title 22px/28px 600, buttons 28,32, fields , rows 88
+# /projects: 698px wide at 279, title 22px/28px 600, buttons 32, fields , rows 60
+# /projects/demo: 698px wide at 279, title 22px/28px 600, buttons 28,32, fields , rows 44,60
+# /projects/demo Providers: 698px wide at 279, title 22px/28px 600, buttons 28,32, fields , rows 60,60
+# /projects/demo Heartbeat: 698px wide at 279, title 22px/28px 600, buttons 28,32, fields , rows 
+# /projects/demo Workspaces: 698px wide at 279, title 22px/28px 600, buttons 28,32, fields 32, rows 60
+# /projects/demo Settings: 698px wide at 279, title 22px/28px 600, buttons 28,32, fields 32, rows 
+# /settings: 698px wide at 279, title 22px/28px 600, buttons 28, fields 32, rows 
+# /settings/providers: 698px wide at 279, title 22px/28px 600, buttons 28, fields , rows 60,80
+# /settings/skills: 698px wide at 279, title 22px/28px 600, buttons 28, fields , rows 80,60
+# /no/such/page: 698px wide at 279, title 22px/28px 600, buttons 32, fields , rows 
+# /: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 144,60,60
+# /chats: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 60
+# /schedule: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 118
+# /projects: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 60
+# /projects/demo: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 44,60
+# /projects/demo Providers: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 64,60
+# /projects/demo Heartbeat: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 
+# /projects/demo Workspaces: 358px wide at 16, title 22px/28px 600, buttons 36, fields 44, rows 64
+# /projects/demo Settings: 358px wide at 16, title 22px/28px 600, buttons 36, fields 44, rows 
+# /settings: 358px wide at 16, title 22px/28px 600, buttons 36, fields 44, rows 
+# /settings/providers: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 64,128
+# /settings/skills: 358px wide at 16, title 22px/28px 600, buttons 36, fields , rows 80,60
+# /no/such/page: 358px wide at 16, title 22px/28px 600, buttons 44, fields , rows 
