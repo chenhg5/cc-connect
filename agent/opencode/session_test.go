@@ -356,6 +356,59 @@ func TestHandleStepToolCallsNoEventResult(t *testing.T) {
 	}
 }
 
+// TestStepBufferedFinalAnswer verifies that intermediate narration is streamed
+// as EventText immediately, while the final step's text is also delivered via
+// EventResult.Content after the CLI process exits, so the final answer never
+// accumulates the per-step narration.
+func TestStepBufferedFinalAnswer(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := &opencodeSession{events: make(chan core.Event, 16), ctx: ctx}
+
+	text := func(v string) map[string]any {
+		return map[string]any{"part": map[string]any{"text": v}}
+	}
+	finish := func(reason string) map[string]any {
+		return map[string]any{"part": map[string]any{"reason": reason}}
+	}
+
+	// Step 1: narration, ends with tool-calls.
+	s.handleStepStart(map[string]any{})
+	s.handleText(text("let me look around"))
+	s.handleStepFinish(finish("tool-calls"))
+
+	// Step 2: the real answer, ends with stop. The result is deferred until
+	// the read loop observes process exit.
+	s.handleStepStart(map[string]any{})
+	s.handleText(text("here is the answer"))
+	s.handleStepFinish(finish("stop"))
+
+	var events []core.Event
+	for len(s.events) > 0 {
+		events = append(events, <-s.events)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events before exit = %d, want 2 streamed texts: %+v", len(events), events)
+	}
+	if events[0].Type != core.EventText || events[0].Content != "let me look around" {
+		t.Fatalf("event[0] = %+v, want narration EventText", events[0])
+	}
+	if events[1].Type != core.EventText || events[1].Content != "here is the answer" {
+		t.Fatalf("event[1] = %+v, want final answer EventText", events[1])
+	}
+
+	if !s.sendFinalResult() {
+		t.Fatal("sendFinalResult() = false, want true")
+	}
+	evt := <-s.events
+	if evt.Type != core.EventResult || !evt.Done {
+		t.Fatalf("event = %+v, want terminal EventResult", evt)
+	}
+	if evt.Content != "here is the answer" {
+		t.Fatalf("result content = %q, want only the final answer", evt.Content)
+	}
+}
+
 // TestHandleToolUsePermissionDeniedEmitsEventText verifies that when opencode
 // rejects a tool call (status="error"), the error message is emitted as an
 // EventText so the engine has something meaningful to deliver instead of
