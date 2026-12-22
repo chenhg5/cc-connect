@@ -263,7 +263,10 @@ func runHookCommand(
 	cmd.Env = filterEnv(os.Environ(), "CC_CONNECT_PERMISSION_HOOK_SKIP")
 
 	if err := cmd.Run(); err != nil {
-		return ccHookDecision{}, fmt.Errorf("hook exec: %w (stderr: %s)", err, truncateStr(strings.TrimSpace(stderr.String()), 200))
+		// A command hook can echo its stdin — which carries tool input — to
+		// stderr. Keep that text out of the error so every caller can log the
+		// failure safely; report its length instead of its content.
+		return ccHookDecision{}, fmt.Errorf("hook exec: %w (stderr_len=%d)", err, stderr.Len())
 	}
 
 	return parseHookOutput(stdout.Bytes())
