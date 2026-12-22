@@ -14,13 +14,12 @@ import {
   TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, Badge, Modal, Input, Select, Checkbox, ErrorNotice, Loading } from '@/components/ui';
+import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, Loading } from '@/components/ui';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
   fetchProviderPresets, listCCSwitchProviders, importCCSwitchProviders,
   type GlobalProvider, type ProviderPreset, type ProviderModel, type CCSwitchProvider,
 } from '@/api/providers';
-import { attempt } from '@/store/toast';
 import { cn } from '@/lib/utils';
 
 type Tab = 'providers' | 'presets';
@@ -59,12 +58,6 @@ export default function ProviderList() {
   useEffect(() => {
     if (tab === 'presets' && presets.length === 0) loadPresets();
   }, [tab, presets.length, loadPresets]);
-
-  const handleDelete = async () => {
-    if (!deleteTarget) return;
-    if (await attempt(() => removeGlobalProvider(deleteTarget), t('errors.delete'))) await refresh();
-    setDeleteTarget(null);
-  };
 
   const handleAddFromPreset = (preset: ProviderPreset) => {
     const agentTypes = Object.keys(preset.agents || {});
@@ -183,16 +176,17 @@ export default function ProviderList() {
         />
       )}
 
-      {/* Delete confirm */}
-      <Modal open={!!deleteTarget} onClose={() => setDeleteTarget(null)} title={t('common.confirmDelete')}>
-        <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
-          {t('globalProviders.deleteHint', { name: deleteTarget })}
-        </p>
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => setDeleteTarget(null)}>{t('common.cancel')}</Button>
-          <Button variant="danger" onClick={handleDelete}>{t('common.delete')}</Button>
-        </div>
-      </Modal>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={t('providers.removeTitle')}
+        confirmLabel={t('common.delete')}
+        danger
+        failedTitle={t('errors.delete')}
+        onConfirm={async () => { await removeGlobalProvider(deleteTarget!); refresh(); }}
+        onClose={() => setDeleteTarget(null)}
+      >
+        {t('globalProviders.deleteHint', { name: deleteTarget })}
+      </ConfirmDialog>
 
       {showCCSwitchModal && (
         <CCSwitchImportModal
@@ -671,8 +665,8 @@ function ProviderFormModal({
   };
 
   return (
-    <Modal open onClose={onClose} title={isEdit ? t('globalProviders.edit') : t('globalProviders.add')}>
-      <div className="space-y-5">
+    <Modal open onClose={onClose} busy={saving} title={isEdit ? t('globalProviders.edit') : t('globalProviders.add')}>
+      <form noValidate onSubmit={e => { e.preventDefault(); handleSubmit(); }} className="space-y-5">
         <div className="space-y-4">
           {/* Name */}
           <div>
@@ -837,13 +831,11 @@ function ProviderFormModal({
 
         {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
 
-        <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-          <Button onClick={handleSubmit} disabled={!form.name || saving}>
-            {saving ? t('common.loading') : t('common.save')}
-          </Button>
-        </div>
-      </div>
+        <ModalFooter>
+          <Button variant="secondary" disabled={saving} onClick={onClose}>{t('common.cancel')}</Button>
+          <Button type="submit" disabled={!form.name} loading={saving}>{t('common.save')}</Button>
+        </ModalFooter>
+      </form>
     </Modal>
   );
 }
@@ -913,7 +905,7 @@ function CCSwitchImportModal({
   };
 
   return (
-    <Modal open onClose={onClose} title={t('globalProviders.ccSwitch.title')}>
+    <Modal open onClose={onClose} busy={importing} title={t('globalProviders.ccSwitch.title')}>
       <div className="space-y-4">
         {loading && <Loading className="py-8" />}
 
@@ -937,7 +929,7 @@ function CCSwitchImportModal({
             <p className="text-sm text-gray-500 dark:text-gray-400">
               {t('globalProviders.ccSwitch.hint', { count: providers.length })}
             </p>
-            <div className="max-h-72 overflow-y-auto space-y-1">
+            <div className="space-y-1">
               {providers.map(p => {
                 const exists = existingNames.has(p.import_name);
                 return (
@@ -978,12 +970,12 @@ function CCSwitchImportModal({
                 );
               })}
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-              <Button onClick={handleImport} disabled={selected.size === 0 || importing}>
-                {importing ? t('common.saving') : t('globalProviders.ccSwitch.import', { count: selected.size })}
+            <ModalFooter>
+              <Button variant="secondary" disabled={importing} onClick={onClose}>{t('common.cancel')}</Button>
+              <Button onClick={handleImport} disabled={selected.size === 0} loading={importing}>
+                {t('globalProviders.ccSwitch.import', { count: selected.size })}
               </Button>
-            </div>
+            </ModalFooter>
           </>
         )}
 
@@ -992,9 +984,9 @@ function CCSwitchImportModal({
             <div className="rounded-xl border border-green-200 dark:border-green-500/20 bg-green-50 dark:bg-green-900/10 p-4 text-sm text-green-700 dark:text-green-400">
               {t('globalProviders.ccSwitch.result', { imported: result.imported?.length || 0, skipped: result.skipped?.length || 0 })}
             </div>
-            <div className="flex justify-end">
+            <ModalFooter>
               <Button onClick={onClose}>{t('common.close')}</Button>
-            </div>
+            </ModalFooter>
           </>
         )}
       </div>

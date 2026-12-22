@@ -1,7 +1,8 @@
 export { Card, StatCard } from './Card';
 export { Button } from './Button';
 export { Badge } from './Badge';
-export { Modal } from './Modal';
+export { Modal, ModalFooter } from './Modal';
+export { ConfirmDialog } from './ConfirmDialog';
 export { Input, Textarea } from './Input';
 export { EmptyState } from './EmptyState';
 export { LoadError } from './LoadError';

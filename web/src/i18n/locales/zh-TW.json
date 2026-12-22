@@ -76,7 +76,6 @@
     "workspaceModeWarning": "切換模式需要重新啟動服務。多工作區模式開啟後，單一的 work_dir 將不再使用。",
     "workspaceBaseDir": "基礎目錄",
     "workspaceBaseDirRequired": "啟用多工作區模式需要設定基礎目錄。",
-    "workspaceModeConfirm": "修改工作區模式需要重新啟動服務，確定繼續嗎？",
     "workspaceBindings": "頻道綁定",
     "workspaceNoBindings": "尚無頻道綁定到工作區。",
     "workspaceActive": "運行中",
@@ -142,7 +141,9 @@
     "linkGlobal": "關聯全域服務商",
     "addCustom": "自訂新增",
     "allLinked": "所有全域服務商已關聯。",
-    "manageGlobal": "管理全域服務商"
+    "manageGlobal": "管理全域服務商",
+    "removeTitle": "移除這個服務商？",
+    "removeBody": "「{{name}}」及其儲存的金鑰將從此專案中移除。"
   },
   "cron": {
     "title": "排程工作",
@@ -186,7 +187,9 @@
     "turnOn": "啟用",
     "turnOff": "停用",
     "lastRunFailed": "上次執行失敗",
-    "lastRunFailedHint": "到下一個排定時間會再次執行。"
+    "lastRunFailedHint": "到下一個排定時間會再次執行。",
+    "deleteTitle": "刪除這個工作？",
+    "deleteBody": "「{{name}}」將不再執行。此操作無法復原。"
   },
   "heartbeat": {
     "title": "心跳",
@@ -223,7 +226,7 @@
     "limit": "筆數上限",
     "rawConfig": "原始設定",
     "reloaded": "已重新載入設定",
-    "restarting": "正在重新啟動，需要幾秒鐘。"
+    "restarted": "cc-connect 已重新執行"
   },
   "login": {
     "title": "CC-Connect 管理後台",
@@ -249,7 +252,6 @@
     "actions": "操作",
     "viewAll": "檢視全部",
     "optional": "選填",
-    "confirmDelete": "確定要刪除嗎？",
     "close": "關閉",
     "saving": "儲存中…",
     "showPassword": "顯示密碼",
@@ -299,7 +301,8 @@
       "invalidWsUrl": "WebSocket 位址必須以 ws:// 或 wss:// 開頭",
       "publicUrlRequiredGateway": "設定註冊 URL 時必須提供公開 Webhook 位址"
     },
-    "fillIn": "請填寫：{{fields}}"
+    "fillIn": "請填寫：{{fields}}",
+    "restartAfterSave": "已儲存。重新啟動後生效。"
   },
   "fields": {
     "botToken": "機器人 Token",
@@ -431,7 +434,7 @@
     "edit": "編輯服務商",
     "empty": "尚未配置服務商",
     "emptyHint": "新增全域服務商或從預設清單中匯入。",
-    "deleteHint": "移除服務商「{{name}}」？引用該服務商的專案將失去存取權限。",
+    "deleteHint": "使用「{{name}}」的專案將無法再存取它。",
     "noPresets": "暫無預設",
     "noPresetsHint": "無法載入服務商預設清單，請確認網路連線。",
     "register": "註冊",

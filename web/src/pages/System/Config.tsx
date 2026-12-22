@@ -8,9 +8,10 @@ import {
   FileCodeIcon,
   SlidersHorizontalIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, Loading } from '@/components/ui';
-import { restartSystem, reloadConfig } from '@/api/status';
-import { attempt, toast } from '@/store/toast';
+import { Card, Button, ConfirmDialog, Loading } from '@/components/ui';
+import { reloadConfig } from '@/api/status';
+import { toast } from '@/store/toast';
+import RestartDialog from '@/components/RestartDialog';
 import api from '@/api/client';
 import GlobalSettings from './GlobalSettings';
 
@@ -20,6 +21,7 @@ export default function SystemConfig() {
   const [format, setFormat] = useState<'toml' | 'json'>('toml');
   const [loading, setLoading] = useState(true);
   const [showRaw, setShowRaw] = useState(false);
+  const [asking, setAsking] = useState<'restart' | 'reload' | null>(null);
 
   const fetchConfig = useCallback(async () => {
     setLoading(true);
@@ -53,25 +55,18 @@ export default function SystemConfig() {
     return () => window.removeEventListener('cc:refresh', handler);
   }, [fetchConfig]);
 
-  const handleRestart = async () => {
-    if (!confirm(t('system.restartConfirm'))) return;
-    if (await attempt(restartSystem, t('errors.action'))) toast(t('system.restarting'));
-  };
-
   const handleReload = async () => {
-    if (!confirm(t('system.reloadConfirm'))) return;
-    if (await attempt(reloadConfig, t('errors.action'))) {
-      toast(t('system.reloaded'));
-      fetchConfig();
-    }
+    await reloadConfig();
+    toast(t('system.reloaded'));
+    fetchConfig();
   };
 
   return (
     <div className="space-y-6 animate-fade-in ">
       {/* Actions */}
       <div className="flex flex-wrap gap-3">
-        <Button variant="secondary" onClick={handleReload}><ArrowClockwiseIcon size={16} /> {t('system.reload')}</Button>
-        <Button variant="danger" onClick={handleRestart}><ArrowCounterClockwiseIcon size={16} /> {t('system.restart')}</Button>
+        <Button variant="secondary" onClick={() => setAsking('reload')}><ArrowClockwiseIcon size={16} /> {t('system.reload')}</Button>
+        <Button variant="danger" onClick={() => setAsking('restart')}><ArrowCounterClockwiseIcon size={16} /> {t('system.restart')}</Button>
       </div>
 
       {/* Global Settings */}
@@ -109,6 +104,26 @@ export default function SystemConfig() {
           </div>
         )}
       </Card>
+
+      <ConfirmDialog
+        open={asking === 'reload'}
+        title={t('system.reload')}
+        confirmLabel={t('system.reload')}
+        onConfirm={handleReload}
+        onClose={() => setAsking(null)}
+      >
+        {t('system.reloadConfirm')}
+      </ConfirmDialog>
+      <RestartDialog
+        open={asking === 'restart'}
+        title={t('system.restart')}
+        message={t('system.restartConfirm')}
+        laterLabel={t('common.cancel')}
+        onClose={(restarted) => {
+          setAsking(null);
+          if (restarted) toast(t('system.restarted'));
+        }}
+      />
     </div>
   );
 }
