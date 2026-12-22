@@ -186,6 +186,9 @@ type Platform struct {
 	// noReplyToTrigger: when true, send via Create instead of Im.Message.Reply (no quote to the user's message).
 	noReplyToTrigger        bool
 	resolveMentions         bool
+	enableDocComment        bool
+	docCommentDedup         *core.MessageDedup
+	docCommentFetcher       func(ctx context.Context, fileToken, fileType, commentID, replyID string) docCommentDetail
 	client                  *lark.Client
 	replayClient            *lark.Client
 	replayClientMu          sync.Mutex
@@ -656,6 +659,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 			return nil, fmt.Errorf("%s: enable_image_gallery must be a boolean", name)
 		}
 	}
+	enableDocComment := false
+	if v, ok := opts["enable_doc_comment"].(bool); ok {
+		enableDocComment = v
+	}
 
 	streamingConfig := map[string]any{}
 	for _, field := range []struct {
@@ -794,6 +801,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		soloChatReplyAll:           soloChatReplyAll,
 		resolveMentions:            resolveMentionsOpt,
 		noReplyToTrigger:           noReplyToTrigger,
+		enableDocComment:           enableDocComment,
+		docCommentDedup:            core.NewMessageDedup(docCommentDedupTTL),
 		client:                     lark.NewClient(appID, appSecret, clientOpts...),
 		replayClient:               newFeishuReplayClient(appID, appSecret, domain),
 		dedup:                      &core.MessageDedup{},
@@ -1000,6 +1009,10 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 		}
 	}
 
+	if p.enableDocComment && !p.shouldUseWebhookMode() {
+		go p.ensureDocCommentSubscription(p.bgCtxForStartup())
+	}
+
 	// Register for shared WebSocket: multiple projects using the same app_id
 	// share a single WebSocket connection to avoid Feishu's server-side
 	// load-balancing which randomly routes messages across connections.
@@ -1070,6 +1083,17 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 			for _, sibling := range p.sharedGroup.allPlatforms() {
 				if err := sibling.onBotMenu(event); err != nil {
 					slog.Error("shared ws: onBotMenu error", "err", err)
+				}
+			}
+			return nil
+		}).
+		OnCustomizedEvent(docCommentEventType, func(ctx context.Context, event *larkevent.EventReq) error {
+			if event == nil {
+				return nil
+			}
+			for _, sibling := range p.sharedGroup.allPlatforms() {
+				if err := sibling.onDocCommentNotice(ctx, event.Body); err != nil {
+					slog.Error("shared ws: onDocCommentNotice error", "err", err)
 				}
 			}
 			return nil
