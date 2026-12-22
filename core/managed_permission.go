@@ -87,10 +87,10 @@ func (e *Engine) deliverPermissionReview(ctx context.Context, p Platform, replyC
 		}
 	}
 	body := e.i18n.Tf(MsgPermCardBody, pending.ToolName, toolInput)
-	e.hooks.Emit(HookEvent{
-		Event: HookEventPermissionRequested, Platform: p.Name(),
-		Content: body, Extra: map[string]any{"tool_name": pending.ToolName},
-	})
+	e.emitPermissionHook(ctx, p, body, pending.ToolName)
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	extra := map[string]string{"perm_request_id": pending.CallbackID}
 	card := NewCard().Title(e.i18n.T(MsgPermCardTitle), "orange").Markdown(body).
 		ButtonsEqual(
@@ -102,11 +102,11 @@ func (e *Engine) deliverPermissionReview(ctx context.Context, p Platform, replyC
 }
 
 func (e *Engine) waitForPermissionReview(
-	state *interactiveState, session AgentSession, p Platform, replyCtx any, pending *pendingPermission,
+	turnCtx context.Context, state *interactiveState, session AgentSession, p Platform, replyCtx any, pending *pendingPermission,
 	toolInput string, turnDeadline <-chan time.Time, stop <-chan struct{},
 ) (turnExpired, stopped bool) {
 	review := pending.review
-	ctx, cancel := context.WithDeadline(e.ctx, review.deadline)
+	ctx, cancel := context.WithDeadline(turnCtx, review.deadline)
 	defer cancel()
 	result := managedPermissionDenial()
 	if err := e.deliverPermissionReview(ctx, p, replyCtx, pending, toolInput); err != nil {
@@ -136,7 +136,7 @@ func (e *Engine) waitForPermissionReview(
 
 	// Invalidate the card before writing the single response to the agent.
 	state.mu.Lock()
-	stopped = stopped || state.stopped || state.pending != pending || e.ctx.Err() != nil
+	stopped = stopped || state.stopped || state.pending != pending || turnCtx.Err() != nil
 	if state.pending == pending {
 		state.pending = nil
 	}

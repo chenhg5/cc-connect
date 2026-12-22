@@ -21,8 +21,10 @@ func TestConfiguredURLsDoNotExposeSecretsInLogs(t *testing.T) {
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	url := server.URL + "/private-" + secret + "?access_token=" + secret + "#" + secret
-	hm := NewHookManager("test", nil, "sh", "-c", "")
-	hm.executeHTTP(&HookConfig{URL: url}, HookEvent{Event: HookEventError})
+	hm := NewHookManager("test", []HookConfig{
+		{Event: string(HookEventError), Type: "http", URL: url, Async: boolPtr(false)},
+	}, "", "", "")
+	hm.Emit(HookEvent{Event: HookEventError})
 	proxy, _, err := NewProviderProxy(url, "disabled")
 	if err != nil {
 		t.Fatal(err)

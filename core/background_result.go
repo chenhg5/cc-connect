@@ -97,6 +97,10 @@ func (e *Engine) deliverBackgroundCompletion(state *interactiveState, sessions *
 	base, key := state.baseSessionKey, state.laneKey
 	p, rc, workspace := state.platform, state.replyCtx, state.workspaceDir
 	taskKey, msgID := state.currentTaskSessionKey, state.currentMessageID
+	hookCtx := e.ctx
+	if state.turnHooks != nil {
+		hookCtx = state.turnHooks.ctx
+	}
 	state.mu.Unlock()
 
 	finished := time.Now()
@@ -127,7 +131,7 @@ func (e *Engine) deliverBackgroundCompletion(state *interactiveState, sessions *
 		}
 		outcome = deliveryOutcomeForSend(err)
 		if err == nil {
-			e.hooks.Emit(HookEvent{Event: HookEventMessageSent, SessionKey: base, Platform: p.Name(), Content: result.text()})
+			e.hooks.EmitContext(hookCtx, HookEvent{Event: HookEventMessageSent, SessionKey: base, Platform: p.Name(), Content: result.text()})
 		} else {
 			slog.Warn("background result: delivery unsuccessful", "lane", id, "delivery", outcome, "error", SafeError(err))
 		}

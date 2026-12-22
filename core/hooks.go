@@ -132,8 +132,15 @@ func validateHookConfig(h HookConfig) error {
 	return nil
 }
 
-// Emit dispatches an event to all matching hooks.
+// Emit dispatches hooks for events without a cancellable owner, including
+// notifications emitted after a turn has been stopped.
 func (hm *HookManager) Emit(event HookEvent) {
+	hm.EmitContext(context.Background(), event)
+}
+
+// EmitContext runs synchronous hooks within the owner's context and each
+// hook's own timeout. Asynchronous hooks keep their independent timeout.
+func (hm *HookManager) EmitContext(ctx context.Context, event HookEvent) {
 	if hm == nil {
 		return
 	}
@@ -152,9 +159,9 @@ func (hm *HookManager) Emit(event HookEvent) {
 			continue
 		}
 		if h.isAsync() {
-			go hm.execute(h, event)
-		} else {
-			hm.execute(h, event)
+			go hm.execute(context.Background(), h, event)
+		} else if ctx.Err() == nil {
+			hm.execute(ctx, h, event)
 		}
 	}
 }
@@ -168,22 +175,23 @@ func matchEvent(pattern, event string) bool {
 	return strings.EqualFold(pattern, event)
 }
 
-func (hm *HookManager) execute(h *HookConfig, event HookEvent) {
+func (hm *HookManager) execute(ctx context.Context, h *HookConfig, event HookEvent) {
 	switch HookHandlerType(h.Type) {
 	case HookHandlerCommand:
-		hm.executeCommand(h, event)
+		hm.executeCommand(ctx, h, event)
 	case HookHandlerHTTP:
-		hm.executeHTTP(h, event)
+		hm.executeHTTP(ctx, h, event)
 	}
 }
 
-func (hm *HookManager) executeCommand(h *HookConfig, event HookEvent) {
+func (hm *HookManager) executeCommand(parent context.Context, h *HookConfig, event HookEvent) {
 	timeout := h.timeoutDuration()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	cmd := shellExecCommand(ctx, hm.shell, hm.shellFlag, hm.shellProfile, h.Command)
 	cmd.WaitDelay = 2 * time.Second
+	configureHookProcess(cmd)
 	cmd.Env = append(os.Environ(), eventToEnv(event)...)
 
 	output, err := cmd.CombinedOutput()
@@ -202,7 +210,7 @@ func (hm *HookManager) executeCommand(h *HookConfig, event HookEvent) {
 	)
 }
 
-func (hm *HookManager) executeHTTP(h *HookConfig, event HookEvent) {
+func (hm *HookManager) executeHTTP(parent context.Context, h *HookConfig, event HookEvent) {
 	body, err := json.Marshal(event)
 	if err != nil {
 		slog.Warn("hooks: marshal event failed", "error", err)
@@ -210,7 +218,7 @@ func (hm *HookManager) executeHTTP(h *HookConfig, event HookEvent) {
 	}
 
 	timeout := h.timeoutDuration()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(parent, timeout)
 	defer cancel()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, h.URL, bytes.NewReader(body))
