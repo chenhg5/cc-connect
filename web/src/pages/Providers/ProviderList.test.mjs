@@ -13,7 +13,7 @@ for (const [what, answer, advice] of [
   ['from a failed request', refusal(500, secret), 'cc-connect answered with an error'],
 ]) {
   test(`a CC-Switch problem ${what} is explained, and its text stays behind Details`, async () => {
-    const page = await app.open('/providers', { api: { '/providers/cc-switch': answer } });
+    const page = await app.open('/settings/providers', { api: { '/providers/cc-switch': answer } });
     await page.getByRole('button', { name: 'Import from CC-Switch' }).click();
     const alert = page.getByRole('alert');
     await alert.getByText("The CC-Switch providers couldn't be read").waitFor();

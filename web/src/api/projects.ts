@@ -69,8 +69,8 @@ export interface WorkspaceBinding {
 
 export const listAgentTypes = () => api.get<{ agents: string[]; platforms: string[] }>('/agents');
 
-export const listProjects = () => api.get<{ projects: ProjectSummary[] }>('/projects');
-export const getProject = (name: string) => api.get<ProjectDetail>(`/projects/${name}`);
+export const listProjects = (signal?: AbortSignal) => api.get<{ projects: ProjectSummary[] }>('/projects', undefined, signal);
+export const getProject = (name: string, signal?: AbortSignal) => api.get<ProjectDetail>(`/projects/${name}`, undefined, signal);
 export const updateProject = (name: string, body: ProjectSettingsUpdate) => api.patch(`/projects/${name}`, body);
 
 export const addPlatformToProject = (projectName: string, body: {
@@ -80,8 +80,8 @@ export const addPlatformToProject = (projectName: string, body: {
 export const deleteProject = (name: string) =>
   api.delete<{ message: string; restart_required: boolean }>(`/projects/${name}`);
 
-export const listWorkspaces = (name: string) =>
-  api.get<{ base_dir: string; bindings: WorkspaceBinding[]; suggestions?: string[] }>(`/projects/${name}/workspaces`);
+export const listWorkspaces = (name: string, signal?: AbortSignal) =>
+  api.get<{ base_dir: string; bindings: WorkspaceBinding[]; suggestions?: string[] }>(`/projects/${name}/workspaces`, undefined, signal);
 
 export const bindWorkspace = (name: string, body: { channel_key: string; channel_name?: string; workspace: string }) =>
   api.post<{ message: string; workspace: string }>(`/projects/${name}/workspaces`, body);

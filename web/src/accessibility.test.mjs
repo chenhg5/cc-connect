@@ -30,14 +30,18 @@ const places = {
   '/': {},
   '/projects': { 'new project': (p) => click(p, 'button', 'Add project') },
   '/projects/demo': {
-    providers: (p) => p.locator('main').getByRole('button', { name: 'Providers' }).click(),
-    workspaces: (p) => p.locator('main').getByRole('button', { name: 'Workspaces' }).click(),
-    settings: (p) => p.locator('main').getByRole('button', { name: 'Settings' }).click(),
+    'chat app picker': (p) => click(p, 'button', 'Add chat app'),
+    'chat app form': (p) => click(p, 'button', 'Slack'),
+    providers: async (p) => { await p.keyboard.press('Escape'); await p.locator('main').getByRole('tab', { name: 'Providers' }).click(); },
+    'provider form': async (p) => { await click(p, 'button', 'Add provider'); await click(p, 'radio', 'A new one'); },
+    workspaces: async (p) => { await p.keyboard.press('Escape'); await p.locator('main').getByRole('tab', { name: 'Workspaces' }).click(); },
+    heartbeat: (p) => p.locator('main').getByRole('tab', { name: 'Heartbeat' }).click(),
+    settings: (p) => p.locator('main').getByRole('tab', { name: 'Settings' }).click(),
   },
-  '/providers': { 'edit form': (p) => click(p, 'button', 'Edit: relay') },
-  '/skills': {},
-  '/chat': {},
-  '/chat/demo': {
+  '/settings/providers': { 'edit form': (p) => p.locator('main').getByRole('button', { name: 'relay', exact: true }).click() },
+  '/settings/skills': {},
+  '/chats': { 'project list': (p) => click(p, 'button', 'New chat') },
+  '/chats/demo': {
     'command list': (p) => click(p, 'button', 'Commands'),
     'command result': async (p) => {
       await p.keyboard.press('Escape');
@@ -46,8 +50,9 @@ const places = {
       await p.getByText('Pick a model').waitFor();
     },
   },
-  '/cron': { 'job form': (p) => click(p, 'button', 'Add job') },
-  '/system': { 'language list': (p) => click(p, 'button', 'Language') },
+  '/schedule': { 'job actions': (p) => click(p, 'button', 'More actions: Morning'), 'job form': async (p) => { await p.keyboard.press('Escape'); await click(p, 'button', 'Add job'); }, 'time picker': (p) => click(p, 'button', 'Pick a time') },
+  '/settings': { 'configuration file': (p) => click(p, 'button', 'View'), 'language list': async (p) => { await p.keyboard.press('Escape'); await click(p, 'combobox', 'Interface language'); } },
+  '/no/such/page': {},
 };
 
 const devices = {
@@ -59,7 +64,7 @@ async function check(page, where) {
   await page.waitForTimeout(100);
   // The browser works out the names here, the way a screen reader gets them.
   const tree = await page.locator('body').ariaSnapshot();
-  const unnamed = tree.split('\n').filter((line) => /^\s*- (button|link|switch|checkbox|combobox|menuitem)(?! ")/.test(line));
+  const unnamed = tree.split('\n').filter((line) => /^\s*- (button|link|switch|checkbox|combobox|menuitem|textbox|spinbutton)(?! ")/.test(line));
   assert.deepEqual(unnamed, [], `${where} has controls without a name in:\n${tree}`);
   const exposed = await page.locator('svg:not([aria-hidden="true"])').evaluateAll((nodes) => nodes.map((n) => n.parentElement.outerHTML.slice(0, 120)));
   assert.deepEqual(exposed, [], `${where} has icons that screen readers can see`);
@@ -91,20 +96,11 @@ for (const [device, options] of Object.entries(devices)) {
   });
 }
 
-test('the menu, the collapsed sidebar and the login page have names too', async () => {
-  const phone = await app.open('/', { ...devices.phone, api });
-  await click(phone, 'button', 'Open menu');
-  await phone.getByRole('button', { name: 'Close menu' }).waitFor();
-  await check(phone, 'the phone menu');
-  await phone.context().close();
-
-  const desktop = await app.open('/', { api });
-  await click(desktop, 'button', 'Collapse sidebar');
-  await desktop.getByRole('button', { name: 'Expand sidebar' }).waitFor();
-  await check(desktop, 'the collapsed sidebar');
-  assert.equal(await desktop.getByRole('link', { name: 'Projects', exact: true }).count(), 1);
-  await desktop.getByRole('button', { name: 'Log out' }).click();
-  await desktop.waitForURL('**/login');
-  await check(desktop, 'the login page');
-  await desktop.context().close();
+test('logging out leads to a login page with names too', async () => {
+  const page = await app.open('/settings', { api });
+  await click(page, 'button', 'Log out');
+  await page.waitForURL('**/login');
+  await page.waitForFunction(() => document.title === 'CC-Connect');
+  await check(page, 'the login page');
+  await page.context().close();
 });

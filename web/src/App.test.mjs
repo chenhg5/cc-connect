@@ -39,7 +39,7 @@ const render = (element, path = '/') =>
 test('an unknown address shows a not-found page with a way back', () => {
   const html = render(h(App), '/no/such/page');
   assert.match(html, /Page not found/);
-  assert.match(html, /<a [^>]*href="\/"[^>]*>Go to the dashboard<\/a>/);
+  assert.match(html, /<a [^>]*href="\/"[^>]*>Go to Home<\/a>/);
 });
 
 test('a load failure explains itself and keeps the raw error under Details', () => {

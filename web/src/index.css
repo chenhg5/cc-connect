@@ -4,8 +4,9 @@
 
 /* Colour tokens, as RGB channels so Tailwind can add an alpha. */
 :root {
-  --canvas: 255 255 255; /* #ffffff */
-  --side: 245 245 245; /* #f5f5f5 */
+  --canvas: 251 251 251; /* #fbfbfb */
+  --card: 255 255 255; /* #ffffff */
+  --side: 241 241 242; /* #f1f1f2 */
   --group: 246 246 246; /* #f6f6f6 */
   --control: 255 255 255; /* #ffffff */
   --control-line: 209 209 210; /* #d1d1d2 */
@@ -21,6 +22,7 @@
   --tint: 70 82 100; /* #465264 */
   --switch-off: 189 189 191; /* #bdbdbf */
   --bad: 156 68 60; /* #9c443c */
+  --ok: 88 128 102; /* #588066 */
   --warn: 122 92 40; /* #7a5c28 */
   --gray-50: 246 246 246; /* #f6f6f6 */
   --gray-100: 239 239 239; /* #efefef */
@@ -45,7 +47,8 @@
 }
 .dark {
   --canvas: 26 26 27; /* #1a1a1b */
-  --side: 33 33 34; /* #212122 */
+  --card: 33 33 35; /* #212123 */
+  --side: 19 19 20; /* #131314 */
   --group: 35 35 36; /* #232324 */
   --control: 43 43 45; /* #2b2b2d */
   --control-line: 70 70 72; /* #464648 */
@@ -61,6 +64,7 @@
   --tint: 179 191 206; /* #b3bfce */
   --switch-off: 89 89 92; /* #59595c */
   --bad: 223 161 153; /* #dfa199 */
+  --ok: 140 180 153; /* #8cb499 */
   --warn: 207 181 138; /* #cfb58a */
   --gray-50: 246 246 246; /* #f6f6f6 */
   --gray-100: 235 235 236; /* #ebebec */
@@ -113,13 +117,20 @@
 .popup::backdrop {
   background: transparent;
 }
+.popup:popover-open {
+  animation: popup-in 0.14s ease-out;
+}
+@keyframes popup-in {
+  from { opacity: 0; transform: var(--popup-from, scale(0.96)); }
+}
 @media (max-width: 767px) {
   .popup {
     inset: auto 8px max(8px, env(safe-area-inset-bottom)) 8px !important;
     width: auto;
     max-height: 60dvh !important;
-    border-radius: 14px;
+    border-radius: 18px;
     padding: 6px;
+    --popup-from: translateY(24px);
   }
   .popup::backdrop {
     background: var(--scrim);
@@ -136,19 +147,20 @@
   max-height: calc(100dvh - 112px);
   margin: 72px auto auto !important;
   border: 0;
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 0;
   overflow: hidden;
-  animation: modal-in 0.16s ease-out;
+  animation: modal-in 0.2s ease-out;
 }
 .modal[open] {
   display: flex;
 }
 @keyframes modal-in {
-  from { opacity: 0; transform: translateY(var(--modal-from, -6px)); }
+  from { opacity: 0; transform: var(--modal-from, translateY(-8px) scale(0.97)); }
 }
 .modal::backdrop {
   background: var(--scrim);
+  animation: appear 0.2s ease-out;
 }
 .modal-footer {
   position: sticky;
@@ -171,13 +183,13 @@ html:has(dialog[open]) {
 }
 @media (max-width: 767px) {
   .modal {
-    --modal-from: 24px;
+    --modal-from: translateY(32px);
     inset: auto 0 0;
     width: 100%;
     max-width: none;
     max-height: calc(100dvh - 24px);
     margin: 0 !important;
-    border-radius: 14px 14px 0 0;
+    border-radius: 18px 18px 0 0;
     padding-bottom: env(safe-area-inset-bottom);
   }
   .modal-footer {
@@ -203,6 +215,12 @@ html:has(dialog[open]) {
   color: inherit;
   pointer-events: none;
 }
+@media (max-width: 767px) {
+  /* Above the tab bar */
+  .toaster {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+  }
+}
 .toaster:popover-open {
   display: flex;
   flex-direction: column;
@@ -211,11 +229,137 @@ html:has(dialog[open]) {
 }
 
 .loading {
-  animation: appear 0.15s 0.3s both;
+  animation: appear 0.15s 0.2s both;
 }
 @keyframes appear {
   from {
     opacity: 0;
+  }
+}
+
+/* A new page, or the content of another tab. */
+.enter {
+  animation: enter 0.18s ease-out;
+}
+@keyframes enter {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+.chat-text {
+  line-height: 1.6;
+}
+.chat-text > :first-child {
+  margin-top: 0;
+}
+.chat-text > :last-child {
+  margin-bottom: 0;
+}
+.chat-text :is(h1, h2, h3, h4) {
+  margin: 1.4em 0 0.5em;
+  font-size: 1em;
+  line-height: 1.5;
+  font-weight: 600;
+}
+.chat-text :is(h1, h2) {
+  font-size: 16px;
+}
+.chat-text :is(p, ul, ol, blockquote) {
+  margin-block: 0.75em;
+}
+.chat-text li {
+  margin-block: 0.25em;
+}
+.chat-text blockquote {
+  border-left-width: 2px;
+  font-style: normal;
+  font-weight: 400;
+}
+.chat-text blockquote p::before,
+.chat-text blockquote p::after {
+  content: none;
+}
+.chat-text table {
+  font-size: 1em;
+}
+.chat-text a {
+  overflow-wrap: anywhere;
+}
+.chat-text code {
+  overflow-wrap: anywhere;
+}
+.chat-text pre code {
+  overflow-wrap: normal;
+}
+/* `prose` puts quote marks around code. */
+.chat-text code::before,
+.chat-text code::after {
+  content: none !important;
+}
+.chat-text :not(pre) > .inline-code {
+  border-radius: 4px;
+  padding: 0.15em 0.35em;
+  background: rgb(var(--gray-100));
+  font-size: 0.92em;
+  font-weight: 400;
+}
+.dark .chat-text :not(pre) > .inline-code {
+  background: rgb(var(--control));
+}
+/* Where the agent is writing. */
+.caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: rgb(var(--ink-3));
+  animation: caret 1s ease-in-out infinite alternate;
+}
+@keyframes caret {
+  to { opacity: 0.25; }
+}
+
+/* Bars in the place of what is still loading. All of them breathe together. */
+.skeleton {
+  display: block;
+  height: 10px;
+  border-radius: 5px;
+  background: rgb(var(--gray-200));
+  animation: breathe 1.6s ease-in-out infinite alternate;
+}
+.dark .skeleton {
+  background: rgb(var(--gray-700));
+}
+@keyframes breathe {
+  to { opacity: 0.45; }
+}
+/* A light passes over the words while the agent works. */
+.thinking {
+  background: linear-gradient(90deg, rgb(var(--ink-3)) 40%, rgb(var(--ink)) 50%, rgb(var(--ink-3)) 60%) 100% 0 / 250% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: sheen 2.2s linear infinite;
+}
+@keyframes sheen {
+  to { background-position: 0 0; }
+}
+
+/* Nothing moves for people who ask their system for that. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* Even the first frame is in its place. */
+  .popup:popover-open,
+  .modal,
+  .enter {
+    animation: none !important;
   }
 }
 

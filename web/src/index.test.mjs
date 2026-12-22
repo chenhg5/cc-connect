@@ -26,7 +26,7 @@ for (const [theme, selector] of [['light', ':root'], ['dark', '.dark']]) {
   test(`${theme} text colours are readable on every surface`, () => {
     const color = tokens(selector);
     for (const text of ['ink', 'ink-2', 'ink-3', 'tint', 'bad', 'warn', 'gray-400', 'gray-500']) {
-      for (const surface of ['canvas', 'side', 'group', 'control', 'menu']) {
+      for (const surface of ['canvas', 'side', 'group', 'card', 'control', 'menu']) {
         const ratio = contrast(color[text], color[surface]);
         assert.ok(ratio >= 4.5, `${text} on ${surface}: ${ratio.toFixed(2)}`);
       }
@@ -69,5 +69,16 @@ test('icons come from one set, in three sizes, and never from emoji', () => {
       assert.ok(weight === 'regular' || (weight === 'bold' && name === 'DotsThreeIcon'), `${file}: ${tag}`);
     }
     assert.equal(source.match(/[\u2600-\u27bf\u{1f300}-\u{1faff}]/u)?.[0], undefined, `${file} contains an emoji`);
+  }
+});
+
+test('buttons have either words or an icon, never both', () => {
+  for (const [file, source] of components) {
+    for (const [button] of source.matchAll(/<Button\b[\s\S]*?<\/Button>/g)) {
+      assert.ok(!/<\w+Icon\b/.test(button), `${file}: ${button}`);
+    }
+    for (const [link] of source.matchAll(/<(a|Link)\b(?:(?!<\/\1>)[\s\S])*?buttonClass\([\s\S]*?<\/\1>/g)) {
+      assert.ok(!/<\w+Icon\b/.test(link), `${file}: ${link}`);
+    }
   }
 });

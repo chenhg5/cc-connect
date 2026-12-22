@@ -1,166 +1,81 @@
-import { useState, useEffect, useRef } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import { CircleNotchIcon, LightningIcon, MonitorIcon, MoonIcon, SunIcon, WarningCircleIcon } from '@phosphor-icons/react';
+import Logo from '@/components/Layout/Logo';
+import { Button, SecretInput, Select } from '@/components/ui';
 import { useAuthStore } from '@/store/auth';
-import { useThemeStore } from '@/store/theme';
 import { api } from '@/api/client';
 import { getStatus } from '@/api/status';
 import { loginErrorKey } from '@/lib/errorMessage';
-
-const languages = [
-  { code: 'en', label: 'EN' },
-  { code: 'zh', label: '中' },
-  { code: 'zh-TW', label: '繁' },
-  { code: 'ja', label: '日' },
-  { code: 'ko', label: '한' },
-  { code: 'es', label: 'ES' },
-  { code: 'ru', label: 'RU' },
-];
+import { useAppearance } from '@/pages/Settings/Appearance';
 
 export default function Login() {
-  const { t, i18n } = useTranslation();
+  const { t } = useTranslation();
   const navigate = useNavigate();
   const [searchParams] = useSearchParams();
-  const loginStore = useAuthStore((s) => s.login);
-  const { theme, setTheme } = useThemeStore();
+  const save = useAuthStore((s) => s.login);
+  const { theme, language } = useAppearance();
   const [token, setToken] = useState('');
-  const [serverUrl, setServerUrl] = useState('');
+  // The key of the message, so that it follows the language.
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const autoLoginAttempted = useRef(false);
+  const linkTried = useRef(false);
 
-  useEffect(() => {
-    if (autoLoginAttempted.current) return;
-    const qToken = searchParams.get('token');
-    if (!qToken) return;
-    autoLoginAttempted.current = true;
+  useEffect(() => { document.title = 'CC-Connect'; }, []);
 
-    (async () => {
-      setLoading(true);
-      try {
-        api.setToken(qToken);
-        await getStatus();
-        loginStore(qToken);
-        navigate('/', { replace: true });
-      } catch (e) {
-        setToken(qToken);
-        setError(t(loginErrorKey(e)));
-        api.setToken('');
-      } finally {
-        setLoading(false);
-      }
-    })();
-  }, [searchParams, loginStore, navigate, t]);
-
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!token.trim()) return;
+  const connect = useCallback(async (entered: string) => {
     setLoading(true);
     setError('');
     try {
-      api.setToken(token.trim());
+      api.setToken(entered);
       await getStatus();
-      loginStore(token.trim(), serverUrl.trim());
-      navigate('/');
+      save(entered);
+      navigate('/', { replace: true });
     } catch (e) {
-      setError(t(loginErrorKey(e)));
+      setError(loginErrorKey(e));
       api.setToken('');
     } finally {
       setLoading(false);
     }
-  };
+  }, [save, navigate]);
 
-  const themeIcons = { light: SunIcon, dark: MoonIcon, system: MonitorIcon };
-  const nextTheme: Record<string, 'light' | 'dark' | 'system'> = { light: 'dark', dark: 'system', system: 'light' };
-  const ThemeIcon = themeIcons[theme];
+  // A link can carry the token.
+  useEffect(() => {
+    const given = searchParams.get('token');
+    if (!given || linkTried.current) return;
+    linkTried.current = true;
+    setToken(given);
+    connect(given);
+  }, [searchParams, connect]);
 
   return (
-    <div className="min-h-screen flex items-center justify-center bg-side p-4">
-      {/* Top right controls */}
-      <div className="fixed top-4 right-4 flex items-center gap-2">
-        <div className="flex bg-white/80 dark:bg-gray-800/80 rounded-lg border border-gray-200 dark:border-gray-700 overflow-hidden">
-          {languages.map(l => (
-            <button
-              key={l.code}
-              onClick={() => { i18n.changeLanguage(l.code); localStorage.setItem('cc_lang', l.code); }}
-              className={`px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                i18n.language === l.code
-                  ? 'bg-accent/20 text-accent'
-                  : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200'
-              }`}
-            >
-              {l.label}
-            </button>
-          ))}
-        </div>
-        <button
-          onClick={() => setTheme(nextTheme[theme])}
-          aria-label={t(`nav.theme.${theme}`)}
-          className="p-2 rounded-lg bg-white/80 dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700 text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-200 transition-colors"
+    <main className="flex min-h-dvh flex-col bg-side px-4 text-sm text-ink">
+      <div className="flex justify-end gap-2 py-4">
+        <div className="w-36"><Select aria-label={t('settings.interfaceLanguage')} {...language} /></div>
+        <div className="w-44"><Select aria-label={t('settings.theme')} {...theme} /></div>
+      </div>
+      <div className="flex flex-1 items-center justify-center pb-[16vh] pt-8">
+        <form
+          noValidate
+          onSubmit={(e) => { e.preventDefault(); if (token.trim()) connect(token.trim()); }}
+          className="enter w-full max-w-[380px] space-y-5 rounded-xl border border-line bg-card p-6 md:p-8"
         >
-          <ThemeIcon size={16} />
-        </button>
-      </div>
-
-      <div className="w-full max-w-md animate-fade-in">
-        <div className="bg-menu rounded-2xl shadow-pop p-8">
-          {/* Logo */}
-          <div className="flex justify-center mb-6">
-            <div className="w-14 h-14 rounded-2xl bg-accent flex items-center justify-center">
-              <div className="w-5 h-5 rounded-full bg-accent-on" />
-            </div>
+          <div>
+            <Logo className="mb-5 h-9 w-9" />
+            <h1 className="text-xl font-semibold">{t('login.title')}</h1>
+            <p className="mt-1 text-ui text-ink-2">{t('login.subtitle')}</p>
           </div>
-          
-          <h1 className="text-2xl font-bold text-center text-gray-900 dark:text-white mb-1">{t('login.title')}</h1>
-          <p className="text-sm text-center text-gray-500 dark:text-gray-400 mb-8">{t('login.subtitle')}</p>
-
-          {error && (
-            <div role="alert" className="mb-4 flex items-start gap-2 text-sm text-ink">
-              <WarningCircleIcon size={18} className="mt-px shrink-0 text-bad" />
-              {error}
-            </div>
-          )}
-
-          <form onSubmit={handleSubmit} className="space-y-4">
-            <div className="space-y-1.5">
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{t('login.token')}</label>
-              <input
-                type="password"
-                value={token}
-                onChange={(e) => setToken(e.target.value)}
-                placeholder="mgmt-secret-xxx"
-                className="w-full px-4 py-2.5 text-sm rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800/50 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent transition-colors placeholder:text-gray-400"
-                autoFocus
-              />
-            </div>
-            <div className="space-y-1.5">
-              <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">
-                {t('login.serverUrl')} <span className="text-gray-400 font-normal">({t('common.optional')})</span>
-              </label>
-              <input
-                type="text"
-                value={serverUrl}
-                onChange={(e) => setServerUrl(e.target.value)}
-                placeholder="http://localhost:9820"
-                className="w-full px-4 py-2.5 text-sm rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800/50 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent transition-colors placeholder:text-gray-400"
-              />
-            </div>
-            <button
-              type="submit"
-              disabled={loading || !token.trim()}
-              className="w-full py-2.5 rounded-xl bg-accent text-accent-on font-semibold text-sm hover:bg-accent-dim transition-colors disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2"
-            >
-              {loading ? (
-                <CircleNotchIcon size={16} className="animate-spin" />
-              ) : (
-                <LightningIcon size={16} />
-              )}
-              {t('login.connect')}
-            </button>
-          </form>
-        </div>
+          <SecretInput
+            label={t('login.token')}
+            hint={t('login.tokenHint')}
+            error={error && <span role="alert">{t(error)}</span>}
+            value={token}
+            onChange={(e) => { setToken(e.target.value); setError(''); }}
+            autoFocus
+          />
+          <Button type="submit" className="w-full" disabled={!token.trim()} loading={loading}>{t('login.connect')}</Button>
+        </form>
       </div>
-    </div>
+    </main>
   );
 }

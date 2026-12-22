@@ -1,995 +1,143 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { Button, ConfirmDialog, EmptyState, List, LoadError, Loading, Menu, Row, Section, StaleNotice } from '@/components/ui';
+import { buttonClass } from '@/components/ui/Button';
+import { useLoad } from '@/hooks/useLoad';
 import {
-  ArrowSquareOutIcon,
-  CheckIcon,
-  DownloadSimpleIcon,
-  EyeIcon,
-  EyeSlashIcon,
-  PencilSimpleIcon,
-  PlugIcon,
-  PlusIcon,
-  SparkleIcon,
-  StarIcon,
-  TrashIcon,
-  XIcon,
-} from '@phosphor-icons/react';
-import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, Loading } from '@/components/ui';
-import {
-  listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
-  fetchProviderPresets, listCCSwitchProviders, importCCSwitchProviders,
-  type GlobalProvider, type ProviderPreset, type ProviderModel, type CCSwitchProvider,
+  addGlobalProvider, fetchProviderPresets, listGlobalProviders, removeGlobalProvider, updateGlobalProvider,
+  type GlobalProvider, type ProviderPreset,
 } from '@/api/providers';
-import { cn } from '@/lib/utils';
+import { agentName } from '@/lib/names';
+import CCSwitchImport from './CCSwitchImport';
+import ProviderForm from './ProviderForm';
+import { fromPreset } from './providerConfig';
 
-type Tab = 'providers' | 'presets';
+const agentNames = (agents: string[] = []) => agents.map(agentName).join(', ');
 
 export default function ProviderList() {
-  const { t, i18n } = useTranslation();
-  const [tab, setTab] = useState<Tab>('providers');
-  const [providers, setProviders] = useState<GlobalProvider[]>([]);
-  const [presets, setPresets] = useState<ProviderPreset[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [presetsLoading, setPresetsLoading] = useState(false);
-  const [showAddModal, setShowAddModal] = useState(false);
-  const [editProvider, setEditProvider] = useState<GlobalProvider | null>(null);
-  const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
-  const [showCCSwitchModal, setShowCCSwitchModal] = useState(false);
-
-  const refresh = useCallback(async () => {
-    setLoading(true);
-    try {
-      const data = await listGlobalProviders();
-      setProviders(data.providers || []);
-    } catch { /* empty */ }
-    setLoading(false);
-  }, []);
-
-  const loadPresets = useCallback(async () => {
-    setPresetsLoading(true);
-    try {
-      const data = await fetchProviderPresets();
-      setPresets(data.providers || []);
-    } catch { /* empty */ }
-    setPresetsLoading(false);
-  }, []);
-
-  useEffect(() => { refresh(); }, [refresh]);
-  useEffect(() => {
-    if (tab === 'presets' && presets.length === 0) loadPresets();
-  }, [tab, presets.length, loadPresets]);
-
-  const handleAddFromPreset = (preset: ProviderPreset) => {
-    const agentTypes = Object.keys(preset.agents || {});
-    const firstAt = agentTypes[0] || 'claudecode';
-    const firstAc = preset.agents?.[firstAt];
-
-    const endpoints: Record<string, string> = {};
-    const agentModels: Record<string, string> = {};
-    const agentModelLists: Record<string, ProviderModel[]> = {};
-    let codex: GlobalProvider['codex'];
-
-    for (const [at, cfg] of Object.entries(preset.agents || {})) {
-      if (at !== firstAt && cfg.base_url) endpoints[at] = cfg.base_url;
-      if (at !== firstAt && cfg.model) agentModels[at] = cfg.model;
-      const models = cfg.models?.map(m => ({ model: m }));
-      if (models?.length && at !== firstAt) agentModelLists[at] = models;
-      if (at === firstAt && models?.length) { /* stored in top-level */ }
-      if (at === 'codex' && cfg.codex_config?.wire_api) {
-        codex = { wire_api: cfg.codex_config.wire_api, http_headers: cfg.codex_config.http_headers };
-      }
-    }
-
-    setEditProvider({
-      name: preset.name,
-      base_url: firstAc?.base_url || '',
-      model: firstAc?.model || '',
-      thinking: preset.thinking || '',
-      models: firstAc?.models?.map(m => ({ model: m })),
-      agent_types: agentTypes,
-      endpoints: Object.keys(endpoints).length ? endpoints : undefined,
-      agent_models: Object.keys(agentModels).length ? agentModels : undefined,
-      agent_model_lists: Object.keys(agentModelLists).length ? agentModelLists : undefined,
-      codex,
-      _preset: preset,
-    } as any);
-    setShowAddModal(true);
-  };
+  const { t } = useTranslation();
+  const own = useLoad(listGlobalProviders);
+  const suggested = useLoad(fetchProviderPresets);
+  const providers = own.data?.providers || [];
+  const names = new Set(providers.map((p) => p.name));
+  const [editing, setEditing] = useState<GlobalProvider | null>(null);
+  const [deleting, setDeleting] = useState<string | null>(null);
+  const [importing, setImporting] = useState(false);
 
   return (
-    <div className="space-y-6 ">
-      {/* Header */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h1 className="text-xl font-semibold text-gray-900 dark:text-white">
-            {t('globalProviders.title')}
-          </h1>
-          <p className="mt-1 text-sm text-gray-500 dark:text-gray-400">
-            {t('globalProviders.subtitle')}
-          </p>
-        </div>
-        <div className="flex flex-wrap gap-2">
-          <Button variant="secondary" onClick={() => setShowCCSwitchModal(true)}>
-            <DownloadSimpleIcon size={16} /> {t('globalProviders.importCCSwitch')}
-          </Button>
-          <Button onClick={() => { setEditProvider(null); setShowAddModal(true); }}>
-            <PlusIcon size={16} /> {t('globalProviders.add')}
-          </Button>
-        </div>
-      </div>
+    <>
+      <Section
+        title={t('globalProviders.tab.providers')}
+        count={providers.length}
+        hint={t('globalProviders.subtitle')}
+        actions={(
+          <>
+            <Button variant="secondary" size="sm" onClick={() => setImporting(true)} aria-label={t('globalProviders.importCCSwitch')}>
+              <span className="max-md:hidden">{t('globalProviders.importCCSwitch')}</span>
+              <span className="md:hidden">{t('globalProviders.importShort')}</span>
+            </Button>
+            <Button variant="secondary" size="sm" onClick={() => setEditing({ name: '' })}>{t('globalProviders.add')}</Button>
+          </>
+        )}
+      >
+        {own.stale && <StaleNotice className="mb-3" onRetry={own.reload} />}
+        {!own.data ? (
+          own.error === undefined ? <Loading rows={3} /> : <LoadError error={own.error} onRetry={own.reload} />
+        ) : providers.length === 0 ? (
+          <EmptyState title={t('globalProviders.empty')} hint={t('globalProviders.emptyHint')} />
+        ) : (
+          <List>
+            {providers.map((p) => (
+              <Row
+                key={p.name}
+                title={p.name}
+                detail={[p.model, p.base_url].filter(Boolean).join(' · ')}
+                meta={<span className="hidden max-w-60 truncate md:block">{agentNames(p.agent_types)}</span>}
+                onClick={() => setEditing(p)}
+                actions={(
+                  <Menu
+                    label={t('cron.moreActions', { name: p.name })}
+                    items={[
+                      { label: t('common.edit'), onSelect: () => setEditing(p) },
+                      { label: t('common.delete'), onSelect: () => setDeleting(p.name), danger: true },
+                    ]}
+                  />
+                )}
+              />
+            ))}
+          </List>
+        )}
+      </Section>
 
-      {/* Tabs */}
-      <div className="flex gap-1 p-1 rounded-xl bg-gray-100 dark:bg-white/[0.06] w-fit">
-        {(['providers', 'presets'] as const).map(key => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={cn(
-              'px-4 py-1.5 rounded-lg text-sm font-medium transition-all',
-              tab === key
-                ? 'bg-white dark:bg-white/10 text-gray-900 dark:text-white shadow-sm'
-                : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300',
-            )}
-          >
-            {t(`globalProviders.tab.${key}`)}
-          </button>
-        ))}
-      </div>
+      <Section title={t('globalProviders.tab.presets')} hint={t('globalProviders.presetsHint')}>
+        {suggested.stale && <StaleNotice className="mb-3" onRetry={suggested.reload} />}
+        {!suggested.data ? (
+          suggested.error === undefined
+            ? <Loading rows={3} />
+            : <LoadError error={suggested.error} hint={t('globalProviders.noPresetsHint')} onRetry={suggested.reload} />
+        ) : !suggested.data.providers?.length ? (
+          <EmptyState title={t('globalProviders.noPresets')} />
+        ) : (
+          <List>
+            {[...suggested.data.providers].sort((a, b) => a.tier - b.tier).map((preset) => (
+              <PresetRow key={preset.name} preset={preset} added={names.has(preset.name)} onAdd={() => setEditing(fromPreset(preset))} />
+            ))}
+          </List>
+        )}
+      </Section>
 
-      {/* Content */}
-      {tab === 'providers' && (
-        <ProviderGrid
-          providers={providers}
-          loading={loading}
-          onEdit={p => { setEditProvider(p); setShowAddModal(true); }}
-          onDelete={name => setDeleteTarget(name)}
-          t={t}
-        />
-      )}
-      {tab === 'presets' && (
-        <PresetGrid
-          presets={presets}
-          loading={presetsLoading}
-          existingNames={new Set(providers.map(p => p.name))}
-          onAdd={handleAddFromPreset}
-          onRefresh={loadPresets}
-          t={t}
-          lang={i18n.language || 'en'}
-        />
-      )}
-
-      {/* Add/Edit Modal */}
-      {showAddModal && (
-        <ProviderFormModal
-          provider={editProvider}
-          onClose={() => setShowAddModal(false)}
+      {editing && (
+        <ProviderForm
+          provider={editing}
+          isNew={!names.has(editing.name)}
+          onClose={() => setEditing(null)}
           onSave={async (p) => {
-            if (editProvider?.name && providers.some(x => x.name === editProvider.name)) {
-              await updateGlobalProvider(editProvider.name, p);
-            } else {
-              await addGlobalProvider(p);
-            }
-            setShowAddModal(false);
-            await refresh();
+            if (names.has(editing.name)) await updateGlobalProvider(editing.name, p);
+            else await addGlobalProvider(p);
+            setEditing(null);
+            await own.reload();
           }}
-          t={t}
         />
       )}
-
       <ConfirmDialog
-        open={deleteTarget !== null}
+        open={deleting !== null}
         title={t('providers.removeTitle')}
         confirmLabel={t('common.delete')}
         danger
         failedTitle={t('errors.delete')}
-        onConfirm={async () => { await removeGlobalProvider(deleteTarget!); refresh(); }}
-        onClose={() => setDeleteTarget(null)}
+        onConfirm={async () => { await removeGlobalProvider(deleting!); own.reload(); }}
+        onClose={() => setDeleting(null)}
       >
-        {t('globalProviders.deleteHint', { name: deleteTarget })}
+        {t('globalProviders.deleteHint', { name: deleting })}
       </ConfirmDialog>
-
-      {showCCSwitchModal && (
-        <CCSwitchImportModal
-          existingNames={new Set(providers.map(p => p.name))}
-          onClose={() => setShowCCSwitchModal(false)}
-          onImported={refresh}
-          t={t}
-        />
-      )}
-    </div>
+      {importing && <CCSwitchImport existing={names} onClose={() => setImporting(false)} onImported={own.reload} />}
+    </>
   );
 }
 
-/* ── Provider Grid ── */
-
-function ProviderGrid({
-  providers, loading, onEdit, onDelete, t,
-}: {
-  providers: GlobalProvider[];
-  loading: boolean;
-  onEdit: (p: GlobalProvider) => void;
-  onDelete: (name: string) => void;
-  t: (k: string) => string;
-}) {
-  if (loading) return <Loading />;
-  if (providers.length === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-20 text-center">
-        <PlugIcon size={22} className="text-ink-3 mb-3" />
-        <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.empty')}</p>
-        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.emptyHint')}</p>
-      </div>
-    );
-  }
+function PresetRow({ preset, added, onAdd }: { preset: ProviderPreset; added: boolean; onAdd: () => void }) {
+  const { t, i18n } = useTranslation();
+  const description = (i18n.language.startsWith('zh') && preset.description_zh) || preset.description;
+  const name = preset.display_name || preset.name;
   return (
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      {providers.map(p => (
-        <Card key={p.name} className="group relative">
-          <div className="flex items-start justify-between">
-            <div className="min-w-0 flex-1">
-              <div className="flex items-center gap-2">
-                <PlugIcon size={16} className="text-accent shrink-0" />
-                <h3 className="font-medium text-gray-900 dark:text-white truncate">{p.name}</h3>
-              </div>
-              {p.base_url && (
-                <p className="mt-1 text-xs text-gray-400 dark:text-gray-500 truncate">{p.base_url}</p>
-              )}
-              {p.model && (
-                <Badge className="mt-2">{p.model}</Badge>
-              )}
-              {p.models && p.models.length > 0 && (
-                <ModelBadges models={p.models.map(m => m.alias || m.model)} limit={3} />
-              )}
-              {p.agent_types && p.agent_types.length > 0 && (
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {p.agent_types.map(a => (
-                    <Badge key={a} variant="info" className="text-xs">{a}</Badge>
-                  ))}
-                </div>
-              )}
-              {p.thinking && (
-                <p className="mt-1.5 text-xs text-amber-600 dark:text-amber-400">thinking: {p.thinking}</p>
-              )}
-            </div>
-            <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
-              <button
-                onClick={() => onEdit(p)}
-                aria-label={`${t('common.edit')}: ${p.name}`}
-                className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-white/[0.06] text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
-              >
-                <PencilSimpleIcon size={16} />
-              </button>
-              <button
-                onClick={() => onDelete(p.name)}
-                aria-label={`${t('common.delete')}: ${p.name}`}
-                className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-500/10 text-gray-400 hover:text-red-500"
-              >
-                <TrashIcon size={16} />
-              </button>
-            </div>
-          </div>
-        </Card>
-      ))}
-    </div>
-  );
-}
-
-/* ── Presets Grid ── */
-
-function PresetGrid({
-  presets, loading, existingNames, onAdd, onRefresh, t, lang,
-}: {
-  presets: ProviderPreset[];
-  loading: boolean;
-  existingNames: Set<string>;
-  onAdd: (p: ProviderPreset) => void;
-  onRefresh: () => void;
-  t: (k: string, opts?: any) => string;
-  lang: string;
-}) {
-  if (loading) return <p className="text-sm text-gray-400">{t('common.loading')}</p>;
-  if (presets.length === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-20 text-center">
-        <SparkleIcon size={22} className="text-ink-3 mb-3" />
-        <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.noPresets')}</p>
-        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.noPresetsHint')}</p>
-        <Button variant="ghost" onClick={onRefresh} className="mt-3">{t('common.refresh')}</Button>
-      </div>
-    );
-  }
-  const sorted = [...presets].sort((a, b) => a.tier - b.tier);
-  return (
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      {sorted.map(p => {
-        const added = existingNames.has(p.name);
-        return (
-          <Card key={p.name} className="relative overflow-hidden flex flex-col">
-            {p.featured && (
-              <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-xs font-bold px-2 py-0.5 rounded-bl-lg">
-                <StarIcon size={16} className="inline mr-0.5 -mt-0.5" />
-              </div>
-            )}
-            <div className="space-y-3 flex-1">
-              <div>
-                <h3 className="font-medium text-gray-900 dark:text-white">{p.display_name || p.name}</h3>
-                {(p.description || p.description_zh) && (
-                  <p className="mt-1 text-xs text-gray-500 dark:text-gray-400 line-clamp-2">
-                    {lang.startsWith('zh') && p.description_zh ? p.description_zh : p.description}
-                  </p>
-                )}
-              </div>
-              {p.agents && Object.keys(p.agents).length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {Object.keys(p.agents).map(a => (
-                    <Badge key={a} variant="info" className="text-xs">{a}</Badge>
-                  ))}
-                </div>
-              )}
-              {p.features && p.features.length > 0 && (
-                <div className="flex flex-wrap gap-1">
-                  {p.features.map(f => (
-                    <Badge key={f} variant="outline" className="text-xs">{f}</Badge>
-                  ))}
-                </div>
-              )}
-              {(() => {
-                const firstAc = p.agents?.[Object.keys(p.agents || {})[0]];
-                return firstAc?.models && firstAc.models.length > 0 ? (
-                  <ModelBadges models={firstAc.models} limit={5} />
-                ) : null;
-              })()}
-            </div>
-            <div className="flex items-center justify-between mt-4 pt-3 border-t border-gray-100 dark:border-white/[0.06]">
-              {p.invite_url ? (
-                <a
-                  href={p.invite_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-xs text-accent hover:underline inline-flex items-center gap-1"
-                >
-                  {t('globalProviders.register')} <ArrowSquareOutIcon size={16} />
-                </a>
-              ) : <span />}
-              <Button
-                size="sm"
-                variant={added ? 'ghost' : 'primary'}
-                disabled={added}
-                onClick={() => onAdd(p)}
-              >
-                {added ? t('globalProviders.added') : t('globalProviders.addPreset')}
-              </Button>
-            </div>
-          </Card>
-        );
-      })}
-    </div>
-  );
-}
-
-/* ── Model Badges (collapsible) ── */
-
-function ModelBadges({ models, limit = 3 }: { models: string[]; limit?: number }) {
-  const [expanded, setExpanded] = useState(false);
-  const visible = expanded ? models : models.slice(0, limit);
-  const remaining = models.length - limit;
-
-  return (
-    <div className="mt-2 flex flex-wrap gap-1 items-center">
-      {visible.map(m => (
-        <Badge key={m} variant="outline" className="text-xs">{m}</Badge>
-      ))}
-      {remaining > 0 && !expanded && (
-        <button
-          onClick={() => setExpanded(true)}
-          className="text-xs text-accent hover:underline"
-        >
-          +{remaining} more
-        </button>
-      )}
-      {expanded && remaining > 0 && (
-        <button
-          onClick={() => setExpanded(false)}
-          className="text-xs text-gray-400 hover:text-gray-600 hover:underline"
-        >
-          less
-        </button>
-      )}
-    </div>
-  );
-}
-
-/* ── Model List Editor ── */
-
-function ModelListEditor({
-  models, onChange, defaultModel, onSetDefault,
-}: {
-  models: ProviderModel[];
-  onChange: (models: ProviderModel[]) => void;
-  defaultModel?: string;
-  onSetDefault?: (model: string) => void;
-}) {
-  const { t } = useTranslation();
-  const [input, setInput] = useState('');
-
-  const addModel = () => {
-    const name = input.trim();
-    if (!name || models.some(m => m.model === name)) return;
-    onChange([...models, { model: name }]);
-    setInput('');
-  };
-
-  const removeModel = (model: string) => {
-    onChange(models.filter(m => m.model !== model));
-  };
-
-  return (
-    <div className="space-y-2">
-      {models.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {models.map(m => {
-            const isDefault = defaultModel === m.model;
-            return (
-              <span
-                key={m.model}
-                className={cn(
-                  'inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-xs transition-colors',
-                  isDefault
-                    ? 'bg-accent/15 text-accent border border-accent/30'
-                    : 'bg-gray-100 dark:bg-white/[0.06] text-gray-700 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-white/10',
-                )}
-              >
-                {onSetDefault && !isDefault && (
-                  <button
-                    type="button"
-                    onClick={() => onSetDefault(m.model)}
-                    className="text-gray-400 hover:text-accent transition-colors"
-                    title={t('globalProviders.form.setDefault')}
-                    aria-label={`${t('globalProviders.form.setDefault')}: ${m.model}`}
-                  >
-                    <CheckIcon size={16} />
-                  </button>
-                )}
-                {isDefault && <CheckIcon size={16} className="text-accent" />}
-                {m.model}
-                <button
-                  type="button"
-                  onClick={() => removeModel(m.model)}
-                  aria-label={`${t('providers.remove')}: ${m.model}`}
-                  className="text-gray-400 hover:text-red-500 transition-colors"
-                >
-                  <XIcon size={16} />
-                </button>
-              </span>
-            );
-          })}
-        </div>
-      )}
-      <div className="flex gap-2">
-        <Input
-          value={input}
-          onChange={e => setInput(e.target.value)}
-          onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } }}
-          placeholder="model-name"
-          aria-label={t('globalProviders.form.addModel')}
-          className="flex-1"
-        />
-        <Button type="button" variant="ghost" size="sm" onClick={addModel} disabled={!input.trim()} aria-label={t('globalProviders.form.addModel')}>
-          <PlusIcon size={16} />
-        </Button>
-      </div>
-    </div>
-  );
-}
-
-/* ── Per-agent config type (internal form state) ── */
-
-type AgentConfigEntry = { base_url: string; model: string; models: ProviderModel[]; wire_api?: string };
-
-function buildPerAgentConfigs(form: GlobalProvider): Record<string, AgentConfigEntry> {
-  const agents = form.agent_types || [];
-  const result: Record<string, AgentConfigEntry> = {};
-  for (const at of agents) {
-    result[at] = {
-      base_url: form.endpoints?.[at] || form.base_url || '',
-      model: form.agent_models?.[at] || form.model || '',
-      models: form.agent_model_lists?.[at] || form.models || [],
-      wire_api: at === 'codex' ? form.codex?.wire_api || '' : undefined,
-    };
-  }
-  return result;
-}
-
-function mergePerAgentToForm(form: GlobalProvider, configs: Record<string, AgentConfigEntry>): GlobalProvider {
-  const agents = Object.keys(configs);
-  if (agents.length === 0) return form;
-
-  const first = agents[0];
-  const base = configs[first];
-  const endpoints: Record<string, string> = {};
-  const agentModels: Record<string, string> = {};
-  const agentModelLists: Record<string, ProviderModel[]> = {};
-  let codex: GlobalProvider['codex'];
-
-  for (const at of agents) {
-    const cfg = configs[at];
-    if (at !== first) {
-      if (cfg.base_url && cfg.base_url !== base.base_url) endpoints[at] = cfg.base_url;
-      if (cfg.model && cfg.model !== base.model) agentModels[at] = cfg.model;
-      const modelsStr = JSON.stringify(cfg.models);
-      const baseModelsStr = JSON.stringify(base.models);
-      if (cfg.models.length > 0 && modelsStr !== baseModelsStr) agentModelLists[at] = cfg.models;
-    }
-    if (at === 'codex' && cfg.wire_api) {
-      codex = { wire_api: cfg.wire_api };
-    }
-  }
-
-  return {
-    ...form,
-    base_url: base.base_url,
-    model: base.model,
-    models: base.models.length > 0 ? base.models : undefined,
-    endpoints: Object.keys(endpoints).length ? endpoints : undefined,
-    agent_models: Object.keys(agentModels).length ? agentModels : undefined,
-    agent_model_lists: Object.keys(agentModelLists).length ? agentModelLists : undefined,
-    codex: codex || undefined,
-  };
-}
-
-/* ── Per-agent config editor ── */
-
-function AgentConfigEditor({
-  agentType, config, onChange, t,
-}: {
-  agentType: string;
-  config: AgentConfigEntry;
-  onChange: (cfg: AgentConfigEntry) => void;
-  t: (k: string) => string;
-}) {
-  return (
-    <div className="space-y-3 pt-2">
-      <div>
-        <label className="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-          {t('globalProviders.form.baseUrl')}
-        </label>
-        <Input
-          value={config.base_url}
-          onChange={e => onChange({ ...config, base_url: e.target.value })}
-          placeholder="https://api.example.com/v1"
-        />
-      </div>
-      <div>
-        <label className="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-          {t('globalProviders.form.model')}
-        </label>
-        <Input
-          value={config.model}
-          onChange={e => onChange({ ...config, model: e.target.value })}
-          placeholder="model-name"
-        />
-      </div>
-      <div>
-        <label className="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-          {t('globalProviders.form.models')}
-        </label>
-        <ModelListEditor
-          models={config.models}
-          onChange={models => onChange({ ...config, models })}
-          defaultModel={config.model}
-          onSetDefault={model => onChange({ ...config, model })}
-        />
-      </div>
-      {agentType === 'codex' && (
-        <Select
-          label={t('globalProviders.form.codexWireApi')}
-          value={config.wire_api || ''}
-          onChange={v => onChange({ ...config, wire_api: v || undefined })}
-          options={[
-            { value: '', label: 'default' },
-            { value: 'responses', label: 'responses' },
-            { value: 'chat', label: 'chat' },
-          ]}
-        />
-      )}
-    </div>
-  );
-}
-
-/* ── Add/Edit Form Modal ── */
-
-function ProviderFormModal({
-  provider, onClose, onSave, t,
-}: {
-  provider: GlobalProvider | null;
-  onClose: () => void;
-  onSave: (p: GlobalProvider) => Promise<void>;
-  t: (k: string) => string;
-}) {
-  const isEdit = !!provider?.name;
-  const [form, setForm] = useState<GlobalProvider>(provider || { name: '' });
-  const [saving, setSaving] = useState(false);
-  const [saveError, setSaveError] = useState<unknown>(null);
-  const [showKey, setShowKey] = useState(false);
-  const [apiKeyChanged, setApiKeyChanged] = useState(false);
-  const [perAgent, setPerAgent] = useState<Record<string, AgentConfigEntry>>(() =>
-    provider ? buildPerAgentConfigs(provider) : {},
-  );
-  const [activeAgentTab, setActiveAgentTab] = useState<string>('');
-
-  const agents = form.agent_types || [];
-  const multiAgent = agents.length >= 2;
-
-  const updatePerAgent = (at: string, cfg: AgentConfigEntry) => {
-    setPerAgent(prev => ({ ...prev, [at]: cfg }));
-  };
-
-  const set = (key: keyof GlobalProvider, value: any) => {
-    setForm(f => {
-      const next = { ...f, [key]: value };
-      if (key === 'agent_types') {
-        const newAgents = value as string[];
-        setPerAgent(prev => {
-          const updated = { ...prev };
-          for (const at of newAgents) {
-            if (!updated[at]) {
-              updated[at] = { base_url: f.base_url || '', model: f.model || '', models: [...(f.models || [])] };
-              if (at === 'codex') updated[at].wire_api = f.codex?.wire_api || '';
-            }
-          }
-          for (const at of Object.keys(updated)) {
-            if (!newAgents.includes(at)) delete updated[at];
-          }
-          return updated;
-        });
-        if (newAgents.length >= 2 && !newAgents.includes(activeAgentTab)) {
-          setActiveAgentTab(newAgents[0]);
-        }
-      }
-      return next;
-    });
-  };
-
-  const handleSubmit = async () => {
-    if (!form.name) return;
-    setSaving(true);
-    setSaveError(null);
-    try {
-      const final = { ...(multiAgent ? mergePerAgentToForm(form, perAgent) : form) };
-      if (isEdit && !apiKeyChanged) delete final.api_key;
-      await onSave(final);
-    } catch (e) {
-      setSaveError(e);
-      setSaving(false);
-    }
-  };
-
-  return (
-    <Modal open onClose={onClose} busy={saving} title={isEdit ? t('globalProviders.edit') : t('globalProviders.add')}>
-      <form noValidate onSubmit={e => { e.preventDefault(); handleSubmit(); }} className="space-y-5">
-        <div className="space-y-4">
-          {/* Name */}
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-              {t('globalProviders.form.name')} *
-            </label>
-            <Input
-              value={form.name}
-              onChange={e => set('name', e.target.value)}
-              placeholder="e.g. minimaxi"
-              disabled={isEdit}
-            />
-          </div>
-
-          {/* API Key */}
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-              API Key
-            </label>
-            <div className="relative">
-              <Input
-                type={showKey ? 'text' : 'password'}
-                value={form.api_key || ''}
-                onChange={e => { set('api_key', e.target.value); setApiKeyChanged(true); }}
-                placeholder={isEdit && provider?.api_key_set ? 'Key saved; enter a replacement' : 'sk-...'}
-                className="pr-10"
-              />
-              <button
-                type="button"
-                onClick={() => setShowKey(!showKey)}
-                aria-label={t('common.showPassword')}
-                aria-pressed={showKey}
-                className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-              >
-                {showKey ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}
-              </button>
-            </div>
-            {isEdit && provider?.api_key_set && (
-              <button type="button" onClick={() => { set('api_key', ''); setApiKeyChanged(true); }}
-                className="mt-1 text-xs text-red-600 dark:text-red-400">
-                Clear saved key
-              </button>
-            )}
-          </div>
-
-          {/* Agent Types */}
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-              {t('globalProviders.form.agentTypes')}
-            </label>
-            <div className="flex flex-wrap gap-2">
-              {['claudecode', 'codex', 'gemini', 'opencode', 'cursor', 'kimi', 'qoder', 'acp'].map(at => {
-                const selected = agents.includes(at);
-                return (
-                  <button
-                    key={at}
-                    type="button"
-                    onClick={() => {
-                      set('agent_types', selected ? agents.filter(x => x !== at) : [...agents, at]);
-                    }}
-                    className={cn(
-                      'px-2.5 py-1 rounded-lg text-xs font-medium border transition-colors',
-                      selected
-                        ? 'bg-accent/10 text-accent border-accent/30'
-                        : 'bg-transparent text-gray-400 border-gray-200 dark:border-white/10 hover:border-gray-300',
-                    )}
-                  >
-                    {at}
-                  </button>
-                );
-              })}
-            </div>
-            <p className="mt-1 text-xs text-gray-400">{t('globalProviders.form.agentTypesHint')}</p>
-          </div>
-
-          {/* Base URL / Model / Models — flat when <= 1 agent, tabbed when >= 2 */}
-          {!multiAgent ? (
-            <>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-                  {t('globalProviders.form.baseUrl')}
-                </label>
-                <Input
-                  value={form.base_url || ''}
-                  onChange={e => set('base_url', e.target.value)}
-                  placeholder="https://api.example.com/v1"
-                />
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-                  {t('globalProviders.form.model')}
-                </label>
-                <Input
-                  value={form.model || ''}
-                  onChange={e => set('model', e.target.value)}
-                  placeholder="claude-sonnet-4-20250514"
-                />
-                <p className="mt-1 text-xs text-gray-400">{t('globalProviders.form.modelHint')}</p>
-              </div>
-              <div>
-                <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-                  {t('globalProviders.form.models')}
-                </label>
-                <ModelListEditor
-                  models={form.models || []}
-                  onChange={models => set('models', models)}
-                  defaultModel={form.model}
-                  onSetDefault={model => set('model', model)}
-                />
-                <p className="mt-1 text-xs text-gray-400">{t('globalProviders.form.modelsHint')}</p>
-              </div>
-            </>
-          ) : (
-            <div className="rounded-xl border border-gray-200 dark:border-white/10 overflow-hidden">
-              <p className="px-3 pt-3 text-xs text-gray-400">{t('globalProviders.form.perAgentHint')}</p>
-              <div className="flex gap-1 px-3 pt-2 pb-0">
-                {agents.map(at => (
-                  <button
-                    key={at}
-                    type="button"
-                    onClick={() => setActiveAgentTab(at)}
-                    className={cn(
-                      'px-3 py-1.5 rounded-t-lg text-xs font-medium transition-colors',
-                      (activeAgentTab || agents[0]) === at
-                        ? 'bg-white dark:bg-white/10 text-gray-900 dark:text-white shadow-sm'
-                        : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-300',
-                    )}
-                  >
-                    {at}
-                  </button>
-                ))}
-              </div>
-              <div className="px-3 pb-3 bg-white dark:bg-white/[0.02]">
-                {agents.map(at => {
-                  if ((activeAgentTab || agents[0]) !== at) return null;
-                  return (
-                    <AgentConfigEditor
-                      key={at}
-                      agentType={at}
-                      config={perAgent[at] || { base_url: '', model: '', models: [] }}
-                      onChange={cfg => updatePerAgent(at, cfg)}
-                      t={t}
-                    />
-                  );
-                })}
-              </div>
-            </div>
+    <Row
+      title={name}
+      actionsBelow
+      actions={(
+        <>
+          {preset.invite_url && (
+            <a href={preset.invite_url} target="_blank" rel="noopener noreferrer" aria-label={`${t('globalProviders.register')}: ${name}`} className={buttonClass('secondary', 'sm')}>
+              {t('globalProviders.register')}
+            </a>
           )}
-
-          {/* Thinking */}
-          <Select
-            label="Thinking"
-            value={form.thinking || ''}
-            onChange={v => set('thinking', v)}
-            options={[
-              { value: '', label: t('globalProviders.form.thinkingDefault') },
-              { value: 'enabled', label: 'enabled' },
-              { value: 'disabled', label: 'disabled' },
-            ]}
-          />
-        </div>
-
-        {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
-
-        <ModalFooter>
-          <Button variant="secondary" disabled={saving} onClick={onClose}>{t('common.cancel')}</Button>
-          <Button type="submit" disabled={!form.name} loading={saving}>{t('common.save')}</Button>
-        </ModalFooter>
-      </form>
-    </Modal>
-  );
-}
-
-/* ── CC-Switch Import Modal ── */
-
-function CCSwitchImportModal({
-  existingNames,
-  onClose,
-  onImported,
-  t,
-}: {
-  existingNames: Set<string>;
-  onClose: () => void;
-  onImported: () => void;
-  t: (key: string, opts?: any) => string;
-}) {
-  const { i18n } = useTranslation();
-  const [providers, setProviders] = useState<CCSwitchProvider[]>([]);
-  const [loading, setLoading] = useState(true);
-  // What cc-connect or the connection reported; undefined when nothing went wrong.
-  const [error, setError] = useState<unknown>();
-  const [importError, setImportError] = useState<unknown>(null);
-  const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [importing, setImporting] = useState(false);
-  const [result, setResult] = useState<{ imported: string[]; skipped: string[] } | null>(null);
-
-  useEffect(() => {
-    (async () => {
-      try {
-        const data = await listCCSwitchProviders();
-        if (!data.available) {
-          setError(data.error || '');
-        } else {
-          setProviders(data.providers || []);
-          const selectable = (data.providers || []).filter(p => !existingNames.has(p.import_name));
-          setSelected(new Set(selectable.map(p => p.id)));
-        }
-      } catch (e) {
-        setError(e);
-      }
-      setLoading(false);
-    })();
-  }, []);
-
-  const toggle = (id: string) => {
-    setSelected(prev => {
-      const next = new Set(prev);
-      if (next.has(id)) next.delete(id);
-      else next.add(id);
-      return next;
-    });
-  };
-
-  const handleImport = async () => {
-    setImportError(null);
-    setImporting(true);
-    try {
-      const res = await importCCSwitchProviders([...selected], i18n.language);
-      setResult(res);
-      onImported();
-    } catch (e) {
-      setImportError(e);
-    } finally {
-      setImporting(false);
-    }
-  };
-
-  return (
-    <Modal open onClose={onClose} busy={importing} title={t('globalProviders.ccSwitch.title')}>
-      <div className="space-y-4">
-        {loading && <Loading className="py-8" />}
-
-        {error !== undefined && (
-          <ErrorNotice
-            title={t('globalProviders.ccSwitch.failed')}
-            message={typeof error === 'string' ? t('globalProviders.ccSwitch.notFound') : undefined}
-            error={error}
-          />
-        )}
-        {importError !== null && <ErrorNotice title={t('errors.save')} error={importError} />}
-
-        {!loading && error === undefined && providers.length === 0 && (
-          <p className="text-sm text-gray-500 dark:text-gray-400 text-center py-4">
-            {t('globalProviders.ccSwitch.empty')}
-          </p>
-        )}
-
-        {!loading && error === undefined && providers.length > 0 && !result && (
-          <>
-            <p className="text-sm text-gray-500 dark:text-gray-400">
-              {t('globalProviders.ccSwitch.hint', { count: providers.length })}
-            </p>
-            <div className="space-y-1">
-              {providers.map(p => {
-                const exists = existingNames.has(p.import_name);
-                return (
-                  <label
-                    key={p.id}
-                    className={cn(
-                      'flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors cursor-pointer',
-                      exists
-                        ? 'opacity-50 cursor-not-allowed'
-                        : selected.has(p.id)
-                          ? 'bg-accent/10 dark:bg-accent/5'
-                          : 'hover:bg-gray-50 dark:hover:bg-white/[0.04]',
-                    )}
-                  >
-                    <Checkbox
-                      checked={selected.has(p.id)}
-                      disabled={exists}
-                      onChange={() => !exists && toggle(p.id)}
-                    />
-                    <div className="flex-1 min-w-0">
-                      <div className="flex items-center gap-2">
-                        <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
-                          {p.name}
-                        </span>
-                        <Badge variant={p.app_type === 'claude' ? 'default' : 'info'}>
-                          {p.app_type}
-                        </Badge>
-                        {p.is_current && <Badge variant="success">{t('globalProviders.ccSwitch.active')}</Badge>}
-                        {exists && <Badge variant="warning">{t('globalProviders.ccSwitch.exists')}</Badge>}
-                      </div>
-                      <div className="text-xs text-gray-400 mt-0.5 truncate">
-                        {p.model && <span>{p.model}</span>}
-                        {p.model && p.base_url && <span> · </span>}
-                        {p.base_url && <span>{p.base_url}</span>}
-                      </div>
-                    </div>
-                  </label>
-                );
-              })}
-            </div>
-            <ModalFooter>
-              <Button variant="secondary" disabled={importing} onClick={onClose}>{t('common.cancel')}</Button>
-              <Button onClick={handleImport} disabled={selected.size === 0} loading={importing}>
-                {t('globalProviders.ccSwitch.import', { count: selected.size })}
-              </Button>
-            </ModalFooter>
-          </>
-        )}
-
-        {result && (
-          <>
-            <div className="rounded-xl border border-green-200 dark:border-green-500/20 bg-green-50 dark:bg-green-900/10 p-4 text-sm text-green-700 dark:text-green-400">
-              {t('globalProviders.ccSwitch.result', { imported: result.imported?.length || 0, skipped: result.skipped?.length || 0 })}
-            </div>
-            <ModalFooter>
-              <Button onClick={onClose}>{t('common.close')}</Button>
-            </ModalFooter>
-          </>
-        )}
-      </div>
-    </Modal>
+          <Button variant="secondary" size="sm" disabled={added} onClick={onAdd} aria-label={`${t(added ? 'globalProviders.added' : 'globalProviders.addPreset')}: ${name}`}>
+            {t(added ? 'globalProviders.added' : 'globalProviders.addPreset')}
+          </Button>
+        </>
+      )}
+    >
+      {description && <p className="line-clamp-2 text-ui text-ink-2">{description}</p>}
+      <p className="truncate text-ui text-ink-3">{agentNames(Object.keys(preset.agents || {}))}</p>
+    </Row>
   );
 }

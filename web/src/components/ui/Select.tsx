@@ -1,9 +1,11 @@
-import { useEffect, useId, useLayoutEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import type { KeyboardEvent, ReactNode } from 'react';
 import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
-import { findByText, moveHighlight, placePopup } from '@/lib/listbox';
-import { fieldClass, fieldHeight, hintClass, labelClass } from './Input';
+import { usePopupPlacement } from '@/hooks/usePopupPlacement';
+import { findByText, moveHighlight } from '@/lib/listbox';
+import { Field } from './Fields';
+import { fieldClass, fieldHeight } from './Input';
 
 export interface SelectOption {
   value: string;
@@ -16,6 +18,8 @@ interface SelectProps {
   options: SelectOption[];
   label?: ReactNode;
   hint?: ReactNode;
+  /** What is wrong with the value. Takes the place of the hint. */
+  error?: ReactNode;
   /** Shown while no option matches an empty value. */
   placeholder?: string;
   disabled?: boolean;
@@ -26,7 +30,7 @@ interface SelectProps {
  * A dropdown that looks the same in every browser. Focus stays on the button while the list is open;
  * the popover attribute puts the list above dialogs and closes it on Escape or an outside click.
  */
-export function Select({ value, onChange, options, label, hint, placeholder, disabled, 'aria-label': ariaLabel }: SelectProps) {
+export function Select({ value, onChange, options, label, hint, error, placeholder, disabled, 'aria-label': ariaLabel }: SelectProps) {
   const id = useId();
   const listId = `${id}-list`;
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -40,29 +44,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
   const items = value && !options.some((o) => o.value === value) ? [...options, { value, label: value }] : options;
   const selected = items.findIndex((o) => o.value === value);
 
-  useLayoutEffect(() => {
-    if (!open) return;
-    const button = buttonRef.current;
-    const list = listRef.current;
-    if (!button || !list) return;
-    const place = () => {
-      const anchor = button.getBoundingClientRect();
-      list.style.minWidth = `${anchor.width}px`;
-      list.style.maxHeight = '';
-      const spot = placePopup(anchor, { width: list.offsetWidth, height: list.offsetHeight }, { width: innerWidth, height: innerHeight });
-      list.style.left = `${spot.left}px`;
-      list.style.top = `${spot.top}px`;
-      if (spot.maxHeight < list.offsetHeight) list.style.maxHeight = `${spot.maxHeight}px`;
-    };
-    place();
-    const onScroll = (e: Event) => { if (e.target !== list) place(); };
-    addEventListener('resize', place);
-    addEventListener('scroll', onScroll, true);
-    return () => {
-      removeEventListener('resize', place);
-      removeEventListener('scroll', onScroll, true);
-    };
-  }, [open]);
+  usePopupPlacement(buttonRef, listRef, open);
 
   useEffect(() => {
     if (open) listRef.current?.children[active]?.scrollIntoView({ block: 'nearest' });
@@ -120,8 +102,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
   };
 
   return (
-    <div className="space-y-1.5">
-      {label && <label htmlFor={id} className={labelClass}>{label}</label>}
+    <Field label={label} htmlFor={id} noteId={`${id}-hint`} hint={hint} error={error}>
       <button
         ref={buttonRef}
         id={id}
@@ -131,7 +112,8 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
         aria-expanded={open}
         aria-controls={listId}
         aria-activedescendant={open && items[active] ? `${id}-${active}` : undefined}
-        aria-describedby={hint ? `${id}-hint` : undefined}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={hint || error ? `${id}-hint` : undefined}
         aria-label={ariaLabel}
         disabled={disabled}
         popoverTarget={listId}
@@ -142,7 +124,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
         <span className={cn('min-w-0 flex-1 truncate', selected < 0 && 'text-ink-3')}>
           {selected < 0 ? placeholder : items[selected].label}
         </span>
-        <CaretDownIcon size={16} className="shrink-0 text-ink-2" aria-hidden />
+        <CaretDownIcon size={16} className={cn('shrink-0 text-ink-2 transition-transform duration-150', open && 'rotate-180')} aria-hidden />
       </button>
       <div
         ref={listRef}
@@ -166,7 +148,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
             onMouseMove={(e) => { if (e.movementX || e.movementY) setActive(i); }}
             onClick={() => { choose(i); close(); }}
             className={cn(
-              'flex h-11 cursor-default items-center gap-2 rounded px-3 text-base md:h-7 md:px-2 md:text-ui',
+              'flex h-11 cursor-default items-center gap-2 rounded-md px-3 text-base md:h-7 md:px-2 md:text-ui',
               i === active && 'bg-selected',
             )}
           >
@@ -175,7 +157,6 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
           </div>
         ))}
       </div>
-      {hint && <p id={`${id}-hint`} className={hintClass}>{hint}</p>}
-    </div>
+    </Field>
   );
 }

@@ -8,7 +8,11 @@ after(async () => { await app?.close(); });
 
 const phone = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 const job = { id: 'j1', project: 'demo', cron_expr: '0 9 * * *', prompt: 'Hi', description: 'Morning', enabled: true };
-const jobs = { '/projects': { projects: [{ name: 'demo' }] }, '/cron': { jobs: [job] } };
+const jobs = {
+  '/projects': { projects: [{ name: 'demo' }] },
+  '/projects/demo/sessions': { sessions: [{ id: 's1', session_key: 'line:1', platform: 'line', user_name: 'Mia' }] },
+  '/cron': { jobs: [job] },
+};
 
 /** Opens a page, runs `use` and fails when the browser shows a dialog of its own. */
 async function on(route, options, use) {
@@ -29,9 +33,9 @@ const openJobForm = async (page) => {
 const isInside = (dialog) => dialog.evaluate((d) => d.contains(document.activeElement));
 
 test('the focus starts in the first field, stays inside and returns to the opening button', async () => {
-  await on('/cron', { api: jobs }, async (page) => {
+  await on('/schedule', { api: jobs }, async (page) => {
     const dialog = await openJobForm(page);
-    assert.equal(await dialog.getByRole('combobox', { name: 'Project' }).evaluate((n) => n === document.activeElement), true);
+    assert.equal(await dialog.getByRole('textbox', { name: 'Name' }).evaluate((n) => n === document.activeElement), true);
     for (let i = 0; i < 30; i++) {
       await page.keyboard.press('Tab');
       // The browser's own toolbar may have its turn; the page reports the body as focused then.
@@ -45,7 +49,7 @@ test('the focus starts in the first field, stays inside and returns to the openi
 
 test('in a low window the title and the buttons stay in view and the rest scrolls', async () => {
   for (const options of [{ viewport: { width: 1280, height: 420 } }, { ...phone, viewport: { width: 390, height: 500 } }]) {
-    await on('/cron', { api: jobs, ...options }, async (page) => {
+    await on('/schedule', { api: jobs, ...options }, async (page) => {
       const dialog = await openJobForm(page);
       const height = options.viewport.height;
       const box = await dialog.boundingBox();
@@ -59,7 +63,7 @@ test('in a low window the title and the buttons stay in view and the rest scroll
         }
       }
       // The last field can be scrolled clear of the buttons.
-      const last = await dialog.getByRole('switch').last().boundingBox();
+      const last = await dialog.getByText('More options').boundingBox();
       const footer = await dialog.locator('.modal-footer').boundingBox();
       assert.ok(last.y + last.height <= footer.y);
     });
@@ -67,7 +71,7 @@ test('in a low window the title and the buttons stay in view and the rest scroll
 });
 
 test('on a phone it is a sheet at the bottom that does not open the keyboard', async () => {
-  await on('/cron', { api: jobs, ...phone }, async (page) => {
+  await on('/schedule', { api: jobs, ...phone }, async (page) => {
     const dialog = await openJobForm(page);
     const box = await dialog.boundingBox();
     assert.deepEqual([box.x, box.width, Math.round(box.y + box.height)], [0, 390, 844]);
@@ -76,7 +80,7 @@ test('on a phone it is a sheet at the bottom that does not open the keyboard', a
 });
 
 test('Escape closes an open dropdown first', async () => {
-  await on('/cron', { api: jobs }, async (page) => {
+  await on('/schedule', { api: jobs }, async (page) => {
     const dialog = await openJobForm(page);
     await dialog.getByRole('combobox', { name: 'Project' }).click();
     await page.getByRole('option', { name: 'demo' }).waitFor();
@@ -92,7 +96,7 @@ test('Escape closes an open dropdown first', async () => {
 });
 
 test('a click outside closes it, unless the press started inside or something was typed', async () => {
-  await on('/cron', { api: jobs }, async (page) => {
+  await on('/schedule', { api: jobs }, async (page) => {
     let dialog = await openJobForm(page);
     await dialog.getByRole('heading').hover();
     await page.mouse.down();
@@ -103,24 +107,26 @@ test('a click outside closes it, unless the press started inside or something wa
     await dialog.waitFor({ state: 'detached' });
 
     dialog = await openJobForm(page);
-    await dialog.getByRole('textbox', { name: 'Description' }).fill('Evening');
+    await dialog.getByRole('textbox', { name: 'Name' }).fill('Evening');
     await page.mouse.click(5, 5);
     await page.waitForTimeout(100);
-    assert.equal(await dialog.getByRole('textbox', { name: 'Description' }).inputValue(), 'Evening');
+    assert.equal(await dialog.getByRole('textbox', { name: 'Name' }).inputValue(), 'Evening');
   });
 });
 
 test('Enter saves, and nothing closes the dialog while it is saving', async () => {
   let release;
   const saved = new Promise((resolve) => { release = resolve; });
-  await on('/cron', { api: jobs }, async (page) => {
+  await on('/schedule', { api: jobs }, async (page) => {
     await page.route('**/api/v1/cron', async (route) => {
       if (route.request().method() !== 'POST') return route.fallback();
       await saved;
       return route.fulfill({ json: { ok: true, data: {} } });
     });
     const dialog = await openJobForm(page);
-    await dialog.getByRole('textbox', { name: 'Description' }).fill('Evening');
+    await dialog.getByRole('textbox', { name: 'Prompt' }).fill('Hi');
+    await dialog.getByRole('combobox', { name: 'Chat' }).getByText('Mia on LINE').waitFor();
+    await dialog.getByRole('textbox', { name: 'Name' }).fill('Evening');
     await page.keyboard.press('Enter');
     await dialog.locator('[aria-busy="true"]').waitFor();
     for (let i = 0; i < 3; i++) await page.keyboard.press('Escape');
@@ -135,11 +141,11 @@ test('deleting asks first with the focus on Cancel, and says there when it fails
   const calls = [];
   let answer = refusal(500, 'disk full');
   const api = { ...jobs, '/cron/j1': (method) => { calls.push(method); return answer; } };
-  await on('/cron', { api }, async (page) => {
+  await on('/schedule', { api }, async (page) => {
     const dialog = page.getByRole('alertdialog', { name: 'Delete this job?' });
     const ask = async () => {
-      await page.getByText('Morning').hover();
-      await page.getByRole('button', { name: 'Delete: Morning' }).click();
+      await page.getByRole('button', { name: 'More actions: Morning' }).click();
+      await page.getByRole('menuitem', { name: 'Delete' }).click();
       await dialog.getByText('“Morning” will no longer run.').waitFor();
     };
     await ask();
@@ -165,8 +171,9 @@ test('removing a provider of a project asks first', async () => {
     '/projects/demo/providers/own': (method) => { calls.push(method); return {}; },
   };
   await on('/projects/demo', { api }, async (page) => {
-    await page.locator('main').getByRole('button', { name: 'Providers' }).click();
-    await page.getByRole('button', { name: 'Remove: own' }).click();
+    await page.locator('main').getByRole('tab', { name: 'Providers' }).click();
+    await page.getByRole('button', { name: 'More actions: own' }).click();
+    await page.getByRole('menuitem', { name: 'Remove' }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Remove this provider?' });
     await dialog.waitFor();
     assert.deepEqual(calls, []);
@@ -183,7 +190,7 @@ test('deleting a project offers a restart, then leaves the page', async () => {
     '/restart': (method) => { restarts.push(method); return {}; },
   };
   await on('/projects/demo', { api }, async (page) => {
-    await page.locator('main').getByRole('button', { name: 'Settings' }).click();
+    await page.locator('main').getByRole('tab', { name: 'Settings' }).click();
     await page.getByRole('button', { name: 'Delete' }).click();
     await page.getByRole('alertdialog', { name: 'Delete Project' }).getByRole('button', { name: 'Delete' }).click();
     const restart = page.getByRole('alertdialog', { name: 'Restart required' });
@@ -198,7 +205,7 @@ test('deleting a project offers a restart, then leaves the page', async () => {
 
 test('a restart is confirmed, can fail and reports when the service is back', async () => {
   let answer = refusal(500, 'no');
-  await on('/system', { api: { '/restart': () => answer } }, async (page) => {
+  await on('/settings', { api: { '/restart': () => answer } }, async (page) => {
     await page.getByRole('button', { name: 'Restart', exact: true }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Restart' });
     await dialog.getByText('Active sessions may be interrupted').waitFor();
