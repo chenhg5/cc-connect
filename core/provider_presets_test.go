@@ -834,3 +834,58 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesInfer(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var infer *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "infer" {
+			infer = &presets.Providers[i]
+			break
+		}
+	}
+	if infer == nil {
+		t.Fatal("infer preset not found")
+	}
+	if infer.InviteURL != "" {
+		t.Fatalf("infer invite_url = %q, want empty", infer.InviteURL)
+	}
+	if infer.Website != "https://infer.flow7.org" {
+		t.Fatalf("infer website = %q", infer.Website)
+	}
+
+	claude := infer.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("infer claudecode config missing")
+	}
+	// Claude Code appends /v1/messages itself, so the base URL has no /v1.
+	if claude.BaseURL != "https://infer.flow7.org" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "infer/claude-sonnet-5-5:low-cost" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := infer.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("infer codex config missing")
+	}
+	if codex.BaseURL != "https://infer.flow7.org/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "infer/gpt-6.2-sol:low-cost" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+}

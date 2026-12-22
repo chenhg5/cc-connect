@@ -1034,6 +1034,28 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "infer",
+      "display_name": "Infer by Flow7",
+      "description": "Prepaid AI gateway for GPT, Claude, Gemini and Grok models on one key, through Anthropic Messages, OpenAI Responses and Chat Completions APIs. The model ID suffix picks a discounted route or the Official API route.",
+      "description_zh": "预付费 AI 网关，一个密钥即可通过 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口使用 GPT、Claude、Gemini、Grok 等模型。模型 ID 的后缀用于选择折扣线路或 Official API 线路。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "Official API Routes"],
+      "tier": 3,
+      "website": "https://infer.flow7.org",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://infer.flow7.org",
+          "model": "infer/claude-sonnet-5-5:low-cost",
+          "models": ["infer/claude-sonnet-5-5:low-cost", "infer/claude-opus-5-5:low-cost", "infer/claude-fable-5-2:low-cost"]
+        },
+        "codex": {
+          "base_url": "https://infer.flow7.org/v1",
+          "model": "infer/gpt-6.2-sol:low-cost",
+          "models": ["infer/gpt-6.2-sol:low-cost", "infer/gpt-6.2-astra:low-cost", "infer/gpt-6.1-terra:low-cost"],
+          "codex_config": { "wire_api": "responses" }
+        }
+      }
     }
   ]
 }
