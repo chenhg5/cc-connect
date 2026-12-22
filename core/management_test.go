@@ -481,6 +481,94 @@ func TestMgmt_SessionListExposesChatTypeAndGroupName(t *testing.T) {
 	}
 }
 
+func TestMgmt_FeishuSessionKeysExposeDistinguishableScopes(t *testing.T) {
+	_, ts, e := testManagementServer(t, "tok")
+
+	cases := []struct {
+		key       string
+		userID    string
+		userName  string
+		chatID    string
+		chatName  string
+		chatType  string
+		wantType  string
+		wantScope string
+	}{
+		{"feishu:oc_group_1:ou_alice", "ou_alice", "Alice", "oc_group_1", "Team", "group", "group", "user"},
+		{"feishu:oc_group_1:ou_bob", "ou_bob", "Bob", "oc_group_1", "Team", "group", "group", "user"},
+		{"feishu:oc_group_1", "", "", "oc_group_1", "Team", "group", "group", "group"},
+		{"feishu:oc_group_1:root:om_root_1", "", "", "oc_group_1", "Team", "group", "group", "thread"},
+		{"feishu:oc_group_1:thread:omt_thread_1", "", "", "oc_group_1", "Team", "group", "group", "thread"},
+		{"feishu:oc_p2p_1:ou_alice", "ou_alice", "Alice", "oc_p2p_1", "", "direct", "direct", ""},
+	}
+	for _, tc := range cases {
+		e.sessions.GetOrCreateActive(tc.key)
+		e.sessions.UpdateUserIdentity(tc.key, UserMeta{
+			UserID: tc.userID, UserName: tc.userName,
+			ChatID: tc.chatID, ChatName: tc.chatName, ChatType: tc.chatType,
+		})
+	}
+
+	r := mgmtGet(t, ts.URL+"/api/v1/projects/test-project/sessions", "tok")
+	if !r.OK {
+		t.Fatalf("sessions list failed: %s", r.Error)
+	}
+	var data struct {
+		Sessions []map[string]any `json:"sessions"`
+	}
+	if err := json.Unmarshal(r.Data, &data); err != nil {
+		t.Fatalf("unmarshal sessions: %v", err)
+	}
+	byKey := make(map[string]map[string]any, len(data.Sessions))
+	for _, s := range data.Sessions {
+		if key, ok := s["session_key"].(string); ok {
+			byKey[key] = s
+		}
+	}
+
+	for _, tc := range cases {
+		got := byKey[tc.key]
+		if got == nil {
+			t.Fatalf("session %q missing from list: %+v", tc.key, data.Sessions)
+		}
+		if got["chat_type"] != tc.wantType {
+			t.Errorf("%s chat_type = %v, want %q", tc.key, got["chat_type"], tc.wantType)
+		}
+		if got["chat_scope"] != tc.wantScope {
+			t.Errorf("%s chat_scope = %v, want %q", tc.key, got["chat_scope"], tc.wantScope)
+		}
+		if tc.userName != "" && got["user_name"] != tc.userName {
+			t.Errorf("%s user_name = %v, want %q", tc.key, got["user_name"], tc.userName)
+		}
+		if tc.chatName != "" && got["chat_name"] != tc.chatName {
+			t.Errorf("%s chat_name = %v, want %q", tc.key, got["chat_name"], tc.chatName)
+		}
+	}
+
+	// API regression: two users in the same Feishu group must stay
+	// distinguishable so sessionTitle renders "Team · Alice" / "Team · Bob".
+	alice, bob := byKey["feishu:oc_group_1:ou_alice"], byKey["feishu:oc_group_1:ou_bob"]
+	if alice["user_name"] == bob["user_name"] {
+		t.Errorf("Feishu group users have identical user_name: %v", alice["user_name"])
+	}
+	for _, key := range []string{"feishu:oc_group_1:ou_alice", "feishu:oc_group_1:ou_bob"} {
+		entry := byKey[key]
+		id, _ := entry["id"].(string)
+		detail := mgmtGet(t, ts.URL+"/api/v1/projects/test-project/sessions/"+id, "tok")
+		if !detail.OK {
+			t.Fatalf("session detail %s failed: %s", key, detail.Error)
+		}
+		var detailData map[string]any
+		if err := json.Unmarshal(detail.Data, &detailData); err != nil {
+			t.Fatalf("unmarshal session detail %s: %v", key, err)
+		}
+		if detailData["chat_type"] != "group" || detailData["chat_scope"] != "user" {
+			t.Errorf("detail %s = (chat_type=%v, chat_scope=%v), want (group, user)",
+				key, detailData["chat_type"], detailData["chat_scope"])
+		}
+	}
+}
+
 func TestMgmt_SessionDetail(t *testing.T) {
 	_, ts, e := testManagementServer(t, "tok")
 

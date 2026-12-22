@@ -23,7 +23,7 @@ export interface Session {
 	chat_id?: string;
   chat_name?: string;
   chat_type?: 'group' | 'direct' | 'single' | '';
-  chat_scope?: 'group' | 'user' | '';
+  chat_scope?: 'group' | 'user' | 'thread' | '';
   agent_session_id?: string;
 }
 

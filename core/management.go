@@ -418,15 +418,36 @@ func chatTypeFromSessionKey(key string) string {
 }
 
 // chatScopeFromSessionKey distinguishes a group-wide session from a per-user
-// session inside a group. Direct chats and unknown formats return "".
+// session inside a group, as well as thread-root sessions from shared ones.
+// Direct chats and unknown formats return "".
 func chatScopeFromSessionKey(key string) string {
-	if chatTypeFromSessionKey(key) != "group" {
+	parts := splitSessionKey(key)
+	if len(parts) < 2 {
 		return ""
 	}
-	if len(strings.SplitN(key, ":", 4)) >= 4 {
-		return "user"
+	switch chatTypeFromSessionKey(key) {
+	case "group":
+		if len(strings.SplitN(key, ":", 4)) >= 4 {
+			return "user"
+		}
+		return "group"
+	case "direct":
+		return ""
 	}
-	return "group"
+
+	// Platforms such as Feishu do not put a chat-type token in the session
+	// key; the second segment is the chat ID itself. Classify the tail:
+	//   {platform}:{chatID}                     shared chat-wide session
+	//   {platform}:{chatID}:root|thread:{id}    thread-root session
+	//   {platform}:{chatID}:{userID}            per-user session
+	if len(parts) == 2 || parts[2] == "" {
+		return "group"
+	}
+	tail := parts[2]
+	if strings.HasPrefix(tail, "root:") || strings.HasPrefix(tail, "thread:") || strings.HasPrefix(tail, "topic:") {
+		return "thread"
+	}
+	return "user"
 }
 
 func mgmtError(w http.ResponseWriter, status int, msg string) {
@@ -1259,6 +1280,9 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 					info["chat_type"] = meta.ChatType
 				}
 			}
+			if info["chat_type"] == "direct" || info["chat_type"] == "single" {
+				info["chat_scope"] = ""
+			}
 
 			sessions = append(sessions, info)
 		}
@@ -1362,6 +1386,9 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 			if meta.ChatType != "" {
 				data["chat_type"] = meta.ChatType
 			}
+		}
+		if data["chat_type"] == "direct" || data["chat_type"] == "single" {
+			data["chat_scope"] = ""
 		}
 
 		mgmtJSON(w, http.StatusOK, data)
