@@ -4046,12 +4046,16 @@ func extractInteractiveCardText(content string) string {
 	}
 
 	var header struct {
-		Title struct {
-			Content string `json:"content"`
-		} `json:"title"`
+		Title    json.RawMessage `json:"title"`
+		Property struct {
+			Title json.RawMessage `json:"title"`
+		} `json:"property"`
 	}
 	_ = json.Unmarshal(card["header"], &header)
-	title := header.Title.Content
+	title := cardTextContent(header.Title)
+	if title == "" {
+		title = cardTextContent(header.Property.Title)
+	}
 	if title == "" {
 		_ = json.Unmarshal(card["title"], &title)
 	}
@@ -4110,6 +4114,7 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			Content   string            `json:"content"`
 			Text      json.RawMessage   `json:"text"`
 			Elements  []json.RawMessage `json:"elements"`
+			Columns   json.RawMessage   `json:"columns"`
 			Href      string            `json:"href"`
 			URL       string            `json:"url"`
 			Behaviors json.RawMessage   `json:"behaviors"`
@@ -4259,6 +4264,16 @@ func extractCardElements(elements []json.RawMessage, parts *[]string) {
 			}
 		case "hr":
 			*parts = append(*parts, "---")
+		case "column_set":
+			// Each column is itself an element with nested children.
+			rawColumns := elem.Property.Columns
+			if len(rawColumns) == 0 {
+				rawColumns = elem.Columns
+			}
+			var columns []json.RawMessage
+			if json.Unmarshal(rawColumns, &columns) == nil {
+				extractCardElements(columns, parts)
+			}
 		case "table":
 			extractCardTable(elem.Property.Columns, elem.Property.Rows, parts)
 		case "list":
