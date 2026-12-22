@@ -271,6 +271,26 @@ test('the key of a provider is never shown, stays when nothing is typed, and can
   await page.context().close();
 });
 
+test('a new project sends the selected Rovo agent to the chat app', async () => {
+  const { page, sent } = await open('/projects', { '/projects': { projects: [] } });
+  await page.getByRole('button', { name: 'Add project' }).click();
+  const dialog = page.getByRole('dialog');
+  await dialog.getByRole('textbox', { name: 'Project name' }).fill('demo');
+  await dialog.getByRole('textbox', { name: 'Working directory' }).fill('/w');
+  const agent = dialog.getByRole('combobox', { name: 'Agent type' });
+  assert.equal(await agent.innerText(), 'Claude Code');
+  await agent.click();
+  await page.getByRole('option', { name: 'Rovo (Atlassian)' }).click();
+  await dialog.getByRole('button', { name: 'Next' }).click();
+  await dialog.getByRole('button', { name: 'Telegram' }).click();
+  await dialog.getByLabel('Bot Token').fill('test');
+  await dialog.getByRole('button', { name: 'Add chat app' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.equal(sent[0][1], '/projects/demo/add-platform');
+  assert.equal(sent[0][2].agent_type, 'rovo');
+  await page.context().close();
+});
+
 test('an app that needs its keys typed in says which one is missing', async () => {
   const { page, sent, main } = await open('/projects/demo', { '/projects/demo': project });
   await main.getByRole('button', { name: 'Add chat app' }).click();
