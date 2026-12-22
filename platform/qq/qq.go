@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,8 @@ func init() {
 	core.RegisterPlatform("qq", New)
 }
 
+var errNotConnected = errors.New("qq: not connected")
+
 // Platform connects to a OneBot v11 implementation (NapCat, LLOneBot, etc.)
 // via forward WebSocket. It receives message events and sends messages back
 // through the same WS connection.
@@ -34,7 +37,8 @@ type Platform struct {
 	shareSessionInChannel bool
 	handler               core.MessageHandler
 	conn                  *websocket.Conn
-	mu                    sync.Mutex
+	connMu                sync.RWMutex // protects conn across Start, reconnect, Send, and Stop
+	mu                    sync.Mutex   // serializes WebSocket writes without blocking Stop's Close
 	echoSeq               atomic.Int64
 	echoCh                sync.Map // echo -> chan json.RawMessage
 	cancel                context.CancelFunc
@@ -101,7 +105,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 	if err != nil {
 		return fmt.Errorf("qq: ws connect failed (%s): %s", core.RedactURL(p.wsURL), core.SafeError(err, p.token))
 	}
+	p.connMu.Lock()
 	p.conn = conn
+	p.connMu.Unlock()
 
 	slog.Info("qq: connected to OneBot", "url", core.RedactURL(p.wsURL))
 
@@ -136,13 +142,29 @@ func (p *Platform) readLoop(ctx context.Context) {
 		default:
 		}
 
-		_, raw, err := p.conn.ReadMessage()
+		p.connMu.RLock()
+		conn := p.conn
+		p.connMu.RUnlock()
+		if conn == nil {
+			if ctx.Err() != nil {
+				return
+			}
+			p.reconnect(ctx)
+			continue
+		}
+		_, raw, err := conn.ReadMessage()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			slog.Error("qq: ws read error, reconnecting...", "error", err)
-			p.reconnect()
+			p.connMu.Lock()
+			if p.conn == conn {
+				p.conn = nil
+			}
+			p.connMu.Unlock()
+			_ = conn.Close()
+			p.reconnect(ctx)
 			continue
 		}
 
@@ -169,9 +191,13 @@ func (p *Platform) readLoop(ctx context.Context) {
 	}
 }
 
-func (p *Platform) reconnect() {
+func (p *Platform) reconnect(ctx context.Context) {
 	for i := 1; i <= 30; i++ {
-		time.Sleep(time.Duration(i) * 2 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(i) * 2 * time.Second):
+		}
 		header := http.Header{}
 		if p.token != "" {
 			header.Set("Authorization", "Bearer "+p.token)
@@ -181,9 +207,14 @@ func (p *Platform) reconnect() {
 			slog.Warn("qq: reconnect attempt failed", "attempt", i, "error", core.SafeError(err, p.token))
 			continue
 		}
-		p.mu.Lock()
+		p.connMu.Lock()
+		if ctx.Err() != nil {
+			p.connMu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		p.conn = conn
-		p.mu.Unlock()
+		p.connMu.Unlock()
 		slog.Info("qq: reconnected")
 		return
 	}
@@ -545,8 +576,12 @@ func (p *Platform) Stop() error {
 	if p.cancel != nil {
 		p.cancel()
 	}
-	if p.conn != nil {
-		return p.conn.Close()
+	p.connMu.Lock()
+	conn := p.conn
+	p.conn = nil
+	p.connMu.Unlock()
+	if conn != nil {
+		return conn.Close()
 	}
 	return nil
 }
@@ -595,10 +630,23 @@ func (p *Platform) callAPI(action string, params map[string]any) (map[string]any
 		return nil, err
 	}
 
-	p.mu.Lock()
-	err = p.conn.WriteMessage(websocket.TextMessage, data)
-	p.mu.Unlock()
+	// Keep the write lock scoped to this call. The echo wait below must not
+	// hold it, and a transport panic must not leave all later sends blocked.
+	err = func() error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.connMu.RLock()
+		conn := p.conn
+		p.connMu.RUnlock()
+		if conn == nil {
+			return errNotConnected
+		}
+		return conn.WriteMessage(websocket.TextMessage, data)
+	}()
 	if err != nil {
+		if errors.Is(err, errNotConnected) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("qq: ws write: %w", err)
 	}
 
