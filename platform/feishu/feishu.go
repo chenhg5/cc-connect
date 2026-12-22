@@ -129,6 +129,8 @@ type replyContext struct {
 	messageID           string
 	chatID              string
 	sessionKey          string
+	rootID              string
+	threadID            string
 	bootstrapThread     bool
 	admittedBeforeAsync bool // original create_time passed ingress ordering before media download
 	strictTokens        []*core.InboundAdmission
@@ -1914,6 +1916,15 @@ func (p *Platform) populateWorkspaceChannelKeys(msg *core.Message) {
 	msg.LegacyChannelKey = rctx.chatID
 }
 
+// isPlainImageBatchParent reports whether parentID represents a plain
+// (non-quoted) message either at channel top level or directly inside a topic
+// (threadID != "" and parentID == rootID). Non-topic replies can have
+// ParentId == RootId with an empty ThreadId and carry quoted context, so they
+// must bypass batching.
+func isPlainImageBatchParent(parentID, rootID, threadID string) bool {
+	return parentID == "" || (threadID != "" && rootID != "" && parentID == rootID)
+}
+
 // bufferImage adds a freshly-downloaded image to the per-session batch buffer.
 // Consecutive image-only messages from the same session (same chatID + userID
 // + parentID) coalesce into a single multi-image dispatch after imageBatchWindow
@@ -2666,7 +2677,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		}
 	}
 
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload}
+	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, rootID: stringValue(msg.RootId), threadID: stringValue(msg.ThreadId), admittedBeforeAsync: admittedBeforeDownload}
 	if strictToken != nil {
 		rctx.strictTokens = []*core.InboundAdmission{strictToken}
 	}
@@ -2928,14 +2939,16 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 			}
 			return
 		}
-		// Batch consecutive image-only messages from the same session into a
-		// single multi-image dispatch. Feishu mobile sends N batch-selected
+		// Batch consecutive plain image-only messages from the same session into
+		// a single multi-image dispatch. Feishu mobile sends N batch-selected
 		// images as N separate events with very close create_time values;
 		// dispatching each immediately causes core/engine's create_time
 		// watermark (PR #1168) to drop the oldest image (issue #1395).
-		// We only coalesce plain image messages (no quoted context) because
-		// quoted images are usually a single image replying to a prior text.
-		if parentID == "" {
+		// Feishu sets msg.ParentId == msg.RootId for plain replies inside a
+		// topic, so only replies targeting a non-root message (or non-topic
+		// replies with an empty thread_id) are treated as quoted images and
+		// bypass batching.
+		if isPlainImageBatchParent(parentID, rctx.rootID, rctx.threadID) {
 			entry := &imageBatchEntry{
 				sessionKey:   sessionKey,
 				userID:       userID,
