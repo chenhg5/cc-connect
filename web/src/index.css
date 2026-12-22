@@ -126,6 +126,69 @@
   }
 }
 
+/* Dialogs: the title and the buttons stay in view and the rest scrolls. On phones they rise from the bottom edge. */
+.modal {
+  position: fixed;
+  inset: 0;
+  width: calc(100% - 32px);
+  max-width: 512px;
+  height: fit-content;
+  max-height: calc(100dvh - 112px);
+  margin: 72px auto auto !important;
+  border: 0;
+  border-radius: 12px;
+  padding: 0;
+  overflow: hidden;
+  animation: modal-in 0.16s ease-out;
+}
+.modal[open] {
+  display: flex;
+}
+@keyframes modal-in {
+  from { opacity: 0; transform: translateY(var(--modal-from, -6px)); }
+}
+.modal::backdrop {
+  background: var(--scrim);
+}
+.modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-inline: -20px;
+  border-top: 1px solid rgb(var(--line));
+  padding: 12px 20px;
+  background: rgb(var(--menu));
+}
+.modal-body:not(:has(.modal-footer)) {
+  padding-bottom: 20px;
+}
+/* The page behind a dialog stays where it is. */
+html:has(dialog[open]) {
+  overflow: hidden;
+}
+@media (max-width: 767px) {
+  .modal {
+    --modal-from: 24px;
+    inset: auto 0 0;
+    width: 100%;
+    max-width: none;
+    max-height: calc(100dvh - 24px);
+    margin: 0 !important;
+    border-radius: 14px 14px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .modal-footer {
+    margin-inline: -16px;
+    padding-inline: 16px;
+  }
+  .modal-footer > button {
+    flex: 1;
+  }
+}
+
 /* Holds the toasts: above everything, and only the toasts themselves take clicks. */
 .toaster {
   position: fixed;
