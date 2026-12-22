@@ -207,6 +207,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
         </div>
 
         {/* Search & filters */}
+        {open && (
         <div className="px-3 pt-3 pb-2 space-y-2 border-b border-gray-200/60 dark:border-white/[0.06] shrink-0">
           <div className="relative">
             <MagnifyingGlassIcon size={16} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
@@ -259,6 +260,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
             )}
           </div>
         </div>
+        )}
 
         {/* Session list */}
         <div className="flex-1 overflow-y-auto py-2 px-2">

@@ -1,6 +1,25 @@
-import test from 'node:test';
+import test, { after, before } from 'node:test';
 import assert from 'node:assert/strict';
-import { sessionTitle } from './session.ts';
+import { fileURLToPath } from 'node:url';
+import { createServer } from 'vite';
+
+const webRoot = fileURLToPath(new URL('../../', import.meta.url));
+let server;
+let sessionTitle;
+
+before(async () => {
+  server = await createServer({
+    root: webRoot,
+    ssr: { resolve: { externalConditions: ['node', 'module-sync'] } },
+    server: { middlewareMode: true, hmr: false, ws: false, watch: null },
+    optimizeDeps: { noDiscovery: true, include: [] },
+    appType: 'custom',
+    logLevel: 'silent',
+  });
+  ({ sessionTitle } = await server.ssrLoadModule('/src/lib/session.ts'));
+});
+
+after(async () => { await server?.close(); });
 
 test('explicit session names stay the main title in group and direct chats', () => {
   assert.equal(
