@@ -5996,14 +5996,30 @@ func (e *Engine) workspaceContext(workspace, sessionKey string) (Agent, *Session
 }
 
 // getOrCreateInteractiveStateWith accepts an optional agent override for multi-workspace mode.
-// adoptPendingFromPlaceholder copies pendingMessages from an existing placeholder
-// state to newState so queued messages are not lost when the map entry is replaced.
+// adoptPendingFromPlaceholder carries admission state from a startup or restart
+// placeholder (or a live process being recycled for the same conversation) to
+// newState. Losing the time watermark lets an older voice with a fresh message
+// ID reach transcription before the new turn starts.
 // Must be called under interactiveMu.
 func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	if existing == nil || existing == newState {
 		return
 	}
 	existing.mu.Lock()
+	if existing.currentTurnUserMessageTimeMs > newState.currentTurnUserMessageTimeMs {
+		newState.currentTurnUserMessageTimeMs = existing.currentTurnUserMessageTimeMs
+	}
+	if existing.lastCompletedUserMessageTimeMs > newState.lastCompletedUserMessageTimeMs {
+		newState.lastCompletedUserMessageTimeMs = existing.lastCompletedUserMessageTimeMs
+	}
+	if existing.steerInputTimeMs > newState.steerInputTimeMs {
+		newState.steerInputTimeMs = existing.steerInputTimeMs
+	}
+	// A dead process can leave uncertain input on its restart placeholder.
+	// Replacing that placeholder must not reopen admission for the new process.
+	newState.steerUncertain = newState.steerUncertain || existing.steerUncertain
+	newState.steerAdmissionClosed = newState.steerAdmissionClosed || existing.steerAdmissionClosed
+	newState.steerHandoff = newState.steerHandoff || existing.steerHandoff
 	if existing.queuedDispatch != nil {
 		newState.pendingMessages = append(newState.pendingMessages, *existing.queuedDispatch)
 		existing.queuedDispatch = nil
@@ -6072,13 +6088,25 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	}
 
 	state, ok := e.interactiveStates[sessionKey]
+	adoptionSource := state
+	wantID := session.GetAgentSessionID()
+	currentID := ""
+	if state != nil && state.agentSession != nil {
+		currentID = state.agentSession.CurrentSessionID()
+		state.mu.Lock()
+		sameSession := state.busySession == session
+		state.mu.Unlock()
+		// A process recycle preserves admission only for this conversation.
+		// /new and /switch must not inherit the old conversation's watermark.
+		if (wantID == "" || currentID != wantID) && (currentID != "" || !sameSession) {
+			adoptionSource = nil
+		}
+	}
 	if ok && state.agentSession != nil && state.agentSession.Alive() {
 		// Verify the running agent session matches the current active session.
 		// After /new or /switch the active session changes, but the old agent
 		// process may still be alive. Reusing it would send messages to the
 		// wrong conversation context.
-		wantID := session.GetAgentSessionID()
-		currentID := state.agentSession.CurrentSessionID()
 		liveAgent := state.agent
 		if liveAgent == nil {
 			liveAgent = e.agent
@@ -6124,7 +6152,6 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		// continues outputting while new agent starts (issue #327).
 		_ = e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, &state.harnessIDs, state.platform, state.replyCtx)
 		delete(e.interactiveStates, sessionKey)
-		ok = false // prevent reading stale settings below
 	}
 
 	// Select the agent to use for this session
@@ -6175,7 +6202,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	if e.ctx.Err() != nil {
 		slog.Debug("skipping session start: context canceled", "session_key", sessionKey)
 		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
-		adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
+		adoptPendingFromPlaceholder(adoptionSource, newState)
 		state = newState
 		e.interactiveStates[sessionKey] = state
 		return state
@@ -6286,7 +6313,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
 			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, startErr: err, eventsNeedResync: true, busySession: session}
-			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
+			adoptPendingFromPlaceholder(adoptionSource, newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
 			return state
@@ -6342,7 +6369,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		sessionEffort:        sessionEffort,
 	}
 	e.noteAgentSessionID(newState, knownID)
-	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
+	adoptPendingFromPlaceholder(adoptionSource, newState)
 	state = newState
 	e.interactiveStates[sessionKey] = state
 
@@ -6544,7 +6571,8 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	}
 	if ok && state != nil {
 		state.mu.Lock()
-		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil || state.steerUncertain) {
+		hasWatermark := state.currentTurnUserMessageTimeMs > 0 || state.lastCompletedUserMessageTimeMs > 0 || state.steerInputTimeMs > 0
+		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil || state.steerUncertain || len(state.committedVoiceSlots) > 0 || hasWatermark) {
 			if state.queuedDispatch != nil {
 				state.pendingMessages = append([]queuedMessage{*state.queuedDispatch}, state.pendingMessages...)
 				state.queuedDispatch = nil
@@ -6563,10 +6591,15 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 			}
 			state.pendingMessages = nil
 			uncertain := state.steerUncertain
-			if uncertain || len(recoverable) > 0 {
+			if uncertain || len(recoverable) > 0 || len(state.committedVoiceSlots) > 0 || hasWatermark {
 				placeholder := &interactiveState{platform: state.platform, replyCtx: state.replyCtx,
 					pendingMessages: recoverable, eventsNeedResync: true, busySession: state.busySession,
-					steerUncertain: uncertain, steerAdmissionClosed: true, steerHandoff: true}
+					steerUncertain: uncertain, steerAdmissionClosed: true, steerHandoff: true,
+					steerInputTimeMs:               state.steerInputTimeMs,
+					currentTurnUserMessageTimeMs:   state.currentTurnUserMessageTimeMs,
+					lastCompletedUserMessageTimeMs: state.lastCompletedUserMessageTimeMs,
+					committedVoiceSlots:            state.committedVoiceSlots}
+				state.committedVoiceSlots = nil
 				state.mu.Unlock()
 				e.interactiveStates[sessionKey] = placeholder
 				e.interactiveMu.Unlock()
@@ -6716,7 +6749,20 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 
 	e.interactiveMu.Lock()
 	if currentState, currentOk := e.interactiveStates[sessionKey]; currentOk && currentState == expected {
-		delete(e.interactiveStates, sessionKey)
+		// Closing an idle process does not reset the conversation. Keep its
+		// admission evidence, including an STT reservation that may still be
+		// released by the original callback after this close completes.
+		state.mu.Lock()
+		busySession := state.busySession
+		state.mu.Unlock()
+		placeholder := &interactiveState{platform: closePlatform, replyCtx: closeReplyCtx,
+			busySession: busySession, eventsNeedResync: true}
+		adoptPendingFromPlaceholder(state, placeholder)
+		if latestUserMessageWatermarkLocked(placeholder) > 0 || len(placeholder.committedVoiceSlots) > 0 {
+			e.interactiveStates[sessionKey] = placeholder
+		} else {
+			delete(e.interactiveStates, sessionKey)
+		}
 	}
 	e.interactiveMu.Unlock()
 }
