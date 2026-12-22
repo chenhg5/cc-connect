@@ -123,6 +123,16 @@ type claudeSession struct {
 	// and there is nothing to interrupt.
 	turnActive atomic.Bool
 
+	// steerMu guards the messages sent while a turn was running whose fate
+	// (read by that turn, or opening the next one) is not settled yet. See
+	// SendBusySteer. foldedResult is only touched by the read loop.
+	steerMu      sync.Mutex
+	steered      []*steeredInput
+	steerSince   time.Time
+	steerOffset  int64
+	lastResultAt atomic.Int64 // when the last turn-ending result was read (unix ns)
+	foldedResult *core.Event  // result of a turn continued by a steered message
+
 	// cancelMu guards cancelWaiters. CancelTurn registers a waiter BEFORE
 	// writing the interrupt request, because the CLI can emit the terminating
 	// result event in the same millisecond as the control_response ack; a
@@ -1347,6 +1357,7 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	status := sdkResultStatus(raw)
 	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
 	cancelledByInterrupt := false
+	followUp := false
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	} else {
@@ -1356,8 +1367,21 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		// Either way the turn is over, so release anything waiting on that fact.
 		// Signalled before the cs.events send below, which can block on a slow
 		// consumer — a blocked consumer must not delay the interrupt ack.
-		cs.turnActive.Store(false)
-		interrupted := cs.signalTurnTerminated()
+		//
+		// The exception is a steered message the turn ended too early to read:
+		// the CLI is already running it, so the turn goes on for the engine.
+		followUp = cs.endTurn()
+		if followUp && cs.cancelWaiting() {
+			// The user asked to stop, and that covers the steered message. The
+			// waiter is released by the result of this second interrupt.
+			slog.Info("claudeSession: interrupting the turn opened by a steered message",
+				"session_id", cs.CurrentSessionID())
+			if err := cs.writeInterrupt(); err != nil {
+				slog.Warn("claudeSession: write interrupt failed", "error", err)
+			}
+			return
+		}
+		interrupted := !followUp && cs.signalTurnTerminated()
 		// Claude Code acknowledges our own interrupt (/stop → CancelTurn) with
 		// subtype=error_during_execution and is_error=true. That is the
 		// expected end of a cancelled turn, not a failure to report: keep it on
@@ -1484,6 +1508,16 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		}
 		cs.quotaReset = 0
 		cs.quotaCredits = false
+
+		if first := cs.foldedResult; first != nil {
+			cs.foldedResult = nil
+			evt = mergeTurnEnd(*first, evt)
+		}
+		if followUp {
+			slog.Info("claudeSession: a steered message continues the turn", "session_id", cs.CurrentSessionID())
+			cs.foldedResult = &evt
+			return
+		}
 	}
 	select {
 	case cs.events <- evt:
@@ -1980,11 +2014,7 @@ func (cs *claudeSession) CancelTurn() error {
 	defer cs.endCancelWait(wait)
 
 	requestID := fmt.Sprintf("interrupt-%d", time.Now().UnixNano())
-	if err := cs.writeJSON(map[string]any{
-		"type":       "control_request",
-		"request_id": requestID,
-		"request":    map[string]any{"subtype": "interrupt"},
-	}); err != nil {
+	if err := cs.writeInterruptRequest(requestID); err != nil {
 		return fmt.Errorf("claudecode: write interrupt: %w", err)
 	}
 
@@ -2035,6 +2065,25 @@ func (cs *claudeSession) endCancelWait(ch chan struct{}) {
 	cs.cancelMu.Lock()
 	delete(cs.cancelWaiters, ch)
 	cs.cancelMu.Unlock()
+}
+
+func (cs *claudeSession) writeInterruptRequest(requestID string) error {
+	return cs.writeJSON(map[string]any{
+		"type":       "control_request",
+		"request_id": requestID,
+		"request":    map[string]any{"subtype": "interrupt"},
+	})
+}
+
+func (cs *claudeSession) writeInterrupt() error {
+	return cs.writeInterruptRequest(fmt.Sprintf("interrupt-%d", time.Now().UnixNano()))
+}
+
+// cancelWaiting reports whether a CancelTurn caller is waiting for the turn.
+func (cs *claudeSession) cancelWaiting() bool {
+	cs.cancelMu.Lock()
+	defer cs.cancelMu.Unlock()
+	return len(cs.cancelWaiters) > 0
 }
 
 // signalTurnTerminated wakes every caller waiting on the turn. Safe to call
