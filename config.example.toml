@@ -1255,6 +1255,14 @@ app_secret = "your-feishu-app-secret"
 #                           # 也支持字符串数组；未配置或为空时保留默认行为。allow_from / allow_chat 仍然生效
 #                           # Receiving unmentioned messages requires the published im:message.group_msg permission
 #                           # 接收未 @ 的群消息需要申请并发布 im:message.group_msg 权限
+# group_voice_transcript_chats = ["oc_group_a"] # Omitted/empty disables transcript-only processing.
+# For authorized human voice notes in these Feishu/Lark groups, the bot replies to the audio with text without starting an agent turn.
+# Uses [speech] and the existing allow_chat, group_allow_from and allow_from settings. Unmentioned voice needs im:message.group_msg.
+# Replies follow admission order per group. A full queue waits for space.
+# Older deliveries are also transcribed. Their reply marks the late processing and includes the original send time (UTC).
+# Retries are deduplicated for one hour after admission.
+# Enable on one platform entry per group. This option cannot be combined with strict_inbound_admission.
+# 指定群获准用户的语音只在原语音下回复转录，不发起 Agent 回合；省略或留空时关闭。复用 [speech] 与现有群和发送者白名单。
 # share_session_in_channel = false  # If true, all users in a group share one agent session
 #                                   # 设为 true 时，群聊内所有用户共享同一个 Agent 会话
 # thread_isolation = false  # If true, group messages use Feishu reply threads as session boundaries (one thread/root = one agent session and, in multi-workspace mode, one workspace binding)

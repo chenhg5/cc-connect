@@ -21,6 +21,21 @@ type SpeechToText interface {
 	Transcribe(ctx context.Context, audio []byte, format string, lang string) (string, error)
 }
 
+// voiceTranscriberAware lets a platform use project STT without delivering an
+// interactive message. A nil function means STT is unavailable.
+type voiceTranscriberAware interface {
+	SetVoiceTranscriber(func(context.Context, *AudioAttachment) (string, error))
+}
+
+func (cfg SpeechCfg) transcriber() func(context.Context, *AudioAttachment) (string, error) {
+	if !cfg.Enabled || cfg.STT == nil {
+		return nil
+	}
+	return func(ctx context.Context, audio *AudioAttachment) (string, error) {
+		return TranscribeAudio(ctx, cfg.STT, audio, cfg.Language)
+	}
+}
+
 // SpeechConfig holds STT configuration for the engine.
 type SpeechCfg struct {
 	Enabled  bool
