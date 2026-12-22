@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"math"
 	"os"
 	"os/exec"
@@ -1562,6 +1563,12 @@ func (e *Engine) ClearCommands(source string) {
 	e.commands.ClearSource(source)
 }
 
+// ReplaceCommands atomically replaces all commands from the given source (for
+// config reload).
+func (e *Engine) ReplaceCommands(source string, cmds []CustomCommand) {
+	e.commands.ReplaceSource(source, cmds)
+}
+
 // AddAlias registers a command alias.
 func (e *Engine) AddAlias(name, command string) {
 	e.aliasMu.Lock()
@@ -1577,11 +1584,19 @@ func (e *Engine) SetAliasSaveDelFunc(fn func(name string) error) {
 	e.aliasSaveDelFunc = fn
 }
 
-// ClearAliases removes all aliases (for config reload).
+// ClearAliases removes all aliases.
 func (e *Engine) ClearAliases() {
+	e.SetAliases(nil)
+}
+
+// SetAliases atomically replaces all aliases (for config reload), so a
+// concurrent message never sees an empty or partially loaded table.
+func (e *Engine) SetAliases(aliases map[string]string) {
+	next := make(map[string]string, len(aliases))
+	maps.Copy(next, aliases)
 	e.aliasMu.Lock()
 	defer e.aliasMu.Unlock()
-	e.aliases = make(map[string]string)
+	e.aliases = next
 }
 
 // resolveDisabledCmds resolves a list of command names (including "*" wildcard)
