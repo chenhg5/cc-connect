@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "impact-relay",
+      "display_name": "Impact Relay",
+      "description": "Pay-per-token gateway with GPT, Claude, Gemini, Grok and open-weight models behind one key and one balance, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "按 token 计费的模型网关，一个密钥、一个余额即可使用 GPT、Claude、Gemini、Grok 和开源权重模型，支持 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API", "Free Models"],
+      "tier": 3,
+      "website": "https://impact-relay.com",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.impact-relay.com",
+          "model": "claude-sonnet-5-5",
+          "models": ["claude-sonnet-5-5", "claude-opus-5-5", "claude-haiku-5-5"]
+        },
+        "codex": {
+          "base_url": "https://api.impact-relay.com/v1",
+          "model": "gpt-6.2-sol",
+          "models": ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-sol"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.impact-relay.com/v1",
+          "model": "claude-sonnet-5-5",
+          "models": ["claude-sonnet-5-5", "gpt-6.2-sol", "gemini-4-argon", "deepseek-v4.1-flash-free"]
+        }
+      }
     }
   ]
 }
