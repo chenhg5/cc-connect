@@ -855,9 +855,9 @@
     {
       "name": "aigrow",
       "display_name": "AIGROW",
-      "description": "Prepaid API credit for genuine Claude, GPT, Gemini, Grok, Qwen and Kimi models on one key, through OpenAI and Anthropic compatible APIs.",
-      "description_zh": "预付费 API 额度，一个密钥即可通过 OpenAI 和 Anthropic 兼容 API 使用正版 Claude、GPT、Gemini、Grok、Qwen 和 Kimi 模型。",
-      "features": ["OpenAI + Anthropic API", "18 Models", "Genuine Models"],
+      "description": "Prepaid API credit for Claude, GPT, Gemini, Grok, Qwen and Kimi models on one key, through OpenAI and Anthropic compatible APIs.",
+      "description_zh": "预付费 API 额度，一个密钥即可通过 OpenAI 和 Anthropic 兼容 API 使用 Claude、GPT、Gemini、Grok、Qwen 和 Kimi 模型。",
+      "features": ["OpenAI + Anthropic API", "Prepaid Credit", "Published Model Checks"],
       "tier": 3,
       "website": "https://aigrow.gg/ai-api",
       "agents": {
