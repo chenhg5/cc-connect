@@ -2206,7 +2206,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 			iKey = workspaceDir + ":" + iKey
 		}
 		prevHistLen := session.HistoryLen()
+		session.setSilentEmptyTurn(false)
 		e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, runSessionKey, runSessionKey, lockGen)
+		silentCompleted := session.takeSilentEmptyTurn()
 		e.cleanupInteractiveState(iKey)
 		// This one-off run is finished. Retain its transcript for audit and
 		// provider recovery, but remove it from the normal session picker.
@@ -2219,7 +2221,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		// (prevHistLen+2). This approach correctly detects empty responses across all
 		// delivery modes (plain text, cards, rich cards, DingTalk AI streaming) because
 		// AddHistory("assistant",...) is called before any platform-specific rendering path.
-		if !job.Mute && session.HistoryLen() < prevHistLen+2 {
+		// A silent cron turn that completed cleanly skips persisting synthetic NO_REPLY,
+		// so accept silentCompleted without suppressing genuine crashes/missing results.
+		if !job.Mute && session.HistoryLen() < prevHistLen+2 && !silentCompleted {
 			return fmt.Errorf("cron job %q %w", job.ID, ErrCronEmptyResponse)
 		}
 		return nil
@@ -2243,9 +2247,11 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 		iKey = workspaceDir + ":" + laneKey
 	}
 	prevHistLen := session.HistoryLen()
+	session.setSilentEmptyTurn(false)
 	e.processInteractiveMessageWith(effectivePlatform, msg, session, agent, sessions, iKey, workspaceDir, sessionKey, laneKey, lockGen)
+	silentCompleted := session.takeSilentEmptyTurn()
 	// Same empty-response detection as the useNewSession path above.
-	if !job.Mute && session.HistoryLen() < prevHistLen+2 {
+	if !job.Mute && session.HistoryLen() < prevHistLen+2 && !silentCompleted {
 		return fmt.Errorf("cron job %q %w", job.ID, ErrCronEmptyResponse)
 	}
 	return nil
@@ -9006,6 +9012,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					fullResponse = strings.Join(textParts, "")
 				}
 			}
+			skipHistory := false
 			if fullResponse == "" {
 				state.mu.Lock()
 				cancelled := state.turnCancelled
@@ -9016,8 +9023,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if cancelled || stopped || silentEmpty {
 					// User-aborted/cancelled mid-turn with no agent output: stay silent —
 					// the /stop ack already told the user. Reuses the NO_REPLY
-					// silent-delivery path so no "(empty response)" noise is sent.
+					// silent-delivery path so no "(empty response)" noise is sent,
+					// without persisting a synthetic NO_REPLY into session history.
 					fullResponse = "NO_REPLY"
+					skipHistory = true
+					if silentEmpty && !cancelled && !stopped {
+						session.setSilentEmptyTurn(true)
+					}
 				} else {
 					fullResponse = e.i18n.T(MsgEmptyResponse)
 				}
@@ -9032,7 +9044,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			cleanResponse = strings.TrimRight(cleanResponse, "\n ")
 			baseResponse := cleanResponse
 
-			contextEstimate := estimateTokensWithPendingAssistant(session.GetHistory(0), baseResponse)
+			pendingAssistant := baseResponse
+			if skipHistory {
+				pendingAssistant = ""
+			}
+			contextEstimate := estimateTokensWithPendingAssistant(session.GetHistory(0), pendingAssistant)
 
 			// Evaluate auto-compress trigger.
 			//
@@ -9127,8 +9143,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			//   3. trailing marker with empty strip result   → fully silent
 			// History records the ORIGINAL baseResponse so the agent retains context of its own
 			// decision; only the outbound platform text gets rewritten/suppressed.
-			session.AddHistoryWithMsgID("assistant", baseResponse, msgID)
-			sessions.Save()
+			if !skipHistory {
+				session.AddHistoryWithMsgID("assistant", baseResponse, msgID)
+				sessions.Save()
+			}
 
 			isSilent := isSilentReply(baseResponse)
 			if !isSilent {
