@@ -63,7 +63,7 @@ function appIn(browser, url) {
      * `storage` is saved in the browser first, and `prepare` runs before the page loads.
      */
     async open(route, { api = {}, storage = {}, prepare, waitUntil = 'networkidle', ...options } = {}) {
-      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US', ...options });
+      const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, locale: 'en-US', reducedMotion: 'reduce', ...options });
       const page = await context.newPage();
       page.setDefaultTimeout(10_000);
       await page.addInitScript((items) => {

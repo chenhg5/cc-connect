@@ -67,7 +67,7 @@ for (const [device, options] of Object.entries({ desktop: {}, phone })) {
       assert.equal(address(page), path);
       assert.equal(await page.title(), `${name} - CC-Connect`);
       assert.equal(await current(page).count(), 1);
-      assert.match(await current(page).innerText(), new RegExp(name));
+      assert.match(await current(page).textContent(), new RegExp(name));
     }
     await page.context().close();
   });
@@ -75,13 +75,13 @@ for (const [device, options] of Object.entries({ desktop: {}, phone })) {
 
 test('the sidebar lists the projects by name, and each one opens afresh', async () => {
   const page = await app.open('/projects/demo', { api });
-  const links = nav(page).getByRole('listitem').getByRole('link');
+  const links = nav(page).getByRole('link', { name: /^(demo|webshop)/ });
   // The chats of webshop can't be read, so its time is left out.
   assert.deepEqual((await links.allInnerTexts()).map((text) => text.split('\n').filter(Boolean)), [['demo', 'Mar 7, 2020'], ['webshop']]);
   await page.getByText('Version 1.4.0').waitFor();
 
-  await page.locator('main').getByRole('button', { name: 'Settings' }).click();
-  await page.getByRole('button', { name: 'Overview' }).waitFor();
+  await page.locator('main').getByRole('tab', { name: 'Settings' }).click();
+  await page.getByRole('tab', { name: 'Overview' }).waitFor();
   await links.nth(1).click();
   await page.getByRole('heading', { level: 1, name: 'webshop' }).waitFor();
   await page.locator('main').getByText('Platforms').waitFor();
@@ -191,7 +191,7 @@ test('opening a page moves the focus to its title, also with Back and Forward', 
   await title('webshop');
   await nav(page).getByRole('link', { name: 'demo' }).click();
   await title('demo');
-  await page.locator('main').getByRole('button', { name: 'Settings' }).click();
+  await page.locator('main').getByRole('tab', { name: 'Settings' }).click();
   assert.equal(await focused(), 'BUTTON Settings');
   await page.context().close();
 });
@@ -231,6 +231,41 @@ test('nothing in the tab bar is cut off, in any language', async () => {
     const cut = await page.locator('nav:visible .truncate').evaluateAll((labels) => labels.filter((l) => l.scrollWidth > l.clientWidth).map((l) => l.textContent));
     assert.deepEqual(cut, [], lang);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 360, lang);
+    await page.context().close();
+  }
+});
+
+test('the sidebar lists the latest chats of the open project only', async () => {
+  const many = [1, 2, 3, 4].map((n) => ({ ...session(`c${n}`, `Chat ${n}`), updated_at: `2020-03-0${n}T12:00:00Z` }));
+  const page = await app.open('/projects/webshop', { api: {
+    ...api,
+    '/projects/demo/sessions': { sessions: many },
+    '/projects/demo/sessions/c3': { ...many[2], history: [{ role: 'user', content: 'From the third' }] },
+  } });
+  const chats = nav(page).getByRole('link', { name: /^Chat \d$/ });
+  await nav(page).getByRole('link', { name: /^webshop/ }).waitFor();
+  assert.equal(await chats.count(), 0);
+
+  await nav(page).getByRole('link', { name: /^demo/ }).click();
+  await chats.first().waitFor();
+  assert.deepEqual(await chats.allInnerTexts(), ['Chat 4', 'Chat 3', 'Chat 2']);
+
+  await chats.nth(1).click();
+  await page.getByText('From the third').waitFor();
+  assert.equal(address(page), '/chats/demo/c3');
+  assert.deepEqual(await nav(page).locator('[aria-current=true]').allInnerTexts(), ['Chat 3']);
+  await page.context().close();
+});
+
+test('the sidebar says whether the server works', async () => {
+  const problem = { name: 'line', reason: 'token expired', since: '2020-03-07T12:00:00Z' };
+  for (const [status, text] of [
+    [{ version: 'v1.4.0', uptime_seconds: 7200 }, 'Running for 2 hours'],
+    [{ version: 'v1.4.0', uptime_seconds: 7200, degraded_platforms: [problem, problem] }, '1 app has a problem'],
+    [refusal(500, 'broken'), "Can't reach the server"],
+  ]) {
+    const page = await app.open('/schedule', { api: { ...api, '/status': status } });
+    await page.getByRole('complementary').getByText(text, { exact: true }).waitFor();
     await page.context().close();
   }
 });

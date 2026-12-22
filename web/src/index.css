@@ -21,6 +21,7 @@
   --tint: 70 82 100; /* #465264 */
   --switch-off: 189 189 191; /* #bdbdbf */
   --bad: 156 68 60; /* #9c443c */
+  --ok: 88 128 102; /* #588066 */
   --warn: 122 92 40; /* #7a5c28 */
   --gray-50: 246 246 246; /* #f6f6f6 */
   --gray-100: 239 239 239; /* #efefef */
@@ -61,6 +62,7 @@
   --tint: 179 191 206; /* #b3bfce */
   --switch-off: 89 89 92; /* #59595c */
   --bad: 223 161 153; /* #dfa199 */
+  --ok: 140 180 153; /* #8cb499 */
   --warn: 207 181 138; /* #cfb58a */
   --gray-50: 246 246 246; /* #f6f6f6 */
   --gray-100: 235 235 236; /* #ebebec */
@@ -113,13 +115,20 @@
 .popup::backdrop {
   background: transparent;
 }
+.popup:popover-open {
+  animation: popup-in 0.14s ease-out;
+}
+@keyframes popup-in {
+  from { opacity: 0; transform: var(--popup-from, scale(0.96)); }
+}
 @media (max-width: 767px) {
   .popup {
     inset: auto 8px max(8px, env(safe-area-inset-bottom)) 8px !important;
     width: auto;
     max-height: 60dvh !important;
-    border-radius: 14px;
+    border-radius: 18px;
     padding: 6px;
+    --popup-from: translateY(24px);
   }
   .popup::backdrop {
     background: var(--scrim);
@@ -136,19 +145,20 @@
   max-height: calc(100dvh - 112px);
   margin: 72px auto auto !important;
   border: 0;
-  border-radius: 12px;
+  border-radius: 16px;
   padding: 0;
   overflow: hidden;
-  animation: modal-in 0.16s ease-out;
+  animation: modal-in 0.2s ease-out;
 }
 .modal[open] {
   display: flex;
 }
 @keyframes modal-in {
-  from { opacity: 0; transform: translateY(var(--modal-from, -6px)); }
+  from { opacity: 0; transform: var(--modal-from, translateY(-8px) scale(0.97)); }
 }
 .modal::backdrop {
   background: var(--scrim);
+  animation: appear 0.2s ease-out;
 }
 .modal-footer {
   position: sticky;
@@ -171,13 +181,13 @@ html:has(dialog[open]) {
 }
 @media (max-width: 767px) {
   .modal {
-    --modal-from: 24px;
+    --modal-from: translateY(32px);
     inset: auto 0 0;
     width: 100%;
     max-width: none;
     max-height: calc(100dvh - 24px);
     margin: 0 !important;
-    border-radius: 14px 14px 0 0;
+    border-radius: 18px 18px 0 0;
     padding-bottom: env(safe-area-inset-bottom);
   }
   .modal-footer {
@@ -222,6 +232,64 @@ html:has(dialog[open]) {
 @keyframes appear {
   from {
     opacity: 0;
+  }
+}
+
+/* A new page, or the content of another tab. */
+.enter {
+  animation: enter 0.18s ease-out;
+}
+@keyframes enter {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+.typing-bubble {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 34px;
+  padding: 0 13px;
+  border-radius: 17px 17px 17px 5px;
+  background: rgb(var(--group));
+  box-shadow: inset 0 0 0 1px rgb(var(--line));
+}
+.typing-bubble > span {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: rgb(var(--ink-3));
+  animation: hop 1.1s infinite;
+}
+.typing-bubble > span:nth-child(2) {
+  animation-delay: 0.13s;
+}
+.typing-bubble > span:nth-child(3) {
+  animation-delay: 0.26s;
+}
+/* A dot crouches, jumps and lands a little flat. */
+@keyframes hop {
+  0%, 60%, 100% { transform: none; }
+  8% { transform: scale(1.2, 0.75); }
+  25% { transform: translateY(-7px) scale(0.92, 1.1); animation-timing-function: ease-in; }
+  42% { transform: scale(1.2, 0.75); }
+}
+
+/* Nothing moves for people who ask their system for that. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* Even the first frame is in its place. */
+  .popup:popover-open,
+  .modal,
+  .enter {
+    animation: none !important;
   }
 }
 

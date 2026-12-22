@@ -18,7 +18,13 @@
       "light": "Тема: светлая",
       "dark": "Тема: тёмная",
       "system": "Тема: как на устройстве"
-    }
+    },
+    "running": "Работает {{time}}",
+    "unreachable": "Нет связи с сервером",
+    "problems_one": "Проблема в {{count}} приложении",
+    "problems_few": "Проблемы в {{count}} приложениях",
+    "problems_many": "Проблемы в {{count}} приложениях",
+    "problems_other": "Проблемы в {{count}} приложения"
   },
   "home": {
     "running": "Работает {{time}}: {{projects}}, {{apps}}.",

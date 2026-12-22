@@ -18,7 +18,12 @@
       "light": "Tema: claro",
       "dark": "Tema: oscuro",
       "system": "Tema: igual que el dispositivo"
-    }
+    },
+    "running": "En marcha desde hace {{time}}",
+    "unreachable": "Sin conexión con el servidor",
+    "problems_one": "{{count}} aplicación con problemas",
+    "problems_many": "{{count}} aplicaciones con problemas",
+    "problems_other": "{{count}} aplicaciones con problemas"
   },
   "home": {
     "running": "En marcha desde hace {{time}}, con {{projects}} y {{apps}}.",

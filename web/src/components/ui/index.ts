@@ -13,5 +13,7 @@ export { Select } from './Select';
 export type { SelectOption } from './Select';
 export { Checkbox } from './Checkbox';
 export { ErrorDetails, ErrorNotice } from './ErrorNotice';
-export { Loading } from './Loading';
+export { Loading, TypingBubble } from './Loading';
+export { Marker } from './Marker';
+export { Tabs } from './Tabs';
 export { Toaster } from './Toaster';

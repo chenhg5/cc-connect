@@ -14,7 +14,7 @@ import {
   TrashIcon,
   XIcon,
 } from '@phosphor-icons/react';
-import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, LoadError, Loading, StaleNotice } from '@/components/ui';
+import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, LoadError, Loading, StaleNotice, Tabs } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
@@ -90,23 +90,7 @@ export default function ProviderList() {
       </div>
 
       {/* Tabs */}
-      <div className="flex gap-1 p-1 rounded-xl bg-gray-100 dark:bg-white/[0.06] w-fit">
-        {(['providers', 'presets'] as const).map(key => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={cn(
-              'px-4 py-1.5 rounded-lg text-sm font-medium transition-all',
-              tab === key
-                ? 'bg-white dark:bg-white/10 text-gray-900 dark:text-white shadow-sm'
-                : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300',
-            )}
-          >
-            {t(`globalProviders.tab.${key}`)}
-          </button>
-        ))}
-      </div>
-
+      <Tabs label={t('nav.providers')} tabs={(['providers', 'presets'] as const).map((key) => ({ key, label: t(`globalProviders.tab.${key}`) }))} value={tab} onChange={setTab} className="space-y-6">
       {/* Content */}
       {tab === 'providers' && own.stale && <StaleNotice onRetry={own.reload} />}
       {tab === 'providers' && (!own.data ? (
@@ -133,6 +117,7 @@ export default function ProviderList() {
           lang={i18n.language || 'en'}
         />
       ))}
+      </Tabs>
 
       {/* Add/Edit Modal */}
       {showAddModal && (

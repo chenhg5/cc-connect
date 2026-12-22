@@ -15,7 +15,7 @@ import {
   WifiSlashIcon,
 } from '@phosphor-icons/react';
 import Page from '@/components/Layout/Page';
-import { Badge, Button, Loading } from '@/components/ui';
+import { Badge, Button, Loading, TypingBubble } from '@/components/ui';
 import { onRefresh } from '@/lib/refresh';
 import { toastError } from '@/store/toast';
 import { listSessions, getSession, type Session, type SessionDetail } from '@/api/sessions';
@@ -700,13 +700,7 @@ export default function ChatView() {
             <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 mt-1">
               <RobotIcon size={16} className="text-accent" />
             </div>
-            <div className="rounded-2xl px-5 py-3.5 text-sm bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700/60 rounded-bl-md shadow-sm">
-              <div className="flex gap-1.5">
-                <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
-                <span className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
-              </div>
-            </div>
+            <TypingBubble />
           </div>
         )}
         <div ref={messagesEnd} />

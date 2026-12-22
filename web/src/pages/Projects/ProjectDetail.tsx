@@ -18,9 +18,10 @@ import {
   TrashIcon,
   TreeStructureIcon,
   XIcon,
+  type Icon,
 } from '@phosphor-icons/react';
 import Page from '@/components/Layout/Page';
-import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, StaleNotice, SwitchField } from '@/components/ui';
+import { Card, Badge, Button, ConfirmDialog, Input, Select, Modal, ModalFooter, EmptyState, ErrorNotice, LoadError, Loading, StaleNotice, SwitchField, Tabs } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   getProject, updateProject, deleteProject, listAgentTypes,
@@ -352,7 +353,7 @@ export default function ProjectDetail() {
     fetchAll();
   };
 
-  const tabs: { key: Tab; icon: React.ElementType }[] = [
+  const tabs: { key: Tab; icon: Icon }[] = [
     { key: 'overview', icon: StackIcon },
     { key: 'providers', icon: LightningIcon },
     { key: 'heartbeat', icon: HeartbeatIcon },
@@ -371,26 +372,7 @@ export default function ProjectDetail() {
       actions={project && <Badge variant="info">{project.agent_type}</Badge>}
       className="space-y-6"
     >
-      {/* Tabs */}
-      <div className="flex gap-2">
-        {tabs.map(({ key, icon: Icon }) => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={cn(
-              'flex items-center gap-2 px-4 py-2 rounded-lg text-sm font-medium transition-all',
-              tab === key
-                ? 'bg-gray-900 dark:bg-gray-700 text-white shadow-md'
-                : 'bg-gray-100 dark:bg-gray-800 text-gray-500 dark:text-gray-400 hover:bg-gray-200 dark:hover:bg-gray-700'
-            )}
-          >
-            <Icon size={16} />
-            {t(`projects.tabs.${key}`)}
-          </button>
-        ))}
-      </div>
-
-      {/* Tab content */}
+      <Tabs label={name!} tabs={tabs.map(({ key, icon }) => ({ key, icon, label: t(`projects.tabs.${key}`) }))} value={tab} onChange={setTab} className="space-y-6">
       {!project && loadError !== null && <LoadError error={loadError} onRetry={fetchAll} />}
       {tab === 'overview' && project && (
         <div className="space-y-4">
@@ -805,6 +787,7 @@ export default function ProjectDetail() {
         </Card>
         </div>
       )}
+      </Tabs>
 
       <ConfirmDialog
         open={showDeleteConfirm}

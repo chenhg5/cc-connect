@@ -112,7 +112,7 @@ test('a job that could not be started is not shown as running', async () => {
   const { page } = await open({ '/cron/j1/exec': refusal(400, 'project "demo" not found') });
   await page.getByRole('button', { name: 'Run now: Morning' }).click();
   await page.getByRole('alert').getByText("This didn't work").waitFor();
-  assert.equal(await page.getByText('Running').count(), 0);
+  assert.equal(await page.locator('main').getByText('Running').count(), 0);
   await page.context().close();
 });
 

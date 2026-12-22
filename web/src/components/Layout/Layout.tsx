@@ -9,7 +9,7 @@ import TabBar from './TabBar';
 export default function Layout() {
   const { t } = useTranslation();
   usePageFocus();
-  const { projects, failedJobs } = useNavStatus();
+  const status = useNavStatus();
   // An open chat needs the height, above all with the keyboard on screen. Its back button leads out.
   const inChat = useMatch('/chats/:name/*');
 
@@ -21,11 +21,11 @@ export default function Layout() {
       >
         {t('nav.skip')}
       </a>
-      <Sidebar projects={projects} failedJobs={failedJobs} />
+      <Sidebar {...status} />
       <main id="content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col outline-none">
         <Outlet />
       </main>
-      {!inChat && <TabBar failedJobs={failedJobs} />}
+      {!inChat && <TabBar failedJobs={status.failedJobs} />}
     </div>
   );
 }

@@ -1,6 +1,7 @@
 import { useTranslation } from 'react-i18next';
 import { NavLink, Outlet, useLocation } from 'react-router-dom';
 import { CaretRightIcon } from '@phosphor-icons/react';
+import { Marker } from '@/components/ui';
 import Page from '@/components/Layout/Page';
 import { cn } from '@/lib/utils';
 
@@ -34,10 +35,11 @@ export default function SettingsLayout() {
               end
               className={cn(
                 'flex h-12 items-center justify-between text-base md:mb-px md:h-8 md:rounded-md md:px-2 md:text-sm',
-                'md:hover:bg-hover md:active:bg-press aria-[current=page]:hidden md:aria-[current=page]:flex',
-                'md:aria-[current=page]:bg-selected md:aria-[current=page]:font-medium',
+                'relative isolate md:hover:bg-hover md:active:bg-press aria-[current=page]:hidden md:aria-[current=page]:flex',
+                'md:aria-[current=page]:font-medium',
               )}
             >
+              {path === current.path && <Marker group="settings" />}
               {t(`nav.${key}`)}
               <CaretRightIcon size={16} className="text-ink-3 md:hidden" />
             </NavLink>
