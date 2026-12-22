@@ -47,7 +47,7 @@ function Toast({ item }: { item: ToastItem }) {
       onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocused(true)}
       onBlur={() => setFocused(false)}
-      className="pointer-events-auto flex w-fit max-w-full items-start gap-2 rounded-lg bg-menu py-3 pl-3 pr-2 text-sm text-ink shadow-pop animate-fade-in"
+      className="pointer-events-auto flex w-fit max-w-full items-start gap-2 rounded-lg bg-menu py-3 pl-3 pr-2 text-sm text-ink shadow-pop animate-toast"
     >
       {item.error === undefined ? (
         <>

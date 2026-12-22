@@ -112,7 +112,7 @@ export function Menu({ label, items }: MenuProps) {
               item.onSelect();
             }}
             className={cn(
-              'flex h-11 w-full items-center gap-2.5 rounded px-3 text-left text-base outline-none focus:bg-selected md:h-7 md:px-2 md:text-ui',
+              'flex h-11 w-full items-center gap-2.5 rounded-md px-3 text-left text-base outline-none focus:bg-selected md:h-7 md:px-2 md:text-ui',
               item.danger && 'text-bad',
               item.phoneOnly && 'md:hidden',
               item.disabled && 'cursor-default opacity-45',

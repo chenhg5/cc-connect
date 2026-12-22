@@ -18,7 +18,10 @@
       "light": "主题：浅色",
       "dark": "主题：深色",
       "system": "主题：跟随设备"
-    }
+    },
+    "running": "已运行 {{time}}",
+    "unreachable": "连接不到服务",
+    "problems_other": "{{count}} 个应用有问题"
   },
   "home": {
     "running": "已运行 {{time}}，共有 {{projects}}和 {{apps}}。",

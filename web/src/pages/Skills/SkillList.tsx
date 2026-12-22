@@ -7,7 +7,7 @@ import {
   SparkleIcon,
   StarIcon,
 } from '@phosphor-icons/react';
-import { Card, Badge, LoadError, Loading, StaleNotice } from '@/components/ui';
+import { Card, Badge, LoadError, Loading, StaleNotice, Tabs } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import {
   listSkills, fetchSkillPresets,
@@ -33,23 +33,7 @@ export default function SkillList() {
     <div className="space-y-6">
       <p className="text-sm text-ink-2">{t('skills.subtitle')}</p>
 
-      <div className="flex gap-1 p-1 rounded-xl bg-gray-100 dark:bg-white/[0.06] w-fit">
-        {(['local', 'recommended'] as const).map(key => (
-          <button
-            key={key}
-            onClick={() => setTab(key)}
-            className={cn(
-              'px-4 py-1.5 rounded-lg text-sm font-medium transition-all',
-              tab === key
-                ? 'bg-white dark:bg-white/10 text-gray-900 dark:text-white shadow-sm'
-                : 'text-gray-500 dark:text-gray-400 hover:text-gray-700 dark:hover:text-gray-300',
-            )}
-          >
-            {t(`skills.tab.${key}`)}
-          </button>
-        ))}
-      </div>
-
+      <Tabs label={t('nav.skills')} tabs={(['local', 'recommended'] as const).map((key) => ({ key, label: t(`skills.tab.${key}`) }))} value={tab} onChange={setTab} className="space-y-6">
       {tab === 'local' && local.stale && <StaleNotice onRetry={local.reload} />}
       {tab === 'local' && (!local.data ? (
         local.error === undefined ? <Loading /> : <LoadError error={local.error} onRetry={local.reload} />
@@ -70,6 +54,7 @@ export default function SkillList() {
       ) : (
         <RecommendedSkills presets={recommended.data.skills || []} t={t} lang={lang} />
       ))}
+      </Tabs>
     </div>
   );
 }

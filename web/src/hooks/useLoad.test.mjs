@@ -8,6 +8,7 @@ after(async () => { await app?.close(); });
 
 const job = (description) => ({ id: description, project: 'demo', cron_expr: '0 9 * * *', prompt: 'Hi', description, enabled: true });
 const main = (page) => page.locator('main');
+const openTab = (page, name) => main(page).getByRole('tab', { name }).click();
 const press = (page, name) => main(page).getByRole('button', { name }).click();
 const project = { name: 'demo', settings: {}, workspace_mode: 'multi-workspace', workspace_base_dir: '/w' };
 
@@ -17,10 +18,10 @@ for (const { what, route, path, go, good, shows, empty } of [
   { what: 'chats', route: '/chats', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay' },
   { what: 'jobs', route: '/schedule', path: '/cron', good: { jobs: [job('Morning')] }, shows: 'Morning', empty: 'No scheduled jobs' },
   { what: 'providers', route: '/settings/providers', path: '/providers', good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No providers configured' },
-  { what: 'suggested providers', route: '/settings/providers', path: '/providers/presets', go: (p) => press(p, 'Presets'), good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No presets available' },
+  { what: 'suggested providers', route: '/settings/providers', path: '/providers/presets', go: (p) => openTab(p, 'Presets'), good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No presets available' },
   { what: 'skills', route: '/settings/skills', path: '/skills', good: { projects: [{ project: 'relay', skills: [] }] }, shows: 'relay' },
   { what: 'raw configuration', route: '/settings', path: '/config', go: (p) => press(p, /Raw Config/), good: { log: 'debug' }, shows: '"log": "debug"' },
-  { what: 'channel bindings', route: '/projects/demo', path: '/projects/demo/workspaces', go: (p) => press(p, 'Workspaces'), good: { bindings: [{ channel_key: 'k', channel_name: 'relay', workspace: '/w/a' }] }, shows: 'relay', empty: 'No channels are bound' },
+  { what: 'channel bindings', route: '/projects/demo', path: '/projects/demo/workspaces', go: (p) => openTab(p, 'Workspaces'), good: { bindings: [{ channel_key: 'k', channel_name: 'relay', workspace: '/w/a' }] }, shows: 'relay', empty: 'No channels are bound' },
 ]) {
   test(`a failure to load the ${what} is not shown as empty, and Retry loads them`, async () => {
     let answer = refusal(500, 'disk error');
@@ -109,14 +110,14 @@ test('another project cancels the requests for the one before it', async () => {
     api: { '/projects/demo': project, '/projects/other': { ...project, name: 'other' }, '/projects/other/workspaces': { bindings: [{ channel_key: 'k', channel_name: 'relay', workspace: '/w' }] } },
   });
   const held = await hold(page, '/projects/demo/workspaces');
-  await press(page, 'Workspaces');
+  await openTab(page, 'Workspaces');
   await held.arrive(1);
   await page.evaluate(() => {
     history.pushState({}, '', '/projects/other');
     dispatchEvent(new PopStateEvent('popstate'));
   });
   await held.cancel(1);
-  await press(page, 'Workspaces');
+  await openTab(page, 'Workspaces');
   await main(page).getByText('relay').waitFor();
   await page.context().close();
 });
@@ -144,10 +145,10 @@ test('suggestions and the raw configuration are only loaded once they are opened
   const api = { '/providers/presets': note('presets'), '/config': note('config') };
   const providers = await app.open('/settings/providers', { api });
   assert.deepEqual(asked, []);
-  await press(providers, 'Presets');
+  await openTab(providers, 'Presets');
   await providers.getByText('No presets available').waitFor();
-  await press(providers, 'My Providers');
-  await press(providers, 'Presets');
+  await openTab(providers, 'My Providers');
+  await openTab(providers, 'Presets');
   await providers.getByText('No presets available').waitFor();
   assert.deepEqual(asked, ['presets']);
   await providers.context().close();

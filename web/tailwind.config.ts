@@ -53,6 +53,7 @@ export default {
       tint: token('tint'),
       'switch-off': token('switch-off'),
       bad: token('bad'),
+      ok: token('ok'),
       warn: token('warn'),
       // Overlays that work on any surface.
       hover: 'var(--hover)',
@@ -69,15 +70,18 @@ export default {
     },
     extend: {
       ringColor: { DEFAULT: slate[600] },
-      borderRadius: { xl: '8px', '2xl': '12px' },
+      // Controls 8, boxes and lists 12, dialogs 16. What lies in a box with 4px of space is 8 again.
+      borderRadius: { DEFAULT: '6px', md: '8px', lg: '12px', xl: '12px', '2xl': '16px' },
       boxShadow: { lg: 'var(--shadow-pop)', xl: 'var(--shadow-pop)', '2xl': 'var(--shadow-pop)', pop: 'var(--shadow-pop)' },
       fontFamily: {
         sans: ['system-ui', '-apple-system', '"Segoe UI"', 'Inter', '"PingFang SC"', '"Microsoft YaHei"', '"Hiragino Sans"', '"Noto Sans CJK SC"', 'sans-serif'],
       },
       animation: {
         'fade-in': 'fadeIn 0.15s ease-out',
+        toast: 'toast 0.2s ease-out',
       },
       keyframes: {
+        toast: { from: { opacity: '0', transform: 'translateY(12px) scale(0.96)' } },
         fadeIn: { from: { opacity: '0' }, to: { opacity: '1' } },
       },
       typography: {

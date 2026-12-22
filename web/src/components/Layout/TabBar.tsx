@@ -1,5 +1,6 @@
 import { NavLink } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
+import { Marker } from '@/components/ui';
 import { places, type Place } from './places';
 
 /** The navigation on a phone. Wider windows have the Sidebar. */
@@ -19,14 +20,19 @@ export default function TabBar({ failedJobs }: { failedJobs: number }) {
             end={key === 'home'}
             className="flex h-14 min-w-0 flex-col items-center justify-center gap-0.5 text-xs text-ink-3 -outline-offset-2 active:bg-press aria-[current=page]:font-semibold aria-[current=page]:text-ink"
           >
-            <span className="relative">
-              <PlaceIcon size={22} />
-              {key === 'schedule' && failedJobs > 0 && (
-                <span aria-hidden="true" className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-bad" />
-              )}
-            </span>
-            <span className="max-w-full truncate tracking-tight">{t(`nav.${key}`)}</span>
-            {key === 'schedule' && failedJobs > 0 && <span className="sr-only">{t('nav.failed', { count: failedJobs })}</span>}
+            {({ isActive }) => (
+              <>
+                <span className="relative isolate flex h-6 w-12 items-center justify-center rounded-full">
+                  {isActive && <Marker group="tab-bar" />}
+                  <PlaceIcon size={22} />
+                  {key === 'schedule' && failedJobs > 0 && (
+                    <span aria-hidden="true" className="absolute right-2 top-0 h-2 w-2 rounded-full bg-bad" />
+                  )}
+                </span>
+                <span className="max-w-full truncate tracking-tight">{t(`nav.${key}`)}</span>
+                {key === 'schedule' && failedJobs > 0 && <span className="sr-only">{t('nav.failed', { count: failedJobs })}</span>}
+              </>
+            )}
           </NavLink>
         );
       })}

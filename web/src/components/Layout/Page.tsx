@@ -47,7 +47,7 @@ export default function Page({ title, back, actions, fill, className, children }
         {actions && <div className={cn('flex shrink-0 items-center gap-2', actionsClass)}>{actions}</div>}
       </header>
       <div className={cn(
-        'min-h-0 flex-1 px-4 md:px-8',
+        'enter min-h-0 flex-1 px-4 md:px-8',
         fill ? 'flex flex-col' : 'overflow-y-auto overscroll-contain py-5 md:py-6',
         className,
       )}>
@@ -65,9 +65,12 @@ function RefreshButton() {
   // Pressing again is allowed, in case an answer never comes.
   const [running, setRunning] = useState(0);
   const busy = running > 0;
+  // The arrow finishes its turn, so it never jumps back.
+  const [turning, setTurning] = useState(false);
 
   const refresh = async () => {
     setRunning((n) => n + 1);
+    setTurning(true);
     await Promise.all([refreshAll(), new Promise((resolve) => setTimeout(resolve, MIN_SPIN_MS))]);
     setRunning((n) => n - 1);
   };
@@ -80,7 +83,11 @@ function RefreshButton() {
       aria-busy={busy || undefined}
       className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink active:bg-press md:h-8 md:w-8"
     >
-      <ArrowClockwiseIcon size={18} className={cn(busy && 'animate-spin')} />
+      <ArrowClockwiseIcon
+        size={18}
+        className={cn(turning && 'animate-spin')}
+        onAnimationIteration={() => { if (!busy) setTurning(false); }}
+      />
     </button>
   );
 }

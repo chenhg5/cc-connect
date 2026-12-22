@@ -18,7 +18,11 @@
       "light": "Theme: light",
       "dark": "Theme: dark",
       "system": "Theme: same as device"
-    }
+    },
+    "running": "Running for {{time}}",
+    "unreachable": "Can't reach the server",
+    "problems_one": "{{count}} app has a problem",
+    "problems_other": "{{count}} apps have a problem"
   },
   "home": {
     "running": "Running for {{time}} with {{projects}} and {{apps}}.",

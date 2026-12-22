@@ -18,7 +18,10 @@
       "light": "테마: 밝게",
       "dark": "테마: 어둡게",
       "system": "테마: 기기 설정에 맞춤"
-    }
+    },
+    "running": "{{time}} 동안 실행 중",
+    "unreachable": "서버에 연결할 수 없음",
+    "problems_other": "앱 {{count}}개에 문제가 있음"
   },
   "home": {
     "running": "실행 시간: {{time}}. {{projects}}, {{apps}}.",

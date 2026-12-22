@@ -18,7 +18,10 @@
       "light": "テーマ：ライト",
       "dark": "テーマ：ダーク",
       "system": "テーマ：デバイスに合わせる"
-    }
+    },
+    "running": "稼働時間 {{time}}",
+    "unreachable": "サーバーに接続できません",
+    "problems_other": "{{count}} 個のアプリに問題があります"
   },
   "home": {
     "running": "稼働時間：{{time}}。{{projects}}、{{apps}}。",

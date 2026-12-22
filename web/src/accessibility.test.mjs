@@ -30,9 +30,9 @@ const places = {
   '/': {},
   '/projects': { 'new project': (p) => click(p, 'button', 'Add project') },
   '/projects/demo': {
-    providers: (p) => p.locator('main').getByRole('button', { name: 'Providers' }).click(),
-    workspaces: (p) => p.locator('main').getByRole('button', { name: 'Workspaces' }).click(),
-    settings: (p) => p.locator('main').getByRole('button', { name: 'Settings' }).click(),
+    providers: (p) => p.locator('main').getByRole('tab', { name: 'Providers' }).click(),
+    workspaces: (p) => p.locator('main').getByRole('tab', { name: 'Workspaces' }).click(),
+    settings: (p) => p.locator('main').getByRole('tab', { name: 'Settings' }).click(),
   },
   '/settings/providers': { 'edit form': (p) => click(p, 'button', 'Edit: relay') },
   '/settings/skills': {},

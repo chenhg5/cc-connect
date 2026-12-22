@@ -25,7 +25,7 @@ const sizes = {
 /** For a link that looks like a button. */
 export const buttonClass = (variant: keyof typeof variants, size: keyof typeof sizes, className?: string) => cn(
   'inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border font-medium',
-  'transition-colors duration-100 disabled:pointer-events-none disabled:opacity-45',
+  'transition-[color,background-color,border-color,transform] duration-100 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45',
   variants[variant],
   sizes[size],
   className,

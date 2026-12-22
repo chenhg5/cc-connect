@@ -165,7 +165,7 @@ test('removing a provider of a project asks first', async () => {
     '/projects/demo/providers/own': (method) => { calls.push(method); return {}; },
   };
   await on('/projects/demo', { api }, async (page) => {
-    await page.locator('main').getByRole('button', { name: 'Providers' }).click();
+    await page.locator('main').getByRole('tab', { name: 'Providers' }).click();
     await page.getByRole('button', { name: 'Remove: own' }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Remove this provider?' });
     await dialog.waitFor();
@@ -183,7 +183,7 @@ test('deleting a project offers a restart, then leaves the page', async () => {
     '/restart': (method) => { restarts.push(method); return {}; },
   };
   await on('/projects/demo', { api }, async (page) => {
-    await page.locator('main').getByRole('button', { name: 'Settings' }).click();
+    await page.locator('main').getByRole('tab', { name: 'Settings' }).click();
     await page.getByRole('button', { name: 'Delete' }).click();
     await page.getByRole('alertdialog', { name: 'Delete Project' }).getByRole('button', { name: 'Delete' }).click();
     const restart = page.getByRole('alertdialog', { name: 'Restart required' });

@@ -21,7 +21,7 @@ export function ErrorDetails({ error, className }: { error: unknown; className?:
   return (
     <details className={cn('group/details max-w-full text-left text-ui text-ink-2', className)}>
       <summary className="-ml-1 inline-flex h-9 cursor-pointer list-none items-center gap-1 rounded hover:text-ink md:h-7 [&::-webkit-details-marker]:hidden">
-        <CaretRightIcon size={16} className="transition-transform group-open/details:rotate-90" />
+        <CaretRightIcon size={16} className="transition-transform duration-150 group-open/details:rotate-90" />
         {t('errors.details')}
       </summary>
       <div className="mt-1 flex items-start gap-1 rounded-md bg-hover py-1 pl-3 pr-1">

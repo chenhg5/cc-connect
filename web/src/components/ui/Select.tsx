@@ -121,7 +121,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
         <span className={cn('min-w-0 flex-1 truncate', selected < 0 && 'text-ink-3')}>
           {selected < 0 ? placeholder : items[selected].label}
         </span>
-        <CaretDownIcon size={16} className="shrink-0 text-ink-2" aria-hidden />
+        <CaretDownIcon size={16} className={cn('shrink-0 text-ink-2 transition-transform duration-150', open && 'rotate-180')} aria-hidden />
       </button>
       <div
         ref={listRef}
@@ -145,7 +145,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
             onMouseMove={(e) => { if (e.movementX || e.movementY) setActive(i); }}
             onClick={() => { choose(i); close(); }}
             className={cn(
-              'flex h-11 cursor-default items-center gap-2 rounded px-3 text-base md:h-7 md:px-2 md:text-ui',
+              'flex h-11 cursor-default items-center gap-2 rounded-md px-3 text-base md:h-7 md:px-2 md:text-ui',
               i === active && 'bg-selected',
             )}
           >
