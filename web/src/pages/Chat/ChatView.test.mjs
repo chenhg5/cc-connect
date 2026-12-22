@@ -149,6 +149,68 @@ test('a slash lists the commands, and the answer opens in a dialog', async () =>
   await page.context().close();
 });
 
+test('a dialog stays with its chat: it is gone after Back and Forward, and a late answer opens nothing', async () => {
+  const model = { type: 'card', card: { header: { title: 'Pick a model' }, elements: [{ type: 'actions', buttons: [{ text: 'Use opus', value: 'act:/model opus' }] }] } };
+  const second = { ...slack, id: 's2', session_key: 'slack:C2:U1', name: 'Second chat' };
+  const { page, field, sent, emit, log } = await openChat('/chats/demo/s2', {
+    api: {
+      ...api,
+      '/projects/demo/sessions': { sessions: [slack, second, web], active_keys: {} },
+      '/projects/demo/sessions/s2': { ...second, history: [said('user', 'In the second')] },
+    },
+  });
+  const title = (name) => page.getByRole('heading', { level: 1, name, includeHidden: true }).waitFor();
+  const picker = page.getByRole('dialog', { name: 'Chats of this project' });
+  await page.getByRole('button', { name: 'Chats of this project' }).click();
+  // Also when the open chat is chosen.
+  await picker.getByRole('link', { name: /Second chat/ }).click();
+  await picker.waitFor({ state: 'detached' });
+  await page.getByRole('button', { name: 'Chats of this project' }).click();
+  await picker.getByRole('link', { name: /Fix checkout/ }).click();
+  await picker.waitFor({ state: 'detached' });
+  await title('Fix checkout');
+  await log.getByText('The lock is held.').waitFor();
+
+  await field.fill('/model');
+  await field.press('Enter');
+  await page.getByRole('dialog', { name: 'Model' }).waitFor();
+  emit(model);
+  await page.getByRole('dialog', { name: 'Pick a model' }).waitFor();
+  await page.goBack();
+  await title('Second chat');
+  await page.getByRole('dialog').waitFor({ state: 'detached' });
+  await log.getByText('In the second').waitFor();
+  await page.goForward();
+  await title('Fix checkout');
+  await log.getByText('The lock is held.').waitFor();
+  assert.equal(await page.getByRole('dialog').count(), 0);
+
+  // This time the answer comes when the other chat is open.
+  await field.fill('/model');
+  await field.press('Enter');
+  await page.getByRole('dialog', { name: 'Model' }).waitFor();
+  await page.goBack();
+  await log.getByText('In the second').waitFor();
+  emit(model);
+  emit({ session_key: second.session_key, session_id: 's2', type: 'reply', content: 'For the second' });
+  await log.getByText('For the second').waitFor();
+  assert.equal(await page.getByRole('dialog').count(), 0);
+  assert.equal(await page.getByText('Use opus').count(), 0);
+  await field.fill('Hello');
+  await field.press('Enter');
+  await log.getByText('Hello').waitFor();
+  assert.deepEqual(sent.map((m) => [m.content ?? m.action, m.session_key, m.session_id]), [
+    ['/model', slack.session_key, 's1'], ['/model', slack.session_key, 's1'], ['Hello', second.session_key, 's2'],
+  ]);
+
+  // The list closes with Forward, too.
+  await page.getByRole('button', { name: 'Chats of this project' }).click();
+  await picker.waitFor();
+  await page.goForward();
+  await picker.waitFor({ state: 'detached' });
+  await page.context().close();
+});
+
 test('Escape closes the commands and the text can be sent as it is', async () => {
   const { page, field, sent } = await openChat();
   await field.pressSequentially('/st');

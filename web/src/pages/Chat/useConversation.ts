@@ -42,6 +42,13 @@ export function useConversation(project: string, sessionId?: string) {
   const [run, setRun] = useState<CommandRun | null>(null);
   const waiting = useRef(false);
 
+  // The address can lead to another chat while the page stays. What was asked in the old one isn't meant for the new one.
+  useLayoutEffect(() => {
+    waiting.current = false;
+    setRun(null);
+    setTyping(false);
+  }, [sessionId]);
+
   const { data: bridge } = useLoad(fetchBridgeConfig);
   const { port, path } = bridge?.config ?? {};
   // The same object after a refresh, so that the connection stays.

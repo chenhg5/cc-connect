@@ -52,7 +52,7 @@ async function readJobs(signal: AbortSignal) {
  * The watching ends in any case: after `WATCH_MS`, or when it fails several times in a row. Then the result is unknown,
  * and as the run may still be going, `run` asks before it starts another one.
  */
-export function useJobRuns(reload: () => Promise<void>) {
+export function useJobRuns(reload: () => Promise<unknown>) {
   const { t } = useTranslation();
   const runs = useJobRunStore((s) => s.runs);
   const [message, setMessage] = useState('');

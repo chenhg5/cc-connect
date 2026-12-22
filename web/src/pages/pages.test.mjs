@@ -60,6 +60,83 @@ test('Settings are saved, and a failure keeps what was entered', async () => {
   await page.context().close();
 });
 
+/** Holds the PATCH requests of a page back until `release` is called. */
+function holdSaves() {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  const prepare = (page) => page.route('**/api/v1/**', async (route) => {
+    if (route.request().method() === 'PATCH') await held;
+    await route.fallback();
+  });
+  return { prepare, release };
+}
+
+test('what is typed while Settings are being saved stays a change', async () => {
+  let saved = { language: 'en', idle_timeout_mins: 5 };
+  const { prepare, release } = holdSaves();
+  const { page, sent, main } = await open('/settings', {
+    '/settings': (method) => {
+      if (method === 'PATCH') saved = { ...saved, idle_timeout_mins: 7 };
+      return saved;
+    },
+  }, { prepare });
+  const minutes = main.getByRole('spinbutton', { name: /Idle timeout/ });
+  await minutes.fill('7');
+  await bar(page).getByRole('button', { name: 'Save' }).click();
+  await minutes.fill('9');
+  release();
+  await page.getByRole('status').getByText('Saved').waitFor();
+  assert.equal(await minutes.inputValue(), '9');
+  // Discard goes back to what was saved, not to what was there before.
+  await bar(page).getByRole('button', { name: 'Discard' }).click();
+  assert.equal(await minutes.inputValue(), '7');
+  assert.equal(sent.length, 1);
+  await page.context().close();
+});
+
+for (const [tab, field, key, first, second] of [
+  ['Settings', 'Working directory', 'work_dir', '/a', '/b'],
+  ['Workspaces', 'Base directory', 'workspace_base_dir', '/a', '/b'],
+]) {
+  test(`what is typed while the ${tab} of a project are being saved stays a change`, async () => {
+    let current = { ...project, workspace_mode: 'multi-workspace', workspace_base_dir: '/w' };
+    const { prepare, release } = holdSaves();
+    const { page, main } = await open('/projects/demo', {
+      '/projects/demo': (method) => {
+        if (method === 'PATCH') current = { ...current, [key]: first };
+        return current;
+      },
+    }, { prepare });
+    await main.getByRole('tab', { name: tab }).click();
+    const input = main.getByRole('textbox', { name: field });
+    await input.fill(first);
+    await bar(page).getByRole('button', { name: 'Save' }).click();
+    await input.fill(second);
+    release();
+    await page.getByRole('status').getByText('Saved').waitFor();
+    assert.equal(await input.inputValue(), second);
+    await bar(page).getByRole('button', { name: 'Discard' }).click();
+    assert.equal(await input.inputValue(), first);
+    await page.context().close();
+  });
+}
+
+test('when Settings were saved but could not be read again, the form keeps the new value', async () => {
+  let readable = true;
+  const { page, main } = await open('/settings', {
+    '/settings': (method) => {
+      if (method === 'PATCH') { readable = false; return {}; }
+      return readable ? { idle_timeout_mins: 5 } : refusal(500, 'busy');
+    },
+  });
+  const minutes = main.getByRole('spinbutton', { name: /Idle timeout/ });
+  await minutes.fill('7');
+  await bar(page).getByRole('button', { name: 'Save' }).click();
+  await main.getByText(/may be out of date/).waitFor();
+  assert.equal(await minutes.inputValue(), '7');
+  await page.context().close();
+});
+
 test('the settings of a project keep a change while other tabs are open, and send all of them', async () => {
   const { page, sent, main } = await open('/projects/demo', { '/projects/demo': (method) => (method === 'GET' ? project : { restart_required: true }), '/agents': { agents: ['codex', 'claudecode'] } });
   await main.getByRole('tab', { name: 'Settings' }).click();
@@ -128,6 +205,33 @@ test('a shared provider is added to a project with one click, and a used one off
   await dialog.getByRole('button', { name: 'spare' }).click();
   await dialog.waitFor({ state: 'detached' });
   assert.deepEqual(sent[0][2], { provider_refs: ['relay', 'spare'] });
+  await page.context().close();
+});
+
+test('shared providers that can\'t be read are an error with Retry, not a list where all are in use', async () => {
+  let works = false;
+  const { page, main } = await open('/projects/demo', {
+    '/projects/demo': project,
+    '/projects/demo/providers': { providers: [{ name: 'own' }] },
+    '/providers': () => (works ? { providers: [{ name: 'spare' }] } : refusal(500, 'disk full')),
+  });
+  await main.getByRole('tab', { name: 'Providers' }).click();
+  await main.getByText('own', { exact: true }).waitFor();
+  await main.getByRole('button', { name: 'Add provider' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Add provider' });
+  await dialog.getByRole('alert').getByText("This couldn't be loaded").waitFor();
+  assert.equal(await dialog.getByText(/already/i).count(), 0);
+  works = true;
+  await dialog.getByRole('button', { name: 'Retry' }).click();
+  await dialog.getByRole('button', { name: 'spare' }).waitFor();
+  // Later failures keep the list and say that it may be old.
+  works = false;
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await page.getByRole('status').getByText("This couldn't be loaded").waitFor();
+  await main.getByRole('button', { name: 'Add provider' }).click();
+  await dialog.getByRole('button', { name: 'spare' }).waitFor();
+  await dialog.getByText(/may be out of date/).waitFor();
   await page.context().close();
 });
 

@@ -24,8 +24,12 @@ test('updates and removals find their message by its handle', () => {
   ]);
   assert.deepEqual(brief(play([[{ type: 'update_message', preview_handle: 'b', content: 'Two!' }]], start)), [['One', true], ['Two!', true]]);
   assert.deepEqual(brief(play([[{ type: 'delete_message', preview_handle: 'b' }]], start)), [['One', true]]);
-  // Without a handle that is known, the message being written is meant.
-  assert.deepEqual(brief(play([[{ type: 'update_message', preview_handle: 'x', content: 'One!' }]], start)), [['One!', true], ['Two', true]]);
+  // Without a handle, the message being written is meant.
+  assert.deepEqual(brief(play([[{ type: 'update_message', content: 'One!' }]], start)), [['One!', true], ['Two', true]]);
+  // An unknown handle belongs to no message here, so all of them stay as they are.
+  for (const type of ['update_message', 'delete_message']) {
+    assert.equal(applyFrame(start, { type, preview_handle: 'x', content: 'Other' }), start, type);
+  }
 });
 
 test('the end of a turn ends the writing, and a late update still arrives', () => {

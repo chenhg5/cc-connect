@@ -20,14 +20,14 @@ const MULTI = 'multi-workspace';
 interface Props {
   project: ProjectDetail;
   draft: ReturnType<typeof useDraft<ReturnType<typeof workspacesOf>>>;
-  reload: () => Promise<void>;
+  reload: () => Promise<boolean>;
   onRestart: (reason: Restart) => void;
 }
 
 /** Whether each chat has a folder of its own, and which chat has which. */
 export default function ProjectWorkspaces({ project, draft, reload, onRestart }: Props) {
   const { t } = useTranslation();
-  const { values, set, changed, discard } = draft;
+  const { values, set, changed, discard, settle } = draft;
   const [saving, setSaving] = useState(false);
   const [missing, setMissing] = useState(false);
   const on = values.workspace_mode === MULTI;
@@ -44,8 +44,8 @@ export default function ProjectWorkspaces({ project, draft, reload, onRestart }:
       restart = !!answer?.restart_required;
     }, t('errors.save'));
     if (saved) {
-      await reload();
-      discard();
+      // Without the new values the form would fall back to the old ones, and the next save would write them.
+      if (await reload()) settle(values);
       if (restart) onRestart('settings');
       else toast(t('common.saved'));
     }

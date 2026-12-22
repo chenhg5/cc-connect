@@ -42,7 +42,7 @@ export default function ProjectDetail() {
   );
 }
 
-function Parts({ project, reload }: { project: Project; reload: () => Promise<void> }) {
+function Parts({ project, reload }: { project: Project; reload: () => Promise<boolean> }) {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const [tab, setTab] = useState<(typeof TABS)[number]>('overview');

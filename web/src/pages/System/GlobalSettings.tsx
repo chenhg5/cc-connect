@@ -45,16 +45,16 @@ export default function GlobalSettings() {
 type Numbers = 'idle_timeout_mins' | 'thinking_max_len' | 'tool_max_len' | 'stream_preview_interval_ms' | 'rate_limit_max_messages' | 'rate_limit_window_secs';
 type Switches = 'thinking_messages' | 'tool_messages' | 'stream_preview_enabled';
 
-function Form({ saved, reload }: { saved: Settings; reload: () => Promise<void> }) {
+function Form({ saved, reload }: { saved: Settings; reload: () => Promise<boolean> }) {
   const { t } = useTranslation();
-  const { values, set, changed, discard } = useDraft(saved);
+  const { values, set, changed, discard, settle } = useDraft(saved);
   const [saving, setSaving] = useState(false);
 
   const save = async () => {
     setSaving(true);
     if (await attempt(() => updateGlobalSettings(values), t('errors.save'))) {
-      await reload();
-      discard();
+      // Without the new values the form would fall back to the old ones, and the next save would write them.
+      if (await reload()) settle(values);
       toast(t('common.saved'));
     }
     setSaving(false);

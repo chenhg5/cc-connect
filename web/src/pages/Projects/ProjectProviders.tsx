@@ -10,16 +10,17 @@ import {
 } from '@/api/providers';
 import { attempt } from '@/store/toast';
 
+const loadShared = async (signal: AbortSignal) => (await listGlobalProviders(signal)).providers || [];
+
 /** The model providers a project can use: shared ones from the settings, and its own. */
-export default function ProjectProviders({ project, reload }: { project: ProjectDetail; reload: () => Promise<void> }) {
+export default function ProjectProviders({ project, reload }: { project: ProjectDetail; reload: () => Promise<boolean> }) {
   const { t } = useTranslation();
   const { name, agent_type: agent } = project;
   const refs = project.provider_refs || [];
-  const load = useCallback(async (signal: AbortSignal) => {
-    const [own, shared] = await Promise.all([listProviders(name, signal), listGlobalProviders(signal).catch(() => ({ providers: [] }))]);
-    return { providers: own.providers || [], shared: shared.providers || [] };
-  }, [name]);
+  const load = useCallback(async (signal: AbortSignal) => (await listProviders(name, signal)).providers || [], [name]);
   const { data, error, stale, reload: reloadList } = useLoad(load);
+  // Loaded apart, so that the project's own list works without it.
+  const shared = useLoad(loadShared);
   const [adding, setAdding] = useState(false);
   const [removing, setRemoving] = useState('');
 
@@ -30,20 +31,20 @@ export default function ProjectProviders({ project, reload }: { project: Project
   };
 
   if (!data) return error === undefined ? <Loading rows={3} /> : <LoadError error={error} onRetry={reloadList} />;
-  const isShared = (provider: string) => refs.includes(provider) && data.shared.some((p) => p.name === provider);
-  const others = data.shared.filter((p) => !refs.includes(p.name) && (!p.agent_types?.length || p.agent_types.includes(agent)));
+  const isShared = (provider: string) => refs.includes(provider) && (!shared.data || shared.data.some((p) => p.name === provider));
+  const others = shared.data?.filter((p) => !refs.includes(p.name) && (!p.agent_types?.length || p.agent_types.includes(agent)));
 
   return (
     <>
       {stale && <StaleNotice onRetry={reloadList} />}
       <Section
         title={t('nav.providers')}
-        count={data.providers.length}
+        count={data.length}
         actions={<Button variant="secondary" size="sm" onClick={() => setAdding(true)}>{t('providers.add')}</Button>}
       >
-        {data.providers.length === 0 ? <EmptyState title={t('providers.emptyProject')} hint={t('providers.emptyProjectHint')} /> : (
+        {data.length === 0 ? <EmptyState title={t('providers.emptyProject')} hint={t('providers.emptyProjectHint')} /> : (
           <List>
-            {data.providers.map((p) => (
+            {data.map((p) => (
               <Row
                 key={p.name}
                 title={p.name}
@@ -73,6 +74,7 @@ export default function ProjectProviders({ project, reload }: { project: Project
       {adding && (
         <AddProvider
           others={others}
+          shared={shared}
           onClose={() => setAdding(false)}
           onLink={(provider) => saveProviderRefs(name, [...refs, provider])}
           onCreate={(provider) => addProvider(name, provider)}
@@ -96,15 +98,16 @@ export default function ProjectProviders({ project, reload }: { project: Project
 }
 
 interface AddProviderProps {
-  /** The shared providers that this project doesn't use yet. */
-  others: GlobalProvider[];
+  /** The shared providers that this project doesn't use yet, once they are loaded. */
+  others?: GlobalProvider[];
+  shared: ReturnType<typeof useLoad<GlobalProvider[]>>;
   onClose: () => void;
   onLink: (name: string) => Promise<unknown>;
   onCreate: (provider: Record<string, string>) => Promise<unknown>;
   onSaved: () => void;
 }
 
-function AddProvider({ others, onClose, onLink, onCreate, onSaved }: AddProviderProps) {
+function AddProvider({ others, shared, onClose, onLink, onCreate, onSaved }: AddProviderProps) {
   const { t } = useTranslation();
   const [mode, setMode] = useState<'shared' | 'own'>('shared');
   const [form, setForm] = useState({ name: '', api_key: '', base_url: '', model: '' });
@@ -136,7 +139,10 @@ function AddProvider({ others, onClose, onLink, onCreate, onSaved }: AddProvider
         />
         {mode === 'shared' ? (
           <>
-            {others.length === 0 ? (
+            {shared.stale && <StaleNotice onRetry={shared.reload} />}
+            {!others ? (
+              shared.error === undefined ? <Loading rows={2} /> : <LoadError error={shared.error} onRetry={shared.reload} />
+            ) : others.length === 0 ? (
               <EmptyState title={t('providers.allLinked')} action={<More to="/settings/providers">{t('providers.manageGlobal')}</More>} />
             ) : (
               <List>

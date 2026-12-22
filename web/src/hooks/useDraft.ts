@@ -9,5 +9,9 @@ export function useDraft<T extends object>(saved: T) {
     set: (fields: Partial<T>) => setDraft((old) => ({ ...old, ...fields })),
     changed: keys.some((key) => JSON.stringify(draft[key]) !== JSON.stringify(saved[key])),
     discard: () => setDraft({}),
+    /** After `sent` was saved and loaded again. What was changed in the meantime stays a change. */
+    settle: (sent: T) => setDraft((old) => (
+      Object.fromEntries(Object.entries(old).filter(([key, value]) => JSON.stringify(value) !== JSON.stringify(sent[key as keyof T]))) as Partial<T>
+    )),
   };
 }

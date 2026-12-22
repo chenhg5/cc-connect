@@ -7,10 +7,9 @@ export const fromHistory = (history) => (history ?? []).map((entry, i) => ({ id:
 
 export const ownMessage = (content, now = new Date()) => live({ role: 'user', content }, now);
 
-/** Changes the message with this handle, else the one being written. Null when there is neither. */
+/** Changes the message with this handle or, without a handle, the one being written. Null when it isn't there. */
 function change(messages, handle, changes) {
-  let at = handle ? messages.findIndex((m) => m.handle === handle) : -1;
-  if (at < 0) at = messages.findIndex((m) => m.streaming);
+  const at = messages.findIndex((m) => (handle ? m.handle === handle : m.streaming));
   if (at < 0) return null;
   return changes ? messages.map((m, i) => (i === at ? { ...m, ...changes } : m)) : messages.filter((_, i) => i !== at);
 }

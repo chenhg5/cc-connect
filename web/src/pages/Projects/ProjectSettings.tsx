@@ -51,14 +51,14 @@ type Settings = ReturnType<typeof settingsOf>;
 interface Props {
   project: ProjectDetail;
   draft: ReturnType<typeof useDraft<Settings>>;
-  reload: () => Promise<void>;
+  reload: () => Promise<boolean>;
   onRestart: (reason: Restart) => void;
 }
 
 export default function ProjectSettings({ project, draft, reload, onRestart }: Props) {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const { values, set, changed, discard } = draft;
+  const { values, set, changed, discard, settle } = draft;
   const { data } = useLoad(loadAgents);
   const [saving, setSaving] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -77,8 +77,8 @@ export default function ProjectSettings({ project, draft, reload, onRestart }: P
       restart = !!answer?.restart_required;
     }, t('errors.save'));
     if (saved) {
-      await reload();
-      discard();
+      // Without the new values the form would fall back to the old ones, and the next save would write them.
+      if (await reload()) settle(values);
       if (restart) onRestart('settings');
       else toast(t('common.saved'));
     }

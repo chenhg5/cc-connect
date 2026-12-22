@@ -27,6 +27,8 @@ export default function ChatView() {
   const list = useRef<{ toEnd: () => void }>(null);
 
   const [listOpen, setListOpen] = useState(false);
+  // Closes with any step to a chat: a click, also on the one that is open, or Back and Forward.
+  useEffect(() => setListOpen(false), [location.key]);
 
   // A new chat starts in the web chat, once that is open and connected.
   const startNew = !sessionId && location.state?.startNew === true;
