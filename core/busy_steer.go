@@ -11,6 +11,11 @@ import (
 
 const busySteerAckTimeout = 30 * time.Second
 
+// mutedJobSteerNote tells the agent that a muted scheduled job became visible.
+const mutedJobSteerNote = "[cc-connect: the user wrote during this muted scheduled task. The task is no longer muted: " +
+	"your final answer is delivered to the user, so answer the message below there, along with anything the task had to report. " +
+	"Do not end with NO_REPLY.]\n\n"
+
 // SetBusyMessageMode is safe during configuration reload. In-flight sends
 // retain their ownership; disabling steer only stops new native dispatch.
 func (e *Engine) SetBusyMessageMode(mode string) {
@@ -332,7 +337,16 @@ func (e *Engine) deliverBusyInput(state *interactiveState, session *Session, ses
 		case <-ctx.Done():
 		}
 	}()
-	prompt := e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey, q.sentAtMs)
+	// The user takes part in the running job from here on. Left muted, the
+	// answer to their message would be discarded with the rest of its output.
+	state.mu.Lock()
+	muted, _ := state.platform.(*mutePlatform)
+	state.mu.Unlock()
+	content := q.content
+	if muted != nil {
+		content = mutedJobSteerNote + content
+	}
+	prompt := e.buildSenderPrompt(content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey, q.sentAtMs)
 	result, err := e.sendBusySteer(ctx, sender, prompt, q)
 	cancel()
 	var rejected *SteerNotAcceptedError
@@ -343,6 +357,10 @@ func (e *Engine) deliverBusyInput(state *interactiveState, session *Session, ses
 	stopped := state.stopped || state.agentSession != as
 	if !stopped {
 		q.steerWhenReady = false
+		if muted != nil && !definite && !invalidAdmission && state.platform == Platform(muted) {
+			state.platform = muted.Platform
+			slog.Info("muted job made visible by a steered message", "session", q.msgSessionKey, "kind", muted.kind, "job", muted.jobID)
+		}
 		switch {
 		case definite:
 			state.pendingMessages = append([]queuedMessage{q}, state.pendingMessages...)
