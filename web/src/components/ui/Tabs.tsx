@@ -1,6 +1,5 @@
-import { useId, useRef } from 'react';
-import type { KeyboardEvent, ReactNode } from 'react';
-import type { Icon } from '@phosphor-icons/react';
+import { useId, useLayoutEffect, useRef } from 'react';
+import type { KeyboardEvent, ReactNode, RefObject } from 'react';
 import { moveHighlight } from '@/lib/listbox';
 import { cn } from '@/lib/utils';
 import { Marker } from './Marker';
@@ -8,7 +7,7 @@ import { Marker } from './Marker';
 interface TabsProps<T extends string> {
   /** What the tabs are for. Not shown. */
   label: string;
-  tabs: { key: T; label: string; icon?: Icon }[];
+  tabs: { key: T; label: string }[];
   value: T;
   onChange: (key: T) => void;
   /** What the selected tab shows. */
@@ -17,10 +16,39 @@ interface TabsProps<T extends string> {
   className?: string;
 }
 
+export const tabRowClass = 'relative mb-6 flex gap-5 overflow-x-auto border-b border-line [scrollbar-width:none]';
+export const tabClass = (selected: boolean) => cn(
+  'relative isolate flex h-11 shrink-0 items-center whitespace-nowrap text-sm -outline-offset-2 transition-colors duration-150 md:h-9',
+  selected ? 'font-medium text-ink' : 'text-ink-2 hover:text-ink',
+);
+export const tabMarkerClass = '!top-auto h-0.5 !rounded-none bg-accent';
+
+/**
+ * Keeps a tab in sight when its row is too narrow for all of them, also after the window has changed size:
+ * the focused one, else the selected one. Only the row scrolls, and the focus stays where it is.
+ */
+export function useTabInView(row: RefObject<HTMLElement | null>, selected: string) {
+  useLayoutEffect(() => {
+    const el = row.current!;
+    const show = () => {
+      const focused = el.contains(document.activeElement) ? document.activeElement : null;
+      const tab = focused ?? el.querySelector('[aria-selected="true"], [aria-current="page"]');
+      if (!tab || el.scrollWidth <= el.clientWidth) return;
+      const [a, b] = [el.getBoundingClientRect(), tab.getBoundingClientRect()];
+      if (b.left < a.left || b.right > a.right) el.scrollLeft += (b.left + b.right - a.left - a.right) / 2;
+    };
+    const observer = new ResizeObserver(show);
+    observer.observe(el);
+    show();
+    return () => observer.disconnect();
+  }, [row, selected]);
+}
+
 /** Tabs with their content. The arrow keys move between them, and a row that is too long scrolls sideways. */
 export function Tabs<T extends string>({ label, tabs, value, onChange, children, className }: TabsProps<T>) {
   const id = useId();
   const listRef = useRef<HTMLDivElement>(null);
+  useTabInView(listRef, value);
 
   const select = (index: number) => {
     onChange(tabs[index].key);
@@ -45,9 +73,9 @@ export function Tabs<T extends string>({ label, tabs, value, onChange, children,
         role="tablist"
         aria-label={label}
         onKeyDown={onKeyDown}
-        className="relative mb-5 flex w-fit max-w-full gap-0.5 overflow-x-auto rounded-xl bg-group p-1 [scrollbar-width:none]"
+        className={tabRowClass}
       >
-        {tabs.map(({ key, label: name, icon: TabIcon }, i) => {
+        {tabs.map(({ key, label: name }, i) => {
           const selected = key === value;
           return (
             <button
@@ -59,14 +87,9 @@ export function Tabs<T extends string>({ label, tabs, value, onChange, children,
               aria-controls={selected ? `${id}-panel` : undefined}
               tabIndex={selected ? 0 : -1}
               onClick={() => select(i)}
-              className={cn(
-                'relative isolate flex h-9 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md px-3 text-sm font-medium -outline-offset-2 transition-colors duration-150 md:h-7 md:text-ui',
-                'after:absolute after:-inset-y-1 after:inset-x-0 md:after:hidden',
-                selected ? 'text-ink' : 'text-ink-2 hover:text-ink',
-              )}
+              className={tabClass(selected)}
             >
-              {selected && <Marker group={id} className="border border-line bg-control shadow-sm" />}
-              {TabIcon && <TabIcon size={16} />}
+              {selected && <Marker group={id} className={tabMarkerClass} />}
               {name}
             </button>
           );

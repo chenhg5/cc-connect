@@ -172,7 +172,8 @@ test('removing a provider of a project asks first', async () => {
   };
   await on('/projects/demo', { api }, async (page) => {
     await page.locator('main').getByRole('tab', { name: 'Providers' }).click();
-    await page.getByRole('button', { name: 'Remove: own' }).click();
+    await page.getByRole('button', { name: 'More actions: own' }).click();
+    await page.getByRole('menuitem', { name: 'Remove' }).click();
     const dialog = page.getByRole('alertdialog', { name: 'Remove this provider?' });
     await dialog.waitFor();
     assert.deepEqual(calls, []);

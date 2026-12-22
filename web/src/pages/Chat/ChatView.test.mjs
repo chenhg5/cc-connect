@@ -291,7 +291,7 @@ test('code and wide tables scroll by themselves on a phone, and code can be copi
   });
   assert.equal(await log.evaluate((el) => el.scrollWidth <= el.clientWidth), true);
   await log.getByRole('button', { name: 'Copy' }).first().click();
-  await log.getByText('Copied').waitFor();
+  await log.getByRole('button', { name: 'Copied' }).waitFor();
   assert.equal(await page.evaluate(() => window.copied), code);
   await page.context().close();
 });

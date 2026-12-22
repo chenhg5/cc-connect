@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretRightIcon } from '@phosphor-icons/react';
 import { Button, ErrorNotice, Input, Modal, ModalFooter, Segmented, Select, SwitchField, Textarea } from '@/components/ui';
-import { labelClass } from '@/components/ui/Input';
+import { labelClass } from '@/components/ui/Fields';
 import { createCronJob, updateCronJob, type CronJob } from '@/api/cron';
 import { listSessions, type Session } from '@/api/sessions';
 import { appName } from '@/lib/names';

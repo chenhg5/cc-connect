@@ -1,18 +1,16 @@
 import { useEffect, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation } from 'react-router-dom';
-import { PlusIcon } from '@phosphor-icons/react';
 import Page from '@/components/Layout/Page';
-import { Button, ConfirmDialog, LoadError, Loading, StaleNotice } from '@/components/ui';
+import { Button, ConfirmDialog, EmptyState, List, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { useJobRuns } from '@/hooks/useJobRuns';
 import { useLoad } from '@/hooks/useLoad';
 import { deleteCronJob, listCronJobs, updateCronJob, type CronJob } from '@/api/cron';
 import { listProjects } from '@/api/projects';
 import { jobName } from '@/lib/jobName';
-import { cn } from '@/lib/utils';
 import { attempt } from '@/store/toast';
 import JobForm from './JobForm';
-import JobRow, { columns } from './JobRow';
+import JobRow from './JobRow';
 
 async function loadJobs(signal: AbortSignal) {
   const [{ jobs }, { projects }] = await Promise.all([listCronJobs(undefined, signal), listProjects(signal)]);
@@ -35,46 +33,34 @@ export default function Schedule() {
   }, [loaded, hash]);
 
   const add = (
-    <Button disabled={!data} onClick={() => setEditing(null)}><PlusIcon size={16} /> {t('cron.add')}</Button>
+    <Button disabled={!data} onClick={() => setEditing(null)}>{t('cron.add')}</Button>
   );
   if (!data) {
-    return <Page title={t('nav.schedule')} actions={add}>{error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />}</Page>;
+    return <Page title={t('nav.schedule')} subtitle={t('nav.about.schedule')} actions={add}>{error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />}</Page>;
   }
 
   return (
-    <Page title={t('nav.schedule')} actions={add}>
-      {stale && <StaleNotice className="mb-4" onRetry={reload} />}
+    <Page title={t('nav.schedule')} subtitle={t('nav.about.schedule')} actions={add}>
+      {stale && <StaleNotice onRetry={reload} />}
       {data.jobs.length === 0 ? (
-        <div className="flex flex-col items-center py-12 text-center">
-          <p className="font-medium">{t('cron.noJobs')}</p>
-          <p className="mt-1 max-w-sm text-ink-2">{t('cron.noJobsHint')}</p>
-        </div>
+        <EmptyState title={t('cron.noJobs')} hint={t('cron.noJobsHint')} />
       ) : (
-        <>
-          <div aria-hidden className={cn('hidden h-7 items-center gap-x-3 border-b border-line text-ui text-ink-3 lg:grid', columns)}>
-            <span />
-            <span>{t('cron.job')}</span>
-            <span>{t('cron.schedule')}</span>
-            <span>{t('cron.project')}</span>
-            <span>{t('cron.lastRun')}</span>
-          </div>
-          <ul className="divide-y divide-line">
-            {data.jobs.map((job) => (
-              <JobRow
-                key={job.id}
-                job={job}
-                running={isRunning(job)}
-                unknown={isUnknown(job)}
-                onEdit={() => setEditing(job)}
-                onRun={() => run(job)}
-                onDelete={() => setDeleting(job)}
-                onToggle={async () => {
-                  if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) await reload();
-                }}
-              />
-            ))}
-          </ul>
-        </>
+        <List>
+          {data.jobs.map((job) => (
+            <JobRow
+              key={job.id}
+              job={job}
+              running={isRunning(job)}
+              unknown={isUnknown(job)}
+              onEdit={() => setEditing(job)}
+              onRun={() => run(job)}
+              onDelete={() => setDeleting(job)}
+              onToggle={async () => {
+                if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) await reload();
+              }}
+            />
+          ))}
+        </List>
       )}
       <p role="status" className="sr-only">{message} {data.jobs.some(isUnknown) && t('cron.resultUnknown')}</p>
 

@@ -1,329 +1,98 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import {
-  ArrowSquareOutIcon,
-  FolderOpenIcon,
-  PuzzlePieceIcon,
-  SparkleIcon,
-  StarIcon,
-} from '@phosphor-icons/react';
-import { Card, Badge, LoadError, Loading, StaleNotice, Tabs } from '@/components/ui';
+import { Button, EmptyState, List, LoadError, Loading, Row, Section, StaleNotice } from '@/components/ui';
+import { buttonClass } from '@/components/ui/Button';
 import { useLoad } from '@/hooks/useLoad';
-import {
-  listSkills, fetchSkillPresets,
-  type ProjectSkills, type SkillPreset,
-} from '@/api/skills';
-import { cn } from '@/lib/utils';
+import { fetchSkillPresets, listSkills, type ProjectSkills, type SkillPreset } from '@/api/skills';
+import { agentName } from '@/lib/names';
 
-type Tab = 'local' | 'recommended';
+const SHOWN = 8;
 
 export default function SkillList() {
-  const { t, i18n } = useTranslation();
-  const [tab, setTab] = useState<Tab>('local');
-  const [chosenProject, setChosenProject] = useState('');
+  const { t } = useTranslation();
   const local = useLoad(listSkills);
-  const recommended = useLoad(fetchSkillPresets, tab === 'recommended');
-
-  const projects = local.data?.projects || [];
-  const activeProject = projects.some((p) => p.project === chosenProject) ? chosenProject : projects[0]?.project || '';
-  const current = projects.find(p => p.project === activeProject);
-  const lang = i18n.language || 'en';
+  const suggested = useLoad(fetchSkillPresets);
+  const projects = [...(local.data?.projects || [])].sort((a, b) => a.project.localeCompare(b.project));
 
   return (
-    <div className="space-y-6">
-      <p className="text-sm text-ink-2">{t('skills.subtitle')}</p>
-
-      <Tabs label={t('nav.skills')} tabs={(['local', 'recommended'] as const).map((key) => ({ key, label: t(`skills.tab.${key}`) }))} value={tab} onChange={setTab} className="space-y-6">
-      {tab === 'local' && local.stale && <StaleNotice onRetry={local.reload} />}
-      {tab === 'local' && (!local.data ? (
-        local.error === undefined ? <Loading /> : <LoadError error={local.error} onRetry={local.reload} />
+    <>
+      {local.stale && <StaleNotice onRetry={local.reload} />}
+      {!local.data ? (
+        local.error === undefined ? <Loading rows={3} /> : <LoadError error={local.error} onRetry={local.reload} />
+      ) : projects.length === 0 ? (
+        <EmptyState title={t('skills.noSkills')} hint={t('skills.noSkillsHint')} />
       ) : (
-        <LocalSkills
-          projects={projects}
-          current={current}
-          activeProject={activeProject}
-          onSelectProject={setChosenProject}
-          t={t}
-        />
-      ))}
-      {tab === 'recommended' && recommended.stale && <StaleNotice onRetry={recommended.reload} />}
-      {tab === 'recommended' && (!recommended.data ? (
-        recommended.error === undefined
-          ? <Loading />
-          : <LoadError error={recommended.error} hint={t('skills.noPresetsHint')} onRetry={recommended.reload} />
-      ) : (
-        <RecommendedSkills presets={recommended.data.skills || []} t={t} lang={lang} />
-      ))}
-      </Tabs>
-    </div>
-  );
-}
-
-/* ── Local Skills ── */
-
-function LocalSkills({
-  projects, current, activeProject, onSelectProject, t,
-}: {
-  projects: ProjectSkills[];
-  current?: ProjectSkills;
-  activeProject: string;
-  onSelectProject: (name: string) => void;
-  t: (k: string, opts?: any) => string;
-}) {
-  if (projects.length === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-20 text-center">
-        <PuzzlePieceIcon size={22} className="text-ink-3 mb-3" />
-        <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('skills.noSkills')}</p>
-        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('skills.noSkillsHint')}</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex gap-6 items-start">
-      <div className="w-48 shrink-0 sticky top-4 max-h-[calc(100vh-8rem)] overflow-y-auto">
-        <p className="text-xs font-medium text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-2 px-2">
-          {t('skills.projects')}
-        </p>
-        <div className="space-y-0.5">
-          {projects.map(p => (
-            <button
-              key={p.project}
-              onClick={() => onSelectProject(p.project)}
-              className={cn(
-                'w-full flex items-center gap-2.5 px-3 py-2 rounded-xl text-sm transition-all text-left',
-                activeProject === p.project
-                  ? 'bg-accent/10 text-accent font-medium'
-                  : 'text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
-              )}
-            >
-              <FolderOpenIcon size={16} className="shrink-0" />
-              <div className="min-w-0 flex-1">
-                <div className="truncate">{p.project}</div>
-                <div className="text-xs text-gray-400 dark:text-gray-500">{p.agent_type}</div>
-              </div>
-              <Badge variant="outline" className="text-xs shrink-0">{p.skills?.length || 0}</Badge>
-            </button>
-          ))}
-        </div>
-      </div>
-
-      <div className="flex-1 min-w-0">
-        {current && (
-          <>
-            <div className="flex items-center gap-2 mb-4">
-              <h2 className="text-sm font-medium text-gray-900 dark:text-white">
-                {current.project}
-              </h2>
-              <Badge variant="info">{current.agent_type}</Badge>
-              <span className="text-xs text-gray-400">
-                {t('skills.skillCount', { count: current.skills?.length || 0 })}
-              </span>
-            </div>
-
-            {current.dirs && current.dirs.length > 0 && (
-              <div className="mb-4 rounded-xl bg-gray-50 dark:bg-white/[0.03] border border-gray-100 dark:border-white/[0.06] px-3 py-2">
-                <p className="text-xs font-medium text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-1">
-                  {t('skills.scanDirs')}
-                </p>
-                {current.dirs.map(d => (
-                  <p key={d} className="text-xs text-gray-500 dark:text-gray-400 font-mono truncate">{d}</p>
-                ))}
-              </div>
-            )}
-
-            {(!current.skills || current.skills.length === 0) ? (
-              <div className="flex flex-col items-center justify-center py-16 text-center">
-                <PuzzlePieceIcon size={22} className="text-ink-3 mb-3" />
-                <p className="text-sm text-gray-500 dark:text-gray-400">{t('skills.emptyProject')}</p>
-              </div>
-            ) : (
-              <div className="space-y-2">
-                {current.skills.map(s => (
-                  <Card key={s.name + s.source} className="!py-3">
-                    <div className="flex items-start gap-3">
-                      <div
-                        className={cn(
-                          'mt-0.5 w-8 h-8 rounded-lg flex items-center justify-center shrink-0',
-                          'bg-purple-50 dark:bg-purple-500/10 text-purple-500 dark:text-purple-400',
-                        )}
-                      >
-                        <PuzzlePieceIcon size={16} />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <h3 className="text-sm font-medium text-gray-900 dark:text-white">
-                          {s.display_name || s.name}
-                        </h3>
-                        {s.description && (
-                          <p className="mt-0.5 text-xs text-gray-500 dark:text-gray-400 line-clamp-2">
-                            {s.description}
-                          </p>
-                        )}
-                        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500 font-mono truncate">
-                          {s.source}
-                        </p>
-                      </div>
-                    </div>
-                  </Card>
-                ))}
-              </div>
-            )}
-          </>
-        )}
-      </div>
-    </div>
-  );
-}
-
-/* ── Recommended Skills ── */
-
-function RecommendedSkills({
-  presets, t, lang,
-}: {
-  presets: SkillPreset[];
-  t: (k: string, opts?: any) => string;
-  lang: string;
-}) {
-  if (presets.length === 0) {
-    return (
-      <div className="flex flex-col items-center justify-center py-20 text-center">
-        <SparkleIcon size={22} className="text-ink-3 mb-3" />
-        <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('skills.noPresets')}</p>
-      </div>
-    );
-  }
-
-  return (
-    <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-      {presets.map(s => (
-        <SkillPresetCard key={s.name} skill={s} t={t} lang={lang} />
-      ))}
-    </div>
-  );
-}
-
-/* ── Pricing Badge ── */
-
-function PricingBadge({ pricing, t }: { pricing: SkillPreset['pricing']; t: (k: string) => string }) {
-  if (!pricing) return null;
-
-  if (pricing.type === 'free') {
-    return (
-      <span className={cn(
-        'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold',
-        'bg-green-50 text-green-600 dark:bg-green-500/10 dark:text-green-400',
-      )}>
-        {t('skills.free')}
-      </span>
-    );
-  }
-
-  if (pricing.type === 'freemium') {
-    return (
-      <span className={cn(
-        'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold',
-        'bg-blue-50 text-blue-600 dark:bg-blue-500/10 dark:text-blue-400',
-      )}>
-        {t('skills.freemium')}
-      </span>
-    );
-  }
-
-  const price = pricing.price ?? 0;
-  const currency = pricing.currency || 'USD';
-  const symbol = currency === 'CNY' ? '¥' : currency === 'EUR' ? '€' : '$';
-
-  return (
-    <span className={cn(
-      'inline-flex items-center px-2 py-0.5 rounded-md text-xs font-semibold',
-      'bg-amber-50 text-amber-600 dark:bg-amber-500/10 dark:text-amber-400',
-    )}>
-      {symbol}{price}
-    </span>
-  );
-}
-
-/* ── Skill Card ── */
-
-function SkillPresetCard({
-  skill: s, t, lang,
-}: {
-  skill: SkillPreset;
-  t: (k: string) => string;
-  lang: string;
-}) {
-  return (
-    <Card className="relative overflow-hidden flex flex-col">
-      {s.featured && (
-        <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-xs font-bold px-2 py-0.5 rounded-bl-lg">
-          <StarIcon size={16} className="inline mr-0.5 -mt-0.5" />
-        </div>
+        projects.map((project) => <ProjectSection key={project.project} project={project} />)
       )}
 
-      {/* Body */}
-      <div className="space-y-3 flex-1">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h3 className="font-medium text-gray-900 dark:text-white">
-              {s.display_name || s.name}
-            </h3>
-            {s.version && (
-              <Badge variant="outline" className="text-xs">{s.version}</Badge>
-            )}
-            <PricingBadge pricing={s.pricing} t={t} />
-          </div>
-          {(s.description || s.description_zh) && (
-            <p className="mt-1.5 text-sm text-gray-500 dark:text-gray-400 line-clamp-2">
-              {lang.startsWith('zh') && s.description_zh ? s.description_zh : s.description}
-            </p>
-          )}
-        </div>
-
-        {s.tags && s.tags.length > 0 && (
-          <div className="flex flex-wrap gap-1">
-            {s.tags.map(tag => (
-              <Badge key={tag} variant="success" className="text-xs">{tag}</Badge>
-            ))}
-          </div>
+      <Section title={t('skills.tab.recommended')}>
+        {suggested.stale && <StaleNotice className="mb-3" onRetry={suggested.reload} />}
+        {!suggested.data ? (
+          suggested.error === undefined
+            ? <Loading rows={3} />
+            : <LoadError error={suggested.error} hint={t('skills.noPresetsHint')} onRetry={suggested.reload} />
+        ) : !suggested.data.skills?.length ? (
+          <EmptyState title={t('skills.noPresets')} />
+        ) : (
+          <List>{suggested.data.skills.map((skill) => <SuggestedRow key={skill.name} skill={skill} />)}</List>
         )}
-      </div>
+      </Section>
+    </>
+  );
+}
 
-      {/* Footer: source + author left, download right */}
-      <div className="flex items-center justify-between mt-4 pt-3 border-t border-gray-100 dark:border-white/[0.06]">
-        <div className="flex items-center gap-3 text-xs text-gray-400 dark:text-gray-500 min-w-0">
-          {s.source && (
-            <span className="inline-flex items-center gap-1 shrink-0">
-              {t('skills.source')}:
-              {s.source.url ? (
-                <a
-                  href={s.source.url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="text-accent hover:underline"
-                >
-                  {s.source.name || s.source.provider}
-                </a>
-              ) : (
-                <span>{s.source.name || s.source.provider}</span>
-              )}
-            </span>
-          )}
-          {s.author && (
-            <span className="truncate">{t('skills.author')}: {s.author}</span>
-          )}
+/** The skills that the agent of a project finds in its folders. */
+function ProjectSection({ project }: { project: ProjectSkills }) {
+  const { t } = useTranslation();
+  const [all, setAll] = useState(false);
+  const skills = project.skills || [];
+  return (
+    <Section title={project.project} count={skills.length} hint={t('skills.foundBy', { agent: agentName(project.agent_type) })}>
+      {skills.length === 0 ? (
+        <EmptyState title={t('skills.noSkills')} hint={t('skills.noSkillsHint')} />
+      ) : (
+        <List>
+          {(all ? skills : skills.slice(0, SHOWN)).map((skill) => (
+            <Row key={skill.name + skill.source} title={skill.display_name || skill.name}>
+              {skill.description && <p className="line-clamp-2 text-ui text-ink-2">{skill.description}</p>}
+              <p className="truncate text-ui text-ink-3">{skill.source}</p>
+            </Row>
+          ))}
+        </List>
+      )}
+      {!all && skills.length > SHOWN && (
+        <div className="mt-3 flex justify-center">
+          <Button variant="secondary" size="sm" onClick={() => setAll(true)}>{t('skills.showAll', { count: skills.length })}</Button>
         </div>
-        {s.url && (
-          <a
-            href={s.url}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-accent hover:bg-accent/10 transition-colors shrink-0"
-          >
-            {t('skills.download')} <ArrowSquareOutIcon size={16} />
-          </a>
-        )}
-      </div>
-    </Card>
+      )}
+    </Section>
+  );
+}
+
+function price(pricing: SkillPreset['pricing'], t: (key: string) => string) {
+  if (!pricing) return undefined;
+  if (pricing.type !== 'paid') return t(`skills.${pricing.type}`);
+  const currency = pricing.currency || 'USD';
+  return `${{ CNY: '¥', EUR: '€' }[currency] ?? '$'}${pricing.price ?? 0}`;
+}
+
+function SuggestedRow({ skill }: { skill: SkillPreset }) {
+  const { t, i18n } = useTranslation();
+  const description = (i18n.language.startsWith('zh') && skill.description_zh) || skill.description;
+  const name = skill.display_name || skill.name;
+  const from = skill.source?.name || skill.source?.provider;
+  return (
+    <Row
+      title={name}
+      meta={price(skill.pricing, t)}
+      actions={skill.url && (
+        <a href={skill.url} target="_blank" rel="noopener noreferrer" aria-label={`${t('skills.download')}: ${name}`} className={buttonClass('secondary', 'sm')}>
+          {t('skills.download')}
+        </a>
+      )}
+    >
+      {description && <p className="line-clamp-2 text-ui text-ink-2">{description}</p>}
+      <p className="truncate text-ui text-ink-3">{[skill.version, skill.author, from !== skill.author && from].filter(Boolean).join(' · ')}</p>
+    </Row>
   );
 }

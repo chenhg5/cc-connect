@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
 import { CaretRightIcon } from '@phosphor-icons/react';
-import { Button } from '@/components/ui';
+import { Button, IconButton } from '@/components/ui';
 import CardSelect from './CardSelect';
 import Markdown from './Markdown';
 import type { ButtonData, ChatMessage } from './messages';
@@ -36,16 +36,13 @@ function Element({ element: el, onAction }: { element: any; onAction: OnAction }
     case 'list_item': return (
       <div className="flex items-center gap-3 border-b border-line pb-3">
         <p className="min-w-0 flex-1 whitespace-pre-wrap break-words text-ink-2"><Bold text={el.text ?? ''} /></p>
-        {el.btn_text && (
-          <Button
-            size="sm"
-            variant={el.btn_type === 'primary' ? 'primary' : 'secondary'}
-            // The symbol says nothing to a screen reader, and it is one that some systems draw as an emoji.
-            aria-label={el.btn_text === '▶' ? /\*\*(.+?)\*\*/.exec(el.text)?.[1] : undefined}
-            onClick={() => onAction(el.btn_value)}
-          >
-            {el.btn_text === '▶' ? <CaretRightIcon size={16} /> : el.btn_text}
-          </Button>
+        {/* The symbol says nothing to a screen reader, and it is one that some systems draw as an emoji. */}
+        {el.btn_text === '▶' ? (
+          <IconButton size="sm" label={/\*\*(.+?)\*\*/.exec(el.text)?.[1] ?? el.btn_text} onClick={() => onAction(el.btn_value)}>
+            <CaretRightIcon size={16} />
+          </IconButton>
+        ) : el.btn_text && (
+          <Button size="sm" variant={el.btn_type === 'primary' ? 'primary' : 'secondary'} onClick={() => onAction(el.btn_value)}>{el.btn_text}</Button>
         )}
       </div>
     );

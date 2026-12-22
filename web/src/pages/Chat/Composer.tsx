@@ -110,7 +110,7 @@ export default function Composer({ to, connected, working, onSend }: ComposerPro
   };
 
   return (
-    <div ref={root} onBlur={(e) => { if (e.relatedTarget && !root.current?.contains(e.relatedTarget)) setShown('closed'); }} className="relative mx-auto w-full max-w-[720px]">
+    <div ref={root} onBlur={(e) => { if (e.relatedTarget && !root.current?.contains(e.relatedTarget)) setShown('closed'); }} className="relative">
       {open && (
         <div
           ref={list}

@@ -2,7 +2,7 @@ import { useId, useRef } from 'react';
 import type { KeyboardEvent } from 'react';
 import { moveHighlight } from '@/lib/listbox';
 import { cn } from '@/lib/utils';
-import { labelClass } from './Input';
+import { Field } from './Fields';
 import { Marker } from './Marker';
 
 interface SegmentedProps<T extends string> {
@@ -28,9 +28,8 @@ export function Segmented<T extends string>({ label, value, onChange, options }:
   };
 
   return (
-    <div className="space-y-1.5">
-      <p id={id} className={labelClass}>{label}</p>
-      <div ref={ref} role="radiogroup" aria-labelledby={id} onKeyDown={onKeyDown} className="flex gap-0.5 rounded-lg bg-group p-0.5">
+    <Field label={label} labelId={id} noteId={`${id}-hint`}>
+      <div ref={ref} role="radiogroup" aria-labelledby={id} onKeyDown={onKeyDown} className="flex gap-0.5 rounded-md bg-gray-100 p-0.5 dark:bg-group">
         {options.map((option) => {
           const selected = option.value === value;
           return (
@@ -42,7 +41,7 @@ export function Segmented<T extends string>({ label, value, onChange, options }:
               tabIndex={selected ? 0 : -1}
               onClick={() => onChange(option.value)}
               className={cn(
-                'relative isolate h-10 min-w-0 flex-1 truncate rounded-md px-3 text-sm font-medium transition-colors duration-150 md:h-7 md:text-ui',
+                'relative isolate h-10 min-w-0 flex-1 truncate rounded px-3 text-sm font-medium transition-colors duration-150 md:h-7 md:text-ui',
                 selected ? 'text-ink' : 'text-ink-2 hover:text-ink',
               )}
             >
@@ -52,6 +51,6 @@ export function Segmented<T extends string>({ label, value, onChange, options }:
           );
         })}
       </div>
-    </div>
+    </Field>
   );
 }

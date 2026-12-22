@@ -1,7 +1,7 @@
 import { useEffect, useImperativeHandle, useRef, useState, type Ref } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ArrowDownIcon, ChatCircleIcon } from '@phosphor-icons/react';
-import { TypingBubble } from '@/components/ui';
+import { ArrowDownIcon } from '@phosphor-icons/react';
+import { columnClass, scrollClass } from '@/components/Layout/Page';
 import { messageTime } from '@/lib/shortTime';
 import { cn } from '@/lib/utils';
 import AgentContent from './AgentCard';
@@ -56,7 +56,7 @@ export default function MessageList({ messages, typing, agent, onAction, ref }: 
   };
 
   return (
-    <div className="relative -mx-4 min-h-0 flex-1 md:-mx-8">
+    <div className="relative min-h-0 flex-1">
       <div
         ref={scroller}
         onScroll={onScroll}
@@ -64,12 +64,11 @@ export default function MessageList({ messages, typing, agent, onAction, ref }: 
         aria-label={t('chat.messages')}
         aria-busy={streaming || undefined}
         tabIndex={0}
-        className="h-full overflow-y-auto overscroll-contain px-4 -outline-offset-2 md:px-8"
+        className={cn('h-full -outline-offset-2', scrollClass)}
       >
-        <div ref={content} className="mx-auto flex min-h-full max-w-[720px] flex-col gap-5 py-6">
+        <div ref={content} className={cn(columnClass, 'flex min-h-full flex-col gap-5 py-6')}>
           {messages.length === 0 && !typing && (
             <div className="m-auto flex flex-col items-center text-center">
-              <ChatCircleIcon size={22} className="mb-3 text-ink-3" />
               <p className="font-medium text-ink">{t('chat.emptyHint')}</p>
               <p className="mt-1 text-ink-2">{t('chat.slashHint')}</p>
             </div>
@@ -82,7 +81,7 @@ export default function MessageList({ messages, typing, agent, onAction, ref }: 
               {message.role === 'user' ? <Own message={message} /> : <Answer message={message} agent={agent} onAction={onAction} />}
             </div>
           ))}
-          {typing && !streaming && <div role="status" aria-label={t('chat.working', { agent })}><TypingBubble /></div>}
+          {typing && !streaming && <p role="status" aria-label={t('chat.working', { agent })} className="loading"><span className="thinking">{t('chat.working', { agent })}</span></p>}
         </div>
       </div>
       {away && (
@@ -102,7 +101,7 @@ export default function MessageList({ messages, typing, agent, onAction, ref }: 
 function Own({ message }: { message: ChatMessage }) {
   const { t } = useTranslation();
   return (
-    <div className="ml-auto max-w-[85%] whitespace-pre-wrap break-words rounded-[18px] rounded-br-[6px] bg-gray-100 px-4 py-2.5 text-base text-ink dark:bg-control md:text-sm">
+    <div className="ml-auto max-w-[min(85%,640px)] whitespace-pre-wrap break-words rounded-[18px] rounded-br-[6px] bg-gray-100 px-4 py-2.5 text-base text-ink dark:bg-control md:text-sm">
       <span className="sr-only">{t('chat.you')}: </span>
       {message.content || t('chat.unsupportedMessage')}
     </div>

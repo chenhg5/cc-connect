@@ -70,7 +70,7 @@ export interface WorkspaceBinding {
 export const listAgentTypes = () => api.get<{ agents: string[]; platforms: string[] }>('/agents');
 
 export const listProjects = (signal?: AbortSignal) => api.get<{ projects: ProjectSummary[] }>('/projects', undefined, signal);
-export const getProject = (name: string) => api.get<ProjectDetail>(`/projects/${name}`);
+export const getProject = (name: string, signal?: AbortSignal) => api.get<ProjectDetail>(`/projects/${name}`, undefined, signal);
 export const updateProject = (name: string, body: ProjectSettingsUpdate) => api.patch(`/projects/${name}`, body);
 
 export const addPlatformToProject = (projectName: string, body: {

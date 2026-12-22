@@ -1,13 +1,13 @@
 import { useId, useRef, useState } from 'react';
-import type { KeyboardEvent, ReactNode } from 'react';
+import type { KeyboardEvent } from 'react';
 import { DotsThreeIcon } from '@phosphor-icons/react';
 import { usePopupPlacement } from '@/hooks/usePopupPlacement';
 import { findByText, moveHighlight } from '@/lib/listbox';
 import { cn } from '@/lib/utils';
+import { IconButton } from './Button';
 
 export interface MenuItem {
   label: string;
-  icon?: ReactNode;
   onSelect: () => void;
   /** For something that can't be undone. */
   danger?: boolean;
@@ -64,10 +64,10 @@ export function Menu({ label, items }: MenuProps) {
 
   return (
     <>
-      <button
+      <IconButton
         ref={buttonRef}
-        type="button"
-        aria-label={label}
+        size="sm"
+        label={label}
         aria-haspopup="menu"
         aria-expanded={open}
         aria-controls={id}
@@ -77,13 +77,10 @@ export function Menu({ label, items }: MenuProps) {
           e.preventDefault();
           openAt(e.key === 'ArrowDown' ? 'first' : 'last');
         }}
-        className={cn(
-          'flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink active:bg-press md:h-7 md:w-7',
-          open && 'bg-press text-ink',
-        )}
+        className={open ? '!bg-press !text-ink' : undefined}
       >
         <DotsThreeIcon size={18} weight="bold" />
-      </button>
+      </IconButton>
       <div
         ref={listRef}
         id={id}
@@ -118,7 +115,6 @@ export function Menu({ label, items }: MenuProps) {
               item.disabled && 'cursor-default opacity-45',
             )}
           >
-            {item.icon}
             {item.label}
           </button>
         ))}

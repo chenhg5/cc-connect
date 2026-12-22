@@ -16,7 +16,7 @@ export default function CommandDialog({ run, onClose, onAction }: CommandDialogP
   const command = commands.find((c) => c.cmd === run?.command);
   return (
     <Modal open={!!run} onClose={onClose} title={run?.answer?.card?.header?.title || (command ? t(command.labelKey) : '')}>
-      {run?.answer ? <AgentContent heading={false} key={run.answer.id} message={run.answer} onAction={onAction} /> : <Loading className="py-8" />}
+      {run?.answer ? <AgentContent heading={false} key={run.answer.id} message={run.answer} onAction={onAction} /> : <Loading bare rows={3} />}
     </Modal>
   );
 }

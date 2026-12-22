@@ -1,6 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { Input, Select, TimePicker } from '@/components/ui';
-import { labelClass } from '@/components/ui/Input';
+import { Input, Select, TimePicker, ToggleGroup } from '@/components/ui';
+import { labelClass } from '@/components/ui/Fields';
 import { buildCron, describeCron, weekdayNames, type Schedule } from '@/lib/schedule';
 import { cn } from '@/lib/utils';
 
@@ -84,30 +84,14 @@ export default function SchedulePicker({ value, onChange, error }: Props) {
           )}
         </div>
         {value.kind === 'weekly' && (
-          <div role="group" aria-label={t('cron.days')} className="flex gap-1">
-            {weekdayNames(i18n.language, 'short').map(({ day, name }) => {
-              const on = value.days.includes(day);
-              return (
-                <button
-                  key={day}
-                  type="button"
-                  aria-pressed={on}
-                  // One day has to stay.
-                  aria-disabled={on && value.days.length === 1}
-                  onClick={() => {
-                    const days = on ? value.days.filter((d) => d !== day) : [...value.days, day].sort((a, b) => a - b);
-                    if (days.length > 0) onChange({ ...value, days });
-                  }}
-                  className={cn(
-                    'h-11 min-w-0 flex-1 truncate rounded-md border text-ui font-medium transition-colors duration-100 md:h-8',
-                    on ? 'border-accent bg-accent text-accent-on' : 'border-control-line bg-control text-ink-2 hover:border-ink-3 hover:text-ink',
-                  )}
-                >
-                  {name}
-                </button>
-              );
-            })}
-          </div>
+          <ToggleGroup
+            aria-label={t('cron.days')}
+            fill
+            required
+            options={weekdayNames(i18n.language, 'short').map(({ day, name }) => ({ value: day, label: name }))}
+            values={value.days}
+            onChange={(days) => onChange({ ...value, days: [...days].sort((a, b) => a - b) })}
+          />
         )}
         <p id="schedule-note" className={cn('text-sm md:text-ui', error ? 'text-bad' : 'text-ink-2')}>
           {error ?? (value.kind === 'custom' && words === value.expr.trim() ? t('cron.expressionHint') : t('cron.serverTime', { schedule: words }))}

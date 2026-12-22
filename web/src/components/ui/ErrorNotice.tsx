@@ -4,6 +4,7 @@ import { useTranslation } from 'react-i18next';
 import { copyText } from '@/lib/clipboard';
 import { actionErrorKey, errorDetail } from '@/lib/errorMessage';
 import { cn } from '@/lib/utils';
+import { IconButton } from './Button';
 
 /** The original error text, closed until someone asks for it, with a button to copy it. */
 export function ErrorDetails({ error, className }: { error: unknown; className?: string }) {
@@ -28,14 +29,9 @@ export function ErrorDetails({ error, className }: { error: unknown; className?:
         <p className="max-h-32 min-w-0 flex-1 overflow-y-auto whitespace-pre-wrap break-words py-1 font-mono text-xs text-ink-2">
           {detail}
         </p>
-        <button
-          type="button"
-          onClick={copy}
-          aria-label={t(copied ? 'errors.copied' : 'errors.copyDetails')}
-          className="flex h-9 w-9 shrink-0 items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink md:h-7 md:w-7"
-        >
+        <IconButton size="sm" label={t(copied ? 'errors.copied' : 'errors.copyDetails')} onClick={copy}>
           {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
-        </button>
+        </IconButton>
       </div>
       <span role="status" className="sr-only">{copied ? t('errors.copied') : ''}</span>
     </details>

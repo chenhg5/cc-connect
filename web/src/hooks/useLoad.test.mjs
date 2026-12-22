@@ -15,24 +15,24 @@ const project = { name: 'demo', settings: {}, workspace_mode: 'multi-workspace',
 for (const { what, route, path, go, good, shows, empty } of [
   { what: 'home', route: '/', path: '/status', good: { uptime_seconds: 7200 }, shows: 'Running for 2 hours' },
   { what: 'projects', route: '/projects', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay', empty: 'No projects configured' },
-  { what: 'chats', route: '/chats', path: '/projects', good: { projects: [{ name: 'relay' }] }, shows: 'relay' },
+  { what: 'chats', route: '/chats', path: '/projects', good: { projects: [] }, shows: 'No projects yet' },
   { what: 'jobs', route: '/schedule', path: '/cron', good: { jobs: [job('Morning')] }, shows: 'Morning', empty: 'No scheduled jobs' },
   { what: 'providers', route: '/settings/providers', path: '/providers', good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No providers configured' },
-  { what: 'suggested providers', route: '/settings/providers', path: '/providers/presets', go: (p) => openTab(p, 'Presets'), good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No presets available' },
+  { what: 'suggested providers', route: '/settings/providers', path: '/providers/presets', good: { providers: [{ name: 'relay' }] }, shows: 'relay', empty: 'No presets available' },
   { what: 'skills', route: '/settings/skills', path: '/skills', good: { projects: [{ project: 'relay', skills: [] }] }, shows: 'relay' },
-  { what: 'raw configuration', route: '/settings', path: '/config', go: (p) => press(p, /Raw Config/), good: { log: 'debug' }, shows: '"log": "debug"' },
+  { what: 'raw configuration', route: '/settings', path: '/config', go: (p) => press(p, 'View'), good: { log: 'debug' }, shows: '"log": "debug"' },
   { what: 'channel bindings', route: '/projects/demo', path: '/projects/demo/workspaces', go: (p) => openTab(p, 'Workspaces'), good: { bindings: [{ channel_key: 'k', channel_name: 'relay', workspace: '/w/a' }] }, shows: 'relay', empty: 'No channels are bound' },
 ]) {
   test(`a failure to load the ${what} is not shown as empty, and Retry loads them`, async () => {
     let answer = refusal(500, 'disk error');
     const page = await app.open(route, { api: { '/projects/demo': project, '/projects': { projects: [] }, [path]: () => answer } });
     await go?.(page);
-    const alert = main(page).getByRole('alert');
+    const alert = page.getByRole('alert');
     await alert.getByText("This couldn't be loaded").waitFor();
     if (empty) assert.equal(await page.getByText(empty).count(), 0);
     answer = good;
     await alert.getByRole('button', { name: 'Retry' }).click();
-    await main(page).getByText(shows).first().waitFor();
+    await page.locator('main, [role=dialog]').getByText(shows).first().waitFor();
     assert.equal(await alert.count(), 0);
     await page.context().close();
   });
@@ -122,50 +122,36 @@ test('another project cancels the requests for the one before it', async () => {
   await page.context().close();
 });
 
-test('a refresh cancelled by closing a section is made up for when it opens again', async () => {
-  let log = 'debug';
-  const page = await app.open('/settings', { api: { '/config': () => ({ log }) } });
-  await press(page, /Raw Config/);
-  await page.getByText('"log": "debug"').waitFor();
-  log = 'warn';
-  const held = await hold(page, '/config');
+test('leaving a tab cancels its refresh, and the tab loads again when it opens', async () => {
+  let name = 'first';
+  const page = await app.open('/projects/demo', { api: { '/projects/demo': project, '/projects/demo/workspaces': () => ({ bindings: [{ channel_key: 'k', channel_name: name, workspace: '/w' }] }) } });
+  await openTab(page, 'Workspaces');
+  await main(page).getByText('first').waitFor();
+  name = 'second';
+  const held = await hold(page, '/projects/demo/workspaces');
   await page.getByRole('button', { name: 'Refresh' }).click();
   await held.arrive(1);
-  await press(page, /Raw Config/);
+  await openTab(page, 'Overview');
   await held.cancel(1);
-  await page.unroute('**/api/v1/config');
-  await press(page, /Raw Config/);
-  await page.getByText('"log": "warn"').waitFor();
+  await page.unroute('**/api/v1/projects/demo/workspaces');
+  await openTab(page, 'Workspaces');
+  await main(page).getByText('second').waitFor();
   await page.context().close();
 });
 
-test('suggestions and the raw configuration are only loaded once they are opened', async () => {
-  const asked = [];
-  const note = (name) => () => { asked.push(name); return {}; };
-  const api = { '/providers/presets': note('presets'), '/config': note('config') };
-  const providers = await app.open('/settings/providers', { api });
-  assert.deepEqual(asked, []);
-  await openTab(providers, 'Presets');
-  await providers.getByText('No presets available').waitFor();
-  await openTab(providers, 'My Providers');
-  await openTab(providers, 'Presets');
-  await providers.getByText('No presets available').waitFor();
-  assert.deepEqual(asked, ['presets']);
-  await providers.context().close();
-
-  const system = await app.open('/settings', { api });
-  assert.deepEqual(asked, ['presets']);
-  await press(system, /Raw Config/);
-  await main(system).locator('pre').waitFor();
-  assert.deepEqual(asked, ['presets', 'config']);
-  await system.context().close();
+test('the configuration file is only read once it is opened', async () => {
+  let calls = 0;
+  const page = await app.open('/settings', { api: { '/config': () => { calls++; return {}; } } });
+  assert.equal(calls, 0);
+  await press(page, 'View');
+  await page.getByRole('dialog', { name: 'Configuration file' }).locator('pre').waitFor();
+  assert.equal(calls, 1);
+  await page.context().close();
 });
 
 test('changing the language does not load everything again', async () => {
   let calls = 0;
-  const page = await app.open('/settings', { api: { '/config': () => { calls++; return { log: 'debug' }; } } });
-  await press(page, /Raw Config/);
-  await page.getByText('"log": "debug"').waitFor();
+  const page = await app.open('/settings', { api: { '/settings': () => { calls++; return { language: 'en' }; } } });
   await page.getByRole('combobox', { name: 'Interface language' }).click();
   await page.getByRole('option', { name: 'Español' }).click();
   await page.getByRole('heading', { name: 'Ajustes', exact: true }).waitFor();

@@ -1,11 +1,10 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { CaretDownIcon, EyeIcon, EyeSlashIcon } from '@phosphor-icons/react';
-import { Button, ErrorNotice, Input, ModalFooter, Select, SwitchField } from '@/components/ui';
+import { CaretRightIcon } from '@phosphor-icons/react';
+import { Button, ErrorNotice, Input, ModalFooter, SecretInput, Select, SwitchField } from '@/components/ui';
 import { addPlatformToProject } from '@/api/projects';
 import { validateCloudWebForm } from '@/lib/cloudWebFormValidation';
 import { platformMeta, type FieldDef } from '@/lib/platformMeta';
-import { cn } from '@/lib/utils';
 
 interface Props {
   platformType: string;
@@ -28,18 +27,9 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
     }
     return {};
   });
-  const [showAdvanced, setShowAdvanced] = useState(false);
   const [saving, setSaving] = useState(false);
   const [problem, setProblem] = useState('');
   const [saveError, setSaveError] = useState<unknown>(null);
-
-  if (!meta) {
-    return (
-      <div className="py-4 text-center text-sm text-gray-500">
-        {t('setup.unsupportedPlatform', 'Unsupported platform type: {{type}}', { type: platformType })}
-      </div>
-    );
-  }
 
   function fieldVisible(f: FieldDef): boolean {
     if (!f.showWhen) return true;
@@ -98,26 +88,24 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
 
   return (
     <form noValidate onSubmit={e => { e.preventDefault(); handleSave(); }} className="space-y-4">
-      <p className="text-sm font-medium text-gray-900 dark:text-white">{meta.label}</p>
+      <p className="font-medium">{meta.label}</p>
 
       {basicFields.map(f => (
         <FieldInput key={f.key} field={f} value={values[f.key]} onChange={v => set(f.key, v)} t={t} />
       ))}
 
       {advancedFields.length > 0 && (
-        <>
-          <button
-            type="button"
-            onClick={() => setShowAdvanced(!showAdvanced)}
-            className="flex items-center gap-1 text-xs text-gray-500 hover:text-gray-700 dark:hover:text-gray-300"
-          >
-            <CaretDownIcon size={16} className={cn('transition-transform', showAdvanced && 'rotate-180')} />
-            {t('setup.advancedOptions', 'Advanced options')} ({advancedFields.length})
-          </button>
-          {showAdvanced && advancedFields.map(f => (
-            <FieldInput key={f.key} field={f} value={values[f.key]} onChange={v => set(f.key, v)} t={t} />
-          ))}
-        </>
+        <details className="group/more">
+          <summary className="-ml-1 inline-flex h-11 cursor-pointer list-none items-center gap-1 rounded pr-1 text-ui text-ink-2 hover:text-ink md:h-7 [&::-webkit-details-marker]:hidden">
+            <CaretRightIcon size={16} className="transition-transform duration-150 group-open/more:rotate-90" />
+            {t('setup.advancedOptions')}
+          </summary>
+          <div className="space-y-4 pt-3">
+            {advancedFields.map((f) => (
+              <FieldInput key={f.key} field={f} value={values[f.key]} onChange={(v) => set(f.key, v)} t={t} />
+            ))}
+          </div>
+        </details>
       )}
 
       {problem && <ErrorNotice title={problem} message="" />}
@@ -125,14 +113,13 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
 
       <ModalFooter>
         <Button variant="secondary" disabled={saving} onClick={onCancel}>{t('common.back')}</Button>
-        <Button type="submit" loading={saving}>{t('setup.addPlatform', 'Add platform')}</Button>
+        <Button type="submit" loading={saving}>{t('setup.addPlatform')}</Button>
       </ModalFooter>
     </form>
   );
 }
 
 function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any; onChange: (v: any) => void; t: (key: string) => string }) {
-  const [showPwd, setShowPwd] = useState(false);
   const label = field.required
     ? <>{t(field.labelKey)} <span className="text-bad" aria-hidden="true">*</span></>
     : t(field.labelKey);
@@ -154,33 +141,10 @@ function FieldInput({ field, value, onChange, t }: { field: FieldDef; value: any
     return <SwitchField label={t(field.labelKey)} hint={hint} checked={!!value} onChange={onChange} />;
   }
 
-  const isPassword = field.type === 'password';
-  const input = (
-    <Input
-      label={label}
-      hint={hint}
-      type={isPassword && !showPwd ? 'password' : field.type === 'number' ? 'number' : 'text'}
-      value={value || ''}
-      onChange={e => onChange(field.type === 'number' ? (e.target.value ? Number(e.target.value) : '') : e.target.value)}
-      placeholder={field.placeholder}
-      aria-required={field.required || undefined}
-      className={isPassword ? 'pr-10' : undefined}
-    />
-  );
-  if (!isPassword) return input;
-
-  return (
-    <div className="relative">
-      {input}
-      <button
-        type="button"
-        onClick={() => setShowPwd(!showPwd)}
-        aria-label={t('common.showPassword')}
-        aria-pressed={showPwd}
-        className="absolute right-2 top-[30px] flex h-9 w-7 items-center justify-center rounded text-ink-3 hover:text-ink md:top-[28px] md:h-7"
-      >
-        {showPwd ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}
-      </button>
-    </div>
-  );
+  const common = { label, hint, placeholder: field.placeholder, 'aria-required': field.required || undefined };
+  if (field.type === 'password') return <SecretInput {...common} value={value || ''} onChange={(e) => onChange(e.target.value)} />;
+  if (field.type === 'number') {
+    return <Input {...common} type="number" value={value || ''} onChange={(e) => onChange(e.target.value ? Number(e.target.value) : '')} />;
+  }
+  return <Input {...common} value={value || ''} onChange={(e) => onChange(e.target.value)} autoComplete="off" />;
 }

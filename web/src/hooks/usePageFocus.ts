@@ -17,8 +17,8 @@ export function usePageFocus() {
     // An old address that leads to its new one isn't a step that someone took.
     if (type === 'REPLACE') return;
     const main = document.querySelector('main');
-    // The page may have put it in a field already.
-    if (main?.contains(document.activeElement) && document.activeElement?.matches('input, textarea')) return;
+    // The page may have put it in a field already, and links that work like tabs keep it.
+    if (main?.contains(document.activeElement) && document.activeElement?.matches('input, textarea, nav a')) return;
     main?.querySelector('h1')?.focus({ preventScroll: true });
   }, [pathname, type]);
 }

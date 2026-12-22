@@ -4,7 +4,8 @@ import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { usePopupPlacement } from '@/hooks/usePopupPlacement';
 import { findByText, moveHighlight } from '@/lib/listbox';
-import { FieldNote, fieldClass, fieldHeight, labelClass } from './Input';
+import { Field } from './Fields';
+import { fieldClass, fieldHeight } from './Input';
 
 export interface SelectOption {
   value: string;
@@ -101,8 +102,7 @@ export function Select({ value, onChange, options, label, hint, error, placehold
   };
 
   return (
-    <div className="space-y-1.5">
-      {label && <label htmlFor={id} className={labelClass}>{label}</label>}
+    <Field label={label} htmlFor={id} noteId={`${id}-hint`} hint={hint} error={error}>
       <button
         ref={buttonRef}
         id={id}
@@ -157,7 +157,6 @@ export function Select({ value, onChange, options, label, hint, error, placehold
           </div>
         ))}
       </div>
-      <FieldNote id={`${id}-hint`} hint={hint} error={error} />
-    </div>
+    </Field>
   );
 }

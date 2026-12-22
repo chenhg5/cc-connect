@@ -27,13 +27,13 @@ function Item({ to, icon: ItemIcon, children, end, aside }: ItemProps) {
       to={to}
       end={end}
       className={({ isActive }) => cn(
-        'group relative isolate flex h-9 items-center gap-2.5 rounded-md px-2.5 text-sm font-medium transition-colors duration-100',
-        isActive ? 'text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink active:bg-press',
+        'group relative isolate flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors duration-100',
+        isActive ? 'font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink active:bg-press',
       )}
     >
       {({ isActive }) => (
         <>
-          {isActive && <Marker group="sidebar" />}
+          {isActive && <Marker group="sidebar" className="bg-card shadow-sm dark:bg-selected dark:shadow-none" />}
           <ItemIcon size={18} className="shrink-0" />
           <span className="min-w-0 flex-1 truncate">{children}</span>
           {aside}
@@ -45,7 +45,7 @@ function Item({ to, icon: ItemIcon, children, end, aside }: ItemProps) {
 
 /** A project, and its latest chats when the project or one of its chats is open. */
 function Project({ project: { name, lastActive, chats = [] }, open, openChat }: { project: NavProject; open: boolean; openChat?: string }) {
-  const { i18n } = useTranslation();
+  const { t, i18n } = useTranslation();
   return (
     <li>
       <Item
@@ -69,7 +69,7 @@ function Project({ project: { name, lastActive, chats = [] }, open, openChat }: 
                 aria-current={chat.id === openChat ? 'true' : undefined}
                 className="flex h-8 items-center rounded-md px-2 text-ui text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink active:bg-press aria-[current]:font-medium aria-[current]:text-ink"
               >
-                <span className="truncate">{chatTitle(chat)}</span>
+                <span className="truncate">{chatTitle(chat, t('chat.untitled'))}</span>
               </Link>
             </li>
           ))}
@@ -89,30 +89,30 @@ export default function Sidebar({ projects, failedJobs, server }: NavStatus) {
   );
 
   return (
-    <aside className="hidden w-60 shrink-0 select-none flex-col border-r border-line bg-side md:flex">
-      <div className="flex h-[60px] shrink-0 items-center gap-2.5 px-5 text-base font-semibold tracking-tight">
+    <aside className="hidden w-60 shrink-0 select-none flex-col bg-side md:flex">
+      <div className="flex h-16 shrink-0 items-center gap-2.5 px-5 text-base font-semibold tracking-tight">
         <Logo className="h-7 w-7" /> CC-Connect
       </div>
       <nav aria-label={t('nav.navigation')} className="flex min-h-0 flex-1 flex-col px-3">
-        <div className="space-y-0.5 pb-3">
+        <div className="space-y-0.5 pb-4">
           {place('home')}
           {place('chats')}
           {place('schedule', failedJobs > 0 && (
             <span className="shrink-0 rounded bg-bad/10 px-1.5 text-xs text-bad">{t('nav.failed', { count: failedJobs })}</span>
           ))}
         </div>
-        <div className="border-t border-line pt-3">
+        <div>
           <NavLink
             to={places.projects.path}
             end
             className={({ isActive }) => cn(
-              'relative isolate flex h-8 items-center justify-between rounded-md px-2.5 font-mono text-xs uppercase tracking-wide transition-colors duration-100',
+              'relative isolate flex h-8 items-center justify-between rounded-md px-2.5 text-xs transition-colors duration-100',
               isActive ? 'text-ink' : 'text-ink-3 hover:bg-hover hover:text-ink active:bg-press',
             )}
           >
             {({ isActive }) => (
               <>
-                {isActive && <Marker group="sidebar" />}
+                {isActive && <Marker group="sidebar" className="bg-card shadow-sm dark:bg-selected dark:shadow-none" />}
                 {t('nav.projects')}
                 {projects.length > 0 && <span aria-hidden="true">{projects.length}</span>}
               </>

@@ -30,13 +30,17 @@ const places = {
   '/': {},
   '/projects': { 'new project': (p) => click(p, 'button', 'Add project') },
   '/projects/demo': {
-    providers: (p) => p.locator('main').getByRole('tab', { name: 'Providers' }).click(),
-    workspaces: (p) => p.locator('main').getByRole('tab', { name: 'Workspaces' }).click(),
+    'chat app picker': (p) => click(p, 'button', 'Add chat app'),
+    'chat app form': (p) => click(p, 'button', 'Slack'),
+    providers: async (p) => { await p.keyboard.press('Escape'); await p.locator('main').getByRole('tab', { name: 'Providers' }).click(); },
+    'provider form': async (p) => { await click(p, 'button', 'Add provider'); await click(p, 'radio', 'A new one'); },
+    workspaces: async (p) => { await p.keyboard.press('Escape'); await p.locator('main').getByRole('tab', { name: 'Workspaces' }).click(); },
+    heartbeat: (p) => p.locator('main').getByRole('tab', { name: 'Heartbeat' }).click(),
     settings: (p) => p.locator('main').getByRole('tab', { name: 'Settings' }).click(),
   },
-  '/settings/providers': { 'edit form': (p) => click(p, 'button', 'Edit: relay') },
+  '/settings/providers': { 'edit form': (p) => p.locator('main').getByRole('button', { name: 'relay', exact: true }).click() },
   '/settings/skills': {},
-  '/chats': {},
+  '/chats': { 'project list': (p) => click(p, 'button', 'New chat') },
   '/chats/demo': {
     'command list': (p) => click(p, 'button', 'Commands'),
     'command result': async (p) => {
@@ -47,7 +51,7 @@ const places = {
     },
   },
   '/schedule': { 'job actions': (p) => click(p, 'button', 'More actions: Morning'), 'job form': async (p) => { await p.keyboard.press('Escape'); await click(p, 'button', 'Add job'); }, 'time picker': (p) => click(p, 'button', 'Pick a time') },
-  '/settings': { 'language list': (p) => click(p, 'combobox', 'Interface language') },
+  '/settings': { 'configuration file': (p) => click(p, 'button', 'View'), 'language list': async (p) => { await p.keyboard.press('Escape'); await click(p, 'combobox', 'Interface language'); } },
   '/no/such/page': {},
 };
 
@@ -60,7 +64,7 @@ async function check(page, where) {
   await page.waitForTimeout(100);
   // The browser works out the names here, the way a screen reader gets them.
   const tree = await page.locator('body').ariaSnapshot();
-  const unnamed = tree.split('\n').filter((line) => /^\s*- (button|link|switch|checkbox|combobox|menuitem)(?! ")/.test(line));
+  const unnamed = tree.split('\n').filter((line) => /^\s*- (button|link|switch|checkbox|combobox|menuitem|textbox|spinbutton)(?! ")/.test(line));
   assert.deepEqual(unnamed, [], `${where} has controls without a name in:\n${tree}`);
   const exposed = await page.locator('svg:not([aria-hidden="true"])').evaluateAll((nodes) => nodes.map((n) => n.parentElement.outerHTML.slice(0, 120)));
   assert.deepEqual(exposed, [], `${where} has icons that screen readers can see`);

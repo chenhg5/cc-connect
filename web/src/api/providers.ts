@@ -62,8 +62,8 @@ export interface PresetsResponse {
 }
 
 // Project-level provider APIs (existing)
-export const listProviders = (project: string) =>
-  api.get<{ providers: Provider[]; active_provider: string }>(`/projects/${project}/providers`);
+export const listProviders = (project: string, signal?: AbortSignal) =>
+  api.get<{ providers: Provider[]; active_provider: string }>(`/projects/${project}/providers`, undefined, signal);
 export const addProvider = (project: string, body: any) => api.post(`/projects/${project}/providers`, body);
 export const removeProvider = (project: string, provider: string) => api.delete(`/projects/${project}/providers/${provider}`);
 export const activateProvider = (project: string, provider: string) => api.post(`/projects/${project}/providers/${provider}/activate`);
@@ -100,7 +100,7 @@ export interface CCSwitchProvider {
   model?: string;
   is_current: boolean;
 }
-export const listCCSwitchProviders = () =>
-  api.get<{ providers: CCSwitchProvider[]; available: boolean; error?: string }>('/providers/cc-switch');
+export const listCCSwitchProviders = (signal?: AbortSignal) =>
+  api.get<{ providers: CCSwitchProvider[]; available: boolean; error?: string }>('/providers/cc-switch', undefined, signal);
 export const importCCSwitchProviders = (ids: string[], language?: string) =>
   api.post<{ imported: string[]; skipped: string[] }>('/providers/cc-switch', { ids, language });

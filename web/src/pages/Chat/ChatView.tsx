@@ -1,20 +1,19 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useLocation, useNavigate, useParams } from 'react-router-dom';
 import { ListBulletsIcon, NotePencilIcon } from '@phosphor-icons/react';
-import { listSessions } from '@/api/sessions';
-import Page from '@/components/Layout/Page';
-import { Button, ErrorNotice, LoadError, Loading, StaleNotice } from '@/components/ui';
-import { useLoad } from '@/hooks/useLoad';
+import Page, { columnClass } from '@/components/Layout/Page';
+import { ErrorNotice, IconButton, LoadError, Loading, StaleNotice, boxClass } from '@/components/ui';
 import type { BridgeConfigResult } from '@/hooks/useBridgeSocket';
 import { chatTitle } from '@/lib/chatText';
 import { agentName, appName } from '@/lib/names';
 import { chatPath } from '@/lib/paths';
+import { cn } from '@/lib/utils';
 import { sessionOwnerLabel } from '@/pages/Sessions/sessionIdentity';
 import CommandDialog from './CommandDialog';
 import Composer from './Composer';
 import MessageList from './MessageList';
-import SessionDrawer from './SessionDrawer';
+import ProjectChats from './ProjectChats';
 import { useConversation } from './useConversation';
 
 /** One conversation. Without a session in the address it is the project's chat in this web UI. */
@@ -27,13 +26,7 @@ export default function ChatView() {
   const { session, connected, send, clear } = chat;
   const list = useRef<{ toEnd: () => void }>(null);
 
-  const [drawerOpen, setDrawerOpen] = useState(false);
-  const loadSessions = useCallback(async (signal: AbortSignal) => {
-    const { sessions } = await listSessions(project, signal);
-    const updated = (s: { updated_at: string; created_at: string }) => s.updated_at || s.created_at || '';
-    return (sessions ?? []).sort((a, b) => updated(b).localeCompare(updated(a)));
-  }, [project]);
-  const { data: sessions, reload: reloadSessions } = useLoad(loadSessions, drawerOpen);
+  const [listOpen, setListOpen] = useState(false);
 
   // A new chat starts in the web chat, once that is open and connected.
   const startNew = !sessionId && location.state?.startNew === true;
@@ -45,7 +38,6 @@ export default function ChatView() {
   }, [startNew, connected, chat.loaded]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const newChat = () => {
-    setDrawerOpen(false);
     navigate(chatPath(project), { state: { startNew: true }, replace: !sessionId });
   };
 
@@ -55,7 +47,7 @@ export default function ChatView() {
   };
 
   const picked = sessionId ? session : null;
-  const title = sessionId ? (picked ? chatTitle(picked) : project) : t('chat.web');
+  const title = sessionId ? (picked ? chatTitle(picked, t('chat.untitled')) : project) : t('chat.web');
   const owner = picked && sessionOwnerLabel(picked);
   const subtitle = [project, picked?.platform && appName(picked.platform), owner !== title && owner].filter(Boolean).join(', ');
   const agent = session?.agent_type ? agentName(session.agent_type) : t('chat.agent');
@@ -68,22 +60,18 @@ export default function ChatView() {
       fill
       actions={(
         <>
-          <Button variant="ghost" className="!px-0 md:w-8" aria-label={t('chat.sessions')} onClick={() => { setDrawerOpen(true); if (sessions) reloadSessions(); }}>
-            <ListBulletsIcon size={18} />
-          </Button>
-          <Button variant="ghost" className="!px-0 md:w-8" aria-label={t('chat.newChat')} disabled={!connected} onClick={newChat}>
-            <NotePencilIcon size={18} />
-          </Button>
+          <IconButton label={t('chat.sessions')} onClick={() => setListOpen(true)}><ListBulletsIcon size={18} /></IconButton>
+          <IconButton label={t('chat.newChat')} disabled={!connected} onClick={newChat}><NotePencilIcon size={18} /></IconButton>
         </>
       )}
     >
       {!chat.loaded ? (
-        chat.error === undefined ? <Loading /> : <LoadError error={chat.error} onRetry={chat.reload} />
+        <div className={cn(columnClass, 'py-6')}>{chat.error === undefined ? <Loading bare rows={4} /> : <LoadError error={chat.error} onRetry={chat.reload} />}</div>
       ) : (
         <>
-          {chat.stale && <StaleNotice className="mt-3 shrink-0" onRetry={chat.reload} />}
+          {chat.stale && <div className={cn(columnClass, 'shrink-0 pt-3')}><StaleNotice onRetry={chat.reload} /></div>}
           <MessageList ref={list} messages={chat.messages} typing={chat.typing} agent={agent} onAction={chat.act} />
-          <div className="relative shrink-0 pb-[max(12px,env(safe-area-inset-bottom))] pt-1 md:pb-4">
+          <div className={cn(columnClass, 'relative shrink-0 pb-[max(12px,env(safe-area-inset-bottom))] pt-1 md:pb-5')}>
             {chat.bridge?.unavailable ? (
               <Unavailable bridge={chat.bridge} />
             ) : (
@@ -101,17 +89,7 @@ export default function ChatView() {
           </div>
         </>
       )}
-      <SessionDrawer
-        open={drawerOpen}
-        onClose={() => setDrawerOpen(false)}
-        sessions={sessions ?? []}
-        currentSessionId={session?.id ?? ''}
-        onSelect={(s) => {
-          setDrawerOpen(false);
-          navigate(chatPath(project, s.id));
-        }}
-        onNewSession={connected ? newChat : undefined}
-      />
+      {listOpen && <ProjectChats project={project} onClose={() => setListOpen(false)} />}
       <CommandDialog run={chat.run} onClose={chat.closeRun} onAction={chat.act} />
     </Page>
   );
@@ -134,7 +112,7 @@ function Unavailable({ bridge }: { bridge: BridgeConfigResult }) {
   const { t } = useTranslation();
   const key = { disabled: 'chat.off', 'start-failed': 'chat.failed', 'management-error': 'chat.unreachable' }[bridge.unavailable ?? 'disabled'];
   return (
-    <div className="mx-auto max-w-[720px] rounded-lg bg-group px-4 py-3">
+    <div className={cn(boxClass, 'px-4 py-3')}>
       <ErrorNotice
         announce={false}
         title={t(`${key}Title`)}

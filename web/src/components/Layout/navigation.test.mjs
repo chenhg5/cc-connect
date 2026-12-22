@@ -84,7 +84,7 @@ test('the sidebar lists the projects by name, and each one opens afresh', async 
   await page.getByRole('tab', { name: 'Overview' }).waitFor();
   await links.nth(1).click();
   await page.getByRole('heading', { level: 1, name: 'webshop' }).waitFor();
-  await page.locator('main').getByText('Platforms').waitFor();
+  await page.locator('main').getByRole('heading', { name: 'Chat apps' }).waitFor();
   await page.context().close();
 });
 
@@ -145,12 +145,16 @@ test('an open chat has the whole phone, with a way back', async () => {
   await page.context().close();
 });
 
-test('on a phone each part of Settings has a way back to the list', async () => {
+test('the sections of Settings are links that stay in place, on a phone too', async () => {
   const page = await app.open('/settings', { ...phone, api });
-  await page.getByRole('navigation', { name: 'Settings sections' }).getByRole('link', { name: 'Model providers' }).click();
-  await page.getByRole('heading', { level: 1, name: 'Model providers' }).waitFor();
-  await page.getByRole('link', { name: 'Back' }).click();
-  assert.equal(address(page), '/settings');
+  const sections = page.getByRole('navigation', { name: 'Settings sections' });
+  for (const [name, path] of [['Model providers', '/settings/providers'], ['Skills', '/settings/skills'], ['General', '/settings']]) {
+    await sections.getByRole('link', { name }).click();
+    await sections.locator('[aria-current=page]').getByText(name).waitFor();
+    assert.equal(address(page), path);
+    await page.waitForFunction((title) => document.title === title, `${name === 'General' ? 'Settings' : name} - CC-Connect`);
+    assert.equal(await page.getByRole('heading', { level: 1 }).innerText(), 'Settings');
+  }
   await page.context().close();
 });
 
@@ -181,12 +185,16 @@ test('opening a page moves the focus to its title, also with Back and Forward', 
   await page.locator('button[aria-busy]').waitFor({ state: 'detached' });
   assert.equal(await page.evaluate(() => document.activeElement.getAttribute('aria-label')), 'Refresh');
 
+  // A section of Settings opens under the row of links, where the focus stays.
   await page.getByRole('link', { name: 'Model providers' }).click();
-  await title('Model providers');
+  await page.waitForFunction(() => document.title === 'Model providers - CC-Connect');
+  assert.equal(await focused(), 'A Model providers');
+  await nav(page).getByRole('link', { name: 'Projects', exact: true }).click();
+  await title('Projects');
   await page.goBack();
   await title('Settings');
   await page.goForward();
-  await title('Model providers');
+  await title('Projects');
   await nav(page).getByRole('link', { name: 'webshop' }).click();
   await title('webshop');
   await nav(page).getByRole('link', { name: 'demo' }).click();
@@ -199,7 +207,7 @@ test('opening a page moves the focus to its title, also with Back and Forward', 
 test('the buttons beside a title take a tap in at least 44 by 44 pixels on a phone', async () => {
   for (const [route, name] of [['/schedule', 'Add job'], ['/projects', 'Add project'], ['/schedule', 'Refresh'], ['/chats/demo', 'Back']]) {
     const page = await app.open(route, { ...phone, api });
-    const target = page.locator('header').getByRole(name === 'Back' ? 'link' : 'button', { name });
+    const target = page.locator('main').getByRole(name === 'Back' ? 'link' : 'button', { name });
     const box = await target.boundingBox();
     const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
     for (const [dx, dy] of [[0, -21.5], [0, 21.5], [-21.5, 0], [21.5, 0]]) {

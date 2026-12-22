@@ -8,12 +8,12 @@ import { cn } from '@/lib/utils';
 /** Whether everything works, at the bottom of the sidebar. It stays empty until the first answer. */
 export default function StatusCard({ server }: { server?: NavServer }) {
   const { t, i18n } = useTranslation();
-  if (!server) return <div className="m-3 h-[62px] shrink-0" />;
+  if (!server) return <div className="mx-3 my-2 h-[54px] shrink-0" />;
   const { reachable, version, uptime, problems } = server;
 
   return (
-    <div className="m-3 shrink-0 rounded-lg border border-line bg-control px-3 py-2.5 shadow-sm">
-      <p className="flex items-center gap-2 text-ui font-medium">
+    <div className="mx-3 my-2 shrink-0 px-2.5 py-1.5">
+      <p className="flex items-center gap-2 text-ui text-ink-2">
         <span aria-hidden="true" className={cn('h-2 w-2 shrink-0 rounded-full', reachable && !problems ? 'bg-ok' : 'bg-bad')} />
         {!reachable && <span className="min-w-0 truncate">{t('nav.unreachable')}</span>}
         {reachable && problems > 0 && <Link to="/" className="min-w-0 truncate rounded hover:underline">{t('nav.problems', { count: problems })}</Link>}

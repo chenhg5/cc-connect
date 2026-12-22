@@ -69,7 +69,7 @@ for (const [device, options] of Object.entries({ desktop: {}, tablet: { viewport
     const page = await app.open('/schedule', { ...options, api: { '/cron': { jobs } } });
     await visible(page, 'Daily at 09:00').waitFor();
     const rows = page.locator('main').getByRole('listitem');
-    for (const [i, texts] of [['Hi', 'demo', 'Succeeded', 'Mar 7, 2020'], ['make check', '1 2 3 4 5', 'Not run yet']].entries()) {
+    for (const [i, texts] of [['Morning', 'demo', 'Succeeded', 'Mar 7, 2020'], ['make check', '1 2 3 4 5', 'Not run yet']].entries()) {
       for (const text of texts) assert.equal(await rows.nth(i).getByText(text, { exact: true }).locator('visible=true').count(), 1, text);
     }
     assert.equal(await page.locator('main').evaluate((n) => [...n.querySelectorAll('*')].every((e) => e.scrollLeft === 0) && document.documentElement.scrollWidth <= innerWidth), true);

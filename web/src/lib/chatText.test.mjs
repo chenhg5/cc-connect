@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import { chatTitle, messagePreview } from './chatText.js';
 
 test('a chat without a name is called after who it is with', () => {
-  assert.equal(chatTitle({ id: '1234567890', name: 'Fix it', user_name: 'Mia' }), 'Fix it');
-  assert.equal(chatTitle({ id: '1234567890', name: '', user_name: 'Mia', chat_name: '#dev' }), '#dev · Mia');
-  assert.equal(chatTitle({ id: '1234567890', name: '' }), '12345678');
+  assert.equal(chatTitle({ name: 'Fix it', user_name: 'Mia' }), 'Fix it');
+  assert.equal(chatTitle({ name: '', user_name: 'Mia', chat_name: '#dev' }), '#dev · Mia');
+  assert.equal(chatTitle({ name: '' }, 'Untitled'), 'Untitled');
 });
 
 test('a preview is one short line without Markdown marks', () => {

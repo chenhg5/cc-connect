@@ -4,12 +4,12 @@ import { CheckIcon, CopyIcon } from '@phosphor-icons/react';
 import ReactMarkdown, { type Components } from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
+import { IconButton } from '@/components/ui';
 import { copyText } from '@/lib/clipboard';
 import { codeLanguage, nodeText } from '@/lib/codeBlock';
-import { cn } from '@/lib/utils';
 
 /** Copies a text and says so for two seconds. */
-export function CopyButton({ text, label, className }: { text: string; label?: boolean; className?: string }) {
+export function CopyButton({ text, className }: { text: string; className?: string }) {
   const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
   const name = t(copied ? 'common.copied' : 'sessions.copy');
@@ -19,19 +19,14 @@ export function CopyButton({ text, label, className }: { text: string; label?: b
     setTimeout(() => setCopied(false), 2000);
   };
   return (
-    <button
-      type="button"
+    <IconButton
+      size="sm"
+      label={name}
+      className={className}
       onClick={copy}
-      aria-label={label ? undefined : name}
-      className={cn(
-        'flex h-11 min-w-11 shrink-0 items-center justify-center gap-1.5 rounded-md text-ui text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink active:bg-press md:h-7 md:min-w-7',
-        label && 'px-2',
-        className,
-      )}
     >
       {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
-      {label && name}
-    </button>
+    </IconButton>
   );
 }
 
@@ -41,7 +36,7 @@ function CodeBlock({ children }: { children?: ReactNode }) {
     <div className="not-prose my-4 overflow-hidden rounded-lg bg-group">
       <div className="flex h-11 items-center justify-between pl-3 pr-1 text-ui text-ink-2 md:h-9">
         {codeLanguage(code.className)}
-        <CopyButton label className="ml-auto" text={nodeText(code.children).replace(/\n$/, '')} />
+        <CopyButton className="ml-auto" text={nodeText(code.children).replace(/\n$/, '')} />
       </div>
       <pre tabIndex={0} className="overflow-x-auto px-3 pb-3 font-mono text-ui -outline-offset-2">{children}</pre>
     </div>
@@ -61,10 +56,10 @@ const components: Components = {
   a: ({ children, href, title }) => <a href={href} title={title} target="_blank" rel="noreferrer">{children}</a>,
 };
 
-/** What an agent writes. */
+/** What an agent writes. Lines of text stay short enough to read; code and tables have the whole width. */
 export default function Markdown({ children }: { children: string }) {
   return (
-    <div className="chat-text prose max-w-none text-base md:text-sm">
+    <div className="chat-text prose max-w-none text-base md:text-sm [&>:is(p,ul,ol,blockquote)]:max-w-[720px]">
       <ReactMarkdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} components={components}>{children}</ReactMarkdown>
     </div>
   );

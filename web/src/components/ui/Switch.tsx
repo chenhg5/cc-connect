@@ -1,6 +1,7 @@
 import { useId } from 'react';
 import type { ReactNode } from 'react';
 import { cn } from '@/lib/utils';
+import { FieldRow } from './Fields';
 
 interface SwitchProps {
   checked: boolean;
@@ -49,12 +50,8 @@ interface SwitchFieldProps {
 export function SwitchField({ label, hint, checked, onChange }: SwitchFieldProps) {
   const id = useId();
   return (
-    <div className="flex items-center justify-between gap-4">
-      <div className="min-w-0">
-        <label htmlFor={id} className="block text-sm font-medium text-ink">{label}</label>
-        {hint && <p id={`${id}-hint`} className="text-ui text-ink-2">{hint}</p>}
-      </div>
+    <FieldRow label={label} htmlFor={id} noteId={`${id}-hint`} hint={hint}>
       <Switch id={id} aria-describedby={hint ? `${id}-hint` : undefined} checked={checked} onChange={onChange} />
-    </div>
+    </FieldRow>
   );
 }

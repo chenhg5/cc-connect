@@ -28,8 +28,8 @@ export default {
       sm: ['14px', '20px'],
       base: ['16px', '24px'],
       lg: ['16px', '24px'],
-      xl: ['20px', '28px'],
-      '2xl': ['20px', '28px'],
+      xl: ['22px', '28px'],
+      '2xl': ['22px', '28px'],
     },
     // The whole palette. It replaces Tailwind's own, so a colour that isn't listed here makes no CSS.
     colors: {
@@ -38,6 +38,7 @@ export default {
       white: '#ffffff',
       black: '#000000',
       canvas: token('canvas'),
+      card: token('card'),
       side: token('side'),
       group: token('group'),
       control: { DEFAULT: token('control'), line: token('control-line') },
@@ -69,6 +70,8 @@ export default {
       indigo: slate, violet: slate, purple: slate, pink: slate,
     },
     extend: {
+      // The one column that every page is set in, with the space at its sides.
+      maxWidth: { page: '904px' },
       ringColor: { DEFAULT: slate[600] },
       // Controls 8, boxes and lists 12, dialogs 16. What lies in a box with 4px of space is 8 again.
       borderRadius: { DEFAULT: '6px', md: '8px', lg: '12px', xl: '12px', '2xl': '16px' },

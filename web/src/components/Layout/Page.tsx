@@ -2,63 +2,83 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import { ArrowClockwiseIcon, CaretLeftIcon } from '@phosphor-icons/react';
+import { IconButton } from '@/components/ui';
 import { refreshAll } from '@/lib/refresh';
 import { cn } from '@/lib/utils';
 
+/** Every page is set in this column, in the middle of the space beside the sidebar. */
+export const columnClass = 'mx-auto w-full max-w-page px-4 md:px-8';
+/** For what scrolls: the same space at both sides, so that a scrollbar doesn't move the column. */
+export const scrollClass = 'overflow-y-auto overscroll-contain md:[scrollbar-gutter:stable_both-edges]';
+
 interface PageProps {
   title: string;
-  /** Says more about what the title names. */
-  subtitle?: string;
+  /** For the browser's tab, when the title doesn't say where in the page you are. */
+  tabTitle?: string;
+  /** One line under the title: what the page is for, or more about what the title names. */
+  subtitle?: ReactNode;
   /** Where Back leads on a phone. The sidebar does that job in a wider window. */
   back?: string;
-  /** The page's main buttons, at the right of the title. */
+  /** At the right of the title: at most one main button. */
   actions?: ReactNode;
-  /** The content fills the height and scrolls by itself. */
+  /** The title becomes a bar, and the content fills the height below it and scrolls by itself. */
   fill?: boolean;
-  /** For the content. */
-  className?: string;
   children: ReactNode;
 }
 
 // On phones the buttons are 36px high, and an area of at least 44px takes the tap.
 const actionsClass = cn(
-  '[&_button]:relative [&_button]:h-9 [&_button]:min-w-11 md:[&_button]:h-8 md:[&_button]:min-w-0',
-  '[&_button]:after:absolute [&_button]:after:-inset-x-px [&_button]:after:-inset-y-[5px] md:[&_button]:after:hidden',
+  '[&>*]:relative [&>*]:h-9 [&>*]:min-w-11 md:[&>*]:h-8 md:[&>*]:min-w-0',
+  'max-md:[&>*]:text-sm',
+  '[&>*]:after:absolute [&>*]:after:-inset-x-px [&>*]:after:-inset-y-[5px] md:[&>*]:after:hidden',
 );
 
-/** A page: a bar with its title and actions, and the content below it. */
-export default function Page({ title, subtitle, back, actions, fill, className, children }: PageProps) {
+/** The one frame of every page: its title with a line about it, its actions at the right, and the content below. */
+export default function Page({ title, tabTitle = title, subtitle, back, actions, fill, children }: PageProps) {
   const { t } = useTranslation();
 
-  useEffect(() => { document.title = `${title} - CC-Connect`; }, [title]);
+  useEffect(() => { document.title = `${tabTitle} - CC-Connect`; }, [tabTitle]);
 
-  return (
-    <>
-      <header className={cn('flex h-[52px] shrink-0 items-center gap-2 border-b border-line pl-4 md:px-8', actions ? 'pr-4' : 'pr-1')}>
-        {back && (
-          <Link
-            to={back}
-            aria-label={t('common.back')}
-            className="-ml-3 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-2 active:bg-press md:hidden"
-          >
-            <CaretLeftIcon size={22} />
-          </Link>
-        )}
-        <div className="min-w-0 flex-1">
-          <h1 tabIndex={-1} className={cn('truncate font-semibold outline-none md:text-base', back ? 'text-base' : 'text-xl', subtitle && '!leading-5')}>{title}</h1>
-          {subtitle && <p className="truncate text-xs text-ink-2">{subtitle}</p>}
-        </div>
-        <RefreshButton />
-        {actions && <div className={cn('flex shrink-0 items-center gap-2', actionsClass)}>{actions}</div>}
-      </header>
-      <div className={cn(
-        'enter min-h-0 flex-1 px-4 md:px-8',
-        fill ? 'flex flex-col' : 'overflow-y-auto overscroll-contain py-5 md:py-6',
-        className,
-      )}>
-        {children}
+  const titleRow = (
+    <div className={cn('flex min-w-0 items-center gap-2', fill ? cn(columnClass, 'h-14') : 'h-11 md:h-8')}>
+      {back && (
+        <Link
+          to={back}
+          aria-label={t('common.back')}
+          className="-ml-3 flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-2 active:bg-press md:hidden"
+        >
+          <CaretLeftIcon size={22} />
+        </Link>
+      )}
+      <div className="min-w-0 flex-1">
+        <h1 tabIndex={-1} className={cn('truncate font-semibold outline-none', fill ? 'text-base leading-5' : 'text-xl')}>{title}</h1>
+        {fill && subtitle && <p className="truncate text-xs text-ink-2">{subtitle}</p>}
       </div>
-    </>
+      <div className={cn('flex shrink-0 items-center gap-1', actionsClass)}>
+        <RefreshButton />
+        {actions}
+      </div>
+    </div>
+  );
+
+  if (fill) {
+    return (
+      <>
+        <div className="shrink-0 border-b border-line">{titleRow}</div>
+        <div className="flex min-h-0 flex-1 flex-col">{children}</div>
+      </>
+    );
+  }
+  return (
+    <div className={cn('min-h-0 flex-1', scrollClass)}>
+      <div className={cn(columnClass, 'enter pb-10 pt-4 md:pb-16 md:pt-10')}>
+        <header className="mb-6 md:mb-7">
+          {titleRow}
+          {subtitle && <p className="text-ui text-ink-2 [overflow-wrap:anywhere] md:mt-1">{subtitle}</p>}
+        </header>
+        <div className="space-y-8">{children}</div>
+      </div>
+    </div>
   );
 }
 
@@ -81,18 +101,12 @@ function RefreshButton() {
   };
 
   return (
-    <button
-      type="button"
-      onClick={refresh}
-      aria-label={t('common.refresh')}
-      aria-busy={busy || undefined}
-      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink active:bg-press md:h-8 md:w-8"
-    >
+    <IconButton label={t('common.refresh')} className="last:-mr-[13px] md:last:-mr-[7px]" aria-busy={busy || undefined} onClick={refresh}>
       <ArrowClockwiseIcon
         size={18}
         className={cn(turning && 'animate-spin')}
         onAnimationIteration={() => { if (!busy) setTurning(false); }}
       />
-    </button>
+    </IconButton>
   );
 }
