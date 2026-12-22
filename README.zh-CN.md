@@ -54,7 +54,7 @@
   </picture>
 </a>
 
-**[XiuAI](https://xiu.ai/zh?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_zh)** — XiuAI 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。
+**[XiuAI](https://xiu.ai/zh?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_zh)** — XiuAI 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。 CC-Connect 用户加入 XiuAI QQ群 1072989388 领取1美金专属福利。
 
 ---
 

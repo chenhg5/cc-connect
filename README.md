@@ -54,7 +54,7 @@
   </picture>
 </a>
 
-**[XiuAI](https://xiu.ai/?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_en)** — XiuAI gives developers one API key for native access to Claude, GPT, Gemini, and DeepSeek, as well as uncensored open-source models hosted by XiuAI. You pay for what you use, with no platform fees. Many flagship models cost less than providers’ published rates. The free XIU desktop app sets up Claude Code and Codex in one click. Teams can track usage and set budgets by project. Enterprises can run the gateway on their own network.
+**[XiuAI](https://xiu.ai/?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_en)** — XiuAI gives developers one API key for native access to Claude, GPT, Gemini, and DeepSeek, as well as uncensored open-source models hosted by XiuAI. You pay for what you use, with no platform fees. Many flagship models cost less than providers’ published rates. The free XIU desktop app sets up Claude Code and Codex in one click. Teams can track usage and set budgets by project. Enterprises can run the gateway on their own network. CC-Connect users can claim an exclusive $1 benefit through the official website customer service.
 
 ---
 
