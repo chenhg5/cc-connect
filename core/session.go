@@ -141,6 +141,19 @@ func (s *Session) TryLock() (uint64, bool) {
 	return s.lockGen, true
 }
 
+// replaceBusyLock retires the expected owner and hands the busy lock
+// directly to its replacement without exposing an unlocked window.
+func (s *Session) replaceBusyLock(expected uint64) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.busy || expected == 0 || s.lockGen != expected {
+		return 0, false
+	}
+	s.lockGen++
+	s.busySince = time.Now()
+	return s.lockGen, true
+}
+
 // Busy reports whether the session is currently locked for an in-flight turn.
 // Used by commands (e.g. /ps) that only make sense while a task is running.
 func (s *Session) Busy() bool {

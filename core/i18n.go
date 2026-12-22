@@ -602,6 +602,7 @@ const (
 	MsgPreviousTaskStopped            MsgKey = "previous_task_stopped"
 	MsgPreviousTaskUnconfirmed        MsgKey = "previous_task_unconfirmed"
 	MsgQueuedMessagesDropped          MsgKey = "queued_messages_dropped"
+	MsgStalledTerminalTurnResend      MsgKey = "stalled_terminal_turn_resend"
 	MsgMessageDiscardedBySessionReset MsgKey = "message_discarded_by_session_reset"
 	MsgSessionAutoResetIdle           MsgKey = "session_auto_reset_idle"
 	MsgSessionClosingGraceful         MsgKey = "session_closing_graceful"
@@ -4055,6 +4056,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "重設對話時捨棄了 %d 則佇列訊息。",
 		LangJapanese:           "セッションのリセット時にキュー内のメッセージ %d 件を破棄しました。",
 		LangSpanish:            "Se descartaron %d mensajes en cola al reiniciar la sesión.",
+	},
+	MsgStalledTerminalTurnResend: {
+		LangEnglish:            "This message was not processed because the session stalled. Please send it again.",
+		LangChinese:            "会话卡住，这条消息未处理。请重新发送。",
+		LangTraditionalChinese: "對話卡住，這則訊息未處理。請重新傳送。",
+		LangJapanese:           "セッションが停止し、このメッセージは処理されませんでした。もう一度送信してください。",
+		LangSpanish:            "Este mensaje no se procesó porque la sesión se bloqueó. Envíalo de nuevo.",
 	},
 	MsgMessageDiscardedBySessionReset: {
 		LangEnglish:            "This message was discarded because the session was reset. Please send it again in the new session.",

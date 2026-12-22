@@ -39,6 +39,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -4114,5 +4115,147 @@ func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
 		p, send := newJourney(t, time.Minute, true)
 		send("requester", "run two example tools", false)
 		waitForReply(t, p, "second decision: deny")
+	})
+}
+
+type closingStalledTurnAgent struct {
+	*stalledTurnAgent
+	closing    chan struct{}
+	allowClose chan struct{}
+}
+
+func (s *closingStalledTurnAgent) Close() error {
+	close(s.closing)
+	<-s.allowClose
+	return s.stalledTurnAgent.Close()
+}
+
+func nextStalledPrompt(t *testing.T, agent *stalledTurnAgent, id string) stalledTurnPrompt {
+	t.Helper()
+	synctest.Wait()
+	select {
+	case prompt := <-agent.sent:
+		if prompt.id != id || prompt.delivered == nil {
+			t.Fatalf("sent prompt = %q with delivery tracking %v, want %q with tracking", prompt.id, prompt.delivered != nil, id)
+		}
+		return prompt
+	default:
+		t.Fatalf("prompt %q did not reach the agent", id)
+		return stalledTurnPrompt{}
+	}
+}
+
+func TestCUJ_BusyQueue_StalledTerminalRecovery(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := &stalledTurnPlatform{
+			cujStreamingPlatform: cujStreamingPlatform{stubPlatformEngine: stubPlatformEngine{n: "test"}},
+			delivered:            make(chan string, 1),
+			release:              make(chan struct{}),
+		}
+		old := &closingStalledTurnAgent{
+			stalledTurnAgent: newStalledTurnAgent("original"),
+			closing:          make(chan struct{}),
+			allowClose:       make(chan struct{}),
+		}
+		fresh := newStalledTurnAgent("replacement")
+		var starts atomic.Int32
+		agent := &controllableAgent{startSessionFn: func(context.Context, string) (AgentSession, error) {
+			if starts.Add(1) == 1 {
+				return old, nil
+			}
+			return fresh, nil
+		}}
+		e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+		e.SetRecoverStalledTerminalTurn(true)
+		defer func() {
+			if err := e.Stop(); err != nil {
+				t.Errorf("stop CUJ engine: %v", err)
+			}
+		}()
+		defer func() {
+			select {
+			case <-old.allowClose:
+			default:
+				close(old.allowClose)
+			}
+			select {
+			case <-p.release:
+			default:
+				close(p.release)
+			}
+		}()
+
+		send := func(id string) {
+			e.ReceiveMessage(p, &Message{SessionKey: "test:synthetic-queue", Platform: "test",
+				UserID: "fixture-user", MessageID: id, Content: id, ReplyCtx: id})
+		}
+		send("first")
+		first := nextStalledPrompt(t, old.stalledTurnAgent, "first")
+		send("second")
+		old.events <- Event{Type: EventResult, Content: "NO_REPLY", Done: true}
+		second := nextStalledPrompt(t, old.stalledTurnAgent, "second")
+		old.events <- Event{Type: EventText, Content: "the current reply is visible"}
+		synctest.Wait()
+		select {
+		case <-p.delivered:
+		default:
+			t.Fatal("second turn did not stall after delivering its preview")
+		}
+		first.delivered()
+		time.Sleep(3 * time.Minute)
+		send("third")
+		synctest.Wait()
+		if starts.Load() != 1 {
+			t.Fatal("late delivery from the first prompt recovered the second")
+		}
+		select {
+		case <-old.closing:
+			t.Fatal("the second turn's process is already closing")
+		default:
+		}
+
+		old.events <- Event{Type: EventResult, Content: "the current reply is visible", Done: true}
+		second.delivered()
+		time.Sleep(3 * time.Minute)
+		go send("fourth")
+		synctest.Wait()
+		select {
+		case <-old.closing:
+		default:
+			t.Fatal("recovery did not begin closing the old process")
+		}
+		send("fifth")
+		synctest.Wait()
+		if starts.Load() != 1 {
+			t.Fatal("the competing message started a new process before teardown")
+		}
+		close(old.allowClose)
+		nextStalledPrompt(t, fresh, "fourth")
+
+		// Wake the old loop only after the replacement is running. Its late
+		// return must leave the replacement's busy lock and queue intact.
+		close(p.release)
+		synctest.Wait()
+		send("sixth")
+		synctest.Wait()
+		select {
+		case prompt := <-fresh.sent:
+			t.Fatalf("late old loop let %q bypass the replacement's busy lock", prompt.id)
+		default:
+		}
+		notices := p.getSent()
+		resend := e.i18n.T(MsgStalledTerminalTurnResend)
+		var count int
+		for _, sent := range notices {
+			if sent == resend {
+				count++
+			}
+		}
+		if count != 2 {
+			t.Fatalf("got %d resend notices for the queued and racing messages, want 2", count)
+		}
+		if starts.Load() != 2 {
+			t.Fatalf("started %d processes, want one original and one replacement", starts.Load())
+		}
 	})
 }

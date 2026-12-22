@@ -20,7 +20,15 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
 )
+
+// claudeTerminalDelivery is installed before writing its user frame so the
+// reader can correlate even a result emitted before the write returns.
+type claudeTerminalDelivery struct {
+	promptUUID string
+	delivered  func()
+}
 
 // claudeSession manages a long-running Claude Code process using
 // --input-format stream-json and --permission-prompt-tool stdio.
@@ -121,7 +129,8 @@ type claudeSession struct {
 	// interrupt" from "the session is already idle" — an idle session must not
 	// pay the cancel-confirmation timeout, because no result event is coming
 	// and there is nothing to interrupt.
-	turnActive atomic.Bool
+	turnActive       atomic.Bool
+	terminalDelivery atomic.Pointer[claudeTerminalDelivery]
 
 	// cancelMu guards cancelWaiters. CancelTurn registers a waiter BEFORE
 	// writing the interrupt request, because the CLI can emit the terminating
@@ -1347,6 +1356,7 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	status := sdkResultStatus(raw)
 	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
 	cancelledByInterrupt := false
+	interrupted := false
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	} else {
@@ -1357,7 +1367,7 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		// Signalled before the cs.events send below, which can block on a slow
 		// consumer — a blocked consumer must not delay the interrupt ack.
 		cs.turnActive.Store(false)
-		interrupted := cs.signalTurnTerminated()
+		interrupted = cs.signalTurnTerminated()
 		// Claude Code acknowledges our own interrupt (/stop → CancelTurn) with
 		// subtype=error_during_execution and is_error=true. That is the
 		// expected end of a cancelled turn, not a failure to report: keep it on
@@ -1485,8 +1495,22 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		cs.quotaReset = 0
 		cs.quotaCredits = false
 	}
+	var delivery *claudeTerminalDelivery
+	if track := cs.terminalDelivery.Load(); track != nil && evt.Done {
+		origin, _ := raw["origin"].(map[string]any)
+		owner, _ := raw["user_message_uuid"].(string)
+		sidechain, _ := raw["isSidechain"].(bool)
+		parent, _ := raw["parent_tool_use_id"].(string)
+		if owner == track.promptUUID && origin["kind"] != "task-notification" && !sidechain && parent == "" {
+			delivery = track
+		}
+	}
 	select {
 	case cs.events <- evt:
+		if delivery != nil && cs.terminalDelivery.CompareAndSwap(delivery, nil) &&
+			cs.ctx.Err() == nil && !interrupted && evt.Type == core.EventResult && status == core.ResultStatusSuccess {
+			delivery.delivered()
+		}
 	case <-cs.ctx.Done():
 		return
 	}
@@ -1587,6 +1611,10 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 // Files are saved to local temp files and referenced in the text prompt
 // so Claude Code can read them with its built-in tools.
 func (cs *claudeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	return cs.SendWithTerminalDelivery(prompt, messageID, images, files, nil)
+}
+
+func (cs *claudeSession) SendWithTerminalDelivery(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment, delivered func()) error {
 	if !cs.alive.Load() {
 		return fmt.Errorf("session process is not running")
 	}
@@ -1596,10 +1624,10 @@ func (cs *claudeSession) Send(prompt string, messageID string, images []core.Ima
 	cs.requestAppliedSettings()
 
 	if len(images) == 0 && len(files) == 0 {
-		return cs.writeJSON(map[string]any{
+		return cs.writeFrame(map[string]any{
 			"type":    "user",
 			"message": map[string]any{"role": "user", "content": prompt},
-		})
+		}, delivered)
 	}
 
 	attachDir := filepath.Join(cs.workDir, ".cc-connect", "attachments")
@@ -1654,10 +1682,10 @@ func (cs *claudeSession) Send(prompt string, messageID string, images []core.Ima
 	}
 	parts = append(parts, map[string]any{"type": "text", "text": textPart})
 
-	return cs.writeJSON(map[string]any{
+	return cs.writeFrame(map[string]any{
 		"type":    "user",
 		"message": map[string]any{"role": "user", "content": parts},
-	})
+	}, delivered)
 }
 
 // RespondPermission writes a control_response to the Claude process stdin.
@@ -1701,21 +1729,39 @@ func (cs *claudeSession) RespondPermission(requestID string, result core.Permiss
 }
 
 func (cs *claudeSession) writeJSON(v any) error {
+	return cs.writeFrame(v, nil)
+}
+
+func (cs *claudeSession) writeFrame(v any, delivered func()) error {
 	cs.stdinMu.Lock()
 	defer cs.stdinMu.Unlock()
 
+	frame, _ := v.(map[string]any)
+	isUser := frame["type"] == "user"
+	var delivery *claudeTerminalDelivery
+	if isUser && delivered != nil {
+		delivery = &claudeTerminalDelivery{promptUUID: uuid.NewString(), delivered: delivered}
+		frame["uuid"] = delivery.promptUUID
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
 		return fmt.Errorf("marshal: %w", err)
 	}
+	if isUser {
+		// A new or untracked user prompt supersedes the earlier receipt.
+		cs.terminalDelivery.Store(delivery)
+	}
 	if _, err := cs.stdin.Write(append(data, '\n')); err != nil {
+		if delivery != nil {
+			cs.terminalDelivery.CompareAndSwap(delivery, nil)
+		}
 		return fmt.Errorf("write stdin: %w", err)
 	}
 	// A successfully delivered user message opens a turn. Recorded here rather
 	// than in Send so both Send paths (plain text and attachment) are covered,
 	// and so a failed write never marks a turn that the CLI will never see.
 	// handleResult clears it when the turn terminates.
-	if m, ok := v.(map[string]any); ok && m["type"] == "user" {
+	if isUser {
 		cs.turnActive.Store(true)
 	}
 	return nil
