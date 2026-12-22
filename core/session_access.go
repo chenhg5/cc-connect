@@ -33,7 +33,7 @@ func (state *interactiveState) setTurnActorLocked(actor string) {
 
 func sharedSessionCommand(source Platform, key, command string) bool {
 	switch command {
-	case "bg", "fg", "list", "switch", "history", "delete", "search", "name", "current", "delete-mode":
+	case "bg", "fg", "list", "switch", "history", "delete", "search", "name", "current", "delete-mode", "group":
 	default:
 		return false
 	}

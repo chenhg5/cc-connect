@@ -40,6 +40,10 @@ type Session struct {
 	Implicit       bool   `json:"implicit,omitempty"`
 	AgentSessionID string `json:"agent_session_id"`
 	AgentType      string `json:"agent_type,omitempty"`
+	// Project is a user-chosen label (set with /group) that groups this
+	// session in /list. It is cc-connect metadata only: it does not change
+	// the agent's working directory or create anything on disk.
+	Project string `json:"project,omitempty"`
 	// AgentCwd is the working directory the agent reported for this session.
 	// Resume validation uses it to locate the session's transcript, since the
 	// agent process may run in a different directory than the configured
@@ -1209,6 +1213,73 @@ func (sm *SessionManager) GetSessionName(agentSessionID string) string {
 	return sm.sessionNames[agentSessionID]
 }
 
+// SetActiveSessionProject labels the user's active session with project.
+// An empty project clears the label.
+func (sm *SessionManager) SetActiveSessionProject(userKey, project string) *Session {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	var s *Session
+	if sid, ok := sm.activeSession[userKey]; ok {
+		s = sm.sessions[sid]
+	}
+	if s == nil {
+		s = sm.createLocked(userKey, "default")
+	}
+	s.mu.Lock()
+	s.Project = project
+	s.mu.Unlock()
+	sm.saveLocked()
+	return s
+}
+
+// SessionProjects returns the project labels of userKey's sessions, keyed by
+// agent session ID and by local session ID. The session that currently holds
+// an agent session ID decides its label, even an empty one, over any session
+// that only has it in PastAgentSessionIDs.
+func (sm *SessionManager) SessionProjects(userKey string) (byAgent, byLocal map[string]string) {
+	byAgent = make(map[string]string)
+	byLocal = make(map[string]string)
+	sm.mu.RLock()
+	defer sm.mu.RUnlock()
+	current := make(map[string]string)
+	past := make(map[string]string)
+	for _, sid := range sm.userSessions[userKey] {
+		s := sm.sessions[sid]
+		if s == nil {
+			continue
+		}
+		s.mu.Lock()
+		project, agentID := s.Project, s.AgentSessionID
+		pastIDs := append([]string(nil), s.PastAgentSessionIDs...)
+		s.mu.Unlock()
+		// The session that currently holds an agent ID decides its label,
+		// even when that label is empty (never set, or cleared).
+		if agentID != "" {
+			current[agentID] = project
+		}
+		if project == "" {
+			continue
+		}
+		byLocal[sid] = project
+		for _, id := range pastIDs {
+			if _, ok := past[id]; !ok {
+				past[id] = project
+			}
+		}
+	}
+	for id, project := range past {
+		if _, ok := current[id]; !ok {
+			current[id] = project
+		}
+	}
+	for id, project := range current {
+		if project != "" {
+			byAgent[id] = project
+		}
+	}
+	return byAgent, byLocal
+}
+
 // UpdateUserMeta updates the human-readable metadata for a session key.
 // Only non-empty fields are applied (merge behavior).
 func (sm *SessionManager) UpdateUserMeta(sessionKey, userName, chatName string) {
@@ -1383,6 +1454,47 @@ func (sm *SessionManager) FindByID(id string) *Session {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 	return sm.sessions[id]
+}
+
+// ErrLocalSessionNotDraft means the local session is not userKey's, or it
+// has already talked to the agent and must be deleted by agent session ID.
+var ErrLocalSessionNotDraft = errors.New("local session is not a deletable draft")
+
+// DeleteLocalDraftIfInactive removes one of userKey's local sessions that
+// has never started an agent session (a /new that has not been used yet).
+// The active session of any chat is refused, like an active agent session.
+func (sm *SessionManager) DeleteLocalDraftIfInactive(localID, userKey string) error {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+	s := sm.sessions[localID]
+	owned := false
+	for _, sid := range sm.userSessions[userKey] {
+		if sid == localID {
+			owned = true
+			break
+		}
+	}
+	if s == nil || !owned {
+		return ErrLocalSessionNotDraft
+	}
+	s.mu.Lock()
+	draft := s.AgentSessionID == "" && len(s.PastAgentSessionIDs) == 0
+	s.mu.Unlock()
+	if !draft {
+		return ErrLocalSessionNotDraft
+	}
+	for key, id := range sm.activeSession {
+		if id != localID {
+			continue
+		}
+		if key == userKey {
+			return ErrAgentSessionActive
+		}
+		return ErrAgentSessionActiveElsewhere
+	}
+	sm.deleteByIDLocked(localID)
+	sm.saveLocked()
+	return nil
 }
 
 // DeleteByID removes a session by its internal ID from all tracking structures.
@@ -1582,6 +1694,7 @@ func (sm *SessionManager) saveLocked() {
 			Implicit:                      s.Implicit,
 			AgentSessionID:                agentSID,
 			AgentType:                     s.AgentType,
+			Project:                       s.Project,
 			AgentCwd:                      s.AgentCwd,
 			Model:                         s.Model,
 			ReasoningEffort:               s.ReasoningEffort,
