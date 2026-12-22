@@ -47,15 +47,22 @@ func fileMediaFailureNote(name string) string {
 }
 
 func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []messageItem) (images []core.ImageAttachment, files []core.FileAttachment, audio *core.AudioAttachment, failedNotes []string) {
+	images, files, audio, failedNotes, _ = p.collectInboundMediaWithVoice(ctx, items)
+	return images, files, audio, failedNotes
+}
+
+func (p *Platform) collectInboundMediaWithVoice(ctx context.Context, items []messageItem) (images []core.ImageAttachment, files []core.FileAttachment, audio *core.AudioAttachment, failedNotes []string, hasVoiceAttachment bool) {
 	if p == nil || len(items) == 0 {
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
 	if strings.TrimSpace(p.cdnBaseURL) == "" {
-		if mediaOnlyItems(items) || hasStageableMedia(items) {
-			return nil, nil, nil, []string{inboundMediaFailureNotice}
+		if mediaOnlyItemsForMode(items, p.effectiveVoiceMode() == "wechat_asr") || hasStageableMedia(items) {
+			return nil, nil, nil, []string{inboundMediaFailureNotice}, false
 		}
-		return nil, nil, nil, nil
+		return nil, nil, nil, nil, false
 	}
+	voiceMode := p.effectiveVoiceMode()
+	voiceAttachFmt := p.effectiveVoiceAttachFormat()
 	dlCtx, cancel := context.WithTimeout(ctx, 2*time.Minute)
 	defer cancel()
 	client := p.cdnHttpClient
@@ -80,7 +87,7 @@ func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []mess
 
 	for _, it := range items {
 		if ctx.Err() != nil {
-			return images, files, audio, nil
+			return images, files, audio, nil, hasVoiceAttachment
 		}
 		switch it.Type {
 		case messageItemImage:
@@ -104,7 +111,7 @@ func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []mess
 			}
 			if err != nil {
 				if ctx.Err() != nil {
-					return images, files, audio, nil
+					return images, files, audio, nil, hasVoiceAttachment
 				}
 				slog.Warn("weixin: inbound image CDN failed", "error", err)
 				failedNotes = append(failedNotes, "[前面有一张图片下载或解密失败]")
@@ -139,7 +146,7 @@ func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []mess
 			buf, err := downloadAndDecryptCDN(dlCtx, client, base, enc, keyB64, "weixin inbound file")
 			if err != nil {
 				if ctx.Err() != nil {
-					return images, files, audio, nil
+					return images, files, audio, nil, hasVoiceAttachment
 				}
 				slog.Warn("weixin: inbound file CDN failed", "error", err)
 				failedNotes = append(failedNotes, fileMediaFailureNote(rawName))
@@ -177,7 +184,7 @@ func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []mess
 			buf, err := downloadAndDecryptCDN(dlCtx, client, base, enc, keyB64, "weixin inbound video")
 			if err != nil {
 				if ctx.Err() != nil {
-					return images, files, audio, nil
+					return images, files, audio, nil, hasVoiceAttachment
 				}
 				slog.Warn("weixin: inbound video CDN failed", "error", err)
 				failedNotes = append(failedNotes, "[前面有一段视频下载或解密失败]")
@@ -190,7 +197,7 @@ func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []mess
 			if v == nil || v.Media == nil {
 				continue
 			}
-			if strings.TrimSpace(v.Text) != "" {
+			if voiceMode == "wechat_asr" && strings.TrimSpace(v.Text) != "" {
 				// WeChat ASR text is enough when present; avoid STT path / duplicate handling.
 				continue
 			}
@@ -202,28 +209,69 @@ func (p *Platform) collectInboundMediaDetailed(ctx context.Context, items []mess
 			buf, err := downloadAndDecryptCDN(dlCtx, client, base, enc, keyB64, "weixin inbound voice")
 			if err != nil {
 				if ctx.Err() != nil {
-					return images, files, audio, nil
+					return images, files, audio, nil, hasVoiceAttachment
 				}
-				slog.Warn("weixin: inbound voice CDN failed", "error", err)
+				slog.Warn("weixin: inbound voice CDN failed", "voice_mode", voiceMode, "error", err)
 				continue
 			}
+			if voiceMode == "attachment" {
+				decoded, fname, mt, decErr := decodeWeixinVoiceChecked(buf, voiceAttachFmt)
+				if decErr != nil {
+					slog.Warn("weixin: inbound voice decode failed", "bytes", len(buf), "error", decErr)
+					continue
+				}
+				if extraVoiceN > 0 {
+					ext := filepath.Ext(fname)
+					baseName := strings.TrimSuffix(fname, ext)
+					fname = fmt.Sprintf("%s_%d%s", baseName, extraVoiceN+1, ext)
+				}
+				extraVoiceN++
+				files = append(files, core.FileAttachment{
+					MimeType: mt,
+					Data:     decoded,
+					FileName: fname,
+				})
+				hasVoiceAttachment = true
+				continue
+			}
+			decoded, fname, mt, decErr := decodeWeixinVoiceChecked(buf, "wav")
+			audioData := buf
+			audioMime := "audio/silk"
+			audioFormat := "silk"
+			if decErr == nil {
+				audioData = decoded
+				audioMime = mt
+				if ext := strings.TrimPrefix(filepath.Ext(fname), "."); ext != "" {
+					audioFormat = ext
+				}
+			} else {
+				slog.Warn("weixin: inbound voice decode failed", "voice_mode", voiceMode, "bytes", len(buf), "error", decErr)
+				if voiceMode == "stt" && strings.TrimSpace(v.Text) != "" {
+					continue
+				}
+			}
 			a := &core.AudioAttachment{
-				MimeType: "audio/silk",
-				Data:     buf,
-				Format:   "silk",
+				MimeType: audioMime,
+				Data:     audioData,
+				Format:   audioFormat,
 			}
 			if audio == nil {
 				audio = a
 			} else {
-				// core.Message carries one Audio; extra raw voice segments go as file attachments for the agent.
+				// core.Message carries one Audio; extra voice segments go as file attachments for the agent.
+				if decErr != nil {
+					fname = "voice.silk"
+				}
+				ext := filepath.Ext(fname)
+				baseName := strings.TrimSuffix(fname, ext)
 				extraVoiceN++
 				files = append(files, core.FileAttachment{
-					MimeType: "audio/silk",
-					Data:     buf,
-					FileName: fmt.Sprintf("voice_%d.silk", extraVoiceN),
+					MimeType: audioMime,
+					Data:     audioData,
+					FileName: fmt.Sprintf("%s_%d%s", baseName, extraVoiceN, ext),
 				})
 			}
 		}
 	}
-	return images, files, audio, failedNotes
+	return images, files, audio, failedNotes, hasVoiceAttachment
 }
