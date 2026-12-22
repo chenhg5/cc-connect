@@ -2051,17 +2051,26 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	}
 
 	// Reload custom commands
-	engine.ClearCommands("config")
-	for _, c := range cfg.Commands {
-		engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config", c.Quiet)
+	commands := make([]core.CustomCommand, len(cfg.Commands))
+	for i, c := range cfg.Commands {
+		commands[i] = core.CustomCommand{
+			Name:        c.Name,
+			Description: c.Description,
+			Prompt:      c.Prompt,
+			Exec:        c.Exec,
+			WorkDir:     c.WorkDir,
+			Quiet:       c.Quiet,
+		}
 	}
+	engine.ReplaceCommands("config", commands)
 	result.CommandsUpdated = len(cfg.Commands)
 
 	// Reload aliases
-	engine.ClearAliases()
+	aliases := make(map[string]string, len(cfg.Aliases))
 	for _, a := range cfg.Aliases {
-		engine.AddAlias(a.Name, a.Command)
+		aliases[a.Name] = a.Command
 	}
+	engine.SetAliases(aliases)
 
 	// Reload banned words
 	engine.SetBannedWords(cfg.BannedWords)

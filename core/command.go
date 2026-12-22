@@ -57,12 +57,22 @@ func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source s
 
 // ClearSource removes all commands from a given source (e.g. "config").
 func (r *CommandRegistry) ClearSource(source string) {
+	r.ReplaceSource(source, nil)
+}
+
+// ReplaceSource swaps all commands from a given source for cmds in one step, so
+// a concurrent Resolve never sees the source empty or partially loaded.
+func (r *CommandRegistry) ReplaceSource(source string, cmds []CustomCommand) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for k, c := range r.commands {
 		if c.Source == source {
 			delete(r.commands, k)
 		}
+	}
+	for _, c := range cmds {
+		c.Source = source
+		r.commands[strings.ToLower(c.Name)] = &c
 	}
 }
 
