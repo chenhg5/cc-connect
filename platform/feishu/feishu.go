@@ -3663,6 +3663,47 @@ func (p *Platform) resolveBotSenderName(appID string) string {
 	return "Bot[" + appID + "]"
 }
 
+type quotedMessageResponse struct {
+	Code int `json:"code"`
+	Data struct {
+		Items []struct {
+			MessageID string `json:"message_id"`
+			MsgType   string `json:"msg_type"`
+			ParentID  string `json:"parent_id"`
+			Sender    struct {
+				ID         string `json:"id"`
+				SenderType string `json:"sender_type"`
+			} `json:"sender"`
+			Body struct {
+				Content string `json:"content"`
+			} `json:"body"`
+			Mentions []*larkim.Mention `json:"mentions"`
+		} `json:"items"`
+	} `json:"data"`
+}
+
+// Some raw cards have no readable elements but the default representation
+// contains a title and text. Only accept the requested interactive message.
+func (p *Platform) defaultCardText(ctx context.Context, messageID string) string {
+	path := fmt.Sprintf("/open-apis/im/v1/messages/%s", messageID)
+	resp, err := p.client.Get(ctx, path, nil, larkcore.AccessTokenTypeTenant)
+	if err != nil || resp == nil {
+		slog.Debug(p.tag() + ": could not fetch default card representation")
+		return ""
+	}
+	var result quotedMessageResponse
+	if json.Unmarshal(resp.RawBody, &result) != nil || result.Code != 0 {
+		slog.Debug(p.tag()+": invalid default card response", "code", result.Code)
+		return ""
+	}
+	for _, item := range result.Data.Items {
+		if item.MessageID == messageID && item.MsgType == "interactive" {
+			return extractInteractiveCardText(item.Body.Content)
+		}
+	}
+	return ""
+}
+
 // fetchSingleMessage retrieves one message by ID from the Feishu API and
 // returns its extracted content as a chainMessage. Returns nil on any failure.
 func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *chainMessage {
@@ -3675,24 +3716,7 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 		slog.Debug(p.tag()+": fetch single message failed", "message_id", messageID, "error", err)
 		return nil
 	}
-	var resp struct {
-		Code int `json:"code"`
-		Data struct {
-			Items []struct {
-				MessageID string `json:"message_id"`
-				MsgType   string `json:"msg_type"`
-				ParentID  string `json:"parent_id"`
-				Sender    struct {
-					ID         string `json:"id"`
-					SenderType string `json:"sender_type"`
-				} `json:"sender"`
-				Body struct {
-					Content string `json:"content"`
-				} `json:"body"`
-				Mentions []*larkim.Mention `json:"mentions"`
-			} `json:"items"`
-		} `json:"data"`
-	}
+	var resp quotedMessageResponse
 	if err := json.Unmarshal(apiResp.RawBody, &resp); err != nil || resp.Code != 0 || len(resp.Data.Items) == 0 {
 		slog.Debug(p.tag()+": fetch single message: parse failed or no data", "message_id", messageID)
 		return nil
@@ -3800,6 +3824,11 @@ func (p *Platform) fetchSingleMessage(ctx context.Context, messageID string) *ch
 		}
 	case "interactive":
 		text = extractInteractiveCardText(content)
+		if text == "[interactive card]" && item.MessageID == messageID && ctx.Err() == nil {
+			if fallback := p.defaultCardText(ctx, messageID); fallback != "" {
+				text = fallback
+			}
+		}
 	case "merge_forward":
 		// Expanding the forward is required when the user replies to a
 		// merge_forward: the reply arrives with a newer create_time and can
