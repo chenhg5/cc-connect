@@ -4,7 +4,7 @@ import { CaretDownIcon, CheckIcon } from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { usePopupPlacement } from '@/hooks/usePopupPlacement';
 import { findByText, moveHighlight } from '@/lib/listbox';
-import { fieldClass, fieldHeight, hintClass, labelClass } from './Input';
+import { FieldNote, fieldClass, fieldHeight, labelClass } from './Input';
 
 export interface SelectOption {
   value: string;
@@ -17,6 +17,8 @@ interface SelectProps {
   options: SelectOption[];
   label?: ReactNode;
   hint?: ReactNode;
+  /** What is wrong with the value. Takes the place of the hint. */
+  error?: ReactNode;
   /** Shown while no option matches an empty value. */
   placeholder?: string;
   disabled?: boolean;
@@ -27,7 +29,7 @@ interface SelectProps {
  * A dropdown that looks the same in every browser. Focus stays on the button while the list is open;
  * the popover attribute puts the list above dialogs and closes it on Escape or an outside click.
  */
-export function Select({ value, onChange, options, label, hint, placeholder, disabled, 'aria-label': ariaLabel }: SelectProps) {
+export function Select({ value, onChange, options, label, hint, error, placeholder, disabled, 'aria-label': ariaLabel }: SelectProps) {
   const id = useId();
   const listId = `${id}-list`;
   const buttonRef = useRef<HTMLButtonElement>(null);
@@ -110,7 +112,8 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
         aria-expanded={open}
         aria-controls={listId}
         aria-activedescendant={open && items[active] ? `${id}-${active}` : undefined}
-        aria-describedby={hint ? `${id}-hint` : undefined}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={hint || error ? `${id}-hint` : undefined}
         aria-label={ariaLabel}
         disabled={disabled}
         popoverTarget={listId}
@@ -154,7 +157,7 @@ export function Select({ value, onChange, options, label, hint, placeholder, dis
           </div>
         ))}
       </div>
-      {hint && <p id={`${id}-hint`} className={hintClass}>{hint}</p>}
+      <FieldNote id={`${id}-hint`} hint={hint} error={error} />
     </div>
   );
 }

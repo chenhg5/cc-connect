@@ -2,6 +2,7 @@ import type { ReactNode } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { WarningCircleIcon } from '@phosphor-icons/react';
+import { jobName } from '@/lib/jobName';
 import Page from '@/components/Layout/Page';
 import { Button, ErrorDetails, LoadError, Loading, StaleNotice } from '@/components/ui';
 import { buttonClass } from '@/components/ui/Button';
@@ -97,7 +98,7 @@ export default function Home() {
           {jobs.failed.map((job) => (
             <Problem
               key={job.id}
-              title={t('home.jobFailed', { name: job.description || job.id })}
+              title={t('home.jobFailed', { name: jobName(job) })}
               hint={t('cron.lastRunFailedHint')}
               error={job.last_error}
               project={job.project}

@@ -8,7 +8,11 @@ after(async () => { await app?.close(); });
 
 const phone = { viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true };
 const job = { id: 'j1', project: 'demo', cron_expr: '0 9 * * *', prompt: 'Hi', description: 'Morning', enabled: true };
-const jobs = { '/projects': { projects: [{ name: 'demo' }] }, '/cron': { jobs: [job] } };
+const jobs = {
+  '/projects': { projects: [{ name: 'demo' }] },
+  '/projects/demo/sessions': { sessions: [{ id: 's1', session_key: 'line:1', platform: 'line', user_name: 'Mia' }] },
+  '/cron': { jobs: [job] },
+};
 
 /** Opens a page, runs `use` and fails when the browser shows a dialog of its own. */
 async function on(route, options, use) {
@@ -31,7 +35,7 @@ const isInside = (dialog) => dialog.evaluate((d) => d.contains(document.activeEl
 test('the focus starts in the first field, stays inside and returns to the opening button', async () => {
   await on('/schedule', { api: jobs }, async (page) => {
     const dialog = await openJobForm(page);
-    assert.equal(await dialog.getByRole('combobox', { name: 'Project' }).evaluate((n) => n === document.activeElement), true);
+    assert.equal(await dialog.getByRole('textbox', { name: 'Name' }).evaluate((n) => n === document.activeElement), true);
     for (let i = 0; i < 30; i++) {
       await page.keyboard.press('Tab');
       // The browser's own toolbar may have its turn; the page reports the body as focused then.
@@ -59,7 +63,7 @@ test('in a low window the title and the buttons stay in view and the rest scroll
         }
       }
       // The last field can be scrolled clear of the buttons.
-      const last = await dialog.getByRole('switch').last().boundingBox();
+      const last = await dialog.getByText('More options').boundingBox();
       const footer = await dialog.locator('.modal-footer').boundingBox();
       assert.ok(last.y + last.height <= footer.y);
     });
@@ -103,10 +107,10 @@ test('a click outside closes it, unless the press started inside or something wa
     await dialog.waitFor({ state: 'detached' });
 
     dialog = await openJobForm(page);
-    await dialog.getByRole('textbox', { name: 'Description' }).fill('Evening');
+    await dialog.getByRole('textbox', { name: 'Name' }).fill('Evening');
     await page.mouse.click(5, 5);
     await page.waitForTimeout(100);
-    assert.equal(await dialog.getByRole('textbox', { name: 'Description' }).inputValue(), 'Evening');
+    assert.equal(await dialog.getByRole('textbox', { name: 'Name' }).inputValue(), 'Evening');
   });
 });
 
@@ -120,7 +124,9 @@ test('Enter saves, and nothing closes the dialog while it is saving', async () =
       return route.fulfill({ json: { ok: true, data: {} } });
     });
     const dialog = await openJobForm(page);
-    await dialog.getByRole('textbox', { name: 'Description' }).fill('Evening');
+    await dialog.getByRole('textbox', { name: 'Prompt' }).fill('Hi');
+    await dialog.getByRole('combobox', { name: 'Chat' }).getByText('Mia on LINE').waitFor();
+    await dialog.getByRole('textbox', { name: 'Name' }).fill('Evening');
     await page.keyboard.press('Enter');
     await dialog.locator('[aria-busy="true"]').waitFor();
     for (let i = 0; i < 3; i++) await page.keyboard.press('Escape');

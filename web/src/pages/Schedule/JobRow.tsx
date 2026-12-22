@@ -3,7 +3,7 @@ import { useTranslation } from 'react-i18next';
 import { CircleNotchIcon, PencilSimpleIcon, PlayIcon, TrashIcon, WarningCircleIcon } from '@phosphor-icons/react';
 import { Button, ErrorDetails, Menu, Switch } from '@/components/ui';
 import type { CronJob } from '@/api/cron';
-import { describeCron } from '@/lib/cronPresets';
+import { describeCron } from '@/lib/schedule';
 import { jobName } from '@/lib/jobName';
 import { jobAnchor } from '@/lib/paths';
 import { shortTime } from '@/lib/shortTime';
@@ -57,7 +57,10 @@ export default function JobRow({ job, running, unknown, onEdit, onRun, onDelete,
           >
             {name}
           </button>
-          <p className={cn('truncate text-ui text-ink-2', job.exec && 'font-mono text-xs leading-[18px]')}>{job.prompt || job.exec}</p>
+          {/* A job without a name already shows this as its name. */}
+          {job.description && (
+            <p className={cn('truncate text-ui text-ink-2', job.exec && 'font-mono text-xs leading-[18px]')}>{job.prompt || job.exec}</p>
+          )}
           <p className="mt-0.5 flex flex-wrap gap-x-3 text-ui text-ink-2 lg:hidden">
             <span>{schedule}</span>
             <span className="truncate">{job.project}</span>

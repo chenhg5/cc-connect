@@ -35,7 +35,7 @@ export default function Schedule() {
   }, [loaded, hash]);
 
   const add = (
-    <Button onClick={() => setEditing(null)}><PlusIcon size={16} /> {t('cron.add')}</Button>
+    <Button disabled={!data} onClick={() => setEditing(null)}><PlusIcon size={16} /> {t('cron.add')}</Button>
   );
   if (!data) {
     return <Page title={t('nav.schedule')} actions={add}>{error === undefined ? <Loading /> : <LoadError error={error} onRetry={reload} />}</Page>;

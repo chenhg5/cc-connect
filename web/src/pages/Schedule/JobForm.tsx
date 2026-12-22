@@ -1,88 +1,80 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
-import { ChatCircleIcon, TerminalWindowIcon } from '@phosphor-icons/react';
-import { Button, ErrorNotice, Input, Modal, ModalFooter, Select, Switch, Textarea } from '@/components/ui';
+import { CaretRightIcon } from '@phosphor-icons/react';
+import { Button, ErrorNotice, Input, Modal, ModalFooter, Segmented, Select, SwitchField, Textarea } from '@/components/ui';
+import { labelClass } from '@/components/ui/Input';
 import { createCronJob, updateCronJob, type CronJob } from '@/api/cron';
-import { listSessions } from '@/api/sessions';
+import { listSessions, type Session } from '@/api/sessions';
+import { appName } from '@/lib/names';
+import { buildCron, parseSchedule, type Schedule } from '@/lib/schedule';
 import { cn } from '@/lib/utils';
-import { CRON_PRESETS, describeCron } from '@/lib/cronPresets';
+import { sessionOwnerLabel } from '@/pages/Sessions/sessionIdentity';
+import SchedulePicker from './SchedulePicker';
 
 const MODE_OPTIONS = ['bypassPermissions', 'acceptEdits', 'auto', 'plan', 'dontAsk'] as const;
 
-/* ── Cron Schedule Picker (dropdown + custom input) ── */
-const CUSTOM_VALUE = '__custom__';
-
-function CronPicker({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
-  const { t, i18n } = useTranslation();
-  const isPreset = CRON_PRESETS.includes(value);
-  const [custom, setCustom] = useState(!isPreset && !!value);
-
-  const selectValue = custom ? CUSTOM_VALUE : value;
-
-  const handleSelect = (v: string) => {
-    if (v === CUSTOM_VALUE) {
-      setCustom(true);
-    } else {
-      setCustom(false);
-      onChange(v);
-    }
-  };
-
-  return (
-    <div className="space-y-2">
-      <Select
-        label={label}
-        value={selectValue}
-        onChange={handleSelect}
-        placeholder={t('cron.selectSchedule')}
-        options={[
-          ...CRON_PRESETS.map(expr => ({ value: expr, label: `${describeCron(expr, t, i18n.language)} (${expr})` })),
-          { value: CUSTOM_VALUE, label: t('cron.customExpression') },
-        ]}
-      />
-      {custom && (
-        <Input
-          placeholder="0 9 * * 1-5"
-          value={value}
-          onChange={e => onChange(e.target.value)}
-          className="font-mono text-xs"
-        />
-      )}
-    </div>
-  );
-}
-
-/* ── Job form type ── */
-interface JobForm {
-  project: string;
-  session_key: string;
-  cron_expr: string;
+interface Form {
+  description: string;
+  type: 'prompt' | 'exec';
   prompt: string;
   exec: string;
-  description: string;
-  silent: boolean;
-  enabled: boolean;
+  schedule: Schedule;
+  project: string;
+  session_key: string;
   mode: string;
-  _type: 'prompt' | 'exec';
+  silent: boolean;
 }
 
-const emptyForm: JobForm = {
-  project: '', session_key: '', cron_expr: '', prompt: '', exec: '',
-  description: '', silent: false, enabled: true, mode: '', _type: 'prompt',
-};
+type Field = 'task' | 'schedule' | 'project' | 'chat';
 
-const formFor = (job: CronJob): JobForm => ({
-  project: job.project,
-  session_key: job.session_key,
-  cron_expr: job.cron_expr,
-  prompt: job.prompt,
-  exec: job.exec,
-  description: job.description,
-  silent: !!job.silent,
-  enabled: job.enabled,
-  mode: job.mode || '',
-  _type: job.exec ? 'exec' : 'prompt',
+const formFor = (job: CronJob | null, projects: string[]): Form => ({
+  description: job?.description || '',
+  type: job?.exec ? 'exec' : 'prompt',
+  prompt: job?.prompt || '',
+  exec: job?.exec || '',
+  schedule: parseSchedule(job ? job.cron_expr : '0 9 * * *'),
+  project: job?.project || (projects.length === 1 ? projects[0] : ''),
+  session_key: job?.session_key || '',
+  mode: job?.mode || '',
+  silent: !!job?.silent,
 });
+
+/** What the API stores for this form. */
+function fieldsOf(form: Form, job: CronJob | null) {
+  // An expression that nobody changed stays the way it was written.
+  const untouched = job && buildCron(form.schedule) === buildCron(parseSchedule(job.cron_expr));
+  return {
+    description: form.description.trim(),
+    prompt: form.type === 'prompt' ? form.prompt : '',
+    exec: form.type === 'exec' ? form.exec : '',
+    cron_expr: untouched ? job.cron_expr : buildCron(form.schedule),
+    project: form.project,
+    session_key: form.session_key,
+    mode: form.mode,
+    silent: form.silent,
+  };
+}
+
+interface Chat {
+  key: string;
+  label: string;
+}
+
+/** The chats a result can go to. Several sessions can belong to one chat; the newest one names it. */
+function chatsOf(sessions: Session[], t: (key: string, vars: Record<string, string>) => string): Chat[] {
+  const byKey = new Map<string, Session>();
+  const changed = (s: Session) => s.updated_at || s.created_at || '';
+  for (const session of [...sessions].sort((a, b) => changed(b).localeCompare(changed(a)))) {
+    if (session.session_key && !byKey.has(session.session_key)) byKey.set(session.session_key, session);
+  }
+  const chats = [...byKey].map(([key, session]) => {
+    const app = appName(session.platform || key.split(':')[0]);
+    const owner = sessionOwnerLabel(session);
+    return { key, label: owner ? t('cron.chatOnApp', { chat: owner, app }) : key };
+  });
+  // Two chats with the same name can only be told apart by their key.
+  return chats.map((chat) => (chats.some((c) => c !== chat && c.label === chat.label) ? { ...chat, label: `${chat.label} (${chat.key})` } : chat));
+}
 
 interface Props {
   /** The job to change, or null for a new one. */
@@ -94,51 +86,63 @@ interface Props {
 
 export default function JobForm({ job, projects, onClose, onSaved }: Props) {
   const { t } = useTranslation();
-  const [form, setForm] = useState<JobForm>(() => (job ? formFor(job) : emptyForm));
+  const formRef = useRef<HTMLFormElement>(null);
+  const [form, setForm] = useState(() => formFor(job, projects));
+  const [errors, setErrors] = useState<Partial<Record<Field, string>>>({});
+  // Open from the start when something in there is set.
+  const [showMore] = useState(!!job?.mode || !!job?.silent);
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
-  const [sessionKeys, setSessionKeys] = useState<string[]>([]);
+  // The chats of the chosen project; undefined until they are known.
+  const [chats, setChats] = useState<Chat[]>();
+  const [chatsFailed, setChatsFailed] = useState(false);
+
+  const change = (fields: Partial<Form>, field?: Field) => {
+    setForm((old) => ({ ...old, ...fields }));
+    if (field) setErrors((old) => ({ ...old, [field]: undefined }));
+  };
 
   useEffect(() => {
-    if (!form.project) { setSessionKeys([]); return; }
-    let cancelled = false;
-    listSessions(form.project).then(data => {
-      if (cancelled) return;
-      const keys = new Set<string>();
-      for (const s of data.sessions || []) {
-        if (s.session_key) keys.add(s.session_key);
-      }
-      setSessionKeys([...keys]);
-    }).catch(() => { if (!cancelled) setSessionKeys([]); });
-    return () => { cancelled = true; };
-  }, [form.project]);
+    setChats(undefined);
+    setChatsFailed(false);
+    if (!form.project) return;
+    const loading = new AbortController();
+    listSessions(form.project, loading.signal).then(({ sessions }) => {
+      if (loading.signal.aborted) return;
+      const found = chatsOf(sessions || [], t);
+      setChats(found);
+      // Nothing to choose from.
+      if (found.length === 1) setForm((old) => ({ ...old, session_key: old.session_key || found[0].key }));
+    }, () => { if (!loading.signal.aborted) setChatsFailed(true); });
+    return () => loading.abort();
+  }, [form.project, t]);
 
-  const handleSave = async () => {
+  const check = () => {
+    const found: Partial<Record<Field, string>> = {};
+    if (!form[form.type].trim()) found.task = t(form.type === 'prompt' ? 'cron.promptMissing' : 'cron.commandMissing');
+    if (!buildCron(form.schedule)) found.schedule = t('cron.expressionMissing');
+    if (!form.project) found.project = t('cron.projectMissing');
+    else if (!form.session_key) found.chat = t('cron.chatMissing');
+    return found;
+  };
+
+  const save = async () => {
+    const found = check();
+    setErrors(found);
+    if (Object.keys(found).length > 0) {
+      requestAnimationFrame(() => formRef.current?.querySelector<HTMLElement>('[aria-invalid="true"]')?.focus());
+      return;
+    }
     setSaving(true);
     setSaveError(null);
-    const activePrompt = form._type === 'prompt' ? form.prompt : '';
-    const activeExec   = form._type === 'exec'   ? form.exec   : '';
+    const fields = fieldsOf(form, job);
     try {
       if (job) {
-        const updates: Record<string, any> = {};
-        if (form.cron_expr !== job.cron_expr) updates.cron_expr = form.cron_expr;
-        if (form.description !== job.description) updates.description = form.description;
-        if (activePrompt !== job.prompt) updates.prompt = activePrompt;
-        if (activeExec !== job.exec) updates.exec = activeExec;
-        if (form.project !== job.project) updates.project = form.project;
-        if (form.session_key !== job.session_key) updates.session_key = form.session_key;
-        if (form.silent !== !!job.silent) updates.silent = form.silent;
-        if (form.enabled !== job.enabled) updates.enabled = form.enabled;
-        if ((form.mode || '') !== (job.mode || '')) updates.mode = form.mode;
-        if (Object.keys(updates).length > 0) {
-          await updateCronJob(job.id, updates);
-        }
+        const before: Record<string, unknown> = fieldsOf(formFor(job, projects), job);
+        const updates = Object.fromEntries(Object.entries(fields).filter(([key, value]) => value !== before[key]));
+        if (Object.keys(updates).length > 0) await updateCronJob(job.id, updates);
       } else {
-        const body: any = { ...form, prompt: activePrompt, exec: activeExec };
-        delete body._type;
-        if (!body.prompt) delete body.prompt;
-        if (!body.exec) delete body.exec;
-        await createCronJob(body);
+        await createCronJob(fields);
       }
       onSaved();
     } catch (e) {
@@ -148,108 +152,109 @@ export default function JobForm({ job, projects, onClose, onSaved }: Props) {
     }
   };
 
+  const noChats = chats?.length === 0 && !form.session_key;
+
   return (
     <Modal open onClose={onClose} title={job ? t('cron.editJob') : t('cron.add')} busy={saving}>
-      <form noValidate onSubmit={e => { e.preventDefault(); handleSave(); }} className="space-y-4">
-        <Select
-          label={t('cron.project')}
-          value={form.project}
-          onChange={v => setForm({ ...form, project: v })}
-          options={projects.map(p => ({ value: p, label: p }))}
-          placeholder={t('cron.selectProject')}
-        />
-
-        <CronPicker label={t('cron.schedule')} value={form.cron_expr} onChange={v => setForm({ ...form, cron_expr: v })} />
-
+      <form ref={formRef} noValidate onSubmit={(e) => { e.preventDefault(); save(); }} className="space-y-5">
         <Input
-          label={t('cron.description')}
+          label={t('cron.name')}
           value={form.description}
-          onChange={e => setForm({ ...form, description: e.target.value })}
-          placeholder={t('cron.descPlaceholder')}
+          onChange={(e) => change({ description: e.target.value })}
+          placeholder={t('cron.namePlaceholder')}
+          autoComplete="off"
         />
 
-        {/* Task type: prompt or exec, mutually exclusive */}
-        <div>
-          <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
-            {t('cron.taskType')}
-          </label>
-          <div className="flex gap-2">
-            <button
-              type="button"
-              onClick={() => setForm({ ...form, _type: 'prompt' as const })}
-              className={cn(
-                'flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-sm font-medium transition-all',
-                form._type === 'prompt'
-                  ? 'bg-accent/15 text-accent ring-1 ring-accent/30'
-                  : 'bg-gray-50 dark:bg-white/[0.04] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.08]',
-              )}
-            >
-              <ChatCircleIcon size={16} /> {t('cron.prompt')}
-            </button>
-            <button
-              type="button"
-              onClick={() => setForm({ ...form, _type: 'exec' as const })}
-              className={cn(
-                'flex-1 flex items-center justify-center gap-1.5 py-2 rounded-lg text-sm font-medium transition-all',
-                form._type === 'exec'
-                  ? 'bg-amber-500/15 text-amber-600 dark:text-amber-400 ring-1 ring-amber-500/30'
-                  : 'bg-gray-50 dark:bg-white/[0.04] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.08]',
-              )}
-            >
-              <TerminalWindowIcon size={16} /> {t('cron.exec')}
-            </button>
+        <div className="space-y-2">
+          <Segmented
+            label={t('cron.what')}
+            value={form.type}
+            onChange={(type) => change({ type }, 'task')}
+            options={[{ value: 'prompt', label: t('cron.askAgent') }, { value: 'exec', label: t('cron.runCommand') }]}
+          />
+          {form.type === 'prompt' ? (
+            <Textarea
+              aria-label={t('cron.prompt')}
+              value={form.prompt}
+              onChange={(e) => change({ prompt: e.target.value }, 'task')}
+              rows={3}
+              placeholder={t('cron.promptPlaceholder')}
+              error={errors.task}
+            />
+          ) : (
+            <Input
+              aria-label={t('cron.command')}
+              value={form.exec}
+              onChange={(e) => change({ exec: e.target.value }, 'task')}
+              placeholder="npm run report"
+              autoComplete="off"
+              autoCapitalize="off"
+              spellCheck={false}
+              className="font-mono"
+              error={errors.task}
+            />
+          )}
+        </div>
+
+        <SchedulePicker value={form.schedule} onChange={(schedule) => change({ schedule }, 'schedule')} error={errors.schedule} />
+
+        <fieldset>
+          <legend className={cn(labelClass, 'mb-1.5')}>{t('cron.where')}</legend>
+          <div className="grid gap-2 sm:grid-cols-2">
+            <Select
+              aria-label={t('cron.project')}
+              value={form.project}
+              onChange={(project) => { change({ project, session_key: '' }, 'project'); setErrors((old) => ({ ...old, chat: undefined })); }}
+              options={projects.map((p) => ({ value: p, label: p }))}
+              placeholder={t('cron.selectProject')}
+              error={errors.project}
+            />
+            <Select
+              aria-label={t('cron.chat')}
+              value={form.session_key}
+              onChange={(session_key) => change({ session_key }, 'chat')}
+              options={(chats ?? []).map(({ key, label }) => ({ value: key, label }))}
+              placeholder={t(noChats ? 'cron.noChats' : 'cron.selectChat')}
+              disabled={!form.project || noChats}
+              error={errors.chat}
+            />
           </div>
-        </div>
+          {noChats && <p className="mt-1.5 text-sm text-ink-2 md:text-ui">{t('cron.noChatsHint')}</p>}
+          {chatsFailed && <p role="alert" className="mt-1.5 text-sm text-ink-2 md:text-ui">{t('home.chatsUnknown', { project: form.project })}</p>}
+        </fieldset>
 
-        {form._type === 'prompt' ? (
-          <Textarea
-            label={t('cron.prompt')}
-            value={form.prompt}
-            onChange={e => setForm({ ...form, prompt: e.target.value })}
-            rows={3}
-            placeholder={t('cron.promptPlaceholder')}
-          />
-        ) : (
-          <Input
-            label={t('cron.exec')}
-            value={form.exec}
-            onChange={e => setForm({ ...form, exec: e.target.value })}
-            placeholder="npm run report"
-          />
-        )}
-
-        <Select
-          label={t('cron.sessionKey')}
-          value={form.session_key}
-          onChange={v => setForm({ ...form, session_key: v })}
-          options={[{ value: '', label: t('cron.selectSessionKey') }, ...sessionKeys.map(k => ({ value: k, label: k }))]}
-        />
-
-        <Select
-          label={t('cron.mode')}
-          value={form.mode}
-          onChange={v => setForm({ ...form, mode: v })}
-          options={[{ value: '', label: t('cron.modeDefault') }, ...MODE_OPTIONS.map(m => ({ value: m, label: m }))]}
-        />
-
-        <div className="flex items-center gap-6 pt-1">
-          <label className="flex items-center gap-2 text-sm text-ink">
-            <Switch checked={form.enabled} onChange={v => setForm({ ...form, enabled: v })} />
-            {t('cron.enabled')}
-          </label>
-          <label className="flex items-center gap-2 text-sm text-ink">
-            <Switch checked={form.silent} onChange={v => setForm({ ...form, silent: v })} />
-            {t('cron.silent')}
-          </label>
-        </div>
+        <details
+          className="group/more scroll-mb-24 md:scroll-mb-[72px]"
+          open={showMore}
+          onToggle={(e) => { if (e.currentTarget.open && !showMore) e.currentTarget.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }}
+        >
+          <summary className="-ml-1 inline-flex h-11 cursor-pointer list-none items-center gap-1 rounded pr-1 text-ui text-ink-2 hover:text-ink md:h-7 [&::-webkit-details-marker]:hidden">
+            <CaretRightIcon size={16} className="transition-transform duration-150 group-open/more:rotate-90" />
+            {t('cron.moreOptions')}
+          </summary>
+          <div className="space-y-4 pt-3">
+            {form.type === 'prompt' && (
+              <Select
+                label={t('cron.mode')}
+                value={form.mode}
+                onChange={(mode) => change({ mode })}
+                options={[{ value: '', label: t('cron.modeDefault') }, ...MODE_OPTIONS.map((m) => ({ value: m, label: m }))]}
+              />
+            )}
+            <SwitchField
+              label={t('cron.skipStart')}
+              hint={t('cron.skipStartHint')}
+              checked={form.silent}
+              onChange={(silent) => change({ silent })}
+            />
+          </div>
+        </details>
 
         {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
 
         <ModalFooter>
           <Button variant="secondary" disabled={saving} onClick={onClose}>{t('common.cancel')}</Button>
-          <Button type="submit" loading={saving}>
-            {job ? t('common.save') : t('cron.add')}
-          </Button>
+          <Button type="submit" loading={saving}>{job ? t('common.save') : t('cron.add')}</Button>
         </ModalFooter>
       </form>
     </Modal>

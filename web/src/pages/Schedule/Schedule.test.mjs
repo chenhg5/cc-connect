@@ -33,9 +33,12 @@ test('a failed action says so in plain words and keeps the reason behind Details
 });
 
 test('a refused job keeps the form open with what was typed', async () => {
-  const { page, dialogs } = await open({ '/cron': (method) => (method === 'POST' ? refusal(400, 'invalid cron expression') : { jobs: [job] }) });
+  const sessions = { sessions: [{ id: 's1', session_key: 'line:1', platform: 'line', user_name: 'Mia' }] };
+  const { page, dialogs } = await open({ '/projects/demo/sessions': sessions, '/cron': (method) => (method === 'POST' ? refusal(400, 'invalid cron expression') : { jobs: [job] }) });
   await page.getByRole('button', { name: 'Add job' }).click();
-  const description = page.getByRole('textbox', { name: 'Description' });
+  const description = page.getByRole('textbox', { name: 'Name' });
+  await page.getByRole('textbox', { name: 'Prompt' }).fill('Hi');
+  await page.getByRole('combobox', { name: 'Chat' }).getByText('Mia on LINE').waitFor();
   await description.fill('Evening');
   await page.getByRole('button', { name: 'Add job' }).last().click();
   await page.getByRole('alert').getByText("This couldn't be saved").waitFor();
@@ -49,7 +52,7 @@ test('an old failure of a job is shown on its row without opening the job', asyn
   await page.locator('main').getByText('Failed').locator('visible=true').waitFor();
   await page.getByText('Details').click();
   assert.equal(await page.getByText('exit status 1').isVisible(), true);
-  assert.equal(await page.getByRole('textbox', { name: 'Description' }).count(), 0);
+  assert.equal(await page.getByRole('textbox', { name: 'Name' }).count(), 0);
   assert.equal(await page.getByRole('alert').count(), 0);
   await page.context().close();
 });
@@ -66,7 +69,7 @@ for (const [device, options] of Object.entries({ desktop: {}, tablet: { viewport
     const page = await app.open('/schedule', { ...options, api: { '/cron': { jobs } } });
     await visible(page, 'Daily at 09:00').waitFor();
     const rows = page.locator('main').getByRole('listitem');
-    for (const [i, texts] of [['Hi', 'demo', 'Succeeded', 'Mar 7, 2020'], ['j2', 'make check', '1 2 3 4 5', 'Not run yet']].entries()) {
+    for (const [i, texts] of [['Hi', 'demo', 'Succeeded', 'Mar 7, 2020'], ['make check', '1 2 3 4 5', 'Not run yet']].entries()) {
       for (const text of texts) assert.equal(await rows.nth(i).getByText(text, { exact: true }).locator('visible=true').count(), 1, text);
     }
     assert.equal(await page.locator('main').evaluate((n) => [...n.querySelectorAll('*')].every((e) => e.scrollLeft === 0) && document.documentElement.scrollWidth <= innerWidth), true);
@@ -74,7 +77,7 @@ for (const [device, options] of Object.entries({ desktop: {}, tablet: { viewport
     // Anywhere on the row opens the job.
     const box = await rows.first().boundingBox();
     await page.mouse.click(box.x + box.width / 2, box.y + 8);
-    assert.equal(await page.getByRole('dialog').getByRole('textbox', { name: 'Description' }).inputValue(), 'Morning');
+    assert.equal(await page.getByRole('dialog').getByRole('textbox', { name: 'Name' }).inputValue(), 'Morning');
     await page.context().close();
   });
 }
