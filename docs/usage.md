@@ -293,6 +293,7 @@ These sandbox selections apply when `permission_profile` is unset. With a named 
 ### Codex permission profiles
 
 In a Codex project with `backend = "app_server"`, use `/context` to inspect the selected thread’s last reported usage and window. Use `/compress` or `/compact` to compact that thread. The bridge reports acceptance and completion separately. On the default exec backend, the compaction commands explain the App Server requirement.
+With `backend = "app_server"`, cc-connect handles `/context` directly instead of forwarding it to the assistant; there is no setting to restore forwarding on this backend.
 
 With `backend = "app_server"`, set `permission_profile` to select a named profile from the Codex configuration used by that process:
 
