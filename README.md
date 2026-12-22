@@ -47,9 +47,14 @@
 <details open>
 <summary>Sponsors</summary>
 
-[![myco](assets/sponsors/myco-banner-en.png)](https://github.com/myco-ai/myco)
+<a href="https://xiu.ai/?utm_source=cc_connect&amp;utm_medium=paid_collab&amp;utm_campaign=oss_cc_connect_202612&amp;utm_content=readme_en">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/xiuai-dark.png">
+    <img src="assets/sponsors/xiuai-light.png" alt="XiuAI" width="640">
+  </picture>
+</a>
 
-**[myco](https://github.com/myco-ai/myco)**, from the maker of cc-connect: one open-source app for Claude Code, Codex and your other agents, on your desktop and your phone. cc-connect brings an agent into your chat app; myco puts all your agents and machines into one project with shared memory. MIT, self-hosted, no telemetry.
+**[XiuAI](https://xiu.ai/?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_en)** — XiuAI gives developers one API key for native access to Claude, GPT, Gemini, and DeepSeek, as well as uncensored open-source models hosted by XiuAI. You pay for what you use, with no platform fees. Many flagship models cost less than providers’ published rates. The free XIU desktop app sets up Claude Code and Codex in one click. Teams can track usage and set budgets by project. Enterprises can run the gateway on their own network.
 
 ---
 
@@ -67,6 +72,11 @@
 <tr>
 <td width="150"><a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ"><img src="assets/sponsors/fenno.png" alt="Fenno.ai" width="120"></a></td>
 <td>Thanks to Fenno.ai for sponsoring this project! Fenno.ai is a stable, efficient API relay service currently providing Codex relay with full OpenAI and Anthropic protocol compatibility. It flexibly integrates with mainstream coding tools like Codex, Claude Code, and OpenCode, reliably supporting enterprise-level demands of hundreds of billions of tokens per day. Fenno.ai supports domestic and overseas entity-to-entity settlement and invoicing. Exclusive offer for cc-connect users: subscribe via <a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ">this link</a> for an unbeatable Coding Plan at ¥9.9 / $150 credit, and earn up to 20% bonus for each friend you refer.</td>
+</tr>
+
+<tr>
+<td width="150"><a href="https://khala.online/"><img src="assets/sponsors/khala.jpg" alt="Khala" width="120"></a></td>
+<td>Thanks to Khala for sponsoring this project! Khala is an all-in-one LLM API platform: one API key connects you to GPT, Claude, DeepSeek, Codex, and other leading models for AI coding, Agent development, and image and video generation. GPT models start at 6% of official prices, while DeepSeek and Claude models start at 10%. AI image generation starts at approximately US$0.0021 per image, with top-ups from approximately US$0.14 (converted from ¥0.015 and ¥1 at ¥7 per US$1). Khala supports the OpenAI protocol, multi-route load balancing, and automatic failover, with pay-as-you-go billing, refunds, and invoicing. <a href="https://khala.online/">Sign up here</a>.</td>
 </tr>
 
 <tr>
@@ -94,10 +104,6 @@
 <td>Thanks to Shengsuanyun for sponsoring this project! Shengsuanyun is a super factory dedicated to serving AI Native Teams, an industrial-grade AI task parallel execution platform, and a model marketplace that aggregates and supplies computing power from domestic and international LLM and image/video multimedia models such as Claude, Chatgpt, and Gemini. It guarantees no reverse engineering or data manipulation, boasts a 99.7% SLA availability across the entire site, and its <a href="https://watch.shengsuanyun.com/status/shengsuanyun">monitoring interface</a> is consistently green. Furthermore, it offers an enterprise-grade customized gateway for refined cost and access control, featuring intelligent routing, security protection, and BYOK enterprise-provided key hosting. The platform is billed on a pay-as-you-go basis and with a tokens plan (coming soon), and invoices are available. New users who register using <a href="https://www.shengsuanyun.com/?from=CH_67XCLZGS">this link</a> will receive 10 yuan in model power and a 10% bonus on their first deposit.</td>
 </tr>
 
-<tr>
-<td width="150"><a href="https://visioncoder.cn"><img src="assets/sponsors/visioncoder.png" alt="VisionCoder" width="120"></a></td>
-<td>Thanks to VisionCoder for supporting this project. <a href="https://visioncoder.cn">VisionCoder Developer Platform</a> is a reliable and efficient API relay service provider, offering access to mainstream AI models such as Claude Code, Codex, and Gemini. It helps developers and teams integrate AI capabilities more easily and improve productivity. Additionally, VisionCoder now offers retail channels for <strong>Claude Max 200</strong> and <strong>GPT Pro 200</strong> <strong>premium accounts</strong>, providing users with instant access to top-tier AI computing power and features.</td>
-</tr>
 </table>
 
 </details>

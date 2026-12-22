@@ -205,10 +205,17 @@ const (
 	MsgToolResultFmtOk             MsgKey = "tool_result_fmt_ok"
 	MsgToolResultFmtFailed         MsgKey = "tool_result_fmt_failed"
 	MsgExecutionStopped            MsgKey = "execution_stopped"
+	MsgRelayExecutionStopped       MsgKey = "relay_execution_stopped"
 	MsgSessionCloseFailed          MsgKey = "session_close_failed"
 	MsgSessionResumeReset          MsgKey = "session_resume_reset"
 	MsgSessionResumeUnsafe         MsgKey = "session_resume_unsafe"
 	MsgSessionCancelled            MsgKey = "session_cancelled"
+	MsgResumeChoice                MsgKey = "resume_choice"
+	MsgResumeRetry                 MsgKey = "resume_retry"
+	MsgResumeFresh                 MsgKey = "resume_fresh"
+	MsgResumeDiscard               MsgKey = "resume_discard"
+	MsgResumeExpired               MsgKey = "resume_expired"
+	MsgResumeDiscarded             MsgKey = "resume_discarded"
 	MsgThreadWriterConflict        MsgKey = "thread_writer_conflict"
 	MsgAgentTurnReleaseReset       MsgKey = "agent_turn_release_reset"
 	MsgNoExecution                 MsgKey = "no_execution"
@@ -220,6 +227,7 @@ const (
 	MsgNoToolsAllowed              MsgKey = "no_tools_allowed"
 	MsgCurrentTools                MsgKey = "current_tools"
 	MsgCurrentSession              MsgKey = "current_session"
+	MsgSessionResumeInTerminal     MsgKey = "session_resume_in_terminal"
 	MsgTurnRuntimeStatus           MsgKey = "turn_runtime_status"
 	MsgTurnProcessUnknown          MsgKey = "turn_process_unknown"
 	MsgTurnProcessStarting         MsgKey = "turn_process_starting"
@@ -245,6 +253,8 @@ const (
 	MsgFailedToStartAgentSession   MsgKey = "failed_to_start_agent_session"
 	MsgFailedToDeleteSession       MsgKey = "failed_to_delete_session"
 	MsgEmptyResponse               MsgKey = "empty_response"
+	MsgPermissionReviewDeadline    MsgKey = "permission_review_deadline"
+	MsgPermissionReviewCardOnly    MsgKey = "permission_review_card_only"
 	MsgPermissionPrompt            MsgKey = "permission_prompt"
 	MsgPermissionAllowed           MsgKey = "permission_allowed"
 	MsgPermissionApproveAll        MsgKey = "permission_approve_all"
@@ -434,6 +444,10 @@ const (
 	MsgModelDefault               MsgKey = "model_default"
 	MsgModelListTitle             MsgKey = "model_list_title"
 	MsgModelUsage                 MsgKey = "model_usage"
+	MsgModelOtherProvider         MsgKey = "model_other_provider"
+	MsgModelProviderUnknown       MsgKey = "model_provider_unknown"
+	MsgModelOtherProviderMark     MsgKey = "model_other_provider_mark"
+	MsgModelOtherProviderHint     MsgKey = "model_other_provider_hint"
 	MsgReasoningDefault           MsgKey = "reasoning_default"
 	MsgReasoningListTitle         MsgKey = "reasoning_list_title"
 	MsgReasoningUsage             MsgKey = "reasoning_usage"
@@ -1104,6 +1118,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "⏹ 実行を停止しました。",
 		LangSpanish:            "⏹ Ejecución detenida.",
 	},
+	MsgRelayExecutionStopped: {
+		LangEnglish:            "⏹ Relay task stopped.",
+		LangChinese:            "⏹ Relay 任务已停止。",
+		LangTraditionalChinese: "⏹ Relay 任務已停止。",
+		LangJapanese:           "⏹ Relay タスクを停止しました。",
+		LangSpanish:            "⏹ Tarea relay detenida.",
+	},
 	MsgSessionCloseFailed: {
 		LangEnglish:            "⚠️ Warning: the stopped session's background process could not be confirmed killed. It may still be running and using its old credentials.",
 		LangChinese:            "⚠️ 警告：已停止会话的后台进程未能确认已终止，可能仍在运行并占用原有凭证。",
@@ -1194,6 +1215,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "📌 目前工作階段\n名稱: %s\n工作階段 ID: %s\n本機訊息數: %d",
 		LangJapanese:           "📌 現在のセッション\n名前: %s\nセッション ID: %s\nローカルメッセージ数: %d",
 		LangSpanish:            "📌 Sesión actual\nNombre: %s\nID de sesión: %s\nMensajes locales: %d",
+	},
+	MsgSessionResumeInTerminal: {
+		LangEnglish:            "Resume in a terminal with access to this session’s transcript.",
+		LangChinese:            "在可访问此会话记录的终端中恢复。",
+		LangTraditionalChinese: "在可存取此工作階段記錄的終端機中繼續。",
+		LangJapanese:           "このセッションの履歴にアクセスできるターミナルで再開できます。",
+		LangSpanish:            "Reanuda la sesión en un terminal con acceso a su historial.",
 	},
 	MsgToolAuthNotSupported: {
 		LangEnglish:            "This agent does not support tool authorization.",
@@ -1300,6 +1328,48 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "⚠️ セッションが期限切れです。/new で新しい会話を開始してください。",
 		LangSpanish:            "⚠️ Sesión expirada. Usa /new para iniciar una nueva conversación.",
 	},
+	MsgResumeChoice: {
+		LangEnglish:            "Could not resume. Your message was not sent. Retry or send it in a new session. Buttons expire in 10 minutes.",
+		LangChinese:            "恢复失败，消息尚未发送。可重试或在新会话中发送，按钮 10 分钟内有效。",
+		LangTraditionalChinese: "恢復失敗，訊息尚未送出。可重試或在新對話中送出，按鈕 10 分鐘內有效。",
+		LangJapanese:           "再開できず、メッセージは未送信です。再試行するか新しいセッションで送信してください。ボタンは10分間有効です。",
+		LangSpanish:            "No se pudo reanudar. Tu mensaje no se envió. Reintenta o envíalo en una sesión nueva. Los botones caducan en 10 minutos.",
+	},
+	MsgResumeRetry: {
+		LangEnglish:            "Retry original",
+		LangChinese:            "重试原会话",
+		LangTraditionalChinese: "重試原對話",
+		LangJapanese:           "元の会話で再試行",
+		LangSpanish:            "Reintentar",
+	},
+	MsgResumeFresh: {
+		LangEnglish:            "Send in new session",
+		LangChinese:            "新开会话并发送",
+		LangTraditionalChinese: "開新對話並送出",
+		LangJapanese:           "新しい会話で送信",
+		LangSpanish:            "Enviar en sesión nueva",
+	},
+	MsgResumeDiscard: {
+		LangEnglish:            "Cancel send",
+		LangChinese:            "取消发送",
+		LangTraditionalChinese: "取消傳送",
+		LangJapanese:           "送信をキャンセル",
+		LangSpanish:            "Cancelar envío",
+	},
+	MsgResumeExpired: {
+		LangEnglish:            "This choice is no longer available.",
+		LangChinese:            "此操作已失效。",
+		LangTraditionalChinese: "此操作已失效。",
+		LangJapanese:           "この操作は無効です。",
+		LangSpanish:            "Esta opción ya no está disponible.",
+	},
+	MsgResumeDiscarded: {
+		LangEnglish:            "Message discarded. The original session is still selected.",
+		LangChinese:            "已取消发送，仍保留原会话。",
+		LangTraditionalChinese: "已取消傳送，仍保留原對話。",
+		LangJapanese:           "送信を取り消しました。元の会話を保持します。",
+		LangSpanish:            "Envío cancelado. Se mantiene la sesión original.",
+	},
 	MsgThreadWriterConflict: {
 		LangEnglish:            "This conversation is open in another client. Close it there and retry, or start a new session.",
 		LangChinese:            "此会话正在另一个客户端中打开。请先在那里关闭后重试，或新建会话。",
@@ -1334,6 +1404,20 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "(空回應)",
 		LangJapanese:           "（空のレスポンス）",
 		LangSpanish:            "(respuesta vacía)",
+	},
+	MsgPermissionReviewDeadline: {
+		LangEnglish:            "A designated approver can decide on this card until %s.",
+		LangChinese:            "指定审批人可在 %s 前通过此卡片审批。",
+		LangTraditionalChinese: "指定審批人可在 %s 前透過此卡片審批。",
+		LangJapanese:           "指定された承認者は %s までにこのカードで判断できます。",
+		LangSpanish:            "Una persona autorizada puede decidir en esta tarjeta hasta las %s.",
+	},
+	MsgPermissionReviewCardOnly: {
+		LangEnglish:            "Use the approval card to decide this request.",
+		LangChinese:            "请使用审批卡片处理此请求。",
+		LangTraditionalChinese: "請使用審批卡片處理此請求。",
+		LangJapanese:           "このリクエストは承認カードで判断してください。",
+		LangSpanish:            "Usa la tarjeta de aprobación para decidir esta solicitud.",
 	},
 	MsgPermissionPrompt: {
 		LangEnglish:            "⚠️ **Permission Request**\n\nAgent wants to use **%s**:\n\n```\n%s\n```\n\nReply **allow** / **deny** / **allow all** (skip all future prompts this session).",
@@ -3179,12 +3263,40 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "利用可能なモデル:\n",
 		LangSpanish:            "Modelos disponibles:\n",
 	},
+	MsgModelOtherProvider: {
+		LangEnglish:            "`%s` belongs to another provider. Switch with `/provider switch <name>` first, then `/model switch`.",
+		LangChinese:            "`%s` 属于其他 provider，请先 `/provider switch <名称>` 切换，再 `/model switch`。",
+		LangTraditionalChinese: "`%s` 屬於其他 provider，請先 `/provider switch <名稱>` 切換，再 `/model switch`。",
+		LangJapanese:           "`%s` は別のプロバイダーのモデルです。先に `/provider switch <名前>` で切り替えてから `/model switch` してください。",
+		LangSpanish:            "`%s` pertenece a otro proveedor. Cambie primero con `/provider switch <nombre>` y luego use `/model switch`.",
+	},
+	MsgModelProviderUnknown: {
+		LangEnglish:            "Can't tell which provider `%s` belongs to, so `/model all` won't switch to it. Use `/model switch` if it belongs to the active provider.",
+		LangChinese:            "无法确定 `%s` 属于哪个 provider，`/model all` 不会切换到它。如果它属于当前 provider，请用 `/model switch`。",
+		LangTraditionalChinese: "無法確定 `%s` 屬於哪個 provider，`/model all` 不會切換到它。如果它屬於目前的 provider，請用 `/model switch`。",
+		LangJapanese:           "`%s` がどのプロバイダーのモデルか判別できないため、`/model all` では切り替えません。現在のプロバイダーのモデルなら `/model switch` を使ってください。",
+		LangSpanish:            "No se puede saber a qué proveedor pertenece `%s`, así que `/model all` no cambiará a él. Use `/model switch` si pertenece al proveedor activo.",
+	},
+	MsgModelOtherProviderMark: {
+		LangEnglish:            " (other provider)",
+		LangChinese:            "（其他 provider）",
+		LangTraditionalChinese: "（其他 provider）",
+		LangJapanese:           "（別のプロバイダー）",
+		LangSpanish:            " (otro proveedor)",
+	},
+	MsgModelOtherProviderHint: {
+		LangEnglish:            "Models marked (other provider) are listed for reference; use `/provider switch <name>` to use them.",
+		LangChinese:            "标注（其他 provider）的模型仅供查看，要用请先 `/provider switch <名称>`。",
+		LangTraditionalChinese: "標註（其他 provider）的模型僅供查看，要用請先 `/provider switch <名稱>`。",
+		LangJapanese:           "（別のプロバイダー）のモデルは参照用です。使うには `/provider switch <名前>` で切り替えてください。",
+		LangSpanish:            "Los modelos marcados (otro proveedor) son solo de referencia; use `/provider switch <nombre>` para usarlos.",
+	},
 	MsgModelUsage: {
-		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`",
-		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`",
-		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`",
-		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`",
-		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`",
+		LangEnglish:            "Usage: `/model switch <number>` or `/model switch <model_name>`. See all options with `/model list`; `/model all` lists models from every provider",
+		LangChinese:            "用法: `/model switch <序号>` 或 `/model switch <模型名>`。查看完整列表请用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangTraditionalChinese: "用法: `/model switch <序號>` 或 `/model switch <模型名>`。查看完整清單請用 `/model list`；`/model all` 列出所有 provider 的模型",
+		LangJapanese:           "使い方: `/model switch <番号>` または `/model switch <モデル名>`。一覧は `/model list` で表示します。`/model all` で全プロバイダーのモデルを表示",
+		LangSpanish:            "Uso: `/model switch <número>` o `/model switch <nombre_modelo>`. Consulta la lista completa con `/model list`; `/model all` lista los modelos de todos los proveedores",
 	},
 	MsgReasoningDefault: {
 		LangEnglish:            "Current reasoning effort: (not set, using default)\n",
@@ -5909,6 +6021,8 @@ Do NOT guess or modify the name — use it exactly as shown (e.g. "gemini", not 
 This sends a message to the target bot and waits for its response (printed to stdout).
 The conversation is visible in the group chat and each bot maintains its own relay session.
 
+For a long-running task, add --live to show the target bot's thinking and tool progress in the group while it runs; the task can be stopped with /stop.
+
 Environment variables CC_PROJECT and CC_SESSION_KEY are already set, so the relay knows which group chat to use.`,
 		LangChinese: `### Bot 之间转发 (relay)
 当需要和另一个 bot 通信(例如向另一个 AI agent 提问)时,使用:
@@ -5918,7 +6032,7 @@ Environment variables CC_PROJECT and CC_SESSION_KEY are already set, so the rela
 重要:<目标项目名> 必须是 /bind 命令输出里的 EXACT 项目名。
 不要猜测或修改名字 —— 完全照搬显示值(例如 "gemini" 而不是 "gemini-bot")。
 
-这会把消息发给目标 bot 并等待它的回复(打印到 stdout)。
+这会把消息发给目标 bot 并等待它的回复(打印到 stdout)。长时间任务可加 --live，目标 bot 的思考和工具调用会实时显示在群里，执行中可用 /stop 停止。
 会话在群聊里可见,每个 bot 维护自己的 relay 会话。
 
 环境变量 CC_PROJECT 和 CC_SESSION_KEY 已经设置好,relay 知道用哪个群聊。`,

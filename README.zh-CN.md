@@ -47,9 +47,14 @@
 <details open>
 <summary>赞助商</summary>
 
-[![myco](assets/sponsors/myco-banner-zh.png)](https://github.com/myco-ai/myco)
+<a href="https://xiu.ai/zh?utm_source=cc_connect&amp;utm_medium=paid_collab&amp;utm_campaign=oss_cc_connect_202612&amp;utm_content=readme_zh">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/xiuai-dark.png">
+    <img src="assets/sponsors/xiuai-light.png" alt="XiuAI" width="640">
+  </picture>
+</a>
 
-**[myco](https://github.com/myco-ai/myco)**：cc-connect 作者的新项目，一个开源 App 管好 Claude Code、Codex 和你所有的 agent，电脑和手机上都能用。cc-connect 把 agent 带进聊天软件；myco 把你所有的 agent 和电脑放进同一个项目，共享记忆。MIT 开源，自建 Hub，无遥测。
+**[XiuAI](https://xiu.ai/zh?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_zh)** — XiuAI 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。
 
 ---
 
@@ -67,6 +72,11 @@
 <tr>
 <td width="150"><a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ"><img src="assets/sponsors/fenno.png" alt="Fenno.ai" width="120"></a></td>
 <td>感谢 Fenno.ai 赞助本项目！Fenno.ai 是一家稳定、高效的 API 中转服务商，目前主要提供 Codex 中转服务，兼容 OpenAI 及 Anthropic 协议，可灵活接入 Codex、Claude Code、OpenCode 等主流编程工具，可稳定支撑千亿 Token/日的企业级调用需求，支持国内及海外主体公对公结算、开票。Fenno.ai 为 CC-Connect 的用户提供了专属福利：通过 <a href="https://api.fenno.ai/register?redirect=/purchase?tab=subscription%26group=16&aff=C7KG6WBS7CQJ">此链接</a> 即可订阅 9.9 元/150 刀额度的超值 Coding Plan，邀请好友最高可享 20% 奖励，多邀多得！</td>
+</tr>
+
+<tr>
+<td width="150"><a href="https://khala.online/"><img src="assets/sponsors/khala.jpg" alt="Khala" width="120"></a></td>
+<td>感谢卡拉 Khala 赞助本项目！卡拉是一站式大模型 API 聚合平台，一个 Key 即可接入 GPT、Claude、DeepSeek、Codex 等主流模型，支持 AI 编程、Agent 开发以及图片、视频生成。GPT 系列低至官方价格的 0.06 倍，DeepSeek、Claude 系列低至 0.1 倍，AI 生图低至 ¥0.015/张。兼容 OpenAI 协议，提供多线路负载均衡与故障自动切换。¥1 起充，按量计费，支持退款及开票。<a href="https://khala.online/">点击注册体验</a>。</td>
 </tr>
 
 <tr>
@@ -94,10 +104,6 @@
 <td>感谢胜算云赞助了本项目！胜算云是专为 AI Native Teams 服务的超级工厂，工业级 AI 任务并行执行平台，模型商城集采直供聚合接入了 Claude、Chatgpt、Gemini 等海内外 LLM 及图片视频多媒体模型算力，绝无逆向掺水、全站模型 SLA 可用性高达 99.7%、<a href="https://watch.shengsuanyun.com/status/shengsuanyun">监测接口</a>日常全绿。更有企业级专属定制网关，实现团队精细化成本与权限管控，智能路由+安全防护+BYOK 企业自带密钥托管。平台按量及 tokens plan（即将上线）计费，可开票，使用<a href="https://www.shengsuanyun.com/?from=CH_67XCLZGS">此链接</a>注册新用户可获 10 元模力及首充 10% 赠送。</td>
 </tr>
 
-<tr>
-<td width="150"><a href="https://visioncoder.cn"><img src="assets/sponsors/visioncoder.png" alt="VisionCoder" width="120"></a></td>
-<td>感谢 VisionCoder 对本项目的支持。<a href="https://visioncoder.cn">VisionCoder 开发平台</a> 是一个可靠高效的 API 中继服务提供商，提供 Claude Code、Codex、Gemini 等主流 AI 模型，帮助开发者和团队更轻松地集成 AI 功能，提升工作效率。此外，VisionCoder 还提供 <strong>Claude Max 200</strong> 与 <strong>GPT Pro 200</strong> <strong>高级成品号</strong>的独家售卖渠道，助力体验全网顶配 AI 的算力与体验。</td>
-</tr>
 </table>
 
 </details>

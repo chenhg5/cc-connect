@@ -508,6 +508,8 @@ level = "info" # debug, info, warn, error
 # =============================================================================
 # Allow external adapters written in any language to connect at runtime.
 # 允许使用任何语言编写的外部适配器在运行时动态接入。
+# When enabled, projects may omit [[projects.platforms]] and use Bridge alone.
+# 启用后，项目可省略 [[projects.platforms]]，仅通过 Bridge 收发消息。
 # See docs/bridge-protocol.md for the full protocol specification.
 # 完整协议规范请参阅 docs/bridge-protocol.md。
 #
@@ -529,7 +531,7 @@ level = "info" # debug, info, warn, error
 # [management]
 # enabled = true
 # port = 9820                           # HTTP listen port (default: 9820) / 监听端口
-# token = "your-mgmt-secret"            # Auth token (required) / 认证密钥（必填）
+# token = "your-mgmt-secret"            # Strongly recommended: empty token permits unauthenticated management API access
 # cors_origins = ["http://localhost:3000"]  # Allowed CORS origins / 允许的 CORS 来源
 
 # =============================================================================
@@ -889,6 +891,16 @@ name = "my-backend"
 # shell = "/bin/fish"                        # Per-project shell override / 项目级 shell 覆盖
 # shell_profile = "source ~/.config/fish/config.fish"  # Per-project shell profile / 项目级 shell profile
 #
+# Optional project-wide review for tool permission requests reported by the agent.
+# Reviewers must be able to use the card in the same conversation. For a
+# reviewer other than the requester, use a shared Feishu/Lark conversation.
+# The request is denied on expiry or when the approval card cannot be delivered.
+# Enable interactive cards and use an agent mode that reports permission asks.
+# Put [projects.permission_review] after the project's own scalar fields.
+# [projects.permission_review]
+# approvers = ["feishu:reviewer_id"]
+# timeout_secs = 120
+
 # admin_from controls who can run privileged commands (/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec).
 # admin_from 控制谁可以执行特权命令（/dir, /shell, /restart, /upgrade, /commands addexec, /cron addexec）。
 #
@@ -952,6 +964,7 @@ name = "my-backend"
 # interval_mins = 30             # Interval in minutes (default: 30) / 间隔分钟数（默认 30）
 # session_key = "telegram:123:123"  # Target session key (required) / 目标会话 key（必填）
 # only_when_idle = true          # Skip if session is busy (default: true) / 会话忙碌时跳过（默认 true）
+# When false, wait up to 5 seconds for a busy session. / 设为 false 时，忙会话最多等候 5 秒。
 # silent = true                  # Suppress "💓" notification (default: true) / 不发送心跳通知（默认 true）
 # timeout_mins = 30              # Max execution time (default: 30) / 最大执行时间（默认 30 分钟）
 # prompt = "check inbox and tasks"  # Explicit prompt; if empty, reads HEARTBEAT.md from work_dir
@@ -2259,7 +2272,7 @@ app_secret = "your-feishu-app-secret"
 # =============================================================================
 # Project 6: Using OpenCode / 项目 6：使用 OpenCode (uncomment to enable / 取消注释以启用)
 # =============================================================================
-# Requires: OpenCode CLI — https://github.com/opencode-ai/opencode
+# Requires: OpenCode CLI — https://opencode.ai/download
 # 需要安装：OpenCode CLI
 # Uses `opencode run --format json` under the hood.
 # 底层使用 `opencode run --format json` 命令。
@@ -2276,7 +2289,8 @@ app_secret = "your-feishu-app-secret"
 #
 # Mode options / 模式说明:
 # - "default": Standard mode / 标准模式
-# - "yolo":    Auto-approve all tool calls / 自动批准所有工具调用
+# - "yolo":    Auto-approve with --auto (honors explicit denies), with legacy CLI flag support.
+#              使用 --auto 自动批准（仍遵守显式拒绝规则），兼容旧版 CLI 参数。
 #
 # Optional: pass --agent to opencode (for plugin-defined agents) / 可选：传递 --agent 给 opencode（适用于插件定义的 agent）
 # agent = "Sisyphus - Ultraworker"
