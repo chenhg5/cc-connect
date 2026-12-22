@@ -1,28 +1,28 @@
 import { NavLink, useLocation } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import {
-  LayoutDashboard,
-  FolderKanban,
-  MessageSquare,
-  Clock,
-  Settings,
-  ChevronLeft,
-  ChevronRight,
-  Plug,
-  Puzzle,
-  X,
-} from 'lucide-react';
+  CaretLeftIcon,
+  CaretRightIcon,
+  ChatCircleIcon,
+  ClockIcon,
+  FolderIcon,
+  GearSixIcon,
+  HouseIcon,
+  PlugIcon,
+  PuzzlePieceIcon,
+  XIcon,
+} from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
 import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
 
 const navItems = [
-  { key: 'dashboard', path: '/', icon: LayoutDashboard },
-  { key: 'projects', path: '/projects', icon: FolderKanban },
-  { key: 'providers', path: '/providers', icon: Plug },
-  { key: 'skills', path: '/skills', icon: Puzzle },
-  { key: 'chat', path: '/chat', icon: MessageSquare },
-  { key: 'cron', path: '/cron', icon: Clock },
-  { key: 'system', path: '/system', icon: Settings },
+  { key: 'dashboard', path: '/', icon: HouseIcon },
+  { key: 'projects', path: '/projects', icon: FolderIcon },
+  { key: 'providers', path: '/providers', icon: PlugIcon },
+  { key: 'skills', path: '/skills', icon: PuzzlePieceIcon },
+  { key: 'chat', path: '/chat', icon: ChatCircleIcon },
+  { key: 'cron', path: '/cron', icon: ClockIcon },
+  { key: 'system', path: '/system', icon: GearSixIcon },
 ];
 
 interface SidebarProps {
@@ -82,21 +82,20 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
         // Visibility is transitioned only while closing so `visible` applies at t=0 on open
         // (focus can move in immediately) and the closed drawer is not keyboard-focusable.
         mobileOpen
-          ? 'translate-x-0 visible transition-transform shadow-2xl shadow-black/30'
+          ? 'translate-x-0 visible transition-transform shadow-pop'
           : '-translate-x-full invisible pointer-events-none transition-[transform,visibility]',
         // Desktop: permanent in-flow sidebar with the collapse toggle.
         'md:static md:z-auto md:h-full md:max-w-none md:translate-x-0 md:visible md:pointer-events-auto md:shadow-none',
         'md:transition-all md:duration-300 md:ease-out',
         collapsed ? 'md:w-16' : 'md:w-56',
-        'bg-white/90 backdrop-blur-xl border-gray-200/80 md:bg-white/75',
-        'dark:bg-[rgba(0,0,0,0.92)] dark:backdrop-blur-xl dark:border-white/[0.08] md:dark:bg-[rgba(0,0,0,0.85)]',
+        'bg-side border-line',
       )}
     >
       {/* Brand */}
       <div
         className={cn(
           'flex items-center px-4 h-14 border-b transition-colors shrink-0',
-          'border-gray-200/80 dark:border-white/[0.08]',
+          'border-line',
           'justify-between',
           collapsed ? 'md:justify-center' : 'md:justify-start',
         )}
@@ -125,7 +124,7 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
             'hover:bg-gray-100/90 dark:hover:bg-white/[0.08] hover:text-gray-800 dark:hover:text-white',
           )}
         >
-          <X size={18} />
+          <XIcon size={18} />
         </button>
       </div>
 
@@ -141,28 +140,30 @@ export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: Sidebar
               cn(
                 'flex items-center gap-3 px-3 py-3 md:py-2.5 rounded-xl text-sm font-medium transition-all duration-200',
                 isActive
-                  ? 'bg-accent/12 text-accent ring-1 ring-accent/25'
+                  ? 'bg-selected text-ink'
                   : 'text-gray-600 dark:text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06] hover:text-gray-900 dark:hover:text-white',
               )
             }
           >
             <Icon size={18} className="shrink-0" />
-            <span className={cn(collapsed && 'md:hidden')}>{t(`nav.${key}`)}</span>
+            <span className={cn(collapsed && 'md:sr-only')}>{t(`nav.${key}`)}</span>
           </NavLink>
         ))}
       </nav>
 
       {/* Collapse toggle (desktop only) */}
-      <div className={cn('hidden md:block border-t p-2', 'border-gray-200/80 dark:border-white/[0.08]')}>
+      <div className={cn('hidden md:block border-t p-2', 'border-line')}>
         <button
           type="button"
           onClick={() => setCollapsed(!collapsed)}
+          aria-label={t(collapsed ? 'nav.expand' : 'nav.collapse')}
+          aria-expanded={!collapsed}
           className={cn(
             'flex items-center justify-center w-full px-3 py-2 rounded-xl transition-colors duration-200',
             'text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06]',
           )}
         >
-          {collapsed ? <ChevronRight size={18} /> : <ChevronLeft size={18} />}
+          {collapsed ? <CaretRightIcon size={18} /> : <CaretLeftIcon size={18} />}
         </button>
       </div>
     </aside>

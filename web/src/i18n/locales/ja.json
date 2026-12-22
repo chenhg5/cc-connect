@@ -11,7 +11,15 @@
     "system": "システム",
     "openMenu": "メニューを開く",
     "closeMenu": "メニューを閉じる",
-    "navigation": "ナビゲーション"
+    "navigation": "ナビゲーション",
+    "collapse": "サイドバーを折りたたむ",
+    "expand": "サイドバーを開く",
+    "language": "言語",
+    "theme": {
+      "light": "テーマ：ライト",
+      "dark": "テーマ：ダーク",
+      "system": "テーマ：デバイスに合わせる"
+    }
   },
   "dashboard": {
     "title": "ダッシュボード",
@@ -68,7 +76,6 @@
     "workspaceModeWarning": "モードの切り替えには再起動が必要です。マルチワークスペースモードが有効な間は単一の work_dir は使用されません。",
     "workspaceBaseDir": "ベースディレクトリ",
     "workspaceBaseDirRequired": "マルチワークスペースモードを有効にするにはベースディレクトリが必要です。",
-    "workspaceModeConfirm": "ワークスペースモードの変更にはサービスの再起動が必要です。続行しますか？",
     "workspaceBindings": "チャンネルの紐付け",
     "workspaceNoBindings": "まだワークスペースに紐付けられたチャンネルはありません。",
     "workspaceActive": "実行中",
@@ -137,7 +144,9 @@
     "linkGlobal": "グローバルをリンク",
     "addCustom": "カスタム追加",
     "allLinked": "すべてのグローバルプロバイダーがリンク済みです。",
-    "manageGlobal": "グローバルプロバイダーの管理"
+    "manageGlobal": "グローバルプロバイダーの管理",
+    "removeTitle": "このプロバイダーを削除しますか？",
+    "removeBody": "「{{name}}」と保存されたキーがこのプロジェクトから削除されます。"
   },
   "cron": {
     "title": "スケジュールジョブ",
@@ -151,7 +160,7 @@
     "lastError": "最後のエラー",
     "add": "ジョブを追加",
     "trigger": "今すぐ実行",
-    "triggerPending": "実行を開始しました。結果はまもなく更新されます。",
+    "triggerPending": "実行を開始しました。まもなく結果が表示されます。",
     "delete": "削除",
     "noJobs": "スケジュールジョブがありません",
     "workDir": "作業ディレクトリ",
@@ -165,7 +174,25 @@
     "selectSessionKey": "セッションを選択（空=デフォルト）",
     "taskType": "タスク種別",
     "mode": "権限モード",
-    "modeDefault": "プロジェクトのデフォルトを使用"
+    "modeDefault": "プロジェクトのデフォルトを使用",
+    "selectSchedule": "スケジュールを選択",
+    "customExpression": "カスタム式",
+    "presets": {
+      "everyMinute": "毎分",
+      "everyMinutes": "{{n}} 分ごと",
+      "everyHour": "毎時",
+      "everyHours": "{{n}} 時間ごと",
+      "daily": "毎日 {{time}}",
+      "weekdays": "平日 {{time}}",
+      "mondays": "毎週月曜 {{time}}",
+      "monthlyFirst": "毎月 1 日"
+    },
+    "turnOn": "有効にする",
+    "turnOff": "無効にする",
+    "lastRunFailed": "前回の実行に失敗しました",
+    "lastRunFailedHint": "次の予定時刻にもう一度実行されます。",
+    "deleteTitle": "このジョブを削除しますか？",
+    "deleteBody": "「{{name}}」は今後実行されません。この操作は元に戻せません。"
   },
   "heartbeat": {
     "title": "ハートビート",
@@ -200,7 +227,9 @@
     "reloadConfirm": "ディスクから設定を再読み込みしますか？",
     "level": "ログレベル",
     "limit": "行数の上限",
-    "rawConfig": "生の設定"
+    "rawConfig": "生の設定",
+    "reloaded": "設定を再読み込みしました",
+    "restarted": "cc-connect が再び動作しています"
   },
   "login": {
     "title": "CC-Connect 管理コンソール",
@@ -226,9 +255,12 @@
     "actions": "操作",
     "viewAll": "すべて表示",
     "optional": "任意",
-    "confirmDelete": "本当に削除しますか？",
     "close": "閉じる",
-    "saving": "保存中…"
+    "saving": "保存中…",
+    "showPassword": "パスワードを表示",
+    "copied": "コピーしました",
+    "edit": "編集",
+    "saved": "保存しました"
   },
   "setup": {
     "addPlatform": "プラットフォームを追加",
@@ -271,7 +303,9 @@
       "invalidHttpUrl": "{{field}} は有効な http(s) URL または host[:port] である必要があります",
       "invalidWsUrl": "WebSocket URL は ws:// または wss:// で始める必要があります",
       "publicUrlRequiredGateway": "登録 URL を設定する場合は公開 Webhook URL が必須です"
-    }
+    },
+    "fillIn": "入力してください：{{fields}}",
+    "restartAfterSave": "保存しました。変更は再起動後に反映されます。"
   },
   "fields": {
     "botToken": "ボットトークン",
@@ -395,7 +429,8 @@
     "rlWindowSecs": "ウィンドウ（秒）",
     "rlWindowSecsHint": "タイムウィンドウの秒数",
     "log": "ログ",
-    "logLevel": "ログレベル"
+    "logLevel": "ログレベル",
+    "loadFailedHint": "現在の設定を上書きしないよう、読み込みが完了するまで編集できません。"
   },
   "globalProviders": {
     "title": "プロバイダー管理",
@@ -405,7 +440,7 @@
     "edit": "プロバイダーを編集",
     "empty": "プロバイダーが設定されていません",
     "emptyHint": "グローバルプロバイダーを追加するか、プリセットからインポートしてください。",
-    "deleteHint": "プロバイダー「{{name}}」を削除しますか？参照しているプロジェクトはアクセスできなくなります。",
+    "deleteHint": "「{{name}}」を使用しているプロジェクトは利用できなくなります。",
     "noPresets": "プリセットなし",
     "noPresetsHint": "プリセット一覧を読み込めませんでした。ネットワーク接続をご確認ください。",
     "register": "登録",
@@ -427,17 +462,20 @@
       "perAgentHint": "エージェントごとに異なる Base URL やモデルを設定できます。",
       "defaultConfig": "デフォルト",
       "baseUrl": "Base URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "デフォルトに設定",
+      "addModel": "モデルを追加"
     },
     "ccSwitch": {
       "title": "CC-Switch からインポート",
-      "notFound": "CC-Switch データベースが見つかりません。CC-Switch がインストールされているか確認してください。",
+      "notFound": "cc-connect を実行しているコンピューターに CC-Switch がインストールされているか確認してから、もう一度お試しください。",
       "empty": "CC-Switch にプロバイダーが設定されていません。",
       "hint": "CC-Switch で {{count}} 件のプロバイダーが見つかりました。インポートするものを選択：",
       "active": "アクティブ",
       "exists": "既存",
       "import": "インポート ({{count}})",
-      "result": "インポート完了：{{imported}} 件成功、{{skipped}} 件スキップ。"
+      "result": "インポート完了：{{imported}} 件成功、{{skipped}} 件スキップ。",
+      "failed": "CC-Switch のプロバイダーを読み込めませんでした"
     }
   },
   "skills": {
@@ -468,5 +506,27 @@
     "light": "ライト",
     "dark": "ダーク",
     "system": "システムに合わせる"
+  },
+  "errors": {
+    "loadTitle": "読み込めませんでした",
+    "unreachable": "cc-connect に接続できません。起動していることを確認してから、もう一度お試しください。",
+    "server": "cc-connect がエラーを返しました。もう一度試し、続く場合はログを確認してください。",
+    "restart": "cc-connect を再起動できませんでした。もう一度試すか、サーバー上で再起動してください。",
+    "restartNoAnswer": "再起動後、cc-connect がまだ応答していません。少し待ってから再試行してください。それでも応答しない場合は、サーバー上で起動してください。",
+    "details": "詳細",
+    "save": "保存できませんでした",
+    "delete": "削除できませんでした",
+    "action": "操作を完了できませんでした",
+    "rejected": "cc-connect に受け付けられませんでした。入力内容を確認してください。理由は「詳細」にあります。",
+    "copyDetails": "詳細をコピー",
+    "copied": "詳細をコピーしました",
+    "forbidden": "この操作を行う権限がありません。cc-connect の管理者に依頼してください。",
+    "notFound": "cc-connect で見つかりません。削除または名前変更された可能性があります。ページを再読み込みしてください。",
+    "tooMany": "短時間にリクエストが多すぎます。しばらく待ってからもう一度お試しください。"
+  },
+  "notFound": {
+    "title": "ページが見つかりません",
+    "hint": "このアドレスは CC-Connect にありません。",
+    "home": "ダッシュボードへ"
   }
 }

@@ -63,6 +63,16 @@ func resolveResetOnIdle(configured *int) (time.Duration, bool) {
 	return time.Duration(defaultResetOnIdleMins) * time.Minute, true
 }
 
+// applyAgentSessionIdleTimeout distinguishes an omitted setting from zero
+// both at startup and after a live reload.
+func applyAgentSessionIdleTimeout(engine *core.Engine, configured *int) {
+	if configured == nil {
+		engine.ResetAgentSessionIdleTimeout()
+		return
+	}
+	engine.SetAgentSessionIdleTimeout(time.Duration(*configured) * time.Minute)
+}
+
 // logSizeSource describes where the resolved log size came from, so the
 // caller can log it and operators can audit the active setting without
 // grepping systemd/launchd definitions.
@@ -385,6 +395,13 @@ func main() {
 
 	engines := make([]*core.Engine, 0, len(cfg.Projects))
 	effectiveWorkDirs := make([]string, 0, len(cfg.Projects))
+	cleanupStartup := func() {
+		stopEngines(engines)
+		instanceLock.Release()
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
+	}
 
 	for _, proj := range cfg.Projects {
 		// Inject project-level run_as_user / run_as_env into the agent's
@@ -484,6 +501,11 @@ func main() {
 			}
 			if err := os.MkdirAll(baseDir, 0o755); err != nil {
 				slog.Error("failed to create base_dir", "path", baseDir, "err", err)
+				if len(proj.Platforms) == 0 {
+					stopEngines([]*core.Engine{engine})
+					cleanupStartup()
+					os.Exit(1)
+				}
 				continue
 			}
 			bindingStore := filepath.Join(cfg.DataDir, "workspace_bindings.json")
@@ -583,6 +605,7 @@ func main() {
 
 		// Wire admin allowlist for privileged commands
 		engine.SetAdminFrom(proj.AdminFrom)
+		applyPermissionReview(engine, proj.PermissionReview)
 
 		// Wire per-user role-based policies
 		if proj.Users != nil {
@@ -757,6 +780,9 @@ func main() {
 			engine.SetMaxQueuedMessages(*cfg.Queue.MaxDepth)
 		}
 
+		// Wire background conversation lanes (/bg, /fg).
+		engine.SetBackgroundConfig(cfg.Background.Resolve())
+
 		// Wire auto-compress settings
 		if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
 			minGap := 30 * time.Minute
@@ -773,23 +799,21 @@ func main() {
 		applyHistoryBootstrapConfig(&proj, engine)
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
+		engine.SetModelScope(proj.ModelScope)
+		engine.SetAutoNameSessions(proj.AutoNameSessions)
 		if defaulted {
 			slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 				"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 		}
-		if proj.AgentSessionIdleTimeoutMins != nil {
-			mins := *proj.AgentSessionIdleTimeoutMins
-			if mins <= 0 {
-				engine.SetAgentSessionIdleTimeout(0)
-			} else {
-				engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
-			}
-		}
+		applyAgentSessionIdleTimeout(engine, proj.AgentSessionIdleTimeoutMins)
+
+		engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 		// Wire sender injection
 		if proj.InjectSender != nil {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
+		applySentAtConfig(engine, &proj)
 
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
@@ -1109,40 +1133,22 @@ func main() {
 
 	heartbeatSched.Start()
 
-	// Start bridge server if enabled
-	var bridgeSrv *core.BridgeServer
-	if cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled {
-		port := cfg.Bridge.Port
-		if port <= 0 {
-			port = 9810
+	stopSchedulers := func() {
+		heartbeatSched.Stop()
+		if timerSched != nil {
+			timerSched.Stop()
 		}
-		path := cfg.Bridge.Path
-		if path == "" {
-			path = "/bridge/ws"
+		if cronSched != nil {
+			cronSched.Stop()
 		}
-		// Check insecure flag for local development mode
-		insecure := cfg.Bridge.Insecure != nil && *cfg.Bridge.Insecure
-		if insecure {
-			bridgeSrv = core.NewBridgeServerInsecure(port, cfg.Bridge.Token, path, cfg.Bridge.CORSOrigins)
-		} else {
-			bridgeSrv = core.NewBridgeServer(port, cfg.Bridge.Token, path, cfg.Bridge.CORSOrigins)
-		}
-		if bridgeSrv == nil {
-			slog.Error("bridge: failed to create server - token is required (or set insecure=true for local dev)")
-			os.Exit(1)
-		}
-		for i, e := range engines {
-			bp := bridgeSrv.NewPlatform(cfg.Projects[i].Name)
-			bridgeSrv.RegisterEngine(cfg.Projects[i].Name, e, bp)
-			e.AddPlatform(bp)
-		}
-		if err := bridgeSrv.Start(); err != nil {
-			if core.IsAddrInUseError(err) {
-				slog.Error("bridge: failed to start server", "startup_cause", "bridge_addr_in_use", "addr", fmt.Sprintf(":%d", port), "error", err)
-			} else {
-				slog.Error("bridge: failed to start server", "addr", fmt.Sprintf(":%d", port), "error", err)
-			}
-		}
+	}
+
+	bridgeSrv, err := startBridge(cfg, engines)
+	if err != nil {
+		logBridgeStartError(err)
+		stopSchedulers()
+		cleanupStartup()
+		os.Exit(1)
 	}
 
 	// Start webhook server if enabled
@@ -1233,7 +1239,15 @@ func main() {
 			}
 			return config.AddPlatformToProject(projectName, config.PlatformConfig{Type: platType, Options: opts}, workDir, agentType)
 		})
-		mgmtSrv.SetRemoveProject(config.RemoveProject)
+		mgmtSrv.SetRemoveProject(func(projectName string) error {
+			if err := config.RemoveProject(projectName); err != nil {
+				if errors.Is(err, config.ErrLastProject) {
+					return core.ErrLastProject
+				}
+				return err
+			}
+			return nil
+		})
 		mgmtSrv.SetSaveProjectSettings(func(name string, u core.ProjectSettingsUpdate) error {
 			return config.SaveProjectSettings(name, config.ProjectSettingsUpdate{
 				Language:             u.Language,
@@ -1254,6 +1268,7 @@ func main() {
 		mgmtSrv.SetGetProjectConfig(config.GetProjectConfigDetails)
 		mgmtSrv.SetSaveProviderRefs(config.SaveProviderRefs)
 		mgmtSrv.SetConfigFilePath(configPath)
+		mgmtSrv.SetRedactedConfigView(config.RedactedConfigView)
 		mgmtSrv.SetGetGlobalSettings(config.GetGlobalSettings)
 		mgmtSrv.SetSaveGlobalSettings(func(updates map[string]any) error {
 			u := config.GlobalSettingsUpdate{}
@@ -1299,6 +1314,13 @@ func main() {
 				iv := int(v)
 				u.RateLimitWindow = &iv
 			}
+			if v, ok := updates["background_enabled"].(bool); ok {
+				u.BackgroundEnabled = &v
+			}
+			if v, ok := updates["background_max_tasks"].(float64); ok {
+				iv := int(v)
+				u.BackgroundMaxTasks = &iv
+			}
 			return config.SaveGlobalSettings(u)
 		})
 		mgmtSrv.SetListGlobalProviders(func() ([]core.GlobalProviderInfo, error) {
@@ -1315,8 +1337,11 @@ func main() {
 		mgmtSrv.SetAddGlobalProvider(func(info core.GlobalProviderInfo) error {
 			return config.AddGlobalProvider(globalProviderToConfig(info))
 		})
-		mgmtSrv.SetUpdateGlobalProvider(func(name string, info core.GlobalProviderInfo) error {
-			return config.UpdateGlobalProvider(name, globalProviderToConfig(info))
+		mgmtSrv.SetUpdateGlobalProvider(func(name string, info core.GlobalProviderInfo, p core.ProviderUpdatePresence) error {
+			return config.UpdateGlobalProviderWithPresence(name, globalProviderToConfig(info), config.ProviderUpdatePresence{
+				APIKey: p.APIKey, Env: p.Env, BaseURL: p.BaseURL, Endpoints: p.Endpoints,
+				Codex: p.Codex, CodexHTTPHeaders: p.CodexHTTPHeaders, CodexEnvKey: p.CodexEnvKey,
+			})
 		})
 		mgmtSrv.SetRemoveGlobalProvider(func(name string) error {
 			return config.RemoveGlobalProvider(name)
@@ -1409,21 +1434,11 @@ func main() {
 	if webhookSrv != nil {
 		webhookSrv.Stop()
 	}
-	heartbeatSched.Stop()
-	if timerSched != nil {
-		timerSched.Stop()
-	}
-	if cronSched != nil {
-		cronSched.Stop()
-	}
+	stopSchedulers()
 	if apiSrv != nil {
 		apiSrv.Stop()
 	}
-	for _, e := range engines {
-		if err := e.Stop(); err != nil {
-			slog.Error("shutdown error", "error", err)
-		}
-	}
+	stopEngines(engines)
 	if logCloser != nil {
 		logCloser.Close()
 	}
@@ -1454,6 +1469,14 @@ func main() {
 	}
 
 	slog.Info("bye")
+}
+
+func stopEngines(engines []*core.Engine) {
+	for _, e := range engines {
+		if err := e.Stop(); err != nil {
+			slog.Error("shutdown error", "error", err)
+		}
+	}
 }
 
 func runTopLevelCommand(args []string) bool {
@@ -1709,7 +1732,7 @@ work_dir = "/path/to/your/project"
 mode = "default"
 # model = "claude-sonnet-4-20250514"
 
-# --- Choose at least one platform below ---
+# --- Choose a messaging platform below, or enable [bridge] ---
 
 # Feishu / Lark (WebSocket, no public IP needed)
 [[projects.platforms]]
@@ -1973,22 +1996,15 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	applyHistoryBootstrapConfig(proj, engine)
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
+	engine.SetModelScope(proj.ModelScope)
+	engine.SetAutoNameSessions(proj.AutoNameSessions)
 	if defaulted {
 		slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 			"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 	}
-	if proj.AgentSessionIdleTimeoutMins != nil {
-		mins := *proj.AgentSessionIdleTimeoutMins
-		if mins <= 0 {
-			engine.SetAgentSessionIdleTimeout(0)
-		} else {
-			engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
-		}
-	} else {
-		// A reload may remove this option after timers were scheduled; reset
-		// explicitly so those stale idle-close timers cannot fire later.
-		engine.SetAgentSessionIdleTimeout(0)
-	}
+	applyAgentSessionIdleTimeout(engine, proj.AgentSessionIdleTimeoutMins)
+
+	engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 	// Reload instant reply
 	if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {
@@ -2009,8 +2025,13 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		engine.SetStopHookEvent(core.HookEventSessionEnded)
 	}
 
+	// Background lanes (/bg, /fg): reload enabled/max_tasks without a daemon
+	// restart, which would mark every running lane interrupted.
+	engine.SetBackgroundConfig(cfg.Background.Resolve())
+
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
+	applySentAtConfig(engine, proj)
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
@@ -2050,6 +2071,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload admin allowlist
 	engine.SetAdminFrom(proj.AdminFrom)
+	applyPermissionReview(engine, proj.PermissionReview)
 
 	// Reload per-user role-based policies
 	if proj.Users != nil {
@@ -2060,6 +2082,14 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	slog.Info("config reloaded", "project", projName)
 	return result, nil
+}
+
+func applyPermissionReview(engine *core.Engine, policy *config.PermissionReviewConfig) {
+	if policy == nil {
+		engine.SetPermissionReview(nil, 0)
+		return
+	}
+	engine.SetPermissionReview(policy.Approvers, time.Duration(policy.TimeoutSecs)*time.Second)
 }
 
 func buildUserRoleManager(uc *config.UsersConfig) *core.UserRoleManager {
@@ -2237,6 +2267,7 @@ func configProviderToGlobal(p config.ProviderConfig) core.GlobalProviderInfo {
 	}
 	if p.Codex != nil {
 		info.Codex = &core.GlobalCodexConfig{
+			EnvKey:      p.Codex.EnvKey,
 			WireAPI:     p.Codex.WireAPI,
 			HTTPHeaders: p.Codex.HTTPHeaders,
 		}
@@ -2271,6 +2302,7 @@ func globalProviderToConfig(info core.GlobalProviderInfo) config.ProviderConfig 
 	}
 	if info.Codex != nil {
 		p.Codex = &config.CodexProviderConfig{
+			EnvKey:      info.Codex.EnvKey,
 			WireAPI:     info.Codex.WireAPI,
 			HTTPHeaders: info.Codex.HTTPHeaders,
 		}
@@ -2328,4 +2360,19 @@ func resolveAutoCompressOverheadTokens(configured *int) int {
 		return *configured
 	}
 	return core.DefaultAutoCompressOverheadTokens
+}
+
+// applySentAtConfig wires inject_sent_at / sent_at_timezone. An unknown zone
+// name is logged and falls back to the host's local time zone.
+func applySentAtConfig(engine *core.Engine, proj *config.ProjectConfig) {
+	var loc *time.Location
+	if name := strings.TrimSpace(proj.SentAtTimezone); name != "" {
+		l, err := time.LoadLocation(name)
+		if err != nil {
+			slog.Warn("invalid sent_at_timezone, using host local time", "project", proj.Name, "sent_at_timezone", name, "error", err)
+		} else {
+			loc = l
+		}
+	}
+	engine.SetInjectSentAt(proj.InjectSentAt != nil && *proj.InjectSentAt, loc)
 }

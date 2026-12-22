@@ -58,8 +58,7 @@ export default function Layout() {
     <div
       className={cn(
         'flex h-screen supports-[height:100dvh]:h-dvh overflow-hidden',
-        'bg-gradient-to-br from-gray-100 via-white to-gray-100',
-        'dark:from-gray-950 dark:via-[#0a0a0c] dark:to-gray-950',
+        'bg-canvas',
       )}
     >
       {/* Mobile drawer backdrop */}
@@ -67,7 +66,7 @@ export default function Layout() {
         aria-hidden="true"
         onClick={() => closeDrawer(false)}
         className={cn(
-          'fixed inset-0 z-[60] touch-none md:hidden bg-black/40 backdrop-blur-sm',
+          'fixed inset-0 z-[60] touch-none md:hidden bg-scrim',
           'transition-opacity duration-300 ease-out',
           mobileOpen ? 'opacity-100' : 'opacity-0 pointer-events-none',
         )}

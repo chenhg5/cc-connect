@@ -1,9 +1,14 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Sparkles, Star, ExternalLink, FolderOpen, Puzzle, RefreshCw,
-} from 'lucide-react';
-import { Card, Badge, Button } from '@/components/ui';
+  ArrowClockwiseIcon,
+  ArrowSquareOutIcon,
+  FolderOpenIcon,
+  PuzzlePieceIcon,
+  SparkleIcon,
+  StarIcon,
+} from '@phosphor-icons/react';
+import { Card, Badge, Button, Loading } from '@/components/ui';
 import {
   listSkills, fetchSkillPresets,
   type ProjectSkills, type SkillPreset,
@@ -80,7 +85,7 @@ export default function SkillList() {
         </div>
         {tab === 'recommended' && (
           <Button variant="ghost" size="sm" onClick={loadPresets}>
-            <RefreshCw size={14} className="mr-1.5" />
+            <ArrowClockwiseIcon size={16} />
             {t('common.refresh')}
           </Button>
         )}
@@ -122,17 +127,13 @@ function LocalSkills({
   t: (k: string, opts?: any) => string;
 }) {
   if (loading) {
-    return (
-      <div className="flex justify-center py-16">
-        <div className="animate-spin rounded-full h-6 w-6 border-2 border-accent border-t-transparent" />
-      </div>
-    );
+    return <Loading />;
   }
 
   if (projects.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
-        <Puzzle size={40} className="text-gray-300 dark:text-gray-600 mb-3" />
+        <PuzzlePieceIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('skills.noSkills')}</p>
         <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('skills.noSkillsHint')}</p>
       </div>
@@ -157,12 +158,12 @@ function LocalSkills({
                   : 'text-gray-600 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
               )}
             >
-              <FolderOpen size={15} className="shrink-0" />
+              <FolderOpenIcon size={16} className="shrink-0" />
               <div className="min-w-0 flex-1">
                 <div className="truncate">{p.project}</div>
-                <div className="text-[11px] text-gray-400 dark:text-gray-500">{p.agent_type}</div>
+                <div className="text-xs text-gray-400 dark:text-gray-500">{p.agent_type}</div>
               </div>
-              <Badge variant="outline" className="text-[10px] shrink-0">{p.skills?.length || 0}</Badge>
+              <Badge variant="outline" className="text-xs shrink-0">{p.skills?.length || 0}</Badge>
             </button>
           ))}
         </div>
@@ -183,7 +184,7 @@ function LocalSkills({
 
             {current.dirs && current.dirs.length > 0 && (
               <div className="mb-4 rounded-xl bg-gray-50 dark:bg-white/[0.03] border border-gray-100 dark:border-white/[0.06] px-3 py-2">
-                <p className="text-[11px] font-medium text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-1">
+                <p className="text-xs font-medium text-gray-400 dark:text-gray-500 uppercase tracking-wider mb-1">
                   {t('skills.scanDirs')}
                 </p>
                 {current.dirs.map(d => (
@@ -194,7 +195,7 @@ function LocalSkills({
 
             {(!current.skills || current.skills.length === 0) ? (
               <div className="flex flex-col items-center justify-center py-16 text-center">
-                <Puzzle size={36} className="text-gray-300 dark:text-gray-600 mb-3" />
+                <PuzzlePieceIcon size={22} className="text-ink-3 mb-3" />
                 <p className="text-sm text-gray-500 dark:text-gray-400">{t('skills.emptyProject')}</p>
               </div>
             ) : (
@@ -208,7 +209,7 @@ function LocalSkills({
                           'bg-purple-50 dark:bg-purple-500/10 text-purple-500 dark:text-purple-400',
                         )}
                       >
-                        <Puzzle size={16} />
+                        <PuzzlePieceIcon size={16} />
                       </div>
                       <div className="min-w-0 flex-1">
                         <h3 className="text-sm font-medium text-gray-900 dark:text-white">
@@ -219,7 +220,7 @@ function LocalSkills({
                             {s.description}
                           </p>
                         )}
-                        <p className="mt-1 text-[11px] text-gray-400 dark:text-gray-500 font-mono truncate">
+                        <p className="mt-1 text-xs text-gray-400 dark:text-gray-500 font-mono truncate">
                           {s.source}
                         </p>
                       </div>
@@ -247,21 +248,17 @@ function RecommendedSkills({
   lang: string;
 }) {
   if (loading) {
-    return (
-      <div className="flex justify-center py-16">
-        <div className="animate-spin rounded-full h-6 w-6 border-2 border-accent border-t-transparent" />
-      </div>
-    );
+    return <Loading />;
   }
 
   if (presets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
-        <Sparkles size={40} className="text-gray-300 dark:text-gray-600 mb-3" />
+        <SparkleIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('skills.noPresets')}</p>
         <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('skills.noPresetsHint')}</p>
         <Button variant="ghost" onClick={onRefresh} className="mt-3">
-          <RefreshCw size={14} className="mr-1.5" />
+          <ArrowClockwiseIcon size={16} />
           {t('common.refresh')}
         </Button>
       </div>
@@ -330,8 +327,8 @@ function SkillPresetCard({
   return (
     <Card className="relative overflow-hidden flex flex-col">
       {s.featured && (
-        <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-[10px] font-bold px-2 py-0.5 rounded-bl-lg">
-          <Star size={10} className="inline mr-0.5 -mt-0.5" />
+        <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-xs font-bold px-2 py-0.5 rounded-bl-lg">
+          <StarIcon size={16} className="inline mr-0.5 -mt-0.5" />
         </div>
       )}
 
@@ -343,7 +340,7 @@ function SkillPresetCard({
               {s.display_name || s.name}
             </h3>
             {s.version && (
-              <Badge variant="outline" className="text-[10px]">{s.version}</Badge>
+              <Badge variant="outline" className="text-xs">{s.version}</Badge>
             )}
             <PricingBadge pricing={s.pricing} t={t} />
           </div>
@@ -394,7 +391,7 @@ function SkillPresetCard({
             rel="noopener noreferrer"
             className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-medium text-accent hover:bg-accent/10 transition-colors shrink-0"
           >
-            {t('skills.download')} <ExternalLink size={12} />
+            {t('skills.download')} <ArrowSquareOutIcon size={16} />
           </a>
         )}
       </div>

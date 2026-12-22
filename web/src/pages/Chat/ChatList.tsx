@@ -1,8 +1,8 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
-import { MessageSquare, Bot, User, Circle, ArrowRight } from 'lucide-react';
-import { Card, EmptyState, Badge } from '@/components/ui';
+import { ArrowRightIcon, ChatCircleIcon, RobotIcon, UserIcon } from '@phosphor-icons/react';
+import { Card, EmptyState, Badge, LoadError, Loading } from '@/components/ui';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 
@@ -26,11 +26,13 @@ export default function ChatList() {
   const { t } = useTranslation();
   const [entries, setEntries] = useState<ChatEntry[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const fetchData = useCallback(async () => {
     setLoading(true);
     try {
       const { projects: projs } = await listProjects();
+      setLoadError(null);
       if (!projs?.length) {
         setEntries([]);
         return;
@@ -54,6 +56,8 @@ export default function ChatList() {
         return tb.localeCompare(ta);
       });
       setEntries(results);
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
@@ -67,15 +71,17 @@ export default function ChatList() {
   }, [fetchData]);
 
   if (loading && entries.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
     <div className="animate-fade-in space-y-4 ">
       <h2 className="text-lg font-bold text-gray-900 dark:text-white">{t('nav.chat')}</h2>
 
-      {entries.length === 0 ? (
-        <EmptyState message={t('chat.noChats')} icon={MessageSquare} />
+      {loadError ? (
+        <LoadError error={loadError} onRetry={fetchData} />
+      ) : entries.length === 0 ? (
+        <EmptyState message={t('chat.noChats')} icon={ChatCircleIcon} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {entries.map(({ project, latestSession }) => {
@@ -88,20 +94,20 @@ export default function ChatList() {
                 <Card hover className="h-full flex flex-col">
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2">
-                      <MessageSquare size={18} className="text-accent" />
+                      <ChatCircleIcon size={18} className="text-accent" />
                       <h3 className="font-semibold text-gray-900 dark:text-white">{project.name}</h3>
-                      {hasLive && <Circle size={6} className="fill-emerald-500 text-emerald-500" />}
+                      {hasLive && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />}
                     </div>
-                    <ArrowRight size={16} className="text-gray-300 dark:text-gray-600" />
+                    <ArrowRightIcon size={16} className="text-ink-3" />
                   </div>
 
                   <div className="flex-1 min-h-[2rem] mb-3">
                     {lastMsg ? (
                       <p className="text-xs text-gray-500 dark:text-gray-400 line-clamp-2 leading-relaxed">
                         {lastMsg.role === 'user' ? (
-                          <User size={10} className="inline mr-1 -mt-0.5 opacity-60" />
+                          <UserIcon size={16} className="inline mr-1 -mt-0.5 opacity-60" />
                         ) : (
-                          <Bot size={10} className="inline mr-1 -mt-0.5 opacity-60" />
+                          <RobotIcon size={16} className="inline mr-1 -mt-0.5 opacity-60" />
                         )}
                         {lastMsg.content.replace(/\n/g, ' ').slice(0, 120)}
                       </p>
@@ -114,7 +120,7 @@ export default function ChatList() {
 
                   <div className="flex items-center justify-between text-xs text-gray-500 dark:text-gray-400 mt-auto pt-3 border-t border-gray-100 dark:border-gray-800">
                     <div className="flex items-center gap-1.5">
-                      <Badge className="text-[9px]">{project.agent_type}</Badge>
+                      <Badge className="text-xs">{project.agent_type}</Badge>
                       {project.platforms?.slice(0, 2).map((pl) => <Badge key={pl}>{pl}</Badge>)}
                       {(project.platforms?.length ?? 0) > 2 && (
                         <Badge>+{project.platforms!.length - 2}</Badge>

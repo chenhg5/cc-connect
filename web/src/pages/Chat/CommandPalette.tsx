@@ -1,12 +1,34 @@
 import { useState, useRef, useEffect, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Slash, Search, MessageSquarePlus, List, ArrowRightLeft, Eye, History,
-  Square, Brain, Cpu, Languages, Layers, Activity, Stethoscope, Info,
-  Settings, Timer, HeartPulse, Terminal, Tag, Wrench, Upload, Trash2,
-  FolderOpen, HelpCircle, User, BookOpen,
-} from 'lucide-react';
+  ArrowCircleUpIcon,
+  ArrowsLeftRightIcon,
+  BookOpenIcon,
+  BrainIcon,
+  ClockCounterClockwiseIcon,
+  CpuIcon,
+  EyeIcon,
+  FolderOpenIcon,
+  GearSixIcon,
+  HeartbeatIcon,
+  InfoIcon,
+  ListBulletsIcon,
+  MagnifyingGlassIcon,
+  NotePencilIcon,
+  PulseIcon,
+  QuestionIcon,
+  StackIcon,
+  StethoscopeIcon,
+  StopIcon,
+  TagIcon,
+  TerminalWindowIcon,
+  TimerIcon,
+  TranslateIcon,
+  TrashIcon,
+  UserIcon,
+} from '@phosphor-icons/react';
 import { cn } from '@/lib/utils';
+import { isComposing } from '@/lib/ime';
 
 export interface SlashCommand {
   cmd: string;
@@ -18,34 +40,34 @@ export interface SlashCommand {
 
 export const slashCommands: SlashCommand[] = [
   // Session
-  { cmd: '/new', labelKey: 'cmd.new', icon: MessageSquarePlus, group: 'session' },
-  { cmd: '/list', labelKey: 'cmd.list', icon: List, group: 'session' },
-  { cmd: '/switch', labelKey: 'cmd.switch', icon: ArrowRightLeft, group: 'session' },
-  { cmd: '/current', labelKey: 'cmd.current', icon: Eye, group: 'session' },
-  { cmd: '/history', labelKey: 'cmd.history', icon: History, group: 'session' },
-  { cmd: '/stop', labelKey: 'cmd.stop', icon: Square, group: 'session' },
+  { cmd: '/new', labelKey: 'cmd.new', icon: NotePencilIcon, group: 'session' },
+  { cmd: '/list', labelKey: 'cmd.list', icon: ListBulletsIcon, group: 'session' },
+  { cmd: '/switch', labelKey: 'cmd.switch', icon: ArrowsLeftRightIcon, group: 'session' },
+  { cmd: '/current', labelKey: 'cmd.current', icon: EyeIcon, group: 'session' },
+  { cmd: '/history', labelKey: 'cmd.history', icon: ClockCounterClockwiseIcon, group: 'session' },
+  { cmd: '/stop', labelKey: 'cmd.stop', icon: StopIcon, group: 'session' },
   // Settings
-  { cmd: '/model', labelKey: 'cmd.model', icon: Brain, group: 'settings' },
-  { cmd: '/reasoning', labelKey: 'cmd.reasoning', icon: Cpu, group: 'settings' },
-  { cmd: '/mode', labelKey: 'cmd.mode', icon: Layers, group: 'settings' },
-  { cmd: '/lang', labelKey: 'cmd.lang', icon: Languages, group: 'settings' },
-  { cmd: '/provider', labelKey: 'cmd.provider', icon: Activity, group: 'settings' },
+  { cmd: '/model', labelKey: 'cmd.model', icon: BrainIcon, group: 'settings' },
+  { cmd: '/reasoning', labelKey: 'cmd.reasoning', icon: CpuIcon, group: 'settings' },
+  { cmd: '/mode', labelKey: 'cmd.mode', icon: StackIcon, group: 'settings' },
+  { cmd: '/lang', labelKey: 'cmd.lang', icon: TranslateIcon, group: 'settings' },
+  { cmd: '/provider', labelKey: 'cmd.provider', icon: PulseIcon, group: 'settings' },
   // Info
-  { cmd: '/status', labelKey: 'cmd.status', icon: Info, group: 'info' },
-  { cmd: '/help', labelKey: 'cmd.help', icon: HelpCircle, group: 'info' },
-  { cmd: '/doctor', labelKey: 'cmd.doctor', icon: Stethoscope, group: 'info' },
-  { cmd: '/version', labelKey: 'cmd.version', icon: Tag, group: 'info' },
-  { cmd: '/whoami', labelKey: 'cmd.whoami', icon: User, group: 'info' },
-  { cmd: '/commands', labelKey: 'cmd.commands', icon: Terminal, group: 'info' },
+  { cmd: '/status', labelKey: 'cmd.status', icon: InfoIcon, group: 'info' },
+  { cmd: '/help', labelKey: 'cmd.help', icon: QuestionIcon, group: 'info' },
+  { cmd: '/doctor', labelKey: 'cmd.doctor', icon: StethoscopeIcon, group: 'info' },
+  { cmd: '/version', labelKey: 'cmd.version', icon: TagIcon, group: 'info' },
+  { cmd: '/whoami', labelKey: 'cmd.whoami', icon: UserIcon, group: 'info' },
+  { cmd: '/commands', labelKey: 'cmd.commands', icon: TerminalWindowIcon, group: 'info' },
   // Advanced
-  { cmd: '/dir', labelKey: 'cmd.dir', icon: FolderOpen, group: 'advanced' },
-  { cmd: '/cron', labelKey: 'cmd.cron', icon: Timer, group: 'advanced' },
-  { cmd: '/heartbeat', labelKey: 'cmd.heartbeat', icon: HeartPulse, group: 'advanced' },
-  { cmd: '/alias', labelKey: 'cmd.alias', icon: Tag, group: 'advanced' },
-  { cmd: '/config', labelKey: 'cmd.config', icon: Settings, group: 'advanced' },
-  { cmd: '/skills', labelKey: 'cmd.skills', icon: BookOpen, group: 'advanced' },
-  { cmd: '/upgrade', labelKey: 'cmd.upgrade', icon: Upload, group: 'advanced' },
-  { cmd: '/delete-mode', labelKey: 'cmd.deleteMode', icon: Trash2, group: 'advanced' },
+  { cmd: '/dir', labelKey: 'cmd.dir', icon: FolderOpenIcon, group: 'advanced' },
+  { cmd: '/cron', labelKey: 'cmd.cron', icon: TimerIcon, group: 'advanced' },
+  { cmd: '/heartbeat', labelKey: 'cmd.heartbeat', icon: HeartbeatIcon, group: 'advanced' },
+  { cmd: '/alias', labelKey: 'cmd.alias', icon: TagIcon, group: 'advanced' },
+  { cmd: '/config', labelKey: 'cmd.config', icon: GearSixIcon, group: 'advanced' },
+  { cmd: '/skills', labelKey: 'cmd.skills', icon: BookOpenIcon, group: 'advanced' },
+  { cmd: '/upgrade', labelKey: 'cmd.upgrade', icon: ArrowCircleUpIcon, group: 'advanced' },
+  { cmd: '/delete-mode', labelKey: 'cmd.deleteMode', icon: TrashIcon, group: 'advanced' },
 ];
 
 const groupOrder: { key: string; labelKey: string }[] = [
@@ -98,6 +120,7 @@ export default function CommandPalette({ open, onClose, onSelect, anchorRef }: P
   }, [open, onClose, anchorRef]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposing(e)) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       setActiveIdx((i) => Math.min(i + 1, filtered.length - 1));
@@ -128,20 +151,20 @@ export default function CommandPalette({ open, onClose, onSelect, anchorRef }: P
       ref={panelRef}
       className={cn(
         'absolute bottom-full left-0 mb-2 w-80 max-h-[420px] flex flex-col rounded-xl overflow-hidden z-50',
-        'bg-white/95 backdrop-blur-xl border border-gray-200/80 shadow-2xl shadow-black/15',
-        'dark:bg-[rgba(20,20,20,0.96)] dark:border-white/[0.1] dark:shadow-black/50',
+        'bg-menu shadow-pop',
         'animate-in slide-in-from-bottom-2 fade-in duration-200',
       )}
     >
       <div className="px-3 pt-3 pb-2">
         <div className="flex items-center gap-2 px-2.5 py-2 rounded-lg bg-gray-100/80 dark:bg-white/[0.06] border border-gray-200/50 dark:border-white/[0.05]">
-          <Search size={14} className="text-gray-400 shrink-0" />
+          <MagnifyingGlassIcon size={16} className="text-gray-400 shrink-0" />
           <input
             ref={searchRef}
             value={query}
             onChange={(e) => { setQuery(e.target.value); setActiveIdx(0); }}
             onKeyDown={handleKeyDown}
             placeholder={t('cmd.search', 'Search commands...')}
+            aria-label={t('cmd.search', 'Search commands...')}
             className="flex-1 bg-transparent text-sm text-gray-900 dark:text-white placeholder:text-gray-400 outline-none"
           />
         </div>
@@ -149,7 +172,7 @@ export default function CommandPalette({ open, onClose, onSelect, anchorRef }: P
       <div className="flex-1 overflow-y-auto px-1.5 pb-2">
         {grouped.map((g) => (
           <div key={g.key} className="mb-1">
-            <div className="px-2.5 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
+            <div className="px-2.5 py-1.5 text-xs font-semibold uppercase tracking-wider text-gray-400 dark:text-gray-500">
               {t(g.labelKey)}
             </div>
             {g.items.map((cmd) => {
@@ -168,7 +191,7 @@ export default function CommandPalette({ open, onClose, onSelect, anchorRef }: P
                       : 'text-gray-700 dark:text-gray-300 hover:bg-gray-100/80 dark:hover:bg-white/[0.06]',
                   )}
                 >
-                  <Icon size={15} className={idx === activeIdx ? 'text-accent' : 'text-gray-400'} />
+                  <Icon size={16} className={idx === activeIdx ? 'text-accent' : 'text-gray-400'} />
                   <span className="font-mono text-xs text-gray-500 dark:text-gray-400 w-24 text-left">{cmd.cmd}</span>
                   <span className="flex-1 text-left truncate">{t(cmd.labelKey)}</span>
                 </button>

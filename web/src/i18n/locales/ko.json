@@ -11,7 +11,15 @@
     "system": "시스템",
     "openMenu": "메뉴 열기",
     "closeMenu": "메뉴 닫기",
-    "navigation": "내비게이션"
+    "navigation": "내비게이션",
+    "collapse": "사이드바 접기",
+    "expand": "사이드바 펼치기",
+    "language": "언어",
+    "theme": {
+      "light": "테마: 밝게",
+      "dark": "테마: 어둡게",
+      "system": "테마: 기기 설정에 맞춤"
+    }
   },
   "dashboard": {
     "title": "대시보드",
@@ -68,7 +76,6 @@
     "workspaceModeWarning": "모드를 전환하려면 재시작이 필요합니다. 멀티 워크스페이스 모드가 켜져 있는 동안에는 단일 work_dir이 사용되지 않습니다.",
     "workspaceBaseDir": "기본 디렉터리",
     "workspaceBaseDirRequired": "멀티 워크스페이스 모드를 활성화하려면 기본 디렉터리가 필요합니다.",
-    "workspaceModeConfirm": "워크스페이스 모드를 변경하려면 서비스를 재시작해야 합니다. 계속하시겠습니까?",
     "workspaceBindings": "채널 바인딩",
     "workspaceNoBindings": "아직 워크스페이스에 바인딩된 채널이 없습니다.",
     "workspaceActive": "활성",
@@ -137,7 +144,9 @@
     "linkGlobal": "전역 연결",
     "addCustom": "사용자 지정 추가",
     "allLinked": "모든 전역 제공업체가 이미 연결되어 있습니다.",
-    "manageGlobal": "전역 제공업체 관리"
+    "manageGlobal": "전역 제공업체 관리",
+    "removeTitle": "이 제공업체를 제거할까요?",
+    "removeBody": "“{{name}}” 및 저장된 키가 이 프로젝트에서 제거됩니다."
   },
   "cron": {
     "title": "예약 작업",
@@ -151,7 +160,7 @@
     "lastError": "마지막 오류",
     "add": "작업 추가",
     "trigger": "지금 실행",
-    "triggerPending": "실행 요청되었습니다. 잠시 후 결과가 업데이트됩니다.",
+    "triggerPending": "실행을 시작했습니다. 곧 결과가 표시됩니다.",
     "delete": "삭제",
     "noJobs": "예약된 작업이 없습니다",
     "workDir": "작업 디렉터리",
@@ -165,7 +174,25 @@
     "selectSessionKey": "세션 선택 (기본값은 비워두기)",
     "taskType": "작업 유형",
     "mode": "권한 모드",
-    "modeDefault": "프로젝트 기본값 사용"
+    "modeDefault": "프로젝트 기본값 사용",
+    "selectSchedule": "일정 선택",
+    "customExpression": "사용자 지정 표현식",
+    "presets": {
+      "everyMinute": "매분",
+      "everyMinutes": "{{n}}분마다",
+      "everyHour": "매시간",
+      "everyHours": "{{n}}시간마다",
+      "daily": "매일 {{time}}",
+      "weekdays": "평일 {{time}}",
+      "mondays": "매주 월요일 {{time}}",
+      "monthlyFirst": "매월 1일"
+    },
+    "turnOn": "켜기",
+    "turnOff": "끄기",
+    "lastRunFailed": "마지막 실행에 실패했습니다",
+    "lastRunFailedHint": "다음 예정 시간에 다시 실행됩니다.",
+    "deleteTitle": "이 작업을 삭제할까요?",
+    "deleteBody": "“{{name}}” 작업이 더 이상 실행되지 않습니다. 되돌릴 수 없습니다."
   },
   "heartbeat": {
     "title": "하트비트",
@@ -200,7 +227,9 @@
     "reloadConfirm": "디스크에서 설정을 다시 로드하시겠습니까?",
     "level": "로그 레벨",
     "limit": "줄 제한",
-    "rawConfig": "원본 설정"
+    "rawConfig": "원본 설정",
+    "reloaded": "설정을 다시 불러왔습니다",
+    "restarted": "cc-connect가 다시 실행 중입니다"
   },
   "login": {
     "title": "CC-Connect 관리 콘솔",
@@ -226,9 +255,12 @@
     "actions": "작업",
     "viewAll": "모두 보기",
     "optional": "선택 사항",
-    "confirmDelete": "정말 삭제하시겠습니까?",
     "close": "닫기",
-    "saving": "저장 중…"
+    "saving": "저장 중…",
+    "showPassword": "비밀번호 표시",
+    "copied": "복사했습니다",
+    "edit": "편집",
+    "saved": "저장했습니다"
   },
   "setup": {
     "addPlatform": "플랫폼 추가",
@@ -271,7 +303,9 @@
       "invalidHttpUrl": "{{field}}은(는) 유효한 http(s) URL 또는 host[:port] 형식이어야 합니다",
       "invalidWsUrl": "WebSocket URL은 ws:// 또는 wss://로 시작해야 합니다",
       "publicUrlRequiredGateway": "등록 URL을 설정한 경우 공개 웹훅 URL이 필요합니다"
-    }
+    },
+    "fillIn": "입력하세요: {{fields}}",
+    "restartAfterSave": "저장했습니다. 변경 사항은 다시 시작한 후 적용됩니다."
   },
   "fields": {
     "botToken": "봇 토큰",
@@ -395,7 +429,8 @@
     "rlWindowSecs": "기간 (초)",
     "rlWindowSecsHint": "초 단위의 시간 기간",
     "log": "로그",
-    "logLevel": "로그 레벨"
+    "logLevel": "로그 레벨",
+    "loadFailedHint": "현재 설정을 덮어쓰지 않도록, 불러올 때까지 편집할 수 없습니다."
   },
   "globalProviders": {
     "title": "제공업체",
@@ -405,7 +440,7 @@
     "edit": "제공업체 편집",
     "empty": "설정된 제공업체가 없습니다",
     "emptyHint": "시작하려면 전역 제공업체를 추가하거나 프리셋에서 가져오세요.",
-    "deleteHint": "제공업체 \"{{name}}\"을(를) 삭제하시겠습니까? 이 제공업체를 참조하는 프로젝트는 액세스를 잃게 됩니다.",
+    "deleteHint": "“{{name}}”을(를) 사용하는 프로젝트는 더 이상 접근할 수 없습니다.",
     "noPresets": "사용 가능한 프리셋이 없습니다",
     "noPresetsHint": "제공업체 프리셋을 불러올 수 없습니다. 네트워크 연결을 확인하세요.",
     "register": "등록",
@@ -427,17 +462,20 @@
       "perAgentHint": "에이전트마다 다른 기본 URL/모델을 사용할 수 있습니다. 아래에서 에이전트 유형별로 설정하세요.",
       "defaultConfig": "기본값",
       "baseUrl": "기본 URL",
-      "codexWireApi": "Wire API"
+      "codexWireApi": "Wire API",
+      "setDefault": "기본값으로 설정",
+      "addModel": "모델 추가"
     },
     "ccSwitch": {
       "title": "CC-Switch에서 가져오기",
-      "notFound": "CC-Switch 데이터베이스를 찾을 수 없습니다. CC-Switch가 설치되어 있는지 확인하세요.",
+      "notFound": "cc-connect를 실행하는 컴퓨터에 CC-Switch가 설치되어 있는지 확인한 후 다시 시도하세요.",
       "empty": "CC-Switch에 설정된 제공업체가 없습니다.",
       "hint": "CC-Switch에서 {{count}}개의 제공업체를 찾았습니다. 가져올 항목을 선택하세요:",
       "active": "활성",
       "exists": "이미 존재함",
       "import": "가져오기 ({{count}})",
-      "result": "가져오기 완료: {{imported}}개 가져옴, {{skipped}}개 건너뜀."
+      "result": "가져오기 완료: {{imported}}개 가져옴, {{skipped}}개 건너뜀.",
+      "failed": "CC-Switch 제공업체를 읽을 수 없습니다"
     }
   },
   "skills": {
@@ -468,5 +506,27 @@
     "light": "라이트",
     "dark": "다크",
     "system": "시스템"
+  },
+  "errors": {
+    "loadTitle": "불러오지 못했습니다",
+    "unreachable": "cc-connect에 연결할 수 없습니다. 실행 중인지 확인한 후 다시 시도하세요.",
+    "server": "cc-connect에서 오류를 반환했습니다. 다시 시도하고, 계속되면 로그를 확인하세요.",
+    "restart": "cc-connect를 재시작하지 못했습니다. 다시 시도하거나 서버에서 재시작하세요.",
+    "restartNoAnswer": "재시작 후 cc-connect가 아직 응답하지 않습니다. 잠시 기다린 뒤 다시 시도하세요. 계속 응답하지 않으면 서버에서 직접 시작하세요.",
+    "details": "자세히",
+    "save": "저장하지 못했습니다",
+    "delete": "삭제하지 못했습니다",
+    "action": "작업을 완료하지 못했습니다",
+    "rejected": "cc-connect가 요청을 받아들이지 않았습니다. 입력한 내용을 확인하세요. 이유는 ‘자세히’에 있습니다.",
+    "copyDetails": "자세한 내용 복사",
+    "copied": "자세한 내용을 복사했습니다",
+    "forbidden": "이 작업을 할 권한이 없습니다. cc-connect 관리자에게 권한을 요청하세요.",
+    "notFound": "cc-connect에서 찾을 수 없습니다. 삭제되었거나 이름이 바뀌었을 수 있습니다. 페이지를 새로 고치세요.",
+    "tooMany": "짧은 시간에 요청이 너무 많았습니다. 잠시 후 다시 시도하세요."
+  },
+  "notFound": {
+    "title": "페이지를 찾을 수 없습니다",
+    "hint": "CC-Connect에 없는 주소입니다.",
+    "home": "대시보드로 이동"
   }
 }

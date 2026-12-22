@@ -1,12 +1,22 @@
 import { useEffect, useState, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useParams, Link } from 'react-router-dom';
+import { useParams, Link, useSearchParams } from 'react-router-dom';
+import { createLatestLoadGuard } from './latestLoad';
 import {
-  ArrowLeft, Send, User, Users, Bot, Circle, WifiOff,
-  Copy, Check, FileText, Image as ImageIcon, Loader2,
-  Slash, ChevronDown,
-} from 'lucide-react';
-import { Badge, Button } from '@/components/ui';
+  ArrowLeftIcon,
+  CaretDownIcon,
+  CheckIcon,
+  CircleNotchIcon,
+  CopyIcon,
+  FileTextIcon,
+  PaperPlaneRightIcon,
+  RobotIcon,
+  TerminalWindowIcon,
+  UserIcon,
+  UsersIcon,
+  WifiSlashIcon,
+} from '@phosphor-icons/react';
+import { Badge, Button, Loading } from '@/components/ui';
 import { listSessions, getSession, type Session, type SessionDetail } from '@/api/sessions';
 import { sessionTitle } from '@/lib/session';
 import {
@@ -19,40 +29,47 @@ import CommandResultPanel, { type CommandResult } from './CommandResultPanel';
 import Markdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import rehypeHighlight from 'rehype-highlight';
+import CardSelect from './CardSelect';
 import { cn } from '@/lib/utils';
+import { codeLanguage, nodeText } from '@/lib/codeBlock';
+import { copyText } from '@/lib/clipboard';
+import { isComposing } from '@/lib/ime';
+import { frameBelongsToView } from './bridgeFrameFilter';
 
 // ── Markdown renderers ───────────────────────────────────────
 
 function CopyButton({ code }: { code: string }) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
-  const handleCopy = () => {
-    navigator.clipboard.writeText(code);
+  const handleCopy = async () => {
+    if (!await copyText(code)) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
   return (
     <button
       onClick={handleCopy}
+      aria-label={t(copied ? 'common.copied' : 'sessions.copy')}
       className="absolute top-2 right-2 p-1.5 rounded-md bg-gray-200/80 dark:bg-gray-700/80 hover:bg-gray-300 dark:hover:bg-gray-600 text-gray-500 dark:text-gray-400 opacity-0 group-hover:opacity-100 transition-opacity z-10"
     >
-      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
     </button>
   );
 }
 
 function PreBlock({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) {
   const codeEl = (children as any)?.props;
-  const lang = codeEl?.className?.replace(/^language-/, '') || '';
-  const code = typeof codeEl?.children === 'string' ? codeEl.children.replace(/\n$/, '') : '';
+  const lang = codeLanguage(codeEl?.className);
+  const code = nodeText(codeEl?.children).replace(/\n$/, '');
   return (
     <div className="not-prose relative group my-4">
       {lang && (
-        <div className="absolute top-0 left-0 px-2.5 py-1 text-[10px] font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 rounded-tl-lg rounded-br-lg border-b border-r border-gray-200 dark:border-gray-700 font-mono">
+        <div className="absolute top-0 left-0 px-2.5 py-1 text-xs font-medium uppercase tracking-wider text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 rounded-tl-lg rounded-br-lg border-b border-r border-gray-200 dark:border-gray-700 font-mono">
           {lang}
         </div>
       )}
       <CopyButton code={code} />
-      <pre className="overflow-x-auto rounded-lg bg-[#fafafa] dark:bg-[#0d1117] border border-gray-200 dark:border-gray-700/60 p-4 pt-8 text-[13px] leading-[1.6] font-mono" {...props}>
+      <pre className="overflow-x-auto rounded-lg bg-group dark:bg-group border border-gray-200 dark:border-gray-700/60 p-4 pt-8 text-ui font-mono" {...props}>
         {children}
       </pre>
     </div>
@@ -62,7 +79,7 @@ function PreBlock({ children, ...props }: React.HTMLAttributes<HTMLPreElement>) 
 function InlineCode({ children, className, ...props }: React.HTMLAttributes<HTMLElement>) {
   if (className) return <code className={className} {...props}>{children}</code>;
   return (
-    <code className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-gray-800 text-pink-600 dark:text-pink-400 text-[0.875em] font-mono border border-gray-200/60 dark:border-gray-700/40" {...props}>
+    <code className="px-1.5 py-0.5 rounded-md bg-gray-100 dark:bg-gray-800 text-ink text-xs font-mono border border-gray-200/60 dark:border-gray-700/40" {...props}>
       {children}
     </code>
   );
@@ -83,6 +100,7 @@ function RenderMarkdown({ content }: { content: string }) {
       'prose-blockquote:border-l-[3px] prose-blockquote:border-accent/40 prose-blockquote:bg-accent/[0.03] prose-blockquote:rounded-r-lg prose-blockquote:py-0.5 prose-blockquote:px-4 prose-blockquote:my-3 prose-blockquote:not-italic prose-blockquote:text-gray-600 dark:prose-blockquote:text-gray-300',
       'prose-hr:my-5 prose-hr:border-gray-200 dark:prose-hr:border-gray-700',
       'prose-table:text-sm prose-th:bg-gray-50 dark:prose-th:bg-gray-800 prose-th:px-3 prose-th:py-2 prose-td:px-3 prose-td:py-2',
+      'prose-code:before:content-none prose-code:after:content-none',
       'prose-img:rounded-lg prose-img:shadow-sm',
     )}>
       <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]} components={{ pre: PreBlock as any, code: InlineCode as any }}>
@@ -150,14 +168,14 @@ function CardBlock({ card, onAction }: { card: any; onAction: (v: string) => voi
 function CardElement({ el, onAction }: { el: any; onAction: (v: string) => void }) {
   if (el.type === 'markdown') return <RenderMarkdown content={el.content} />;
   if (el.type === 'divider') return <div className="border-t border-gray-200/60 dark:border-gray-700/40" />;
-  if (el.type === 'note') return <p className="text-[11px] text-gray-400 dark:text-gray-500">{el.text}</p>;
+  if (el.type === 'note') return <p className="text-xs text-gray-400 dark:text-gray-500">{el.text}</p>;
   if (el.type === 'actions') {
     return (
       <div className="flex flex-wrap gap-2">
         {el.buttons?.map((btn: any, j: number) => (
           <button key={j} onClick={() => onAction(btn.value)} className={cn(
             'px-3 py-1.5 rounded-lg text-xs font-medium transition-all duration-150',
-            btn.btn_type === 'primary' ? 'bg-accent text-black hover:bg-accent-dim shadow-sm' :
+            btn.btn_type === 'primary' ? 'bg-accent text-accent-on hover:bg-accent-dim shadow-sm' :
             btn.btn_type === 'danger' ? 'bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20' :
             'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700',
           )}>
@@ -186,7 +204,7 @@ function CardElement({ el, onAction }: { el: any; onAction: (v: string) => void 
           </span>
         )}
         <span className={cn(
-          'shrink-0 px-2 py-0.5 rounded-md text-[11px] font-medium transition-all',
+          'shrink-0 px-2 py-0.5 rounded-md text-xs font-medium transition-all',
           el.btn_type === 'primary'
             ? 'bg-accent/15 text-accent group-hover:bg-accent/25'
             : 'text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 group-hover:bg-accent/15 group-hover:text-accent',
@@ -196,19 +214,7 @@ function CardElement({ el, onAction }: { el: any; onAction: (v: string) => void 
       </button>
     );
   }
-  if (el.type === 'select') {
-    return (
-      <select
-        defaultValue={el.init_value}
-        onChange={(e) => onAction(e.target.value)}
-        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800/80 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/40"
-      >
-        {el.options?.map((opt: any, j: number) => (
-          <option key={j} value={opt.value}>{opt.text}</option>
-        ))}
-      </select>
-    );
-  }
+  if (el.type === 'select') return <CardSelect element={el} onAction={onAction} />;
   return null;
 }
 
@@ -219,7 +225,7 @@ function ButtonsBlock({ content, buttons, onAction }: { content: string; buttons
       {buttons.map((row, i) => (
         <div key={i} className="flex flex-wrap gap-2">
           {row.map((btn, j) => (
-            <button key={j} onClick={() => onAction(btn.data)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-accent text-black hover:bg-accent-dim transition-colors">
+            <button key={j} onClick={() => onAction(btn.data)} className="px-3 py-1.5 rounded-lg text-xs font-medium bg-accent text-accent-on hover:bg-accent-dim transition-colors">
               {btn.text}
             </button>
           ))}
@@ -232,7 +238,7 @@ function ButtonsBlock({ content, buttons, onAction }: { content: string; buttons
 function FileBlock({ name, size }: { name: string; size?: number }) {
   return (
     <div className="flex items-center gap-2 px-3 py-2 rounded-lg bg-gray-50 dark:bg-gray-800 border border-gray-200 dark:border-gray-700">
-      <FileText size={16} className="text-gray-400 shrink-0" />
+      <FileTextIcon size={16} className="text-gray-400 shrink-0" />
       <div className="min-w-0">
         <div className="text-sm font-medium text-gray-900 dark:text-white truncate">{name}</div>
         {size !== undefined && <div className="text-xs text-gray-400">{(size / 1024).toFixed(1)} KB</div>}
@@ -249,39 +255,40 @@ function StatusBadge({ status }: { status: BridgeStatus }) {
   const { t } = useTranslation();
   if (status === 'connected') {
     return (
-      <span className="flex items-center gap-1 text-[10px] text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/20 px-1.5 py-0.5 rounded-full">
-        <Circle size={5} className="fill-current" /> {t('sessions.bridgeConnected')}
+      <span className="flex items-center gap-1 text-xs text-emerald-600 dark:text-emerald-400 bg-emerald-50 dark:bg-emerald-900/20 px-1.5 py-0.5 rounded-full">
+        <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" /> {t('sessions.bridgeConnected')}
       </span>
     );
   }
   if (status === 'connecting' || status === 'registering') {
     return (
-      <span className="flex items-center gap-1 text-[10px] text-yellow-600 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/20 px-1.5 py-0.5 rounded-full">
-        <Loader2 size={9} className="animate-spin" /> {t('sessions.bridgeConnecting')}
+      <span className="flex items-center gap-1 text-xs text-yellow-600 dark:text-yellow-400 bg-yellow-50 dark:bg-yellow-900/20 px-1.5 py-0.5 rounded-full">
+        <CircleNotchIcon size={16} className="animate-spin" /> {t('sessions.bridgeConnecting')}
       </span>
     );
   }
   return (
-    <span className="flex items-center gap-1 text-[10px] text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded-full">
-      <WifiOff size={9} /> {t('sessions.bridgeDisconnected')}
+    <span className="flex items-center gap-1 text-xs text-gray-400 bg-gray-100 dark:bg-gray-800 px-1.5 py-0.5 rounded-full">
+      <WifiSlashIcon size={16} /> {t('sessions.bridgeDisconnected')}
     </span>
   );
 }
 
 function MsgCopyButton({ text }: { text: string }) {
+  const { t } = useTranslation();
   const [copied, setCopied] = useState(false);
-  const handleCopy = () => {
-    navigator.clipboard.writeText(text);
+  const handleCopy = async () => {
+    if (!await copyText(text)) return;
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
   };
   return (
     <button
       onClick={handleCopy}
+      aria-label={t(copied ? 'common.copied' : 'sessions.copy')}
       className="absolute -bottom-3 right-2 p-1 rounded-md bg-gray-100/90 dark:bg-gray-700/90 hover:bg-gray-200 dark:hover:bg-gray-600 text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 opacity-0 group-hover/msg:opacity-100 transition-opacity shadow-sm"
-      title="Copy"
     >
-      {copied ? <Check size={12} /> : <Copy size={12} />}
+      {copied ? <CheckIcon size={16} /> : <CopyIcon size={16} />}
     </button>
   );
 }
@@ -291,6 +298,8 @@ function MsgCopyButton({ text }: { text: string }) {
 export default function ChatView() {
   const { t } = useTranslation();
   const { name: projectName } = useParams<{ name: string }>();
+  const [searchParams] = useSearchParams();
+  const requestedSessionId = searchParams.get('session') || '';
 
   // Session state
   const [sessions, setSessions] = useState<Session[]>([]);
@@ -304,6 +313,9 @@ export default function ChatView() {
   const bridgeCfg = bridgeAvailability.config;
   // Whether the user explicitly picked a session from the drawer
   const [userPickedSession, setUserPickedSession] = useState(false);
+  // Only the newest session load may update the view (see latestLoad.js).
+  const sessionLoadGuard = useRef(createLatestLoadGuard()).current;
+  const frameViewRef = useRef({ sessionKey: '', pickedSessionId: '', pickedIsActive: false });
 
   // UI state
   const [cmdOpen, setCmdOpen] = useState(false);
@@ -325,17 +337,29 @@ export default function ChatView() {
   const sessionKey = userPickedSession && currentSession?.session_key
     ? currentSession.session_key
     : webSessionKey;
+  // Run messages in the session the user picked, even when another session
+  // of the same chat is active there; the engine leaves the active one alone.
+  const targetSessionId = userPickedSession && currentSession?.id
+    ? currentSession.id
+    : '';
   sessionKeyRef.current = sessionKey;
+  frameViewRef.current = {
+    sessionKey,
+    pickedSessionId: targetSessionId,
+    pickedIsActive: !!currentSession?.active,
+  };
 
   // Load project sessions and auto-select latest
   const fetchData = useCallback(async () => {
     if (!projectName) return;
+    const token = sessionLoadGuard.begin();
     setLoading(true);
     try {
       const [{ sessions: allSessions }, cfg] = await Promise.all([
         listSessions(projectName),
         fetchBridgeConfig(),
       ]);
+      if (!sessionLoadGuard.isCurrent(token)) return;
       setBridgeAvailability(cfg);
       const sorted = (allSessions || []).sort(
         (a, b) => (b.updated_at || b.created_at || '').localeCompare(a.updated_at || a.created_at || ''),
@@ -343,9 +367,14 @@ export default function ChatView() {
       setSessions(sorted);
 
       if (sorted.length > 0) {
-        const latest = sorted[0];
-        const detail = await getSession(projectName, latest.id, 200);
+        const requested = requestedSessionId
+          ? sorted.find(s => s.id === requestedSessionId)
+          : undefined;
+        const selected = requested || sorted[0];
+        const detail = await getSession(projectName, selected.id, 200);
+        if (!sessionLoadGuard.isCurrent(token)) return;
         setCurrentSession(detail);
+        setUserPickedSession(!!requested);
         if (detail.history) {
           setMessages(detail.history.map((h, i) => ({
             id: `hist-${i}`,
@@ -360,9 +389,9 @@ export default function ChatView() {
         setMessages([]);
       }
     } finally {
-      setLoading(false);
+      if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
-  }, [projectName]);
+  }, [projectName, requestedSessionId, sessionLoadGuard]);
 
   useEffect(() => { fetchData(); }, [fetchData]);
 
@@ -375,10 +404,12 @@ export default function ChatView() {
   const switchToSession = useCallback(async (s: Session) => {
     if (!projectName) return;
     setDrawerOpen(false);
+    const token = sessionLoadGuard.begin();
     setLoading(true);
     setUserPickedSession(true);
     try {
       const detail = await getSession(projectName, s.id, 200);
+      if (!sessionLoadGuard.isCurrent(token)) return;
       setCurrentSession(detail);
       if (detail.history) {
         setMessages(detail.history.map((h, i) => ({
@@ -392,14 +423,20 @@ export default function ChatView() {
         setMessages([]);
       }
     } finally {
-      setLoading(false);
+      if (sessionLoadGuard.isCurrent(token)) setLoading(false);
     }
-  }, [projectName]);
+  }, [projectName, sessionLoadGuard]);
 
   // Handle bridge incoming messages — only process messages for the current session
   const handleBridgeMessage = useCallback((msg: BridgeIncoming) => {
-    const msgKey = (msg as any).session_key;
-    if (msgKey && sessionKeyRef.current && msgKey !== sessionKeyRef.current) {
+    // Keep output of other chats and other sessions of this chat out.
+    if (!frameBelongsToView(msg as any, frameViewRef.current)) {
+      // The engine waits for this ack before streaming; a turn of another
+      // session of this chat must not stall because it is not in view.
+      if (msg.type === 'preview_start' && (msg as any).session_key === frameViewRef.current.sessionKey) {
+        const ps = msg as Extract<BridgeIncoming, { type: 'preview_start' }>;
+        sendPreviewAck(ps.ref_id, `web-preview-${++previewHandleCounter.current}`);
+      }
       return;
     }
 
@@ -496,6 +533,7 @@ export default function ChatView() {
   const { status: bridgeStatus, sendMessage: bridgeSend, sendCardAction, sendPreviewAck } = useBridgeSocket({
     bridgeCfg,
     sessionKey,
+    sessionId: targetSessionId,
     projectName: projectName || '',
     onMessage: handleBridgeMessage,
   });
@@ -524,6 +562,7 @@ export default function ChatView() {
   }, [input, bridgeStatus, bridgeSend]);
 
   const handleKeyDown = (e: React.KeyboardEvent) => {
+    if (isComposing(e)) return;
     if (e.key === 'Enter' && !e.shiftKey) {
       e.preventDefault();
       handleSend();
@@ -561,17 +600,20 @@ export default function ChatView() {
 
   const handleNewSession = useCallback(() => {
     if (bridgeStatus !== 'connected') return;
+    // Drop any session load still in flight so it cannot replace the new chat.
+    sessionLoadGuard.begin();
+    setLoading(false);
     setUserPickedSession(false);
     setCurrentSession(null);
     setMessages(prev => [...prev, { id: `user-${Date.now()}`, role: 'user', content: '/new' }]);
     bridgeSend('/new');
     setDrawerOpen(false);
-  }, [bridgeStatus, bridgeSend]);
+  }, [bridgeStatus, bridgeSend, sessionLoadGuard]);
 
   const canSend = bridgeStatus === 'connected';
 
   if (loading && !currentSession && sessions.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
@@ -579,8 +621,8 @@ export default function ChatView() {
       {/* Header */}
       <div className="flex items-center justify-between pb-3 border-b border-gray-200 dark:border-gray-800 shrink-0">
         <div className="flex items-center gap-3">
-          <Link to="/chat" className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
-            <ArrowLeft size={18} className="text-gray-400" />
+          <Link to="/chat" aria-label={t('common.back')} className="p-2 rounded-lg hover:bg-gray-100 dark:hover:bg-gray-800 transition-colors">
+            <ArrowLeftIcon size={18} className="text-gray-400" />
           </Link>
           <div>
             <div className="flex items-center gap-2">
@@ -596,16 +638,16 @@ export default function ChatView() {
                 ? sessionTitle(currentSession, t('sessions.unnamed'))
                 : t('chat.defaultSession')}</span>
               {currentSession?.chat_type === 'group' && (
-                <Badge variant="success" className="text-[9px] px-1 py-0 gap-1">
-                  <Users size={9} /> {t('sessions.group')}
+                <Badge variant="success" className="text-xs px-1 py-0 gap-1">
+                  <UsersIcon size={16} /> {t('sessions.group')}
                 </Badge>
               )}
               {currentSession?.chat_type === 'direct' && (
-                <Badge className="text-[9px] px-1 py-0 gap-1">
-                  <User size={9} /> {t('sessions.direct')}
+                <Badge className="text-xs px-1 py-0 gap-1">
+                  <UserIcon size={16} /> {t('sessions.direct')}
                 </Badge>
               )}
-              <ChevronDown size={12} />
+              <CaretDownIcon size={16} />
             </button>
           </div>
         </div>
@@ -616,7 +658,7 @@ export default function ChatView() {
         {messages.length === 0 && !loading && (
           <div className="flex flex-col items-center justify-center h-full text-center py-12">
             <div className="w-16 h-16 rounded-2xl bg-accent/10 flex items-center justify-center mb-4">
-              <Bot size={32} className="text-accent" />
+              <RobotIcon size={22} className="text-accent" />
             </div>
             <p className="text-sm text-gray-500 dark:text-gray-400 mb-1">{t('chat.emptyHint')}</p>
             <p className="text-xs text-gray-400 dark:text-gray-500">{t('chat.slashHint')}</p>
@@ -629,13 +671,13 @@ export default function ChatView() {
             <div key={msg.id} className={cn('flex gap-3', isUser ? 'justify-end' : 'justify-start')}>
               {!isUser && (
                 <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 mt-1">
-                  <Bot size={16} className="text-accent" />
+                  <RobotIcon size={16} className="text-accent" />
                 </div>
               )}
               <div className={cn(
                 'group/msg relative rounded-2xl px-5 py-3.5 text-sm',
                 isUser
-                  ? 'max-w-[70%] bg-accent text-black rounded-br-md'
+                  ? 'max-w-[70%] bg-gray-100 dark:bg-control text-ink rounded-br-md'
                   : 'max-w-[85%] bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700/60 text-gray-900 dark:text-gray-100 rounded-bl-md shadow-sm',
                 msg.streaming && 'animate-pulse-subtle',
               )}>
@@ -663,7 +705,7 @@ export default function ChatView() {
               </div>
               {isUser && (
                 <div className="w-8 h-8 rounded-lg bg-gray-200 dark:bg-gray-700 flex items-center justify-center shrink-0 mt-1">
-                  <User size={16} className="text-gray-500" />
+                  <UserIcon size={16} className="text-gray-500" />
                 </div>
               )}
             </div>
@@ -672,7 +714,7 @@ export default function ChatView() {
         {typing && !messages.some(m => m.streaming) && (
           <div className="flex gap-3 justify-start">
             <div className="w-8 h-8 rounded-lg bg-accent/10 flex items-center justify-center shrink-0 mt-1">
-              <Bot size={16} className="text-accent" />
+              <RobotIcon size={16} className="text-accent" />
             </div>
             <div className="rounded-2xl px-5 py-3.5 text-sm bg-white dark:bg-gray-800/80 border border-gray-200 dark:border-gray-700/60 rounded-bl-md shadow-sm">
               <div className="flex gap-1.5">
@@ -703,8 +745,10 @@ export default function ChatView() {
                     : 'text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
                 )}
                 title={t('chat.commands')}
+                aria-label={t('chat.commands')}
+                aria-expanded={cmdOpen}
               >
-                <Slash size={18} />
+                <TerminalWindowIcon size={18} />
               </button>
               <CommandPalette
                 open={cmdOpen}
@@ -721,6 +765,7 @@ export default function ChatView() {
                 onChange={(e) => setInput(e.target.value)}
                 onKeyDown={handleKeyDown}
                 placeholder={t('chat.inputPlaceholder')}
+                aria-label={t('sessions.messageInput')}
                 className="w-full px-4 py-3 text-sm rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/50 focus:border-accent transition-colors placeholder:text-gray-400"
                 disabled={sending}
               />
@@ -731,14 +776,15 @@ export default function ChatView() {
               type="button"
               onClick={handleSend}
               disabled={sending || !input.trim()}
-              className="p-3 rounded-xl bg-accent text-black hover:bg-accent-dim transition-colors disabled:opacity-50 flex items-center"
+              aria-label={t('sessions.send')}
+              className="p-3 rounded-xl bg-accent text-accent-on hover:bg-accent-dim transition-colors disabled:opacity-50 flex items-center"
             >
-              {sending ? <Loader2 size={18} className="animate-spin" /> : <Send size={18} />}
+              {sending ? <CircleNotchIcon size={18} className="animate-spin" /> : <PaperPlaneRightIcon size={18} />}
             </button>
           </div>
         ) : !bridgeCfg ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 rounded-xl">
-            <WifiOff size={14} />
+            <WifiSlashIcon size={16} />
             <span>{bridgeAvailability.unavailable === 'management-error'
               ? t('sessions.managementUnavailable')
               : bridgeAvailability.unavailable === 'start-failed'
@@ -747,12 +793,12 @@ export default function ChatView() {
           </div>
         ) : bridgeStatus === 'disconnected' || bridgeStatus === 'error' ? (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-amber-600 dark:text-amber-400 bg-amber-50 dark:bg-amber-900/20 rounded-xl">
-            <WifiOff size={14} />
+            <WifiSlashIcon size={16} />
             <span>{t('sessions.bridgeDisconnected')}</span>
           </div>
         ) : (
           <div className="flex items-center gap-2 px-4 py-3 text-sm text-gray-400 bg-gray-50 dark:bg-gray-800/50 rounded-xl">
-            <Loader2 size={14} className="animate-spin" />
+            <CircleNotchIcon size={16} className="animate-spin" />
             <span>{t('sessions.bridgeConnecting')}</span>
           </div>
         )}

@@ -13,7 +13,7 @@ func sessionActorAllowed(p Platform, key, userID string) bool {
 }
 
 func (e *Engine) platformForSessionKey(key string) Platform {
-	for _, p := range e.platforms {
+	for _, p := range e.platformSnapshot() {
 		if p.Name() == extractPlatformName(key) {
 			return p
 		}
@@ -33,7 +33,7 @@ func (state *interactiveState) setTurnActorLocked(actor string) {
 
 func sharedSessionCommand(source Platform, key, command string) bool {
 	switch command {
-	case "list", "switch", "history", "delete", "search", "name", "current", "delete-mode":
+	case "bg", "fg", "list", "switch", "history", "delete", "search", "name", "current", "delete-mode":
 	default:
 		return false
 	}

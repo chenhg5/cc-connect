@@ -1,5 +1,6 @@
 import { useTranslation } from 'react-i18next';
-import { X } from 'lucide-react';
+import { XIcon } from '@phosphor-icons/react';
+import CardSelect from './CardSelect';
 import { cn } from '@/lib/utils';
 import { slashCommands } from './CommandPalette';
 import Markdown from 'react-markdown';
@@ -45,7 +46,7 @@ function InlineMd({ text }: { text: string }) {
 
 function Prose({ children }: { children: string }) {
   return (
-    <div className="prose prose-sm max-w-none dark:prose-invert prose-p:my-1.5 prose-p:leading-relaxed prose-headings:mt-3 prose-headings:mb-1.5 prose-headings:font-semibold prose-li:my-0.5 prose-ul:my-1 prose-ol:my-1 prose-a:text-accent prose-a:no-underline hover:prose-a:underline prose-strong:font-semibold prose-code:text-[0.85em] prose-code:px-1 prose-code:py-0.5 prose-code:rounded prose-code:bg-gray-100 prose-code:dark:bg-gray-800 prose-code:font-mono prose-blockquote:border-l-2 prose-blockquote:border-gray-300 prose-blockquote:dark:border-gray-600 prose-blockquote:pl-3 prose-blockquote:not-italic prose-blockquote:text-gray-500">
+    <div className="prose prose-sm max-w-none dark:prose-invert prose-p:my-1.5 prose-p:leading-relaxed prose-headings:mt-3 prose-headings:mb-1.5 prose-headings:font-semibold prose-li:my-0.5 prose-ul:my-1 prose-ol:my-1 prose-a:text-accent prose-a:no-underline hover:prose-a:underline prose-strong:font-semibold prose-code:text-xs prose-code:px-1 prose-code:py-0.5 prose-code:rounded prose-code:bg-gray-100 prose-code:dark:bg-gray-800 prose-code:font-mono prose-blockquote:border-l-2 prose-blockquote:border-gray-300 prose-blockquote:dark:border-gray-600 prose-blockquote:pl-3 prose-blockquote:not-italic prose-blockquote:text-gray-500">
       <Markdown remarkPlugins={[remarkGfm]} rehypePlugins={[rehypeHighlight]}>
         {children}
       </Markdown>
@@ -80,7 +81,7 @@ function ElementRenderer({ el, onAction }: { el: any; onAction?: (v: string) => 
 
   if (el.type === 'note') {
     return (
-      <p className="text-[11px] text-gray-400 dark:text-gray-500 leading-relaxed">
+      <p className="text-xs text-gray-400 dark:text-gray-500 leading-relaxed">
         {el.text}
       </p>
     );
@@ -96,7 +97,7 @@ function ElementRenderer({ el, onAction }: { el: any; onAction?: (v: string) => 
             className={cn(
               'px-3.5 py-1.5 rounded-lg text-xs font-medium transition-all duration-150',
               btn.btn_type === 'primary'
-                ? 'bg-accent text-black hover:bg-accent-dim shadow-sm'
+                ? 'bg-accent text-accent-on hover:bg-accent-dim shadow-sm'
                 : btn.btn_type === 'danger'
                 ? 'bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20'
                 : 'bg-gray-100 dark:bg-gray-800 text-gray-600 dark:text-gray-300 hover:bg-gray-200 dark:hover:bg-gray-700',
@@ -128,7 +129,7 @@ function ElementRenderer({ el, onAction }: { el: any; onAction?: (v: string) => 
           </span>
         )}
         <span className={cn(
-          'shrink-0 px-2.5 py-1 rounded-lg text-[11px] font-medium transition-all',
+          'shrink-0 px-2.5 py-1 rounded-lg text-xs font-medium transition-all',
           el.btn_type === 'primary'
             ? 'bg-accent/15 text-accent group-hover:bg-accent/25'
             : 'text-gray-400 dark:text-gray-500 bg-gray-100 dark:bg-gray-800 group-hover:bg-accent/15 group-hover:text-accent',
@@ -139,19 +140,7 @@ function ElementRenderer({ el, onAction }: { el: any; onAction?: (v: string) => 
     );
   }
 
-  if (el.type === 'select') {
-    return (
-      <select
-        defaultValue={el.init_value}
-        onChange={(e) => onAction?.(e.target.value)}
-        className="w-full px-3 py-2 text-sm rounded-lg border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-800/80 text-gray-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-accent/40 focus:border-accent transition-colors"
-      >
-        {el.options?.map((opt: any, j: number) => (
-          <option key={j} value={opt.value}>{opt.text}</option>
-        ))}
-      </select>
-    );
-  }
+  if (el.type === 'select') return <CardSelect element={el} onAction={onAction} />;
 
   return null;
 }
@@ -175,7 +164,7 @@ export default function CommandResultPanel({ result, onClose, onCardAction }: Pr
       <div className={cn(
         'fixed top-0 right-0 h-full w-[400px] max-w-[90vw] z-50 flex flex-col',
         'translate-x-0 transition-transform duration-300 ease-out',
-        'bg-white dark:bg-[#111] border-l border-gray-200/80 dark:border-white/[0.06]',
+        'bg-white dark:bg-canvas border-l border-gray-200/80 dark:border-white/[0.06]',
         'shadow-xl shadow-black/8 dark:shadow-black/40',
       )}>
         {/* Header */}
@@ -183,20 +172,21 @@ export default function CommandResultPanel({ result, onClose, onCardAction }: Pr
           <div className="flex items-center gap-2.5 min-w-0">
             {Icon && (
               <div className="w-7 h-7 rounded-lg bg-accent/10 flex items-center justify-center shrink-0">
-                <Icon size={14} className="text-accent" />
+                <Icon size={16} className="text-accent" />
               </div>
             )}
             <div className="min-w-0">
               <div className="text-sm font-medium text-gray-900 dark:text-white truncate">{label}</div>
-              <div className="font-mono text-[10px] text-gray-400">{result.command}</div>
+              <div className="font-mono text-xs text-gray-400">{result.command}</div>
             </div>
           </div>
           <button
             type="button"
             onClick={onClose}
+            aria-label={t('common.close')}
             className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06] transition-colors"
           >
-            <X size={16} />
+            <XIcon size={16} />
           </button>
         </div>
 
@@ -213,7 +203,7 @@ export default function CommandResultPanel({ result, onClose, onCardAction }: Pr
                     <button
                       key={j}
                       onClick={() => onCardAction?.(btn.data)}
-                      className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-accent text-black hover:bg-accent-dim shadow-sm transition-all duration-150"
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-medium bg-accent text-accent-on hover:bg-accent-dim shadow-sm transition-all duration-150"
                     >
                       {btn.text}
                     </button>

@@ -1,10 +1,20 @@
 import { useEffect, useState, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Plug, Plus, Trash2, Pencil, ExternalLink, Star, Sparkles, X, Eye, EyeOff, Check,
-  Download,
-} from 'lucide-react';
-import { Card, Button, Badge, Modal, Input } from '@/components/ui';
+  ArrowSquareOutIcon,
+  CheckIcon,
+  DownloadSimpleIcon,
+  EyeIcon,
+  EyeSlashIcon,
+  PencilSimpleIcon,
+  PlugIcon,
+  PlusIcon,
+  SparkleIcon,
+  StarIcon,
+  TrashIcon,
+  XIcon,
+} from '@phosphor-icons/react';
+import { Card, Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Select, Checkbox, ErrorNotice, Loading } from '@/components/ui';
 import {
   listGlobalProviders, addGlobalProvider, updateGlobalProvider, removeGlobalProvider,
   fetchProviderPresets, listCCSwitchProviders, importCCSwitchProviders,
@@ -49,15 +59,6 @@ export default function ProviderList() {
     if (tab === 'presets' && presets.length === 0) loadPresets();
   }, [tab, presets.length, loadPresets]);
 
-  const handleDelete = async () => {
-    if (!deleteTarget) return;
-    try {
-      await removeGlobalProvider(deleteTarget);
-      await refresh();
-    } catch { /* empty */ }
-    setDeleteTarget(null);
-  };
-
   const handleAddFromPreset = (preset: ProviderPreset) => {
     const agentTypes = Object.keys(preset.agents || {});
     const firstAt = agentTypes[0] || 'claudecode';
@@ -98,7 +99,7 @@ export default function ProviderList() {
   return (
     <div className="space-y-6 ">
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h1 className="text-xl font-semibold text-gray-900 dark:text-white">
             {t('globalProviders.title')}
@@ -107,12 +108,12 @@ export default function ProviderList() {
             {t('globalProviders.subtitle')}
           </p>
         </div>
-        <div className="flex gap-2">
+        <div className="flex flex-wrap gap-2">
           <Button variant="secondary" onClick={() => setShowCCSwitchModal(true)}>
-            <Download size={16} className="mr-1.5" /> {t('globalProviders.importCCSwitch')}
+            <DownloadSimpleIcon size={16} /> {t('globalProviders.importCCSwitch')}
           </Button>
           <Button onClick={() => { setEditProvider(null); setShowAddModal(true); }}>
-            <Plus size={16} className="mr-1.5" /> {t('globalProviders.add')}
+            <PlusIcon size={16} /> {t('globalProviders.add')}
           </Button>
         </div>
       </div>
@@ -175,16 +176,17 @@ export default function ProviderList() {
         />
       )}
 
-      {/* Delete confirm */}
-      <Modal open={!!deleteTarget} onClose={() => setDeleteTarget(null)} title={t('common.confirmDelete')}>
-        <p className="text-sm text-gray-500 dark:text-gray-400 mb-4">
-          {t('globalProviders.deleteHint', { name: deleteTarget })}
-        </p>
-        <div className="flex justify-end gap-2">
-          <Button variant="ghost" onClick={() => setDeleteTarget(null)}>{t('common.cancel')}</Button>
-          <Button variant="danger" onClick={handleDelete}>{t('common.delete')}</Button>
-        </div>
-      </Modal>
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        title={t('providers.removeTitle')}
+        confirmLabel={t('common.delete')}
+        danger
+        failedTitle={t('errors.delete')}
+        onConfirm={async () => { await removeGlobalProvider(deleteTarget!); refresh(); }}
+        onClose={() => setDeleteTarget(null)}
+      >
+        {t('globalProviders.deleteHint', { name: deleteTarget })}
+      </ConfirmDialog>
 
       {showCCSwitchModal && (
         <CCSwitchImportModal
@@ -209,11 +211,11 @@ function ProviderGrid({
   onDelete: (name: string) => void;
   t: (k: string) => string;
 }) {
-  if (loading) return <p className="text-sm text-gray-400">{t('common.loading')}</p>;
+  if (loading) return <Loading />;
   if (providers.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
-        <Plug size={40} className="text-gray-300 dark:text-gray-600 mb-3" />
+        <PlugIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.empty')}</p>
         <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.emptyHint')}</p>
       </div>
@@ -226,7 +228,7 @@ function ProviderGrid({
           <div className="flex items-start justify-between">
             <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
-                <Plug size={16} className="text-accent shrink-0" />
+                <PlugIcon size={16} className="text-accent shrink-0" />
                 <h3 className="font-medium text-gray-900 dark:text-white truncate">{p.name}</h3>
               </div>
               {p.base_url && (
@@ -252,15 +254,17 @@ function ProviderGrid({
             <div className="flex gap-1 opacity-0 group-hover:opacity-100 transition-opacity">
               <button
                 onClick={() => onEdit(p)}
+                aria-label={`${t('common.edit')}: ${p.name}`}
                 className="p-1.5 rounded-lg hover:bg-gray-100 dark:hover:bg-white/[0.06] text-gray-400 hover:text-gray-600 dark:hover:text-gray-300"
               >
-                <Pencil size={14} />
+                <PencilSimpleIcon size={16} />
               </button>
               <button
                 onClick={() => onDelete(p.name)}
+                aria-label={`${t('common.delete')}: ${p.name}`}
                 className="p-1.5 rounded-lg hover:bg-red-50 dark:hover:bg-red-500/10 text-gray-400 hover:text-red-500"
               >
-                <Trash2 size={14} />
+                <TrashIcon size={16} />
               </button>
             </div>
           </div>
@@ -287,7 +291,7 @@ function PresetGrid({
   if (presets.length === 0) {
     return (
       <div className="flex flex-col items-center justify-center py-20 text-center">
-        <Sparkles size={40} className="text-gray-300 dark:text-gray-600 mb-3" />
+        <SparkleIcon size={22} className="text-ink-3 mb-3" />
         <p className="text-sm font-medium text-gray-500 dark:text-gray-400">{t('globalProviders.noPresets')}</p>
         <p className="mt-1 text-xs text-gray-400 dark:text-gray-500">{t('globalProviders.noPresetsHint')}</p>
         <Button variant="ghost" onClick={onRefresh} className="mt-3">{t('common.refresh')}</Button>
@@ -302,8 +306,8 @@ function PresetGrid({
         return (
           <Card key={p.name} className="relative overflow-hidden flex flex-col">
             {p.featured && (
-              <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-[10px] font-bold px-2 py-0.5 rounded-bl-lg">
-                <Star size={10} className="inline mr-0.5 -mt-0.5" />
+              <div className="absolute top-0 right-0 bg-amber-400/90 text-white text-xs font-bold px-2 py-0.5 rounded-bl-lg">
+                <StarIcon size={16} className="inline mr-0.5 -mt-0.5" />
               </div>
             )}
             <div className="space-y-3 flex-1">
@@ -344,7 +348,7 @@ function PresetGrid({
                   rel="noopener noreferrer"
                   className="text-xs text-accent hover:underline inline-flex items-center gap-1"
                 >
-                  {t('globalProviders.register')} <ExternalLink size={11} />
+                  {t('globalProviders.register')} <ArrowSquareOutIcon size={16} />
                 </a>
               ) : <span />}
               <Button
@@ -378,7 +382,7 @@ function ModelBadges({ models, limit = 3 }: { models: string[]; limit?: number }
       {remaining > 0 && !expanded && (
         <button
           onClick={() => setExpanded(true)}
-          className="text-[11px] text-accent hover:underline"
+          className="text-xs text-accent hover:underline"
         >
           +{remaining} more
         </button>
@@ -386,7 +390,7 @@ function ModelBadges({ models, limit = 3 }: { models: string[]; limit?: number }
       {expanded && remaining > 0 && (
         <button
           onClick={() => setExpanded(false)}
-          className="text-[11px] text-gray-400 hover:text-gray-600 hover:underline"
+          className="text-xs text-gray-400 hover:text-gray-600 hover:underline"
         >
           less
         </button>
@@ -405,6 +409,7 @@ function ModelListEditor({
   defaultModel?: string;
   onSetDefault?: (model: string) => void;
 }) {
+  const { t } = useTranslation();
   const [input, setInput] = useState('');
 
   const addModel = () => {
@@ -439,19 +444,21 @@ function ModelListEditor({
                     type="button"
                     onClick={() => onSetDefault(m.model)}
                     className="text-gray-400 hover:text-accent transition-colors"
-                    title="Set as default"
+                    title={t('globalProviders.form.setDefault')}
+                    aria-label={`${t('globalProviders.form.setDefault')}: ${m.model}`}
                   >
-                    <Check size={12} />
+                    <CheckIcon size={16} />
                   </button>
                 )}
-                {isDefault && <Check size={12} className="text-accent" />}
+                {isDefault && <CheckIcon size={16} className="text-accent" />}
                 {m.model}
                 <button
                   type="button"
                   onClick={() => removeModel(m.model)}
+                  aria-label={`${t('providers.remove')}: ${m.model}`}
                   className="text-gray-400 hover:text-red-500 transition-colors"
                 >
-                  <X size={12} />
+                  <XIcon size={16} />
                 </button>
               </span>
             );
@@ -464,10 +471,11 @@ function ModelListEditor({
           onChange={e => setInput(e.target.value)}
           onKeyDown={e => { if (e.key === 'Enter') { e.preventDefault(); addModel(); } }}
           placeholder="model-name"
+          aria-label={t('globalProviders.form.addModel')}
           className="flex-1"
         />
-        <Button type="button" variant="ghost" size="sm" onClick={addModel} disabled={!input.trim()}>
-          <Plus size={14} />
+        <Button type="button" variant="ghost" size="sm" onClick={addModel} disabled={!input.trim()} aria-label={t('globalProviders.form.addModel')}>
+          <PlusIcon size={16} />
         </Button>
       </div>
     </div>
@@ -573,25 +581,16 @@ function AgentConfigEditor({
         />
       </div>
       {agentType === 'codex' && (
-        <div>
-          <label className="block text-xs font-medium text-gray-500 dark:text-gray-400 mb-1">
-            {t('globalProviders.form.codexWireApi')}
-          </label>
-          <select
-            value={config.wire_api || ''}
-            onChange={e => onChange({ ...config, wire_api: e.target.value || undefined })}
-            className={cn(
-              'w-full rounded-xl border px-3 py-2 text-sm outline-none transition-colors',
-              'border-gray-200 bg-white text-gray-900',
-              'dark:border-white/10 dark:bg-white/[0.04] dark:text-white',
-              'focus:border-accent focus:ring-1 focus:ring-accent/30',
-            )}
-          >
-            <option value="">default</option>
-            <option value="responses">responses</option>
-            <option value="chat">chat</option>
-          </select>
-        </div>
+        <Select
+          label={t('globalProviders.form.codexWireApi')}
+          value={config.wire_api || ''}
+          onChange={v => onChange({ ...config, wire_api: v || undefined })}
+          options={[
+            { value: '', label: 'default' },
+            { value: 'responses', label: 'responses' },
+            { value: 'chat', label: 'chat' },
+          ]}
+        />
       )}
     </div>
   );
@@ -610,7 +609,9 @@ function ProviderFormModal({
   const isEdit = !!provider?.name;
   const [form, setForm] = useState<GlobalProvider>(provider || { name: '' });
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
   const [showKey, setShowKey] = useState(false);
+  const [apiKeyChanged, setApiKeyChanged] = useState(false);
   const [perAgent, setPerAgent] = useState<Record<string, AgentConfigEntry>>(() =>
     provider ? buildPerAgentConfigs(provider) : {},
   );
@@ -652,16 +653,20 @@ function ProviderFormModal({
   const handleSubmit = async () => {
     if (!form.name) return;
     setSaving(true);
+    setSaveError(null);
     try {
-      const final = multiAgent ? mergePerAgentToForm(form, perAgent) : form;
+      const final = { ...(multiAgent ? mergePerAgentToForm(form, perAgent) : form) };
+      if (isEdit && !apiKeyChanged) delete final.api_key;
       await onSave(final);
-    } catch { /* empty */ }
-    setSaving(false);
+    } catch (e) {
+      setSaveError(e);
+      setSaving(false);
+    }
   };
 
   return (
-    <Modal open onClose={onClose} title={isEdit ? t('globalProviders.edit') : t('globalProviders.add')}>
-      <div className="space-y-5">
+    <Modal open onClose={onClose} busy={saving} title={isEdit ? t('globalProviders.edit') : t('globalProviders.add')}>
+      <form noValidate onSubmit={e => { e.preventDefault(); handleSubmit(); }} className="space-y-5">
         <div className="space-y-4">
           {/* Name */}
           <div>
@@ -685,18 +690,26 @@ function ProviderFormModal({
               <Input
                 type={showKey ? 'text' : 'password'}
                 value={form.api_key || ''}
-                onChange={e => set('api_key', e.target.value)}
-                placeholder="sk-..."
+                onChange={e => { set('api_key', e.target.value); setApiKeyChanged(true); }}
+                placeholder={isEdit && provider?.api_key_set ? 'Key saved; enter a replacement' : 'sk-...'}
                 className="pr-10"
               />
               <button
                 type="button"
                 onClick={() => setShowKey(!showKey)}
+                aria-label={t('common.showPassword')}
+                aria-pressed={showKey}
                 className="absolute right-2 top-1/2 -translate-y-1/2 text-gray-400 hover:text-gray-600"
               >
-                {showKey ? <EyeOff size={16} /> : <Eye size={16} />}
+                {showKey ? <EyeSlashIcon size={16} /> : <EyeIcon size={16} />}
               </button>
             </div>
+            {isEdit && provider?.api_key_set && (
+              <button type="button" onClick={() => { set('api_key', ''); setApiKeyChanged(true); }}
+                className="mt-1 text-xs text-red-600 dark:text-red-400">
+                Clear saved key
+              </button>
+            )}
           </div>
 
           {/* Agent Types */}
@@ -804,34 +817,25 @@ function ProviderFormModal({
           )}
 
           {/* Thinking */}
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1">
-              Thinking
-            </label>
-            <select
-              value={form.thinking || ''}
-              onChange={e => set('thinking', e.target.value)}
-              className={cn(
-                'w-full rounded-xl border px-3 py-2 text-sm outline-none transition-colors',
-                'border-gray-200 bg-white text-gray-900',
-                'dark:border-white/10 dark:bg-white/[0.04] dark:text-white',
-                'focus:border-accent focus:ring-1 focus:ring-accent/30',
-              )}
-            >
-              <option value="">{t('globalProviders.form.thinkingDefault')}</option>
-              <option value="enabled">enabled</option>
-              <option value="disabled">disabled</option>
-            </select>
-          </div>
+          <Select
+            label="Thinking"
+            value={form.thinking || ''}
+            onChange={v => set('thinking', v)}
+            options={[
+              { value: '', label: t('globalProviders.form.thinkingDefault') },
+              { value: 'enabled', label: 'enabled' },
+              { value: 'disabled', label: 'disabled' },
+            ]}
+          />
         </div>
 
-        <div className="flex justify-end gap-2 pt-2">
-          <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-          <Button onClick={handleSubmit} disabled={!form.name || saving}>
-            {saving ? t('common.loading') : t('common.save')}
-          </Button>
-        </div>
-      </div>
+        {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
+
+        <ModalFooter>
+          <Button variant="secondary" disabled={saving} onClick={onClose}>{t('common.cancel')}</Button>
+          <Button type="submit" disabled={!form.name} loading={saving}>{t('common.save')}</Button>
+        </ModalFooter>
+      </form>
     </Modal>
   );
 }
@@ -852,8 +856,9 @@ function CCSwitchImportModal({
   const { i18n } = useTranslation();
   const [providers, setProviders] = useState<CCSwitchProvider[]>([]);
   const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [importError, setImportError] = useState('');
+  // What cc-connect or the connection reported; undefined when nothing went wrong.
+  const [error, setError] = useState<unknown>();
+  const [importError, setImportError] = useState<unknown>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [importing, setImporting] = useState(false);
   const [result, setResult] = useState<{ imported: string[]; skipped: string[] } | null>(null);
@@ -863,14 +868,14 @@ function CCSwitchImportModal({
       try {
         const data = await listCCSwitchProviders();
         if (!data.available) {
-          setError(data.error || t('globalProviders.ccSwitch.notFound'));
+          setError(data.error || '');
         } else {
           setProviders(data.providers || []);
           const selectable = (data.providers || []).filter(p => !existingNames.has(p.import_name));
           setSelected(new Set(selectable.map(p => p.id)));
         }
-      } catch {
-        setError(t('globalProviders.ccSwitch.notFound'));
+      } catch (e) {
+        setError(e);
       }
       setLoading(false);
     })();
@@ -886,46 +891,45 @@ function CCSwitchImportModal({
   };
 
   const handleImport = async () => {
-    setImportError('');
+    setImportError(null);
     setImporting(true);
     try {
       const res = await importCCSwitchProviders([...selected], i18n.language);
       setResult(res);
       onImported();
-    } catch (e: any) {
-      setImportError(e?.message || String(e));
+    } catch (e) {
+      setImportError(e);
     } finally {
       setImporting(false);
     }
   };
 
   return (
-    <Modal open onClose={onClose} title={t('globalProviders.ccSwitch.title')}>
+    <Modal open onClose={onClose} busy={importing} title={t('globalProviders.ccSwitch.title')}>
       <div className="space-y-4">
-        {loading && (
-          <div className="flex justify-center py-8">
-            <div className="animate-spin rounded-full h-6 w-6 border-2 border-accent border-t-transparent" />
-          </div>
-        )}
+        {loading && <Loading className="py-8" />}
 
-        {(error || importError) && (
-          <div className="rounded-xl border border-amber-200 dark:border-amber-500/20 bg-amber-50 dark:bg-amber-900/10 p-4 text-sm text-amber-700 dark:text-amber-400">
-            {error || importError}
-          </div>
+        {error !== undefined && (
+          <ErrorNotice
+            title={t('globalProviders.ccSwitch.failed')}
+            message={typeof error === 'string' ? t('globalProviders.ccSwitch.notFound') : undefined}
+            error={error}
+          />
         )}
+        {importError !== null && <ErrorNotice title={t('errors.save')} error={importError} />}
 
-        {!loading && !error && providers.length === 0 && (
+        {!loading && error === undefined && providers.length === 0 && (
           <p className="text-sm text-gray-500 dark:text-gray-400 text-center py-4">
             {t('globalProviders.ccSwitch.empty')}
           </p>
         )}
 
-        {!loading && !error && providers.length > 0 && !result && (
+        {!loading && error === undefined && providers.length > 0 && !result && (
           <>
             <p className="text-sm text-gray-500 dark:text-gray-400">
               {t('globalProviders.ccSwitch.hint', { count: providers.length })}
             </p>
-            <div className="max-h-72 overflow-y-auto space-y-1">
+            <div className="space-y-1">
               {providers.map(p => {
                 const exists = existingNames.has(p.import_name);
                 return (
@@ -940,12 +944,10 @@ function CCSwitchImportModal({
                           : 'hover:bg-gray-50 dark:hover:bg-white/[0.04]',
                     )}
                   >
-                    <input
-                      type="checkbox"
+                    <Checkbox
                       checked={selected.has(p.id)}
                       disabled={exists}
                       onChange={() => !exists && toggle(p.id)}
-                      className="rounded border-gray-300 dark:border-white/20 text-accent focus:ring-accent/30"
                     />
                     <div className="flex-1 min-w-0">
                       <div className="flex items-center gap-2">
@@ -968,12 +970,12 @@ function CCSwitchImportModal({
                 );
               })}
             </div>
-            <div className="flex justify-end gap-2 pt-2">
-              <Button variant="ghost" onClick={onClose}>{t('common.cancel')}</Button>
-              <Button onClick={handleImport} disabled={selected.size === 0 || importing}>
-                {importing ? t('common.saving') : t('globalProviders.ccSwitch.import', { count: selected.size })}
+            <ModalFooter>
+              <Button variant="secondary" disabled={importing} onClick={onClose}>{t('common.cancel')}</Button>
+              <Button onClick={handleImport} disabled={selected.size === 0} loading={importing}>
+                {t('globalProviders.ccSwitch.import', { count: selected.size })}
               </Button>
-            </div>
+            </ModalFooter>
           </>
         )}
 
@@ -982,9 +984,9 @@ function CCSwitchImportModal({
             <div className="rounded-xl border border-green-200 dark:border-green-500/20 bg-green-50 dark:bg-green-900/10 p-4 text-sm text-green-700 dark:text-green-400">
               {t('globalProviders.ccSwitch.result', { imported: result.imported?.length || 0, skipped: result.skipped?.length || 0 })}
             </div>
-            <div className="flex justify-end">
+            <ModalFooter>
               <Button onClick={onClose}>{t('common.close')}</Button>
-            </div>
+            </ModalFooter>
           </>
         )}
       </div>

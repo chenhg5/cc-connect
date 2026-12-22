@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  X, MessageSquare, Circle, User, Users, Bot, Plus, Search,
-} from 'lucide-react';
+  ChatCircleIcon, MagnifyingGlassIcon, PlusIcon, RobotIcon, UserIcon, UsersIcon, XIcon,
+} from '@phosphor-icons/react';
 import { Badge } from '@/components/ui';
 import type { Session } from '@/api/sessions';
 import { sessionTitle } from '@/lib/session';
@@ -133,7 +133,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
   }, [sessions, query, chatTypeFilter, platformFilter]);
 
   const filterChipClass = (active: boolean) => cn(
-    'px-2 py-0.5 rounded-full text-[10px] font-medium transition-colors whitespace-nowrap',
+    'px-2 py-0.5 rounded-full text-xs font-medium transition-colors whitespace-nowrap',
     active
       ? 'bg-accent/15 text-accent ring-1 ring-accent/30'
       : 'bg-gray-100 dark:bg-white/[0.06] text-gray-500 dark:text-gray-400 hover:bg-gray-200/80 dark:hover:bg-white/[0.1]',
@@ -148,11 +148,11 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
 
       {/* Drawer */}
       <div
+        inert={!open}
         style={{ width, maxWidth: '100vw' }}
         className={cn(
           'fixed top-0 right-0 h-full z-50 flex flex-col ease-out',
-          'bg-white/95 backdrop-blur-xl border-l border-gray-200/80 shadow-2xl shadow-black/15',
-          'dark:bg-[rgba(15,15,15,0.97)] dark:border-white/[0.08] dark:shadow-black/50',
+          'bg-menu shadow-pop border-l border-gray-200/80 dark:border-white/[0.08]',
           resizing ? 'select-none' : 'transition-transform duration-300',
           open ? 'translate-x-0' : 'translate-x-full',
         )}
@@ -190,16 +190,18 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                 onClick={onNewSession}
                 className="p-1.5 rounded-lg text-gray-400 hover:text-accent hover:bg-accent/10 transition-colors"
                 title={t('cmd.new')}
+                aria-label={t('cmd.new')}
               >
-                <Plus size={16} />
+                <PlusIcon size={16} />
               </button>
             )}
             <button
               type="button"
               onClick={onClose}
+              aria-label={t('common.close')}
               className="p-1.5 rounded-lg text-gray-400 hover:text-gray-600 dark:hover:text-gray-200 hover:bg-gray-100 dark:hover:bg-white/[0.06] transition-colors"
             >
-              <X size={16} />
+              <XIcon size={16} />
             </button>
           </div>
         </div>
@@ -207,7 +209,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
         {/* Search & filters */}
         <div className="px-3 pt-3 pb-2 space-y-2 border-b border-gray-200/60 dark:border-white/[0.06] shrink-0">
           <div className="relative">
-            <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
+            <MagnifyingGlassIcon size={16} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
             <input
               type="text"
               value={query}
@@ -221,7 +223,7 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                 onClick={() => setQuery('')}
                 className="absolute right-2 top-1/2 -translate-y-1/2 p-0.5 rounded text-gray-400 hover:text-gray-600 dark:hover:text-gray-200"
               >
-                <X size={12} />
+                <XIcon size={16} />
               </button>
             )}
           </div>
@@ -281,16 +283,16 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                 >
                   <div className="flex items-start justify-between gap-2 mb-1">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      <MessageSquare
-                        size={13}
+                      <ChatCircleIcon
+                        size={16}
                         className={cn(s.live ? 'text-accent' : 'text-gray-400', 'shrink-0')}
                       />
                       <span className="text-sm font-medium text-gray-900 dark:text-white truncate">
                         {sessionTitle(s, t('sessions.unnamed'))}
                       </span>
-                      {s.live && <Circle size={4} className="fill-emerald-500 text-emerald-500 shrink-0" />}
+                      {s.live && <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-current" />}
                     </div>
-                    <span className="text-[10px] text-gray-400 shrink-0 mt-0.5">
+                    <span className="text-xs text-gray-400 shrink-0 mt-0.5">
                       {timeAgo(s.updated_at || s.created_at)}
                     </span>
                   </div>
@@ -298,9 +300,9 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
                   {s.last_message && (
                     <p className="text-xs text-gray-500 dark:text-gray-400 line-clamp-1 leading-relaxed mb-1.5 pl-5">
                       {s.last_message.role === 'user' ? (
-                        <User size={9} className="inline mr-0.5 -mt-0.5 opacity-60" />
+                        <UserIcon size={16} className="inline mr-0.5 -mt-0.5 opacity-60" />
                       ) : (
-                        <Bot size={9} className="inline mr-0.5 -mt-0.5 opacity-60" />
+                        <RobotIcon size={16} className="inline mr-0.5 -mt-0.5 opacity-60" />
                       )}
                       {s.last_message.content.replace(/\n/g, ' ').slice(0, 80)}
                     </p>
@@ -308,17 +310,17 @@ export default function SessionDrawer({ open, onClose, sessions, currentSessionI
 
                   <div className="flex items-center gap-1.5 pl-5">
                     {s.chat_type === 'group' && (
-                      <Badge variant="success" className="text-[9px] px-1 py-0 gap-1">
-                        <Users size={9} /> {t('sessions.group')}
+                      <Badge variant="success" className="text-xs px-1 py-0 gap-1">
+                        <UsersIcon size={16} /> {t('sessions.group')}
                       </Badge>
                     )}
                     {s.chat_type === 'direct' && (
-                      <Badge className="text-[9px] px-1 py-0 gap-1">
-                        <User size={9} /> {t('sessions.direct')}
+                      <Badge className="text-xs px-1 py-0 gap-1">
+                        <UserIcon size={16} /> {t('sessions.direct')}
                       </Badge>
                     )}
-                    {s.platform && <Badge variant="info" className="text-[9px] px-1 py-0">{s.platform}</Badge>}
-                    <span className="text-[10px] text-gray-400 ml-auto">{s.history_count} msgs</span>
+                    {s.platform && <Badge variant="info" className="text-xs px-1 py-0">{s.platform}</Badge>}
+                    <span className="text-xs text-gray-400 ml-auto">{s.history_count} msgs</span>
                   </div>
                 </button>
               );

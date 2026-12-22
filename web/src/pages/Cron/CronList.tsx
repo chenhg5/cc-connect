@@ -1,55 +1,30 @@
 import { useEffect, useState, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
-  Clock, Play, Plus, Trash2, Terminal, MessageSquare, Power,
-  ChevronDown,
-} from 'lucide-react';
-import { Button, Badge, Modal, Input, Textarea, EmptyState } from '@/components/ui';
+  ChatCircleIcon,
+  ClockIcon,
+  PlayIcon,
+  PlusIcon,
+  PowerIcon,
+  TerminalWindowIcon,
+  TrashIcon,
+} from '@phosphor-icons/react';
+import { Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, Switch, Select } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
 import { formatTime, cn } from '@/lib/utils';
+import { attempt, toast } from '@/store/toast';
+import { CRON_PRESETS, describeCron } from '@/lib/cronPresets';
 
 const MODE_OPTIONS = ['bypassPermissions', 'acceptEdits', 'auto', 'plan', 'dontAsk'] as const;
-
-/* ── Cron presets ── */
-interface CronPreset {
-  label: string;
-  labelZh: string;
-  expr: string;
-}
-
-const PRESETS: CronPreset[] = [
-  { label: 'Every minute',  labelZh: '每分钟',     expr: '* * * * *'    },
-  { label: 'Every 5 min',   labelZh: '每 5 分钟',  expr: '*/5 * * * *'  },
-  { label: 'Every 15 min',  labelZh: '每 15 分钟', expr: '*/15 * * * *' },
-  { label: 'Every 30 min',  labelZh: '每 30 分钟', expr: '*/30 * * * *' },
-  { label: 'Every hour',    labelZh: '每小时',     expr: '0 * * * *'    },
-  { label: 'Every 2 hours', labelZh: '每 2 小时',  expr: '0 */2 * * *'  },
-  { label: 'Every 6 hours', labelZh: '每 6 小时',  expr: '0 */6 * * *'  },
-  { label: 'Daily 6:00',    labelZh: '每天 6:00',  expr: '0 6 * * *'    },
-  { label: 'Daily 9:00',    labelZh: '每天 9:00',  expr: '0 9 * * *'    },
-  { label: 'Daily 12:00',   labelZh: '每天 12:00', expr: '0 12 * * *'   },
-  { label: 'Daily 18:00',   labelZh: '每天 18:00', expr: '0 18 * * *'   },
-  { label: 'Daily 22:00',   labelZh: '每天 22:00', expr: '0 22 * * *'   },
-  { label: 'Weekdays 9:00', labelZh: '工作日 9:00',expr: '0 9 * * 1-5'  },
-  { label: 'Weekly Mon 9AM',labelZh: '每周一 9:00',expr: '0 9 * * 1'    },
-  { label: 'Monthly 1st',   labelZh: '每月 1 号',  expr: '0 0 1 * *'    },
-];
-
-function describeCron(expr: string): string {
-  const preset = PRESETS.find(p => p.expr === expr);
-  if (preset) return preset.labelZh;
-  return expr;
-}
 
 /* ── Cron Schedule Picker (dropdown + custom input) ── */
 const CUSTOM_VALUE = '__custom__';
 
-function CronPicker({ value, onChange }: { value: string; onChange: (v: string) => void }) {
-  const { i18n } = useTranslation();
-  const isZh = i18n.language?.startsWith('zh');
-  const isPreset = PRESETS.some(p => p.expr === value);
+function CronPicker({ label, value, onChange }: { label: string; value: string; onChange: (v: string) => void }) {
+  const { t } = useTranslation();
+  const isPreset = CRON_PRESETS.some(p => p.expr === value);
   const [custom, setCustom] = useState(!isPreset && !!value);
 
   const selectValue = custom ? CUSTOM_VALUE : value;
@@ -65,28 +40,16 @@ function CronPicker({ value, onChange }: { value: string; onChange: (v: string) 
 
   return (
     <div className="space-y-2">
-      <div className="relative">
-        <select
-          value={selectValue}
-          onChange={e => handleSelect(e.target.value)}
-          className={cn(
-            'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 appearance-none pr-8',
-            'border border-gray-300/90 dark:border-white/[0.1]',
-            'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)]',
-            'text-gray-900 dark:text-white',
-            'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          )}
-        >
-          <option value="" disabled>{isZh ? '选择执行频率' : 'Select schedule'}</option>
-          {PRESETS.map(p => (
-            <option key={p.expr} value={p.expr}>
-              {isZh ? p.labelZh : p.label} ({p.expr})
-            </option>
-          ))}
-          <option value={CUSTOM_VALUE}>{isZh ? '✏ 自定义表达式' : '✏ Custom expression'}</option>
-        </select>
-        <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-      </div>
+      <Select
+        label={label}
+        value={selectValue}
+        onChange={handleSelect}
+        placeholder={t('cron.selectSchedule')}
+        options={[
+          ...CRON_PRESETS.map(p => ({ value: p.expr, label: `${t(p.key, p.vars)} (${p.expr})` })),
+          { value: CUSTOM_VALUE, label: t('cron.customExpression') },
+        ]}
+      />
       {custom && (
         <Input
           placeholder="0 9 * * 1-5"
@@ -96,63 +59,6 @@ function CronPicker({ value, onChange }: { value: string; onChange: (v: string) 
         />
       )}
     </div>
-  );
-}
-
-/* ── Select dropdown ── */
-function Select({ label, value, onChange, options, placeholder }: {
-  label?: string;
-  value: string;
-  onChange: (v: string) => void;
-  options: { value: string; label: string }[];
-  placeholder?: string;
-}) {
-  return (
-    <div className="space-y-1.5">
-      {label && <label className="block text-sm font-medium text-gray-700 dark:text-gray-300">{label}</label>}
-      <div className="relative">
-        <select
-          value={value}
-          onChange={e => onChange(e.target.value)}
-          className={cn(
-            'w-full px-3 py-2 text-sm rounded-lg transition-all duration-200 appearance-none pr-8',
-            'border border-gray-300/90 dark:border-white/[0.1]',
-            'bg-white/90 backdrop-blur-sm dark:bg-[rgba(0,0,0,0.45)]',
-            'text-gray-900 dark:text-white',
-            'focus:outline-none focus:ring-2 focus:ring-accent/45 focus:border-accent',
-          )}
-        >
-          {placeholder && <option value="">{placeholder}</option>}
-          {options.map(o => <option key={o.value} value={o.value}>{o.label}</option>)}
-        </select>
-        <ChevronDown size={14} className="absolute right-2.5 top-1/2 -translate-y-1/2 text-gray-400 pointer-events-none" />
-      </div>
-    </div>
-  );
-}
-
-/* ── Toggle ── */
-function Toggle({ checked, onChange, label }: { checked: boolean; onChange: (v: boolean) => void; label?: string }) {
-  return (
-    <label className="inline-flex items-center gap-2 cursor-pointer">
-      <button
-        type="button"
-        role="switch"
-        aria-checked={checked}
-        onClick={() => onChange(!checked)}
-        className={cn(
-          'relative w-9 h-5 rounded-full transition-colors duration-200 shrink-0',
-          checked ? 'bg-accent' : 'bg-gray-300 dark:bg-gray-600',
-        )}
-      >
-        <span className={cn(
-          'block w-3.5 h-3.5 rounded-full bg-white shadow-sm transition-transform duration-200',
-          checked ? 'translate-x-[18px]' : 'translate-x-[3px]',
-          'mt-[3px]',
-        )} />
-      </button>
-      {label && <span className="text-sm text-gray-700 dark:text-gray-300">{label}</span>}
-    </label>
   );
 }
 
@@ -175,17 +81,22 @@ const emptyForm: JobForm = {
   description: '', silent: false, enabled: true, mode: '', _type: 'prompt',
 };
 
+const jobName = (job: CronJob) => job.description || job.id;
+
 /* ── Main page ── */
 export default function CronList() {
   const { t } = useTranslation();
   const [jobs, setJobs] = useState<CronJob[]>([]);
   const [projects, setProjects] = useState<ProjectSummary[]>([]);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<unknown>(null);
 
   const [editJob, setEditJob] = useState<CronJob | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [form, setForm] = useState<JobForm>({ ...emptyForm });
   const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<unknown>(null);
+  const [deleteJob, setDeleteJob] = useState<CronJob | null>(null);
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
   const [sessionKeys, setSessionKeys] = useState<string[]>([]);
 
@@ -216,6 +127,9 @@ export default function CronList() {
       const [cronData, projData] = await Promise.all([listCronJobs(), listProjects()]);
       setJobs(cronData.jobs || []);
       setProjects(projData.projects || []);
+      setLoadError(null);
+    } catch (e) {
+      setLoadError(e);
     } finally {
       setLoading(false);
     }
@@ -230,12 +144,14 @@ export default function CronList() {
 
   const openAdd = () => {
     setEditJob(null);
+    setSaveError(null);
     setForm({ ...emptyForm });
     setShowForm(true);
   };
 
   const openEdit = (job: CronJob) => {
     setEditJob(job);
+    setSaveError(null);
     setForm({
       project: job.project,
       session_key: job.session_key,
@@ -253,6 +169,7 @@ export default function CronList() {
 
   const handleSave = async () => {
     setSaving(true);
+    setSaveError(null);
     const activePrompt = form._type === 'prompt' ? form.prompt : '';
     const activeExec   = form._type === 'exec'   ? form.exec   : '';
     try {
@@ -279,54 +196,41 @@ export default function CronList() {
       }
       setShowForm(false);
       fetchData();
-    } catch (e: any) {
-      alert(e.message);
+    } catch (e) {
+      setSaveError(e);
     } finally {
       setSaving(false);
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm(t('common.confirmDelete'))) return;
-    await deleteCronJob(id);
-    fetchData();
-  };
-
   const handleToggleEnabled = async (job: CronJob) => {
-    try {
-      await updateCronJob(job.id, { enabled: !job.enabled });
-      fetchData();
-    } catch (e: any) {
-      alert(e.message);
-    }
+    if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) fetchData();
   };
 
   const handleTrigger = async (job: CronJob) => {
     setTriggeringId(job.id);
-    try {
-      await triggerCronJob(job.id);
-      alert(t('cron.triggerPending'));
+    if (await attempt(() => triggerCronJob(job.id), t('errors.action'))) {
+      toast(t('cron.triggerPending'));
       fetchData();
-    } catch (e: any) {
-      alert(e.message);
-    } finally {
-      setTriggeringId(null);
     }
+    setTriggeringId(null);
   };
 
   if (loading && jobs.length === 0) {
-    return <div className="flex items-center justify-center h-64 text-gray-400 animate-pulse">Loading...</div>;
+    return <Loading />;
   }
 
   return (
     <div className="space-y-4 animate-fade-in ">
       <div className="flex justify-between items-center">
         <h2 className="text-lg font-semibold text-gray-900 dark:text-white">{t('cron.title')}</h2>
-        <Button onClick={openAdd}><Plus size={16} /> {t('cron.add')}</Button>
+        <Button onClick={openAdd}><PlusIcon size={16} /> {t('cron.add')}</Button>
       </div>
 
-      {jobs.length === 0 ? (
-        <EmptyState message={t('cron.noJobs')} icon={Clock} />
+      {loadError ? (
+        <LoadError error={loadError} onRetry={fetchData} />
+      ) : jobs.length === 0 ? (
+        <EmptyState message={t('cron.noJobs')} icon={ClockIcon} />
       ) : (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           {jobs.map(job => (
@@ -344,23 +248,23 @@ export default function CronList() {
               {/* Header */}
               <div className="flex items-center gap-2 mb-2">
                 {job.prompt ? (
-                  <MessageSquare size={14} className="text-blue-400 shrink-0" />
+                  <ChatCircleIcon size={16} className="text-blue-400 shrink-0" />
                 ) : (
-                  <Terminal size={14} className="text-amber-400 shrink-0" />
+                  <TerminalWindowIcon size={16} className="text-amber-400 shrink-0" />
                 )}
                 <span className="font-medium text-sm text-gray-900 dark:text-white truncate">
-                  {job.description || job.id}
+                  {jobName(job)}
                 </span>
               </div>
 
               {/* Schedule badge + mode badge */}
               <div className="flex items-center gap-2 mb-3">
-                <span className="inline-flex items-center gap-1 text-[11px] font-mono bg-accent/10 text-accent px-2 py-0.5 rounded-md">
-                  <Clock size={10} />
-                  {describeCron(job.cron_expr)}
+                <span className="inline-flex items-center gap-1 text-xs font-mono bg-accent/10 text-accent px-2 py-0.5 rounded-md">
+                  <ClockIcon size={16} />
+                  {describeCron(job.cron_expr, t)}
                 </span>
-                {job.silent && <Badge variant="default" className="text-[10px] px-1.5 py-0">silent</Badge>}
-                <Badge variant="default" className="text-[10px] px-1.5 py-0">{job.mode || t('cron.modeDefault')}</Badge>
+                {job.silent && <Badge variant="default" className="text-xs px-1.5 py-0">silent</Badge>}
+                <Badge variant="default" className="text-xs px-1.5 py-0">{job.mode || t('cron.modeDefault')}</Badge>
               </div>
 
               {/* Info */}
@@ -378,7 +282,7 @@ export default function CronList() {
                 {job.exec && (
                   <div className="flex items-center gap-1.5">
                     <span className="font-medium w-12 shrink-0 text-gray-400">{t('cron.exec')}</span>
-                    <code className="truncate text-[11px]">{job.exec}</code>
+                    <code className="truncate text-xs">{job.exec}</code>
                   </div>
                 )}
                 {job.last_run && (
@@ -390,7 +294,15 @@ export default function CronList() {
               </div>
 
               {job.last_error && (
-                <p className="text-[11px] text-red-500 mt-2 line-clamp-1">{job.last_error}</p>
+                <div onClick={e => e.stopPropagation()}>
+                  <ErrorNotice
+                    title={t('cron.lastRunFailed')}
+                    message={job.enabled ? t('cron.lastRunFailedHint') : ''}
+                    error={job.last_error}
+                    announce={false}
+                    className="mt-3"
+                  />
+                </div>
               )}
 
               {/* Action buttons (top right) */}
@@ -406,8 +318,9 @@ export default function CronList() {
                     'text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 disabled:opacity-50 disabled:cursor-wait',
                   )}
                   title={t('cron.trigger')}
+                  aria-label={`${t('cron.trigger')}: ${jobName(job)}`}
                 >
-                  <Play size={14} />
+                  <PlayIcon size={16} />
                 </button>
                 <button
                   onClick={() => handleToggleEnabled(job)}
@@ -417,16 +330,18 @@ export default function CronList() {
                       ? 'text-emerald-500 hover:bg-emerald-50 dark:hover:bg-emerald-900/20'
                       : 'text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
                   )}
-                  title={job.enabled ? 'Disable' : 'Enable'}
+                  title={t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}
+                  aria-label={`${t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}: ${jobName(job)}`}
                 >
-                  <Power size={14} />
+                  <PowerIcon size={16} />
                 </button>
                 <button
-                  onClick={() => handleDelete(job.id)}
+                  onClick={() => setDeleteJob(job)}
                   className="p-1.5 rounded-lg text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
                   title={t('cron.delete')}
+                  aria-label={`${t('cron.delete')}: ${jobName(job)}`}
                 >
-                  <Trash2 size={14} />
+                  <TrashIcon size={16} />
                 </button>
               </div>
             </div>
@@ -439,9 +354,9 @@ export default function CronList() {
         open={showForm}
         onClose={() => setShowForm(false)}
         title={isEdit ? t('cron.editJob') : t('cron.add')}
-        className="max-w-xl"
+        busy={saving}
       >
-        <div className="space-y-4">
+        <form noValidate onSubmit={e => { e.preventDefault(); handleSave(); }} className="space-y-4">
           <Select
             label={t('cron.project')}
             value={form.project}
@@ -450,12 +365,7 @@ export default function CronList() {
             placeholder={t('cron.selectProject')}
           />
 
-          <div>
-            <label className="block text-sm font-medium text-gray-700 dark:text-gray-300 mb-1.5">
-              {t('cron.schedule')}
-            </label>
-            <CronPicker value={form.cron_expr} onChange={v => setForm({ ...form, cron_expr: v })} />
-          </div>
+          <CronPicker label={t('cron.schedule')} value={form.cron_expr} onChange={v => setForm({ ...form, cron_expr: v })} />
 
           <Input
             label={t('cron.description')}
@@ -480,7 +390,7 @@ export default function CronList() {
                     : 'bg-gray-50 dark:bg-white/[0.04] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.08]',
                 )}
               >
-                <MessageSquare size={14} /> {t('cron.prompt')}
+                <ChatCircleIcon size={16} /> {t('cron.prompt')}
               </button>
               <button
                 type="button"
@@ -492,7 +402,7 @@ export default function CronList() {
                     : 'bg-gray-50 dark:bg-white/[0.04] text-gray-500 dark:text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.08]',
                 )}
               >
-                <Terminal size={14} /> {t('cron.exec')}
+                <TerminalWindowIcon size={16} /> {t('cron.exec')}
               </button>
             </div>
           </div>
@@ -518,31 +428,49 @@ export default function CronList() {
             label={t('cron.sessionKey')}
             value={form.session_key}
             onChange={v => setForm({ ...form, session_key: v })}
-            options={sessionKeys.map(k => ({ value: k, label: k }))}
-            placeholder={t('cron.selectSessionKey')}
+            options={[{ value: '', label: t('cron.selectSessionKey') }, ...sessionKeys.map(k => ({ value: k, label: k }))]}
           />
 
           <Select
             label={t('cron.mode')}
             value={form.mode}
             onChange={v => setForm({ ...form, mode: v })}
-            options={MODE_OPTIONS.map(m => ({ value: m, label: m }))}
-            placeholder={t('cron.modeDefault')}
+            options={[{ value: '', label: t('cron.modeDefault') }, ...MODE_OPTIONS.map(m => ({ value: m, label: m }))]}
           />
 
           <div className="flex items-center gap-6 pt-1">
-            <Toggle checked={form.enabled} onChange={v => setForm({ ...form, enabled: v })} label={t('cron.enabled')} />
-            <Toggle checked={form.silent} onChange={v => setForm({ ...form, silent: v })} label={t('cron.silent')} />
+            <label className="flex items-center gap-2 text-sm text-ink">
+              <Switch checked={form.enabled} onChange={v => setForm({ ...form, enabled: v })} />
+              {t('cron.enabled')}
+            </label>
+            <label className="flex items-center gap-2 text-sm text-ink">
+              <Switch checked={form.silent} onChange={v => setForm({ ...form, silent: v })} />
+              {t('cron.silent')}
+            </label>
           </div>
 
-          <div className="flex justify-end gap-2 pt-3 border-t border-gray-100 dark:border-white/[0.06]">
-            <Button variant="secondary" onClick={() => setShowForm(false)}>{t('common.cancel')}</Button>
-            <Button onClick={handleSave} loading={saving}>
+          {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
+
+          <ModalFooter>
+            <Button variant="secondary" disabled={saving} onClick={() => setShowForm(false)}>{t('common.cancel')}</Button>
+            <Button type="submit" loading={saving}>
               {isEdit ? t('common.save') : t('cron.add')}
             </Button>
-          </div>
-        </div>
+          </ModalFooter>
+        </form>
       </Modal>
+
+      <ConfirmDialog
+        open={deleteJob !== null}
+        title={t('cron.deleteTitle')}
+        confirmLabel={t('common.delete')}
+        danger
+        failedTitle={t('errors.delete')}
+        onConfirm={async () => { await deleteCronJob(deleteJob!.id); fetchData(); }}
+        onClose={() => setDeleteJob(null)}
+      >
+        {t('cron.deleteBody', { name: deleteJob && jobName(deleteJob) })}
+      </ConfirmDialog>
     </div>
   );
 }

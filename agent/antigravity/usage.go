@@ -2,6 +2,7 @@ package antigravity
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -13,6 +14,11 @@ import (
 )
 
 const agyUsageTimeout = 20 * time.Second
+
+var _ core.ReplyFooterUsageOptOut = (*Agent)(nil)
+
+// SkipReplyFooterUsage keeps this separate CLI invocation out of the reply path.
+func (a *Agent) SkipReplyFooterUsage() bool { return true }
 
 // GetUsage reports the account quotas agy prints for `agy usage`: one bucket
 // per model family, each with its five-hour and weekly windows. Windows the CLI
@@ -39,6 +45,12 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 	cmd.WaitDelay = time.Second
 	out, err := cmd.Output()
 	if err != nil {
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			if msg := redactAgyStderr(string(exitErr.Stderr), env); msg != "" {
+				return nil, fmt.Errorf("antigravity: agy usage: %s (%w)", msg, err)
+			}
+		}
 		return nil, fmt.Errorf("antigravity: agy usage: %w", err)
 	}
 
@@ -57,7 +69,7 @@ func (a *Agent) GetUsage(ctx context.Context) (*core.UsageReport, error) {
 //
 // The percentage is what remains, while core.UsageWindow stores what was used.
 func parseAgyUsage(out string, now time.Time) *core.UsageReport {
-	report := &core.UsageReport{Provider: "antigravity"}
+	report := &core.UsageReport{Provider: "antigravity", ShowAllBuckets: true}
 	byName := make(map[string]int)
 
 	for _, line := range strings.Split(out, "\n") {
