@@ -47,9 +47,14 @@
 <details open>
 <summary>赞助商</summary>
 
-[![myco](assets/sponsors/myco-banner-zh.png)](https://github.com/myco-ai/myco)
+<a href="https://xiu.ai/zh?utm_source=cc_connect&amp;utm_medium=paid_collab&amp;utm_campaign=oss_cc_connect_202612&amp;utm_content=readme_zh">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/xiuai-dark.png">
+    <img src="assets/sponsors/xiuai-light.png" alt="XiuAI" width="640">
+  </picture>
+</a>
 
-**[myco](https://github.com/myco-ai/myco)**：cc-connect 作者的新项目，一个开源 App 管好 Claude Code、Codex 和你所有的 agent，电脑和手机上都能用。cc-connect 把 agent 带进聊天软件；myco 把你所有的 agent 和电脑放进同一个项目，共享记忆。MIT 开源，自建 Hub，无遥测。
+**[XiuAI](https://xiu.ai/zh?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_zh)** — XiuAI 是面向开发者和团队的多模型 API 平台。只需一把密钥，就能通过原生接口调用 Claude、GPT、Gemini、DeepSeek 等主流模型，也能使用 XiuAI 自部署的无审查开源模型。多款主力模型的单价低于厂商公开参考价，按实际用量结算，不另收平台费。免费的 XIU 桌面端可一键配置 Claude Code 和 Codex。团队可按项目设置预算、查看用量，企业还可将接入服务部署到自有内网。
 
 ---
 

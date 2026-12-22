@@ -47,9 +47,14 @@
 <details open>
 <summary>Sponsors</summary>
 
-[![myco](assets/sponsors/myco-banner-en.png)](https://github.com/myco-ai/myco)
+<a href="https://xiu.ai/?utm_source=cc_connect&amp;utm_medium=paid_collab&amp;utm_campaign=oss_cc_connect_202612&amp;utm_content=readme_en">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/xiuai-dark.png">
+    <img src="assets/sponsors/xiuai-light.png" alt="XiuAI" width="640">
+  </picture>
+</a>
 
-**[myco](https://github.com/myco-ai/myco)**, from the maker of cc-connect: one open-source app for Claude Code, Codex and your other agents, on your desktop and your phone. cc-connect brings an agent into your chat app; myco puts all your agents and machines into one project with shared memory. MIT, self-hosted, no telemetry.
+**[XiuAI](https://xiu.ai/?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_en)** — XiuAI gives developers one API key for native access to Claude, GPT, Gemini, and DeepSeek, as well as uncensored open-source models hosted by XiuAI. You pay for what you use, with no platform fees. Many flagship models cost less than providers’ published rates. The free XIU desktop app sets up Claude Code and Codex in one click. Teams can track usage and set budgets by project. Enterprises can run the gateway on their own network.
 
 ---
 
