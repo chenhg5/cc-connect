@@ -541,6 +541,48 @@ func TestHandleToolUseErrorNoMessageNoText(t *testing.T) {
 	}
 }
 
+// TestHandleToolUseOrdinaryErrorDoesNotEmitText verifies that a tool failure
+// other than a permission rejection is reported as a failed tool result, not as
+// chat text that bypasses display.tool_messages (issue #2784).
+func TestHandleToolUseOrdinaryErrorDoesNotEmitText(t *testing.T) {
+	for _, errMsg := range []string{
+		"Unable to fetch https://example.com/page",
+		"EACCES: permission denied, open '/etc/shadow'",
+	} {
+		t.Run(errMsg, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			s := &opencodeSession{events: make(chan core.Event, 4), ctx: ctx}
+			s.handleToolUse(map[string]any{"part": map[string]any{
+				"tool":  "webfetch",
+				"state": map[string]any{"status": "error", "error": errMsg},
+			}})
+
+			var events []core.Event
+			for len(s.events) > 0 {
+				events = append(events, <-s.events)
+			}
+
+			if len(events) != 2 {
+				t.Fatalf("expected EventToolUse + EventToolResult, got %d: %v", len(events), events)
+			}
+			if events[0].Type != core.EventToolUse {
+				t.Errorf("events[0].Type = %v, want EventToolUse", events[0].Type)
+			}
+			result := events[1]
+			if result.Type != core.EventToolResult {
+				t.Errorf("events[1].Type = %v, want EventToolResult", result.Type)
+			}
+			if result.Content != errMsg {
+				t.Errorf("EventToolResult.Content = %q, want %q", result.Content, errMsg)
+			}
+			if result.ToolSuccess == nil || *result.ToolSuccess {
+				t.Errorf("EventToolResult.ToolSuccess = %v, want false", result.ToolSuccess)
+			}
+		})
+	}
+}
+
 // verify Agent implements core.Agent
 var _ core.Agent = (*Agent)(nil)
 
