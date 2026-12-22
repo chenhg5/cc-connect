@@ -57,6 +57,10 @@ type acpSession struct {
 	availableModes []acpModeInfo
 	currentMode    string
 
+	configOptMu          sync.RWMutex
+	modelConfigID        string
+	thoughtLevelConfigID string
+
 	// promptInFlight tracks active session/prompt RPCs. Text chunks that
 	// arrive while no prompt is in flight belong to background work (kimi
 	// acp runs /compact asynchronously and reports "Compaction completed"
@@ -375,6 +379,7 @@ type acpConfigOption struct {
 	Type         string `json:"type"`
 	ID           string `json:"id"`
 	Name         string `json:"name"`
+	Category     string `json:"category,omitempty"`
 	CurrentValue string `json:"currentValue"`
 	Options      []struct {
 		Value       string `json:"value"`
@@ -407,7 +412,12 @@ func (o *acpConfigOption) UnmarshalJSON(data []byte) error {
 
 func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 	for _, opt := range options {
-		if opt.ID == "model" {
+		if opt.ID == "model" || opt.Category == "model" {
+			if opt.ID != "" {
+				s.configOptMu.Lock()
+				s.modelConfigID = opt.ID
+				s.configOptMu.Unlock()
+			}
 			models := make([]core.ModelOption, 0, len(opt.Options))
 			for _, o := range opt.Options {
 				alias := o.Name
@@ -424,7 +434,12 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 				s.callbacks.reportModels(opt.CurrentValue, models)
 			}
 		}
-		if opt.ID == "thought_level" {
+		if opt.ID == "thought_level" || opt.Category == "thought_level" {
+			if opt.ID != "" {
+				s.configOptMu.Lock()
+				s.thoughtLevelConfigID = opt.ID
+				s.configOptMu.Unlock()
+			}
 			levels := make([]string, 0, len(opt.Options))
 			for _, o := range opt.Options {
 				if o.Value != "" {
@@ -438,6 +453,26 @@ func (s *acpSession) absorbConfigOptions(options []acpConfigOption) {
 	}
 }
 
+func (s *acpSession) configIDForModel() string {
+	s.configOptMu.RLock()
+	id := s.modelConfigID
+	s.configOptMu.RUnlock()
+	if id == "" {
+		return "model"
+	}
+	return id
+}
+
+func (s *acpSession) configIDForThoughtLevel() string {
+	s.configOptMu.RLock()
+	id := s.thoughtLevelConfigID
+	s.configOptMu.RUnlock()
+	if id == "" {
+		return "thought_level"
+	}
+	return id
+}
+
 // SetLiveModel changes the model of the active session via `session/set_config_option`.
 func (s *acpSession) SetLiveModel(model string) bool {
 	if !s.alive.Load() {
@@ -449,7 +484,7 @@ func (s *acpSession) SetLiveModel(model string) bool {
 	}
 	res, err := s.tr.call(s.ctx, "session/set_config_option", map[string]any{
 		"sessionId": sid,
-		"configId":  "model",
+		"configId":  s.configIDForModel(),
 		"value":     model,
 	})
 	if err != nil {
@@ -468,7 +503,7 @@ func (s *acpSession) SetLiveModel(model string) bool {
 
 // SetLiveThoughtLevel changes the reasoning effort of the active session via
 // `session/set_config_option` for agents that publish a `thought_level`
-// config option.
+// config option (matched by id or ACP category).
 func (s *acpSession) SetLiveThoughtLevel(level string) bool {
 	if !s.alive.Load() {
 		return false
@@ -479,7 +514,7 @@ func (s *acpSession) SetLiveThoughtLevel(level string) bool {
 	}
 	res, err := s.tr.call(s.ctx, "session/set_config_option", map[string]any{
 		"sessionId": sid,
-		"configId":  "thought_level",
+		"configId":  s.configIDForThoughtLevel(),
 		"value":     level,
 	})
 	if err != nil {
