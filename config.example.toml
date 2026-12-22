@@ -2442,6 +2442,40 @@ app_secret = "your-feishu-app-secret"
 # token = "your-telegram-bot-token"
 
 # =============================================================================
+# Project: MiniMax Code CLI (mcode) / 使用 MiniMax Code CLI
+# =============================================================================
+# MiniMax Code speaks the Agent Client Protocol (ACP) over stdio via `mcode acp`.
+# `type = "mcode"` defaults cmd="mcode", args=["acp"], display_name="MiniMax Code".
+# MiniMax Code 通过 `mcode acp` 子命令使用 ACP 协议通信，内置 `type = "mcode"` 一级支持。
+#
+# Prerequisites / 前置条件:
+#   1. Install MiniMax Code CLI (`npm i -g @minimax-ai/code` or official installer)
+#   2. Authenticate via `mcode login` or `mcode provider set-minimax-key`
+
+# [[projects]]
+# name = "my-mcode-project"
+#
+# [projects.agent]
+# type = "mcode"
+#
+# [projects.agent.options]
+# work_dir = "/path/to/your/code"
+# # Optional: override only if `mcode` is not in PATH (use absolute path under systemd/launchd).
+# # cmd = "/home/user/.local/bin/mcode"
+# # Optional: initial mode ("default" or "plan") / reasoning_effort ("default"/"low"/"medium"/"high"/"xhigh"/"max")
+# # mode = "default"
+# # reasoning_effort = "default"
+# # [projects.agent.options.env]
+# # MINIMAX_DATA_DIR = "/path/to/minimax-data"
+
+# [[projects.platforms]]
+# type = "feishu"
+#
+# [projects.platforms.options]
+# app_id = "cli_xxxxx"
+# app_secret = "xxxxx"
+
+# =============================================================================
 # Project: ACP (Agent Client Protocol) agent / 使用 ACP 子进程
 # =============================================================================
 # Runs any binary that speaks ACP over stdio (newline-delimited JSON-RPC 2.0).
