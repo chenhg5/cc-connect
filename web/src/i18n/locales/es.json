@@ -137,7 +137,8 @@
     "removeTitle": "¿Quitar este proveedor?",
     "removeBody": "«{{name}}» y su clave guardada se quitarán de este proyecto.",
     "apiKey": "Clave de API",
-    "which": "¿Qué proveedor?"
+    "which": "¿Qué proveedor?",
+    "removeSharedBody": "Este proyecto dejará de usar «{{name}}». Seguirá en Ajustes y podrás volver a añadirlo."
   },
   "cron": {
     "expression": "Expresión cron",

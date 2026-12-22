@@ -133,7 +133,8 @@
     "removeTitle": "Remove this provider?",
     "removeBody": "“{{name}}” and its saved key will be removed from this project.",
     "apiKey": "API key",
-    "which": "Which provider?"
+    "which": "Which provider?",
+    "removeSharedBody": "This project will no longer use “{{name}}”. It stays in Settings, and you can add it again."
   },
   "cron": {
     "expression": "Cron expression",

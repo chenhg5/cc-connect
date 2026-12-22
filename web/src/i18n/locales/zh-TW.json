@@ -129,7 +129,8 @@
     "removeTitle": "移除這個服務商？",
     "removeBody": "「{{name}}」及其儲存的金鑰將從此專案中移除。",
     "apiKey": "API 金鑰",
-    "which": "用哪個服務商？"
+    "which": "用哪個服務商？",
+    "removeSharedBody": "此專案將不再使用「{{name}}」。它仍保留在設定裡，可以重新新增。"
   },
   "cron": {
     "expression": "Cron 運算式",

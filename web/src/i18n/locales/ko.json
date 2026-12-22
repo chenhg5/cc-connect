@@ -129,7 +129,8 @@
     "removeTitle": "이 제공업체를 제거할까요?",
     "removeBody": "“{{name}}” 및 저장된 키가 이 프로젝트에서 제거됩니다.",
     "apiKey": "API 키",
-    "which": "어떤 제공자인가요?"
+    "which": "어떤 제공자인가요?",
+    "removeSharedBody": "이 프로젝트에서 “{{name}}”을(를) 더 이상 사용하지 않습니다. 설정에는 남아 있어 다시 추가할 수 있습니다."
   },
   "cron": {
     "expression": "Cron 표현식",

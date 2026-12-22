@@ -129,7 +129,8 @@
     "removeTitle": "このプロバイダーを削除しますか？",
     "removeBody": "「{{name}}」と保存されたキーがこのプロジェクトから削除されます。",
     "apiKey": "API キー",
-    "which": "どのプロバイダーですか？"
+    "which": "どのプロバイダーですか？",
+    "removeSharedBody": "このプロジェクトでは「{{name}}」を使わなくなります。設定には残り、あとで追加し直せます。"
   },
   "cron": {
     "expression": "Cron 式",

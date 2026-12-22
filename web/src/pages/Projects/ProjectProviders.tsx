@@ -59,10 +59,7 @@ export default function ProjectProviders({ project, reload }: { project: Project
                       items={[{
                         label: t('providers.remove'),
                         danger: true,
-                        onSelect: () => {
-                          if (isShared(p.name)) act(() => saveProviderRefs(name, refs.filter((r) => r !== p.name)), t('errors.save'));
-                          else setRemoving(p.name);
-                        },
+                        onSelect: () => setRemoving(p.name),
                       }]}
                     />
                   </>
@@ -88,10 +85,11 @@ export default function ProjectProviders({ project, reload }: { project: Project
         confirmLabel={t('providers.remove')}
         danger
         failedTitle={t('errors.delete')}
+        // Also takes a shared one out of the project, in the config and in the running agent.
         onConfirm={async () => { await removeProvider(name, removing); reloadAll(); }}
         onClose={() => setRemoving('')}
       >
-        {t('providers.removeBody', { name: removing })}
+        {t(isShared(removing) ? 'providers.removeSharedBody' : 'providers.removeBody', { name: removing })}
       </ConfirmDialog>
     </>
   );

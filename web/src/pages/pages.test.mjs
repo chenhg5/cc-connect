@@ -131,6 +131,25 @@ test('a shared provider is added to a project with one click, and a used one off
   await page.context().close();
 });
 
+test('removing a shared provider from a project asks first and says that it stays in Settings', async () => {
+  const { page, sent, main } = await open('/projects/demo', {
+    '/projects/demo': { ...project, provider_refs: ['relay'] },
+    '/projects/demo/providers': { providers: [{ name: 'relay' }] },
+    '/providers': { providers: [{ name: 'relay' }] },
+  });
+  await main.getByRole('tab', { name: 'Providers' }).click();
+  await page.getByRole('button', { name: 'More actions: relay' }).click();
+  await page.getByRole('menuitem', { name: 'Remove' }).click();
+  const dialog = page.getByRole('alertdialog');
+  await dialog.getByText(/It stays in Settings/).waitFor();
+  assert.deepEqual(sent, []);
+  await dialog.getByRole('button', { name: 'Remove' }).click();
+  await dialog.waitFor({ state: 'detached' });
+  // The other way, sending the list without it, leaves it in the running agent.
+  assert.deepEqual(sent.map(([method, path]) => [method, path]), [['DELETE', '/projects/demo/providers/relay']]);
+  await page.context().close();
+});
+
 test('the key of a provider is never shown, stays when nothing is typed, and can be removed', async () => {
   const { page, sent, main } = await open('/settings/providers', { '/providers': { providers: [{ name: 'relay', api_key_set: true, base_url: 'https://example.com', model: 'one' }] } });
   const dialog = page.getByRole('dialog', { name: 'Edit provider' });
