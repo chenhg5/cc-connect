@@ -1507,7 +1507,8 @@ app_secret = "your-feishu-app-secret"
 # webhook_url    = "https://bot.example.com/webhook"
 # webhook_listen = "127.0.0.1:8090"   # bot binds here; reverse proxy in front
 # webhook_path   = "/webhook"          # default; must match the path in webhook_url
-# webhook_secret = "long-random-string"  # optional; checked via X-Webhook-Secret header or ?s= query
+# webhook_secret = "long-random-string"  # required in webhook mode; MAX sends it back in the X-Max-Bot-Api-Secret header (?s= query: manual tests only)
+# webhook_insecure = false             # true allows webhook mode without webhook_secret (unauthenticated; not recommended)
 
 # Slack (uncomment to enable / 取消注释以启用)
 # 1. Create an app at https://api.slack.com/apps / 创建应用

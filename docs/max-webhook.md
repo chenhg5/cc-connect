@@ -66,7 +66,7 @@ api_base       = "https://platform-api2.max.ru"  # configure outbound TLS above 
 allow_from     = "12345678"
 webhook_url    = "https://bot.example.com/webhook"
 webhook_listen = "127.0.0.1:8090"   # bind to loopback only — nginx is the public face
-webhook_secret = "long-random-string-here"   # optional; recommended
+webhook_secret = "long-random-string-here"   # required in webhook mode
 ```
 
 ### nginx site (`/etc/nginx/sites-available/bot.example.com`)
@@ -206,29 +206,20 @@ Use this for personal bots, development, or behind restrictive corporate network
 | `webhook_url` | no | (empty → long-poll) | Public HTTPS URL MAX will POST updates to. Setting this enables webhook mode |
 | `webhook_listen` | no | `:8080` | TCP address the bot binds for incoming webhooks. Use `127.0.0.1:PORT` to restrict to loopback (recommended when behind a reverse proxy) |
 | `webhook_path` | no | `/webhook` | Path component the bot serves. Must match the path in `webhook_url`. Lets you host multiple bots on one domain (e.g. `/bot1`, `/bot2`) |
-| `webhook_secret` | no | (empty → no check) | Shared secret. If set, requests must include it as `X-Webhook-Secret` header **or** `?s=` query parameter. Mismatch returns 401 |
+| `webhook_secret` | yes, when `webhook_url` is set | — | Shared secret. cc-connect registers it with MAX when it subscribes, and MAX sends it back in the `X-Max-Bot-Api-Secret` header of every webhook request. Requests without a matching header return 401 (a `?s=` query parameter is also accepted, for manual testing only). Without it the bot refuses to start in webhook mode, unless `webhook_insecure = true` |
+| `webhook_insecure` | no | `false` | Set to `true` to run webhook mode without `webhook_secret`. Requests are then not authenticated: anyone who can reach the webhook can forge updates and the sender checked against `allow_from`. The bot logs a warning at startup. Not recommended |
 
 ## Securing the webhook
 
-The MAX public bot API does not currently sign webhook deliveries. Anyone who learns your `webhook_url` can POST garbage to it. Layered defenses:
+MAX does not sign webhook request bodies. Instead, the secret that cc-connect registers with the subscription comes back in the `X-Max-Bot-Api-Secret` header of every delivery, and the bot rejects requests without it. Anyone who learns your `webhook_url` can still POST to it. Layered defenses:
 
-1. **`webhook_secret`** — set a long random value and embed it in `webhook_url` itself, e.g. `https://bot.example.com/webhook?s=<secret>`. The bot verifies it on every request and rejects mismatches. Keep the secret out of the public URL when possible (use a header instead — see below).
-2. **`allow_from`** — restricts which MAX user IDs the bot will respond to. Even if a stranger reaches the webhook, they can't make the bot do anything.
+1. **`webhook_secret`** (required in webhook mode) — set a long random value and keep `webhook_url` free of query strings, e.g. `https://bot.example.com/webhook`. cc-connect sends the secret to MAX when it subscribes, MAX returns it in the `X-Max-Bot-Api-Secret` header, and the bot verifies it on every request and rejects mismatches. Do not put the secret in `webhook_url` as `?s=<secret>`: query strings end up in proxy and server access logs. The `?s=` parameter is meant for manual testing only.
+2. **`allow_from`** — restricts which MAX user IDs the bot will respond to. It trusts the sender ID in the request only because the secret check proves the request came from MAX: with `webhook_insecure = true`, a forged request can claim any allowed user ID.
 3. **Reverse proxy** — terminate TLS, rate-limit, log. Keep the bot bound to `127.0.0.1` so the only way in is through the proxy.
 
-### Passing the secret as a header instead of a query parameter
+### Reverse proxies and the secret header
 
-If you control the proxy in front of the bot, you can keep the secret out of URLs and access logs:
-
-```nginx
-location /webhook {
-    proxy_pass http://127.0.0.1:8090;
-    proxy_set_header X-Webhook-Secret "long-random-string-here";
-    # ...
-}
-```
-
-Then in the bot's config set `webhook_url = "https://bot.example.com/webhook"` (no query string) and `webhook_secret = "long-random-string-here"`. MAX → nginx adds the header → bot verifies. The secret never appears in URLs MAX or upstream logs see.
+The proxy needs no configuration for the secret: MAX sends `X-Max-Bot-Api-Secret` itself, and the proxy only has to pass it through to the bot, which nginx and Caddy do by default. Do not set this header in the proxy (for example with `proxy_set_header`): the proxy would then add the valid secret to every request that reaches `/webhook`, forged ones included, which turns the check off.
 
 ## Switching between modes
 
@@ -238,7 +229,7 @@ The bot decides which mode to use purely from config — no rebuild.
 
 ### Long-poll → webhook
 
-1. Set `webhook_url`, `webhook_listen` (and optional `webhook_path`, `webhook_secret`) in `config.toml`.
+1. Set `webhook_url`, `webhook_listen`, `webhook_secret` (and optional `webhook_path`) in `config.toml`.
 2. Make sure the public URL is reachable and TLS works.
 3. `systemctl restart cc-connect` (or however you run it).
 
@@ -277,9 +268,9 @@ Stuck during `Start()`. Common causes:
 ### Webhook returns 401
 
 Either the secret is wrong, or the request isn't bringing it. Check:
-- Header `X-Webhook-Secret` matches `webhook_secret` exactly, OR
-- Query param `?s=...` matches.
-- If you went via nginx's `proxy_set_header`, verify nginx is actually adding the header (`curl -v` from another box).
+- `webhook_secret` is the value the bot subscribed with (restart after changing it, so the bot subscribes again), and the `X-Max-Bot-Api-Secret` header MAX sends matches it exactly, OR
+- for a manual test, query param `?s=...` matches.
+- If a proxy sits in front of the bot, verify it passes the `X-Max-Bot-Api-Secret` header through unchanged and does not strip or overwrite it.
 
 ### MAX still hits the old webhook after you removed it from config
 
