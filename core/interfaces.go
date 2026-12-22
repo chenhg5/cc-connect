@@ -152,6 +152,13 @@ type MessageRecallDetector interface {
 	IsMessageRecalled(ctx context.Context, replyCtx any) (bool, error)
 }
 
+// InboundHookOnlyPlatform marks a platform whose inbound user messages are
+// handled by message.received hooks instead of starting a local session turn
+// on this platform instance.
+type InboundHookOnlyPlatform interface {
+	InboundHookOnly() bool
+}
+
 // CronReplyTargetResolver is an optional interface for platforms that need to
 // map a logical cron session key to the actual reply target used at execution
 // time. This is useful for platforms where proactive replies may need to create

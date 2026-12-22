@@ -178,6 +178,8 @@ type Platform struct {
 	respondToAtEveryoneAndHere bool
 	shareSessionInChannel      bool
 	threadIsolation            bool
+	p2pThreadIsolation         bool
+	inboundHookOnly            bool
 	groupChatHistoryShare      bool
 	// soloChatReplyAll admits group messages without @bot when the chat has
 	// exactly one human member and one bot (this one): there is nobody else
@@ -600,6 +602,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	respondToAtEveryoneAndHere, _ := opts["respond_to_at_everyone_and_here"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	threadIsolation, _ := opts["thread_isolation"].(bool)
+	p2pThreadIsolation, _ := opts["p2p_thread_isolation"].(bool)
+	inboundHookOnly, _ := opts["inbound_hook_only"].(bool)
 	groupChatHistoryShare, _ := opts["group_chat_history_share"].(bool)
 	soloChatReplyAll, _ := opts["solo_chat_reply_all"].(bool)
 	resolveMentionsOpt, _ := opts["resolve_mentions"].(bool)
@@ -790,6 +794,8 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		respondToAtEveryoneAndHere: respondToAtEveryoneAndHere,
 		shareSessionInChannel:      shareSessionInChannel,
 		threadIsolation:            threadIsolation,
+		p2pThreadIsolation:         p2pThreadIsolation,
+		inboundHookOnly:            inboundHookOnly,
 		groupChatHistoryShare:      groupChatHistoryShare,
 		soloChatReplyAll:           soloChatReplyAll,
 		resolveMentions:            resolveMentionsOpt,
@@ -821,6 +827,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 }
 
 func (p *Platform) Name() string { return p.platformName }
+
+// InboundHookOnly reports whether inbound user messages stop after recording
+// arrival and firing message.received hooks.
+func (p *Platform) InboundHookOnly() bool { return p.inboundHookOnly }
 
 func (p *Platform) RequiresStrictInboundAdmission() bool { return p.strictInbound }
 
@@ -5345,9 +5355,14 @@ func threadRootID(msg *larkim.EventMessage) string {
 // TODO: Session-key derivation and reply-thread behavior are split across multiple code paths here.
 // Should revisit thread/root handling without changing thread_isolation=false behavior.
 func (p *Platform) makeSessionKey(msg *larkim.EventMessage, chatID, userID string) string {
-	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
-		// A plain reply in the main channel is answered in a new thread
-		// on the reply itself (reply_in_thread): it roots its own session.
+	chatType := ""
+	if msg != nil {
+		chatType = stringValue(msg.ChatType)
+	}
+	if p.threadIsolation && msg != nil && (chatType == "group" || (p.p2pThreadIsolation && chatType == "p2p")) {
+		// A plain reply in the main channel or P2P chat (when p2p_thread_isolation
+		// is enabled) is answered in a new thread on the message itself
+		// (reply_in_thread): it roots its own session.
 		rootID := threadRootID(msg)
 		if rootID == "" {
 			rootID = stringValue(msg.MessageId)

@@ -3884,6 +3884,9 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		// mentions the bot carries its whole request here.
 		ExtraContent: msg.ExtraContent,
 	})
+	if ihp, ok := p.(InboundHookOnlyPlatform); ok && ihp.InboundHookOnly() {
+		return
+	}
 	e.processMessage(p, msg)
 }
 
