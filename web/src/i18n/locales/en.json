@@ -76,7 +76,6 @@
     "workspaceModeWarning": "Switching modes requires a restart. The single work_dir is not used while multi-workspace mode is on.",
     "workspaceBaseDir": "Base directory",
     "workspaceBaseDirRequired": "Base directory is required to enable multi-workspace mode.",
-    "workspaceModeConfirm": "Changing workspace mode requires a service restart. Continue?",
     "workspaceBindings": "Channel bindings",
     "workspaceNoBindings": "No channels are bound to a workspace yet.",
     "workspaceActive": "active",
@@ -142,7 +141,9 @@
     "linkGlobal": "Link global",
     "addCustom": "Add custom",
     "allLinked": "All global providers are already linked.",
-    "manageGlobal": "Manage global providers"
+    "manageGlobal": "Manage global providers",
+    "removeTitle": "Remove this provider?",
+    "removeBody": "“{{name}}” and its saved key will be removed from this project."
   },
   "cron": {
     "title": "Scheduled jobs",
@@ -186,7 +187,9 @@
     "turnOn": "Turn on",
     "turnOff": "Turn off",
     "lastRunFailed": "The last run failed",
-    "lastRunFailedHint": "It runs again at the next scheduled time."
+    "lastRunFailedHint": "It runs again at the next scheduled time.",
+    "deleteTitle": "Delete this job?",
+    "deleteBody": "“{{name}}” will no longer run. This can't be undone."
   },
   "heartbeat": {
     "title": "Heartbeat",
@@ -223,7 +226,7 @@
     "limit": "Line limit",
     "rawConfig": "Raw Config",
     "reloaded": "Configuration reloaded",
-    "restarting": "Restarting. This takes a few seconds."
+    "restarted": "cc-connect is running again"
   },
   "login": {
     "title": "CC-Connect Admin",
@@ -249,7 +252,6 @@
     "actions": "Actions",
     "viewAll": "View all",
     "optional": "optional",
-    "confirmDelete": "Are you sure you want to delete this?",
     "close": "Close",
     "saving": "Saving…",
     "showPassword": "Show password",
@@ -299,7 +301,8 @@
       "invalidWsUrl": "WebSocket URL must start with ws:// or wss://",
       "publicUrlRequiredGateway": "Public webhook URL is required when Register URL is set"
     },
-    "fillIn": "Fill in: {{fields}}"
+    "fillIn": "Fill in: {{fields}}",
+    "restartAfterSave": "Saved. The change takes effect after a restart."
   },
   "fields": {
     "botToken": "Bot Token",
@@ -431,7 +434,7 @@
     "edit": "Edit Provider",
     "empty": "No providers configured",
     "emptyHint": "Add a global provider or import from presets to get started.",
-    "deleteHint": "Remove provider \"{{name}}\"? Projects referencing it will lose access.",
+    "deleteHint": "Projects that use “{{name}}” will lose access to it.",
     "noPresets": "No presets available",
     "noPresetsHint": "Provider presets could not be loaded. Check your network connection.",
     "register": "Register",

@@ -3,8 +3,6 @@ import { useTranslation } from 'react-i18next';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   ArrowClockwiseIcon,
-  ArrowCounterClockwiseIcon,
-  CheckCircleIcon,
   CircleNotchIcon,
   DeviceMobileIcon,
   XCircleIcon,
@@ -14,17 +12,16 @@ import {
   setupFeishuBegin, setupFeishuPoll, setupFeishuSave,
   setupWeixinBegin, setupWeixinPoll, setupWeixinSave,
 } from '@/api/setup';
-import { restartSystem } from '@/api/status';
-import { attempt } from '@/store/toast';
 
 type PlatformKind = 'feishu' | 'lark' | 'weixin';
-type Phase = 'idle' | 'loading' | 'scanning' | 'scanned' | 'completed' | 'expired' | 'denied' | 'error' | 'saving';
+type Phase = 'idle' | 'loading' | 'scanning' | 'scanned' | 'expired' | 'denied' | 'error' | 'saving';
 
 interface Props {
   platformType: PlatformKind;
   projectName: string;
   workDir?: string;
   agentType?: string;
+  /** The platform has been saved. It works after a restart. */
   onComplete: () => void;
   onCancel: () => void;
 }
@@ -93,8 +90,8 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
                 work_dir: workDir,
                 agent_type: agentType,
               });
-              setPhase('completed');
               pollingRef.current = false;
+              onComplete();
               return;
             case 'denied':
               setPhase('denied');
@@ -158,7 +155,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
                 work_dir: workDir,
                 agent_type: agentType,
               });
-              setPhase('completed');
+              onComplete();
               return;
             case 'expired':
               setPhase('expired');
@@ -251,40 +248,6 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
         </>
       )}
 
-      {phase === 'completed' && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <CheckCircleIcon size={22} className="text-green-500" />
-          <p className="text-sm font-medium text-green-700 dark:text-green-400">
-            {t('setup.completed', 'Platform connected successfully!')}
-          </p>
-          <p className="text-xs text-gray-500 text-center">
-            {t('setup.restartHint', 'Restart the service for the new platform to take effect.')}
-          </p>
-          <div className="flex gap-2">
-            <Button
-              variant="secondary"
-              onClick={async () => {
-                if (!(await attempt(restartSystem, t('errors.action')))) return;
-                setPhase('restarting' as Phase);
-                setTimeout(() => onComplete(), 3000);
-              }}
-            >
-              <ArrowCounterClockwiseIcon size={16} /> {t('setup.restartNow', 'Restart Now')}
-            </Button>
-            <Button onClick={onComplete}>{t('setup.later', 'Later')}</Button>
-          </div>
-        </div>
-      )}
-
-      {phase === ('restarting' as Phase) && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <CircleNotchIcon size={22} className="animate-spin text-accent" />
-          <p className="text-sm text-gray-600 dark:text-gray-400">
-            {t('setup.restarting', 'Restarting service...')}
-          </p>
-        </div>
-      )}
-
       {phase === 'expired' && (
         <div className="flex flex-col items-center gap-3 py-4">
           <XCircleIcon size={22} className="text-ink-3" />
@@ -318,14 +281,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
         </div>
       )}
 
-      {phase !== 'completed' && (
-        <button
-          onClick={onCancel}
-          className="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 mt-2"
-        >
-          {t('common.cancel')}
-        </button>
-      )}
+      <Button variant="ghost" onClick={onCancel}>{t('common.back')}</Button>
     </div>
   );
 }

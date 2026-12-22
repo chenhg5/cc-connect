@@ -59,13 +59,8 @@ for (const { name, options, width, height } of [
     assert.ok(await fields.count() >= 4);
     for (let i = 0; i < await fields.count(); i++) {
       const field = fields.nth(i);
-      // The form is taller than a short window. Put each field in the middle, where neither side fits a long list.
-      await field.evaluate((el, middle) => {
-        const dialog = el.closest('.max-w-xl');
-        dialog.style.position = 'fixed';
-        dialog.style.top = '0px';
-        dialog.style.top = `${middle - el.getBoundingClientRect().top}px`;
-      }, height / 2 - 16);
+      // The form scrolls in a short window. Put each field in the middle, where neither side fits a long list.
+      await field.evaluate((el) => el.scrollIntoView({ block: 'center' }));
       await field.press('ArrowDown');
       await list(page).waitFor();
       const box = await list(page).boundingBox();

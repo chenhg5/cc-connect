@@ -9,7 +9,7 @@ import {
   TerminalWindowIcon,
   TrashIcon,
 } from '@phosphor-icons/react';
-import { Button, Badge, Modal, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, Switch, Select } from '@/components/ui';
+import { Button, Badge, ConfirmDialog, Modal, ModalFooter, Input, Textarea, EmptyState, ErrorNotice, LoadError, Loading, Switch, Select } from '@/components/ui';
 import { listCronJobs, createCronJob, updateCronJob, deleteCronJob, triggerCronJob, type CronJob } from '@/api/cron';
 import { listProjects, type ProjectSummary } from '@/api/projects';
 import { listSessions, type Session } from '@/api/sessions';
@@ -81,6 +81,8 @@ const emptyForm: JobForm = {
   description: '', silent: false, enabled: true, mode: '', _type: 'prompt',
 };
 
+const jobName = (job: CronJob) => job.description || job.id;
+
 /* ── Main page ── */
 export default function CronList() {
   const { t } = useTranslation();
@@ -94,6 +96,7 @@ export default function CronList() {
   const [form, setForm] = useState<JobForm>({ ...emptyForm });
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState<unknown>(null);
+  const [deleteJob, setDeleteJob] = useState<CronJob | null>(null);
   const [triggeringId, setTriggeringId] = useState<string | null>(null);
   const [sessionKeys, setSessionKeys] = useState<string[]>([]);
 
@@ -200,11 +203,6 @@ export default function CronList() {
     }
   };
 
-  const handleDelete = async (id: string) => {
-    if (!confirm(t('common.confirmDelete'))) return;
-    if (await attempt(() => deleteCronJob(id), t('errors.delete'))) fetchData();
-  };
-
   const handleToggleEnabled = async (job: CronJob) => {
     if (await attempt(() => updateCronJob(job.id, { enabled: !job.enabled }), t('errors.action'))) fetchData();
   };
@@ -255,7 +253,7 @@ export default function CronList() {
                   <TerminalWindowIcon size={16} className="text-amber-400 shrink-0" />
                 )}
                 <span className="font-medium text-sm text-gray-900 dark:text-white truncate">
-                  {job.description || job.id}
+                  {jobName(job)}
                 </span>
               </div>
 
@@ -320,7 +318,7 @@ export default function CronList() {
                     'text-sky-500 hover:bg-sky-50 dark:hover:bg-sky-900/20 disabled:opacity-50 disabled:cursor-wait',
                   )}
                   title={t('cron.trigger')}
-                  aria-label={`${t('cron.trigger')}: ${job.description || job.id}`}
+                  aria-label={`${t('cron.trigger')}: ${jobName(job)}`}
                 >
                   <PlayIcon size={16} />
                 </button>
@@ -333,15 +331,15 @@ export default function CronList() {
                       : 'text-gray-400 hover:bg-gray-100 dark:hover:bg-white/[0.06]',
                   )}
                   title={t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}
-                  aria-label={`${t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}: ${job.description || job.id}`}
+                  aria-label={`${t(job.enabled ? 'cron.turnOff' : 'cron.turnOn')}: ${jobName(job)}`}
                 >
                   <PowerIcon size={16} />
                 </button>
                 <button
-                  onClick={() => handleDelete(job.id)}
+                  onClick={() => setDeleteJob(job)}
                   className="p-1.5 rounded-lg text-red-400 hover:bg-red-50 dark:hover:bg-red-900/20 transition-colors"
                   title={t('cron.delete')}
-                  aria-label={`${t('cron.delete')}: ${job.description || job.id}`}
+                  aria-label={`${t('cron.delete')}: ${jobName(job)}`}
                 >
                   <TrashIcon size={16} />
                 </button>
@@ -356,9 +354,9 @@ export default function CronList() {
         open={showForm}
         onClose={() => setShowForm(false)}
         title={isEdit ? t('cron.editJob') : t('cron.add')}
-        className="max-w-xl"
+        busy={saving}
       >
-        <div className="space-y-4">
+        <form noValidate onSubmit={e => { e.preventDefault(); handleSave(); }} className="space-y-4">
           <Select
             label={t('cron.project')}
             value={form.project}
@@ -453,14 +451,26 @@ export default function CronList() {
 
           {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
 
-          <div className="flex justify-end gap-2 pt-3 border-t border-gray-100 dark:border-white/[0.06]">
-            <Button variant="secondary" onClick={() => setShowForm(false)}>{t('common.cancel')}</Button>
-            <Button onClick={handleSave} loading={saving}>
+          <ModalFooter>
+            <Button variant="secondary" disabled={saving} onClick={() => setShowForm(false)}>{t('common.cancel')}</Button>
+            <Button type="submit" loading={saving}>
               {isEdit ? t('common.save') : t('cron.add')}
             </Button>
-          </div>
-        </div>
+          </ModalFooter>
+        </form>
       </Modal>
+
+      <ConfirmDialog
+        open={deleteJob !== null}
+        title={t('cron.deleteTitle')}
+        confirmLabel={t('common.delete')}
+        danger
+        failedTitle={t('errors.delete')}
+        onConfirm={async () => { await deleteCronJob(deleteJob!.id); fetchData(); }}
+        onClose={() => setDeleteJob(null)}
+      >
+        {t('cron.deleteBody', { name: deleteJob && jobName(deleteJob) })}
+      </ConfirmDialog>
     </div>
   );
 }

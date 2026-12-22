@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { CaretDownIcon, EyeIcon, EyeSlashIcon } from '@phosphor-icons/react';
-import { Button, ErrorNotice, Input, Select, SwitchField } from '@/components/ui';
+import { Button, ErrorNotice, Input, ModalFooter, Select, SwitchField } from '@/components/ui';
 import { addPlatformToProject } from '@/api/projects';
 import { validateCloudWebForm } from '@/lib/cloudWebFormValidation';
 import { platformMeta, type FieldDef } from '@/lib/platformMeta';
@@ -97,7 +97,7 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
   const set = (key: string, val: any) => setValues(prev => ({ ...prev, [key]: val }));
 
   return (
-    <div className="space-y-4 py-2">
+    <form noValidate onSubmit={e => { e.preventDefault(); handleSave(); }} className="space-y-4">
       <p className="text-sm font-medium text-gray-900 dark:text-white">{meta.label}</p>
 
       {basicFields.map(f => (
@@ -123,11 +123,11 @@ export default function PlatformManualForm({ platformType, projectName, workDir,
       {problem && <ErrorNotice title={problem} message="" />}
       {saveError !== null && <ErrorNotice title={t('errors.save')} error={saveError} />}
 
-      <div className="flex justify-between pt-2">
-        <Button variant="secondary" size="sm" onClick={onCancel}>{t('common.back')}</Button>
-        <Button onClick={handleSave} loading={saving}>{t('setup.addPlatform', 'Add platform')}</Button>
-      </div>
-    </div>
+      <ModalFooter>
+        <Button variant="secondary" disabled={saving} onClick={onCancel}>{t('common.back')}</Button>
+        <Button type="submit" loading={saving}>{t('setup.addPlatform', 'Add platform')}</Button>
+      </ModalFooter>
+    </form>
   );
 }
 
