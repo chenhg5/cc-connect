@@ -813,10 +813,17 @@ type ContextCompressor interface {
 	CompressCommand() string
 }
 
+// ErrNoActiveTurn may be returned by AgentSessionCanceller.CancelTurn when no
+// turn is currently running (for example, when the turn finished between the
+// engine's idle check and the cancel call).
+var ErrNoActiveTurn = errors.New("no active turn to cancel")
+
 // AgentSessionCanceller is an optional interface for agent sessions that support
 // cancelling the current turn without terminating the session or its underlying
 // process. When implemented, the engine calls CancelTurn instead of Close() for
 // /stop, allowing the session to remain alive for the next user message.
+// Implementations may return ErrNoActiveTurn when no turn is currently active
+// so the engine leaves the live session open without reporting a cancellation.
 type AgentSessionCanceller interface {
 	CancelTurn() error
 }
