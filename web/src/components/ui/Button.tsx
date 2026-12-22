@@ -19,7 +19,8 @@ const variants = {
 };
 
 const sizes = {
-  sm: 'h-9 px-3 text-sm md:h-7 md:px-2.5 md:text-ui',
+  // On phones an area of 44px takes the tap.
+  sm: 'h-9 min-w-11 px-3 text-sm after:absolute after:-inset-x-px after:-inset-y-[5px] md:h-7 md:min-w-0 md:px-2.5 md:text-ui md:after:hidden',
   md: 'h-11 px-4 text-base md:h-8 md:px-3 md:text-ui',
 };
 

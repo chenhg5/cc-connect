@@ -86,7 +86,7 @@ export function TimePicker({ value, onChange, 'aria-label': label }: TimePickerP
         aria-label={t('time.pick')}
         aria-haspopup="dialog"
         aria-expanded={open}
-        className="absolute right-0.5 top-0.5 flex h-10 w-10 items-center justify-center rounded text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink md:h-7 md:w-7"
+        className="absolute right-0.5 top-0.5 flex h-10 w-10 items-center justify-center rounded text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink after:absolute after:-inset-0.5 md:h-7 md:w-7 md:after:hidden"
       >
         <ClockIcon size={16} />
       </button>

@@ -1,7 +1,7 @@
 // Every page is measured against the same rules: one column, one title, one height for buttons, fields and rows.
 import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
-import { startApp } from './testBrowser.mjs';
+import { refusal, smallTargets, startApp } from './testBrowser.mjs';
 
 let app;
 before(async () => { app = await startApp(); });
@@ -75,6 +75,7 @@ for (const [device, [options, rules]] of Object.entries(devices)) {
       }
       await page.waitForTimeout(100);
       found.push([place, await measure(page)]);
+      if (options.hasTouch) assert.deepEqual(await smallTargets(page.locator('body')), [], `${place}: too small to tap`);
       await page.context().close();
     }
     const [, first] = found[0];
@@ -94,3 +95,31 @@ for (const [device, [options, rules]] of Object.entries(devices)) {
     }
   });
 }
+
+test('on a phone, dialogs, messages and errors have nothing that is too small to tap', async () => {
+  const phone = devices['a phone'][0];
+  const broken = refusal(500, 'disk full');
+  // A form with a choice, a time picker and dropdowns.
+  let page = await app.open('/schedule', { ...phone, api });
+  await page.getByRole('button', { name: 'Add job' }).click();
+  const form = page.getByRole('dialog', { name: 'Add job' });
+  await form.getByRole('button', { name: 'Pick a time' }).waitFor();
+  assert.deepEqual(await smallTargets(form), []);
+  await page.context().close();
+
+  // An error in place of the content, with its details open.
+  page = await app.open('/settings', { ...phone, api: { ...api, '/settings': broken } });
+  const alert = page.locator('main').getByRole('alert');
+  assert.deepEqual(await smallTargets(alert), []);
+  await alert.getByText('Details').click();
+  assert.deepEqual(await smallTargets(alert), []);
+  await page.context().close();
+
+  // A message at the bottom of the window.
+  page = await app.open('/schedule', { ...phone, api: { ...api, '/cron/j1': broken } });
+  await page.getByRole('switch').first().click();
+  const message = page.locator('.toaster');
+  await message.getByText('Details').waitFor();
+  assert.deepEqual(await smallTargets(message), []);
+  await page.context().close();
+});

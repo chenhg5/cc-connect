@@ -41,12 +41,13 @@ export function Segmented<T extends string>({ label, value, onChange, options }:
               tabIndex={selected ? 0 : -1}
               onClick={() => onChange(option.value)}
               className={cn(
-                'relative isolate h-10 min-w-0 flex-1 truncate rounded px-3 text-sm font-medium transition-colors duration-150 md:h-7 md:text-ui',
+                // The tap area covers the frame around the options as well.
+                'relative isolate h-10 min-w-0 flex-1 rounded px-3 text-sm font-medium transition-colors duration-150 after:absolute after:-inset-y-0.5 after:inset-x-0 md:h-7 md:text-ui md:after:hidden',
                 selected ? 'text-ink' : 'text-ink-2 hover:text-ink',
               )}
             >
               {selected && <Marker group={id} className="border border-line bg-control shadow-sm dark:border-control-line dark:bg-control-line" />}
-              {option.label}
+              <span className="block truncate">{option.label}</span>
             </button>
           );
         })}

@@ -23,7 +23,7 @@ export default function About({ className }: { className?: string }) {
         href="https://github.com/chenhg5/cc-connect"
         target="_blank"
         rel="noopener noreferrer"
-        className="rounded hover:text-ink hover:underline"
+        className="relative rounded after:absolute after:-inset-x-1 after:-inset-y-3.5 hover:text-ink hover:underline md:after:hidden"
       >
         GitHub
       </a>

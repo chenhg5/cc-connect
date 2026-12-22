@@ -19,6 +19,8 @@ interface TabsProps<T extends string> {
 export const tabRowClass = 'relative mb-6 flex gap-5 overflow-x-auto border-b border-line [scrollbar-width:none]';
 export const tabClass = (selected: boolean) => cn(
   'relative isolate flex h-11 shrink-0 items-center whitespace-nowrap text-sm -outline-offset-2 transition-colors duration-150 md:h-9',
+  // The tap area takes half of the gap on both sides, for short names.
+  'after:absolute after:-inset-x-2.5 after:inset-y-0 last:after:right-0 md:after:hidden',
   selected ? 'font-medium text-ink' : 'text-ink-2 hover:text-ink',
 );
 export const tabMarkerClass = '!top-auto h-0.5 !rounded-none bg-accent';

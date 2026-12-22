@@ -83,3 +83,27 @@ function appIn(browser, url) {
     },
   };
 }
+
+/**
+ * What is smaller to the finger than 44 by 44 pixels, as "name width×height". Looks at what a tap would really hit,
+ * from the middle outwards, so an area around a small button counts and one that something else covers doesn't.
+ */
+export const smallTargets = (scope) => scope.evaluate((root) => {
+  const found = [];
+  for (const node of root.querySelectorAll('button, a, summary, [role=combobox], input, textarea')) {
+    if (node.disabled || !node.checkVisibility({ visibilityProperty: true }) || node.closest('.sr-only')) continue;
+    node.scrollIntoView({ block: 'center', inline: 'center' });
+    const box = node.getBoundingClientRect();
+    const [x, y] = [box.left + box.width / 2, box.top + box.height / 2];
+    const hits = (dx, dy) => {
+      const hit = document.elementFromPoint(x + dx, y + dy);
+      return hit !== null && (node.contains(hit) || (hit.closest('label') !== null && hit.closest('label').control === node));
+    };
+    const reach = (dx, dy) => { let n = 0; while (n < 44 && hits(dx * (n + 0.5), dy * (n + 0.5))) n += 0.5; return n; };
+    // Outside the window, such as a link that only shows up with the keyboard.
+    if (document.elementFromPoint(x, y) === null) continue;
+    const [width, height] = [reach(-1, 0) + reach(1, 0), reach(0, -1) + reach(0, 1)];
+    if (width < 43 || height < 43) found.push(`${node.getAttribute('aria-label') || node.innerText?.trim() || node.id} ${Math.round(width)}×${Math.round(height)}`);
+  }
+  return found;
+});
