@@ -53,7 +53,7 @@ test('every old address leads to its new one, with the rest of the address', asy
 test('the address of a chat opens that chat', async () => {
   const page = await app.open('/chats/demo/s%2F1', { api });
   await page.getByText('From the older').waitFor();
-  assert.equal(await page.title(), 'demo - CC-Connect');
+  assert.equal(await page.title(), 'Older - CC-Connect');
   await page.context().close();
 });
 

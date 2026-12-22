@@ -16,3 +16,10 @@ export function shortTime(iso, locale, now = new Date()) {
   const year = date.getFullYear() === now.getFullYear() ? undefined : 'numeric';
   return date.toLocaleDateString(locale, { day: 'numeric', month: 'short', year });
 }
+
+/** The time of a message: the time of day, after the day when that isn't today. */
+export function messageTime(iso, locale, now = new Date()) {
+  const day = shortTime(iso, locale, now);
+  const time = shortTime(iso, locale, new Date(iso || NaN));
+  return day === time ? day : `${day} ${time}`;
+}
