@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/slack-go/slack"
 )
@@ -136,5 +138,181 @@ func TestStreamingCard_UpdateSkipsOversizedPayload(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&updateCalls); got != 0 {
 		t.Fatalf("chat.update calls after oversized Update = %d, want 0 (silent skip)", got)
+	}
+}
+
+func TestStreamingCard_TrailingFlushDeliversThrottledTail(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		updates []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat.postMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.1"})
+		case "/chat.update":
+			mu.Lock()
+			updates = append(updates, r.FormValue("text"))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.1", "text": r.FormValue("text")})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))
+	card := &slackStreamingCard{client: client, channel: "C1", updateInterval: 40 * time.Millisecond}
+
+	if err := card.Update(context.Background(), "first chunk"); err != nil {
+		t.Fatalf("first Update: %v", err)
+	}
+	if err := card.Update(context.Background(), "first chunk + middle"); err != nil {
+		t.Fatalf("second Update: %v", err)
+	}
+	if err := card.Update(context.Background(), "first chunk + middle + tail"); err != nil {
+		t.Fatalf("third Update: %v", err)
+	}
+
+	deadline := time.Now().Add(time.Second)
+	for time.Now().Before(deadline) {
+		mu.Lock()
+		n := len(updates)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	mu.Lock()
+	got := append([]string(nil), updates...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "first chunk + middle + tail" {
+		t.Fatalf("trailing chat.update calls = %#v, want single coalesced tail update", got)
+	}
+}
+
+func TestStreamingCard_FinalizeCancelsTrailingFlush(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		updates []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat.postMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.2"})
+		case "/chat.update":
+			mu.Lock()
+			updates = append(updates, r.FormValue("text"))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.2", "text": r.FormValue("text")})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))
+	card := &slackStreamingCard{client: client, channel: "C1", updateInterval: 60 * time.Millisecond}
+
+	_ = card.Update(context.Background(), "initial")
+	_ = card.Update(context.Background(), "stale buffered update")
+	if err := card.Finalize(context.Background(), "final answer"); err != nil {
+		t.Fatalf("Finalize: %v", err)
+	}
+
+	time.Sleep(140 * time.Millisecond)
+
+	mu.Lock()
+	got := append([]string(nil), updates...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "final answer" {
+		t.Fatalf("chat.update calls after Finalize = %#v, want only [\"final answer\"]", got)
+	}
+}
+
+func TestStreamingCard_TrailingFlushSkipsCanceledContext(t *testing.T) {
+	var updateCalls int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat.postMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.3"})
+		case "/chat.update":
+			atomic.AddInt32(&updateCalls, 1)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.3", "text": "x"})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))
+	card := &slackStreamingCard{client: client, channel: "C1", updateInterval: 50 * time.Millisecond}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	_ = card.Update(ctx, "initial")
+	_ = card.Update(ctx, "buffered before cancel")
+	cancel()
+
+	time.Sleep(120 * time.Millisecond)
+	if got := atomic.LoadInt32(&updateCalls); got != 0 {
+		t.Fatalf("chat.update calls after context cancel = %d, want 0", got)
+	}
+}
+
+func TestStreamingCard_ImmediateUpdateCancelsPendingTimer(t *testing.T) {
+	var (
+		mu      sync.Mutex
+		updates []string
+	)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			t.Fatalf("ParseForm: %v", err)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/chat.postMessage":
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.4"})
+		case "/chat.update":
+			mu.Lock()
+			updates = append(updates, r.FormValue("text"))
+			mu.Unlock()
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": true, "channel": "C1", "ts": "1700.4", "text": r.FormValue("text")})
+		default:
+			t.Fatalf("unexpected path %q", r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	client := slack.New("xoxb-test", slack.OptionAPIURL(srv.URL+"/"))
+	card := &slackStreamingCard{client: client, channel: "C1", updateInterval: 80 * time.Millisecond}
+
+	_ = card.Update(context.Background(), "initial")
+	_ = card.Update(context.Background(), "buffered")
+
+	// Simulate the throttle window expiring so the next Update flushes synchronously
+	// and must cancel the armed timer instead of issuing a second chat.update.
+	card.mu.Lock()
+	card.lastUpdate = card.lastUpdate.Add(-2 * card.updateInterval)
+	card.mu.Unlock()
+
+	_ = card.Update(context.Background(), "fresh immediate")
+	time.Sleep(160 * time.Millisecond)
+
+	mu.Lock()
+	got := append([]string(nil), updates...)
+	mu.Unlock()
+	if len(got) != 1 || got[0] != "fresh immediate" {
+		t.Fatalf("chat.update calls = %#v, want only [\"fresh immediate\"]", got)
 	}
 }
