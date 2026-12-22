@@ -324,6 +324,10 @@ func (e *Engine) rearmBusySteerVoice(receipt *InboundCommittedReceipt) bool {
 }
 
 func (e *Engine) deliverBusyInput(state *interactiveState, session *Session, sessions *SessionManager, as AgentSession, sender BusySteerSender, q queuedMessage, done chan struct{}, stop <-chan struct{}, successNotice MsgKey) {
+	// Build the prompt (including prompt_context_command) before the ack
+	// timeout starts, so the context command does not eat into it.
+	prompt := e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey, q.sentAtMs)
+	prompt = e.applyPromptContext(prompt, q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey)
 	ctx, cancel := context.WithTimeout(e.ctx, busySteerAckTimeout)
 	go func() {
 		select {
@@ -332,7 +336,6 @@ func (e *Engine) deliverBusyInput(state *interactiveState, session *Session, ses
 		case <-ctx.Done():
 		}
 	}()
-	prompt := e.buildSenderPrompt(q.content, q.userID, q.userName, q.msgPlatform, q.msgSessionKey, q.channelKey, q.sentAtMs)
 	result, err := e.sendBusySteer(ctx, sender, prompt, q)
 	cancel()
 	var rejected *SteerNotAcceptedError
