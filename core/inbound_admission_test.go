@@ -107,6 +107,39 @@ func TestInboundConcurrentSameIDAndTerminalReissue(t *testing.T) {
 	}
 }
 
+func TestCheckInboundDecidesWithoutReserving(t *testing.T) {
+	e, p := newStrictInboundTestEngine(t)
+	req := inboundTestRequest(p, "probe", 2000)
+	if err := e.CheckInbound(req); err != nil {
+		t.Fatalf("CheckInbound refused an admissible request: %v", err)
+	}
+	// The probe kept no record: the same ID is still admissible, and a probe
+	// never makes a later message stale.
+	token, err := e.AdmitInbound(req)
+	if err != nil {
+		t.Fatalf("AdmitInbound after CheckInbound: %v", err)
+	}
+	if err := e.CheckInbound(req); !errors.Is(err, ErrInboundDuplicate) {
+		t.Fatalf("CheckInbound on an admitted ID = %v, want duplicate", err)
+	}
+	if err := e.CheckInbound(inboundTestRequest(p, "older", 1999)); !errors.Is(err, ErrInboundStale) {
+		t.Fatalf("CheckInbound below the watermark = %v, want stale", err)
+	}
+	if err := e.CancelInbound(token); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < inboundMaxPending+10; i++ {
+		if err := e.CheckInbound(inboundTestRequest(p, fmt.Sprintf("probe-%d", i), 3000)); err != nil {
+			t.Fatalf("probe %d consumed capacity: %v", i, err)
+		}
+	}
+	// Probed at 3000 but admitted at 2500: only possible if no probe raised
+	// the stale watermark or took capacity.
+	if _, err := e.AdmitInbound(inboundTestRequest(p, "after-probes", 2500)); err != nil {
+		t.Fatalf("probes reserved state (watermark or capacity): %v", err)
+	}
+}
+
 func TestInboundClaimPersistsMembersAndUnknownTogether(t *testing.T) {
 	e, p := newStrictInboundTestEngine(t)
 	image, err := e.AdmitInbound(inboundTestRequest(p, "image", 1000))
