@@ -5,6 +5,7 @@ package core
 import (
 	"bufio"
 	"bytes"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -116,19 +117,7 @@ func readSessionProcessInfo(pid, harnessPid int) (SessionProcessInfo, bool) {
 
 	var anonBytes uint64
 	if f, err := os.Open(filepath.Join(dir, "status")); err == nil {
-		sc := bufio.NewScanner(f)
-		for sc.Scan() {
-			line := sc.Text()
-			if strings.HasPrefix(line, "RssAnon:") {
-				parts := strings.Fields(line)
-				if len(parts) >= 2 {
-					if kb, err := strconv.ParseUint(parts[1], 10, 64); err == nil {
-						anonBytes = kb * 1024
-					}
-				}
-				break
-			}
-		}
+		anonBytes = parseProcStatusAnonBytes(f)
 		_ = f.Close()
 	}
 
@@ -142,4 +131,32 @@ func readSessionProcessInfo(pid, harnessPid int) (SessionProcessInfo, bool) {
 		AnonBytes: anonBytes,
 		Role:      classifyProcessRoleFromArgv(pid, harnessPid, comm, argv),
 	}, true
+}
+
+// parseProcStatusAnonBytes reads RssAnon from /proc/<pid>/status when present;
+// kernels without RssAnon (such as gVisor) fall back to VmRSS.
+func parseProcStatusAnonBytes(r io.Reader) uint64 {
+	var vmRSS uint64
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		line := sc.Text()
+		switch {
+		case strings.HasPrefix(line, "RssAnon:"):
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				if kb, err := strconv.ParseUint(parts[1], 10, 64); err == nil {
+					return kb * 1024
+				}
+			}
+			return 0
+		case strings.HasPrefix(line, "VmRSS:"):
+			parts := strings.Fields(line)
+			if len(parts) >= 2 {
+				if kb, err := strconv.ParseUint(parts[1], 10, 64); err == nil {
+					vmRSS = kb * 1024
+				}
+			}
+		}
+	}
+	return vmRSS
 }
