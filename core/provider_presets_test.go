@@ -834,3 +834,68 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesTopxAI(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var topxai *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "topxai" {
+			topxai = &presets.Providers[i]
+			break
+		}
+	}
+	if topxai == nil {
+		t.Fatal("topxai preset not found")
+	}
+	if topxai.InviteURL != "" {
+		t.Fatalf("topxai invite_url = %q, want empty", topxai.InviteURL)
+	}
+	if topxai.Website != "https://api.topxai.xyz" {
+		t.Fatalf("topxai website = %q", topxai.Website)
+	}
+
+	claude := topxai.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("topxai claudecode config missing")
+	}
+	if claude.BaseURL != "https://api.topxai.xyz" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "topx-arc" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := topxai.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("topxai codex config missing")
+	}
+	if codex.BaseURL != "https://api.topxai.xyz/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "topx-arc" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := topxai.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("topxai opencode config missing")
+	}
+	if opencode.BaseURL != "https://api.topxai.xyz/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "topx-arc" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}
