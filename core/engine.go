@@ -9196,6 +9196,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				slog.Debug("reply footer status", "built", statusFooter != "", "reason", footerReason,
 					"usage_available", contextUsage != nil, "platform", p.Name())
 			}
+			statusFooter = e.appendElapsedToLegacyFooter(statusFooter, turnStart, hasRichCard)
 			fullResponse = cleanResponse
 			ttsResponse := fullResponse
 
@@ -12180,6 +12181,16 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 		return ""
 	}
 	return strings.Join(parts, " · ")
+}
+
+// appendElapsedToLegacyFooter prepends the turn duration to a legacy
+// statusFooter. Rich cards already compose the elapsed line themselves, so
+// they must keep their footer untouched to avoid printing the duration twice.
+func (e *Engine) appendElapsedToLegacyFooter(statusFooter string, turnStart time.Time, hasRichCard bool) string {
+	if hasRichCard || statusFooter == "" || !e.replyFooterEnabled {
+		return statusFooter
+	}
+	return formatElapsed(time.Since(turnStart), false, e.i18n.currentLang()) + "\n" + statusFooter
 }
 
 // composeRichStatusFooter assembles the multi-line statusFooter passed to
