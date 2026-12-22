@@ -2272,8 +2272,8 @@ app_secret = "your-feishu-app-secret"
 # =============================================================================
 # Project 6: Using OpenCode / 项目 6：使用 OpenCode (uncomment to enable / 取消注释以启用)
 # =============================================================================
-# Requires: OpenCode CLI — https://opencode.ai/download
-# 需要安装：OpenCode CLI
+# Requires: OpenCode CLI (tested with v2.6.6) — https://opencode.ai/download
+# 需要安装：OpenCode CLI（已验证 v2.6.6）
 # Uses `opencode run --format json` under the hood.
 # 底层使用 `opencode run --format json` 命令。
 
@@ -2289,14 +2289,14 @@ app_secret = "your-feishu-app-secret"
 #
 # Mode options / 模式说明:
 # - "default": Standard mode / 标准模式
-# - "yolo":    Auto-approve with --auto (honors explicit denies), with legacy CLI flag support.
-#              使用 --auto 自动批准（仍遵守显式拒绝规则），兼容旧版 CLI 参数。
+# - "yolo":    Auto-approve with --auto (honors explicit denies).
+#              使用 --auto 自动批准（仍遵守显式拒绝规则）。
 #
 # Optional: pass --agent to opencode (for plugin-defined agents) / 可选：传递 --agent 给 opencode（适用于插件定义的 agent）
 # agent = "Sisyphus - Ultraworker"
 #
-# Optional: model variant / reasoning level, passed as --variant (also switchable with /reasoning)
-# 可选：模型变体／推理强度，作为 --variant 传入（也可用 /reasoning 切换）
+# Optional: model variant / reasoning level, requires a model, sent as provider/model#variant (also switchable with /reasoning)
+# 可选：模型变体／推理强度，需选择模型，以 provider/model#variant 传入（也可用 /reasoning 切换）
 # variant = "high"
 #
 # Optional: specify a model (provider/model format) / 可选：指定模型

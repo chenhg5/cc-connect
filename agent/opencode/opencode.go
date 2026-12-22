@@ -32,7 +32,7 @@ func init() {
 type Agent struct {
 	workDir              string
 	model                string
-	variant              string // passed as --variant (model variant / reasoning effort)
+	variant              string // passed as a #variant model suffix (model variant / reasoning effort)
 	mode                 string
 	cmd                  string   // CLI binary name, default "opencode"
 	cliExtraArgs         []string // extra args from cmd after the binary name
@@ -544,7 +544,7 @@ func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model stri
 }
 
 // StartSessionWithReasoningEffort starts or resumes a session with a
-// per-session model and reasoning effort (passed as --variant) without
+// per-session model and reasoning effort (passed as a #variant model suffix) without
 // changing the agent defaults. An empty model or effort uses the default.
 func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
 	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort))
@@ -575,6 +575,10 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, vari
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
+
+	if variant != "" && model == "" {
+		return nil, fmt.Errorf("opencode: select a model with /model before setting reasoning effort")
+	}
 
 	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
 	if err != nil {
@@ -698,9 +702,8 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 
 // -- ReasoningEffortSwitcher --
 
-// SetReasoningEffort sets the OpenCode model variant passed as --variant to
-// sessions started afterwards. An empty effort drops the flag, so OpenCode
-// uses the model's default variant.
+// SetReasoningEffort sets the OpenCode model variant passed as a #variant model suffix to
+// sessions started afterwards. An empty effort preserves the configured model.
 func (a *Agent) SetReasoningEffort(effort string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
