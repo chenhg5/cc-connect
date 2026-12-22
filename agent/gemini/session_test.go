@@ -471,6 +471,155 @@ func TestSessionMessage_TextContent(t *testing.T) {
 	}
 }
 
+func TestParseGeminiJSONLSession(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"sessionId":"66c97d5d-48a6-4386-937d-29dfbe5caaa8","projectHash":"abc","startTime":"2026-05-10T18:32:15.435Z","lastUpdated":"2026-05-10T18:32:15.435Z","kind":"main"}`,
+		`{"id":"u1","timestamp":"2026-05-10T18:32:16.508Z","type":"user","content":[{"text":"hello from jsonl"}]}`,
+		`{"$set":{"lastUpdated":"2026-05-10T18:32:23.150Z"}}`,
+		`{"id":"g1","timestamp":"2026-05-10T18:32:23.150Z","type":"gemini","content":"hi"}`,
+	}, "\n"))
+
+	sf, err := parseGeminiJSONLSession(data)
+	if err != nil {
+		t.Fatalf("parseGeminiJSONLSession() error = %v", err)
+	}
+	if sf.SessionID != "66c97d5d-48a6-4386-937d-29dfbe5caaa8" {
+		t.Fatalf("SessionID = %q", sf.SessionID)
+	}
+	if sf.Kind != "main" {
+		t.Fatalf("Kind = %q", sf.Kind)
+	}
+	if got := len(sf.Messages); got != 2 {
+		t.Fatalf("len(Messages) = %d", got)
+	}
+	if got := extractSessionSummary(sf); got != "hello from jsonl" {
+		t.Fatalf("summary = %q", got)
+	}
+	if sf.LastUpdated.Format(time.RFC3339) != "2026-05-10T18:32:23Z" {
+		t.Fatalf("LastUpdated = %s", sf.LastUpdated.Format(time.RFC3339))
+	}
+}
+
+func TestParseGeminiJSONLSessionSkipsBrokenLines(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"sessionId":"s-1","kind":"main"}`,
+		`{"id":"u1","type":"user","content":"still here"}`,
+		`{"id":"g1","type":"gemini","content":"half writ`,
+	}, "\n"))
+	sf, err := parseGeminiJSONLSession(data)
+	if err != nil {
+		t.Fatalf("parseGeminiJSONLSession() error = %v", err)
+	}
+	if sf.SessionID != "s-1" || len(sf.Messages) != 1 {
+		t.Fatalf("got id=%q messages=%d, want s-1 and 1", sf.SessionID, len(sf.Messages))
+	}
+}
+
+func writeGeminiChat(t *testing.T, workDir, name, content string) string {
+	t.Helper()
+	home, _ := os.UserHomeDir()
+	dir := filepath.Join(home, ".gemini", "tmp", geminiProjectSlug(workDir), "chats")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, name)
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestListGeminiSessionsIncludesJSONL(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	writeGeminiChat(t, workDir, "session-2026-05-10T18-32-aaaa.json",
+		`{"sessionId":"old-json","lastUpdated":"2026-05-09T10:00:00Z","messages":[{"type":"user","content":"from json"}]}`)
+	writeGeminiChat(t, workDir, "session-2026-05-10T18-33-bbbb.jsonl", strings.Join([]string{
+		`{"sessionId":"new-jsonl","startTime":"2026-05-10T18:32:15Z","kind":"main"}`,
+		`{"id":"u1","timestamp":"2026-05-10T18:32:16Z","type":"user","content":[{"text":"from jsonl"}]}`,
+	}, "\n"))
+
+	sessions, err := listGeminiSessions(workDir)
+	if err != nil {
+		t.Fatalf("listGeminiSessions() error = %v", err)
+	}
+	if len(sessions) != 2 {
+		t.Fatalf("got %d sessions, want 2: %+v", len(sessions), sessions)
+	}
+	if sessions[0].ID != "new-jsonl" || sessions[0].Summary != "from jsonl" {
+		t.Fatalf("first session = %+v, want new-jsonl / from jsonl", sessions[0])
+	}
+	if sessions[1].ID != "old-json" {
+		t.Fatalf("second session = %+v, want old-json", sessions[1])
+	}
+}
+
+func TestDeleteSessionRemovesJSONLFile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	path := writeGeminiChat(t, workDir, "session-2026-05-10T18-33-cccc.jsonl",
+		`{"sessionId":"to-delete","kind":"main"}`+"\n"+`{"type":"user","content":"bye"}`)
+
+	a := &Agent{workDir: workDir}
+	if err := a.DeleteSession(context.Background(), "to-delete"); err != nil {
+		t.Fatalf("DeleteSession() error = %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("session file still exists: %v", err)
+	}
+}
+
+func TestGetSessionHistory_JSONLSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	writeGeminiChat(t, workDir, "session-2026-05-10T18-34-dddd.jsonl", strings.Join([]string{
+		`{"sessionId":"hist-jsonl","kind":"main"}`,
+		`{"id":"u1","type":"user","content":"question"}`,
+		`{"id":"g1","type":"gemini","content":"answer"}`,
+	}, "\n"))
+
+	a := &Agent{workDir: workDir}
+	history, err := a.GetSessionHistory(context.Background(), "hist-jsonl", 0)
+	if err != nil {
+		t.Fatalf("GetSessionHistory() error = %v", err)
+	}
+	if len(history) != 2 || history[0].Role != "user" || history[0].Content != "question" ||
+		history[1].Role != "assistant" || history[1].Content != "answer" {
+		t.Fatalf("history = %+v, want question/answer", history)
+	}
+}
+
+func TestReadGeminiSessionFile_JSONEmptyTimestampStillParses(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	path := writeGeminiChat(t, workDir, "session-old.json",
+		`{"sessionId":"old","messages":[{"type":"user","content":"kept","timestamp":""}]}`)
+
+	sf, err := readGeminiSessionFile(path)
+	if err != nil {
+		t.Fatalf("readGeminiSessionFile() error = %v", err)
+	}
+	if sf.SessionID != "old" || len(sf.Messages) != 1 {
+		t.Fatalf("got id=%q messages=%d, want old and 1", sf.SessionID, len(sf.Messages))
+	}
+}
+
+func TestParseGeminiJSONLSession_RewrittenMessageReplacesEarlier(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"sessionId":"s-2","kind":"main"}`,
+		`{"id":"u1","type":"user","content":"hi"}`,
+		`{"id":"g1","type":"gemini","content":"partial"}`,
+		`{"id":"g1","type":"gemini","content":"partial and done","timestamp":""}`,
+	}, "\n"))
+	sf, err := parseGeminiJSONLSession(data)
+	if err != nil {
+		t.Fatalf("parseGeminiJSONLSession() error = %v", err)
+	}
+	if len(sf.Messages) != 2 || sf.Messages[1].textContent() != "partial and done" {
+		t.Fatalf("messages = %d, last = %q; want 2 with the rewritten reply", len(sf.Messages), sf.Messages[len(sf.Messages)-1].textContent())
+	}
+}
+
 func TestComputeLineDiff(t *testing.T) {
 	tests := []struct {
 		name string
@@ -534,4 +683,90 @@ func TestGeminiSession_ContinueSessionTreatedAsFresh(t *testing.T) {
 	if got := s.CurrentSessionID(); got != "" {
 		t.Errorf("ContinueSession should be treated as fresh: chatID = %q, want empty", got)
 	}
+}
+
+// geminiJSONLHistory writes a .jsonl session in the Gemini CLI record format
+// and returns its history through GetSessionHistory.
+func geminiJSONLHistory(t *testing.T, lines ...string) []core.HistoryEntry {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	workDir := t.TempDir()
+	header := `{"sessionId":"sess-1","projectHash":"ph","startTime":"2026-06-01T10:00:00.000Z","lastUpdated":"2026-06-01T10:00:00.000Z","kind":"main"}`
+	writeGeminiChat(t, workDir, "session-2026-06-01T10-00-sess1.jsonl", strings.Join(append([]string{header}, lines...), "\n")+"\n")
+	history, err := (&Agent{workDir: workDir}).GetSessionHistory(context.Background(), "sess-1", 0)
+	if err != nil {
+		t.Fatalf("GetSessionHistory: %v", err)
+	}
+	return history
+}
+
+func historyContents(history []core.HistoryEntry) []string {
+	out := make([]string, 0, len(history))
+	for _, h := range history {
+		out = append(out, h.Role+":"+h.Content)
+	}
+	return out
+}
+
+func assertHistory(t *testing.T, history []core.HistoryEntry, want ...string) {
+	t.Helper()
+	got := historyContents(history)
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("history = %q, want %q", got, want)
+	}
+}
+
+const (
+	geminiU1 = `{"id":"u1","timestamp":"2026-06-01T10:00:01.000Z","type":"user","content":[{"text":"first question"}]}`
+	geminiG1 = `{"id":"g1","timestamp":"2026-06-01T10:00:02.000Z","type":"gemini","content":"first answer","thoughts":[],"tokens":{"input":10,"output":3,"total":13},"model":"gemini-2.5-pro"}`
+	geminiU2 = `{"id":"u2","timestamp":"2026-06-01T10:00:03.000Z","type":"user","content":[{"text":"second question"}]}`
+	geminiG2 = `{"id":"g2","timestamp":"2026-06-01T10:00:04.000Z","type":"gemini","content":"second answer","toolCalls":[{"id":"tc1","name":"read_file","args":{},"status":"success","timestamp":"2026-06-01T10:00:04.000Z"}]}`
+)
+
+func TestGetSessionHistory_JSONLMessageRewrittenInPlace(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1,
+		`{"id":"g1","timestamp":"2026-06-01T10:00:02.000Z","type":"gemini","content":""}`,
+		geminiU2,
+		geminiG1, // the streamed answer is re-recorded with the same id later
+	)
+	assertHistory(t, history, "user:first question", "assistant:first answer", "user:second question")
+}
+
+func TestGetSessionHistory_JSONLSetMessagesCheckpointReplacesEarlierMessages(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1,
+		`{"$set":{"lastUpdated":"2026-06-01T10:00:05.000Z","messages":[`+geminiU2+`,`+geminiG2+`]}}`,
+		`{"id":"u3","timestamp":"2026-06-01T10:00:06.000Z","type":"user","content":[{"text":"after checkpoint"}]}`,
+	)
+	assertHistory(t, history, "user:second question", "assistant:second answer", "user:after checkpoint")
+}
+
+func TestGetSessionHistory_JSONLPatchUpdatesRemovesAndReorders(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1, geminiU2, geminiG2,
+		`{"$patch":{"updates":[{"id":"g1","content":[{"text":"edited answer"}]}]}}`,
+		`{"$patch":{"id":"u1","content":[{"text":"edited question"}]}}`,
+		`{"$patch":{"removeIds":["u2"]}}`,
+		`{"$patch":{"orderIds":["g2","u1","g1"]}}`,
+	)
+	assertHistory(t, history, "assistant:second answer", "user:edited question", "assistant:edited answer")
+}
+
+func TestGetSessionHistory_JSONLRewindDropsTail(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1, geminiU2, geminiG2,
+		`{"$rewindTo":"u2"}`,
+		`{"id":"u2b","timestamp":"2026-06-01T10:00:07.000Z","type":"user","content":[{"text":"retried question"}]}`,
+	)
+	assertHistory(t, history, "user:first question", "assistant:first answer", "user:retried question")
+}
+
+func TestGetSessionHistory_JSONLRewindToUnknownIDClearsHistory(t *testing.T) {
+	history := geminiJSONLHistory(t, geminiU1, geminiG1, `{"$rewindTo":"missing"}`)
+	assertHistory(t, history)
+}
+
+func TestGetSessionHistory_JSONLPatchWithIDIsNotAMessage(t *testing.T) {
+	// A $patch record is never read as a message, even next to an "id".
+	history := geminiJSONLHistory(t, geminiU1,
+		`{"id":"x","type":"user","content":"not a message","$patch":{"id":"u1","content":"patched"}}`,
+	)
+	assertHistory(t, history, "user:patched")
 }
