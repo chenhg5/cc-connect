@@ -9272,7 +9272,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						cardBody = strings.TrimRight(cardAnswerText.String(), " \t\r\n")
 					}
 					finalContent := buildStreamCardContent(cardThinkingText, cardToolCalls, cardBody)
-					if err := streamCard.Finalize(e.ctx, finalContent); err != nil {
+					// The card is the only delivery path for this turn, so the
+					// reply footer (model / usage / workdir) must ride on it;
+					// statusFooter is already empty for silent replies.
+					var finalizeErr error
+					if sfc, ok := streamCard.(StreamingCardStatusFooter); ok && statusFooter != "" {
+						finalizeErr = sfc.FinalizeWithStatusFooter(e.ctx, finalContent, statusFooter)
+					} else {
+						finalizeErr = streamCard.Finalize(e.ctx, appendReplyFooter(finalContent, statusFooter))
+					}
+					if err := finalizeErr; err != nil {
 						if errors.Is(err, ErrMaybeDelivered) {
 							recordDelivery(DeliveryUnknown)
 							return
@@ -9282,15 +9291,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						// Fallback: send the response as a normal message — but never
 						// for a silent reply, which has no deliverable content.
 						if !isSilent {
-							for i, chunk := range SplitMessageCodeFenceAware(fullResponse, maxPlatformMessageLen) {
-								if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-									if i > 0 {
-										recordDelivery(DeliveryUnknown)
-									} else {
-										recordDelivery(deliveryOutcomeForSend(err))
-									}
-									return
+							if err := sendChunksWithStatusFooterErr(e.ctx, p, replyCtx, fullResponse, statusFooter, sendWorkspaceWithError); err != nil {
+								if errors.Is(err, ErrMaybeDelivered) {
+									recordDelivery(DeliveryUnknown)
+								} else {
+									recordDelivery(deliveryOutcomeForSend(err))
 								}
+								return
 							}
 						} else {
 							deliveryOutcome = DeliveryUnknown
