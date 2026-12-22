@@ -3,6 +3,7 @@ import type { MouseEvent, PointerEvent, ReactNode, SyntheticEvent } from 'react'
 import { XIcon } from '@phosphor-icons/react';
 import { useTranslation } from 'react-i18next';
 import { cn } from '@/lib/utils';
+import { IconButton } from './Button';
 
 interface ModalProps {
   open: boolean;
@@ -100,15 +101,9 @@ function OpenModal({ onClose, title, children, busy = false, role, className, ..
       <div className="flex min-h-0 w-full flex-col">
         <div className="flex h-14 shrink-0 items-center justify-between gap-2 pl-4 pr-2 md:h-12 md:pl-5 md:pr-3">
           <h2 id={titleId} className="min-w-0 truncate text-base font-semibold text-ink">{title}</h2>
-          <button
-            type="button"
-            onClick={requestClose}
-            disabled={busy}
-            aria-label={t('common.close')}
-            className="flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-3 hover:bg-hover hover:text-ink disabled:opacity-45 md:h-7 md:w-7"
-          >
-            <XIcon size={18} />
-          </button>
+          <IconButton size="sm" label={t('common.close')} onClick={requestClose} disabled={busy}>
+            <XIcon size={16} />
+          </IconButton>
         </div>
         <div className="modal-body min-h-0 flex-1 overflow-y-auto overscroll-contain px-4 pt-1 md:px-5">
           {children}

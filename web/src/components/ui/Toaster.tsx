@@ -47,7 +47,7 @@ function Toast({ item }: { item: ToastItem }) {
       onMouseLeave={() => setHovered(false)}
       onFocus={() => setFocused(true)}
       onBlur={() => setFocused(false)}
-      className="pointer-events-auto flex w-fit max-w-full items-start gap-2 rounded-lg bg-menu py-3 pl-3 pr-2 text-sm text-ink shadow-pop animate-fade-in"
+      className="pointer-events-auto flex w-fit max-w-full items-start gap-2 rounded-lg bg-menu py-3 pl-3 pr-2 text-sm text-ink shadow-pop animate-toast"
     >
       {item.error === undefined ? (
         <>
@@ -61,7 +61,7 @@ function Toast({ item }: { item: ToastItem }) {
         type="button"
         onClick={() => dismiss(item.id)}
         aria-label={t('common.close')}
-        className="-my-2 flex h-9 w-9 shrink-0 items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink md:-my-1 md:h-7 md:w-7"
+        className="relative -my-2 flex h-9 w-9 shrink-0 items-center justify-center rounded text-ink-3 hover:bg-hover hover:text-ink after:absolute after:-inset-1 md:-my-1 md:h-7 md:w-7 md:after:hidden"
       >
         <XIcon size={16} />
       </button>

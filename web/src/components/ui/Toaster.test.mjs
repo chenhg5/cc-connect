@@ -8,7 +8,8 @@ after(async () => { await app?.close(); });
 
 /** Saves the settings with a clock that only the test moves. */
 async function save() {
-  const page = await app.open('/system', { api: { '/settings': { language: 'en' } }, prepare: (p) => p.clock.install() });
+  const page = await app.open('/settings', { api: { '/settings': { language: 'en' } }, prepare: (p) => p.clock.install() });
+  await page.getByRole('switch', { name: 'Thinking messages' }).click();
   await page.getByRole('button', { name: 'Save' }).click();
   const message = page.getByRole('status').getByText('Saved');
   await message.waitFor();

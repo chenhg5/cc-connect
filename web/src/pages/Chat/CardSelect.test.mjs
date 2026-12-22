@@ -16,7 +16,7 @@ const api = {
 async function showCard(place, select) {
   const actions = [];
   let send;
-  const page = await app.open('/chat/demo', {
+  const page = await app.open('/chats/demo', {
     api,
     waitUntil: 'load',
     prepare: (p) => p.routeWebSocket(/\/bridge\//, (ws) => {
