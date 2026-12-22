@@ -2119,7 +2119,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 					desc = truncateStr(job.Prompt, 40)
 				}
 			}
-			e.send(targetPlatform, replyCtx, fmt.Sprintf("⏰ %s", desc))
+			if err := e.sendWithError(targetPlatform, replyCtx, fmt.Sprintf("⏰ %s", desc)); err != nil {
+				return fmt.Errorf("cron start notification: %w", err)
+			}
 		}
 	}
 
