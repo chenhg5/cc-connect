@@ -31,11 +31,11 @@ type wsTransport struct {
 	caps              map[string]bool
 	attachmentHandles bool
 	conn              *websocket.Conn
-	writeMu   sync.Mutex
-	cancel    context.CancelFunc
-	onInbound      inboundHandler
-	onConnected    func()
-	onDisconnected func(error)
+	writeMu           sync.Mutex
+	cancel            context.CancelFunc
+	onInbound         inboundHandler
+	onConnected       func()
+	onDisconnected    func(error)
 
 	previewMu       sync.Mutex
 	previewRequests map[string]chan string

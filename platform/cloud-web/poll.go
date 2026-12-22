@@ -28,8 +28,8 @@ type pollTransport struct {
 	caps              map[string]bool
 	attachmentHandles bool
 	client            *http.Client
-	cancel    context.CancelFunc
-	onInbound inboundHandler
+	cancel            context.CancelFunc
+	onInbound         inboundHandler
 
 	previewMu       sync.Mutex
 	previewRequests map[string]chan string
