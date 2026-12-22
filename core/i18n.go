@@ -407,6 +407,15 @@ const (
 	MsgRetryHasAttachments  MsgKey = "retry_has_attachments"
 	MsgRetryResendFailed    MsgKey = "retry_resend_failed"
 
+	MsgContextUsage                 MsgKey = "context_usage"
+	MsgContextUnavailable           MsgKey = "context_unavailable"
+	MsgContextWindowUnavailable     MsgKey = "context_window_unavailable"
+	MsgContextCountUnavailable      MsgKey = "context_count_unavailable"
+	MsgContextCompactionAccepted    MsgKey = "context_compaction_accepted"
+	MsgContextCompactionUnavailable MsgKey = "context_compaction_unavailable"
+	MsgContextCompactionFailed      MsgKey = "context_compaction_failed"
+	MsgContextCompactionUnknown     MsgKey = "context_compaction_unknown"
+
 	MsgMemoryNotSupported MsgKey = "memory_not_supported"
 	MsgMemoryShowProject  MsgKey = "memory_show_project"
 	MsgMemoryShowGlobal   MsgKey = "memory_show_global"
@@ -781,6 +790,7 @@ const (
 	MsgBuiltinCmdLang      MsgKey = "lang"
 	MsgBuiltinCmdQuiet     MsgKey = "quiet"
 	MsgBuiltinCmdGoal      MsgKey = "goal"
+	MsgBuiltinCmdContext   MsgKey = "context"
 	MsgBuiltinCmdCompress  MsgKey = "compress"
 	MsgBuiltinCmdRetry     MsgKey = "retry"
 	MsgBuiltinCmdStop      MsgKey = "stop"
@@ -3096,6 +3106,62 @@ var messages = map[MsgKey]map[Language]string{
 		LangJapanese:           "✅ コンテキスト圧縮完了。",
 		LangSpanish:            "✅ Contexto comprimido.",
 	},
+	MsgContextUsage: {
+		LangEnglish:            "Last reported context (tokens, may be stale): %d used, %d remaining, %d capacity.",
+		LangChinese:            "最近报告的上下文（token，数值可能已过时）：已用 %d，剩余 %d，容量 %d。",
+		LangTraditionalChinese: "最近回報的上下文（token，數值可能已過時）：已用 %d，剩餘 %d，容量 %d。",
+		LangJapanese:           "最後に報告されたコンテキスト（トークン数、最新とは限りません）：使用済み %d、残り %d、上限 %d。",
+		LangSpanish:            "Último contexto registrado (tokens, puede estar desactualizado): %d usados, %d restantes, %d de capacidad.",
+	},
+	MsgContextUnavailable: {
+		LangEnglish:            "Context usage and model window are unavailable for this thread.",
+		LangChinese:            "当前线程的上下文用量和模型窗口不可用。",
+		LangTraditionalChinese: "目前執行緒的上下文用量和模型視窗無法取得。",
+		LangJapanese:           "このスレッドのコンテキスト使用量とモデルのウィンドウ上限は取得できません。",
+		LangSpanish:            "El uso de contexto y la ventana del modelo de este hilo no están disponibles.",
+	},
+	MsgContextWindowUnavailable: {
+		LangEnglish:            "Last reported context usage: %d tokens (may be stale). The model window is unavailable.",
+		LangChinese:            "最近报告的上下文用量为 %d token，数值可能已过时。模型窗口不可用。",
+		LangTraditionalChinese: "最近回報的上下文用量為 %d token，數值可能已過時。模型視窗無法取得。",
+		LangJapanese:           "最後に報告されたコンテキスト使用量は %d トークンです（最新とは限りません）。モデルのウィンドウ上限は取得できません。",
+		LangSpanish:            "Último uso de contexto registrado: %d tokens (puede estar desactualizado). La ventana del modelo no está disponible.",
+	},
+	MsgContextCountUnavailable: {
+		LangEnglish:            "Last reported model window: %d tokens (may be stale). Context usage is unavailable.",
+		LangChinese:            "最近报告的模型窗口为 %d token，数值可能已过时。上下文用量不可用。",
+		LangTraditionalChinese: "最近回報的模型視窗為 %d token，數值可能已過時。上下文用量無法取得。",
+		LangJapanese:           "最後に報告されたモデルのウィンドウ上限は %d トークンです（最新とは限りません）。コンテキスト使用量は取得できません。",
+		LangSpanish:            "Última ventana del modelo registrada: %d tokens (puede estar desactualizada). El uso de contexto no está disponible.",
+	},
+	MsgContextCompactionAccepted: {
+		LangEnglish:            "Context compaction accepted. Waiting for the result.",
+		LangChinese:            "上下文压缩请求已受理，正在等待结果。",
+		LangTraditionalChinese: "上下文壓縮請求已受理，正在等待結果。",
+		LangJapanese:           "コンテキスト圧縮要求が受理されました。結果を待っています。",
+		LangSpanish:            "Se aceptó la solicitud de compactación de contexto. Esperando el resultado.",
+	},
+	MsgContextCompactionUnavailable: {
+		LangEnglish:            "Manual context compaction requires an App Server backend that supports it.",
+		LangChinese:            "手动压缩上下文需要支持该功能的 App Server 后端。",
+		LangTraditionalChinese: "手動壓縮上下文需要支援此功能的 App Server 後端。",
+		LangJapanese:           "コンテキストを手動で圧縮するには、対応する App Server バックエンドが必要です。",
+		LangSpanish:            "La compactación manual del contexto requiere un backend App Server compatible.",
+	},
+	MsgContextCompactionFailed: {
+		LangEnglish:            "Context compaction failed.",
+		LangChinese:            "上下文压缩失败。",
+		LangTraditionalChinese: "上下文壓縮失敗。",
+		LangJapanese:           "コンテキスト圧縮に失敗しました。",
+		LangSpanish:            "Falló la compactación del contexto.",
+	},
+	MsgContextCompactionUnknown: {
+		LangEnglish:            "The outcome of context compaction could not be confirmed.",
+		LangChinese:            "无法确认上下文压缩的结果。",
+		LangTraditionalChinese: "無法確認上下文壓縮的結果。",
+		LangJapanese:           "コンテキスト圧縮の結果を確認できませんでした。",
+		LangSpanish:            "No se pudo confirmar el resultado de la compactación del contexto.",
+	},
 	MsgRetryNotSupported: {
 		LangEnglish:            "This agent does not support retrying the latest message.",
 		LangChinese:            "当前 Agent 不支持撤回并重试上一条消息。",
@@ -5189,6 +5255,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "管理原生 Goal：設定/編輯/查看/暫停/恢復/清除/預算",
 		LangJapanese:           "ネイティブ Goal の設定・編集・表示・停止・再開・削除・予算",
 		LangSpanish:            "Gestionar objetivos nativos: crear/editar/ver/pausar/reanudar/eliminar/presupuesto",
+	},
+	MsgBuiltinCmdContext: {
+		LangEnglish:            "Show the last reported context usage and model window",
+		LangChinese:            "查看最近报告的上下文用量和模型窗口",
+		LangTraditionalChinese: "查看最近回報的上下文用量和模型視窗",
+		LangJapanese:           "最後に報告されたコンテキスト使用量とモデルのウィンドウ上限を表示",
+		LangSpanish:            "Mostrar el último uso de contexto registrado y la ventana del modelo",
 	},
 	MsgBuiltinCmdCompress: {
 		LangEnglish:            "Compress conversation context",

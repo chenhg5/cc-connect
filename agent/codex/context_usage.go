@@ -48,8 +48,12 @@ func mapAppServerTokenUsage(notif appServerThreadTokenUsageNotification) *core.C
 }
 
 func contextUsageFromCamel(usage codexTokenUsage, contextWindow int) *core.ContextUsage {
+	usedTokens := currentContextTokens(usage.TotalTokens, usage.InputTokens, usage.OutputTokens)
+	if usedTokens <= 0 && contextWindow <= 0 {
+		return nil
+	}
 	return contextUsageFromParts(
-		currentContextTokens(usage.TotalTokens, usage.InputTokens, usage.OutputTokens),
+		usedTokens,
 		usage.TotalTokens,
 		usage.InputTokens,
 		usage.CachedInputTokens,
@@ -60,6 +64,10 @@ func contextUsageFromCamel(usage codexTokenUsage, contextWindow int) *core.Conte
 }
 
 func contextUsageFromSnake(usage codexSnakeTokenUsage, contextWindow int) *core.ContextUsage {
+	// Keep the exec rollout's search for the last complete sample.
+	if (usage.TotalTokens <= 0 && usage.InputTokens <= 0 && usage.OutputTokens <= 0) || contextWindow <= 0 {
+		return nil
+	}
 	return contextUsageFromParts(
 		currentContextTokens(usage.TotalTokens, usage.InputTokens, usage.OutputTokens),
 		usage.TotalTokens,
@@ -82,12 +90,6 @@ func currentContextTokens(totalTokens, inputTokens, outputTokens int) int {
 }
 
 func contextUsageFromParts(usedTokens, totalTokens, inputTokens, cachedInputTokens, outputTokens, reasoningOutputTokens, contextWindow int) *core.ContextUsage {
-	if totalTokens <= 0 && inputTokens <= 0 && outputTokens <= 0 {
-		return nil
-	}
-	if contextWindow <= 0 {
-		return nil
-	}
 	return &core.ContextUsage{
 		UsedTokens:            usedTokens,
 		BaselineTokens:        codexContextBaselineTokens,
