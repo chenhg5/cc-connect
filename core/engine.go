@@ -6098,7 +6098,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		state.mu.Unlock()
 		// A process recycle preserves admission only for this conversation.
 		// /new and /switch must not inherit the old conversation's watermark.
-		if !(wantID != "" && currentID == wantID) && !(currentID == "" && sameSession) {
+		if (wantID == "" || currentID != wantID) && (currentID != "" || !sameSession) {
 			adoptionSource = nil
 		}
 	}
