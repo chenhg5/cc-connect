@@ -7,11 +7,12 @@ before(async () => { app = await startApp(); });
 after(async () => { await app?.close(); });
 
 const list = (page) => page.locator('.popup:popover-open');
-const projects = { projects: [{ name: 'demo', agent_type: 'codex', platforms: [], sessions_count: 0 }] };
+const projects = { projects: [{ name: 'other', agent_type: 'codex', platforms: [], sessions_count: 0 }, { name: 'demo', agent_type: 'codex', platforms: [], sessions_count: 0 }] };
 
 async function openJobForm(options) {
   const page = await app.open('/schedule', { api: { '/projects': projects, '/cron': { jobs: [] } }, ...options });
   await page.getByRole('button', { name: 'Add job' }).first().click();
+  await page.getByText('More options').click();
   return page;
 }
 
@@ -55,8 +56,8 @@ for (const { name, options, width, height } of [
 ]) {
   test(`every list stays on screen in ${name}`, async () => {
     const page = await openJobForm({ viewport: { width, height }, ...options });
-    const fields = page.getByRole('combobox');
-    assert.ok(await fields.count() >= 4);
+    const fields = page.locator('[role=combobox]:enabled');
+    assert.ok(await fields.count() >= 3);
     for (let i = 0; i < await fields.count(); i++) {
       const field = fields.nth(i);
       // The form scrolls in a short window. Put each field in the middle, where neither side fits a long list.

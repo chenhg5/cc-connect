@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import i18next from 'i18next';
-import { CRON_PRESETS, describeCron } from './cronPresets.js';
+import { buildCron, describeCron, parseSchedule, parseTime, weekdayNames } from './schedule.js';
 
 const languages = ['en', 'zh', 'zh-TW', 'ja', 'ko', 'es', 'ru'];
 const resources = Object.fromEntries(languages.map((code) => [
@@ -51,10 +51,36 @@ test('a schedule that words would describe wrongly is shown as it is', () => {
   ]) assert.equal(describe(expr), expr);
 });
 
-test('every preset has a distinct description in every language', () => {
+test('every kind of schedule has a distinct description in every language', () => {
+  const kinds = ['* * * * *', '*/5 * * * *', '0 * * * *', '0 */6 * * *', '0 9 * * *', '0 9 * * 1-5', '0 9 * * 1', '0 9 1 * *'];
   for (const code of languages) {
-    const labels = CRON_PRESETS.map((expr) => describe(expr, code));
-    assert.equal(new Set(labels).size, CRON_PRESETS.length, code);
+    const labels = kinds.map((expr) => describe(expr, code));
+    assert.equal(new Set(labels).size, kinds.length, code);
     for (const label of labels) assert.doesNotMatch(label, /cron\.presets|\{\{|\*/, code);
   }
+});
+
+test('what the form shows leads back to the same expression', () => {
+  for (const expr of ['* * * * *', '*/15 * * * *', '0 * * * *', '0 */6 * * *', '5 7 * * *', '30 18 * * 1-5', '17 3 * * 0', '0 9 * * 0,1,3', '30 8 31 * *', '*/7 * * * *', '0 9 1 * 1', '@daily', 'CRON_TZ=UTC 0 9 * * *']) {
+    assert.equal(buildCron(parseSchedule(expr)), expr);
+  }
+  // Other ways to write the same thing.
+  for (const [expr, same] of Object.entries({
+    '*/1 * * * *': '* * * * *',
+    '*/60 * * * *': '0 * * * *',
+    '0 */24 * * *': '0 0 * * *',
+    '00 09 * * MON-FRI': '0 9 * * 1-5',
+    '0 9 * * 0-6': '0 9 * * *',
+  })) assert.equal(buildCron(parseSchedule(expr)), same);
+});
+
+test('times are read the way people type them', () => {
+  for (const [text, time] of Object.entries({
+    '9': '09:00', '09:30': '09:30', '9:30': '09:30', '9.30': '09:30', '930': '09:30', '2359': '23:59', ' 7 ': '07:00', '0:05': '00:05', '9：30': '09:30',
+    '': null, '24:00': null, '9:60': null, '9:3': null, 'noon': null, '12345': null,
+  })) assert.equal(parseTime(text), time, text);
+});
+
+test('weeks start on Monday', () => {
+  assert.deepEqual(weekdayNames('en', 'short').map(({ day, name }) => `${day} ${name}`), ['1 Mon', '2 Tue', '3 Wed', '4 Thu', '5 Fri', '6 Sat', '0 Sun']);
 });

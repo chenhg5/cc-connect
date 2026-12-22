@@ -9,6 +9,8 @@ export { Input, Textarea } from './Input';
 export { EmptyState } from './EmptyState';
 export { LoadError, StaleNotice } from './LoadError';
 export { Switch, SwitchField } from './Switch';
+export { Segmented } from './Segmented';
+export { TimePicker } from './TimePicker';
 export { Select } from './Select';
 export type { SelectOption } from './Select';
 export { Checkbox } from './Checkbox';

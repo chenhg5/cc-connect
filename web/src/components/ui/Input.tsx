@@ -13,41 +13,54 @@ export const fieldHeight = 'h-11 px-2.5 md:h-8';
 export const labelClass = 'block text-sm font-medium text-ink md:text-ui';
 export const hintClass = 'text-sm text-ink-2 md:text-ui';
 
+/** The hint or, when there is one, the error of a field. */
+export function FieldNote({ id, hint, error }: { id: string; hint?: ReactNode; error?: ReactNode }) {
+  if (!hint && !error) return null;
+  return <p id={id} className={cn(hintClass, error && '!text-bad')}>{error || hint}</p>;
+}
+
 interface InputProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: ReactNode;
   hint?: ReactNode;
+  /** What is wrong with the value. Takes the place of the hint. */
+  error?: ReactNode;
 }
 
-export function Input({ label, hint, className, id, ...props }: InputProps) {
+export function Input({ label, hint, error, className, id, ...props }: InputProps) {
   const autoId = useId();
   return (
     <div className="space-y-1.5">
       {label && <label htmlFor={id ?? autoId} className={labelClass}>{label}</label>}
       <input
         id={id ?? autoId}
-        aria-describedby={hint ? `${autoId}-hint` : undefined}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={hint || error ? `${autoId}-hint` : undefined}
         className={cn(fieldClass, fieldHeight, className)}
         {...props}
       />
-      {hint && <p id={`${autoId}-hint`} className={hintClass}>{hint}</p>}
+      <FieldNote id={`${autoId}-hint`} hint={hint} error={error} />
     </div>
   );
 }
 
 interface TextareaProps extends TextareaHTMLAttributes<HTMLTextAreaElement> {
   label?: string;
+  error?: ReactNode;
 }
 
-export function Textarea({ label, className, id, ...props }: TextareaProps) {
+export function Textarea({ label, error, className, id, ...props }: TextareaProps) {
   const autoId = useId();
   return (
     <div className="space-y-1.5">
       {label && <label htmlFor={id ?? autoId} className={labelClass}>{label}</label>}
       <textarea
         id={id ?? autoId}
-        className={cn(fieldClass, 'resize-none px-2.5 py-2.5 md:py-1.5', className)}
+        aria-invalid={error ? true : undefined}
+        aria-describedby={error ? `${autoId}-hint` : undefined}
+        className={cn(fieldClass, 'block resize-none px-2.5 py-2.5 md:py-1.5', className)}
         {...props}
       />
+      <FieldNote id={`${autoId}-hint`} error={error} />
     </div>
   );
 }
