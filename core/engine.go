@@ -15968,6 +15968,21 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		return true
 	}
 
+	// Return early for idle cancellable sessions before stopping the
+	// unsolicited reader so a repeated /stop has no side effects and never
+	// stalls interactiveMu waiting for background reader shutdown.
+	state.mu.Lock()
+	peekAgent := state.agentSession
+	peekBusy := state.busySession
+	peekHasPending := state.pending != nil || state.pendingUserInput != nil || len(state.pendingMessages) > 0
+	state.mu.Unlock()
+	if _, isCanceller := peekAgent.(AgentSessionCanceller); isCanceller && peekAgent != nil &&
+		peekBusy != nil && !peekBusy.Busy() && !peekHasPending &&
+		!peekBusy.GetResumeGoal() && !activeSessionGoal(peekAgent) {
+		e.interactiveMu.Unlock()
+		return false
+	}
+
 	// Stop unsolicited reader before touching state to avoid races.
 	//
 	// This call waits for the reader goroutine, and it runs while interactiveMu
@@ -16037,6 +16052,18 @@ func (e *Engine) stopInteractiveSessionWithOptions(sessionKey string, notifyQueu
 		state.mu.Unlock()
 
 		cancelErr := canceller.CancelTurn()
+		if errors.Is(cancelErr, ErrNoActiveTurn) {
+			state.mu.Lock()
+			state.turnCancelled = false
+			busySession := state.busySession
+			state.mu.Unlock()
+			if busySession != nil && busySession.ForceUnlock() {
+				slog.Info("session busy lock released after no-active-turn cancel", "session_key", sessionKey)
+				e.refreshLaneIdleClose(sessionKey, state)
+			}
+			slog.Info("agent session already idle on CancelTurn", "session_key", sessionKey)
+			return false
+		}
 		state.mu.Lock()
 		goalStore, goalSession := state.goalSessionStore, state.busySession
 		state.mu.Unlock()
