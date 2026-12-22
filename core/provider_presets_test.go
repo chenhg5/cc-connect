@@ -834,3 +834,60 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesSidehop(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var sidehop *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "sidehop" {
+			sidehop = &presets.Providers[i]
+			break
+		}
+	}
+	if sidehop == nil {
+		t.Fatal("sidehop preset not found")
+	}
+	if sidehop.InviteURL != "" {
+		t.Fatalf("sidehop invite_url = %q, want empty", sidehop.InviteURL)
+	}
+	if sidehop.Website != "https://sidehop.com" {
+		t.Fatalf("sidehop website = %q", sidehop.Website)
+	}
+
+	codex := sidehop.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("sidehop codex config missing")
+	}
+	if codex.BaseURL != "https://api.sidehop.com/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "glm-5.3" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "chat" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := sidehop.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("sidehop opencode config missing")
+	}
+	if opencode.BaseURL != "https://api.sidehop.com/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "glm-5.3" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+	if sidehop.SupportsAgent("claudecode") {
+		t.Fatal("sidehop should not offer claudecode")
+	}
+}
