@@ -1030,21 +1030,28 @@ func (s *opencodeSession) handleToolUse(raw map[string]any) {
 			return
 		}
 
-		// When a tool call is rejected (e.g. permission denied in default mode),
-		// opencode exits without generating any follow-up text. Surface the rejection
-		// reason so the engine has something meaningful to send rather than "(空响应)".
-		// This covers the common case where the user has not configured tool permissions
-		// and needs guidance to use mode="yolo" or update opencode settings.
-		if status == "error" && state != nil {
+		if status == "error" {
 			errMsg, _ := state["error"].(string)
-			if errMsg != "" {
+			if errMsg == "" {
+				return
+			}
+			success := false
+			errEvt := core.Event{Type: core.EventToolResult, ToolName: toolName, Content: truncate(errMsg, 500), ToolSuccess: &success}
+			// When a tool call is rejected (e.g. permission denied in default mode),
+			// opencode exits without generating any follow-up text. Surface the rejection
+			// reason so the engine has something meaningful to send rather than "(空响应)".
+			// This covers the common case where the user has not configured tool permissions
+			// and needs guidance to use mode="yolo" or update opencode settings.
+			// The match is opencode's own wording: a bare "permission denied" is also what
+			// an ordinary file or command failure reports, and the model answers after those.
+			if strings.Contains(errMsg, "rejected permission") {
 				slog.Info("opencodeSession: tool rejected, surfacing error as text", "tool", toolName, "error", errMsg)
-				errEvt := core.Event{Type: core.EventText, Content: errMsg}
-				select {
-				case s.events <- errEvt:
-				case <-s.ctx.Done():
-					return
-				}
+				errEvt = core.Event{Type: core.EventText, Content: errMsg}
+			}
+			select {
+			case s.events <- errEvt:
+			case <-s.ctx.Done():
+				return
 			}
 		}
 	}
