@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { shortTime } from './shortTime.js';
+import { messageTime, shortTime } from './shortTime.js';
 
 const now = new Date(2026, 11, 21, 0, 30);
 const at = (...parts) => shortTime(new Date(...parts).toISOString(), 'en', now);
@@ -19,4 +19,14 @@ test('older times show the date, with the year when it is another one', () => {
 
 test('a missing time shows nothing', () => {
   for (const missing of [undefined, '', 'nonsense', '0001-01-01T00:00:00Z']) assert.equal(shortTime(missing, 'en', now), '');
+});
+
+test('a message shows the day too when it is not from today', () => {
+  const now = new Date(2026, 11, 22, 16, 0);
+  const at = (...parts) => messageTime(new Date(...parts).toISOString(), 'en', now);
+  assert.equal(at(2026, 11, 22, 9, 5), '09:05');
+  assert.equal(at(2026, 11, 21, 23, 59), 'Yesterday 23:59');
+  assert.equal(at(2026, 11, 1, 8, 0), 'Dec 1 08:00');
+  assert.equal(messageTime('0001-01-01T00:00:00Z', 'en', now), '');
+  assert.equal(messageTime(undefined, 'en', now), '');
 });

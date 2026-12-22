@@ -243,6 +243,80 @@ html:has(dialog[open]) {
   from { opacity: 0; transform: translateY(6px); }
 }
 
+.chat-text {
+  line-height: 1.6;
+}
+.chat-text > :first-child {
+  margin-top: 0;
+}
+.chat-text > :last-child {
+  margin-bottom: 0;
+}
+.chat-text :is(h1, h2, h3, h4) {
+  margin: 1.4em 0 0.5em;
+  font-size: 1em;
+  line-height: 1.5;
+  font-weight: 600;
+}
+.chat-text :is(h1, h2) {
+  font-size: 16px;
+}
+.chat-text :is(p, ul, ol, blockquote) {
+  margin-block: 0.75em;
+}
+.chat-text li {
+  margin-block: 0.25em;
+}
+.chat-text blockquote {
+  border-left-width: 2px;
+  font-style: normal;
+  font-weight: 400;
+}
+.chat-text blockquote p::before,
+.chat-text blockquote p::after {
+  content: none;
+}
+.chat-text table {
+  font-size: 1em;
+}
+.chat-text a {
+  overflow-wrap: anywhere;
+}
+.chat-text code {
+  overflow-wrap: anywhere;
+}
+.chat-text pre code {
+  overflow-wrap: normal;
+}
+/* `prose` puts quote marks around code. */
+.chat-text code::before,
+.chat-text code::after {
+  content: none !important;
+}
+.chat-text :not(pre) > .inline-code {
+  border-radius: 4px;
+  padding: 0.15em 0.35em;
+  background: rgb(var(--gray-100));
+  font-size: 0.92em;
+  font-weight: 400;
+}
+.dark .chat-text :not(pre) > .inline-code {
+  background: rgb(var(--control));
+}
+/* Where the agent is writing. */
+.caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: rgb(var(--ink-3));
+  animation: caret 1s ease-in-out infinite alternate;
+}
+@keyframes caret {
+  to { opacity: 0.25; }
+}
+
 .typing-bubble {
   display: inline-flex;
   align-items: center;

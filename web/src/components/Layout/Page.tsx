@@ -7,6 +7,8 @@ import { cn } from '@/lib/utils';
 
 interface PageProps {
   title: string;
+  /** Says more about what the title names. */
+  subtitle?: string;
   /** Where Back leads on a phone. The sidebar does that job in a wider window. */
   back?: string;
   /** The page's main buttons, at the right of the title. */
@@ -25,7 +27,7 @@ const actionsClass = cn(
 );
 
 /** A page: a bar with its title and actions, and the content below it. */
-export default function Page({ title, back, actions, fill, className, children }: PageProps) {
+export default function Page({ title, subtitle, back, actions, fill, className, children }: PageProps) {
   const { t } = useTranslation();
 
   useEffect(() => { document.title = `${title} - CC-Connect`; }, [title]);
@@ -42,7 +44,10 @@ export default function Page({ title, back, actions, fill, className, children }
             <CaretLeftIcon size={22} />
           </Link>
         )}
-        <h1 tabIndex={-1} className={cn('min-w-0 flex-1 truncate font-semibold outline-none md:text-base', back ? 'text-base' : 'text-xl')}>{title}</h1>
+        <div className="min-w-0 flex-1">
+          <h1 tabIndex={-1} className={cn('truncate font-semibold outline-none md:text-base', back ? 'text-base' : 'text-xl', subtitle && '!leading-5')}>{title}</h1>
+          {subtitle && <p className="truncate text-xs text-ink-2">{subtitle}</p>}
+        </div>
         <RefreshButton />
         {actions && <div className={cn('flex shrink-0 items-center gap-2', actionsClass)}>{actions}</div>}
       </header>

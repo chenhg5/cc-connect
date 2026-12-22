@@ -59,7 +59,7 @@ export default function ChatList() {
             const ts = lastActive(latestSession);
 
             return (
-              <Link key={project.name} to={chatPath(project.name)}>
+              <Link key={project.name} to={chatPath(project.name, latestSession?.id)}>
                 <Card hover className="h-full flex flex-col">
                   <div className="flex items-start justify-between mb-3">
                     <div className="flex items-center gap-2">
