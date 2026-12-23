@@ -345,3 +345,62 @@ func TestACPSession_ResumeTimeoutReturnsTransientErrorWithoutFreshFallback(t *te
 		t.Fatalf("session/new must not be called on transient resume cancellation/timeout, got %v", srv.called())
 	}
 }
+
+func TestACPSession_ResumeEOFTransportErrorReturnsTransientWithoutFreshFallback(t *testing.T) {
+	clientIn, serverOut := io.Pipe()
+	serverIn, clientOut := io.Pipe()
+	srv := &acpScriptedServer{}
+	tr := newTransport(clientIn, clientOut, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tr.readLoop(ctx)
+
+	go func() {
+		br := bufio.NewReader(serverIn)
+		enc := json.NewEncoder(serverOut)
+		for {
+			line, err := br.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil || req.Method == "" {
+				continue
+			}
+			srv.record(req.Method)
+			switch req.Method {
+			case "initialize":
+				_ = enc.Encode(rpcResponseMsg{JSONRPC: "2.0", ID: req.ID, Result: initializeResult(false, true, false)})
+			case "session/resume":
+				// Simulate child process exiting while session/resume is awaiting reply,
+				// with session context still active (s.ctx.Err() == nil).
+				_ = serverOut.Close()
+				return
+			case "session/new":
+				_ = enc.Encode(rpcResponseMsg{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"sessionId": "sess-fresh"}})
+			}
+		}
+	}()
+
+	s := newHandshakeTestSession(tr)
+	err := s.handshake("sess-old", "")
+	if err == nil {
+		t.Fatal("expected transient transport error on EOF, got nil")
+	}
+	if !errors.Is(err, core.ErrSessionResumeTransient) {
+		t.Fatalf("expected errors.Is(err, core.ErrSessionResumeTransient), got %v", err)
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected errors.Is(err, io.EOF), got %v", err)
+	}
+	var rpcErr *rpcErrPayload
+	if errors.As(err, &rpcErr) {
+		t.Fatalf("local EOF must not be wrapped as *rpcErrPayload, got %v", rpcErr)
+	}
+	if srv.calledMethod("session/new") {
+		t.Fatalf("session/new must not be called when resume hits local EOF, got %v", srv.called())
+	}
+}
