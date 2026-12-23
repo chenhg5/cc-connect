@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -1405,5 +1406,41 @@ func TestHandleModel_PreservesStartupAutoCompressThresholdOnFirstSwitch(t *testi
 	}
 	if got := e.effectiveAutoCompressMaxTokens(sess); got != 400_000 {
 		t.Fatalf("session auto-compress after explicit window = %d, want 400000", got)
+	}
+}
+
+func TestHandleModel_VersionAndAutoCompressSurviveRestart(t *testing.T) {
+	sessionsPath := filepath.Join(t.TempDir(), "sessions.json")
+	p := &stubPlatformEngine{n: "feishu"}
+	ag := &sessionModelTestAgent{&apiModelTestAgent{model: "model-a", effort: "low"}}
+	e := NewEngine("proj", ag, []Platform{p}, sessionsPath, LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	e.SetAutoCompressConfigWithSource(true, 160_000, time.Minute, false)
+	api := &APIServer{engines: map[string]*Engine{"proj": e}}
+
+	key := "feishu:oc_restart_persist"
+	sess := e.sessions.GetOrCreateActive(key)
+	sess.SetAgentSessionID("existing-sid", "test")
+	sess.AddHistory("user", "hi")
+
+	if rec := postAPIModel(t, api, map[string]any{"model": "model-b", "context_window": 1_000_000}); rec.Code != http.StatusOK {
+		t.Fatalf("default switch status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if rec := postAPIModel(t, api, map[string]any{"session_key": key, "model": "model-a", "model_version": 5}); rec.Code != http.StatusOK {
+		t.Fatalf("v5 switch status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	reloaded := NewEngine("proj", &sessionModelTestAgent{&apiModelTestAgent{model: "model-b", effort: "low"}}, []Platform{p}, sessionsPath, LangEnglish)
+	reloaded.SetModelScope(ModelScopeSession)
+	reloaded.SetAutoCompressConfigWithSource(true, 800_000, time.Minute, false)
+	rs := reloaded.sessions.GetOrCreateActive(key)
+	if got := rs.GetAutoCompressMaxTokens(); got != 160_000 {
+		t.Fatalf("reloaded AutoCompressMaxTokens = %d, want 160000", got)
+	}
+	if got := reloaded.effectiveAutoCompressMaxTokens(rs); got != 160_000 {
+		t.Fatalf("reloaded effectiveAutoCompressMaxTokens = %d, want 160000", got)
+	}
+	if got := rs.GetModelVersion(); got != 5 {
+		t.Fatalf("reloaded ModelVersion = %d, want 5", got)
 	}
 }

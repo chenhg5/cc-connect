@@ -15483,18 +15483,21 @@ func (e *Engine) finishSessionModelRestart(plan sessionModelRestartPlan, interac
 	}
 	e.interactiveMu.Lock()
 	cur := e.interactiveStates[interactiveKey]
-	hasQueued := false
 	if cur != nil {
 		cur.mu.Lock()
-		hasQueued = len(cur.pendingMessages) > 0
+		if len(cur.pendingMessages) > 0 {
+			cur.mu.Unlock()
+			e.interactiveMu.Unlock()
+			go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, plan.workspaceDir, plan.lockGen, cur)
+			return
+		}
+		session.Unlock(plan.lockGen)
 		cur.mu.Unlock()
-	}
-	e.interactiveMu.Unlock()
-	if hasQueued {
-		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, plan.workspaceDir, plan.lockGen, cur)
+		e.interactiveMu.Unlock()
 		return
 	}
 	session.Unlock(plan.lockGen)
+	e.interactiveMu.Unlock()
 }
 
 // SetSessionModelConfig pins model, reasoning effort, and/or context window to
