@@ -706,6 +706,13 @@ type ReasoningEffortSwitcher interface {
 	AvailableReasoningEfforts() []string
 }
 
+// ModelAwareReasoningEffortSwitcher is an optional extension of
+// ReasoningEffortSwitcher for agents whose valid effort levels depend on the
+// target model, allowing validation without mutating the agent's default model.
+type ModelAwareReasoningEffortSwitcher interface {
+	AvailableReasoningEffortsForModel(model string) []string
+}
+
 // ModelOption describes a selectable model.
 type ModelOption struct {
 	Name             string // model identifier passed to CLI

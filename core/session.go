@@ -104,6 +104,11 @@ type Session struct {
 	// "use the agent's default effort". Never set under the default global scope.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 
+	// ContextWindow is the model context window (in tokens) pinned to this
+	// session when updated dynamically through the management API. Zero means
+	// "use the engine's configured/default context window".
+	ContextWindow int `json:"context_window,omitempty"`
+
 	mu                 sync.Mutex `json:"-"`
 	busy               bool       `json:"-"`
 	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
@@ -520,6 +525,26 @@ func (s *Session) GetReasoningEffort() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ReasoningEffort
+}
+
+// SetContextWindow pins the model context window (in tokens) to this session.
+// Negative values are clamped to 0 (meaning "use engine default"). Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetContextWindow(tokens int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tokens < 0 {
+		tokens = 0
+	}
+	s.ContextWindow = tokens
+}
+
+// GetContextWindow atomically reads the model context window pinned to this
+// session. Zero means "use engine default".
+func (s *Session) GetContextWindow() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ContextWindow
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.

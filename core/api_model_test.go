@@ -929,3 +929,276 @@ func TestHandleModel_StaleCmdReasoningRejectedAfterConcurrentModelSwitch(t *test
 		t.Fatalf("unexpected mismatched state after concurrent switch: (%q, %q)", m, ef)
 	}
 }
+
+type sessionModelTestAgent struct {
+	*apiModelTestAgent
+}
+
+func (a *sessionModelTestAgent) StartSessionWithModel(ctx context.Context, sessionID, model string) (AgentSession, error) {
+	return a.StartSessionWithReasoningEffort(ctx, sessionID, model, "")
+}
+
+func (a *sessionModelTestAgent) StartSessionWithReasoningEffort(_ context.Context, sessionID, model, effort string) (AgentSession, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	id := sessionID
+	if id == "" {
+		id = fmt.Sprintf("sess-%d", len(a.launches)+1)
+	}
+	effModel := model
+	if effModel == "" {
+		effModel = GetProviderModel(a.providers, a.activeProviderIdxLocked(), a.model)
+	}
+	effEffort := effort
+	if effEffort == "" {
+		effEffort = a.effort
+	}
+	sess := newControllableSession(id)
+	sess.model = effModel
+	sess.reasoningEffort = effEffort
+	if a.autoReply {
+		sess.events <- Event{Type: EventResult, Content: "ok", Done: true}
+	}
+	a.launches = append(a.launches, apiModelRecordingLaunch{
+		resumeID:       sessionID,
+		model:          effModel,
+		rawModel:       a.model,
+		effort:         effEffort,
+		activeProvider: a.activeProvider,
+		session:        sess,
+	})
+	return sess, nil
+}
+
+func (a *sessionModelTestAgent) AvailableReasoningEffortsForModel(model string) []string {
+	a.mu.Lock()
+	fn := a.effortsFn
+	a.mu.Unlock()
+	if fn != nil {
+		return fn(model)
+	}
+	if model == "model-no-effort" {
+		return nil
+	}
+	return []string{"low", "medium", "high", "xhigh"}
+}
+
+func TestHandleModel_SessionKeyPinsOnlyTargetSession(t *testing.T) {
+	p := &stubPlatformEngine{n: "feishu"}
+	ag := &sessionModelTestAgent{&apiModelTestAgent{model: "model-a", effort: "low"}}
+	e := NewEngine("proj", ag, []Platform{p}, "", LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	api := &APIServer{engines: map[string]*Engine{"proj": e}}
+
+	keyA := "feishu:oc_a"
+	keyB := "feishu:oc_b"
+	sessA := e.sessions.GetOrCreateActive(keyA)
+	genA, ok := sessA.TryLock()
+	if !ok {
+		t.Fatal("TryLock A failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(keyA, p, "ctxA", sessA, e.sessions, nil, "", keyA)
+	sessA.Unlock(genA)
+	firstA := ag.recordedLaunches()[0].session
+
+	rec := postAPIModel(t, api, map[string]any{
+		"session_key": keyB,
+		"model":       "model-b",
+		"effort":      "high",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Model    string `json:"model"`
+		Effort   string `json:"effort"`
+		Deferred bool   `json:"deferred"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if got.Model != "model-b" || got.Effort != "high" || got.Deferred {
+		t.Fatalf("got %+v, want model-b/high deferred=false", got)
+	}
+	if ag.GetModel() != "model-a" || ag.GetReasoningEffort() != "low" {
+		t.Fatalf("default mutated: %s/%s", ag.GetModel(), ag.GetReasoningEffort())
+	}
+	if isClosed(firstA.closed) {
+		t.Fatal("session A was unexpectedly recycled by session B switch")
+	}
+
+	sessB := e.sessions.GetOrCreateActive(keyB)
+	genB, ok := sessB.TryLock()
+	if !ok {
+		t.Fatal("TryLock B failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(keyB, p, "ctxB", sessB, e.sessions, nil, "", keyB)
+	sessB.Unlock(genB)
+	launches := ag.recordedLaunches()
+	if len(launches) != 2 || launches[1].model != "model-b" || launches[1].effort != "high" {
+		t.Fatalf("unexpected launches: %+v", launches)
+	}
+
+	genA2, ok := sessA.TryLock()
+	if !ok {
+		t.Fatal("TryLock A2 failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(keyA, p, "ctxA", sessA, e.sessions, nil, "", keyA)
+	sessA.Unlock(genA2)
+	if isClosed(firstA.closed) {
+		t.Fatal("session A did not reuse its original live session")
+	}
+}
+
+func TestHandleModel_SessionKeyDeferredWhileBusy(t *testing.T) {
+	p := &stubPlatformEngine{n: "feishu"}
+	ag := &sessionModelTestAgent{&apiModelTestAgent{model: "model-a", effort: "low"}}
+	e := NewEngine("proj", ag, []Platform{p}, "", LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	api := &APIServer{engines: map[string]*Engine{"proj": e}}
+
+	key := "feishu:oc_busy"
+	sess := e.sessions.GetOrCreateActive(key)
+	gen, ok := sess.TryLock()
+	if !ok {
+		t.Fatal("TryLock failed")
+	}
+	state := e.getOrCreateInteractiveStateWith(key, p, "ctx", sess, e.sessions, nil, "", key)
+	first := ag.recordedLaunches()[0].session
+
+	rec := postAPIModel(t, api, map[string]any{
+		"session_key": key,
+		"model":       "model-b",
+		"effort":      "high",
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var got struct {
+		Deferred bool `json:"deferred"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("decode: %v", err)
+	}
+	if !got.Deferred {
+		t.Fatal("expected deferred=true while turn is busy")
+	}
+	if isClosed(first.closed) {
+		t.Fatal("in-flight session was closed prematurely")
+	}
+
+	first.events <- Event{Type: EventResult, Content: "done", Done: true}
+	e.processInteractiveEvents(state, sess, e.sessions, key, "m1", time.Now(), nil, nil, "ctx", gen)
+	if !e.drainPendingMessages(state, sess, e.sessions, key, gen) {
+		t.Fatal("drainPendingMessages did not unlock")
+	}
+	if !isClosed(first.closed) {
+		t.Fatal("busy session was not recycled after turn completed")
+	}
+
+	gen2, ok := sess.TryLock()
+	if !ok {
+		t.Fatal("TryLock 2 failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(key, p, "ctx", sess, e.sessions, nil, "", key)
+	sess.Unlock(gen2)
+	launches := ag.recordedLaunches()
+	if len(launches) != 2 || launches[1].model != "model-b" || launches[1].effort != "high" {
+		t.Fatalf("next turn did not start on model-b/high: %+v", launches)
+	}
+}
+
+func TestHandleModel_SessionScopeDefaultPreservesExistingSessions(t *testing.T) {
+	p := &stubPlatformEngine{n: "feishu"}
+	ag := &sessionModelTestAgent{&apiModelTestAgent{model: "model-a", effort: "low"}}
+	e := NewEngine("proj", ag, []Platform{p}, "", LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	e.SetAutoCompressConfig(true, 100_000, time.Minute)
+	api := &APIServer{engines: map[string]*Engine{"proj": e}}
+
+	keyA := "feishu:oc_existing"
+	sessA := e.sessions.GetOrCreateActive(keyA)
+	genA, ok := sessA.TryLock()
+	if !ok {
+		t.Fatal("TryLock A failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(keyA, p, "ctxA", sessA, e.sessions, nil, "", keyA)
+	sessA.Unlock(genA)
+	firstA := ag.recordedLaunches()[0].session
+
+	rec := postAPIModel(t, api, map[string]any{
+		"model":          "model-b",
+		"effort":         "high",
+		"context_window": 200_000,
+	})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	if isClosed(firstA.closed) {
+		t.Fatal("default switch recycled existing session A under model_scope=session")
+	}
+	if sessA.GetModel() != "model-a" || sessA.GetReasoningEffort() != "low" {
+		t.Fatalf("session A was not snapshotted: %s/%s", sessA.GetModel(), sessA.GetReasoningEffort())
+	}
+
+	genA2, ok := sessA.TryLock()
+	if !ok {
+		t.Fatal("TryLock A2 failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(keyA, p, "ctxA", sessA, e.sessions, nil, "", keyA)
+	sessA.Unlock(genA2)
+	if isClosed(firstA.closed) {
+		t.Fatal("existing session A recycled on subsequent turn after default switch")
+	}
+
+	keyC := "feishu:oc_new"
+	sessC := e.sessions.GetOrCreateActive(keyC)
+	genC, ok := sessC.TryLock()
+	if !ok {
+		t.Fatal("TryLock C failed")
+	}
+	_ = e.getOrCreateInteractiveStateWith(keyC, p, "ctxC", sessC, e.sessions, nil, "", keyC)
+	sessC.Unlock(genC)
+	launches := ag.recordedLaunches()
+	if len(launches) != 2 || launches[1].model != "model-b" || launches[1].effort != "high" {
+		t.Fatalf("new session C did not inherit new default: %+v", launches)
+	}
+}
+
+func TestHandleModel_ContextWindowValidationAndDynamicAutoCompress(t *testing.T) {
+	p := &stubPlatformEngine{n: "feishu"}
+	ag := &sessionModelTestAgent{&apiModelTestAgent{model: "model-a", effort: "low"}}
+	e := NewEngine("proj", ag, []Platform{p}, "", LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	e.SetAutoCompressConfig(true, 100_000, time.Minute)
+	api := &APIServer{engines: map[string]*Engine{"proj": e}}
+
+	bad := postAPIModel(t, api, map[string]any{"context_window": -1})
+	if bad.Code != http.StatusBadRequest {
+		t.Fatalf("negative context_window status = %d, want 400, body = %s", bad.Code, bad.Body.String())
+	}
+
+	okRec := postAPIModel(t, api, map[string]any{"context_window": 250_000})
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("status = %d, body = %s", okRec.Code, okRec.Body.String())
+	}
+	if got := e.effectiveAutoCompressMaxTokens(nil); got != 200_000 {
+		t.Fatalf("effective default auto-compress = %d, want 200000", got)
+	}
+
+	key := "feishu:oc_cw"
+	sessRec := postAPIModel(t, api, map[string]any{
+		"session_key":    key,
+		"context_window": 500_000,
+	})
+	if sessRec.Code != http.StatusOK {
+		t.Fatalf("session context_window status = %d, body = %s", sessRec.Code, sessRec.Body.String())
+	}
+	sess := e.sessions.GetOrCreateActive(key)
+	if got := e.effectiveAutoCompressMaxTokens(sess); got != 400_000 {
+		t.Fatalf("effective session auto-compress = %d, want 400000", got)
+	}
+	if got := e.effectiveAutoCompressMaxTokens(nil); got != 200_000 {
+		t.Fatalf("default auto-compress changed by session update: %d", got)
+	}
+}

@@ -13,9 +13,11 @@ const modelUpdateBodyLimit = 16 << 10
 
 // ModelUpdateRequest is the JSON body for POST /model.
 type ModelUpdateRequest struct {
-	Project string  `json:"project,omitempty"`
-	Model   *string `json:"model,omitempty"`
-	Effort  *string `json:"effort,omitempty"`
+	Project       string  `json:"project,omitempty"`
+	SessionKey    string  `json:"session_key,omitempty"`
+	Model         *string `json:"model,omitempty"`
+	Effort        *string `json:"effort,omitempty"`
+	ContextWindow *int    `json:"context_window,omitempty"`
 }
 
 func (s *APIServer) resolveModelEngine(project string) (*Engine, int, string) {
@@ -38,8 +40,9 @@ func (s *APIServer) resolveModelEngine(project string) (*Engine, int, string) {
 	return nil, http.StatusBadRequest, "project is required (multiple projects configured)"
 }
 
-// handleModel serves POST /model: updates the runtime model and/or reasoning
-// effort on the target engine, persists the selection, and arranges for warm or
+// handleModel serves POST /model: updates the runtime model, reasoning effort,
+// and/or context window on the target engine (or on one session when
+// session_key is provided), persists the selection, and arranges for warm or
 // busy sessions to pick up the new configuration on their next turn without
 // interrupting an in-flight turn.
 func (s *APIServer) handleModel(w http.ResponseWriter, r *http.Request) {
@@ -55,8 +58,12 @@ func (s *APIServer) handleModel(w http.ResponseWriter, r *http.Request) {
 		apiJSON(w, http.StatusBadRequest, map[string]string{"error": "invalid JSON: " + err.Error()})
 		return
 	}
-	if req.Model == nil && req.Effort == nil {
-		apiJSON(w, http.StatusBadRequest, map[string]string{"error": "model or effort is required"})
+	if req.Model == nil && req.Effort == nil && req.ContextWindow == nil {
+		apiJSON(w, http.StatusBadRequest, map[string]string{"error": "model, effort, or context_window is required"})
+		return
+	}
+	if req.ContextWindow != nil && *req.ContextWindow < 0 {
+		apiJSON(w, http.StatusBadRequest, map[string]string{"error": "context_window cannot be negative"})
 		return
 	}
 
@@ -66,7 +73,25 @@ func (s *APIServer) handleModel(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	appliedModel, appliedEffort, err := engine.SetRuntimeModelAndEffort(req.Model, req.Effort)
+	if sessionKey := strings.TrimSpace(req.SessionKey); sessionKey != "" {
+		appliedModel, appliedEffort, deferred, err := engine.SetSessionModelConfig(sessionKey, req.Model, req.Effort, req.ContextWindow)
+		if err != nil {
+			code := http.StatusInternalServerError
+			if errors.Is(err, ErrInvalidModelUpdate) {
+				code = http.StatusBadRequest
+			}
+			apiJSON(w, code, map[string]string{"error": err.Error()})
+			return
+		}
+		apiJSON(w, http.StatusOK, map[string]any{
+			"model":    appliedModel,
+			"effort":   appliedEffort,
+			"deferred": deferred,
+		})
+		return
+	}
+
+	appliedModel, appliedEffort, err := engine.SetRuntimeModelConfig(req.Model, req.Effort, req.ContextWindow)
 	if err != nil {
 		code := http.StatusInternalServerError
 		if errors.Is(err, ErrInvalidModelUpdate) {
