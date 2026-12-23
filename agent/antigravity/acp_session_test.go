@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -490,8 +491,22 @@ func TestAgyACPHelperProcess(t *testing.T) {
 		case "initialize":
 			respond(request.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity ACP Server", "version": "1.5.13"}})
 		case "session/new", "session/resume":
+			if request.Method == "session/resume" {
+				switch os.Getenv("CC_AGY_RESUME_MODE") {
+				case "hang":
+					time.Sleep(2 * time.Second)
+					return
+				case "not_found":
+					write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32001, "message": "session not found"}})
+					continue
+				}
+			}
 			respond(request.ID, map[string]any{"sessionId": "fixture-session"})
 		case "session/set_model", "session/set_config_option", "session/set_mode":
+			if request.Method == "session/set_model" && os.Getenv("CC_AGY_RESUME_MODE") == "set_model_hang" {
+				time.Sleep(2 * time.Second)
+				return
+			}
 			switch os.Getenv("CC_AGY_OPTION_REPLY") {
 			case "unsupported":
 				write(map[string]any{"jsonrpc": "2.0", "id": request.ID, "error": map[string]any{"code": -32603, "message": "method not supported by this agent"}})
@@ -2201,4 +2216,79 @@ func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.
 			t.Fatalf("got errCount=%d resultCount=%d, want 1 and 1", errCount, resultCount)
 		}
 	})
+}
+
+func TestAgyACP_ResumeTimeoutMarksTransient(t *testing.T) {
+	origTimeout := agyACPCallTimeout
+	agyACPCallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { agyACPCallTimeout = origTimeout })
+
+	ag := &Agent{
+		cmd:          os.Args[0],
+		cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
+		workDir:      t.TempDir(),
+		mode:         "default",
+		activeIdx:    -1,
+		configEnv:    []string{"CC_AGY_ACP_FIXTURE=1", "CC_AGY_RESUME_MODE=hang"},
+	}
+	s, callErr := ag.StartSession(context.Background(), "fixture-session")
+	if callErr == nil && s != nil {
+		_ = s.Close()
+	}
+	if callErr == nil {
+		t.Fatal("expected resume timeout error")
+	}
+	if !errors.Is(callErr, core.ErrSessionResumeTransient) {
+		t.Fatalf("expected errors.Is(err, core.ErrSessionResumeTransient), got %v", callErr)
+	}
+	if !strings.Contains(callErr.Error(), "antigravity ACP session/resume timed out") {
+		t.Fatalf("timeout message changed unexpectedly: %q", callErr.Error())
+	}
+}
+
+func TestAgyACP_ResumeRPCErrorIsNotTransient(t *testing.T) {
+	ag := &Agent{
+		cmd:          os.Args[0],
+		cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
+		workDir:      t.TempDir(),
+		mode:         "default",
+		activeIdx:    -1,
+		configEnv:    []string{"CC_AGY_ACP_FIXTURE=1", "CC_AGY_RESUME_MODE=not_found"},
+	}
+	s, callErr := ag.StartSession(context.Background(), "missing-session")
+	if callErr == nil && s != nil {
+		_ = s.Close()
+	}
+	if callErr == nil {
+		t.Fatal("expected RPC error for missing session")
+	}
+	if errors.Is(callErr, core.ErrSessionResumeTransient) {
+		t.Fatalf("JSON-RPC session-not-found must not be marked transient, got %v", callErr)
+	}
+}
+
+func TestAgyACP_ResumeSetModelTimeoutMarksTransient(t *testing.T) {
+	origTimeout := agyACPCallTimeout
+	agyACPCallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { agyACPCallTimeout = origTimeout })
+
+	ag := &Agent{
+		cmd:          os.Args[0],
+		cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
+		workDir:      t.TempDir(),
+		model:        "gemini-test",
+		mode:         "default",
+		activeIdx:    -1,
+		configEnv:    []string{"CC_AGY_ACP_FIXTURE=1", "CC_AGY_RESUME_MODE=set_model_hang"},
+	}
+	s, callErr := ag.StartSession(context.Background(), "fixture-session")
+	if callErr == nil && s != nil {
+		_ = s.Close()
+	}
+	if callErr == nil {
+		t.Fatal("expected set_model timeout error")
+	}
+	if !errors.Is(callErr, core.ErrSessionResumeTransient) {
+		t.Fatalf("set_model failure after session/resume must be marked transient, got %v", callErr)
+	}
 }

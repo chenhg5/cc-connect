@@ -222,25 +222,54 @@ func (s *agyACPSession) initializeACP(resumeID string) error {
 	return s.initializeACPSession(resumeID, false)
 }
 
+type agyACPTransientResumeError struct {
+	err error
+}
+
+func (e agyACPTransientResumeError) Error() string { return e.err.Error() }
+
+func (e agyACPTransientResumeError) Unwrap() []error {
+	return []error{e.err, core.ErrSessionResumeTransient}
+}
+
+func wrapAgyACPTransientResume(err error) error {
+	if err == nil {
+		return nil
+	}
+	return agyACPTransientResumeError{err: err}
+}
+
+var agyACPCallTimeout = 45 * time.Second
+
 func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize bool) error {
+	resuming := resumeID != "" && resumeID != core.ContinueSession
 	if !skipInitialize {
 		initResult, err := s.callACP("initialize", map[string]any{
 			"protocolVersion": 1, "clientCapabilities": map[string]any{},
 			"clientInfo": map[string]any{"name": "cc-connect", "version": "1"},
 		})
 		if err != nil {
+			if resuming {
+				return wrapAgyACPTransientResume(err)
+			}
 			return err
 		}
 		s.supportsClose = parseInitSupportsSessionClose(initResult)
 	}
 	method := "session/new"
 	params := map[string]any{"cwd": s.workDir, "mcpServers": []any{}}
-	if resumeID != "" && resumeID != core.ContinueSession {
+	if resuming {
 		method = "session/resume"
 		params["sessionId"] = resumeID
 	}
 	reply, err := s.callACP(method, params)
 	if err != nil {
+		if resuming {
+			var rpcErr *agyACPRPCError
+			if !errors.As(err, &rpcErr) {
+				return wrapAgyACPTransientResume(err)
+			}
+		}
 		return err
 	}
 	var created struct {
@@ -252,16 +281,25 @@ func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize boo
 	s.chatID.Store(created.SessionID)
 	if s.model != "" {
 		if err := s.setACPOption("session/set_model", map[string]any{"sessionId": created.SessionID, "modelId": s.model}, true); err != nil {
+			if resuming {
+				return wrapAgyACPTransientResume(err)
+			}
 			return err
 		}
 	}
 	if s.effort != "" {
 		if err := s.setACPOption("session/set_config_option", map[string]any{"sessionId": created.SessionID, "configId": "thought_level", "value": s.effort}, true); err != nil {
+			if resuming {
+				return wrapAgyACPTransientResume(err)
+			}
 			return err
 		}
 	}
 	if s.mode != "yolo" {
 		if err := s.setACPOption("session/set_mode", map[string]any{"sessionId": created.SessionID, "modeId": s.mode}, s.mode == "" || s.mode == "default"); err != nil {
+			if resuming {
+				return wrapAgyACPTransientResume(err)
+			}
 			return err
 		}
 	}
@@ -311,7 +349,7 @@ func (s *agyACPSession) requestACP(method string, params any) (string, map[strin
 }
 
 func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, error) {
-	return s.callACPWithTimeout(method, params, 45*time.Second)
+	return s.callACPWithTimeout(method, params, agyACPCallTimeout)
 }
 
 func (s *agyACPSession) callACPWithTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {

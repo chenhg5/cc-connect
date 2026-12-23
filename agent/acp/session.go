@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -205,10 +206,38 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 	return s, nil
 }
 
+type acpTransientResumeError struct {
+	err error
+}
+
+func (e acpTransientResumeError) Error() string { return e.err.Error() }
+
+func (e acpTransientResumeError) Unwrap() []error {
+	return []error{e.err, core.ErrSessionResumeTransient}
+}
+
+func isTransientACPResumeErr(ctxErr, err error) bool {
+	if ctxErr != nil {
+		return true
+	}
+	var transportErr *acpTransportError
+	if errors.As(err, &transportErr) ||
+		errors.Is(err, io.EOF) ||
+		errors.Is(err, io.ErrUnexpectedEOF) ||
+		errors.Is(err, core.ErrSessionResumeTransient) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // handshake runs initialize → optional authenticate → session/load or
 // session/new, and caches any modes the server advertises so
 // SetLiveMode / PermissionModes can answer correctly.
 func (s *acpSession) handshake(resumeSessionID string, authMethod string) error {
+	resuming := resumeSessionID != "" && resumeSessionID != core.ContinueSession
 	initParams := map[string]any{
 		"protocolVersion": 1,
 		"clientCapabilities": map[string]any{
@@ -232,7 +261,11 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 	}
 	res, err := s.tr.call(s.ctx, "initialize", initParams)
 	if err != nil {
-		return fmt.Errorf("acp: initialize: %w", err)
+		wrapped := fmt.Errorf("acp: initialize: %w", err)
+		if resuming && isTransientACPResumeErr(s.ctx.Err(), err) {
+			return acpTransientResumeError{err: wrapped}
+		}
+		return wrapped
 	}
 
 	var initOut acpInitializeResult
@@ -255,7 +288,11 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 		if _, err := s.tr.call(s.ctx, "authenticate", map[string]any{
 			"methodId": authMethod,
 		}); err != nil {
-			return fmt.Errorf("acp: authenticate (%s): %w", authMethod, err)
+			wrapped := fmt.Errorf("acp: authenticate (%s): %w", authMethod, err)
+			if resuming && isTransientACPResumeErr(s.ctx.Err(), err) {
+				return acpTransientResumeError{err: wrapped}
+			}
+			return wrapped
 		}
 		slog.Debug("acp: authenticated", "method_id", authMethod)
 	}
@@ -292,6 +329,9 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 				"mcpServers": []any{},
 			})
 			if err != nil {
+				if isTransientACPResumeErr(s.ctx.Err(), err) {
+					return acpTransientResumeError{err: err}
+				}
 				slog.Warn("acp: session resume failed, starting new session",
 					"method", resumeMethod, "error", err)
 			} else {

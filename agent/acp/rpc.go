@@ -12,9 +12,17 @@ import (
 	"sync/atomic"
 )
 
+type acpTransportError struct {
+	err error
+}
+
+func (e *acpTransportError) Error() string { return e.err.Error() }
+func (e *acpTransportError) Unwrap() error { return e.err }
+
 type rpcOutcome struct {
-	result json.RawMessage
-	err    *rpcErrPayload
+	result   json.RawMessage
+	err      *rpcErrPayload
+	localErr error
 }
 
 type rpcErrPayload struct {
@@ -158,10 +166,10 @@ func (t *transport) completePending(id json.RawMessage, result json.RawMessage, 
 func (t *transport) cancelAll(err error) {
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
-	msg := err.Error()
+	localErr := &acpTransportError{err: err}
 	for k, ch := range t.pending {
 		select {
-		case ch <- rpcOutcome{err: &rpcErrPayload{Code: -32000, Message: msg}}:
+		case ch <- rpcOutcome{localErr: localErr}:
 		default:
 		}
 		delete(t.pending, k)
@@ -186,7 +194,7 @@ func (t *transport) call(ctx context.Context, method string, params any) (json.R
 		t.pendingMu.Lock()
 		delete(t.pending, key)
 		t.pendingMu.Unlock()
-		return nil, fmt.Errorf("acp: write %s: %w", method, err)
+		return nil, &acpTransportError{err: fmt.Errorf("acp: write %s: %w", method, err)}
 	}
 	select {
 	case <-ctx.Done():
@@ -195,6 +203,9 @@ func (t *transport) call(ctx context.Context, method string, params any) (json.R
 		t.pendingMu.Unlock()
 		return nil, ctx.Err()
 	case out := <-ch:
+		if out.localErr != nil {
+			return nil, out.localErr
+		}
 		if out.err != nil {
 			return nil, out.err
 		}
