@@ -104,6 +104,20 @@ type Session struct {
 	// "use the agent's default effort". Never set under the default global scope.
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 
+	// ContextWindow is the model context window (in tokens) pinned to this
+	// session when updated dynamically through the management API. Zero means
+	// "use the engine's configured/default context window".
+	ContextWindow int `json:"context_window,omitempty"`
+
+	// AutoCompressMaxTokens is the snapshotted engine auto-compress threshold
+	// captured before a default model switch when no explicit ContextWindow was
+	// set. Zero means "use ContextWindow or engine default".
+	AutoCompressMaxTokens int `json:"auto_compress_max_tokens,omitempty"`
+
+	// ModelVersion is the monotonic version of the latest applied per-session
+	// model update. Zero means unversioned.
+	ModelVersion int64 `json:"model_version,omitempty"`
+
 	mu                 sync.Mutex `json:"-"`
 	busy               bool       `json:"-"`
 	busySince          time.Time  `json:"-"` // custom 2026-09-12: when the busy lock was acquired (stale-lock self-heal)
@@ -520,6 +534,90 @@ func (s *Session) GetReasoningEffort() string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return s.ReasoningEffort
+}
+
+// SetContextWindow pins the model context window (in tokens) to this session.
+// Negative values are clamped to 0 (meaning "use engine default"). Callers are
+// expected to call SessionManager.Save() afterwards.
+func (s *Session) SetContextWindow(tokens int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tokens < 0 {
+		tokens = 0
+	}
+	s.ContextWindow = tokens
+	if tokens > 0 {
+		s.AutoCompressMaxTokens = 0
+	}
+}
+
+// GetContextWindow atomically reads the model context window pinned to this
+// session. Zero means "use engine default".
+func (s *Session) GetContextWindow() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ContextWindow
+}
+
+// SetAutoCompressMaxTokens pins a snapshotted auto-compress threshold (in
+// tokens) to this session. Negative values are clamped to 0.
+func (s *Session) SetAutoCompressMaxTokens(tokens int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if tokens < 0 {
+		tokens = 0
+	}
+	s.AutoCompressMaxTokens = tokens
+}
+
+// GetAutoCompressMaxTokens atomically reads the snapshotted auto-compress
+// threshold pinned to this session. Zero means "use ContextWindow or default".
+func (s *Session) GetAutoCompressMaxTokens() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.AutoCompressMaxTokens
+}
+
+// GetModelVersion atomically reads the latest applied per-session model update
+// version. Zero means unversioned.
+func (s *Session) GetModelVersion() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ModelVersion
+}
+
+// ApplyVersionedModelConfig atomically updates the session's model, reasoning
+// effort, and/or context window when version is not older than (or duplicate of)
+// the session's recorded ModelVersion.
+func (s *Session) ApplyVersionedModelConfig(model *string, effort *string, contextWindow *int, version int64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if version > 0 && version < s.ModelVersion {
+		return false
+	}
+	if version > 0 && version == s.ModelVersion && strings.TrimSpace(s.Model) != "" {
+		return false
+	}
+	if model != nil {
+		s.Model = strings.TrimSpace(*model)
+	}
+	if effort != nil {
+		s.ReasoningEffort = strings.ToLower(strings.TrimSpace(*effort))
+	}
+	if contextWindow != nil {
+		tokens := *contextWindow
+		if tokens < 0 {
+			tokens = 0
+		}
+		s.ContextWindow = tokens
+		if tokens > 0 {
+			s.AutoCompressMaxTokens = 0
+		}
+	}
+	if version > s.ModelVersion {
+		s.ModelVersion = version
+	}
+	return true
 }
 
 // SetAgentSessionID atomically sets the agent session ID and agent type.
@@ -1585,6 +1683,9 @@ func (sm *SessionManager) saveLocked() {
 			AgentCwd:                      s.AgentCwd,
 			Model:                         s.Model,
 			ReasoningEffort:               s.ReasoningEffort,
+			ContextWindow:                 s.ContextWindow,
+			AutoCompressMaxTokens:         s.AutoCompressMaxTokens,
+			ModelVersion:                  s.ModelVersion,
 			PastAgentSessionIDs:           append([]string(nil), s.PastAgentSessionIDs...),
 			HiddenFromList:                s.HiddenFromList,
 			HistoryBootstrappedAgentType:  s.HistoryBootstrappedAgentType,
