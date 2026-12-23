@@ -130,6 +130,7 @@ type agyACPStandbySlot struct {
 	spec          agyACPStandbySpec
 	cmd           *exec.Cmd
 	stdin         io.WriteCloser
+	stderrTail    *acpStderrTail
 	cancel        context.CancelFunc
 	exited        chan struct{}
 	stopCh        chan struct{}
@@ -155,6 +156,8 @@ func newAgyACPStandbySlot(spec agyACPStandbySpec, onUnexpectedExit func(*agyACPS
 	cmd.Dir = spec.WorkDir
 	cmd.Env = append([]string(nil), spec.Env...)
 	cmd.WaitDelay = time.Second
+	stderrTail := newACPSterrTail(agyACPStderrTailBytes)
+	cmd.Stderr = stderrTail
 
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -174,10 +177,11 @@ func newAgyACPStandbySlot(spec agyACPStandbySpec, onUnexpectedExit func(*agyACPS
 	}
 
 	slot := &agyACPStandbySlot{
-		spec:      spec,
-		cmd:       cmd,
-		stdin:     stdin,
-		cancel:    procCancel,
+		spec:       spec,
+		cmd:        cmd,
+		stdin:      stdin,
+		stderrTail: stderrTail,
+		cancel:     procCancel,
 		exited:    make(chan struct{}),
 		stopCh:    make(chan struct{}),
 		state:     standbySlotWarming,

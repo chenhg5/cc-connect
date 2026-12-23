@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -73,6 +74,125 @@ func (e *agyACPRPCError) Error() string {
 	return fmt.Sprintf("%d: %s", e.Code, e.Message)
 }
 
+// agyACPCallTimeout bounds each ACP control RPC (initialize, session/new, etc.).
+var agyACPCallTimeout = 45 * time.Second
+
+// errAgyACPTimeout marks RPC timeouts so callers can avoid retrying slow hangs.
+var errAgyACPTimeout = errors.New("timed out")
+
+const (
+	agyACPStderrTailBytes    = 2048
+	agyACPStderrMaxLineBytes = 4096
+)
+
+var (
+	acpBearerTokenRe = regexp.MustCompile(`(?i)(Bearer\s+)[^\s"']+`)
+	acpKVSecretRe    = regexp.MustCompile(`(?i)\b(token|api[_-]?key|password|secret|authorization)(\s*[=:]\s*)([^\s"',;]+)`)
+)
+
+func redactACPSterr(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	s = acpBearerTokenRe.ReplaceAllString(s, "${1}[redacted]")
+	s = acpKVSecretRe.ReplaceAllString(s, "${1}${2}[redacted]")
+	return s
+}
+
+type acpStderrTail struct {
+	mu          sync.Mutex
+	max         int
+	lines       []string
+	totalBytes  int
+	pending     []byte
+	discardLine bool
+}
+
+func newACPSterrTail(max int) *acpStderrTail {
+	if max <= 0 {
+		max = agyACPStderrTailBytes
+	}
+	return &acpStderrTail{max: max}
+}
+
+func (t *acpStderrTail) pushRedactedLineLocked(raw string) {
+	line := strings.TrimRight(raw, "\r")
+	if strings.TrimSpace(line) == "" {
+		return
+	}
+	redacted := redactACPSterr(line)
+	if len(redacted) > t.max {
+		redacted = "[redacted oversized stderr line]"
+	}
+	lineLen := len(redacted)
+	if len(t.lines) > 0 {
+		lineLen++
+	}
+	t.lines = append(t.lines, redacted)
+	t.totalBytes += lineLen
+	for len(t.lines) > 0 && t.totalBytes > t.max {
+		removed := len(t.lines[0])
+		t.lines = t.lines[1:]
+		if len(t.lines) > 0 {
+			removed++
+		}
+		t.totalBytes -= removed
+	}
+}
+
+func (t *acpStderrTail) Write(p []byte) (int, error) {
+	if t == nil || len(p) == 0 {
+		return len(p), nil
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for _, b := range p {
+		if b == '\n' {
+			if t.discardLine {
+				t.discardLine = false
+				t.pending = t.pending[:0]
+				t.pushRedactedLineLocked("[oversized stderr line omitted]")
+				continue
+			}
+			line := string(t.pending)
+			t.pending = t.pending[:0]
+			t.pushRedactedLineLocked(line)
+			continue
+		}
+		if t.discardLine {
+			continue
+		}
+		t.pending = append(t.pending, b)
+		if len(t.pending) > agyACPStderrMaxLineBytes {
+			t.pending = t.pending[:0]
+			t.discardLine = true
+		}
+	}
+	return len(p), nil
+}
+
+func (t *acpStderrTail) String() string {
+	if t == nil {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	out := make([]string, len(t.lines))
+	copy(out, t.lines)
+	if len(t.pending) > 0 && !t.discardLine {
+		line := strings.TrimRight(string(t.pending), "\r")
+		if strings.TrimSpace(line) != "" {
+			redacted := redactACPSterr(line)
+			if len(redacted) > t.max {
+				redacted = "[redacted oversized stderr line]"
+			}
+			out = append(out, redacted)
+		}
+	}
+	return strings.TrimSpace(strings.Join(out, "\n"))
+}
+
 const (
 	agyACPDefaultTurnTimeout = 15 * time.Minute
 	agyACPSettlementTimeout  = 45 * time.Second
@@ -123,6 +243,8 @@ type agyACPSession struct {
 	cmd                   *exec.Cmd
 	standby               *agyACPStandbyPool
 	standbySpec           agyACPStandbySpec
+	fromStandby           bool
+	stderrTail            *acpStderrTail
 	procCancel            context.CancelFunc
 	supportsClose         bool
 }
@@ -148,18 +270,23 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 		return nil, err
 	}
 	args := buildAgyACPArgs(extraArgs, mode)
-	s := &agyACPSession{
-		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
-		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
-		idleTools: make(map[string]struct{}),
-		standby:   standby,
+	newState := func() *agyACPSession {
+		return &agyACPSession{
+			antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
+			effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
+			idleTools: make(map[string]struct{}),
+			standby:   standby,
+		}
 	}
+	s := newState()
 	if standby != nil {
 		s.standbySpec = buildAgyACPStandbySpec(command, args, absDir, env)
 		if slot := standby.claim(s.standbySpec); slot != nil {
 			if lines, ok := slot.attach(); ok {
 				s.cmd = slot.cmd
 				s.stdin = slot.stdin
+				s.stderrTail = slot.stderrTail
+				s.fromStandby = true
 				s.nextID = slot.nextID
 				stopWatch := context.AfterFunc(s.ctx, slot.terminate)
 				s.procCancel = func() {
@@ -169,23 +296,38 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 				s.supportsClose = slot.supportsClose
 				s.wg.Add(1)
 				go s.readACPClaimed(slot, lines)
+				initStart := time.Now()
 				if err := s.initializeACPSession(resumeID, true); err != nil {
 					_ = s.Close()
-					return nil, err
+					if errors.Is(err, errAgyACPTimeout) || ctx.Err() != nil {
+						return nil, err
+					}
+					slog.Warn("antigravity ACP standby init failed; falling back to cold spawn",
+						"pid", slot.pid(),
+						"elapsed_ms", time.Since(initStart).Milliseconds(),
+						"error", err)
+					standbySpec := s.standbySpec
+					s = newState()
+					s.standbySpec = standbySpec
+				} else {
+					s.stateMu.Lock()
+					s.ready = true
+					s.stateMu.Unlock()
+					s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
+					return s, nil
 				}
-				s.stateMu.Lock()
-				s.ready = true
-				s.stateMu.Unlock()
-				s.idleContextStop = context.AfterFunc(s.ctx, s.cancelIdleWakeOnContext)
-				return s, nil
+			} else {
+				slot.stop()
 			}
-			slot.stop()
 		}
 	}
 
+	stderrTail := newACPSterrTail(agyACPStderrTailBytes)
+	s.stderrTail = stderrTail
 	cmd := exec.CommandContext(s.ctx, command, args...)
 	cmd.Dir = absDir
 	cmd.Env = core.MergeEnv(os.Environ(), env)
+	cmd.Stderr = stderrTail
 	cmd.WaitDelay = time.Second
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
@@ -207,7 +349,13 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 	s.cmd = cmd
 	s.wg.Add(1)
 	go s.readACP(cmd, stdout)
+	initStart := time.Now()
 	if err := s.initializeACPSession(resumeID, false); err != nil {
+		slog.Warn("antigravity ACP initialize failed",
+			"pid", s.acpPID(),
+			"standby", s.fromStandby,
+			"elapsed_ms", time.Since(initStart).Milliseconds(),
+			"error", err)
 		_ = s.Close()
 		return nil, err
 	}
@@ -310,11 +458,19 @@ func (s *agyACPSession) requestACP(method string, params any) (string, map[strin
 	return id, map[string]any{"jsonrpc": "2.0", "id": s.nextID, "method": method, "params": params}
 }
 
+func (s *agyACPSession) acpPID() int {
+	if s == nil || s.cmd == nil || s.cmd.Process == nil {
+		return 0
+	}
+	return s.cmd.Process.Pid
+}
+
 func (s *agyACPSession) callACP(method string, params any) (json.RawMessage, error) {
-	return s.callACPWithTimeout(method, params, 45*time.Second)
+	return s.callACPWithTimeout(method, params, agyACPCallTimeout)
 }
 
 func (s *agyACPSession) callACPWithTimeout(method string, params any, timeout time.Duration) (json.RawMessage, error) {
+	start := time.Now()
 	s.stateMu.Lock()
 	id, request := s.requestACP(method, params)
 	ch := make(chan agyACPReply, 1)
@@ -336,7 +492,17 @@ func (s *agyACPSession) callACPWithTimeout(method string, params any, timeout ti
 	case <-s.ctx.Done():
 		return nil, s.ctx.Err()
 	case <-timer.C:
-		return nil, fmt.Errorf("antigravity ACP %s timed out", method)
+		elapsedMs := time.Since(start).Milliseconds()
+		pid := s.acpPID()
+		stderr := s.stderrTail.String()
+		slog.Warn("antigravity ACP RPC timed out",
+			"method", method,
+			"elapsed_ms", elapsedMs,
+			"timeout_ms", timeout.Milliseconds(),
+			"pid", pid,
+			"standby", s.fromStandby,
+			"stderr_len", len(stderr))
+		return nil, fmt.Errorf("antigravity ACP %s %w after %dms (pid=%d standby=%t)", method, errAgyACPTimeout, elapsedMs, pid, s.fromStandby)
 	}
 }
 
