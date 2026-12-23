@@ -58,3 +58,25 @@ func TestStripMarkdown(t *testing.T) {
 		})
 	}
 }
+
+func TestStripMarkdown_LiteralAsterisks(t *testing.T) {
+	tests := []struct {
+		name, in, want string
+	}{
+		{"multiplication", "The area is 2 * 3 * 4.", "The area is 2 * 3 * 4."},
+		{"globs", "Delete *.log and *.tmp files", "Delete *.log and *.tmp files"},
+		{"trailing globs", "Clean build/* and dist/*", "Clean build/* and dist/*"},
+		{"bullet with italic", "* use *this* one", "* use this one"},
+		{"italic", "an *important word* here", "an important word here"},
+		{"one letter", "*a* and *b*", "a and b"},
+		{"bold italic", "***both***", "both"},
+		{"italic next to CJK", "这是*重点*内容", "这是重点内容"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := StripMarkdown(tt.in); got != tt.want {
+				t.Errorf("StripMarkdown(%q) = %q, want %q", tt.in, got, tt.want)
+			}
+		})
+	}
+}
