@@ -10,7 +10,8 @@ var (
 	reCodeBlock  = regexp.MustCompile("(?s)```[a-zA-Z]*\n?(.*?)```")
 	reInlineCode = regexp.MustCompile("`([^`]+)`")
 	reBoldAst    = regexp.MustCompile(`\*\*(.+?)\*\*`)
-	reItalicAst  = regexp.MustCompile(`\*(.+?)\*`)
+	// An italic starts and ends next to a non-space, so "2 * 3 * 4" and "*.log *.tmp" stay literal.
+	reItalicAst  = regexp.MustCompile(`\*([^\s*](?:[^*\n]*[^\s*])?)\*`)
 	reStrike     = regexp.MustCompile(`~~(.+?)~~`)
 	reLink       = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
 	reHeading    = regexp.MustCompile(`(?m)^#{1,6}\s+`)
