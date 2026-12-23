@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"sync"
 	"testing"
@@ -286,5 +287,61 @@ func TestHandshake_CompletesPromptly(t *testing.T) {
 	case <-done:
 	case <-time.After(10 * time.Second):
 		t.Fatal("handshake did not complete within 10s")
+	}
+}
+
+func TestACPSession_ResumeTimeoutReturnsTransientErrorWithoutFreshFallback(t *testing.T) {
+	clientIn, serverOut := io.Pipe()
+	serverIn, clientOut := io.Pipe()
+	srv := &acpScriptedServer{}
+	tr := newTransport(clientIn, clientOut, nil, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go tr.readLoop(ctx)
+
+	sCtx, sCancel := context.WithCancel(context.Background())
+	defer sCancel()
+
+	go func() {
+		defer func() { _ = serverOut.Close() }()
+		br := bufio.NewReader(serverIn)
+		enc := json.NewEncoder(serverOut)
+		for {
+			line, err := br.ReadBytes('\n')
+			if err != nil {
+				return
+			}
+			var req struct {
+				ID     json.RawMessage `json:"id"`
+				Method string          `json:"method"`
+			}
+			if json.Unmarshal(line, &req) != nil || req.Method == "" {
+				continue
+			}
+			srv.record(req.Method)
+			switch req.Method {
+			case "initialize":
+				_ = enc.Encode(rpcResponseMsg{JSONRPC: "2.0", ID: req.ID, Result: initializeResult(false, true, false)})
+			case "session/resume":
+				// Simulate a transient hang until session context is canceled,
+				// while continuing to read so any erroneous session/new reply returns promptly.
+				sCancel()
+			case "session/new":
+				_ = enc.Encode(rpcResponseMsg{JSONRPC: "2.0", ID: req.ID, Result: map[string]any{"sessionId": "sess-fresh"}})
+			}
+		}
+	}()
+
+	s := newHandshakeTestSession(tr)
+	s.ctx = sCtx
+	err := s.handshake("sess-old", "")
+	if err == nil {
+		t.Fatal("expected transient resume error, got nil")
+	}
+	if !errors.Is(err, core.ErrSessionResumeTransient) {
+		t.Fatalf("expected errors.Is(err, core.ErrSessionResumeTransient), got %v", err)
+	}
+	if srv.calledMethod("session/new") {
+		t.Fatalf("session/new must not be called on transient resume cancellation/timeout, got %v", srv.called())
 	}
 }

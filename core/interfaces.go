@@ -88,6 +88,12 @@ var ErrMaybeDelivered = errors.New("message may have been delivered")
 // process writer. The backend invalidated its session; the user must resend.
 var ErrAgentTurnReleaseReset = errors.New("agent turn writer stalled; session reset")
 
+// ErrSessionResumeTransient marks a StartSession(resumeID) failure caused by
+// a transient startup, transport, or timeout condition rather than a missing
+// or invalid persisted session ID. Callers must preserve the saved session ID
+// instead of clearing it and falling back to a fresh session.
+var ErrSessionResumeTransient = errors.New("transient session resume failure")
+
 // ErrNoRetryableMessage, ErrRetryTurnHasTools, ErrRetryTurnMismatch and
 // ErrRetryTurnTooLong are returned by SessionLatestTurnReverter
 // implementations when /retry cannot revert the latest turn.

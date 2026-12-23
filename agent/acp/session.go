@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -205,6 +206,29 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 	return s, nil
 }
 
+type acpTransientResumeError struct {
+	err error
+}
+
+func (e acpTransientResumeError) Error() string { return e.err.Error() }
+
+func (e acpTransientResumeError) Unwrap() []error {
+	return []error{e.err, core.ErrSessionResumeTransient}
+}
+
+func isTransientACPResumeErr(ctxErr, err error) bool {
+	if ctxErr != nil {
+		return true
+	}
+	if errors.Is(err, core.ErrSessionResumeTransient) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // handshake runs initialize → optional authenticate → session/load or
 // session/new, and caches any modes the server advertises so
 // SetLiveMode / PermissionModes can answer correctly.
@@ -292,6 +316,9 @@ func (s *acpSession) handshake(resumeSessionID string, authMethod string) error 
 				"mcpServers": []any{},
 			})
 			if err != nil {
+				if isTransientACPResumeErr(s.ctx.Err(), err) {
+					return acpTransientResumeError{err: err}
+				}
 				slog.Warn("acp: session resume failed, starting new session",
 					"method", resumeMethod, "error", err)
 			} else {

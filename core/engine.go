@@ -6050,6 +6050,19 @@ func (e *Engine) getOrCreateInteractiveStateWith(sessionKey string, p Platform, 
 	return e.getOrCreateInteractiveStateWithResumePolicy(sessionKey, p, replyCtx, session, sessions, agentOverride, ccSessionKey, sessionOwnerKey, true)
 }
 
+func isTransientSessionResumeErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrSessionResumeTransient) ||
+		errors.Is(err, context.DeadlineExceeded) ||
+		errors.Is(err, context.Canceled) {
+		return true
+	}
+	var netErr interface{ Timeout() bool }
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // Native goal operations must preserve the saved thread when resuming fails.
 func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, p Platform, replyCtx any, session *Session, sessions *SessionManager, agentOverride Agent, ccSessionKey string, sessionOwnerKey string, allowFresh bool) *interactiveState {
 	// /stop removes the state from the map immediately but tears the process
@@ -6284,8 +6297,10 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	agentSession, err := startAgentSessionWithModel(sessionCtx, agent, startSessionID, sessionModel, sessionEffort)
 	startElapsed := time.Since(startAt)
 	if err != nil {
-		// If resume/continue failed, try a fresh session as fallback.
-		if startSessionID != "" && allowFresh && (isSideRun || !supportsResumeChoices(p)) {
+		// If resume/continue failed permanently, try a fresh session as fallback.
+		// Transient failures (timeout, cancellation, startup/transport errors)
+		// preserve the saved session ID so the next turn retries resuming it.
+		if startSessionID != "" && allowFresh && (isSideRun || !supportsResumeChoices(p)) && !isTransientSessionResumeErr(err) {
 			slog.Error("session resume failed, falling back to fresh session",
 				"session_key", sessionKey, "failed_session_id", startSessionID,
 				"error", err, "elapsed", startElapsed)
@@ -6304,6 +6319,10 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 				slog.Info("fresh session started after resume failure",
 					"session_key", sessionKey, "elapsed", startElapsed)
 			}
+		} else if startSessionID != "" && allowFresh && (isSideRun || !supportsResumeChoices(p)) {
+			slog.Warn("session resume failed transiently, preserving saved session ID",
+				"session_key", sessionKey, "session_id", startSessionID,
+				"error", err, "elapsed", startElapsed)
 		}
 		unlockModel()
 		if err != nil {
@@ -23964,14 +23983,20 @@ func (e *Engine) startRelayAgentSession(agent Agent, session *Session, sessions 
 		defer e.modelMu.Unlock()
 	}
 	agentSession, err := agent.StartSession(e.ctx, session.GetAgentSessionID())
-	if err != nil && session.GetAgentSessionID() != "" {
+	if err != nil {
 		// Resume failed — fall back to a fresh session so the relay is not
-		// permanently broken by a corrupted/stale session ID.
-		slog.Warn("relay: session resume failed, trying fresh session",
-			"relay_key", relaySessionKey, "error", err)
-		session.SetAgentSessionID("", agent.Name())
-		sessions.Save()
-		agentSession, err = agent.StartSession(e.ctx, "")
+		// permanently broken by a corrupted/stale session ID. Preserve the
+		// saved session ID on transient failures (timeouts, cancellation).
+		if sid := session.GetAgentSessionID(); sid != "" && !isTransientSessionResumeErr(err) {
+			slog.Warn("relay: session resume failed, trying fresh session",
+				"relay_key", relaySessionKey, "error", err)
+			session.SetAgentSessionID("", agent.Name())
+			sessions.Save()
+			agentSession, err = agent.StartSession(e.ctx, "")
+		} else if sid != "" {
+			slog.Warn("relay: session resume failed transiently, preserving saved session ID",
+				"relay_key", relaySessionKey, "session_id", sid, "error", err)
+		}
 	}
 	return agentSession, err
 }
