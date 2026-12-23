@@ -1323,6 +1323,9 @@ func (e *Engine) effectiveAutoCompressMaxTokens(session *Session) int {
 		if cw := session.GetContextWindow(); cw > 0 {
 			return cw * 80 / 100
 		}
+		if ac := session.GetAutoCompressMaxTokens(); ac > 0 {
+			return ac
+		}
 	}
 	if dyn := int(e.autoCompressMaxTokensDyn.Load()); dyn > 0 {
 		return dyn
@@ -15210,10 +15213,10 @@ func (e *Engine) SetRuntimeModelAndEffort(model *string, effort *string) (string
 
 // snapshotUnpinnedSessionsLocked pins every existing session on e.sessions
 // that has not yet chosen its own model or reasoning effort to (prevModel,
-// prevEffort, prevCtxWindow) before the engine default changes under
-// model_scope = "session", keeping live interactiveStates aligned so they are
-// not recycled. Caller must hold e.modelMu.
-func (e *Engine) snapshotUnpinnedSessionsLocked(prevModel, prevEffort string, prevCtxWindow int) {
+// prevEffort, prevCtxWindow, prevAutoCompressMax) before the engine default
+// changes under model_scope = "session", keeping live interactiveStates aligned
+// so they are not recycled. Caller must hold e.modelMu.
+func (e *Engine) snapshotUnpinnedSessionsLocked(prevModel, prevEffort string, prevCtxWindow, prevAutoCompressMax int) {
 	if e.sessions == nil {
 		return
 	}
@@ -15251,6 +15254,9 @@ func (e *Engine) snapshotUnpinnedSessionsLocked(prevModel, prevEffort string, pr
 		}
 		if session.GetContextWindow() == 0 && prevCtxWindow > 0 {
 			session.SetContextWindow(prevCtxWindow)
+			changed = true
+		} else if session.GetContextWindow() == 0 && session.GetAutoCompressMaxTokens() == 0 && prevCtxWindow == 0 && prevAutoCompressMax > 0 {
+			session.SetAutoCompressMaxTokens(prevAutoCompressMax)
 			changed = true
 		}
 		if changed {
@@ -15299,6 +15305,7 @@ func (e *Engine) SetRuntimeModelConfig(model *string, effort *string, contextWin
 	prevModel := agentRuntimeModel(e.agent)
 	prevEffort := agentRuntimeEffort(e.agent)
 	prevCtxWindow := int(e.defaultContextWindow.Load())
+	prevAutoCompressMax := e.effectiveAutoCompressMaxTokens(nil)
 	var prevProvider string
 	if ps, ok := e.agent.(ProviderSwitcher); ok {
 		if active := ps.GetActiveProvider(); active != nil {
@@ -15308,7 +15315,7 @@ func (e *Engine) SetRuntimeModelConfig(model *string, effort *string, contextWin
 
 	sessionScope := e.sessionModelScope()
 	if sessionScope {
-		e.snapshotUnpinnedSessionsLocked(prevModel, prevEffort, prevCtxWindow)
+		e.snapshotUnpinnedSessionsLocked(prevModel, prevEffort, prevCtxWindow, prevAutoCompressMax)
 	}
 
 	modelChanged := false
@@ -15399,11 +15406,108 @@ func (e *Engine) SetRuntimeModelConfig(model *string, effort *string, contextWin
 	return agentRuntimeModel(e.agent), agentRuntimeEffort(e.agent), nil
 }
 
+type sessionModelRestartPlan struct {
+	deferred     bool
+	cleanupState *interactiveState
+	lockGen      uint64
+	workspaceDir string
+	drainState   *interactiveState
+}
+
+func (e *Engine) prepareSessionModelRestart(interactiveKey string, session *Session) sessionModelRestartPlan {
+	e.interactiveMu.Lock()
+	defer e.interactiveMu.Unlock()
+	state := e.interactiveStates[interactiveKey]
+	if state == nil {
+		return sessionModelRestartPlan{deferred: session != nil && session.Busy()}
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if session != nil {
+		lockGen, locked := session.TryLock()
+		if !locked {
+			if !state.stopped {
+				state.restartAfterTurn = true
+			}
+			return sessionModelRestartPlan{deferred: true}
+		}
+		if len(state.pendingMessages) > 0 && !state.stopped {
+			state.restartAfterTurn = true
+			return sessionModelRestartPlan{
+				deferred:     true,
+				lockGen:      lockGen,
+				workspaceDir: state.workspaceDir,
+				drainState:   state,
+			}
+		}
+		otherBusy := state.busySession != nil && state.busySession != session && state.busySession.Busy()
+		if state.stopped || otherBusy || state.queuedDispatch != nil || state.steerUncertain {
+			if !state.stopped {
+				state.restartAfterTurn = true
+			}
+			session.Unlock(lockGen)
+			return sessionModelRestartPlan{deferred: true}
+		}
+		return sessionModelRestartPlan{
+			deferred:     false,
+			cleanupState: state,
+			lockGen:      lockGen,
+			workspaceDir: state.workspaceDir,
+		}
+	}
+	if state.stopped || len(state.pendingMessages) > 0 || state.queuedDispatch != nil || state.steerUncertain ||
+		(state.busySession != nil && state.busySession.Busy()) {
+		if !state.stopped {
+			state.restartAfterTurn = true
+		}
+		return sessionModelRestartPlan{deferred: true}
+	}
+	return sessionModelRestartPlan{
+		deferred:     false,
+		cleanupState: state,
+		workspaceDir: state.workspaceDir,
+	}
+}
+
+func (e *Engine) finishSessionModelRestart(plan sessionModelRestartPlan, interactiveKey string, session *Session, sessions *SessionManager, agent Agent) {
+	if plan.drainState != nil && plan.lockGen != 0 {
+		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, plan.workspaceDir, plan.lockGen, plan.drainState)
+		return
+	}
+	if plan.cleanupState == nil {
+		return
+	}
+	e.cleanupInteractiveStateForRestart(interactiveKey, plan.cleanupState)
+	if session == nil || plan.lockGen == 0 {
+		return
+	}
+	e.interactiveMu.Lock()
+	cur := e.interactiveStates[interactiveKey]
+	hasQueued := false
+	if cur != nil {
+		cur.mu.Lock()
+		hasQueued = len(cur.pendingMessages) > 0
+		cur.mu.Unlock()
+	}
+	e.interactiveMu.Unlock()
+	if hasQueued {
+		go e.drainOrphanedQueue(session, sessions, interactiveKey, agent, plan.workspaceDir, plan.lockGen, cur)
+		return
+	}
+	session.Unlock(plan.lockGen)
+}
+
 // SetSessionModelConfig pins model, reasoning effort, and/or context window to
 // one session without mutating the agent default or affecting other sessions.
 // When a turn is in flight on that session, the live process finishes it and
 // recycles before the next turn (returning deferred=true).
 func (e *Engine) SetSessionModelConfig(sessionKey string, model *string, effort *string, contextWindow *int) (string, string, bool, error) {
+	return e.SetSessionModelConfigVersioned(sessionKey, model, effort, contextWindow, 0)
+}
+
+// SetSessionModelConfigVersioned pins model, reasoning effort, and/or context
+// window to one session with optional monotonic version checking.
+func (e *Engine) SetSessionModelConfigVersioned(sessionKey string, model *string, effort *string, contextWindow *int, version int64) (string, string, bool, error) {
 	sessionKey = strings.TrimSpace(sessionKey)
 	if sessionKey == "" {
 		return "", "", false, fmt.Errorf("%w: session_key is required", ErrInvalidModelUpdate)
@@ -15414,6 +15518,9 @@ func (e *Engine) SetSessionModelConfig(sessionKey string, model *string, effort 
 	if contextWindow != nil && *contextWindow < 0 {
 		return "", "", false, fmt.Errorf("%w: context_window cannot be negative", ErrInvalidModelUpdate)
 	}
+	if version < 0 {
+		return "", "", false, fmt.Errorf("%w: model_version cannot be negative", ErrInvalidModelUpdate)
+	}
 
 	agent, sessions := e.sessionContextForKey(sessionKey)
 	if agent == nil || sessions == nil {
@@ -15421,9 +15528,9 @@ func (e *Engine) SetSessionModelConfig(sessionKey string, model *string, effort 
 	}
 
 	e.modelMu.Lock()
-	var targetModel string
+	var modelPtr *string
 	if model != nil {
-		targetModel = strings.TrimSpace(*model)
+		targetModel := strings.TrimSpace(*model)
 		if targetModel == "" {
 			e.modelMu.Unlock()
 			return "", "", false, fmt.Errorf("%w: model cannot be empty", ErrInvalidModelUpdate)
@@ -15436,20 +15543,24 @@ func (e *Engine) SetSessionModelConfig(sessionKey string, model *string, effort 
 			e.modelMu.Unlock()
 			return "", "", false, fmt.Errorf("%w: agent does not support per-session model switching", ErrInvalidModelUpdate)
 		}
+		modelPtr = &targetModel
 	}
 
 	session := sessions.GetOrCreateActive(sessionKey)
-	effectiveTargetModel := targetModel
-	if effectiveTargetModel == "" {
+	effectiveTargetModel := ""
+	if modelPtr != nil {
+		effectiveTargetModel = *modelPtr
+	} else {
 		effectiveTargetModel = strings.TrimSpace(session.GetModel())
 	}
 	if effectiveTargetModel == "" {
 		effectiveTargetModel = agentRuntimeModel(agent)
 	}
 
-	var targetEffort string
+	var effortPtr *string
 	if effort != nil {
 		rawEffort := strings.TrimSpace(*effort)
+		targetEffort := ""
 		if rawEffort != "" {
 			rs, ok := agent.(ReasoningEffortSwitcher)
 			if !ok {
@@ -15473,19 +15584,10 @@ func (e *Engine) SetSessionModelConfig(sessionKey string, model *string, effort 
 			}
 			targetEffort = resolved
 		}
+		effortPtr = &targetEffort
 	}
 
-	if model != nil {
-		session.SetModel(targetModel)
-	}
-	if effort != nil {
-		session.SetReasoningEffort(targetEffort)
-	}
-	if contextWindow != nil {
-		session.SetContextWindow(*contextWindow)
-	}
-	sessions.Save()
-
+	applied := session.ApplyVersionedModelConfig(modelPtr, effortPtr, contextWindow, version)
 	appliedModel := strings.TrimSpace(session.GetModel())
 	if appliedModel == "" {
 		appliedModel = agentRuntimeModel(agent)
@@ -15494,14 +15596,18 @@ func (e *Engine) SetSessionModelConfig(sessionKey string, model *string, effort 
 	if effort == nil && appliedEffort == "" {
 		appliedEffort = agentRuntimeEffort(agent)
 	}
-	e.modelMu.Unlock()
+	if !applied {
+		e.modelMu.Unlock()
+		return appliedModel, appliedEffort, false, nil
+	}
+	sessions.Save()
 
 	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
-	deferred := e.deferRestartIfTurnInFlight(interactiveKey)
-	if !deferred {
-		e.cleanupInteractiveState(interactiveKey)
-	}
-	return appliedModel, appliedEffort, deferred, nil
+	plan := e.prepareSessionModelRestart(interactiveKey, session)
+	e.modelMu.Unlock()
+
+	e.finishSessionModelRestart(plan, interactiveKey, session, sessions, agent)
+	return appliedModel, appliedEffort, plan.deferred, nil
 }
 
 // switchModelOnAgent applies a runtime model selection to the provided agent.
@@ -16014,15 +16120,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return

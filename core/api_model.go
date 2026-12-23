@@ -18,6 +18,7 @@ type ModelUpdateRequest struct {
 	Model         *string `json:"model,omitempty"`
 	Effort        *string `json:"effort,omitempty"`
 	ContextWindow *int    `json:"context_window,omitempty"`
+	ModelVersion  int64   `json:"model_version,omitempty"`
 }
 
 func (s *APIServer) resolveModelEngine(project string) (*Engine, int, string) {
@@ -66,6 +67,10 @@ func (s *APIServer) handleModel(w http.ResponseWriter, r *http.Request) {
 		apiJSON(w, http.StatusBadRequest, map[string]string{"error": "context_window cannot be negative"})
 		return
 	}
+	if req.ModelVersion < 0 {
+		apiJSON(w, http.StatusBadRequest, map[string]string{"error": "model_version cannot be negative"})
+		return
+	}
 
 	engine, status, msg := s.resolveModelEngine(strings.TrimSpace(req.Project))
 	if engine == nil {
@@ -74,7 +79,7 @@ func (s *APIServer) handleModel(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if sessionKey := strings.TrimSpace(req.SessionKey); sessionKey != "" {
-		appliedModel, appliedEffort, deferred, err := engine.SetSessionModelConfig(sessionKey, req.Model, req.Effort, req.ContextWindow)
+		appliedModel, appliedEffort, deferred, err := engine.SetSessionModelConfigVersioned(sessionKey, req.Model, req.Effort, req.ContextWindow, req.ModelVersion)
 		if err != nil {
 			code := http.StatusInternalServerError
 			if errors.Is(err, ErrInvalidModelUpdate) {
