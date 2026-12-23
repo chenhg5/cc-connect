@@ -33,6 +33,31 @@ export interface SessionDetail extends Session {
 
 export const listSessions = (project: string, signal?: AbortSignal) =>
   api.get<{ sessions: Session[]; active_keys: Record<string, string> }>(`/projects/${project}/sessions`, undefined, signal);
+
+/** How many projects are read at once. The browser only has a few connections, and the open page needs some too. */
+const PROJECTS_AT_ONCE = 4;
+
+/** The chats of several projects, in the order of the names. One that can't be read has an `error` instead. */
+export async function listSessionsOf(projects: string[], signal?: AbortSignal) {
+  const found: { project: string; sessions: Session[]; error?: unknown }[] = [];
+  let next = 0;
+  const work = async () => {
+    while (next < projects.length && !signal?.aborted) {
+      const at = next++;
+      const project = projects[at];
+      try {
+        const { sessions } = await api.getShared<{ sessions: Session[] | null }>(`/projects/${project}/sessions`, signal);
+        found[at] = { project, sessions: sessions || [] };
+      } catch (error) {
+        found[at] = { project, sessions: [], error };
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: PROJECTS_AT_ONCE }, work));
+  signal?.throwIfAborted();
+  return found;
+}
+
 export const getSession = (project: string, id: string, historyLimit?: number, signal?: AbortSignal) =>
   api.get<SessionDetail>(`/projects/${project}/sessions/${id}`, historyLimit ? { history_limit: String(historyLimit) } : undefined, signal);
 export const createSession = (project: string, body: { session_key: string; name?: string }) =>

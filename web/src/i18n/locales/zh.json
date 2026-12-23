@@ -400,7 +400,6 @@
     "mode": "运行模式",
     "lang": "语言",
     "provider": "提供方",
-    "quiet": "静默模式",
     "status": "状态",
     "help": "帮助",
     "doctor": "诊断",

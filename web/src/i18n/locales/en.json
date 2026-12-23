@@ -404,7 +404,6 @@
     "mode": "Mode",
     "lang": "Language",
     "provider": "Provider",
-    "quiet": "Quiet mode",
     "status": "Status",
     "help": "Help",
     "doctor": "Diagnostics",

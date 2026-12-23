@@ -7,7 +7,7 @@ import Problem from '@/components/Problem';
 import { Button, EmptyState, List, LoadError, Loading, Modal, Row, Select, StaleNotice } from '@/components/ui';
 import { useLoad } from '@/hooks/useLoad';
 import { listProjects } from '@/api/projects';
-import { listSessions } from '@/api/sessions';
+import { listSessionsOf } from '@/api/sessions';
 import { agentName } from '@/lib/names';
 import { chatPath } from '@/lib/paths';
 
@@ -16,17 +16,12 @@ const PAGE = 50;
 async function loadChats(signal: AbortSignal) {
   const { projects } = await listProjects(signal);
   const sorted = (projects || []).sort((a, b) => a.name.localeCompare(b.name));
-  const unreadable: { project: string; error: unknown }[] = [];
-  const chats = await Promise.all(sorted.map(async ({ name }) => {
-    try {
-      const { sessions } = await listSessions(name, signal);
-      return (sessions || []).map((session) => ({ ...session, project: name }));
-    } catch (error) {
-      unreadable.push({ project: name, error });
-      return [];
-    }
-  }));
-  return { projects: sorted, unreadable, chats: chats.flat().sort(newestFirst) };
+  const read = await listSessionsOf(sorted.map(({ name }) => name), signal);
+  return {
+    projects: sorted,
+    unreadable: read.filter(({ error }) => error !== undefined),
+    chats: read.flatMap(({ project, sessions }) => sessions.map((session) => ({ ...session, project }))).sort(newestFirst),
+  };
 }
 
 /** The chats of all projects, the newest first. */
