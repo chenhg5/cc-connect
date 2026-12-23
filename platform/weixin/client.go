@@ -55,19 +55,16 @@ func newAPIClient(baseURL, token, routeTag string, httpClient *http.Client) *api
 	}
 }
 
+// longPollClient returns the configured client with a timeout long enough for a
+// long poll. It keeps the transport, so polls use the configured proxy and reuse
+// open connections.
 func (c *apiClient) longPollClient(timeout time.Duration) *http.Client {
 	if timeout <= 0 {
 		timeout = defaultLongPollTimeout
 	}
-	tr := http.DefaultTransport
-	if t, ok := http.DefaultTransport.(*http.Transport); ok {
-		cloned := t.Clone()
-		tr = cloned
-	}
-	return &http.Client{
-		Timeout:   timeout + 5*time.Second,
-		Transport: tr,
-	}
+	client := *c.httpClient
+	client.Timeout = timeout + 5*time.Second
+	return &client
 }
 
 func randomWechatUIN() string {

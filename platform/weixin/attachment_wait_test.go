@@ -3,6 +3,7 @@ package weixin
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -274,6 +275,8 @@ func TestAttachmentWaitNext_PollLoopBatchPreservesIngressOrder(t *testing.T) {
 				_ = json.NewEncoder(w).Encode(resp)
 				return
 			}
+			// The server only notices a closed connection once the body is read.
+			_, _ = io.Copy(io.Discard, r.Body)
 			<-r.Context().Done()
 		case "/download":
 			_, _ = w.Write(awTestPNG)
