@@ -206,7 +206,11 @@ func truncate(s string, max int) string {
 // Reusing work_dir is the point: Claude keeps transcripts under ~/.claude/projects/<encoded
 // work_dir>, so a new t.TempDir() here makes /list find nothing and the test reports "name lost
 // after restart" — a fixture bug that reads like a persistence bug.
-func restartedEngine(t *testing.T, agentType, dataDir, workDir string) (*core.Engine, *bbplatform.MockPlatform) {
+//
+// Reusing the platform name is the point too: session commands are scoped to the conversation
+// key "<platform>:<chat>:<user>", so renaming the mock platform hides every session persisted
+// before the restart and looks like a name-persistence failure.
+func restartedEngine(t *testing.T, agentType, platformName, dataDir, workDir string) (*core.Engine, *bbplatform.MockPlatform) {
 	t.Helper()
 	opts := map[string]any{"work_dir": workDir}
 	agent, err := core.CreateAgent(agentType, opts)
@@ -214,7 +218,7 @@ func restartedEngine(t *testing.T, agentType, dataDir, workDir string) (*core.En
 		t.Skipf("restart skip: cannot create %s agent: %v", agentType, err)
 	}
 
-	mp := bbplatform.New(agentType + "-restarted")
+	mp := bbplatform.New(platformName)
 	sessPath := filepath.Join(dataDir, "sessions.json")
 	engine := core.NewEngine("blackbox-restarted", agent, []core.Platform{mp}, sessPath, core.LangEnglish)
 	if err := engine.Start(); err != nil {
