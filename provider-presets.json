@@ -1034,6 +1034,28 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "sidehop",
+      "display_name": "Sidehop",
+      "description": "Sidehop OpenAI-compatible API for open-weight models (GLM, DeepSeek, Kimi, Qwen) with 1M context and uncensored models, for coding agents.",
+      "description_zh": "Sidehop OpenAI 兼容 API，提供开源权重模型（GLM、DeepSeek、Kimi、Qwen），支持 1M 上下文和无审查模型，适用于编码智能体。",
+      "features": ["OpenAI Compatible", "1M Context", "Uncensored Models"],
+      "tier": 3,
+      "website": "https://sidehop.com",
+      "agents": {
+        "codex": {
+          "base_url": "https://api.sidehop.com/v1",
+          "model": "glm-5.3",
+          "models": ["glm-5.3", "deepseek-v4.1-flash", "kimi-k3.1-pro", "deepseek-v4-pro", "deepseek-v4.1-flash-uncensored"],
+          "codex_config": { "wire_api": "chat" }
+        },
+        "opencode": {
+          "base_url": "https://api.sidehop.com/v1",
+          "model": "glm-5.3",
+          "models": ["glm-5.3", "deepseek-v4.1-flash", "kimi-k3.1-pro", "deepseek-v4-pro", "deepseek-v4.1-flash-uncensored"]
+        }
+      }
     }
   ]
 }
