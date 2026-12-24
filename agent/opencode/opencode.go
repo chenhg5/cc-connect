@@ -59,6 +59,7 @@ type opencodePersistentModelCache struct {
 type opencodeModelDiscoverySnapshot struct {
 	cmd         string
 	workDir     string
+	configEnv   []string
 	providerEnv []string
 	providerKey string
 	cachePath   string
@@ -362,6 +363,7 @@ func (a *Agent) modelDiscoverySnapshot() opencodeModelDiscoverySnapshot {
 	return opencodeModelDiscoverySnapshot{
 		cmd:         a.cmd,
 		workDir:     a.workDir,
+		configEnv:   append([]string(nil), a.configEnv...),
 		providerEnv: append([]string(nil), a.providerEnvLocked()...),
 		providerKey: a.activeProviderKeyLocked(),
 		cachePath:   a.modelCachePath,
@@ -372,6 +374,11 @@ func modelDiscoveryContextKey(snapshot opencodeModelDiscoverySnapshot) string {
 	h := sha256.New()
 	mustWriteProviderSignaturePart(h, "provider_key", snapshot.providerKey)
 	mustWriteProviderSignaturePart(h, "work_dir", snapshot.workDir)
+	configEnv := append([]string(nil), snapshot.configEnv...)
+	sort.Strings(configEnv)
+	for _, kv := range configEnv {
+		mustWriteProviderSignaturePart(h, "config_env", kv)
+	}
 	return hex.EncodeToString(h.Sum(nil)[:16])
 }
 
@@ -474,8 +481,9 @@ func (a *Agent) storePersistentModelCache(snapshot opencodeModelDiscoverySnapsho
 func (a *Agent) discoverModelsWithSnapshot(ctx context.Context, snapshot opencodeModelDiscoverySnapshot) []core.ModelOption {
 	c := exec.CommandContext(ctx, snapshot.cmd, "models")
 	c.Dir = snapshot.workDir
-	if len(snapshot.providerEnv) > 0 {
-		c.Env = append(os.Environ(), snapshot.providerEnv...)
+	extraEnv := append(append([]string(nil), snapshot.configEnv...), snapshot.providerEnv...)
+	if len(extraEnv) > 0 {
+		c.Env = core.MergeEnv(os.Environ(), extraEnv)
 	}
 	out, err := c.Output()
 	if err != nil {
