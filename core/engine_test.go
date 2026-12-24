@@ -19925,3 +19925,42 @@ func TestFailedSendClearsRetryRecord(t *testing.T) {
 		t.Fatal("/retry reverted an agent turn after a failed send")
 	}
 }
+
+// Owner review on #2726: a stop button's /stop is dispatched asynchronously.
+// If the clicked turn ends and a new turn starts BEFORE dispatch, the late
+// /stop must be rejected against the expected engine turn/generation.
+func TestCmdStop_ExpectedTurnIDRejectsStaleTurn(t *testing.T) {
+	sess := newControllableSession("s1")
+	agent := &controllableAgent{nextSession: sess}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", agent, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+
+	key := "test:user1"
+	active := e.sessions.GetOrCreateActive(key)
+	e.interactiveMu.Lock()
+	e.interactiveStates[key] = &interactiveState{
+		agentSession: sess,
+		platform:     p,
+		replyCtx:     "ctx",
+		busySession:  active,
+		turnID:       key + ":msg-new",
+	}
+	e.interactiveMu.Unlock()
+	active.SetAgentSessionID("s1", "controllable")
+
+	// The stale stop click is dispatched only after the new turn started.
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx", Content: "/stop", ExpectedTurnID: key + ":msg-old"})
+	if n := sess.cancelCalls.Load(); n != 0 {
+		t.Fatalf("stale /stop cancelled the new turn %d times", n)
+	}
+	if got := p.getSent(); len(got) == 0 || !strings.Contains(got[len(got)-1], "This turn has ended") {
+		t.Fatalf("stale /stop reply = %#v, want stale notice", got)
+	}
+
+	// A stop bound to the current turn still works.
+	e.cmdStop(p, &Message{SessionKey: key, ReplyCtx: "ctx", Content: "/stop", ExpectedTurnID: key + ":msg-new"})
+	if n := sess.cancelCalls.Load(); n != 1 {
+		t.Fatalf("matching /stop CancelTurn calls = %d, want 1", n)
+	}
+}

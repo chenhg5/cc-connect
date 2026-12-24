@@ -1488,8 +1488,10 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 		// below so the engine actually kills the agent; the turn's stopCh
 		// then drives Finish(FinishStopped) via the deferred finalizer.
 		isProcessCardStop := event.Event.Action.Name == "process_card_stop"
+		expectedTurnID := ""
 		if isProcessCardStop {
 			turnID, _ := event.Event.Action.Value["turn_id"].(string)
+			expectedTurnID = turnID
 			var streamer *processCardStreamer
 			if turnID != "" {
 				if raw, ok := p.processCardStreamers.Load(turnID); ok {
@@ -1521,6 +1523,7 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 			UserID:            userID,
 			Content:           cmdText,
 			ReplyCtx:          rctx,
+			ExpectedTurnID:    expectedTurnID,
 		})
 
 		if ac, ok := event.Event.Action.Value["after_click"].(map[string]any); ok {

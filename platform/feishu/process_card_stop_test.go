@@ -61,6 +61,9 @@ func TestOnCardAction_ActiveProcessCardStopDispatchesAndDisables(t *testing.T) {
 	if msg.Content != "/stop" {
 		t.Fatalf("dispatched content = %q, want /stop", msg.Content)
 	}
+	if msg.ExpectedTurnID != "turn-active" {
+		t.Fatalf("dispatched ExpectedTurnID = %q, want turn-active", msg.ExpectedTurnID)
+	}
 	if resp == nil || resp.Toast == nil || !strings.Contains(strings.ToLower(resp.Toast.Content), "stop") {
 		t.Fatalf("stop toast missing/unexpected: %+v", resp)
 	}

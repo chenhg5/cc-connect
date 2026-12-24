@@ -133,21 +133,60 @@ func (s *processCardStreamer) openCard(ctx context.Context) error {
 	return nil
 }
 
+// processCardBudget leaves headroom for the final :DONE: marker and other
+// terminal-state differences between the working and finished card JSON.
+const processCardBudget = maxRichCardJSONBytes - 512
+
 func (s *processCardStreamer) Append(ctx context.Context, segment string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.stopped || len(s.cards) == 0 {
 		return nil
 	}
+	// A single segment can exceed the card budget (and JSON escaping can grow
+	// it further). Split against the FINAL serialized card so every update fits
+	// and no text is dropped, on both the first-entry and overflow paths.
+	for _, chunk := range s.splitSegment(segment) {
+		if err := s.appendChunk(ctx, chunk); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// splitSegment cuts segment into pieces that each render to <= processCardBudget
+// as a single entry. Binary search keeps this O(n log n) on the final JSON size.
+// Caller holds s.mu.
+func (s *processCardStreamer) splitSegment(segment string) []string {
+	if len(s.renderCard([]string{segment}, cardStateWorking, true)) <= processCardBudget {
+		return []string{segment}
+	}
+	runes := []rune(segment)
+	var chunks []string
+	for len(runes) > 0 {
+		lo, hi := 1, len(runes)
+		for lo < hi {
+			mid := (lo + hi + 1) / 2
+			if len(s.renderCard([]string{string(runes[:mid])}, cardStateWorking, true)) <= processCardBudget {
+				lo = mid
+			} else {
+				hi = mid - 1
+			}
+		}
+		chunks = append(chunks, string(runes[:lo]))
+		runes = runes[lo:]
+	}
+	return chunks
+}
+
+// appendChunk appends one budget-safe chunk, sealing the current card without
+// the chunk and opening a fresh one when needed. Caller holds s.mu.
+func (s *processCardStreamer) appendChunk(ctx context.Context, chunk string) error {
 	cur := s.cards[len(s.cards)-1]
 	candidate := make([]string, len(cur.entries)+1)
 	copy(candidate, cur.entries)
-	candidate[len(cur.entries)] = segment
-	// If the card would exceed the budget, seal the CURRENT card without the
-	// overflowing segment, open a fresh card and append the segment there.
-	// Keeping the segment out of the sealed card avoids a failed oversized
-	// update that would wedge the whole turn.
-	if len(cur.entries) > 0 && len(s.renderCard(candidate, cardStateWorking, true)) > maxRichCardJSONBytes-512 {
+	candidate[len(cur.entries)] = chunk
+	if len(cur.entries) > 0 && len(s.renderCard(candidate, cardStateWorking, true)) > processCardBudget {
 		if err := s.updateCard(ctx, cur, cardStateWorking); err != nil {
 			return err
 		}
@@ -155,8 +194,7 @@ func (s *processCardStreamer) Append(ctx context.Context, segment string) error 
 			return err
 		}
 		cur = s.cards[len(s.cards)-1]
-		cur.entries = []string{segment}
-		return s.updateCard(ctx, cur, cardStateWorking)
+		candidate = []string{chunk}
 	}
 	cur.entries = candidate
 	return s.updateCard(ctx, cur, cardStateWorking)

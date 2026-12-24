@@ -715,6 +715,7 @@ type interactiveState struct {
 	platform                 Platform
 	replyCtx                 any
 	currentMessageID         string
+	turnID                   string // sessionKey:msgID of the active turn; guards async /stop
 	currentActorID           string
 	currentTaskSessionKey    string
 	lastRecallProbeMessageID string
@@ -7797,6 +7798,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
+	state.turnID = fmt.Sprintf("%s:%s", sessionKey, msgID)
 	state.mu.Unlock()
 	if msgID != "" {
 		state.mu.Lock()
@@ -9809,6 +9811,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 				// Reset per-turn state for the next turn
 				msgID = queued.messageID
+				state.mu.Lock()
+				state.turnID = fmt.Sprintf("%s:%s", sessionKey, queued.messageID)
+				state.mu.Unlock()
 				textParts = nil
 				segmentStart = 0
 				commentaryFlushActive = false
@@ -15959,6 +15964,21 @@ func (e *Engine) cmdTTS(p Platform, msg *Message, args []string) {
 	}
 }
 
+// currentTurnMatches reports whether iKey is currently running expected. A
+// stale async /stop must be rejected at execution time, not at click time.
+func (e *Engine) currentTurnMatches(iKey, expected string) bool {
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[iKey]
+	e.interactiveMu.Unlock()
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	got := state.turnID
+	state.mu.Unlock()
+	return got == expected
+}
+
 func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// /stop only tears down the live agent process; it preserves the stored
 	// AgentSessionID so the next message can --resume the conversation. This
@@ -15967,6 +15987,10 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 	// latest forked session, so resuming after /stop is safe and no longer
 	// triggers the recycling loop from issue #830.
 	iKey := e.interactiveKeyForMessage(msg)
+	if msg.ExpectedTurnID != "" && !e.currentTurnMatches(iKey, msg.ExpectedTurnID) {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgProcessStale))
+		return
+	}
 	sideStopped := false
 	if _, sessions, interactiveKey, err := e.commandContext(p, msg); err == nil {
 		activeID := sessions.ActiveSessionID(e.messageLaneKey(msg))

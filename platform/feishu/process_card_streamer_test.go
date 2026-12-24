@@ -357,3 +357,52 @@ func TestProcessCardStreamer_SilentFinishFallsBackWhenDeleteFails(t *testing.T) 
 		t.Fatalf("delete-failure fallback card wrong: %v", c.updated)
 	}
 }
+
+// Owner review on #2726: a single segment larger than the card budget (and
+// one that grows under JSON escaping) must be split against the final
+// serialized card so every update fits and no text disappears, on both the
+// first-entry and overflow-to-new-card paths.
+func TestProcessCardStreamer_OversizedSegmentNeverExceedsBudgetOrLosesText(t *testing.T) {
+	cases := []struct {
+		name    string
+		segment string
+	}{
+		{"plain oversized", strings.Repeat("a", 40000)},
+		{"escaping growth", strings.Repeat(`"\\<>&`, 3000)},
+		{"multibyte oversized", strings.Repeat("过程消息", 6000)},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &captureSeams{}
+			st := mustStartStreamer(t, c, "turn-oversized")
+			if err := st.Append(context.Background(), tc.segment); err != nil {
+				t.Fatalf("Append: %v", err)
+			}
+			if err := st.Finish(context.Background(), core.FinishCompleted); err != nil {
+				t.Fatalf("Finish: %v", err)
+			}
+			for i, j := range c.created {
+				if len(j) > maxRichCardJSONBytes {
+					t.Fatalf("created card %d = %d bytes, exceeds budget %d", i, len(j), maxRichCardJSONBytes)
+				}
+			}
+			for i, u := range c.updated {
+				if len(u) > maxRichCardJSONBytes {
+					t.Fatalf("updated card %d = %d bytes, exceeds budget %d", i, len(u), maxRichCardJSONBytes)
+				}
+			}
+			if len(st.cards) < 2 {
+				t.Fatalf("expected overflow to a new card, got %d cards", len(st.cards))
+			}
+			var joined strings.Builder
+			for _, card := range st.cards {
+				for _, e := range card.entries {
+					joined.WriteString(e)
+				}
+			}
+			if joined.String() != tc.segment {
+				t.Fatalf("text lost: got %d runes, want %d", len([]rune(joined.String())), len([]rune(tc.segment)))
+			}
+		})
+	}
+}
