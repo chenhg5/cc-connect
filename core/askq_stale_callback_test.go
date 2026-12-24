@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"fmt"
 	"log/slog"
@@ -13,9 +12,9 @@ import (
 
 func TestStaleAskQuestionLogOmitsCallbackContent(t *testing.T) {
 	const sentinel = "SENTINEL_ASK_CALLBACK_CONTENT"
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 	e := newTestEngine()
 	p := &stubPlatformEngine{n: "test"}
@@ -105,6 +104,10 @@ func TestCUJ_C7_StaleAskQuestionClickNotSentToAgent(t *testing.T) {
 	// tap would be drained first and sent to the agent before this one.
 	session.events <- Event{Type: EventResult, Content: "task done", Done: true}
 	env.waitFor("turn result", 3*time.Second, func() bool { return env.sentContains("task done") })
+	// The result reply is sent before the worker releases the session lock.
+	// Wait for that worker to finish before starting the next user turn.
+	active := e.sessions.GetOrCreateActive("test:asker")
+	env.waitFor("completed turn idle", 3*time.Second, func() bool { return !active.Busy() })
 	send("next task")
 	env.waitFor("next task sent", 3*time.Second, func() bool { return len(session.prompts()) >= 2 })
 	if got, want := fmt.Sprint(session.prompts()), fmt.Sprint([]string{"do the task", "next task"}); got != want {

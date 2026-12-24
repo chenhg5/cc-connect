@@ -69,6 +69,7 @@ allow_from = "*"
 |--------|------|------|
 | `mode` | ✅ | 必须为 `"websocket"` |
 | `bot_id` | ✅ | 智能机器人 BotID |
+| `require_quoted_answers` | ❌ | 默认关闭。开启后群聊追问改用带编号的文字消息。请引用当前追问并 @机器人作答，其他消息按普通请求处理。私聊不受影响。 |
 | `bot_secret` | ✅ | 智能机器人 Secret |
 | `ws_url` | ❌ | WebSocket 端点地址（默认 `wss://openws.work.weixin.qq.com`；**私有化部署**时改为你的私有地址，如 `wss://your-wecom-host:port/im_openws?bizid=<id>`） |
 | `allow_from` | ❌ | 允许的用户 ID（默认 `"*"` 允许所有） |
@@ -90,6 +91,8 @@ level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
 
 引用文件时，下载成功的附件会在传给 AI 的引用上下文中标注文件名，例如 `[file: 合同.pdf]`。如果企微回调未提供文件对象或下载地址（例如群聊中引用机器人发送的文件），或下载失败，上下文会明确标注 `[file unavailable: quoted attachment could not be retrieved]`，表示本次没有取得该引用文件。此时可重新上传文件后再提问。文件名是附件的名称提示；实际落盘时可能因同名冲突而添加后缀。
 
+如果下载的文件名没有扩展名，机器人会通过 Office 文档内部的内容类型清单识别 Word、Excel 和 PowerPoint 文件，并为附件和引用标记补上 `.docx`、`.xlsx` 或 `.pptx`。已有扩展名和文件内容保持不变。
+
 ### 技术细节
 
 - **连接地址**：默认 `wss://openws.work.weixin.qq.com`（公有云）；可通过 `ws_url` 覆盖为私有化部署地址（格式同 `wss://your-wecom-host:port/im_openws?bizid=<id>`）
@@ -97,6 +100,7 @@ level=INFO msg="wecom-ws: subscribed successfully" bot_id=your-bot-id
 - **心跳**：每 30 秒发送 `ping`
 - **自动重连**：连接断开后指数退避重连（1s → 2s → 4s → ... → 30s max）
 - **图片回传**：通过 `aibot_upload_media_*` 上传临时素材，再用 `aibot_send_msg` 发送图片
+- **长表格**：定时任务等主动消息按完整行分页，续页重复表头和分隔行。单行与表头合计超过 2000 字节时，该行改用字段列表发送。
 - **限制**：同一机器人仅支持 1 个长连接；30 条/分钟、1000 条/小时
 
 ---
@@ -558,6 +562,25 @@ uploads_per_hour = 900
 ### Q: 动态 IP 导致发送失败？
 
 参考上文「动态 IP 场景」，使用 VPS 正向代理。
+
+---
+
+## 后台任务（/bg、/fg）
+
+后台任务默认关闭，需先在配置中设置 `[background] enabled = true` 并重载或重启。
+企业微信 HTTP 和 WS 模式都支持后台任务。长任务运行时发送 `/bg`，
+原任务会继续执行，新消息会进入同一聊天里的新会话。开启后每个聊天最多运行
+3 个后台任务。多个任务可能共用工作目录，请避免同时修改相同文件。
+
+- `/bg list` 先显示需要处理的任务，再显示运行中的任务和最近 3 条记录。
+- `/bg history [页码]` 每页显示 10 条历史记录，包含已归档的对话。
+- `/bg show 1` 查看任务 #1 的最近结果。`/fg 1` 切回任务，`/bg stop 1` 停止执行并保留对话。
+- 后台审批请用 `/bg allow 1` 或 `/bg deny 1`。普通回复只发给前台。
+
+企业微信通过 `[后台 #n]` 标签区分任务。后台省略中间过程，长结果可能拆成多条消息。
+WS 模式用 `aibot_send_msg` 按 `chatid` 发送完成通知，无需原始回调的 `req_id`。
+如果概览显示投递结果不确定，请用 `/bg show <序号>` 查看保存的结果。
+更多设置见[后台任务](usage.zh-CN.md#后台任务)。
 
 ---
 

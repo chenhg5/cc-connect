@@ -68,6 +68,7 @@ allow_from = "*"                 # 允许的用户 openid，"*" 表示所有 / A
 | `app_secret` | ✅ | 机器人 AppSecret / Bot AppSecret |
 | `sandbox` | ❌ | 使用沙箱 API（默认 false）/ Use sandbox API (default false) |
 | `allow_from` | ❌ | 允许的用户 openid 列表或 `"*"`（默认允许所有）/ Allowed user openids or `"*"` |
+| `require_mention` | ❌ | 群聊全量接收模式（`GROUP_MESSAGE_CREATE`）下是否仅响应 @机器人（默认 `true`）；设为 `false` 可响应所有群消息 / Require `@mention` for `GROUP_MESSAGE_CREATE` events (default `true`); set `false` to reply to all group messages |
 | `intents` | ❌ | 自定义事件意图位掩码 / Custom intents bitmask (advanced) |
 
 ### 3. 启动 / Start
@@ -88,9 +89,13 @@ Now you can @mention the bot in group chats or send private messages!
 
 ## 群聊使用 / Group Chat
 
-在群聊中，机器人**仅在被 @提及 时**收到消息。这是 QQ 官方 API 的限制。
+在 QQ 开放平台后台，群消息接收方式可分为两种：
+- **仅接收 @消息**（默认）：网关推送 `GROUP_AT_MESSAGE_CREATE`，机器人在被 @提及时收到并回复。
+- **全量接收群消息**：网关推送 `GROUP_MESSAGE_CREATE`。cc-connect 默认仅响应 `@` 到本机器人的消息（`require_mention = true`），如需响应群内所有消息可配置 `require_mention = false`。
 
-In group chats, the bot **only receives messages when @mentioned**. This is a limitation of the official QQ Bot API.
+In the QQ Open Platform console, group message delivery supports two modes:
+- **@mentions only** (default): the gateway dispatches `GROUP_AT_MESSAGE_CREATE`, and the bot responds when @mentioned.
+- **Receive all group messages**: the gateway dispatches `GROUP_MESSAGE_CREATE`. By default (`require_mention = true`) cc-connect only replies when the bot is @mentioned; set `require_mention = false` to reply to all group messages.
 
 每个用户在每个群中拥有独立的会话。
 Each user gets an independent session per group.

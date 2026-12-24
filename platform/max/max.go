@@ -135,7 +135,7 @@ type Platform struct {
 //	[projects.platforms.options]
 //	token          = "<bot-token>"
 //	allow_from     = "<user_id>,<user_id>"   # optional, "*" or empty = all
-//	api_base       = "https://platform-api.max.ru"  # optional override
+//	api_base       = "https://platform-api2.max.ru"  # see docs/max-webhook.md for TLS setup
 //	webhook_url    = "https://your.domain/webhook"  # optional; switches
 //	                                               # platform to webhook mode
 //	webhook_listen = ":8080"                       # optional, default ":8080"
@@ -1400,12 +1400,14 @@ func (p *Platform) handleCallback(ctx context.Context, cb *maxCallback) {
 
 	// Translate permission payloads like the Telegram platform does, and flag the
 	// message so a stale click is dropped instead of reaching the agent as user
-	// input. Any other payload (ordinary buttons) passes through untouched.
+	// input. Route slash-command buttons through the same checks as typed commands.
 	content := cb.Payload
 	isPerm := false
 	choice := ""
 	if d, ok := permPayloads[cb.Payload]; ok {
 		content, choice, isPerm = d.token, d.label, true
+	} else if command, ok := strings.CutPrefix(cb.Payload, "cmd:"); ok && strings.HasPrefix(command, "/") {
+		content = command
 	}
 
 	handler := p.getHandler()
