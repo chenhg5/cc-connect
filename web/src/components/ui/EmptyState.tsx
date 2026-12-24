@@ -1,16 +1,14 @@
-import { InboxIcon } from 'lucide-react';
-import type { ElementType } from 'react';
+import type { ReactNode } from 'react';
+import { boxClass } from './box';
+import { cn } from '@/lib/utils';
 
-interface EmptyStateProps {
-  message: string;
-  icon?: ElementType<{ size?: number; strokeWidth?: number; className?: string }>;
-}
-
-export function EmptyState({ message, icon: Icon = InboxIcon }: EmptyStateProps) {
+/** In the place of a list that has nothing in it: what is missing, how it gets there, and the button for that. */
+export function EmptyState({ title, hint, action }: { title: string; hint?: ReactNode; action?: ReactNode }) {
   return (
-    <div className="flex flex-col items-center justify-center py-16 text-gray-400 dark:text-gray-500">
-      <Icon size={48} strokeWidth={1} className="mb-4 opacity-80" />
-      <p className="text-sm">{message}</p>
+    <div className={cn(boxClass, 'flex flex-col items-center px-6 py-10 text-center')}>
+      <p className="font-medium">{title}</p>
+      {hint && <p className="mt-1 max-w-md text-ui text-ink-2">{hint}</p>}
+      {action && <div className="mt-4 flex">{action}</div>}
     </div>
   );
 }

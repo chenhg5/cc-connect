@@ -14,7 +14,8 @@ export interface HeartbeatStatus {
   last_error: string;
 }
 
-export const getHeartbeat = (project: string) => api.get<HeartbeatStatus>(`/projects/${project}/heartbeat`);
+export const getHeartbeat = (project: string, signal?: AbortSignal) =>
+  api.get<HeartbeatStatus>(`/projects/${project}/heartbeat`, undefined, signal);
 export const pauseHeartbeat = (project: string) => api.post(`/projects/${project}/heartbeat/pause`);
 export const resumeHeartbeat = (project: string) => api.post(`/projects/${project}/heartbeat/resume`);
 export const triggerHeartbeat = (project: string) => api.post(`/projects/${project}/heartbeat/run`);
