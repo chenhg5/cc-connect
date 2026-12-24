@@ -338,3 +338,83 @@ func TestDecodeNil(t *testing.T) {
 		t.Error("expected error for nil")
 	}
 }
+
+func TestParseFieldsRejectsOverflowingLength(t *testing.T) {
+	cases := []struct {
+		name   string
+		length uint64
+	}{
+		{"max_uint64", ^uint64(0)},
+		{"sign_bit_set", uint64(1) << 63},
+		{"max_int64_pos_wraps", uint64(1)<<63 - 1},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			b := &buffer{}
+			b.writeFieldNum(1, wtLen)
+			b.writeVarint(tc.length)
+			data := b.bytes()
+
+			fields, err, panicked := func() (fields []field, err error, panicked interface{}) {
+				defer func() {
+					if r := recover(); r != nil {
+						panicked = r
+					}
+				}()
+				fields, err = parseFields(data)
+				return
+			}()
+			if panicked != nil {
+				t.Fatalf("parseFields panicked on length %d: %v", tc.length, panicked)
+			}
+			if err == nil || fields != nil {
+				t.Fatalf("parseFields(length=%d): expected error and nil fields, got fields=%v, err=%v", tc.length, fields != nil, err)
+			}
+		})
+	}
+}
+
+func TestDecodeConnMsgRejectsOverflowingLength(t *testing.T) {
+	// Top-level length-delimited field (field 1 = head) carrying an overflowing varint.
+	top := &buffer{}
+	top.writeFieldNum(1, wtLen)
+	top.writeVarint(^uint64(0))
+
+	// Valid outer head whose nested submessage has an overflowing length.
+	inner := &buffer{}
+	inner.writeFieldNum(2, wtLen)
+	inner.writeVarint(^uint64(0))
+	nested := &buffer{}
+	nested.writeBytesField(1, inner.bytes())
+
+	// Control case: ordinary out-of-bounds length without integer overflow.
+	ordinary := []byte{0x0A, 50, 0x41, 0x42}
+
+	cases := []struct {
+		name  string
+		frame []byte
+	}{
+		{"top_level_overflow", top.bytes()},
+		{"nested_head_overflow", nested.bytes()},
+		{"ordinary_truncated", ordinary},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			msg, err, panicked := func() (msg *connMsg, err error, panicked interface{}) {
+				defer func() {
+					if r := recover(); r != nil {
+						panicked = r
+					}
+				}()
+				msg, err = decodeConnMsg(tc.frame)
+				return
+			}()
+			if panicked != nil {
+				t.Fatalf("decodeConnMsg panicked: %v", panicked)
+			}
+			if err == nil || msg != nil {
+				t.Fatalf("expected error and nil msg, got msg=%v, err=%v", msg != nil, err)
+			}
+		})
+	}
+}
