@@ -62,16 +62,23 @@ func (h *HookConfig) timeoutDuration() time.Duration {
 
 // HookEvent is the payload delivered to hook handlers.
 type HookEvent struct {
-	Event      HookEventType  `json:"event"`
-	Timestamp  time.Time      `json:"timestamp"`
-	Project    string         `json:"project"`
-	SessionKey string         `json:"session_key,omitempty"`
-	Platform   string         `json:"platform,omitempty"`
-	UserID     string         `json:"user_id,omitempty"`
-	UserName   string         `json:"user_name,omitempty"`
-	Content    string         `json:"content,omitempty"`
-	Error      string         `json:"error,omitempty"`
-	Extra      map[string]any `json:"extra,omitempty"`
+	Event       HookEventType    `json:"event"`
+	Timestamp   time.Time        `json:"timestamp"`
+	Project     string           `json:"project"`
+	SessionKey  string           `json:"session_key,omitempty"`
+	Platform    string           `json:"platform,omitempty"`
+	UserID      string           `json:"user_id,omitempty"`
+	UserName    string           `json:"user_name,omitempty"`
+	UnionID     string           `json:"union_id,omitempty"`
+	MessageID   string           `json:"message_id,omitempty"`
+	ChatID      string           `json:"chat_id,omitempty"`
+	ThreadID    string           `json:"thread_id,omitempty"`
+	RootID      string           `json:"root_id,omitempty"`
+	Mentions    []MentionInfo    `json:"mentions,omitempty"`
+	Attachments []HookAttachment `json:"attachments,omitempty"`
+	Content     string           `json:"content,omitempty"`
+	Error       string           `json:"error,omitempty"`
+	Extra       map[string]any   `json:"extra,omitempty"`
 }
 
 // HookManager dispatches lifecycle events to configured hook handlers.

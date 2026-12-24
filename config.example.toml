@@ -807,6 +807,12 @@ name = "my-backend"
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
 # disabled_commands = ["restart", "upgrade", "cron"]  # Disable specific commands for this project
 #                                                     # 禁用该项目的指定命令
+# command_passthrough = ["switch", "status", "delete"]  # Forward builtin commands to the agent untouched (wins over disabled_commands)
+#                                                       # 将内建命令原样放行给 agent（优先于 disabled_commands）
+# command_namespace = "agent"                         # "/agent/<cmd> [args]" is forwarded to the agent as "/<cmd> [args]"
+#                                                     # "/agent/<cmd> [args]" 去前缀后交给 agent
+# unknown_command_notice = false                      # Suppress the unknown-command notice before forwarding to the agent (default true)
+#                                                     # 转交未知命令前不再发送「未知命令」提示（默认 true）
 #
 # filter_external_sessions: when true, /list /switch /delete only show sessions
 # created by cc-connect, hiding sessions from direct CLI usage in the same work_dir.

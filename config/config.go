@@ -561,11 +561,23 @@ type ProjectConfig struct {
 	ShowWorkdirIndicator *bool `toml:"show_workdir_indicator,omitempty"`
 	// ReplyFooter: nil/true = render the reply footer; false = disable it
 	// entirely (the per-line indicator flags above become no-ops).
-	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
-	InjectSender     *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
-	DisabledCommands []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
-	AdminFrom        string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
-	Users            *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior
+	ReplyFooter      *bool    `toml:"reply_footer,omitempty"`
+	InjectSender     *bool    `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	DisabledCommands []string `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
+	// CommandPassthrough lists builtin slash-command names forwarded to the
+	// agent untouched instead of being handled (or blocked) by cc-connect.
+	// It wins over disabled_commands. E.g. ["switch", "status", "delete"].
+	CommandPassthrough []string `toml:"command_passthrough,omitempty"`
+	// CommandNamespace enables a slash namespace that forwards commands to
+	// the agent with the namespace stripped: "agent" turns "/agent/status x"
+	// into "/status x". Empty disables the namespace.
+	CommandNamespace string `toml:"command_namespace,omitempty"`
+	// UnknownCommandNotice controls whether an unrecognized slash command
+	// emits the localized "unknown command" notice before being forwarded to
+	// the agent. nil preserves the legacy default (notice on).
+	UnknownCommandNotice *bool        `toml:"unknown_command_notice,omitempty"`
+	AdminFrom            string       `toml:"admin_from,omitempty"` // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
+	Users                *UsersConfig `toml:"users,omitempty"`      // per-user role config; nil = legacy behavior
 	// WorkspaceIdleTimeoutMinsLegacy is the deprecated per-project form of
 	// the workspace idle reaper timeout. New configs should set the top-level
 	// Config.WorkspaceIdleTimeoutMins instead. When the top-level field is

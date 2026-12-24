@@ -554,6 +554,9 @@ func main() {
 			engine.SetDisabledCommands(proj.DisabledCommands)
 		}
 
+		// Wire slash-command routing policy
+		engine.SetCommandPolicy(proj.CommandPassthrough, proj.CommandNamespace, proj.UnknownCommandNotice)
+
 		// Wire admin allowlist for privileged commands
 		engine.SetAdminFrom(proj.AdminFrom)
 
@@ -1977,6 +1980,9 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload disabled commands
 	engine.SetDisabledCommands(proj.DisabledCommands)
+
+	// Reload slash-command routing policy
+	engine.SetCommandPolicy(proj.CommandPassthrough, proj.CommandNamespace, proj.UnknownCommandNotice)
 
 	// Reload admin allowlist
 	engine.SetAdminFrom(proj.AdminFrom)

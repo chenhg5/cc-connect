@@ -1359,3 +1359,59 @@ tunneled through it.
 
 Full reference: [docs/telegram.md](./telegram.md#21-optional-use-a-proxy).
 This option was added in PR #389.
+
+## Structured ACP Prompt Metadata and Command Policy
+
+When the agent type is `acp`, cc-connect attaches trusted out-of-band metadata to
+every `session/prompt` call under `params._meta.cc_connect`:
+
+```json
+{
+  "sender": {
+    "platform": "feishu",
+    "sender_id": "ou_open_id",
+    "union_id": "on_union_id",
+    "sender_name": "Display Name",
+    "chat_id": "oc_chat",
+    "thread_id": "omt_topic",
+    "root_id": "om_root",
+    "mentions": [{ "id": "ou_m", "union_id": "on_m", "name": "M" }],
+    "message_id": "om_message"
+  },
+  "attachments": [
+    { "id": "om_message:file:0", "path": "/abs/path/x.sav", "filename": "x.sav", "mime_type": "application/octet-stream", "size": 123, "message_id": "om_message", "kind": "file" }
+  ]
+}
+```
+
+- Metadata is derived from the platform event, never from prompt text. A user
+  message that contains a fake `[cc-connect sender_id=...]` line or a fake
+  attachment note does not affect `_meta`.
+- `sender_id` stays the platform-scoped id (Feishu `open_id`); `union_id` is
+  filled when the platform supplies the cross-app stable id.
+- Inbound attachments (files and images) are stored under
+  `<work_dir>/.cc-connect/attachments/<owner>/<message_id>/` where `owner` is
+  `union_id` (or `sender_id`). The legacy text tail (`Files saved locally...`,
+  `Image files saved locally...`) is kept for ACP agents that do not read
+  `_meta`; consumers should treat `_meta.cc_connect.attachments` as the
+  trusted attachment signal.
+- `inject_sender = true` still prepends the first-line text envelope for agents
+  that need it. Consumers that understand structured metadata should turn
+  `inject_sender` off.
+
+Slash-command routing is configurable per project:
+
+```toml
+[[projects]]
+name = "my-bridge-project"
+# Forward these builtin names to the agent untouched (wins over disabled_commands).
+command_passthrough = ["switch", "status", "delete"]
+# "/agent/<command> [args]" reaches the agent as "/<command> [args]".
+command_namespace = "agent"
+# Suppress the "unknown command" notice before forwarding unknown commands.
+unknown_command_notice = false
+```
+
+Custom commands with prompt templates remain available for disambiguation, e.g.
+`[[commands]] name = "pstatus", prompt = "/status {{args}}"` maps `/pstatus beta`
+to the agent prompt `/status beta`.

@@ -359,7 +359,33 @@ type imageBatchEntry struct {
 	messageIDs   []string
 	createTimeMs int64
 	parentID     string
+	senderMeta   feishuSenderMeta
 	timer        *time.Timer
+}
+
+// feishuSenderMeta carries structured sender context extracted from one
+// Feishu event (union_id, thread/root, mentions) to every dispatched
+// core.Message, independent of prompt text.
+type feishuSenderMeta struct {
+	unionID  string
+	threadID string
+	rootID   string
+	mentions []core.MentionInfo
+}
+
+func (m feishuSenderMeta) apply(msg *core.Message) {
+	if m.unionID != "" {
+		msg.UnionID = m.unionID
+	}
+	if m.threadID != "" {
+		msg.ThreadID = m.threadID
+	}
+	if m.rootID != "" {
+		msg.RootID = m.rootID
+	}
+	if len(m.mentions) > 0 {
+		msg.Mentions = append([]core.MentionInfo(nil), m.mentions...)
+	}
 }
 
 // compile-time interface assertions
@@ -1777,7 +1803,7 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		"image_count", len(entry.images),
 		"message_ids", entry.messageIDs,
 	)
-	p.dispatchCoreMessage(&core.Message{
+	msg := &core.Message{
 		SessionKey: entry.sessionKey, Platform: p.platformName,
 		MessageID: canonicalID,
 		UserID:    entry.userID, UserName: entry.userName, ChatName: entry.chatName,
@@ -1787,7 +1813,9 @@ func (p *Platform) dispatchImageBatchEntry(entry *imageBatchEntry) {
 		Images:            append(entry.quoted.images, entry.images...),
 		ReplyCtx:          entry.rctx,
 		UserMessageTimeMs: entry.createTimeMs,
-	})
+	}
+	entry.senderMeta.apply(msg)
+	p.dispatchCoreMessage(msg)
 }
 
 func (p *Platform) onMessageRecalled(_ context.Context, event *larkim.P2MessageRecalledV1) error {
@@ -2289,7 +2317,13 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// blocked by IO-heavy operations (image/audio download, handler HTTP calls).
 	// The dedup and old-message checks above remain synchronous to guarantee
 	// correctness before spawning the goroutine.
-	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged)
+	senderMeta := feishuSenderMeta{
+		unionID:  unionIDFromEvent(sender.SenderId),
+		threadID: stringValue(msg.ThreadId),
+		rootID:   stringValue(msg.RootId),
+		mentions: mentionInfos(mentions),
+	}
+	go p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryCtx, staged, senderMeta)
 
 	return nil
 }
@@ -2311,10 +2345,10 @@ func (p *Platform) replyUnauthorizedAccess(ctx context.Context, rctx replyContex
 // handler invocation. It runs in its own goroutine so that onMessage returns
 // quickly and does not block the SDK event loop.
 func (p *Platform) dispatchMessage(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64) {
-	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil)
+	p.dispatchMessageWithHistory(ctx, msgType, content, mentions, messageID, sessionKey, userID, chatID, rctx, parentID, createTimeMs, groupHistoryContext{}, nil, feishuSenderMeta{})
 }
 
-func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment) {
+func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, content string, mentions []*larkim.MentionEvent, messageID, sessionKey, userID, chatID string, rctx replyContext, parentID string, createTimeMs int64, groupHistoryCtx groupHistoryContext, staged []stagedAttachment, senderMeta feishuSenderMeta) {
 	if p.isMessageRecalled(messageID) {
 		slog.Debug(p.tag()+": recalled message ignored in async dispatch", "message_id", messageID)
 		return
@@ -2353,6 +2387,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 		quotedExtra = joinFeishuExtraContent(quotedExtra, strings.Join(stagedNotes, "\n"))
 	}
 	dispatchCore := func(msg *core.Message) {
+		senderMeta.apply(msg)
 		if historyText != "" {
 			msg.ExtraContent = joinFeishuExtraContent(historyText, msg.ExtraContent)
 			msg.OnAccepted = groupHistoryCtx.onAccepted
@@ -2436,6 +2471,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 				messageIDs:   []string{messageID},
 				createTimeMs: createTimeMs,
 				parentID:     parentID,
+				senderMeta:   senderMeta,
 			})
 			return
 		}
@@ -2752,6 +2788,48 @@ func userIDFromEvent(id *larkim.UserId) string {
 		return *id.UnionId
 	}
 	return ""
+}
+
+// unionIDFromEvent returns the event's cross-app stable sender id
+// (Feishu union_id), which is kept alongside the open_id in UserID.
+func unionIDFromEvent(id *larkim.UserId) string {
+	if id == nil || id.UnionId == nil {
+		return ""
+	}
+	return *id.UnionId
+}
+
+// mentionInfos converts Feishu mention events into structured mention
+// identities (open_id as id, union_id when present, display name).
+func mentionInfos(mentions []*larkim.MentionEvent) []core.MentionInfo {
+	if len(mentions) == 0 {
+		return nil
+	}
+	out := make([]core.MentionInfo, 0, len(mentions))
+	for _, m := range mentions {
+		if m == nil {
+			continue
+		}
+		info := core.MentionInfo{}
+		if m.Name != nil {
+			info.Name = *m.Name
+		}
+		if m.Id != nil {
+			if m.Id.OpenId != nil {
+				info.ID = *m.Id.OpenId
+			}
+			if info.ID == "" && m.Id.UserId != nil {
+				info.ID = *m.Id.UserId
+			}
+			if m.Id.UnionId != nil {
+				info.UnionID = *m.Id.UnionId
+			}
+		}
+		if info.ID != "" || info.UnionID != "" || info.Name != "" {
+			out = append(out, info)
+		}
+	}
+	return out
 }
 
 func isValidFeishuLookupID(id string) bool {

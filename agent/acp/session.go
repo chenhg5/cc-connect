@@ -926,6 +926,14 @@ func (s *acpSession) emit(ev core.Event) {
 }
 
 func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
+	return s.SendWithMeta(prompt, messageID, images, files, core.PromptMeta{})
+}
+
+// SendWithMeta delivers a prompt together with structured sender/attachment
+// metadata in params._meta.cc_connect (see the generic ACP↔AG-UI bridge
+// contract §3). The prompt text tail reference is kept for ACP agents that do
+// not understand _meta; cc-connect never derives metadata from prompt text.
+func (s *acpSession) SendWithMeta(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment, meta core.PromptMeta) error {
 	if !s.alive.Load() {
 		return fmt.Errorf("acp: session closed")
 	}
@@ -933,10 +941,35 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 	s.sendMu.Lock()
 	defer s.sendMu.Unlock()
 
-	filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
+	sender := meta.Sender
+	if sender.MessageID == "" && messageID != "" {
+		sender.MessageID = messageID
+	}
+	owner := sender.UnionID
+	if owner == "" {
+		owner = sender.SenderID
+	}
+
+	attachments := make([]core.AttachmentMeta, 0, len(files)+len(images))
+	savedFiles := core.SaveAttachments(s.workDir, owner, messageID, files)
+	filePaths := make([]string, 0, len(savedFiles))
+	for i, saved := range savedFiles {
+		filePaths = append(filePaths, saved.Path)
+		attachments = append(attachments, core.AttachmentMeta{
+			ID:        attachmentID(messageID, "file", i),
+			Path:      saved.Path,
+			Filename:  saved.Filename,
+			MimeType:  saved.MimeType,
+			Size:      saved.Size,
+			MessageID: messageID,
+			Kind:      "file",
+		})
+	}
 	prompt = core.AppendFileRefs(prompt, filePaths)
 	if len(images) > 0 {
-		prompt = s.appendImageRefs(prompt, images)
+		var imgAtts []core.AttachmentMeta
+		prompt, imgAtts = s.saveImagesForPrompt(prompt, messageID, owner, images)
+		attachments = append(attachments, imgAtts...)
 	}
 
 	sid := s.currentACPSessionID()
@@ -951,8 +984,11 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 		"sessionId": sid,
 		"prompt":    promptBlocks,
 	}
+	if block := buildCCConnectMeta(sender, attachments); block != nil {
+		params["_meta"] = map[string]any{"cc_connect": block}
+	}
 
-	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt))
+	slog.Debug("acp: sending session/prompt", "session_id", sid, "prompt_len", len(prompt), "has_meta", params["_meta"] != nil, "attachments", len(attachments))
 	s.promptInFlight.Add(1)
 	res, err := s.tr.call(s.ctx, "session/prompt", params)
 	if err != nil {
@@ -996,13 +1032,22 @@ func (s *acpSession) Send(prompt string, messageID string, images []core.ImageAt
 	return nil
 }
 
-func (s *acpSession) appendImageRefs(prompt string, images []core.ImageAttachment) string {
-	attachDir := filepath.Join(s.workDir, ".cc-connect", "attachments")
-	if err := os.MkdirAll(attachDir, 0o755); err != nil {
-		slog.Warn("acp: mkdir attachments failed", "error", err)
-		return prompt
+// attachmentID gives each structured attachment a stable id for the lifetime
+// of its message (the contract requires id to be optional but unique per
+// signal when present).
+func attachmentID(messageID, kind string, index int) string {
+	if messageID == "" {
+		return fmt.Sprintf("att_%d_%s_%d", time.Now().UnixNano(), kind, index)
 	}
-	var paths []string
+	return fmt.Sprintf("%s:%s:%d", messageID, kind, index)
+}
+
+// saveImagesForPrompt writes inbound images to the same owner/message-scoped
+// attachment directory as files and returns them as structured attachment
+// signals. The text tail is kept for ACP agents that read prompt text only.
+func (s *acpSession) saveImagesForPrompt(prompt, messageID, owner string, images []core.ImageAttachment) (string, []core.AttachmentMeta) {
+	now := time.Now().UnixMilli()
+	files := make([]core.FileAttachment, 0, len(images))
 	for i, img := range images {
 		ext := ".bin"
 		switch img.MimeType {
@@ -1015,21 +1060,118 @@ func (s *acpSession) appendImageRefs(prompt string, images []core.ImageAttachmen
 		case "image/png", "":
 			ext = ".png"
 		}
-		fname := fmt.Sprintf("img_%d_%d%s", time.Now().UnixMilli(), i, ext)
-		fpath := filepath.Join(attachDir, fname)
-		if err := os.WriteFile(fpath, img.Data, 0o644); err != nil {
-			slog.Error("acp: save image failed", "error", err)
-			continue
+		name := img.FileName
+		if name == "" {
+			name = fmt.Sprintf("img_%d_%d%s", now, i, ext)
 		}
-		paths = append(paths, fpath)
+		files = append(files, core.FileAttachment{
+			MimeType: img.MimeType,
+			Data:     img.Data,
+			FileName: name,
+		})
 	}
-	if len(paths) == 0 {
-		return prompt
+	saved := core.SaveAttachments(s.workDir, owner, messageID, files)
+	if len(saved) == 0 {
+		return prompt, nil
+	}
+	paths := make([]string, 0, len(saved))
+	atts := make([]core.AttachmentMeta, 0, len(saved))
+	for i, f := range saved {
+		paths = append(paths, f.Path)
+		atts = append(atts, core.AttachmentMeta{
+			ID:        attachmentID(messageID, "image", i),
+			Path:      f.Path,
+			Filename:  f.Filename,
+			MimeType:  f.MimeType,
+			Size:      f.Size,
+			MessageID: messageID,
+			Kind:      "image",
+		})
 	}
 	if prompt == "" {
 		prompt = "User sent image(s)."
 	}
-	return prompt + "\n\n(Image files saved locally: " + strings.Join(paths, ", ") + ")"
+	prompt = prompt + "\n\n(Image files saved locally: " + strings.Join(paths, ", ") + ")"
+	return prompt, atts
+}
+
+// buildCCConnectMeta builds params._meta.cc_connect for one prompt. Returns
+// nil when there is neither sender identity nor an attachment to signal.
+func buildCCConnectMeta(sender core.SenderMeta, attachments []core.AttachmentMeta) map[string]any {
+	block := map[string]any{}
+	if sender.Platform != "" {
+		sm := map[string]any{"platform": sender.Platform}
+		if sender.SenderID != "" {
+			sm["sender_id"] = sender.SenderID
+		}
+		if sender.UnionID != "" {
+			sm["union_id"] = sender.UnionID
+		}
+		if sender.SenderName != "" {
+			sm["sender_name"] = sender.SenderName
+		}
+		if sender.ChatID != "" {
+			sm["chat_id"] = sender.ChatID
+		}
+		if sender.ThreadID != "" {
+			sm["thread_id"] = sender.ThreadID
+		}
+		if sender.RootID != "" {
+			sm["root_id"] = sender.RootID
+		}
+		if sender.MessageID != "" {
+			sm["message_id"] = sender.MessageID
+		}
+		if len(sender.Mentions) > 0 {
+			mentions := make([]map[string]any, 0, len(sender.Mentions))
+			for _, m := range sender.Mentions {
+				item := map[string]any{}
+				if m.ID != "" {
+					item["id"] = m.ID
+				}
+				if m.UnionID != "" {
+					item["union_id"] = m.UnionID
+				}
+				if m.Name != "" {
+					item["name"] = m.Name
+				}
+				if len(item) > 0 {
+					mentions = append(mentions, item)
+				}
+			}
+			if len(mentions) > 0 {
+				sm["mentions"] = mentions
+			}
+		}
+		block["sender"] = sm
+	}
+	if len(attachments) > 0 {
+		list := make([]map[string]any, 0, len(attachments))
+		for _, a := range attachments {
+			item := map[string]any{"path": a.Path, "size": a.Size}
+			if a.ID != "" {
+				item["id"] = a.ID
+			}
+			if a.Filename != "" {
+				item["filename"] = a.Filename
+			}
+			if a.MimeType != "" {
+				item["mime_type"] = a.MimeType
+			}
+			if a.MessageID != "" {
+				item["message_id"] = a.MessageID
+			}
+			if a.Kind != "" {
+				item["kind"] = a.Kind
+			}
+			list = append(list, item)
+		}
+		block["attachments"] = list
+	}
+	if len(block) == 0 {
+		return nil
+	}
+	return block
 }
 
 func (s *acpSession) RespondPermission(requestID string, result core.PermissionResult) error {

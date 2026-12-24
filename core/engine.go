@@ -412,6 +412,12 @@ type Engine struct {
 	userRoles    *UserRoleManager // nil = legacy mode (no per-user policies)
 	userRolesMu  sync.RWMutex     // protects userRoles, disabledCmds, and adminFrom
 
+	// Slash-command routing policy (see SetCommandPolicy).
+	cmdPolicyMu      sync.RWMutex
+	cmdPassthrough   map[string]bool // builtin command IDs forwarded to the agent
+	cmdNamespace     string          // "/<ns>/<cmd>" forwards "<cmd>" to the agent
+	unknownCmdNotice bool            // emit the localized unknown-command notice before forwarding
+
 	rateLimiter         *RateLimiter
 	outgoingRL          *OutgoingRateLimiter
 	dedupMu             sync.RWMutex
@@ -561,11 +567,12 @@ type queuedMessage struct {
 	fromVoice         bool
 	silentEmpty       bool
 	userID            string
-	userName          string // sender's display name for sender injection
-	msgPlatform       string // platform name for sender injection
-	msgSessionKey     string // session key for extracting chat ID
-	channelKey        string // platform-provided channel identifier (preferred over sessionKey extraction)
-	userMessageTimeMs int64  // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	userName          string     // sender's display name for sender injection
+	msgPlatform       string     // platform name for sender injection
+	msgSessionKey     string     // session key for extracting chat ID
+	channelKey        string     // platform-provided channel identifier (preferred over sessionKey extraction)
+	userMessageTimeMs int64      // Feishu create_time ms (optional); see Message.UserMessageTimeMs
+	senderMeta        SenderMeta // structured sender context captured when the message was queued
 }
 
 // interactiveState tracks a running interactive agent session and its permission state.
@@ -814,6 +821,8 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		cancel:                     cancel,
 		i18n:                       NewI18n(lang),
 		attachmentSendEnabled:      true,
+		cmdPassthrough:             make(map[string]bool),
+		unknownCmdNotice:           true,
 		display:                    DisplayCfg{Mode: "full", ThinkingMessages: true, ThinkingMaxLen: defaultThinkingMaxLen, ToolMaxLen: defaultToolMaxLen, ToolMessages: true, CardMode: "legacy"},
 		commands:                   NewCommandRegistry(),
 		skills:                     NewSkillRegistry(),
@@ -1287,6 +1296,50 @@ func (e *Engine) SetDisabledCommands(cmds []string) {
 	e.userRolesMu.Lock()
 	defer e.userRolesMu.Unlock()
 	e.disabledCmds = resolveDisabledCmds(cmds)
+}
+
+// SetCommandPolicy configures how this project routes slash commands:
+//
+//   - passthrough lists builtin command names (canonical id or alias, e.g.
+//     "switch" / "del") that must be forwarded to the agent untouched instead
+//     of being handled or blocked by cc-connect. Passthrough wins over
+//     disabled_commands so a project can own a colliding command end-to-end.
+//   - namespace, when non-empty, forwards "/<namespace>/<command> [args]" to
+//     the agent as "/<command> [args]" — an escape hatch for any command.
+//   - unknownNotice controls whether an unrecognized slash command emits the
+//     localized "unknown command" notice before being forwarded to the agent.
+//     nil keeps the legacy behavior (notice on).
+func (e *Engine) SetCommandPolicy(passthrough []string, namespace string, unknownNotice *bool) {
+	next := make(map[string]bool)
+	for _, raw := range passthrough {
+		name := strings.ToLower(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "/")))
+		if name == "" {
+			continue
+		}
+		id := matchPrefix(name, builtinCommands)
+		if id == "" {
+			slog.Warn("command_policy: passthrough entry is not a builtin command", "command", raw)
+			continue
+		}
+		next[id] = true
+	}
+	ns := strings.ToLower(strings.Trim(strings.TrimSpace(namespace), "/"))
+	e.cmdPolicyMu.Lock()
+	e.cmdPassthrough = next
+	e.cmdNamespace = ns
+	e.unknownCmdNotice = unknownNotice == nil || *unknownNotice
+	e.cmdPolicyMu.Unlock()
+}
+
+// CommandPolicy returns the active slash-command routing policy.
+func (e *Engine) CommandPolicy() (passthrough []string, namespace string, unknownNotice bool) {
+	e.cmdPolicyMu.RLock()
+	defer e.cmdPolicyMu.RUnlock()
+	for id := range e.cmdPassthrough {
+		passthrough = append(passthrough, id)
+	}
+	sort.Strings(passthrough)
+	return passthrough, e.cmdNamespace, e.unknownCmdNotice
 }
 
 // SetUserRoles configures per-user role-based policies. Pass nil to disable.
@@ -3114,13 +3167,21 @@ func (e *Engine) handleMessage(p Platform, msg *Message) {
 		)
 	}
 
+	hookSender := msg.SenderMeta()
 	e.hooks.Emit(HookEvent{
-		Event:      HookEventMessageReceived,
-		SessionKey: msg.SessionKey,
-		Platform:   msg.Platform,
-		UserID:     msg.UserID,
-		UserName:   msg.UserName,
-		Content:    msg.Content,
+		Event:       HookEventMessageReceived,
+		SessionKey:  msg.SessionKey,
+		Platform:    msg.Platform,
+		UserID:      msg.UserID,
+		UserName:    msg.UserName,
+		UnionID:     msg.UnionID,
+		MessageID:   msg.MessageID,
+		ChatID:      hookSender.ChatID,
+		ThreadID:    msg.ThreadID,
+		RootID:      msg.RootID,
+		Mentions:    msg.Mentions,
+		Attachments: msg.MessageAttachments(),
+		Content:     msg.Content,
 	})
 
 	// Voice message: transcribe to text first
@@ -3631,6 +3692,7 @@ func (e *Engine) queueMessageForBusySession(p Platform, msg *Message, interactiv
 		msgSessionKey:     msg.SessionKey,
 		channelKey:        msg.ChannelKey,
 		userMessageTimeMs: msg.UserMessageTimeMs,
+		senderMeta:        msg.SenderMeta(),
 	})
 	// A queued message is still the user talking: restart the
 	// reset_on_idle_mins clock now, as the idle path does, or the next
@@ -4445,7 +4507,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 			sendDone <- fmt.Errorf("agent session became nil")
 			return
 		}
-		err := as.Send(promptContent, msg.MessageID, msg.Images, msg.Files)
+		err := sendPromptWithMeta(as, promptContent, msg.MessageID, msg.Images, msg.Files, PromptMeta{Sender: msg.SenderMeta()})
 		if err == nil && bootstrapHistory {
 			session.MarkHistoryBootstrapped(agent.Name())
 			sessions.Save()
@@ -7246,7 +7308,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						nextSend <- fmt.Errorf("agent session became nil")
 						return
 					}
-					nextSend <- as.Send(queuedPrompt, queued.messageID, queued.images, queued.files)
+					nextSend <- sendPromptWithMeta(as, queuedPrompt, queued.messageID, queued.images, queued.files, PromptMeta{Sender: queued.senderMeta})
 				}()
 				pendingSend = nextSend
 
@@ -7616,7 +7678,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 				sendDone <- fmt.Errorf("agent session became nil")
 				return
 			}
-			sendDone <- as.Send(prompt, queued.messageID, queued.images, queued.files)
+			sendDone <- sendPromptWithMeta(as, prompt, queued.messageID, queued.images, queued.files, PromptMeta{Sender: queued.senderMeta})
 		}()
 
 		var stopTyping func()
@@ -7851,11 +7913,43 @@ func cardActionNeedsActor(prefix, cmdID string) bool {
 }
 
 func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
+	e.cmdPolicyMu.RLock()
+	namespace := e.cmdNamespace
+	passthrough := e.cmdPassthrough
+	unknownNotice := e.unknownCmdNotice
+	e.cmdPolicyMu.RUnlock()
+
+	// Namespace escape hatch: "/<namespace>/<command> [args]" reaches the agent
+	// as "/<command> [args]", bypassing builtin/custom parsing and notices.
+	if namespace != "" {
+		trimmed := strings.TrimSpace(raw)
+		prefix := "/" + namespace
+		if strings.HasPrefix(strings.ToLower(trimmed), prefix+"/") {
+			forwarded := trimmed[len(prefix):]
+			if forwarded != "" && forwarded != "/" {
+				msg.Content = forwarded
+				slog.Info("audit: command_namespace_forwarded",
+					"user_id", msg.UserID, "platform", msg.Platform,
+					"project", e.name, "command", cmdNameFromRaw(trimmed), "forwarded", forwarded)
+				return false
+			}
+		}
+	}
+
 	parts := splitCommandArgs(raw)
 	cmd := strings.ToLower(strings.TrimPrefix(parts[0], "/"))
 	args := parts[1:]
 
 	cmdID := matchPrefix(cmd, builtinCommands)
+
+	// Passthrough wins over builtin handling and disabled_commands: the
+	// project owns the command end-to-end through its agent.
+	if cmdID != "" && passthrough[cmdID] {
+		slog.Info("audit: command_passthrough",
+			"user_id", msg.UserID, "platform", msg.Platform,
+			"project", e.name, "command", cmdID)
+		return false
+	}
 
 	disabledCmds := e.disabledCmdsFor(msg.UserID)
 
@@ -8009,8 +8103,12 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 			e.executeSkill(p, msg, skill, args)
 			return true
 		}
-		// Not a cc-connect command — notify user, then fall through to agent
-		e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
+		// Not a cc-connect command — optionally notify user, then fall
+		// through to the agent. Projects that own their own slash commands
+		// disable the notice to keep the noise out of the chat.
+		if unknownNotice {
+			e.send(p, msg.ReplyCtx, fmt.Sprintf(e.i18n.T(MsgUnknownCommand), "/"+cmd))
+		}
 		return false
 	}
 	return true
@@ -10788,6 +10886,16 @@ func langDisplayName(lang Language) string {
 	default:
 		return "Auto"
 	}
+}
+
+// cmdNameFromRaw returns the first token of a slash command without its
+// leading "/" (used for audit logs).
+func cmdNameFromRaw(raw string) string {
+	fields := strings.Fields(raw)
+	if len(fields) == 0 {
+		return ""
+	}
+	return strings.TrimPrefix(fields[0], "/")
 }
 
 func (e *Engine) cmdHelp(p Platform, msg *Message) {
@@ -17970,6 +18078,19 @@ func (e *Engine) cmdBindSetup(p Platform, msg *Message) {
 // injectSender is enabled and userID is non-empty. When userName is available
 // it is included as sender_name so the agent can identify who sent the message
 // by display name (useful in shared channel sessions with multiple users).
+// sendPromptWithMeta delivers a user prompt to an agent session together with
+// structured sender metadata when the session supports it (PromptMetaSender).
+// Agents without that capability keep receiving Send(prompt, ...) unchanged.
+func sendPromptWithMeta(as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, meta PromptMeta) error {
+	if as == nil {
+		return fmt.Errorf("agent session became nil")
+	}
+	if sender, ok := as.(PromptMetaSender); ok {
+		return sender.SendWithMeta(prompt, messageID, images, files, meta)
+	}
+	return as.Send(prompt, messageID, images, files)
+}
+
 func (e *Engine) buildSenderPrompt(content, userID, userName, platform, sessionKey, channelKey string) string {
 	if !e.injectSender || userID == "" {
 		return content

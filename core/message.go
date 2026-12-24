@@ -155,24 +155,58 @@ type FileAttachment struct {
 //	collisions but does not protect against concurrent calls racing on the
 //	same name — that case is fixed only when messageID is provided.
 func SaveFilesToDisk(workDir, messageID string, files []FileAttachment) []string {
+	saved := SaveAttachments(workDir, "", messageID, files)
+	if len(saved) == 0 {
+		return nil
+	}
+	paths := make([]string, len(saved))
+	for i, a := range saved {
+		paths[i] = a.Path
+	}
+	return paths
+}
+
+// SavedAttachment is one attachment written to disk together with the
+// metadata needed to emit a structured attachment signal.
+type SavedAttachment struct {
+	Path     string
+	Filename string
+	MimeType string
+	Size     int64
+}
+
+// SaveAttachments writes file attachments to disk and returns the saved
+// files with their absolute paths and metadata.
+//
+// Layout (each non-empty scope segment is sanitized to a basename):
+//
+//	<workDir>/.cc-connect/attachments[/<owner>][/<messageID>]/<sanitized_name>
+//
+// owner scopes attachments to a sender so that two users sharing a project
+// work_dir never land in the same directory; empty owner keeps the legacy
+// layout. messageID scopes files to one message (issue #1552). When
+// messageID is non-empty a unique file name is allocated inside the scoped
+// directory; when it is empty files are written atomically without
+// overwriting an existing name.
+func SaveAttachments(workDir, owner, messageID string, files []FileAttachment) []SavedAttachment {
 	if len(files) == 0 {
 		return nil
 	}
 	// Absolutize workDir so the returned paths are usable no matter where the
-	// process is invoked from. See issue #1459: when workDir is relative
-	// (e.g. ".cc-connect" or "project/sub"), the agent's prompt referenced
-	// ".cc-connect/attachments/<file>" while the file actually landed at
-	// workDir/.cc-connect/attachments/<file> — a path mismatch that lost
-	// every attachment.
+	// process is invoked from. See issue #1459.
 	absWorkDir, err := filepath.Abs(workDir)
 	if err != nil {
-		// Fall back to the original input. filepath.Join on a relative
-		// workDir is still better than failing the whole save, and
-		// AppendFileRefs below defensively absolutizes anyway.
 		absWorkDir = workDir
 		slog.Warn("SaveFilesToDisk: filepath.Abs failed, using raw workDir", "workDir", workDir, "error", err)
 	}
 	attachDir := filepath.Join(absWorkDir, ".cc-connect", "attachments")
+	if owner != "" {
+		if safeOwner := sanitizeAttachmentFileName(owner); safeOwner != "" {
+			attachDir = filepath.Join(attachDir, safeOwner)
+		} else {
+			slog.Warn("SaveAttachments: owner sanitized to empty, skipping owner scope", "owner", owner)
+		}
+	}
 	scoped := false
 	if messageID != "" {
 		safeMid := sanitizeAttachmentFileName(messageID)
@@ -187,7 +221,7 @@ func SaveFilesToDisk(workDir, messageID string, files []FileAttachment) []string
 		slog.Warn("SaveFilesToDisk: mkdir failed", "dir", attachDir, "error", err)
 	}
 
-	var paths []string
+	var saved []SavedAttachment
 	for i, f := range files {
 		fname := sanitizeAttachmentFileName(f.FileName)
 		if fname == "" {
@@ -201,18 +235,19 @@ func SaveFilesToDisk(workDir, messageID string, files []FileAttachment) []string
 				continue
 			}
 		} else {
-			// Fallback: write to a unique tempfile, then atomic-link to
-			// the final name. If the final name already exists, refuse to
-			// overwrite — fail loudly rather than silently truncating the
-			// previous upload.
 			if !writeAtomicNoOverwrite(attachDir, fname, f.Data) {
 				continue
 			}
 		}
-		paths = append(paths, fpath)
+		saved = append(saved, SavedAttachment{
+			Path:     fpath,
+			Filename: filepath.Base(fpath),
+			MimeType: f.MimeType,
+			Size:     int64(len(f.Data)),
+		})
 		slog.Debug("SaveFilesToDisk: file saved", "path", fpath, "name", f.FileName, "mime", f.MimeType, "size", len(f.Data))
 	}
-	return paths
+	return saved
 }
 
 // writeUniqueNoOverwrite creates a new file without replacing an existing name.
@@ -405,16 +440,28 @@ type LocationAttachment struct {
 
 // Message represents a unified incoming message from any platform.
 type Message struct {
-	SessionKey   string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
-	Platform     string
-	MessageID    string // platform message ID for tracing
-	Recalled     bool   // true for platform message recall/delete events targeting MessageID
-	ChannelID    string
-	UserID       string
-	UserName     string
-	ChatID       string // source chat ID, when distinct from ChannelID
-	ChatName     string // human-readable chat/group name (optional)
-	ChatType     string // source chat type, when supplied by the platform
+	SessionKey string // unique key for user context, e.g. "feishu:{chatID}:{userID}"
+	Platform   string
+	MessageID  string // platform message ID for tracing
+	Recalled   bool   // true for platform message recall/delete events targeting MessageID
+	ChannelID  string
+	UserID     string
+	UserName   string
+	// UnionID is the cross-app stable sender id when the platform supplies
+	// one (Feishu union_id). UserID remains the platform-scoped id (Feishu
+	// open_id) and is kept as the legacy sender_id alias.
+	UnionID  string
+	ChatID   string // source chat ID, when distinct from ChannelID
+	ChatName string // human-readable chat/group name (optional)
+	ChatType string // source chat type, when supplied by the platform
+	// ThreadID / RootID identify the platform thread or reply-chain root the
+	// message belongs to (Feishu thread_id / root_id). Emitted as structured
+	// sender metadata; never derived from prompt text.
+	ThreadID string
+	RootID   string
+	// Mentions carries structured @-mention identities (id/union_id/name)
+	// when the platform supplies them.
+	Mentions     []MentionInfo
 	Content      string
 	Images       []ImageAttachment   // attached images (if any)
 	Files        []FileAttachment    // attached files (if any)
