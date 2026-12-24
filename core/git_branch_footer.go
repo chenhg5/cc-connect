@@ -8,11 +8,11 @@ import (
 )
 
 // replyFooterGitBranch resolves the current git branch for the reply footer
-// WITHOUT spawning a subprocess (no timeout/process-tree hazard). It reads
-// .git/HEAD directly, following the linked-worktree indirection where .git is
-// a file containing "gitdir: <path>". Returns a parenthesized, truncated label
-// such as "(main)" or "(@abc1234)", or "" when the directory is not a git repo
-// or the HEAD cannot be read.
+// WITHOUT spawning a subprocess (no timeout/process-tree hazard). It starts at
+// workDir and walks up parent directories until it finds a .git directory or a
+// linked-worktree .git file ("gitdir: <path>"), then reads HEAD directly.
+// Returns a parenthesized, truncated label such as "(main)" or "(@abc1234)",
+// or "" when no repository is found or the HEAD cannot be read.
 //
 // readFile is injected so tests can simulate the filesystem without touching
 // disk; production passes os.ReadFile.
@@ -20,31 +20,31 @@ func replyFooterGitBranch(workDir string, readFile func(string) ([]byte, error))
 	if workDir == "" {
 		return ""
 	}
-	headPath := filepath.Join(workDir, ".git", "HEAD")
-	head, err := readFile(headPath)
-	if err != nil {
+	for dir := workDir; ; {
+		if head, err := readFile(filepath.Join(dir, ".git", "HEAD")); err == nil {
+			return formatGitHeadLabel(string(head))
+		}
 		// Linked worktree: .git is a file "gitdir: <path>"; HEAD lives there.
-		gitFile, err := readFile(filepath.Join(workDir, ".git"))
-		if err != nil {
+		if gitFile, err := readFile(filepath.Join(dir, ".git")); err == nil {
+			line := strings.TrimSpace(string(gitFile))
+			if strings.HasPrefix(line, "gitdir: ") {
+				gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir: "))
+				if gitDir != "" {
+					if !filepath.IsAbs(gitDir) {
+						gitDir = filepath.Join(dir, gitDir)
+					}
+					if head, err := readFile(filepath.Join(gitDir, "HEAD")); err == nil {
+						return formatGitHeadLabel(string(head))
+					}
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
 			return ""
 		}
-		line := strings.TrimSpace(string(gitFile))
-		if !strings.HasPrefix(line, "gitdir: ") {
-			return ""
-		}
-		gitDir := strings.TrimSpace(strings.TrimPrefix(line, "gitdir: "))
-		if gitDir == "" {
-			return ""
-		}
-		if !filepath.IsAbs(gitDir) {
-			gitDir = filepath.Join(workDir, gitDir)
-		}
-		head, err = readFile(filepath.Join(gitDir, "HEAD"))
-		if err != nil {
-			return ""
-		}
+		dir = parent
 	}
-	return formatGitHeadLabel(string(head))
 }
 
 // formatGitHeadLabel turns a raw HEAD content into the footer label.

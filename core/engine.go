@@ -538,7 +538,7 @@ type Engine struct {
 	// regardless of the per-line flags.
 	showContextIndicator   bool
 	showWorkdirIndicator   bool
-	showGitBranchIndicator bool // append current git branch to the workdir footer line
+	showGitBranchIndicator atomic.Bool // append current git branch to the workdir footer line
 	replyFooterEnabled     bool
 
 	// When true, /list etc. only show sessions tracked by cc-connect,
@@ -1129,7 +1129,6 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		maxQueuedMessages:          defaultMaxQueuedMessages,
 		showContextIndicator:       true,
 		showWorkdirIndicator:       true,
-		showGitBranchIndicator:     false, // opt-in: branch names may contain sensitive client/ticket names
 		shell:                      defaultShell(),
 		shellFlag:                  defaultShellFlag(),
 		pendingRestartTimeout:      defaultPendingRestartTimeout,
@@ -1386,7 +1385,17 @@ func (e *Engine) SetShowWorkdirIndicator(show bool) {
 // shows the current git branch (or @shortsha on detached HEAD). Off by default
 // because branch names may carry client/ticket/incident identifiers.
 func (e *Engine) SetShowGitBranchIndicator(show bool) {
-	e.showGitBranchIndicator = show
+	e.showGitBranchIndicator.Store(show)
+}
+
+// resolveReplyFooterGitBranch resolves the branch label once per turn from
+// the effective working directory (session -> agent) so it matches the workdir
+// line even when state.workspaceDir is empty in single-workspace mode.
+func (e *Engine) resolveReplyFooterGitBranch(workspaceDir string, session AgentSession, agent any) string {
+	if !e.showGitBranchIndicator.Load() || !e.showWorkdirIndicator {
+		return ""
+	}
+	return replyFooterGitBranch(replyFooterEffectiveWorkDir(session, agent, workspaceDir), gitBranchReadFile)
 }
 
 // SetReplyFooterEnabled is the master toggle for the per-turn reply footer.
@@ -7761,13 +7770,6 @@ func (e *Engine) agentErrorReply(err error) (string, string) {
 
 func (e *Engine) processInteractiveEvents(state *interactiveState, session *Session, sessions *SessionManager, sessionKey string, msgID string, turnStart time.Time, stopTypingFn func(), sendDone <-chan error, replyCtx any, lockGen uint64) {
 
-	// Resolve the git branch label ONCE per turn and reuse it across legacy,
-	// claude-status and rich-card footers (owner review on #1053: avoid running
-	// git multiple times per turn). Opt-in; empty when disabled or non-git.
-	turnBranchLabel := ""
-	if e.showGitBranchIndicator && e.showWorkdirIndicator {
-		turnBranchLabel = replyFooterGitBranch(state.workspaceDir, gitBranchReadFile)
-	}
 	state.mu.Lock()
 	deliveryLabel := state.deliveryLabel
 	taskSessionKey := state.currentTaskSessionKey
@@ -7831,6 +7833,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	if replyAgent == nil {
 		replyAgent = e.agent
 	}
+	// Resolve the git branch label ONCE per turn and reuse it across legacy,
+	// claude-status and rich-card footers (owner review on #1053: avoid running
+	// git multiple times per turn). Opt-in; empty when disabled or non-git.
+	turnBranchLabel := e.resolveReplyFooterGitBranch(workspaceDir, agentSession, replyAgent)
 	workspaceRenderer := func(content string) string {
 		return e.renderOutgoingContentForWorkspace(state.platform, content, workspaceDir)
 	}
@@ -9686,6 +9692,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				commentaryTextSurfaced = false
 				toolCount = 0
 				turnStart = time.Now()
+				// Refresh the branch label for the queued turn: the effective
+				// working directory or the setting may have changed since the
+				// previous turn.
+				turnBranchLabel = e.resolveReplyFooterGitBranch(workspaceDir, agentSession, replyAgent)
 				if turnDeadlineTimer != nil {
 					turnDeadlineTimer.Reset(e.maxTurnTime)
 				}
@@ -12537,7 +12547,10 @@ func replyFooterContextText(usage *ContextUsage, i18n *I18n) string {
 	return i18n.Tf(MsgReplyFooterRemaining, left)
 }
 
-func replyFooterWorkDir(session AgentSession, agent Agent, workspaceDir, branchLabel string) string {
+// replyFooterEffectiveWorkDir returns the same effective working directory
+// used by the workdir footer line, so the git branch label never disagrees
+// with the directory shown next to it.
+func replyFooterEffectiveWorkDir(session AgentSession, agent any, workspaceDir string) string {
 	dir := strings.TrimSpace(workspaceDir)
 	if dir == "" {
 		if session != nil {
@@ -12556,6 +12569,11 @@ func replyFooterWorkDir(session AgentSession, agent Agent, workspaceDir, branchL
 			dir = strings.TrimSpace(wd.GetWorkDir())
 		}
 	}
+	return dir
+}
+
+func replyFooterWorkDir(session AgentSession, agent any, workspaceDir, branchLabel string) string {
+	dir := replyFooterEffectiveWorkDir(session, agent, workspaceDir)
 	if dir == "" {
 		return ""
 	}

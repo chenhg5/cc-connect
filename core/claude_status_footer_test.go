@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -608,7 +609,7 @@ func TestTurnResolvesGitBranchOnlyOnce(t *testing.T) {
 
 	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
 	defer e.cancel()
-	e.showGitBranchIndicator = true
+	e.showGitBranchIndicator.Store(true)
 	e.showWorkdirIndicator = true
 	sessionKey := "test:git-branch"
 	session := e.sessions.GetOrCreateActive(sessionKey)
@@ -628,4 +629,70 @@ func TestTurnResolvesGitBranchOnlyOnce(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("git reader called %d times in one turn, want 1", calls)
 	}
+}
+
+// Owner review on #2497: the effective working directory may be inside a
+// repository whose .git lives in a parent directory.
+func TestReplyFooterGitBranch_ParentRepo(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/main\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj/sub/dir", read); got != "(main)" {
+		t.Fatalf("replyFooterGitBranch = %q, want (main)", got)
+	}
+	if got := replyFooterGitBranch("/not-a-repo/deep/path", read); got != "" {
+		t.Fatalf("replyFooterGitBranch = %q, want empty", got)
+	}
+}
+
+// Owner review on #2497: single-workspace mode leaves state.workspaceDir
+// empty, so the branch must be resolved from the agent's effective workdir.
+func TestResolveReplyFooterGitBranch_EffectiveWorkDir(t *testing.T) {
+	orig := gitBranchReadFile
+	defer func() { gitBranchReadFile = orig }()
+	gitBranchReadFile = func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/feature/branch\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
+	defer e.cancel()
+	e.SetShowGitBranchIndicator(true)
+	e.SetReplyFooterEnabled(true)
+	got := e.resolveReplyFooterGitBranch("", nil, workDirAgent("/proj/sub"))
+	if got != "(feature/branch)" {
+		t.Fatalf("resolveReplyFooterGitBranch = %q, want (feature/branch)", got)
+	}
+}
+
+type workDirAgent string
+
+func (a workDirAgent) GetWorkDir() string { return string(a) }
+
+// Owner review on #2497: SetShowGitBranchIndicator can be called at runtime
+// while events are being processed; it must be safe under -race.
+func TestSetShowGitBranchIndicator_Concurrent(t *testing.T) {
+	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
+	defer e.cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(v bool) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				e.SetShowGitBranchIndicator(v)
+			}
+		}(i%2 == 0)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				_ = e.resolveReplyFooterGitBranch("/proj", nil, nil)
+			}
+		}()
+	}
+	wg.Wait()
 }
