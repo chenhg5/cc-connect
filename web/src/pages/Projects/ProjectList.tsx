@@ -7,6 +7,7 @@ import { Button, EmptyState, Input, List, LoadError, Loading, Modal, ModalFooter
 import { useLoad } from '@/hooks/useLoad';
 import { listAgentTypes, listProjects } from '@/api/projects';
 import AddPlatform from './AddPlatform';
+import { agentName } from '@/lib/names';
 
 export default function ProjectList() {
   const { t } = useTranslation();
@@ -71,7 +72,7 @@ function NewProject({ onClose, onSaved }: { onClose: () => void; onSaved: (how: 
         <form noValidate onSubmit={(e) => { e.preventDefault(); if (name && workDir.trim()) setStep('app'); }} className="space-y-4">
           <Input label={t('setup.projectName')} value={name} onChange={(e) => setName(e.target.value.replace(/[^a-zA-Z0-9_-]/g, ''))} placeholder="my-project" autoComplete="off" />
           <Input label={t('setup.workDir')} value={workDir} onChange={(e) => setWorkDir(e.target.value)} placeholder="/path/to/project" autoComplete="off" spellCheck={false} />
-          <Select label={t('setup.agentType')} value={agentType} onChange={setAgentType} options={agentTypes.map((value) => ({ value, label: value }))} />
+          <Select label={t('setup.agentType')} value={agentType} onChange={setAgentType} options={agentTypes.map((value) => ({ value, label: agentName(value) }))} />
           <ModalFooter>
             <Button variant="secondary" onClick={onClose}>{t('common.cancel')}</Button>
             <Button type="submit" disabled={!name || !workDir.trim()}>{t('setup.next')}</Button>
