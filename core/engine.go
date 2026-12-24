@@ -16631,6 +16631,11 @@ func (e *Engine) activateProviderFromMgmt(provName string) (found bool, err erro
 
 	for _, p := range ps.ListProviders() {
 		if p.Name == provName {
+			if v, ok := e.agent.(ProviderValidator); ok {
+				if err := v.ValidateProvider(p); err != nil {
+					return true, err
+				}
+			}
 			found = true
 			break
 		}
@@ -16643,7 +16648,19 @@ func (e *Engine) activateProviderFromMgmt(provName string) (found bool, err erro
 			return true, err
 		}
 	}
-	ps.SetActiveProvider(provName)
+	// The local catalog can change between validation and persistence.
+	if !ps.SetActiveProvider(provName) {
+		if e.providerSaveFunc != nil {
+			previous := ""
+			if current := ps.GetActiveProvider(); current != nil {
+				previous = current.Name
+			}
+			if err := e.providerSaveFunc(previous); err != nil {
+				return true, fmt.Errorf("restore previous provider: %w", err)
+			}
+		}
+		return true, ErrProviderModelUnavailable
+	}
 	if msw, ok := e.agent.(ModelSwitcher); ok {
 		if active := ps.GetActiveProvider(); active != nil {
 			msw.SetModel(active.Model)

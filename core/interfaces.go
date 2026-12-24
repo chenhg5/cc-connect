@@ -642,6 +642,13 @@ type ProviderConfig struct {
 	CodexHTTPHeaders map[string]string // custom HTTP headers
 }
 
+// ProviderValidator checks local prerequisites before persisting a provider switch.
+type ProviderValidator interface {
+	ValidateProvider(ProviderConfig) error
+}
+
+var ErrProviderModelUnavailable = errors.New("provider model unavailable in CLI")
+
 // ProviderSwitcher is an optional interface for agents that support multiple API providers.
 type ProviderSwitcher interface {
 	SetProviders(providers []ProviderConfig)

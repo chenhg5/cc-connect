@@ -302,6 +302,7 @@ const (
 	MsgProviderListTitle           MsgKey = "provider_list_title"
 	MsgProviderListEmpty           MsgKey = "provider_list_empty"
 	MsgProviderSwitchHint          MsgKey = "provider_switch_hint"
+	MsgProviderModelUnavailable    MsgKey = "provider_model_unavailable"
 	MsgProviderNotFound            MsgKey = "provider_not_found"
 	MsgProviderSwitched            MsgKey = "provider_switched"
 	MsgProviderCleared             MsgKey = "provider_cleared"
@@ -2163,6 +2164,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "`/provider switch <名稱>` 切換 | `/provider clear` 清除",
 		LangJapanese:           "`/provider switch <名前>` で切り替え | `/provider clear` でリセット",
 		LangSpanish:            "`/provider switch <nombre>` para cambiar | `/provider clear` para restablecer",
+	},
+	MsgProviderModelUnavailable: {
+		LangEnglish:            "No unique custom model matches. Configure it in the CLI with /model, then check the model ID, endpoint and API key.",
+		LangChinese:            "无法唯一匹配自定义模型。请先在 CLI 的 /model 中配置模型，再核对模型 ID、接口地址和 API Key。",
+		LangTraditionalChinese: "無法唯一比對自訂模型。請先在 CLI 的 /model 中設定模型，再核對模型 ID、端點和 API Key。",
+		LangJapanese:           "カスタムモデルを特定できません。CLI の /model で設定し、モデル ID、エンドポイント、API キーを確認してください。",
+		LangSpanish:            "No hay una coincidencia única. Configura el modelo con /model en la CLI y verifica el ID, la URL y la clave de API.",
 	},
 	MsgProviderNotFound: {
 		LangEnglish:            "❌ Provider %q not found. Use `/provider list` to see available providers.",

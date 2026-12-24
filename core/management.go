@@ -1592,6 +1592,10 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 		}
 		if action == "activate" && r.Method == http.MethodPost {
 			found, err := e.activateProviderFromMgmt(provName)
+			if errors.Is(err, ErrProviderModelUnavailable) {
+				mgmtError(w, http.StatusBadRequest, e.i18n.T(MsgProviderModelUnavailable))
+				return
+			}
 			if err != nil {
 				slog.Error("failed to save active provider", "provider", provName, "error", err)
 				mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())

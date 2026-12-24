@@ -92,6 +92,24 @@ func newMgmtProviderServer(t *testing.T, token string, save, addSave, removeSave
 // provider to disk failed, so the in-memory state diverged from what was on
 // disk without telling the caller. The handler must now return 500 and leave
 // the active provider unchanged when save fails.
+type unavailableProviderAgent struct{ *stubPersistProvider }
+
+func (*unavailableProviderAgent) ValidateProvider(ProviderConfig) error {
+	return ErrProviderModelUnavailable
+}
+
+func TestMgmt_ActivateProvider_UnavailableModelPreservesSelection(t *testing.T) {
+	a := &unavailableProviderAgent{&stubPersistProvider{providers: []ProviderConfig{{Name: "old"}, {Name: "new"}}, active: "old"}}
+	e := NewEngine("test-project", a, nil, "", LangEnglish)
+	e.providerSaveFunc = func(string) error { t.Fatal("invalid provider was persisted"); return nil }
+	m := NewManagementServer(0, "", nil)
+	w := httptest.NewRecorder()
+	m.handleProjectProviders(w, httptest.NewRequest(http.MethodPost, "/", nil), e, "new/activate")
+	if w.Code != http.StatusBadRequest || a.activeName() != "old" || !strings.Contains(w.Body.String(), "/model") {
+		t.Fatalf("status=%d body=%s active=%s", w.Code, w.Body.String(), a.activeName())
+	}
+}
+
 func TestMgmt_ActivateProvider_PersistFailure(t *testing.T) {
 	wantErr := errors.New("disk full")
 	_, ts, _, agent := newMgmtProviderServer(t, "tok",
