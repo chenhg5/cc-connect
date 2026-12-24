@@ -9083,7 +9083,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if !collector.Captures() && len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
-			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
+			} else if fullResponse == "" && narrationMode && !collector.Captures() && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
 				// came after it, else the last narration. Skip that fallback
 				// when the turn was aborted so /stop and CancelTurn stay silent
@@ -10074,7 +10074,7 @@ channelClosed:
 		if collector.Captures() {
 			sendFrom = collectedStart
 		}
-		if (toolCount > 0 && sendFrom > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
+		if (toolCount > 0 && sendFrom > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) || (collector.Captures() && sendFrom >= len(textParts)) {
 			sp.discard()
 			if sendFrom < len(textParts) {
 				unsent := stripSilentRemainder(textParts[sendFrom:], silentBoundary-sendFrom, e.display.HideAgentFooter)

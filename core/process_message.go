@@ -81,7 +81,7 @@ func (c *ProcessMessageCollector) Collect(segment string) {
 		return
 	}
 	s := strings.TrimSpace(segment)
-	if s == "" || isEllipsisOnly(s) {
+	if s == "" || isEllipsisOnly(s) || isSilentReply(s) {
 		return
 	}
 	if c.streamer != nil && !c.streamerFailed {
