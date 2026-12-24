@@ -127,14 +127,15 @@ func resolveStandbyStateRoot(env []string) string {
 }
 
 type agyACPStandbySlot struct {
-	spec          agyACPStandbySpec
-	cmd           *exec.Cmd
-	stdin         io.WriteCloser
-	cancel        context.CancelFunc
-	exited        chan struct{}
-	stopCh        chan struct{}
-	supportsClose bool
-	nextID        int64
+	spec                       agyACPStandbySpec
+	cmd                        *exec.Cmd
+	stdin                      io.WriteCloser
+	cancel                     context.CancelFunc
+	exited                     chan struct{}
+	stopCh                     chan struct{}
+	supportsClose              bool
+	supportsSystemPromptAppend bool
+	nextID                     int64
 
 	mu             sync.Mutex
 	state          agyACPStandbyState
@@ -372,6 +373,7 @@ func (s *agyACPStandbySlot) warm(ctx context.Context) error {
 	}
 
 	s.supportsClose = parseInitSupportsSessionClose(initResult)
+	s.supportsSystemPromptAppend = parseInitSupportsSystemPromptAppend(initResult)
 	if s.supportsClose {
 		newResult, err := s.warmCall(ctx, warmCh, "session/new", map[string]any{
 			"cwd":        s.spec.WorkDir,
@@ -490,6 +492,41 @@ func parseInitSupportsSessionClose(result json.RawMessage) bool {
 		}
 	}
 	return false
+}
+
+func parseInitSupportsSystemPromptAppend(result json.RawMessage) bool {
+	if len(result) == 0 {
+		return false
+	}
+	var env struct {
+		AgentCapabilities   map[string]json.RawMessage `json:"agentCapabilities"`
+		AgentCapabilitiesSn map[string]json.RawMessage `json:"agent_capabilities"`
+	}
+	if json.Unmarshal(result, &env) != nil {
+		return false
+	}
+	caps := env.AgentCapabilities
+	if len(caps) == 0 {
+		caps = env.AgentCapabilitiesSn
+	}
+	if len(caps) == 0 {
+		return false
+	}
+	rawMeta, ok := caps["_meta"]
+	if !ok || len(rawMeta) == 0 {
+		return false
+	}
+	var meta struct {
+		Antigravity struct {
+			SystemPrompt struct {
+				Append bool `json:"append"`
+			} `json:"systemPrompt"`
+		} `json:"antigravity"`
+	}
+	if json.Unmarshal(rawMeta, &meta) != nil {
+		return false
+	}
+	return meta.Antigravity.SystemPrompt.Append
 }
 
 func cleanupEmptyWarmupBrainDir(stateRoot, sessionID string) {
