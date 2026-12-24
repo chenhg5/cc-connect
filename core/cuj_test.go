@@ -3592,14 +3592,14 @@ func TestCUJ_I6_ImageGallerySendBackKeepsTopicAndBatching(t *testing.T) {
 			}
 		}
 	}
-	// ===========================================================================
-	// CUJ-C8 · /compact on a card platform shows a collapsible summary card, not
-	// a flooded chat (design: docs/plans/2026-11-04-codebuddy-compact-card).
-	// User journey: chat two turns → /compact → first glance is one collapsible
-	// line with the summary tucked inside; chat continues afterwards.
-	// ===========================================================================
-
 }
+
+// ===========================================================================
+// CUJ-C8 · /compact on a card platform shows a collapsible summary card, not
+// a flooded chat (design: docs/plans/2026-11-04-codebuddy-compact-card).
+// User journey: chat two turns → /compact → first glance is one collapsible
+// line with the summary tucked inside; chat continues afterwards.
+// ===========================================================================
 
 func TestCUJ_C8_CompressShowsCollapsibleSummaryCard(t *testing.T) {
 	dir := t.TempDir()
