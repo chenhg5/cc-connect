@@ -11,7 +11,7 @@ import { useLoad } from '@/hooks/useLoad';
 import { ApiError } from '@/api/client';
 import { listCronJobs, type CronJob } from '@/api/cron';
 import { listProjects } from '@/api/projects';
-import { listSessions } from '@/api/sessions';
+import { listSessionsOf } from '@/api/sessions';
 import { getStatus } from '@/api/status';
 import { formatDuration } from '@/lib/duration';
 import { appName, isChatApp } from '@/lib/names';
@@ -46,23 +46,15 @@ function byApp(degraded: { name: string; reason: string; since: string }[]) {
 
 async function loadHome(signal: AbortSignal) {
   const [status, { projects }, jobs] = await Promise.all([getStatus(signal), listProjects(signal), loadFailedJobs(signal)]);
-  const unreadable: { project: string; error: unknown }[] = [];
-  const chats = await Promise.all((projects || []).map(async ({ name }) => {
-    try {
-      const { sessions } = await listSessions(name, signal);
-      return (sessions || []).map((session) => ({ ...session, project: name }));
-    } catch (error) {
-      unreadable.push({ project: name, error });
-      return [];
-    }
-  }));
+  // The server sends them in a different order each time.
+  const sorted = (projects || []).sort((a, b) => a.name.localeCompare(b.name));
+  const read = await listSessionsOf(sorted.map(({ name }) => name), signal);
   return {
     status,
     jobs,
-    unreadable,
-    // The server sends them in a different order each time.
-    projects: (projects || []).sort((a, b) => a.name.localeCompare(b.name)),
-    chats: chats.flat().sort(newestFirst).slice(0, MAX_CHATS),
+    unreadable: read.filter(({ error }) => error !== undefined),
+    projects: sorted,
+    chats: read.flatMap(({ project, sessions }) => sessions.map((session) => ({ ...session, project }))).sort(newestFirst).slice(0, MAX_CHATS),
   };
 }
 
