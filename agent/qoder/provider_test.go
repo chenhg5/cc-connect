@@ -45,7 +45,11 @@ func TestQoderProviderSwitchUsesCustomModelID(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer s.Close()
+		defer func() {
+			if err := s.Close(); err != nil {
+				t.Errorf("close Qoder session: %v", err)
+			}
+		}()
 		if got := s.(*qoderSession).model; got != want {
 			t.Fatalf("model=%q want %q", got, want)
 		}
