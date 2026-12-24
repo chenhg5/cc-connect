@@ -156,13 +156,17 @@ func parseFields(data []byte) ([]field, error) {
 				return nil, fmt.Errorf("yuanbao: parse length at %d", pos)
 			}
 			pos += n
-			if pos+int(ln) > len(data) {
+			// Compare unsigned against the remaining byte count before converting
+			// to int: int(ln) or pos+int(ln) can overflow on large varints, bypass
+			// the bounds check and panic in make([]byte, ln).
+			if ln > uint64(len(data)-pos) {
 				return nil, fmt.Errorf("yuanbao: length %d exceeds data at %d", ln, pos)
 			}
-			val := make([]byte, ln)
-			copy(val, data[pos:pos+int(ln)])
+			l := int(ln)
+			val := make([]byte, l)
+			copy(val, data[pos:pos+l])
 			fields = append(fields, field{fieldNum, wt, val})
-			pos += int(ln)
+			pos += l
 		case wt64Bit:
 			if pos+8 > len(data) {
 				return nil, fmt.Errorf("yuanbao: 64-bit truncated at %d", pos)
