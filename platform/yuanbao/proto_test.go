@@ -355,7 +355,7 @@ func TestParseFieldsRejectsOverflowingLength(t *testing.T) {
 			b.writeVarint(tc.length)
 			data := b.bytes()
 
-			fields, err, panicked := func() (fields []field, err error, panicked interface{}) {
+			fields, panicked, err := func() (fields []field, panicked interface{}, err error) {
 				defer func() {
 					if r := recover(); r != nil {
 						panicked = r
@@ -400,7 +400,7 @@ func TestDecodeConnMsgRejectsOverflowingLength(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			msg, err, panicked := func() (msg *connMsg, err error, panicked interface{}) {
+			msg, panicked, err := func() (msg *connMsg, panicked interface{}, err error) {
 				defer func() {
 					if r := recover(); r != nil {
 						panicked = r
