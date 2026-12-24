@@ -44,7 +44,11 @@ func TestMiniMaxPresetsHTTPBoundary(t *testing.T) {
 			if cfg == nil {
 				t.Fatalf("missing %s/%s preset", provider.Name, agent)
 			}
-			if cfg.Model != "MiniMax-M3.1-Flash" || !reflect.DeepEqual(cfg.Models, []string{"MiniMax-M3.1-Flash", "MiniMax-M3"}) {
+			want := []string{"MiniMax-M3.1-Flash", "MiniMax-M3"}
+			if agent == "claudecode" || agent == "codex" {
+				want = append(want, "MiniMax-M4")
+			}
+			if cfg.Model != "MiniMax-M3.1-Flash" || !reflect.DeepEqual(cfg.Models, want) {
 				t.Errorf("%s/%s: unexpected default/catalog: %+v", provider.Name, agent, cfg)
 			}
 			if agent == "codex" && (cfg.CodexConfig == nil || cfg.CodexConfig.WireAPI != "responses") {
