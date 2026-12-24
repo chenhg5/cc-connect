@@ -561,6 +561,51 @@ func TestAvailableModels_CustomCmdUsedForDiscovery(t *testing.T) {
 	}
 }
 
+// TestAvailableModels_DiscoveryUsesConfigEnv verifies that `opencode models`
+// runs with [projects.agent.options.env], the same env sessions use, so /model
+// lists the project's models rather than the daemon's (#2700).
+func TestAvailableModels_DiscoveryUsesConfigEnv(t *testing.T) {
+	tmpDir := t.TempDir()
+	bin := filepath.Join(tmpDir, "fake-opencode")
+	script := "#!/bin/sh\nif [ \"$1\" = \"models\" ]; then\nprintf '%s\\n' \"env/${CC_TEST_OPENCODE_HOME:-daemon}\"\nfi\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	agent, err := New(map[string]any{
+		"cmd": bin,
+		"env": map[string]any{"CC_TEST_OPENCODE_HOME": "project"},
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+	got := agent.(*Agent).AvailableModels(context.Background())
+	if len(got) != 1 || got[0].Name != "env/project" {
+		t.Fatalf("AvailableModels() = %v, want [env/project]", got)
+	}
+}
+
+// TestModelDiscoveryContextKey_ChangesWithConfigEnv verifies that changing
+// [projects.agent.options.env] invalidates the persistent model cache, and
+// that the key does not depend on the order of the env entries (#2700).
+func TestModelDiscoveryContextKey_ChangesWithConfigEnv(t *testing.T) {
+	key := func(env ...string) string {
+		a := &Agent{workDir: "/work", activeIdx: -1, configEnv: env}
+		return modelDiscoveryContextKey(a.modelDiscoverySnapshot())
+	}
+	base := key()
+	withHome := key("HOME=/project", "XDG_CONFIG_HOME=/project/.config")
+	if withHome == base {
+		t.Fatalf("context key unchanged after adding options.env: %q", base)
+	}
+	if other := key("HOME=/other", "XDG_CONFIG_HOME=/project/.config"); other == withHome {
+		t.Fatalf("context key unchanged after changing options.env: %q", other)
+	}
+	if reordered := key("XDG_CONFIG_HOME=/project/.config", "HOME=/project"); reordered != withHome {
+		t.Fatalf("context key depends on options.env order: %q != %q", reordered, withHome)
+	}
+}
+
 func TestProjectModelCachePath_SanitizesProjectName(t *testing.T) {
 	got := opencodeProjectModelCachePath("/tmp/data", " ../team/demo project:alpha?beta ")
 	if filepath.Dir(got) != filepath.Join("/tmp/data", "projects") {
