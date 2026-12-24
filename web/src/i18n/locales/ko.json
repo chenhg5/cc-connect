@@ -99,6 +99,8 @@
     "languageDefault": "cc-connect와 동일",
     "showWorkdirIndicator": "바닥글에 폴더 표시",
     "showWorkdirIndicatorHint": "에이전트가 작업하는 폴더를 덧붙입니다.",
+    "showGitBranchIndicator": "푸터에 Git 브랜치 표시",
+    "showGitBranchIndicatorHint": "폴더 줄에 현재 Git 브랜치를 추가합니다(민감한 이름이 포함될 수 있음).",
     "adminFromHint": "사용자 ID를 쉼표로 구분합니다. 이 사람들만 /shell, /restart 같은 명령을 쓸 수 있습니다. *는 모두입니다.",
     "allowedOn": "{{app}} 허용 사용자",
     "allowedHint": "사용자 ID를 쉼표로 구분합니다. 비워 두면 모두 허용됩니다.",

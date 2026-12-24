@@ -103,6 +103,8 @@
     "languageDefault": "Same as cc-connect",
     "showWorkdirIndicator": "Folder in the footer",
     "showWorkdirIndicatorHint": "Adds the folder the agent works in.",
+    "showGitBranchIndicator": "Git branch in the footer",
+    "showGitBranchIndicatorHint": "Adds the current git branch to the folder line (may contain sensitive names).",
     "adminFromHint": "User IDs, separated by commas. Only they can run commands like /shell and /restart; * lets everyone.",
     "allowedOn": "Allowed on {{app}}",
     "allowedHint": "User IDs, separated by commas. Empty means everyone.",

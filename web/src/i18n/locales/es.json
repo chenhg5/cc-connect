@@ -107,6 +107,8 @@
     "languageDefault": "Igual que cc-connect",
     "showWorkdirIndicator": "Carpeta en el pie",
     "showWorkdirIndicatorHint": "Añade la carpeta en la que trabaja el agente.",
+    "showGitBranchIndicator": "Rama git en el pie",
+    "showGitBranchIndicatorHint": "Añade la rama git actual a la línea de carpeta (puede contener nombres sensibles).",
     "adminFromHint": "ID de usuario separados por comas. Solo ellos pueden usar comandos como /shell y /restart; * permite a todos.",
     "allowedOn": "Permitidos en {{app}}",
     "allowedHint": "ID de usuario separados por comas. Vacío significa todos.",

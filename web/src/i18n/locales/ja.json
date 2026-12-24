@@ -99,6 +99,8 @@
     "languageDefault": "cc-connect と同じ",
     "showWorkdirIndicator": "フッターにフォルダーを表示",
     "showWorkdirIndicatorHint": "エージェントの作業フォルダーを付けます。",
+    "showGitBranchIndicator": "フッターに Git ブランチを表示",
+    "showGitBranchIndicatorHint": "フォルダー行に現在の Git ブランチを追加します（機密名を含む可能性があります）。",
     "adminFromHint": "ユーザー ID をカンマ区切りで入力。/shell や /restart などはこの人だけが使えます。* は全員です。",
     "allowedOn": "{{app}} で許可する人",
     "allowedHint": "ユーザー ID をカンマ区切りで入力。空欄は全員です。",
