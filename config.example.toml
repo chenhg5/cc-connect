@@ -2217,6 +2217,17 @@ app_secret = "your-feishu-app-secret"
 # cmd = "qodercli --permission-mode bypass_permissions"
 # cmd = ["qodercli", "--permission-mode", "bypass_permissions"]
 #
+# Personal BYOK: register the model in Qoder CLI /model → Custom first.
+# Use its unique name or full modelID. Supplied base_url/api_key must match
+# the CLI entry. Service accounts cannot use BYOK.
+# 个人版请先在 Qoder CLI 的 /model → Custom 登记模型，再填写唯一模型名或完整模型 ID。
+# 如填写 base_url 或 api_key，必须与 CLI 记录一致。服务账号不支持 BYOK。
+# For shared providers use agent_models.qoder to override the model name.
+# 共享服务商可用 agent_models.qoder 单独指定模型名。
+# [[projects.agent.providers]]
+# name = "my-custom-model"
+# model = "qoder-custom-<id>/<model>"
+#
 # [[projects.platforms]]
 # type = "telegram"
 #

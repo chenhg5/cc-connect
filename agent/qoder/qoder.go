@@ -25,6 +25,9 @@ type Agent struct {
 	cliExtraArgs []string // extra args from cmd after the binary name
 	configEnv    []string // env vars from [projects.agent.options.env]
 	model        string
+	providers    []core.ProviderConfig
+	active       string
+	defaultModel string
 	mode         string // "default" | "yolo"
 	sessionEnv   []string
 	mu           sync.Mutex
@@ -94,6 +97,14 @@ func (a *Agent) GetModel() string {
 }
 
 func (a *Agent) AvailableModels(_ context.Context) []core.ModelOption {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if p := a.activeLocked(); p != nil {
+		if len(p.Models) > 0 {
+			return append([]core.ModelOption(nil), p.Models...)
+		}
+		return []core.ModelOption{{Name: p.Model}}
+	}
 	return []core.ModelOption{
 		{Name: "auto", Desc: "Auto (recommended)"},
 		{Name: "ultimate", Desc: "Ultimate (most capable)"},
@@ -140,6 +151,15 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Lock()
 	mode := a.mode
 	model := a.model
+	if p := a.activeLocked(); p != nil {
+		p.Model = model
+		var err error
+		model, err = a.customModelLocked(*p)
+		if err != nil {
+			a.mu.Unlock()
+			return nil, err
+		}
+	}
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
