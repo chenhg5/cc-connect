@@ -35,6 +35,7 @@ type claudeSession struct {
 	stdinMu          sync.Mutex
 	events           chan core.Event
 	sessionID        atomic.Value // stores string
+	cwd              atomic.Value // stores string — working dir the CLI reports in its init event
 	permissionMode   atomic.Value // stores string
 	autoApprove      atomic.Bool
 	acceptEditsOnly  atomic.Bool
@@ -778,6 +779,13 @@ func (cs *claudeSession) handleSystem(raw map[string]any) {
 	if subtype, _ := raw["subtype"].(string); subtype == "model_refusal_fallback" {
 		cs.handleRefusalFallback(raw)
 	}
+	// The CLI reports its actual working directory in the init event. Capture it
+	// so resume validation can locate the transcript under the real cwd's project
+	// dir rather than assuming cwd == the configured work_dir (a custom agent cmd
+	// may cd to any directory). Read defensively — absent on older CLIs.
+	if cwd, ok := raw["cwd"].(string); ok && cwd != "" {
+		cs.cwd.Store(cwd)
+	}
 	if sid, ok := raw["session_id"].(string); ok && sid != "" {
 		cs.sessionID.Store(sid)
 		evt := core.Event{Type: core.EventText, SessionID: sid}
@@ -1336,7 +1344,9 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	// assistant messages after the compaction step. Treating these as
 	// Done=true would make the engine's processInteractiveEvents return
 	// early and drop the rest of the turn (issue #481).
-	isCompaction := isCompactionResult(raw)
+	status := sdkResultStatus(raw)
+	isCompaction := isCompactionResult(raw) && status != core.ResultStatusError
+	cancelledByInterrupt := false
 	if isCompaction {
 		slog.Info("claudeSession: mid-turn compaction event; continuing turn", "subtype", resultSubtype(raw))
 	} else {
@@ -1347,7 +1357,19 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		// Signalled before the cs.events send below, which can block on a slow
 		// consumer — a blocked consumer must not delay the interrupt ack.
 		cs.turnActive.Store(false)
-		cs.signalTurnTerminated()
+		interrupted := cs.signalTurnTerminated()
+		// Claude Code acknowledges our own interrupt (/stop → CancelTurn) with
+		// subtype=error_during_execution and is_error=true. That is the
+		// expected end of a cancelled turn, not a failure to report: keep it on
+		// the EventResult path so the engine finishes the turn silently as it
+		// does for any cancelled turn. Only the subtype the CLI uses for an
+		// interrupt is exempt, and only while CancelTurn is waiting for it; the
+		// same subtype without a pending interrupt is still a real failure.
+		if interrupted && status == core.ResultStatusError && resultSubtype(raw) == "error_during_execution" {
+			slog.Info("claudeSession: interrupted turn acknowledged; not reporting as an error",
+				"session_id", cs.CurrentSessionID())
+			cancelledByInterrupt = true
+		}
 	}
 
 	// Exact context size, in order of preference:
@@ -1434,21 +1456,34 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 		Content:                  content,
 		SessionID:                cs.CurrentSessionID(),
 		Done:                     !isCompaction,
+		ResultStatus:             status,
 		Metadata:                 metadata,
 		InputTokens:              inputTokens,
 		OutputTokens:             outputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,
 		CacheReadInputTokens:     cacheReadTokens,
 	}
+	switch {
+	case cancelledByInterrupt:
+		// The interrupt result carries no answer of its own. Drop any text so
+		// the engine delivers only what was already streamed, or nothing.
+		evt.Content = ""
+	case status == core.ResultStatusError:
+		evt.Type = core.EventError
+		evt.Error = sdkResultError(raw)
+		// Keep provider payloads out of user-visible terminal replies.
+		evt.Content = evt.Error.Error()
+	}
 	if !isCompaction {
 		// Claude Code sets the typed api_error kind "usage_limit_reached" on
 		// the turn's result when the account's usage limit refused the request
 		// (checked against CLI 2.1.308); api_error_status is the HTTP status.
-		// Result text and a bare HTTP 429 are deliberately not enough.
+		// Result text and a bare HTTP 429 are deliberately not enough. This
+		// more specific classification overrides the generic SDK failure.
 		isError, _ := raw["is_error"].(bool)
 		code, _ := raw["api_error"].(string)
-		status, hasStatus := raw["api_error_status"].(float64)
-		if isError && code == "usage_limit_reached" && (!hasStatus || status == 429 || status == 402) {
+		httpStatus, hasStatus := raw["api_error_status"].(float64)
+		if isError && code == "usage_limit_reached" && (!hasStatus || httpStatus == 429 || httpStatus == 402) {
 			evt.Type = core.EventError
 			evt.Content = ""
 			evt.Error = fmt.Errorf("quota exhausted")
@@ -1479,8 +1514,11 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 	toolName, _ := request["tool_name"].(string)
 	input, _ := request["input"].(map[string]any)
 	isAskUserQuestion := toolName == "AskUserQuestion"
+	// An explicit hook ask takes precedence over automatic allows.
+	reasonType, _ := request["decision_reason_type"].(string)
+	requiresReview := reasonType == "hook"
 
-	if cs.autoApprove.Load() && !isAskUserQuestion {
+	if cs.autoApprove.Load() && !isAskUserQuestion && !requiresReview {
 		slog.Debug("claudeSession: auto-approving", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior:     "allow",
@@ -1496,7 +1534,7 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		})
 		return
 	}
-	if cs.acceptEditsOnly.Load() && isClaudeEditTool(toolName) {
+	if cs.acceptEditsOnly.Load() && isClaudeEditTool(toolName) && !requiresReview {
 		slog.Debug("claudeSession: auto-approving edit tool", "request_id", requestID, "tool", toolName)
 		_ = cs.RespondPermission(requestID, core.PermissionResult{
 			Behavior:     "allow",
@@ -1505,36 +1543,39 @@ func (cs *claudeSession) handleControlRequest(raw map[string]any) {
 		return
 	}
 
-	// Check Claude Code's PermissionRequest hooks before forwarding to platform.
-	hctx := hookContext{
-		sessionID:      cs.CurrentSessionID(),
-		toolName:       toolName,
-		toolInput:      input,
-		cwd:            cs.workDir,
-		permissionMode: cs.permissionModeValue(),
-		transcriptPath: cs.transcriptPath(),
-	}
-	if decision, ok := cs.ccHooks.tryHook(cs.ctx, hctx); ok {
-		slog.Info("claudeSession: hook decided",
-			"request_id", requestID, "tool", toolName, "behavior", decision.Behavior)
-		result := core.PermissionResult{
-			Behavior:     decision.Behavior,
-			UpdatedInput: input,
+	// Do not replay hooks after Claude Code has already explicitly requested review.
+	if !requiresReview {
+		hctx := hookContext{
+			sessionID:      cs.CurrentSessionID(),
+			toolName:       toolName,
+			toolInput:      input,
+			cwd:            cs.workDir,
+			permissionMode: cs.permissionModeValue(),
+			transcriptPath: cs.transcriptPath(),
 		}
-		if decision.Behavior == "deny" && decision.Message != "" {
-			result.Message = decision.Message
+		if decision, ok := cs.ccHooks.tryHook(cs.ctx, hctx); ok {
+			slog.Info("claudeSession: hook decided",
+				"request_id", requestID, "tool", toolName, "behavior", decision.Behavior)
+			result := core.PermissionResult{
+				Behavior:     decision.Behavior,
+				UpdatedInput: input,
+			}
+			if decision.Behavior == "deny" && decision.Message != "" {
+				result.Message = decision.Message
+			}
+			_ = cs.RespondPermission(requestID, result)
+			return
 		}
-		_ = cs.RespondPermission(requestID, result)
-		return
 	}
 
 	slog.Info("claudeSession: permission request", "request_id", requestID, "tool", toolName)
 	evt := core.Event{
-		Type:         core.EventPermissionRequest,
-		RequestID:    requestID,
-		ToolName:     toolName,
-		ToolInput:    summarizeInput(toolName, input),
-		ToolInputRaw: input,
+		Type:                     core.EventPermissionRequest,
+		PermissionRequiresReview: requiresReview,
+		RequestID:                requestID,
+		ToolName:                 toolName,
+		ToolInput:                summarizeInput(toolName, input),
+		ToolInputRaw:             input,
 	}
 
 	if isAskUserQuestion {
@@ -1720,6 +1761,11 @@ func (cs *claudeSession) Events() <-chan core.Event {
 
 func (cs *claudeSession) CurrentSessionID() string {
 	v, _ := cs.sessionID.Load().(string)
+	return v
+}
+
+func (cs *claudeSession) CurrentCwd() string {
+	v, _ := cs.cwd.Load().(string)
 	return v
 }
 
@@ -1999,8 +2045,9 @@ func (cs *claudeSession) endCancelWait(ch chan struct{}) {
 }
 
 // signalTurnTerminated wakes every caller waiting on the turn. Safe to call
-// with no waiters registered.
-func (cs *claudeSession) signalTurnTerminated() {
+// with no waiters registered. It reports whether a CancelTurn caller was
+// waiting, i.e. whether the turn ended while our interrupt was pending.
+func (cs *claudeSession) signalTurnTerminated() bool {
 	cs.cancelMu.Lock()
 	waiters := cs.cancelWaiters
 	cs.cancelWaiters = nil
@@ -2008,6 +2055,7 @@ func (cs *claudeSession) signalTurnTerminated() {
 	for ch := range waiters {
 		close(ch)
 	}
+	return len(waiters) > 0
 }
 
 // defaultCancelConfirmTimeout bounds how long CancelTurn waits for the CLI to

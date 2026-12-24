@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -452,6 +453,9 @@ type CronScheduler struct {
 	defaultSilent      bool          // global default for suppressing cron start notifications
 	defaultSessionMode string        // global default session mode; "" = reuse, "new_per_run" = fresh session each run
 	emptyRetryDelay    time.Duration // wait before retrying an empty agent response once
+	// Set before starting work, so tests can observe dispatch and completed persistence.
+	dispatchJob func(*CronJob, bool)
+	afterRun    func(string, error)
 
 	// runLoop plumbing. wakeUp carries a "schedule changed, re-evaluate"
 	// signal (buffered 1). stop ends the loop. done closes when the loop
@@ -670,7 +674,11 @@ func (cs *CronScheduler) fireDueJobs() {
 		}
 		job := cs.store.Get(e.jobID)
 		if job != nil {
-			cs.runJob(job, false)
+			if cs.dispatchJob != nil {
+				cs.dispatchJob(job, false)
+			} else {
+				cs.runJob(job, false)
+			}
 		}
 
 		// Advance nextRun under the write lock so concurrent
@@ -773,7 +781,7 @@ func (cs *CronScheduler) UpdateJob(id string, field string, value any) error {
 	if field == "session_mode" {
 		if v, ok := value.(string); ok && v != "" {
 			mode := NormalizeCronSessionMode(v)
-			if mode != "" && mode != "new_per_run" {
+			if mode != "" && mode != "reuse" && mode != "new_per_run" {
 				return fmt.Errorf("invalid session_mode %q (want reuse, new_per_run, or new-per-run)", v)
 			}
 		}
@@ -872,10 +880,28 @@ func (cs *CronScheduler) RunJobNow(id string) error {
 	return nil
 }
 
+func cronJobPanicError(id string, recovered any) error {
+	slog.Error("cron: job panic recovered", "id", id, "panic", recovered, "stack", string(debug.Stack()))
+	return errors.New("scheduled job failed unexpectedly; check server logs")
+}
+
 func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 	if job == nil {
 		return
 	}
+	recorded := false
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			err := cronJobPanicError(job.ID, recovered)
+			if !recorded {
+				cs.finishRun(job.ID, err)
+			} else {
+				// finishRun itself may panic after persisting a success (for
+				// example in an observer). Do not leave that success recorded.
+				cs.store.MarkRun(job.ID, err)
+			}
+		}
+	}()
 	if !manual && !job.Enabled {
 		return
 	}
@@ -886,7 +912,9 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 
 	if !ok {
 		slog.Error("cron: project not found", "job", job.ID, "project", job.Project, "manual", manual)
-		cs.store.MarkRun(job.ID, fmt.Errorf("project %q not found", job.Project))
+		err := fmt.Errorf("project %q not found", job.Project)
+		recorded = true
+		cs.finishRun(job.ID, err)
 		return
 	}
 
@@ -898,21 +926,27 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 
 	done := make(chan error, 1)
 	go func() {
-		err := engine.ExecuteCronJob(job)
-		if errors.Is(err, ErrCronEmptyResponse) {
+		var runErr error
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				runErr = cronJobPanicError(job.ID, recovered)
+			}
+			done <- runErr
+		}()
+		runErr = engine.ExecuteCronJob(job)
+		if errors.Is(runErr, ErrCronEmptyResponse) {
 			slog.Warn("cron: empty response, retrying job once", "id", job.ID, "manual", manual, "delay", cs.emptyRetryDelay)
 			timer := time.NewTimer(cs.emptyRetryDelay)
 			select {
 			case <-timer.C:
 			case <-quit:
 				timer.Stop()
-				done <- errors.New("job interrupted by shutdown")
+				runErr = errors.New("job interrupted by shutdown")
 				return
 			}
 			if !manual {
 				current := cs.store.Get(job.ID)
 				if current == nil || !current.Enabled {
-					done <- err
 					return
 				}
 			}
@@ -920,9 +954,8 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 			retryJob := *job
 			silent := true
 			retryJob.Silent = &silent
-			err = engine.ExecuteCronJob(&retryJob)
+			runErr = engine.ExecuteCronJob(&retryJob)
 		}
-		done <- err
 	}()
 
 	// A nil timeout channel blocks forever, so a job without a timeout
@@ -944,12 +977,20 @@ func (cs *CronScheduler) runJob(job *CronJob, manual bool) {
 		err = errors.New("job interrupted by shutdown")
 	}
 
-	cs.store.MarkRun(job.ID, err)
+	recorded = true
+	cs.finishRun(job.ID, err)
 
 	if err != nil {
 		slog.Error("cron: job failed", "id", job.ID, "manual", manual, "error", err)
 	} else {
 		slog.Info("cron: job completed", "id", job.ID, "manual", manual)
+	}
+}
+
+func (cs *CronScheduler) finishRun(id string, runErr error) {
+	cs.store.MarkRun(id, runErr)
+	if cs.afterRun != nil {
+		cs.afterRun(id, runErr)
 	}
 }
 

@@ -134,6 +134,9 @@ func TestCallbackTranslatesPermissionPayloads(t *testing.T) {
 		{payloadAllow, "allow", true},
 		{payloadAllowAll, "allow all", true},
 		{payloadDeny, "deny", true},
+		{"cmd:/foreground 3", "/foreground 3", false},
+		{"cmd:/background show 3", "/background show 3", false},
+		{"cmd:allow", "cmd:allow", false},
 		{"cb_play", "cb_play", false}, // ordinary buttons pass through untouched
 	}
 
@@ -151,6 +154,9 @@ func TestCallbackTranslatesPermissionPayloads(t *testing.T) {
 
 		if got == nil {
 			t.Fatalf("%s: message was not routed", tc.payload)
+		}
+		if got.UserID != "999001" || got.SessionKey != "max:0:999001" {
+			t.Fatalf("%s: lost callback actor or session: %+v", tc.payload, got)
 		}
 		if got.Content != tc.want {
 			t.Errorf("%s: content = %q, want %q", tc.payload, got.Content, tc.want)

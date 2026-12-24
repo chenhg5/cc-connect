@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -64,6 +65,24 @@ func TestOpencodeSessionEntry_Unmarshal(t *testing.T) {
 	}
 	if e.Created != 1774172652782 {
 		t.Errorf("Created = %d, want %d", e.Created, 1774172652782)
+	}
+	if e.Directory != "/path/to/project" {
+		t.Errorf("Directory = %q, want /path/to/project", e.Directory)
+	}
+}
+
+func TestOpencodeSessionMatchesWorkDir(t *testing.T) {
+	workDir := t.TempDir()
+	otherDir := t.TempDir()
+
+	if !opencodeSessionMatchesWorkDir(workDir, workDir) {
+		t.Fatal("matching workdir should be included")
+	}
+	if opencodeSessionMatchesWorkDir(otherDir, workDir) {
+		t.Fatal("different workdir should be excluded")
+	}
+	if !opencodeSessionMatchesWorkDir("", workDir) {
+		t.Fatal("missing directory should preserve legacy inclusion")
 	}
 }
 
@@ -126,6 +145,16 @@ func TestOpencodeSessionBuildRunArgsIncludesImagesAsFiles(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("args = %#v, want %#v", got, want)
+	}
+}
+
+func TestOpencodeSessionBuildRunArgsIncludesVariant(t *testing.T) {
+	s := &opencodeSession{model: "openai/gpt-5", variant: "high"}
+
+	got := s.buildRunArgs("hi", nil, "")
+	want := []string{"run", "--format", "json", "--model", "openai/gpt-5", "--variant", "high", "--thinking"}
+	if !reflect.DeepEqual(got[:len(want)], want) {
+		t.Fatalf("args = %#v, want prefix %#v", got, want)
 	}
 }
 
@@ -304,35 +333,6 @@ func TestHandleStepStart_SessionIDFromPart(t *testing.T) {
 	}
 }
 
-// TestHandleStepStopSendsEventResult verifies that handleStepFinish sends
-// an EventResult when reason="stop", signaling turn completion to the engine.
-func TestHandleStepStopSendsEventResult(t *testing.T) {
-	jsonData := `{"type":"step_finish","part":{"reason":"stop"}}`
-
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(jsonData), &raw); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &opencodeSession{events: make(chan core.Event, 1), ctx: ctx}
-	s.textSent.Store(true)
-	s.handleStepFinish(raw)
-
-	select {
-	case evt := <-s.events:
-		if evt.Type != core.EventResult {
-			t.Errorf("event type = %q, want EventResult", evt.Type)
-		}
-		if !evt.Done {
-			t.Errorf("event.Done = false, want true")
-		}
-	default:
-		t.Error("expected EventResult to be sent when reason=stop")
-	}
-}
-
 // TestHandleStepToolCallsNoEventResult verifies that handleStepFinish does NOT
 // send EventResult when reason="tool-calls", allowing the agent to continue
 // with subsequent tool execution steps.
@@ -353,42 +353,6 @@ func TestHandleStepToolCallsNoEventResult(t *testing.T) {
 	case evt := <-s.events:
 		t.Errorf("unexpected event sent when reason=tool-calls: %v", evt)
 	default:
-	}
-}
-
-// TestHandleStepDuplicateEventResultPrevented verifies that calling
-// handleStepFinish multiple times with reason="stop" only sends one
-// EventResult, preventing duplicate completion signals to the engine.
-func TestHandleStepDuplicateEventResultPrevented(t *testing.T) {
-	jsonData := `{"type":"step_finish","part":{"reason":"stop"}}`
-
-	var raw map[string]any
-	if err := json.Unmarshal([]byte(jsonData), &raw); err != nil {
-		t.Fatalf("unmarshal: %v", err)
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &opencodeSession{
-		events:     make(chan core.Event, 2),
-		ctx:        ctx,
-		resultSent: atomic.Bool{},
-	}
-	s.textSent.Store(true)
-
-	s.handleStepFinish(raw)
-	s.handleStepFinish(raw)
-
-	count := 0
-	for len(s.events) > 0 {
-		evt := <-s.events
-		if evt.Type == core.EventResult {
-			count++
-		}
-	}
-
-	if count != 1 {
-		t.Errorf("EventResult count = %d, want 1 (duplicate should be prevented)", count)
 	}
 }
 
@@ -451,6 +415,76 @@ func TestExtractToolInput_PreservesStructuredParameters(t *testing.T) {
 		if got[key] != want {
 			t.Errorf("parameter %s = %v, want %q", key, got[key], want)
 		}
+	}
+}
+
+func TestOpencodeSessionHandleTextPreservesPhaseAndDeduplicatesPart(t *testing.T) {
+	s, err := newOpencodeSession(context.Background(), "echo", nil, "/tmp", "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	raw := map[string]any{
+		"part": map[string]any{
+			"id":   "prt_commentary",
+			"text": "first bubble",
+			"metadata": map[string]any{
+				"openai": map[string]any{
+					"itemId": "item_1",
+					"phase":  "commentary",
+				},
+			},
+		},
+	}
+	s.handleText(raw)
+	s.handleText(raw)
+
+	select {
+	case event := <-s.events:
+		if event.Type != core.EventText || event.Content != "first bubble" {
+			t.Fatalf("event = %+v, want commentary text", event)
+		}
+		if event.PartID != "prt_commentary" || event.TextPhase != core.TextPhaseCommentary {
+			t.Fatalf("part identity = (%q, %q), want commentary part", event.PartID, event.TextPhase)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for text event")
+	}
+
+	select {
+	case event := <-s.events:
+		t.Fatalf("duplicate part emitted event: %+v", event)
+	default:
+	}
+}
+
+func TestOpenCodeTextPhaseSupportsAzureAndUnknownMetadata(t *testing.T) {
+	tests := []struct {
+		name     string
+		metadata map[string]any
+		want     string
+	}{
+		{
+			name: "azure final",
+			metadata: map[string]any{
+				"azure": map[string]any{"phase": "final_answer"},
+			},
+			want: core.TextPhaseFinalAnswer,
+		},
+		{
+			name:     "unknown phase",
+			metadata: map[string]any{"openai": map[string]any{"phase": "analysis"}},
+		},
+		{name: "missing metadata"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := opencodeTextPhase(tt.metadata); got != tt.want {
+				t.Fatalf("opencodeTextPhase() = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
@@ -817,6 +851,90 @@ func TestOpencodeSessionSendSurvivesPreparationFailure(t *testing.T) {
 	}
 }
 
+// A later Send must not reset session-wide turn flags while the previous
+// process is still finishing. Otherwise its readLoop can falsely conclude
+// that OpenCode produced no result and permanently close the session.
+func TestOpencodeSessionSerializesOverlappingSends(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses a shell script as the fake opencode binary")
+	}
+	dir := t.TempDir()
+	firstStarted := filepath.Join(dir, "first-started")
+	firstRelease := filepath.Join(dir, "first-release")
+	secondStarted := filepath.Join(dir, "second-started")
+	script := filepath.Join(dir, "fake-opencode")
+	body := "#!/bin/sh\nprompt=$(cat)\n" +
+		"case \"$prompt\" in\n" +
+		"  first) touch \"$FIRST_STARTED\";;\n" +
+		"  second) touch \"$SECOND_STARTED\";;\n" +
+		"esac\n" +
+		"echo '{\"type\":\"text\",\"part\":{\"text\":\"ok\"}}'\n" +
+		"echo '{\"type\":\"step_finish\",\"part\":{\"reason\":\"stop\"}}'\n" +
+		"if [ \"$prompt\" = first ]; then\n" +
+		"  while [ ! -e \"$FIRST_RELEASE\" ]; do sleep 0.01; done\n" +
+		"fi\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	stubOpenCodeServer(t, func([]string) (string, error) { return "", errors.New("serve is broken") })
+	s, err := newOpencodeSession(context.Background(), script, nil, dir, "openai/test", "default", "", "ses_test",
+		[]string{"FIRST_STARTED=" + firstStarted, "FIRST_RELEASE=" + firstRelease, "SECOND_STARTED=" + secondStarted})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.WriteFile(firstRelease, nil, 0o600); _ = s.Close() })
+	if err := s.Send("first", "", nil, nil); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if _, err := os.Stat(firstStarted); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("first process did not start")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	secondDone := make(chan error, 1)
+	go func() { secondDone <- s.Send("second", "", nil, nil) }()
+	select {
+	case err := <-secondDone:
+		t.Fatalf("second Send returned before the first process exited: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := os.WriteFile(firstRelease, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-secondDone:
+		if err != nil {
+			t.Fatalf("second Send failed after first turn: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("second Send did not start after first process exited")
+	}
+	for results := 0; results < 2; {
+		select {
+		case evt := <-s.Events():
+			if evt.Type == core.EventError {
+				t.Fatalf("overlapping Send closed session: %v", evt.Error)
+			}
+			if evt.Type == core.EventResult {
+				results++
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("received %d of 2 turn results", results)
+		}
+	}
+	if _, err := os.Stat(secondStarted); err != nil {
+		t.Fatalf("second process did not start: %v", err)
+	}
+	if !s.Alive() {
+		t.Fatal("session closed after two successful turns")
+	}
+}
+
 func TestOpencodeSessionRetriesPermissionPreparationOnce(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -1023,4 +1141,617 @@ func TestOpencodeSessionSkipsPermissionPreparationForNewSession(t *testing.T) {
 	if !s.prepared {
 		t.Fatal("new session not marked prepared")
 	}
+}
+
+// Each Send starts its own `opencode run`, so /ps must queue rather than
+// start a second one on a busy conversation.
+func TestOpencodeSessionSpawnsProcessPerTurn(t *testing.T) {
+	var session core.AgentSession = &opencodeSession{}
+	perTurn, ok := session.(core.PerTurnProcessSession)
+	if !ok || !perTurn.SpawnsProcessPerTurn() {
+		t.Fatal("opencode run session must report one process per turn")
+	}
+}
+
+func TestOpencodeSessionRevertsLatestUserMessage(t *testing.T) {
+	var mu sync.Mutex
+	revertedID := ""
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/session/ses_test/message":
+			_, _ = w.Write([]byte(`[
+				{"info":{"id":"msg_first","role":"user"},"parts":[{"type":"text","text":"first question"}]},
+				{"info":{"id":"msg_answer","role":"assistant"},"parts":[{"type":"tool"}]},
+				{"info":{"id":"msg_user","role":"user"},"parts":[{"type":"text","text":"second question"}]},
+				{"info":{"id":"msg_error","role":"assistant"},"parts":[{"type":"step-finish"}]},
+				{"info":{"id":"msg_synthetic","role":"user"},"parts":[{"type":"text","synthetic":true}]}
+			]`))
+		case r.Method == http.MethodPost && r.URL.Path == "/session/ses_test/revert":
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode revert body: %v", err)
+			}
+			mu.Lock()
+			revertedID = body["messageID"]
+			mu.Unlock()
+			_, _ = w.Write([]byte(`true`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("second question"); err != nil {
+		t.Fatalf("RevertLatestUserMessage: %v", err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if revertedID != "msg_user" {
+		t.Fatalf("reverted message = %q, want msg_user", revertedID)
+	}
+}
+
+// retryWindowServer serves a full retry window of assistant messages (no user
+// message in reach) and fails the test if /revert is ever called.
+func retryWindowServer(t *testing.T, partType string, gotLimit *string) *httptest.Server {
+	t.Helper()
+	return retryWindowServerN(t, retryMessageWindow, false, partType, gotLimit, nil)
+}
+
+// retryWindowServerN serves count messages; with leadingUser the first one is
+// the user message "msg_user", the rest are assistant messages with one part
+// of partType. reverted, when non-nil, receives the reverted message ID;
+// otherwise a /revert request fails the test.
+func retryWindowServerN(t *testing.T, count int, leadingUser bool, partType string, gotLimit, reverted *string) *httptest.Server {
+	t.Helper()
+	var mu sync.Mutex
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if reverted != nil && r.Method == http.MethodPost && r.URL.Path == "/session/ses_test/revert" {
+			var body map[string]string
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode revert body: %v", err)
+			}
+			mu.Lock()
+			*reverted = body["messageID"]
+			mu.Unlock()
+			_, _ = w.Write([]byte(`true`))
+			return
+		}
+		if r.Method != http.MethodGet || r.URL.Path != "/session/ses_test/message" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			http.NotFound(w, r)
+			return
+		}
+		mu.Lock()
+		*gotLimit = r.URL.Query().Get("limit")
+		mu.Unlock()
+		var b strings.Builder
+		b.WriteString("[")
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				b.WriteString(",")
+			}
+			if i == 0 && leadingUser {
+				b.WriteString(`{"info":{"id":"msg_user","role":"user"},"parts":[{"type":"text","text":"question"}]}`)
+				continue
+			}
+			fmt.Fprintf(&b, `{"info":{"id":"msg_%d","role":"assistant"},"parts":[{"type":%q}]}`, i, partType)
+		}
+		b.WriteString("]")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(b.String()))
+	}))
+}
+
+func TestOpencodeSessionRetryWindowFullWithoutUserMessage(t *testing.T) {
+	var gotLimit string
+	server := retryWindowServer(t, "text", &gotLimit)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("question"); !errors.Is(err, core.ErrRetryTurnTooLong) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnTooLong", err)
+	}
+	if gotLimit != "100" {
+		t.Fatalf("limit query = %q, want 100", gotLimit)
+	}
+}
+
+func TestOpencodeSessionRetryWindowBoundaries(t *testing.T) {
+	t.Run("one short of a full window", func(t *testing.T) {
+		var gotLimit string
+		server := retryWindowServerN(t, retryMessageWindow-1, false, "text", &gotLimit, nil)
+		defer server.Close()
+		stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+		s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+		if err != nil {
+			t.Fatalf("newOpencodeSession: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		if err := s.RevertLatestUserMessage("question"); !errors.Is(err, core.ErrNoRetryableMessage) {
+			t.Fatalf("RevertLatestUserMessage error = %v, want ErrNoRetryableMessage", err)
+		}
+	})
+	t.Run("full window with the user message first", func(t *testing.T) {
+		var gotLimit, reverted string
+		server := retryWindowServerN(t, retryMessageWindow, true, "text", &gotLimit, &reverted)
+		defer server.Close()
+		stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+		s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+		if err != nil {
+			t.Fatalf("newOpencodeSession: %v", err)
+		}
+		defer func() { _ = s.Close() }()
+		if err := s.RevertLatestUserMessage("question"); err != nil {
+			t.Fatalf("RevertLatestUserMessage: %v", err)
+		}
+		if reverted != "msg_user" {
+			t.Fatalf("reverted message = %q, want msg_user", reverted)
+		}
+	})
+}
+
+func TestOpencodeSessionRetryWindowFullWithToolsRefusesAsToolUse(t *testing.T) {
+	var gotLimit string
+	server := retryWindowServer(t, "tool", &gotLimit)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("question"); !errors.Is(err, core.ErrRetryTurnHasTools) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasTools", err)
+	}
+}
+
+func TestOpencodeSessionRefusesRetryAfterToolUse(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s %s after a tool turn", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"info":{"id":"msg_user","role":"user"},"parts":[{"type":"text"}]},
+			{"info":{"id":"msg_assistant","role":"assistant"},"parts":[{"type":"tool"}]}
+		]`))
+	}))
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage(""); !errors.Is(err, core.ErrRetryTurnHasTools) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasTools", err)
+	}
+}
+
+func TestOpencodeSessionRetryRefusesMismatchedTurn(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s %s for a mismatched turn", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"info":{"id":"msg_ok","role":"user"},"parts":[{"type":"text","text":"earlier question"}]},
+			{"info":{"id":"msg_answer","role":"assistant"},"parts":[{"type":"text","text":"good answer"}]}
+		]`))
+	}))
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	// The local history's latest message never reached OpenCode, so the
+	// earlier, successful turn must not be reverted.
+	if err := s.RevertLatestUserMessage("message that failed to send"); !errors.Is(err, core.ErrRetryTurnMismatch) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnMismatch", err)
+	}
+}
+
+func TestOpencodeSessionRetryWithoutUserMessage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[]`))
+	}))
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage(""); !errors.Is(err, core.ErrNoRetryableMessage) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrNoRetryableMessage", err)
+	}
+
+	fresh, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = fresh.Close() }()
+	if err := fresh.RevertLatestUserMessage(""); !errors.Is(err, core.ErrNoRetryableMessage) {
+		t.Fatalf("RevertLatestUserMessage without session = %v, want ErrNoRetryableMessage", err)
+	}
+}
+
+// retryRefusalServer serves one user/assistant turn and fails the test on any
+// request other than the message list, so a refused retry never reverts.
+func retryRefusalServer(t *testing.T, userParts string) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			t.Errorf("unexpected %s %s for a refused retry", r.Method, r.URL.Path)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`[
+			{"info":{"id":"msg_user","role":"user"},"parts":` + userParts + `},
+			{"info":{"id":"msg_answer","role":"assistant"},"parts":[{"type":"text","text":"answer"}]}
+		]`))
+	}))
+}
+
+func TestOpencodeSessionRetryRequiresExactMatch(t *testing.T) {
+	// The expected prompt is only a substring of the agent's latest user
+	// message (e.g. a later turn quoted it), so it is not the same turn.
+	server := retryRefusalServer(t, `[{"type":"text","text":"please redo: fix the bug"}]`)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("fix the bug"); !errors.Is(err, core.ErrRetryTurnMismatch) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnMismatch", err)
+	}
+}
+
+func TestOpencodeSessionRetryRefusesAttachments(t *testing.T) {
+	server := retryRefusalServer(t, `[{"type":"text","text":"what is in this picture"},{"type":"file","mime":"image/png","url":"file:///tmp/a.png"}]`)
+	defer server.Close()
+	stubOpenCodeServer(t, func([]string) (string, error) { return server.URL, nil })
+
+	s, err := newOpencodeSession(context.Background(), "opencode", nil, t.TempDir(), "openai/test", "default", "", "ses_test", nil)
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	if err := s.RevertLatestUserMessage("what is in this picture"); !errors.Is(err, core.ErrRetryTurnHasAttachments) {
+		t.Fatalf("RevertLatestUserMessage error = %v, want ErrRetryTurnHasAttachments", err)
+	}
+}
+
+func TestAgentReasoningEffortSetsSessionVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.ReasoningEffortSwitcher = a
+
+	if got := a.GetReasoningEffort(); got != "" {
+		t.Fatalf("default effort = %q, want empty", got)
+	}
+	a.SetReasoningEffort("X-High")
+	if got := a.GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("effort = %q, want xhigh", got)
+	}
+
+	session, err := a.StartSession(context.Background(), "ses_test")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test")
+	if !strings.Contains(strings.Join(args, " "), "--variant xhigh") {
+		t.Fatalf("run args = %#v, want --variant xhigh", args)
+	}
+
+	a.SetReasoningEffort("")
+	session2, err := a.StartSession(context.Background(), "ses_test")
+	if err != nil {
+		t.Fatalf("StartSession: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	for _, arg := range session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test") {
+		if arg == "--variant" {
+			t.Fatal("empty effort should omit --variant")
+		}
+	}
+}
+
+func TestNewReadsVariantOption(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "opencode")
+	if err := os.WriteFile(bin, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ag, err := New(map[string]any{"cmd": bin, "work_dir": dir, "variant": " Maximum "})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	if got := ag.(*Agent).GetReasoningEffort(); got != "max" {
+		t.Fatalf("variant = %q, want max", got)
+	}
+}
+
+func TestAgentStartSessionWithReasoningEffortOverridesVariant(t *testing.T) {
+	a := &Agent{workDir: t.TempDir(), model: "openai/gpt-5", mode: "default", cmd: "opencode", activeIdx: -1}
+	var _ core.SessionReasoningEffortStarter = a
+	a.SetReasoningEffort("low")
+
+	session, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "", "X-High")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session.Close() }()
+	args := strings.Join(session.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant xhigh") || !strings.Contains(args, "--model openai/gpt-5") {
+		t.Fatalf("run args = %q, want --model openai/gpt-5 --variant xhigh", args)
+	}
+	if got := a.GetReasoningEffort(); got != "low" {
+		t.Fatalf("agent default effort = %q, want unchanged low", got)
+	}
+	if got := session.(interface{ GetReasoningEffort() string }).GetReasoningEffort(); got != "xhigh" {
+		t.Fatalf("session effort = %q, want xhigh for the reply footer", got)
+	}
+
+	session2, err := a.StartSessionWithReasoningEffort(context.Background(), "ses_test", "openai/gpt-5-mini", "")
+	if err != nil {
+		t.Fatalf("StartSessionWithReasoningEffort: %v", err)
+	}
+	defer func() { _ = session2.Close() }()
+	args = strings.Join(session2.(*opencodeSession).buildRunArgs("hi", nil, "ses_test"), " ")
+	if !strings.Contains(args, "--variant low") || !strings.Contains(args, "--model openai/gpt-5-mini") {
+		t.Fatalf("run args = %q, want the default variant with the session model", args)
+	}
+}
+func TestOpencodeSessionBuildRunArgsYoloUsesSupportedPermissionFlag(t *testing.T) {
+	for _, tc := range []struct {
+		fixture, want, unwanted string
+	}{
+		{"current-help", "--auto", "--dangerously-skip-permissions"},
+		{"legacy-help", "--dangerously-skip-permissions", "--auto"},
+	} {
+		t.Run(tc.fixture, func(t *testing.T) {
+			s := newExecutableFixtureSession(t, t.TempDir(), tc.fixture)
+			s.mode = "yolo"
+			args := s.buildRunArgs("run automatically", nil, "")
+			if !containsString(args, tc.want) || containsString(args, tc.unwanted) {
+				t.Fatalf("args = %#v, want %s and no %s", args, tc.want, tc.unwanted)
+			}
+		})
+	}
+}
+
+func TestOpencodeSessionBuildRunArgsNonYoloOmitsAuto(t *testing.T) {
+	for _, mode := range []string{"", "default"} {
+		s := &opencodeSession{workDir: "/repo", mode: mode}
+		args := s.buildRunArgs("run normally", nil, "")
+		if containsString(args, "--auto") {
+			t.Fatalf("mode %q args = %#v, must not contain --auto", mode, args)
+		}
+	}
+}
+
+func containsString(values []string, want string) bool {
+	for _, value := range values {
+		if value == want {
+			return true
+		}
+	}
+	return false
+}
+func TestOpencodeSessionUsesCommandWorkingDirectory(t *testing.T) {
+	workDir := t.TempDir()
+	staleDir := t.TempDir()
+	t.Setenv("PWD", staleDir)
+	s := newExecutableFixtureSession(t, workDir, "cwd")
+	if err := s.Send("check cwd", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	events := collectFixtureEvents(t, s)
+	var got struct{ CWD, PWD string }
+	for _, event := range events {
+		if event.Type == core.EventError {
+			t.Fatalf("cwd fixture error: %v", event.Error)
+		}
+		if event.Type == core.EventText {
+			if err := json.Unmarshal([]byte(event.Content), &got); err != nil {
+				t.Fatalf("decode cwd: %v", err)
+			}
+		}
+	}
+	assertTerminalEvents(t, events, core.EventResult)
+	want := resolvedPath(t, workDir)
+	if resolvedPath(t, got.CWD) != want {
+		t.Errorf("actual cwd = %q, want %q", got.CWD, workDir)
+	}
+	if runtime.GOOS != "windows" && resolvedPath(t, got.PWD) != want {
+		t.Errorf("PWD = %q, want %q (parent PWD was %q)", got.PWD, workDir, staleDir)
+	}
+}
+
+func TestOpencodeSessionNonzeroExitWithoutStderrEmitsOneError(t *testing.T) {
+	s := newExecutableFixtureSession(t, t.TempDir(), "exit7")
+	if err := s.Send("fail", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertTerminalEvents(t, collectFixtureEvents(t, s), core.EventError)
+}
+
+func TestOpencodeSessionJSONErrorEmitsOneTerminalEvent(t *testing.T) {
+	s := newExecutableFixtureSession(t, t.TempDir(), "json-error")
+	if err := s.Send("fail", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertTerminalEvents(t, collectFixtureEvents(t, s), core.EventError)
+}
+
+func TestOpencodeSessionSuccessfulTurnEmitsOneResult(t *testing.T) {
+	s := newExecutableFixtureSession(t, t.TempDir(), "success")
+	if err := s.Send("succeed", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	assertTerminalEvents(t, collectFixtureEvents(t, s), core.EventResult)
+}
+
+// A descendant keeps only stderr open after the CLI exits. WaitDelay must
+// bound the drain without turning a successful exit into an error.
+func TestOpencodeSessionWaitDelayPreservesTerminalEvent(t *testing.T) {
+	for _, tc := range []struct {
+		mode string
+		want core.EventType
+	}{
+		{"stderr-descendant", core.EventResult},
+		{"stderr-descendant-exit7", core.EventError},
+	} {
+		t.Run(tc.mode, func(t *testing.T) {
+			s := newExecutableFixtureSession(t, t.TempDir(), tc.mode)
+			if err := s.Send("finish", "", nil, nil); err != nil {
+				t.Fatalf("Send: %v", err)
+			}
+			events := collectFixtureEvents(t, s)
+			assertTerminalEvents(t, events, tc.want)
+			if tc.want == core.EventError {
+				for _, event := range events {
+					if event.Type == core.EventError {
+						var exitErr *exec.ExitError
+						if !errors.As(event.Error, &exitErr) || exitErr.ExitCode() != 7 {
+							t.Errorf("error = %v, want exit status 7", event.Error)
+						}
+					}
+				}
+			}
+		})
+	}
+}
+
+// TestOpenCodeExecutableFixture is run as a child executable by Send.
+func TestOpenCodeExecutableFixture(t *testing.T) {
+	mode := os.Getenv("CC_OPENCODE_TEST_FIXTURE")
+	if mode == "" {
+		return
+	}
+	switch mode {
+	case "current-help":
+		fmt.Println("  --auto  Auto-approve permissions")
+	case "legacy-help":
+		fmt.Println("  --dangerously-skip-permissions  Skip permission checks")
+	case "cwd":
+		cwd, err := os.Getwd()
+		if err != nil {
+			os.Exit(2)
+		}
+		content, _ := json.Marshal(struct{ CWD, PWD string }{cwd, os.Getenv("PWD")})
+		line, _ := json.Marshal(map[string]any{"type": "text", "part": map[string]string{"text": string(content)}})
+		fmt.Println(string(line))
+	case "hold-stderr":
+		time.Sleep(10 * time.Second)
+	case "stderr-descendant", "stderr-descendant-exit7":
+		child := exec.Command(os.Args[0], "-test.run=^TestOpenCodeExecutableFixture$")
+		child.Env = append(os.Environ(), "CC_OPENCODE_TEST_FIXTURE=hold-stderr")
+		child.Stderr = os.Stderr
+		if err := child.Start(); err != nil {
+			os.Exit(2)
+		}
+		if err := child.Process.Release(); err != nil {
+			os.Exit(2)
+		}
+		// No step_finish: the result must come from readLoop after cmd.Wait.
+		fmt.Println(`{"type":"text","part":{"text":"done"}}`)
+		if mode == "stderr-descendant-exit7" {
+			os.Exit(7)
+		}
+	case "exit7":
+		os.Exit(7)
+	case "json-error":
+		fmt.Println(`{"type":"error","error":"fixture failure"}`)
+		os.Exit(1)
+	case "success":
+		fmt.Println(`{"type":"text","part":{"text":"done"}}`)
+		fmt.Println(`{"type":"step_finish","part":{"reason":"stop"}}`)
+	default:
+		os.Exit(2)
+	}
+	os.Exit(0)
+}
+
+func newExecutableFixtureSession(t *testing.T, workDir, mode string) *opencodeSession {
+	t.Helper()
+	cliPath, err := os.Executable()
+	if err != nil {
+		t.Fatalf("test executable: %v", err)
+	}
+	s, err := newOpencodeSession(context.Background(), cliPath, []string{"-test.run=^TestOpenCodeExecutableFixture$"}, workDir, "", "default", "", "", []string{"CC_OPENCODE_TEST_FIXTURE=" + mode})
+	if err != nil {
+		t.Fatalf("newOpencodeSession: %v", err)
+	}
+	t.Cleanup(func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close: %v", err)
+		}
+	})
+	return s
+}
+
+func collectFixtureEvents(t *testing.T, s *opencodeSession) []core.Event {
+	t.Helper()
+	done := make(chan struct{})
+	go func() { s.wg.Wait(); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for fixture process")
+	}
+	var events []core.Event
+	for len(s.events) > 0 {
+		events = append(events, <-s.events)
+	}
+	return events
+}
+
+func assertTerminalEvents(t *testing.T, events []core.Event, want core.EventType) {
+	t.Helper()
+	var terminal []core.Event
+	for _, event := range events {
+		if event.Type == core.EventError || event.Type == core.EventResult {
+			terminal = append(terminal, event)
+		}
+	}
+	if len(terminal) != 1 || terminal[0].Type != want {
+		t.Errorf("terminal events = %v, want exactly one %s (all events: %v)", terminal, want, events)
+	}
+}
+
+func resolvedPath(t *testing.T, path string) string {
+	t.Helper()
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		t.Fatalf("absolute path %q: %v", path, err)
+	}
+	resolved, err := filepath.EvalSymlinks(abs)
+	if err != nil {
+		t.Fatalf("resolve path %q: %v", path, err)
+	}
+	return resolved
 }

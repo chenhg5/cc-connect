@@ -496,6 +496,10 @@ func renderCard(card *core.Card, sessionKey string) string {
 	return string(b)
 }
 
+// SupportsManagedPermissionCards advertises the shared-conversation card
+// path. Callbacks still pass the chat, actor and inbound admission checks.
+func (*interactivePlatform) SupportsManagedPermissionCards() bool { return true }
+
 // cardHasCollapsible reports whether any top-level element is a collapsible
 // panel (nested collapsibles are not produced anywhere today).
 func cardHasCollapsible(card *core.Card) bool {

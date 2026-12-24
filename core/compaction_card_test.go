@@ -267,7 +267,7 @@ func TestRunCompress_AutoWithSummary_SendsCardWithBody(t *testing.T) {
 	// for events that the test can only inject after Send.
 	// Run like the engine does (goroutine): runCompress blocks reading
 	// events, so the test injects them after Send from this goroutine.
-	go e.runCompress(state, session, sessions, key, p, "ctx", true, lockGen)
+	go e.runCompress(state, session, sessions, key, p, "ctx", true, lockGen, nil, "", "")
 
 	waitForSendCall(t, sess)
 	sess.events <- Event{Type: EventText, Content: "AUTO-SUMMARY", Done: false}
@@ -475,7 +475,7 @@ func TestDeliverCompressResult_AutoPartialFailure_StopsSilently(t *testing.T) {
 		t.Fatal("session busy")
 	}
 
-	go e.runCompress(state, session, sessions, key, p, "ctx", true, lockGen)
+	go e.runCompress(state, session, sessions, key, p, "ctx", true, lockGen, nil, "", "")
 	waitForSendCall(t, sess)
 	sess.events <- Event{Type: EventText, Content: "AUTOCHUNK-A" + strings.Repeat("x", 15000), Done: false}
 	sess.events <- Event{Type: EventText, Content: "AUTOCHUNK-B" + strings.Repeat("y", 15000), Done: false}

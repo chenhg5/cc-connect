@@ -1,66 +1,81 @@
 import { cn } from '@/lib/utils';
-import type { ButtonHTMLAttributes, ReactNode } from 'react';
+import type { ButtonHTMLAttributes, ReactNode, Ref } from 'react';
 
 interface ButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
-  variant?: 'primary' | 'secondary' | 'danger' | 'ghost';
-  size?: 'sm' | 'md' | 'lg';
+  /** `primary` is for the one main action of a page or dialog; everything else is `secondary`. */
+  variant?: 'primary' | 'secondary' | 'danger';
+  /** `sm` is for buttons in a row or beside the title of a section. */
+  size?: 'sm' | 'md';
+  /** Words only. An action that is just an icon is an `IconButton`. */
   children: ReactNode;
   loading?: boolean;
 }
 
+const quiet = 'border-control-line bg-control hover:bg-group active:bg-gray-200 dark:hover:bg-gray-700/70 dark:active:bg-gray-700';
 const variants = {
-  primary: 'bg-accent text-white dark:text-black hover:bg-accent-dim font-medium dark:shadow-[0_0_20px_-6px_rgba(66,255,156,0.55)]',
-  secondary:
-    'bg-gray-100/90 dark:bg-white/[0.08] text-gray-700 dark:text-gray-300 hover:bg-gray-200/90 dark:hover:bg-white/[0.12] border border-transparent dark:border-white/[0.06]',
-  danger: 'bg-red-500/10 text-red-600 dark:text-red-400 hover:bg-red-500/20',
-  ghost:
-    'text-gray-500 dark:text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06] hover:text-gray-700 dark:hover:text-gray-200',
+  primary: 'border-transparent bg-accent text-accent-on hover:bg-accent-dim active:bg-accent-press',
+  secondary: `${quiet} text-ink`,
+  danger: `${quiet} text-bad`,
 };
 
 const sizes = {
-  sm: 'px-3 py-1.5 text-xs rounded-lg',
-  md: 'px-4 py-2 text-sm rounded-lg',
-  lg: 'px-6 py-2.5 text-sm rounded-xl',
+  // On phones an area of 44px takes the tap.
+  sm: 'h-9 min-w-11 px-3 text-sm after:absolute after:-inset-x-px after:-inset-y-[5px] md:h-7 md:min-w-0 md:px-2.5 md:text-ui md:after:hidden',
+  md: 'h-11 px-4 text-base md:h-8 md:px-3 md:text-ui',
 };
 
-export function Button({
-  variant = 'primary',
-  size = 'md',
+/** For a link that looks like a button. */
+export const buttonClass = (variant: keyof typeof variants, size: keyof typeof sizes, className?: string) => cn(
+  'relative inline-flex shrink-0 items-center justify-center whitespace-nowrap rounded-md border font-medium',
+  'transition-[color,background-color,border-color,transform] duration-100 active:scale-[0.97] disabled:pointer-events-none disabled:opacity-45',
+  variants[variant],
+  sizes[size],
   className,
-  children,
-  loading,
-  disabled,
-  ...props
-}: ButtonProps) {
+);
+
+export function Spinner() {
+  return <span aria-hidden="true" className="h-3.5 w-3.5 shrink-0 animate-spin rounded-full border-[1.5px] border-current border-r-transparent" />;
+}
+
+export function Button({ variant = 'primary', size = 'md', type = 'button', className, children, loading, disabled, ...props }: ButtonProps) {
   return (
     <button
-      className={cn(
-        'inline-flex items-center justify-center gap-2 font-medium transition-all duration-200 disabled:opacity-50 disabled:pointer-events-none',
-        variants[variant],
-        sizes[size],
-        className
-      )}
+      type={type}
+      className={buttonClass(variant, size, className)}
       disabled={disabled || loading}
+      aria-busy={loading || undefined}
       {...props}
     >
-      {loading && (
-        <svg className="animate-spin h-4 w-4" viewBox="0 0 24 24" aria-hidden>
-          <circle
-            className="opacity-25"
-            cx="12"
-            cy="12"
-            r="10"
-            stroke="currentColor"
-            strokeWidth="4"
-            fill="none"
-          />
-          <path
-            className="opacity-75"
-            fill="currentColor"
-            d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4z"
-          />
-        </svg>
+      {/* The spinner takes the place of the words, so that the button keeps its width. */}
+      {loading && <span className="absolute inset-0 flex items-center justify-center"><Spinner /></span>}
+      <span className={cn(loading && 'opacity-0')}>{children}</span>
+    </button>
+  );
+}
+
+interface IconButtonProps extends ButtonHTMLAttributes<HTMLButtonElement> {
+  /** What it does, for screen readers and as a tooltip. */
+  label: string;
+  size?: 'sm' | 'md';
+  children: ReactNode;
+  ref?: Ref<HTMLButtonElement>;
+}
+
+/** A square button with only an icon, as high as the buttons beside it. */
+export function IconButton({ label, size = 'md', className, children, ...props }: IconButtonProps) {
+  return (
+    <button
+      type="button"
+      aria-label={label}
+      title={label}
+      className={cn(
+        'flex h-11 w-11 shrink-0 items-center justify-center rounded-md text-ink-2 transition-colors duration-100',
+        'hover:bg-hover hover:text-ink active:bg-press disabled:pointer-events-none disabled:opacity-45',
+        size === 'sm' ? 'md:h-7 md:w-7' : 'md:h-8 md:w-8',
+        className,
       )}
+      {...props}
+    >
       {children}
     </button>
   );

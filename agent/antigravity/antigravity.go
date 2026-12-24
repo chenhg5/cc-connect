@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,18 +31,32 @@ func init() {
 //   - "yolo":      auto-approve all tools (--dangerously-skip-permissions)
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
-	workDir      string
-	model        string
-	effort       string // passed as agy --effort
-	mode         string
-	cmd          string   // CLI binary name, default "agy"
-	cliExtraArgs []string // extra args from cmd after the binary name
-	configEnv    []string // env vars from [projects.agent.options.env]
-	timeout      time.Duration
-	providers    []core.ProviderConfig
-	activeIdx    int
-	sessionEnv   []string
-	mu           sync.RWMutex
+	workDir        string
+	model          string
+	effort         string // passed as agy --effort
+	mode           string
+	stepProgress   bool     // opt-in: surface update_steps checklist progress as text
+	cmd            string   // CLI binary name, default "agy"
+	cliExtraArgs   []string // extra args from cmd after the binary name
+	configEnv      []string // env vars from [projects.agent.options.env]
+	timeout        time.Duration
+	providers      []core.ProviderConfig
+	activeIdx      int
+	sessionEnv     []string
+	warmStandby    bool
+	warmStandbyTTL time.Duration
+	standby        *agyACPStandbyPool
+	mu             sync.RWMutex
+
+	// modelCache keeps the list returned by "agy models" so the /model card
+	// does not pay the CLI's multi-second account lookup on every open.
+	modelCacheMu sync.Mutex
+	modelCache   map[string]modelCacheEntry
+}
+
+type modelCacheEntry struct {
+	models []core.ModelOption
+	at     time.Time
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -53,6 +68,7 @@ func New(opts map[string]any) (core.Agent, error) {
 	effort, _ := opts["reasoning_effort"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
+	stepProgress, _ := opts["step_progress"].(bool)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "agy")
 
 	var timeoutMins int64
@@ -73,21 +89,87 @@ func New(opts map[string]any) (core.Agent, error) {
 		timeout = time.Duration(timeoutMins) * time.Minute
 	}
 
+	warmStandby, err := parseWarmStandbyOption(opts)
+	if err != nil {
+		return nil, err
+	}
+	warmStandbyTTL := parseWarmStandbyTTL(opts["agy_warm_standby_ttl_secs"])
+	var standby *agyACPStandbyPool
+	if warmStandby {
+		standby = newAgyACPStandbyPool(warmStandbyTTL)
+	}
+
 	if _, err := exec.LookPath(cmd); err != nil {
 		return nil, fmt.Errorf("antigravity: %q CLI not found in PATH, install from: https://antigravity.google/docs/cli-overview", cmd)
 	}
 
 	return &Agent{
-		workDir:      workDir,
-		model:        model,
-		effort:       normalizeEffort(effort),
-		mode:         mode,
-		cmd:          cmd,
-		cliExtraArgs: extraArgs,
-		configEnv:    core.ParseConfigEnv(opts),
-		timeout:      timeout,
-		activeIdx:    -1,
+		workDir:        workDir,
+		model:          model,
+		effort:         normalizeEffort(effort),
+		mode:           mode,
+		stepProgress:   stepProgress,
+		cmd:            cmd,
+		cliExtraArgs:   extraArgs,
+		configEnv:      core.ParseConfigEnv(opts),
+		timeout:        timeout,
+		activeIdx:      -1,
+		warmStandby:    warmStandby,
+		warmStandbyTTL: warmStandbyTTL,
+		standby:        standby,
 	}, nil
+}
+
+func parseWarmStandbyOption(opts map[string]any) (bool, error) {
+	raw, ok := opts["agy_warm_standby"]
+	if !ok || raw == nil {
+		return false, nil
+	}
+	switch v := raw.(type) {
+	case bool:
+		return v, nil
+	case string:
+		enabled, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return false, fmt.Errorf("antigravity: agy_warm_standby must be a boolean")
+		}
+		return enabled, nil
+	default:
+		return false, fmt.Errorf("antigravity: agy_warm_standby must be a boolean")
+	}
+}
+
+func parseWarmStandbyTTL(raw any) time.Duration {
+	if raw == nil {
+		return defaultAgyWarmStandbyTTL
+	}
+	var secs int64
+	ok := true
+	switch v := raw.(type) {
+	case int:
+		secs = int64(v)
+	case int64:
+		secs = v
+	case float64:
+		secs = int64(v)
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		secs, ok = n, err == nil
+	default:
+		ok = false
+	}
+	if !ok || secs <= 0 {
+		slog.Warn("antigravity: invalid agy_warm_standby_ttl_secs, using default",
+			"value_type", fmt.Sprintf("%T", raw), "default_secs", int(defaultAgyWarmStandbyTTL/time.Second))
+		return defaultAgyWarmStandbyTTL
+	}
+	ttl := time.Duration(secs) * time.Second
+	if ttl < minAgyWarmStandbyTTL {
+		ttl = minAgyWarmStandbyTTL
+	} else if ttl > maxAgyWarmStandbyTTL {
+		ttl = maxAgyWarmStandbyTTL
+	}
+	return ttl
 }
 
 func normalizeMode(raw string) string {
@@ -103,6 +185,27 @@ func normalizeMode(raw string) string {
 
 func (a *Agent) Name() string { return "antigravity" }
 
+var _ core.WarmStandbyProvider = (*Agent)(nil)
+
+func (a *Agent) WarmStandbyStats() core.WarmStandbyStats {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby == nil {
+		return core.WarmStandbyStats{Enabled: false}
+	}
+	return standby.stats()
+}
+
+func (a *Agent) DrainWarmStandby() {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby != nil {
+		standby.drain()
+	}
+}
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -111,8 +214,8 @@ func (a *Agent) SetWorkDir(dir string) {
 }
 
 func (a *Agent) GetWorkDir() string {
-	a.mu.Lock()
-	defer a.mu.Unlock()
+	a.mu.RLock()
+	defer a.mu.RUnlock()
 	return a.workDir
 }
 
@@ -129,7 +232,7 @@ func (a *Agent) SetModel(model string) {
 // configured value is not reported either.
 func (a *Agent) GetModel() string {
 	a.mu.RLock()
-	model := core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
 	a.mu.RUnlock()
 	if strings.TrimSpace(model) != "" && !a.capabilities().model {
 		return ""
@@ -193,15 +296,75 @@ func (a *Agent) configuredModels() []core.ModelOption {
 	return core.GetProviderModels(a.providers, a.activeIdx)
 }
 
+// modelCacheTTL is how long a successful "agy models" result is reused before
+// asking the CLI again. The list changes rarely; a stale copy is still served
+// when the refresh fails.
+const modelCacheTTL = 10 * time.Minute
+
+// antigravityModelListTimeout gives "agy models" enough time to query the
+// signed-in account. Other agents keep the engine's shorter default.
+const antigravityModelListTimeout = 20 * time.Second
+
+func (a *Agent) ModelListTimeout() time.Duration { return antigravityModelListTimeout }
+
+func (a *Agent) modelCacheKeyLocked() string {
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return ""
+	}
+	p := a.providers[a.activeIdx]
+	return p.Name + "\x00" + p.BaseURL + "\x00" + p.Model
+}
+
+func (a *Agent) modelCacheKey() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.modelCacheKeyLocked()
+}
+
+func (a *Agent) cachedModels(key string) (fresh, stale []core.ModelOption) {
+	a.modelCacheMu.Lock()
+	defer a.modelCacheMu.Unlock()
+	entry, ok := a.modelCache[key]
+	if !ok || len(entry.models) == 0 {
+		return nil, nil
+	}
+	if time.Since(entry.at) < modelCacheTTL {
+		return entry.models, nil
+	}
+	return nil, entry.models
+}
+
+func (a *Agent) storeModels(key string, models []core.ModelOption) {
+	if len(models) == 0 {
+		return
+	}
+	a.modelCacheMu.Lock()
+	if a.modelCache == nil {
+		a.modelCache = make(map[string]modelCacheEntry)
+	}
+	a.modelCache[key] = modelCacheEntry{models: models, at: time.Now()}
+	a.modelCacheMu.Unlock()
+}
+
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
-	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+	key := a.modelCacheKey()
+	fresh, stale := a.cachedModels(key)
+	if len(fresh) > 0 {
+		return fresh
+	}
+	if models, fetchKey := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		a.storeModels(fetchKey, models)
 		return models
 	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+		a.storeModels(a.modelCacheKey(), models)
 		return models
+	}
+	if len(stale) > 0 {
+		return stale
 	}
 	return []core.ModelOption{
 		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
@@ -213,25 +376,32 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 
 // fetchModelsFromCLI asks agy for the models available to the signed-in
 // account ("agy models" prints "<id>\t<display name>" per line).
-func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
+func (a *Agent) fetchModelsFromCLI(ctx context.Context) ([]core.ModelOption, string) {
 	a.mu.RLock()
 	cmdName := a.cmd
+	key := a.modelCacheKeyLocked()
 	// Same command line as the capability probe and the turns, so wrappers
 	// such as "timeout 3600 agy" list models through the wrapper.
-	args := append(append([]string(nil), a.cliExtraArgs...), "models")
+	extraArgs := append([]string(nil), a.cliExtraArgs...)
+	current := core.GetProviderModel(a.providers, a.activeIdx, a.model)
 	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
 	a.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, antigravityModelListTimeout)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, cmdName, args...)
+	cmd := exec.CommandContext(ctx, cmdName, append(extraArgs, "models")...)
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		slog.Debug("antigravity: agy models failed", "error", err)
-		return nil
+		return nil, key
 	}
-	return parseAgyModels(string(out))
+	models := parseAgyModels(string(out))
+	if len(models) == 0 {
+		return models, key
+	}
+	caps := agyCapabilitiesFor(ctx, cmdName, extraArgs, env)
+	return collapseAgyModelVariants(models, caps.supportedEfforts(), current), key
 }
 
 func parseAgyModels(out string) []core.ModelOption {
@@ -304,9 +474,11 @@ func (a *Agent) SetSessionEnv(env []string) {
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
 	a.mu.Lock()
+	standby := a.standby
 	model := a.model
 	effort := a.effort
 	mode := a.mode
+	stepProgress := a.stepProgress
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
@@ -315,28 +487,37 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0)
+		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
 	}
-	return newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	as, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
+	if err != nil {
+		return nil, err
+	}
+	as.stepProgress = stepProgress
+	return as, nil
 }
 
 func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+	workDir := a.GetWorkDir()
 	if cliDir, err := agyCLIDir(); err == nil {
-		if sessions, found, err := listAgyConversations(cliDir, a.GetWorkDir()); found {
+		if sessions, found, err := listAgyConversations(cliDir, workDir); found {
 			return sessions, err
 		}
 	}
-	return listAntigravitySessions(a.workDir)
+	return listAntigravitySessions(workDir)
 }
 
 func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+	sessionID = strings.TrimSpace(sessionID)
+	if sessionID == "" || sessionID == "." || filepath.Clean(sessionID) == "." ||
+		strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
+		return fmt.Errorf("invalid session id: %q", sessionID)
+	}
 	if found, err := deleteAgyConversation(sessionID); found {
 		return err
 	}
@@ -344,7 +525,7 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	if err != nil {
 		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
 	}
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.workDir), "chats")
+	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.GetWorkDir()), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		return fmt.Errorf("session file not found: %s", sessionID)
@@ -379,7 +560,15 @@ func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
 	return fmt.Errorf("session file not found: %s", sessionID)
 }
 
-func (a *Agent) Stop() error { return nil }
+func (a *Agent) Stop() error {
+	a.mu.RLock()
+	standby := a.standby
+	a.mu.RUnlock()
+	if standby != nil {
+		standby.close()
+	}
+	return nil
+}
 
 func (a *Agent) SetMode(mode string) {
 	a.mu.Lock()
@@ -394,6 +583,25 @@ func (a *Agent) GetMode() string {
 	return a.mode
 }
 
+// WorkspaceAgentOptions implements core.WorkspaceAgentOptionSnapshotter so a
+// multi-workspace agent keeps the project's timeout_mins. The engine builds
+// workspace agents from a fresh opts map and only copies model/mode/run_as
+// itself; without this snapshot the ACP turn timeout silently falls back to
+// the 15-minute default for every workspace.
+func (a *Agent) WorkspaceAgentOptions() map[string]any {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+
+	opts := map[string]any{}
+	if a.timeout > 0 {
+		opts["timeout_mins"] = int64(a.timeout / time.Minute)
+	}
+	if a.cmd != "" {
+		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
+	}
+	return opts
+}
+
 func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	return []core.PermissionModeInfo{
 		{Key: "default", Name: "Default", NameZh: "默认", Desc: "Ask for approval through cc-connect on each tool use", DescZh: "每次工具调用都通过 cc-connect 请求确认"},
@@ -402,12 +610,17 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	}
 }
 
-func (a *Agent) CommandDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
+func (a *Agent) absWorkDir() string {
+	dir := a.GetWorkDir()
+	absDir, err := filepath.Abs(dir)
 	if err != nil {
-		absDir = a.workDir
+		return dir
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "commands")}
+	return absDir
+}
+
+func (a *Agent) CommandDirs() []string {
+	dirs := []string{filepath.Join(a.absWorkDir(), ".gemini", "commands")}
 	if home, err := os.UserHomeDir(); err == nil {
 		dirs = append(dirs, filepath.Join(home, ".gemini", "commands"))
 	}
@@ -415,25 +628,33 @@ func (a *Agent) CommandDirs() []string {
 }
 
 func (a *Agent) SkillDirs() []string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
+	absDir := a.absWorkDir()
+	candidates := []string{
+		filepath.Join(absDir, ".agents", "skills"),
+		filepath.Join(absDir, ".gemini", "skills"),
 	}
-	dirs := []string{filepath.Join(absDir, ".gemini", "skills")}
 	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "skills"))
+		candidates = append(candidates,
+			filepath.Join(home, ".agents", "skills"),
+			filepath.Join(home, ".gemini", "skills"),
+		)
+	}
+	seen := make(map[string]bool, len(candidates))
+	dirs := make([]string, 0, len(candidates))
+	for _, d := range candidates {
+		cleaned := filepath.Clean(d)
+		if !seen[cleaned] {
+			seen[cleaned] = true
+			dirs = append(dirs, cleaned)
+		}
 	}
 	return dirs
 }
 
-func (a *Agent) CompressCommand() string { return "" }
+func (a *Agent) CompressCommand() string { return "/compact" }
 
 func (a *Agent) ProjectMemoryFile() string {
-	absDir, err := filepath.Abs(a.workDir)
-	if err != nil {
-		absDir = a.workDir
-	}
-	return filepath.Join(absDir, "GEMINI.md")
+	return filepath.Join(a.absWorkDir(), "GEMINI.md")
 }
 
 func (a *Agent) GlobalMemoryFile() string {
