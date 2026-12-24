@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -142,6 +143,16 @@ func newCodexSession(ctx context.Context, cliBin string, cliExtraArgs []string, 
 	return cs, nil
 }
 
+// SpawnsProcessPerTurn reports that exec mode runs one codex process per turn,
+// so there is no live process to steer: /ps and other mid-turn input must be
+// queued as the next turn instead of being handed to the running one, which
+// would only fail with "turn already in progress".
+func (cs *codexSession) SpawnsProcessPerTurn() bool {
+	return true
+}
+
+var _ core.PerTurnProcessSession = (*codexSession)(nil)
+
 // Send launches a codex subprocess.
 // If a threadID exists (from a prior turn or resume), uses `codex exec resume <id> <prompt>`.
 // Otherwise uses `codex exec <prompt>` to start a new conversation.
@@ -172,7 +183,18 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 		return err
 	}
 
-	isResume := cs.CurrentSessionID() != ""
+	if err := cs.launchExec(prompt, imagePaths); err != nil {
+		return err
+	}
+	started = true
+	return nil
+}
+
+// launchExec runs an already staged prompt under the current turn reservation.
+// A retry reuses attachment paths but rebuilds fresh-only flags and preamble.
+func (cs *codexSession) launchExec(prompt string, imagePaths []string) error {
+	resumeID := cs.CurrentSessionID()
+	isResume := resumeID != ""
 	if !isResume {
 		prompt = prependCodexPromptPreamble(prompt, cs.promptPreamble)
 	}
@@ -215,8 +237,28 @@ func (cs *codexSession) Send(prompt string, messageID string, images []core.Imag
 	}
 	cs.addCmd(cmd)
 
-	go cs.readLoop(cmd, stdout, &stderrBuf, eofGrace, processWaitTimeout)
-	started = true
+	var resume *core.ResumeFailure
+	if isResume {
+		resume = &core.ResumeFailure{SessionID: resumeID, RetryFresh: sync.OnceValue(func() error {
+			if err := cs.beginTurn(); err != nil {
+				return err
+			}
+			// Reset only when the engine accepts the retry. Other consumers
+			// of EventError may want to keep the original thread.
+			cs.threadID.Store("")
+			cs.contextMu.Lock()
+			cs.contextUsage, cs.sessionFile = nil, ""
+			cs.goalStatus, cs.goalKnown = "", false
+			cs.contextMu.Unlock()
+			if err := cs.launchExec(prompt, imagePaths); err != nil {
+				cs.endTurn()
+				cs.wg.Done()
+				return err
+			}
+			return nil
+		})}
+	}
+	go cs.readLoop(cmd, stdout, &stderrBuf, eofGrace, processWaitTimeout, resume)
 
 	return nil
 }
@@ -432,9 +474,28 @@ func codexImageExt(mime string) string {
 	}
 }
 
-func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, eofGrace, processWaitTimeout time.Duration) {
+// Only discard context for a rejected provider change or a missing
+// thread. A writer conflict also reports thread/resume failed and -32600,
+// but the existing thread can be resumed once the writer releases it.
+func isThreadResumeFailure(msg string) bool {
+	for line := range strings.SplitSeq(msg, "\n") {
+		line = strings.TrimPrefix(strings.TrimSpace(line), "Error: ")
+		line = strings.TrimPrefix(line, "thread/resume: ")
+		reason, ok := strings.CutPrefix(line, "thread/resume failed: ")
+		if !ok {
+			continue
+		}
+		reason = strings.TrimPrefix(reason, "failed to load configuration: ")
+		return strings.HasPrefix(reason, "Cannot change this thread's model provider") ||
+			strings.HasPrefix(reason, "unknown thread") || strings.HasPrefix(reason, "thread not found")
+	}
+	return false
+}
+
+func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer, eofGrace, processWaitTimeout time.Duration, resume *core.ResumeFailure) {
+	var resumeErr string
 	var waitDone chan error
-	terminalSeen := false
+	var terminalAt, stdoutReadEndedAt time.Time
 	readDone := make(chan struct{})
 	forceKillWait := codexSessionForceKillWait
 	defer cs.wg.Done()
@@ -451,8 +512,20 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		select {
 		case waitErr = <-waitDone:
 		case <-waitTimer.C:
-			slog.Warn("codexSession: process did not exit after stdout closed; killing stuck process",
-				"timeout", processWaitTimeout, "pid", cmd.Process.Pid)
+			resume = nil // Never replay after a forced shutdown.
+			attrs := []slog.Attr{
+				slog.String("cleanup_reason", "process_wait_timeout"),
+				slog.Duration("timeout", processWaitTimeout),
+				slog.Int("pid", cmd.Process.Pid),
+				slog.Duration("since_stdout_read_end", time.Since(stdoutReadEndedAt)),
+			}
+			if !terminalAt.IsZero() {
+				attrs = append(attrs, slog.Duration("since_terminal", time.Since(terminalAt)))
+				if runtime.GOOS == "darwin" && os.Getenv("CC_CONNECT_CODEX_EXEC_PROCESS_STATE") == "1" {
+					attrs = append(attrs, slog.String("process_state", codexProcessState(cmd.Process.Pid)))
+				}
+			}
+			slog.LogAttrs(cs.ctx, slog.LevelWarn, "codexSession: process wait timed out after stdout read ended; attempting forced cleanup", attrs...)
 			// On Windows cmd.exe can launch node/codex.exe. Kill that entire
 			// tree so a resumed turn cannot overlap an old rollout writer.
 			// This rare timeout also terminates background descendants.
@@ -466,15 +539,36 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 			case <-forceTimer.C:
 				slog.Error("codexSession: process wait still blocked after force kill",
 					"timeout", forceKillWait, "pid", cmd.Process.Pid)
+				if resumeErr != "" {
+					cs.emitResumeError(resumeErr, nil)
+				}
 				return
 			}
 		}
+		if resumeErr != "" {
+			if cmd.ProcessState == nil || !cmd.ProcessState.Exited() {
+				resume = nil
+			}
+			cs.emitResumeError(resumeErr, resume)
+			return
+		}
 		if waitErr != nil {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
-			if terminalSeen {
-				// EventResult/EventError has already been delivered. ErrWaitDelay
-				// means only an inherited pipe outlived the codex process.
-				slog.Warn("codexSession: process cleanup after terminal event", "error", waitErr)
+			if resume != nil && cmd.ProcessState != nil && cmd.ProcessState.ExitCode() > 0 && isThreadResumeFailure(stderrMsg) {
+				cs.emitResumeError(stderrMsg, resume)
+				return
+			}
+			if !terminalAt.IsZero() {
+				// The result is already delivered. ErrWaitDelay means the process
+				// exited but a pipe was still open.
+				if errors.Is(waitErr, exec.ErrWaitDelay) {
+					slog.Warn("codexSession: process exited with I/O still pending",
+						"cleanup_reason", "wait_delay", "pid", cmd.Process.Pid,
+						"since_terminal", time.Since(terminalAt),
+						"since_stdout_read_end", time.Since(stdoutReadEndedAt))
+				} else {
+					slog.Warn("codexSession: process cleanup after terminal event", "error", waitErr)
+				}
 			} else if stderrMsg != "" {
 				slog.Error("codexSession: process failed", "error", waitErr, "stderr", stderrMsg)
 				evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", stderrMsg)}
@@ -490,52 +584,72 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		}
 	}()
 
-	if err := readJSONLines(stdout, func(line []byte) error {
+	err := readJSONLines(stdout, func(line []byte) error {
 		lineText := string(line)
 		if lineText == "" {
 			return nil
 		}
 
+		if resumeErr != "" {
+			resume = nil
+			return nil
+		}
 		slog.Debug("codexSession: raw", "line", truncate(lineText, 500))
 
 		var raw map[string]any
 		if err := json.Unmarshal(line, &raw); err != nil {
+			resume = nil
 			slog.Debug("codexSession: non-JSON line", "line", lineText)
 			return nil
 		}
 
-		cs.handleEvent(raw)
-		if !terminalSeen {
-			kind, _ := raw["type"].(string)
-			if kind == "turn.completed" || kind == "turn.failed" {
-				terminalSeen = true
-				// WaitDelay begins at process exit. This separate timer begins
-				// at the terminal event so a live process or inherited writer
-				// cannot keep readJSONLines waiting forever.
-				waitDone = make(chan error, 1)
-				go func() { waitDone <- cmd.Wait() }()
-				go func() {
-					timer := time.NewTimer(eofGrace)
-					defer timer.Stop()
-					select {
-					case <-readDone:
-					case <-timer.C:
-						slog.Warn("codexSession: stdout remained open after terminal event; closing reader",
-							"grace", eofGrace, "pid", cmd.Process.Pid)
-						_ = stdout.Close()
-					}
-				}()
+		kind, _ := raw["type"].(string)
+		// Fail closed on any prior output, including thread/turn start,
+		// tool activity and unknown events. Never replay a running turn.
+		if resume != nil && kind == "turn.failed" && terminalAt.IsZero() {
+			obj, _ := raw["error"].(map[string]any)
+			if msg, _ := obj["message"].(string); isThreadResumeFailure(msg) {
+				resumeErr = msg
 			}
 		}
+		firstTerminal := terminalAt.IsZero() && (kind == "turn.completed" || kind == "turn.failed")
+		if firstTerminal {
+			terminalAt = time.Now()
+		}
+		if resumeErr == "" {
+			resume = nil
+			cs.handleEvent(raw)
+		}
+		if firstTerminal {
+			// WaitDelay begins at process exit. This separate timer begins
+			// at the terminal event so a live process or inherited writer
+			// cannot keep readJSONLines waiting forever.
+			waitDone = make(chan error, 1)
+			go func() { waitDone <- cmd.Wait() }()
+			go func() {
+				timer := time.NewTimer(eofGrace)
+				defer timer.Stop()
+				select {
+				case <-readDone:
+				case <-timer.C:
+					slog.Warn("codexSession: stdout remained open after terminal event; closing reader",
+						"grace", eofGrace, "pid", cmd.Process.Pid)
+					_ = stdout.Close()
+				}
+			}()
+		}
 		return nil
-	}); err != nil {
-		close(readDone)
-		if terminalSeen {
+	})
+	stdoutReadEndedAt = time.Now()
+	close(readDone)
+	if err != nil {
+		if !terminalAt.IsZero() {
 			// WaitDelay or the EOF guard can close the reader after the
 			// terminal event. The result is already in the event stream.
 			slog.Debug("codexSession: stdout closed after terminal event", "error", err)
 			return
 		}
+		resume = nil
 		slog.Error("codexSession: read stdout error", "error", err)
 		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
 		select {
@@ -543,9 +657,29 @@ func (cs *codexSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf 
 		case <-cs.ctx.Done():
 			return
 		}
-		return
 	}
-	close(readDone)
+}
+
+// codexProcessState queries only the macOS process state column. The leading
+// state letter is enough to distinguish running, sleeping, stopped and zombie.
+func codexProcessState(pid int) string {
+	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "/bin/ps", "-o", "state=", "-p", fmt.Sprint(pid)).Output()
+	state := strings.TrimSpace(string(out))
+	if err == nil && len(state) != 0 && strings.ContainsRune("IRSTUZ", rune(state[0])) {
+		return state[:1]
+	}
+	return "unavailable"
+}
+
+// Wait for the previous writer to exit before offering its prompt again.
+func (cs *codexSession) emitResumeError(msg string, resume *core.ResumeFailure) {
+	cs.markTurnCompleted()
+	select {
+	case cs.events <- core.Event{Type: core.EventError, Error: errors.New(msg), ResumeFailure: resume}:
+	case <-cs.ctx.Done():
+	}
 }
 
 func readJSONLines(r io.Reader, handle func([]byte) error) error {

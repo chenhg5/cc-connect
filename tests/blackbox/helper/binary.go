@@ -98,21 +98,14 @@ func moduleRoot() (string, error) {
 	return filepath.Dir(mod), nil
 }
 
-// freePortPair keeps both listeners open while selecting ports so the bridge
-// and gateway in one binary test cannot receive the same ephemeral port.
-func freePortPair(t *testing.T) (int, int) {
+func freeBridgePort(t *testing.T) int {
 	t.Helper()
 	bridge, err := net.Listen("tcp", ":0")
 	if err != nil {
 		t.Fatalf("blackbox: free bridge port: %v", err)
 	}
 	defer func() { _ = bridge.Close() }()
-	gateway, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("blackbox: free gateway port: %v", err)
-	}
-	defer func() { _ = gateway.Close() }()
-	return bridge.Addr().(*net.TCPAddr).Port, gateway.Addr().(*net.TCPAddr).Port
+	return bridge.Addr().(*net.TCPAddr).Port
 }
 
 // binaryConfig is the config.toml written for one Env. Only the fields the
@@ -126,20 +119,14 @@ type binaryConfig struct {
 }
 
 type binaryProjectSection struct {
-	Name      string                  `toml:"name"`
-	Agent     binaryAgentSection      `toml:"agent"`
-	Platforms []binaryPlatformSection `toml:"platforms"`
+	Name  string             `toml:"name"`
+	Agent binaryAgentSection `toml:"agent"`
 }
 
 type binaryAgentSection struct {
 	Type      string           `toml:"type"`
 	Options   map[string]any   `toml:"options"`
 	Providers []map[string]any `toml:"providers,omitempty"`
-}
-
-type binaryPlatformSection struct {
-	Type    string         `toml:"type"`
-	Options map[string]any `toml:"options"`
 }
 
 // binaryProcess is a running cc-connect started for one Env.
@@ -178,17 +165,17 @@ func (p *binaryProcess) LogTail(n int, token string) string {
 // profile.
 func newBinaryEnv(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any) *Env {
 	t.Helper()
-	return newBinaryEnvWithPorts(t, agentType, agentOpts, profile, provider, freePortPair)
+	return newBinaryEnvWithPorts(t, agentType, agentOpts, profile, provider, freeBridgePort)
 }
 
 // Port selection is injectable only for deterministic startup-race regressions.
-func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any, ports func(*testing.T) (int, int)) *Env {
+func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]any, profile bbplatform.Profile, provider map[string]any, port func(*testing.T) int) *Env {
 	t.Helper()
 	bin := binaryPath(t)
 	home := t.TempDir()
 	dataDir := filepath.Join(home, ".cc-connect")
 	workDir, _ := agentOpts["work_dir"].(string)
-	bridgePort, gatewayPort := ports(t)
+	bridgePort := port(t)
 	token := randomToken(t)
 
 	opts := make(map[string]any, len(agentOpts)+1)
@@ -213,19 +200,6 @@ func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]
 		Projects: []binaryProjectSection{{
 			Name:  binaryProject,
 			Agent: agent,
-			// A project must declare at least one platform. A cloud_web
-			// gateway that listens on loopback and never registers anywhere
-			// satisfies that without any outbound traffic; the test talks to
-			// the project only through the bridge.
-			Platforms: []binaryPlatformSection{{
-				Type: "cloud_web",
-				Options: map[string]any{
-					"transport": "gateway",
-					"token":     token,
-					"base_url":  "http://127.0.0.1:9",
-					"listen":    fmt.Sprintf("127.0.0.1:%d", gatewayPort),
-				},
-			}},
 		}},
 	}
 
@@ -252,7 +226,7 @@ func newBinaryEnvWithPorts(t *testing.T, agentType string, agentOpts map[string]
 		agentType: agentType,
 		token:     token,
 		bridgeURL: wsURL,
-		run:       &binaryRun{bin: bin, cfgPath: cfgPath, home: home, workDir: workDir, logPath: logPath, cfg: cfg, ports: ports},
+		run:       &binaryRun{bin: bin, cfgPath: cfgPath, home: home, workDir: workDir, logPath: logPath, cfg: cfg, port: port},
 	}
 	t.Cleanup(func() {
 		env.stopBinary()
@@ -269,7 +243,7 @@ type binaryRun struct {
 	bin, cfgPath, home, workDir, logPath string
 	client                               *bbplatform.BridgeClient
 	cfg                                  binaryConfig
-	ports                                func(*testing.T) (int, int)
+	port                                 func(*testing.T) int
 	attempts                             int
 }
 
@@ -281,9 +255,8 @@ func (e *Env) startBinary() {
 	deadline := time.Now().Add(binaryStartTimeout)
 	for attempt := 1; attempt <= binaryPortAttempts; attempt++ {
 		if attempt > 1 {
-			bridge, gateway := r.ports(t)
+			bridge := r.port(t)
 			r.cfg.Bridge["port"] = bridge
-			r.cfg.Projects[0].Platforms[0].Options["listen"] = fmt.Sprintf("127.0.0.1:%d", gateway)
 			var buf bytes.Buffer
 			if err := toml.NewEncoder(&buf).Encode(r.cfg); err != nil {
 				t.Fatalf("blackbox: encode retry config: %v", err)
@@ -337,7 +310,11 @@ func startupPortCollision(log string) bool {
 		line = strings.ToLower(line)
 		// A restarted fixture may have persisted scheduled work. Never replay
 		// startup once it has dispatched a message or fired a scheduled job.
-		for _, activity := range []string{"message received", "session spawned", "processing message", "cron: executing job", "timer: executing job", "timer: firing missed job", "timer: new job already due"} {
+		for _, activity := range []string{
+			"message received", "session spawned", "processing message",
+			"cron: executing job", "timer: executing job", "timer: firing missed job", "timer: new job already due",
+			"core.(*engine).handlemessage", "core.(*cronscheduler).runjob", "core.(*timerscheduler).executejob",
+		} {
 			if strings.Contains(line, activity) {
 				return false
 			}
@@ -347,11 +324,14 @@ func startupPortCollision(log string) bool {
 		if strings.Contains(line, "panic:") || strings.Contains(line, "fatal error:") || strings.Contains(line, "fatal:") || strings.Contains(line, "level=fatal") || strings.Contains(line, "level=panic") {
 			return false
 		}
-		gateway := strings.Contains(line, "cloud_web: gateway listen:")
-		listener := strings.Contains(line, "bridge: failed to start server") || gateway
-		if listener && (strings.Contains(line, "address already in use") || strings.Contains(line, "only one usage of each socket address")) {
+		addrInUse := strings.Contains(line, "address already in use") || strings.Contains(line, "only one usage of each socket address")
+		gatewayPlain := strings.Contains(line, "cloud_web: gateway listen:") && addrInUse
+		bridgePlain := strings.Contains(line, "bridge: failed to start server") && addrInUse
+		gatewayCause := strings.Contains(line, "startup_cause=listener_addr_in_use")
+		bridgeCause := strings.Contains(line, "startup_cause=bridge_addr_in_use")
+		if gatewayPlain || gatewayCause || bridgePlain || bridgeCause {
 			collision = true
-			gatewayCollision = gatewayCollision || gateway
+			gatewayCollision = gatewayCollision || gatewayPlain || gatewayCause
 			continue
 		}
 		// The gateway bind failure causes this one expected ERROR summary.
@@ -360,7 +340,10 @@ func startupPortCollision(log string) bool {
 		// A later nonfatal WARN (e.g. an unavailable optional API socket)
 		// does not explain a crash or invalidate the known bind failure.
 		errorField := strings.Contains(line, "error=") || strings.Contains(line, `"error":`)
-		expectedExit := gatewayCollision && strings.Contains(line, `msg="all engines failed to start, exiting"`) && !errorField
+		expectedExit := gatewayCollision &&
+			(strings.Contains(line, `msg="all engines failed to start, exiting"`) ||
+				strings.Contains(line, "startup_cause=all_engines_failed")) &&
+			!errorField
 		if !expectedExit && ((!collision && errorField) || strings.Contains(line, "level=error") || strings.HasPrefix(strings.TrimSpace(line), "error:")) {
 			return false
 		}
@@ -405,7 +388,7 @@ func connectWithRetry(t *testing.T, mp *bbplatform.MockPlatform, wsURL, token st
 		}
 		// Do not dial a port another process may currently own. The child
 		// logs this only after its own listener has successfully bound.
-		if !strings.Contains(tail, "bridge: server started") {
+		if !strings.Contains(tail, "bridge: server started") && !strings.Contains(tail, "startup_cause=bridge_started") {
 			time.Sleep(200 * time.Millisecond)
 			continue
 		}

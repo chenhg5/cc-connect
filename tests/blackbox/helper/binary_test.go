@@ -1,13 +1,22 @@
 package helper
 
-import "testing"
+import (
+	"fmt"
+	"net"
+	"testing"
+)
 
-func TestFreePortPairKeepsBridgeAndGatewayDistinct(t *testing.T) {
-	for i := 0; i < 20; i++ {
-		bridge, gateway := freePortPair(t)
-		if bridge <= 0 || gateway <= 0 || bridge == gateway {
-			t.Fatalf("bridge port %d and gateway port %d must be distinct", bridge, gateway)
-		}
+func TestFreeBridgePortReleasesReservation(t *testing.T) {
+	port := freeBridgePort(t)
+	if port <= 0 {
+		t.Fatalf("expected an ephemeral port, got %d", port)
+	}
+	listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := listener.Close(); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -74,5 +83,25 @@ func TestStartupPortCollisionDistinguishesNonfatalWarning(t *testing.T) {
 	}
 	if startupPortCollision(warning + "\n" + collision) {
 		t.Fatal("an earlier non-bind error must prevent retry")
+	}
+}
+
+func TestStartupPortCollisionRecognizesRedactedOperationalLogs(t *testing.T) {
+	const bridgeCollision = `time=2026-12-14T04:27:03Z level=ERROR source=main.main:1125 msg=[redacted] startup_cause=bridge_addr_in_use addr=[redacted] error=[redacted]`
+	if !startupPortCollision(bridgeCollision) {
+		t.Fatal("redacted bridge_addr_in_use must be retryable")
+	}
+	const gatewayCollision = `time=2026-12-14T04:28:03Z level=WARN source=core.(*Engine).Start:2501 msg=[redacted] startup_cause=listener_addr_in_use project=[redacted] platform=[redacted] error=[redacted]`
+	const expectedExit = `time=2026-12-14T04:28:03Z level=ERROR source=main.main:1079 msg=[redacted] startup_cause=all_engines_failed`
+	if !startupPortCollision(gatewayCollision + "\n" + expectedExit) {
+		t.Fatal("redacted gateway collision + all_engines_failed must be retryable")
+	}
+	const unrelatedRedactedErr = `time=2026-12-14T04:28:03Z level=ERROR source=main.main:999 msg=[redacted] error=[redacted]`
+	if startupPortCollision(unrelatedRedactedErr + "\n" + bridgeCollision) {
+		t.Fatal("earlier redacted error must prevent retry")
+	}
+	const redactedActivity = `time=2026-12-14T04:28:03Z level=INFO source=core.(*Engine).handleMessage:123 msg=[redacted]`
+	if startupPortCollision(bridgeCollision + "\n" + redactedActivity) {
+		t.Fatal("redacted message handling activity must prevent retry")
 	}
 }

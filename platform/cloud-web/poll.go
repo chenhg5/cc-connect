@@ -24,9 +24,10 @@ type pollTransport struct {
 	sendPath   string
 	timeout    time.Duration
 
-	mu        sync.RWMutex
-	caps      map[string]bool
-	client    *http.Client
+	mu                sync.RWMutex
+	caps              map[string]bool
+	attachmentHandles bool
+	client            *http.Client
 	cancel    context.CancelFunc
 	onInbound inboundHandler
 
@@ -71,6 +72,12 @@ func (t *pollTransport) setCaps(caps map[string]bool) {
 	t.mu.Unlock()
 }
 
+func (t *pollTransport) setAttachmentHandles(enabled bool) {
+	t.mu.Lock()
+	t.attachmentHandles = enabled
+	t.mu.Unlock()
+}
+
 func (t *pollTransport) Start(ctx context.Context, onInbound inboundHandler) error {
 	t.onInbound = onInbound
 	caps, err := t.register(ctx)
@@ -92,7 +99,10 @@ func (t *pollTransport) Stop() error {
 }
 
 func (t *pollTransport) register(ctx context.Context) (map[string]bool, error) {
-	body, err := json.Marshal(buildRegisterPayload(t.name, t.project, "long_poll"))
+	t.mu.RLock()
+	attachmentHandles := t.attachmentHandles
+	t.mu.RUnlock()
+	body, err := json.Marshal(buildRegisterPayloadWithOptions(t.name, t.project, "long_poll", attachmentHandles))
 	if err != nil {
 		return nil, err
 	}

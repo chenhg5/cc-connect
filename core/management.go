@@ -11,11 +11,15 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+// ErrLastProject is returned when attempting to delete the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
 
 // ProjectSettingsUpdate is passed to SetSaveProjectSettings to persist management API PATCH fields.
 // The implementation (typically in cmd/cc-connect) maps this to config.ProjectSettingsUpdate.
@@ -60,13 +64,14 @@ type ManagementServer struct {
 	getProjectConfig     func(projectName string) map[string]any
 	saveProviderRefs     func(projectName string, refs []string) error
 	configFilePath       string
+	configView           func(string) (string, error)
 	getGlobalSettings    func() map[string]any
 	saveGlobalSettings   func(map[string]any) error
 
 	// Global provider callbacks (set by cmd/cc-connect)
 	listGlobalProviders  func() ([]GlobalProviderInfo, error)
 	addGlobalProvider    func(GlobalProviderInfo) error
-	updateGlobalProvider func(name string, info GlobalProviderInfo) error
+	updateGlobalProvider func(name string, info GlobalProviderInfo, presence ProviderUpdatePresence) error
 	removeGlobalProvider func(name string) error
 	fetchPresets         func() (*ProviderPresetsResponse, error)
 	fetchSkillPresets    func() (*SkillPresetsResponse, error)
@@ -115,6 +120,10 @@ func (m *ManagementServer) SetConfigFilePath(path string) {
 	m.configFilePath = path
 }
 
+func (m *ManagementServer) SetRedactedConfigView(fn func(string) (string, error)) {
+	m.configView = fn
+}
+
 func (m *ManagementServer) SetSaveProjectSettings(fn func(string, ProjectSettingsUpdate) error) {
 	m.saveProjectSettings = fn
 }
@@ -139,10 +148,12 @@ func (m *ManagementServer) SetSaveGlobalSettings(fn func(map[string]any) error) 
 type GlobalProviderInfo struct {
 	Name       string            `json:"name"`
 	APIKey     string            `json:"api_key,omitempty"`
+	APIKeySet  bool              `json:"api_key_set"`
 	BaseURL    string            `json:"base_url,omitempty"`
 	Model      string            `json:"model,omitempty"`
 	Thinking   string            `json:"thinking,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
+	EnvKeys    []string          `json:"env_keys,omitempty"`
 	AgentTypes []string          `json:"agent_types,omitempty"`
 	Models     []struct {
 		Model string `json:"model"`
@@ -162,8 +173,10 @@ type GlobalModelEntry struct {
 
 // GlobalCodexConfig holds Codex-specific provider settings for the management API.
 type GlobalCodexConfig struct {
-	WireAPI     string            `json:"wire_api,omitempty"`
-	HTTPHeaders map[string]string `json:"http_headers,omitempty"`
+	EnvKey         string            `json:"env_key,omitempty"`
+	WireAPI        string            `json:"wire_api,omitempty"`
+	HTTPHeaders    map[string]string `json:"http_headers,omitempty"`
+	HTTPHeaderKeys []string          `json:"http_header_keys,omitempty"`
 }
 
 func (m *ManagementServer) SetListGlobalProviders(fn func() ([]GlobalProviderInfo, error)) {
@@ -172,7 +185,15 @@ func (m *ManagementServer) SetListGlobalProviders(fn func() ([]GlobalProviderInf
 func (m *ManagementServer) SetAddGlobalProvider(fn func(GlobalProviderInfo) error) {
 	m.addGlobalProvider = fn
 }
-func (m *ManagementServer) SetUpdateGlobalProvider(fn func(string, GlobalProviderInfo) error) {
+
+// ProviderUpdatePresence distinguishes an omitted write-only field from an
+// explicit replacement or clear. The storage callback merges under its lock.
+type ProviderUpdatePresence struct {
+	APIKey, Env, BaseURL, Endpoints      bool
+	Codex, CodexHTTPHeaders, CodexEnvKey bool
+}
+
+func (m *ManagementServer) SetUpdateGlobalProvider(fn func(string, GlobalProviderInfo, ProviderUpdatePresence) error) {
 	m.updateGlobalProvider = fn
 }
 func (m *ManagementServer) SetRemoveGlobalProvider(fn func(string) error) {
@@ -195,6 +216,7 @@ type CCSwitchProviderInfo struct {
 	ImportName string `json:"import_name,omitempty"`
 	AppType    string `json:"app_type"`
 	APIKey     string `json:"api_key,omitempty"`
+	APIKeySet  bool   `json:"api_key_set"`
 	BaseURL    string `json:"base_url,omitempty"`
 	Model      string `json:"model,omitempty"`
 	IsCurrent  bool   `json:"is_current"`
@@ -283,6 +305,7 @@ func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {
 
 	// Bridge
 	mux.HandleFunc(prefix+"/bridge/adapters", m.wrap(m.handleBridgeAdapters))
+	mux.HandleFunc(prefix+"/bridge-ticket", m.wrap(m.handleBridgeTicket))
 
 	// Static file serving for cc-connect-web (SPA)
 	return m.withStaticFallback(mux)
@@ -437,7 +460,7 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 	platformSet := make(map[string]bool)
 	var degradedEntries []map[string]any
 	for _, e := range m.engines {
-		for _, p := range e.platforms {
+		for _, p := range e.platformSnapshot() {
 			platformSet[p.Name()] = true
 			// Issue #1618: surface per-platform degraded state in the
 			// management API so external monitors can alert on it.
@@ -479,7 +502,6 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 		bridgeStatus["last_error"] = m.bridgeServer.LastError()
 		bridgeStatus["port"] = m.bridgeServer.port
 		bridgeStatus["path"] = m.bridgeServer.path
-		bridgeStatus["token"] = m.bridgeServer.token
 		bridgeStatus["token_set"] = m.bridgeServer.token != ""
 	}
 	resp["bridge"] = bridgeStatus
@@ -550,9 +572,25 @@ func (m *ManagementServer) handleConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	view := redactedConfigView(data)
+	if m.configView != nil {
+		view, err = m.configView(m.configFilePath)
+		if err != nil {
+			mgmtError(w, http.StatusInternalServerError, "parse config view failed")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write([]byte(view))
+}
+
+// The fallback never reflects source bytes: even comments, table names, and
+// multi-line string contents may contain secrets. Production supplies a parsed
+// view with non-secret counts via SetRedactedConfigView.
+func redactedConfigView(data []byte) string {
+	_ = data
+	return "# Configuration is loaded. Values are hidden; edit the local file to change them.\n"
 }
 
 func (m *ManagementServer) handleGlobalSettings(w http.ResponseWriter, r *http.Request) {
@@ -601,8 +639,9 @@ func (m *ManagementServer) handleProjects(w http.ResponseWriter, r *http.Request
 
 	projects := make([]map[string]any, 0, len(m.engines))
 	for name, e := range m.engines {
-		platNames := make([]string, len(e.platforms))
-		for i, p := range e.platforms {
+		platforms := e.platformSnapshot()
+		platNames := make([]string, len(platforms))
+		for i, p := range platforms {
 			platNames[i] = p.Name()
 		}
 
@@ -690,8 +729,9 @@ func (m *ManagementServer) handleProjectRoutes(w http.ResponseWriter, r *http.Re
 
 func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Request, name string, e *Engine) {
 	if r.Method == http.MethodGet {
-		platInfos := make([]map[string]any, len(e.platforms))
-		for i, p := range e.platforms {
+		platforms := e.platformSnapshot()
+		platInfos := make([]map[string]any, len(platforms))
+		for i, p := range platforms {
 			entry := map[string]any{
 				"type":      p.Name(),
 				"connected": true,
@@ -932,7 +972,14 @@ func (m *ManagementServer) handleProjectDetail(w http.ResponseWriter, r *http.Re
 			return
 		}
 		if err := m.removeProject(name); err != nil {
-			mgmtError(w, http.StatusInternalServerError, err.Error())
+			switch {
+			case errors.Is(err, ErrLastProject) || strings.Contains(err.Error(), "last project"):
+				mgmtError(w, http.StatusBadRequest, err.Error())
+			case strings.Contains(err.Error(), "not found"):
+				mgmtError(w, http.StatusNotFound, err.Error())
+			default:
+				mgmtError(w, http.StatusInternalServerError, err.Error())
+			}
 			return
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
@@ -1150,6 +1197,137 @@ func validateWorkspacePath(baseDir, target string) (string, error) {
 
 // ── Session endpoints ─────────────────────────────────────────
 
+// managementAgentSessionsTTL bounds how stale the native session listing used
+// for display names may be. Agent-side listing can be a full transcript scan,
+// and the web console hits the session list and detail endpoints together, so
+// the listing is shared across requests for a short window.
+const managementAgentSessionsTTL = 15 * time.Second
+
+// compactSessionDisplayName collapses newlines and repeated whitespace in an
+// agent-provided session summary so it fits on one line.
+func compactSessionDisplayName(name string) string {
+	return strings.Join(strings.Fields(name), " ")
+}
+
+// managementAgentSessionsScanTimeout bounds one native session listing. A
+// request never waits longer than this (or its own deadline) for titles; when
+// the listing is not ready it falls back to the local session names.
+const managementAgentSessionsScanTimeout = 3 * time.Second
+
+// mgmtAgentSessionsScan is one in-flight native session listing shared by
+// the requests that arrive while it runs.
+type mgmtAgentSessionsScan struct {
+	done     chan struct{}
+	sessions []AgentSessionInfo
+}
+
+// managementAgentSessions returns the agent's native session listing, cached
+// per engine for managementAgentSessionsTTL. Concurrent requests share one
+// listing. The listing runs under the starting request's context, bounded by
+// managementAgentSessionsScanTimeout, so it is cancelled when that request
+// goes away or times out; each caller also stops waiting at its own deadline
+// or the timeout and then gets nil. Errors are not cached. Callers must not
+// modify the returned slice.
+func (e *Engine) managementAgentSessions(ctx context.Context) []AgentSessionInfo {
+	if e == nil || e.agent == nil {
+		return nil
+	}
+	e.mgmtAgentSessionsMu.Lock()
+	if !e.mgmtAgentSessionsAt.IsZero() && time.Since(e.mgmtAgentSessionsAt) < managementAgentSessionsTTL {
+		cached := e.mgmtAgentSessions
+		e.mgmtAgentSessionsMu.Unlock()
+		return cached
+	}
+	scan := e.mgmtAgentSessionsScan
+	if scan == nil {
+		scan = &mgmtAgentSessionsScan{done: make(chan struct{})}
+		e.mgmtAgentSessionsScan = scan
+		scanCtx, cancel := context.WithTimeout(ctx, managementAgentSessionsScanTimeout)
+		go func() {
+			defer cancel()
+			agentSessions, err := e.agent.ListSessions(scanCtx)
+			if err == nil && scanCtx.Err() != nil {
+				err = scanCtx.Err() // a listing that ignored cancellation is not trusted
+			}
+			e.mgmtAgentSessionsMu.Lock()
+			if err == nil {
+				scan.sessions = agentSessions
+				e.mgmtAgentSessions = agentSessions
+				e.mgmtAgentSessionsAt = time.Now()
+			}
+			e.mgmtAgentSessionsScan = nil
+			e.mgmtAgentSessionsMu.Unlock()
+			close(scan.done)
+		}()
+	}
+	e.mgmtAgentSessionsMu.Unlock()
+
+	wait := time.NewTimer(managementAgentSessionsScanTimeout)
+	defer wait.Stop()
+	select {
+	case <-scan.done:
+		return scan.sessions
+	case <-ctx.Done():
+		return nil
+	case <-wait.C:
+		return nil
+	}
+}
+
+// managementNativeSessionNames maps agent session IDs to the agent's native
+// title (summary). Only IDs already recorded on cc-connect sessions are
+// included, so sessions created outside cc-connect never surface here.
+func (e *Engine) managementNativeSessionNames(ctx context.Context, stored []*Session) map[string]string {
+	tracked := make(map[string]struct{}, len(stored))
+	for _, s := range stored {
+		if id := s.GetAgentSessionID(); id != "" {
+			tracked[id] = struct{}{}
+		}
+	}
+	if len(tracked) == 0 {
+		return nil
+	}
+	agentSessions := e.managementAgentSessions(ctx)
+	if len(agentSessions) == 0 {
+		return nil
+	}
+	names := make(map[string]string, len(tracked))
+	for _, info := range agentSessions {
+		if _, ok := tracked[info.ID]; !ok {
+			continue
+		}
+		if summary := compactSessionDisplayName(info.Summary); summary != "" {
+			names[info.ID] = summary
+		}
+	}
+	return names
+}
+
+// managementSessionDisplayName picks the name shown in the web console: a
+// name set with /name first, then a name given explicitly through the
+// management API, then the agent's native title from ListSessions, then the
+// cc-connect session name. Unlike /current it does
+// not ask SessionTitleProvider, because that may run an external lookup per
+// session (opencode shells out to sqlite3) and the list covers every session.
+func (e *Engine) managementSessionDisplayName(s *Session, nativeNames map[string]string) string {
+	if s == nil {
+		return ""
+	}
+	name, fromManagement := s.managementName()
+	if agentID := s.GetAgentSessionID(); agentID != "" {
+		if custom := e.sessions.GetSessionName(agentID); custom != "" {
+			return custom
+		}
+		if fromManagement && name != "" {
+			return name
+		}
+		if native := nativeNames[agentID]; native != "" {
+			return native
+		}
+	}
+	return name
+}
+
 func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.Request, projName string, e *Engine, rest string) {
 	// sub-routes like /sessions/switch
 	if rest == "switch" {
@@ -1176,8 +1354,10 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		idToKey, activeIDs := e.sessions.SessionKeyMap()
 		stored := e.sessions.AllSessions()
+		nativeNames := e.managementNativeSessionNames(r.Context(), stored)
 		sessions := make([]map[string]any, 0, len(stored))
 		for _, s := range stored {
+			displayName := e.managementSessionDisplayName(s, nativeNames)
 			s.mu.Lock()
 			histCount := len(s.History)
 			var lastMsg map[string]any
@@ -1195,7 +1375,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 			}
 			info := map[string]any{
 				"id":               s.ID,
-				"name":             s.Name,
+				"name":             displayName,
 				"session_key":      idToKey[s.ID],
 				"agent_session_id": s.AgentSessionID,
 				"agent_type":       s.AgentType,
@@ -1251,7 +1431,7 @@ func (m *ManagementServer) handleProjectSessions(w http.ResponseWriter, r *http.
 
 		s := e.sessions.GetOrCreateActive(body.SessionKey)
 		if body.Name != "" {
-			s.SetName(body.Name)
+			s.SetManagementName(body.Name)
 		}
 		e.sessions.Save()
 
@@ -1297,10 +1477,11 @@ func (m *ManagementServer) handleProjectSessionDetail(w http.ResponseWriter, r *
 		_, live := e.interactiveStates[sessionKey]
 		e.interactiveMu.Unlock()
 
+		displayName := e.managementSessionDisplayName(s, e.managementNativeSessionNames(r.Context(), []*Session{s}))
 		s.mu.Lock()
 		data := map[string]any{
 			"id":               s.ID,
-			"name":             s.Name,
+			"name":             displayName,
 			"session_key":      sessionKey,
 			"agent_session_id": s.AgentSessionID,
 			"agent_type":       s.AgentType,
@@ -1396,8 +1577,7 @@ func (m *ManagementServer) handleProjectSend(w http.ResponseWriter, r *http.Requ
 // ── Provider endpoints ────────────────────────────────────────
 
 func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http.Request, e *Engine, rest string) {
-	ps, ok := e.agent.(ProviderSwitcher)
-	if !ok {
+	if _, ok := e.agent.(ProviderSwitcher); !ok {
 		mgmtError(w, http.StatusBadRequest, "agent does not support provider switching")
 		return
 	}
@@ -1411,25 +1591,16 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			action = parts[1]
 		}
 		if action == "activate" && r.Method == http.MethodPost {
-			found := false
-			for _, p := range ps.ListProviders() {
-				if p.Name == provName {
-					found = true
-					break
-				}
+			found, err := e.activateProviderFromMgmt(provName)
+			if err != nil {
+				slog.Error("failed to save active provider", "provider", provName, "error", err)
+				mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
+				return
 			}
 			if !found {
 				mgmtError(w, http.StatusNotFound, fmt.Sprintf("provider not found: %s", provName))
 				return
 			}
-			if e.providerSaveFunc != nil {
-				if err := e.providerSaveFunc(provName); err != nil {
-					slog.Error("failed to save active provider", "provider", provName, "error", err)
-					mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
-					return
-				}
-			}
-			ps.SetActiveProvider(provName)
 			e.resetAllSessions()
 			mgmtJSON(w, http.StatusOK, map[string]any{
 				"active_provider": provName,
@@ -1438,33 +1609,20 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			return
 		}
 		if r.Method == http.MethodDelete {
-			current := ps.GetActiveProvider()
-			if current != nil && current.Name == provName {
+			isActive, found, err := e.removeProviderFromMgmt(provName)
+			if isActive {
 				mgmtError(w, http.StatusBadRequest, "cannot remove active provider; switch to another first")
 				return
-			}
-			providers := ps.ListProviders()
-			var remaining []ProviderConfig
-			found := false
-			for _, p := range providers {
-				if p.Name == provName {
-					found = true
-					continue
-				}
-				remaining = append(remaining, p)
 			}
 			if !found {
 				mgmtError(w, http.StatusNotFound, fmt.Sprintf("provider not found: %s", provName))
 				return
 			}
-			if e.providerRemoveSaveFunc != nil {
-				if err := e.providerRemoveSaveFunc(provName); err != nil {
-					slog.Error("failed to persist provider removal", "provider", provName, "error", err)
-					mgmtError(w, http.StatusInternalServerError, "failed to persist provider removal: "+err.Error())
-					return
-				}
+			if err != nil {
+				slog.Error("failed to persist provider removal", "provider", provName, "error", err)
+				mgmtError(w, http.StatusInternalServerError, "failed to persist provider removal: "+err.Error())
+				return
 			}
-			ps.SetProviders(remaining)
 			mgmtOK(w, "provider removed")
 			return
 		}
@@ -1474,19 +1632,22 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 
 	switch r.Method {
 	case http.MethodGet:
-		providers := ps.ListProviders()
-		current := ps.GetActiveProvider()
+		providers, current, _ := e.providerSnapshot(e.agent)
 		provList := make([]map[string]any, len(providers))
 		activeName := ""
 		if current != nil {
 			activeName = current.Name
 		}
 		for i, p := range providers {
+			baseURL := ""
+			if p.BaseURL != "" {
+				baseURL = RedactURL(p.BaseURL)
+			}
 			provList[i] = map[string]any{
 				"name":     p.Name,
 				"active":   p.Name == activeName,
 				"model":    p.Model,
-				"base_url": p.BaseURL,
+				"base_url": baseURL,
 			}
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
@@ -1519,16 +1680,11 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			Thinking: body.Thinking,
 			Env:      body.Env,
 		}
-		if e.providerAddSaveFunc != nil {
-			if err := e.providerAddSaveFunc(prov); err != nil {
-				slog.Error("failed to persist provider", "provider", prov.Name, "error", err)
-				mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
-				return
-			}
+		if err := e.addProviderFromMgmt(prov); err != nil {
+			slog.Error("failed to persist provider", "provider", prov.Name, "error", err)
+			mgmtError(w, http.StatusInternalServerError, "failed to persist provider: "+err.Error())
+			return
 		}
-		providers := ps.ListProviders()
-		providers = append(providers, prov)
-		ps.SetProviders(providers)
 		mgmtJSON(w, http.StatusOK, map[string]any{
 			"name":    body.Name,
 			"message": "provider added",
@@ -1570,27 +1726,13 @@ func (m *ManagementServer) handleProjectProviderRefs(w http.ResponseWriter, r *h
 			return
 		}
 		// Reload providers into the running engine, resolving per-agent overrides
-		ps, ok := e.agent.(ProviderSwitcher)
-		if ok && m.listGlobalProviders != nil {
+		if _, ok := e.agent.(ProviderSwitcher); ok && m.listGlobalProviders != nil {
 			globals, _ := m.listGlobalProviders()
 			globalMap := make(map[string]GlobalProviderInfo, len(globals))
 			for _, g := range globals {
 				globalMap[g.Name] = g
 			}
-			existing := ps.ListProviders()
-			existingNames := make(map[string]bool, len(existing))
-			for _, p := range existing {
-				existingNames[p.Name] = true
-			}
-			agentType := e.agent.Name()
-			for _, ref := range body.ProviderRefs {
-				if existingNames[ref] {
-					continue
-				}
-				if g, ok := globalMap[ref]; ok {
-					ps.SetProviders(append(ps.ListProviders(), resolveGlobalProviderForAgent(g, agentType)))
-				}
-			}
+			e.addProviderFromRefsMgmt(body.ProviderRefs, globalMap)
 		}
 		mgmtOK(w, "provider refs updated")
 
@@ -1616,9 +1758,10 @@ func (m *ManagementServer) handleProjectModels(w http.ResponseWriter, r *http.Re
 	for i, m := range models {
 		names[i] = m.Name
 	}
+	currentModel, _, _ := e.runtimeConfigSnapshot(e.agent)
 	mgmtJSON(w, http.StatusOK, map[string]any{
 		"models":  names,
-		"current": ms.GetModel(),
+		"current": currentModel,
 	})
 }
 
@@ -1632,7 +1775,8 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		return
 	}
 	var body struct {
-		Model string `json:"model"`
+		Model      string `json:"model"`
+		SessionKey string `json:"session_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
@@ -1642,6 +1786,33 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 		mgmtError(w, http.StatusBadRequest, "model is required")
 		return
 	}
+	// With a session_key the switch follows model_scope = "session" and pins
+	// the model to that session only, like /model switch in the chat. Without
+	// one the request changes the project's default model (and the config
+	// file), which is the model every session without a pin uses.
+	if sessionKey := strings.TrimSpace(body.SessionKey); sessionKey != "" {
+		if !e.sessionModelScope() {
+			mgmtError(w, http.StatusBadRequest, `session_key requires model_scope = "session"`)
+			return
+		}
+		model, deferred, err := e.switchSessionModelForKey(r.Context(), sessionKey, body.Model)
+		if errors.Is(err, errNoActiveSessionForKey) {
+			mgmtError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		if err != nil {
+			mgmtError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		mgmtJSON(w, http.StatusOK, map[string]any{
+			"model":       model,
+			"scope":       ModelScopeSession,
+			"session_key": sessionKey,
+			"deferred":    deferred,
+			"message":     "session model updated",
+		})
+		return
+	}
 	model, err := e.switchModel(body.Model)
 	if err != nil {
 		mgmtError(w, http.StatusInternalServerError, err.Error())
@@ -1649,6 +1820,7 @@ func (m *ManagementServer) handleProjectModel(w http.ResponseWriter, r *http.Req
 	}
 	mgmtJSON(w, http.StatusOK, map[string]any{
 		"model":   model,
+		"scope":   ModelScopeGlobal,
 		"message": "model updated",
 	})
 }
@@ -1923,6 +2095,56 @@ func (m *ManagementServer) handleBridgeAdapters(w http.ResponseWriter, r *http.R
 	mgmtJSON(w, http.StatusOK, map[string]any{"adapters": adapters})
 }
 
+func (m *ManagementServer) handleBridgeTicket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		mgmtError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if m.bridgeServer == nil {
+		mgmtError(w, http.StatusServiceUnavailable, "bridge unavailable")
+		return
+	}
+	ticket, err := m.bridgeServer.issueWebTicket()
+	if err != nil {
+		mgmtError(w, http.StatusServiceUnavailable, "bridge unavailable")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	mgmtJSON(w, http.StatusOK, map[string]string{"ticket": ticket})
+}
+
+func redactedGlobalProvider(p GlobalProviderInfo) GlobalProviderInfo {
+	p.APIKeySet = p.APIKey != ""
+	p.APIKey = ""
+	p.EnvKeys = make([]string, 0, len(p.Env))
+	for key := range p.Env {
+		p.EnvKeys = append(p.EnvKeys, key)
+	}
+	sort.Strings(p.EnvKeys)
+	p.Env = nil
+	if p.Codex != nil {
+		codex := *p.Codex
+		codex.HTTPHeaderKeys = make([]string, 0, len(codex.HTTPHeaders))
+		for key := range codex.HTTPHeaders {
+			codex.HTTPHeaderKeys = append(codex.HTTPHeaderKeys, key)
+		}
+		sort.Strings(codex.HTTPHeaderKeys)
+		codex.HTTPHeaders = nil
+		p.Codex = &codex
+	}
+	if p.BaseURL != "" {
+		p.BaseURL = RedactURL(p.BaseURL)
+	}
+	if p.Endpoints != nil {
+		endpoints := make(map[string]string, len(p.Endpoints))
+		for key, value := range p.Endpoints {
+			endpoints[key] = RedactURL(value)
+		}
+		p.Endpoints = endpoints
+	}
+	return p
+}
+
 func (m *ManagementServer) listBridgeAdapters() []map[string]any {
 	if m.bridgeServer == nil {
 		return nil
@@ -1969,6 +2191,9 @@ func (m *ManagementServer) handleGlobalProviders(w http.ResponseWriter, r *http.
 		if err != nil {
 			mgmtError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		for i := range providers {
+			providers[i] = redactedGlobalProvider(providers[i])
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{"providers": providers})
 
@@ -2030,12 +2255,32 @@ func (m *ManagementServer) handleGlobalProviderRoutes(w http.ResponseWriter, r *
 			mgmtError(w, http.StatusNotImplemented, "not configured")
 			return
 		}
+		var fields map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || fields == nil {
+			mgmtError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		encoded, _ := json.Marshal(fields)
 		var body GlobalProviderInfo
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.Unmarshal(encoded, &body); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		if err := m.updateGlobalProvider(name, body); err != nil {
+		// Storage must merge these fields against the latest provider while
+		// holding its configuration lock; reading here would race key rotation.
+		_, apiKey := fields["api_key"]
+		_, env := fields["env"]
+		_, baseURL := fields["base_url"]
+		_, endpoints := fields["endpoints"]
+		rawCodex, codex := fields["codex"]
+		var codexFields map[string]json.RawMessage
+		if codex && body.Codex != nil {
+			_ = json.Unmarshal(rawCodex, &codexFields)
+		}
+		_, headers := codexFields["http_headers"]
+		_, envKey := codexFields["env_key"]
+		presence := ProviderUpdatePresence{APIKey: apiKey, Env: env, BaseURL: baseURL, Endpoints: endpoints, Codex: codex, CodexHTTPHeaders: headers, CodexEnvKey: envKey}
+		if err := m.updateGlobalProvider(name, body, presence); err != nil {
 			if strings.Contains(err.Error(), "not found") {
 				mgmtError(w, http.StatusNotFound, err.Error())
 			} else {
@@ -2072,17 +2317,7 @@ func (m *ManagementServer) purgeProviderFromEngines(name string) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for _, e := range m.engines {
-		ps, ok := e.agent.(ProviderSwitcher)
-		if !ok {
-			continue
-		}
-		providers := ps.ListProviders()
-		for i, p := range providers {
-			if p.Name == name {
-				ps.SetProviders(append(providers[:i], providers[i+1:]...))
-				break
-			}
-		}
+		e.purgeProvider(name)
 	}
 }
 
@@ -2114,6 +2349,13 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 		if err != nil {
 			mgmtJSON(w, http.StatusOK, map[string]any{"providers": []any{}, "available": false, "error": err.Error()})
 			return
+		}
+		for i := range providers {
+			providers[i].APIKeySet = providers[i].APIKey != ""
+			providers[i].APIKey = ""
+			if providers[i].BaseURL != "" {
+				providers[i].BaseURL = RedactURL(providers[i].BaseURL)
+			}
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{"providers": nameCCSwitchImports(providers), "available": true})
 

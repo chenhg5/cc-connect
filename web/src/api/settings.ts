@@ -16,5 +16,5 @@ export interface GlobalSettings {
   rate_limit_window_secs: number;
 }
 
-export const getGlobalSettings = () => api.get<GlobalSettings>('/settings');
+export const getGlobalSettings = (signal?: AbortSignal) => api.get<GlobalSettings>('/settings', undefined, signal);
 export const updateGlobalSettings = (body: Partial<GlobalSettings>) => api.patch<GlobalSettings>('/settings', body);
