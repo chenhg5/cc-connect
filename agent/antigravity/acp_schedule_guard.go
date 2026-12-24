@@ -351,6 +351,24 @@ func (s *agyACPSession) onScheduleGuardQuietTimeout(turnSeq, stepGen uint64) {
 		"session_id", s.CurrentSessionID(), "turn_seq", turnSeq)
 }
 
+func (s *agyACPSession) settleDroppedGuardPromptLocked(req agyGuardPromptReq) {
+	if _, ok := s.prompts[req.id]; !ok {
+		return
+	}
+	delete(s.prompts, req.id)
+	cancelled := s.turnCancelledSeq > 0 && s.turnCancelledSeq >= s.turnSequence
+	if !cancelled && s.stepText.Len() == 0 && req.savedText != "" {
+		s.text.WriteString(req.savedText)
+	}
+	if len(s.prompts) == 0 {
+		if s.ctx.Err() == nil && s.Alive() {
+			s.finishACPTurn()
+		} else {
+			s.turnTerminalPending = false
+		}
+	}
+}
+
 func (s *agyACPSession) writeACPGuardPrompts() {
 	defer s.wg.Done()
 	for {
@@ -366,33 +384,23 @@ func (s *agyACPSession) writeACPGuardPrompts() {
 			cancelled := s.turnCancelledSeq > 0 && s.turnCancelledSeq >= req.turnSeq
 			stale := !stillPending || s.turnSequence != req.turnSeq || cancelled || !s.Alive() || s.ctx.Err() != nil
 			blockedByPerm := !stale && req.midTurn && len(s.permissions) > 0
-			if blockedByPerm {
-				delete(s.prompts, req.id)
-				if s.stepText.Len() == 0 && req.savedText != "" {
-					s.text.WriteString(req.savedText)
-				}
-			}
-			s.stateMu.Unlock()
 			if stale || blockedByPerm {
+				if stillPending {
+					if s.turnSequence == req.turnSeq {
+						s.settleDroppedGuardPromptLocked(req)
+					} else {
+						delete(s.prompts, req.id)
+					}
+				}
+				s.stateMu.Unlock()
 				continue
 			}
+			s.stateMu.Unlock()
 			if err := s.writeACP(req.request); err != nil {
 				slog.Warn("antigravity ACP schedule guard prompt write failed; restoring saved text",
 					"session_id", s.CurrentSessionID(), "turn_seq", req.turnSeq, "mid_turn", req.midTurn, "error", err)
 				s.stateMu.Lock()
-				if _, ok := s.prompts[req.id]; ok {
-					delete(s.prompts, req.id)
-					if s.stepText.Len() == 0 && req.savedText != "" {
-						s.text.WriteString(req.savedText)
-					}
-					if len(s.prompts) == 0 {
-						if s.ctx.Err() == nil && s.Alive() {
-							s.finishACPTurn()
-						} else {
-							s.turnTerminalPending = false
-						}
-					}
-				}
+				s.settleDroppedGuardPromptLocked(req)
 				s.stateMu.Unlock()
 			}
 		}

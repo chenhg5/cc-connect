@@ -655,6 +655,103 @@ func TestAgyACPScheduleGuardEndTurnRecovery(t *testing.T) {
 		}
 		emitPromptEndTurn(t, s, p2ID, 10, 0, 5)
 	})
+
+	t.Run("cancel_turn_with_queued_guard_prompt_settles_and_reuses_session", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		promptIDs := make(chan json.RawMessage, 16)
+		promptTexts := make(chan string, 16)
+		scanDone := make(chan struct{})
+		go func() {
+			defer close(scanDone)
+			scanner := bufio.NewScanner(pr)
+			scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+			for scanner.Scan() {
+				var req struct {
+					ID     json.RawMessage `json:"id"`
+					Method string          `json:"method"`
+					Params struct {
+						Prompt []struct {
+							Text string `json:"text"`
+						} `json:"prompt"`
+					} `json:"params"`
+				}
+				if json.Unmarshal(scanner.Bytes(), &req) != nil || req.Method != "session/prompt" {
+					continue
+				}
+				promptIDs <- append(json.RawMessage(nil), req.ID...)
+				text := ""
+				if len(req.Params.Prompt) > 0 {
+					text = req.Params.Prompt[0].Text
+				}
+				promptTexts <- text
+			}
+		}()
+
+		s := newUnitAgyACPSession()
+		s.stdin = pw
+		s.guardPrompts = make(chan agyGuardPromptReq, agyACPGuardPromptQueueCap)
+		t.Cleanup(func() {
+			s.cancel()
+			_ = pw.Close()
+			_ = pr.Close()
+			s.wg.Wait()
+			<-scanDone
+		})
+
+		if err := s.Send("check ci", "", nil, nil); err != nil {
+			t.Fatalf("Send turn 1: %v", err)
+		}
+		p0ID := waitACPPromptID(t, promptIDs, "turn 1 p0")
+		_ = waitString(t, promptTexts, "turn 1 p0 text")
+
+		emitSessionUpdate(t, s, map[string]any{
+			"sessionUpdate": "agent_message_chunk",
+			"messageId":     "step-c1",
+			"content":       map[string]any{"type": "text", "text": "已设 5 分钟定时器继续跟进。"},
+		})
+		emitPromptEndTurn(t, s, p0ID, 10, 0, 5)
+		if err := s.CancelTurn(); err != nil {
+			t.Fatalf("CancelTurn: %v", err)
+		}
+
+		s.wg.Add(1)
+		go s.writeACPGuardPrompts()
+
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		sawResult := false
+		for !sawResult {
+			select {
+			case ev := <-s.Events():
+				if ev.Type == core.EventText && strings.Contains(ev.Content, "已设 5 分钟定时器") {
+					t.Fatalf("cancelled turn should not emit phantom text, got %q", ev.Content)
+				}
+				if ev.Type == core.EventResult {
+					sawResult = true
+				}
+			case <-deadline.C:
+				t.Fatal("timed out waiting for EventResult after CancelTurn with queued guard prompt")
+			}
+		}
+
+		select {
+		case id := <-promptIDs:
+			t.Fatalf("cancelled guard prompt must not be written to stdin, got %s", id)
+		case <-time.After(50 * time.Millisecond):
+		}
+
+		if !s.Alive() {
+			t.Fatal("expected session to remain alive and reusable after CancelTurn")
+		}
+		if err := s.Send("turn 2", "", nil, nil); err != nil {
+			t.Fatalf("Send turn 2 after CancelTurn failed: %v", err)
+		}
+		p2ID := waitACPPromptID(t, promptIDs, "turn 2 p2")
+		if got := waitString(t, promptTexts, "turn 2 text"); got != "turn 2" {
+			t.Fatalf("turn 2 text = %q, want %q", got, "turn 2")
+		}
+		emitPromptEndTurn(t, s, p2ID, 5, 0, 2)
+	})
 }
 
 func TestAgyACPScheduleGuardOpenPromptAndEdgeCases(t *testing.T) {
