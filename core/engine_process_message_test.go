@@ -387,6 +387,15 @@ func TestProcessMessage_ChannelClosedFinishesOrAbortsCollector(t *testing.T) {
 			wantEntry:  "partial-a",
 		},
 		{
+			name: "no-tool folded text is not rebroadcast",
+			events: []Event{
+				{Type: EventText, Content: "partial-a"},
+				{Type: EventThinking, Content: "thinking"},
+			},
+			wantWrites: 1,
+			wantEntry:  "partial-a",
+		},
+		{
 			name: "silent NO_REPLY aborts card",
 			events: []Event{
 				{Type: EventText, Content: "NO_REPLY"},
@@ -787,5 +796,40 @@ func TestProcessMessage_StreamingPureNoReplyFinishesSilent(t *testing.T) {
 	}
 	if len(p.streamer.reasons) != 1 || p.streamer.reasons[0] != FinishSilent {
 		t.Fatalf("streamer Finish reasons = %#v, want [FinishSilent]", p.streamer.reasons)
+	}
+}
+
+// Regression (ba83110c): with process_messages=true AND narration="progress"
+// both enabled, the narration fallback must not re-broadcast text already
+// folded into the process card when EventResult.Content is empty.
+func TestProcessMessage_EmptyResultWithNarrationProgressDoesNotDuplicateIntermediates(t *testing.T) {
+	p := newProcessMessageTestPlatform()
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetDisplayConfig(DisplayCfg{
+		Mode: "full", CardMode: "legacy", Narration: "progress",
+		ThinkingMessages: true, ThinkingMaxLen: 300,
+		ToolMessages: true, ToolMaxLen: 500,
+	})
+	e.SetProcessMessages(true)
+	sessionKey := "feishu:both-guards"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx-both"}
+	e.interactiveStates[sessionKey] = state
+	for _, evt := range processMessageEvents("") {
+		agentSession.events <- evt
+	}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, "ctx-both", 0)
+
+	if len(p.writer.calls) != 1 {
+		t.Fatalf("writer calls = %d, want 1: %#v", len(p.writer.calls), p.writer.calls)
+	}
+	for _, sent := range p.getSent() {
+		for _, intermediate := range []string{"step one", "step two"} {
+			if strings.Contains(sent, intermediate) {
+				t.Fatalf("final reply re-broadcast folded intermediate %q: %q", intermediate, sent)
+			}
+		}
 	}
 }

@@ -372,3 +372,18 @@ func TestProcessMessageCollector_StreamerStartFailureDoesNotRetryLater(t *testin
 		t.Fatalf("writer did not receive all segments: %#v", w.calls)
 	}
 }
+
+// Regression (ba83110c): a bare NO_REPLY segment must never be collected into
+// the live process card; normal following text still is.
+func TestProcessMessageCollector_SilentlyDropsNoReplySegment(t *testing.T) {
+	w := &stubProcessMessageWriter{}
+	c := NewProcessMessageCollector(true, w, "title", "panel", nil, "", ProcessCardLabels{})
+	c.Collect("NO_REPLY")
+	c.Collect("normal text")
+	if err := c.Finish(context.Background(), "reply", FinishCompleted); err != nil {
+		t.Fatalf("Finish: %v", err)
+	}
+	if len(w.calls) != 1 || !reflect.DeepEqual(w.calls[0].entries, []string{"normal text"}) {
+		t.Fatalf("entries = %#v, want [normal text] only", w.calls)
+	}
+}
