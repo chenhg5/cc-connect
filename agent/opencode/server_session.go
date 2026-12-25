@@ -110,6 +110,9 @@ type opencodeServer struct {
 	password string
 	key      string
 
+	protoMu sync.Mutex
+	proto   int
+
 	mu        sync.Mutex
 	cmd       *exec.Cmd
 	refs      int
@@ -627,6 +630,13 @@ func (srv *opencodeServer) diagnostics() string {
 // `{"_tag":"BadRequest"}`. Each message carries the model instead, which is the
 // value that actually governs the turn.
 func (srv *opencodeServer) createSession(ctx context.Context, directory, agentName, mode string) (string, error) {
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return "", err
+	}
+	if proto == opencodeProtoV2 {
+		return srv.createSessionV2(ctx, directory, agentName, mode)
+	}
 	body := map[string]any{}
 	if agentName != "" {
 		body["agent"] = agentName
@@ -661,6 +671,13 @@ func (srv *opencodeServer) createSession(ctx context.Context, directory, agentNa
 // in flight, OpenCode appends the message to that turn instead of interrupting
 // it — this is what makes /ps non-destructive.
 func (srv *opencodeServer) sendMessage(ctx context.Context, sessionID string, parts []map[string]any, agentName, model, reasoningEffort string) error {
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return err
+	}
+	if proto == opencodeProtoV2 {
+		return srv.sendMessageV2(ctx, sessionID, parts, agentName, model, reasoningEffort)
+	}
 	body := map[string]any{"parts": parts}
 	if agentName != "" {
 		body["agent"] = agentName
@@ -691,6 +708,13 @@ func isCompactPrompt(prompt string) bool {
 // request returns once the compaction is over; its progress arrives on the event
 // stream like any other turn.
 func (srv *opencodeServer) summarizeSession(ctx context.Context, sessionID string, model map[string]any, reasoningEffort string) error {
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return err
+	}
+	if proto == opencodeProtoV2 {
+		return srv.summarizeSessionV2(ctx, sessionID, model, reasoningEffort)
+	}
 	if model == nil {
 		return errors.New("opencode: no provider/model to compact the conversation with")
 	}
@@ -728,6 +752,13 @@ func (srv *opencodeServer) lastAssistantModel(ctx context.Context, sessionID, di
 }
 
 func (srv *opencodeServer) abortSession(ctx context.Context, sessionID string) error {
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return err
+	}
+	if proto == opencodeProtoV2 {
+		return srv.abortSessionV2(ctx, sessionID)
+	}
 	return srv.do(ctx, http.MethodPost, "/session/"+url.PathEscape(sessionID)+"/abort", map[string]any{}, nil)
 }
 
@@ -739,6 +770,13 @@ func (srv *opencodeServer) abortSession(ctx context.Context, sessionID string) e
 // ruleset never applied there — and without it every external-directory access
 // asks for an approval that no bridge user can give, hanging the turn forever.
 func (srv *opencodeServer) updateSessionPermissions(ctx context.Context, sessionID string, directory string, ruleset []map[string]any) error {
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return err
+	}
+	if proto == opencodeProtoV2 {
+		return srv.updateSessionPermissionsV2(ctx, sessionID, ruleset)
+	}
 	path := "/session/" + url.PathEscape(sessionID)
 	if directory != "" {
 		path += "?directory=" + url.QueryEscape(directory)
@@ -792,6 +830,13 @@ func (srv *opencodeServer) listMessages(ctx context.Context, sessionID, director
 // with the newest `limit` messages in chronological order, and with every message
 // when limit is 0.
 func (srv *opencodeServer) listMessagesLimited(ctx context.Context, sessionID, directory string, limit int) ([]map[string]any, error) {
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if proto == opencodeProtoV2 {
+		return srv.listMessagesV2(ctx, sessionID, limit)
+	}
 	query := url.Values{}
 	if directory != "" {
 		query.Set("directory", directory)
@@ -968,6 +1013,15 @@ type serverSession struct {
 	// by Close.
 	leaseMu     sync.Mutex
 	turnRelease func()
+	// turnDeferredReleases holds server references whose wait request returned
+	// while the turn keeps running server-side (v2 wait unavailable). They are
+	// dropped when the turn really ends, so the idle reaper cannot stop the
+	// server out from under an active turn.
+	turnDeferredReleases []func()
+	// turnLeaseClosed is the last generation whose server references were
+	// released; a late deferred release for an already-closed turn is dropped
+	// immediately instead of leaking until session close.
+	turnLeaseClosed int64
 
 	// streamMu guards streamOpen/streamReady. A turn waits for the stream before
 	// posting its prompt so the first events of the turn cannot be missed.
@@ -1020,6 +1074,16 @@ type serverSession struct {
 	closeOnce sync.Once
 	// streamLossReported bounds stream-loss reporting to once per turn.
 	streamLossReported atomic.Bool
+	// v2ErrorReported deduplicates v2 failure events (for example compaction.failed
+	// followed by execution.failed) to one reported error per turn.
+	v2ErrorReported atomic.Bool
+	// childMu guards childSessions: the subagent (task) sessions started under
+	// this one while a turn runs. Their events prove the turn is alive even
+	// though the parent produces none while it waits for the task result, so
+	// they feed the stall watchdog — but they are never dispatched to the
+	// engine, because subagent output is not part of this reply.
+	childMu       sync.Mutex
+	childSessions map[string]struct{}
 	// lastSessionEvent is the timestamp of the newest event belonging to this
 	// session; turnStartedAt is when the current turn began. Together they drive
 	// the stall watchdog.
@@ -1049,6 +1113,12 @@ type serverSession struct {
 	// (the channel itself is closed by the inner session).
 	eventMu      sync.Mutex
 	eventsClosed bool
+
+	permMu       sync.Mutex
+	permSessions map[string]string
+
+	v2Mu    sync.Mutex
+	v2Tools map[string]*v2ToolState
 }
 
 // newServerSession builds a session for the workspace. The server process is
@@ -1091,6 +1161,8 @@ func newServerSessionOn(ctx context.Context, srv *opencodeServer, serveCfg openc
 		msgTurn:       map[string]int64{},
 		partText:      map[string]int{},
 		seenParts:     map[string]struct{}{},
+		permSessions:  map[string]string{},
+		v2Tools:       map[string]*v2ToolState{},
 		sseCancel:     cancel,
 		stallTimeout:  stallTimeoutOrDefault(serveCfg.stallTimeout),
 		turnWake:      make(chan struct{}, 1),
@@ -1180,6 +1252,14 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 	var gen int64
 	if newTurn {
 		gen = s.beginTurn()
+		// A new turn starts from a clean inner session: buffered text, the
+		// part/usage totals and the error/result guards of the previous turn
+		// must not leak into this answer.
+		s.inner.resetTurnState()
+		s.msgMu.Lock()
+		s.partText = map[string]int{}
+		s.seenParts = map[string]struct{}{}
+		s.msgMu.Unlock()
 		// A message belongs to this turn only if it was created after the turn
 		// began. The boundary is set here, when the turn starts, and not refreshed
 		// for a supplement that merely joins the turn: the messages the turn
@@ -1197,10 +1277,14 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 	// Each turn gets its own budget for one stream-loss report, so an outage that
 	// happened while the session was idle cannot swallow the report for a turn.
 	s.streamLossReported.Store(false)
+	s.v2ErrorReported.Store(false)
 	s.finalStep = atomic.Value{}
 	// Per-turn stall bookkeeping: a timestamp from the previous turn would make
 	// the watchdog abort this one immediately.
 	s.lastSessionEvent.Store(0)
+	s.childMu.Lock()
+	s.childSessions = nil
+	s.childMu.Unlock()
 	s.turnStartedAt.Store(time.Now().UnixNano())
 	s.stallReported.Store(false)
 	s.abortedTurn.Store(false)
@@ -1211,7 +1295,21 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		// The turn owns the server reference until the request returns, which is
 		// when the server-side turn is over. Releasing it here (rather than at
 		// session close) is what keeps an idle conversation from holding a process.
-		defer releaseTurn()
+		releaseOwned := true
+		defer func() {
+			if releaseOwned {
+				releaseTurn()
+			}
+		}()
+		finishRequest := func(err error) {
+			if errors.Is(err, errV2WaitUnavailable) {
+				// The request returned but the turn still runs server-side; keep
+				// the reference until the turn actually ends.
+				s.deferTurnRelease(gen, releaseTurn)
+				releaseOwned = false
+			}
+			done <- err
+		}
 		// The request blocks until the turn completes (the server answers with
 		// the final assistant message). Events arrive over the SSE stream in
 		// parallel; a supplement posted mid-turn additionally extends the turn
@@ -1221,7 +1319,7 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 			if model == nil {
 				model = srv.lastAssistantModel(s.inner.ctx, sessionID, s.workDir)
 			}
-			done <- srv.summarizeSession(s.inner.ctx, sessionID, model, s.inner.variant)
+			finishRequest(srv.summarizeSession(s.inner.ctx, sessionID, model, s.inner.variant))
 			return
 		}
 		err := srv.sendMessage(s.inner.ctx, sessionID, parts, s.agentName, s.model, s.inner.variant)
@@ -1231,16 +1329,22 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 			s.forgetSession()
 			fresh, _, cerr := s.ensureSession()
 			if cerr != nil {
-				done <- cerr
+				finishRequest(cerr)
 				return
 			}
 			err = srv.sendMessage(s.inner.ctx, fresh, parts, s.agentName, s.model, s.inner.variant)
 		}
-		done <- err
+		finishRequest(err)
 	}()
 
 	select {
 	case err := <-done:
+		if errors.Is(err, errV2WaitUnavailable) {
+			// The prompt is accepted and the turn is still running server-side; only
+			// the optional wait call failed. Leave the turn to the SSE idle event.
+			s.finishTurnRequest(gen)
+			return nil
+		}
 		// The server answers the message request only once the turn is over, so a
 		// successful return means this request is done. Only the last request of
 		// the turn may end it.
@@ -1265,6 +1369,12 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 		// stays open until the turn completes.
 		go func() {
 			err := <-done
+			if errors.Is(err, errV2WaitUnavailable) {
+				s.finishTurnRequest(gen)
+				slog.Debug("opencode server session: wait unavailable, leaving the turn to the idle event",
+					"error", err)
+				return
+			}
 			last := s.finishTurnRequest(gen)
 			if err != nil {
 				// A turn that was ended deliberately (stall abort, /stop) makes the
@@ -1412,16 +1522,57 @@ func (s *serverSession) leaseTurn(srv *opencodeServer) func() {
 	return release
 }
 
+// deferTurnRelease keeps a server reference alive until the turn that owns it
+// really ends. Used when the wait endpoint returns early while OpenCode keeps
+// executing the turn on the event stream.
+func (s *serverSession) deferTurnRelease(gen int64, release func()) {
+	if release == nil {
+		return
+	}
+	s.leaseMu.Lock()
+	if gen <= s.turnLeaseClosed {
+		s.leaseMu.Unlock()
+		release()
+		return
+	}
+	s.turnDeferredReleases = append(s.turnDeferredReleases, release)
+	s.leaseMu.Unlock()
+}
+
+// releaseDeferredTurnReleases drops the references deferred by turns whose wait
+// request returned early. Called when the turn reaches its terminal event.
+func (s *serverSession) releaseDeferredTurnReleases(gen int64) {
+	s.leaseMu.Lock()
+	if gen > s.turnLeaseClosed {
+		s.turnLeaseClosed = gen
+	}
+	releases := s.turnDeferredReleases
+	s.turnDeferredReleases = nil
+	s.leaseMu.Unlock()
+	for _, release := range releases {
+		release()
+	}
+}
+
 // releaseCurrentTurn drops the reference of the turn that is running, if any.
 // Close uses it to make sure a turn that is still in flight does not outlive the
 // session's own teardown.
 func (s *serverSession) releaseCurrentTurn() {
+	gen := s.currentTurnGen()
 	s.leaseMu.Lock()
+	if gen > s.turnLeaseClosed {
+		s.turnLeaseClosed = gen
+	}
 	release := s.turnRelease
 	s.turnRelease = nil
+	deferred := s.turnDeferredReleases
+	s.turnDeferredReleases = nil
 	s.leaseMu.Unlock()
 	if release != nil {
 		release()
+	}
+	for _, r := range deferred {
+		r()
 	}
 }
 
@@ -1534,6 +1685,7 @@ func (s *serverSession) endTurn(gen int64) {
 	if !s.claimTurnEnd(gen) {
 		return
 	}
+	s.releaseDeferredTurnReleases(gen)
 	if !s.inner.resultSent.CompareAndSwap(false, true) {
 		return
 	}
@@ -1689,7 +1841,7 @@ func (s *serverSession) readEventStream(ctx context.Context) {
 			return
 		}
 
-		body, err := s.streamEvents(ctx)
+		body, proto, err := s.streamEventsWithProto(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -1720,7 +1872,11 @@ func (s *serverSession) readEventStream(ctx context.Context) {
 			switch {
 			case line == "":
 				if data.Len() > 0 {
-					s.handleServerEvent([]byte(data.String()))
+					if proto == opencodeProtoV2 {
+						s.handleV2Event([]byte(data.String()))
+					} else {
+						s.handleServerEvent([]byte(data.String()))
+					}
 					data.Reset()
 				}
 			case strings.HasPrefix(line, "data:"):
@@ -1755,14 +1911,28 @@ func (s *serverSession) readEventStream(ctx context.Context) {
 // attached to. It never starts one: doing so would resurrect the process of an
 // idle conversation that was just reaped.
 func (s *serverSession) streamEvents(ctx context.Context) (io.ReadCloser, error) {
+	body, _, err := s.streamEventsWithProto(ctx)
+	return body, err
+}
+
+func (s *serverSession) streamEventsWithProto(ctx context.Context) (io.ReadCloser, int, error) {
 	srv := s.liveServer()
 	if srv == nil {
-		return nil, errNoLiveServer
+		return nil, opencodeProtoUnknown, errNoLiveServer
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, opencodeProtoUnknown, err
 	}
-	return srv.events(ctx)
+	proto, err := srv.protocol(ctx)
+	if err != nil {
+		return nil, opencodeProtoUnknown, err
+	}
+	if proto == opencodeProtoV2 {
+		body, err := srv.eventsV2(ctx)
+		return body, opencodeProtoV2, err
+	}
+	body, err := srv.events(ctx)
+	return body, opencodeProtoV1, err
 }
 
 // reportStreamFailure logs that events stopped flowing for a moment. A reconnect
@@ -1787,12 +1957,28 @@ func (s *serverSession) handleServerEvent(payload []byte) {
 		return
 	}
 
+	// Track the subagent (task) sessions opened under this one before the
+	// session filter below drops their events. A long task produces no parent
+	// events at all while it runs, so without this the watchdog would abort a
+	// perfectly healthy turn after stallTimeout.
+	switch evt.Type {
+	case "session.created", "session.updated":
+		if info, _ := evt.Properties["info"].(map[string]any); info != nil {
+			s.noteChildSession(info)
+		}
+	}
+
 	// Session-scoped events are filtered; server-wide ones (heartbeats etc. carry
 	// no sessionID) are ignored below by their type. Only this session's own
 	// events count as activity for the stall watchdog — a heartbeat must not make
 	// a hung turn look alive.
 	if sid, _ := evt.Properties["sessionID"].(string); sid != "" {
 		if !s.matchesSession(sid) {
+			if s.isChildSession(sid) {
+				// Progress inside a task subagent, not an event of this reply:
+				// refresh the watchdog and drop everything else.
+				s.lastSessionEvent.Store(time.Now().UnixNano())
+			}
 			return
 		}
 		s.lastSessionEvent.Store(time.Now().UnixNano())
@@ -1857,6 +2043,7 @@ func (s *serverSession) handleServerEvent(payload []byte) {
 			return
 		}
 		s.turnInFlight.Store(false)
+		s.releaseDeferredTurnReleases(s.currentTurnGen())
 		s.inner.handleError(map[string]any{"error": evt.Properties["error"]})
 	case "permission.asked":
 		s.handlePermissionAsked(evt.Properties)
@@ -1887,7 +2074,7 @@ func (s *serverSession) handlePermissionAsked(props map[string]any) {
 				"request", requestID, "permission", permission)
 			return
 		}
-		if err := srv.replyPermission(s.inner.ctx, requestID, "always"); err != nil {
+		if err := s.replyPermissionOn(srv, requestID, "always"); err != nil {
 			slog.Error("opencode server session: auto-approve failed; the turn will wait for an approval",
 				"request", requestID, "permission", permission, "patterns", patterns, "error", err)
 			return
@@ -2041,7 +2228,20 @@ func (s *serverSession) replayPart(part map[string]any) {
 		s.dispatchPart(part)
 	case "step-finish":
 		// Re-storing the final step is what lets the flushed result carry the
-		// answer's token totals; it emits no event of its own.
+		// answer's token totals, but a step-finish that already reached the engine
+		// must not flush its text or sum its tokens a second time.
+		if partID != "" {
+			s.msgMu.Lock()
+			_, seen := s.seenParts[partID]
+			s.msgMu.Unlock()
+			if seen {
+				reason, _ := part["reason"].(string)
+				if reason == "stop" {
+					s.finalStep.Store(part)
+				}
+				return
+			}
+		}
 		s.dispatchPart(part)
 	default:
 		if partID == "" {
@@ -2332,6 +2532,7 @@ func (s *serverSession) abortStalledTurn(idle time.Duration) {
 // how the base delivers the final answer (with step buffering the answer rides
 // on the result, without it on the text events).
 func (s *serverSession) endTurnWithNotice(notice string) {
+	s.releaseDeferredTurnReleases(s.currentTurnGen())
 	if !s.inner.resultSent.CompareAndSwap(false, true) {
 		return
 	}
@@ -2347,6 +2548,46 @@ func (s *serverSession) endTurnWithNotice(notice string) {
 	}
 	s.sendEvent(core.Event{Type: core.EventText, Content: notice, SessionID: sessionID})
 	s.sendEvent(evt)
+}
+
+// noteChildSession remembers a subagent session created under this one, or
+// under a subagent it already knows, so its events can keep the stall watchdog
+// alive. The stream is shared by the whole workspace, so the parent chain is
+// checked rather than accepting every session that appears.
+func (s *serverSession) noteChildSession(info map[string]any) {
+	id, _ := info["id"].(string)
+	parentID, _ := info["parentID"].(string)
+	if id == "" || parentID == "" {
+		return
+	}
+
+	s.sessionMu.Lock()
+	current := s.sessionID
+	s.sessionMu.Unlock()
+	if current == "" {
+		return
+	}
+
+	s.childMu.Lock()
+	defer s.childMu.Unlock()
+	if parentID != current {
+		if _, ok := s.childSessions[parentID]; !ok {
+			return
+		}
+	}
+	if s.childSessions == nil {
+		s.childSessions = make(map[string]struct{})
+	}
+	s.childSessions[id] = struct{}{}
+}
+
+// isChildSession reports whether sessionID is a subagent session started by the
+// current turn.
+func (s *serverSession) isChildSession(sessionID string) bool {
+	s.childMu.Lock()
+	defer s.childMu.Unlock()
+	_, ok := s.childSessions[sessionID]
+	return ok
 }
 
 func (s *serverSession) matchesSession(sessionID string) bool {
@@ -2392,7 +2633,7 @@ func (s *serverSession) RespondPermission(requestID string, result core.Permissi
 		// longer be answered, and the model has already been told the turn ended.
 		return fmt.Errorf("opencode server session: no live server to answer permission %s", requestID)
 	}
-	if err := srv.replyPermission(s.inner.ctx, requestID, reply); err != nil {
+	if err := s.replyPermissionOn(srv, requestID, reply); err != nil {
 		return fmt.Errorf("opencode server session: reply to permission %s: %w", requestID, err)
 	}
 	return nil

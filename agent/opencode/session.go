@@ -88,6 +88,17 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 	return s, nil
 }
 
+func (s *opencodeSession) resetTurnState() {
+	s.textSent.Store(false)
+	s.errorSent.Store(false)
+	s.textPartsMu.Lock()
+	s.seenTextParts = make(map[string]struct{})
+	s.textPartsMu.Unlock()
+	s.usageMu.Lock()
+	s.lastUsage = nil
+	s.usageMu.Unlock()
+}
+
 func (s *opencodeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
 	// The turn flags and event stream belong to one subprocess at a time.
 	// A later Send can otherwise reset textSent before the previous readLoop
@@ -1100,6 +1111,7 @@ func (s *opencodeSession) handleError(raw map[string]any) {
 	errMsg := extractErrorMessage(raw)
 	slog.Error("opencodeSession: agent error", "error", errMsg)
 	s.errorSent.Store(true)
+	s.resultSent.Store(true)
 	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg), SessionID: s.CurrentSessionID()}
 	select {
 	case s.events <- evt:
@@ -1171,6 +1183,19 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	}
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
+
+	if reason != "" && reason != "stop" && reason != "tool-calls" && !s.textSent.Load() {
+		s.alive.Store(false)
+		s.errorSent.Store(true)
+		s.resultSent.Store(true)
+		err := fmt.Errorf("opencode exited without a result (finish reason: %s)", reason)
+		evt := core.Event{Type: core.EventError, Error: err, SessionID: s.CurrentSessionID()}
+		select {
+		case s.events <- evt:
+		case <-s.ctx.Done():
+		}
+		return
+	}
 
 	// A step is not a process boundary. The read loop emits the result
 	// after Wait so a queued turn cannot overlap this CLI process.
