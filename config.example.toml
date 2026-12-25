@@ -216,13 +216,13 @@ level = "info" # debug, info, warn, error
 # attention. The previous session is preserved and remains accessible via
 # /list and /switch.
 #
-# Default: 30 minutes when unset. Set to 0 to opt out and always continue the
-# previous session (the pre-default behavior).
+# Default: disabled. Unset or 0 means the next message always continues the
+# previous session; set a number of minutes to turn rotation on.
 # 用户长时间未发消息后，自动切换到一个新的活跃会话。
 # 这与 idle_timeout_mins 不同：它不是检测 agent 卡住，而是用户回来后自动开始新会话。
-# 默认值为 30 分钟（未设置时）。设为 0 可以禁用此行为，恢复始终继续上次会话。
+# 默认禁用：未设置或设为 0 时，下一条消息始终继续上次会话；设为分钟数即可开启。
 # [[projects]]
-# reset_on_idle_mins = 30   # default when unset / 未设置时的默认值；设为 0 表示禁用
+# reset_on_idle_mins = 30   # opt-in; unset or 0 = disabled / 需显式开启；未设置或 0 表示禁用
 
 # Name new sessions after the chat and sender identity of their first message
 # instead of leaving them unnamed: "<chat> · <sender>" in group chats and the

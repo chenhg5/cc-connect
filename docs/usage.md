@@ -190,19 +190,19 @@ message. These limits can affect long tasks and multi-step replies.
 
 ### Automatic session rotation
 
-cc-connect rotates to a fresh session automatically after long inactivity:
+cc-connect can rotate to a fresh session automatically after long inactivity. This is opt-in — set `reset_on_idle_mins` on the project:
 
 ```toml
 [[projects]]
 name = "demo"
-reset_on_idle_mins = 30   # default when unset; set to 0 to disable
+reset_on_idle_mins = 30   # opt-in; unset or 0 = disabled
 ```
 
-The next normal message after a long idle period starts in a fresh session automatically, without deleting the old session from `/list`.
+With it set, the next normal message after a long idle period starts in a fresh session automatically, without deleting the old session from `/list`.
 
-**Why this is on by default:** without idle rotation, every workspace-pool eviction (~15 min) caused the next message to resume the previous transcript via `--continue`. Over many cycles this re-ingests stale chat history (failed commands, debugging noise, abandoned tangents) and the model's attention drifts away from the original intent. Rotating after 30 minutes of user inactivity gives a clean slate when you come back to a task, while preserving the old session for `/list` and `/switch`.
+**Why you might turn it on:** without idle rotation, every workspace-pool eviction (~15 min) caused the next message to resume the previous transcript via `--continue`. Over many cycles this re-ingests stale chat history (failed commands, debugging noise, abandoned tangents) and the model's attention drifts away from the original intent. Rotating after, say, 30 minutes of user inactivity gives a clean slate when you come back to a task, while preserving the old session for `/list` and `/switch`.
 
-To restore the previous behavior of always continuing, set `reset_on_idle_mins = 0`.
+When `reset_on_idle_mins` is unset or `0` (the default), the next message always continues the previous session.
 
 ### Automatic session names
 
