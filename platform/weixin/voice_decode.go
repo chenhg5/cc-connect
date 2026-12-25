@@ -320,7 +320,7 @@ func decodeSilkToPCM(src []byte, sampleRate int) ([]byte, error) {
 	defer libc.Xfree(tls, decState)
 
 	if rc := sdk.Init_decoder(tls, decState); rc != 0 {
-		return nil, fmt.Errorf("Init_decoder returned %d", rc)
+		return nil, fmt.Errorf("init_decoder returned %d", rc)
 	}
 
 	var decControl sdk.SDK_DecControlStruct
@@ -415,15 +415,6 @@ func pcmToWAV(pcm []byte, sampleRate, channels, bitsPerSample int) []byte {
 	_ = binary.Write(&buf, binary.LittleEndian, uint32(dataSize))
 	buf.Write(pcm)
 	return buf.Bytes()
-}
-
-// decodeWeixinVoice decodes a WeChat voice payload into a portable audio attachment (wav or mp3).
-func decodeWeixinVoice(raw []byte, targetFormat string) (data []byte, fileName, mimeType string) {
-	d, fn, mt, err := decodeWeixinVoiceChecked(raw, targetFormat)
-	if err != nil {
-		return raw, "voice.silk", "audio/silk"
-	}
-	return d, fn, mt
 }
 
 // decodeWeixinVoiceChecked decodes a WeChat voice payload and returns an explicit error
