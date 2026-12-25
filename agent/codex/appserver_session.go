@@ -36,6 +36,34 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcError) Error() string {
+	return strings.TrimSpace(e.Message)
+}
+
+func isStaleSteerTurnError(err error) bool {
+	var rpcErr *rpcError
+	if !errors.As(err, &rpcErr) {
+		return false
+	}
+	if rpcErr.Code != -32602 && rpcErr.Code != -32600 {
+		return false
+	}
+	msg := strings.ToLower(strings.TrimSpace(rpcErr.Message))
+	for _, needle := range []string{
+		"no active turn",
+		"expected active turn",
+		"expectedturnid",
+		"turn not found",
+		"turn is not active",
+		"inactive turn",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
 type initResponse struct {
 	ProtocolVersion string `json:"protocolVersion"`
 }
@@ -174,6 +202,9 @@ type appServerSession struct {
 	// <= 0 means defaultRequestUserInputTimeout.
 	requestUserInputTimeout time.Duration
 
+	workspaceDependencies workspaceDependenciesConfig
+	workspaceLookupBusy   atomic.Bool
+
 	events       chan core.Event
 	eventsMu     sync.RWMutex // publishers share the lock; Close owns channel closure
 	eventsClosed bool
@@ -201,15 +232,23 @@ type appServerSession struct {
 	wg        sync.WaitGroup
 	readDone  chan struct{} // drain stdout before cmd.Wait closes its pipe
 
+	cardPreviews bool
+	// Only the notification reader mutates this per-item preview.
+	previewItem string
+	previewText strings.Builder
+	previewLast time.Time
+
 	stateMu      sync.Mutex
 	pendingMsgs  []string
 	currentTurn  string
 	turnRevision uint64 // terminal notifications can precede the turn/start response
 	preambleSent bool
 
-	runtimeMu sync.RWMutex
-	usage     *core.UsageReport
-	context   *core.ContextUsage
+	goal         *core.Goal
+	goalRevision uint64
+	runtimeMu    sync.RWMutex
+	usage        *core.UsageReport
+	context      *core.ContextUsage
 }
 
 const (
@@ -232,9 +271,10 @@ func (s *appServerSession) userInputTimeout() time.Duration {
 }
 
 // newAppServerSession connects to Codex and verifies the requested permissions before returning a usable session.
-func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration) (*appServerSession, error) {
+func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []string, url, workDir, model, effort, mode, resumeID, baseURL, modelProvider string, extraEnv []string, codexHome string, systemPrompt string, appendPrompt string, permissionProfile string, requestUserInputTimeout time.Duration, workspaceDependencies workspaceDependenciesConfig) (*appServerSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 	s := &appServerSession{
+		cardPreviews:            core.CardPreviewsEnabled(ctx),
 		cliBin:                  cliBin,
 		cliExtraArgs:            append([]string(nil), cliExtraArgs...),
 		url:                     url,
@@ -249,6 +289,7 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		codexHome:               strings.TrimSpace(codexHome),
 		promptPreamble:          buildCodexPromptPreamble(systemPrompt, appendPrompt),
 		requestUserInputTimeout: requestUserInputTimeout,
+		workspaceDependencies:   workspaceDependencies,
 		events:                  make(chan core.Event, 128),
 		ctx:                     sessionCtx,
 		cancel:                  cancel,
@@ -272,6 +313,7 @@ func newAppServerSession(ctx context.Context, cliBin string, cliExtraArgs []stri
 		_ = s.Close()
 		return nil, err
 	}
+	s.probeGoal(resumeID)
 	if err := s.refreshUsage(context.Background()); err != nil {
 		slog.Debug("codex app-server: initial rate limit fetch failed", "error", err)
 	}
@@ -364,6 +406,20 @@ func (s *appServerSession) connect() error {
 	return nil
 }
 
+func (s *appServerSession) optOutNotificationMethods() []string {
+	skip := []string{
+		"command/exec/outputDelta",
+		"item/plan/delta",
+		"item/fileChange/outputDelta",
+		"item/reasoning/summaryTextDelta",
+		"item/reasoning/textDelta",
+	}
+	if !s.cardPreviews {
+		skip = append(skip, "item/agentMessage/delta")
+	}
+	return skip
+}
+
 func (s *appServerSession) initialize() error {
 	params := map[string]any{
 		"clientInfo": map[string]any{
@@ -372,15 +428,8 @@ func (s *appServerSession) initialize() error {
 			"version": "0.1.0",
 		},
 		"capabilities": map[string]any{
-			"experimentalApi": true,
-			"optOutNotificationMethods": []string{
-				"command/exec/outputDelta",
-				"item/agentMessage/delta",
-				"item/plan/delta",
-				"item/fileChange/outputDelta",
-				"item/reasoning/summaryTextDelta",
-				"item/reasoning/textDelta",
-			},
+			"experimentalApi":           true,
+			"optOutNotificationMethods": s.optOutNotificationMethods(),
 		},
 	}
 
@@ -399,6 +448,16 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	if resumeID != "" && resumeID != core.ContinueSession {
 		params := s.threadRequestParams()
 		params["threadId"] = resumeID
+		// Without an override, Codex restores the thread's saved directory.
+		// Keep that behavior for the default work_dir. The subprocess already
+		// runs in workDir, so passing a relative path would apply it twice.
+		if dir := s.GetWorkDir(); dir != "" && dir != "." {
+			cwd, err := filepath.Abs(dir)
+			if err != nil {
+				return fmt.Errorf("codex app-server: resolve resume directory: %w", err)
+			}
+			params["cwd"] = cwd
+		}
 		// cc-connect only needs the thread metadata; without this Codex
 		// hydrates every past turn into the response, which grows with the
 		// thread and can reach tens of MB on one JSON-RPC line.
@@ -411,6 +470,9 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 		if resp.Thread.ID == "" {
 			return fmt.Errorf("codex app-server resume returned empty thread id")
 		}
+		if resp.Thread.ID != resumeID {
+			return fmt.Errorf("codex app-server resumed a different thread")
+		}
 		if err := s.validatePermissionProfile(resp.ActivePermissionProfile); err != nil {
 			return err
 		}
@@ -421,7 +483,11 @@ func (s *appServerSession) ensureThread(resumeID string) error {
 	}
 
 	var resp threadStartResponse
-	if err := s.request("thread/start", s.threadRequestParams(), &resp); err != nil {
+	params := s.threadRequestParams()
+	if s.workspaceDependenciesEnabled() {
+		params["dynamicTools"] = workspaceDependenciesDynamicTools()
+	}
+	if err := s.request("thread/start", params, &resp); err != nil {
 		return err
 	}
 	if resp.Thread.ID == "" {
@@ -570,6 +636,17 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 		return fmt.Errorf("codex app-server thread id is empty")
 	}
 
+	input := codexTurnInput(prompt, imagePaths)
+
+	if activeTurn != "" {
+		return s.steerTurn(threadID, activeTurn, input)
+	}
+	return s.startTurn(threadID, input, turnRevision)
+}
+
+// codexTurnInput builds the app-server input array for a prompt and its staged
+// images. Every path that sends a turn uses it, so the shape stays in one place.
+func codexTurnInput(prompt string, imagePaths []string) []map[string]any {
 	input := make([]map[string]any, 0, 1+len(imagePaths))
 	input = append(input, map[string]any{
 		"type":          "text",
@@ -582,11 +659,7 @@ func (s *appServerSession) Send(prompt string, messageID string, images []core.I
 			"path": path,
 		})
 	}
-
-	if activeTurn != "" {
-		return s.steerTurn(threadID, activeTurn, input)
-	}
-	return s.startTurn(threadID, input, turnRevision)
+	return input
 }
 
 func (s *appServerSession) startTurn(threadID string, input []map[string]any, turnRevision uint64) error {
@@ -638,15 +711,17 @@ func (s *appServerSession) steerTurn(threadID, expectedTurnID string, input []ma
 
 	var resp turnSteerResponse
 	if err := s.request("turn/steer", params, &resp); err != nil {
-		s.stateMu.Lock()
-		if s.currentTurn == expectedTurnID {
-			// A turn can finish before its delayed turn/start response is
-			// installed. Do not strand every later message on a stale ID;
-			// the next user message gets a normal turn/start instead.
-			s.currentTurn = ""
-			s.turnRevision++
+		if isStaleSteerTurnError(err) {
+			s.stateMu.Lock()
+			if s.currentTurn == expectedTurnID {
+				// A turn can finish before its delayed turn/start response is
+				// installed. Do not strand every later message on a stale ID;
+				// the next user message gets a normal turn/start instead.
+				s.currentTurn = ""
+				s.turnRevision++
+			}
+			s.stateMu.Unlock()
 		}
-		s.stateMu.Unlock()
 		return fmt.Errorf("codex app-server turn/steer: %w", err)
 	}
 	if resp.TurnID == "" {
@@ -754,7 +829,7 @@ func (s *appServerSession) rejectForeignServerRequest(rawID json.RawMessage, met
 	case "item/tool/requestUserInput":
 		result = appServerRequestUserInputResponse{Answers: map[string]appServerRequestUserInputAnswer{}}
 	case "item/tool/call":
-		s.handleDynamicToolCall(rawID, paramsRaw)
+		s.rejectDynamicToolCall(rawID)
 		return true
 	}
 	_ = s.writeJSON(map[string]any{"jsonrpc": "2.0", "id": rawID, "result": result})
@@ -938,16 +1013,6 @@ func (s *appServerSession) handleRequestUserInput(rawID json.RawMessage, paramsR
 	}()
 }
 
-func (s *appServerSession) handleDynamicToolCall(rawID json.RawMessage, paramsRaw json.RawMessage) {
-	_ = s.writeJSON(map[string]any{
-		"jsonrpc": "2.0", "id": rawID,
-		"result": map[string]any{
-			"success":      false,
-			"contentItems": []map[string]any{{"type": "inputText", "text": "tool not available on this client"}},
-		},
-	})
-}
-
 func appServerRequestUserInputQuestions(input []appServerRequestUserInputQuestion) []core.UserQuestion {
 	questions := make([]core.UserQuestion, 0, len(input))
 	for _, in := range input {
@@ -1120,17 +1185,24 @@ func (s *appServerSession) Alive() bool {
 	return s.alive.Load()
 }
 
+var appServerCloseWait = 2 * time.Second
+
 func (s *appServerSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()
 
+	var killErr error
+	var pid int
 	s.procMu.Lock()
 	if s.stdin != nil {
 		_ = s.stdin.Close()
 		s.stdin = nil
 	}
 	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
+		pid = s.cmd.Process.Pid
+		if err := s.cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+			killErr = err
+		}
 	}
 	s.procMu.Unlock()
 
@@ -1140,9 +1212,15 @@ func (s *appServerSession) Close() error {
 		close(done)
 	}()
 
+	var closeErr error
 	select {
 	case <-done:
-	case <-time.After(2 * time.Second):
+	case <-time.After(appServerCloseWait):
+		if killErr != nil {
+			closeErr = fmt.Errorf("codex app-server (pid %d) did not exit within %s after kill error: %w", pid, appServerCloseWait, killErr)
+		} else {
+			closeErr = fmt.Errorf("codex app-server (pid %d) did not exit within %s", pid, appServerCloseWait)
+		}
 	}
 
 	s.closeOnce.Do(func() {
@@ -1151,7 +1229,7 @@ func (s *appServerSession) Close() error {
 		s.eventsClosed = true
 		close(s.events)
 	})
-	return nil
+	return closeErr
 }
 
 func (s *appServerSession) readLoop(r io.Reader) {
@@ -1296,11 +1374,49 @@ func (s *appServerSession) handleResponse(resp rpcResponseEnvelope) {
 	}
 }
 
+// Preview snapshots are never appended to history. The completed item remains
+// authoritative, including any corrections or interrupted response handling.
+func (s *appServerSession) resetCardPreview() {
+	s.previewItem = ""
+	s.previewText.Reset()
+	s.previewLast = time.Time{}
+}
+
+func (s *appServerSession) previewDelta(raw json.RawMessage) {
+	var n struct {
+		ThreadID string `json:"threadId"`
+		TurnID   string `json:"turnId"`
+		ItemID   string `json:"itemId"`
+		Delta    string `json:"delta"`
+	}
+	if s.previewItem == "" || json.Unmarshal(raw, &n) != nil || n.ItemID != s.previewItem ||
+		n.ThreadID == "" || n.ThreadID != s.CurrentSessionID() || n.Delta == "" {
+		return
+	}
+	s.stateMu.Lock()
+	active := s.currentTurn != "" && s.currentTurn == n.TurnID
+	s.stateMu.Unlock()
+	if !active {
+		return
+	}
+	s.previewText.WriteString(n.Delta)
+	// Bound snapshot work on the engine even when tokens arrive in bursts.
+	// Leave queue space for canonical items if a platform write stalls.
+	if time.Since(s.previewLast) < 100*time.Millisecond || len(s.events) >= cap(s.events)/2 {
+		return
+	}
+	s.previewLast = time.Now()
+	s.emit(core.Event{Type: core.EventCardPreview, Content: s.previewText.String()})
+}
+
 func (s *appServerSession) handleNotification(method string, paramsRaw json.RawMessage) {
 	switch method {
+	case "thread/goal/updated", "thread/goal/cleared":
+		s.handleGoalNotification(method, paramsRaw)
 	case "turn/started":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsThreadNotification(method, notif.ThreadID) {
+			s.resetCardPreview()
 			s.stateMu.Lock()
 			s.currentTurn = notif.Turn.ID
 			s.pendingMsgs = s.pendingMsgs[:0]
@@ -1308,21 +1424,36 @@ func (s *appServerSession) handleNotification(method string, paramsRaw json.RawM
 			s.storeContextUsage(nil)
 		}
 
+	case "item/agentMessage/delta":
+		s.previewDelta(paramsRaw)
+
 	case "item/started":
 		var notif itemNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
+			if notif.Item["type"] == "agentMessage" && s.cardPreviews {
+				s.resetCardPreview()
+				phase, _ := notif.Item["phase"].(string)
+				answer := phase == "final_answer" || phase == "partial_answer" || phase == ""
+				if answer && notif.Item["delivery"] != "async" && notif.Item["moderation"] == nil {
+					s.previewItem, _ = notif.Item["id"].(string)
+				}
+			}
 			s.handleItemStarted(notif.Item)
 		}
 
 	case "item/completed":
 		var notif itemNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.TurnID) {
+			if notif.Item["id"] == s.previewItem {
+				s.resetCardPreview()
+			}
 			s.handleItemCompleted(notif.Item)
 		}
 
 	case "turn/completed":
 		var notif turnNotification
 		if err := json.Unmarshal(paramsRaw, &notif); err == nil && s.acceptsTurnNotification(method, notif.ThreadID, notif.Turn.ID) {
+			s.resetCardPreview()
 			if strings.EqualFold(strings.TrimSpace(notif.Turn.Status), "failed") || notif.Turn.Error != nil {
 				errMsg := ""
 				if notif.Turn.Error != nil {
@@ -1909,7 +2040,7 @@ func (s *appServerSession) requestWithTimeout(method string, params any, out any
 	select {
 	case resp := <-ch:
 		if resp.Error != nil {
-			return fmt.Errorf("%s", strings.TrimSpace(resp.Error.Message))
+			return resp.Error
 		}
 		if out != nil {
 			if err := json.Unmarshal(resp.Result, out); err != nil {

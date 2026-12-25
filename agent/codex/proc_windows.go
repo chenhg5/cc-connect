@@ -55,6 +55,12 @@ func forceKillCmd(cmd *exec.Cmd) error {
 	}
 }
 
+// A codex.cmd launcher is only the parent of node/codex.exe. The timeout
+// fallback must terminate the tree before another exec resume starts.
+func killStuckCompletedCmd(cmd *exec.Cmd) error {
+	return forceKillCmd(cmd)
+}
+
 func taskkillCommand(pid int) *exec.Cmd {
 	command := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(pid))
 	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}

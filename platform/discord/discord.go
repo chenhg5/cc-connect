@@ -950,6 +950,9 @@ func (p *Platform) handleComponentInteraction(s *discordgo.Session, i *discordgo
 
 	origText := ""
 	echo := "> " + command
+	if _, action, valid := core.ParsePermissionButton(data.CustomID); valid {
+		echo = "> " + strings.ReplaceAll(action, "_", " ")
+	}
 	if i.Message != nil {
 		origText = i.Message.Content
 		if strings.HasPrefix(data.CustomID, "askq:") {
@@ -1003,13 +1006,11 @@ func discordComponentCommand(customID string) (command string, isPermissionRespo
 	if strings.HasPrefix(customID, "askq:") {
 		return customID, false, true
 	}
-	if action, found := strings.CutPrefix(customID, "perm:"); found {
-		switch action {
-		case "allow", "deny":
-			return action, true, true
-		case "allow_all":
-			return "allow all", true, true
+	if request, action, ok := core.ParsePermissionButton(customID); ok {
+		if request != "" {
+			return customID, true, true
 		}
+		return strings.ReplaceAll(action, "_", " "), true, true
 	}
 	return "", false, false
 }
@@ -1044,9 +1045,9 @@ func discordButtonLabel(components []discordgo.MessageComponent, customID string
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		return p.sendInteraction(rc, content)
+		return p.sendInteraction(ctx, rc, content)
 	case replyContext:
-		return p.sendChannelReply(rc, content)
+		return p.sendChannelReply(ctx, rc, content)
 	default:
 		return fmt.Errorf("discord: invalid reply context type %T", rctx)
 	}
@@ -1056,19 +1057,64 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 func (p *Platform) Send(ctx context.Context, rctx any, content string) error {
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		return p.sendInteraction(rc, content)
+		return p.sendInteraction(ctx, rc, content)
 	case replyContext:
-		return p.sendChannel(rc, content)
+		return p.sendChannel(ctx, rc, content)
 	default:
 		return fmt.Errorf("discord: invalid reply context type %T", rctx)
 	}
 }
 
+// SendWithStatusFooter sends content with the reply status footer rendered as
+// Discord subtext ("-# " lines: small, dim text) instead of the generic inline
+// italic footer, so token and context stats stay out of the way of the answer.
+func (p *Platform) SendWithStatusFooter(ctx context.Context, rctx any, content, footer string) error {
+	return p.Send(ctx, rctx, appendDiscordSubtextFooter(content, footer))
+}
+
+func (p *Platform) sessionForSend() (*discordgo.Session, error) {
+	p.mu.RLock()
+	session := p.session
+	p.mu.RUnlock()
+	if session == nil {
+		return nil, fmt.Errorf("discord: not connected")
+	}
+	return session, nil
+}
+
+// appendDiscordSubtextFooter appends each non-empty footer line as a "-# "
+// subtext line under content.
+func appendDiscordSubtextFooter(content, footer string) string {
+	var b strings.Builder
+	b.WriteString(strings.TrimRight(content, "\n "))
+	for _, line := range strings.Split(footer, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString("-# ")
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
 // sendInteraction delivers a message through the Discord interaction response
 // mechanism. The first call edits the deferred "thinking" response; subsequent
 // calls create followup messages.
-func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string) error {
+func (p *Platform) sendInteraction(ctx context.Context, ictx *interactionReplyCtx, content string, components ...discordgo.MessageComponent) error {
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
+	if len(components) > 0 && len(chunks) > 1 {
+		// Let core fall back to chunked text before claiming the original
+		// response or sending an incomplete copy of the result.
+		return core.ErrNotSupported
+	}
 	for _, chunk := range chunks {
 		ictx.mu.Lock()
 		first := !ictx.firstDone
@@ -1079,15 +1125,22 @@ func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string) er
 
 		var err error
 		if first {
-			c := chunk
-			_, err = p.session.InteractionResponseEdit(ictx.interaction, &discordgo.WebhookEdit{Content: &c})
+			edit := &discordgo.WebhookEdit{Content: &chunk}
+			if len(components) > 0 {
+				edit.Components = &components
+			}
+			_, err = session.InteractionResponseEdit(ictx.interaction, edit, discordgo.WithContext(ctx))
 		} else {
-			_, err = p.session.FollowupMessageCreate(ictx.interaction, true, &discordgo.WebhookParams{Content: chunk})
+			_, err = session.FollowupMessageCreate(ictx.interaction, true, &discordgo.WebhookParams{
+				Content: chunk, Components: components,
+			}, discordgo.WithContext(ctx))
 		}
 
 		if err != nil {
 			slog.Warn("discord: interaction response failed, falling back to channel message", "error", err)
-			_, err = p.session.ChannelMessageSend(ictx.channelID, chunk)
+			_, err = session.ChannelMessageSendComplex(ictx.channelID, &discordgo.MessageSend{
+				Content: chunk, Components: components,
+			}, discordgo.WithContext(ctx))
 			if err != nil {
 				return fmt.Errorf("discord: send fallback: %w", err)
 			}
@@ -1096,15 +1149,19 @@ func (p *Platform) sendInteraction(ictx *interactionReplyCtx, content string) er
 	return nil
 }
 
-func (p *Platform) sendChannelReply(rc replyContext, content string) error {
+func (p *Platform) sendChannelReply(ctx context.Context, rc replyContext, content string) error {
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
 	for _, chunk := range chunks {
 		var err error
 		if rc.useThreadChannel() || rc.messageID == "" {
-			_, err = p.session.ChannelMessageSend(rc.targetChannelID(), chunk)
+			_, err = session.ChannelMessageSend(rc.targetChannelID(), chunk, discordgo.WithContext(ctx))
 		} else {
 			ref := &discordgo.MessageReference{MessageID: rc.messageID}
-			_, err = p.session.ChannelMessageSendReply(rc.channelID, chunk, ref)
+			_, err = session.ChannelMessageSendReply(rc.channelID, chunk, ref, discordgo.WithContext(ctx))
 		}
 		if err != nil {
 			return fmt.Errorf("discord: send: %w", err)
@@ -1113,10 +1170,14 @@ func (p *Platform) sendChannelReply(rc replyContext, content string) error {
 	return nil
 }
 
-func (p *Platform) sendChannel(rc replyContext, content string) error {
+func (p *Platform) sendChannel(ctx context.Context, rc replyContext, content string) error {
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
 	chunks := core.SplitMessageCodeFenceAware(wrapTablesInCodeBlocks(content), maxDiscordLen)
 	for _, chunk := range chunks {
-		_, err := p.session.ChannelMessageSend(rc.targetChannelID(), chunk)
+		_, err := session.ChannelMessageSend(rc.targetChannelID(), chunk, discordgo.WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("discord: send: %w", err)
 		}
@@ -1127,6 +1188,10 @@ func (p *Platform) sendChannel(rc replyContext, content string) error {
 // SendImage sends an image to the channel or interaction.
 // Implements core.ImageSender.
 func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttachment) error {
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
 	name := img.FileName
 	if name == "" {
 		name = "image.png"
@@ -1151,17 +1216,17 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 
 		var err error
 		if first {
-			_, err = p.session.InteractionResponseEdit(rc.interaction, &discordgo.WebhookEdit{
+			_, err = session.InteractionResponseEdit(rc.interaction, &discordgo.WebhookEdit{
 				Files: []*discordgo.File{newFile()},
 			})
 		} else {
-			_, err = p.session.FollowupMessageCreate(rc.interaction, true, &discordgo.WebhookParams{
+			_, err = session.FollowupMessageCreate(rc.interaction, true, &discordgo.WebhookParams{
 				Files: []*discordgo.File{newFile()},
 			})
 		}
 		if err != nil {
 			slog.Warn("discord: interaction image failed, falling back to channel message", "error", err)
-			_, err = p.session.ChannelMessageSendComplex(rc.channelID, &discordgo.MessageSend{
+			_, err = session.ChannelMessageSendComplex(rc.channelID, &discordgo.MessageSend{
 				Files: []*discordgo.File{newFile()},
 			})
 			if err != nil {
@@ -1170,7 +1235,7 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 		}
 		return nil
 	case replyContext:
-		_, err := p.session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
+		_, err := session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
 			Files: []*discordgo.File{newFile()},
 		})
 		if err != nil {
@@ -1183,6 +1248,10 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 }
 
 func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachment) error {
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
 	name := file.FileName
 	if name == "" {
 		name = "attachment"
@@ -1207,17 +1276,17 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 
 		var err error
 		if first {
-			_, err = p.session.InteractionResponseEdit(rc.interaction, &discordgo.WebhookEdit{
+			_, err = session.InteractionResponseEdit(rc.interaction, &discordgo.WebhookEdit{
 				Files: []*discordgo.File{newFile()},
 			})
 		} else {
-			_, err = p.session.FollowupMessageCreate(rc.interaction, true, &discordgo.WebhookParams{
+			_, err = session.FollowupMessageCreate(rc.interaction, true, &discordgo.WebhookParams{
 				Files: []*discordgo.File{newFile()},
 			})
 		}
 		if err != nil {
 			slog.Warn("discord: interaction file failed, falling back to channel message", "error", err)
-			_, err = p.session.ChannelMessageSendComplex(rc.channelID, &discordgo.MessageSend{
+			_, err = session.ChannelMessageSendComplex(rc.channelID, &discordgo.MessageSend{
 				Files: []*discordgo.File{newFile()},
 			})
 			if err != nil {
@@ -1226,7 +1295,7 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 		}
 		return nil
 	case replyContext:
-		_, err := p.session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
+		_, err := session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
 			Files: []*discordgo.File{newFile()},
 		})
 		if err != nil {
@@ -1266,6 +1335,8 @@ func buildDiscordActionRows(rows [][]core.ButtonOption) []discordgo.MessageCompo
 	return components
 }
 
+func (*Platform) SupportsScopedPermissionButtons() bool { return true }
+
 func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string, buttons [][]core.ButtonOption) error {
 	if len(buttons) == 0 {
 		return fmt.Errorf("discord: no buttons provided")
@@ -1277,22 +1348,16 @@ func (p *Platform) SendWithButtons(ctx context.Context, rctx any, content string
 
 	switch rc := rctx.(type) {
 	case *interactionReplyCtx:
-		if err := p.sendInteraction(rc, content); err != nil {
+		return p.sendInteraction(ctx, rc, content, components...)
+	case replyContext:
+		session, err := p.sessionForSend()
+		if err != nil {
 			return err
 		}
-		_, err := p.session.FollowupMessageCreate(rc.interaction, true, &discordgo.WebhookParams{
+		_, err = session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
 			Content:    content,
 			Components: components,
-		})
-		if err != nil {
-			return fmt.Errorf("discord: send button followup: %w", err)
-		}
-		return nil
-	case replyContext:
-		_, err := p.session.ChannelMessageSendComplex(rc.targetChannelID(), &discordgo.MessageSend{
-			Content:    content,
-			Components: components,
-		})
+		}, discordgo.WithContext(ctx))
 		if err != nil {
 			return fmt.Errorf("discord: send channel buttons: %w", err)
 		}
@@ -1330,7 +1395,11 @@ func (p *Platform) ResolveCronReplyTarget(sessionKey string, title string) (stri
 	if !p.threadIsolation {
 		return "", nil, core.ErrNotSupported
 	}
-	resolvedSessionKey, rc, err := resolveCronReplyTarget(sessionKey, title, sessionThreadOps{session: p.session})
+	session, err := p.sessionForSend()
+	if err != nil {
+		return "", nil, err
+	}
+	resolvedSessionKey, rc, err := resolveCronReplyTarget(sessionKey, title, sessionThreadOps{session: session})
 	if err != nil {
 		return "", nil, err
 	}
@@ -1355,8 +1424,12 @@ func (p *Platform) SendPreviewStart(ctx context.Context, rctx any, content strin
 		return nil, fmt.Errorf("discord: invalid reply context type %T", rctx)
 	}
 
+	session, err := p.sessionForSend()
+	if err != nil {
+		return nil, err
+	}
 	msg := buildDiscordPreviewMessage(content)
-	sent, err := p.session.ChannelMessageSendComplex(channelID, msg)
+	sent, err := session.ChannelMessageSendComplex(channelID, msg)
 	if err != nil {
 		return nil, fmt.Errorf("discord: send preview: %w", err)
 	}
@@ -1369,7 +1442,11 @@ func (p *Platform) UpdateMessage(ctx context.Context, previewHandle any, content
 	if !ok {
 		return fmt.Errorf("discord: invalid preview handle type %T", previewHandle)
 	}
-	_, err := p.session.ChannelMessageEditComplex(buildDiscordPreviewEdit(h.channelID, h.messageID, content))
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
+	_, err = session.ChannelMessageEditComplex(buildDiscordPreviewEdit(h.channelID, h.messageID, content))
 	if err != nil {
 		return fmt.Errorf("discord: edit message: %w", err)
 	}
@@ -1383,7 +1460,11 @@ func (p *Platform) DeletePreviewMessage(ctx context.Context, previewHandle any) 
 	if !ok {
 		return fmt.Errorf("discord: invalid preview handle type %T", previewHandle)
 	}
-	return p.session.ChannelMessageDelete(h.channelID, h.messageID)
+	session, err := p.sessionForSend()
+	if err != nil {
+		return err
+	}
+	return session.ChannelMessageDelete(h.channelID, h.messageID)
 }
 
 // StartTyping sends a typing indicator and repeats every 8 seconds
@@ -1400,8 +1481,12 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 	if channelID == "" {
 		return func() {}
 	}
+	session, err := p.sessionForSend()
+	if err != nil {
+		return func() {}
+	}
 
-	_ = p.session.ChannelTyping(channelID)
+	_ = session.ChannelTyping(channelID, discordgo.WithContext(ctx))
 
 	done := make(chan struct{})
 	go func() {
@@ -1414,7 +1499,7 @@ func (p *Platform) StartTyping(ctx context.Context, rctx any) (stop func()) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
-				_ = p.session.ChannelTyping(channelID)
+				_ = session.ChannelTyping(channelID, discordgo.WithContext(ctx))
 			}
 		}
 	}()
@@ -1426,7 +1511,11 @@ func (p *Platform) ResolveChannelName(channelID string) (string, error) {
 	if cached, ok := p.channelNameCache.Load(channelID); ok {
 		return cached.(string), nil
 	}
-	ch, err := p.session.Channel(channelID)
+	session, err := p.sessionForSend()
+	if err != nil {
+		return channelID, err
+	}
+	ch, err := session.Channel(channelID)
 	if err != nil {
 		slog.Debug("discord: resolve channel name failed", "channel", channelID, "error", err)
 		return channelID, err
