@@ -14,10 +14,19 @@ import (
 	"github.com/chenhg5/cc-connect/internal/taskkill"
 )
 
-// prepareCmdForKill puts the spawned child into a new process group on
-// Windows so that taskkill /T can later terminate the entire descendant
-// tree. Without this, cc-connect can only signal the direct child,
-// leaving grandchildren (such as MCP server bridges) as orphans.
+// createNoWindow creates a Windows console application without a visible
+// console window and without attaching it to the parent's console.
+// Mirrors agent/codex/proc_windows.go.
+const createNoWindow uint32 = 0x08000000
+
+// prepareCmdForKill puts the spawned child into a new process group with its
+// own hidden console so that taskkill /T can later terminate the entire
+// descendant tree and console Ctrl+C broadcasts aimed at cc-connect's console
+// cannot reach the agent child (or its supervisor). Without CREATE_NO_WINDOW,
+// a child spawned with CREATE_NEW_PROCESS_GROUP alone still shares its
+// parent's console. Stdio communication is unaffected because agent sessions
+// use stdin/stdout pipes, and taskkill /T targets the process tree rather than
+// console control signals.
 //
 // Mirrors the pattern used by agent/codex/proc_windows.go.
 func prepareCmdForKill(cmd *exec.Cmd) {
@@ -27,7 +36,21 @@ func prepareCmdForKill(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
-	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP
+	cmd.SysProcAttr.HideWindow = true
+	cmd.SysProcAttr.CreationFlags |= syscall.CREATE_NEW_PROCESS_GROUP | createNoWindow
+}
+
+// taskkillCommand builds a taskkill /T invocation that does not attach to or
+// open a visible console window. Mirrors agent/codex/proc_windows.go.
+func taskkillCommand(pid int, force bool) *exec.Cmd {
+	args := []string{"/T"}
+	if force {
+		args = append(args, "/F")
+	}
+	args = append(args, "/PID", strconv.Itoa(pid))
+	command := exec.Command("taskkill", args...)
+	command.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	return command
 }
 
 // signalProcessGroup is a graceful best-effort equivalent of forceKillCmd
@@ -37,7 +60,7 @@ func signalProcessGroup(cmd *exec.Cmd, sig syscall.Signal) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	killCmd := exec.Command("taskkill", "/T", "/PID", strconv.Itoa(cmd.Process.Pid))
+	killCmd := taskkillCommand(cmd.Process.Pid, false)
 	output, err := killCmd.CombinedOutput()
 	if err == nil {
 		return nil
@@ -56,7 +79,7 @@ func forceKillCmd(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
 	}
-	killCmd := exec.Command("taskkill", "/T", "/F", "/PID", strconv.Itoa(cmd.Process.Pid))
+	killCmd := taskkillCommand(cmd.Process.Pid, true)
 	output, err := killCmd.CombinedOutput()
 	if err == nil {
 		return nil
