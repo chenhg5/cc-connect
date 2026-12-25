@@ -707,6 +707,30 @@ func TestRelayManager_LiveUsesInteractivePathWithoutResponseEcho(t *testing.T) {
 	}
 }
 
+func TestHandleRelayLiveWithActiveSourceSession(t *testing.T) {
+	platform := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	targetAgent := &sessionEnvRecordingAgent{session: newResultAgentSession("live response")}
+	e := NewEngine("target", targetAgent, []Platform{platform}, "", LangEnglish)
+
+	sourceSessionKey := "feishu:chat-1:user-1"
+	sourceSession := e.sessions.GetOrCreateActive(sourceSessionKey)
+	relaySession := e.sessions.GetOrCreateActive(relayConversationKey("source", "feishu", "chat-1"))
+	if sourceSession.ID == relaySession.ID {
+		t.Fatal("source and relay sessions unexpectedly share one session")
+	}
+
+	resp, err := e.HandleRelayLive(context.Background(), "source", sourceSessionKey, "run live")
+	if err != nil {
+		t.Fatalf("HandleRelayLive() error = %v", err)
+	}
+	if resp != "live response" {
+		t.Fatalf("response = %q, want live response", resp)
+	}
+	if got := targetAgent.EnvValue("CC_SESSION_KEY"); got != sourceSessionKey {
+		t.Fatalf("CC_SESSION_KEY = %q, want source session key", got)
+	}
+}
+
 func TestRelayManager_LiveIgnoresConfiguredRelayTimeout(t *testing.T) {
 	sourcePlatform := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	targetPlatform := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
