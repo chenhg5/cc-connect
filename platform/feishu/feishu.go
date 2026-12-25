@@ -147,6 +147,7 @@ type replyContext struct {
 
 type Platform struct {
 	desktopOwner               string
+	ownerChat                  string // verified private chat ID, protected by mu
 	strictInbound              bool
 	strictEngine               *core.Engine // bound by Engine before Start; immutable while running
 	welcomeCtx                 context.Context
@@ -1043,6 +1044,9 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 		}).
 		OnP2ChatAccessEventBotP2pChatEnteredV1(func(ctx context.Context, event *larkim.P2ChatAccessEventBotP2pChatEnteredV1) error {
 			for _, sibling := range p.sharedGroup.allPlatforms() {
+				if event != nil && event.Event != nil && event.Event.OperatorId != nil {
+					sibling.rememberPrivateChat(stringValue(event.Event.OperatorId.OpenId), stringValue(event.Event.ChatId))
+				}
 				sibling.queueChatEntered(event)
 			}
 			return nil
@@ -1352,7 +1356,7 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 					return &callback.CardActionTriggerResponse{
 						Card: &callback.Card{
 							Type: "raw",
-							Data: renderCardMap(card, sessionKey),
+							Data: renderCardLayout(card, sessionKey, false, p.desktopOwner != ""),
 						},
 					}, nil
 				}
@@ -1481,7 +1485,7 @@ func (p *Platform) onCardAction(event *callback.CardActionTriggerEvent) (*callba
 	// cmd: — async command dispatch, with optional in-place card replacement
 	if strings.HasPrefix(actionVal, "cmd:") {
 		cmdText := strings.TrimPrefix(actionVal, "cmd:")
-		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey}
+		rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, desktopPrivate: sessionKey != "" && sessionKey == p.PrivateChatKey(userID)}
 		rctx, eventID, eventTime, admitted := p.admitControlEvent(eventHeader, chatID, sessionKey, userID, rctx)
 		if !admitted {
 			return nil, nil
@@ -2675,6 +2679,9 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	}
 
 	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload, desktopPrivate: chatType == "p2p"}
+	if rctx.desktopPrivate {
+		p.rememberPrivateChat(userID, chatID)
+	}
 	if strictToken != nil {
 		rctx.strictTokens = []*core.InboundAdmission{strictToken}
 	}
@@ -7270,11 +7277,22 @@ func (p *Platform) onBotMenu(event *larkapplication.P2BotMenuV6) error {
 		return nil
 	}
 	rctx := replyContext{chatID: userID, sessionKey: sessionKey, receiveIDType: "open_id", desktopPrivate: true}
+	if p.DesktopOwner(&core.Message{UserID: userID, SessionKey: sessionKey, ReplyCtx: rctx}) {
+		chatID, err := p.resolveOwnerChat(userID)
+		if err != nil {
+			return fmt.Errorf("%s: resolve private menu destination: %w", p.tag(), err)
+		}
+		if !core.AllowList(p.allowChat, chatID) {
+			return nil
+		}
+		sessionKey = p.Name() + ":" + chatID + ":" + userID
+		rctx = replyContext{chatID: chatID, sessionKey: sessionKey, desktopPrivate: true}
+	}
 	var header *larkevent.EventHeader
 	if event.EventV2Base != nil {
 		header = event.EventV2Base.Header
 	}
-	rctx, eventID, eventTime, admitted := p.admitControlEvent(header, userID, sessionKey, userID, rctx)
+	rctx, eventID, eventTime, admitted := p.admitControlEvent(header, rctx.chatID, sessionKey, userID, rctx)
 	if !admitted {
 		return nil
 	}
@@ -7283,7 +7301,7 @@ func (p *Platform) onBotMenu(event *larkapplication.P2BotMenuV6) error {
 		SessionKey:        sessionKey,
 		Platform:          p.platformName,
 		MessageID:         eventID,
-		ChatID:            userID,
+		ChatID:            rctx.chatID,
 		UserMessageTimeMs: eventTime,
 		Content:           content,
 		UserID:            userID,

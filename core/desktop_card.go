@@ -3,6 +3,8 @@ package core
 import (
 	"context"
 	"crypto/rand"
+	"fmt"
+	"log/slog"
 	"strconv"
 	"strings"
 	"time"
@@ -35,11 +37,15 @@ type desktopPanel struct {
 }
 
 type desktopRequest struct {
-	sub      string
-	args     []string
-	from     desktopPage
-	turn     string
-	expected *desktopBinding
+	sub          string
+	args         []string
+	from         desktopPage
+	turn         string
+	part         int
+	explicitPart bool
+	selectionAt  int64
+	fromCard     bool
+	expected     *desktopBinding
 }
 
 type desktopResponse struct {
@@ -95,7 +101,9 @@ func (e *Engine) desktopClick(p Platform, c DesktopClick) *Card {
 			}
 			req = desktopRequest{sub: "find", args: []string{q}}
 		}
-		ctx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+		req.fromCard = true
+		slog.Info("desktop card choice accepted", "action", req.sub)
+		ctx, cancel := context.WithTimeout(e.ctx, 15*time.Second)
 		defer cancel()
 		return e.desktopView(ctx, d, a, p, panel, req).card
 	}
@@ -103,6 +111,10 @@ func (e *Engine) desktopClick(p Platform, c DesktopClick) *Card {
 }
 
 func (e *Engine) desktopView(ctx context.Context, d *desktopControl, a DesktopController, p Platform, panel *desktopPanel, req desktopRequest) desktopResponse {
+	start := time.Now()
+	defer func() {
+		slog.Info("desktop view ready", "action", desktopActionName(req.sub), "elapsed", time.Since(start))
+	}()
 	panel.choices = make(map[string]desktopRequest)
 	panel.expires = time.Now().Add(30 * time.Minute)
 	switch req.sub {
@@ -113,14 +125,15 @@ func (e *Engine) desktopView(ctx context.Context, d *desktopControl, a DesktopCo
 		search.Extra = map[string]string{"input": "search"}
 		c.Buttons(search).Buttons(DefaultBtn(e.i18n.T(MsgCardBack), panel.page(req.from)))
 		return desktopResponse{c.Build(), e.i18n.T(MsgDesktopSearchHint)}
-	case "now", "stop", "leave", "confirm":
-		return e.desktopCurrentView(ctx, d, a, panel, req)
+	case "now", "history", "stop", "leave", "confirm", "allow":
+		return e.desktopCurrentView(ctx, d, a, p, panel, req)
 	case "show", "take", "past", "list", "live", "archive", "find":
 		archived := req.sub == "archive" || req.sub == "past"
 		list, err := a.DesktopSessions(ctx, archived)
 		if err != nil {
 			return e.desktopNotice(panel, e.desktopError(err))
 		}
+		list = e.desktopRowsFor(panel.key, list)
 		switch req.sub {
 		case "show", "take", "past":
 			return e.desktopDetail(ctx, d, a, p, panel, req, list)
@@ -129,74 +142,122 @@ func (e *Engine) desktopView(ctx context.Context, d *desktopControl, a DesktopCo
 		if !ok {
 			break
 		}
-		return e.desktopListView(panel, v, v.rows(list), d.binding)
+		return e.desktopListView(panel, v, v.rows(list), d.binding, d.changedAt)
 	}
 	return e.desktopNotice(panel, e.i18n.T(MsgDesktopHelp))
 }
 
 func (e *Engine) desktopDetail(ctx context.Context, d *desktopControl, a DesktopController, p Platform, panel *desktopPanel, req desktopRequest, list []DesktopSession) desktopResponse {
-	args := req.args
-	if len(args) < 1 || len(args) > 2 || (req.sub == "take" && len(args) != 1) {
+	if len(req.args) < 1 || (req.sub == "take" && len(req.args) != 1) {
 		return e.desktopNotice(panel, e.i18n.T(MsgDesktopHelp))
 	}
-	s, ok := desktopMatch(list, args[0])
+	s, ok := desktopMatch(list, req.args[0])
 	if !ok {
 		return e.desktopNotice(panel, e.i18n.T(MsgDesktopEmpty))
 	}
-	n := 1
-	if len(args) == 2 {
-		var err error
-		n, err = strconv.Atoi(args[1])
-		if err != nil || n < 1 || n > 100 {
+	if req.sub == "take" && s.chatOwned {
+		return e.desktopNotice(panel, e.i18n.T(MsgDesktopChatOnly))
+	}
+	return e.desktopHistoryView(ctx, d, a, p, panel, req, s, req.args[1:])
+}
+
+func (e *Engine) desktopHistoryView(ctx context.Context, d *desktopControl, a DesktopController, p Platform, panel *desktopPanel, req desktopRequest, s DesktopSession, args []string) desktopResponse {
+	offset := 0
+	if len(args) > 0 {
+		n, err := strconv.Atoi(args[0])
+		if err != nil || n < 1 || n > 100000 || len(args) > 2 {
 			return e.desktopNotice(panel, e.i18n.T(MsgDesktopHelp))
 		}
+		offset = n - 1
+		if len(args) == 2 {
+			part, err := strconv.Atoi(args[1])
+			if err != nil || part < 1 {
+				return e.desktopNotice(panel, e.i18n.T(MsgDesktopHelp))
+			}
+			req.part = part - 1
+			req.explicitPart = true
+		}
 	}
-	t, err := a.DesktopRead(ctx, s.ID, req.sub == "past", n-1)
+	conv, canContinue := a.(DesktopConversation)
+	var turns []DesktopTurn
+	var more bool
+	var err error
+	if canContinue {
+		turns, more, err = conv.DesktopHistory(ctx, s.ID, req.sub == "past", offset)
+	} else {
+		var t DesktopTurn
+		t, err = a.DesktopRead(ctx, s.ID, req.sub == "past", offset)
+		turns = []DesktopTurn{t}
+	}
 	if err != nil {
 		return e.desktopNotice(panel, e.desktopError(err))
 	}
+	if len(turns) == 0 && offset == 0 {
+		return e.desktopNotice(panel, e.desktopSource(s)+" "+desktopLabel(s)+"\n"+s.Dir+"\n"+e.i18n.T(MsgDesktopNoTurns))
+	}
+	if len(turns) == 0 {
+		return e.desktopNotice(panel, e.i18n.T(MsgDesktopEmpty))
+	}
+	t := turns[0]
 	if req.sub == "take" {
-		if !s.Active || !t.Active || t.ID == "" || (req.turn != "" && (t.ID != req.turn || d.binding != req.expected)) {
+		if (!canContinue && (!s.Active || !t.Active)) || t.ID == "" || e.chatOwned(s.ID) ||
+			(req.fromCard && (d.binding != req.expected || d.changedAt != req.selectionAt || req.turn != "" && req.turn != t.ID)) {
 			return e.desktopNotice(panel, e.i18n.T(MsgDesktopStale))
 		}
 		e.bindDesktop(d, a, p, panel.rc, s, t)
+	} else if offset == 0 && t.Active && d.binding != nil && d.binding.session.ID == s.ID && !s.chatOwned {
+		e.startDesktopWatch(d.binding, a, p, panel.rc, d, t.ID, t.Answer)
 	}
-	return e.desktopTaskView(panel, req, s, t, d.binding, n)
+	return e.desktopTaskView(panel, req, s, turns, d, offset, more, canContinue)
 }
 
-func (e *Engine) desktopCurrentView(ctx context.Context, d *desktopControl, a DesktopController, panel *desktopPanel, req desktopRequest) desktopResponse {
+func (e *Engine) desktopCurrentView(ctx context.Context, d *desktopControl, a DesktopController, p Platform, panel *desktopPanel, req desktopRequest) desktopResponse {
 	b := d.binding
 	if b == nil {
 		return e.desktopNotice(panel, e.i18n.T(MsgDesktopNone))
 	}
+	stale := func() desktopResponse { return e.desktopNotice(panel, e.i18n.T(MsgDesktopStale)) }
 	if req.expected != nil && req.expected != b {
-		return e.desktopNotice(panel, e.i18n.T(MsgDesktopStale))
+		return stale()
+	}
+	if req.sub == "leave" {
+		e.releaseDesktop(d)
+		return e.desktopNotice(panel, e.i18n.T(MsgDesktopLeft))
+	}
+	if e.chatOwned(b.session.ID) {
+		return e.desktopNotice(panel, e.i18n.T(MsgDesktopChatOnly))
 	}
 	switch req.sub {
-	case "leave":
-		b.cancel()
-		d.binding = nil
-		return e.desktopNotice(panel, e.i18n.T(MsgDesktopLeft))
+	case "allow":
+		if b.pending == nil || len(req.args) != 1 || req.args[0] != b.pending.code || time.Now().After(b.pending.expires) {
+			return stale()
+		}
+		input := b.pending
+		b.pending = nil
+		return e.sendDesktopInput(ctx, d, a, p, panel, *input)
 	case "stop", "confirm":
-		if req.sub == "stop" && (len(req.args) != 1 || req.args[0] != desktopKey(b.turn)) {
-			return e.desktopConfirmView(panel, b)
+		t, err := a.DesktopRead(ctx, b.session.ID, false, 0)
+		if err != nil {
+			return e.desktopNotice(panel, e.desktopError(err))
 		}
-		if req.sub == "confirm" && req.expected != b {
-			return e.desktopNotice(panel, e.i18n.T(MsgDesktopStale))
+		if !t.Active || t.ID == "" || req.turn != "" && req.turn != t.ID {
+			return stale()
 		}
-		if err := a.DesktopInterrupt(ctx, b.session.ID, b.turn); err != nil {
+		if req.sub == "stop" && (len(req.args) != 1 || req.args[0] != desktopKey(t.ID)) {
+			b.stopTurn = t.ID
+			b.stopUntil = time.Now().Add(3 * time.Minute)
+			return e.desktopConfirmView(panel, b, t.ID)
+		}
+		if req.sub == "confirm" && (req.expected != b || req.turn != t.ID) || b.stopTurn != t.ID || time.Now().After(b.stopUntil) {
+			return stale()
+		}
+		b.stopTurn = ""
+		if err := a.DesktopInterrupt(ctx, b.session.ID, t.ID); err != nil {
 			return e.desktopNotice(panel, e.desktopError(err))
 		}
 		return e.desktopNotice(panel, e.i18n.T(MsgDesktopStopping))
 	}
-	t, err := a.DesktopRead(ctx, b.session.ID, false, 0)
-	if err != nil {
-		return e.desktopNotice(panel, e.desktopError(err))
-	}
-	if t.ID != b.turn {
-		return e.desktopNotice(panel, e.i18n.T(MsgDesktopStale))
-	}
-	return e.desktopTaskView(panel, req, b.session, t, b, 1)
+	return e.desktopHistoryView(ctx, d, a, p, panel, req, b.session, req.args)
 }
 
 func (p *desktopPanel) page(v desktopPage) string {
@@ -231,7 +292,7 @@ func (e *Engine) desktopNotice(p *desktopPanel, text string) desktopResponse {
 	return desktopResponse{c.Build(), text}
 }
 
-func (e *Engine) desktopListView(p *desktopPanel, v desktopPage, r desktopRows, b *desktopBinding) desktopResponse {
+func (e *Engine) desktopListView(p *desktopPanel, v desktopPage, r desktopRows, b *desktopBinding, changedAt int64) desktopResponse {
 	title := e.i18n.T(MsgDesktopTitle)
 	if r.total > 0 && v.page <= r.pages {
 		title = e.i18n.Tf(MsgDesktopPage, r.total, v.page, r.pages)
@@ -241,7 +302,7 @@ func (e *Engine) desktopListView(p *desktopPanel, v desktopPage, r desktopRows, 
 	if v.query != "" {
 		c.Note("🔎 " + truncateRunes(v.query, 100))
 	}
-	if b != nil {
+	if b != nil && !e.chatOwned(b.session.ID) {
 		c.ListItemBtn("📌 "+desktopLabel(b.session), e.i18n.T(MsgDesktopProgress), "primary", p.action(desktopRequest{sub: "now", expected: b}))
 	}
 	if len(r.items) == 0 {
@@ -258,7 +319,12 @@ func (e *Engine) desktopListView(p *desktopPanel, v desktopPage, r desktopRows, 
 		if s.Active {
 			icon, style = "🟢 ", "primary"
 		}
-		c.ListItemBtn(icon+desktopLabel(s), e.i18n.T(MsgBgDetailsButton), style, p.action(desktopRequest{sub: show, args: []string{s.ID}, from: v}))
+		c.ListItemBtn(icon+e.desktopSource(s)+" "+desktopLabel(s), e.i18n.T(MsgBgDetailsButton), style, p.action(desktopRequest{sub: show, args: []string{s.ID}, from: v}))
+		if s.chatOwned {
+			c.Buttons(DefaultBtn(e.i18n.T(MsgDesktopChatList), "nav:/list"))
+		} else if show == "show" {
+			c.Buttons(PrimaryBtn(e.i18n.T(MsgDesktopTake), p.action(desktopRequest{sub: "take", args: []string{s.ID}, expected: b, selectionAt: changedAt, from: v})))
+		}
 	}
 	var nav []CardButton
 	prev, next := v, v
@@ -279,44 +345,131 @@ func (e *Engine) desktopListView(p *desktopPanel, v desktopPage, r desktopRows, 
 	return desktopResponse{c.Build(), e.desktopListText(v, r)}
 }
 
-func (e *Engine) desktopTaskView(p *desktopPanel, req desktopRequest, s DesktopSession, t DesktopTurn, b *desktopBinding, n int) desktopResponse {
-	linked := b != nil && b.session.ID == s.ID && b.turn == t.ID
+func desktopStatus(t DesktopTurn) MsgKey {
+	status := MsgDesktopComplete
+	switch {
+	case t.Waiting:
+		status = MsgDesktopWaiting
+	case t.Active:
+		status = MsgDesktopRunning
+	case t.Status == "failed":
+		status = MsgDesktopFailed
+	case t.Status == "interrupted":
+		status = MsgDesktopInterrupted
+	}
+	return status
+}
+
+func (e *Engine) desktopTranscript(turns []DesktopTurn) string {
+	var out []string
+	for i := len(turns) - 1; i >= 0; i-- {
+		t := turns[i]
+		status := desktopStatus(t)
+		out = append(out, e.i18n.T(status))
+		if t.Transcript != "" {
+			out = append(out, t.Transcript)
+			continue
+		}
+		if t.Question != "" {
+			out = append(out, "👤 "+t.Question)
+		}
+		if t.Answer != "" {
+			out = append(out, "💬 "+t.Answer)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func (e *Engine) desktopTaskView(p *desktopPanel, req desktopRequest, s DesktopSession, turns []DesktopTurn, d *desktopControl, offset int, more, canContinue bool) desktopResponse {
+	b, t := d.binding, turns[0]
+	linked := b != nil && b.session.ID == s.ID && !s.chatOwned && req.sub != "past"
 	title, color := e.i18n.T(MsgDesktopTitle), "blue"
-	text := e.desktopSummary(s, t)
+	header := e.desktopSource(s) + " " + desktopLabel(s) + "\n" + s.Dir
 	if linked {
 		title, color = e.i18n.T(MsgDesktopProgress), "green"
-		if t.Active {
-			text += "\n" + e.i18n.T(MsgDesktopTaken)
-		} else {
-			text += "\n" + e.i18n.T(MsgDesktopDone)
+		header += "\n" + e.i18n.T(MsgDesktopTaken)
+	} else if s.chatOwned {
+		header += "\n" + e.i18n.T(MsgDesktopChatOnly)
+	}
+	body := desktopChunks(e.desktopTranscript(turns))
+	parts := len(body)
+	part := min(req.part, parts-1)
+	if !req.explicitPart {
+		part = parts - 1
+	}
+	sub := "show"
+	if req.sub == "past" {
+		sub = "past"
+	}
+	makePage := func(start, part int) desktopRequest {
+		return desktopRequest{sub: sub, args: []string{s.ID, strconv.Itoa(start + 1)}, from: req.from, part: part, explicitPart: true}
+	}
+	if parts > 1 && offset == 0 {
+		header += "\n" + e.i18n.T(desktopStatus(t))
+	}
+	text := header + "\n" + body[part]
+	if parts > 1 {
+		text += fmt.Sprintf("\n%d/%d", part+1, parts)
+		if part > 0 {
+			text += fmt.Sprintf(" · ← /pc %s %s %d %d", sub, desktopKey(s.ID), offset+1, part)
+		}
+		if part+1 < parts {
+			text += fmt.Sprintf(" · → /pc %s %s %d %d", sub, desktopKey(s.ID), offset+1, part+2)
 		}
 	}
 	c := NewCard().Title(title, color).Markdown(text)
 	if linked {
 		c.ButtonsEqual(DefaultBtn(e.i18n.T(MsgDesktopRefresh), p.action(desktopRequest{sub: "now", expected: b, from: req.from})),
 			DefaultBtn(e.i18n.T(MsgDesktopLeave), p.action(desktopRequest{sub: "leave", expected: b})))
-		if t.Active {
-			c.Buttons(DangerBtn(e.i18n.T(MsgDesktopStop), p.action(desktopRequest{sub: "stop", expected: b})))
+		if offset == 0 && t.Active {
+			c.Buttons(DangerBtn(e.i18n.T(MsgDesktopStop), p.action(desktopRequest{sub: "stop", expected: b, turn: t.ID})))
 		}
-	} else if t.Active && s.Active && t.ID != "" && req.sub != "past" && n == 1 {
-		c.Note(e.i18n.T(MsgDesktopReadOnly)).Buttons(PrimaryBtn(e.i18n.T(MsgDesktopTake), p.action(desktopRequest{sub: "take", args: []string{s.ID}, turn: t.ID, expected: b, from: req.from})))
+	} else if s.chatOwned {
+		c.Buttons(DefaultBtn(e.i18n.T(MsgDesktopChatList), "nav:/list"))
+	} else if (canContinue || t.Active && s.Active) && t.ID != "" && sub != "past" && offset == 0 {
+		c.Note(e.i18n.T(MsgDesktopReadOnly)).Buttons(PrimaryBtn(e.i18n.T(MsgDesktopTake), p.action(desktopRequest{sub: "take", args: []string{s.ID}, turn: t.ID, expected: b, selectionAt: d.changedAt, from: req.from})))
+	}
+	var pages []CardButton
+	if more {
+		pages = append(pages, DefaultBtn(e.i18n.T(MsgDesktopOlder), p.action(makePage(offset+len(turns), 0))))
+	}
+	if offset > 0 {
+		pages = append(pages, DefaultBtn(e.i18n.T(MsgDesktopNewer), p.action(makePage(max(0, offset-3), 0))))
+	}
+	if part > 0 {
+		pages = append(pages, DefaultBtn(e.i18n.T(MsgCardPrev), p.action(makePage(offset, part-1))))
+	}
+	if part+1 < parts {
+		pages = append(pages, DefaultBtn(e.i18n.T(MsgCardNext), p.action(makePage(offset, part+1))))
+	}
+	if len(pages) > 0 {
+		c.Buttons(pages...)
 	}
 	back := req.from
-	if back.sub == "" && req.sub == "past" {
+	if back.sub == "" && sub == "past" {
 		back.sub = "archive"
 	}
 	nav := []CardButton{DefaultBtn(e.i18n.T(MsgCardBack), p.page(back))}
 	if !linked {
-		nav = append(nav, DefaultBtn(e.i18n.T(MsgDesktopRefresh), p.action(req)))
+		nav = append(nav, DefaultBtn(e.i18n.T(MsgDesktopRefresh), p.action(makePage(offset, part))))
 	}
 	c.ButtonsEqual(nav...)
 	return desktopResponse{c.Build(), text}
 }
 
-func (e *Engine) desktopConfirmView(p *desktopPanel, b *desktopBinding) desktopResponse {
-	text := e.i18n.Tf(MsgDesktopConfirm, desktopLabel(b.session), desktopKey(b.turn))
+func (e *Engine) desktopConfirmView(p *desktopPanel, b *desktopBinding, turn string) desktopResponse {
+	text := e.i18n.Tf(MsgDesktopConfirm, desktopLabel(b.session), desktopKey(turn))
 	c := NewCard().Title(e.i18n.T(MsgDesktopStop), "red").Markdown(text)
 	c.ButtonsEqual(DefaultBtn(e.i18n.T(MsgCardBack), p.action(desktopRequest{sub: "now", expected: b})),
-		DangerBtn(e.i18n.T(MsgDesktopInterrupt), p.action(desktopRequest{sub: "confirm", expected: b})))
+		DangerBtn(e.i18n.T(MsgDesktopInterrupt), p.action(desktopRequest{sub: "confirm", expected: b, turn: turn})))
 	return desktopResponse{c.Build(), text}
+}
+
+// Never log arbitrary input, search terms, session IDs or confirmation tokens.
+func desktopActionName(sub string) string {
+	switch sub {
+	case "show", "take", "past", "list", "live", "archive", "find", "searchForm", "history", "now", "stop", "leave", "confirm", "allow":
+		return sub
+	}
+	return "help"
 }

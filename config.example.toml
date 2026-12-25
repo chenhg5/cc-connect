@@ -1229,7 +1229,7 @@ app_secret = "your-feishu-app-secret"
 #                              # 允许的用户 open_id，逗号分隔；"*" 表示所有（默认）。发送 /whoami 获取你的 open_id。
 # desktop_owner = "ou_your_open_id" # Optional private /pc control of the local account's desktop tasks.
 # Must exactly match the only allow_from entry. No group overrides or shared sessions.
-# 仅限个人部署。启用后能查看该账号跨目录历史，并向正在运行的任务发送指令或中断。
+# 仅限个人部署。启用后能查看该账号跨目录历史，追加指令、中断或续聊空闲任务。续聊消耗额度。
 # 必须与 allow_from 中唯一的用户一致。默认关闭，详见 docs/feishu-desktop.md。
 # allow_chat = "*"          # Allowed group chat_ids, comma-separated; "*" = all (default). Find chat_id in group settings.
 #                           # 允许的群聊 chat_id，逗号分隔；"*" 表示所有（默认）。在群设置中查看 chat_id。

@@ -224,13 +224,90 @@ func TestDesktopPageBoundaries(t *testing.T) {
 		first string
 		size  int
 	}{
-		{"list", []string{"2"}, "8", 8}, {"list", []string{"3"}, "16", 2},
-		{"live", []string{"2"}, "16", 1}, {"find", []string{"3", "work"}, "16", 2},
+		{"list", []string{"2"}, "10", 5}, {"list", []string{"4"}, "13", 3},
+		{"live", []string{"2"}, "10", 4}, {"find", []string{"3", "work"}, "3", 5},
 	} {
 		page, ok := parseDesktopPage(tc.sub, tc.args)
 		rows := page.rows(all)
 		if !ok || len(rows.items) != tc.size || rows.items[0].ID != tc.first {
 			t.Errorf("%+v => %+v", tc, rows)
+		}
+	}
+}
+
+func (*desktopCardsStub) PrivateChatKey(actor string) string { return "private:chat:" + actor }
+func (*desktopCardsStub) PrivateMenuKey(actor string) string { return "private:menu:" + actor }
+
+func TestDesktopCardSwitchReleaseAndOwnership(t *testing.T) {
+	p := &desktopCardsStub{}
+	p.n = "private"
+	a := &desktopGuardAgent{}
+	e := NewEngine("project", a, []Platform{p}, t.TempDir()+"/s.json", LangEnglish)
+	e.initPlatformCapabilities(p)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	const key = "private:chat:owner"
+	send := func(content string) {
+		e.ReceiveMessage(p, &Message{SessionKey: key, Platform: p.Name(), UserID: "owner", ReplyCtx: "private", Content: content})
+	}
+	session := e.sessions.NewSession("private:menu:owner", "legacy")
+	session.SetAgentSessionID("saved", "stub")
+	session.SetAgentSessionID("newer", "stub")
+	send("/pc")
+	if !strings.Contains(p.card.RenderText(), "[Chat] saved") {
+		t.Fatal(p.card.RenderText())
+	}
+	send("/pc take saved")
+	if !strings.Contains(p.card.RenderText(), "/list") {
+		t.Fatal("past chat session not protected")
+	}
+	send("/new chatB")
+	for _, action := range []string{"act:/switch chatB", "act:/new"} {
+		send("/pc take 1234567890")
+		card := e.handleCardNavWithPlatform(p, action, key, "owner")
+		if !strings.Contains(card.RenderText(), "Disconnected from desktop") {
+			t.Fatal(card.RenderText())
+		}
+		send("/pcnow")
+		if !strings.Contains(p.card.RenderText(), "No desktop") {
+			t.Fatal("card failed to release")
+		}
+	}
+	send("/pc take 1234567890")
+	e.sessions.NewSession("other", "foreign").SetAgentSessionID("thread-1234567890", "stub")
+	send("/pc stop")
+	if !strings.Contains(p.card.RenderText(), "/list") {
+		t.Fatal("newly chat-owned task not protected")
+	}
+	send("/pc show 1234567890")
+	if strings.Contains(p.card.RenderText(), "answer-0") {
+		t.Fatal("foreign history exposed")
+	}
+}
+
+func TestDesktopStopConfirmationPinnedAcrossTurns(t *testing.T) {
+	p, a, send := desktopCardJourney(t)
+	send("/pc take 1234567890")
+	send("/pc stop")
+	confirm := p.choice(t, "Confirm interruption")
+	a.replaced.Store(true)
+	p.press(t, confirm, "unavailable")
+	if a.interrupts.Load() != 0 {
+		t.Fatal("wrong turn interrupted")
+	}
+}
+
+func TestDesktopHistoryLongUnicodeAnswer(t *testing.T) {
+	e := &Engine{i18n: NewI18n(LangEnglish)}
+	panel := &desktopPanel{choices: map[string]desktopRequest{}}
+	turns := []DesktopTurn{{ID: "current", Answer: strings.Repeat("界", 3000) + "tail"}}
+	for i, want := range []string{"界", "tail"} {
+		view := e.desktopTaskView(panel, desktopRequest{sub: "show", part: i, explicitPart: true}, DesktopSession{ID: "s"}, turns, &desktopControl{}, 0, false, true)
+		if strings.Contains(view.text, "�") || !strings.Contains(view.text, want) {
+			t.Fatal("lost unicode or end of answer")
 		}
 	}
 }

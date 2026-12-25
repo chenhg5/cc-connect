@@ -18,11 +18,12 @@ import (
 
 var _ core.DesktopController = (*Agent)(nil)
 
-// A short-lived local connection joins the CLI's existing daemon. Never use
-// thread/resume, spawn an alternate server or send prompts to a remote URL.
+// A short-lived local connection joins the CLI's existing daemon. Only explicit
+// continuation may resume a thread. There is no alternate server or remote URL.
 type desktopRPC struct {
-	ws  *websocket.Conn
-	seq int
+	ws   *websocket.Conn
+	seq  int
+	home string
 }
 
 func (a *Agent) desktopCall(ctx context.Context, action func(*desktopRPC) error) error {
@@ -67,7 +68,7 @@ func (a *Agent) desktopCall(ctx context.Context, action func(*desktopRPC) error)
 	if err := ws.SetWriteDeadline(deadline); err != nil {
 		return fmt.Errorf("codex: desktop write deadline: %w", err)
 	}
-	rpc := &desktopRPC{ws: ws}
+	rpc := &desktopRPC{ws: ws, home: home}
 	init := map[string]any{"clientInfo": map[string]string{"name": "cc_connect", "version": "1"}, "capabilities": map[string]bool{"experimentalApi": true}}
 	if err := rpc.call("initialize", init, nil); err != nil {
 		return err
@@ -115,6 +116,7 @@ func (c *desktopRPC) call(method string, params any, out any) error {
 type desktopThread struct {
 	ID, Name, Preview, Cwd             string
 	Ephemeral                          bool
+	CanAcceptDirectInput               *bool
 	ParentThreadID, AttachedToThreadID string
 	Status                             struct {
 		Type        string
@@ -176,12 +178,14 @@ func (a *Agent) DesktopSessions(ctx context.Context, archived bool) ([]core.Desk
 	return rows, err
 }
 
+type desktopItem struct {
+	Type, Text string
+	Content    []struct{ Type, Text string }
+}
+
 type desktopTurnRow struct {
 	ID, Status string
-	Items      []struct {
-		Type, Text string
-		Content    []struct{ Type, Text string }
-	}
+	Items      []desktopItem
 }
 
 // Recheck the account-scoped index on the same socket as the read or mutation.
@@ -207,7 +211,7 @@ func (c *desktopRPC) read(id string, archived bool, offset int) (core.DesktopTur
 		return t, core.ErrDesktopStale
 	}
 	row := page.Data[offset]
-	t.ID = row.ID
+	t.ID, t.Status = row.ID, row.Status
 	t.Active = !archived && offset == 0 && threads[0].Status.Type == "active" && row.Status == "inProgress"
 	t.Waiting = t.Active && len(threads[0].Status.ActiveFlags) > 0
 	for _, item := range row.Items {
@@ -250,7 +254,7 @@ func (a *Agent) withDesktopTurn(ctx context.Context, id, turn string, fn func(*d
 	})
 }
 
-func (a *Agent) DesktopSteer(ctx context.Context, id, turn, text string, images []core.ImageAttachment) error {
+func desktopInput(text string, images []core.ImageAttachment) ([]map[string]string, error) {
 	var input []map[string]string
 	if text != "" {
 		input = append(input, map[string]string{"type": "text", "text": text})
@@ -258,12 +262,20 @@ func (a *Agent) DesktopSteer(ctx context.Context, id, turn, text string, images 
 	for _, img := range images {
 		mime := http.DetectContentType(img.Data)
 		if !strings.HasPrefix(mime, "image/") {
-			return fmt.Errorf("codex: invalid desktop image type")
+			return nil, fmt.Errorf("codex: invalid desktop image type")
 		}
 		input = append(input, map[string]string{"type": "image", "url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)})
 	}
 	if len(input) == 0 {
-		return fmt.Errorf("codex: empty desktop input")
+		return nil, fmt.Errorf("codex: empty desktop input")
+	}
+	return input, nil
+}
+
+func (a *Agent) DesktopSteer(ctx context.Context, id, turn, text string, images []core.ImageAttachment) error {
+	input, err := desktopInput(text, images)
+	if err != nil {
+		return err
 	}
 	return a.withDesktopTurn(ctx, id, turn, func(c *desktopRPC) error {
 		var result struct{ TurnID string }

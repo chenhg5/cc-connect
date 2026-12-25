@@ -191,3 +191,96 @@ func TestDesktopBrowsingOnlySendsReadRPCs(t *testing.T) {
 		}
 	}
 }
+
+func TestDesktopHistoryVisibleItemsAndTurnPagination(t *testing.T) {
+	a := desktopFixture(t, func(method string, p desktopMap) desktopMap {
+		switch method {
+		case "thread/list":
+			return desktopMap{"data": []desktopMap{{"id": "mine", "status": desktopMap{"type": "active", "activeFlags": []string{"waitingOnApproval"}}}}}
+		case "thread/turns/list":
+			if p["limit"] != float64(3) || p["sortDirection"] != "desc" {
+				t.Error(p)
+			}
+			return desktopMap{"data": []desktopMap{{"id": "a", "status": "inProgress"}, {"id": "b", "status": "failed"}, {"id": "c", "status": "completed"}}, "nextCursor": "older"}
+		case "thread/items/list":
+			if p["deferImages"] != true || p["sortDirection"] != "asc" || p["deferOutput"] == nil {
+				t.Error(p)
+			}
+			row := func(item desktopMap) desktopMap { return desktopMap{"turnId": p["turnId"], "item": item} }
+			if p["cursor"] == "page2" {
+				return desktopMap{"data": []desktopMap{row(desktopMap{"type": "agentMessage", "text": "answer end"})}}
+			}
+			return desktopMap{"data": []desktopMap{
+				row(desktopMap{"type": "userMessage", "content": []desktopMap{{"type": "text", "text": "question"}}}),
+				row(desktopMap{"type": "reasoning", "text": "private"}),
+				row(desktopMap{"type": "commandExecution", "text": "private"}),
+				row(desktopMap{"type": "agentMessage", "text": "progress"}),
+			}, "nextCursor": "page2"}
+		default:
+			t.Errorf("unexpected %s", method)
+		}
+		return nil
+	})
+	turns, more, err := a.DesktopHistory(context.Background(), "mine", false, 0)
+	if err != nil || len(turns) != 3 || !more || !turns[0].Waiting || turns[1].Status != "failed" || turns[0].Transcript != "👤 question\n💬 progress\n💬 answer end" {
+		t.Fatal(turns, more, err)
+	}
+}
+
+func TestDesktopContinuePolicyAndTurnRace(t *testing.T) {
+	var started, reads atomic.Int32
+	var changed, replace atomic.Bool
+	a := desktopFixture(t, func(method string, p desktopMap) desktopMap {
+		thread := desktopMap{"id": "mine", "cwd": "/work", "status": desktopMap{"type": "idle"}, "canAcceptDirectInput": true}
+		switch method {
+		case "thread/list":
+			return desktopMap{"data": []desktopMap{thread}}
+		case "thread/turns/list":
+			turn := "old"
+			if replace.Load() && reads.Add(1) > 1 {
+				turn = "replacement"
+			}
+			return desktopMap{"data": []desktopMap{{"id": turn, "status": "completed"}}}
+		case "thread/resume":
+			if len(p) != 2 || p["threadId"] != "mine" || p["excludeTurns"] != true {
+				t.Error("overridden session settings")
+			}
+			sandbox := "readOnly"
+			if changed.Load() {
+				sandbox = "dangerFullAccess"
+			}
+			return desktopMap{"thread": thread, "cwd": "/work", "approvalPolicy": "on-request", "sandbox": desktopMap{"type": sandbox}}
+		case "turn/start":
+			if len(p) != 2 || p["threadId"] != "mine" || len(p["input"].([]any)) != 2 {
+				t.Error("unexpected start params")
+			}
+			started.Add(1)
+			return desktopMap{"turn": desktopMap{"id": "next"}}
+		default:
+			t.Error(method)
+		}
+		return nil
+	})
+	send := func(policy string) (string, error) {
+		return a.DesktopContinue(context.Background(), core.DesktopSession{ID: "mine", Dir: "/work"}, "old", policy, "test", []core.ImageAttachment{{Data: []byte("\x89PNG\r\n\x1a\n")}})
+	}
+	_, err := send("")
+	var review *core.DesktopPolicyReview
+	if !errors.As(err, &review) || started.Load() != 0 || !strings.Contains(review.Policy, "readOnly") {
+		t.Fatal(err)
+	}
+	original := review.Policy
+	changed.Store(true)
+	if _, err = send(original); !errors.As(err, &review) || started.Load() != 0 {
+		t.Fatal("policy change accepted")
+	}
+	changed.Store(false)
+	replace.Store(true)
+	if _, err = send(original); !errors.Is(err, core.ErrDesktopStale) || started.Load() != 0 {
+		t.Fatal("replaced turn accepted")
+	}
+	replace.Store(false)
+	if id, err := send(original); err != nil || id != "next" || started.Load() != 1 {
+		t.Fatal(id, err)
+	}
+}
