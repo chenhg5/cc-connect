@@ -1142,3 +1142,70 @@ func TestNewParsesWakeWords(t *testing.T) {
 		t.Fatalf("wakeWords = %v, want [a b]", got)
 	}
 }
+
+// Regression test for commands dropped when a newline follows the mention:
+// the command end was found with strings.Index(text, " "), so "/new@mybot\n..."
+// produced the target "mybot\n..." and the group message was discarded.
+func TestIsDirectedAtBot_CommandEndsAtAnyWhitespace(t *testing.T) {
+	p := &Platform{token: "token", httpClient: &http.Client{}}
+	p.selfUser = &models.User{ID: 42, Username: "mybot"}
+
+	tests := []struct {
+		name string
+		msg  *models.Message
+		want bool
+	}{
+		{
+			name: "command @mybot followed by newline",
+			msg: &models.Message{
+				Text: "/new@mybot\nsome text",
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 10},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "command @otherbot followed by newline",
+			msg: &models.Message{
+				Text: "/new@otherbot\nsome text",
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 13},
+				},
+			},
+			want: false,
+		},
+		{
+			name: "command @mybot followed by tab",
+			msg: &models.Message{
+				Text: "/new@mybot\tsome text",
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 10},
+				},
+			},
+			want: true,
+		},
+		{
+			name: "command without @suffix followed by newline",
+			msg: &models.Message{
+				Text: "/new\nsome text",
+				Chat: models.Chat{ID: 1, Type: models.ChatTypeGroup},
+				Entities: []models.MessageEntity{
+					{Type: models.MessageEntityTypeBotCommand, Offset: 0, Length: 4},
+				},
+			},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := p.isDirectedAtBot(tt.msg); got != tt.want {
+				t.Fatalf("isDirectedAtBot() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
