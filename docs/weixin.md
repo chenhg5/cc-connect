@@ -85,6 +85,7 @@ token = "ilink_bot_bearer_token"       # 必填；扫码或 bind 写入
 # attachment_wait = "off"             # 可选：附件等待模式，"off"（默认）| "next"（详见下文）
 # attachment_wait_secs = 20           # 可选："next" 超时单独分发秒数（默认 20，上限 3600）
 # inbound_coalesce_window_ms = 0      # 可选：连续入站短合批窗口（毫秒，0..60000）；转发文字可能早于 zip/大文件到达时可设为 5000
+# display_mode = "quiet"              # 默认 "quiet"：隐藏中间思考/工具进度以防触发 ilink ret=-2 限流；可选 "compact" / "full" / "inherit"
 ```
 
 ### `allow_from`

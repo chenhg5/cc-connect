@@ -1827,6 +1827,9 @@ app_secret = "your-feishu-app-secret"
 # attachment_wait_secs = 20                    # Optional for "next": dispatch staged attachments alone on timeout (default 20s, max 3600s) / "next" 超时单独分发（默认 20 秒，上限 3600）
 # inbound_coalesce_window_ms = 0               # Optional short merge window (ms, 0..60000) for consecutive messages; set e.g. 5000 if forwarded text arrives before large zip/files
 #                                              # 可选入站短合批窗口（毫秒，0..60000）；若转发文字比大 zip/文件先到，可设为如 5000
+# display_mode = "quiet"                       # "quiet" (default: suppress thinking/tool progress to avoid ilink ret=-2 burst throttle),
+#                                              # "compact", "full", or "inherit" (follow [display])
+#                                              # 默认 "quiet"：抑制中间思考与工具进度消息以防触发 ilink ret=-2 突发限流；可选 "compact" / "full" / "inherit"
 #
 # Send-volume quota vs ilink's burst throttle (sendMessage ret=-2 "prepare failed"):
 # the gateway throttles the bot after roughly 5-6 separate messages within a short

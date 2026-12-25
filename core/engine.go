@@ -1264,6 +1264,29 @@ func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
 	e.display = cfg
 }
 
+func (e *Engine) displayForPlatform(p Platform) DisplayCfg {
+	cfg := e.display
+	provider, ok := p.(DisplayModeProvider)
+	if !ok || provider == nil {
+		return cfg
+	}
+	switch strings.ToLower(strings.TrimSpace(provider.DisplayModeOverride())) {
+	case "quiet":
+		cfg.Mode = "quiet"
+		cfg.ThinkingMessages = false
+		cfg.ToolMessages = false
+	case "compact":
+		cfg.Mode = "compact"
+		cfg.ThinkingMessages = false
+		cfg.ToolMessages = false
+	case "full":
+		cfg.Mode = "full"
+		cfg.ThinkingMessages = true
+		cfg.ToolMessages = true
+	}
+	return cfg
+}
+
 // SetInstantReply configures the immediate confirmation reply.
 func (e *Engine) SetInstantReply(cfg InstantReplyCfg) {
 	e.instantReply = cfg
@@ -7872,16 +7895,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var lastNarration string
 	var previewCfg StreamPreviewCfg
 	// resetNarration reads the narration setting for a turn: /display can
-	// switch the mode between the turns of one loop.
-	resetNarration := func() {
-		narrationMode = e.narrationInProgress()
+	// switch the mode between the turns of one loop, and per-platform
+	// DisplayModeProvider overrides (e.g. "quiet") take precedence.
+	resetNarration := func(p Platform) {
+		narrationMode = narrationInProgressFor(e.displayForPlatform(p))
 		lastNarration = ""
 		previewCfg = e.streamPreview
 		if narrationMode {
 			previewCfg.Enabled = false
 		}
 	}
-	resetNarration()
+	resetNarration(state.platform)
 	sp := newStreamPreview(previewCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
 	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
 	// sendSegment surfaces a text segment that a tool call, thinking block
@@ -8146,14 +8170,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		state.mu.Lock()
 		p := state.platform
 		state.mu.Unlock()
+		disp := e.displayForPlatform(p)
 
 		// main codebase has no per-session quiet flag; pr309 referenced
-		// sessionQuiet which we drop. e.display.ThinkingMessages /
+		// sessionQuiet which we drop. disp.ThinkingMessages /
 		// ToolMessages handle user-level quiet in the fallback branches.
 		richCardSupporter, hasRichCard := p.(RichCardSupporter)
 		// Card 2.0 rich-card path is opt-in via [display] mode = "rich".
 		// Default "legacy" keeps upstream behavior for all platforms.
-		if e.display.CardMode != "rich" {
+		if disp.CardMode != "rich" {
 			hasRichCard = false
 		}
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
@@ -8201,11 +8226,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if hasRichCard {
 				// When thinking messages are suppressed, skip card creation.
-				if !e.display.ThinkingMessages {
+				if !disp.ThinkingMessages {
 					silentBoundary = len(textParts)
 					break
 				}
-				if thinking := strings.TrimSpace(truncateIf(event.Content, e.display.ThinkingMaxLen)); thinking != "" {
+				if thinking := strings.TrimSpace(truncateIf(event.Content, disp.ThinkingMaxLen)); thinking != "" {
 					toolSteps = append(toolSteps, ToolStep{
 						Kind:    ToolStepKindThinking,
 						Name:    "Thinking",
@@ -8234,9 +8259,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When thinking messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ThinkingMessages && len(textParts) > segmentStart {
+			if !disp.ThinkingMessages && len(textParts) > segmentStart {
 				silentBoundary = len(textParts)
-				if e.display.Mode == "quiet" {
+				if disp.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
 					}
@@ -8252,10 +8277,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				silentHold = false
 			}
-			if e.display.ThinkingMessages && event.Content != "" {
+			if disp.ThinkingMessages && event.Content != "" {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
-					cardThinkingText = truncateIf(event.Content, e.display.ThinkingMaxLen)
+					cardThinkingText = truncateIf(event.Content, disp.ThinkingMaxLen)
 					if !state.backgroundState() {
 						_ = streamCard.Update(e.ctx, buildStreamCardContent(cardThinkingText, cardToolCalls, cardAnswerText.String()))
 					}
@@ -8276,7 +8301,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				if previewActive {
 					sp.detachPreview() // keep frozen preview visible as permanent message
 				}
-				preview := truncateIf(event.Content, e.display.ThinkingMaxLen)
+				preview := truncateIf(event.Content, disp.ThinkingMaxLen)
 				thinkingMsg := fmt.Sprintf(e.i18n.T(MsgThinking), preview)
 				if !cp.AppendEvent(ProgressEntryThinking, preview, "", thinkingMsg) {
 					if progressStyleForTarget(p, replyCtx) == progressStyleLegacy {
@@ -8292,11 +8317,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 			if hasRichCard {
 				// When tool messages are suppressed, skip card updates on tool events.
-				if !e.display.ToolMessages {
+				if !disp.ToolMessages {
 					silentBoundary = len(textParts)
 					break
 				}
-				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), e.display.ToolMaxLen))
+				toolSteps = appendToolStep(toolSteps, event.ToolName, truncateIf(formatToolInput(event.ToolName, event.ToolInput), disp.ToolMaxLen))
 				if cardMessageID == nil {
 					card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 					if starter, ok := p.(PreviewStarter); ok {
@@ -8318,9 +8343,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool messages are hidden, behavior depends on display mode:
 			//   quiet:   append separator to keep all text in one card
 			//   compact: freeze+detach to split text into separate cards
-			if !e.display.ToolMessages && len(textParts) > segmentStart {
+			if !disp.ToolMessages && len(textParts) > segmentStart {
 				silentBoundary = len(textParts)
-				if e.display.Mode == "quiet" {
+				if disp.Mode == "quiet" {
 					if sp.canPreview() && sp.appendSeparator("\n\n") {
 						textParts = append(textParts, "\n\n")
 					}
@@ -8336,12 +8361,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				silentHold = false
 			}
-			if e.display.ToolMessages {
+			if disp.ToolMessages {
 				// --- StreamingCard path ---
 				if streamCard != nil && !streamCard.Failed() {
 					toolInput := formatToolInput(event.ToolName, event.ToolInput)
 					if toolInput != event.ToolInput {
-						toolInput = truncateIf(toolInput, e.display.ToolMaxLen)
+						toolInput = truncateIf(toolInput, disp.ToolMaxLen)
 					}
 					var formattedInput string
 					if toolInput == "" {
@@ -8388,7 +8413,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				toolInput := formatToolInput(event.ToolName, event.ToolInput)
 				if toolInput != event.ToolInput {
-					toolInput = truncateIf(toolInput, e.display.ToolMaxLen)
+					toolInput = truncateIf(toolInput, disp.ToolMaxLen)
 				}
 				var formattedInput string
 				if toolInput == "" {
@@ -8412,7 +8437,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// Truncate the tool input that goes into the progress card payload so
 				// tool_max_len applies uniformly to progress_style=card, matching
 				// the rich-card path. event.ToolInput itself is left untouched.
-				cardToolInput := truncateIf(toolInput, e.display.ToolMaxLen)
+				cardToolInput := truncateIf(toolInput, disp.ToolMaxLen)
 				if !cp.AppendEvent(ProgressEntryToolUse, cardToolInput, event.ToolName, toolMsg) {
 					// Compact/card progress is best-effort. If its editable card
 					// fails, do not turn every subsequent tool event into a new
@@ -8429,17 +8454,17 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if state.backgroundState() {
 				break
 			}
-			if e.display.ToolMessages {
+			if disp.ToolMessages {
 				result := strings.TrimSpace(event.ToolResult)
 				if result == "" {
 					result = strings.TrimSpace(event.Content)
 				}
 				if result != "" {
-					result = truncateIf(result, e.display.ToolMaxLen)
+					result = truncateIf(result, disp.ToolMaxLen)
 				}
 				if result != "" || event.ToolStatus != "" || event.ToolExitCode != nil || event.ToolSuccess != nil {
 					if hasRichCard {
-						toolSteps = mergeRichToolResult(toolSteps, event, result, e.display.ToolMaxLen)
+						toolSteps = mergeRichToolResult(toolSteps, event, result, disp.ToolMaxLen)
 						if cardMessageID == nil {
 							card := buildResolvedRichCard(CardStatusWorking, "", toolSteps, richCardText(), true, e.composeRichStatusFooter(true, turnStart, e.agent, agentSession, state.workspaceDir))
 							if starter, ok := p.(PreviewStarter); ok {
@@ -8484,7 +8509,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// A snapshot replaces the draft only. EventText remains the sole
 			// source of answer segments for history and final delivery.
 			preview := event.Content
-			if e.display.HideAgentFooter {
+			if disp.HideAgentFooter {
 				preview = stripAgentFooterLines(preview)
 			}
 			preview, _ = stripTrailingSilent(preview)
@@ -8497,7 +8522,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventText:
 			content := event.Content
-			if e.display.HideAgentFooter {
+			if disp.HideAgentFooter {
 				content = stripAgentFooterLines(content)
 			}
 			if state.backgroundState() {
@@ -8805,7 +8830,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if isAskQuestion {
 				e.sendLaneQuestion(state, p, replyCtx, event.Questions, 0, syncQuestionID(pending), pending.QuestionQuoteID)
 			} else if pending.review == nil {
-				permLimit := e.display.ToolMaxLen
+				permLimit := disp.ToolMaxLen
 				if permLimit > 0 {
 					permLimit = permLimit * 8 / 5
 				}
@@ -8950,7 +8975,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.mu.Unlock()
 
 			fullResponse := event.Content
-			if e.display.HideAgentFooter {
+			if disp.HideAgentFooter {
 				fullResponse = stripAgentFooterLines(fullResponse)
 			}
 			// Rich cards stream every text segment into one body. Some agents put
@@ -8959,7 +8984,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// store an incomplete assistant turn in history.
 			if hasRichCard && partialText != "" {
 				streamedText := partialText
-				if e.display.HideAgentFooter {
+				if disp.HideAgentFooter {
 					streamedText = stripAgentFooterLines(streamedText)
 				}
 				if !isSilentReply(fullResponse) && len(streamedText) > len(fullResponse) &&
@@ -8970,7 +8995,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			if len(textParts) > 0 && segmentStart == 0 && !disp.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
@@ -9132,7 +9157,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 			isSilent := isSilentReply(baseResponse)
 			if !isSilent {
-				if stripped, ok := stripTrailingSilentWithBoundary(baseResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
+				if stripped, ok := stripTrailingSilentWithBoundary(baseResponse, textParts, silentBoundary, disp.HideAgentFooter); ok {
 					if strings.TrimSpace(stripped) == "" {
 						isSilent = true
 					} else {
@@ -9420,7 +9445,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						// The remainder bypasses the baseResponse NO_REPLY handling
 						// above, so strip a trailing silent marker here too or a
 						// "Done.\nNO_REPLY" tail would leak to the chat and TTS.
-						unsent = stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
+						unsent = stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, disp.HideAgentFooter)
 					}
 					if commentaryTextSurfaced {
 						// Flushed commentary was already delivered: voice only the
@@ -9694,7 +9719,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				queuedRenderer := func(content string) string {
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
-				resetNarration()
+				resetNarration(queued.platform)
 				sp = newStreamPreview(previewCfg, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
 				sp.setSuppressed(&state.background)
 				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
@@ -9858,6 +9883,7 @@ channelClosed:
 		state.mu.Lock()
 		p := state.platform
 		state.mu.Unlock()
+		disp := e.displayForPlatform(p)
 
 		fullResponse := strings.Join(textParts, "")
 		session.AddHistoryWithMsgID("assistant", fullResponse, msgID)
@@ -9879,7 +9905,7 @@ channelClosed:
 			slog.Info("silent reply suppressed (channel closed)", "session", session.ID)
 			return
 		}
-		if stripped, ok := stripTrailingSilentWithBoundary(fullResponse, textParts, silentBoundary, e.display.HideAgentFooter); ok {
+		if stripped, ok := stripTrailingSilentWithBoundary(fullResponse, textParts, silentBoundary, disp.HideAgentFooter); ok {
 			if strings.TrimSpace(stripped) == "" {
 				sp.discard()
 				return
@@ -9890,7 +9916,7 @@ channelClosed:
 		if (toolCount > 0 && segmentStart > 0) || commentaryTextSurfaced || (narrationMode && segmentStart > 0) {
 			sp.discard()
 			if segmentStart < len(textParts) {
-				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, e.display.HideAgentFooter)
+				unsent := stripSilentRemainder(textParts[segmentStart:], silentBoundary-segmentStart, disp.HideAgentFooter)
 				if unsent != "" {
 					for _, chunk := range SplitMessageCodeFenceAware(unsent, maxPlatformMessageLen) {
 						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
