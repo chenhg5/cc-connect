@@ -248,6 +248,12 @@ func (p *Platform) downloadContent(messageID string) ([]byte, error) {
 		return nil, err
 	}
 	defer resp.Body.Close()
+	// Only a 200 carries the user's media. LINE answers 202 while a large file
+	// is still being prepared, and 404 or 410 when there is nothing to get.
+	if resp.StatusCode != http.StatusOK {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return nil, core.HTTPError("line: download content", resp.StatusCode, body, p.channelToken)
+	}
 	return io.ReadAll(resp.Body)
 }
 
