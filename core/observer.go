@@ -2,6 +2,7 @@ package core
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -116,8 +117,69 @@ type sessionObserver struct {
 	projectDir string
 	target     ObserverTarget
 	channelID  string
-	offsets    map[string]int64 // file path -> last read offset
+	tails      map[string]tailState // file path -> read position
 	mu         sync.Mutex
+}
+
+const (
+	// maxObservedRecord caps one JSONL record. Longer ones (e.g. a session
+	// entry with a large embedded image) are skipped.
+	maxObservedRecord = 1 << 20
+
+	// maxTailHead caps how much of the first record is kept in tailState.
+	maxTailHead = 4096
+)
+
+// tailState is the read position in one session file.
+type tailState struct {
+	offset int64  // just past the last complete record that was handled
+	head   []byte // start of the file's first record, to tell whether the content is still the same
+}
+
+// tailFromEnd returns the state for a file whose complete records are not to be
+// forwarded.
+func tailFromEnd(path string) (tailState, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return tailState{}, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return tailState{}, err
+	}
+	offset, err := lastRecordEnd(f, info.Size())
+	if err != nil {
+		return tailState{}, err
+	}
+	head, err := readTailHead(f)
+	return tailState{offset: offset, head: head}, err
+}
+
+// lastRecordEnd returns the offset just past the last newline within size bytes.
+func lastRecordEnd(f io.ReaderAt, size int64) (int64, error) {
+	buf := make([]byte, 64*1024)
+	for end := size; end > 0; {
+		start := max(end-int64(len(buf)), 0)
+		chunk := buf[:end-start]
+		if _, err := f.ReadAt(chunk, start); err != nil {
+			return 0, err
+		}
+		if i := bytes.LastIndexByte(chunk, '\n'); i >= 0 {
+			return start + int64(i) + 1, nil
+		}
+		end = start
+	}
+	return 0, nil
+}
+
+// readTailHead returns the first record, cut at maxTailHead bytes.
+func readTailHead(f io.ReaderAt) ([]byte, error) {
+	head, err := io.ReadAll(io.NewSectionReader(f, 0, maxTailHead))
+	if i := bytes.IndexByte(head, '\n'); i >= 0 {
+		head = head[:i+1]
+	}
+	return head, err
 }
 
 func newSessionObserver(projectDir string, target ObserverTarget, channelID string) *sessionObserver {
@@ -125,7 +187,7 @@ func newSessionObserver(projectDir string, target ObserverTarget, channelID stri
 		projectDir: projectDir,
 		target:     target,
 		channelID:  channelID,
-		offsets:    make(map[string]int64),
+		tails:      make(map[string]tailState),
 	}
 }
 
@@ -159,11 +221,11 @@ func (o *sessionObserver) initOffsets() {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	for _, f := range files {
-		info, err := os.Stat(f)
+		state, err := tailFromEnd(f)
 		if err != nil {
 			continue
 		}
-		o.offsets[f] = info.Size()
+		o.tails[f] = state
 	}
 }
 
@@ -176,70 +238,105 @@ func (o *sessionObserver) poll(ctx context.Context) {
 	}
 	for _, f := range files {
 		o.mu.Lock()
-		offset, known := o.offsets[f]
+		state, known := o.tails[f]
+		o.mu.Unlock()
 		if !known {
 			// New file appeared — start at EOF so we do not replay pre-existing
 			// session history that was already on disk when we first saw the file.
-			offset = 0
-			if info, err := os.Stat(f); err == nil {
-				offset = info.Size()
+			if state, err = tailFromEnd(f); err != nil {
+				continue
 			}
-			o.offsets[f] = offset
 		}
-		o.mu.Unlock()
 
-		newOffset := o.tailFile(ctx, f, offset)
+		state = o.tailFile(ctx, f, state)
 		o.mu.Lock()
-		o.offsets[f] = newOffset
+		o.tails[f] = state
 		o.mu.Unlock()
 	}
 }
 
-// tailFile reads new lines from a JSONL file starting at offset.
-// Returns the new offset after reading.
-func (o *sessionObserver) tailFile(ctx context.Context, path string, offset int64) int64 {
+// tailFile forwards the complete records added since state and returns the new
+// state. The offset always sits between two records, so one that is still being
+// written is picked up by a later poll.
+func (o *sessionObserver) tailFile(ctx context.Context, path string, state tailState) tailState {
 	f, err := os.Open(path)
 	if err != nil {
-		return offset
+		return state
 	}
 	defer f.Close()
 
+	retry := func(err error) tailState {
+		slog.Warn("observe: read failed; retrying on next poll", "path", path, "error", err)
+		return state
+	}
 	info, err := f.Stat()
-	if err != nil || info.Size() <= offset {
-		return offset
+	if err != nil {
+		return retry(err)
+	}
+	if info.Size() == state.offset || info.Size() == 0 {
+		// Nothing new. An empty file may be in the middle of a rewrite, so keep
+		// the state to compare with what comes next.
+		return state
+	}
+	head, err := readTailHead(f)
+	if err != nil {
+		return retry(err)
+	}
+	if n := min(len(head), len(state.head)); !bytes.Equal(head[:n], state.head[:n]) {
+		// Truncated and rewritten, or replaced: none of this was read yet.
+		state.offset = 0
+	} else if info.Size() < state.offset {
+		// The same session with records taken out. Go on from its new end
+		// instead of sending the whole history again.
+		end, err := lastRecordEnd(f, info.Size())
+		if err != nil {
+			return retry(err)
+		}
+		state.offset = end
+	}
+	state.head = head
+	if _, err := f.Seek(state.offset, io.SeekStart); err != nil {
+		return retry(err)
 	}
 
-	if _, err := f.Seek(offset, io.SeekStart); err != nil {
-		return offset
-	}
-
-	scanner := bufio.NewScanner(f)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1*1024*1024)
-
-	for scanner.Scan() {
-		line := scanner.Bytes()
-
-		obs := parseObservationLine(line)
-		if obs == nil || obs.text == "" {
+	reader := bufio.NewReaderSize(f, 64*1024)
+	for {
+		record, size, err := readObservedRecord(reader)
+		if err == io.EOF {
+			return state
+		}
+		if err != nil {
+			return retry(err)
+		}
+		state.offset += size
+		if record == nil {
+			slog.Warn("observe: skipping oversized record", "path", path, "bytes", size)
 			continue
 		}
-
-		o.forward(ctx, obs)
+		if obs := parseObservationLine(record); obs != nil && obs.text != "" {
+			o.forward(ctx, obs)
+		}
 	}
+}
 
-	// Use file size as new offset when we've read to EOF cleanly.
-	// This avoids offset drift from line-length calculation (e.g. \r\n vs \n).
-	if err := scanner.Err(); err != nil {
-		// A JSONL line exceeded the scanner buffer cap (e.g. a Claude Code
-		// session entry containing a large embedded image / base64 payload).
-		// Returning the original offset here would cause the next poll to
-		// re-forward every line preceding the oversize one, every tick,
-		// forever. Advance past the file we've already seen instead — at
-		// the cost of skipping lines appended between this poll and the
-		// next, which is rare and recoverable.
-		slog.Warn("observe: scanner error during tail; advancing offset to avoid duplicate forwards", "path", path, "err", err)
+// readObservedRecord reads one newline-terminated record and its size in bytes.
+// The record is nil when it exceeds maxObservedRecord. An error means that the
+// input ended, or failed, before the newline.
+func readObservedRecord(r *bufio.Reader) ([]byte, int64, error) {
+	var record []byte
+	var size int64
+	for {
+		chunk, err := r.ReadSlice('\n')
+		size += int64(len(chunk))
+		if size <= maxObservedRecord {
+			record = append(record, chunk...)
+		} else {
+			record = nil
+		}
+		if err != bufio.ErrBufferFull {
+			return record, size, err
+		}
 	}
-	return info.Size()
 }
 
 // forward sends a parsed observation to the target platform.
