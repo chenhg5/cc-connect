@@ -683,21 +683,21 @@
     {
       "name": "uberllm",
       "display_name": "MartLLM",
-      "description": "MartLLM (formerly UberLLM): one prepaid, pay-as-you-go key for Claude, GPT, DeepSeek, Qwen and other models over OpenAI- and Anthropic-compatible APIs.",
-      "description_zh": "MartLLM（原 UberLLM）：一个预付费、按量计费的密钥，通过 OpenAI 和 Anthropic 兼容 API 使用 Claude、GPT、DeepSeek、Qwen 等模型。",
+      "description": "MartLLM (formerly UberLLM): one prepaid, pay-as-you-go key for DeepSeek, Gemini, Qwen, GLM and other models over OpenAI- and Anthropic-compatible APIs.",
+      "description_zh": "MartLLM（原 UberLLM）：一个预付费、按量计费的密钥，通过 OpenAI 和 Anthropic 兼容 API 使用 DeepSeek、Gemini、Qwen、GLM 等模型。",
       "features": ["OpenAI Compatible", "Anthropic Compatible", "Pay As You Go"],
       "tier": 3,
       "website": "https://martllm.com/?ref=agent:cc-connect",
       "agents": {
         "claudecode": {
           "base_url": "https://api.martllm.com",
-          "model": "anthropic/claude-sonnet-5.5",
-          "models": ["anthropic/claude-sonnet-5.5", "anthropic/claude-opus-5.5", "anthropic/claude-haiku-5.5"]
+          "model": "deepseek/deepseek-v4-pro",
+          "models": ["deepseek/deepseek-v4-pro", "deepseek/deepseek-v4.1-flash", "google/gemini-3.7-flash"]
         },
         "codex": {
           "base_url": "https://api.martllm.com/v1",
-          "model": "openai/gpt-6.2-sol",
-          "models": ["openai/gpt-6.2-sol", "openai/gpt-6.2-astra", "openai/gpt-6.1-terra", "openai/gpt-5.4-mini"],
+          "model": "deepseek/deepseek-v4.1-flash",
+          "models": ["deepseek/deepseek-v4.1-flash", "deepseek/deepseek-v4-pro", "qwen/qwen3-coder"],
           "codex_config": { "wire_api": "responses" }
         },
         "opencode": {

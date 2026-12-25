@@ -88,7 +88,7 @@ func TestProviderPresetsIncludesMartLLM(t *testing.T) {
 	if claude.BaseURL != "https://api.martllm.com" {
 		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
 	}
-	if claude.Model != "anthropic/claude-sonnet-5.5" {
+	if claude.Model != "deepseek/deepseek-v4-pro" {
 		t.Fatalf("claudecode model = %q", claude.Model)
 	}
 
@@ -99,7 +99,7 @@ func TestProviderPresetsIncludesMartLLM(t *testing.T) {
 	if codex.BaseURL != "https://api.martllm.com/v1" {
 		t.Fatalf("codex base_url = %q", codex.BaseURL)
 	}
-	if codex.Model != "openai/gpt-6.2-sol" {
+	if codex.Model != "deepseek/deepseek-v4.1-flash" {
 		t.Fatalf("codex model = %q", codex.Model)
 	}
 	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
