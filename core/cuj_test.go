@@ -4116,3 +4116,102 @@ func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
 		waitForReply(t, p, "second decision: deny")
 	})
 }
+
+// Desktop selection is separate from the bot's personal session history.
+type desktopTestPlatform struct{ stubPlatformEngine }
+
+func (p *desktopTestPlatform) DesktopOwner(m *Message) bool {
+	return m.UserID == "owner" && m.ReplyCtx == "private"
+}
+
+type desktopTestAgent struct{ stubAgent }
+
+func (*desktopTestAgent) DesktopSessions(_ context.Context, archived bool) ([]DesktopSession, error) {
+	if archived {
+		return []DesktopSession{{ID: "old", Title: "archived task"}}, nil
+	}
+	return []DesktopSession{{ID: "thread-1234567890", Title: "runner", Dir: "/work/project", Active: true}, {ID: "saved", Title: "idle task"}}, nil
+}
+func (*desktopTestAgent) DesktopRead(_ context.Context, id string, _ bool, n int) (DesktopTurn, error) {
+	return DesktopTurn{ID: "turn-abcdefghij", Active: id == "thread-1234567890", Answer: fmt.Sprintf("answer-%d", n)}, nil
+}
+func (*desktopTestAgent) DesktopSteer(_ context.Context, id, turn, text string, imgs []ImageAttachment) error {
+	if id != "thread-1234567890" || turn != "turn-abcdefghij" || text != "fix layout" || len(imgs) != 1 {
+		return ErrDesktopStale
+	}
+	return nil
+}
+func (*desktopTestAgent) DesktopInterrupt(_ context.Context, id, turn string) error {
+	if id != "thread-1234567890" || turn != "turn-abcdefghij" {
+		return ErrDesktopStale
+	}
+	return nil
+}
+
+func TestCUJ_B90_DesktopTakeoverPrivateTurn(t *testing.T) {
+	p := &desktopTestPlatform{stubPlatformEngine{n: "private"}}
+	e := NewEngine("project", &desktopTestAgent{}, []Platform{p}, t.TempDir()+"/s.json", LangEnglish)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	send := func(chat, user, text, want string) {
+		t.Helper()
+		before := len(p.getSent())
+		msg := &Message{SessionKey: "private:" + chat + ":" + user, Platform: p.Name(), UserID: user, ReplyCtx: chat, Content: text}
+		if text == "fix layout" {
+			msg.Images = []ImageAttachment{{Data: []byte("image")}}
+		}
+		e.ReceiveMessage(p, msg)
+		sent := p.getSent()
+		if len(sent) <= before || !strings.Contains(sent[len(sent)-1], want) {
+			t.Fatalf("%s: wanted %q, got %q", text, want, sent)
+		}
+	}
+	send("group", "owner", "/pc", "restricted")
+	send("private", "stranger", "/pc", "restricted")
+	send("private", "owner", "/pc", "idle task")
+	send("private", "owner", "/pc archive", "archived task")
+	send("private", "owner", "/pc show saved 2", "answer-1")
+	send("private", "owner", "/pc take saved", "unavailable")
+	send("private", "owner", "/pclive", "1234567890")
+	send("private", "owner", "/pc take 1234567890", "Connected")
+	send("private", "owner", "fix layout", "accepted")
+	send("private", "owner", "/pcnow", "answer-0")
+	send("private", "owner", "/pcstop", "/pc stop abcdefghij")
+	send("private", "owner", "/pc stop wrong", "Confirm")
+	send("private", "owner", "/pc stop abcdefghij", "Interruption requested")
+	send("private", "owner", "/pcleave", "Disconnected")
+	send("private", "owner", "/pc now", "No desktop")
+}
+
+func TestCUJ_B91_DesktopCardsReadTakeAndConfirm(t *testing.T) {
+	p, a, send := desktopCardJourney(t)
+	send("/pclive")
+	p.press(t, p.choice(t, "runner"), "Read-only")
+	p.press(t, p.choice(t, "Refresh"), "answer-0")
+	p.press(t, p.choice(t, "Take over"), "Connected")
+	if a.steers.Load() != 0 || a.interrupts.Load() != 0 {
+		t.Fatal("navigation or selection changed the running task")
+	}
+	send("fix layout")
+	if !strings.Contains(strings.Join(p.getSent(), "\n"), "accepted") || a.steers.Load() != 1 {
+		t.Fatal("steer not acknowledged")
+	}
+	p.press(t, p.choice(t, "Request interruption"), "Confirm interruption")
+	if a.interrupts.Load() != 0 {
+		t.Fatal("interrupted without confirmation")
+	}
+	confirm := p.choice(t, "Confirm interruption")
+	p.press(t, confirm, "Interruption requested")
+	if p.handler(confirm) != nil || a.interrupts.Load() != 1 {
+		t.Fatal("repeat interruption")
+	}
+	send("/pcleave")
+	send("/pcnow")
+	sent := p.getSent()
+	if !strings.Contains(sent[len(sent)-1], "No desktop") {
+		t.Fatal(sent)
+	}
+}

@@ -64,7 +64,10 @@ func (p *interactivePlatform) RefreshCard(ctx context.Context, sessionKey string
 		return fmt.Errorf("%s: no tracked card messageID for session %q", p.tag(), sessionKey)
 	}
 
-	cardJSON := renderCard(card, sessionKey)
+	return p.patchCard(ctx, msgID, renderCard(card, sessionKey))
+}
+
+func (p *Platform) patchCard(ctx context.Context, msgID, cardJSON string) error {
 	req := larkim.NewPatchMessageReqBuilder().
 		MessageId(msgID).
 		Body(larkim.NewPatchMessageReqBodyBuilder().
@@ -89,11 +92,16 @@ func (p *interactivePlatform) RefreshCard(ctx context.Context, sessionKey string
 // using the v1 format. Used both for message API (via renderCard) and
 // callback responses (CardActionTriggerResponse).
 func renderCardMap(card *core.Card, sessionKey string) map[string]any {
-	result := map[string]any{
-		"config": map[string]any{
-			"wide_screen_mode": true,
-		},
+	return renderCardMapMode(card, sessionKey, false)
+}
+
+func renderCardMapMode(card *core.Card, sessionKey string, private bool) map[string]any {
+	config := map[string]any{"wide_screen_mode": true}
+	if private {
+		config["enable_forward"] = false
+		config["update_multi"] = true
 	}
+	result := map[string]any{"config": config}
 	if card == nil {
 		return result
 	}
@@ -116,6 +124,10 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 	for _, elem := range card.Elements {
 		switch e := elem.(type) {
 		case core.CardMarkdown:
+			if private {
+				elements = append(elements, map[string]any{"tag": "div", "text": plainText(e.Content)})
+				continue
+			}
 			elements = append(elements, map[string]any{
 				"tag":     "markdown",
 				"content": e.Content,
@@ -125,6 +137,10 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"tag": "hr",
 			})
 		case core.CardActions:
+			if private && len(e.Buttons) == 1 && e.Buttons[0].Extra["input"] == "search" {
+				elements = append(elements, desktopSearchForm(e.Buttons[0]))
+				continue
+			}
 			var actions []map[string]any
 			for _, btn := range e.Buttons {
 				btnType := btn.Type
@@ -178,6 +194,10 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				}
 			}
 		case core.CardListItem:
+			label := map[string]any{"tag": "markdown", "content": e.Text}
+			if private {
+				label = map[string]any{"tag": "div", "text": plainText(e.Text)}
+			}
 			btnType := e.BtnType
 			if btnType == "" {
 				btnType = "default"
@@ -198,12 +218,7 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 						"width":          "weighted",
 						"weight":         5,
 						"vertical_align": "center",
-						"elements": []map[string]any{
-							{
-								"tag":     "markdown",
-								"content": e.Text,
-							},
-						},
+						"elements":       []map[string]any{label},
 					},
 					{
 						"tag":            "column",

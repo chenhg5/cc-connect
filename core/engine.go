@@ -398,6 +398,7 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	desktopControls       sync.Map // private platform + actor → *desktopControl
 	permissionReview      atomic.Pointer[permissionReviewPolicy]
 	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
 	runtimeConfigGen      atomic.Uint64
@@ -3322,6 +3323,9 @@ func (e *Engine) markPlatformUnavailable(p Platform) bool {
 }
 
 func (e *Engine) initPlatformCapabilities(p Platform) {
+	if desktop, ok := p.(DesktopCardPlatform); ok {
+		desktop.SetDesktopCardHandler(func(click DesktopClick) *Card { return e.desktopClick(p, click) })
+	}
 	if registrar, ok := p.(CommandRegistrar); ok {
 		commands, skillsOmitted := e.menuCommandsForPlatform(p.Name())
 		if skillsOmitted && strings.EqualFold(p.Name(), "telegram") {
@@ -3960,6 +3964,10 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
 			return
 		}
+	}
+
+	if !strictVoicePrompt && !strings.HasPrefix(content, "/") && !msg.IsPermissionResponse && e.steerDesktop(p, msg, content) {
+		return
 	}
 
 	// Multi-workspace resolution
@@ -10230,6 +10238,7 @@ var builtinCommands = []struct {
 }{
 	{[]string{"new"}, "new"},
 	{[]string{"list", "sessions"}, "list"},
+	{[]string{"pc", "pclive", "pcnow", "pcstop", "pcleave"}, "pc"},
 	{[]string{"switch"}, "switch"},
 	{[]string{"name", "rename"}, "name"},
 	{[]string{"current"}, "current"},
@@ -10302,6 +10311,7 @@ func isCanonicalBuiltinCommand(name string) bool {
 // short, common words, and an exact custom command or agent skill with the
 // same name must remain reachable via the canonical full name.
 var exactOnlyBuiltinNames = map[string]struct{}{
+	"pc": {}, "pclive": {}, "pcnow": {}, "pcstop": {}, "pcleave": {},
 	"background": {},
 	"bg":         {},
 	"foreground": {},
@@ -11204,6 +11214,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	}
 
 	switch cmdID {
+	case "pc":
+		e.cmdDesktop(p, msg, cmd, args)
 	case "goal":
 		go e.cmdGoal(p, msg, args)
 	case "new":
@@ -15810,15 +15822,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
