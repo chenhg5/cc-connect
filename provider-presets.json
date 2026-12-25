@@ -805,6 +805,26 @@
       }
     },
     {
+      "name": "anubis-router",
+      "display_name": "Anubis Router",
+      "features": ["OpenAI Compatible"],
+      "tier": 3,
+      "website": "https://anubisrouter.com",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.anubisrouter.com/v1",
+          "model": "anthropic/claude-sonnet-5.5",
+          "models": ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5", "openai/gpt-6.2-sol", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash"]
+        },
+        "codex": {
+          "base_url": "https://api.anubisrouter.com/v1",
+          "model": "anthropic/claude-sonnet-5.5",
+          "models": ["anthropic/claude-sonnet-5.5", "anthropic/claude-haiku-5.5", "openai/gpt-6.2-sol", "google/gemini-4-argon", "deepseek/deepseek-v4.1-flash"],
+          "codex_config": { "env_key": "ANUBIS_ROUTER_API_KEY", "wire_api": "chat" }
+        }
+      }
+    },
+    {
       "name": "trustedrouter",
       "display_name": "TrustedRouter",
       "description": "AI gateway with 600+ models from many providers behind one key, through OpenAI and Anthropic compatible APIs.",
