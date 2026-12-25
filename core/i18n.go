@@ -298,6 +298,7 @@ const (
 	MsgDesktopLeave                MsgKey = "desktop_leave"
 	MsgDesktopStop                 MsgKey = "desktop_stop"
 	MsgDesktopInterrupt            MsgKey = "desktop_interrupt"
+	MsgDesktopCallbackUnavailable  MsgKey = "desktop_callback_unavailable"
 	MsgDesktopExpired              MsgKey = "desktop_expired"
 	MsgDesktopDenied               MsgKey = "desktop_denied"
 	MsgDesktopHelp                 MsgKey = "desktop_help"
@@ -2182,6 +2183,13 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "確認中斷",
 		LangJapanese:           "中断を確定",
 		LangSpanish:            "Confirmar interrupción",
+	},
+	MsgDesktopCallbackUnavailable: {
+		LangEnglish:            "Card controls unavailable. Use /pc now to check the selected session.",
+		LangChinese:            "卡片操作暂不可用。请发 /pc now 核对当前会话。",
+		LangTraditionalChinese: "卡片操作暫時無法使用。請傳 /pc now 核對目前會話。",
+		LangJapanese:           "カードを操作できません。/pc now で接続先を確認してください。",
+		LangSpanish:            "Controles no disponibles. Comprueba la sesión con /pc now.",
 	},
 	MsgDesktopExpired: {
 		LangEnglish:            "Card expired. Send /pc to refresh.",

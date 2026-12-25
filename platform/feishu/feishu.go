@@ -945,7 +945,7 @@ func (p *Platform) notifyUnavailable(err error) {
 	handler := p.lifecycleHandler
 	p.mu.Unlock()
 	if handler != nil {
-		handler.OnPlatformUnavailable(p, err)
+		handler.OnPlatformUnavailable(p.dispatchPlatform(), err)
 	}
 }
 
@@ -959,7 +959,9 @@ func (p *Platform) notifyReady() {
 	handler := p.lifecycleHandler
 	p.mu.Unlock()
 	if handler != nil {
-		handler.OnPlatformReady(p)
+		// Initialize capabilities on the same adapter used for incoming
+		// messages. Only the interactive wrapper implements desktop cards.
+		handler.OnPlatformReady(p.dispatchPlatform())
 	}
 }
 

@@ -66,8 +66,8 @@ func (p *Platform) onDesktopCard(event *callback.CardActionTriggerEvent, actor, 
 	handle := p.desktopCardHandler
 	p.mu.RUnlock()
 	if handle == nil || chatID == "" || msgID == "" || token == "" {
-		slog.Warn(p.tag() + ": invalid desktop callback")
-		return toast(core.MsgDesktopExpired, "warning"), nil
+		slog.Warn(p.tag()+": invalid desktop callback", "handler_ready", handle != nil, "has_chat", chatID != "", "has_message", msgID != "", "has_token", token != "")
+		return toast(core.MsgDesktopCallbackUnavailable, "warning"), nil
 	}
 	query, _ := event.Event.Action.FormValue["query"].(string)
 	click := core.DesktopClick{Ref: core.DesktopCardRef{ChatID: chatID, MessageID: msgID}, Actor: actor, Token: token, Query: query}
