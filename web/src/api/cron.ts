@@ -20,8 +20,8 @@ export interface CronJob {
   last_error: string;
 }
 
-export const listCronJobs = (project?: string) =>
-  api.get<{ jobs: CronJob[] }>('/cron', project ? { project } : undefined);
+export const listCronJobs = (project?: string, signal?: AbortSignal) =>
+  api.get<{ jobs: CronJob[] }>('/cron', project ? { project } : undefined, signal);
 export const createCronJob = (body: Partial<CronJob>) => api.post<CronJob>('/cron', body);
 export const updateCronJob = (id: string, fields: Record<string, any>) => api.patch<CronJob>(`/cron/${id}`, fields);
 export const deleteCronJob = (id: string) => api.delete(`/cron/${id}`);

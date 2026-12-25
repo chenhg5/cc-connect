@@ -47,13 +47,14 @@
 <details open>
 <summary>Спонсоры</summary>
 
-[![Kimi](https://gcdn.moonshot.cn/growth-cdn/sponsor/kimi-en.png)](https://www.kimi.com/code/?aff=cc-connect)
+<a href="https://xiu.ai/ru?utm_source=cc_connect&amp;utm_medium=paid_collab&amp;utm_campaign=oss_cc_connect_202612&amp;utm_content=readme_ru">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/sponsors/xiuai-dark.png">
+    <img src="assets/sponsors/xiuai-light.png" alt="XiuAI" width="640">
+  </picture>
+</a>
 
-Благодарим [Kimi](https://www.kimi.com/code/?aff=cc-connect) за поддержку проекта! [Kimi K3](https://www.kimi.com/blog/kimi-k3) — самая мощная модель Moonshot AI и первая в мире открытая модель класса 3T. Благодаря 2.8 триллиона параметров, встроенной поддержке изображений и контекстному окну в 1 миллион токенов K3 показывает передовые результаты в длительных задачах программирования, работе со знаниями и рассуждениях.
-
-С помощью cc-connect можно подключить Kimi CLI, работающий на вашем компьютере, к Feishu/Lark, DingTalk, Telegram, Slack, Discord, WeCom и другим мессенджерам. Где бы вы ни находились, вы можете продолжать работу над локальными проектами через чат: просить Kimi изучать и изменять код, находить причины неполадок, выполнять команды и автоматизировать задачи.
-
-cc-connect уже поддерживает Kimi CLI. Попробуйте **подписку Kimi Code** ([китайский сайт](https://www.kimi.com/code?aff=cc-connect) | [международный сайт](https://www.kimi.ai/code?aff=cc-connect)) или воспользуйтесь **API** на открытой платформе Kimi ([китайский сайт](https://platform.kimi.com?track_id=track-78c5d46574a54286a4ff42f7331272ba&aff=cc-connect) | [международный сайт](https://platform.kimi.ai?track_id=track-dd37b0bea7a64b99b3fe2217b398e20b&aff=cc-connect)).
+**[XiuAI](https://xiu.ai/ru?utm_source=cc_connect&utm_medium=paid_collab&utm_campaign=oss_cc_connect_202612&utm_content=readme_ru)** — XiuAI — мультимодельная API-платформа для разработчиков и команд. Один ключ открывает доступ по нативным интерфейсам к Claude, GPT, Gemini, DeepSeek и другим ведущим моделям, а также к открытым моделям без цензуры на серверах XiuAI. Тарифы на многие флагманские модели ниже опубликованных справочных цен поставщиков, с оплатой по фактическому расходу и без комиссии платформы. Бесплатное настольное приложение XIU настраивает Claude Code и Codex в один клик. Команды могут задавать бюджеты и отслеживать расход по проектам, а корпоративные клиенты — развернуть шлюз в собственной сети. Пользователи CC-Connect могут получить эксклюзивный бонус в размере 1 доллара США через службу поддержки на официальном сайте.
 
 ---
 
@@ -399,7 +400,7 @@ sudo mv cc-connect /usr/local/bin/
 
 ```
 
-**Сборка из исходников (требуется Go 1.22+):**
+**Сборка из исходников (требуется Go 1.26+):**
 
 ```bash
 git clone https://github.com/chenhg5/cc-connect.git
@@ -469,6 +470,7 @@ cc-connect update --pre     # включая предварительные вы
 | Платформа | DingTalk | ✅ Stream — публичный IP-адрес не нужен |
 | Платформа | WPS Xiezuo | ✅ WebSocket — публичный IP-адрес не нужен |
 | Платформа | Telegram | ✅ Long Polling — публичный IP-адрес не нужен |
+| Платформа | MAX | ✅ Long Polling для тестов / HTTPS-вебхук для продакшена |
 | Платформа | Slack | ✅ Socket Mode — публичный IP-адрес не нужен |
 | Платформа | Discord | ✅ Gateway — публичный IP-адрес не нужен |
 | Платформа | Weibo | ✅ WebSocket — публичный IP-адрес не нужен |
@@ -488,6 +490,7 @@ cc-connect update --pre     # включая предварительные вы
 | DingTalk | [docs/dingtalk.md](docs/dingtalk.md) | Stream | Нет |
 | WPS Xiezuo | [docs/wps-xiezuo.md](docs/wps-xiezuo.md) | WebSocket | Нет |
 | Telegram | [docs/telegram.md](docs/telegram.md) | Long Polling | Нет |
+| MAX | [Быстрый старт](docs/max.md) · [Развёртывание](docs/max-webhook.md) | Long Polling / вебхук | Нет для опроса / публичный HTTPS-адрес для вебхука |
 | Slack | [docs/slack.md](docs/slack.md) | Socket Mode | Нет |
 | Google Chat | [docs/googlechat.md](docs/googlechat.md) | Cloud Pub/Sub | Нет |
 | Discord | [docs/discord.md](docs/discord.md) | Gateway | Нет |

@@ -1,9 +1,50 @@
 package core
 
 import (
+	"errors"
 	"sync"
 	"testing"
+	"time"
 )
+
+func TestFormatDurationI18n_AllLanguages(t *testing.T) {
+	tests := []struct {
+		lang                 Language
+		minutes, hours, days string
+	}{
+		{LangEnglish, "2m", "3h 2m", "2d 3h 2m"},
+		{LangChinese, "2分钟", "3小时 2分钟", "2天 3小时 2分钟"},
+		{LangTraditionalChinese, "2分鐘", "3小時 2分鐘", "2天 3小時 2分鐘"},
+		{LangJapanese, "2分", "3時間 2分", "2日 3時間 2分"},
+		{LangSpanish, "2m", "3h 2m", "2 días 3h 2m"},
+	}
+	for _, tc := range tests {
+		t.Run(string(tc.lang), func(t *testing.T) {
+			for _, check := range []struct {
+				duration time.Duration
+				want     string
+			}{
+				{2 * time.Minute, tc.minutes},
+				{3*time.Hour + 2*time.Minute, tc.hours},
+				{51*time.Hour + 2*time.Minute, tc.days},
+			} {
+				if got := formatDurationI18n(check.duration, tc.lang); got != check.want {
+					t.Errorf("formatDurationI18n(%s, %s) = %q, want %q", check.duration, tc.lang, got, check.want)
+				}
+			}
+		})
+	}
+}
+
+func TestAgentTurnReleaseResetUsesLocalizedRetryMessage(t *testing.T) {
+	for _, lang := range []Language{LangEnglish, LangChinese} {
+		e := &Engine{i18n: NewI18n(lang)}
+		got, class := e.agentErrorReply(errors.Join(ErrAgentTurnReleaseReset, errors.New("internal detail")))
+		if class != "agent_turn_release_reset" || got != e.i18n.T(MsgAgentTurnReleaseReset) {
+			t.Fatalf("lang=%s: reply=%q class=%q", lang, got, class)
+		}
+	}
+}
 
 func TestI18n_DefaultLanguage(t *testing.T) {
 	i := NewI18n(LangEnglish)
@@ -59,7 +100,7 @@ func TestI18n_AllKeysHaveEnglish(t *testing.T) {
 
 func TestDetectLanguage(t *testing.T) {
 	tests := []struct {
-		text    string
+		text     string
 		wantLang Language
 	}{
 		// Japanese Hiragana
