@@ -22470,7 +22470,7 @@ func (e *Engine) HandleRelayLive(ctx context.Context, fromProject, sourceSession
 		ReplyCtx:   replyCtx,
 	}
 	prevHistLen := session.HistoryLen()
-	e.processInteractiveMessageWith(platform, msg, session, agent, sessions, iKey, workspaceDir, sourceSessionKey, sourceSessionKey, lockGen)
+	e.processInteractiveMessageWith(platform, msg, session, agent, sessions, iKey, workspaceDir, sourceSessionKey, relaySessionKey, lockGen)
 	stopped := e.takeRelayStopped(iKey)
 	e.cleanupInteractiveState(iKey)
 	if session.HistoryLen() < prevHistLen+2 {
