@@ -1445,12 +1445,19 @@ func (cs *claudeSession) handleResult(raw map[string]any) {
 	}
 	cs.usageMu.Unlock()
 
+	var metadata map[string]any
+	if isCompaction {
+		// Mirror opencode's convention so the engine can surface a
+		// compaction-summary card when the turn completes.
+		metadata = map[string]any{"compaction_continue": true}
+	}
 	evt := core.Event{
 		Type:                     core.EventResult,
 		Content:                  content,
 		SessionID:                cs.CurrentSessionID(),
 		Done:                     !isCompaction,
 		ResultStatus:             status,
+		Metadata:                 metadata,
 		InputTokens:              inputTokens,
 		OutputTokens:             outputTokens,
 		CacheCreationInputTokens: cacheCreationTokens,

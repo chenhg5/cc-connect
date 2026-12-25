@@ -54,6 +54,18 @@ type CardListItem struct {
 	Extra    map[string]string // additional key-value pairs carried in the callback
 }
 
+// CardCollapsible renders a collapsible panel: a one-line clickable title
+// that expands to reveal the nested elements. Used for long auxiliary content
+// (e.g. compaction summaries) that should not flood the chat by default.
+// On Feishu this maps to collapsible_panel; other platforms degrade to
+// title + nested content as normal blocks. Only CardMarkdown children are
+// rendered today — nested elements other than markdown are ignored.
+type CardCollapsible struct {
+	Title    string
+	Expanded bool
+	Elements []CardElement
+}
+
 // CardSelect renders a dropdown selector.
 // On Feishu this maps to select_static; on other platforms it degrades to text.
 type CardSelect struct {
@@ -74,6 +86,7 @@ func (CardActions) cardElement()  {}
 func (CardNote) cardElement()     {}
 func (CardListItem) cardElement() {}
 func (CardSelect) cardElement()   {}
+func (CardCollapsible) cardElement() {}
 
 // CardButton represents a clickable button inside a CardActions element.
 type CardButton struct {
@@ -270,6 +283,16 @@ func (c *Card) RenderText() string {
 		case CardNote:
 			sb.WriteString(e.Text)
 			sb.WriteString("\n")
+		case CardCollapsible:
+			sb.WriteString("**")
+			sb.WriteString(e.Title)
+			sb.WriteString("**\n\n")
+			for _, el := range e.Elements {
+				if md, ok := el.(CardMarkdown); ok {
+					sb.WriteString(md.Content)
+					sb.WriteString("\n\n")
+				}
+			}
 		}
 	}
 

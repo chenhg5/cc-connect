@@ -141,6 +141,9 @@ func TestHandleResultCompactionSubtypeIsNotTerminal(t *testing.T) {
 				if evt.Done {
 					t.Errorf("compaction result Done = true, want false (turn must continue)")
 				}
+				if cc, ok := evt.Metadata["compaction_continue"].(bool); !ok || !cc {
+					t.Errorf("compaction event must carry compaction_continue metadata for the summary card, got %+v", evt.Metadata)
+				}
 			case <-time.After(time.Second):
 				t.Fatal("timeout waiting for EventResult")
 			}

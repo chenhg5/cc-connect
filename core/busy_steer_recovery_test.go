@@ -216,7 +216,7 @@ func TestBusySteer_CompactExitRecoversOnlyUnsentQueue(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		unlocked := false
-		e.processCompressEvents(state, session, e.sessions, key, p, "compact", &unlocked, false, gen)
+		e.processCompressEvents(state, session, e.sessions, key, p, "compact", &unlocked, false, gen, 0)
 		if !unlocked {
 			session.Unlock(gen)
 		}

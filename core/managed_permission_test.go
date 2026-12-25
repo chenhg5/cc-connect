@@ -93,7 +93,7 @@ func TestPermissionReview_CombinesManagedPolicyAndHook(t *testing.T) {
 						lockGen, _ := session.TryLock()
 						defer session.Unlock(lockGen)
 						unlocked := false
-						e.processCompressEvents(state, session, e.sessions, key, p, state.replyCtx, &unlocked, false, lockGen)
+						e.processCompressEvents(state, session, e.sessions, key, p, state.replyCtx, &unlocked, false, lockGen, 0)
 					}
 
 					select {
