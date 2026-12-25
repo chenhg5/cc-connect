@@ -868,8 +868,44 @@ func stripBotMention(text, botName string) string {
 	if botName == "" {
 		return text
 	}
-	text = strings.ReplaceAll(text, "@"+botName, "")
+	text = removeAllFold(text, "@"+botName)
 	return strings.TrimSpace(text)
+}
+
+// removeAllFold removes every occurrence of sub from s, ignoring case. Telegram
+// usernames are case-insensitive, and the routing checks compare them with
+// strings.EqualFold, so the mention must be stripped the same way. Comparing
+// fixed-width slices of s keeps byte offsets valid for any text the user typed,
+// which lowercasing the whole string would not.
+func removeAllFold(s, sub string) string {
+	if sub == "" {
+		return s
+	}
+	var b strings.Builder
+	for {
+		i := indexFold(s, sub)
+		if i < 0 {
+			if b.Len() == 0 {
+				return s
+			}
+			b.WriteString(s)
+			return b.String()
+		}
+		b.WriteString(s[:i])
+		s = s[i+len(sub):]
+	}
+}
+
+// indexFold reports the index of the first case-insensitive occurrence of sub in
+// s, or -1. sub is an ASCII bot username, so comparing equal-length byte slices
+// is sufficient and never splits a multi-byte rune in s.
+func indexFold(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if strings.EqualFold(s[i:i+len(sub)], sub) {
+			return i
+		}
+	}
+	return -1
 }
 
 // formatStickerContent describes a sticker as text instead of downloading it.

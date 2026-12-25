@@ -1142,3 +1142,34 @@ func TestNewParsesWakeWords(t *testing.T) {
 		t.Fatalf("wakeWords = %v, want [a b]", got)
 	}
 }
+
+// Regression test for the case-sensitive mention stripping bug: routing accepts
+// a mention case-insensitively (strings.EqualFold), so stripping must too, or
+// the agent keeps receiving the "@botname" the user typed in lower case.
+func TestStripBotMention_StripsMentionRegardlessOfCase(t *testing.T) {
+	tests := []struct {
+		name    string
+		text    string
+		botName string
+		want    string
+	}{
+		{name: "lower case mention", text: "@mybot please take a look", botName: "MyBot", want: "please take a look"},
+		{name: "upper case mention", text: "@MYBOT please take a look", botName: "MyBot", want: "please take a look"},
+		{name: "exact case mention", text: "@MyBot please take a look", botName: "MyBot", want: "please take a look"},
+		{name: "lower case mention before command", text: "@mybot /new", botName: "MyBot", want: "/new"},
+		{name: "repeated mentions", text: "@mybot and @MyBot again", botName: "MyBot", want: "and  again"},
+		{name: "no mention", text: "hello everyone", botName: "MyBot", want: "hello everyone"},
+		{name: "empty bot name leaves text untouched", text: "@mybot hi", botName: "", want: "@mybot hi"},
+		{name: "non-ascii text is preserved", text: "你好 @mybot 世界", botName: "MyBot", want: "你好  世界"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := stripBotMention(tt.text, tt.botName); got != tt.want {
+				t.Fatalf("stripBotMention(%q, %q) = %q, want %q", tt.text, tt.botName, got, tt.want)
+			}
+			if !utf8.ValidString(stripBotMention(tt.text, tt.botName)) {
+				t.Fatalf("stripBotMention(%q, %q) returned invalid UTF-8", tt.text, tt.botName)
+			}
+		})
+	}
+}
