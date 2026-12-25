@@ -610,7 +610,7 @@ func TestTurnResolvesGitBranchOnlyOnce(t *testing.T) {
 	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
 	defer e.cancel()
 	e.showGitBranchIndicator.Store(true)
-	e.showWorkdirIndicator = true
+	e.showWorkdirIndicator.Store(true)
 	sessionKey := "test:git-branch"
 	session := e.sessions.GetOrCreateActive(sessionKey)
 	agentSession := newControllableSession("s1")
@@ -685,6 +685,9 @@ func TestSetShowGitBranchIndicator_Concurrent(t *testing.T) {
 			defer wg.Done()
 			for j := 0; j < 50; j++ {
 				e.SetShowGitBranchIndicator(v)
+				e.SetShowWorkdirIndicator(v)
+				e.SetShowContextIndicator(v)
+				e.SetReplyFooterEnabled(v)
 			}
 		}(i%2 == 0)
 		go func() {
@@ -695,4 +698,61 @@ func TestSetShowGitBranchIndicator_Concurrent(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+// Owner review on #2497: a queued turn must refresh the git branch label
+// (the effective workdir or the setting may have changed since turn 1), and
+// git is still consulted only ONCE per turn.
+func TestQueuedTurnRefreshesGitBranchLabel(t *testing.T) {
+	orig := gitBranchReadFile
+	defer func() { gitBranchReadFile = orig }()
+	calls := 0
+	gitBranchReadFile = func(string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return []byte("ref: refs/heads/main\n"), nil
+		}
+		return []byte("ref: refs/heads/develop\n"), nil
+	}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetShowGitBranchIndicator(true)
+	e.SetShowWorkdirIndicator(true)
+	e.SetReplyFooterEnabled(true)
+
+	key := "test:git-branch-queued"
+	session := e.sessions.GetOrCreateActive(key)
+	s := &queuedTurnSession{controllableAgentSession: newControllableSession("s-queued"), next: []Event{
+		{Type: EventText, Content: "second answer"},
+		{Type: EventResult, Content: "second answer", Done: true},
+	}}
+	s.model = "test-model"
+	for _, ev := range []Event{
+		{Type: EventText, Content: "first answer"},
+		{Type: EventResult, Content: "first answer", Done: true},
+	} {
+		s.events <- ev
+	}
+	state := &interactiveState{
+		agentSession: s, platform: p, replyCtx: "ctx", workspaceDir: "/proj",
+		pendingMessages: []queuedMessage{{platform: p, replyCtx: "ctx", content: "next", messageID: "m2"}},
+	}
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "m1", time.Now(), nil, nil, "ctx", 0)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turns did not complete")
+	}
+	if calls != 2 {
+		t.Fatalf("git reader called %d times, want 2 (once per turn)", calls)
+	}
+	sent := strings.Join(p.getSent(), "\n")
+	if !strings.Contains(sent, "(main)") || !strings.Contains(sent, "(develop)") {
+		t.Fatalf("queued turn did not refresh branch label: %q", sent)
+	}
 }

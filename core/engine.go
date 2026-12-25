@@ -536,10 +536,10 @@ type Engine struct {
 	//   line 2 — workspace directory                       (gated by showWorkdirIndicator)
 	// replyFooterEnabled is the master toggle: when false, no footer is emitted
 	// regardless of the per-line flags.
-	showContextIndicator   bool
-	showWorkdirIndicator   bool
+	showContextIndicator   atomic.Bool
+	showWorkdirIndicator   atomic.Bool
 	showGitBranchIndicator atomic.Bool // append current git branch to the workdir footer line
-	replyFooterEnabled     bool
+	replyFooterEnabled     atomic.Bool
 
 	// When true, /list etc. only show sessions tracked by cc-connect,
 	// hiding sessions created by direct CLI usage in the same work_dir.
@@ -1127,8 +1127,6 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		eventIdleTimeout:           defaultEventIdleTimeout,
 		staleLockBreakAfter:        busyStaleLockMaxHeld,
 		maxQueuedMessages:          defaultMaxQueuedMessages,
-		showContextIndicator:       true,
-		showWorkdirIndicator:       true,
 		shell:                      defaultShell(),
 		shellFlag:                  defaultShellFlag(),
 		pendingRestartTimeout:      defaultPendingRestartTimeout,
@@ -1139,6 +1137,8 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 	}
 
 	e.agentSessionIdleTimeoutNanos.Store(unsetAgentSessionIdleTimeout)
+	e.showContextIndicator.Store(true)
+	e.showWorkdirIndicator.Store(true)
 	e.SetBackgroundConfig(false, defaultMaxBackgroundTasks)
 	if ag != nil {
 		e.sessions.InvalidateForAgent(ag.Name())
@@ -1372,13 +1372,13 @@ func (e *Engine) SetAgentSessionIdleTimeout(d time.Duration) {
 // Subordinate to SetReplyFooterEnabled — when the footer is disabled overall,
 // this flag has no effect.
 func (e *Engine) SetShowContextIndicator(show bool) {
-	e.showContextIndicator = show
+	e.showContextIndicator.Store(show)
 }
 
 // SetShowWorkdirIndicator controls whether the reply footer's second line
 // (workspace directory) is rendered. Subordinate to SetReplyFooterEnabled.
 func (e *Engine) SetShowWorkdirIndicator(show bool) {
-	e.showWorkdirIndicator = show
+	e.showWorkdirIndicator.Store(show)
 }
 
 // SetShowGitBranchIndicator controls whether the footer workdir line also
@@ -1392,7 +1392,7 @@ func (e *Engine) SetShowGitBranchIndicator(show bool) {
 // the effective working directory (session -> agent) so it matches the workdir
 // line even when state.workspaceDir is empty in single-workspace mode.
 func (e *Engine) resolveReplyFooterGitBranch(workspaceDir string, session AgentSession, agent any) string {
-	if !e.showGitBranchIndicator.Load() || !e.showWorkdirIndicator {
+	if !e.showGitBranchIndicator.Load() || !e.showWorkdirIndicator.Load() {
 		return ""
 	}
 	return replyFooterGitBranch(replyFooterEffectiveWorkDir(session, agent, workspaceDir), gitBranchReadFile)
@@ -1403,7 +1403,7 @@ func (e *Engine) resolveReplyFooterGitBranch(workspaceDir string, session AgentS
 // per-line flags (SetShowContextIndicator / SetShowWorkdirIndicator) become
 // no-ops.
 func (e *Engine) SetReplyFooterEnabled(show bool) {
-	e.replyFooterEnabled = show
+	e.replyFooterEnabled.Store(show)
 }
 
 // SetFilterExternalSessions retains the legacy configuration setting.
@@ -9185,7 +9185,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if !isSilent {
 				contextUsage := replyFooterSessionContextUsage(agentSession)
 				footerContext := replyFooterContextText(contextUsage, e.i18n)
-				if e.showContextIndicator {
+				if e.showContextIndicator.Load() {
 					if sdkPlausible {
 						contextTokens, contextWindow := event.InputTokens, modelContextWindow
 						if contextUsage != nil && contextUsage.ContextWindow > 0 {
@@ -9209,7 +9209,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 				footerReason := "built"
 				switch {
-				case !e.replyFooterEnabled:
+				case !e.replyFooterEnabled.Load():
 					footerReason = "disabled"
 				case statusFooter == "":
 					footerReason = "no_status_segments"
@@ -12162,13 +12162,13 @@ func (e *Engine) commandWorkDir(agent Agent, msg *Message) string {
 }
 
 func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDir, branchLabel, contextLeft string) string {
-	if !e.replyFooterEnabled || agent == nil {
+	if !e.replyFooterEnabled.Load() || agent == nil {
 		return ""
 	}
 
 	var parts []string
 	hasStatus := false
-	if e.showContextIndicator {
+	if e.showContextIndicator.Load() {
 		contextLeft = strings.TrimSpace(contextLeft)
 		contextFirst := strings.HasPrefix(contextLeft, "[ctx:")
 		if contextFirst {
@@ -12195,7 +12195,7 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 			parts = append(parts, "ctx: ?")
 		}
 	}
-	if e.showWorkdirIndicator {
+	if e.showWorkdirIndicator.Load() {
 		if dir := replyFooterWorkDir(session, agent, workspaceDir, branchLabel); dir != "" {
 			parts = append(parts, dir)
 		}
@@ -12212,16 +12212,16 @@ func (e *Engine) buildReplyFooter(agent Agent, session AgentSession, workspaceDi
 // composeRichStatusFooter assembles the multi-line statusFooter passed to
 // RichCardSupporter.BuildRichCard. Layout (skipping any empty line):
 //
-//	line 1: ⏱ <i18n elapsed>                                  (subject to e.replyFooterEnabled)
-//	line 2: model · out N · in N cw N cr N · ctx N%           (subject to e.showContextIndicator)
-//	line 3: <workdir>                                         (subject to e.showWorkdirIndicator)
+//	line 1: ⏱ <i18n elapsed>                                  (subject to e.replyFooterEnabled.Load())
+//	line 2: model · out N · in N cw N cr N · ctx N%           (subject to e.showContextIndicator.Load())
+//	line 3: <workdir>                                         (subject to e.showWorkdirIndicator.Load())
 //
 // Returns "" when the master replyFooterEnabled toggle is off, or while the
 // turn is still streaming (footer represents finalized turn metadata —
 // token counts aren't yet settled and a live-updating elapsed line creates
 // visual noise during streaming. Header status badge already signals "Working").
 func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, agent Agent, session AgentSession, workspaceDir, branchLabel string) string {
-	if !e.replyFooterEnabled {
+	if !e.replyFooterEnabled.Load() {
 		return ""
 	}
 	if streaming {
@@ -12233,7 +12233,7 @@ func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, ag
 	lines = append(lines, formatElapsed(time.Since(turnStart), streaming, e.i18n.currentLang()))
 
 	// Line 2: model + effort + token usage detail + ctx %
-	if e.showContextIndicator {
+	if e.showContextIndicator.Load() {
 		usage := replyFooterSessionContextUsage(session)
 		model := replyFooterModel(session, agent)
 		effort := replyFooterReasoningEffort(session, agent)
@@ -12254,7 +12254,7 @@ func (e *Engine) composeRichStatusFooter(streaming bool, turnStart time.Time, ag
 	}
 
 	// Line 3: workdir
-	if e.showWorkdirIndicator {
+	if e.showWorkdirIndicator.Load() {
 		if dir := replyFooterWorkDir(session, agent, workspaceDir, branchLabel); dir != "" {
 			lines = append(lines, dir)
 		}
@@ -12635,7 +12635,7 @@ func replyFooterHomeRelativePath(path, home string) (string, bool) {
 // expose per-turn cache-token data (i.e. this is not claudecode or no result
 // event has arrived yet) so callers fall back to the default footer.
 func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, workspaceDir, branchLabel string) string {
-	if !e.replyFooterEnabled {
+	if !e.replyFooterEnabled.Load() {
 		return ""
 	}
 	usage := replyFooterSessionContextUsage(session)
@@ -12650,7 +12650,7 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 	}
 
 	var line1 string
-	if e.showContextIndicator {
+	if e.showContextIndicator.Load() {
 		used := usage.UsedTokens
 		if used <= 0 {
 			used = usage.InputTokens + usage.CachedInputTokens + usage.CacheCreationInputTokens
@@ -12686,7 +12686,7 @@ func (e *Engine) buildClaudeStatusLineFooter(agent Agent, session AgentSession, 
 	}
 
 	var line2 string
-	if e.showWorkdirIndicator {
+	if e.showWorkdirIndicator.Load() {
 		line2 = replyFooterWorkDir(session, agent, workspaceDir, branchLabel)
 	}
 
