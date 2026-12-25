@@ -311,6 +311,70 @@ func TestProviderPresetsIncludesRequesty(t *testing.T) {
 	}
 }
 
+func TestProviderPresetsIncludesAnubisRouter(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var anubis *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "anubis-router" {
+			anubis = &presets.Providers[i]
+			break
+		}
+	}
+	if anubis == nil {
+		t.Fatal("anubis-router preset not found")
+	}
+	if anubis.DisplayName != "Anubis Router" || anubis.Website != "https://anubisrouter.com" {
+		t.Fatalf("preset metadata = %#v", anubis)
+	}
+
+	wantModels := []string{
+		"anthropic/claude-sonnet-5.5",
+		"anthropic/claude-haiku-5.5",
+		"openai/gpt-6.2-sol",
+		"google/gemini-4-argon",
+		"deepseek/deepseek-v4.1-flash",
+	}
+	for _, agent := range []string{"claudecode", "codex"} {
+		config := anubis.AgentConfig(agent)
+		if config == nil {
+			t.Fatalf("anubis-router %s config missing", agent)
+		}
+		if config.BaseURL != "https://api.anubisrouter.com/v1" {
+			t.Errorf("%s base_url = %q", agent, config.BaseURL)
+		}
+		if config.Model != wantModels[0] {
+			t.Errorf("%s model = %q", agent, config.Model)
+		}
+		if len(config.Models) != len(wantModels) {
+			t.Fatalf("%s models = %#v", agent, config.Models)
+		}
+		for i, model := range wantModels {
+			if config.Models[i] != model {
+				t.Errorf("%s models[%d] = %q, want %q", agent, i, config.Models[i], model)
+			}
+		}
+	}
+	codex := anubis.AgentConfig("codex")
+	if codex.CodexConfig == nil {
+		t.Fatal("codex_config missing")
+	}
+	if codex.CodexConfig.EnvKey != "ANUBIS_ROUTER_API_KEY" {
+		t.Errorf("codex env_key = %q, want ANUBIS_ROUTER_API_KEY", codex.CodexConfig.EnvKey)
+	}
+	if codex.CodexConfig.WireAPI != "chat" {
+		t.Errorf("codex wire_api = %q, want chat", codex.CodexConfig.WireAPI)
+	}
+}
+
 func TestProviderPresetsIncludesTrustedRouter(t *testing.T) {
 	body, err := os.ReadFile("../provider-presets.json")
 	if err != nil {
