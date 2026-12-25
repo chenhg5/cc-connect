@@ -197,6 +197,15 @@ const MsgImageDeliveryIncomplete MsgKey = "image_delivery_incomplete"
 const (
 	MsgStarting                    MsgKey = "starting"
 	MsgThinking                    MsgKey = "thinking"
+	MsgProcessMessage              MsgKey = "process_message"
+	MsgProcessRunning              MsgKey = "process_running"
+	MsgProcessCompleted            MsgKey = "process_completed"
+	MsgProcessStopped              MsgKey = "process_stopped"
+	MsgProcessFailed               MsgKey = "process_failed"
+	MsgProcessSilent               MsgKey = "process_silent"
+	MsgProcessStopButton           MsgKey = "process_stop_button"
+	MsgProcessStopping             MsgKey = "process_stopping"
+	MsgProcessStale                MsgKey = "process_stale"
 	MsgTool                        MsgKey = "tool"
 	MsgToolResult                  MsgKey = "tool_result"
 	MsgToolResultFmtStatus         MsgKey = "tool_result_fmt_status"
@@ -1061,6 +1070,69 @@ var messages = map[MsgKey]map[Language]string{
 	MsgThinking: {
 		LangEnglish: "💭 %s",
 		LangChinese: "💭 %s",
+	},
+	MsgProcessMessage: {
+		LangEnglish:            "Process messages",
+		LangChinese:            "过程消息",
+		LangTraditionalChinese: "過程訊息",
+		LangJapanese:           "プロセスメッセージ",
+		LangSpanish:            "Mensajes de proceso",
+	},
+	MsgProcessRunning: {
+		LangEnglish:            "In progress",
+		LangChinese:            "进行中",
+		LangTraditionalChinese: "進行中",
+		LangJapanese:           "進行中",
+		LangSpanish:            "En progreso",
+	},
+	MsgProcessCompleted: {
+		LangEnglish:            "Completed",
+		LangChinese:            "已完成",
+		LangTraditionalChinese: "已完成",
+		LangJapanese:           "完了",
+		LangSpanish:            "Completado",
+	},
+	MsgProcessStopped: {
+		LangEnglish:            "Stopped",
+		LangChinese:            "已停止",
+		LangTraditionalChinese: "已停止",
+		LangJapanese:           "停止しました",
+		LangSpanish:            "Detenido",
+	},
+	MsgProcessFailed: {
+		LangEnglish:            "Failed",
+		LangChinese:            "已失败",
+		LangTraditionalChinese: "已失敗",
+		LangJapanese:           "失敗",
+		LangSpanish:            "Falló",
+	},
+	MsgProcessSilent: {
+		LangEnglish:            "Ended (no reply)",
+		LangChinese:            "已结束（无答复）",
+		LangTraditionalChinese: "已結束（無答覆）",
+		LangJapanese:           "終了（返信なし）",
+		LangSpanish:            "Finalizado (sin respuesta)",
+	},
+	MsgProcessStopButton: {
+		LangEnglish:            "Stop",
+		LangChinese:            "停止",
+		LangTraditionalChinese: "停止",
+		LangJapanese:           "停止",
+		LangSpanish:            "Detener",
+	},
+	MsgProcessStopping: {
+		LangEnglish:            "Stopping…",
+		LangChinese:            "正在停止…",
+		LangTraditionalChinese: "正在停止…",
+		LangJapanese:           "停止しています…",
+		LangSpanish:            "Deteniendo…",
+	},
+	MsgProcessStale: {
+		LangEnglish:            "This turn has ended",
+		LangChinese:            "本轮已结束",
+		LangTraditionalChinese: "本輪已結束",
+		LangJapanese:           "このターンは終了しました",
+		LangSpanish:            "Este turno ha terminado",
 	},
 	MsgTool: {
 		LangEnglish:            "🔧 **Tool #%d: %s**\n---\n%s",

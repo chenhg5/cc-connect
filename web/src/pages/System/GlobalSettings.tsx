@@ -21,6 +21,7 @@ async function loadSettings(signal: AbortSignal): Promise<Settings> {
     thinking_max_len: s.thinking_max_len ?? 300,
     tool_messages: s.tool_messages ?? true,
     tool_max_len: s.tool_max_len ?? 500,
+    process_messages: s.process_messages ?? false,
     stream_preview_enabled: s.stream_preview_enabled ?? true,
     stream_preview_interval_ms: s.stream_preview_interval_ms ?? 1500,
     rate_limit_max_messages: s.rate_limit_max_messages ?? 20,
@@ -43,7 +44,7 @@ export default function GlobalSettings() {
 }
 
 type Numbers = 'idle_timeout_mins' | 'thinking_max_len' | 'tool_max_len' | 'stream_preview_interval_ms' | 'rate_limit_max_messages' | 'rate_limit_window_secs';
-type Switches = 'thinking_messages' | 'tool_messages' | 'stream_preview_enabled';
+type Switches = 'thinking_messages' | 'tool_messages' | 'process_messages' | 'stream_preview_enabled';
 
 function Form({ saved, reload }: { saved: Settings; reload: () => Promise<boolean> }) {
   const { t } = useTranslation();
@@ -95,6 +96,7 @@ function Form({ saved, reload }: { saved: Settings; reload: () => Promise<boolea
           {number('thinking_max_len', 'thinkingMaxLen')}
           {toggle('tool_messages', 'toolMessages')}
           {number('tool_max_len', 'toolMaxLen')}
+          {toggle('process_messages', 'processMessages')}
           {toggle('stream_preview_enabled', 'streamPreviewEnabled')}
           {number('stream_preview_interval_ms', 'streamPreviewInterval', 100)}
         </Fields>

@@ -433,6 +433,8 @@
     "toolMessagesHint": "ツール呼び出し進捗メッセージの表示・非表示を切替",
     "toolMaxLen": "ツールの最大文字数",
     "toolMaxLenHint": "ツール使用メッセージの最大文字数；0 = 制限なし",
+    "processMessages": "プロセスメッセージ",
+    "processMessagesHint": "中間メッセージを折りたたみカードにまとめます。card_mode が rich の場合は無効",
     "streamPreviewEnabled": "ライブプレビュー",
     "streamPreviewEnabledHint": "回答を書いている途中からチャットに表示します。",
     "streamPreviewInterval": "プレビュー間隔（ミリ秒）",

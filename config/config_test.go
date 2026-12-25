@@ -521,6 +521,69 @@ func TestEffectiveDisplay_ProjectOverride(t *testing.T) {
 	}
 }
 
+func TestEffectiveProcessMessages(t *testing.T) {
+	globalTrue, globalFalse := true, false
+	projectFalse, projectTrue := false, true
+
+	tests := []struct {
+		name string
+		cfg  Config
+		proj ProjectConfig
+		want bool
+	}{
+		{
+			name: "default false",
+			cfg:  Config{},
+			proj: ProjectConfig{},
+			want: false,
+		},
+		{
+			name: "global true",
+			cfg: Config{
+				Display: DisplayConfig{ProcessMessages: &globalTrue},
+			},
+			proj: ProjectConfig{},
+			want: true,
+		},
+		{
+			name: "global false",
+			cfg: Config{
+				Display: DisplayConfig{ProcessMessages: &globalFalse},
+			},
+			proj: ProjectConfig{},
+			want: false,
+		},
+		{
+			name: "project false overrides global true",
+			cfg: Config{
+				Display: DisplayConfig{ProcessMessages: &globalTrue},
+			},
+			proj: ProjectConfig{
+				Display: &DisplayConfig{ProcessMessages: &projectFalse},
+			},
+			want: false,
+		},
+		{
+			name: "project true overrides global false",
+			cfg: Config{
+				Display: DisplayConfig{ProcessMessages: &globalFalse},
+			},
+			proj: ProjectConfig{
+				Display: &DisplayConfig{ProcessMessages: &projectTrue},
+			},
+			want: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := EffectiveProcessMessages(&tt.cfg, &tt.proj); got != tt.want {
+				t.Fatalf("EffectiveProcessMessages() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
 func TestEffectiveHistoryMaxLen(t *testing.T) {
 	globalLen, projectLen, unlimited := 800, 1200, 0
 

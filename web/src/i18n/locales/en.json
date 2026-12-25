@@ -437,6 +437,8 @@
     "toolMessagesHint": "Show or hide tool progress messages",
     "toolMaxLen": "Tool max length",
     "toolMaxLenHint": "Max characters for tool use messages; 0 = no truncation",
+    "processMessages": "Process messages",
+    "processMessagesHint": "Fold intermediate messages into a collapsed card; inactive when card_mode is rich",
     "streamPreviewEnabled": "Live preview",
     "streamPreviewEnabledHint": "Shows an answer in the chat while it is being written.",
     "streamPreviewInterval": "Preview interval (ms)",
