@@ -13,8 +13,8 @@ func stepFinishPart(reason string, input, output, reasoning, cacheRead, cacheWri
 	return map[string]any{
 		"reason": reason,
 		"tokens": map[string]any{
-			"input":    float64(input),
-			"output":   float64(output),
+			"input":     float64(input),
+			"output":    float64(output),
 			"reasoning": float64(reasoning),
 			"cache": map[string]any{
 				"read":  float64(cacheRead),
@@ -145,8 +145,7 @@ func TestOpencodeStepFinishUsageWiring(t *testing.T) {
 		"default",
 		"",
 		"",
-		[]string{"GO_WANT_OPENCODE_USAGE_HELPER=1"},
-	)
+		[]string{"GO_WANT_OPENCODE_USAGE_HELPER=1"})
 	if err != nil {
 		t.Fatalf("newOpencodeSession: %v", err)
 	}

@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -23,6 +24,9 @@ import (
 func init() {
 	core.RegisterAgent("opencode", New)
 }
+
+// defaultOpencodeBin is used when a project does not configure its own cmd.
+const defaultOpencodeBin = "opencode"
 
 // Agent drives the OpenCode CLI in headless mode using `opencode run --format json`.
 //
@@ -34,10 +38,13 @@ type Agent struct {
 	model                string
 	variant              string // passed as --variant (model variant / reasoning effort)
 	mode                 string
-	cmd                  string   // CLI binary name, default "opencode"
-	cliExtraArgs         []string // extra args from cmd after the binary name
-	configEnv            []string // env vars from [projects.agent.options.env]
-	agentName            string   // passed as --agent to opencode (for plugin-defined agents)
+	transport            string        // "run" (default) or "server" — see server_session.go
+	stallTimeout         time.Duration // server transport: silence before a turn is aborted (0 = default, negative = off)
+	serverIdleTTL        time.Duration // server transport: how long a released server is kept (0 = default, negative = off)
+	cmd                  string        // CLI binary name, default "opencode"
+	cliExtraArgs         []string      // extra args from cmd after the binary name
+	configEnv            []string      // env vars from [projects.agent.options.env]
+	agentName            string        // passed as --agent to opencode (for plugin-defined agents)
 	providers            []core.ProviderConfig
 	activeIdx            int
 	sessionEnv           []string
@@ -71,10 +78,32 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 	model, _ := opts["model"].(string)
 	variant, _ := opts["variant"].(string)
-	variant = normalizeVariant(variant)
+	if strings.TrimSpace(variant) == "" {
+		variant, _ = opts["reasoning_effort"].(string)
+		variant = normalizeOpencodeReasoningEffort(variant)
+	} else {
+		variant = normalizeVariant(variant)
+	}
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
-	cmd, extraArgs := core.ParseCmdOpts(opts, "opencode")
+	transport, _ := opts["opencode_transport"].(string)
+	transport = strings.ToLower(strings.TrimSpace(transport))
+	switch transport {
+	case "", opencodeTransportRun:
+		transport = opencodeTransportRun
+	case opencodeTransportServer:
+	default:
+		return nil, fmt.Errorf("opencode: unknown opencode_transport %q (want %q or %q)", transport, opencodeTransportRun, opencodeTransportServer)
+	}
+	stallTimeout, err := parseStallTimeout(opts["opencode_stall_timeout"])
+	if err != nil {
+		return nil, err
+	}
+	serverIdleTTL, err := parseServerIdleTTL(opts["opencode_server_idle_ttl"])
+	if err != nil {
+		return nil, err
+	}
+	cmd, extraArgs := core.ParseCmdOpts(opts, defaultOpencodeBin)
 	agentName, _ := opts["agent"].(string) // --agent flag for plugin-defined agents (#1210)
 	ccDataDir, _ := opts["cc_data_dir"].(string)
 	ccProject, _ := opts["cc_project"].(string)
@@ -93,6 +122,9 @@ func New(opts map[string]any) (core.Agent, error) {
 		model:                model,
 		variant:              variant,
 		mode:                 mode,
+		transport:            transport,
+		stallTimeout:         stallTimeout,
+		serverIdleTTL:        serverIdleTTL,
 		cmd:                  cmd,
 		cliExtraArgs:         extraArgs,
 		configEnv:            core.ParseConfigEnv(opts),
@@ -101,6 +133,43 @@ func New(opts map[string]any) (core.Agent, error) {
 		modelCachePath:       modelCachePath,
 		persistentModelCache: persistentModelCache,
 	}, nil
+}
+
+func (a *Agent) SetReasoningEffort(effort string) {
+	if strings.TrimSpace(effort) == "" {
+		a.mu.Lock()
+		a.variant = ""
+		a.mu.Unlock()
+		slog.Info("opencode: variant cleared")
+		return
+	}
+	normalized := normalizeOpencodeReasoningEffort(effort)
+	if normalized == "" {
+		slog.Warn("opencode: ignoring unknown reasoning effort", "reasoning_effort", effort)
+		return
+	}
+	a.mu.Lock()
+	a.variant = normalized
+	a.mu.Unlock()
+	slog.Info("opencode: variant changed", "variant", normalized)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.variant
+}
+
+// AvailableReasoningEfforts lists the levels /reasoning may switch to. OpenCode
+// only honours a variant on a model it already knows, so an agent that lets
+// OpenCode pick its own default model has no variant to switch.
+func (a *Agent) AvailableReasoningEfforts() []string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	if !a.hasConfiguredModelLocked() {
+		return nil
+	}
+	return append([]string(nil), opencodeReasoningEfforts...)
 }
 
 func opencodeProjectModelCachePath(dataDir, project string) string {
@@ -191,27 +260,23 @@ func normalizeModelOptions(models []core.ModelOption) []core.ModelOption {
 	return normalized
 }
 
-// opencodeVariants are the reasoning levels offered by /reasoning. OpenCode
-// variants are provider/model-specific; these cover the common ones
-// (OpenAI minimal..xhigh, Anthropic high/max). Any other value can still be
-// set with the `variant` option.
-var opencodeVariants = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
-
 // normalizeVariant trims the value and maps common aliases to OpenCode's
 // variant names. Unknown values are kept as given, because variants are
 // provider-specific.
 func normalizeVariant(raw string) string {
 	v := strings.TrimSpace(raw)
 	switch strings.ToLower(v) {
+	case "off", "disabled", "disable":
+		return "none"
 	case "min":
 		return "minimal"
 	case "med":
 		return "medium"
-	case "x-high":
+	case "x-high", "extra-high", "extra_high":
 		return "xhigh"
 	case "maximum":
 		return "max"
-	case "minimal", "low", "medium", "high", "xhigh", "max":
+	case "none", "minimal", "low", "medium", "high", "xhigh", "max":
 		return strings.ToLower(v)
 	default:
 		return v
@@ -236,15 +301,45 @@ func (a *Agent) SetWorkDir(dir string) {
 	slog.Info("opencode: work_dir changed", "work_dir", dir)
 }
 
+// opencodeDurationOption renders a parsed duration back into the string form the
+// opencode_* options accept. Negative durations are the "off" marker.
+func opencodeDurationOption(d time.Duration) string {
+	if d < 0 {
+		return "off"
+	}
+	return d.String()
+}
+
 func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	a.mu.RLock()
 	defer a.mu.RUnlock()
 
 	opts := map[string]any{
 		"mode": a.mode,
+		// Multi-workspace projects build a per-workspace agent from these
+		// options; without the transport here a project configured for the
+		// server transport would silently fall back to spawning `opencode run`
+		// per turn in every workspace.
+		"opencode_transport": a.transport,
+	}
+	// The server transport's per-project tuning has to travel too: a workspace
+	// agent rebuilt without it would silently revert to the defaults, most
+	// visibly turning `opencode_stall_timeout = "off"` back into the 5m watchdog.
+	if a.stallTimeout != 0 {
+		opts["opencode_stall_timeout"] = opencodeDurationOption(a.stallTimeout)
+	}
+	if a.serverIdleTTL != 0 {
+		opts["opencode_server_idle_ttl"] = opencodeDurationOption(a.serverIdleTTL)
+	}
+	if a.cmd != defaultOpencodeBin || len(a.cliExtraArgs) > 0 {
+		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
 	}
 	if a.model != "" {
 		opts["model"] = a.model
+	}
+	if a.variant != "" {
+		opts["variant"] = a.variant
+		opts["reasoning_effort"] = a.variant
 	}
 	if a.agentName != "" {
 		opts["agent"] = a.agentName
@@ -558,6 +653,7 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, vari
 		variant = variantOverride
 	}
 	mode := a.mode
+	transport := a.transport
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
@@ -570,11 +666,32 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, vari
 		extraEnv = append(extraEnv, a.providerEnvLocked()...)
 	}
 	extraEnv = append(extraEnv, a.sessionEnv...)
+	// OpenCode only applies --variant (and the API's model.variant) to models
+	// that declare `variants`; a custom openai-compatible model declares none,
+	// so annotate the provider config with one variant per level.
+	extraEnv = injectReasoningVariants(extraEnv, variant)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
 	if modelOverride == "" && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
+
+	if transport == opencodeTransportServer {
+		// The server transport drives a long-lived `opencode serve` instance over
+		// its HTTP API so a mid-turn `/ps` joins the running turn instead of
+		// pre-empting it (see server_session.go).
+		return newServerSession(ctx, opencodeServeConfig{
+			cmd:       cmd,
+			extraArgs: extraArgs,
+			workDir:   workDir,
+			extraEnv:  extraEnv,
+			// Credentials travel in the process environment, so servers are shared
+			// per provider, not per workspace alone.
+			providerScope: a.providerScope(),
+			stallTimeout:  a.stallTimeout,
+			serverIdleTTL: a.serverIdleTTL,
+		}, model, variant, mode, agentName, sessionID)
+	}
 
 	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
 	if err != nil {
@@ -630,15 +747,21 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return listOpencodeSessions(cmd, workDir)
 }
 
-// Stop closes refresh admission and joins background model-cache refreshes.
-// They write the persistent cache file, so returning before they finish would
-// let a late refresh race the caller's data-dir teardown (and a daemon
-// shutdown/restart).
+// Stop shuts down anything the agent owns: it closes refresh admission,
+// joins background model-cache refreshes, and stops any `opencode serve`
+// processes started for the server transport so a daemon shutdown does not
+// leave orphans behind.
 func (a *Agent) Stop() error {
 	a.mu.Lock()
 	a.stopped = true
 	a.mu.Unlock()
 	a.refreshWg.Wait()
+	a.mu.RLock()
+	transport := a.transport
+	a.mu.RUnlock()
+	if transport == opencodeTransportServer {
+		stopAllOpencodeServers()
+	}
 	return nil
 }
 
@@ -696,31 +819,9 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	}
 }
 
-// -- ReasoningEffortSwitcher --
-
-// SetReasoningEffort sets the OpenCode model variant passed as --variant to
-// sessions started afterwards. An empty effort drops the flag, so OpenCode
-// uses the model's default variant.
-func (a *Agent) SetReasoningEffort(effort string) {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.variant = normalizeVariant(effort)
-	slog.Info("opencode: variant changed", "variant", a.variant)
-}
-
-func (a *Agent) GetReasoningEffort() string {
-	a.mu.RLock()
-	defer a.mu.RUnlock()
-	return a.variant
-}
-
-func (a *Agent) AvailableReasoningEfforts() []string {
-	return append([]string(nil), opencodeVariants...)
-}
-
 // -- ContextCompressor --
 
-func (a *Agent) CompressCommand() string { return "/compact" }
+func (a *Agent) CompressCommand() string { return compactPrompt }
 
 // -- MemoryFileProvider --
 
@@ -891,6 +992,70 @@ func (a *Agent) ListProviders() []core.ProviderConfig {
 	result := make([]core.ProviderConfig, len(a.providers))
 	copy(result, a.providers)
 	return result
+}
+
+// providerScope identifies the credential set the current provider injects into
+// a child process (see providerEnvLocked). Two sessions may share one OpenCode
+// server only when their scope matches.
+// parseStallTimeout reads opencode_stall_timeout ("10m", "90s"; empty keeps the
+// default, "0"/"off" disables the watchdog). A long silent tool call is normal
+// for some workloads, so the threshold is per project rather than fixed. The
+// disabled state needs a value of its own because 0 already means "unset".
+func parseStallTimeout(raw any) (time.Duration, error) {
+	text, _ := raw.(string)
+	text = strings.ToLower(strings.TrimSpace(text))
+	if text == "" {
+		return 0, nil
+	}
+	switch text {
+	case "0", "off", "none", "disabled":
+		return serverStallTimeoutDisabled, nil
+	}
+	d, err := time.ParseDuration(text)
+	if err != nil || d < 0 {
+		return 0, fmt.Errorf("opencode: invalid opencode_stall_timeout (length %d; use a duration such as \"10m\", or \"off\")", utf8.RuneCountInString(text))
+	}
+	return d, nil
+}
+
+// parseServerIdleTTL reads opencode_server_idle_ttl ("10m", "90s"; empty keeps
+// the default, "0"/"off" keeps a released server for the life of the daemon).
+// The value is per project because it trades memory for restart latency: an
+// idle server is a process held only to spare the next turn its startup cost.
+func parseServerIdleTTL(raw any) (time.Duration, error) {
+	text, _ := raw.(string)
+	text = strings.ToLower(strings.TrimSpace(text))
+	if text == "" {
+		return 0, nil
+	}
+	switch text {
+	case "0", "off", "none", "disabled":
+		return opencodeServerIdleTTLDisabled, nil
+	}
+	d, err := time.ParseDuration(text)
+	if err != nil || d <= 0 {
+		return 0, fmt.Errorf("opencode: invalid opencode_server_idle_ttl (length %d; use a duration such as \"10m\", or \"off\")", utf8.RuneCountInString(text))
+	}
+	return d, nil
+}
+
+func (a *Agent) providerScope() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.providerScopeLocked()
+}
+
+func (a *Agent) providerScopeLocked() string {
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return ""
+	}
+	p := a.providers[a.activeIdx]
+	parts := []string{p.Name, p.APIKey, p.BaseURL}
+	for k, v := range p.Env {
+		parts = append(parts, k+"="+v)
+	}
+	sort.Strings(parts)
+	return strings.Join(parts, "\x00")
 }
 
 func (a *Agent) providerEnvLocked() []string {
