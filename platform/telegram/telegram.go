@@ -17,6 +17,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
 
@@ -1305,14 +1306,9 @@ func (p *Platform) isDirectedAtBot(msg *models.Message) bool {
 
 	// Commands: /cmd or /cmd@botname
 	if isCommand(msg) {
-		atIdx := strings.Index(msg.Text, "@")
-		spaceIdx := strings.Index(msg.Text, " ")
-		cmdEnd := len(msg.Text)
-		if spaceIdx > 0 {
-			cmdEnd = spaceIdx
-		}
-		if atIdx > 0 && atIdx < cmdEnd {
-			target := msg.Text[atIdx+1 : cmdEnd]
+		command := commandEntityText(msg)
+		if atIdx := strings.Index(command, "@"); atIdx > 0 {
+			target := command[atIdx+1:]
 			slog.Debug("telegram: command with @suffix", "bot", botName, "target_len", len(target), "match", strings.EqualFold(target, botName))
 			return strings.EqualFold(target, botName)
 		}
@@ -1391,6 +1387,23 @@ func (p *Platform) containsWakeWord(text string) bool {
 		}
 	}
 	return false
+}
+
+// commandEntityText returns the leading /command token as Telegram delimits it
+// with the bot_command entity, which ends at any whitespace. Looking for the
+// first space instead dropped "/cmd@botname\n<text>" on the floor: the target
+// became "botname\n<text>" and never matched the bot. Falls back to the text up
+// to the first whitespace if the entity is missing.
+func commandEntityText(msg *models.Message) string {
+	for _, e := range msg.Entities {
+		if e.Type == models.MessageEntityTypeBotCommand && e.Offset == 0 {
+			return extractEntityText(msg.Text, e.Offset, e.Length)
+		}
+	}
+	if idx := strings.IndexFunc(msg.Text, unicode.IsSpace); idx > 0 {
+		return msg.Text[:idx]
+	}
+	return msg.Text
 }
 
 func isCommand(msg *models.Message) bool {
