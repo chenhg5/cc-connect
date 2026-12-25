@@ -549,6 +549,69 @@ func TestIntegrationAdapterSessionEndToEnd(t *testing.T) {
 	}
 }
 
+// Probe 5 · AskUserQuestion must arrive as a structured permission request so
+// messaging platforms can render option cards. Requires the initialize
+// capability: stream-json + --print disables interactive tools by default.
+func TestIntegrationAskUserQuestionCapability(t *testing.T) {
+	bin := requireRealCLI(t)
+	s, err := newSession(testContext(t), sessionOpts{
+		cliBin:  bin,
+		workDir: t.TempDir(),
+		mode:    "bypassPermissions",
+		model:   "hy4.1-flash",
+	})
+	if err != nil {
+		t.Fatalf("newSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	if err := s.Send("Call the AskUserQuestion tool right now with one question: pick A or B (header Test).", "", nil, nil); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	answered := false
+	deadline := time.After(90 * time.Second)
+	for {
+		select {
+		case ev, ok := <-s.Events():
+			if !ok {
+				t.Fatal("events channel closed before question")
+			}
+			if ev.Type == core.EventPermissionRequest && ev.ToolName == "AskUserQuestion" {
+				qs, _ := ev.ToolInputRaw["questions"].([]any)
+				if len(qs) == 0 {
+					t.Fatalf("AskUserQuestion permission request missing questions: %v", ev.ToolInputRaw)
+				}
+				q0, _ := qs[0].(map[string]any)
+				question, _ := q0["question"].(string)
+				opts, _ := q0["options"].([]any)
+				if len(opts) == 0 {
+					t.Fatalf("question has no options: %v", q0)
+				}
+				opt0, _ := opts[0].(map[string]any)
+				label, _ := opt0["label"].(string)
+				updated := make(map[string]any, len(ev.ToolInputRaw))
+				for k, v := range ev.ToolInputRaw {
+					updated[k] = v
+				}
+				updated["answers"] = map[string]any{question: label}
+				if err := s.RespondPermission(ev.RequestID, core.PermissionResult{
+					Behavior:     "allow",
+					UpdatedInput: updated,
+				}); err != nil {
+					t.Fatalf("RespondPermission: %v", err)
+				}
+				answered = true
+			}
+			if answered && ev.Type == core.EventResult && ev.Done {
+				return
+			}
+		case <-deadline:
+			t.Fatalf("AskUserQuestion did not complete (answered=%v)", answered)
+		}
+	}
+}
+
 func userMessage(text string) map[string]any {
 	return map[string]any{
 		"type":    "user",

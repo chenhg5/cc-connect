@@ -250,6 +250,24 @@ func newSession(ctx context.Context, opts sessionOpts) (*session, error) {
 
 	go s.readLoop(stdout, &stderrBuf)
 
+	// CodeBuddy disables interactive tools (AskUserQuestion) in
+	// --input-format=stream-json sessions unless the SDK host declares the
+	// askUserQuestion capability via an initialize control_request. Without
+	// this, a question call fails with "Tool AskUserQuestion is not available
+	// in the current environment or configuration" and no can_use_tool
+	// control_request is emitted, so messaging-platform option cards cannot
+	// work. Older CLIs ignore unknown control_request subtypes.
+	if err := s.writeJSON(map[string]any{
+		"type":       "control_request",
+		"request_id": "cc-connect-init-capabilities",
+		"request": map[string]any{
+			"subtype":      "initialize",
+			"capabilities": map[string]any{"askUserQuestion": true},
+		},
+	}); err != nil {
+		slog.Warn("codebuddy: failed to declare SDK capabilities", "error", err)
+	}
+
 	// debugStderr exposes the child's stderr for tests/diagnostics.
 	s.debugStderrFn = sync.OnceValue(func() string { return stderrBuf.String() })
 

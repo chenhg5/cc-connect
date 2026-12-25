@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -770,5 +771,48 @@ func TestHandleLine_ResumedSessionKeepsInitialID(t *testing.T) {
 	case ev := <-s.events:
 		t.Fatalf("foreign event leaked: %+v", ev)
 	default:
+	}
+}
+
+// CodeBuddy disables AskUserQuestion in stream-json sessions unless the host
+// declares askUserQuestion via an initialize control_request. Regression test
+// for the missing capability that made Feishu option cards impossible.
+func TestNewSession_DeclaresAskUserQuestionCapability(t *testing.T) {
+	dir := t.TempDir()
+	capture := filepath.Join(dir, "stdin.log")
+	bin := filepath.Join(dir, "fake-cb.sh")
+	script := "#!/bin/sh\n" +
+		`printf '%s\n' '{"type":"system","subtype":"init","session_id":"sid-cap-1","model":"space-bunny","tools":[],"slash_commands":[]}'` + "\n" +
+		"while IFS= read -r line; do\n" +
+		"  printf '%s\\n' \"$line\" >> '" + capture + "'\n" +
+		"done\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	s, err := newSession(t.Context(), sessionOpts{
+		workDir: t.TempDir(),
+		cliBin:  bin,
+		mode:    "bypassPermissions",
+	})
+	if err != nil {
+		t.Fatalf("newSession: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+
+	var got []byte
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		got, _ = os.ReadFile(capture)
+		if strings.Contains(string(got), `"askUserQuestion":true`) {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if !strings.Contains(string(got), `"subtype":"initialize"`) {
+		t.Fatalf("missing initialize control_request in stdin: %s", got)
+	}
+	if !strings.Contains(string(got), `"askUserQuestion":true`) {
+		t.Fatalf("missing askUserQuestion capability in stdin: %s", got)
 	}
 }
