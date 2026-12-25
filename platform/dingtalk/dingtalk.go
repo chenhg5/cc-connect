@@ -49,8 +49,14 @@ type richTextContent struct {
 }
 
 type repliedMessage struct {
-	MsgType string          `json:"msgType"`
-	Content json.RawMessage `json:"content"`
+	MsgType      string          `json:"msgType"`
+	MsgTypeLower string          `json:"msgtype"`
+	MsgID        string          `json:"msgId"`
+	SenderID     string          `json:"senderId"`
+	SenderNick   string          `json:"senderNick"`
+	CreatedAt    int64           `json:"createdAt"`
+	CreateAt     int64           `json:"createAt"`
+	Content      json.RawMessage `json:"content"`
 }
 
 type repliedTextContent struct {
@@ -103,6 +109,11 @@ type Platform struct {
 	// never in markdown/AI cards) carrying the asker's userId both inline and in
 	// at.atUserIds. Default false keeps the existing markdown/card behaviour.
 	atGroups bool
+
+	// quoteCache keeps a bounded history of recent inbound/outbound messages by
+	// msgId / processQueryKey so quoted unknownMsgType callbacks can be recovered.
+	quoteCacheMu sync.Mutex
+	quoteCache   *quoteJournal
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -259,20 +270,40 @@ func (p *Platform) onRawMessage(rawJSON string) {
 		return
 	}
 
-	// Parse the full "text" object from raw JSON to recover isReplyMsg/repliedMsg.
-	// The SDK's BotCallbackDataTextModel only has Content string, losing these fields.
+	// Parse the full "text" object and top-level quote fields from raw JSON to
+	// recover isReplyMsg/repliedMsg/originalMsgId/originalProcessQueryKey that
+	// the SDK's typed model silently drops.
 	var envelope struct {
-		Text      richTextContent `json:"text"`
-		RobotCode string          `json:"robotCode"`
+		Text                    richTextContent `json:"text"`
+		RobotCode               string          `json:"robotCode"`
+		IsReplyMsg              bool            `json:"isReplyMsg"`
+		RepliedMsg              *repliedMessage `json:"repliedMsg"`
+		OriginalMsgID           string          `json:"originalMsgId"`
+		OriginalProcessQueryKey string          `json:"originalProcessQueryKey"`
 	}
 	if err := json.Unmarshal([]byte(rawJSON), &envelope); err != nil {
 		slog.Warn("dingtalk: failed to parse rich text content", "error", err)
 	}
 
-	p.onMessage(&data, &envelope.Text, envelope.RobotCode)
+	replied := envelope.Text.RepliedMsg
+	if replied == nil {
+		replied = envelope.RepliedMsg
+	}
+	quote := &quoteEnvelope{
+		IsReplyMsg:              envelope.Text.IsReplyMsg || envelope.IsReplyMsg,
+		RepliedMsg:              replied,
+		OriginalMsgID:           envelope.OriginalMsgID,
+		OriginalProcessQueryKey: envelope.OriginalProcessQueryKey,
+	}
+
+	p.onMessageWithQuote(&data, &envelope.Text, quote, envelope.RobotCode)
 }
 
 func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richTextContent, callbackRobotCode string) {
+	p.onMessageWithQuote(data, richText, quoteFromRichText(richText), callbackRobotCode)
+}
+
+func (p *Platform) onMessageWithQuote(data *chatbot.BotCallbackDataModel, richText *richTextContent, quote *quoteEnvelope, callbackRobotCode string) {
 	slog.Debug("dingtalk: message received", "user", data.SenderNick, "msgtype", data.Msgtype)
 
 	if p.dedup.IsDuplicate(data.MsgId) {
@@ -328,16 +359,32 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 			}
 			images = append(images, img)
 		}
-		if text == "" && len(images) == 0 {
+		if text == "" && len(images) == 0 && (quote == nil || !quote.HasQuote()) {
 			slog.Debug("dingtalk: richText message with no extractable content", "msg_id", data.MsgId)
 			return
 		}
-		// Recover quote/reply info for richText messages (same as text path below).
-		// The SDK's BotCallbackDataTextModel only has Content; we parse the raw
-		// "text" object via richTextContent to recover isReplyMsg / repliedMsg.
-		if richText != nil && richText.IsReplyMsg && richText.RepliedMsg != nil {
-			slog.Debug("dingtalk: reply message detected in richText", "msgType", richText.RepliedMsg.MsgType)
-			text = p.formatReplyContent(richText, text)
+		if data.MsgId != "" {
+			entry := quoteJournalEntry{
+				Kind:      "richText",
+				Text:      text,
+				RobotCode: callbackRobotCode,
+				CreatedAt: data.CreateAt,
+			}
+			if len(pictureDownloads) > 0 {
+				entry.DownloadCode = pictureDownloads[0].DownloadCode
+				entry.FallbackCode = pictureDownloads[0].FallbackCode
+				if text == "" {
+					entry.Kind = "image"
+				}
+			}
+			p.quotes().Put(data.MsgId, entry)
+		}
+		var quotedFiles []core.FileAttachment
+		if quote != nil && quote.HasQuote() {
+			res := p.resolveQuotedReply(quote, data.ConversationId, data.ChatbotUserId, callbackRobotCode)
+			text = formatMessageWithQuote(res.Text, text)
+			images = append(images, res.Images...)
+			quotedFiles = append(quotedFiles, res.Files...)
 		}
 		msg := &core.Message{
 			SessionKey: sessionKey,
@@ -358,6 +405,7 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 				isGroup:                   data.ConversationType == "2",
 			},
 			Images: images,
+			Files:  quotedFiles,
 		}
 		p.handler(p, msg)
 		return
@@ -379,11 +427,26 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 		return
 	}
 
-	// Extract message content, recovering quoted/reply info from richText.
+	// Extract message content, recovering quoted text/images/files from quote envelope.
 	messageContent := data.Text.Content
-	if richText != nil && richText.IsReplyMsg && richText.RepliedMsg != nil {
-		slog.Debug("dingtalk: reply message detected", "msgType", richText.RepliedMsg.MsgType)
-		messageContent = p.formatReplyContent(richText, messageContent)
+	if data.MsgId != "" && strings.TrimSpace(messageContent) != "" {
+		p.quotes().Put(data.MsgId, quoteJournalEntry{
+			Kind:      "text",
+			Text:      messageContent,
+			RobotCode: callbackRobotCode,
+			CreatedAt: data.CreateAt,
+		})
+	}
+	var quotedImages []core.ImageAttachment
+	var quotedFiles []core.FileAttachment
+	if quote != nil && quote.HasQuote() {
+		if richText != nil && richText.Content != "" {
+			messageContent = richText.Content
+		}
+		res := p.resolveQuotedReply(quote, data.ConversationId, data.ChatbotUserId, callbackRobotCode)
+		messageContent = formatMessageWithQuote(res.Text, messageContent)
+		quotedImages = append(quotedImages, res.Images...)
+		quotedFiles = append(quotedFiles, res.Files...)
 	}
 
 	// Handle text messages (default)
@@ -405,6 +468,8 @@ func (p *Platform) onMessage(data *chatbot.BotCallbackDataModel, richText *richT
 			messageID:                 data.MsgId,
 			isGroup:                   data.ConversationType == "2",
 		},
+		Images: quotedImages,
+		Files:  quotedFiles,
 	}
 
 	p.handler(p, msg)
@@ -571,6 +636,14 @@ func (p *Platform) handleImageMessage(data *chatbot.BotCallbackDataModel, sessio
 		return
 	}
 
+	if data.MsgId != "" {
+		p.quotes().Put(data.MsgId, quoteJournalEntry{
+			Kind:         "image",
+			DownloadCode: downloadCode,
+			CreatedAt:    data.CreateAt,
+		})
+	}
+
 	img, err := p.downloadImage(downloadCode)
 	if err != nil {
 		slog.Error("dingtalk: failed to download image", "error", err)
@@ -654,43 +727,20 @@ func (p *Platform) handleFileMessage(data *chatbot.BotCallbackDataModel, session
 
 	fileName, _ := fileData["fileName"].(string)
 
-	downloadURL, err := p.getDownloadURL(downloadCode)
+	if data.MsgId != "" {
+		p.quotes().Put(data.MsgId, quoteJournalEntry{
+			Kind:         "file",
+			FileName:     fileName,
+			DownloadCode: downloadCode,
+			CreatedAt:    data.CreateAt,
+		})
+	}
+
+	fileAtt, err := p.downloadFile(downloadCode, fileName)
 	if err != nil {
-		slog.Error("dingtalk: failed to get file download URL", "error", err)
+		slog.Error("dingtalk: failed to download file", "error", err, "file_name", fileName)
 		return
 	}
-
-	resp, err := p.httpClient.Get(downloadURL)
-	if err != nil {
-		slog.Error("dingtalk: failed to download file", "error", err)
-		return
-	}
-	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		slog.Error("dingtalk: file download returned status", "status", resp.StatusCode)
-		return
-	}
-
-	// DingTalk caps single file at 100 MiB; 50 MiB is plenty for agent inputs
-	// and matches what other platforms accept without OOM risk.
-	const maxFileBytes = 50 * 1024 * 1024
-	fileBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxFileBytes+1))
-	if err != nil {
-		slog.Error("dingtalk: failed to read file data", "error", err)
-		return
-	}
-	if len(fileBytes) > maxFileBytes {
-		slog.Error("dingtalk: file too large, dropping", "size", len(fileBytes), "limit", maxFileBytes, "file_name", fileName)
-		return
-	}
-
-	mimeType := resp.Header.Get("Content-Type")
-	if mimeType == "" {
-		mimeType = "application/octet-stream"
-	}
-
-	slog.Info("dingtalk: file downloaded successfully", "size", len(fileBytes), "mime", mimeType, "file_name", fileName)
 
 	msg := &core.Message{
 		SessionKey: sessionKey,
@@ -709,11 +759,7 @@ func (p *Platform) handleFileMessage(data *chatbot.BotCallbackDataModel, session
 			messageID:                 data.MsgId,
 			isGroup:                   data.ConversationType == "2",
 		},
-		Files: []core.FileAttachment{{
-			MimeType: mimeType,
-			Data:     fileBytes,
-			FileName: fileName,
-		}},
+		Files: []core.FileAttachment{fileAtt},
 	}
 
 	p.handler(p, msg)
@@ -890,9 +936,14 @@ func (rc replyContext) useProactiveAPI() bool {
 
 // validateSendResponse checks provider acceptance, not end-user receipt, without logging private bodies.
 func validateSendResponse(resp *http.Response, proactive bool) error {
+	_, err := validateSendResponseWithKey(resp, proactive)
+	return err
+}
+
+func validateSendResponseWithKey(resp *http.Response, proactive bool) (string, error) {
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 	if err != nil {
-		return fmt.Errorf("dingtalk: read send response (delivery unconfirmed): %w", err)
+		return "", fmt.Errorf("dingtalk: read send response (delivery unconfirmed): %w", err)
 	}
 	var result struct {
 		ErrCode                   *int     `json:"errcode"`
@@ -903,31 +954,32 @@ func validateSendResponse(resp *http.Response, proactive bool) error {
 	}
 	decodeErr := json.Unmarshal(body, &result)
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("dingtalk: send rejected: status=%d, code=%q", resp.StatusCode, result.Code)
+		return "", fmt.Errorf("dingtalk: send rejected: status=%d, code=%q", resp.StatusCode, result.Code)
 	}
 	if decodeErr != nil {
-		return fmt.Errorf("dingtalk: invalid send response (delivery unconfirmed): %w", decodeErr)
+		return "", fmt.Errorf("dingtalk: invalid send response (delivery unconfirmed): %w", decodeErr)
 	}
 	if result.ErrCode != nil && *result.ErrCode != 0 {
-		return fmt.Errorf("dingtalk: send rejected: errcode=%d", *result.ErrCode)
+		return "", fmt.Errorf("dingtalk: send rejected: errcode=%d", *result.ErrCode)
 	}
 	if result.Code != "" {
-		return fmt.Errorf("dingtalk: send rejected: code=%q", result.Code)
+		return "", fmt.Errorf("dingtalk: send rejected: code=%q", result.Code)
 	}
 	if !proactive {
 		if result.ErrCode == nil {
-			return fmt.Errorf("dingtalk: webhook response missing errcode (delivery unconfirmed)")
+			return "", fmt.Errorf("dingtalk: webhook response missing errcode (delivery unconfirmed)")
 		}
-		return nil
+		return strings.TrimSpace(result.ProcessQueryKey), nil
 	}
 	if len(result.InvalidStaffIDList) > 0 || len(result.FlowControlledStaffIDList) > 0 {
-		return fmt.Errorf("dingtalk: proactive send rejected recipients: invalid=%d, rate_limited=%d",
+		return "", fmt.Errorf("dingtalk: proactive send rejected recipients: invalid=%d, rate_limited=%d",
 			len(result.InvalidStaffIDList), len(result.FlowControlledStaffIDList))
 	}
-	if strings.TrimSpace(result.ProcessQueryKey) == "" {
-		return fmt.Errorf("dingtalk: proactive response missing processQueryKey (delivery unconfirmed)")
+	pqk := strings.TrimSpace(result.ProcessQueryKey)
+	if pqk == "" {
+		return "", fmt.Errorf("dingtalk: proactive response missing processQueryKey (delivery unconfirmed)")
 	}
-	return nil
+	return pqk, nil
 }
 
 // ReplyWithAt sends a reply with @mention support. Uses text msgtype (not markdown)
@@ -968,7 +1020,11 @@ func (p *Platform) ReplyWithAt(ctx context.Context, rctx any, content string, at
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	return validateSendResponse(resp, false)
+	if err := validateSendResponse(resp, false); err != nil {
+		return err
+	}
+	p.quotes().PutBotReply(rc.conversationId, content, time.Now().UnixMilli())
+	return nil
 }
 
 func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
@@ -982,6 +1038,7 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 		return p.sendProactiveMessage(ctx, rc, content)
 	}
 
+	rawContent := content
 	atUserIds := extractAtUserIds(content)
 
 	content = preprocessDingTalkMarkdown(content)
@@ -1013,7 +1070,11 @@ func (p *Platform) Reply(ctx context.Context, rctx any, content string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	return validateSendResponse(resp, false)
+	if err := validateSendResponse(resp, false); err != nil {
+		return err
+	}
+	p.quotes().PutBotReply(rc.conversationId, rawContent, time.Now().UnixMilli())
+	return nil
 }
 
 // Send sends a new message, using OpenAPI when the session webhook is missing or expired.
@@ -1209,6 +1270,16 @@ func (p *Platform) SendImage(ctx context.Context, rctx any, img core.ImageAttach
 		return core.HTTPError("dingtalk: send image", resp.StatusCode, respBody, token)
 	}
 
+	var sendResp struct {
+		ProcessQueryKey string `json:"processQueryKey"`
+	}
+	if json.Unmarshal(respBody, &sendResp) == nil && sendResp.ProcessQueryKey != "" {
+		p.quotes().Put(sendResp.ProcessQueryKey, quoteJournalEntry{
+			Kind:     "image",
+			FileName: name,
+		})
+	}
+
 	slog.Info("dingtalk: image message sent", "media_id", mediaID, "user", rc.senderStaffId)
 	return nil
 }
@@ -1306,6 +1377,16 @@ func (p *Platform) SendFile(ctx context.Context, rctx any, file core.FileAttachm
 
 	if resp.StatusCode != http.StatusOK {
 		return core.HTTPError("dingtalk: send file", resp.StatusCode, respBody, token)
+	}
+
+	var sendResp struct {
+		ProcessQueryKey string `json:"processQueryKey"`
+	}
+	if json.Unmarshal(respBody, &sendResp) == nil && sendResp.ProcessQueryKey != "" {
+		p.quotes().Put(sendResp.ProcessQueryKey, quoteJournalEntry{
+			Kind:     "file",
+			FileName: name,
+		})
 	}
 
 	slog.Info("dingtalk: file message sent", "media_id", mediaID, "name", name, "user", rc.senderStaffId)
@@ -1858,8 +1939,15 @@ func (p *Platform) sendProactiveMessage(ctx context.Context, rc replyContext, co
 	}
 	defer func() { _ = resp.Body.Close() }()
 
-	if err := validateSendResponse(resp, true); err != nil {
+	pqk, err := validateSendResponseWithKey(resp, true)
+	if err != nil {
 		return err
+	}
+	if pqk != "" {
+		p.quotes().Put(pqk, quoteJournalEntry{
+			Kind: "markdown",
+			Text: content,
+		})
 	}
 
 	slog.Debug("dingtalk: proactive message sent", "api", apiURL, "status", resp.StatusCode)
