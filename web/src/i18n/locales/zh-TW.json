@@ -99,6 +99,8 @@
     "languageDefault": "與 cc-connect 相同",
     "showWorkdirIndicator": "尾部顯示資料夾",
     "showWorkdirIndicatorHint": "附上智慧體所在的資料夾。",
+    "showGitBranchIndicator": "尾部顯示 Git 分支",
+    "showGitBranchIndicatorHint": "在工作區行後附上目前 Git 分支（分支名稱可能含敏感資訊）。",
     "adminFromHint": "使用者 ID，用逗號分隔。只有他們能使用 /shell、/restart 等命令；* 表示所有人。",
     "allowedOn": "{{app}} 允許的使用者",
     "allowedHint": "使用者 ID，用逗號分隔。留空表示所有人。",

@@ -3,10 +3,13 @@ package core
 import (
 	"context"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 )
 
 // newClaudeFooterEngine returns an Engine with all three footer-related flags
@@ -42,7 +45,7 @@ func TestBuildClaudeStatusLineFooter_NilUsage(t *testing.T) {
 		workDir: "/tmp/ws",
 	}
 	e := newClaudeFooterEngine()
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("expected empty footer for nil usage, got %q", got)
 	}
 }
@@ -61,7 +64,7 @@ func TestBuildClaudeStatusLineFooter_NoCacheTokens(t *testing.T) {
 		},
 	}
 	e := newClaudeFooterEngine()
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("expected empty footer when cache tokens absent, got %q", got)
 	}
 }
@@ -80,7 +83,7 @@ func TestBuildClaudeStatusLineFooter_FullRender(t *testing.T) {
 		},
 	}
 	e := newClaudeFooterEngine()
-	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws")
+	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", "")
 	// 41772 / 1_000_000 = 4.17% → rounds to 4%.
 	// Output is two lines:
 	//   line 1: <model id> · out N · in N cw N cr N · ctx N%
@@ -127,7 +130,7 @@ func TestBuildClaudeStatusLineFooter_FooterDisabled(t *testing.T) {
 	}
 	e := newClaudeFooterEngine()
 	e.SetReplyFooterEnabled(false)
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("reply_footer=false must suppress footer, got %q", got)
 	}
 }
@@ -149,7 +152,7 @@ func TestBuildClaudeStatusLineFooter_HideContextLine(t *testing.T) {
 	}
 	e := newClaudeFooterEngine()
 	e.SetShowContextIndicator(false)
-	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws")
+	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", "")
 	if strings.Contains(got, "\n") {
 		t.Errorf("line 1 should be hidden — got multi-line footer: %q", got)
 	}
@@ -178,7 +181,7 @@ func TestBuildClaudeStatusLineFooter_HideWorkdirLine(t *testing.T) {
 	}
 	e := newClaudeFooterEngine()
 	e.SetShowWorkdirIndicator(false)
-	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws")
+	got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", "")
 	if strings.Contains(got, "\n") {
 		t.Errorf("line 2 should be hidden — got multi-line footer: %q", got)
 	}
@@ -208,7 +211,7 @@ func TestBuildClaudeStatusLineFooter_HideBothLines(t *testing.T) {
 	e := newClaudeFooterEngine()
 	e.SetShowContextIndicator(false)
 	e.SetShowWorkdirIndicator(false)
-	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws"); got != "" {
+	if got := e.buildClaudeStatusLineFooter(nil, session, "/tmp/ws", ""); got != "" {
 		t.Errorf("both lines hidden should yield empty footer, got %q", got)
 	}
 }
@@ -244,7 +247,7 @@ func TestBuildReplyFooter_LegacyAllSegments(t *testing.T) {
 	e := newLegacyFooterEngine()
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
-	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left")
+	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left")
 	wantSubs := []string{"gpt-5.4", "xhigh", "100% left", "ws"}
 	for _, sub := range wantSubs {
 		if !strings.Contains(got, sub) {
@@ -262,7 +265,7 @@ func TestBuildReplyFooter_NoUsageShowsUnknownContext(t *testing.T) {
 	e.ctx = context.Background()
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "claude-test", workDir: "/tmp/ws"}
-	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "")
+	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "")
 	for _, segment := range []string{"claude-test", "ctx: ?", "ws"} {
 		if !strings.Contains(got, segment) {
 			t.Errorf("footer with missing usage = %q, missing %q", got, segment)
@@ -274,7 +277,7 @@ func TestComposeRichStatusFooter_NoUsageShowsUnknownContext(t *testing.T) {
 	e := newClaudeFooterEngine()
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "claude-test", workDir: "/tmp/ws"}
-	got := e.composeRichStatusFooter(false, time.Now(), agent, nil, "/tmp/ws")
+	got := e.composeRichStatusFooter(false, time.Now(), agent, nil, "/tmp/ws", "")
 	for _, segment := range []string{"claude-test", "ctx: ?", "ws"} {
 		if !strings.Contains(got, segment) {
 			t.Errorf("rich footer with missing usage = %q, missing %q", got, segment)
@@ -304,7 +307,7 @@ func TestBuildReplyFooter_LegacyHidesContextSegments(t *testing.T) {
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
 	// With model/effort/contextLeft all suppressed, only cwd would remain —
 	// and a workdir-only footer is suppressed entirely (regression #701).
-	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left"); got != "" {
+	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left"); got != "" {
 		t.Errorf("legacy footer with show_context_indicator=false = %q, want empty (workdir-only suppressed)", got)
 	}
 }
@@ -314,7 +317,7 @@ func TestBuildReplyFooter_LegacyHidesWorkdirSegment(t *testing.T) {
 	e.SetShowWorkdirIndicator(false)
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
-	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left")
+	got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left")
 	if got == "" {
 		t.Fatalf("legacy footer should still render line-1 segments")
 	}
@@ -333,7 +336,7 @@ func TestBuildReplyFooter_LegacyMasterToggleOff(t *testing.T) {
 	e.SetReplyFooterEnabled(false)
 	e.i18n = NewI18n(LangEnglish)
 	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
-	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "100% left"); got != "" {
+	if got := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left"); got != "" {
 		t.Errorf("reply_footer=false must short-circuit, got %q", got)
 	}
 }
@@ -480,5 +483,276 @@ func TestAppendReplyFooter_UsesUpstreamWrappedFooterShape(t *testing.T) {
 	// Empty footer is a no-op.
 	if got := appendReplyFooter("body", ""); got != "body" {
 		t.Errorf("empty footer should be no-op, got %q", got)
+	}
+}
+
+// TDD: replyFooterGitBranch reads .git/HEAD directly (no subprocess), supports
+// normal repos, linked worktrees, detached HEAD and long branch truncation.
+func TestReplyFooterGitBranch_NormalRepo(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/main\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj", read); got != "(main)" {
+		t.Fatalf("got %q, want (main)", got)
+	}
+}
+
+func TestReplyFooterGitBranch_LinkedWorktree(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		switch path {
+		case "/proj/.git":
+			return []byte("gitdir: /real/.git/worktrees/wt\n"), nil
+		case "/real/.git/worktrees/wt/HEAD":
+			return []byte("ref: refs/heads/feature/foo\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj", read); got != "(feature/foo)" {
+		t.Fatalf("got %q, want (feature/foo)", got)
+	}
+}
+
+func TestReplyFooterGitBranch_DetachedHEADShowsShortSHA(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("abc1234def567890abcdef1234567890abcdef12\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj", read); got != "(@abc1234)" {
+		t.Fatalf("got %q, want (@abc1234)", got)
+	}
+}
+
+func TestReplyFooterGitBranch_NonGitReturnsEmpty(t *testing.T) {
+	read := func(string) ([]byte, error) { return nil, os.ErrNotExist }
+	if got := replyFooterGitBranch("/not-a-repo", read); got != "" {
+		t.Fatalf("got %q, want empty", got)
+	}
+}
+
+func TestReplyFooterGitBranch_TruncatesLongMultibyteBranch(t *testing.T) {
+	long := "feature/" + strings.Repeat("客户工单", 12) // multibyte, >30 runes
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/" + long + "\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	got := replyFooterGitBranch("/proj", read)
+	if !strings.HasSuffix(got, "…)") {
+		t.Fatalf("long branch not truncated with ellipsis: %q", got)
+	}
+	if utf8.RuneCountInString(got) > 30+2+2 { // "(" + 30 runes + "…" + ")"
+		t.Fatalf("truncated branch too long: %d runes %q", utf8.RuneCountInString(got), got)
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("invalid utf8 after truncation: %q", got)
+	}
+}
+
+// TDD: a pre-resolved branch label is appended to the workdir line in all
+// three footer builders (legacy, claude-status, rich-card), and omitted when
+// empty — the caller resolves it exactly once per turn.
+func TestFooterWorkDirIncludesBranchLabel(t *testing.T) {
+	label := "(main-82030615-local)"
+	agent := &stubFooterAgent{model: "gpt-5.4", effort: "xhigh", workDir: "/tmp/ws"}
+
+	e := newLegacyFooterEngine()
+	e.i18n = NewI18n(LangEnglish)
+	legacy := e.buildReplyFooter(agent, nil, "/tmp/ws", label, "100% left")
+	if !strings.Contains(legacy, label) {
+		t.Fatalf("legacy footer missing branch label: %q", legacy)
+	}
+
+	session := &controllableAgentSession{
+		model:        "claude-opus-4-7[1m]",
+		workDir:      "/tmp/ws",
+		contextUsage: &ContextUsage{InputTokens: 1000, OutputTokens: 200, CachedInputTokens: 500, CacheCreationInputTokens: 100, ContextWindow: 1_000_000, UsedTokens: 1600},
+	}
+	ce := newClaudeFooterEngine()
+	ce.i18n = NewI18n(LangEnglish)
+	claude := ce.buildClaudeStatusLineFooter(agent, session, "/tmp/ws", label)
+	if !strings.Contains(claude, label) {
+		t.Fatalf("claude footer missing branch label: %q", claude)
+	}
+
+	re := newClaudeFooterEngine()
+	re.i18n = NewI18n(LangEnglish)
+	rich := re.composeRichStatusFooter(false, time.Now(), agent, session, "/tmp/ws", label)
+	if !strings.Contains(rich, label) {
+		t.Fatalf("rich footer missing branch label: %q", rich)
+	}
+
+	// Empty label leaves the workdir unchanged.
+	plain := e.buildReplyFooter(agent, nil, "/tmp/ws", "", "100% left")
+	if strings.Contains(plain, "(") {
+		t.Fatalf("empty branch label leaked parentheses: %q", plain)
+	}
+}
+
+// TDD (#1053 owner review): a turn builds the footer many times (streaming
+// cards, finalization), but git must be consulted only ONCE per turn. Drive a
+// real processInteractiveEvents and assert the injected reader is called a
+// bounded number of times regardless of how many footers are composed.
+func TestTurnResolvesGitBranchOnlyOnce(t *testing.T) {
+	orig := gitBranchReadFile
+	defer func() { gitBranchReadFile = orig }()
+	calls := 0
+	gitBranchReadFile = func(string) ([]byte, error) {
+		calls++
+		return []byte("ref: refs/heads/feature/foo\n"), nil
+	}
+
+	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
+	defer e.cancel()
+	e.showGitBranchIndicator.Store(true)
+	e.showWorkdirIndicator.Store(true)
+	sessionKey := "test:git-branch"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s1")
+	state := &interactiveState{agentSession: agentSession, platform: &stubPlatformEngine{n: "test"}, replyCtx: "ctx-git", workspaceDir: "/proj"}
+	e.interactiveStates[sessionKey] = state
+
+	// Multiple events => multiple footer compositions in the same turn.
+	agentSession.events <- Event{Type: EventThinking, Content: "thinking"}
+	agentSession.events <- Event{Type: EventText, Content: "answer"}
+	agentSession.events <- Event{Type: EventResult, Content: "final", Done: true}
+	e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, "ctx-git", 0)
+
+	// Only the single Start-time resolution reads .git/HEAD (1 call, since our
+	// stub succeeds on the first read). If any footer builder re-read git this
+	// count would climb with the number of events.
+	if calls != 1 {
+		t.Fatalf("git reader called %d times in one turn, want 1", calls)
+	}
+}
+
+// Owner review on #2497: the effective working directory may be inside a
+// repository whose .git lives in a parent directory.
+func TestReplyFooterGitBranch_ParentRepo(t *testing.T) {
+	read := func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/main\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := replyFooterGitBranch("/proj/sub/dir", read); got != "(main)" {
+		t.Fatalf("replyFooterGitBranch = %q, want (main)", got)
+	}
+	if got := replyFooterGitBranch("/not-a-repo/deep/path", read); got != "" {
+		t.Fatalf("replyFooterGitBranch = %q, want empty", got)
+	}
+}
+
+// Owner review on #2497: single-workspace mode leaves state.workspaceDir
+// empty, so the branch must be resolved from the agent's effective workdir.
+func TestResolveReplyFooterGitBranch_EffectiveWorkDir(t *testing.T) {
+	orig := gitBranchReadFile
+	defer func() { gitBranchReadFile = orig }()
+	gitBranchReadFile = func(path string) ([]byte, error) {
+		if path == "/proj/.git/HEAD" {
+			return []byte("ref: refs/heads/feature/branch\n"), nil
+		}
+		return nil, os.ErrNotExist
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
+	defer e.cancel()
+	e.SetShowGitBranchIndicator(true)
+	e.SetReplyFooterEnabled(true)
+	got := e.resolveReplyFooterGitBranch("", nil, workDirAgent("/proj/sub"))
+	if got != "(feature/branch)" {
+		t.Fatalf("resolveReplyFooterGitBranch = %q, want (feature/branch)", got)
+	}
+}
+
+type workDirAgent string
+
+func (a workDirAgent) GetWorkDir() string { return string(a) }
+
+// Owner review on #2497: SetShowGitBranchIndicator can be called at runtime
+// while events are being processed; it must be safe under -race.
+func TestSetShowGitBranchIndicator_Concurrent(t *testing.T) {
+	e := NewEngine("test", &stubAgent{}, []Platform{&stubPlatformEngine{n: "test"}}, "", LangEnglish)
+	defer e.cancel()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func(v bool) {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				e.SetShowGitBranchIndicator(v)
+				e.SetShowWorkdirIndicator(v)
+				e.SetShowContextIndicator(v)
+				e.SetReplyFooterEnabled(v)
+			}
+		}(i%2 == 0)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 50; j++ {
+				_ = e.resolveReplyFooterGitBranch("/proj", nil, nil)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// Owner review on #2497: a queued turn must refresh the git branch label
+// (the effective workdir or the setting may have changed since turn 1), and
+// git is still consulted only ONCE per turn.
+func TestQueuedTurnRefreshesGitBranchLabel(t *testing.T) {
+	orig := gitBranchReadFile
+	defer func() { gitBranchReadFile = orig }()
+	calls := 0
+	gitBranchReadFile = func(string) ([]byte, error) {
+		calls++
+		if calls == 1 {
+			return []byte("ref: refs/heads/main\n"), nil
+		}
+		return []byte("ref: refs/heads/develop\n"), nil
+	}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	defer e.cancel()
+	e.SetShowGitBranchIndicator(true)
+	e.SetShowWorkdirIndicator(true)
+	e.SetReplyFooterEnabled(true)
+
+	key := "test:git-branch-queued"
+	session := e.sessions.GetOrCreateActive(key)
+	s := &queuedTurnSession{controllableAgentSession: newControllableSession("s-queued"), next: []Event{
+		{Type: EventText, Content: "second answer"},
+		{Type: EventResult, Content: "second answer", Done: true},
+	}}
+	s.model = "test-model"
+	for _, ev := range []Event{
+		{Type: EventText, Content: "first answer"},
+		{Type: EventResult, Content: "first answer", Done: true},
+	} {
+		s.events <- ev
+	}
+	state := &interactiveState{
+		agentSession: s, platform: p, replyCtx: "ctx", workspaceDir: "/proj",
+		pendingMessages: []queuedMessage{{platform: p, replyCtx: "ctx", content: "next", messageID: "m2"}},
+	}
+	done := make(chan struct{})
+	go func() {
+		e.processInteractiveEvents(state, session, e.sessions, key, "m1", time.Now(), nil, nil, "ctx", 0)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("turns did not complete")
+	}
+	if calls != 2 {
+		t.Fatalf("git reader called %d times, want 2 (once per turn)", calls)
+	}
+	sent := strings.Join(p.getSent(), "\n")
+	if !strings.Contains(sent, "(main)") || !strings.Contains(sent, "(develop)") {
+		t.Fatalf("queued turn did not refresh branch label: %q", sent)
 	}
 }

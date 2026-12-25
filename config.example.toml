@@ -869,6 +869,8 @@ name = "my-backend"
 #                                   # 隐藏 footer 第一行：model · [effort ·] out/in/cw/cr · ctx %（默认 true 显示）
 # show_workdir_indicator = false   # Hide the footer's second line: workspace directory (default: true)
 #                                   # 隐藏 footer 第二行：工作区目录（默认 true 显示）
+# show_git_branch_indicator = true  # Append current git branch to the workdir line, e.g. ~/project (main) (default: false)
+#                                   # 在 footer 工作区行追加当前 git 分支，如 ~/project (main)（默认 false，分支名可能含敏感信息）
 # inject_sender = true             # Prepend "[cc-connect sender_id=... platform=... chat_id=...]" to each message (default: false)
 #                                   # 每条消息前加发送者信息头（默认 false）
 # inject_sent_at = true            # With inject_sender, add sent_at="2026-12-16 20:30:05 +0800" (the platform's send time) to that header (default: false)

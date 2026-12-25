@@ -37,6 +37,7 @@ export const settingsOf = (project: ProjectDetail) => ({
   reply_footer: project.reply_footer !== false,
   show_context_indicator: project.show_context_indicator !== false,
   show_workdir_indicator: project.show_workdir_indicator !== false,
+  show_git_branch_indicator: project.show_git_branch_indicator === true,
   inject_sender: project.inject_sender === true,
   language: project.settings?.language || '',
   admin_from: project.settings?.admin_from || '',
@@ -88,7 +89,7 @@ export default function ProjectSettings({ project, draft, reload, onRestart }: P
   const text = (key: 'work_dir' | 'admin_from' | 'disabled_commands', label: string, hint: string | undefined, placeholder: string) => (
     <Input label={label} hint={hint} value={values[key]} onChange={(e) => set({ [key]: e.target.value })} placeholder={placeholder} autoComplete="off" spellCheck={false} />
   );
-  const toggle = (key: 'reply_footer' | 'show_context_indicator' | 'show_workdir_indicator' | 'inject_sender', name: string) => (
+  const toggle = (key: 'reply_footer' | 'show_context_indicator' | 'show_workdir_indicator' | 'show_git_branch_indicator' | 'inject_sender', name: string) => (
     <SwitchField label={t(`projects.${name}`)} hint={t(`projects.${name}Hint`)} checked={values[key]} onChange={(on) => set({ [key]: on })} />
   );
 
@@ -119,6 +120,7 @@ export default function ProjectSettings({ project, draft, reload, onRestart }: P
           {toggle('reply_footer', 'replyFooter')}
           {toggle('show_context_indicator', 'showCtxIndicator')}
           {toggle('show_workdir_indicator', 'showWorkdirIndicator')}
+          {toggle('show_git_branch_indicator', 'showGitBranchIndicator')}
           {toggle('inject_sender', 'injectSender')}
         </Fields>
       </Section>

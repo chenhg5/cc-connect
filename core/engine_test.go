@@ -7591,7 +7591,7 @@ func TestCmdUsage_FooterOptOutStillAllowsExplicitQuery(t *testing.T) {
 	e.SetReplyFooterEnabled(true)
 	e.SetShowContextIndicator(true)
 
-	e.buildReplyFooter(agent, nil, "", "")
+	e.buildReplyFooter(agent, nil, "", "", "")
 	if agent.queries != 0 {
 		t.Fatalf("reply footer ran %d quota queries, want 0", agent.queries)
 	}

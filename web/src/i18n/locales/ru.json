@@ -111,6 +111,8 @@
     "languageDefault": "Как в cc-connect",
     "showWorkdirIndicator": "Папка в подписи",
     "showWorkdirIndicatorHint": "Добавляет папку, в которой работает агент.",
+    "showGitBranchIndicator": "Ветка Git в подвале",
+    "showGitBranchIndicatorHint": "Добавляет текущую ветку Git к строке папки (может содержать конфиденциальные имена).",
     "adminFromHint": "ID пользователей через запятую. Только им доступны команды вроде /shell и /restart; * — всем.",
     "allowedOn": "Доступ в {{app}}",
     "allowedHint": "ID пользователей через запятую. Пусто — все.",
