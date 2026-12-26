@@ -9,6 +9,25 @@ import (
 	"github.com/chenhg5/cc-connect/core"
 )
 
+// maxHorizontalListItems is the most entries WeCom accepts in
+// horizontal_content_list; a longer list is rejected with errcode 42035.
+const maxHorizontalListItems = 6
+
+// exceedsListLimit reports whether the card has more list items than one
+// template card can hold. Such cards are sent as text so no item is lost.
+func exceedsListLimit(card *core.Card) bool {
+	if card == nil {
+		return false
+	}
+	items := 0
+	for _, elem := range card.Elements {
+		if _, ok := elem.(core.CardListItem); ok {
+			items++
+		}
+	}
+	return items > maxHorizontalListItems
+}
+
 // buildWeComTemplateCard converts a core.Card into a WeCom template_card payload.
 func buildWeComTemplateCard(card *core.Card) (map[string]any, error) {
 	if card == nil {

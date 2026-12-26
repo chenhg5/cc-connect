@@ -713,6 +713,9 @@ func (p *Platform) sendCardInternal(ctx context.Context, rctx any, card *core.Ca
 	if !ok {
 		return fmt.Errorf("wecom: send card: invalid reply context type %T", rctx)
 	}
+	if exceedsListLimit(card) {
+		return p.Reply(ctx, rctx, card.RenderText())
+	}
 
 	cardPayload, err := buildWeComTemplateCard(card)
 	if err != nil {
