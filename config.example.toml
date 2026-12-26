@@ -1259,6 +1259,8 @@ app_secret = "your-feishu-app-secret"
 #                                   # 设为 true 时，群聊内所有用户共享同一个 Agent 会话
 # thread_isolation = false  # If true, group messages use Feishu reply threads as session boundaries (one thread/root = one agent session and, in multi-workspace mode, one workspace binding)
 #                           # 设为 true 时，群聊按飞书话题/根消息隔离会话；multi-workspace 模式下每个话题也独立绑定 workspace
+# thread_isolation_override_chats = "oc_group_a,oc_group_b" # Invert thread_isolation for selected groups; also accepts a string array
+#                           # 对指定群反转 thread_isolation：全局开启时关闭，全局关闭时开启；也支持字符串数组
 # Share non-mentioned group messages as context with the next bot-triggered turn.
 # Messages themselves do not trigger a reply.
 # group_chat_history_share = false
