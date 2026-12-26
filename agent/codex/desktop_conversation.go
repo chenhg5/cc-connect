@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -152,7 +153,11 @@ func (c *desktopRPC) matchesDesktopPolicy(id, turn string, settings desktopSetti
 	if err != nil {
 		return false
 	}
-	defer f.Close()
+	defer func() {
+		if err := f.Close(); err != nil {
+			slog.Warn("codex: failed to close desktop session file", "error", err)
+		}
+	}()
 	scanner := bufio.NewScanner(f)
 	scanner.Buffer(make([]byte, 64*1024), maxCodexJSONLLineSize)
 	for scanner.Scan() {

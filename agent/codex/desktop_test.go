@@ -47,7 +47,11 @@ func desktopFixture(t *testing.T, handle func(string, desktopMap) desktopMap) *A
 			t.Error(err)
 			return
 		}
-		defer ws.Close()
+		defer func() {
+			if err := ws.Close(); err != nil {
+				t.Errorf("close desktop fixture websocket: %v", err)
+			}
+		}()
 		for {
 			var req struct {
 				ID     int
