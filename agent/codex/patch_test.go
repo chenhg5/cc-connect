@@ -73,3 +73,27 @@ func TestPatchSessionSource_Idempotent(t *testing.T) {
 		t.Errorf("file was modified when it shouldn't have been")
 	}
 }
+
+func TestListCodexSessionsDoesNotRewriteExecTranscript(t *testing.T) {
+	home, dir := t.TempDir(), t.TempDir()
+	file := writeFilterRolloutPart(t, home, dir, "exec-session", "part", "keep the original source")
+	original, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := strings.Replace(string(original), `"source":"cli"`, `"source":"exec","originator":"codex_exec"`, 1)
+	if err := os.WriteFile(file, []byte(want), 0600); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := listCodexSessions(dir, home)
+	if err != nil || len(rows) != 1 || rows[0].ID != "exec-session" {
+		t.Fatalf("list: %v %v", rows, err)
+	}
+	got, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != want {
+		t.Fatal("listing sessions rewrote the Codex transcript")
+	}
+}

@@ -160,7 +160,7 @@ func listCodexSessions(workDir, codexHome string, extraPrefixes ...[]string) ([]
 		if isInternalPrompt(aggregate.firstPrompt, effectiveInternalPromptPrefixes(prefixes)) {
 			continue
 		}
-		patchSessionSource(aggregate.info.ID, codexHome)
+		// Browsing must never rewrite transcripts that another client may be appending to.
 		sessions = append(sessions, aggregate.info)
 	}
 
@@ -231,7 +231,6 @@ func parseCodexSessionFileDetail(path, filterCwd string, customPrefixes []string
 	}
 
 	var sessionID string
-	var sessionCwd string
 	var sessionSource json.RawMessage
 	var summary string
 	var firstPrompt string
@@ -271,7 +270,11 @@ func parseCodexSessionFileDetail(path, filterCwd string, customPrefixes []string
 				return nil, ""
 			}
 			sessionID = meta.ID
-			sessionCwd = meta.Cwd
+			// Skip other projects before scanning the rest of a large transcript.
+			// Normalize paths to preserve Windows slash handling.
+			if filterCwd != "" && meta.Cwd != "" && !sameCodexPath(meta.Cwd, filterCwd) {
+				return nil, ""
+			}
 			sessionSource = meta.Source
 
 		case "response_item":
@@ -315,12 +318,6 @@ func parseCodexSessionFileDetail(path, filterCwd string, customPrefixes []string
 	}
 	if err := scanner.Err(); err != nil {
 		slog.Warn("codex: scan session file", "path", path, "error", err)
-		return nil, ""
-	}
-
-	// Filter by cwd. Codex versions differ on Windows path formatting
-	// (for example, D:/repo vs D:\repo), so compare normalized paths.
-	if filterCwd != "" && sessionCwd != "" && !sameCodexPath(sessionCwd, filterCwd) {
 		return nil, ""
 	}
 

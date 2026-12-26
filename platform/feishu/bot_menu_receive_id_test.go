@@ -222,3 +222,44 @@ func newFeishuReceiveIDTestPlatformAt(t *testing.T, name, domain string) *Platfo
 	}
 	return p.(*Platform)
 }
+
+func TestDesktopOwnerMenuResolvesPrivateChatOnce(t *testing.T) {
+	const owner = "ou_personal"
+	var mu sync.Mutex
+	receipts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/open-apis/auth/v3/tenant_access_token/internal" {
+			writeJSON(t, w, map[string]any{"code": 0, "expire": 7200, "tenant_access_token": "token"})
+			return
+		}
+		if r.URL.Query().Get("receive_id_type") != "open_id" {
+			t.Error("not a private receipt")
+		}
+		mu.Lock()
+		receipts++
+		mu.Unlock()
+		writeJSON(t, w, map[string]any{"code": 0, "data": map[string]string{"message_id": "om_link", "chat_id": "oc_private"}})
+	}))
+	defer srv.Close()
+	p := newFeishuReceiveIDTestPlatform(t, "feishu")
+	p.client = lark.NewClient("cli_menu_test", "test", lark.WithOpenBaseUrl(srv.URL), lark.WithHttpClient(srv.Client()))
+	p.desktopOwner, p.allowFrom = owner, owner
+	p.userNameCache.Store(owner, "Menu User")
+	var got *core.Message
+	p.handler = func(_ core.Platform, m *core.Message) { got = m }
+	for _, key := range []string{"new", "list"} {
+		event := &larkapplication.P2BotMenuV6{Event: &larkapplication.P2BotMenuV6Data{EventKey: strPtr(key), Operator: &larkapplication.Operator{OperatorId: &larkapplication.UserId{OpenId: strPtr(owner)}}}}
+		if err := p.onBotMenu(event); err != nil {
+			t.Fatal(err)
+		}
+		if got == nil || got.Content != "/"+key || got.ChatID != "oc_private" || got.SessionKey != "feishu:oc_private:"+owner || !p.DesktopOwner(got) {
+			t.Fatal("wrong private destination")
+		}
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if receipts != 1 || p.PrivateChatKey("stranger") != "" {
+		t.Fatal("unexpected menu receipt or alias")
+	}
+}

@@ -398,6 +398,7 @@ type RateLimitCfg struct {
 
 // Engine routes messages between platforms and the agent for a single project.
 type Engine struct {
+	desktopControls       sync.Map // private platform + actor → *desktopControl
 	permissionReview      atomic.Pointer[permissionReviewPolicy]
 	modelMu               sync.Mutex // serializes runtime model/effort updates within this worker
 	runtimeConfigGen      atomic.Uint64
@@ -3322,6 +3323,9 @@ func (e *Engine) markPlatformUnavailable(p Platform) bool {
 }
 
 func (e *Engine) initPlatformCapabilities(p Platform) {
+	if desktop, ok := p.(DesktopCardPlatform); ok {
+		desktop.SetDesktopCardHandler(func(click DesktopClick) *Card { return e.desktopClick(p, click) })
+	}
 	if registrar, ok := p.(CommandRegistrar); ok {
 		commands, skillsOmitted := e.menuCommandsForPlatform(p.Name())
 		if skillsOmitted && strings.EqualFold(p.Name(), "telegram") {
@@ -3945,6 +3949,10 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 		msg.Content = content
 	}
 
+	if gate, ok := p.(PrivateMenuAccess); ok && gate.DesktopOwner(msg) {
+		e.sessions.mergePrivateMenu(msg.SessionKey, gate.PrivateMenuKey(msg.UserID))
+	}
+
 	// Rate limit check (per-user role-based, then global fallback)
 	if !e.checkRateLimit(msg) {
 		slog.Info("message rate limited",
@@ -3960,6 +3968,10 @@ func (e *Engine) processMessage(p Platform, msg *Message) {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgBannedWordBlocked))
 			return
 		}
+	}
+
+	if !strictVoicePrompt && !strings.HasPrefix(content, "/") && !msg.IsPermissionResponse && e.steerDesktop(p, msg, content) {
+		return
 	}
 
 	// Multi-workspace resolution
@@ -10230,6 +10242,7 @@ var builtinCommands = []struct {
 }{
 	{[]string{"new"}, "new"},
 	{[]string{"list", "sessions"}, "list"},
+	{[]string{"pc", "pclive", "pcnow", "pchistory", "pcstop", "pcleave"}, "pc"},
 	{[]string{"switch"}, "switch"},
 	{[]string{"name", "rename"}, "name"},
 	{[]string{"current"}, "current"},
@@ -10302,6 +10315,7 @@ func isCanonicalBuiltinCommand(name string) bool {
 // short, common words, and an exact custom command or agent skill with the
 // same name must remain reachable via the canonical full name.
 var exactOnlyBuiltinNames = map[string]struct{}{
+	"pc": {}, "pclive": {}, "pcnow": {}, "pchistory": {}, "pcstop": {}, "pcleave": {},
 	"background": {},
 	"bg":         {},
 	"foreground": {},
@@ -11204,6 +11218,8 @@ func (e *Engine) handleCommand(p Platform, msg *Message, raw string) bool {
 	}
 
 	switch cmdID {
+	case "pc":
+		e.cmdDesktop(p, msg, cmd, args)
 	case "goal":
 		go e.cmdGoal(p, msg, args)
 	case "new":
@@ -11725,6 +11741,11 @@ func (e *Engine) handleWorkspaceCommand(p Platform, msg *Message, args []string)
 }
 
 func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
+	d, _ := e.desktopAccess(p, msg)
+	if d != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+	}
 	_, sessions, interactiveKey, err := e.commandContext(p, msg)
 	if err != nil {
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgWsResolutionError, err))
@@ -11791,7 +11812,7 @@ func (e *Engine) cmdNew(p Platform, msg *Message, args []string) {
 		slog.Info("cmdNew: previous work reset", "session", old.ID, "was_busy", previousBusy,
 			"close_unconfirmed", closeUnconfirmed, "queued_dropped", queuedDropped)
 	}
-	e.reply(p, msg.ReplyCtx, reply)
+	e.reply(p, msg.ReplyCtx, reply+e.releaseDesktop(d))
 }
 
 // applySessionFilter is the fail-closed boundary for provider session lists.
@@ -11959,6 +11980,11 @@ func (e *Engine) cmdList(p Platform, msg *Message, args []string) {
 }
 
 func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
+	d, _ := e.desktopAccess(p, msg)
+	if d != nil {
+		d.mu.Lock()
+		defer d.mu.Unlock()
+	}
 	if len(args) == 0 {
 		e.reply(p, msg.ReplyCtx, "Usage: /switch <number | id_prefix | name>")
 		return
@@ -12001,7 +12027,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		// Same ordering as the agent-session path below: a failed switch must
 		// not tear down the interaction that is still running in this chat.
 		e.cleanupInteractiveStateAfterSwitch(interactiveKey)
-		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSwitchSuccess, matched.Summary, localID, matched.MessageCount))
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSwitchSuccess, matched.Summary, localID, matched.MessageCount)+e.releaseDesktop(d))
 		return
 	}
 
@@ -12039,7 +12065,7 @@ func (e *Engine) cmdSwitch(p Platform, msg *Message, args []string) {
 		displayName = matched.Summary
 	}
 	e.reply(p, msg.ReplyCtx,
-		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount))
+		e.i18n.Tf(MsgSwitchSuccess, displayName, shortID, matched.MessageCount)+e.releaseDesktop(d))
 }
 
 // matchSession resolves a user query to an agent session. Priority:
@@ -15810,15 +15836,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
@@ -18398,6 +18424,29 @@ func (e *Engine) handleCardNavWithPlatform(source Platform, action, sessionKey, 
 		return e.handleModelCardAction(args, sessionKey)
 	}
 
+	if prefix == "act" && (cmd == "/new" || cmd == "/switch") {
+		var d *desktopControl
+		if gate, ok := source.(PrivateMenuAccess); ok && gate.PrivateChatKey(userID) == sessionKey {
+			if v, found := e.desktopControls.Load(desktopActor{source, userID}); found {
+				d = v.(*desktopControl)
+				d.mu.Lock()
+				defer d.mu.Unlock()
+			}
+		}
+		ok := e.switchChatFromCard(cmd, args, sessionKey)
+		var card *Card
+		if cmd == "/new" {
+			card = e.renderCurrentCard(sessionKey, userID)
+		} else {
+			card = e.renderListCardSafe(sessionKey, 1)
+		}
+		if ok {
+			if notice := e.releaseDesktop(d); notice != "" {
+				card.Elements = append([]CardElement{CardMarkdown{Content: strings.TrimSpace(notice)}}, card.Elements...)
+			}
+		}
+		return card
+	}
 	if prefix == "act" {
 		e.executeCardAction(cmd, args, sessionKey)
 	}
@@ -18587,6 +18636,55 @@ func (e *Engine) notifyCardSwitchFailure(sessionKey, text string) {
 	}
 }
 
+func (e *Engine) switchChatFromCard(cmd, args, sessionKey string) bool {
+	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
+	switch cmd {
+	case "/new":
+		_, sessions := e.sessionContextForKey(sessionKey)
+		e.cleanupInteractiveState(interactiveKey)
+		sessions.NewSession(sessionKey, "")
+
+	case "/switch":
+		if args == "" {
+			return false
+		}
+		agent, sessions := e.sessionContextForKey(sessionKey)
+		agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
+		if err != nil {
+			e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgError, err))
+			return false
+		}
+		matched := e.matchSession(agentSessions, sessions, args)
+		if matched == nil {
+			e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgSwitchNoMatch, args))
+			return false
+		}
+		if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
+			if _, err := sessions.SwitchSession(sessionKey, localID); err != nil {
+				slog.Warn("card switch: local session unavailable", "session_id", localID, "error", err)
+				e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgError, err))
+				return false
+			}
+			e.cleanupInteractiveStateAfterSwitch(interactiveKey)
+			return true
+		}
+		// Same constraint as cmdSwitch: switching to a known agent session
+		// returns the existing Session, whose History still reflects the
+		// original conversation. Clearing it makes /status and /history report
+		// zero messages right after a successful card switch. A fresh Session
+		// already has nil History, so leaving it alone is a no-op there.
+		if sessions.SwitchToAgentSession(sessionKey, matched.ID, agent.Name(), matched.Summary) == nil {
+			e.notifyCardSwitchFailure(sessionKey, e.switchFailureText(sessions, matched.ID, args))
+			return false
+		}
+		e.cleanupInteractiveStateAfterSwitch(interactiveKey)
+
+	default:
+		return false
+	}
+	return true
+}
+
 func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 	interactiveKey := e.interactiveKeyForSessionKey(sessionKey)
 
@@ -18773,48 +18871,11 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 	case "/provider/link":
 		e.executeProviderLink(sessionKey, args)
 
-	case "/new":
-		_, sessions := e.sessionContextForKey(sessionKey)
-		e.cleanupInteractiveState(interactiveKey)
-		sessions.NewSession(sessionKey, "")
+	case "/new", "/switch":
+		e.switchChatFromCard(cmd, args, sessionKey)
 
 	case "/delete-mode":
 		e.executeDeleteModeAction(sessionKey, args)
-
-	case "/switch":
-		if args == "" {
-			return
-		}
-		agent, sessions := e.sessionContextForKey(sessionKey)
-		agentSessions, err := e.listCommandSessions(agent, sessions, sessionKey)
-		if err != nil {
-			e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgError, err))
-			return
-		}
-		matched := e.matchSession(agentSessions, sessions, args)
-		if matched == nil {
-			e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgSwitchNoMatch, args))
-			return
-		}
-		if localID, local := strings.CutPrefix(matched.ID, localSessionPrefix); local {
-			if _, err := sessions.SwitchSession(sessionKey, localID); err != nil {
-				slog.Warn("card switch: local session unavailable", "session_id", localID, "error", err)
-				e.notifyCardSwitchFailure(sessionKey, e.i18n.Tf(MsgError, err))
-				return
-			}
-			e.cleanupInteractiveStateAfterSwitch(interactiveKey)
-			return
-		}
-		// Same constraint as cmdSwitch: switching to a known agent session
-		// returns the existing Session, whose History still reflects the
-		// original conversation. Clearing it makes /status and /history report
-		// zero messages right after a successful card switch. A fresh Session
-		// already has nil History, so leaving it alone is a no-op there.
-		if sessions.SwitchToAgentSession(sessionKey, matched.ID, agent.Name(), matched.Summary) == nil {
-			e.notifyCardSwitchFailure(sessionKey, e.switchFailureText(sessions, matched.ID, args))
-			return
-		}
-		e.cleanupInteractiveStateAfterSwitch(interactiveKey)
 
 	case "/dir":
 		fields := strings.Fields(args)

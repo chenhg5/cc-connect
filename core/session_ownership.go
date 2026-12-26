@@ -17,6 +17,16 @@ func (sm *SessionManager) OwnedAgentSessionIDs(userKey string) map[string]struct
 	if sm == nil || userKey == "" {
 		return owned
 	}
+	for id, owner := range sm.transcriptOwners() {
+		if owner == userKey {
+			owned[id] = struct{}{}
+		}
+	}
+	return owned
+}
+
+// transcriptOwners retains ambiguous IDs so other views can deny access.
+func (sm *SessionManager) transcriptOwners() map[string]string {
 	sm.mu.RLock()
 	defer sm.mu.RUnlock()
 
@@ -47,10 +57,26 @@ func (sm *SessionManager) OwnedAgentSessionIDs(userKey string) map[string]struct
 			s.mu.Unlock()
 		}
 	}
-	for id, owner := range owners {
-		if owner == userKey {
-			owned[id] = struct{}{}
-		}
+	return owners
+}
+
+// Move only the personal menu bucket explicitly authenticated by the platform.
+// An existing chat selection takes precedence over a legacy menu selection.
+func (sm *SessionManager) mergePrivateMenu(key, menu string) {
+	if menu == "" || key == menu {
+		return
 	}
-	return owned
+	sm.mu.Lock()
+	if len(sm.userSessions[menu]) == 0 {
+		sm.mu.Unlock()
+		return
+	}
+	sm.userSessions[key] = append(sm.userSessions[key], sm.userSessions[menu]...)
+	if sm.activeSession[key] == "" {
+		sm.activeSession[key] = sm.activeSession[menu]
+	}
+	delete(sm.userSessions, menu)
+	delete(sm.activeSession, menu)
+	sm.mu.Unlock()
+	sm.Save()
 }

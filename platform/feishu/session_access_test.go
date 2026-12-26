@@ -1,10 +1,13 @@
 package feishu
 
 import (
+	"context"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 	"github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
+	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 )
 
 func TestSessionAccessPolicy_AuthenticatedConversation(t *testing.T) {
@@ -77,6 +80,59 @@ func TestCardAction_PrivateRolesStillUseOwnControls(t *testing.T) {
 		help := clickPermissionCard(t, p, user, "nav:/help agent", "feishu:oc_shared:"+user)
 		if got := permissionCardContains(t, help, "nav:/provider"); got != (user == "ou_admin") {
 			t.Fatalf("own controls for %s do not follow its role", user)
+		}
+	}
+}
+
+func TestDesktopOwner_RequiresVerifiedPrivateChatAndSingleOwner(t *testing.T) {
+	const actor = "ou_owner"
+	p := &Platform{platformName: "feishu", allowFrom: actor, desktopOwner: actor}
+	for _, tc := range []struct {
+		chat, actor, allow, owner string
+		private, want             bool
+	}{
+		{"oc_dm", actor, actor, actor, true, true},
+		{actor, actor, actor, actor, true, true},
+		{"oc_group", actor, actor, actor, false, false},
+		{"oc_dm", "ou_other", actor, actor, true, false},
+		{"oc_dm", actor, "*", actor, true, false},
+		{"oc_dm", actor, actor, "", true, false},
+		{"oc_dm", actor, "ou_owner,ou_guest", actor, true, false},
+	} {
+		p.allowFrom, p.desktopOwner = tc.allow, tc.owner
+		key := "feishu:" + tc.chat + ":" + tc.actor
+		rc := replyContext{desktopPrivate: tc.private, sessionKey: key, chatID: tc.chat}
+		msg := &core.Message{UserID: tc.actor, SessionKey: key, ReplyCtx: rc}
+		if got := p.DesktopOwner(msg); got != tc.want {
+			t.Errorf("%+v: %v", tc, got)
+		}
+		msg.ReplyCtx = nil
+		if p.DesktopOwner(msg) {
+			t.Fatal("synthetic message authorized")
+		}
+	}
+}
+
+func TestDesktopPrivateProvenanceSurvivesInboundDispatch(t *testing.T) {
+	h := newAttachmentWaitHarness(t, attachmentWaitOff, time.Minute)
+	h.p.allowFrom = "ou_a"
+	h.p.desktopOwner = "ou_a"
+	h.p.threadIsolation = false
+	for _, kind := range []string{"p2p", "group"} {
+		ev := &larkim.P2MessageReceiveV1{Event: &larkim.P2MessageReceiveV1Data{
+			Sender: &larkim.EventSender{SenderId: &larkim.UserId{OpenId: stringPtr("ou_a")}, SenderType: stringPtr("user")},
+			Message: &larkim.EventMessage{
+				ChatId: stringPtr(awChatID), ChatType: stringPtr(kind), MessageId: stringPtr("id_" + kind),
+				MessageType: stringPtr("text"), Content: stringPtr(`{"text":"/pc"}`),
+			},
+		}}
+		h.p.groupReplyAll = true
+		if err := h.p.onMessage(context.Background(), ev); err != nil {
+			t.Fatal(err)
+		}
+		got := h.expect()
+		if h.p.DesktopOwner(got) != (kind == "p2p") {
+			t.Fatalf("wrong access for %s", kind)
 		}
 	}
 }

@@ -4116,3 +4116,199 @@ func TestCUJ_C9_ProjectPermissionReview(t *testing.T) {
 		waitForReply(t, p, "second decision: deny")
 	})
 }
+
+// Desktop selection is separate from the bot's personal session history.
+type desktopTestPlatform struct{ stubPlatformEngine }
+
+func (p *desktopTestPlatform) DesktopOwner(m *Message) bool {
+	return m.UserID == "owner" && m.ReplyCtx == "private"
+}
+
+type desktopTestAgent struct{ stubAgent }
+
+func (*desktopTestAgent) DesktopSessions(_ context.Context, archived bool) ([]DesktopSession, error) {
+	if archived {
+		return []DesktopSession{{ID: "old", Title: "archived task"}}, nil
+	}
+	return []DesktopSession{{ID: "thread-1234567890", Title: "runner", Dir: "/work/project", Active: true}, {ID: "saved", Title: "idle task"}}, nil
+}
+func (*desktopTestAgent) DesktopRead(_ context.Context, id string, _ bool, n int) (DesktopTurn, error) {
+	return DesktopTurn{ID: "turn-abcdefghij", Active: id == "thread-1234567890", Answer: fmt.Sprintf("answer-%d", n)}, nil
+}
+func (*desktopTestAgent) DesktopSteer(_ context.Context, id, turn, text string, imgs []ImageAttachment) error {
+	if id != "thread-1234567890" || turn != "turn-abcdefghij" || text != "fix layout" || len(imgs) != 1 {
+		return ErrDesktopStale
+	}
+	return nil
+}
+func (*desktopTestAgent) DesktopInterrupt(_ context.Context, id, turn string) error {
+	if id != "thread-1234567890" || turn != "turn-abcdefghij" {
+		return ErrDesktopStale
+	}
+	return nil
+}
+
+func TestCUJ_B90_DesktopTakeoverPrivateTurn(t *testing.T) {
+	p := &desktopTestPlatform{stubPlatformEngine{n: "private"}}
+	e := NewEngine("project", &desktopTestAgent{}, []Platform{p}, t.TempDir()+"/s.json", LangEnglish)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	send := func(chat, user, text, want string) {
+		t.Helper()
+		before := len(p.getSent())
+		msg := &Message{SessionKey: "private:" + chat + ":" + user, Platform: p.Name(), UserID: user, ReplyCtx: chat, Content: text}
+		if text == "fix layout" {
+			msg.Images = []ImageAttachment{{Data: []byte("image")}}
+		}
+		e.ReceiveMessage(p, msg)
+		sent := p.getSent()
+		if len(sent) <= before || !strings.Contains(sent[len(sent)-1], want) {
+			t.Fatalf("%s: wanted %q, got %q", text, want, sent)
+		}
+	}
+	send("group", "owner", "/pc", "restricted")
+	send("private", "stranger", "/pc", "restricted")
+	send("private", "owner", "/pc", "idle task")
+	send("private", "owner", "/pc archive", "archived task")
+	send("private", "owner", "/pc show saved 2", "answer-1")
+	send("private", "owner", "/pc take saved", "unavailable")
+	send("private", "owner", "/pclive", "1234567890")
+	send("private", "owner", "/pc take 1234567890", "Connected")
+	send("private", "owner", "fix layout", "accepted")
+	send("private", "owner", "/pcnow", "answer-0")
+	send("private", "owner", "/pcstop", "/pc stop abcdefghij")
+	send("private", "owner", "/pc stop wrong", "Confirm")
+	send("private", "owner", "/pc stop abcdefghij", "Interruption requested")
+	send("private", "owner", "/pcleave", "Disconnected")
+	send("private", "owner", "/pc now", "No desktop")
+}
+
+func TestCUJ_B91_DesktopCardsReadTakeAndConfirm(t *testing.T) {
+	p, a, send := desktopCardJourney(t)
+	send("/pclive")
+	p.press(t, p.choice(t, "runner"), "Read-only")
+	p.press(t, p.choice(t, "Refresh"), "answer-0")
+	p.press(t, p.choice(t, "Take over"), "Connected")
+	if a.steers.Load() != 0 || a.interrupts.Load() != 0 {
+		t.Fatal("navigation or selection changed the running task")
+	}
+	send("fix layout")
+	if !strings.Contains(strings.Join(p.getSent(), "\n"), "accepted") || a.steers.Load() != 1 {
+		t.Fatal("steer not acknowledged")
+	}
+	p.press(t, p.choice(t, "Request interruption"), "Confirm interruption")
+	if a.interrupts.Load() != 0 {
+		t.Fatal("interrupted without confirmation")
+	}
+	confirm := p.choice(t, "Confirm interruption")
+	p.press(t, confirm, "Interruption requested")
+	if p.handler(confirm) != nil || a.interrupts.Load() != 1 {
+		t.Fatal("repeat interruption")
+	}
+	send("/pcleave")
+	send("/pcnow")
+	sent := p.getSent()
+	if !strings.Contains(sent[len(sent)-1], "No desktop") {
+		t.Fatal(sent)
+	}
+}
+
+type desktopConversationAgent struct {
+	desktopGuardAgent
+	starts        atomic.Int32
+	requireReview bool
+}
+
+func (*desktopConversationAgent) StartSession(context.Context, string) (AgentSession, error) {
+	return newResultAgentSession("chat reply"), nil
+}
+
+func (a *desktopConversationAgent) DesktopHistory(ctx context.Context, id string, archive bool, offset int) ([]DesktopTurn, bool, error) {
+	var turns []DesktopTurn
+	for i := offset; i < min(offset+3, 6); i++ {
+		t, err := a.DesktopRead(ctx, id, archive, i)
+		if err != nil {
+			return nil, false, err
+		}
+		t.Active = t.Active && i == 0
+		turns = append(turns, t)
+	}
+	return turns, offset < 3, nil
+}
+
+func (a *desktopConversationAgent) DesktopContinue(_ context.Context, s DesktopSession, turn, policy, text string, images []ImageAttachment) (string, error) {
+	if s.ID != "saved" || turn != "turn-abcdefghij" || text != "continue" || len(images) != 1 {
+		return "", ErrDesktopStale
+	}
+	if a.requireReview && policy != "readOnly" {
+		return "", &DesktopPolicyReview{"readOnly"}
+	}
+	return fmt.Sprintf("started-%d", a.starts.Add(1)), nil
+}
+
+func TestCUJ_B92_DesktopChatRouting(t *testing.T) {
+	p := &desktopCardsStub{}
+	p.n = "private"
+	a := &desktopConversationAgent{requireReview: true}
+	e := NewEngine("project", a, []Platform{p}, t.TempDir()+"/sessions.json", LangEnglish)
+	e.initPlatformCapabilities(p)
+	t.Cleanup(func() {
+		if err := e.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	send := func(text string, want string) {
+		t.Helper()
+		msg := &Message{SessionKey: "private:chat:owner", Platform: p.Name(), UserID: "owner", ReplyCtx: "private", Content: text}
+		if text == "continue" || text == "fix layout" {
+			msg.Images = []ImageAttachment{{Data: []byte("image")}}
+		}
+		before := len(p.getSent())
+		e.ReceiveMessage(p, msg)
+		if want != "" {
+			replies := strings.Join(p.getSent()[before:], "\n")
+			if !strings.Contains(replies, want) {
+				t.Fatalf("%q: wanted %q, got %q", text, want, replies)
+			}
+		}
+	}
+	send("/new chatB", "chatB")
+	send("/pc take saved", "Connected")
+	send("/pc history", "answer-2")
+	p.press(t, p.choice(t, "Older turns"), "answer-5")
+	p.press(t, p.choice(t, "Newer turns"), "answer-0")
+	send("/list", "chatB")
+	send("/history", "")
+	send("/switch nonexistent", "")
+	send("/pc now", "idle task")
+	send("continue", "readOnly")
+	if a.starts.Load() != 0 {
+		t.Fatal("unconfirmed input sent")
+	}
+	approve := p.choice(t, "Confirm and send")
+	p.press(t, approve, "accepted")
+	if p.handler(approve) != nil || a.starts.Load() != 1 {
+		t.Fatal("confirmation replay")
+	}
+	send("/pc take 1234567890", "Connected")
+	send("/pc show saved", "idle task")
+	send("fix layout", "accepted")
+	send("/switch chatB", "Disconnected from desktop")
+	send("/pcnow", "No desktop")
+	send("/pc take saved", "Connected")
+	send("/new chatC", "Disconnected from desktop")
+	send("hello chatC", "")
+	deadline := time.Now().Add(3 * time.Second)
+	for !strings.Contains(strings.Join(p.getSent(), "\n"), "chat reply") {
+		if time.Now().After(deadline) {
+			t.Fatal("missing chat reply")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if a.steers.Load() != 1 || a.starts.Load() != 1 || a.interrupts.Load() != 0 {
+		t.Fatal("misrouted a message or interrupted desktop")
+	}
+}

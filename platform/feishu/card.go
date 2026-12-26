@@ -24,7 +24,7 @@ func (p *interactivePlatform) ReplyCard(ctx context.Context, rctx any, card *cor
 		return fmt.Errorf("%s: invalid reply context type %T", p.tag(), rctx)
 	}
 
-	cardJSON := renderCard(card, rc.sessionKey)
+	cardJSON := renderCardLayoutJSON(card, rc.sessionKey, p.desktopOwner != "")
 	if !p.shouldUseThreadOrReplyAPI(rc) {
 		if rc.chatID == "" {
 			return fmt.Errorf("%s: chatID is empty, cannot send card", p.tag())
@@ -48,7 +48,7 @@ func (p *interactivePlatform) SendCard(ctx context.Context, rctx any, card *core
 		return p.ReplyCard(ctx, rctx, card)
 	}
 
-	cardJSON := renderCard(card, rc.sessionKey)
+	cardJSON := renderCardLayoutJSON(card, rc.sessionKey, p.desktopOwner != "")
 	return p.createMessage(ctx, rc.chatID, rc.receiveIDType, larkim.MsgTypeInteractive, cardJSON, "send card")
 }
 
@@ -64,7 +64,10 @@ func (p *interactivePlatform) RefreshCard(ctx context.Context, sessionKey string
 		return fmt.Errorf("%s: no tracked card messageID for session %q", p.tag(), sessionKey)
 	}
 
-	cardJSON := renderCard(card, sessionKey)
+	return p.patchCard(ctx, msgID, renderCardLayoutJSON(card, sessionKey, p.desktopOwner != ""))
+}
+
+func (p *Platform) patchCard(ctx context.Context, msgID, cardJSON string) error {
 	req := larkim.NewPatchMessageReqBuilder().
 		MessageId(msgID).
 		Body(larkim.NewPatchMessageReqBodyBuilder().
@@ -89,11 +92,20 @@ func (p *interactivePlatform) RefreshCard(ctx context.Context, sessionKey string
 // using the v1 format. Used both for message API (via renderCard) and
 // callback responses (CardActionTriggerResponse).
 func renderCardMap(card *core.Card, sessionKey string) map[string]any {
-	result := map[string]any{
-		"config": map[string]any{
-			"wide_screen_mode": true,
-		},
+	return renderCardMapMode(card, sessionKey, false)
+}
+
+func renderCardMapMode(card *core.Card, sessionKey string, private bool) map[string]any {
+	return renderCardLayout(card, sessionKey, private, private)
+}
+
+func renderCardLayout(card *core.Card, sessionKey string, private, flat bool) map[string]any {
+	config := map[string]any{"wide_screen_mode": true}
+	if private {
+		config["enable_forward"] = false
+		config["update_multi"] = true
 	}
+	result := map[string]any{"config": config}
 	if card == nil {
 		return result
 	}
@@ -113,9 +125,13 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 	}
 
 	var elements []map[string]any
-	for _, elem := range card.Elements {
+	for idx, elem := range card.Elements {
 		switch e := elem.(type) {
 		case core.CardMarkdown:
+			if private {
+				elements = append(elements, map[string]any{"tag": "div", "text": plainText(e.Content)})
+				continue
+			}
 			elements = append(elements, map[string]any{
 				"tag":     "markdown",
 				"content": e.Content,
@@ -125,6 +141,10 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				"tag": "hr",
 			})
 		case core.CardActions:
+			if private && len(e.Buttons) == 1 && e.Buttons[0].Extra["input"] == "search" {
+				elements = append(elements, desktopSearchForm(e.Buttons[0]))
+				continue
+			}
 			var actions []map[string]any
 			for _, btn := range e.Buttons {
 				btnType := btn.Type
@@ -144,13 +164,20 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 					"type":  btnType,
 					"value": valMap,
 				}
-				if e.Layout == core.CardActionLayoutEqualColumns {
+				if !flat && e.Layout == core.CardActionLayoutEqualColumns {
 					action["width"] = "fill"
 				}
 				actions = append(actions, action)
 			}
+			if private && idx > 0 && len(actions) == 1 {
+				if _, ok := card.Elements[idx-1].(core.CardListItem); ok {
+					row := elements[len(elements)-1]
+					row["actions"] = append(row["actions"].([]map[string]any), actions...)
+					continue
+				}
+			}
 			if len(actions) > 0 {
-				if e.Layout == core.CardActionLayoutEqualColumns {
+				if !flat && e.Layout == core.CardActionLayoutEqualColumns {
 					columns := make([]map[string]any, 0, len(actions))
 					for _, action := range actions {
 						columns = append(columns, map[string]any{
@@ -178,6 +205,10 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 				}
 			}
 		case core.CardListItem:
+			label := map[string]any{"tag": "markdown", "content": e.Text}
+			if private {
+				label = map[string]any{"tag": "div", "text": plainText(e.Text)}
+			}
 			btnType := e.BtnType
 			if btnType == "" {
 				btnType = "default"
@@ -189,6 +220,12 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 			for k, v := range e.Extra {
 				valMap[k] = v
 			}
+			// Nested column buttons fail to dispatch on some mobile clients.
+			if flat {
+				button := map[string]any{"tag": "button", "text": plainText(e.BtnText), "type": btnType, "value": valMap}
+				elements = append(elements, label, map[string]any{"tag": "action", "actions": []map[string]any{button}})
+				continue
+			}
 			elements = append(elements, map[string]any{
 				"tag":       "column_set",
 				"flex_mode": "none",
@@ -198,12 +235,7 @@ func renderCardMap(card *core.Card, sessionKey string) map[string]any {
 						"width":          "weighted",
 						"weight":         5,
 						"vertical_align": "center",
-						"elements": []map[string]any{
-							{
-								"tag":     "markdown",
-								"content": e.Text,
-							},
-						},
+						"elements":       []map[string]any{label},
 					},
 					{
 						"tag":            "column",
@@ -455,7 +487,11 @@ func parseDeleteModeListItemAction(action string) (id string, selectable bool, o
 
 // renderCard converts a core.Card into the Feishu Interactive Card JSON string.
 func renderCard(card *core.Card, sessionKey string) string {
-	b, err := json.Marshal(renderCardMap(card, sessionKey))
+	return renderCardLayoutJSON(card, sessionKey, false)
+}
+
+func renderCardLayoutJSON(card *core.Card, sessionKey string, flat bool) string {
+	b, err := json.Marshal(renderCardLayout(card, sessionKey, false, flat))
 	if err != nil {
 		slog.Error("feishu: renderCard marshal failed", "error", err)
 		return `{"config":{"wide_screen_mode":true},"elements":[]}`

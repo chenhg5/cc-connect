@@ -283,6 +283,54 @@ const (
 	MsgHelpToolsSection            MsgKey = "help_tools_section"
 	MsgHelpSystemSection           MsgKey = "help_system_section"
 	MsgHelpTip                     MsgKey = "help_tip"
+	MsgDesktopTitle                MsgKey = "desktop_title"
+	MsgDesktopAll                  MsgKey = "desktop_all"
+	MsgDesktopLive                 MsgKey = "desktop_live"
+	MsgDesktopArchive              MsgKey = "desktop_archive"
+	MsgDesktopProgress             MsgKey = "desktop_progress"
+	MsgDesktopCount                MsgKey = "desktop_count"
+	MsgDesktopRefresh              MsgKey = "desktop_refresh"
+	MsgDesktopSearch               MsgKey = "desktop_search"
+	MsgDesktopSearchHint           MsgKey = "desktop_search_hint"
+	MsgDesktopShortcut             MsgKey = "desktop_shortcut"
+	MsgDesktopReadOnly             MsgKey = "desktop_read_only"
+	MsgDesktopTake                 MsgKey = "desktop_take"
+	MsgDesktopLeave                MsgKey = "desktop_leave"
+	MsgDesktopStop                 MsgKey = "desktop_stop"
+	MsgDesktopInterrupt            MsgKey = "desktop_interrupt"
+	MsgDesktopCallbackUnavailable  MsgKey = "desktop_callback_unavailable"
+	MsgDesktopExpired              MsgKey = "desktop_expired"
+	MsgDesktopDenied               MsgKey = "desktop_denied"
+	MsgDesktopHelp                 MsgKey = "desktop_help"
+	MsgDesktopEmpty                MsgKey = "desktop_empty"
+	MsgDesktopPage                 MsgKey = "desktop_page"
+	MsgDesktopWaiting              MsgKey = "desktop_waiting"
+	MsgDesktopStale                MsgKey = "desktop_stale"
+	MsgDesktopError                MsgKey = "desktop_error"
+	MsgDesktopTaken                MsgKey = "desktop_taken"
+	MsgDesktopNone                 MsgKey = "desktop_none"
+	MsgDesktopLeft                 MsgKey = "desktop_left"
+	MsgDesktopConfirm              MsgKey = "desktop_confirm"
+	MsgDesktopStopping             MsgKey = "desktop_stopping"
+	MsgDesktopInput                MsgKey = "desktop_input"
+	MsgDesktopSent                 MsgKey = "desktop_sent"
+	MsgDesktopChatSource           MsgKey = "desktop_chat_source"
+	MsgDesktopPCSource             MsgKey = "desktop_p_c_source"
+	MsgDesktopChatOnly             MsgKey = "desktop_chat_only"
+	MsgDesktopChatList             MsgKey = "desktop_chat_list"
+	MsgDesktopChatSelected         MsgKey = "desktop_chat_selected"
+	MsgDesktopDelayed              MsgKey = "desktop_delayed"
+	MsgDesktopReview               MsgKey = "desktop_review"
+	MsgDesktopApprove              MsgKey = "desktop_approve"
+	MsgDesktopOlder                MsgKey = "desktop_older"
+	MsgDesktopNewer                MsgKey = "desktop_newer"
+	MsgDesktopComplete             MsgKey = "desktop_complete"
+	MsgDesktopRunning              MsgKey = "desktop_running"
+	MsgDesktopFailed               MsgKey = "desktop_failed"
+	MsgDesktopInterrupted          MsgKey = "desktop_interrupted"
+	MsgDesktopLink                 MsgKey = "desktop_link"
+	MsgDesktopNoTurns              MsgKey = "desktop_no_turns"
+	MsgDesktopDone                 MsgKey = "desktop_done"
 	MsgListTitle                   MsgKey = "list_title"
 	MsgListTitlePaged              MsgKey = "list_title_paged"
 	MsgListEmpty                   MsgKey = "list_empty"
@@ -2030,6 +2078,342 @@ var messages = map[MsgKey]map[Language]string{
 		LangTraditionalChinese: "提示：命令支持前綴匹配，如 /pro l = /provider list",
 		LangJapanese:           "ヒント：コマンドはプレフィックスマッチに対応、例: /pro l = /provider list",
 		LangSpanish:            "Consejo: Los comandos admiten coincidencia por prefijo, ej. /pro l = /provider list",
+	},
+	MsgDesktopTitle: {
+		LangEnglish:            "Desktop tasks",
+		LangChinese:            "电脑任务",
+		LangTraditionalChinese: "電腦任務",
+		LangJapanese:           "PC タスク",
+		LangSpanish:            "Tareas del equipo",
+	},
+	MsgDesktopAll: {
+		LangEnglish:            "All",
+		LangChinese:            "全部",
+		LangTraditionalChinese: "全部",
+		LangJapanese:           "すべて",
+		LangSpanish:            "Todas",
+	},
+	MsgDesktopLive: {
+		LangEnglish:            "Running",
+		LangChinese:            "运行中",
+		LangTraditionalChinese: "執行中",
+		LangJapanese:           "実行中",
+		LangSpanish:            "En curso",
+	},
+	MsgDesktopArchive: {
+		LangEnglish:            "Archived",
+		LangChinese:            "已归档",
+		LangTraditionalChinese: "已封存",
+		LangJapanese:           "アーカイブ",
+		LangSpanish:            "Archivadas",
+	},
+	MsgDesktopProgress: {
+		LangEnglish:            "Connected",
+		LangChinese:            "已接管",
+		LangTraditionalChinese: "已接管",
+		LangJapanese:           "接続中",
+		LangSpanish:            "Conectada",
+	},
+	MsgDesktopCount: {
+		LangEnglish:            "🟢 %d running",
+		LangChinese:            "🟢 运行中 %d 个",
+		LangTraditionalChinese: "🟢 執行中 %d 個",
+		LangJapanese:           "🟢 実行中 %d 件",
+		LangSpanish:            "🟢 %d en curso",
+	},
+	MsgDesktopRefresh: {
+		LangEnglish:            "Refresh",
+		LangChinese:            "刷新",
+		LangTraditionalChinese: "重新整理",
+		LangJapanese:           "更新",
+		LangSpanish:            "Actualizar",
+	},
+	MsgDesktopSearch: {
+		LangEnglish:            "Search sessions",
+		LangChinese:            "搜索会话",
+		LangTraditionalChinese: "搜尋會話",
+		LangJapanese:           "セッション検索",
+		LangSpanish:            "Buscar sesiones",
+	},
+	MsgDesktopSearchHint: {
+		LangEnglish:            "Enter a title or path (1–100 characters). Or send /pc find NAME.",
+		LangChinese:            "输入标题或路径（1–100 字），也可发送 /pc find 关键词",
+		LangTraditionalChinese: "輸入標題或路徑（1–100 字），也可傳送 /pc find 關鍵字",
+		LangJapanese:           "タイトルかパスを 1～100 文字で入力。または /pc find キーワード",
+		LangSpanish:            "Escribe un título o ruta (1–100 caracteres) o envía /pc find TEXTO.",
+	},
+	MsgDesktopShortcut: {
+		LangEnglish:            "Details are read-only. Text commands: /pc show ID · /pc take ID",
+		LangChinese:            "查看详情只读。也可发送 /pc show 编号 或 /pc take 编号",
+		LangTraditionalChinese: "查看詳情為唯讀。也可傳送 /pc show 編號 或 /pc take 編號",
+		LangJapanese:           "詳細は読み取り専用。/pc show ID または /pc take ID",
+		LangSpanish:            "Los detalles son de solo lectura. Usa /pc show ID o /pc take ID.",
+	},
+	MsgDesktopReadOnly: {
+		LangEnglish:            "Read-only. Select to send text or images. New turns use quota.",
+		LangChinese:            "当前只读。进入会话后可发文字和图片，开始新轮次会消耗额度。",
+		LangTraditionalChinese: "目前唯讀。進入後可發文字與圖片，新輪次會消耗額度。",
+		LangJapanese:           "閲覧のみ。接続後にテキストや画像を送れます。新しいターンは利用枠を消費します。",
+		LangSpanish:            "Solo lectura. Conéctate para enviar texto e imágenes. Los turnos nuevos consumen cuota.",
+	},
+	MsgDesktopTake: {
+		LangEnglish:            "Take over",
+		LangChinese:            "进入会话",
+		LangTraditionalChinese: "進入會話",
+		LangJapanese:           "接続する",
+		LangSpanish:            "Conectar",
+	},
+	MsgDesktopLeave: {
+		LangEnglish:            "Disconnect",
+		LangChinese:            "退出接管",
+		LangTraditionalChinese: "退出接管",
+		LangJapanese:           "切断",
+		LangSpanish:            "Desconectar",
+	},
+	MsgDesktopStop: {
+		LangEnglish:            "Request interruption",
+		LangChinese:            "请求中断",
+		LangTraditionalChinese: "請求中斷",
+		LangJapanese:           "中断を要求",
+		LangSpanish:            "Pedir interrupción",
+	},
+	MsgDesktopInterrupt: {
+		LangEnglish:            "Confirm interruption",
+		LangChinese:            "确认中断",
+		LangTraditionalChinese: "確認中斷",
+		LangJapanese:           "中断を確定",
+		LangSpanish:            "Confirmar interrupción",
+	},
+	MsgDesktopCallbackUnavailable: {
+		LangEnglish:            "Card controls unavailable. Use /pc now to check the selected session.",
+		LangChinese:            "卡片操作暂不可用。请发 /pc now 核对当前会话。",
+		LangTraditionalChinese: "卡片操作暫時無法使用。請傳 /pc now 核對目前會話。",
+		LangJapanese:           "カードを操作できません。/pc now で接続先を確認してください。",
+		LangSpanish:            "Controles no disponibles. Comprueba la sesión con /pc now.",
+	},
+	MsgDesktopExpired: {
+		LangEnglish:            "Card expired. Send /pc to refresh.",
+		LangChinese:            "卡片已过期，请发送 /pc 刷新。",
+		LangTraditionalChinese: "卡片已過期，請傳送 /pc 重新整理。",
+		LangJapanese:           "期限切れです。/pc で更新してください。",
+		LangSpanish:            "Tarjeta caducada. Envía /pc para actualizar.",
+	},
+	MsgDesktopDenied: {
+		LangEnglish:            "Desktop control is restricted to the configured owner in a private chat.",
+		LangChinese:            "仅配置的本人私聊可使用电脑控制。",
+		LangTraditionalChinese: "僅設定的本人私聊可使用電腦控制。",
+		LangJapanese:           "設定された所有者との個人チャット限定です。",
+		LangSpanish:            "Solo el propietario configurado puede usar el control de escritorio en privado.",
+	},
+	MsgDesktopHelp: {
+		LangEnglish:            "🟢 Running · /pc 2 · /pc live · /pc find NAME\n/pc show ID [N] · /pc take ID\n/pc archive · /pc past ID · /pc history [N] · /pc now · /pc stop · /pc leave",
+		LangChinese:            "🟢 运行中 · /pc 2 翻页 · /pc live · /pc find 关键词\n/pc show 编号 [N] · /pc take 编号\n/pc archive 归档 · /pc past 编号 · /pc history [N] · /pc now · /pc stop · /pc leave",
+		LangTraditionalChinese: "🟢 執行中 · /pc 2 翻頁 · /pc live · /pc find 關鍵字\n/pc show 編號 [N] · /pc take 編號\n/pc archive 封存 · /pc past 編號 · /pc history [N] · /pc now · /pc stop · /pc leave",
+		LangJapanese:           "🟢 実行中 · /pc 2 次頁 · /pc live · /pc find 検索語\n/pc show ID [N] · /pc take ID\n/pc archive · /pc past ID · /pc history [N] · /pc now · /pc stop · /pc leave",
+		LangSpanish:            "🟢 En curso · /pc 2 · /pc live · /pc find NOMBRE\n/pc show ID [N] · /pc take ID\n/pc archive · /pc past ID · /pc history [N] · /pc now · /pc stop · /pc leave",
+	},
+	MsgDesktopEmpty: {
+		LangEnglish:            "No unique match or empty page. Refresh with /pc.",
+		LangChinese:            "没有匹配的会话、编号不唯一或页码超出范围。发送 /pc 刷新。",
+		LangTraditionalChinese: "沒有符合的會話、編號不唯一或頁碼超出範圍。傳送 /pc 重新整理。",
+		LangJapanese:           "該当なし、ID 重複または範囲外です。/pc で更新。",
+		LangSpanish:            "No hay coincidencia única o la página está vacía. Actualiza con /pc.",
+	},
+	MsgDesktopPage: {
+		LangEnglish:            "🖥 Desktop · %d sessions · %d/%d",
+		LangChinese:            "🖥 电脑会话 · 共 %d 条 · 第 %d/%d 页",
+		LangTraditionalChinese: "🖥 電腦會話 · 共 %d 筆 · 第 %d/%d 頁",
+		LangJapanese:           "🖥 PC · %d 件 · %d/%d",
+		LangSpanish:            "🖥 Escritorio · %d sesiones · %d/%d",
+	},
+	MsgDesktopWaiting: {
+		LangEnglish:            "Check the desktop for a pending approval or question.",
+		LangChinese:            "电脑端正在等待确认或回答，请到电脑查看。",
+		LangTraditionalChinese: "電腦端正在等待確認或回答，請到電腦查看。",
+		LangJapanese:           "PC で承認や質問を確認してください。",
+		LangSpanish:            "Comprueba las aprobaciones o preguntas pendientes en el equipo.",
+	},
+	MsgDesktopStale: {
+		LangEnglish:            "Turn unavailable, finished or changed. Check /pc live or use /pc leave.",
+		LangChinese:            "该轮不存在、已结束或已切换。请用 /pc live 核对，或 /pc leave 退出。",
+		LangTraditionalChinese: "該輪不存在、已結束或已切換。請用 /pc live 核對，或 /pc leave 退出。",
+		LangJapanese:           "ターンが存在しないか終了・変更されました。/pc live で確認、/pc leave で切断。",
+		LangSpanish:            "Turno no disponible, finalizado o cambiado. Consulta /pc live o usa /pc leave.",
+	},
+	MsgDesktopError: {
+		LangEnglish:            "Desktop request unconfirmed. Check the local daemon and /pc now before retrying.",
+		LangChinese:            "电脑端请求未确认。请检查本机共享服务，用 /pc now 核实后再决定是否重试。",
+		LangTraditionalChinese: "電腦端請求未確認。請檢查本機共用服務，用 /pc now 核實後再決定是否重試。",
+		LangJapanese:           "応答を確認できません。再試行の前に共有サービスと /pc now を確認してください。",
+		LangSpanish:            "Solicitud sin confirmar. Comprueba el servicio local y /pc now antes de reintentar.",
+	},
+	MsgDesktopTaken: {
+		LangEnglish:            "Connected. Send text or images to steer or continue. New turns use quota. /pc leave",
+		LangChinese:            "已接管此会话。直接发文字或图片，运行中追加，空闲时续聊并消耗额度。/pc leave 退出。",
+		LangTraditionalChinese: "已接管此會話。直接傳文字或圖片，執行中追加，閒置時續聊並消耗額度。/pc leave 退出。",
+		LangJapanese:           "接続しました。テキストや画像で追加指示、または新しいターンを開始します。新規ターンは利用枠を消費します。/pc leave",
+		LangSpanish:            "Conectado. Envía texto o imágenes para añadir instrucciones o continuar. Cada turno nuevo consume cuota. /pc leave",
+	},
+	MsgDesktopNone: {
+		LangEnglish:            "No desktop session selected. Use /pc then /pc take ID.",
+		LangChinese:            "尚未接管。先发 /pc，再发 /pc take 编号。",
+		LangTraditionalChinese: "尚未接管。先傳 /pc，再傳 /pc take 編號。",
+		LangJapanese:           "未接続です。/pc の後に /pc take ID を実行。",
+		LangSpanish:            "Sin turno conectado. Usa /pc y luego /pc take ID.",
+	},
+	MsgDesktopLeft: {
+		LangEnglish:            "Disconnected. Desktop task unaffected.",
+		LangChinese:            "已退出接管，未中断电脑任务。",
+		LangTraditionalChinese: "已退出接管，未中斷電腦任務。",
+		LangJapanese:           "切断しました。PC のタスクは中断しません。",
+		LangSpanish:            "Desconectado sin interrumpir la tarea.",
+	},
+	MsgDesktopConfirm: {
+		LangEnglish:            "Interrupt %s? Confirm with /pc stop %s",
+		LangChinese:            "要中断 %s 吗？确认请发送 /pc stop %s",
+		LangTraditionalChinese: "要中斷 %s 嗎？確認請傳送 /pc stop %s",
+		LangJapanese:           "%s を中断しますか？ /pc stop %s で確認。",
+		LangSpanish:            "¿Interrumpir %s? Confirma con /pc stop %s",
+	},
+	MsgDesktopStopping: {
+		LangEnglish:            "Interruption requested. Check /pc now.",
+		LangChinese:            "已请求中断，用 /pc now 查看结果。",
+		LangTraditionalChinese: "已請求中斷，用 /pc now 查看結果。",
+		LangJapanese:           "中断を要求しました。/pc now で確認。",
+		LangSpanish:            "Interrupción solicitada. Consulta /pc now.",
+	},
+	MsgDesktopInput: {
+		LangEnglish:            "Only text and images are supported. Use /pc leave to disconnect.",
+		LangChinese:            "接管中仅支持文字和图片。用 /pc leave 退出。",
+		LangTraditionalChinese: "接管中僅支援文字和圖片。用 /pc leave 退出。",
+		LangJapanese:           "テキストと画像のみ対応。/pc leave で切断。",
+		LangSpanish:            "Solo texto e imágenes. Usa /pc leave para desconectar.",
+	},
+	MsgDesktopSent: {
+		LangEnglish:            "Desktop %s accepted the update.",
+		LangChinese:            "电脑会话 %s 已收到消息。",
+		LangTraditionalChinese: "電腦會話 %s 已收到訊息。",
+		LangJapanese:           "PC タスク %s が追加指示を受け取りました。",
+		LangSpanish:            "La tarea %s recibió la indicación.",
+	},
+	MsgDesktopChatSource: {
+		LangEnglish:            "[Chat]",
+		LangChinese:            "[飞书]",
+		LangTraditionalChinese: "[飛書]",
+		LangJapanese:           "[チャット]",
+		LangSpanish:            "[Chat]",
+	},
+	MsgDesktopPCSource: {
+		LangEnglish:            "[Desktop]",
+		LangChinese:            "[电脑]",
+		LangTraditionalChinese: "[電腦]",
+		LangJapanese:           "[PC]",
+		LangSpanish:            "[PC]",
+	},
+	MsgDesktopChatOnly: {
+		LangEnglish:            "Manage this chat session in /list only.",
+		LangChinese:            "飞书会话仅可在 /list 中管理。",
+		LangTraditionalChinese: "飛書會話僅可在 /list 中管理。",
+		LangJapanese:           "このチャットは /list で管理してください。",
+		LangSpanish:            "Gestiona este chat solo desde /list.",
+	},
+	MsgDesktopChatList: {
+		LangEnglish:            "Chat sessions",
+		LangChinese:            "前往飞书会话",
+		LangTraditionalChinese: "前往飛書會話",
+		LangJapanese:           "チャット一覧",
+		LangSpanish:            "Ver chats",
+	},
+	MsgDesktopChatSelected: {
+		LangEnglish:            "Disconnected from desktop. Its task continues. Messages now go to the selected chat.",
+		LangChinese:            "已退出电脑接管，电脑任务继续运行。接下来的消息发到选中的飞书会话。",
+		LangTraditionalChinese: "已退出電腦接管，電腦任務繼續執行。接下來的訊息會送到選取的飛書會話。",
+		LangJapanese:           "PC は実行を続けます。接続を解除し、選択したチャットに戻りました。",
+		LangSpanish:            "PC desconectado. La tarea continúa. Los mensajes irán al chat elegido.",
+	},
+	MsgDesktopDelayed: {
+		LangEnglish:            "Destination changed. Check /pc now and resend.",
+		LangChinese:            "消息到达前目标已变更，未投递。请用 /pc now 核对后重发。",
+		LangTraditionalChinese: "訊息抵達前目標已變更，未傳送。請用 /pc now 核對後重送。",
+		LangJapanese:           "送信先が変わりました。/pc now で確認して再送してください。",
+		LangSpanish:            "Destino cambiado. Verifica /pc now y reenvía.",
+	},
+	MsgDesktopReview: {
+		LangEnglish:            "%s · Cannot verify original permissions. Nothing sent. Effective settings %s. Confirm within 3 min to send and use quota. /pc allow %s",
+		LangChinese:            "%s · 无法确认与原权限一致，消息尚未发送。实际设置 %s。确认后发送并消耗额度，3 分钟内有效。/pc allow %s",
+		LangTraditionalChinese: "%s · 無法確認原權限，尚未傳送。實際設定 %s。確認後傳送並消耗額度，3 分鐘內有效。/pc allow %s",
+		LangJapanese:           "%s · 元の権限を確認できません。未送信です。設定 %s。3 分以内に確認すると送信し、利用枠を消費します。/pc allow %s",
+		LangSpanish:            "%s · Permisos originales sin verificar. No se envió. Configuración %s. Confirma en 3 min para enviar y usar cuota. /pc allow %s",
+	},
+	MsgDesktopApprove: {
+		LangEnglish:            "Confirm and send",
+		LangChinese:            "确认权限并发送",
+		LangTraditionalChinese: "確認權限並傳送",
+		LangJapanese:           "確認して送信",
+		LangSpanish:            "Confirmar y enviar",
+	},
+	MsgDesktopOlder: {
+		LangEnglish:            "Older turns",
+		LangChinese:            "更早问答",
+		LangTraditionalChinese: "更早問答",
+		LangJapanese:           "以前の履歴",
+		LangSpanish:            "Anteriores",
+	},
+	MsgDesktopNewer: {
+		LangEnglish:            "Newer turns",
+		LangChinese:            "较新问答",
+		LangTraditionalChinese: "較新問答",
+		LangJapanese:           "新しい履歴",
+		LangSpanish:            "Más recientes",
+	},
+	MsgDesktopComplete: {
+		LangEnglish:            "✅ Completed",
+		LangChinese:            "✅ 已完成",
+		LangTraditionalChinese: "✅ 已完成",
+		LangJapanese:           "✅ 完了",
+		LangSpanish:            "✅ Completado",
+	},
+	MsgDesktopRunning: {
+		LangEnglish:            "🟢 Running",
+		LangChinese:            "🟢 运行中",
+		LangTraditionalChinese: "🟢 執行中",
+		LangJapanese:           "🟢 実行中",
+		LangSpanish:            "🟢 En curso",
+	},
+	MsgDesktopFailed: {
+		LangEnglish:            "⚠️ Failed",
+		LangChinese:            "⚠️ 执行失败",
+		LangTraditionalChinese: "⚠️ 執行失敗",
+		LangJapanese:           "⚠️ 失敗",
+		LangSpanish:            "⚠️ Falló",
+	},
+	MsgDesktopInterrupted: {
+		LangEnglish:            "⏹ Interrupted",
+		LangChinese:            "⏹ 已中断",
+		LangTraditionalChinese: "⏹ 已中斷",
+		LangJapanese:           "⏹ 中断",
+		LangSpanish:            "⏹ Interrumpido",
+	},
+	MsgDesktopLink: {
+		LangEnglish:            "Connecting this menu to your private chat…",
+		LangChinese:            "正在关联菜单和私聊…",
+		LangTraditionalChinese: "正在關聯選單和私聊…",
+		LangJapanese:           "個人チャットに接続中…",
+		LangSpanish:            "Conectando el menú al chat privado…",
+	},
+	MsgDesktopNoTurns: {
+		LangEnglish:            "No visible turns. Open this session on the desktop first.",
+		LangChinese:            "没有可读取的问答，请先在电脑上打开此会话。",
+		LangTraditionalChinese: "沒有可讀取的問答，請先在電腦上開啟此會話。",
+		LangJapanese:           "表示できる履歴がありません。PC で開いてください。",
+		LangSpanish:            "Sin turnos visibles. Abre la sesión en el PC primero.",
+	},
+	MsgDesktopDone: {
+		LangEnglish:            "Turn ended. Still connected. /pc leave",
+		LangChinese:            "本轮已结束，仍可直接续聊。/pc leave 退出。",
+		LangTraditionalChinese: "本輪已結束，仍可直接續聊。/pc leave 退出。",
+		LangJapanese:           "ターン終了。接続中です。/pc leave",
+		LangSpanish:            "Turno terminado. Sigues conectado. /pc leave",
 	},
 	MsgListTitle: {
 		LangEnglish:            "**%s Sessions** (%d)\n\n",
