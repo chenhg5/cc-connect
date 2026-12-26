@@ -655,6 +655,9 @@ func (p *WSPlatform) SendCard(ctx context.Context, rctx any, card *core.Card) er
 	if rc.chatID == "" {
 		return fmt.Errorf("wecom-ws: chatID is empty, cannot send proactive card")
 	}
+	if exceedsListLimit(card) {
+		return p.Send(ctx, rctx, card.RenderText())
+	}
 
 	cardPayload, err := buildWeComTemplateCard(card)
 	if err != nil {
@@ -687,6 +690,9 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 	}
 	if rc.reqID == "" {
 		return p.SendCard(ctx, rctx, card)
+	}
+	if exceedsListLimit(card) {
+		return p.Reply(ctx, rctx, card.RenderText())
 	}
 
 	cardPayload, err := buildWeComTemplateCard(card)
