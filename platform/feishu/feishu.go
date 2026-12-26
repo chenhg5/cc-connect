@@ -178,6 +178,7 @@ type Platform struct {
 	respondToAtEveryoneAndHere bool
 	shareSessionInChannel      bool
 	threadIsolation            bool
+	threadIsolationOverrides   map[string]struct{}
 	groupChatHistoryShare      bool
 	// soloChatReplyAll admits group messages without @bot when the chat has
 	// exactly one human member and one bot (this one): there is nobody else
@@ -429,11 +430,10 @@ func New(opts map[string]any) (core.Platform, error) {
 	return newPlatform("feishu", lark.FeishuBaseUrl, opts)
 }
 
-// parseGroupReplyAllChats parses the optional comma-separated chat allowlist
-// used to bypass the Feishu @mention gate for selected group chats. TOML
+// parseChatIDList parses an optional comma-separated chat allowlist. TOML
 // arrays are accepted as well so callers can use either a compact string or
 // an explicit list.
-func parseGroupReplyAllChats(raw any) (map[string]struct{}, error) {
+func parseChatIDList(raw any) (map[string]struct{}, error) {
 	if raw == nil {
 		return nil, nil
 	}
@@ -588,7 +588,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
 	skipWhenMentionOthers, _ := opts["skip_when_mention_others"].(bool)
-	groupReplyAllChats, err := parseGroupReplyAllChats(opts["group_reply_all_chats"])
+	groupReplyAllChats, err := parseChatIDList(opts["group_reply_all_chats"])
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid group_reply_all_chats: %w", name, err)
 	}
@@ -600,6 +600,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	respondToAtEveryoneAndHere, _ := opts["respond_to_at_everyone_and_here"].(bool)
 	shareSessionInChannel, _ := opts["share_session_in_channel"].(bool)
 	threadIsolation, _ := opts["thread_isolation"].(bool)
+	threadIsolationOverrides, err := parseChatIDList(opts["thread_isolation_override_chats"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid thread_isolation_override_chats: %w", name, err)
+	}
 	groupChatHistoryShare, _ := opts["group_chat_history_share"].(bool)
 	soloChatReplyAll, _ := opts["solo_chat_reply_all"].(bool)
 	resolveMentionsOpt, _ := opts["resolve_mentions"].(bool)
@@ -706,7 +710,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if err != nil {
 		return nil, err
 	}
-	if attachmentWait == attachmentWaitMention && !threadIsolation {
+	if attachmentWait == attachmentWaitMention && !threadIsolation && len(threadIsolationOverrides) == 0 {
 		slog.Warn(name + ": attachment_wait only applies with thread_isolation = true; ignoring")
 	}
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
@@ -790,6 +794,7 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		respondToAtEveryoneAndHere: respondToAtEveryoneAndHere,
 		shareSessionInChannel:      shareSessionInChannel,
 		threadIsolation:            threadIsolation,
+		threadIsolationOverrides:   threadIsolationOverrides,
 		groupChatHistoryShare:      groupChatHistoryShare,
 		soloChatReplyAll:           soloChatReplyAll,
 		resolveMentions:            resolveMentionsOpt,
@@ -847,6 +852,19 @@ func (p *Platform) groupReplyAllForChat(chatID string) bool {
 		return ok
 	}
 	return p.groupReplyAll
+}
+
+// threadIsolationForChat reports whether group messages in chatID use the
+// thread/root as their session boundary. Chats in the override list invert the
+// platform-wide setting, allowing either opt-out or opt-in per chat.
+func (p *Platform) threadIsolationForChat(chatID string) bool {
+	_, override := p.threadIsolationOverrides[strings.TrimSpace(chatID)]
+	return p.threadIsolation != override
+}
+
+func (p *Platform) threadIsolationForSessionKey(sessionKey string) bool {
+	parts := strings.SplitN(sessionKey, ":", 3)
+	return len(parts) == 3 && isThreadSessionKey(sessionKey) && p.threadIsolationForChat(parts[1])
 }
 
 // allowFromForChat returns the effective per-user allowlist for chatID.
@@ -1899,7 +1917,7 @@ func (p *Platform) populateWorkspaceChannelKeys(msg *core.Message) {
 		return
 	}
 	msg.ChannelKey = rctx.chatID
-	if !p.threadIsolation {
+	if !p.threadIsolationForChat(rctx.chatID) {
 		return
 	}
 	parts := strings.SplitN(rctx.sessionKey, ":", 3)
@@ -2161,7 +2179,7 @@ func (p *Platform) groupHistoryScope(msg *larkim.EventMessage, chatID string) st
 	if chatID == "" {
 		return ""
 	}
-	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
+	if p.threadIsolationForChat(chatID) && msg != nil && stringValue(msg.ChatType) == "group" {
 		if rootID := threadRootID(msg); rootID != "" {
 			return "thread:" + chatID + ":" + rootID
 		}
@@ -2422,6 +2440,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		"group_reply_all", groupReplyAllForChat,
 		"group_reply_all_chats", len(p.groupReplyAllChats),
 		"thread_isolation", p.threadIsolation,
+		"thread_isolation_for_chat", p.threadIsolationForChat(chatID),
 	)
 
 	// Pre-compute sessionKey so the @bot filter below can consult the active
@@ -2434,9 +2453,10 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 	atEveryone := p.respondToAtEveryoneAndHere && msg.Content != nil && strings.Contains(*msg.Content, "@_all")
-	holdScoped := p.threadIsolation && isThreadSessionKey(sessionKey) && p.attachmentWaitMentionEnabled()
+	threadIsolationForChat := p.threadIsolationForChat(chatID)
+	holdScoped := threadIsolationForChat && isThreadSessionKey(sessionKey) && p.attachmentWaitMentionEnabled()
 	legacyThreadAttachment := chatType == "group" && !groupReplyAllForChat && filterActive &&
-		!botMentioned && !atEveryone && p.threadIsolation && isAttachmentMsgType(msgType) &&
+		!botMentioned && !atEveryone && threadIsolationForChat && isAttachmentMsgType(msgType) &&
 		p.isActiveThreadSession(sessionKey)
 	// In a chat of one person and this bot every message is addressed to the
 	// bot, so it needs no @ -- unless it @-mentions somebody else, which says
@@ -2650,7 +2670,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		}
 	}
 	if p.attachmentWaitMentionEnabled() && chatType == "group" && botMentioned &&
-		p.threadIsolation && isThreadSessionKey(sessionKey) {
+		threadIsolationForChat && isThreadSessionKey(sessionKey) {
 		switch cmd := p.mentionedCommand(msgType, content, mentions); {
 		case !p.strictInbound && admittedBeforeDownload && cmd == "/new":
 			p.clearStagedAttachments(sessionKey, userID)
@@ -2708,7 +2728,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// attachments from the same sender via the thread message list so files
 	// uploaded before bot engagement or before a process restart are recovered
 	// alongside in-memory staged attachments.
-	if p.attachmentWaitMentionEnabled() && p.threadIsolation && chatType == "group" && botMentioned && !groupReplyAllForChat && isThreadSessionKey(sessionKey) {
+	if p.attachmentWaitMentionEnabled() && threadIsolationForChat && chatType == "group" && botMentioned && !groupReplyAllForChat && isThreadSessionKey(sessionKey) {
 		rctx.backfillThreadID = stringValue(msg.ThreadId)
 	}
 	if rctx.bootstrapThread && parentID == "" {
@@ -2792,7 +2812,7 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 	// exception: earlier unmentioned messages were never dispatched to the
 	// agent, so bootstrap its context from the parent/root reply chain once.
 	var quoted quotedMessage
-	if parentID != "" && (!p.threadIsolation || !isThreadSessionKey(sessionKey) || rctx.bootstrapThread) {
+	if parentID != "" && (!isThreadSessionKey(sessionKey) || rctx.bootstrapThread) {
 		quoted = p.fetchQuotedMessage(ctx, parentID)
 	}
 	historyText := p.formatGroupHistory(groupHistoryCtx)
@@ -5269,7 +5289,7 @@ func isAttachmentMsgType(msgType string) bool {
 // It reports whether this call activated the thread for the first time. It is
 // a no-op when thread isolation is disabled or sessionKey is not a thread key.
 func (p *Platform) markThreadSessionActive(sessionKey string) bool {
-	if !p.threadIsolation || !isThreadSessionKey(sessionKey) {
+	if !p.threadIsolationForSessionKey(sessionKey) {
 		return false
 	}
 	_, loaded := p.activeThreadSessions.LoadOrStore(sessionKey, time.Now())
@@ -5292,7 +5312,7 @@ func (p *Platform) claimThreadQuoteBootstrap(sessionKey string) bool {
 // attachment_wait = "mention" the engagement expires after attachment_wait_secs
 // without an @bot message; otherwise it lasts for the process lifetime.
 func (p *Platform) isActiveThreadSession(sessionKey string) bool {
-	if !p.threadIsolation || !isThreadSessionKey(sessionKey) {
+	if !p.threadIsolationForSessionKey(sessionKey) {
 		return false
 	}
 	v, ok := p.activeThreadSessions.Load(sessionKey)
@@ -5345,7 +5365,7 @@ func threadRootID(msg *larkim.EventMessage) string {
 // TODO: Session-key derivation and reply-thread behavior are split across multiple code paths here.
 // Should revisit thread/root handling without changing thread_isolation=false behavior.
 func (p *Platform) makeSessionKey(msg *larkim.EventMessage, chatID, userID string) string {
-	if p.threadIsolation && msg != nil && stringValue(msg.ChatType) == "group" {
+	if p.threadIsolationForChat(chatID) && msg != nil && stringValue(msg.ChatType) == "group" {
 		// A plain reply in the main channel is answered in a new thread
 		// on the reply itself (reply_in_thread): it roots its own session.
 		rootID := threadRootID(msg)
@@ -5450,7 +5470,7 @@ func (p *Platform) shouldReplyInThread(rc replyContext) bool {
 	if rc.messageID == "" {
 		return false
 	}
-	return p.threadIsolation && isThreadSessionKey(rc.sessionKey)
+	return p.threadIsolationForChat(rc.chatID) && isThreadSessionKey(rc.sessionKey)
 }
 
 // shouldUseThreadOrReplyAPI is true when we should call Im.Message.Reply (optionally with ReplyInThread).
@@ -6013,12 +6033,12 @@ func isThreadSessionKey(sessionKey string) bool {
 //
 // The returned value omits the platform name; core prepends it.
 func (p *Platform) ChannelKeyFromSessionKey(sessionKey string) (string, bool) {
-	if !p.threadIsolation {
-		return "", false
-	}
 	// Four segments: <platform>:<chatID>:root|thread:<rootID>.
 	parts := strings.SplitN(sessionKey, ":", 4)
 	if len(parts) != 4 || parts[0] != p.platformName || parts[1] == "" {
+		return "", false
+	}
+	if !p.threadIsolationForChat(parts[1]) {
 		return "", false
 	}
 	rootID, ok := parseThreadRootID(parts[2] + ":" + parts[3])
