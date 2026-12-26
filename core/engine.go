@@ -7986,6 +7986,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			cp.flushHeldEdit()
 			continue
 		case <-stopCh:
+			// A user-initiated stop is a terminal outcome for this turn: finalize
+			// the progress card so it does not linger in the running state (same
+			// treatment as the idle and deadline timeout branches below).
+			cp.Finalize(ProgressCardStateFailed)
 			if e.streamPreview.StopBehavior == StopBehaviorFreeze {
 				sp.freeze()
 				sp.detachPreview()
@@ -9849,6 +9853,10 @@ channelClosed:
 	e.taskStatuses.Transition(taskSessionKey, msgID, TaskFailed)
 	// Channel closed - process exited unexpectedly
 	slog.Warn("agent process exited", "session_key", sessionKey)
+	// No terminal event ever arrived, so without this the progress card stays
+	// in its running state after the agent process dies. EventError already
+	// finalizes; the channel-closed path was the one that forgot.
+	cp.Finalize(ProgressCardStateFailed)
 	state.mu.Lock()
 	state.eventsNeedResync = true
 	state.mu.Unlock()
