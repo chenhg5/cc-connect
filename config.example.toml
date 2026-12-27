@@ -2542,6 +2542,26 @@ app_secret = "your-feishu-app-secret"
 # display_name = "Copilot ACP"
 # # cmd = "/absolute/path/to/copilot"   # if not on PATH (see COPILOT_CLI_PATH in GitHub docs)
 
+# --- Example: AtomCode (https://github.com/atomgit-atomcode/atomcode) ---
+# Requires AtomCode installed and able to chat in a terminal: `atomcode acp`
+# uses the same configuration. No auth_method needed.
+# [[projects]]
+# name = "atomcode-acp"
+#
+# [projects.agent]
+# type = "acp"
+#
+# [projects.agent.options]
+# work_dir = "/path/to/project"
+# cmd = "atomcode"
+# args = ["acp"]
+# # Optional: use a provider from AtomCode's config.toml other than its default
+# # args = ["--provider", "my-provider", "acp"]
+# # Optional: mode for new sessions: build (default), accept_edits, plan
+# # (read-only) or bypass (runs commands without asking). Also /mode in chat.
+# # mode = "plan"
+# display_name = "AtomCode ACP"
+
 # [[projects.platforms]]
 # type = "telegram"
 #
