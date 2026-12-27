@@ -48,10 +48,13 @@ func isMiniMaxEndpoint(baseURL string) bool {
 	}
 }
 
-// MiniMaxM4ReasoningEfforts returns the supported levels when the selected model is direct M4.
-func MiniMaxM4ReasoningEfforts(providers []ProviderConfig, activeIdx int, fallbackModel string) []string {
+// MiniMaxM4ReasoningEfforts returns the supported levels when the effective
+// model for the active provider is direct M4. model must already be resolved
+// (see ResolveModelForProvider), so an explicit M4 override is not shadowed by
+// the provider's configured default model.
+func MiniMaxM4ReasoningEfforts(providers []ProviderConfig, activeIdx int, model string) []string {
 	if activeIdx < 0 || activeIdx >= len(providers) ||
-		!strings.EqualFold(GetProviderModel(providers, activeIdx, fallbackModel), MiniMaxM4) ||
+		!strings.EqualFold(model, MiniMaxM4) ||
 		!isMiniMaxEndpoint(providers[activeIdx].BaseURL) {
 		return nil
 	}

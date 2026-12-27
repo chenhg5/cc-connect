@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -16,9 +15,9 @@ import (
 )
 
 func TestIssue1959_MutedCronDeliveryIsAuditedWithoutContent(t *testing.T) {
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	defer slog.SetDefault(previous)
 
 	inner := &stubPlatformEngine{n: "test"}
@@ -1133,14 +1132,14 @@ func TestCronScheduler_AddJobDuringRunWakesLoop(t *testing.T) {
 	cs.mu.Unlock()
 	cs.signalWakeUp()
 
-	deadline := time.Now().Add(maxCronTimerSpan + 5*time.Second)
+	deadline := time.Now().Add(timingTestBudget(maxCronTimerSpan) + 5*time.Second)
 	for time.Now().Before(deadline) {
 		if len(platform.getSent()) >= 2 {
 			return
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	t.Fatalf("late-added job did not fire within %v", maxCronTimerSpan+5*time.Second)
+	t.Fatalf("late-added job did not fire within %v", timingTestBudget(maxCronTimerSpan)+5*time.Second)
 }
 
 // TestCronScheduler_RemoveJobDuringRunPreventsFire verifies that calling
@@ -1379,4 +1378,28 @@ func mustParseStandardForTest(t *testing.T, expr string) cron.Schedule {
 		t.Fatalf("cron.ParseStandard(%q) failed: %v", expr, err)
 	}
 	return s
+}
+
+// cron edit <id> session_mode reuse must be accepted, like cron add (#2514).
+func TestCronScheduler_UpdateJob_AcceptsReuseSessionMode(t *testing.T) {
+	store, err := NewCronStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := NewCronScheduler(store)
+	job := &CronJob{ID: "r1", Project: "p", SessionKey: "test:1:1", CronExpr: "0 6 * * *", Prompt: "hi", Enabled: true, SessionMode: "new_per_run"}
+	if err := cs.AddJob(job); err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range []string{"reuse", "new-per-run", "reuse"} {
+		if err := cs.UpdateJob(job.ID, "session_mode", v); err != nil {
+			t.Fatalf("UpdateJob(session_mode=%q) error = %v", v, err)
+		}
+	}
+	if got := store.Get(job.ID); got == nil || got.UsesNewSessionPerRun() {
+		t.Fatalf("after setting reuse, job = %+v; want a reuse job", got)
+	}
+	if err := cs.UpdateJob(job.ID, "session_mode", "sometimes"); err == nil {
+		t.Fatal("UpdateJob accepted an unknown session_mode")
+	}
 }

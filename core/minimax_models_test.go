@@ -45,15 +45,16 @@ func TestMiniMaxProviderModelsLeaveUnverifiedRoutesAlone(t *testing.T) {
 
 func TestMiniMaxM4EffortIsScopedToTheEffectiveModelAndEndpoint(t *testing.T) {
 	for _, tc := range []struct {
-		endpoint, selected, fallback, want string
+		endpoint, selected, model, want string
 	}{
 		{"https://api.minimax.cn/v1", "", "MiniMax-M4", "max"},
-		{"https://api.minimax.io/anthropic", "MiniMax-M4", "another-model", "max"},
-		{"https://api.minimaxi.com/v1", "MiniMax-M3.1-Flash", "MiniMax-M4", "minimal"},
-		{"https://example.org/v1", "MiniMax-M4", "", "minimal"},
+		{"https://api.minimax.cn/v1", "MiniMax-M3", "MiniMax-M4", "max"},
+		{"https://api.minimax.io/anthropic", "MiniMax-M4", "another-model", "minimal"},
+		{"https://api.minimaxi.com/v1", "MiniMax-M3.1-Flash", "MiniMax-M3.1-Flash", "minimal"},
+		{"https://example.org/v1", "MiniMax-M4", "MiniMax-M4", "minimal"},
 	} {
 		providers := []ProviderConfig{{BaseURL: tc.endpoint, Model: tc.selected}}
-		if got := EffectiveMiniMaxEffort(providers, 0, tc.fallback, "minimal"); got != tc.want {
+		if got := EffectiveMiniMaxEffort(providers, 0, tc.model, "minimal"); got != tc.want {
 			t.Errorf("effective effort for %+v = %q", tc, got)
 		}
 	}

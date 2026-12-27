@@ -9,6 +9,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 	"github.com/go-telegram/bot/models"
 )
 
@@ -47,7 +48,7 @@ func TestNormalizeTelegramReplyBatchKeepsIncomingRichMessageDecodable(t *testing
 }
 
 func TestLogTelegramBotErrorReportsSkippedUpdateIDWithoutPayload(t *testing.T) {
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
@@ -153,7 +154,7 @@ func TestNormalizeTelegramReplyBatchHandlesReplyQuoteAndIncomingRichTogether(t *
 }
 
 func TestLogTelegramBotErrorOmitsPayloadWithoutUpdateID(t *testing.T) {
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })

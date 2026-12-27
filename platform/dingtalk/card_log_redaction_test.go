@@ -1,7 +1,6 @@
 package dingtalk
 
 import (
-	"bytes"
 	"context"
 	"io"
 	"log/slog"
@@ -9,6 +8,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestAICardFailuresOmitResponseSecrets(t *testing.T) {
@@ -27,7 +28,7 @@ func TestAICardFailuresOmitResponseSecrets(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var logs bytes.Buffer
+			var logs logbuf.Buffer
 			previous := slog.Default()
 			slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 			t.Cleanup(func() { slog.SetDefault(previous) })
@@ -60,7 +61,7 @@ func TestAICardResponseReadIsBounded(t *testing.T) {
 
 func TestAICardDeliveryErrorKeepsSafeMessage(t *testing.T) {
 	const marker = "SENSITIVE_SENTINEL"
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })

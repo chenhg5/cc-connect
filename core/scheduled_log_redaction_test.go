@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"log/slog"
 	"strings"
 	"testing"
@@ -10,9 +9,9 @@ import (
 
 func TestScheduledExecutionLogsDoNotExposePrompt(t *testing.T) {
 	const secret = "SCHEDULED-PROMPT-SENTINEL"
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
 
 	cronStore, err := NewCronStore(t.TempDir())

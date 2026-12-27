@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 	"github.com/gorilla/websocket"
 )
 
@@ -1231,7 +1232,7 @@ func TestHandleEvent_BadSignature(t *testing.T) {
 }
 
 func TestHandleEvent_DoesNotLogDecryptedPayload(t *testing.T) {
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	defer slog.SetDefault(prev)

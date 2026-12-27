@@ -451,6 +451,11 @@ func (p *Platform) SendWithButtons(ctx context.Context, replyCtx any, content st
 	for i, row := range buttons {
 		var btns []map[string]any
 		for j, btn := range row {
+			// INTERACTION_CREATE only routes permission decisions. Let core
+			// send the plain-text commands before consuming a message sequence.
+			if strings.HasPrefix(btn.Data, "cmd:/") {
+				return core.ErrNotSupported
+			}
 			// Encode decision + session key into button_data so we can route
 			// the INTERACTION_CREATE event back to the right session.
 			// btn.Data is already "perm:allow", "perm:deny", or "perm:allow_all"
@@ -1139,6 +1144,9 @@ func (p *Platform) handleInteractionCreate(data json.RawMessage) {
 		userID = d.UserOpenID
 	default:
 		slog.Warn("qqbot: unknown interaction chat_type", "chat_type", d.ChatType)
+		return
+	}
+	if !core.AllowList(p.allowFrom, userID) {
 		return
 	}
 

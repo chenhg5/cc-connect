@@ -121,10 +121,13 @@ func newCardTaskID() string {
 	return fmt.Sprintf("cc_%d_%x", time.Now().UnixNano(), b)
 }
 
-// parseWeComPermissionResponse converts WeCom button event_key (e.g. perm:allow, perm:deny)
-// into standard permission response strings ("allow", "deny", "allow all", "deny all").
-// Returns response text and whether it was a permission response.
-func parseWeComPermissionResponse(eventKey string) (string, bool) {
+// parseWeComCardAction decodes HTTP and WebSocket template card clicks.
+// Dispatch slash commands through the engine's regular actor and command
+// checks. Never turn arbitrary cmd: text into a permission response.
+func parseWeComCardAction(eventKey string) (string, bool) {
+	if command, ok := strings.CutPrefix(eventKey, "cmd:"); ok && strings.HasPrefix(command, "/") {
+		return command, false
+	}
 	switch eventKey {
 	case "perm:allow":
 		return "allow", true

@@ -1,7 +1,6 @@
 package qqbot
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -13,6 +12,7 @@ import (
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestAttachmentDownloadLogsDoNotExposeSignedURL(t *testing.T) {
@@ -22,7 +22,7 @@ func TestAttachmentDownloadLogsDoNotExposeSignedURL(t *testing.T) {
 	}))
 	defer server.Close()
 
-	var logs bytes.Buffer
+	var logs logbuf.Buffer
 	previous := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
@@ -641,6 +641,26 @@ func TestHandleGroupMessage_QuoteFromMsgElements(t *testing.T) {
 // ---------------------------------------------------------------------------
 // SendWithButtons tests
 // ---------------------------------------------------------------------------
+
+func TestSendWithButtons_CommandFallsBackBeforeSending(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		t.Error("unsupported command keyboard reached the QQ API")
+	}))
+	defer server.Close()
+	original := apiBaseProduction
+	apiBaseProduction = server.URL
+	t.Cleanup(func() { apiBaseProduction = original })
+
+	p := &Platform{token: "test-token", tokenExpiry: time.Now().Add(time.Hour)}
+	rc := &replyContext{messageType: "c2c", userOpenID: "alice", sessionKey: "qqbot:alice", eventMsgID: "evt-1"}
+	err := p.SendWithButtons(context.Background(), rc, "result", [][]core.ButtonOption{
+		{{Text: "Allow", Data: "perm:allow"}},
+		{{Text: "Continue", Data: "cmd:/foreground 3"}},
+	})
+	if err != core.ErrNotSupported || len(p.msgSeqMap) != 0 {
+		t.Fatalf("command keyboard must leave the first send for plain text, got %v, seq=%v", err, p.msgSeqMap)
+	}
+}
 
 func TestSendWithButtons_GroupMessage(t *testing.T) {
 	var receivedBody map[string]any

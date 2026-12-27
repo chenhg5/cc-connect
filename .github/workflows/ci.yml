@@ -114,6 +114,10 @@ jobs:
           pnpm install --frozen-lockfile
           pnpm build
 
+      - name: Run web unit tests
+        working-directory: web
+        run: pnpm test
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:

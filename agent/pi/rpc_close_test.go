@@ -305,8 +305,17 @@ func TestPiRPCClose_WritesAfterCloseReturnErrorsNotPanic(t *testing.T) {
 	if err := s.RespondPermission("req-1", core.PermissionResult{Behavior: "allow"}); !errors.Is(err, errRPCStdinClosed) {
 		t.Fatalf("RespondPermission() after Close() = %v, want %v", err, errRPCStdinClosed)
 	}
-	if err := s.sendRPC("prompt after close", nil, nil); !errors.Is(err, errRPCStdinClosed) {
-		t.Fatalf("sendRPC() after Close() = %v, want %v", err, errRPCStdinClosed)
+	if err := s.sendRPC("prompt after close", nil, nil); err == nil {
+		t.Fatal("sendRPC() after Close() returned nil; want a rejection")
+	} else {
+		// The correlated-send layer rejects a closed session before it touches
+		// the pipe, and it must do so in the form the steering dispatcher can
+		// recognise as "nothing was written" — otherwise a stale send would be
+		// treated as a possible duplicate and quarantined instead of queued.
+		var notAccepted *core.SteerNotAcceptedError
+		if !errors.As(err, &notAccepted) && !errors.Is(err, errRPCStdinClosed) {
+			t.Fatalf("sendRPC() after Close() = %v, want SteerNotAcceptedError or %v", err, errRPCStdinClosed)
+		}
 	}
 }
 

@@ -2,10 +2,44 @@
 
 The MAX platform adapter (`platform/max`) supports two delivery modes:
 
-- **Long-poll** (default) — bot pulls updates from `platform-api.max.ru/updates`. Works behind NAT, no public URL needed. From 2026-05-11 MAX throttles long-poll to 2 RPS, so this is best for personal/low-traffic bots.
+- **Long-poll** (default) — bot pulls updates from `/updates` on the configured MAX API host. Works behind NAT, no public URL needed. From 2026-05-11 MAX throttles long-poll to 2 RPS, so this is best for personal/low-traffic bots.
 - **Webhook** — MAX pushes each update to your HTTPS endpoint. Recommended for production; required if you need >2 RPS sustained.
 
 This guide covers the three real-world topologies and a copy-paste config for each.
+
+## MAX API endpoint and outbound TLS
+
+[MAX's API changelog](https://dev.max.ru/docs-api/changelog-api) directs integrations to
+the current endpoint, `https://platform-api2.max.ru`. cc-connect keeps its legacy
+default (`https://platform-api.max.ru`) for compatibility in this change. That does
+not mean MAX still supports the old address, and cc-connect does not fall back
+between hosts automatically.
+
+For a new deployment or a migration, set the following under your existing
+MAX `[projects.platforms.options]`:
+
+```toml
+api_base = "https://platform-api2.max.ru"
+```
+
+Before restarting cc-connect, follow [MAX's TLS trust guide](https://github.com/max-messenger/max-agents-skill/blob/main/references/tls-trust.md#getting-the-certificate)
+to obtain and verify the official Russian Trusted Root CA. Add it to the trust
+store used by the cc-connect process, keeping the existing public roots
+(also used by external media hosts). For Docker, configure trust **inside the
+container**; adding trust on the host alone is not enough. Keep certificate
+and hostname verification enabled. This is separate from the public certificate
+on your incoming webhook.
+
+From the same runtime/network as cc-connect, check the hostname without a token:
+
+```bash
+curl -sS -o /dev/null -w '%{http_code}\n' https://platform-api2.max.ru/me
+```
+
+An HTTP response (normally 401 without a token) confirms HTTPS connectivity,
+not bot authentication. A certificate error means the trust setup needs fixing.
+After that, use an isolated test bot to verify text and file delivery and, in
+webhook mode, confirm that MAX registers the endpoint and sends a test update.
 
 ## Topology A — VPS with public IP and reverse proxy (recommended)
 
@@ -28,6 +62,7 @@ type = "max"
 
 [projects.platforms.options]
 token          = "your-max-bot-token"
+api_base       = "https://platform-api2.max.ru"  # configure outbound TLS above first
 allow_from     = "12345678"
 webhook_url    = "https://bot.example.com/webhook"
 webhook_listen = "127.0.0.1:8090"   # bind to loopback only — nginx is the public face
@@ -154,6 +189,7 @@ type = "max"
 
 [projects.platforms.options]
 token      = "your-max-bot-token"
+api_base   = "https://platform-api2.max.ru"  # configure outbound TLS above first
 allow_from = "12345678"
 # webhook_* fields omitted → long-poll mode
 ```
@@ -166,7 +202,7 @@ Use this for personal bots, development, or behind restrictive corporate network
 |---|---|---|---|
 | `token` | yes | — | Bot token from MAX bot creator |
 | `allow_from` | no | `*` (all) | Comma-separated user IDs allowed to message the bot. `*` or empty = no restriction. **Always set this in production** |
-| `api_base` | no | `https://platform-api.max.ru` | Override for MAX API base URL (rarely needed) |
+| `api_base` | no | `https://platform-api.max.ru` (legacy) | Set `https://platform-api2.max.ru` for current MAX deployments after configuring outbound TLS |
 | `webhook_url` | no | (empty → long-poll) | Public HTTPS URL MAX will POST updates to. Setting this enables webhook mode |
 | `webhook_listen` | no | `:8080` | TCP address the bot binds for incoming webhooks. Use `127.0.0.1:PORT` to restrict to loopback (recommended when behind a reverse proxy) |
 | `webhook_path` | no | `/webhook` | Path component the bot serves. Must match the path in `webhook_url`. Lets you host multiple bots on one domain (e.g. `/bot1`, `/bot2`) |
@@ -196,6 +232,8 @@ Then in the bot's config set `webhook_url = "https://bot.example.com/webhook"` (
 
 ## Switching between modes
 
+The API commands below assume the current API host and outbound TLS setup above.
+
 The bot decides which mode to use purely from config — no rebuild.
 
 ### Long-poll → webhook
@@ -215,7 +253,8 @@ When the bot stops, it makes a best-effort `DELETE /subscriptions?url=...` to re
 
 ```bash
 curl -X DELETE \
-  "https://platform-api.max.ru/subscriptions?url=$(printf %s "$URL" | jq -sRr @uri)&access_token=$TOKEN"
+  -H "Authorization: $TOKEN" \
+  "https://platform-api2.max.ru/subscriptions?url=$(printf %s "$URL" | jq -sRr @uri)"
 ```
 
 After that, restart the bot in long-poll mode.
@@ -232,7 +271,7 @@ The bot is not listening on `webhook_listen`. Check, in order:
 ### Bot logs `max: connected` but nothing after
 
 Stuck during `Start()`. Common causes:
-- `subscribe` HTTP call is timing out — check `platform-api.max.ru` reachability and TLS.
+- `subscribe` HTTP call is timing out — check reachability and TLS for the configured MAX API host.
 - A mutex deadlock — file a bug.
 
 ### Webhook returns 401
@@ -249,7 +288,7 @@ Either the secret is wrong, or the request isn't bringing it. Check:
 ### How to verify what MAX has registered
 
 ```bash
-curl "https://platform-api.max.ru/subscriptions?access_token=$TOKEN" | jq
+curl -H "Authorization: $TOKEN" "https://platform-api2.max.ru/subscriptions" | jq
 ```
 
 Returns the active webhook URL(s) for the bot. Should be at most one.

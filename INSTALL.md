@@ -58,7 +58,7 @@ xattr -d com.apple.quarantine cc-connect
 
 ### Option D: Build from source
 
-Requires Go 1.22+.
+Requires Go 1.26+.
 
 ```bash
 git clone https://github.com/chenhg5/cc-connect.git
@@ -90,7 +90,7 @@ curl -fsSL https://qoder.com/install | bash
 
 For **Cursor Agent** and **OpenCode**, follow their official install docs:
 - Cursor Agent: https://docs.cursor.com/agent
-- OpenCode: https://github.com/opencode-ai/opencode
+- OpenCode: https://opencode.ai/download
 
 Verify your selected agent works:
 
@@ -539,8 +539,10 @@ cc-connect supports scheduled tasks (cron jobs). You can always create them via 
 | Cursor Agent | `AGENTS.md` |
 | Qoder CLI | `AGENTS.md` |
 | Gemini CLI | `GEMINI.md` |
-| OpenCode | `OPENCODE.md` |
+| OpenCode | `AGENTS.md` |
 | iFlow CLI | `IFLOW.md` |
+
+For OpenCode, copy instructions you still use from the old project `OPENCODE.md` into the project's `AGENTS.md`. For user-wide instructions, merge content from `~/.opencode/OPENCODE.md` into `$XDG_CONFIG_HOME/opencode/AGENTS.md` (default `~/.config/opencode/AGENTS.md`). Keep existing `AGENTS.md` content when merging. cc-connect leaves both legacy files on disk.
 
 **Content to add** (copy-paste into the file):
 
@@ -803,8 +805,9 @@ Logs auto-rotate at the configured max size and keep one backup.
 
 On Windows, `daemon install` creates a native Task Scheduler task named `cc-connect`.
 The task runs at user logon and is also started immediately after installation. The
-installer writes a small PowerShell launcher under `~/.cc-connect` so the scheduled
-task uses the selected config directory, log file, PATH, and proxy environment.
+installer writes a windowless Windows Script Host launcher under `~/.cc-connect` so
+the scheduled task uses the selected config directory, log file, PATH, and proxy
+environment without opening a console window.
 
 ### Uninstall
 
@@ -820,7 +823,7 @@ The following additional features are available:
 - **Cursor Agent**: Cursor Agent CLI integration (`agent --print --output-format stream-json`)
 - **Gemini CLI**: Google Gemini CLI integration (`gemini -p --output-format stream-json`)
 - **Qoder CLI**: Qoder CLI integration (`qodercli -p -f stream-json`)
-- **OpenCode**: OpenCode CLI integration (`opencode run --format json`)
+- **OpenCode**: OpenCode CLI integration (`opencode run --format json --thinking`; adds `--auto` in YOLO mode)
 - **iFlow CLI**: iFlow CLI integration (`iflow -i -r -o`)
 - **Voice Messages (STT)**: Speech-to-text via Whisper API (OpenAI / Groq / SiliconFlow). Requires `ffmpeg` and `[speech]` config.
 - **Voice Reply (TTS)**: Text-to-speech via Qwen / OpenAI / MiniMax / MiMo / local providers. Requires `ffmpeg` and `[tts]` config.

@@ -1,7 +1,6 @@
 package core
 
 import (
-	"bytes"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -9,13 +8,13 @@ import (
 	"testing"
 )
 
-func captureSetupLogs(t *testing.T) *bytes.Buffer {
+func captureSetupLogs(t *testing.T) *synchronizedLogBuffer {
 	t.Helper()
-	var logs bytes.Buffer
+	logs := &synchronizedLogBuffer{}
 	previous := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
 	t.Cleanup(func() { slog.SetDefault(previous) })
-	return &logs
+	return logs
 }
 
 func TestSetupWeixinPollLogsOmitCredential(t *testing.T) {

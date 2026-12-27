@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 
@@ -144,6 +145,15 @@ func (cs *cursorSession) Send(prompt string, messageID string, images []core.Ima
 	slog.Debug("cursorSession: launching", "resume", isResume, "args", core.RedactArgs(args))
 
 	cmd := exec.CommandContext(cs.ctx, cs.cmd, args...)
+	turn := &cursorTurn{lastEvent: time.Now(), done: make(chan struct{})}
+	grace := cursorKillGrace
+	prepareCmdForKill(cmd)
+	// Context cancellation would only kill the agent itself; take the whole
+	// process group down so background shell commands do not outlive it.
+	cmd.Cancel = func() error {
+		go terminateCursorProcess(cmd, turn.done, grace)
+		return nil
+	}
 	cmd.Dir = cs.workDir
 	env := os.Environ()
 	if len(cs.extraEnv) > 0 {
@@ -175,13 +185,210 @@ func (cs *cursorSession) Send(prompt string, messageID string, images []core.Ima
 	cs.stdin = stdin
 	cs.stdinMu.Unlock()
 
-	cs.wg.Add(1)
-	go cs.readLoop(cmd, stdout, &stderrBuf)
+	// A request left unanswered by an earlier process can no longer be
+	// answered; do not let it hold off the watchdog of this turn.
+	cs.pendingMu.Lock()
+	cs.pending = nil
+	cs.pendingMu.Unlock()
+
+	cs.wg.Add(2)
+	go cs.readLoop(cmd, turn, stdout, &stderrBuf)
+	go cs.watchSilentTurn(cmd, turn, cursorSilentFinishAfter, cursorStalledFinishAfter, grace)
 
 	return nil
 }
 
-func (cs *cursorSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
+// cursorSilentFinishAfter is how long a turn may stay silent after assistant
+// text, with no tool call open, before it is finished on the agent's behalf.
+// Cursor moves shell commands that run longer than 30s to the background and
+// then neither emits `result` nor exits until every one of them has ended, so
+// a stuck background command would otherwise hold a finished answer hostage.
+// A variable so tests can shorten it.
+var cursorSilentFinishAfter = 120 * time.Second
+
+// cursorStalledFinishAfter is the longer limit for a turn that went silent
+// without ending on assistant text: the agent is idling until a background
+// command reports back (e.g. `thinking completed`, then nothing until a
+// system/task_notification event), or the stream stalled. A command that
+// never ends would otherwise hold the turn until the global idle timeout.
+var cursorStalledFinishAfter = 15 * time.Minute
+
+// cursorKillGrace is the wait between SIGTERM and SIGKILL when the process
+// group of a turn is torn down.
+var cursorKillGrace = 2 * time.Second
+
+// cursorStalledNotice is appended to the answer when a turn is finished after
+// staying silent for limit without ending on assistant text.
+func cursorStalledNotice(limit time.Duration) string {
+	waited := limit.String()
+	if limit >= time.Minute && limit%time.Minute == 0 {
+		waited = fmt.Sprintf("%d minutes", int(limit/time.Minute))
+	}
+	return fmt.Sprintf("(A background command was still running after %s; stopped waiting and ended this turn. Send the message again if needed.)", waited)
+}
+
+// cursorTurn is the stream state of one Cursor process, shared between its
+// readLoop and its silent-finish watchdog.
+type cursorTurn struct {
+	mu                sync.Mutex
+	lastEvent         time.Time
+	lastAssistantText bool // the most recent stream event was assistant text
+	openTools         int  // tool_call started without a matching completed
+	text              strings.Builder
+	finished          bool          // a result, real or synthesized, was emitted
+	abandoned         bool          // the watchdog finished the turn; drop what follows
+	done              chan struct{} // closed when stdout reaches EOF
+}
+
+// observe records one stream event and reports whether it should still be
+// handled; events arriving after the watchdog finished the turn are dropped.
+func (t *cursorTurn) observe(raw map[string]any) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.abandoned {
+		return false
+	}
+	t.lastEvent = time.Now()
+	t.lastAssistantText = false
+	switch eventType, _ := raw["type"].(string); eventType {
+	case "assistant":
+		if text := assistantText(raw); text != "" {
+			t.text.WriteString(text)
+			t.lastAssistantText = true
+		}
+	case "tool_call":
+		switch subtype, _ := raw["subtype"].(string); subtype {
+		case "started":
+			t.openTools++
+		case "completed":
+			if t.openTools > 0 {
+				t.openTools--
+			}
+		}
+	case "result":
+		t.finished = true
+	}
+	return true
+}
+
+// claimSilentFinish marks the turn as finished by the watchdog when no tool
+// call is open and it has been silent for at least after since assistant
+// text, or for at least stalledAfter since any other event. It returns the
+// assistant text received so far (followed by a notice in the stalled case)
+// and the silence observed.
+func (t *cursorTurn) claimSilentFinish(after, stalledAfter time.Duration) (string, time.Duration, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.finished || t.openTools > 0 {
+		return "", 0, false
+	}
+	silent := time.Since(t.lastEvent)
+	stalled := !t.lastAssistantText
+	if stalled && (stalledAfter <= 0 || silent < stalledAfter) {
+		return "", 0, false
+	}
+	if !stalled && silent < after {
+		return "", 0, false
+	}
+	t.finished = true
+	t.abandoned = true
+	text := t.text.String()
+	if stalled {
+		if text != "" {
+			text += "\n\n"
+		}
+		text += cursorStalledNotice(stalledAfter)
+	}
+	return text, silent, true
+}
+
+// touch restarts the silence clock without recording a stream event.
+func (t *cursorTurn) touch() {
+	t.mu.Lock()
+	t.lastEvent = time.Now()
+	t.mu.Unlock()
+}
+
+func (t *cursorTurn) wasAbandoned() bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.abandoned
+}
+
+// assistantText returns the concatenated text parts of an assistant event.
+func assistantText(raw map[string]any) string {
+	msg, _ := raw["message"].(map[string]any)
+	contentArr, _ := msg["content"].([]any)
+	var b strings.Builder
+	for _, contentItem := range contentArr {
+		item, _ := contentItem.(map[string]any)
+		if contentType, _ := item["type"].(string); contentType == "text" {
+			text, _ := item["text"].(string)
+			b.WriteString(text)
+		}
+	}
+	return b.String()
+}
+
+// terminateCursorProcess stops the process group of a turn: SIGTERM, then
+// SIGKILL once stdout closed or the grace period ran out. Signalling the
+// group also reaps background shell commands the agent left behind.
+func terminateCursorProcess(cmd *exec.Cmd, done <-chan struct{}, grace time.Duration) {
+	_ = signalProcessGroup(cmd, syscall.SIGTERM)
+	select {
+	case <-done:
+	case <-time.After(grace):
+	}
+	_ = forceKillCmd(cmd)
+}
+
+// watchSilentTurn finishes a turn whose agent is kept alive by a background
+// shell command: it emits the result the agent never will and tears the
+// process group down.
+func (cs *cursorSession) watchSilentTurn(cmd *exec.Cmd, turn *cursorTurn, after, stalledAfter, grace time.Duration) {
+	defer cs.wg.Done()
+	if after <= 0 {
+		return
+	}
+	ticker := time.NewTicker(after / 4)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-turn.done:
+			return
+		case <-cs.ctx.Done():
+			return
+		case <-ticker.C:
+		}
+		// A permission request waits on the user, not on a background shell:
+		// leave the turn alone and measure silence from the answer onwards.
+		if cs.hasPendingPermission() {
+			turn.touch()
+			continue
+		}
+		text, silent, ok := turn.claimSilentFinish(after, stalledAfter)
+		if !ok {
+			continue
+		}
+		slog.Warn("cursorSession: background shell still running, finishing turn",
+			"session_id", cs.CurrentSessionID(), "silent_seconds", int(silent.Seconds()))
+		evt := core.Event{Type: core.EventResult, Content: text, SessionID: cs.CurrentSessionID(), Done: true}
+		select {
+		case cs.events <- evt:
+		case <-cs.ctx.Done():
+		}
+		terminateCursorProcess(cmd, turn.done, grace)
+		return
+	}
+}
+
+func (cs *cursorSession) hasPendingPermission() bool {
+	cs.pendingMu.Lock()
+	defer cs.pendingMu.Unlock()
+	return cs.pending != nil
+}
+
+func (cs *cursorSession) readLoop(cmd *exec.Cmd, turn *cursorTurn, stdout io.ReadCloser, stderrBuf *bytes.Buffer) {
 	defer cs.wg.Done()
 	defer func() {
 		// Close stdin so Cursor knows the input stream is finished.
@@ -193,7 +400,7 @@ func (cs *cursorSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf
 		cs.stdinMu.Unlock()
 	}()
 	defer func() {
-		if err := cmd.Wait(); err != nil {
+		if err := cmd.Wait(); err != nil && !turn.wasAbandoned() {
 			stderrMsg := strings.TrimSpace(stderrBuf.String())
 			if stderrMsg != "" {
 				slog.Error("cursorSession: process failed", "error", err, "stderr", stderrMsg)
@@ -224,8 +431,12 @@ func (cs *cursorSession) readLoop(cmd *exec.Cmd, stdout io.ReadCloser, stderrBuf
 			continue
 		}
 
+		if !turn.observe(raw) {
+			continue
+		}
 		cs.handleEvent(raw)
 	}
+	close(turn.done)
 
 	if err := scanner.Err(); err != nil {
 		slog.Error("cursorSession: scanner error", "error", err)

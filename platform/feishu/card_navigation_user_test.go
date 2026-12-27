@@ -15,12 +15,13 @@ func TestCardAction_NavigationCarriesClickerForSharedSessions(t *testing.T) {
 		sessionKey  string
 		callbackKey string
 		clicker     string
+		denied      bool
 	}{
-		{"per-user", false, false, "feishu:oc_chat:ou_member", "", "ou_member"},
-		{"shared", true, false, "feishu:oc_chat", "", "ou_member"},
-		{"thread", false, true, "feishu:oc_chat:root:om_root", "feishu:oc_chat:root:om_root", "ou_member"},
-		{"admin-card-member-clicker", false, false, "feishu:oc_chat:ou_admin", "feishu:oc_chat:ou_admin", "ou_member"},
-		{"member-card-admin-clicker", false, false, "feishu:oc_chat:ou_member", "feishu:oc_chat:ou_member", "ou_admin"},
+		{"per-user", false, false, "feishu:oc_chat:ou_member", "", "ou_member", false},
+		{"shared", true, false, "feishu:oc_chat", "", "ou_member", false},
+		{"thread", false, true, "feishu:oc_chat:root:om_root", "feishu:oc_chat:root:om_root", "ou_member", false},
+		{"admin-card-member-clicker", false, false, "feishu:oc_chat:ou_admin", "feishu:oc_chat:ou_admin", "ou_member", true},
+		{"member-card-admin-clicker", false, false, "feishu:oc_chat:ou_member", "feishu:oc_chat:ou_member", "ou_admin", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// No SDK client or constructor: navigation is fully in-memory.
@@ -41,6 +42,12 @@ func TestCardAction_NavigationCarriesClickerForSharedSessions(t *testing.T) {
 					},
 				}
 				resp, err := p.onCardAction(event)
+				if tc.denied {
+					if err != nil || resp == nil || resp.Toast == nil || resp.Card != nil || gotAction != "" {
+						t.Fatalf("personal card accepted a different actor: %#v, %v", resp, err)
+					}
+					continue
+				}
 				if err != nil || resp == nil || resp.Card == nil {
 					t.Fatalf("onCardAction(%q) = %#v, %v; want card", action, resp, err)
 				}

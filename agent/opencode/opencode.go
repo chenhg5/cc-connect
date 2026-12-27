@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -27,10 +28,11 @@ func init() {
 //
 // Modes:
 //   - "default": standard mode
-//   - "yolo":    auto mode (opencode run is auto by default in non-interactive mode)
+//   - "yolo":    auto mode (uses the permission flag supported by the installed CLI)
 type Agent struct {
 	workDir              string
 	model                string
+	variant              string // passed as --variant (model variant / reasoning effort)
 	mode                 string
 	cmd                  string   // CLI binary name, default "opencode"
 	cliExtraArgs         []string // extra args from cmd after the binary name
@@ -42,6 +44,7 @@ type Agent struct {
 	modelCachePath       string
 	persistentModelCache *opencodePersistentModelCache
 	refreshingModelCache bool
+	stopped              bool           // set by Stop; refuses new background refreshes
 	refreshWg            sync.WaitGroup // tracks in-flight background model-cache refresh goroutines
 	mu                   sync.RWMutex
 }
@@ -67,6 +70,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		workDir = "."
 	}
 	model, _ := opts["model"].(string)
+	variant, _ := opts["variant"].(string)
+	variant = normalizeVariant(variant)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "opencode")
@@ -80,12 +85,13 @@ func New(opts map[string]any) (core.Agent, error) {
 	}
 
 	if _, err := exec.LookPath(cmd); err != nil {
-		return nil, fmt.Errorf("opencode: %q CLI not found in PATH, install from: https://github.com/opencode-ai/opencode", cmd)
+		return nil, fmt.Errorf("opencode: %q CLI not found in PATH, install from: https://opencode.ai/download", cmd)
 	}
 
 	return &Agent{
 		workDir:              workDir,
 		model:                model,
+		variant:              variant,
 		mode:                 mode,
 		cmd:                  cmd,
 		cliExtraArgs:         extraArgs,
@@ -185,6 +191,33 @@ func normalizeModelOptions(models []core.ModelOption) []core.ModelOption {
 	return normalized
 }
 
+// opencodeVariants are the reasoning levels offered by /reasoning. OpenCode
+// variants are provider/model-specific; these cover the common ones
+// (OpenAI minimal..xhigh, Anthropic high/max). Any other value can still be
+// set with the `variant` option.
+var opencodeVariants = []string{"minimal", "low", "medium", "high", "xhigh", "max"}
+
+// normalizeVariant trims the value and maps common aliases to OpenCode's
+// variant names. Unknown values are kept as given, because variants are
+// provider-specific.
+func normalizeVariant(raw string) string {
+	v := strings.TrimSpace(raw)
+	switch strings.ToLower(v) {
+	case "min":
+		return "minimal"
+	case "med":
+		return "medium"
+	case "x-high":
+		return "xhigh"
+	case "maximum":
+		return "max"
+	case "minimal", "low", "medium", "high", "xhigh", "max":
+		return strings.ToLower(v)
+	default:
+		return v
+	}
+}
+
 func normalizeMode(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "yolo", "auto", "force", "bypasspermissions":
@@ -246,7 +279,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -367,6 +401,10 @@ func (a *Agent) persistentModels() []core.ModelOption {
 
 func (a *Agent) startPersistentModelRefresh(snapshot opencodeModelDiscoverySnapshot, allowColdStart bool) {
 	a.mu.Lock()
+	if a.stopped {
+		a.mu.Unlock()
+		return
+	}
 	hasPersistentModels := a.persistentModelCache != nil && len(a.persistentModelCache.Models) > 0
 	if (!allowColdStart && !hasPersistentModels) || a.refreshingModelCache {
 		a.mu.Unlock()
@@ -494,25 +532,56 @@ func (a *Agent) SetSessionEnv(env []string) {
 }
 
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "", "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default.
+// When the model belongs to a configured provider, that provider's env is
+// used for this session only; the shared active provider is unchanged.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), "")
+}
+
+// StartSessionWithReasoningEffort starts or resumes a session with a
+// per-session model and reasoning effort (passed as --variant) without
+// changing the agent defaults. An empty model or effort uses the default.
+func (a *Agent) StartSessionWithReasoningEffort(ctx context.Context, sessionID, model, effort string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), normalizeVariant(effort))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride, variantOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	model := a.model
+	variant := a.variant
+	if variantOverride != "" {
+		variant = variantOverride
+	}
 	mode := a.mode
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
 	agentName := a.agentName
 	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	if modelOverride != "" {
+		model = modelOverride
+		extraEnv = append(extraEnv, a.providerEnvForModelLocked(modelOverride)...)
+	} else {
+		extraEnv = append(extraEnv, a.providerEnvLocked()...)
+	}
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	extraEnv = withHeadlessQuestionDenied(extraEnv)
-	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+	if modelOverride == "" && a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 
-	return newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	s, err := newOpencodeSession(ctx, cmd, extraArgs, workDir, model, mode, agentName, sessionID, extraEnv)
+	if err != nil {
+		return nil, err
+	}
+	s.variant = variant
+	return s, nil
 }
 
 // withHeadlessQuestionDenied returns env with OPENCODE_PERMISSION forcing the
@@ -561,18 +630,45 @@ func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error)
 	return listOpencodeSessions(cmd, workDir)
 }
 
-func (a *Agent) Stop() error { return nil }
+// Stop closes refresh admission and joins background model-cache refreshes.
+// They write the persistent cache file, so returning before they finish would
+// let a late refresh race the caller's data-dir teardown (and a daemon
+// shutdown/restart).
+func (a *Agent) Stop() error {
+	a.mu.Lock()
+	a.stopped = true
+	a.mu.Unlock()
+	a.refreshWg.Wait()
+	return nil
+}
 
 // DeleteSession implements core.SessionDeleter via `opencode session delete <id>`.
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+const deleteSessionTimeout = 30 * time.Second
+const deleteSessionWaitDelay = time.Second
+
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
 	a.mu.RLock()
 	cmd := a.cmd
 	workDir := a.workDir
 	a.mu.RUnlock()
 
-	c := exec.Command(cmd, "session", "delete", sessionID)
+	ctx, cancel := context.WithTimeout(ctx, deleteSessionTimeout)
+	defer cancel()
+	c := exec.CommandContext(ctx, cmd, "session", "delete", sessionID)
 	c.Dir = workDir
-	if out, err := c.CombinedOutput(); err != nil {
+	c.WaitDelay = deleteSessionWaitDelay
+	cleanup := configureDeleteProcess(c)
+	// Never return from a timeout select while deletion is still running:
+	// CombinedOutput waits for the direct process to exit and be reaped.
+	out, err := c.CombinedOutput()
+	cleanupErr := cleanup()
+	if ctx.Err() != nil || errors.Is(err, exec.ErrWaitDelay) || cleanupErr != nil {
+		// The CLI may already have mutated storage. Keep the manager's
+		// reservation quarantined until the outcome can be reconciled.
+		cause := errors.Join(ctx.Err(), err, cleanupErr)
+		return fmt.Errorf("opencode: delete session %s: %w", sessionID, errors.Join(core.ErrSessionDeletionUncertain, cause))
+	}
+	if err != nil {
 		return fmt.Errorf("opencode: delete session %s: %w: %s", sessionID, err, strings.TrimSpace(string(out)))
 	}
 	return nil
@@ -600,6 +696,28 @@ func (a *Agent) PermissionModes() []core.PermissionModeInfo {
 	}
 }
 
+// -- ReasoningEffortSwitcher --
+
+// SetReasoningEffort sets the OpenCode model variant passed as --variant to
+// sessions started afterwards. An empty effort drops the flag, so OpenCode
+// uses the model's default variant.
+func (a *Agent) SetReasoningEffort(effort string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.variant = normalizeVariant(effort)
+	slog.Info("opencode: variant changed", "variant", a.variant)
+}
+
+func (a *Agent) GetReasoningEffort() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.variant
+}
+
+func (a *Agent) AvailableReasoningEfforts() []string {
+	return append([]string(nil), opencodeVariants...)
+}
+
 // -- ContextCompressor --
 
 func (a *Agent) CompressCommand() string { return "/compact" }
@@ -614,7 +732,7 @@ func (a *Agent) ProjectMemoryFile() string {
 	if err != nil {
 		absDir = workDir
 	}
-	return filepath.Join(absDir, "OPENCODE.md")
+	return filepath.Join(absDir, "AGENTS.md")
 }
 
 func (a *Agent) GlobalMemoryFile() string {
@@ -622,7 +740,11 @@ func (a *Agent) GlobalMemoryFile() string {
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(homeDir, ".opencode", "OPENCODE.md")
+	configDir := filepath.Join(homeDir, ".config")
+	if xdg := os.Getenv("XDG_CONFIG_HOME"); xdg != "" {
+		configDir = xdg
+	}
+	return filepath.Join(configDir, "opencode", "AGENTS.md")
 }
 
 // -- SkillProvider --
@@ -775,7 +897,50 @@ func (a *Agent) providerEnvLocked() []string {
 	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
 		return nil
 	}
-	p := a.providers[a.activeIdx]
+	return providerEnv(a.providers[a.activeIdx])
+}
+
+// ResolvesPinnedModelProvider reports that a pinned session model runs on the
+// provider that serves it (see providerEnvForModelLocked), not only on the
+// active provider.
+func (a *Agent) ResolvesPinnedModelProvider() bool { return true }
+
+// providerEnvForModelLocked returns the env of the provider serving model:
+// the active provider when it serves it, otherwise the first provider whose
+// model or model list contains it, otherwise the provider named by the
+// "<provider>/" prefix, otherwise the active provider.
+func (a *Agent) providerEnvForModelLocked(model string) []string {
+	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) && providerServesModel(a.providers[a.activeIdx], model) {
+		return providerEnv(a.providers[a.activeIdx])
+	}
+	for _, p := range a.providers {
+		if providerServesModel(p, model) {
+			return providerEnv(p)
+		}
+	}
+	if providerName, _, ok := strings.Cut(model, "/"); ok {
+		for _, p := range a.providers {
+			if strings.EqualFold(p.Name, providerName) {
+				return providerEnv(p)
+			}
+		}
+	}
+	return a.providerEnvLocked()
+}
+
+func providerServesModel(p core.ProviderConfig, model string) bool {
+	if p.Model == model {
+		return true
+	}
+	for _, option := range p.Models {
+		if option.Name == model {
+			return true
+		}
+	}
+	return false
+}
+
+func providerEnv(p core.ProviderConfig) []string {
 	var env []string
 	if p.APIKey != "" {
 		env = append(env, "ANTHROPIC_API_KEY="+p.APIKey)
@@ -790,10 +955,11 @@ func (a *Agent) providerEnvLocked() []string {
 
 // opencodeSessionEntry represents a session from `opencode session list` output.
 type opencodeSessionEntry struct {
-	ID      string `json:"id"`
-	Title   string `json:"title"`
-	Updated int64  `json:"updated"` // Unix timestamp in milliseconds
-	Created int64  `json:"created"`
+	ID        string `json:"id"`
+	Title     string `json:"title"`
+	Updated   int64  `json:"updated"` // Unix timestamp in milliseconds
+	Created   int64  `json:"created"`
+	Directory string `json:"directory"`
 }
 
 func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) {
@@ -814,6 +980,9 @@ func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) 
 
 	var sessions []core.AgentSessionInfo
 	for _, e := range entries {
+		if !opencodeSessionMatchesWorkDir(e.Directory, workDir) {
+			continue
+		}
 		sessions = append(sessions, core.AgentSessionInfo{
 			ID:           e.ID,
 			Summary:      e.Title,
@@ -823,6 +992,32 @@ func listOpencodeSessions(cmd, workDir string) ([]core.AgentSessionInfo, error) 
 	}
 
 	return sessions, nil
+}
+
+func opencodeSessionMatchesWorkDir(sessionDir, workDir string) bool {
+	sessionDir = strings.TrimSpace(sessionDir)
+	if sessionDir == "" || strings.TrimSpace(workDir) == "" {
+		return true
+	}
+	return sameResolvedOpencodeDir(sessionDir, workDir)
+}
+
+func sameResolvedOpencodeDir(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA == nil {
+		a = absA
+	}
+	if errB == nil {
+		b = absB
+	}
+	if cleanA, err := filepath.EvalSymlinks(a); err == nil {
+		a = cleanA
+	}
+	if cleanB, err := filepath.EvalSymlinks(b); err == nil {
+		b = cleanB
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 // querySessionMessageCounts uses the sqlite3 CLI to read message counts from
@@ -863,14 +1058,24 @@ func querySessionMessageCounts() map[string]int {
 }
 
 func opencodeDBPath() string {
+	if dbPath := os.Getenv("OPENCODE_DB"); dbPath != "" {
+		if dbPath == ":memory:" || filepath.IsAbs(dbPath) {
+			return dbPath
+		}
+		return filepath.Join(opencodeDataDir(), dbPath)
+	}
+	return filepath.Join(opencodeDataDir(), "opencode.db")
+}
+
+func opencodeDataDir() string {
 	if xdg := os.Getenv("XDG_DATA_HOME"); xdg != "" {
-		return filepath.Join(xdg, "opencode", "opencode.db")
+		return filepath.Join(xdg, "opencode")
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return ""
 	}
-	return filepath.Join(home, ".local", "share", "opencode", "opencode.db")
+	return filepath.Join(home, ".local", "share", "opencode")
 }
 
 func (a *Agent) GetSessionTitle(sessionID string) string {

@@ -44,3 +44,42 @@ func TestMiniMaxModelHandoffPreservesExplicitSelection(t *testing.T) {
 		})
 	}
 }
+
+func TestMiniMaxM4OverrideUsesEffectiveModelForEffort(t *testing.T) {
+	a := &Agent{
+		cmd: "/bin/echo", workDir: t.TempDir(), model: "MiniMax-M4", mode: "default", activeIdx: 0,
+		providers: []core.ProviderConfig{{
+			Name: "minimax", BaseURL: "https://api.minimax.io/anthropic", APIKey: "mock-key", Model: "MiniMax-M3",
+			Models: []core.ModelOption{{Name: "MiniMax-M3"}, {Name: "MiniMax-M4"}},
+		}},
+	}
+	if got := a.GetModel(); got != "MiniMax-M4" {
+		t.Fatalf("effective model = %q, want MiniMax-M4", got)
+	}
+	if got := a.GetReasoningEffort(); got != "max" {
+		t.Fatalf("M4 override effective effort = %q, want max", got)
+	}
+	session, err := a.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cs := session.(*claudeSession)
+	args := strings.Join(cs.cmd.Args, " ")
+	if !strings.Contains(args, "--effort max") {
+		t.Fatalf("M4 override default effort missing from subprocess: %v", cs.cmd.Args)
+	}
+	if err := session.Close(); err != nil {
+		t.Fatal(err)
+	}
+	saved := "low"
+	a.SetReasoningEffort(saved)
+	a.SetModel("MiniMax-M3")
+	if got := a.GetReasoningEffort(); got != saved {
+		t.Fatalf("switching model changed saved effort to %q", got)
+	}
+	a.SetModel("MiniMax-M4")
+	a.SetActiveProvider("")
+	if got := a.GetReasoningEffort(); got != saved {
+		t.Fatalf("switching provider changed saved effort to %q", got)
+	}
+}

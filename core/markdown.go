@@ -2,19 +2,20 @@ package core
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 )
 
 var (
-	reCodeBlock   = regexp.MustCompile("(?s)```[a-zA-Z]*\n?(.*?)```")
-	reInlineCode  = regexp.MustCompile("`([^`]+)`")
-	reBoldAst     = regexp.MustCompile(`\*\*(.+?)\*\*`)
-	reItalicAst   = regexp.MustCompile(`\*(.+?)\*`)
-	reStrike      = regexp.MustCompile(`~~(.+?)~~`)
-	reLink        = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
-	reHeading     = regexp.MustCompile(`(?m)^#{1,6}\s+`)
-	reHorizontal  = regexp.MustCompile(`(?m)^---+\s*$`)
-	reBlockquote  = regexp.MustCompile(`(?m)^>\s?`)
+	reCodeBlock  = regexp.MustCompile("(?s)```[a-zA-Z]*\n?(.*?)```")
+	reInlineCode = regexp.MustCompile("`([^`]+)`")
+	reBoldAst    = regexp.MustCompile(`\*\*(.+?)\*\*`)
+	reItalicAst  = regexp.MustCompile(`\*(.+?)\*`)
+	reStrike     = regexp.MustCompile(`~~(.+?)~~`)
+	reLink       = regexp.MustCompile(`\[([^\]]+)\]\(([^)]+)\)`)
+	reHeading    = regexp.MustCompile(`(?m)^#{1,6}\s+`)
+	reHorizontal = regexp.MustCompile(`(?m)^---+\s*$`)
+	reBlockquote = regexp.MustCompile(`(?m)^>\s?`)
 )
 
 // StripMarkdown converts Markdown-formatted text to clean plain text.
@@ -30,11 +31,21 @@ var (
 // their underscores; this is a small cosmetic loss vs. losing identifier
 // integrity in TTS / LINE / WeChat output.
 func StripMarkdown(s string) string {
-	// Preserve code block content but remove fences
-	s = reCodeBlock.ReplaceAllString(s, "$1")
-
-	// Inline code — remove backticks
-	s = reInlineCode.ReplaceAllString(s, "$1")
+	// Protect code from Markdown replacements.
+	prefix := "\x00"
+	for strings.Contains(s, prefix) {
+		prefix += "\x00"
+	}
+	var code []string
+	for _, re := range []*regexp.Regexp{reCodeBlock, reInlineCode} {
+		// An inline span can enclose an already replaced code block.
+		restore := strings.NewReplacer(code...)
+		s = re.ReplaceAllStringFunc(s, func(match string) string {
+			placeholder := prefix + strconv.Itoa(len(code)) + prefix
+			code = append(code, placeholder, restore.Replace(re.FindStringSubmatch(match)[1]))
+			return placeholder
+		})
+	}
 
 	// Bold / italic / strikethrough — keep text
 	s = reBoldAst.ReplaceAllString(s, "$1")
@@ -52,6 +63,9 @@ func StripMarkdown(s string) string {
 
 	// Blockquotes
 	s = reBlockquote.ReplaceAllString(s, "")
+
+	// Restore code before the existing whitespace cleanup.
+	s = strings.NewReplacer(code...).Replace(s)
 
 	// Collapse 3+ consecutive blank lines into 2
 	s = regexp.MustCompile(`\n{3,}`).ReplaceAllString(s, "\n\n")

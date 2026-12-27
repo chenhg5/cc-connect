@@ -427,3 +427,58 @@ func TestCompactProgressWriter_CancellationStopsRecovery(t *testing.T) {
 		t.Fatal("cancelled final update should report failure")
 	}
 }
+
+// A tool result that lands inside the update interval must still reach the
+// card while the turn keeps running; otherwise the card shows the tool as
+// running until the next event, which may be minutes away.
+func TestProcessInteractiveEvents_FlushesThrottledProgressWhileTurnIsIdle(t *testing.T) {
+	p := &stubThrottledProgressPlatform{
+		stubCompactProgressPlatform: stubCompactProgressPlatform{
+			stubPlatformEngine: stubPlatformEngine{n: "feishu"},
+			style:              "card",
+			supportPayload:     true,
+		},
+		throttle: 100 * time.Millisecond,
+	}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	sessionKey := "feishu:user-held-edit"
+	session := e.sessions.GetOrCreateActive(sessionKey)
+	agentSession := newControllableSession("s-held-edit")
+	state := &interactiveState{
+		agentSession: agentSession,
+		platform:     p,
+		replyCtx:     "ctx-held-edit",
+	}
+	e.interactiveStates[sessionKey] = state
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m-held-edit", time.Now(), nil, nil, state.replyCtx, 0)
+	}()
+
+	agentSession.events <- Event{Type: EventThinking, Content: "Plan first"}
+	agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "make test"}
+	agentSession.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "HELD_EDIT_RESULT"}
+
+	deadline := time.Now().Add(2 * time.Second)
+	flushed := false
+	for time.Now().Before(deadline) && !flushed {
+		for _, edit := range p.getPreviewEdits() {
+			if strings.Contains(edit, "HELD_EDIT_RESULT") {
+				flushed = true
+			}
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	agentSession.events <- Event{Type: EventResult, Content: "done", Done: true}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("turn did not finish")
+	}
+	if !flushed {
+		t.Fatalf("throttled tool result was not flushed while the turn was idle; edits=%q", p.getPreviewEdits())
+	}
+}

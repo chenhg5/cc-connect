@@ -819,20 +819,32 @@ func tableCellVisualWidth(cell string) int {
 // boundary-aware italic regex.
 var reTableCellItalic = regexp.MustCompile(`\*([^*]+)\*`)
 
+// A closing fence must use the opening character, be at least as long and
+// have only whitespace after it. Shorter runs inside examples remain code.
+func splitFenceMarker(trimmed string) string {
+	if len(trimmed) < 3 || (trimmed[0] != '`' && trimmed[0] != '~') {
+		return ""
+	}
+	n := 1
+	for n < len(trimmed) && trimmed[n] == trimmed[0] {
+		n++
+	}
+	if n < 3 {
+		return ""
+	}
+	return trimmed[:n]
+}
+
 // SplitMessageCodeFenceAware splits text into chunks no larger than maxLen runes,
 // preferring line boundaries. When a chunk boundary falls inside a code block,
 // the fence is closed at the end of the chunk and re-opened at the start of the
 // next chunk. If a single line exceeds maxLen, it is split within the line at
 // rune boundaries. If fence overhead leaves no room for content, plain splitting
-// preserves the text and length limit instead.
+// preserves the text and length limit instead. A non-positive limit disables splitting.
 func SplitMessageCodeFenceAware(text string, maxLen int) []string {
-	if utf8.RuneCountInString(text) <= maxLen {
+	if maxLen <= 0 || utf8.RuneCountInString(text) <= maxLen {
 		return []string{text}
 	}
-
-	// closingFence is appended when flushing a chunk that is inside a code block.
-	const closingFence = "\n```"
-	const closingFenceLen = 4 // rune count of "\n```"
 
 	lines := strings.Split(text, "\n")
 	var chunks []string
@@ -841,20 +853,7 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 	// The invariant is: actual_chunk_runes = currentLen - 1.
 	// This +1 accounting lets the fit check use a single expression.
 	currentLen := 0
-	openFence := "" // opening ``` line when inside a code block, else ""
-
-	// Budget for the fence state after adding the candidate line: an opening
-	// fence needs a synthetic close, while a closing fence does not.
-	effectiveLimit := func(fenceLine bool) int {
-		inCode := openFence != ""
-		if fenceLine {
-			inCode = !inCode
-		}
-		if inCode {
-			return maxLen - closingFenceLen
-		}
-		return maxLen
-	}
+	var openFence, marker string
 
 	// flush emits the current chunk and resets state, re-seeding with the open
 	// fence header so the next chunk is a valid continuation of the code block.
@@ -864,7 +863,7 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 		}
 		chunk := strings.Join(current, "\n")
 		if openFence != "" {
-			chunk += closingFence
+			chunk += "\n" + marker
 		}
 		chunks = append(chunks, chunk)
 		current = nil
@@ -878,74 +877,61 @@ func SplitMessageCodeFenceAware(text string, maxLen int) []string {
 	for _, line := range lines {
 		lineRunes := []rune(line)
 		trimmed := strings.TrimSpace(line)
-		isFenceLine := strings.HasPrefix(trimmed, "```")
-		if isFenceLine && len(lineRunes)+closingFenceLen+1 >= maxLen {
-			// Reopening this fence would exhaust the next chunk's payload budget.
-			return splitMessage(text, maxLen)
+		run := splitFenceMarker(trimmed)
+		opens := marker == "" && run != "" && (run[0] != '`' || !strings.Contains(trimmed[len(run):], "`"))
+		closes := marker != "" && strings.HasPrefix(run, marker) && run == trimmed
+
+		// Reserve the actual synthetic close (newline plus ASCII markers).
+		// A continuation must fit its opener, one body rune and the close.
+		limit := maxLen
+		switch {
+		case opens:
+			limit -= 1 + len(run)
+			if len(lineRunes)+2 > limit {
+				return splitMessage(text, maxLen)
+			}
+		case closes:
+			if utf8.RuneCountInString(openFence)+1+len(lineRunes) > maxLen {
+				return splitMessage(text, maxLen)
+			}
+		case marker != "":
+			limit -= 1 + len(marker)
 		}
-		limit := effectiveLimit(isFenceLine)
 
-		// Fast path: line fits in the current chunk.
-		if currentLen+len(lineRunes)+1 <= limit {
-			current = append(current, line)
-			currentLen += len(lineRunes) + 1
-		} else {
-			// Line doesn't fit; flush and try again with a fresh chunk.
+		// Prefer a fresh page for a long line, but avoid sending a page
+		// containing only a freshly opened fence before a long first line.
+		if currentLen+len(lineRunes) > limit && (marker == "" || len(current) != 1) {
 			flush()
-			limit = effectiveLimit(isFenceLine)
-
-			if currentLen+len(lineRunes)+1 <= limit {
-				// Fits after flush.
-				current = append(current, line)
-				currentLen += len(lineRunes) + 1
-			} else {
-				// The line itself exceeds the limit; split within the line at
-				// rune boundaries, flushing between parts as needed.
-				remaining := lineRunes
-				for len(remaining) > 0 {
-					limit = effectiveLimit(isFenceLine)
-					// avail = how many runes we can add to current.
-					// Since currentLen = actual_runes + 1, actual_runes = currentLen - 1,
-					// and a new part adds 1 joining \n plus its own runes:
-					//   new_actual = (currentLen-1) + 1 + avail = currentLen + avail
-					// We need new_actual <= limit, so avail <= limit - currentLen.
-					avail := limit - currentLen
-					if avail <= 0 {
-						// Shouldn't happen after flush, but guard against it.
-						flush()
-						limit = effectiveLimit(isFenceLine)
-						avail = limit - currentLen
-					}
-					if avail > len(remaining) {
-						avail = len(remaining)
-					}
-					current = append(current, string(remaining[:avail]))
-					currentLen += avail + 1
-					remaining = remaining[avail:]
-					if len(remaining) > 0 {
-						flush()
-					}
+		}
+		for {
+			n := min(limit-currentLen, len(lineRunes))
+			if n < 0 || (n == 0 && len(lineRunes) > 0) {
+				return splitMessage(text, maxLen)
+			}
+			fragment := string(lineRunes[:n])
+			// A cut can isolate the backticks in e.g. "```go" or "x```".
+			// Keep such a fragment shorter than the opening marker.
+			if marker != "" && !closes {
+				part := strings.TrimSpace(fragment)
+				if strings.HasPrefix(part, marker) && splitFenceMarker(part) == part {
+					n = len(marker) - 1
+					fragment = string(lineRunes[:n])
 				}
 			}
-		}
-
-		// Track code fence state after processing the line.
-		if isFenceLine {
-			if openFence != "" {
-				openFence = ""
-			} else {
-				openFence = trimmed
+			current = append(current, fragment)
+			currentLen += n + 1
+			lineRunes = lineRunes[n:]
+			if len(lineRunes) == 0 {
+				break
 			}
+			flush()
+		}
+		if opens {
+			openFence, marker = line, run
+		} else if closes {
+			openFence, marker = "", ""
 		}
 	}
-
-	if len(current) > 0 {
-		chunk := strings.Join(current, "\n")
-		if openFence != "" {
-			chunk += "\n```"
-		}
-		chunks = append(chunks, chunk)
-	}
-
+	flush()
 	return chunks
 }

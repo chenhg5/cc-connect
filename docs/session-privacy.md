@@ -1,0 +1,9 @@
+# Session privacy for teams
+
+Session commands show and operate on provider transcripts uniquely tracked for the current conversation. In Feishu/Lark per-user mode and WeCom, another member cannot list, search, switch to, rename, read or delete your tracked sessions through the bot. An administrator role does not implicitly grant access to another user’s personal session or card.
+
+Unknown CLI transcripts and transcripts referenced by multiple conversation keys are hidden. The legacy `filter_external_sessions = false` setting does not override this rule. No old transcript or ownership record is deleted during this change. If an existing active binding is ambiguous, use `/new` to start a fresh session; explicitly tracked personal history remains available through `/list` and `/switch`.
+
+Feishu shared-channel and thread-isolation modes deliberately share a conversation. Personal session management commands (`/list`, `/search`, `/switch`, `/history`, `/current`, `/name`, `/delete`) are unavailable there: use a private chat to manage personal sessions. Everyone in a shared conversation can still see messages posted in that conversation. Permission and question prompts belong to the authenticated user who initiated the task, and “allow all” consent is cleared when the initiating user changes.
+
+This protects bot commands and interactive callbacks. It does not create an operating-system sandbox: agents running as the same OS user in a shared working directory may still read the same files and provider transcripts. Use separate OS identities/work directories and infrastructure controls when filesystem isolation is required. Other adapters keep their existing actor-validation behavior until they implement the optional session access policy; provider transcript list filtering applies across adapters.

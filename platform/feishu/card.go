@@ -462,3 +462,7 @@ func renderCard(card *core.Card, sessionKey string) string {
 	}
 	return string(b)
 }
+
+// SupportsManagedPermissionCards advertises the shared-conversation card
+// path. Callbacks still pass the chat, actor and inbound admission checks.
+func (*interactivePlatform) SupportsManagedPermissionCards() bool { return true }

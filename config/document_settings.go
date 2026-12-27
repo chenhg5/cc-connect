@@ -51,6 +51,12 @@ func globalSettingsEdits(u GlobalSettingsUpdate) []documentEdit {
 	if u.QueueMaxDepth != nil {
 		add("queue", "max_depth", *u.QueueMaxDepth)
 	}
+	if u.BackgroundEnabled != nil {
+		add("background", "enabled", *u.BackgroundEnabled)
+	}
+	if u.BackgroundMaxTasks != nil {
+		add("background", "max_tasks", *u.BackgroundMaxTasks)
+	}
 	return edits
 }
 
