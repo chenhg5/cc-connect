@@ -29,6 +29,7 @@ type WSPlatform struct {
 
 	welcomeWorkers  atomic.Int32
 	chatWelcome     atomic.Pointer[core.ChatWelcomeProvider]
+	cardNav         atomic.Pointer[core.UserAwareCardNavigationHandler]
 	welcomeDisabled bool
 	welcomeMessage  string
 	botID           string
@@ -725,6 +726,12 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 			EventType string `json:"eventtype"`
 			EventKey  string `json:"event_key"`
 			TaskID    string `json:"task_id"`
+			// WeCom nests the click details one level below event. The flat
+			// fields above are the shape declared by the official Node SDK.
+			TemplateCardEvent struct {
+				EventKey string `json:"event_key"`
+				TaskID   string `json:"task_id"`
+			} `json:"template_card_event"`
 		} `json:"event"`
 	}
 
@@ -753,7 +760,11 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		return
 	}
 	if body.Event.EventType == "template_card_event" {
-		slog.Info("wecom-ws: template_card_event received", "user", body.From.UserID, "event_key", body.Event.EventKey, "task_id", body.Event.TaskID)
+		eventKey, taskID := body.Event.TemplateCardEvent.EventKey, body.Event.TemplateCardEvent.TaskID
+		if eventKey == "" {
+			eventKey, taskID = body.Event.EventKey, body.Event.TaskID
+		}
+		slog.Info("wecom-ws: template_card_event received", "user", body.From.UserID, "event_key", eventKey, "task_id", taskID)
 		if !core.AllowList(p.allowFrom, body.From.UserID) {
 			slog.Warn("wecom-ws: event rejected by allow_from", "user", body.From.UserID)
 			return
@@ -763,6 +774,13 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 			chatID = body.From.UserID
 		}
 		sessionKey := fmt.Sprintf("wecom:%s:%s", chatID, body.From.UserID)
+		// nav:/act: keys address the engine's card handler. They are not user
+		// text, so they must never reach the agent as a prompt.
+		if strings.HasPrefix(eventKey, "nav:") || strings.HasPrefix(eventKey, "act:") {
+			// Off the read loop: SendCard waits for an ack that loop delivers.
+			go p.handleCardNavigation(eventKey, sessionKey, wsReplyContext{chatID: chatID, userID: body.From.UserID})
+			return
+		}
 		var admission *core.InboundAdmission
 		if p.strictInbound {
 			if p.handler == nil {
@@ -777,7 +795,7 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		chatName := chatID
 		rctx := wsReplyContext{reqID: frame.Headers.ReqID, userID: body.From.UserID, chatID: chatID}
 
-		responseText, isPerm := parseWeComCardAction(body.Event.EventKey)
+		responseText, isPerm := parseWeComCardAction(eventKey)
 		go dispatchWeComInbound(p, p.strictEngine, p.handler, &core.Message{
 			SessionKey:           sessionKey,
 			Platform:             "wecom",
@@ -792,6 +810,35 @@ func (p *WSPlatform) handleEventCallback(frame wsFrame) {
 		}, admission, body.CreateTime, chatID)
 	} else {
 		slog.Debug("wecom-ws: event callback received (ignored)", "req_id", frame.Headers.ReqID, "event_type", body.Event.EventType)
+	}
+}
+
+var _ core.UserAwareCardNavigable = (*WSPlatform)(nil)
+
+// SetUserAwareCardNavigationHandler implements core.UserAwareCardNavigable.
+func (p *WSPlatform) SetUserAwareCardNavigationHandler(h core.UserAwareCardNavigationHandler) {
+	p.cardNav.Store(&h)
+}
+
+// handleCardNavigation runs a nav:/act: button and sends the resulting card as
+// a new message. The engine checks the clicker's permissions.
+func (p *WSPlatform) handleCardNavigation(action, sessionKey string, rc wsReplyContext) {
+	h := p.cardNav.Load()
+	if h == nil || *h == nil {
+		slog.Warn("wecom-ws: card navigation handler not set, ignoring click", "action", action)
+		return
+	}
+	card := (*h)(action, sessionKey, rc.userID)
+	if card == nil {
+		slog.Debug("wecom-ws: card action produced no card", "action", action)
+		return
+	}
+	ctx := p.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := p.SendCard(ctx, rc, card); err != nil {
+		slog.Error("wecom-ws: send card for click failed", "action", action, "error", err)
 	}
 }
 

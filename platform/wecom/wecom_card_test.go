@@ -169,6 +169,52 @@ func TestWSEventCallback_TemplateCardEvent(t *testing.T) {
 	}
 }
 
+// Regression test for #2851: WeCom nests the clicked button under
+// event.template_card_event, so the key was read as empty and the click was
+// dispatched as an empty message.
+// Payload shape: https://developer.work.weixin.qq.com/document/path/101027
+func TestWSEventCallback_NestedTemplateCardEvent(t *testing.T) {
+	tests := []struct {
+		name     string
+		event    string
+		wantText string
+		wantPerm bool
+	}{
+		{
+			name: "permission button",
+			event: `{"eventtype":"template_card_event","template_card_event":{
+				"card_type":"button_interaction","event_key":"perm:allow","task_id":"task_abc"}}`,
+			wantText: "allow",
+			wantPerm: true,
+		},
+		{
+			name: "command button",
+			event: `{"eventtype":"template_card_event","template_card_event":{
+				"card_type":"button_interaction","event_key":"cmd:/background show 3","task_id":"task_abc"}}`,
+			wantText: "/background show 3",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, captured := newCapturedWSPlatform()
+			p.handleEventCallback(wsFrame{
+				Cmd:     "aibot_event_callback",
+				Headers: wsFrameHeaders{ReqID: "req_evt_nested"},
+				Body: json.RawMessage(`{"msgid":"click-1","chatid":"room","chattype":"group",
+					"from":{"userid":"alice"},"msgtype":"event","event":` + tt.event + `}`),
+			})
+			select {
+			case msg := <-captured:
+				if msg.Content != tt.wantText || msg.IsPermissionResponse != tt.wantPerm {
+					t.Fatalf("got (%q, %v), want (%q, %v)", msg.Content, msg.IsPermissionResponse, tt.wantText, tt.wantPerm)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("no card action dispatched")
+			}
+		})
+	}
+}
+
 func waitTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 	c := make(chan struct{})
 	go func() {
