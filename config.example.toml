@@ -2548,6 +2548,28 @@ app_secret = "your-feishu-app-secret"
 # [projects.platforms.options]
 # token = "your-telegram-bot-token"
 
+# --- Example: pi-web session (ACP over Unix socket / TCP, direct dial) ---
+# Requires: npm install -g @aiti-ai/pi-web  (https://www.npmjs.com/package/@aiti-ai/pi-web)
+# 需要安装：npm install -g @aiti-ai/pi-web
+# pi-web is the Web UI for the pi coding agent; it exposes an ACP server that
+# cc-connect dials directly — no connector subprocess is spawned.
+# pi-web 是 pi coding agent 的 Web UI，其内置 ACP server 由 cc-connect 直接拨号，
+# 不需要连接器子进程。socket 路径可从 pi-web 面板查看。
+#
+# [[projects]]
+# name = "piweb-demo"
+#
+# [projects.agent]
+# type = "piweb"
+#
+# [projects.agent.options]
+# work_dir = "/path/to/project"            # required / 必填
+# socket = "~/.pi/web/data/aiti-channels/cache/acp/default.sock"   # Unix socket; `~/` is expanded
+# # Windows / TCP: socket = "tcp://127.0.0.1:<port>"
+# # On Unix the socket must be owned by the current user with mode 0600
+# # (inside a 0700 directory); piweb refuses to dial otherwise.
+# display_name = "pi-web"
+
 # =============================================================================
 # Project 7: Using iFlow CLI / 项目 7：使用 iFlow CLI (uncomment to enable / 取消注释以启用)
 # =============================================================================

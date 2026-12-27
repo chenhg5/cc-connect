@@ -18,6 +18,7 @@ const AGENT_OPTIONS = [
   { value: 'copilot', label: 'Copilot (GitHub)' },
   { value: 'acp', label: 'ACP (Generic)' },
   { value: 'acp:openclaw', label: 'OpenClaw (ACP)' },
+  { value: 'piweb', label: 'pi-web (ACP)' },
   { value: 'opencode', label: 'OpenCode' },
   { value: 'qoder', label: 'Qoder' },
 ];
