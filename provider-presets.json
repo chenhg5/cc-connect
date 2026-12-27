@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "voight",
+      "display_name": "Voight",
+      "description": "Prepaid API for open and commercial models (GLM, Qwen, Mistral, Muse Glimmer and more) behind one key, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "预付费 API，一个密钥即可通过 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口使用 GLM、Qwen、Mistral、Muse Glimmer 等开源和商业模型。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://voight.xyz",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://gateway.voight.xyz",
+          "model": "z-ai/glm-5.4",
+          "models": ["z-ai/glm-5.4", "z-ai/glm-5.3-flash", "z-ai/glm-4.7", "qwen/qwen3.8-27b"]
+        },
+        "codex": {
+          "base_url": "https://gateway.voight.xyz/v1",
+          "model": "z-ai/glm-5.4",
+          "models": ["z-ai/glm-5.4", "z-ai/glm-5.3-flash", "z-ai/glm-4.7", "qwen/qwen3.8-27b"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://gateway.voight.xyz/v1",
+          "model": "z-ai/glm-5.3-flash",
+          "models": ["z-ai/glm-5.3-flash", "z-ai/glm-5.4", "qwen/qwen3.8-27b", "qwen/qwen4-35b-a3b"]
+        }
+      }
     }
   ]
 }
