@@ -30,8 +30,7 @@ type acpSession struct {
 	wg      sync.WaitGroup
 	alive   atomic.Bool
 
-	cmd *exec.Cmd
-	tr  *transport
+	tr *transport
 
 	acpSessMu sync.RWMutex
 	acpSessID string
@@ -116,6 +115,10 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 	s.alive.Store(true)
 
 	cmd := exec.CommandContext(sessionCtx, cfg.command, cfg.args...)
+	prepareCmdForKill(cmd)
+	// By default cancellation kills only the direct child, which may be a
+	// launcher (e.g. an npm shim); take the agent behind it down as well.
+	cmd.Cancel = func() error { return forceKillCmd(cmd) }
 	cmd.Dir = absWorkDir
 	cmd.Env = core.MergeEnv(os.Environ(), cfg.extraEnv)
 
@@ -132,7 +135,6 @@ func newACPSession(ctx context.Context, cfg acpSessionConfig) (*acpSession, erro
 	var stderrBuf bytes.Buffer
 	cmd.Stderr = io.MultiWriter(&stderrBuf, os.Stderr)
 
-	s.cmd = cmd
 	s.tr = newTransport(stdout, stdin, s.onNotification, s.onServerRequest)
 
 	if err := cmd.Start(); err != nil {
@@ -1097,10 +1099,7 @@ func (s *acpSession) Alive() bool {
 
 func (s *acpSession) Close() error {
 	s.alive.Store(false)
-	s.cancel()
-	if s.cmd != nil && s.cmd.Process != nil {
-		_ = s.cmd.Process.Kill()
-	}
+	s.cancel() // runs cmd.Cancel, which kills the whole process tree
 	done := make(chan struct{})
 	go func() {
 		s.wg.Wait()
