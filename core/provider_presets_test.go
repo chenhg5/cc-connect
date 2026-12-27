@@ -834,3 +834,68 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesVoight(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var voight *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "voight" {
+			voight = &presets.Providers[i]
+			break
+		}
+	}
+	if voight == nil {
+		t.Fatal("voight preset not found")
+	}
+	if voight.InviteURL != "" {
+		t.Fatalf("voight invite_url = %q, want empty", voight.InviteURL)
+	}
+	if voight.Website != "https://voight.xyz" {
+		t.Fatalf("voight website = %q", voight.Website)
+	}
+
+	claude := voight.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("voight claudecode config missing")
+	}
+	if claude.BaseURL != "https://gateway.voight.xyz" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "z-ai/glm-5.4" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := voight.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("voight codex config missing")
+	}
+	if codex.BaseURL != "https://gateway.voight.xyz/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "z-ai/glm-5.4" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := voight.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("voight opencode config missing")
+	}
+	if opencode.BaseURL != "https://gateway.voight.xyz/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "z-ai/glm-5.3-flash" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}
