@@ -834,3 +834,68 @@ func TestProviderPresetsIncludesMorse(t *testing.T) {
 		t.Fatalf("opencode model = %q", opencode.Model)
 	}
 }
+
+func TestProviderPresetsIncludesHaryAI(t *testing.T) {
+	body, err := os.ReadFile("../provider-presets.json")
+	if err != nil {
+		t.Fatalf("read provider-presets.json: %v", err)
+	}
+
+	var presets ProviderPresetsResponse
+	if err := json.Unmarshal(body, &presets); err != nil {
+		t.Fatalf("parse provider-presets.json: %v", err)
+	}
+
+	var haryai *ProviderPreset
+	for i := range presets.Providers {
+		if presets.Providers[i].Name == "haryai" {
+			haryai = &presets.Providers[i]
+			break
+		}
+	}
+	if haryai == nil {
+		t.Fatal("haryai preset not found")
+	}
+	if haryai.InviteURL != "" {
+		t.Fatalf("haryai invite_url = %q, want empty", haryai.InviteURL)
+	}
+	if haryai.Website != "https://haryai.com/en" {
+		t.Fatalf("haryai website = %q", haryai.Website)
+	}
+
+	claude := haryai.AgentConfig("claudecode")
+	if claude == nil {
+		t.Fatal("haryai claudecode config missing")
+	}
+	if claude.BaseURL != "https://api.haryai.com" {
+		t.Fatalf("claudecode base_url = %q", claude.BaseURL)
+	}
+	if claude.Model != "deepseek-flash" {
+		t.Fatalf("claudecode model = %q", claude.Model)
+	}
+
+	codex := haryai.AgentConfig("codex")
+	if codex == nil {
+		t.Fatal("haryai codex config missing")
+	}
+	if codex.BaseURL != "https://api.haryai.com/v1" {
+		t.Fatalf("codex base_url = %q", codex.BaseURL)
+	}
+	if codex.Model != "deepseek-flash" {
+		t.Fatalf("codex model = %q", codex.Model)
+	}
+	if codex.CodexConfig == nil || codex.CodexConfig.WireAPI != "responses" {
+		t.Fatalf("codex_config = %#v", codex.CodexConfig)
+	}
+
+	opencode := haryai.AgentConfig("opencode")
+	if opencode == nil {
+		t.Fatal("haryai opencode config missing")
+	}
+	if opencode.BaseURL != "https://api.haryai.com/v1" {
+		t.Fatalf("opencode base_url = %q", opencode.BaseURL)
+	}
+	if opencode.Model != "deepseek-flash" {
+		t.Fatalf("opencode model = %q", opencode.Model)
+	}
+}

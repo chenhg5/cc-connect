@@ -1034,6 +1034,33 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "haryai",
+      "display_name": "HaryAI",
+      "description": "Prepaid third-party gateway to models from DeepSeek, Anthropic, OpenAI, Moonshot AI and MiniMax, through Anthropic Messages, OpenAI Responses and Chat Completions APIs.",
+      "description_zh": "预付费第三方 AI 网关，可通过 Anthropic Messages、OpenAI Responses 和 Chat Completions 接口使用 DeepSeek、Anthropic、OpenAI、Moonshot AI 和 MiniMax 的模型。",
+      "features": ["OpenAI Compatible", "Anthropic Compatible", "Responses API"],
+      "tier": 3,
+      "website": "https://haryai.com/en",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.haryai.com",
+          "model": "deepseek-flash",
+          "models": ["deepseek-flash", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
+        },
+        "codex": {
+          "base_url": "https://api.haryai.com/v1",
+          "model": "deepseek-flash",
+          "models": ["deepseek-flash", "gpt-6.2-sol", "gpt-6.3-astra"],
+          "codex_config": { "wire_api": "responses" }
+        },
+        "opencode": {
+          "base_url": "https://api.haryai.com/v1",
+          "model": "deepseek-flash",
+          "models": ["deepseek-flash", "deepseek-v4-pro", "MiniMax-M4", "kimi-k3.1-pro", "claude-sonnet-5-6"]
+        }
+      }
     }
   ]
 }
