@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/chenhg5/cc-connect/core"
@@ -87,6 +88,7 @@ type Platform struct {
 	enableMarkdown bool
 	server         *http.Server
 	handler        core.MessageHandler
+	cardNav        atomic.Pointer[core.UserAwareCardNavigationHandler]
 	apiClient      *http.Client // HTTP client for outbound API calls (may use proxy)
 	tokenCache     tokenCache
 	dedup          msgDedup
@@ -398,6 +400,14 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 		messageID = "card:" + hex.EncodeToString(fingerprint[:])
 	}
 	rctx := replyContext{userID: msg.FromUserName}
+	// nav:/act: keys address the engine's card handler. They are not user
+	// text, so they must never reach the agent as a prompt.
+	if msg.MsgType == "event" && msg.Event == "template_card_event" &&
+		(strings.HasPrefix(msg.EventKey, "nav:") || strings.HasPrefix(msg.EventKey, "act:")) {
+		slog.Info("wecom: template_card_event received", "user", msg.FromUserName, "event_key", msg.EventKey, "task_id", msg.TaskId)
+		go p.handleCardNavigation(msg.EventKey, sessionKey, rctx)
+		return
+	}
 	var admission *core.InboundAdmission
 	transferred := false
 	if p.strictInbound {
@@ -528,6 +538,31 @@ func (p *Platform) handleMessage(w http.ResponseWriter, r *http.Request, msgSig,
 			"msg_type", msg.MsgType,
 			"msg_id", msg.MsgId,
 			"from_user", msg.FromUserName)
+	}
+}
+
+var _ core.UserAwareCardNavigable = (*Platform)(nil)
+
+// SetUserAwareCardNavigationHandler implements core.UserAwareCardNavigable.
+func (p *Platform) SetUserAwareCardNavigationHandler(h core.UserAwareCardNavigationHandler) {
+	p.cardNav.Store(&h)
+}
+
+// handleCardNavigation runs a nav:/act: button and sends the resulting card as
+// a new message. The engine checks the clicker's permissions.
+func (p *Platform) handleCardNavigation(action, sessionKey string, rc replyContext) {
+	h := p.cardNav.Load()
+	if h == nil || *h == nil {
+		slog.Warn("wecom: card navigation handler not set, ignoring click", "action", action)
+		return
+	}
+	card := (*h)(action, sessionKey, rc.userID)
+	if card == nil {
+		slog.Debug("wecom: card action produced no card", "action", action)
+		return
+	}
+	if err := p.SendCard(context.Background(), rc, card); err != nil {
+		slog.Error("wecom: send card for click failed", "action", action, "error", err)
 	}
 }
 
