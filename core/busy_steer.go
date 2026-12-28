@@ -74,6 +74,7 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 		snap := userMessageWatermarkSnapshotLocked(state)
 		state.mu.Unlock()
 		e.logStaleUserMessageDropped("reject_before_queue", msg, key, snap)
+		reportDroppedInput(e.ctx, p, msg.ReplyCtx, "stale")
 		return true
 	}
 	reserved := len(state.committedVoiceSlots)
@@ -93,6 +94,7 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 	}
 	if depth >= e.maxQueuedMessages {
 		state.mu.Unlock()
+		reportDroppedInput(e.ctx, p, msg.ReplyCtx, "rejected")
 		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgQueueFull, depth))
 		return true
 	}
@@ -116,6 +118,7 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 	q.accepted = accepted
 	receipt := make(chan struct{})
 	q.receiptSent = receipt
+	reportQueuedInput(e.ctx, p, msg.ReplyCtx)
 	state.pendingMessages = append(state.pendingMessages, q)
 	// The queue now owns the committed receipt; the admission entry point must
 	// not abandon it when handleMessage returns. A committed voice frees its

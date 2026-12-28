@@ -70,6 +70,7 @@ type InboundAdmission struct {
 	lease          *inboundBatchLease
 	voicePending   bool // committed voice awaiting its one internal STT continuation
 	inboundPending bool // committed ordinary delivery awaiting Agent handoff
+	inboundSending bool // committed ordinary delivery reserved during mid-turn send
 }
 
 type inboundBatchLease struct {
@@ -300,7 +301,7 @@ func (a *inboundAdmissions) expireLocked(now time.Time) {
 func (a *inboundAdmissions) reclaimGenerationsLocked() {
 	active := make(map[string]bool)
 	for _, t := range a.records {
-		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain || t.voicePending || t.inboundPending {
+		if t.state == inboundPending || t.state == inboundReserved || t.state == inboundClaiming || t.state == inboundUncertain || t.voicePending || t.inboundPending || t.inboundSending {
 			active[t.request.SessionKey] = true
 		}
 	}
@@ -504,12 +505,74 @@ func (a *inboundAdmissions) abandonVoice(receipt *InboundCommittedReceipt) {
 	a.reclaimGenerationsLocked()
 }
 
-// handoffInbound closes the permission and reset window immediately before
-// AgentSession.Send. All batch members must still belong to this actor and
-// generation; consumed provider claims are never released on failure.
-func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+// canHandoffInbound checks whether a committed inbound receipt is still valid
+// for handoff without consuming its pending markers. Used as a fast precheck
+// before emitting queued input receipts; reserveInboundHandoff enforces the
+// gate immediately before mid-turn delivery.
+func (a *inboundAdmissions) canHandoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	return a.validateInboundHandoffLocked(receipt, p, sessionKey, actorID)
+}
+
+// reserveInboundHandoff atomically validates a committed inbound receipt and
+// transitions its tokens from pending to sending so the generation stays pinned
+// during a mid-turn delivery attempt without permitting concurrent handoffs.
+func (a *inboundAdmissions) reserveInboundHandoff(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.validateInboundHandoffLocked(receipt, p, sessionKey, actorID); err != nil {
+		return err
+	}
+	for _, t := range receipt.tokens {
+		t.inboundPending = false
+		t.inboundSending = true
+	}
+	return nil
+}
+
+// finishInboundHandoff clears the in-flight reservation after a successful
+// mid-turn delivery and reclaims inactive generations.
+func (a *inboundAdmissions) finishInboundHandoff(receipt *InboundCommittedReceipt) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if receipt == nil || receipt.owner != a {
+		return
+	}
+	for _, t := range receipt.tokens {
+		t.inboundSending = false
+	}
+	a.reclaimGenerationsLocked()
+}
+
+// rollbackInboundHandoff restores pending markers after a failed mid-turn
+// delivery attempt so queue fallback can hand off the receipt later, unless
+// the receipt was reset, abandoned, or the actor/session lost access.
+func (a *inboundAdmissions) rollbackInboundHandoff(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || receipt == nil || receipt.owner != a || len(receipt.tokens) == 0 {
+		return false
+	}
+	valid := sessionActorAllowed(p, sessionKey, actorID) && a.engine.activeSessionOwned(a.engine.sessions, sessionKey)
+	if valid {
+		for _, t := range receipt.tokens {
+			if !a.validLocked(t) || t.state != inboundConsumed || !t.inboundSending ||
+				!sameInboundPlatformInstance(p, t.request.Platform) || t.request.SessionKey != sessionKey || t.request.ActorID != actorID {
+				valid = false
+				break
+			}
+		}
+	}
+	for _, t := range receipt.tokens {
+		t.inboundSending = false
+		t.inboundPending = valid
+	}
+	a.reclaimGenerationsLocked()
+	return valid
+}
+
+func (a *inboundAdmissions) validateInboundHandoffLocked(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
 	if a.closed || receipt == nil || receipt.owner != a || len(receipt.tokens) == 0 {
 		return ErrInboundUnavailable
 	}
@@ -521,6 +584,18 @@ func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p P
 	}
 	if !sessionActorAllowed(p, sessionKey, actorID) || !a.engine.activeSessionOwned(a.engine.sessions, sessionKey) {
 		return ErrInboundUnavailable
+	}
+	return nil
+}
+
+// handoffInbound closes the permission and reset window immediately before
+// AgentSession.Send. All batch members must still belong to this actor and
+// generation; consumed provider claims are never released on failure.
+func (a *inboundAdmissions) handoffInbound(receipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if err := a.validateInboundHandoffLocked(receipt, p, sessionKey, actorID); err != nil {
+		return err
 	}
 	for _, t := range receipt.tokens {
 		t.inboundPending = false
@@ -537,6 +612,7 @@ func (a *inboundAdmissions) abandonInbound(receipt *InboundCommittedReceipt) {
 	}
 	for _, t := range receipt.tokens {
 		t.inboundPending = false
+		t.inboundSending = false
 	}
 	a.reclaimGenerationsLocked()
 }
@@ -567,6 +643,7 @@ func (a *inboundAdmissions) resetGenerationWith(sessionKey string, clearStage fu
 			}
 			t.voicePending = false
 			t.inboundPending = false
+			t.inboundSending = false
 		}
 	}
 	if clearStage != nil {
