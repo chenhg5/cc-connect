@@ -21,7 +21,7 @@ func TestBusyInputReportsOnlySuccessfulInjectionWithOriginalTurn(t *testing.T) {
 	for _, capable := range []bool{true, false} {
 		t.Run(map[bool]string{true: "injected", false: "queued"}[capable], func(t *testing.T) {
 			sess := &busySteeringSession{queuingAgentSession: newQueuingSession("report-input"), steerOK: capable}
-			e, p, state, _ := setupBusySession(t, sess)
+			e, p, state, _ := setupBusyInjectSession(t, sess)
 			state.currentMessageID = "original-turn"
 			reporter := &injectionReportingPlatform{stubPlatformEngine: p}
 			msg := busyMessage("also test errors")
@@ -45,7 +45,7 @@ func (p *injectionReportingPlatform) ReportDropped(_ context.Context, reply any,
 }
 func TestStopAndOverflowAccountForQueuedInputs(t *testing.T) {
 	sess := &busySteeringSession{queuingAgentSession: newQueuingSession("stop-input"), steerOK: true}
-	e, base, state, session := setupBusySession(t, sess)
+	e, base, state, session := setupBusyInjectSession(t, sess)
 	state.currentMessageID = "root"
 
 	state.busySession = session
@@ -101,7 +101,7 @@ func TestQueuedStaleInputReceiptsOnDrain(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			const key = "test:user1"
 			as := newResultAgentSession("fresh input complete")
-			e, base, state, session := setupBusySession(t, as)
+			e, base, state, session := setupBusyInjectSession(t, as)
 			lockGen, _ := session.busyLockSnapshot()
 			p := &staleDrainReportingPlatform{
 				stubPlatformEngine: base, t: t, state: state, drops: make(map[any][]string),

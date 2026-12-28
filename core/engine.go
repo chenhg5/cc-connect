@@ -4655,18 +4655,19 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 	// Session (one /new or /cancel retired) is not this message's turn. The
 	// queue path applies the same ownership rules when it drains.
 	stopped := state.stopped
+	uncertain := state.steerUncertain
 	foreignTurn := state.busySession != nil && state.busySession != session
 	state.mu.Unlock()
 	// A voice message keeps the queue, as in upstream #523: its turn is the
 	// one that answers by voice (state.fromVoice), which an injection is not.
-	if agentSession == nil || !agentSession.Alive() || stopped || foreignTurn || queued > 0 || stale || msg.FromVoice || msg.committedVoiceReceipt != nil {
+	if agentSession == nil || !agentSession.Alive() || stopped || uncertain || foreignTurn || queued > 0 || stale || msg.FromVoice || msg.committedVoiceReceipt != nil {
 		return false
 	}
 	if perTurn, ok := agentSession.(PerTurnProcessSession); ok && perTurn.SpawnsProcessPerTurn() {
 		return false
 	}
 
-	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey)
+	prompt := e.buildSenderPrompt(msg.Content, msg.UserID, msg.UserName, msg.Platform, msg.SessionKey, msg.ChannelKey, msg.sentAtForPrompt())
 	hasAttachments := len(msg.Images) > 0 || len(msg.Files) > 0
 	steerer, isSteerer := agentSession.(UserInputSteerer)
 	var sender MidTurnInputSender
@@ -4690,25 +4691,37 @@ func (e *Engine) injectMessageIntoBusyTurn(p Platform, msg *Message, interactive
 	delivered := false
 	var err error
 	reportQueuedInput(e.ctx, p, msg.ReplyCtx)
+	if msg.committedInboundReceipt != nil {
+		// Reserve immediately before delivery so a reset or actor revocation
+		// during ReportInputQueued prevents the agent from ever seeing it.
+		if err := e.admissions.reserveInboundHandoff(msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID); err != nil {
+			reportDroppedInput(e.ctx, p, msg.ReplyCtx, "cancelled")
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+			return true
+		}
+	}
 	if isSteerer {
 		delivered, err = steerer.SteerUserInput(prompt)
 	} else {
 		err = sender.SendMidTurn(prompt, msg.MessageID, msg.Images, msg.Files)
 		delivered = err == nil
 	}
-	if err != nil {
-		slog.Warn("busy message injection failed; falling back to queue",
-			"session", msg.SessionKey, "msg_id", msg.MessageID, "error", err)
-		return false
-	}
-	if !delivered {
+	if err != nil || !delivered {
+		if msg.committedInboundReceipt != nil {
+			if !e.admissions.rollbackInboundHandoff(msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID) {
+				reportDroppedInput(e.ctx, p, msg.ReplyCtx, "cancelled")
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
+				return true
+			}
+		}
+		if err != nil {
+			slog.Warn("busy message injection failed; falling back to queue",
+				"session", msg.SessionKey, "msg_id", msg.MessageID, "error", err)
+		}
 		return false
 	}
 	if msg.committedInboundReceipt != nil {
-		if err := e.admissions.handoffInbound(msg.committedInboundReceipt, p, msg.SessionKey, msg.UserID); err != nil {
-			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgMessageAdmissionUnavailable))
-			return true
-		}
+		e.admissions.finishInboundHandoff(msg.committedInboundReceipt)
 		msg.committedInboundReceipt.inboundTransferred = true
 	}
 

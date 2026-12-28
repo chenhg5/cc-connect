@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -60,9 +62,9 @@ func (s *midTurnResultSession) SendMidTurn(prompt string, msgID string, images [
 	return s.Send(prompt, msgID, images, files)
 }
 
-// setupBusySession installs agentSession as the live agent for key and locks
+// setupBusyInjectSession installs agentSession as the live agent for key and locks
 // the session as if a turn were in flight.
-func setupBusySession(t *testing.T, agentSession AgentSession) (*Engine, *stubPlatformEngine, *interactiveState, *Session) {
+func setupBusyInjectSession(t *testing.T, agentSession AgentSession) (*Engine, *stubPlatformEngine, *interactiveState, *Session) {
 	t.Helper()
 	p := &stubPlatformEngine{n: "test"}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
@@ -107,7 +109,7 @@ func sentContains(sent []string, want string) bool {
 
 func TestBusyMessage_MidTurnSender_InjectsInsteadOfQueueing(t *testing.T) {
 	sess := newMidTurnSession("busy-inject")
-	e, p, state, session := setupBusySession(t, sess)
+	e, p, state, session := setupBusyInjectSession(t, sess)
 	accepted := false
 	msg := busyMessage("also cover the error path")
 	msg.OnAccepted = func() { accepted = true }
@@ -144,7 +146,7 @@ func TestBusyMessage_MidTurnSender_InjectsInsteadOfQueueing(t *testing.T) {
 
 func TestBusyMessage_ConsecutiveMessagesAllInject(t *testing.T) {
 	sess := newMidTurnSession("busy-inject-many")
-	e, p, state, _ := setupBusySession(t, sess)
+	e, p, state, _ := setupBusyInjectSession(t, sess)
 
 	for i, text := range []string{"first", "second", "third"} {
 		msg := busyMessage(text)
@@ -165,7 +167,7 @@ func TestBusyMessage_ConsecutiveMessagesAllInject(t *testing.T) {
 
 func TestBusyMessage_UserInputSteerer_SteersTextIntoTurn(t *testing.T) {
 	sess := &busySteeringSession{queuingAgentSession: newQueuingSession("busy-steer"), steerOK: true}
-	e, p, state, _ := setupBusySession(t, sess)
+	e, p, state, _ := setupBusyInjectSession(t, sess)
 
 	e.ReceiveMessage(p, busyMessage("use the staging config"))
 
@@ -273,7 +275,7 @@ func TestBusyMessage_FallsBackToQueue(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			e, p, state, _ := setupBusySession(t, tt.session())
+			e, p, state, _ := setupBusyInjectSession(t, tt.session())
 			if tt.prep != nil {
 				tt.prep(state)
 			}
@@ -354,7 +356,7 @@ func TestIdleMessage_MidTurnSender_StartsNormalTurn(t *testing.T) {
 // gets the message after the running turn, as before.
 func TestBusyMessage_DefaultBusyActionQueues(t *testing.T) {
 	sess := newMidTurnSession("default-queue")
-	e, p, state, _ := setupBusySession(t, sess)
+	e, p, state, _ := setupBusyInjectSession(t, sess)
 	e.SetBusyAction("")
 
 	e.ReceiveMessage(p, busyMessage("follow-up"))
@@ -417,7 +419,7 @@ func (s *perTurnMidTurnSession) SpawnsProcessPerTurn() bool { return true }
 
 func TestBusyMessage_PerTurnProcessSessionQueues(t *testing.T) {
 	sess := &perTurnMidTurnSession{midTurnAgentSession: newMidTurnSession("per-turn")}
-	e, p, state, _ := setupBusySession(t, sess)
+	e, p, state, _ := setupBusyInjectSession(t, sess)
 
 	e.ReceiveMessage(p, busyMessage("do not spawn a second process"))
 
@@ -434,7 +436,7 @@ func TestBusyMessage_PerTurnProcessSessionQueues(t *testing.T) {
 
 func TestBusyMessage_InjectedRecordsTaskLifecycle(t *testing.T) {
 	sess := newMidTurnSession("busy-lifecycle")
-	e, p, _, _ := setupBusySession(t, sess)
+	e, p, _, _ := setupBusyInjectSession(t, sess)
 	msg := busyMessage("track injection lifecycle")
 	msg.UserID = "user1"
 	msg.MessageID = "msg-inject-status"
@@ -561,4 +563,264 @@ func TestBusyMessage_CommittedInbound(t *testing.T) {
 			t.Fatalf("sent = %v, want MsgMessageAdmissionUnavailable", p.getSent())
 		}
 	})
+
+	t.Run("rolls back reservation on failed delivery for queue fallback", func(t *testing.T) {
+		sess := newMidTurnSession("committed-send-err")
+		sess.sendErr = errors.New("pipe closed")
+		e, p, state, _ := setup(t, sess)
+		tok, err := e.AdmitInbound(committedRequest(p, "msg-rollback", 2000))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg := committedMessage("msg-rollback", 2000)
+		msg.Content = "retry via queue"
+		msg.ReplyCtx = "ctx"
+		if err := e.ReceiveAdmittedMessage(p, msg, []*InboundAdmission{tok}); err != nil {
+			t.Fatal(err)
+		}
+		if pendingCount(state) != 1 || !tok.inboundPending || tok.inboundSending {
+			t.Fatalf("pending=%d inboundPending=%v inboundSending=%v, want 1/true/false", pendingCount(state), tok.inboundPending, tok.inboundSending)
+		}
+		state.mu.Lock()
+		receipt := state.pendingMessages[0].committedInboundReceipt
+		state.mu.Unlock()
+		if err := e.admissions.handoffInbound(receipt, p, msg.SessionKey, msg.UserID); err != nil {
+			t.Fatalf("handoffInbound after rollback failed: %v", err)
+		}
+		if tok.inboundPending || tok.inboundSending {
+			t.Fatalf("token still pending/sending after handoff: pending=%v sending=%v", tok.inboundPending, tok.inboundSending)
+		}
+	})
+}
+
+type barrierQueuedInboundPlatform struct {
+	*accessControlledStrictVoicePlatform
+	entered chan struct{}
+	release chan struct{}
+	mu      sync.Mutex
+	drops   []string
+	once    sync.Once
+}
+
+func (p *barrierQueuedInboundPlatform) ReportInputQueued(context.Context, any) {
+	p.once.Do(func() { close(p.entered) })
+	<-p.release
+}
+
+func (p *barrierQueuedInboundPlatform) ReportDropped(_ context.Context, _ any, reason string) {
+	p.mu.Lock()
+	p.drops = append(p.drops, reason)
+	p.mu.Unlock()
+}
+
+func (p *barrierQueuedInboundPlatform) getDrops() []string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]string(nil), p.drops...)
+}
+
+type hookMidTurnSession struct {
+	*midTurnAgentSession
+	onSend func()
+}
+
+func (s *hookMidTurnSession) SendMidTurn(prompt, msgID string, images []ImageAttachment, files []FileAttachment) error {
+	if s.onSend != nil {
+		s.onSend()
+	}
+	return s.midTurnAgentSession.SendMidTurn(prompt, msgID, images, files)
+}
+
+func TestBusyMessage_CommittedInboundBarrierBeforeDelivery(t *testing.T) {
+	const key = "test:room:alice"
+	cases := []struct {
+		name    string
+		steerer bool
+		mutate  func(*Engine, *barrierQueuedInboundPlatform)
+	}{
+		{name: "mid-turn reset generation", mutate: func(e *Engine, _ *barrierQueuedInboundPlatform) {
+			e.admissions.resetGeneration(key)
+		}},
+		{name: "mid-turn revoke actor", mutate: func(_ *Engine, p *barrierQueuedInboundPlatform) {
+			p.allowed.Store(false)
+		}},
+		{name: "steerer reset generation", steerer: true, mutate: func(e *Engine, _ *barrierQueuedInboundPlatform) {
+			e.admissions.resetGeneration(key)
+		}},
+		{name: "steerer revoke actor", steerer: true, mutate: func(_ *Engine, p *barrierQueuedInboundPlatform) {
+			p.allowed.Store(false)
+		}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &accessControlledStrictVoicePlatform{
+				strictLegacyTestPlatform: &strictLegacyTestPlatform{&stubPlatformEngine{n: "test"}},
+			}
+			base.allowed.Store(true)
+			p := &barrierQueuedInboundPlatform{
+				accessControlledStrictVoicePlatform: base,
+				entered:                             make(chan struct{}),
+				release:                             make(chan struct{}),
+			}
+			var as AgentSession
+			var midSess *midTurnAgentSession
+			var steerSess *busySteeringSession
+			if tc.steerer {
+				steerSess = &busySteeringSession{queuingAgentSession: newQueuingSession("barrier-steer"), steerOK: true}
+				as = steerSess
+			} else {
+				midSess = newMidTurnSession("barrier-mid")
+				as = midSess
+			}
+			e := NewEngine("barrier-test", &stubAgent{}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+			if err := e.EnableStrictInboundAdmission(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = e.Stop() })
+			e.SetBusyAction(BusyActionInject)
+			session := e.sessions.GetOrCreateActive(key)
+			state := &interactiveState{
+				agentSession:                 as,
+				platform:                     p,
+				replyCtx:                     "turn-ctx",
+				busySession:                  session,
+				currentTurnUserMessageTimeMs: 1000,
+			}
+			e.interactiveMu.Lock()
+			e.interactiveStates[key] = state
+			e.interactiveMu.Unlock()
+			if _, ok := session.TryLock(); !ok {
+				t.Fatal("expected to lock session for busy setup")
+			}
+			t.Cleanup(func() { session.Unlock(0) })
+
+			tok, err := e.AdmitInbound(committedRequest(p, "msg-barrier", 2000))
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := committedMessage("msg-barrier", 2000)
+			msg.Content = "do not deliver after barrier"
+			msg.ReplyCtx = "ctx"
+			done := make(chan error, 1)
+			go func() {
+				done <- e.ReceiveAdmittedMessage(p, msg, []*InboundAdmission{tok})
+			}()
+			select {
+			case <-p.entered:
+			case <-time.After(5 * time.Second):
+				close(p.release)
+				t.Fatal("timed out waiting for ReportInputQueued barrier")
+			}
+			tc.mutate(e, p)
+			close(p.release)
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			if midSess != nil {
+				midSess.sendMu.Lock()
+				calls := midSess.midTurns
+				midSess.sendMu.Unlock()
+				if calls != 0 {
+					t.Fatalf("SendMidTurn calls = %d, want 0", calls)
+				}
+			}
+			if steerSess != nil {
+				steerSess.mu.Lock()
+				calls := len(steerSess.steered)
+				steerSess.mu.Unlock()
+				if calls != 0 {
+					t.Fatalf("SteerUserInput calls = %d, want 0", calls)
+				}
+			}
+			if pendingCount(state) != 0 {
+				t.Fatalf("pending = %d, want 0", pendingCount(state))
+			}
+			if tok.inboundPending || tok.inboundSending {
+				t.Fatalf("token state pending=%v sending=%v, want false/false", tok.inboundPending, tok.inboundSending)
+			}
+			if drops := p.getDrops(); len(drops) != 1 || drops[0] != "cancelled" {
+				t.Fatalf("drops = %v, want [cancelled]", drops)
+			}
+			if !sentContains(p.getSent(), e.i18n.T(MsgMessageAdmissionUnavailable)) {
+				t.Fatalf("sent = %v, want MsgMessageAdmissionUnavailable", p.getSent())
+			}
+		})
+	}
+}
+
+func TestBusyMessage_CommittedInboundRollbackRefusedOnRevokeOrReset(t *testing.T) {
+	const key = "test:room:alice"
+	for _, tc := range []struct {
+		name   string
+		mutate func(*Engine, *barrierQueuedInboundPlatform)
+	}{
+		{name: "reset during failed send", mutate: func(e *Engine, _ *barrierQueuedInboundPlatform) {
+			e.admissions.resetGeneration(key)
+		}},
+		{name: "revoke during failed send", mutate: func(_ *Engine, p *barrierQueuedInboundPlatform) {
+			p.allowed.Store(false)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := &accessControlledStrictVoicePlatform{
+				strictLegacyTestPlatform: &strictLegacyTestPlatform{&stubPlatformEngine{n: "test"}},
+			}
+			base.allowed.Store(true)
+			p := &barrierQueuedInboundPlatform{
+				accessControlledStrictVoicePlatform: base,
+				entered:                             make(chan struct{}),
+				release:                             make(chan struct{}),
+			}
+			close(p.release)
+			midSess := newMidTurnSession("rollback-refused")
+			midSess.sendErr = errors.New("write failed")
+			e := NewEngine("rollback-refused-test", &stubAgent{}, []Platform{p}, filepath.Join(t.TempDir(), "sessions.json"), LangEnglish)
+			if err := e.EnableStrictInboundAdmission(); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = e.Stop() })
+			e.SetBusyAction(BusyActionInject)
+			sess := &hookMidTurnSession{midTurnAgentSession: midSess, onSend: func() {
+				tc.mutate(e, p)
+			}}
+			session := e.sessions.GetOrCreateActive(key)
+			state := &interactiveState{
+				agentSession:                 sess,
+				platform:                     p,
+				replyCtx:                     "turn-ctx",
+				busySession:                  session,
+				currentTurnUserMessageTimeMs: 1000,
+			}
+			e.interactiveMu.Lock()
+			e.interactiveStates[key] = state
+			e.interactiveMu.Unlock()
+			if _, ok := session.TryLock(); !ok {
+				t.Fatal("expected to lock session for busy setup")
+			}
+			t.Cleanup(func() { session.Unlock(0) })
+
+			tok, err := e.AdmitInbound(committedRequest(p, "msg-rollback-refused", 2000))
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg := committedMessage("msg-rollback-refused", 2000)
+			msg.Content = "do not requeue after revoke or reset"
+			msg.ReplyCtx = "ctx"
+			if err := e.ReceiveAdmittedMessage(p, msg, []*InboundAdmission{tok}); err != nil {
+				t.Fatal(err)
+			}
+			if pendingCount(state) != 0 {
+				t.Fatalf("pending = %d, want 0", pendingCount(state))
+			}
+			if tok.inboundPending || tok.inboundSending {
+				t.Fatalf("token state pending=%v sending=%v, want false/false", tok.inboundPending, tok.inboundSending)
+			}
+			if drops := p.getDrops(); len(drops) != 1 || drops[0] != "cancelled" {
+				t.Fatalf("drops = %v, want [cancelled]", drops)
+			}
+			if !sentContains(p.getSent(), e.i18n.T(MsgMessageAdmissionUnavailable)) {
+				t.Fatalf("sent = %v, want MsgMessageAdmissionUnavailable", p.getSent())
+			}
+		})
+	}
 }
