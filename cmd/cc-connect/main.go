@@ -1356,11 +1356,21 @@ func main() {
 	}
 
 	// Start internal API server for CLI send
+	shutdownCh := make(chan struct{}, 1)
 	apiSrv, err := core.NewAPIServer(cfg.DataDir)
+	if mgmtSrv != nil {
+		mgmtSrv.SetAPIServerStatus(err)
+	}
 	if err != nil {
-		slog.Warn("api server unavailable", "error", err)
+		slog.Warn("api server unavailable: cc-connect send, cron and relay commands cannot reach this instance", "error", err)
 	} else {
 		globalAPIServer = apiSrv
+		apiSrv.SetShutdownHandler(func() {
+			select {
+			case shutdownCh <- struct{}{}:
+			default:
+			}
+		})
 		apiSrv.SetMaxAttachmentSize(resolveMaxAttachmentSize(cfg))
 
 		relayMgr := core.NewRelayManager(cfg.DataDir)
@@ -1419,6 +1429,7 @@ func main() {
 	var restartReq *core.RestartRequest
 	select {
 	case <-sigCh:
+	case <-shutdownCh:
 	case req := <-core.RestartCh:
 		restartReq = &req
 		slog.Info("restart requested via /restart command", "session", req.SessionKey, "platform", req.Platform)

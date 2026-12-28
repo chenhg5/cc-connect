@@ -11,8 +11,6 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -29,17 +27,21 @@ const DefaultMaxAttachmentSize int64 = 50 << 20
 // hang daemon shutdown indefinitely. A var (not const) so tests can shorten it.
 var relayJobShutdownGrace = 10 * time.Second
 
-// APIServer exposes a local Unix socket API for external tools (e.g. cron jobs)
+// APIServer exposes a local control API for external tools (e.g. cron jobs)
 // to send messages to active sessions.
 type APIServer struct {
-	socketPath string
-	listener   net.Listener
-	server     *http.Server
-	mux        *http.ServeMux
-	engines    map[string]*Engine // project name → engine
-	cron       *CronScheduler
-	timer      *TimerScheduler
-	relay      *RelayManager
+	socketPath      string
+	endpointCleanup func() error
+	shutdownHandler func()
+	shutdownOnce    sync.Once
+	stopOnce        sync.Once
+	listener        net.Listener
+	server          *http.Server
+	mux             *http.ServeMux
+	engines         map[string]*Engine // project name → engine
+	cron            *CronScheduler
+	timer           *TimerScheduler
+	relay           *RelayManager
 	// maxAttachmentBytes caps the raw size of a single attachment accepted by
 	// /send; the request body limit in handleSend is derived from it (base64
 	// expansion + envelope). Defaults to DefaultMaxAttachmentSize.
@@ -101,35 +103,30 @@ type SendRequest struct {
 	AtAll      bool              `json:"at_all,omitempty"`
 }
 
-// NewAPIServer creates an API server on a Unix socket.
+type apiEndpoint struct {
+	path     string
+	listener net.Listener
+	cleanup  func() error
+}
+
+// NewAPIServer creates an API server on a private local transport.
 func NewAPIServer(dataDir string) (*APIServer, error) {
-	sockDir := filepath.Join(dataDir, "run")
-	if err := os.MkdirAll(sockDir, 0o755); err != nil {
-		return nil, fmt.Errorf("create run dir: %w", err)
-	}
-	sockPath := filepath.Join(sockDir, "api.sock")
-
-	// Remove stale socket
-	os.Remove(sockPath)
-
-	listener, err := net.Listen("unix", sockPath)
+	endpoint, err := listenLocalAPI(dataDir)
 	if err != nil {
-		return nil, fmt.Errorf("listen unix socket: %w", err)
-	}
-	if err := os.Chmod(sockPath, 0o600); err != nil {
-		_ = listener.Close()
-		return nil, fmt.Errorf("chmod socket: %w", err)
+		return nil, err
 	}
 
 	s := &APIServer{
-		socketPath:         sockPath,
-		listener:           listener,
+		socketPath:         endpoint.path,
+		endpointCleanup:    endpoint.cleanup,
+		listener:           endpoint.listener,
 		mux:                http.NewServeMux(),
 		engines:            make(map[string]*Engine),
 		maxAttachmentBytes: DefaultMaxAttachmentSize,
 	}
 	s.relayJobCtx, s.relayJobCancel = context.WithCancel(context.Background())
 	s.mux.HandleFunc("/send", s.handleSend)
+	s.mux.HandleFunc("/shutdown", s.handleShutdown)
 	s.mux.HandleFunc("/sessions", s.handleSessions)
 	s.mux.HandleFunc("/model", s.handleModel)
 	s.mux.HandleFunc("/cron/add", s.handleCronAdd)
@@ -227,36 +224,45 @@ func (s *APIServer) Start() {
 }
 
 func (s *APIServer) Stop() {
-	if s.server != nil {
-		if err := s.server.Close(); err != nil && err != http.ErrServerClosed {
-			slog.Debug("api server close failed", "error", err)
+	s.stopOnce.Do(func() {
+		if s.server != nil {
+			if err := s.server.Close(); err != nil && err != http.ErrServerClosed {
+				slog.Debug("api server close failed", "error", err)
+			}
 		}
-	}
-	// Stop accepting new async relay jobs, cancel the ones in flight, then wait
-	// for them to unwind so relay work cannot overlap engine shutdown. The wait
-	// is bounded: HandleRelay only observes cancellation on the next agent event,
-	// so a stalled agent (no more events) would otherwise block shutdown forever.
-	s.relayJobMu.Lock()
-	s.relayJobClosed = true
-	cancel := s.relayJobCancel
-	s.relayJobMu.Unlock()
-	if cancel != nil {
-		cancel()
-	}
-	unwound := make(chan struct{})
-	go func() {
-		s.relayJobWG.Wait()
-		close(unwound)
-	}()
-	select {
-	case <-unwound:
-	case <-time.After(relayJobShutdownGrace):
-		slog.Warn("api server: async relay jobs did not unwind before shutdown grace period; proceeding",
-			"grace", relayJobShutdownGrace)
-	}
-	if err := os.Remove(s.socketPath); err != nil && !os.IsNotExist(err) {
-		slog.Debug("api server remove socket failed", "error", err)
-	}
+		if s.listener != nil {
+			if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				slog.Debug("api server endpoint close failed", "error", err)
+			}
+		}
+		// Stop accepting new async relay jobs, cancel the ones in flight, then wait
+		// for them to unwind so relay work cannot overlap engine shutdown. The wait
+		// is bounded: HandleRelay only observes cancellation on the next agent event,
+		// so a stalled agent (no more events) would otherwise block shutdown forever.
+		s.relayJobMu.Lock()
+		s.relayJobClosed = true
+		cancel := s.relayJobCancel
+		s.relayJobMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
+		unwound := make(chan struct{})
+		go func() {
+			s.relayJobWG.Wait()
+			close(unwound)
+		}()
+		select {
+		case <-unwound:
+		case <-time.After(relayJobShutdownGrace):
+			slog.Warn("api server: async relay jobs did not unwind before shutdown grace period; proceeding",
+				"grace", relayJobShutdownGrace)
+		}
+		if s.endpointCleanup != nil {
+			if err := s.endpointCleanup(); err != nil {
+				slog.Debug("api server cleanup failed", "error", err)
+			}
+		}
+	})
 }
 
 func apiJSON(w http.ResponseWriter, status int, v any) {
