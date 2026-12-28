@@ -1406,6 +1406,7 @@ func TestEnsureLoopbackURL(t *testing.T) {
 		{raw: "http://169.254.169.254/latest/meta-data"},
 		{raw: "file:///etc/passwd"},
 		{raw: "://nonsense"},
+		{raw: "http://user:s3cret-value@127.0.0.1:bad"},
 	}
 	for _, tc := range cases {
 		got, err := ensureLoopbackURL(tc.raw)
@@ -1421,6 +1422,10 @@ func TestEnsureLoopbackURL(t *testing.T) {
 		}
 		if err == nil {
 			t.Errorf("ensureLoopbackURL(%q) = %q, want a refusal", tc.raw, got)
+			continue
+		}
+		if strings.Contains(err.Error(), "s3cret-value") || strings.Contains(err.Error(), "user:") {
+			t.Errorf("ensureLoopbackURL(%q) leaked URL credentials in error: %v", tc.raw, err)
 		}
 	}
 }
@@ -1490,6 +1495,29 @@ func TestWaitForServerURLRedactsSecretsOnStartupFailure(t *testing.T) {
 	if !strings.Contains(got, "process exited before announcing its address") {
 		t.Fatalf("startup error lost the underlying cause: %q", got)
 	}
+}
+
+// A new prompt resets the buffered final step while the event-stream goroutine
+// may still be recording one from the previous turn; the reset must not race.
+func TestServerSession_SendResetsFinalStepConcurrentlyWithEvents(t *testing.T) {
+	f := newFakeOpencodeServer(t)
+	s := newTestServerSession(t, f, "ses_race")
+	waitForSubscriber(t, f)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := 0; i < 200; i++ {
+			f.emit(partUpdated("ses_race", finalStepPartWithID("prt_race", "msg_race")))
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	for i := 0; i < 50; i++ {
+		if err := s.Send("task", "m_race", nil, nil); err != nil {
+			t.Fatalf("Send %d: %v", i, err)
+		}
+	}
+	<-done
 }
 
 // Startup is serialized per workspace so two sessions cannot each spawn a server

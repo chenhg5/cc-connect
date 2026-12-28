@@ -539,7 +539,7 @@ func randomServerPassword() (string, error) {
 func ensureLoopbackURL(raw string) (string, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", fmt.Errorf("opencode server: parse listen address host %q: %w", core.SafeURLHost(raw), err)
+		return "", fmt.Errorf("opencode server: invalid listen address host %q", core.SafeURLHost(raw))
 	}
 	if u.Scheme != "http" && u.Scheme != "https" {
 		return "", fmt.Errorf("opencode server: listen address host %q is not http(s)", core.SafeURLHost(raw))
@@ -1036,7 +1036,7 @@ type serverSession struct {
 	stallTimeout time.Duration
 	// finalStep holds the last reason="stop" step-finish part, used to flush the
 	// buffered answer (and its token totals) when the session goes idle.
-	finalStep atomic.Value
+	finalStep atomic.Pointer[map[string]any]
 
 	// eventMu guards eventsClosed, which stops the transport from sending on the
 	// engine's event channel once Close has started tearing the session down
@@ -1188,7 +1188,7 @@ func (s *serverSession) Send(prompt string, messageID string, images []core.Imag
 	// Each turn gets its own budget for one stream-loss report, so an outage that
 	// happened while the session was idle cannot swallow the report for a turn.
 	s.streamLossReported.Store(false)
-	s.finalStep = atomic.Value{}
+	s.finalStep.Store(nil)
 	// Per-turn stall bookkeeping: a timestamp from the previous turn would make
 	// the watchdog abort this one immediately.
 	s.lastSessionEvent.Store(0)
@@ -1507,10 +1507,8 @@ func (s *serverSession) flushFinalAnswer(gen int64) {
 	s.inner.expectingContinue.Store(false)
 
 	part := map[string]any{"reason": "stop"}
-	if v := s.finalStep.Load(); v != nil {
-		if stored, ok := v.(map[string]any); ok && stored != nil {
-			part = stored
-		}
+	if stored := s.finalStep.Load(); stored != nil && *stored != nil {
+		part = *stored
 	}
 	s.inner.handleStepFinish(map[string]any{"part": part})
 	s.eventMu.Unlock()
@@ -1940,7 +1938,8 @@ func (s *serverSession) dispatchPart(part map[string]any) {
 			// conversation (observed via POST /session/{id}/compact), so it must not
 			// end the turn here — the turn ends on session.idle. Keep the part so the
 			// answer and the token totals can be flushed at the real turn end.
-			s.finalStep.Store(part)
+			partCopy := part
+			s.finalStep.Store(&partCopy)
 			slog.Debug("opencode server session: final step finished",
 				"reason", reason, "tokens", part["tokens"])
 			return
