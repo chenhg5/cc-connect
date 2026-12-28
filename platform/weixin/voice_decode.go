@@ -5,7 +5,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
 	"os/exec"
 	"strings"
@@ -19,6 +18,7 @@ import (
 const (
 	defaultVoiceSampleRate = 24000
 	maxOpusPacketBytes     = 8192
+	maxSilkFrameBytes      = 4096
 )
 
 var errLibopusUnavailable = errors.New("libopus shared library unavailable")
@@ -289,12 +289,7 @@ func decodeOpusRawToWAV(src []byte, sampleRate int) ([]byte, error) {
 	return nil, err
 }
 
-// decodeSilkToPCM decodes a Tencent or standard SILK v3 stream into 16-bit LE mono PCM
-// at sampleRate Hz using pure-Go transpiled SILK SDK (no CGo / no ffmpeg required).
-func decodeSilkToPCM(src []byte, sampleRate int) ([]byte, error) {
-	if sampleRate <= 0 {
-		sampleRate = defaultVoiceSampleRate
-	}
+func parseSilkFrames(src []byte) ([][]byte, error) {
 	var offset int
 	switch {
 	case len(src) >= 10 && src[0] == 0x02 && string(src[1:10]) == "#!SILK_V3":
@@ -304,18 +299,81 @@ func decodeSilkToPCM(src []byte, sampleRate int) ([]byte, error) {
 	default:
 		return nil, errors.New("not a SILK_V3 stream")
 	}
+	if len(src) <= offset {
+		return nil, fmt.Errorf("truncated SILK_V3 voice payload (%d bytes)", len(src))
+	}
+
+	var frames [][]byte
+	pos := offset
+	for pos < len(src) {
+		if pos+2 > len(src) {
+			if len(frames) == 0 {
+				return nil, errors.New("truncated SILK_V3 frame length")
+			}
+			break
+		}
+		nBytes := int(int16(binary.LittleEndian.Uint16(src[pos : pos+2])))
+		pos += 2
+		if nBytes <= 0 {
+			// Standard SILK EOF marker (-1) or empty frame.
+			break
+		}
+		if nBytes > maxSilkFrameBytes {
+			return nil, fmt.Errorf("silk frame length %d exceeds cap %d", nBytes, maxSilkFrameBytes)
+		}
+		if pos+nBytes > len(src) {
+			if len(frames) == 0 {
+				return nil, fmt.Errorf("truncated SILK_V3 frame: need %d bytes, have %d", nBytes, len(src)-pos)
+			}
+			break
+		}
+		frames = append(frames, src[pos:pos+nBytes])
+		pos += nBytes
+	}
+
+	if len(frames) == 0 {
+		return nil, errors.New("SILK_V3 contains 0 valid frames")
+	}
+	return frames, nil
+}
+
+// decodeSilkToPCM decodes a Tencent or standard SILK v3 stream into 16-bit LE mono PCM
+// at sampleRate Hz using pure-Go transpiled SILK SDK (no CGo / no ffmpeg required).
+func decodeSilkToPCM(src []byte, sampleRate int) ([]byte, error) {
+	if sampleRate <= 0 {
+		sampleRate = defaultVoiceSampleRate
+	}
+	frames, err := parseSilkFrames(src)
+	if err != nil {
+		return nil, err
+	}
+
+	// Allocate generous per-frame buffers (up to 100ms per frame in 16-bit PCM).
+	maxOutSamples := sampleRate / 1000 * 100
+	if maxOutSamples <= 0 {
+		return nil, fmt.Errorf("invalid silk sample rate %d", sampleRate)
+	}
 
 	tls := libc.NewTLS()
 	defer tls.Close()
 
-	var decSize int32
-	sdk.SDK_Get_Decoder_Size(tls, uintptr(unsafe.Pointer(&decSize)))
+	// All pointers passed into transpiled go-silk/sdk functions must live in
+	// libc-managed memory rather than Go stack/heap memory so Go's -race /
+	// checkptr instrumentation does not abort on uintptr->unsafe.Pointer casts.
+	decSizePtr := libc.Xcalloc(tls, 1, types.Size_t(unsafe.Sizeof(int32(0))))
+	if decSizePtr == 0 {
+		return nil, errors.New("calloc decSize failed")
+	}
+	defer libc.Xfree(tls, decSizePtr)
+
+	sdk.SDK_Get_Decoder_Size(tls, decSizePtr)
+	decSize := int32(binary.NativeEndian.Uint32(libc.GoBytes(decSizePtr, 4)))
 	if decSize <= 0 {
 		return nil, fmt.Errorf("invalid silk decoder size %d", decSize)
 	}
-	decState := libc.Xmalloc(tls, types.Size_t(decSize))
+	decState := libc.Xcalloc(tls, 1, types.Size_t(decSize))
 	if decState == 0 {
-		return nil, errors.New("malloc decState failed")
+		return nil, errors.New("calloc decState failed")
 	}
 	defer libc.Xfree(tls, decState)
 
@@ -323,64 +381,75 @@ func decodeSilkToPCM(src []byte, sampleRate int) ([]byte, error) {
 		return nil, fmt.Errorf("init_decoder returned %d", rc)
 	}
 
-	var decControl sdk.SDK_DecControlStruct
-	decControl.FAPI_sampleRate = int32(sampleRate)
-	decControl.FframesPerPacket = 1
+	decControlSize := int(unsafe.Sizeof(sdk.SDK_DecControlStruct{}))
+	decControlPtr := libc.Xcalloc(tls, 1, types.Size_t(decControlSize))
+	if decControlPtr == 0 {
+		return nil, errors.New("calloc decControl failed")
+	}
+	defer libc.Xfree(tls, decControlPtr)
 
-	// Allocate generous per-frame buffers (up to 100ms per frame in 16-bit PCM).
-	maxInBytes := 4096
-	maxOutSamples := sampleRate / 1000 * 100
-	inBuf := make([]byte, maxInBytes)
-	outBuf := make([]int16, maxOutSamples)
+	decControlBuf := libc.GoBytes(decControlPtr, decControlSize)
+	sampleRateOff := int(unsafe.Offsetof(sdk.SDK_DecControlStruct{}.FAPI_sampleRate))
+	framesPerPktOff := int(unsafe.Offsetof(sdk.SDK_DecControlStruct{}.FframesPerPacket))
+	moreFramesOff := int(unsafe.Offsetof(sdk.SDK_DecControlStruct{}.FmoreInternalDecoderFrames))
+	binary.NativeEndian.PutUint32(decControlBuf[sampleRateOff:sampleRateOff+4], uint32(int32(sampleRate)))
+	binary.NativeEndian.PutUint32(decControlBuf[framesPerPktOff:framesPerPktOff+4], 1)
 
-	reader := bytes.NewReader(src[offset:])
+	inBufPtr := libc.Xcalloc(tls, 1, types.Size_t(maxSilkFrameBytes))
+	if inBufPtr == 0 {
+		return nil, errors.New("calloc inBuf failed")
+	}
+	defer libc.Xfree(tls, inBufPtr)
+	inBuf := libc.GoBytes(inBufPtr, maxSilkFrameBytes)
+
+	outBufBytes := maxOutSamples * 2
+	outBufPtr := libc.Xcalloc(tls, 1, types.Size_t(outBufBytes))
+	if outBufPtr == 0 {
+		return nil, errors.New("calloc outBuf failed")
+	}
+	defer libc.Xfree(tls, outBufPtr)
+	outBuf := libc.GoBytes(outBufPtr, outBufBytes)
+
+	outSamplesPtr := libc.Xcalloc(tls, 1, types.Size_t(unsafe.Sizeof(int16(0))))
+	if outSamplesPtr == 0 {
+		return nil, errors.New("calloc outSamples failed")
+	}
+	defer libc.Xfree(tls, outSamplesPtr)
+	outSamplesBuf := libc.GoBytes(outSamplesPtr, 2)
+
 	var pcm bytes.Buffer
+	leScratch := make([]byte, outBufBytes)
 	validFrames := 0
 
-	for {
-		var nBytes int16
-		err := binary.Read(reader, binary.LittleEndian, &nBytes)
-		if err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break
-			}
-			return nil, fmt.Errorf("read silk frame length: %w", err)
-		}
-		if nBytes <= 0 {
-			// Standard SILK EOF marker (-1) or empty frame
-			break
-		}
-		if int(nBytes) > maxInBytes {
-			return nil, fmt.Errorf("silk frame length %d exceeds cap %d", nBytes, maxInBytes)
-		}
-		if _, err := io.ReadFull(reader, inBuf[:nBytes]); err != nil {
-			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-				break
-			}
-			return nil, fmt.Errorf("read silk frame payload: %w", err)
-		}
-
+	for _, frame := range frames {
+		copy(inBuf, frame)
 		for {
-			var outSamples int16
+			binary.NativeEndian.PutUint16(outSamplesBuf, 0)
 			rc := sdk.SDK_Decode(
 				tls,
 				decState,
-				uintptr(unsafe.Pointer(&decControl)),
+				decControlPtr,
 				0,
-				uintptr(unsafe.Pointer(&inBuf[0])),
-				int32(nBytes),
-				uintptr(unsafe.Pointer(&outBuf[0])),
-				uintptr(unsafe.Pointer(&outSamples)),
+				inBufPtr,
+				int32(len(frame)),
+				outBufPtr,
+				outSamplesPtr,
 			)
 			if rc != 0 {
 				return nil, fmt.Errorf("SDK_Decode returned %d", rc)
 			}
-			if outSamples > 0 && int(outSamples) <= len(outBuf) {
-				rawBytes := unsafe.Slice((*byte)(unsafe.Pointer(&outBuf[0])), int(outSamples)*2)
-				_, _ = pcm.Write(rawBytes)
+			outSamples := int16(binary.NativeEndian.Uint16(outSamplesBuf))
+			if outSamples > 0 && int(outSamples) <= maxOutSamples {
+				n := int(outSamples)
+				for i := 0; i < n; i++ {
+					sample := binary.NativeEndian.Uint16(outBuf[i*2 : i*2+2])
+					binary.LittleEndian.PutUint16(leScratch[i*2:i*2+2], sample)
+				}
+				_, _ = pcm.Write(leScratch[:n*2])
 				validFrames++
 			}
-			if decControl.FmoreInternalDecoderFrames == 0 {
+			moreFrames := int32(binary.NativeEndian.Uint32(decControlBuf[moreFramesOff : moreFramesOff+4]))
+			if moreFrames == 0 {
 				break
 			}
 		}
