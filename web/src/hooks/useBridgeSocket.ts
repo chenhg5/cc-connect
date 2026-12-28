@@ -19,7 +19,6 @@ export type BridgeIncoming =
 export interface BridgeConfig {
   port: number;
   path: string;
-  token: string;
 }
 
 export interface BridgeConfigResult {
@@ -88,15 +87,25 @@ export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, s
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     // Use current page host:port so the request goes through the Vite/nginx proxy
     // instead of directly hitting the bridge port (which may not be reachable).
-    const wsUrl = `${proto}//${window.location.host}${bridgeCfg.path}?token=${encodeURIComponent(bridgeCfg.token)}`;
-
     let ws: WebSocket;
     let reconnectTimer: ReturnType<typeof setTimeout>;
     let alive = true;
 
-    const connect = () => {
+    const connect = async () => {
       if (!alive) return;
       setStatus('connecting');
+      let ticket: string;
+      try {
+        ({ ticket } = await api.post<{ ticket: string }>('/bridge-ticket'));
+      } catch {
+        if (alive) {
+          setStatus('error');
+          reconnectTimer = setTimeout(connect, 3000);
+        }
+        return;
+      }
+      if (!alive) return;
+      const wsUrl = `${proto}//${window.location.host}${bridgeCfg.path}?ticket=${encodeURIComponent(ticket)}`;
       ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -169,7 +178,6 @@ export async function fetchBridgeConfig(): Promise<BridgeConfigResult> {
       config: {
         port: status.bridge.port,
         path: status.bridge.path,
-        token: status.bridge.token,
       },
     };
   } catch {

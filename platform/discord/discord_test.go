@@ -1171,6 +1171,31 @@ func TestSendChannelReply_WithoutMessageIDFallsBackToChannelSend(t *testing.T) {
 	}
 }
 
+func TestDisconnectedOutboundReturnsNotConnected(t *testing.T) {
+	p := &Platform{}
+	ctx := context.Background()
+	rctx := replyContext{channelID: "ch-1"}
+	for _, tc := range []struct {
+		name string
+		send func() error
+	}{
+		{"send channel", func() error { return p.Send(ctx, rctx, "hello") }},
+		{"send interaction", func() error { return p.Send(ctx, &interactionReplyCtx{channelID: "ch-1"}, "hello") }},
+		{"reply", func() error { return p.Reply(ctx, rctx, "hello") }},
+		{"image", func() error { return p.SendImage(ctx, rctx, core.ImageAttachment{}) }},
+		{"file", func() error { return p.SendFile(ctx, rctx, core.FileAttachment{}) }},
+		{"buttons", func() error {
+			return p.SendWithButtons(ctx, rctx, "hello", [][]core.ButtonOption{{{Text: "Retry", Data: "retry"}}})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.send(); err == nil || !strings.Contains(err.Error(), "discord: not connected") {
+				t.Fatalf("send error = %v, want discord: not connected", err)
+			}
+		})
+	}
+}
+
 // ── Dedup tests ──────────────────────────────────────────────
 
 // simulateHandlerCall mimics the dedup + dispatch logic in the MessageCreate

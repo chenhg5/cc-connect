@@ -11,6 +11,97 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
+func TestRedactedConfigViewNeverEchoesValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "# comment-secret\n[management]\nenabled = true\ntoken = \"management-secret\"\n[bridge]\nenabled = true\ntoken = \"bridge-secret\"\n[[providers]]\nname = \"provider\"\napi_key = \"provider-secret\"\n[[projects]]\nname = \"project\"\n[projects.agent]\ntype = \"codex\"\n[projects.agent.options]\nprompt = '''\nkey-looking-secret = visible-in-multiline\n'''\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := RedactedConfigView(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"comment-secret", "management-secret", "bridge-secret", "provider-secret", "key-looking-secret", "visible-in-multiline"} {
+		if strings.Contains(view, secret) {
+			t.Fatalf("config view exposed %q: %s", secret, view)
+		}
+	}
+	if !strings.Contains(view, "projects = 1") || !strings.Contains(view, "providers = 1") || !strings.Contains(view, "provider_keys_set = 1") || !strings.Contains(view, "bridge_token_set = true") || !strings.Contains(view, "management_token_set = true") {
+		t.Fatalf("missing safe counts: %s", view)
+	}
+}
+
+func TestUpdateGlobalProviderWithPresence_PreservesConcurrentRotationAndClear(t *testing.T) {
+	path := writeConfigFixture(t, feishuConfigFixture)
+	patchConfigPath(t, path)
+	if err := AddGlobalProvider(ProviderConfig{Name: "relay", APIKey: "original-secret", Model: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, before, after string }{
+		{"rotation", "original-secret", "rotated-secret"},
+		{"clear", "rotated-secret", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Hold the same lock used by the update while another writer changes
+			// the file. The omitted-secret update must read only after release.
+			configMu.Lock()
+			started := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				close(started)
+				done <- UpdateGlobalProviderWithPresence("relay", ProviderConfig{Model: "new"}, ProviderUpdatePresence{})
+			}()
+			<-started
+			data, err := os.ReadFile(path)
+			if err == nil {
+				updated := strings.Replace(string(data), `api_key = "`+tc.before+`"`, `api_key = "`+tc.after+`"`, 1)
+				if updated == string(data) {
+					err = fmt.Errorf("secret %q not found in fixture", tc.before)
+				} else {
+					err = os.WriteFile(path, []byte(updated), 0o600)
+				}
+			}
+			configMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			got := readConfigFixture(t, path).Providers[0]
+			if got.APIKey != tc.after || got.Model != "new" {
+				t.Fatalf("secret = %q, model = %q; want %q and new", got.APIKey, got.Model, tc.after)
+			}
+		})
+	}
+}
+
+func TestUpdateGlobalProviderWithPresence_RedactedURLAndExplicitSecretWrites(t *testing.T) {
+	path := writeConfigFixture(t, feishuConfigFixture)
+	patchConfigPath(t, path)
+	baseURL := "https://user:pass@example.com/private?token=hidden"
+	endpoint := "https://user:pass@codex.example/private?token=hidden"
+	if err := AddGlobalProvider(ProviderConfig{Name: "relay", APIKey: "old", BaseURL: baseURL, Endpoints: map[string]string{"codex": endpoint}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateGlobalProviderWithPresence("relay", ProviderConfig{
+		APIKey: "new", BaseURL: "https://example.com", Endpoints: map[string]string{"codex": "https://codex.example"},
+	}, ProviderUpdatePresence{APIKey: true, BaseURL: true, Endpoints: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := readConfigFixture(t, path).Providers[0]
+	if got.APIKey != "new" || got.BaseURL != baseURL || got.Endpoints["codex"] != endpoint {
+		t.Fatalf("redacted URL echo or key replacement failed: %+v", got)
+	}
+	if err := UpdateGlobalProviderWithPresence("relay", ProviderConfig{APIKey: "", BaseURL: "", Endpoints: map[string]string{}}, ProviderUpdatePresence{APIKey: true, BaseURL: true, Endpoints: true}); err != nil {
+		t.Fatal(err)
+	}
+	got = readConfigFixture(t, path).Providers[0]
+	if got.APIKey != "" || got.BaseURL != "" || len(got.Endpoints) != 0 {
+		t.Fatalf("explicit clear failed: %+v", got)
+	}
+}
+
 func TestConfigValidate(t *testing.T) {
 	tests := []struct {
 		name    string

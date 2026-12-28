@@ -668,6 +668,12 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// ModelListTimeoutProvider is an optional interface for agents whose model
+// lookup needs more time than the engine's default.
+type ModelListTimeoutProvider interface {
+	ModelListTimeout() time.Duration
+}
+
 // SessionModelStarter is an optional interface for agents that can start or
 // resume a session with a model override without mutating the agent's default
 // model. It is required for model_scope = "session".
