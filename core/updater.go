@@ -284,6 +284,23 @@ func replaceBinary(newBinary []byte) error {
 
 var semverRe = regexp.MustCompile(`^v?(\d+)\.(\d+)\.(\d+)(?:-(.+))?$`)
 
+// gitDescribeRe matches the "-<N>-g<hash>[-dirty]" suffix that
+// `git describe --tags --always --dirty` appends when the build is ahead of
+// the nearest tag. Local builds inject this into CurrentVersion, and it must
+// not be treated as part of the semver pre-release: lexicographically
+// "beta.5-3-g..." compares greater than "beta.5", so /upgrade rejected the
+// tag as older and reported the build as up to date even when a newer
+// release existed.
+var gitDescribeRe = regexp.MustCompile(`-\d+-g[0-9a-fA-F]+(-dirty)?$`)
+
+// stripGitDescribe removes a git-describe suffix (and a trailing -dirty
+// marker) so the remaining string is a plain semver tag.
+func stripGitDescribe(v string) string {
+	v = strings.TrimSpace(v)
+	v = gitDescribeRe.ReplaceAllString(v, "")
+	return strings.TrimSuffix(v, "-dirty")
+}
+
 type semver struct {
 	major, minor, patch int
 	pre                 string
@@ -291,7 +308,7 @@ type semver struct {
 }
 
 func parseSemver(v string) semver {
-	m := semverRe.FindStringSubmatch(strings.TrimSpace(v))
+	m := semverRe.FindStringSubmatch(stripGitDescribe(v))
 	if m == nil {
 		return semver{}
 	}

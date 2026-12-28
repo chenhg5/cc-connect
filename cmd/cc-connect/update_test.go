@@ -34,6 +34,14 @@ func TestIsNewer(t *testing.T) {
 		// Dev builds always upgradeable
 		{"v1.0.0", "dev", true},
 
+		// git-describe suffix on source builds: v1.5.7-beta.5-3-gHASH-dirty
+		// is at the same tag (not older), and a newer tag is still newer.
+		{"v1.5.7-beta.5", "v1.5.7-beta.5-3-g165fa630-dirty", false},
+		{"v1.5.7-beta.6", "v1.5.7-beta.5-3-g165fa630-dirty", true},
+		{"v1.5.7-beta.5-3-g165fa630-dirty", "v1.5.7-beta.5", false},
+		{"v1.5.7-beta.5-dirty", "v1.5.7-beta.5", false},
+		{"v1.5.7-beta.5", "v1.5.7-beta.5-dirty", false},
+
 		// Empty
 		{"", "v1.0.0", false},
 		{"v1.0.0", "", false},
