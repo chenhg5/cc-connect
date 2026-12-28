@@ -61,8 +61,8 @@ func TestBridgeServerStopClosesUnregisteredConnection(t *testing.T) {
 	t.Cleanup(ts.Close)
 	t.Cleanup(bs.Stop)
 
-	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "?token=test-token"
-	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http")
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, http.Header{"Authorization": {"Bearer test-token"}})
 	if err != nil {
 		t.Fatal(err)
 	}

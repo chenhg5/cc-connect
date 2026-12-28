@@ -36,6 +36,32 @@ func TestServiceURLCredentialsRejected(t *testing.T) {
 	}
 }
 
+func TestBridgeURLCredentialsRejectedWithValidTicket(t *testing.T) {
+	bridge := NewBridgeServer(0, "secret", "/bridge/ws", nil)
+	ticket, err := bridge.issueWebTicket()
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(bridge.handleWS))
+	defer server.Close()
+
+	base := "ws" + strings.TrimPrefix(server.URL, "http")
+	socket, response, err := websocket.DefaultDialer.Dial(base+"?token=secret&ticket="+ticket, nil)
+	if err == nil {
+		_ = socket.Close()
+		t.Fatal("URL token must be rejected even with a valid ticket")
+	}
+	if response == nil || response.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("response=%v error=%v", response, err)
+	}
+
+	socket, _, err = websocket.DefaultDialer.Dial(base+"?ticket="+ticket, nil)
+	if err != nil {
+		t.Fatalf("rejected URL credential must not consume valid ticket: %v", err)
+	}
+	_ = socket.Close()
+}
+
 func TestBridgeBrowserCredentialsUseSubprotocol(t *testing.T) {
 	_, address := startTestBridge(t, "secret")
 	dialer := websocket.Dialer{Subprotocols: []string{"cc-connect", "cc-connect-token.c2VjcmV0"}}

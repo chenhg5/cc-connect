@@ -10,7 +10,9 @@ Browser WebSocket clients cannot set an Authorization header. They can offer
 `cc-connect` and `cc-connect-token.<base64url-encoded UTF-8 token>` subprotocols.
 The server selects only `cc-connect`; it does not echo the credential. Preserve
 the WebSocket protocol headers through a private reverse proxy and redact
-credential-bearing headers in its logs. The bundled dashboard uses this method.
+credential-bearing headers in its logs. The bundled dashboard instead obtains
+a short-lived, single-use ticket from authenticated `POST /api/v1/bridge-ticket`
+so the long-lived bridge token stays server-side.
 
 Bridge connections are bounded before registration: 16 sockets, 16 MiB frames,
 64 MiB / 600 messages per minute per direction, 90-second read-idle and 30-second

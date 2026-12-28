@@ -900,7 +900,7 @@ func (bs *BridgeServer) handleWS(w http.ResponseWriter, r *http.Request) {
 }
 
 func (bs *BridgeServer) handleConnection(conn *websocket.Conn) {
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	conn.SetReadLimit(16 << 20)
 	budget := bridgeBudget{since: time.Now()}
 
