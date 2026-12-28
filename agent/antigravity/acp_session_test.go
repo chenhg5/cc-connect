@@ -2119,14 +2119,15 @@ func (a *trackingAgyAgent) activeSession() *agyACPSession {
 }
 
 type agyCloudWebHarness struct {
-	engine     *core.Engine
-	agent      *trackingAgyAgent
-	conns      *atomic.Int32
-	sessionKey string
-	send       func(any)
-	stopAsync  func()
-	waitReply  func(substr string, timeout time.Duration) string
-	replies    func() []string
+	engine       *core.Engine
+	agent        *trackingAgyAgent
+	conns        *atomic.Int32
+	sessionKey   string
+	send         func(any)
+	stopAsync    func()
+	waitReply    func(substr string, timeout time.Duration) string
+	waitAnyReply func(substrs []string, timeout time.Duration) string
+	replies      func() []string
 }
 
 func startAgyCloudWebHarness(t *testing.T) *agyCloudWebHarness {
@@ -2222,14 +2223,22 @@ func startAgyCloudWebHarnessWithWrap(t *testing.T, wrap func(*agyACPSession) cor
 
 	var seenMu sync.Mutex
 	var seenReplies []string
-	waitReply := func(substr string, timeout time.Duration) string {
+	waitAnyReply := func(substrs []string, timeout time.Duration) string {
 		t.Helper()
+		match := func(content string) bool {
+			for _, substr := range substrs {
+				if strings.Contains(content, substr) {
+					return true
+				}
+			}
+			return false
+		}
 		deadline := time.NewTimer(timeout)
 		defer deadline.Stop()
 		for {
 			seenMu.Lock()
 			for _, content := range seenReplies {
-				if strings.Contains(content, substr) {
+				if match(content) {
 					seenMu.Unlock()
 					return content
 				}
@@ -2242,7 +2251,7 @@ func startAgyCloudWebHarnessWithWrap(t *testing.T, wrap func(*agyACPSession) cor
 						seenMu.Lock()
 						seenReplies = append(seenReplies, content)
 						seenMu.Unlock()
-						if strings.Contains(content, substr) {
+						if match(content) {
 							return content
 						}
 					}
@@ -2251,10 +2260,14 @@ func startAgyCloudWebHarnessWithWrap(t *testing.T, wrap func(*agyACPSession) cor
 				seenMu.Lock()
 				snapshot := append([]string(nil), seenReplies...)
 				seenMu.Unlock()
-				t.Fatalf("timed out waiting for reply containing %q; seen replies=%v", substr, snapshot)
+				t.Fatalf("timed out waiting for reply containing any of %v; seen replies=%v", substrs, snapshot)
 				return ""
 			}
 		}
+	}
+	waitReply := func(substr string, timeout time.Duration) string {
+		t.Helper()
+		return waitAnyReply([]string{substr}, timeout)
 	}
 
 	const sessionKey = "cloud_web:chat1:user1"
@@ -2306,13 +2319,14 @@ func startAgyCloudWebHarnessWithWrap(t *testing.T, wrap func(*agyACPSession) cor
 	}
 
 	return &agyCloudWebHarness{
-		engine:     e,
-		agent:      ag,
-		conns:      &connCount,
-		sessionKey: sessionKey,
-		send:       send,
-		stopAsync:  stopAsync,
-		waitReply:  waitReply,
+		engine:       e,
+		agent:        ag,
+		conns:        &connCount,
+		sessionKey:   sessionKey,
+		send:         send,
+		stopAsync:    stopAsync,
+		waitReply:    waitReply,
+		waitAnyReply: waitAnyReply,
 		replies: func() []string {
 			seenMu.Lock()
 			defer seenMu.Unlock()
@@ -5964,7 +5978,7 @@ func TestAgyACPCloudWebSameConnTextAllowBlockedStdinCanStopAndRecover(t *testing
 
 	triggerPath := filepath.Join(t.TempDir(), "emit_perm")
 	h.send(map[string]any{"type": "message", "content": "block-stdin-then-permission:" + triggerPath})
-	_ = waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
+	firstACP := waitActiveAgyACPSession(t, h.agent, 1, 5*time.Second)
 	h.waitReply("run_command", 5*time.Second)
 
 	// Fill the stdin pipe with a large /ps payload so writeMu stays held inside stdin.Write.
@@ -5984,12 +5998,33 @@ func TestAgyACPCloudWebSameConnTextAllowBlockedStdinCanStopAndRecover(t *testing
 
 	// Send text "allow" and "/stop" over the same WebSocket. RespondPermission must fail
 	// cleanly within agyACPPermissionWriteTimeout so /stop is read and processed promptly.
+	// Either /stop interrupts the active turn first ("Execution stopped"), or the
+	// permission-reply write timeout retires the transport before /stop executes
+	// ("No execution in progress").
 	h.send(map[string]any{"type": "message", "content": "allow"})
 	h.send(map[string]any{"type": "message", "content": "/stop"})
-	h.waitReply("Execution stopped", 3*time.Second)
+	stopReply := h.waitAnyReply([]string{"Execution stopped", "No execution in progress"}, 3*time.Second)
+
+	retireDeadline := time.Now().Add(3 * time.Second)
+	var retired bool
+	for time.Now().Before(retireDeadline) {
+		firstACP.stateMu.Lock()
+		retired = !firstACP.Alive() && firstACP.transportFailed
+		firstACP.stateMu.Unlock()
+		if retired {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if !retired {
+		t.Fatalf("blocked ACP transport was not retired after allow+/stop (alive=%v, stopReply=%q)", firstACP.Alive(), stopReply)
+	}
 
 	h.send(map[string]any{"type": "message", "content": "alive"})
 	h.waitReply("ALIVE8767", 5*time.Second)
+	if sessionCount.Load() < 2 {
+		t.Fatalf("expected recovery turn to start a replacement ACP session, got %d sessions", sessionCount.Load())
+	}
 	if got := h.conns.Load(); got != 1 {
 		t.Fatalf("ws connections = %d, want 1", got)
 	}

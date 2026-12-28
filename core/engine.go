@@ -758,16 +758,16 @@ type interactiveState struct {
 	pendingMessages          []queuedMessage  // messages queued while session was busy
 	committedVoiceSlots      map[string]int64 // claimed voices still transcribing
 	queuedDispatch           *queuedMessage   // popped but not yet handed to AgentSession.Send
-	asyncDispatchQueue       []func()           // ordered off-thread StartMidTurn dispatches
+	asyncDispatchQueue       []func()         // ordered off-thread StartMidTurn dispatches
 	asyncDispatchRunning     bool
 	midTurnSeq               uint64             // monotonic turn scope ID; bumped on every turn begin/end/cancel
 	midTurnLockGen           uint64             // session busy lockGen bound to midTurnCtx
 	midTurnCtx               context.Context    // cancelled immediately when the bound turn ends or is stopped
 	midTurnCancel            context.CancelFunc // cancels midTurnCtx
-	restartQueuedOnExit      bool             // recover queued turns when the agent process dies
-	approveAll               bool             // when true, auto-approve all permission requests for this session
-	fromVoice                bool             // true if current turn originated from voice transcription
-	deliveryLabel            string           // label for this automated turn's final reply
+	restartQueuedOnExit      bool               // recover queued turns when the agent process dies
+	approveAll               bool               // when true, auto-approve all permission requests for this session
+	fromVoice                bool               // true if current turn originated from voice transcription
+	deliveryLabel            string             // label for this automated turn's final reply
 
 	// /bg lane context. laneKey/baseSessionKey are set once per turn from the
 	// SessionManager lane bucket; background is toggled by /bg and /fg while the

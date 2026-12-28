@@ -641,6 +641,7 @@ var ErrMidTurnDeliveryUncertain = errors.New("mid-turn delivery uncertain")
 type TurnSettlementWaiter interface {
 	WaitCancelledTurnSettled(ctx context.Context) error
 }
+
 // ToolAuthorizer is an optional interface for agents that support dynamic tool authorization.
 type ToolAuthorizer interface {
 	AddAllowedTools(tools ...string) error
