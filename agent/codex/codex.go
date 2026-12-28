@@ -468,8 +468,15 @@ func (a *Agent) discoverCustomProviderModels(ctx context.Context, forSession boo
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	return a.AvailableModelsWithEnv(ctx, nil)
+}
+
+// AvailableModelsWithEnv lists available Codex models using optional
+// per-session env overrides without mutating shared Agent state.
+func (a *Agent) AvailableModelsWithEnv(ctx context.Context, sessionEnv []string) []core.ModelOption {
 	a.mu.RLock()
 	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
+	codexHome := a.effectiveCodexHomeLocked(sessionEnv)
 	a.mu.RUnlock()
 	if len(minimaxModels) > 0 {
 		return minimaxModels
@@ -482,18 +489,18 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models, handled := a.discoverCustomProviderModels(ctx, false); handled {
 		return models
 	}
-	if models, err := a.loadModelsFromCLI(ctx); err == nil && len(models) > 0 {
+	if models, err := a.loadModelsFromCLIWithEnv(ctx, sessionEnv); err == nil && len(models) > 0 {
 		return models
 	} else if err != nil {
 		slog.Debug("codex: native model discovery failed; using fallback", "error", err)
 	}
-	if models := readCodexModelCatalog(); len(models) > 0 {
+	if models := readCodexModelCatalogForHome(codexHome); len(models) > 0 {
 		return models
 	}
-	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+	if models := a.fetchModelsFromAPIWithEnv(ctx, sessionEnv); len(models) > 0 {
 		return models
 	}
-	if models := readCodexCachedModels(); len(models) > 0 {
+	if models := readCodexCachedModelsForHome(codexHome); len(models) > 0 {
 		return models
 	}
 	return defaultCodexModels()
@@ -579,6 +586,10 @@ func isCodexChatModel(id string) bool {
 }
 
 func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
+	return a.fetchModelsFromAPIWithEnv(ctx, nil)
+}
+
+func (a *Agent) fetchModelsFromAPIWithEnv(ctx context.Context, sessionEnv []string) []core.ModelOption {
 	a.mu.Lock()
 	apiKey := ""
 	baseURL := ""
@@ -586,13 +597,21 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 		apiKey = a.providers[a.activeIdx].APIKey
 		baseURL = a.providers[a.activeIdx].BaseURL
 	}
+	env := append([]string(nil), a.configEnv...)
+	env = append(env, a.effectiveSessionEnvLocked(sessionEnv)...)
 	a.mu.Unlock()
 
+	if apiKey == "" {
+		apiKey = getenvFromList(env, "OPENAI_API_KEY")
+	}
 	if apiKey == "" {
 		apiKey = os.Getenv("OPENAI_API_KEY")
 	}
 	if apiKey == "" {
 		return nil
+	}
+	if baseURL == "" {
+		baseURL = getenvFromList(env, "OPENAI_BASE_URL")
 	}
 	if baseURL == "" {
 		baseURL = os.Getenv("OPENAI_BASE_URL")
@@ -649,7 +668,13 @@ func requestCodexModels(ctx context.Context, client *http.Client, baseURL, apiKe
 }
 
 func readCodexCachedModels() []core.ModelOption {
-	codexHome, _ := resolveCodexHome(nil)
+	return readCodexCachedModelsForHome("")
+}
+
+func readCodexCachedModelsForHome(codexHome string) []core.ModelOption {
+	if strings.TrimSpace(codexHome) == "" {
+		codexHome, _ = resolveCodexHome(nil)
+	}
 	if codexHome == "" {
 		return nil
 	}
@@ -711,7 +736,13 @@ func parseCodexModelsJSON(data []byte) []core.ModelOption {
 // This is the authoritative source of model metadata for Codex CLI,
 // maintained by the Codex distribution itself.
 func readCodexModelCatalog() []core.ModelOption {
-	codexHome, _ := resolveCodexHome(nil)
+	return readCodexModelCatalogForHome("")
+}
+
+func readCodexModelCatalogForHome(codexHome string) []core.ModelOption {
+	if strings.TrimSpace(codexHome) == "" {
+		codexHome, _ = resolveCodexHome(nil)
+	}
 	if codexHome == "" {
 		return nil
 	}
@@ -767,19 +798,62 @@ func (a *Agent) SetSessionEnv(env []string) {
 	a.sessionEnv = env
 }
 
+func (a *Agent) effectiveSessionEnvLocked(sessionEnv []string) []string {
+	if sessionEnv != nil {
+		return append([]string(nil), sessionEnv...)
+	}
+	return append([]string(nil), a.sessionEnv...)
+}
+
+func (a *Agent) effectiveCodexHomeLocked(sessionEnv []string) string {
+	codexHome := resolveEffectiveCodexHome(a.effectiveSessionEnvLocked(sessionEnv), a.codexHome)
+	if codexHome == "" {
+		codexHome = getenvFromList(a.configEnv, "CODEX_HOME")
+	}
+	return codexHome
+}
+
+func resolveEffectiveCodexHome(sessionEnv []string, configured string) string {
+	if override := getenvFromList(sessionEnv, "CODEX_HOME"); override != "" {
+		return override
+	}
+	return strings.TrimSpace(configured)
+}
+
+func applyExplicitCodexHome(env []string, codexHome string) []string {
+	out := append([]string(nil), env...)
+	if home := strings.TrimSpace(codexHome); home != "" {
+		return core.MergeEnv(out, []string{"CODEX_HOME=" + home})
+	}
+	return out
+}
+
 // StartSession starts or resumes a session using the configured backend and permissions.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, "")
+	return a.startSession(ctx, sessionID, "", nil)
 }
 
 // StartSessionWithModel starts or resumes a session with a per-session model
 // override (model_scope = "session") without changing the agent default or
 // the active provider.
 func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), nil)
 }
 
-func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
+// StartSessionWithEnv starts or resumes a session with explicit per-session env
+// overrides without mutating shared Agent state.
+func (a *Agent) StartSessionWithEnv(ctx context.Context, sessionID string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "", sessionEnv)
+}
+
+// StartSessionWithModelAndEnv starts or resumes a session with both a
+// per-session model override and explicit per-session env overrides without
+// mutating shared Agent state.
+func (a *Agent) StartSessionWithModelAndEnv(ctx context.Context, sessionID, model string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), sessionEnv)
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string, sessionEnv []string) (core.AgentSession, error) {
 	if modelOverride == "" {
 		a.discoverCustomProviderModels(ctx, true)
 	}
@@ -790,7 +864,6 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	backend := a.backend
 	appServerURL := a.appServerURL
 	permissionProfile := a.permissionProfile
-	codexHome := a.codexHome
 	systemPrompt := a.systemPrompt
 	appendPrompt := a.appendPrompt
 	goalAutoContinue, goalPrompt, goalLimit := a.goalAutoContinue, a.goalContinuationPrompt, a.goalContinuationLimit
@@ -802,10 +875,16 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	// Order matters for MergeEnv override semantics (later wins):
 	//   1. configEnv — static env from [projects.agent.options.env]
 	//   2. providerEnv — per-provider keys (OPENAI_API_KEY etc.)
-	//   3. sessionEnv — runtime overrides from /env or admin actions
+	//   3. sessionEnv — per-session / runtime overrides
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
-	extraEnv = append(extraEnv, a.sessionEnv...)
+	activeSessionEnv := a.effectiveSessionEnvLocked(sessionEnv)
+	extraEnv = append(extraEnv, activeSessionEnv...)
+	codexHome := a.effectiveCodexHomeLocked(sessionEnv)
+	providerCodexHome := codexHome
+	if providerCodexHome == "" {
+		providerCodexHome = getenvFromList(extraEnv, "CODEX_HOME")
+	}
 	var activeProvName, baseURL, providerExplicitKey string
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		activeProvName = a.providers[a.activeIdx].Name
@@ -830,10 +909,10 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 			"provider", label, "base_url", core.RedactURL(baseURL))
 	}
 	if provName != "" {
-		if err := ensureCodexProviderConfig(codexHome, provName, baseURL, provWireAPI, provHeaders); err != nil {
+		if err := ensureCodexProviderConfig(providerCodexHome, provName, baseURL, provWireAPI, provHeaders); err != nil {
 			slog.Warn("codex: failed to write provider config", "provider", provName, "error", err)
 		}
-		if err := ensureCodexAuth(codexHome, provAPIKey); err != nil {
+		if err := ensureCodexAuth(providerCodexHome, provAPIKey); err != nil {
 			slog.Warn("codex: failed to write auth.json", "provider", provName, "error", err)
 		}
 	}
@@ -841,33 +920,49 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	if backend == "app_server" {
 		return newAppServerSession(ctx, cliBin, cliExtraArgs, appServerURL, workDir, model, reasoningEffort, mode, sessionID, baseURL, provName, extraEnv, codexHome, systemPrompt, appendPrompt, permissionProfile, requestUserInputTimeout, workspaceDependencies)
 	}
-	if codexHome != "" {
-		extraEnv = append(extraEnv, "CODEX_HOME="+codexHome)
-	}
+	extraEnv = applyExplicitCodexHome(extraEnv, codexHome)
 
 	return newCodexSession(ctx, cliBin, cliExtraArgs, workDir, model, reasoningEffort, mode, sessionID, baseURL, extraEnv, provName, systemPrompt, appendPrompt, goalContinuationOptions{Enabled: goalAutoContinue, Prompt: goalPrompt, Limit: goalLimit})
 }
 
-func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	return a.ListSessionsWithEnv(ctx, nil)
+}
+
+// ListSessionsWithEnv lists Codex sessions under the CODEX_HOME resolved from
+// optional per-session env overrides.
+func (a *Agent) ListSessionsWithEnv(_ context.Context, env []string) ([]core.AgentSessionInfo, error) {
 	a.mu.RLock()
-	codexHome := a.codexHome
+	codexHome := a.effectiveCodexHomeLocked(env)
 	workDir := a.workDir
 	ignorePrefixes := append([]string(nil), a.ignoreSessionPrefixes...)
 	a.mu.RUnlock()
 	return listCodexSessions(workDir, codexHome, ignorePrefixes)
 }
 
-func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
+func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
+	return a.GetSessionHistoryWithEnv(ctx, sessionID, limit, nil)
+}
+
+// GetSessionHistoryWithEnv reads a Codex session transcript under the
+// CODEX_HOME resolved from optional per-session env overrides.
+func (a *Agent) GetSessionHistoryWithEnv(_ context.Context, sessionID string, limit int, env []string) ([]core.HistoryEntry, error) {
 	a.mu.RLock()
-	codexHome := a.codexHome
+	codexHome := a.effectiveCodexHomeLocked(env)
 	ignorePrefixes := append([]string(nil), a.ignoreSessionPrefixes...)
 	a.mu.RUnlock()
 	return getSessionHistory(sessionID, codexHome, limit, ignorePrefixes)
 }
 
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	return a.DeleteSessionWithEnv(ctx, sessionID, nil)
+}
+
+// DeleteSessionWithEnv removes a Codex session file under the CODEX_HOME
+// resolved from optional per-session env overrides.
+func (a *Agent) DeleteSessionWithEnv(_ context.Context, sessionID string, env []string) error {
 	a.mu.RLock()
-	codexHome := a.codexHome
+	codexHome := a.effectiveCodexHomeLocked(env)
 	a.mu.RUnlock()
 	path := findSessionFile(sessionID, codexHome)
 	if path == "" {
@@ -943,9 +1038,15 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 // ── SkillProvider implementation ──────────────────────────────
 
 func (a *Agent) SkillDirs() []string {
+	return a.SkillDirsWithEnv(nil)
+}
+
+// SkillDirsWithEnv resolves Codex skill directories using optional per-session
+// env overrides.
+func (a *Agent) SkillDirsWithEnv(env []string) []string {
 	a.mu.RLock()
 	workDir := a.workDir
-	codexHome := a.codexHome
+	codexHome := a.effectiveCodexHomeLocked(env)
 	a.mu.RUnlock()
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {

@@ -347,20 +347,43 @@ func (a *Agent) storeModels(key string, models []core.ModelOption) {
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	return a.AvailableModelsWithEnv(ctx, nil)
+}
+
+// AvailableModelsWithEnv discovers available models using optional per-session
+// env overrides without mutating shared Agent state.
+func (a *Agent) AvailableModelsWithEnv(ctx context.Context, sessionEnv []string) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
-	key := a.modelCacheKey()
-	fresh, stale := a.cachedModels(key)
-	if len(fresh) > 0 {
-		return fresh
+	useCache := false
+	a.mu.RLock()
+	effectiveSession := sessionEnv
+	if effectiveSession == nil {
+		effectiveSession = a.sessionEnv
 	}
-	if models, fetchKey := a.fetchModelsFromCLI(ctx); len(models) > 0 {
-		a.storeModels(fetchKey, models)
+	useCache = len(effectiveSession) == 0
+	a.mu.RUnlock()
+
+	var stale []core.ModelOption
+	if useCache {
+		key := a.modelCacheKey()
+		var fresh []core.ModelOption
+		fresh, stale = a.cachedModels(key)
+		if len(fresh) > 0 {
+			return fresh
+		}
+	}
+	if models, fetchKey := a.fetchModelsFromCLIWithEnv(ctx, sessionEnv); len(models) > 0 {
+		if useCache {
+			a.storeModels(fetchKey, models)
+		}
 		return models
 	}
-	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
-		a.storeModels(a.modelCacheKey(), models)
+	if models := a.fetchModelsFromAPIWithEnv(ctx, sessionEnv); len(models) > 0 {
+		if useCache {
+			a.storeModels(a.modelCacheKey(), models)
+		}
 		return models
 	}
 	if len(stale) > 0 {
@@ -374,9 +397,9 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	}
 }
 
-// fetchModelsFromCLI asks agy for the models available to the signed-in
+// fetchModelsFromCLIWithEnv asks agy for the models available to the signed-in
 // account ("agy models" prints "<id>\t<display name>" per line).
-func (a *Agent) fetchModelsFromCLI(ctx context.Context) ([]core.ModelOption, string) {
+func (a *Agent) fetchModelsFromCLIWithEnv(ctx context.Context, sessionEnv []string) ([]core.ModelOption, string) {
 	a.mu.RLock()
 	cmdName := a.cmd
 	key := a.modelCacheKeyLocked()
@@ -384,7 +407,7 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) ([]core.ModelOption, str
 	// such as "timeout 3600 agy" list models through the wrapper.
 	extraArgs := append([]string(nil), a.cliExtraArgs...)
 	current := core.GetProviderModel(a.providers, a.activeIdx, a.model)
-	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
+	env := core.MergeEnv(os.Environ(), a.effectiveEnvLocked(sessionEnv))
 	a.mu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(ctx, antigravityModelListTimeout)
@@ -417,8 +440,27 @@ func parseAgyModels(out string) []core.ModelOption {
 	return models
 }
 
-func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
-	apiKey := os.Getenv("GEMINI_API_KEY")
+func envLookupLast(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(env[i], prefix); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func (a *Agent) fetchModelsFromAPIWithEnv(ctx context.Context, sessionEnv []string) []core.ModelOption {
+	a.mu.RLock()
+	env := a.effectiveEnvLocked(sessionEnv)
+	a.mu.RUnlock()
+	apiKey := envLookupLast(env, "GEMINI_API_KEY")
+	if apiKey == "" {
+		apiKey = envLookupLast(env, "GOOGLE_API_KEY")
+	}
+	if apiKey == "" {
+		apiKey = os.Getenv("GEMINI_API_KEY")
+	}
 	if apiKey == "" {
 		apiKey = os.Getenv("GOOGLE_API_KEY")
 	}
@@ -472,7 +514,72 @@ func (a *Agent) SetSessionEnv(env []string) {
 	a.sessionEnv = env
 }
 
+func resolveAgyGeminiDir(extraEnv []string) string {
+	for i := len(extraEnv) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(extraEnv[i], "AGY_GEMINI_DIR="); ok {
+			if dir := strings.TrimSpace(v); dir != "" {
+				return dir
+			}
+		}
+	}
+	return ""
+}
+
+func resolveAgyStateRoot(extraEnv []string) string {
+	if dir := resolveAgyGeminiDir(extraEnv); dir != "" {
+		return dir
+	}
+	for i := len(extraEnv) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(extraEnv[i], "HOME="); ok {
+			if dir := strings.TrimSpace(v); dir != "" {
+				return filepath.Join(dir, ".gemini")
+			}
+		}
+	}
+	if dir := strings.TrimSpace(os.Getenv("AGY_GEMINI_DIR")); dir != "" {
+		return dir
+	}
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return ""
+	}
+	return filepath.Join(homeDir, ".gemini")
+}
+
+func (a *Agent) effectiveEnvLocked(sessionEnv []string) []string {
+	env := append([]string(nil), a.configEnv...)
+	env = append(env, a.providerEnvLocked()...)
+	if sessionEnv != nil {
+		env = append(env, sessionEnv...)
+	} else {
+		env = append(env, a.sessionEnv...)
+	}
+	return env
+}
+
+func (a *Agent) stateRoot() string {
+	return a.stateRootForEnv(nil)
+}
+
+func (a *Agent) stateRootForEnv(sessionEnv []string) string {
+	a.mu.RLock()
+	env := append([]string(nil), a.configEnv...)
+	if sessionEnv != nil {
+		env = append(env, sessionEnv...)
+	} else {
+		env = append(env, a.sessionEnv...)
+	}
+	a.mu.RUnlock()
+	return resolveAgyStateRoot(env)
+}
+
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.StartSessionWithEnv(ctx, sessionID, nil)
+}
+
+// StartSessionWithEnv starts an Antigravity session (ACP or print mode) with
+// explicit per-session env overrides without mutating shared Agent state.
+func (a *Agent) StartSessionWithEnv(ctx context.Context, sessionID string, sessionEnv []string) (core.AgentSession, error) {
 	a.mu.Lock()
 	standby := a.standby
 	model := a.model
@@ -483,9 +590,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
 	timeout := a.timeout
-	extraEnv := append([]string(nil), a.configEnv...)
-	extraEnv = append(extraEnv, a.providerEnvLocked()...)
-	extraEnv = append(extraEnv, a.sessionEnv...)
+	extraEnv := a.effectiveEnvLocked(sessionEnv)
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
 		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
@@ -502,30 +607,44 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	return as, nil
 }
 
-func (a *Agent) ListSessions(_ context.Context) ([]core.AgentSessionInfo, error) {
+func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
+	return a.ListSessionsWithEnv(ctx, nil)
+}
+
+// ListSessionsWithEnv lists Antigravity sessions under the state root resolved
+// from optional per-session env overrides.
+func (a *Agent) ListSessionsWithEnv(_ context.Context, env []string) ([]core.AgentSessionInfo, error) {
 	workDir := a.GetWorkDir()
-	if cliDir, err := agyCLIDir(); err == nil {
+	stateRoot := a.stateRootForEnv(env)
+	if cliDir, err := agyCLIDirFor(stateRoot); err == nil {
 		if sessions, found, err := listAgyConversations(cliDir, workDir); found {
 			return sessions, err
 		}
 	}
-	return listAntigravitySessions(workDir)
+	return listAntigravitySessionsIn(stateRoot, workDir)
 }
 
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	return a.DeleteSessionWithEnv(ctx, sessionID, nil)
+}
+
+// DeleteSessionWithEnv removes an Antigravity session under the state root
+// resolved from optional per-session env overrides.
+func (a *Agent) DeleteSessionWithEnv(_ context.Context, sessionID string, env []string) error {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || sessionID == "." || filepath.Clean(sessionID) == "." ||
 		strings.ContainsAny(sessionID, `/\`) || strings.Contains(sessionID, "..") {
 		return fmt.Errorf("invalid session id: %q", sessionID)
 	}
-	if found, err := deleteAgyConversation(sessionID); found {
+	workDir := a.GetWorkDir()
+	stateRoot := a.stateRootForEnv(env)
+	if found, err := deleteAgyConversationIn(stateRoot, sessionID); found {
 		return err
 	}
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return fmt.Errorf("antigravity: cannot determine home dir: %w", err)
+	if stateRoot == "" {
+		return fmt.Errorf("antigravity: cannot determine home dir")
 	}
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", antigravityProjectSlug(a.GetWorkDir()), "chats")
+	chatsDir := filepath.Join(stateRoot, "tmp", antigravityProjectSlugIn(stateRoot, workDir), "chats")
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {
 		return fmt.Errorf("session file not found: %s", sessionID)
@@ -620,24 +739,50 @@ func (a *Agent) absWorkDir() string {
 }
 
 func (a *Agent) CommandDirs() []string {
+	return a.CommandDirsWithEnv(nil)
+}
+
+// CommandDirsWithEnv resolves custom command directories using optional
+// per-session env overrides.
+func (a *Agent) CommandDirsWithEnv(env []string) []string {
 	dirs := []string{filepath.Join(a.absWorkDir(), ".gemini", "commands")}
-	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".gemini", "commands"))
+	if root := a.stateRootForEnv(env); root != "" {
+		dirs = append(dirs, filepath.Join(root, "commands"))
 	}
 	return dirs
 }
 
 func (a *Agent) SkillDirs() []string {
+	return a.SkillDirsWithEnv(nil)
+}
+
+// SkillDirsWithEnv resolves skill directories using optional per-session env
+// overrides.
+func (a *Agent) SkillDirsWithEnv(env []string) []string {
 	absDir := a.absWorkDir()
 	candidates := []string{
 		filepath.Join(absDir, ".agents", "skills"),
 		filepath.Join(absDir, ".gemini", "skills"),
 	}
-	if home, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates,
-			filepath.Join(home, ".agents", "skills"),
-			filepath.Join(home, ".gemini", "skills"),
-		)
+	a.mu.RLock()
+	merged := append([]string(nil), a.configEnv...)
+	if env != nil {
+		merged = append(merged, env...)
+	} else {
+		merged = append(merged, a.sessionEnv...)
+	}
+	a.mu.RUnlock()
+	agyDirOverride := resolveAgyGeminiDir(merged)
+	homeOverride := strings.TrimSpace(envLookupLast(merged, "HOME"))
+	if homeOverride != "" {
+		candidates = append(candidates, filepath.Join(homeOverride, ".agents", "skills"))
+	} else if agyDirOverride == "" {
+		if home, err := os.UserHomeDir(); err == nil {
+			candidates = append(candidates, filepath.Join(home, ".agents", "skills"))
+		}
+	}
+	if root := resolveAgyStateRoot(merged); root != "" {
+		candidates = append(candidates, filepath.Join(root, "skills"))
 	}
 	seen := make(map[string]bool, len(candidates))
 	dirs := make([]string, 0, len(candidates))
@@ -658,11 +803,11 @@ func (a *Agent) ProjectMemoryFile() string {
 }
 
 func (a *Agent) GlobalMemoryFile() string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
+	root := a.stateRoot()
+	if root == "" {
 		return ""
 	}
-	return filepath.Join(homeDir, ".gemini", "GEMINI.md")
+	return filepath.Join(root, "GEMINI.md")
 }
 
 func (a *Agent) SetProviders(providers []core.ProviderConfig) {
@@ -723,25 +868,26 @@ func (a *Agent) providerEnvLocked() []string {
 }
 
 func antigravityProjectSlug(workDir string) string {
+	return antigravityProjectSlugIn(resolveAgyStateRoot(nil), workDir)
+}
+
+func antigravityProjectSlugIn(stateRoot, workDir string) string {
 	abs, err := filepath.Abs(workDir)
 	if err != nil {
 		abs = workDir
 	}
 
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return slugify(filepath.Base(abs))
-	}
-
-	data, err := os.ReadFile(filepath.Join(homeDir, ".gemini", "projects.json"))
-	if err == nil {
-		var registry struct {
-			Projects map[string]string `json:"projects"`
-		}
-		if json.Unmarshal(data, &registry) == nil {
-			normalized := filepath.Clean(abs)
-			if slug, ok := registry.Projects[normalized]; ok {
-				return slug
+	if stateRoot != "" {
+		data, err := os.ReadFile(filepath.Join(stateRoot, "projects.json"))
+		if err == nil {
+			var registry struct {
+				Projects map[string]string `json:"projects"`
+			}
+			if json.Unmarshal(data, &registry) == nil {
+				normalized := filepath.Clean(abs)
+				if slug, ok := registry.Projects[normalized]; ok {
+					return slug
+				}
 			}
 		}
 	}
@@ -791,13 +937,16 @@ type sessionLine struct {
 }
 
 func listAntigravitySessions(workDir string) ([]core.AgentSessionInfo, error) {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
-		return nil, fmt.Errorf("antigravity: cannot determine home dir: %w", err)
+	return listAntigravitySessionsIn(resolveAgyStateRoot(nil), workDir)
+}
+
+func listAntigravitySessionsIn(stateRoot, workDir string) ([]core.AgentSessionInfo, error) {
+	if stateRoot == "" {
+		return nil, fmt.Errorf("antigravity: cannot determine state root")
 	}
 
-	slug := antigravityProjectSlug(workDir)
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
+	slug := antigravityProjectSlugIn(stateRoot, workDir)
+	chatsDir := filepath.Join(stateRoot, "tmp", slug, "chats")
 
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {

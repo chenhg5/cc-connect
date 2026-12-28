@@ -51,7 +51,7 @@ func newAntigravitySession(ctx context.Context, cmd string, extraArgs []string, 
 	as := newAntigravitySessionState(ctx, cmd, extraArgs, workDir, model, mode, resumeID, extraEnv, timeout)
 	as.effort = effort
 	if mode == "default" {
-		bridge, err := newAgyPermissionBridge(as.ctx, as.events)
+		bridge, err := newAgyPermissionBridgeWithBaseDir(as.ctx, as.events, resolveAgyGeminiDir(extraEnv))
 		if err != nil {
 			as.cancel()
 			return nil, fmt.Errorf("antigravity: initialize permission bridge: %w", err)
@@ -93,10 +93,10 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 
 	// Capture existing chat logs so we can identify a new session on first turn
 	preEntries := make(map[string]bool)
-	homeDir, err := os.UserHomeDir()
-	if err == nil {
-		slug := antigravityProjectSlug(as.workDir)
-		chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
+	stateRoot := resolveAgyStateRoot(as.extraEnv)
+	if stateRoot != "" {
+		slug := antigravityProjectSlugIn(stateRoot, as.workDir)
+		chatsDir := filepath.Join(stateRoot, "tmp", slug, "chats")
 		if entries, err := os.ReadDir(chatsDir); err == nil {
 			for _, entry := range entries {
 				if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".jsonl") {
@@ -105,7 +105,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 			}
 		}
 	}
-	preConversations := snapshotAgyConversations()
+	preConversations := snapshotAgyConversationsIn(stateRoot)
 
 	// Save images and files into the workspace
 	attachDir := filepath.Join(as.workDir, ".cc-connect", "attachments")
@@ -153,7 +153,7 @@ func (as *antigravitySession) Send(prompt string, messageID string, images []cor
 		fullPrompt += "\n\n[Attached images saved at: " + strings.Join(imageRefs, ", ") + "]"
 	}
 	fullPrompt = core.AppendFileRefs(fullPrompt, filePaths)
-	agyConfigDir := ""
+	agyConfigDir := resolveAgyGeminiDir(as.extraEnv)
 	if as.permissionBridge != nil {
 		agyConfigDir = as.permissionBridge.AgyConfigDir()
 	}
@@ -358,7 +358,7 @@ func (as *antigravitySession) readLoop(ctx context.Context, cmd *exec.Cmd, stdou
 			var sid, rejected string
 			exitedAt := time.Now()
 			for attempt := 0; attempt < 15; attempt++ {
-				sid, rejected = detectNewAgyConversation(preConversations, sendStartedAt, exitedAt)
+				sid, rejected = detectNewAgyConversationIn(resolveAgyStateRoot(as.extraEnv), preConversations, sendStartedAt, exitedAt)
 				if sid == "" {
 					sid = as.detectNewSessionID(preEntries, sendStartedAt)
 				}
@@ -486,12 +486,12 @@ func redactAgyStderr(stderr string, env []string) string {
 }
 
 func (as *antigravitySession) detectNewSessionID(preEntries map[string]bool, sendStartedAt time.Time) string {
-	homeDir, err := os.UserHomeDir()
-	if err != nil {
+	stateRoot := resolveAgyStateRoot(as.extraEnv)
+	if stateRoot == "" {
 		return ""
 	}
 	slug := antigravityProjectSlug(as.workDir)
-	chatsDir := filepath.Join(homeDir, ".gemini", "tmp", slug, "chats")
+	chatsDir := filepath.Join(stateRoot, "tmp", slug, "chats")
 
 	entries, err := os.ReadDir(chatsDir)
 	if err != nil {

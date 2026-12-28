@@ -447,6 +447,7 @@ func (p *Platform) handleMessage(raw []byte) {
 		Files:      files,
 		Audio:      decodeAudio(m.Audio),
 		ReplyCtx:   rc,
+		SessionEnv: core.SanitizeSessionEnv(m.SessionEnv),
 	}
 
 	p.mu.RLock()

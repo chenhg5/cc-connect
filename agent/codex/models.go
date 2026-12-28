@@ -17,12 +17,17 @@ import (
 // and bundled catalog determine the chooser instead of a potentially stale cache.
 // This only requests metadata; it never starts a thread or a model turn.
 func (a *Agent) loadModelsFromCLI(ctx context.Context) ([]core.ModelOption, error) {
+	return a.loadModelsFromCLIWithEnv(ctx, nil)
+}
+
+func (a *Agent) loadModelsFromCLIWithEnv(ctx context.Context, sessionEnv []string) ([]core.ModelOption, error) {
 	a.mu.RLock()
-	command, workDir, codexHome := a.cmd, a.workDir, a.codexHome
+	command, workDir := a.cmd, a.workDir
 	args := append([]string(nil), a.cliExtraArgs...)
 	env := append([]string(nil), a.configEnv...)
 	env = append(env, a.providerEnvLocked()...)
-	env = append(env, a.sessionEnv...)
+	env = append(env, a.effectiveSessionEnvLocked(sessionEnv)...)
+	codexHome := a.effectiveCodexHomeLocked(sessionEnv)
 	provider, _, _, _ := a.activeProviderCodexConfig()
 	var baseURL string
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
@@ -35,9 +40,7 @@ func (a *Agent) loadModelsFromCLI(ctx context.Context) ([]core.ModelOption, erro
 	if baseURL != "" {
 		args = append(args, "-c", fmt.Sprintf("openai_base_url=%q", baseURL))
 	}
-	if codexHome != "" {
-		env = append(env, "CODEX_HOME="+codexHome)
-	}
+	env = applyExplicitCodexHome(env, codexHome)
 	bin, err := resolveCodexExecutable(command)
 	if err != nil {
 		return nil, fmt.Errorf("model list resolve CLI: %w", err)

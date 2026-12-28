@@ -439,6 +439,12 @@ func (a *Agent) configuredModels() []core.ModelOption {
 }
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
+	return a.AvailableModelsWithEnv(ctx, nil)
+}
+
+// AvailableModelsWithEnv lists available Claude models using optional
+// per-session env overrides.
+func (a *Agent) AvailableModelsWithEnv(ctx context.Context, env []string) []core.ModelOption {
 	a.mu.RLock()
 	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
 	a.mu.RUnlock()
@@ -448,7 +454,7 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
-	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+	if models := a.fetchModelsFromAPIWithEnv(ctx, env); len(models) > 0 {
 		return models
 	}
 	return []core.ModelOption{
@@ -461,7 +467,17 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	}
 }
 
-func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
+func envLookupLast(env []string, key string) string {
+	prefix := key + "="
+	for i := len(env) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(env[i], prefix); ok {
+			return v
+		}
+	}
+	return ""
+}
+
+func (a *Agent) fetchModelsFromAPIWithEnv(ctx context.Context, sessionEnv []string) []core.ModelOption {
 	a.mu.Lock()
 	apiKey := ""
 	baseURL := ""
@@ -469,13 +485,25 @@ func (a *Agent) fetchModelsFromAPI(ctx context.Context) []core.ModelOption {
 		apiKey = a.providers[a.activeIdx].APIKey
 		baseURL = a.providers[a.activeIdx].BaseURL
 	}
+	env := append([]string(nil), a.configEnv...)
+	if sessionEnv != nil {
+		env = append(env, sessionEnv...)
+	} else {
+		env = append(env, a.sessionEnv...)
+	}
 	a.mu.Unlock()
 
+	if apiKey == "" {
+		apiKey = envLookupLast(env, "ANTHROPIC_API_KEY")
+	}
 	if apiKey == "" {
 		apiKey = os.Getenv("ANTHROPIC_API_KEY")
 	}
 	if apiKey == "" {
 		return nil
+	}
+	if baseURL == "" {
+		baseURL = envLookupLast(env, "ANTHROPIC_BASE_URL")
 	}
 	if baseURL == "" {
 		baseURL = os.Getenv("ANTHROPIC_BASE_URL")
@@ -537,11 +565,17 @@ func (a *Agent) SetPlatformPrompt(prompt string) {
 // resume a session whose stored ID was inherited from another project, the
 // engine calls this and — on a false return — clears the ID and starts a
 // fresh session instead of reloading the wrong conversation.
-func (a *Agent) ValidateSessionID(_ context.Context, sessionID, cwd string) bool {
+func (a *Agent) ValidateSessionID(ctx context.Context, sessionID, cwd string) bool {
+	return a.ValidateSessionIDWithEnv(ctx, sessionID, cwd, nil)
+}
+
+// ValidateSessionIDWithEnv checks whether sessionID exists under the config home
+// resolved with optional per-session env overrides taking precedence.
+func (a *Agent) ValidateSessionIDWithEnv(_ context.Context, sessionID, cwd string, env []string) bool {
 	if sessionID == "" {
 		return false
 	}
-	homeDir := a.configHome()
+	homeDir := a.configHomeForEnv(env)
 	if homeDir == "" {
 		return false
 	}
@@ -657,17 +691,30 @@ func validateSessionIDInProject(configHome, workDir, sessionID string) bool {
 
 // StartSession creates a persistent interactive Claude Code session.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, "")
+	return a.startSession(ctx, sessionID, "", nil)
 }
 
 // StartSessionWithModel starts or resumes a session with a per-session model
 // override (model_scope = "session") without changing the agent default or
 // the active provider.
 func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
-	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), nil)
 }
 
-func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
+// StartSessionWithEnv creates a persistent interactive Claude Code session using
+// explicit per-session env overrides without mutating shared Agent state.
+func (a *Agent) StartSessionWithEnv(ctx context.Context, sessionID string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "", sessionEnv)
+}
+
+// StartSessionWithModelAndEnv starts or resumes a session with both a
+// per-session model override and explicit per-session env overrides without
+// mutating shared Agent state.
+func (a *Agent) StartSessionWithModelAndEnv(ctx context.Context, sessionID, model string, sessionEnv []string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model), sessionEnv)
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string, sessionEnv []string) (core.AgentSession, error) {
 	a.mu.Lock()
 	tools := make([]string, len(a.allowedTools))
 	copy(tools, a.allowedTools)
@@ -683,7 +730,7 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 	mode := a.mode
 	pluginDirs := make([]string, len(a.pluginDirs))
 	copy(pluginDirs, a.pluginDirs)
-	extraEnv := a.runtimeEnvLocked()
+	extraEnv := a.runtimeEnvForSessionLocked(sessionEnv)
 
 	var activeProviderName string
 	if activeIdx >= 0 && activeIdx < len(a.providers) {
@@ -711,7 +758,13 @@ func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride strin
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
-	configHome := a.configHome()
+	return a.ListSessionsWithEnv(ctx, nil)
+}
+
+// ListSessionsWithEnv lists Claude Code sessions under the config home resolved
+// with optional per-session env overrides taking precedence.
+func (a *Agent) ListSessionsWithEnv(_ context.Context, env []string) ([]core.AgentSessionInfo, error) {
+	configHome := a.configHomeForEnv(env)
 	if configHome == "" {
 		return nil, fmt.Errorf("claudecode: cannot determine config home")
 	}
@@ -767,8 +820,14 @@ func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, erro
 	return sessions, nil
 }
 
-func (a *Agent) DeleteSession(_ context.Context, sessionID string) error {
-	configHome := a.configHome()
+func (a *Agent) DeleteSession(ctx context.Context, sessionID string) error {
+	return a.DeleteSessionWithEnv(ctx, sessionID, nil)
+}
+
+// DeleteSessionWithEnv removes a Claude Code session file under the config home
+// resolved with optional per-session env overrides taking precedence.
+func (a *Agent) DeleteSessionWithEnv(_ context.Context, sessionID string, env []string) error {
+	configHome := a.configHomeForEnv(env)
 	if configHome == "" {
 		return fmt.Errorf("claudecode: cannot determine config home")
 	}
@@ -897,8 +956,14 @@ func parseHistoryTimestamp(s string) (time.Time, error) {
 }
 
 // GetSessionHistory reads the Claude Code JSONL transcript and returns user/assistant messages.
-func (a *Agent) GetSessionHistory(_ context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
-	configHome := a.configHome()
+func (a *Agent) GetSessionHistory(ctx context.Context, sessionID string, limit int) ([]core.HistoryEntry, error) {
+	return a.GetSessionHistoryWithEnv(ctx, sessionID, limit, nil)
+}
+
+// GetSessionHistoryWithEnv reads the Claude Code JSONL transcript under the
+// config home resolved with optional per-session env overrides.
+func (a *Agent) GetSessionHistoryWithEnv(_ context.Context, sessionID string, limit int, env []string) ([]core.HistoryEntry, error) {
+	configHome := a.configHomeForEnv(env)
 	if configHome == "" {
 		return nil, fmt.Errorf("claudecode: cannot determine config home")
 	}
@@ -1197,6 +1262,12 @@ func (a *Agent) GetDisallowedTools() []string {
 // ── CommandProvider implementation ────────────────────────────
 
 func (a *Agent) CommandDirs() []string {
+	return a.CommandDirsWithEnv(nil)
+}
+
+// CommandDirsWithEnv resolves custom command directories using optional
+// per-session env overrides.
+func (a *Agent) CommandDirsWithEnv(env []string) []string {
 	a.mu.RLock()
 	workDir := a.workDir
 	a.mu.RUnlock()
@@ -1205,8 +1276,8 @@ func (a *Agent) CommandDirs() []string {
 		absDir = workDir
 	}
 	dirs := []string{filepath.Join(absDir, ".claude", "commands")}
-	if home, err := os.UserHomeDir(); err == nil {
-		dirs = append(dirs, filepath.Join(home, ".claude", "commands"))
+	if configHome := a.configHomeForEnv(env); configHome != "" {
+		dirs = append(dirs, filepath.Join(configHome, "commands"))
 	}
 	return dirs
 }
@@ -1214,6 +1285,12 @@ func (a *Agent) CommandDirs() []string {
 // ── SkillProvider implementation ──────────────────────────────
 
 func (a *Agent) SkillDirs() []string {
+	return a.SkillDirsWithEnv(nil)
+}
+
+// SkillDirsWithEnv resolves skill directories using optional per-session env
+// overrides.
+func (a *Agent) SkillDirsWithEnv(env []string) []string {
 	a.mu.RLock()
 	workDir := a.workDir
 	pluginDirs := append([]string(nil), a.pluginDirs...)
@@ -1222,7 +1299,7 @@ func (a *Agent) SkillDirs() []string {
 	if err != nil {
 		absDir = workDir
 	}
-	return claudeSkillDirs(absDir, claudeConfigHomeDir(), pluginDirs)
+	return claudeSkillDirs(absDir, a.configHomeForEnv(env), pluginDirs)
 }
 
 // ── ContextCompressor implementation ──────────────────────────
@@ -1242,30 +1319,36 @@ func claudeConfigHomeDir() string {
 
 // configHomeFromEnv resolves the Claude Code config home from KEY=VALUE env
 // entries, honoring CLAUDE_CONFIG_DIR so that agents configured with a
-// per-project config home ([projects.agent.options.env]) resolve session
-// directories under their own projects tree instead of ~/.claude. Falls back
-// to ~/.claude when the variable is absent or empty.
+// per-project config home ([projects.agent.options.env]) or per-session override
+// resolve session directories under their own projects tree instead of ~/.claude.
+// Scans backwards so later entries (e.g. sessionEnv) take precedence. Falls back
+// to $CLAUDE_CONFIG_DIR / ~/.claude when absent or empty.
 func configHomeFromEnv(envEntries []string) string {
-	for _, kv := range envEntries {
-		if v, ok := strings.CutPrefix(kv, "CLAUDE_CONFIG_DIR="); ok {
+	for i := len(envEntries) - 1; i >= 0; i-- {
+		if v, ok := strings.CutPrefix(envEntries[i], "CLAUDE_CONFIG_DIR="); ok {
 			if dir := strings.TrimSpace(v); dir != "" {
 				return dir
 			}
 		}
 	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return ""
-	}
-	return filepath.Join(home, ".claude")
+	return claudeConfigHomeDir()
 }
 
 // configHome returns this agent's Claude Code config home, preferring
-// CLAUDE_CONFIG_DIR from the configured per-project env over the process
-// default. Guarded by mu because configEnv is written during agent (re)start.
+// CLAUDE_CONFIG_DIR from the configured per-project/session env over the process
+// default. Guarded by mu because configEnv/sessionEnv may be updated at runtime.
 func (a *Agent) configHome() string {
+	return a.configHomeForEnv(nil)
+}
+
+func (a *Agent) configHomeForEnv(overrideEnv []string) string {
 	a.mu.RLock()
-	env := a.configEnv
+	env := append([]string(nil), a.configEnv...)
+	if overrideEnv != nil {
+		env = append(env, overrideEnv...)
+	} else {
+		env = append(env, a.sessionEnv...)
+	}
 	a.mu.RUnlock()
 	return configHomeFromEnv(env)
 }
@@ -1497,12 +1580,20 @@ func (a *Agent) providerEnvLocked() []string {
 }
 
 func (a *Agent) runtimeEnvLocked() []string {
+	return a.runtimeEnvForSessionLocked(nil)
+}
+
+func (a *Agent) runtimeEnvForSessionLocked(sessionEnv []string) []string {
 	// configEnv (from config.toml [env]) is lower priority than provider keys or
 	// session-injected vars, but must survive SetSessionEnv calls (which only
 	// overwrite sessionEnv). Prepend it so later entries win on conflict.
 	env := append([]string(nil), a.configEnv...)
 	env = append(env, a.providerEnvLocked()...)
-	env = append(env, a.sessionEnv...)
+	if sessionEnv != nil {
+		env = append(env, sessionEnv...)
+	} else {
+		env = append(env, a.sessionEnv...)
+	}
 
 	if a.routerURL != "" {
 		env = append(env, "ANTHROPIC_BASE_URL="+a.routerURL)
