@@ -16,6 +16,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/gorilla/websocket"
 )
 
 type deadlineAwareModelAgent struct {
@@ -67,6 +69,7 @@ func testManagementServer(t *testing.T, token string) (*ManagementServer, *httpt
 	mux.HandleFunc(prefix+"/skills", mgmt.wrap(mgmt.handleSkills))
 	mux.HandleFunc(prefix+"/skills/presets", mgmt.wrap(mgmt.handleSkillPresets))
 	mux.HandleFunc(prefix+"/bridge/adapters", mgmt.wrap(mgmt.handleBridgeAdapters))
+	mux.HandleFunc(prefix+"/bridge-ticket", mgmt.wrap(mgmt.handleBridgeTicket))
 
 	ts := httptest.NewServer(mux)
 	t.Cleanup(ts.Close)
@@ -243,7 +246,7 @@ func TestMgmt_Status(t *testing.T) {
 	}
 }
 
-func TestMgmt_StatusIncludesBridgeToken(t *testing.T) {
+func TestMgmt_StatusHidesBridgeToken(t *testing.T) {
 	mgmt, ts, _ := testManagementServer(t, "tok")
 	mgmt.SetBridgeServer(NewBridgeServer(9810, "bridge-secret", "/bridge/ws", nil))
 
@@ -266,8 +269,8 @@ func TestMgmt_StatusIncludesBridgeToken(t *testing.T) {
 	if !data.Bridge.Enabled {
 		t.Fatal("expected bridge to be enabled")
 	}
-	if data.Bridge.Token != "bridge-secret" {
-		t.Fatalf("expected bridge token, got %q", data.Bridge.Token)
+	if data.Bridge.Token != "" || strings.Contains(string(r.Data), "bridge-secret") {
+		t.Fatalf("bridge token leaked in status: %s", r.Data)
 	}
 }
 
@@ -518,7 +521,7 @@ func TestMgmt_Config(t *testing.T) {
 	// Write a temp TOML file and point the server at it
 	tmp := t.TempDir()
 	cfgPath := tmp + "/config.toml"
-	if err := os.WriteFile(cfgPath, []byte("[display]\ntitle = \"test\"\n"), 0644); err != nil {
+	if err := os.WriteFile(cfgPath, []byte("[display]\ntitle = \"test\"\n[bridge]\ntoken = \"bridge-secret-sample\"\napi_key = \"first-line\nsecond-line-secret\"\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
 	srv.SetConfigFilePath(cfgPath)
@@ -534,8 +537,11 @@ func TestMgmt_Config(t *testing.T) {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
 	body, _ := io.ReadAll(resp.Body)
-	if !strings.Contains(string(body), "title") {
-		t.Fatalf("expected TOML content, got: %s", body)
+	if !strings.Contains(string(body), "Values are hidden") {
+		t.Fatalf("expected redacted config view, got: %s", body)
+	}
+	if strings.Contains(string(body), "bridge-secret-sample") || strings.Contains(string(body), "second-line-secret") || strings.Contains(string(body), "first-line") {
+		t.Fatalf("config leaked secret: %s", body)
 	}
 }
 
@@ -903,6 +909,64 @@ func TestMgmt_BridgeWebSocketPathWorksWhenBridgeServerSetAfterHandlerBuild(t *te
 	if resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("expected websocket upgrade after late bridge setup, got %d", resp.StatusCode)
 	}
+}
+
+func TestMgmt_BrowserBridgeTicketConnectsWithoutExposingBridgeToken(t *testing.T) {
+	mgmt := NewManagementServer(0, "management-secret", nil)
+	mgmt.SetBridgeServer(NewBridgeServer(9810, "bridge-secret", "/bridge/ws", nil))
+	ts := httptest.NewServer(mgmt.buildHandler(http.NewServeMux()))
+	defer ts.Close()
+	if r := mgmtPost(t, ts.URL+"/api/v1/bridge-ticket", "wrong", nil); r.OK {
+		t.Fatal("unauthenticated ticket request succeeded")
+	}
+	r := mgmtPost(t, ts.URL+"/api/v1/bridge-ticket", "management-secret", nil)
+	if !r.OK {
+		t.Fatalf("ticket request: %s", r.Error)
+	}
+	var payload struct {
+		Ticket string `json:"ticket"`
+	}
+	if err := json.Unmarshal(r.Data, &payload); err != nil || payload.Ticket == "" || payload.Ticket == "bridge-secret" {
+		t.Fatalf("invalid browser ticket: %v", err)
+	}
+	requestWithTicket := httptest.NewRequest(http.MethodGet, "/bridge/sessions?ticket="+payload.Ticket, nil)
+	if mgmt.bridgeServer.authenticate(requestWithTicket) {
+		t.Fatal("WebSocket ticket must not authenticate bridge HTTP endpoints")
+	}
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/bridge/ws?ticket=" + payload.Ticket
+	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatalf("browser WebSocket dial: %v", err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.WriteJSON(map[string]any{"type": "register", "platform": "web", "capabilities": []string{"text"}}); err != nil {
+		t.Fatal(err)
+	}
+	var ack struct {
+		Type string `json:"type"`
+		OK   bool   `json:"ok"`
+	}
+	if err := conn.ReadJSON(&ack); err != nil || ack.Type != "register_ack" || !ack.OK {
+		t.Fatalf("register ack: %+v, %v", ack, err)
+	}
+	if replay, resp, err := websocket.DefaultDialer.Dial(wsURL, nil); err == nil {
+		_ = replay.Close()
+		t.Fatal("single-use ticket was accepted twice")
+	} else if resp == nil || resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("ticket replay status: %v, %v", resp, err)
+	}
+	r2 := mgmtPost(t, ts.URL+"/api/v1/bridge-ticket", "management-secret", nil)
+	if !r2.OK {
+		t.Fatalf("reconnect ticket: %s", r2.Error)
+	}
+	if err := json.Unmarshal(r2.Data, &payload); err != nil {
+		t.Fatal(err)
+	}
+	reconnected, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(ts.URL, "http")+"/bridge/ws?ticket="+payload.Ticket, nil)
+	if err != nil {
+		t.Fatalf("browser reconnect: %v", err)
+	}
+	_ = reconnected.Close()
 }
 
 func TestMgmt_MethodNotAllowed(t *testing.T) {
@@ -1524,6 +1588,28 @@ func TestMgmt_ProjectProviders_ListAndAdd(t *testing.T) {
 	}
 }
 
+func TestMgmt_ProjectProviders_RedactsCredentialURL(t *testing.T) {
+	agent := &stubProviderAgent{providers: []ProviderConfig{{
+		Name: "relay", BaseURL: "https://user:pass@example.com/private-token?api_key=query-token#fragment-token",
+	}}}
+	e := NewEngine("proj", agent, nil, "", LangEnglish)
+	mgmt := NewManagementServer(0, "tok", nil)
+	mgmt.RegisterEngine("proj", e)
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/projects/", mgmt.wrap(mgmt.handleProjectRoutes))
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+	r := mgmtGet(t, ts.URL+"/api/v1/projects/proj/providers", "tok")
+	if !r.OK || !strings.Contains(string(r.Data), `"base_url":"https://example.com"`) {
+		t.Fatalf("missing safe URL: %s", r.Data)
+	}
+	for _, secret := range []string{"user:pass", "private-token", "query-token", "fragment-token"} {
+		if strings.Contains(string(r.Data), secret) {
+			t.Fatalf("project provider response leaked %s: %s", secret, r.Data)
+		}
+	}
+}
+
 func TestMgmt_ProjectProviders_AddMissingName(t *testing.T) {
 	agent := &stubProviderAgent{
 		providers: []ProviderConfig{{Name: "openai"}},
@@ -1752,6 +1838,104 @@ func TestMgmt_GlobalProviders_GetWithFunc(t *testing.T) {
 	}
 }
 
+func TestMgmt_GlobalProviders_RedactsSecretsAndPreservesWriteOnlyUpdates(t *testing.T) {
+	mgmt, ts, _ := testManagementServer(t, "tok")
+	stored := GlobalProviderInfo{
+		Name: "relay", APIKey: "sample-api-secret", BaseURL: "https://user:pass@example.com/private?token=sample-url-secret",
+		Endpoints: map[string]string{"codex": "https://user:pass@other.example/private?token=sample-endpoint-secret"},
+		Env:       map[string]string{"AUTH_TOKEN": "sample-env-secret"},
+		Codex:     &GlobalCodexConfig{EnvKey: "SECRET_ENV_NAME", WireAPI: "responses", HTTPHeaders: map[string]string{"Authorization": "sample-header-secret"}},
+	}
+	mgmt.SetListGlobalProviders(func() ([]GlobalProviderInfo, error) { return []GlobalProviderInfo{stored}, nil })
+	mgmt.SetUpdateGlobalProvider(func(_ string, info GlobalProviderInfo, p ProviderUpdatePresence) error {
+		if !p.APIKey {
+			info.APIKey = stored.APIKey
+		}
+		if !p.Env {
+			info.Env = stored.Env
+		}
+		if !p.BaseURL || info.BaseURL == RedactURL(stored.BaseURL) {
+			info.BaseURL = stored.BaseURL
+		}
+		if !p.Endpoints {
+			info.Endpoints = stored.Endpoints
+		} else {
+			for key, value := range info.Endpoints {
+				if value == RedactURL(stored.Endpoints[key]) {
+					info.Endpoints[key] = stored.Endpoints[key]
+				}
+			}
+		}
+		if !p.Codex {
+			info.Codex = stored.Codex
+		} else if info.Codex != nil && stored.Codex != nil {
+			if !p.CodexHTTPHeaders {
+				info.Codex.HTTPHeaders = stored.Codex.HTTPHeaders
+			}
+			if !p.CodexEnvKey {
+				info.Codex.EnvKey = stored.Codex.EnvKey
+			}
+		}
+		stored = info
+		return nil
+	})
+	checkGET := func() {
+		t.Helper()
+		r := mgmtGet(t, ts.URL+"/api/v1/providers", "tok")
+		if !r.OK {
+			t.Fatalf("GET providers: %s", r.Error)
+		}
+		for _, secret := range []string{"sample-api-secret", "sample-env-secret", "sample-header-secret", "sample-url-secret", "sample-endpoint-secret", "user:pass"} {
+			if strings.Contains(string(r.Data), secret) {
+				t.Fatalf("GET leaked %s", secret)
+			}
+		}
+		if !strings.Contains(string(r.Data), `"api_key_set":true`) || !strings.Contains(string(r.Data), `"env_keys"`) || !strings.Contains(string(r.Data), `"http_header_keys"`) {
+			t.Fatalf("missing presence metadata: %s", r.Data)
+		}
+	}
+	checkGET()
+	if r := mgmtPut(t, ts.URL+"/api/v1/providers/relay", "tok", map[string]any{"name": "relay", "base_url": RedactURL(stored.BaseURL), "endpoints": map[string]string{"codex": RedactURL(stored.Endpoints["codex"])}, "codex": map[string]string{"wire_api": "responses"}}); !r.OK {
+		t.Fatalf("save edited redacted provider: %s", r.Error)
+	}
+	if !strings.Contains(stored.BaseURL, "sample-url-secret") || !strings.Contains(stored.Endpoints["codex"], "sample-endpoint-secret") || stored.Codex.EnvKey != "SECRET_ENV_NAME" || stored.Codex.HTTPHeaders["Authorization"] != "sample-header-secret" {
+		t.Fatalf("redacted form overwrote stored fields: %+v", stored)
+	}
+	if r := mgmtPut(t, ts.URL+"/api/v1/providers/relay", "tok", map[string]any{"name": "relay", "model": "new"}); !r.OK {
+		t.Fatalf("update: %s", r.Error)
+	}
+	if stored.APIKey != "sample-api-secret" || stored.Env["AUTH_TOKEN"] != "sample-env-secret" || stored.Codex.HTTPHeaders["Authorization"] != "sample-header-secret" || !strings.Contains(stored.BaseURL, "sample-url-secret") {
+		t.Fatalf("omitted secrets were cleared: %+v", stored)
+	}
+	if r := mgmtPut(t, ts.URL+"/api/v1/providers/relay", "tok", map[string]any{"name": "relay", "api_key": "replacement", "env": map[string]string{"NEW": "new-secret"}, "codex": map[string]any{"http_headers": map[string]string{"X-Key": "new-header"}}}); !r.OK {
+		t.Fatalf("replace: %s", r.Error)
+	}
+	if stored.APIKey != "replacement" || stored.Env["NEW"] != "new-secret" || stored.Codex.HTTPHeaders["X-Key"] != "new-header" {
+		t.Fatalf("replacement failed: %+v", stored)
+	}
+	if r := mgmtPut(t, ts.URL+"/api/v1/providers/relay", "tok", map[string]any{"name": "relay", "api_key": "", "env": map[string]string{}, "codex": map[string]any{"http_headers": map[string]string{}}}); !r.OK {
+		t.Fatalf("clear: %s", r.Error)
+	}
+	if stored.APIKey != "" || len(stored.Env) != 0 || len(stored.Codex.HTTPHeaders) != 0 {
+		t.Fatalf("clear failed: %+v", stored)
+	}
+	cleared := mgmtGet(t, ts.URL+"/api/v1/providers", "tok")
+	if !cleared.OK || strings.Contains(string(cleared.Data), `"api_key_set":true`) {
+		t.Fatalf("cleared key still reported as set: %s", cleared.Data)
+	}
+}
+
+func TestMgmt_CCSwitchProviders_RedactsCredential(t *testing.T) {
+	mgmt, ts, _ := testManagementServer(t, "tok")
+	mgmt.SetListCCSwitchProviders(func() ([]CCSwitchProviderInfo, error) {
+		return []CCSwitchProviderInfo{{ID: "id", Name: "src", APIKey: "sample-ccswitch-secret", BaseURL: "https://user:pass@example.com/private?token=sample-query-secret"}}, nil
+	})
+	r := mgmtGet(t, ts.URL+"/api/v1/providers/cc-switch", "tok")
+	if !r.OK || strings.Contains(string(r.Data), "sample-ccswitch-secret") || strings.Contains(string(r.Data), "sample-query-secret") || strings.Contains(string(r.Data), "user:pass") || !strings.Contains(string(r.Data), `"api_key_set":true`) {
+		t.Fatalf("unsafe cc-switch response: %s", r.Data)
+	}
+}
+
 func TestMgmt_GlobalProviders_PostNotConfigured(t *testing.T) {
 	_, ts, _ := testManagementServer(t, "tok")
 	r := mgmtPost(t, ts.URL+"/api/v1/providers", "tok", map[string]string{"name": "new"})
@@ -1810,7 +1994,7 @@ func TestMgmt_GlobalProviders_UpdateNotConfigured(t *testing.T) {
 func TestMgmt_GlobalProviders_UpdateSuccess(t *testing.T) {
 	mgmt, ts, _ := testManagementServer(t, "tok")
 	var updated string
-	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo) error {
+	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo, _ ProviderUpdatePresence) error {
 		updated = name
 		return nil
 	})
@@ -2756,7 +2940,7 @@ func TestMgmt_GlobalProviders_MethodNotAllowed(t *testing.T) {
 
 func TestMgmt_GlobalProviders_UpdateNotFound(t *testing.T) {
 	mgmt, ts, _ := testManagementServer(t, "tok")
-	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo) error {
+	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo, _ ProviderUpdatePresence) error {
 		return errors.New("not found: " + name)
 	})
 	r := mgmtPut(t, ts.URL+"/api/v1/providers/nope", "tok", map[string]string{"model": "x"})
@@ -2767,7 +2951,7 @@ func TestMgmt_GlobalProviders_UpdateNotFound(t *testing.T) {
 
 func TestMgmt_GlobalProviders_UpdateInvalidJSON(t *testing.T) {
 	mgmt, ts, _ := testManagementServer(t, "tok")
-	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo) error { return nil })
+	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo, _ ProviderUpdatePresence) error { return nil })
 
 	req, _ := http.NewRequest("PUT", ts.URL+"/api/v1/providers/test", strings.NewReader("{bad"))
 	req.Header.Set("Authorization", "Bearer tok")
@@ -2810,7 +2994,7 @@ func TestMgmt_GlobalProviders_DeleteSuccess(t *testing.T) {
 
 func TestMgmt_GlobalProviders_RouteMethodNotAllowed(t *testing.T) {
 	mgmt, ts, _ := testManagementServer(t, "tok")
-	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo) error { return nil })
+	mgmt.SetUpdateGlobalProvider(func(name string, info GlobalProviderInfo, _ ProviderUpdatePresence) error { return nil })
 
 	r := mgmtPost(t, ts.URL+"/api/v1/providers/test-prov", "tok", nil)
 	if r.OK {

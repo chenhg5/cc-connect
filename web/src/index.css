@@ -1,95 +1,420 @@
-@import 'highlight.js/styles/github.css';
-
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
+/* Colour tokens, as RGB channels so Tailwind can add an alpha. */
 :root {
-  --color-accent: 22 163 74;
-  --color-accent-dim: 21 128 61;
+  --canvas: 251 251 251; /* #fbfbfb */
+  --card: 255 255 255; /* #ffffff */
+  --side: 241 241 242; /* #f1f1f2 */
+  --group: 246 246 246; /* #f6f6f6 */
+  --control: 255 255 255; /* #ffffff */
+  --control-line: 209 209 210; /* #d1d1d2 */
+  --menu: 255 255 255; /* #ffffff */
+  --line: 228 228 228; /* #e4e4e4 */
+  --ink: 29 29 30; /* #1d1d1e */
+  --ink-2: 88 88 90; /* #58585a */
+  --ink-3: 103 103 105; /* #676769 */
+  --accent: 38 38 39; /* #262627 */
+  --accent-dim: 58 58 60; /* #3a3a3c */
+  --accent-press: 18 18 19; /* #121213 */
+  --accent-on: 255 255 255; /* #ffffff */
+  --tint: 70 82 100; /* #465264 */
+  --switch-off: 189 189 191; /* #bdbdbf */
+  --bad: 156 68 60; /* #9c443c */
+  --ok: 88 128 102; /* #588066 */
+  --warn: 122 92 40; /* #7a5c28 */
+  --gray-50: 246 246 246; /* #f6f6f6 */
+  --gray-100: 239 239 239; /* #efefef */
+  --gray-200: 228 228 228; /* #e4e4e4 */
+  --gray-300: 209 209 210; /* #d1d1d2 */
+  --gray-400: 103 103 105; /* #676769 */
+  --gray-500: 88 88 90; /* #58585a */
+  --gray-600: 88 88 90; /* #58585a */
+  --gray-700: 58 58 60; /* #3a3a3c */
+  --gray-800: 43 43 45; /* #2b2b2d */
+  --gray-900: 29 29 30; /* #1d1d1e */
+  --gray-950: 18 18 19; /* #121213 */
+  --hover: rgb(20 20 22 / 0.045);
+  --press: rgb(20 20 22 / 0.1);
+  --selected: rgb(20 20 22 / 0.075);
+  --scrim: rgb(20 20 22 / 0.26);
+  --shadow-pop: 0 0 0 0.5px rgb(0 0 0 / 0.16), 0 8px 24px rgb(0 0 0 / 0.12);
+  --code-keyword: #6c5272;
+  --code-name: #4a6078;
+  --code-string: #71603d;
+  color-scheme: light;
 }
 .dark {
-  --color-accent: 66 255 156;
-  --color-accent-dim: 43 200 122;
+  --canvas: 26 26 27; /* #1a1a1b */
+  --card: 33 33 35; /* #212123 */
+  --side: 19 19 20; /* #131314 */
+  --group: 35 35 36; /* #232324 */
+  --control: 43 43 45; /* #2b2b2d */
+  --control-line: 70 70 72; /* #464648 */
+  --menu: 41 41 43; /* #29292b */
+  --line: 50 50 52; /* #323234 */
+  --ink: 235 235 236; /* #ebebec */
+  --ink-2: 179 179 181; /* #b3b3b5 */
+  --ink-3: 155 155 158; /* #9b9b9e */
+  --accent: 230 230 231; /* #e6e6e7 */
+  --accent-dim: 246 246 246; /* #f6f6f6 */
+  --accent-press: 201 201 203; /* #c9c9cb */
+  --accent-on: 26 26 27; /* #1a1a1b */
+  --tint: 179 191 206; /* #b3bfce */
+  --switch-off: 89 89 92; /* #59595c */
+  --bad: 223 161 153; /* #dfa199 */
+  --ok: 140 180 153; /* #8cb499 */
+  --warn: 207 181 138; /* #cfb58a */
+  --gray-50: 246 246 246; /* #f6f6f6 */
+  --gray-100: 235 235 236; /* #ebebec */
+  --gray-200: 217 217 219; /* #d9d9db */
+  --gray-300: 207 207 209; /* #cfcfd1 */
+  --gray-400: 179 179 181; /* #b3b3b5 */
+  --gray-500: 155 155 158; /* #9b9b9e */
+  --gray-600: 138 138 141; /* #8a8a8d */
+  --gray-700: 70 70 72; /* #464648 */
+  --gray-800: 43 43 45; /* #2b2b2d */
+  --gray-900: 33 33 34; /* #212122 */
+  --gray-950: 26 26 27; /* #1a1a1b */
+  --hover: rgb(255 255 255 / 0.05);
+  --press: rgb(255 255 255 / 0.12);
+  --selected: rgb(255 255 255 / 0.09);
+  --scrim: rgb(0 0 0 / 0.5);
+  --shadow-pop: 0 0 0 0.5px rgb(255 255 255 / 0.18), 0 8px 24px rgb(0 0 0 / 0.5);
+  --code-keyword: #c8b0cd;
+  --code-name: #adc0d4;
+  --code-string: #cdbb96;
+  color-scheme: dark;
 }
 
-body {
-  margin: 0;
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Inter', sans-serif;
-  -webkit-font-smoothing: antialiased;
-  -moz-osx-font-smoothing: grayscale;
+@layer base {
+  body {
+    @apply m-0 bg-canvas font-sans text-sm text-ink antialiased;
+    font-variant-numeric: tabular-nums;
+  }
+  /* The browser's own number arrows; the arrow keys still work. */
+  input[type='number'] {
+    appearance: textfield;
+  }
+  input[type='number']::-webkit-inner-spin-button {
+    display: none;
+  }
+  :focus-visible {
+    outline: 2px solid rgb(var(--tint));
+    outline-offset: 1px;
+  }
 }
 
-pre code.hljs {
+/* A list or menu in the top layer. Script sets left and top; on phones it is a sheet at the bottom instead. */
+.popup {
+  position: fixed;
+  inset: auto;
+  margin: 0 !important;
+  border: 0;
+  scrollbar-width: thin;
+}
+.popup::backdrop {
   background: transparent;
+}
+.popup:popover-open {
+  animation: popup-in 0.14s ease-out;
+}
+@keyframes popup-in {
+  from { opacity: 0; transform: var(--popup-from, scale(0.96)); }
+}
+@media (max-width: 767px) {
+  .popup {
+    inset: auto 8px max(8px, env(safe-area-inset-bottom)) 8px !important;
+    width: auto;
+    max-height: 60dvh !important;
+    border-radius: 18px;
+    padding: 6px;
+    --popup-from: translateY(24px);
+  }
+  .popup::backdrop {
+    background: var(--scrim);
+  }
+}
+
+/* Dialogs: the title and the buttons stay in view and the rest scrolls. On phones they rise from the bottom edge. */
+.modal {
+  position: fixed;
+  inset: 0;
+  width: calc(100% - 32px);
+  max-width: 512px;
+  height: fit-content;
+  max-height: calc(100dvh - 112px);
+  margin: 72px auto auto !important;
+  border: 0;
+  border-radius: 16px;
   padding: 0;
+  overflow: hidden;
+  animation: modal-in 0.2s ease-out;
+}
+.modal[open] {
+  display: flex;
+}
+@keyframes modal-in {
+  from { opacity: 0; transform: var(--modal-from, translateY(-8px) scale(0.97)); }
+}
+.modal::backdrop {
+  background: var(--scrim);
+  animation: appear 0.2s ease-out;
+}
+.modal-footer {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-inline: -20px;
+  border-top: 1px solid rgb(var(--line));
+  padding: 12px 20px;
+  background: rgb(var(--menu));
+}
+.modal-body:not(:has(.modal-footer)) {
+  padding-bottom: 20px;
+}
+/* The page behind a dialog stays where it is. */
+html:has(dialog[open]) {
+  overflow: hidden;
+}
+@media (max-width: 767px) {
+  .modal {
+    --modal-from: translateY(32px);
+    inset: auto 0 0;
+    width: 100%;
+    max-width: none;
+    max-height: calc(100dvh - 24px);
+    margin: 0 !important;
+    border-radius: 18px 18px 0 0;
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+  .modal-footer {
+    margin-inline: -16px;
+    padding-inline: 16px;
+  }
+  .modal-footer > button {
+    flex: 1;
+  }
 }
 
-/* Dark mode: override highlight.js colors for github-dark feel */
-.dark .hljs {
-  color: #e6edf3;
+/* Holds the toasts: above everything, and only the toasts themselves take clicks. */
+.toaster {
+  position: fixed;
+  inset: auto 16px max(16px, env(safe-area-inset-bottom));
+  margin: 0 auto !important;
+  width: auto;
+  max-width: 440px;
+  border: 0;
+  padding: 0;
+  overflow: visible;
+  background: transparent;
+  color: inherit;
+  pointer-events: none;
 }
-.dark .hljs-keyword,
-.dark .hljs-selector-tag {
-  color: #ff7b72;
+@media (max-width: 767px) {
+  /* Above the tab bar */
+  .toaster {
+    bottom: calc(64px + env(safe-area-inset-bottom));
+  }
 }
-.dark .hljs-string,
-.dark .hljs-attr {
-  color: #a5d6ff;
-}
-.dark .hljs-comment,
-.dark .hljs-quote {
-  color: #8b949e;
-  font-style: italic;
-}
-.dark .hljs-number,
-.dark .hljs-literal {
-  color: #79c0ff;
-}
-.dark .hljs-title,
-.dark .hljs-title\.class_,
-.dark .hljs-title\.function_ {
-  color: #d2a8ff;
-}
-.dark .hljs-built_in {
-  color: #ffa657;
-}
-.dark .hljs-type,
-.dark .hljs-params {
-  color: #ffa657;
-}
-.dark .hljs-variable,
-.dark .hljs-template-variable {
-  color: #ffa657;
-}
-.dark .hljs-addition {
-  color: #aff5b4;
-  background-color: rgba(46, 160, 67, 0.15);
-}
-.dark .hljs-deletion {
-  color: #ffdcd7;
-  background-color: rgba(248, 81, 73, 0.15);
-}
-.dark .hljs-meta {
-  color: #79c0ff;
-}
-.dark .hljs-selector-class,
-.dark .hljs-selector-id {
-  color: #7ee787;
+.toaster:popover-open {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
 }
 
-/* Responsive font scaling for larger screens */
-html {
+.loading {
+  animation: appear 0.15s 0.2s both;
+}
+@keyframes appear {
+  from {
+    opacity: 0;
+  }
+}
+
+/* A new page, or the content of another tab. */
+.enter {
+  animation: enter 0.18s ease-out;
+}
+@keyframes enter {
+  from { opacity: 0; transform: translateY(6px); }
+}
+
+.chat-text {
+  line-height: 1.6;
+}
+.chat-text > :first-child {
+  margin-top: 0;
+}
+.chat-text > :last-child {
+  margin-bottom: 0;
+}
+.chat-text :is(h1, h2, h3, h4) {
+  margin: 1.4em 0 0.5em;
+  font-size: 1em;
+  line-height: 1.5;
+  font-weight: 600;
+}
+.chat-text :is(h1, h2) {
   font-size: 16px;
 }
-@media (min-width: 1536px) {
-  html { font-size: 17px; }
+.chat-text :is(p, ul, ol, blockquote) {
+  margin-block: 0.75em;
 }
-@media (min-width: 1920px) {
-  html { font-size: 18px; }
+.chat-text li {
+  margin-block: 0.25em;
 }
-@media (min-width: 2560px) {
-  html { font-size: 20px; }
+.chat-text blockquote {
+  border-left-width: 2px;
+  font-style: normal;
+  font-weight: 400;
+}
+.chat-text blockquote p::before,
+.chat-text blockquote p::after {
+  content: none;
+}
+.chat-text table {
+  font-size: 1em;
+}
+.chat-text a {
+  overflow-wrap: anywhere;
+}
+.chat-text code {
+  overflow-wrap: anywhere;
+}
+.chat-text pre code {
+  overflow-wrap: normal;
+}
+/* `prose` puts quote marks around code. */
+.chat-text code::before,
+.chat-text code::after {
+  content: none !important;
+}
+.chat-text :not(pre) > .inline-code {
+  border-radius: 4px;
+  padding: 0.15em 0.35em;
+  background: rgb(var(--gray-100));
+  font-size: 0.92em;
+  font-weight: 400;
+}
+.dark .chat-text :not(pre) > .inline-code {
+  background: rgb(var(--control));
+}
+/* Where the agent is writing. */
+.caret {
+  display: inline-block;
+  width: 7px;
+  height: 15px;
+  margin-top: 6px;
+  border-radius: 2px;
+  background: rgb(var(--ink-3));
+  animation: caret 1s ease-in-out infinite alternate;
+}
+@keyframes caret {
+  to { opacity: 0.25; }
+}
+
+/* Bars in the place of what is still loading. All of them breathe together. */
+.skeleton {
+  display: block;
+  height: 10px;
+  border-radius: 5px;
+  background: rgb(var(--gray-200));
+  animation: breathe 1.6s ease-in-out infinite alternate;
+}
+.dark .skeleton {
+  background: rgb(var(--gray-700));
+}
+@keyframes breathe {
+  to { opacity: 0.45; }
+}
+/* A light passes over the words while the agent works. */
+.thinking {
+  background: linear-gradient(90deg, rgb(var(--ink-3)) 40%, rgb(var(--ink)) 50%, rgb(var(--ink-3)) 60%) 100% 0 / 250% 100%;
+  background-clip: text;
+  color: transparent;
+  animation: sheen 2.2s linear infinite;
+}
+@keyframes sheen {
+  to { background-position: 0 0; }
+}
+
+/* Nothing moves for people who ask their system for that. */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+  /* Even the first frame is in its place. */
+  .popup:popover-open,
+  .modal,
+  .enter {
+    animation: none !important;
+  }
+}
+
+/* Code colours */
+.hljs-keyword,
+.hljs-selector-tag,
+.hljs-literal,
+.hljs-doctag {
+  color: var(--code-keyword);
+}
+.hljs-title,
+.hljs-built_in,
+.hljs-type,
+.hljs-name,
+.hljs-section,
+.hljs-attr,
+.hljs-attribute,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: var(--code-name);
+}
+.hljs-string,
+.hljs-number,
+.hljs-regexp,
+.hljs-symbol,
+.hljs-link {
+  color: var(--code-string);
+}
+.hljs-comment,
+.hljs-quote,
+.hljs-meta {
+  color: rgb(var(--ink-3));
+}
+.hljs-addition {
+  background: rgb(var(--tint) / 0.12);
+}
+.hljs-deletion {
+  background: rgb(var(--bad) / 0.12);
+}
+.hljs-emphasis {
+  font-style: italic;
+}
+.hljs-strong {
+  font-weight: 600;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  ::before,
+  ::after,
+  ::backdrop {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition: none !important;
+  }
 }
 
 ::-webkit-scrollbar {
