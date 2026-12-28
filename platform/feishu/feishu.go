@@ -142,6 +142,7 @@ type replyContext struct {
 	// the sender are forwarded with this explicit @bot message when
 	// attachment_wait = "mention" is active; see thread_files.go.
 	backfillThreadID string
+	senderType       string
 }
 
 type Platform struct {
@@ -170,6 +171,14 @@ type Platform struct {
 	doneEmoji                  string
 	allowFrom                  string
 	groupAllowFrom             map[string]string
+	allowBots                  string
+	groupAllowBots             map[string]string
+	botLoopMaxTurns            int
+	botLoopWindow              time.Duration
+	botLoopMu                  sync.Mutex
+	botLoopSessions            map[string]*botLoopSessionState
+	botLoopChats               map[string][]time.Time
+	botLoopNow                 func() time.Time
 	allowChat                  string
 	groupOnly                  bool
 	groupReplyAll              bool
@@ -584,6 +593,22 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 	if err != nil {
 		return nil, fmt.Errorf("%s: invalid group_allow_from: %w", name, err)
 	}
+	allowBots, err := parseAllowBotsOption(opts["allow_bots"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid allow_bots: %w", name, err)
+	}
+	groupAllowBots, err := parseGroupAllowFrom(opts["group_allow_bots"])
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid group_allow_bots: %w", name, err)
+	}
+	botLoopMaxTurns, err := parsePositiveIntOption(opts, "bot_loop_max_turns", defaultBotLoopMaxTurns)
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid %w", name, err)
+	}
+	botLoopWindowSecs, err := parsePositiveIntOption(opts, "bot_loop_window_secs", int(defaultBotLoopWindow/time.Second))
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid %w", name, err)
+	}
 	allowChat, _ := opts["allow_chat"].(string)
 	groupOnly, _ := opts["group_only"].(bool)
 	groupReplyAll, _ := opts["group_reply_all"].(bool)
@@ -782,6 +807,10 @@ func newPlatform(name, domain string, opts map[string]any) (core.Platform, error
 		doneEmoji:                  doneEmoji,
 		allowFrom:                  allowFrom,
 		groupAllowFrom:             groupAllowFrom,
+		allowBots:                  allowBots,
+		groupAllowBots:             groupAllowBots,
+		botLoopMaxTurns:            botLoopMaxTurns,
+		botLoopWindow:              time.Duration(botLoopWindowSecs) * time.Second,
 		allowChat:                  allowChat,
 		groupOnly:                  groupOnly,
 		groupReplyAll:              groupReplyAll,
@@ -2428,21 +2457,35 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	// thread set; sessionKey is also used downstream for dispatch.
 	sessionKey := p.makeSessionKey(msg, chatID, userID)
 	botOpenID := p.getBotOpenID()
+	botSender := isBotSenderType(senderType)
+	// Never process messages emitted by this bot itself.
+	if botOpenID != "" && userID != "" && userID == botOpenID {
+		slog.Debug(p.tag()+": ignoring self-originated message",
+			"chat_id", chatID, "sender", userID, "message_id", messageID)
+		return nil
+	}
+	// Fail closed for bot/app senders while this bot's own open_id is unknown,
+	// because self-trigger protection cannot be evaluated.
+	if botSender && botOpenID == "" {
+		slog.Warn(p.tag()+": dropping bot message while bot open_id is unknown",
+			"chat_id", chatID, "sender", userID, "message_id", messageID)
+		return nil
+	}
 	filterActive := botOpenID != "" || p.IsGroupFilterDegraded()
 	botMentioned := botOpenID != "" && isBotMentioned(msg.Mentions, botOpenID)
 	if msgType == "interactive" && (chatType != "group" || !botMentioned) {
 		return nil
 	}
-	atEveryone := p.respondToAtEveryoneAndHere && msg.Content != nil && strings.Contains(*msg.Content, "@_all")
+	atEveryone := !botSender && p.respondToAtEveryoneAndHere && msg.Content != nil && strings.Contains(*msg.Content, "@_all")
 	holdScoped := p.threadIsolation && isThreadSessionKey(sessionKey) && p.attachmentWaitMentionEnabled()
-	legacyThreadAttachment := chatType == "group" && !groupReplyAllForChat && filterActive &&
+	legacyThreadAttachment := !botSender && chatType == "group" && !groupReplyAllForChat && filterActive &&
 		!botMentioned && !atEveryone && p.threadIsolation && isAttachmentMsgType(msgType) &&
 		p.isActiveThreadSession(sessionKey)
 	// In a chat of one person and this bot every message is addressed to the
 	// bot, so it needs no @ -- unless it @-mentions somebody else, which says
 	// it is meant for them. Only asked when the mention filter would
 	// otherwise drop the message, and never while the filter is degraded.
-	soloChat := chatType == "group" && p.soloChatReplyAll && !groupReplyAllForChat && botOpenID != "" &&
+	soloChat := !botSender && chatType == "group" && p.soloChatReplyAll && !groupReplyAllForChat && botOpenID != "" &&
 		!botMentioned && !atEveryone && len(msg.Mentions) == 0 && !legacyThreadAttachment &&
 		(!holdScoped || !canStageAttachment(msgType)) &&
 		core.AllowList(p.allowFromForChat(chatID), userID) && core.AllowList(p.allowChat, chatID) && p.isSoloChat(chatID)
@@ -2465,7 +2508,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 	var strictStage *strictStageLease
 	nextContent := p.attachmentWaitNextEnabled() && userID != "" && p.nextContentMessage(msgType, stringValue(msg.Content), msg.Mentions)
 	stagedCandidate := false
-	if nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
+	if !botSender && nextContent && chatType == "group" && !botMentioned && !atEveryone && len(msg.Mentions) == 0 &&
 		core.AllowList(p.allowChat, chatID) && core.AllowList(p.allowFromForChat(chatID), userID) {
 		stagedCandidate = p.hasStagedAttachments(sessionKey, userID)
 		if stagedCandidate {
@@ -2488,6 +2531,14 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 			p.groupHistoryScope(msg, chatID), messageID, msgType, stringValue(msg.Content), msg.Mentions,
 			userID, senderType,
 		)
+		return nil
+	}
+
+	// Bots in group chats must explicitly @-mention this bot even when
+	// group_reply_all or group_reply_all_chats is enabled.
+	if botSender && chatType == "group" && !botMentioned {
+		slog.Debug(p.tag()+": ignoring group message from bot without explicit mention",
+			"chat_id", chatID, "sender", userID, "message_id", messageID)
 		return nil
 	}
 
@@ -2554,21 +2605,36 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		return nil
 	}
 
-	effectiveAllowFrom := p.allowFrom
-	if chatType == "group" {
-		effectiveAllowFrom = p.allowFromForChat(chatID)
-	}
-	if !core.AllowList(effectiveAllowFrom, userID) {
-		slog.Debug(p.tag()+": message from unauthorized user", "user", userID, "chat_id", chatID)
-		// Announce the rejection only when the sender deliberately addressed
-		// the bot (p2p chat or explicit @mention). Group messages merely
-		// overheard via group_reply_all are dropped silently — replying to
-		// every unauthorized group member would flood the chat, and the
-		// unauthorized-chat branch above is silent for the same reason.
-		if chatType != "group" || isBotMentioned(msg.Mentions, p.getBotOpenID()) {
-			p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey})
+	if botSender {
+		if !p.botAllowed(chatType, chatID, userID) {
+			slog.Debug(p.tag()+": message from unauthorized bot dropped silently",
+				"chat_id", chatID, "sender", userID, "message_id", messageID)
+			return nil
 		}
-		return nil
+		if !p.allowBotTurn(sessionKey, chatID) {
+			slog.Warn(p.tag()+": bot loop guard dropped message",
+				"reason", "bot_loop_guard", "chat_id", chatID, "session_key", sessionKey,
+				"sender", userID, "message_id", messageID)
+			return nil
+		}
+	} else {
+		effectiveAllowFrom := p.allowFrom
+		if chatType == "group" {
+			effectiveAllowFrom = p.allowFromForChat(chatID)
+		}
+		if !core.AllowList(effectiveAllowFrom, userID) {
+			slog.Debug(p.tag()+": message from unauthorized user", "user", userID, "chat_id", chatID)
+			// Announce the rejection only when the sender deliberately addressed
+			// the bot (p2p chat or explicit @mention). Group messages merely
+			// overheard via group_reply_all are dropped silently — replying to
+			// every unauthorized group member would flood the chat, and the
+			// unauthorized-chat branch above is silent for the same reason.
+			if chatType != "group" || isBotMentioned(msg.Mentions, p.getBotOpenID()) {
+				p.replyUnauthorizedAccess(ctx, replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey})
+			}
+			return nil
+		}
+		p.resetBotLoopSession(sessionKey)
 	}
 
 	if msg.Content == nil && msgType != "merge_forward" && msgType != "interactive" {
@@ -2666,7 +2732,7 @@ func (p *Platform) onMessage(ctx context.Context, event *larkim.P2MessageReceive
 		}
 	}
 
-	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload}
+	rctx := replyContext{messageID: messageID, chatID: chatID, sessionKey: sessionKey, admittedBeforeAsync: admittedBeforeDownload, senderType: senderType}
 	if strictToken != nil {
 		rctx.strictTokens = []*core.InboundAdmission{strictToken}
 	}
@@ -2779,7 +2845,11 @@ func (p *Platform) dispatchMessageWithHistory(ctx context.Context, msgType, cont
 	// Resolve user and chat names asynchronously so SDK dispatcher is not blocked.
 	userName := ""
 	if userID != "" {
-		userName = p.resolveUserName(userID)
+		if isBotSenderType(rctx.senderType) {
+			userName = p.resolveBotSenderName(userID)
+		} else {
+			userName = p.resolveUserName(userID)
+		}
 	}
 	chatName := p.resolveChatName(chatID)
 
