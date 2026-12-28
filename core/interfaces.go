@@ -674,6 +674,11 @@ type ModelListTimeoutProvider interface {
 	ModelListTimeout() time.Duration
 }
 
+// ModelValidator rejects invalid selections before configuration or sessions change.
+type ModelValidator interface {
+	ValidateModel(ctx context.Context, model string) error
+}
+
 // SessionModelStarter is an optional interface for agents that can start or
 // resume a session with a model override without mutating the agent's default
 // model. It is required for model_scope = "session".
