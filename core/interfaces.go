@@ -668,6 +668,17 @@ type ModelSwitcher interface {
 	AvailableModels(ctx context.Context) []ModelOption
 }
 
+// ProviderScopedModelNames is an optional interface for agents whose model
+// names are provider-scoped ("<provider>/<model>", e.g. opencode's
+// "aiapi/gpt-5.6-sol"). The /providergoto command uses it to decide how to persist a
+// model entered as "<provider>/<model>": scoped agents store the full
+// prefixed name (their CLI requires it), other agents store the bare model
+// name after the slash. Agents that do not implement it default to bare
+// model names (claudecode/codex style).
+type ProviderScopedModelNames interface {
+	ProviderScopedModelNames() bool
+}
+
 // ModelListTimeoutProvider is an optional interface for agents whose model
 // lookup needs more time than the engine's default.
 type ModelListTimeoutProvider interface {
