@@ -98,13 +98,11 @@ Authorization: Bearer <token>
 curl -H "Authorization: Bearer mgmt-secret" http://localhost:9820/api/v1/status
 ```
 
-### 3.2 查询参数
+### 3.2 拒绝网址中的凭据
 
-```
-GET /api/v1/status?token=mgmt-secret
-```
-
-> **注意：** 查询参数认证适用于难以设置请求头的环境。出于安全考虑，建议使用 Bearer 令牌（URL 中的令牌可能被记录到日志）。
+带 `token` 查询参数的请求会被拒绝，即使同时带有正确的 Authorization header。
+请改用 Bearer header。`cc-connect web` 打开不含凭据的登录网址，终端单独显示
+令牌，由用户在登录表单中填写。
 
 ### 3.3 未授权响应
 
@@ -119,6 +117,15 @@ GET /api/v1/status?token=mgmt-secret
   "error": "unauthorized: missing or invalid token"
 }
 ```
+
+### 3.4 从 `?token=` URL 认证迁移
+
+在 URL 中传递 `?token=`（或 URL userinfo）**已移除并会返回 HTTP 401**，即使同时提供了有效的 `Authorization` 请求头也会被拒绝；服务端在首次拒绝此类请求时会记录一次 `WARN` 日志：
+
+- **Management API（`/api/v1/*`）**：从 URL 中移除 `?token=...`，改用 `Authorization: Bearer <token>` 请求头。
+- **`cc-connect web` / 管理后台登录**：`cc-connect web` 改为打开不含 `?token=` 的 `<base-url>/login` 页面并在终端单独打印 token 供登录表单填写；旧版 `/login?token=...` 链接不再自动登录，且会从浏览器地址栏中移除 `token` 参数。
+- **Webhook（`/hook`）**：从 URL 中移除 `?token=...`，改用 `Authorization: Bearer <token>` 或 `X-Webhook-Token: <token>` 请求头。
+- **Bridge（`/bridge/sessions*`、`/bridge/ws`）**：REST 与非浏览器 WebSocket 请从 URL 中移除 `?token=...`，改用 `Authorization: Bearer <token>` 或 `X-Bridge-Token: <token>`；浏览器 WebSocket 请使用子协议 `cc-connect` 和 `cc-connect-token.<base64url-utf8-token>`。
 
 ---
 

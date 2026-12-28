@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
-import { useNavigate, useSearchParams } from 'react-router-dom';
+import { useCallback, useEffect, useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
 import Logo from '@/components/Layout/Logo';
 import { Button, SecretInput, Select } from '@/components/ui';
@@ -12,16 +12,21 @@ import { useAppearance } from '@/pages/Settings/Appearance';
 export default function Login() {
   const { t } = useTranslation();
   const navigate = useNavigate();
-  const [searchParams] = useSearchParams();
   const save = useAuthStore((s) => s.login);
   const { theme, language } = useAppearance();
   const [token, setToken] = useState('');
   // The key of the message, so that it follows the language.
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
-  const linkTried = useRef(false);
-
   useEffect(() => { document.title = 'CC-Connect'; }, []);
+
+  useEffect(() => {
+    const current = new URL(window.location.href);
+    if (current.searchParams.has('token')) {
+      current.searchParams.delete('token');
+      window.history.replaceState(null, '', current.pathname + current.search + current.hash);
+    }
+  }, []);
 
   const connect = useCallback(async (entered: string) => {
     setLoading(true);
@@ -38,15 +43,6 @@ export default function Login() {
       setLoading(false);
     }
   }, [save, navigate]);
-
-  // A link can carry the token.
-  useEffect(() => {
-    const given = searchParams.get('token');
-    if (!given || linkTried.current) return;
-    linkTried.current = true;
-    setToken(given);
-    connect(given);
-  }, [searchParams, connect]);
 
   return (
     <main className="flex min-h-dvh flex-col bg-side px-4 text-sm text-ink">
