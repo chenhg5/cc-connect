@@ -335,7 +335,15 @@ func TestForegroundQuestion_AttachmentNotHeld(t *testing.T) {
 	})
 	question := backgroundQuestion("fg", "Which branch should I use?")
 	pending := &pendingPermission{RequestID: "fg", ToolName: "AskUserQuestion", Questions: question.Questions, Resolved: make(chan struct{})}
-	state := &interactiveState{platform: p, replyCtx: "ctx", pending: pending}
+	agentSession := &questionSession{
+		controllableAgentSession: controllableAgentSession{
+			sessionID: "fg-askq",
+			alive:     true,
+			events:    make(chan Event),
+			closed:    make(chan struct{}),
+		},
+	}
+	state := &interactiveState{agentSession: agentSession, platform: p, replyCtx: "ctx", pending: pending}
 	e.interactiveMu.Lock()
 	e.interactiveStates[questionKey] = state
 	e.interactiveMu.Unlock()
