@@ -1444,3 +1444,34 @@ func TestHandleModel_VersionAndAutoCompressSurviveRestart(t *testing.T) {
 		t.Fatalf("reloaded ModelVersion = %d, want 5", got)
 	}
 }
+
+func TestHandleModel_ClearingContextWindowResetsDynamicAutoCompress(t *testing.T) {
+	p := &stubPlatformEngine{n: "feishu"}
+	ag := &sessionModelTestAgent{&apiModelTestAgent{model: "model-a", effort: "low"}}
+	e := NewEngine("proj", ag, []Platform{p}, "", LangEnglish)
+	e.SetModelScope(ModelScopeSession)
+	e.SetAutoCompressConfig(true, 100_000, time.Minute)
+	api := &APIServer{engines: map[string]*Engine{"proj": e}}
+
+	setRec := postAPIModel(t, api, map[string]any{"context_window": 250_000})
+	if setRec.Code != http.StatusOK {
+		t.Fatalf("set context_window status = %d, body = %s", setRec.Code, setRec.Body.String())
+	}
+	if got := e.effectiveAutoCompressMaxTokens(nil); got != 200_000 {
+		t.Fatalf("effective auto-compress after set = %d, want 200000", got)
+	}
+
+	clearRec := postAPIModel(t, api, map[string]any{"context_window": 0})
+	if clearRec.Code != http.StatusOK {
+		t.Fatalf("clear context_window status = %d, body = %s", clearRec.Code, clearRec.Body.String())
+	}
+	if got := e.defaultContextWindow.Load(); got != 0 {
+		t.Fatalf("defaultContextWindow after clear = %d, want 0", got)
+	}
+	if got := e.autoCompressMaxTokensDyn.Load(); got != 0 {
+		t.Fatalf("autoCompressMaxTokensDyn after clear = %d, want 0", got)
+	}
+	if got := e.effectiveAutoCompressMaxTokens(nil); got != 100_000 {
+		t.Fatalf("effective auto-compress after clear = %d, want static 100000", got)
+	}
+}

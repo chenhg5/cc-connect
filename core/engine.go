@@ -15395,6 +15395,8 @@ func (e *Engine) SetRuntimeModelConfig(model *string, effort *string, contextWin
 		e.defaultContextWindow.Store(int64(*contextWindow))
 		if e.autoCompressEnabled.Load() && *contextWindow > 0 {
 			e.autoCompressMaxTokensDyn.Store(int64(*contextWindow * 80 / 100))
+		} else {
+			e.autoCompressMaxTokensDyn.Store(0)
 		}
 	}
 
