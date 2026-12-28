@@ -147,14 +147,15 @@ func TestRemote_EngineInteractionSubmissionCanRetry(t *testing.T) {
 			f.sendInteraction(sid, kind, request)
 			if decision == "question" {
 				waitFor(t, 3*time.Second, func() bool { return p.contains("Choose first") }, "first question")
-				engineMessage(e, p, "first", "A", true)
+				engineMessage(e, p, "first", "A", false)
 				waitFor(t, 3*time.Second, func() bool { return p.contains("Choose second") }, "second question")
 			} else {
 				waitFor(t, 3*time.Second, func() bool { return p.contains("bash") }, "approval prompt")
 			}
-			engineMessage(e, p, "attempt", answer, true)
+			isPermission := decision != "question"
+			engineMessage(e, p, "attempt", answer, isPermission)
 			waitFor(t, 3*time.Second, func() bool { return p.contains("temporary failure") }, "submission error visible to user")
-			engineMessage(e, p, "retry", answer, true)
+			engineMessage(e, p, "retry", answer, isPermission)
 			waitFor(t, 3*time.Second, func() bool { return attempts.Load() == 2 }, "second click reaches Remote transport")
 			f.sendEngineEvent(sid, ev("assistant/message", map[string]any{"message": map[string]any{"content": []any{map[string]any{"type": "text", "text": "recovered reply"}}}}))
 			f.sendEngineEvent(sid, evTurnEnd(1, "completed"))
