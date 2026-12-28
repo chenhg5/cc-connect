@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strconv"
+	"strings"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -16,11 +17,14 @@ func (as *antigravitySession) prepareUsageMeter(sessionID string) {
 	if as.usageMeter != nil && as.meterSession == sessionID {
 		return
 	}
-	// A fresh stream may announce children before its parent ID is known.
-	// Keep those pending sources when chat-file recovery supplies the ID.
+	// A fresh stream may announce and bill children before its parent ID is
+	// known. Keep both pending sources and child high-water marks when
+	// chat-file recovery supplies the ID.
 	var pendingSources map[string]string
+	var pendingReported map[string]core.TokenUsage
 	if as.usageMeter != nil && as.meterSession == "" && sessionID != "" {
 		pendingSources = as.usageMeter.Sources()
+		pendingReported = as.usageMeter.Reported()
 	}
 	state := ""
 	if home, err := os.UserHomeDir(); err == nil && sessionID != "" && sessionID != core.ContinueSession {
@@ -30,6 +34,12 @@ func (as *antigravitySession) prepareUsageMeter(sessionID string) {
 	as.usageMeter, restored = core.NewUsageMeter(state)
 	for id, path := range pendingSources {
 		as.usageMeter.TrackSource(id, path)
+	}
+	for key, usage := range pendingReported {
+		if strings.HasPrefix(key, "child:") {
+			// Merge monotonically so an already-persisted higher mark wins.
+			as.usageMeter.Observe(key, usage)
+		}
 	}
 	as.usageBaselineKnown = !as.resuming || restored
 	as.meterSession = sessionID
@@ -47,12 +57,22 @@ func (as *antigravitySession) turnUsageEvent(sessionID string, usage agyUsage) c
 	as.usageMeter.Save()
 	event := (agyUsage{InputTokens: delta.InputTokens, OutputTokens: delta.OutputTokens,
 		CacheReadTokens: delta.CacheReadInputTokens, ThinkingTokens: delta.ReasoningOutputTokens}).resultEvent(sessionID)
+	aggregate := core.TokenUsage{
+		InputTokens:           event.InputTokens,
+		OutputTokens:          event.OutputTokens,
+		CacheReadInputTokens:  event.CacheReadInputTokens,
+		ReasoningOutputTokens: event.ReasoningOutputTokens,
+	}
 	if len(as.turnSteps) > 0 {
 		var total core.TokenUsage
 		for _, step := range as.turnSteps {
 			mapped := step.resultEvent(sessionID)
 			total.Add(core.TokenUsage{InputTokens: mapped.InputTokens, OutputTokens: mapped.OutputTokens,
 				CacheReadInputTokens: mapped.CacheReadInputTokens, ReasoningOutputTokens: mapped.ReasoningOutputTokens})
+		}
+		if as.usageBaselineKnown {
+			// Preserve aggregate growth that partial DONE-step updates did not report.
+			total.Add(aggregate.Delta(total))
 		}
 		total.Apply(&event)
 		as.turnSteps = nil

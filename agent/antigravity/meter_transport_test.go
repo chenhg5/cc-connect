@@ -33,7 +33,7 @@ func TestAntigravityEachTransportOwnsItsUsageMeter(t *testing.T) {
 	}
 	nextAgyACPEvent(t, acp, core.EventText)
 	result := nextAgyACPEvent(t, acp, core.EventResult)
-	if result.InputTokens != 1 || result.CacheReadInputTokens != 2 || result.OutputTokens != 3 || result.Sidechain != nil {
+	if result.InputTokens != 1 || result.CacheReadInputTokens != 2 || result.OutputTokens != 3 || result.ReasoningOutputTokens != 4 || result.Sidechain != nil {
 		t.Fatalf("ACP did not preserve native per-prompt usage: %+v", result)
 	}
 }

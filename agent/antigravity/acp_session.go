@@ -1356,6 +1356,7 @@ func (u agyACPTokenUsage) Apply(e *core.Event) {
 	e.OutputTokens = u.OutputTokens
 	e.CacheReadInputTokens = u.CacheReadInputTokens
 	e.CacheCreationInputTokens = u.CacheCreationInputTokens
+	e.ReasoningOutputTokens = u.ReasoningOutputTokens
 }
 func (s *agyACPSession) GetContextUsage() *core.ContextUsage {
 	s.usageMu.Lock()

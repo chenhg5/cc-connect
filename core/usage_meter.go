@@ -108,6 +108,17 @@ func (m *UsageMeter) Sources() map[string]string {
 	return copy
 }
 
+// Reported returns a snapshot of the recorded high-water marks.
+func (m *UsageMeter) Reported() map[string]TokenUsage {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	copy := make(map[string]TokenUsage, len(m.reported))
+	for key, usage := range m.reported {
+		copy[key] = usage
+	}
+	return copy
+}
+
 // Observe reports only growth. Persist after collecting a complete batch.
 func (m *UsageMeter) Observe(key string, total TokenUsage) TokenUsage {
 	m.mu.Lock()

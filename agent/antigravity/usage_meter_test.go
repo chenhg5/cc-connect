@@ -105,3 +105,91 @@ func TestAntigravityTranscriptWithBothRecordShapesCountsOneView(t *testing.T) {
 		t.Fatalf("stream view usage = %+v", got)
 	}
 }
+
+func TestAntigravityChildHighWaterMarksSurviveSessionIDTransition(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(t.TempDir(), "child.jsonl")
+	msg1 := `{"id":"msg1","type":"gemini","model":"child-model","tokens":{"input":100,"cached":60,"output":20,"thoughts":5}}` + "\n"
+	if err := os.WriteFile(path, []byte(msg1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var info agySubagentInfo
+	if err := json.Unmarshal([]byte(`{"subagents":[{"conversation_id":"child","log_uri":`+strconv.Quote(path)+`}]}`), &info); err != nil {
+		t.Fatal(err)
+	}
+
+	s := meterSessionForTest(t, "")
+	s.trackSubagentLogs("", &info)
+	first := s.turnUsageEvent("", agyUsage{InputTokens: 50, OutputTokens: 10})
+	if sc := first.Sidechain; sc == nil || sc.InputTokens != 40 || sc.CacheReadInputTokens != 60 || sc.OutputTokens != 25 || sc.ReasoningOutputTokens != 5 {
+		t.Fatalf("first turn child usage = %+v", sc)
+	}
+
+	// Once chat-file recovery supplies the real session ID, previously billed
+	// child requests must not be billed a second time.
+	second := s.turnUsageEvent("parent", agyUsage{InputTokens: 60, OutputTokens: 15})
+	if second.Sidechain != nil {
+		t.Fatalf("child usage rebilled after session ID transition: %+v", second.Sidechain)
+	}
+
+	// Subsequent growth is billed once and persisted under the known session ID.
+	msg2 := `{"id":"msg2","type":"gemini","model":"child-model","tokens":{"input":12,"output":8}}` + "\n"
+	if err := os.WriteFile(path, []byte(msg1+msg2), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resumed := meterSessionForTest(t, "parent")
+	third := resumed.turnUsageEvent("parent", agyUsage{InputTokens: 70, OutputTokens: 20})
+	if sc := third.Sidechain; sc == nil || sc.InputTokens != 12 || sc.OutputTokens != 8 {
+		t.Fatalf("resumed child delta = %+v, want only msg2", sc)
+	}
+
+	// A lower pending in-memory mark must not lower an already-persisted mark.
+	higherPath := filepath.Join(t.TempDir(), "higher.jsonl")
+	msgHigher := `{"id":"msg1","type":"gemini","model":"child-model","tokens":{"input":100,"cached":60,"output":20,"thoughts":5}}` + "\n"
+	msgLower := `{"id":"msg1","type":"gemini","model":"child-model","tokens":{"input":50,"cached":20,"output":10,"thoughts":2}}` + "\n"
+	if err := os.WriteFile(higherPath, []byte(msgLower), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := json.Unmarshal([]byte(`{"subagents":[{"conversation_id":"child","log_uri":`+strconv.Quote(higherPath)+`}]}`), &info); err != nil {
+		t.Fatal(err)
+	}
+	mergeSession := meterSessionForTest(t, "")
+	mergeSession.trackSubagentLogs("", &info)
+	if ev := mergeSession.turnUsageEvent("", agyUsage{}); ev.Sidechain == nil || ev.Sidechain.InputTokens != 30 {
+		t.Fatalf("pending lower child usage = %+v", ev.Sidechain)
+	}
+	if err := os.WriteFile(higherPath, []byte(msgHigher), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ev := mergeSession.turnUsageEvent("parent", agyUsage{InputTokens: 70, OutputTokens: 20}); ev.Sidechain != nil {
+		t.Fatalf("persisted child high-water mark was lowered: %+v", ev.Sidechain)
+	}
+}
+
+func TestAntigravityPartialDoneStepsReconcileWithAggregateGrowth(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := meterSessionForTest(t, "")
+
+	// Turn 1 establishes a known aggregate baseline.
+	first := s.turnUsageEvent("parent", agyUsage{InputTokens: 100, OutputTokens: 20, ThinkingTokens: 5})
+	if first.InputTokens != 100 || first.OutputTokens != 20 || first.ReasoningOutputTokens != 5 || first.UsageIncomplete {
+		t.Fatalf("turn 1 usage = %+v", first)
+	}
+
+	// Turn 2 aggregate grows by net input 150, cache read 150, output 70, reasoning 20,
+	// while only one partial DONE step reports net input 100, cache read 150, output 40, reasoning 10.
+	s.turnSteps = map[int]agyUsage{
+		2: {InputTokens: 250, CacheReadTokens: 150, OutputTokens: 40, ThinkingTokens: 10},
+	}
+	second := s.turnUsageEvent("parent", agyUsage{InputTokens: 400, CacheReadTokens: 150, OutputTokens: 90, ThinkingTokens: 25})
+	if second.InputTokens != 150 || second.CacheReadInputTokens != 150 || second.OutputTokens != 70 || second.ReasoningOutputTokens != 20 || second.UsageIncomplete {
+		t.Fatalf("reconciled turn 2 usage = %+v, want input=150 cache=150 output=70 reasoning=20 complete", second)
+	}
+
+	// Replaying the same aggregate must not bill any of it again.
+	replay := s.turnUsageEvent("parent", agyUsage{InputTokens: 400, CacheReadTokens: 150, OutputTokens: 90, ThinkingTokens: 25})
+	if replay.InputTokens != 0 || replay.CacheReadInputTokens != 0 || replay.OutputTokens != 0 || replay.ReasoningOutputTokens != 0 {
+		t.Fatalf("replayed aggregate rebilled: %+v", replay)
+	}
+}
