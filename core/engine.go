@@ -372,7 +372,7 @@ var RestartCh = make(chan RestartRequest, 1)
 // DisplayCfg controls how intermediate messages are surfaced.
 // A value of -1 means "use default", 0 means "no truncation".
 type DisplayCfg struct {
-	Mode             string // "full" (default), "compact", or "quiet" — thinking/tool visibility
+	Mode             string // "full" (default), "compact", "quiet" or "final" — thinking/tool visibility
 	CardMode         string // "legacy" (default) or "rich" (Card 2.0 Feishu)
 	ThinkingMessages bool
 	ThinkingMaxLen   int // max runes for thinking preview; 0 = no truncation
@@ -1261,6 +1261,13 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
+	// Final mode's display invariants live here, so a DisplayCfg built
+	// anywhere (not only by config.EffectiveDisplay) honours them.
+	if cfg.Mode == displayModeFinal {
+		cfg.ThinkingMessages = false
+		cfg.ToolMessages = false
+		cfg.HideAgentFooter = true
+	}
 	e.display = cfg
 }
 
@@ -4588,7 +4595,9 @@ func (e *Engine) maybeAutoResetSessionOnIdle(p Platform, msg *Message, sessions 
 	e.cleanupInteractiveState(interactiveKey)
 	session.UnlockWithoutUpdate(lockGen)
 
-	e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSessionAutoResetIdle, int(e.resetOnIdle/time.Minute)))
+	if !e.finalOutput() {
+		e.reply(p, msg.ReplyCtx, e.i18n.Tf(MsgSessionAutoResetIdle, int(e.resetOnIdle/time.Minute)))
+	}
 	return newSession, newGen
 }
 
@@ -6261,12 +6270,14 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		session.SetAgentSessionID("", agent.Name())
 		sessions.Save()
 		startSessionID = ""
-		e.send(p, replyCtx, e.i18n.T(MsgSessionResumeUnsafe))
+		e.warnNotice(p, replyCtx, sessionKey, MsgSessionResumeUnsafe, e.i18n.T(MsgSessionResumeUnsafe))
 	}
 
 	sessionCtx := e.ctx
-	if cp, ok := p.(CardPreviewPlatform); ok && cp.WantsCardPreviews() {
-		sessionCtx = context.WithValue(sessionCtx, cardPreviewKey{}, true)
+	if !e.finalOutput() {
+		if cp, ok := p.(CardPreviewPlatform); ok && cp.WantsCardPreviews() {
+			sessionCtx = context.WithValue(sessionCtx, cardPreviewKey{}, true)
+		}
 	}
 	spawnedModel, spawnedEffort, spawnedGen := e.runtimeConfigSnapshotLocked(agent)
 	// model_scope = "session": resume with the session's pinned model (if
@@ -6329,7 +6340,8 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	// Surface any startup warning (e.g. permission mode downgrade under root) to the IM user.
 	if warner, ok := agentSession.(StartupWarner); ok {
 		if msg := warner.StartupWarning(); msg != "" {
-			e.send(p, replyCtx, msg)
+			slog.Warn("agent startup warning", "session_key", sessionKey, "warning", msg)
+			e.notice(p, replyCtx, noticeAgentStartupWarning, msg)
 		}
 	}
 
@@ -7329,6 +7341,11 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 	var textParts []string
 	var toolsUsed []string
+	// finalSegmentStarts records where in textParts each tool call or
+	// thinking block started a new segment: in final output mode the last
+	// segment with text is the answer, as on the foreground path (see
+	// unsolicitedReplyText).
+	var finalSegmentStarts []int
 
 	// flushPartial relays text already accumulated for an unsolicited turn
 	// that will not reach its EventResult through this reader (a new
@@ -7340,8 +7357,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 		if len(textParts) == 0 {
 			return
 		}
-		partial := strings.Join(textParts, "")
+		partial := e.unsolicitedReplyText("", textParts, finalSegmentStarts)
 		textParts = nil
+		finalSegmentStarts = nil
 		if strings.TrimSpace(partial) == "" {
 			return
 		}
@@ -7461,11 +7479,17 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 			switch event.Type {
 			case EventText:
-				if event.Content != "" {
-					textParts = append(textParts, event.Content)
+				if content := e.agentText(event.Content); content != "" {
+					textParts = append(textParts, content)
+				}
+
+			case EventThinking:
+				if !isEllipsisOnly(event.Content) {
+					finalSegmentStarts = append(finalSegmentStarts, len(textParts))
 				}
 
 			case EventToolUse:
+				finalSegmentStarts = append(finalSegmentStarts, len(textParts))
 				// Record tool name so we can log or surface context if the
 				// channel closes before a clean EventResult. Output is
 				// delivered via EventResult; we intentionally do not relay
@@ -7491,29 +7515,9 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 			case EventResult:
 				// Prefer the full accumulated text over event.Content, which only
-				// contains the last assistant segment. Unlike the foreground reader
-				// this path never streams mid-turn text, so preferring textParts
-				// cannot double-deliver. Without this, text the agent wrote earlier
-				// in the turn is silently dropped on unsolicited turns whenever the
-				// turn ends with any final text (e.g. a NO_REPLY marker), because
-				// event.Content is just that last segment.
-				//
-				// Drop segments that are exactly the bare NO_REPLY marker before
-				// joining: a marker-only final segment would otherwise fuse with
-				// the preceding text (Join adds no separator) and defeat
-				// silentReplyTrailingRe's boundary match, relaying the literal
-				// marker to the platform.
-				deliverParts := make([]string, 0, len(textParts))
-				for _, part := range textParts {
-					if isSilentReply(part) {
-						continue
-					}
-					deliverParts = append(deliverParts, part)
-				}
-				fullResponse := event.Content
-				if len(deliverParts) > 0 {
-					fullResponse = strings.Join(deliverParts, "")
-				}
+				// contains the last assistant segment (in final mode: only the
+				// answer); see unsolicitedReplyText.
+				fullResponse := e.unsolicitedReplyText(event.Content, textParts, finalSegmentStarts)
 
 				// Background turns must honor NO_REPLY too: a bare marker
 				// means nothing is delivered, a trailing marker is stripped.
@@ -7547,6 +7551,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 				// Reset for potential subsequent unsolicited turn.
 				textParts = nil
+				finalSegmentStarts = nil
 				toolsUsed = nil
 				turnActive = false
 				completionDelivered = false
@@ -7623,7 +7628,7 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 					if state.backgroundState() {
 						notice = fmt.Sprintf("#%d · %s", state.laneIDSnapshot(), notice)
 					}
-					e.send(p, replyCtx, notice)
+					e.warnNotice(p, replyCtx, sessionKey, MsgBackgroundAutoDenied, notice, "tool", toolName)
 				}
 
 			case EventError:
@@ -7698,11 +7703,15 @@ func (e *Engine) modelSwitchNotice(ms *ModelSwitch) string {
 	if ms.Category != "" {
 		category = " [" + ms.Category + "]"
 	}
-	key := MsgModelSwitchResponse
+	return e.i18n.Tf(modelSwitchMsgKey(ms), ms.From, category, ms.To)
+}
+
+// modelSwitchMsgKey is the message key of the notice for an EventModelSwitch.
+func modelSwitchMsgKey(ms *ModelSwitch) MsgKey {
 	if ms.SessionWide {
-		key = MsgModelSwitchSession
+		return MsgModelSwitchSession
 	}
-	return e.i18n.Tf(key, ms.From, category, ms.To)
+	return MsgModelSwitchResponse
 }
 
 // relayModelSwitch tells the user that the agent moved to another model on its
@@ -7721,7 +7730,7 @@ func (e *Engine) relayModelSwitch(p Platform, replyCtx any, sessionKey string, m
 		"reason", ms.Reason,
 		"category", ms.Category,
 		"session_wide", ms.SessionWide)
-	e.send(p, replyCtx, notice)
+	e.notice(p, replyCtx, modelSwitchMsgKey(ms), notice)
 }
 
 type agentErrorHandler struct {
@@ -7854,7 +7863,12 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	var cardThinkingText string        // latest thinking text
 	var cardAnswerText strings.Builder // accumulated answer text
 
-	if scp, ok := state.platform.(StreamingCardPlatform); ok && !state.backgroundState() {
+	// Final output mode draws nothing while the turn runs: no streaming card,
+	// preview or progress card. finalSegmentStarts records where in
+	// textParts each tool call or thinking block started a new segment.
+	finalMode := e.finalOutput()
+	var finalSegmentStarts []int
+	if scp, ok := state.platform.(StreamingCardPlatform); ok && !state.backgroundState() && !finalMode {
 		if sc, err := scp.CreateStreamingCard(e.ctx, state.replyCtx); err != nil {
 			slog.Warn("streaming card creation failed, falling back to normal messages", "error", err)
 		} else {
@@ -7874,16 +7888,24 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// resetNarration reads the narration setting for a turn: /display can
 	// switch the mode between the turns of one loop.
 	resetNarration := func() {
-		narrationMode = e.narrationInProgress()
+		narrationMode = !finalMode && e.narrationInProgress()
 		lastNarration = ""
 		previewCfg = e.streamPreview
-		if narrationMode {
+		if narrationMode || finalMode {
 			previewCfg.Enabled = false
 		}
 	}
+	newTurnPreview := func(p Platform, replyCtx any, renderer func(string) string) (*streamPreview, *compactProgressWriter) {
+		if finalMode {
+			off := e.streamPreview
+			off.Enabled = false
+			return newStreamPreview(off, p, replyCtx, e.ctx, renderer), &compactProgressWriter{ctx: e.ctx, platform: p, replyCtx: replyCtx}
+		}
+		return newStreamPreview(previewCfg, p, replyCtx, e.ctx, renderer),
+			newCompactProgressWriter(e.ctx, p, replyCtx, e.agent.Name(), e.i18n.CurrentLang(), renderer)
+	}
 	resetNarration()
-	sp := newStreamPreview(previewCfg, state.platform, state.replyCtx, e.ctx, workspaceRenderer)
-	cp := newCompactProgressWriter(e.ctx, state.platform, state.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), workspaceRenderer)
+	sp, cp := newTurnPreview(state.platform, state.replyCtx, workspaceRenderer)
 	// sendSegment surfaces a text segment that a tool call, thinking block
 	// or permission prompt ended: as messages of its own, or with narration
 	// "progress" as an update in the progress card.
@@ -7915,7 +7937,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	// Send instant confirmation reply if enabled and no streaming card is active.
 	// Streaming cards provide their own "processing" indicator, so instant reply
 	// is only needed when the platform doesn't support cards or card creation failed.
-	if e.instantReply.Enabled && streamCard == nil && !state.backgroundState() {
+	if e.instantReply.Enabled && streamCard == nil && !state.backgroundState() && !finalMode {
 		replyContent := e.instantReply.Content
 		if replyContent == "" {
 			replyContent = e.i18n.T(MsgStarting)
@@ -8153,7 +8175,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 		richCardSupporter, hasRichCard := p.(RichCardSupporter)
 		// Card 2.0 rich-card path is opt-in via [display] mode = "rich".
 		// Default "legacy" keeps upstream behavior for all platforms.
-		if e.display.CardMode != "rich" {
+		if e.display.CardMode != "rich" || finalMode {
 			hasRichCard = false
 		}
 		richMarkdownResolver, hasRichMarkdownResolver := p.(RichCardMarkdownResolver)
@@ -8186,6 +8208,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			segmentStart = 0
 			silentBoundary = 0
 			lastNarration = ""
+			finalSegmentStarts = nil
 			silentHold = false
 			commentaryFlushActive = false
 			commentaryTextSurfaced = false
@@ -8197,6 +8220,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventThinking:
 			if state.backgroundState() || isEllipsisOnly(event.Content) {
+				break
+			}
+			if finalMode {
+				finalSegmentStarts = append(finalSegmentStarts, len(textParts))
+				silentHold = false
 				break
 			}
 			if hasRichCard {
@@ -8287,6 +8315,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			if finalMode {
+				finalSegmentStarts = append(finalSegmentStarts, len(textParts))
+				silentHold = false
+				break
+			}
 			if state.backgroundState() {
 				break
 			}
@@ -8478,7 +8511,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventCardPreview:
-			if streamCard == nil || streamCard.Failed() {
+			if finalMode || streamCard == nil || streamCard.Failed() {
 				continue
 			}
 			// A snapshot replaces the draft only. EventText remains the sole
@@ -8496,10 +8529,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventText:
-			content := event.Content
-			if e.display.HideAgentFooter {
-				content = stripAgentFooterLines(content)
-			}
+			content := e.agentText(event.Content)
 			if state.backgroundState() {
 				// Keep accumulating for history/final text, but make no platform
 				// calls (preview, rich card, streaming card or chat chunks).
@@ -8519,7 +8549,16 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// visible narration. Do not append it directly to the previous
 			// segment or render it in a preview; the concatenation would turn
 			// "narration" + "NO_REPLY" into a visible literal marker.
-			if isSilentReply(content) && strings.TrimSpace(strings.Join(textParts, "")) != "" {
+			//
+			// In final mode only text in the marker's own segment counts:
+			// narration before the last tool call or thinking block is not
+			// part of the answer, so a marker that opens the last segment is
+			// the whole answer and the turn stays silent.
+			heldAfter := textParts
+			if finalMode {
+				heldAfter = lastFinalSegment(textParts, finalSegmentStarts)
+			}
+			if isSilentReply(content) && strings.TrimSpace(strings.Join(heldAfter, "")) != "" {
 				pendingSilentSegment = content
 				continue
 			}
@@ -8530,45 +8569,47 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// taken when nothing from the current segment is pending, so
 				// ordering with previously buffered text is preserved.
 				commentaryHandled := false
-				if commentaryPlatform, ok := p.(CommentaryFlushPlatform); ok && commentaryPlatform.SupportsCommentaryFlush() &&
-					event.TextPhase == TextPhaseCommentary && streamCard == nil && !hasRichCard &&
-					segmentStart == len(textParts) && !couldBeSilentPrefix(content) {
-					partialText += content
-					commentaryHandled = true
-					flushAsMessage := !narrationMode
-					if narrationMode {
-						switch narrate(cp, content) {
-						case narrationCarded:
-							lastNarration = content
-							textParts = append(textParts, content)
-							segmentStart = len(textParts)
-						case narrationHeld:
-							textParts = append(textParts, content)
-							segmentStart = len(textParts)
-						case narrationAsMessage:
-							lastNarration = ""
-							flushAsMessage = true
-						}
-					}
-					if flushAsMessage {
-						commentaryFlushActive = true
-						chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
-						partStart := len(textParts)
-						textParts = append(textParts, chunks...)
-						for _, chunk := range chunks {
-							if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
-								slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
-									"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
-								break
+				if !finalMode {
+					if commentaryPlatform, ok := p.(CommentaryFlushPlatform); ok && commentaryPlatform.SupportsCommentaryFlush() &&
+						event.TextPhase == TextPhaseCommentary && streamCard == nil && !hasRichCard &&
+						segmentStart == len(textParts) && !couldBeSilentPrefix(content) {
+						partialText += content
+						commentaryHandled = true
+						flushAsMessage := !narrationMode
+						if narrationMode {
+							switch narrate(cp, content) {
+							case narrationCarded:
+								lastNarration = content
+								textParts = append(textParts, content)
+								segmentStart = len(textParts)
+							case narrationHeld:
+								textParts = append(textParts, content)
+								segmentStart = len(textParts)
+							case narrationAsMessage:
+								lastNarration = ""
+								flushAsMessage = true
 							}
-							segmentStart++
-							commentaryTextSurfaced = true
 						}
-						if commentaryTextSurfaced {
-							sp.discard()
-							silentHold = false
-							slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
-								"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+						if flushAsMessage {
+							commentaryFlushActive = true
+							chunks := SplitMessageCodeFenceAware(content, maxPlatformMessageLen)
+							partStart := len(textParts)
+							textParts = append(textParts, chunks...)
+							for _, chunk := range chunks {
+								if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+									slog.Warn("commentary flush failed; keeping unsent suffix for final fallback",
+										"platform", p.Name(), "part_id", event.PartID, "content_len", len(content), "error", err)
+									break
+								}
+								segmentStart++
+								commentaryTextSurfaced = true
+							}
+							if commentaryTextSurfaced {
+								sp.discard()
+								silentHold = false
+								slog.Debug("commentary flushed", "platform", p.Name(), "part_id", event.PartID,
+									"delivered_chunks", segmentStart-partStart, "total_chunks", len(chunks), "content_len", len(content))
+							}
 						}
 					}
 				}
@@ -8739,8 +8780,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 			// Flush accumulated text segment before permission prompt
+			// (final output mode sends only the answer, at the end).
 			previewActive := sp.canPreview()
-			if len(textParts) > segmentStart {
+			if len(textParts) > segmentStart && !finalMode {
 				if !previewActive {
 					segment := strings.Join(textParts[segmentStart:], "")
 					sendSegment(p, replyCtx, segment)
@@ -8949,19 +8991,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			state.eventsNeedResync = false
 			state.mu.Unlock()
 
-			fullResponse := event.Content
-			if e.display.HideAgentFooter {
-				fullResponse = stripAgentFooterLines(fullResponse)
-			}
+			fullResponse := e.agentText(event.Content)
 			// Rich cards stream every text segment into one body. Some agents put
 			// only the final segment in EventResult after a tool call; finalizing
 			// from that result would erase text already visible in the card and
 			// store an incomplete assistant turn in history.
 			if hasRichCard && partialText != "" {
-				streamedText := partialText
-				if e.display.HideAgentFooter {
-					streamedText = stripAgentFooterLines(streamedText)
-				}
+				streamedText := e.agentText(partialText)
 				if !isSilentReply(fullResponse) && len(streamedText) > len(fullResponse) &&
 					strings.HasSuffix(strings.TrimSpace(streamedText), strings.TrimSpace(fullResponse)) {
 					fullResponse = streamedText
@@ -8970,7 +9006,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// When tool progress is hidden, segmentStart stays 0 and textParts
 			// contains ALL text across tool boundaries. Prefer the full accumulated
 			// text over event.Content which only contains the last assistant segment.
-			if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
+			if finalMode {
+				fullResponse = e.finalAnswer(fullResponse, textParts, finalSegmentStarts)
+			} else if len(textParts) > 0 && segmentStart == 0 && !e.display.ToolMessages {
 				fullResponse = strings.Join(textParts, "")
 			} else if fullResponse == "" && narrationMode && len(textParts) > 0 {
 				// The narration is in the progress card: the answer is what
@@ -8989,7 +9027,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				fullResponse = strings.Join(textParts, "")
 			}
 			if standaloneSilentSegment && isSilentReply(fullResponse) {
-				if narrationMode {
+				if finalMode {
+					// The marker followed text in the answer's own segment:
+					// that text is the answer, as in the other modes.
+					fullResponse = e.finalAnswer("", textParts, finalSegmentStarts)
+				} else if narrationMode {
 					if post := strings.Join(textParts[min(segmentStart, len(textParts)):], ""); strings.TrimSpace(post) != "" {
 						fullResponse = post
 					} else if lastNarration != "" {
@@ -9159,7 +9201,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			// would double-print model/ctx/workdir into the card body.
 			var statusFooter string
 			var legacyStatusFooter string
-			if !isSilent {
+			if !isSilent && !finalMode {
 				contextUsage := replyFooterSessionContextUsage(agentSession)
 				footerContext := replyFooterContextText(contextUsage, e.i18n)
 				if e.showContextIndicator {
@@ -9254,6 +9296,29 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					errText, _ = e.agentErrorReply(event.Error)
 				}
 				e.deliverBackgroundCompletion(state, sessions, session, baseResponse, isSilent, status, errText)
+			} else if finalMode {
+				// Final output: the answer alone, as plain messages.
+				sp.discard()
+				if isSilent {
+					deliveryOutcome = DeliveryNotApplicable
+					slog.Info("silent reply suppressed", "session", session.ID)
+				} else if suppressDuplicate {
+					deliveryOutcome = DeliveryUnknown
+					slog.Debug("EventResult: suppressed duplicate side-channel text", "response_len", len(fullResponse))
+				} else if outbound := strings.TrimSpace(fullResponse); outbound != "" {
+					for i, chunk := range SplitMessageCodeFenceAware(outbound, maxPlatformMessageLen) {
+						if err := sendWorkspaceWithError(p, replyCtx, chunk); err != nil {
+							if i > 0 {
+								recordDelivery(DeliveryUnknown)
+							} else {
+								recordDelivery(deliveryOutcomeForSend(err))
+							}
+							return
+						}
+					}
+				} else {
+					deliveryOutcome = DeliveryNotApplicable
+				}
 			} else {
 				replyStart := time.Now()
 
@@ -9524,7 +9589,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 						compressNotice = fmt.Sprintf("%s (~%dk tokens)", compressNotice, tokenEst/1000)
 					}
 					if !state.backgroundState() {
-						e.send(state.platform, state.replyCtx, compressNotice)
+						e.notice(state.platform, state.replyCtx, MsgCompressing, compressNotice)
 					}
 
 					// Run compress inline while the session is still locked.
@@ -9695,10 +9760,10 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					return e.renderOutgoingContentForWorkspace(queued.platform, content, workspaceDir)
 				}
 				resetNarration()
-				sp = newStreamPreview(previewCfg, queued.platform, queued.replyCtx, e.ctx, queuedRenderer)
+				sp, cp = newTurnPreview(queued.platform, queued.replyCtx, queuedRenderer)
 				sp.setSuppressed(&state.background)
-				cp = newCompactProgressWriter(e.ctx, queued.platform, queued.replyCtx, e.agent.Name(), e.i18n.CurrentLang(), queuedRenderer)
 				cp.setSuppressed(&state.background)
+				finalSegmentStarts = nil
 
 				// Reset streaming card state for the next turn
 				streamCard = nil
@@ -9707,7 +9772,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				cardAnswerText.Reset()
 
 				// Try to create a new streaming card for the queued turn
-				if scp, ok := queued.platform.(StreamingCardPlatform); ok && !state.backgroundState() {
+				if scp, ok := queued.platform.(StreamingCardPlatform); ok && !state.backgroundState() && !finalMode {
 					if sc, err := scp.CreateStreamingCard(e.ctx, queued.replyCtx); err != nil {
 						slog.Warn("streaming card creation failed for queued turn", "error", err)
 					} else {
@@ -9716,7 +9781,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				}
 
 				// Send instant reply for queued turn if no streaming card is active.
-				if !synthetic && e.instantReply.Enabled && streamCard == nil && !state.backgroundState() {
+				if !synthetic && e.instantReply.Enabled && streamCard == nil && !state.backgroundState() && !finalMode {
 					replyContent := e.instantReply.Content
 					if replyContent == "" {
 						replyContent = e.i18n.T(MsgStarting)
@@ -9778,7 +9843,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			if firstEvent && event.ResumeFailure != nil && e.ctx.Err() == nil &&
 				session.clearFailedResume(event.ResumeFailure, lockGen) {
 				sessions.Save()
-				e.send(p, replyCtx, e.i18n.T(MsgSessionResumeReset))
+				e.warnNotice(p, replyCtx, sessionKey, MsgSessionResumeReset, e.i18n.T(MsgSessionResumeReset))
 				// Saving or sending the notice can race with /stop.
 				if state.isStopped() || e.ctx.Err() != nil || !session.ownsBusyLock(lockGen) {
 					sp.discard()
@@ -9859,7 +9924,16 @@ channelClosed:
 		p := state.platform
 		state.mu.Unlock()
 
-		fullResponse := strings.Join(textParts, "")
+		// The same answer selection as the result path: in final mode only
+		// the last segment with text, footers removed.
+		fullResponse := e.agentText(strings.Join(textParts, ""))
+		if finalMode {
+			fullResponse = e.finalAnswer("", textParts, finalSegmentStarts)
+		}
+		if strings.TrimSpace(fullResponse) == "" {
+			sp.discard()
+			return
+		}
 		session.AddHistoryWithMsgID("assistant", fullResponse, msgID)
 		// Persist immediately — this path runs on abnormal channel close,
 		// so deferring the save until the next foreground turn risks losing
@@ -15696,6 +15770,10 @@ func (e *Engine) cmdQuiet(p Platform, msg *Message, args []string) {
 	// /quiet [full|compact|quiet]
 	// Without argument: cycle full → quiet → compact → full.
 	// With argument: set mode directly.
+	if e.finalOutput() {
+		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgDisplayModeFinalFixed))
+		return
+	}
 	var newMode string
 	if len(args) > 0 {
 		switch strings.ToLower(args[0]) {
@@ -21542,6 +21620,9 @@ func (e *Engine) configItems() []configItem {
 				return e.display.Mode
 			},
 			setFunc: func(v string) error {
+				if e.finalOutput() {
+					return fmt.Errorf("display mode is final (set in the config file) and cannot be changed here")
+				}
 				switch v {
 				case "full":
 					e.display.Mode = "full"
