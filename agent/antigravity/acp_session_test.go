@@ -519,7 +519,7 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				end(first, 100, 200, 10)
 			} else if text == "alive" {
 				update(map[string]any{"sessionUpdate": "agent_message_chunk", "content": map[string]any{"type": "text", "text": "ALIVE8767"}})
-				end(request.ID, 1, 2, 3)
+				respond(request.ID, map[string]any{"stopReason": "end_turn", "usage": map[string]any{"inputTokens": 1, "cachedReadTokens": 2, "outputTokens": 3, "thoughtTokens": 4}})
 			} else if len(first) == 0 {
 				first = request.ID
 				many, reverse = text == "many", text == "reverse"
