@@ -96,6 +96,11 @@ func TestProcessCompressEvents_TotalBudgetAndDelivery(t *testing.T) {
 				if !strings.Contains(joined, "TEST_ONLY_FINAL_ERROR") || len(p.messages) < 2 {
 					t.Fatal("final error missing or not split")
 				}
+			case "eof":
+				want := fmt.Sprintf(e.i18n.T(MsgError), "agent process exited during compress")
+				if joined != want {
+					t.Fatalf("eof reply = %q, want %q", joined, want)
+				}
 			default:
 				if len(p.messages) < 2 {
 					t.Fatal("aggregate not bounded and split")
