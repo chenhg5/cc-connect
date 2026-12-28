@@ -513,6 +513,10 @@ type Engine struct {
 	// processInteractiveEvents.
 	autoCompressAllowHeuristic bool
 	resetOnIdle                time.Duration
+	// relaySessionPolicy is read by relay turns and replaced on config reload.
+	// Stored as one atomic snapshot so a reload never races with a turn and a
+	// turn never sees a mode paired with a reset from a different reload.
+	relaySessionPolicy atomic.Pointer[relaySessionPolicy]
 	// autoNameSessions names new sessions after the chat/sender identity of
 	// their first message (config: auto_name_sessions). It is atomic because a
 	// config reload sets it while sessions read it in processMessage.
@@ -1358,6 +1362,65 @@ func (e *Engine) SetResetOnIdle(d time.Duration) {
 		return
 	}
 	e.resetOnIdle = d
+}
+
+// SetRelaySessionPolicy configures how relay turns select their agent session.
+// Empty mode is treated as reuse; a non-positive reset duration disables the
+// age-based rotation.
+func (e *Engine) SetRelaySessionPolicy(mode string, resetAfter time.Duration) {
+	policy := &relaySessionPolicy{mode: "reuse"}
+	if strings.EqualFold(strings.TrimSpace(mode), "fresh") {
+		policy.mode = "fresh"
+	}
+	if resetAfter > 0 {
+		policy.reset = resetAfter
+	}
+	e.relaySessionPolicy.Store(policy)
+}
+
+// relaySessionPolicy is one immutable snapshot of the relay session settings.
+type relaySessionPolicy struct {
+	mode  string
+	reset time.Duration
+}
+
+// prepareRelaySession applies the relay-only session policy while the relay
+// session lock is held. Clearing the ID also makes the live path recycle any
+// idle agent process that still belongs to the old conversation.
+func (e *Engine) prepareRelaySession(session *Session, sessions *SessionManager, agent Agent, relaySessionKey string) {
+	if session == nil || sessions == nil || agent == nil {
+		return
+	}
+	policy := e.relaySessionPolicy.Load()
+	if policy == nil {
+		policy = &relaySessionPolicy{}
+	}
+	mode := policy.mode
+	if mode == "" {
+		mode = "reuse"
+	}
+	reason := ""
+	switch {
+	case mode == "fresh":
+		reason = "mode"
+	case policy.reset > 0 && session.GetAgentSessionID() != "":
+		updated := session.GetUpdatedAt()
+		if !updated.IsZero() && time.Since(updated) >= policy.reset {
+			reason = "idle"
+		}
+	}
+	if reason == "" {
+		return
+	}
+	slog.Info("relay: starting fresh agent session",
+		"relay_key", relaySessionKey,
+		"mode", mode,
+		"reason", reason,
+	)
+	if session.GetAgentSessionID() != "" {
+		session.SetAgentSessionID("", agent.Name())
+		sessions.Save()
+	}
 }
 
 // SetAgentSessionIdleTimeout 配置单轮正常结束后的 live agent 空闲关闭时间。
@@ -15810,15 +15873,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
@@ -22455,6 +22518,7 @@ func (e *Engine) HandleRelayLive(ctx context.Context, fromProject, sourceSession
 	if err != nil {
 		return "", err
 	}
+	e.prepareRelaySession(session, sessions, agent, relaySessionKey)
 
 	iKey := platformName + ":" + chatID + "#relay:" + fromProject
 	if workspaceDir != "" {
@@ -22470,9 +22534,39 @@ func (e *Engine) HandleRelayLive(ctx context.Context, fromProject, sourceSession
 		ReplyCtx:   replyCtx,
 	}
 	prevHistLen := session.HistoryLen()
-	e.processInteractiveMessageWith(platform, msg, session, agent, sessions, iKey, workspaceDir, sourceSessionKey, sourceSessionKey, lockGen)
-	stopped := e.takeRelayStopped(iKey)
-	e.cleanupInteractiveState(iKey)
+
+	// processInteractiveMessageWith is where the turn actually runs (it has no
+	// ctx parameter and is not itself cancellable), so it must execute in its
+	// own goroutine for the relayLiveTimeout safety deadline (see Send in
+	// relay.go) to have any effect. Without this, ctx's deadline only bounded
+	// waitForRelaySessionLock above — once the lock was acquired, a stuck
+	// turn could still block this call (and its synchronous caller) forever.
+	//
+	// The goroutine owns releasing the session lock, posting the live
+	// progress card, and the takeRelayStopped/cleanupInteractiveState
+	// bookkeeping exactly as before, whether or not this call is still
+	// waiting on it — so a turn that outlives the deadline keeps delivering
+	// progress to the target platform and cleans itself up normally; this
+	// select only stops the synchronous wait, it does not kill the turn.
+	resultCh := make(chan relayLiveTurnResult, 1)
+	go func() {
+		e.processInteractiveMessageWith(platform, msg, session, agent, sessions, iKey, workspaceDir, sourceSessionKey, sourceSessionKey, lockGen)
+		stopped := e.takeRelayStopped(iKey)
+		e.cleanupInteractiveState(iKey)
+		// cleanupInteractiveState runs before the send (matching the original
+		// synchronous ordering) so a caller that wins the select below never
+		// observes history/session state before cleanup has run.
+		resultCh <- relayLiveTurnResult{stopped: stopped}
+	}()
+
+	var stopped bool
+	select {
+	case result := <-resultCh:
+		stopped = result.stopped
+	case <-ctx.Done():
+		return "", fmt.Errorf("relay live: %w (turn is still running in the background; check the target chat or use /stop)", ctx.Err())
+	}
+
 	if session.HistoryLen() < prevHistLen+2 {
 		if stopped {
 			return "", fmt.Errorf("relay live: stopped")
@@ -22484,6 +22578,12 @@ func (e *Engine) HandleRelayLive(ctx context.Context, fromProject, sourceSession
 		return "", fmt.Errorf("relay live: empty response")
 	}
 	return history[0].Content, nil
+}
+
+// relayLiveTurnResult carries the outcome of a backgrounded live-relay turn
+// back to HandleRelayLive's synchronous wait.
+type relayLiveTurnResult struct {
+	stopped bool
 }
 
 // HandleRelay processes a relay message synchronously: starts or resumes a
@@ -22506,6 +22606,7 @@ func (e *Engine) handleRelay(ctx context.Context, fromProject, sourceSessionKey,
 		}
 		return "", err
 	}
+	e.prepareRelaySession(session, sessions, agent, relaySessionKey)
 	lockHeld := true
 	defer func() {
 		if lockHeld {

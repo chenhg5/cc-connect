@@ -20,6 +20,83 @@ func TestRelayManager_DefaultTimeout(t *testing.T) {
 	}
 }
 
+func TestPrepareRelaySessionPolicy(t *testing.T) {
+	sessions := NewSessionManager("")
+	session := sessions.GetOrCreateActive("relay:test")
+	session.SetAgentSessionID("existing", "stub")
+	agent := &stubAgent{}
+
+	e := NewEngine("target", agent, nil, "", LangEnglish)
+	e.SetRelaySessionPolicy("reuse", 0)
+	e.prepareRelaySession(session, sessions, agent, "relay:key")
+	if got := session.GetAgentSessionID(); got != "existing" {
+		t.Fatalf("reuse cleared agent session ID: %q", got)
+	}
+
+	e.SetRelaySessionPolicy("fresh", 0)
+	e.prepareRelaySession(session, sessions, agent, "relay:key")
+	if got := session.GetAgentSessionID(); got != "" {
+		t.Fatalf("fresh kept agent session ID: %q", got)
+	}
+
+	session.SetAgentSessionID("recent", "stub")
+	session.mu.Lock()
+	session.UpdatedAt = time.Now()
+	session.mu.Unlock()
+	e.SetRelaySessionPolicy("reuse", time.Hour)
+	e.prepareRelaySession(session, sessions, agent, "relay:key")
+	if got := session.GetAgentSessionID(); got != "recent" {
+		t.Fatalf("non-expired reset cleared agent session ID: %q", got)
+	}
+
+	session.mu.Lock()
+	session.UpdatedAt = time.Now().Add(-2 * time.Hour)
+	session.mu.Unlock()
+	e.prepareRelaySession(session, sessions, agent, "relay:key")
+	if got := session.GetAgentSessionID(); got != "" {
+		t.Fatalf("expired reset kept agent session ID: %q", got)
+	}
+}
+
+// TestPrepareRelaySessionPolicyConcurrentReload pins the race fix: a config
+// reload (SetRelaySessionPolicy) running while relay turns call
+// prepareRelaySession must not race on the policy fields.
+func TestPrepareRelaySessionPolicyConcurrentReload(t *testing.T) {
+	agent := &stubAgent{}
+	e := NewEngine("target", agent, nil, "", LangEnglish)
+	e.SetRelaySessionPolicy("reuse", time.Hour)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.SetRelaySessionPolicy("fresh", 0)
+			} else {
+				e.SetRelaySessionPolicy("reuse", time.Minute)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			sessions := NewSessionManager("")
+			session := sessions.GetOrCreateActive("relay:test")
+			session.SetAgentSessionID("existing", "stub")
+			e.prepareRelaySession(session, sessions, agent, "relay:key")
+		}
+		close(done)
+	}()
+	wg.Wait()
+}
+
 func TestRelayManager_RelayContextHonorsConfiguredTimeout(t *testing.T) {
 	rm := NewRelayManager("")
 	rm.SetTimeout(3 * time.Second)
@@ -49,6 +126,24 @@ func TestRelayManager_RelayContextDisablesTimeoutAtZero(t *testing.T) {
 	}
 	if _, ok := ctx.Deadline(); ok {
 		t.Fatal("expected no deadline when timeout is disabled")
+	}
+}
+
+func TestRelayManager_LiveRelayHasBoundedFallback(t *testing.T) {
+	rm := NewRelayManager("")
+	ctx, cancel := context.WithTimeout(context.Background(), relayLiveTimeout+time.Hour)
+	defer cancel()
+
+	ctx, liveCancel := rm.relayLiveContext(ctx)
+	defer liveCancel()
+
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		t.Fatal("expected a deadline for live relay fallback")
+	}
+	remaining := time.Until(deadline)
+	if remaining <= 0 || remaining > relayLiveTimeout {
+		t.Fatalf("live relay deadline remaining = %v, want within (0, %v]", remaining, relayLiveTimeout)
 	}
 }
 
@@ -893,6 +988,55 @@ func TestStopRelayTurnsOnlyStopsMatchingChatIncludingWorkspacePrefix(t *testing.
 	}
 	if e.interactiveStates["feishu:chat-2#relay:source"] == nil {
 		t.Fatal("relay state for another chat was stopped")
+	}
+}
+
+// TestHandleRelayLive_CtxDeadlineUnblocksCallerWithoutKillingTheTurn pins the
+// fix for the live relay safety deadline: ctx's deadline must actually bound
+// HandleRelayLive's own wait, not only waitForRelaySessionLock above it. The
+// session here never receives an EventResult, so without the fix this call
+// would block indefinitely (processInteractiveMessageWith has no ctx
+// parameter and cannot be cancelled). The turn is left running in the
+// background exactly as documented; feeding the result afterward proves the
+// background goroutine still completes, unlocks the session, and does not
+// leak or panic once the caller has already given up.
+func TestHandleRelayLive_CtxDeadlineUnblocksCallerWithoutKillingTheTurn(t *testing.T) {
+	platform := &relayVisibilityPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
+	session := newControllableSession("hanging-live-session")
+	e := NewEngine("target", &controllableAgent{nextSession: session}, []Platform{platform}, "", LangEnglish)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	start := time.Now()
+	_, err := e.HandleRelayLive(ctx, "source", "feishu:chat-1:user", "hello")
+	elapsed := time.Since(start)
+
+	if err == nil || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("HandleRelayLive() error = %v, want context.DeadlineExceeded", err)
+	}
+	if elapsed > 300*time.Millisecond {
+		t.Fatalf("HandleRelayLive() took %v to return after a 20ms deadline; the turn's own run must not block the caller", elapsed)
+	}
+
+	// The turn is still running in the background; let it finish and confirm
+	// the session lock and interactive state are released normally instead of
+	// being stuck because the caller stopped waiting on it.
+	session.events <- Event{Type: EventResult, Content: "late result", Done: true}
+
+	relaySessionKey := "relay:source:feishu:chat-1"
+	deadline := time.After(time.Second)
+	for {
+		s := e.sessions.GetOrCreateActive(relaySessionKey)
+		if lockGen, ok := s.TryLock(); ok {
+			s.Unlock(lockGen)
+			break
+		}
+		select {
+		case <-deadline:
+			t.Fatal("relay session lock was never released after the backgrounded turn finished")
+		case <-time.After(5 * time.Millisecond):
+		}
 	}
 }
 
