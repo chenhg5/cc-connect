@@ -10587,7 +10587,7 @@ func TestDrainEventsClosedChannel(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		drainEvents(ch)
+		drainEventsExceptSubagents(ch)
 		close(done)
 	}()
 
@@ -10595,7 +10595,7 @@ func TestDrainEventsClosedChannel(t *testing.T) {
 	case <-done:
 		// ok — returned promptly
 	case <-time.After(2 * time.Second):
-		t.Fatal("drainEvents did not return on closed channel (infinite loop)")
+		t.Fatal("drainEventsExceptSubagents did not return on closed channel (infinite loop)")
 	}
 }
 
@@ -10606,7 +10606,7 @@ func TestDrainEventsOpenChannel(t *testing.T) {
 
 	done := make(chan struct{})
 	go func() {
-		drainEvents(ch)
+		drainEventsExceptSubagents(ch)
 		close(done)
 	}()
 
@@ -10614,7 +10614,7 @@ func TestDrainEventsOpenChannel(t *testing.T) {
 	case <-done:
 		// ok
 	case <-time.After(2 * time.Second):
-		t.Fatal("drainEvents did not return on open channel with buffered events")
+		t.Fatal("drainEventsExceptSubagents did not return on open channel with buffered events")
 	}
 
 	// Channel should now be empty.

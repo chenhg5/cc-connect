@@ -412,6 +412,7 @@ type Engine struct {
 	speech                SpeechCfg
 	tts                   *TTSCfg
 	display               DisplayCfg
+	displayMu             sync.RWMutex // guards display writes and off-turn reads: updateDisplay, displaySnapshot
 	injectSender          bool
 	sentAtCfg             atomic.Pointer[sentAtConfig]
 	attachmentSendEnabled bool
@@ -783,6 +784,10 @@ type interactiveState struct {
 	// before the next foreground turn's reply.
 	unsolicitedFlushDone chan struct{}
 
+	// subagents holds this conversation's subagent progress cards; see
+	// subagent_cards.go. Created on the first subagent event.
+	subagents *subagentCards
+
 	// agentSessionIdleCancel 取消当前会话的 idle 关闭计时器。
 	agentSessionIdleCancel context.CancelFunc
 	agentSessionIdleToken  uint64
@@ -1079,8 +1084,8 @@ func (s *interactiveState) isStopped() bool {
 
 func (s *interactiveState) markStopped() {
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if s.stopped {
+		s.mu.Unlock()
 		return
 	}
 	s.stopped = true
@@ -1088,6 +1093,13 @@ func (s *interactiveState) markStopped() {
 		s.stopCh = make(chan struct{})
 	}
 	close(s.stopCh)
+	subagents := s.subagents
+	s.mu.Unlock()
+	// The agent session is going away, and its subagents with it: close
+	// their cards rather than leave them running.
+	if subagents != nil {
+		subagents.interrupt()
+	}
 }
 
 // resolve safely closes the Resolved channel exactly once.
@@ -1261,7 +1273,23 @@ func (e *Engine) SetTTSSaveFunc(fn func(mode string) error) {
 
 // SetDisplayConfig overrides the default truncation settings.
 func (e *Engine) SetDisplayConfig(cfg DisplayCfg) {
-	e.display = cfg
+	e.updateDisplay(func(d *DisplayCfg) { *d = cfg })
+}
+
+// updateDisplay changes the display options under displayMu, so goroutines
+// that read them with displaySnapshot never see a write in progress.
+func (e *Engine) updateDisplay(fn func(d *DisplayCfg)) {
+	e.displayMu.Lock()
+	defer e.displayMu.Unlock()
+	fn(&e.display)
+}
+
+// displaySnapshot returns a copy of the display options, read under
+// displayMu.
+func (e *Engine) displaySnapshot() DisplayCfg {
+	e.displayMu.RLock()
+	defer e.displayMu.RUnlock()
+	return e.display
 }
 
 // SetInstantReply configures the immediate confirmation reply.
@@ -3107,6 +3135,10 @@ func (e *Engine) Stop() error {
 	if e.observeCancel != nil {
 		e.observeCancel()
 	}
+
+	// Let the subagent card workers close their open cards while the
+	// platforms can still edit them.
+	e.awaitSubagentCards()
 
 	// Stop platforms after cancellation so they can unwind against the closed
 	// context. This also unblocks turns sitting in a platform Send.
@@ -5738,7 +5770,7 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 	needResync := state.eventsNeedResync
 	state.mu.Unlock()
 	if needResync {
-		drainEvents(state.agentSession.Events())
+		e.drainEventsKeepSubagents(state, state.agentSession.Events())
 	}
 
 	state.mu.Lock()
@@ -7265,16 +7297,20 @@ func (e *Engine) scheduleUnsolicitedReaderRecovery(state *interactiveState, sess
 				valid := current == state && state.unsolicitedTimedOutDone == done &&
 					as != nil && as.Alive() && !state.stopped && state.eventsNeedResync &&
 					state.unsolicitedCancel == nil && len(state.pendingMessages) == 0
+				var subagentEvents []Event
 				if valid {
 					// The old reader has exited and this goroutine owns the
 					// session lock, so no foreground consumer can race with resync.
-					drainEvents(as.Events())
+					// Subagent events are no leftovers; they go to their cards
+					// once state.mu is released.
+					subagentEvents = drainEventsExceptSubagents(as.Events())
 					state.eventsNeedResync = false
 					state.unsolicitedTimedOutDone = nil
 				}
 				state.unsolicitedRecoveryScheduled = false
 				state.mu.Unlock()
 				if valid {
+					e.handleSubagentEvents(state, subagentEvents)
 					e.startUnsolicitedReader(state, session, sessions, sessionKey, workspaceDir)
 					e.scheduleAgentSessionIdleClose(sessionKey, state)
 				}
@@ -7413,14 +7449,21 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 			// could relay (or worse, respond to) an event that belongs to
 			// the incoming foreground turn. The caller has already set
 			// eventsNeedResync on timeout, so any buffered events will be
-			// drained before the foreground turn reads them.
+			// drained before the foreground turn reads them. A subagent
+			// event is the exception: it belongs to no turn, so it still
+			// goes to its card.
 			select {
 			case <-ctx.Done():
-				slog.Warn("unsolicited reader: event received after cancellation, dropping",
-					"session", sessionKey, "event_type", event.Type)
-				state.mu.Lock()
-				state.eventsNeedResync = true
-				state.mu.Unlock()
+				if event.Type == EventSubagent {
+					// A lost finish would leave its card running.
+					e.handleSubagentEvent(state, event)
+				} else {
+					slog.Warn("unsolicited reader: event received after cancellation, dropping",
+						"session", sessionKey, "event_type", event.Type)
+					state.mu.Lock()
+					state.eventsNeedResync = true
+					state.mu.Unlock()
+				}
 				flushPartial("cancelled")
 				return
 			default:
@@ -7428,6 +7471,14 @@ func (e *Engine) runUnsolicitedReader(ctx context.Context, cancel context.Cancel
 
 			if event.Type == EventGoal {
 				e.relayGoalEvent(state, session, sessions, event)
+				continue
+			}
+
+			// A subagent working past the turn that spawned it is not a turn
+			// of its own: it has its own card, and the turn that reports on
+			// it opens once the main agent is notified.
+			if event.Type == EventSubagent {
+				e.handleSubagentEvent(state, event)
 				continue
 			}
 			// Mark workspace active on first event.
@@ -8177,6 +8228,9 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				break
 			}
 			e.relayModelSwitch(p, replyCtx, sessionKey, event.ModelSwitch)
+
+		case EventSubagent:
+			e.handleSubagentEvent(state, event)
 
 		case EventHookRejected:
 			// Claude Code emits this between a Stop-hook-rejected draft and its
@@ -9605,7 +9659,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 				// EventResult and Send(), the only buffered events would be
 				// stale leftovers (e.g. a deferred EventError from cmd.Wait()).
 				if !queued.alreadySent {
-					drainEvents(agentSession.Events())
+					e.drainEventsKeepSubagents(state, agentSession.Events())
 				}
 
 				if pendingSend != nil {
@@ -10149,14 +10203,13 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		e.stopUnsolicitedReader(state)
 		e.cancelAgentSessionIdleClose(state)
 		if !queued.alreadySent {
-			drainEvents(as.Events())
+			e.drainEventsKeepSubagents(state, as.Events())
 		}
 		state.mu.Lock()
 		state.steerStarting = true
 		state.steerAdmissionClosed = true
 		state.steerHandoff = true
 		state.mu.Unlock()
-
 		sendDone := make(chan error, 1)
 		// Commit the dequeue and launch Send while restart cleanup cannot
 		// migrate the queue. If ownership changed, the reserved item is
@@ -15716,19 +15769,15 @@ func (e *Engine) cmdQuiet(p Platform, msg *Message, args []string) {
 		}
 	}
 
-	e.display.Mode = newMode
-	switch newMode {
-	case "compact", "quiet":
-		e.display.ThinkingMessages = false
-		e.display.ToolMessages = false
-	default:
-		e.display.ThinkingMessages = true
-		e.display.ToolMessages = true
-	}
+	showSteps := newMode != "compact" && newMode != "quiet"
+	e.updateDisplay(func(d *DisplayCfg) {
+		d.Mode = newMode
+		d.ThinkingMessages = showSteps
+		d.ToolMessages = showSteps
+	})
 
 	if e.displaySaveFunc != nil {
-		tm := e.display.ThinkingMessages
-		tool := e.display.ToolMessages
+		tm, tool := showSteps, showSteps
 		if err := e.displaySaveFunc(&newMode, &tm, nil, nil, &tool); err != nil {
 			slog.Error("failed to persist display config after /quiet", "error", err)
 		}
@@ -16205,7 +16254,7 @@ func (e *Engine) runCompress(state *interactiveState, session *Session, sessions
 	state.replyCtx = replyCtx
 	state.mu.Unlock()
 
-	drainEvents(state.agentSession.Events())
+	e.drainEventsKeepSubagents(state, state.agentSession.Events())
 
 	compressor, ok := e.agent.(ContextCompressor)
 	if !ok || compressor.CompressCommand() == "" {
@@ -16313,6 +16362,8 @@ func (e *Engine) processCompressEvents(state *interactiveState, session *Session
 		}
 
 		switch event.Type {
+		case EventSubagent:
+			e.handleSubagentEvent(state, event)
 		case EventText:
 			if !auto && event.Content != "" {
 				textParts = append(textParts, event.Content)
@@ -18196,28 +18247,6 @@ func (e *Engine) sendRaw(p Platform, replyCtx any, content string) {
 		return
 	}
 	_ = e.sendAlreadyRenderedWithError(p, replyCtx, content)
-}
-
-// drainEvents discards any buffered events from the channel.
-// Called before a new turn to prevent stale events from a previous turn's
-// agent process from being mistaken for the new turn's response.
-func drainEvents(ch <-chan Event) {
-	drained := 0
-	for {
-		select {
-		case _, ok := <-ch:
-			if !ok {
-				// Channel is closed; stop immediately to avoid an infinite loop.
-				return
-			}
-			drained++
-		default:
-			if drained > 0 {
-				slog.Warn("drained stale events from previous turn", "count", drained)
-			}
-			return
-		}
-	}
 }
 
 // replyWithError applies outgoing rate limiting and p.Reply.
@@ -21543,20 +21572,18 @@ func (e *Engine) configItems() []configItem {
 			},
 			setFunc: func(v string) error {
 				switch v {
-				case "full":
-					e.display.Mode = "full"
-					e.display.ThinkingMessages = true
-					e.display.ToolMessages = true
-				case "compact", "quiet":
-					e.display.Mode = v
-					e.display.ThinkingMessages = false
-					e.display.ToolMessages = false
+				case "full", "compact", "quiet":
 				default:
 					return fmt.Errorf("must be full, compact, or quiet")
 				}
+				showSteps := v == "full"
+				e.updateDisplay(func(d *DisplayCfg) {
+					d.Mode = v
+					d.ThinkingMessages = showSteps
+					d.ToolMessages = showSteps
+				})
 				if e.displaySaveFunc != nil {
-					tm := e.display.ThinkingMessages
-					tool := e.display.ToolMessages
+					tm, tool := showSteps, showSteps
 					return e.displaySaveFunc(&v, &tm, nil, nil, &tool)
 				}
 				return nil
@@ -21574,7 +21601,7 @@ func (e *Engine) configItems() []configItem {
 				if err != nil {
 					return fmt.Errorf("invalid boolean: %s", v)
 				}
-				e.display.ThinkingMessages = b
+				e.updateDisplay(func(d *DisplayCfg) { d.ThinkingMessages = b })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, &b, nil, nil, nil)
 				}
@@ -21596,7 +21623,7 @@ func (e *Engine) configItems() []configItem {
 				if n < 0 {
 					return fmt.Errorf("value must be >= 0")
 				}
-				e.display.ThinkingMaxLen = n
+				e.updateDisplay(func(d *DisplayCfg) { d.ThinkingMaxLen = n })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, nil, &n, nil, nil)
 				}
@@ -21615,7 +21642,7 @@ func (e *Engine) configItems() []configItem {
 				if err != nil {
 					return fmt.Errorf("invalid boolean: %s", v)
 				}
-				e.display.ToolMessages = b
+				e.updateDisplay(func(d *DisplayCfg) { d.ToolMessages = b })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, nil, nil, nil, &b)
 				}
@@ -21637,7 +21664,7 @@ func (e *Engine) configItems() []configItem {
 				if n < 0 {
 					return fmt.Errorf("value must be >= 0")
 				}
-				e.display.ToolMaxLen = n
+				e.updateDisplay(func(d *DisplayCfg) { d.ToolMaxLen = n })
 				if e.displaySaveFunc != nil {
 					return e.displaySaveFunc(nil, nil, nil, &n, nil)
 				}
