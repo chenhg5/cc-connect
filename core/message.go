@@ -596,6 +596,10 @@ type Event struct {
 const (
 	TextPhaseCommentary  = "commentary"
 	TextPhaseFinalAnswer = "final_answer"
+	// TextPhaseInferredMetadataKey marks a text event from an agent that
+	// omitted provider phase metadata (e.g. older OpenCode servers). The
+	// engine may then infer the answer boundary at tool calls.
+	TextPhaseInferredMetadataKey = "_cc_text_phase_inferred"
 )
 
 // HistoryEntry is one turn in a conversation.

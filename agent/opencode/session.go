@@ -963,12 +963,23 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 			s.seenTextParts[partID] = struct{}{}
 			s.textPartsMu.Unlock()
 		}
+		phase := opencodeTextPhase(metadata)
+		eventMetadata := metadata
+		if phase == "" && !synthetic {
+			// Older OpenCode servers omit provider phase metadata. Tag the
+			// event so the engine can infer narration before tool calls.
+			eventMetadata = make(map[string]any, len(metadata)+1)
+			for k, v := range metadata {
+				eventMetadata[k] = v
+			}
+			eventMetadata[core.TextPhaseInferredMetadataKey] = true
+		}
 		evt := core.Event{
 			Type:      core.EventText,
 			Content:   text,
 			PartID:    partID,
-			TextPhase: opencodeTextPhase(metadata),
-			Metadata:  metadata,
+			TextPhase: phase,
+			Metadata:  eventMetadata,
 			Synthetic: synthetic,
 		}
 		select {

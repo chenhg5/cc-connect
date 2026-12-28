@@ -396,6 +396,11 @@ func TestStepBufferedFinalAnswer(t *testing.T) {
 	if events[1].Type != core.EventText || events[1].Content != "here is the answer" {
 		t.Fatalf("event[1] = %+v, want final answer EventText", events[1])
 	}
+	for i, evt := range events {
+		if inferred, _ := evt.Metadata[core.TextPhaseInferredMetadataKey].(bool); !inferred {
+			t.Fatalf("event[%d] missing inferred phase marker: %+v", i, evt.Metadata)
+		}
+	}
 
 	if !s.sendFinalResult() {
 		t.Fatal("sendFinalResult() = false, want true")
@@ -500,6 +505,9 @@ func TestOpencodeSessionHandleTextPreservesPhaseAndDeduplicatesPart(t *testing.T
 		}
 		if event.PartID != "prt_commentary" || event.TextPhase != core.TextPhaseCommentary {
 			t.Fatalf("part identity = (%q, %q), want commentary part", event.PartID, event.TextPhase)
+		}
+		if _, ok := event.Metadata[core.TextPhaseInferredMetadataKey]; ok {
+			t.Fatalf("explicit phase event must not be tagged as inferred: %+v", event.Metadata)
 		}
 	case <-time.After(time.Second):
 		t.Fatal("timed out waiting for text event")

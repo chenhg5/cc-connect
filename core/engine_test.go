@@ -2418,6 +2418,73 @@ func TestProcessInteractiveEvents_HiddenToolsExcludeNarrationFromStreamedAnswer(
 	}
 }
 
+// TestProcessInteractiveEvents_NoPhaseMetadataExcludesNarration covers streams
+// without phase metadata (e.g. older OpenCode servers): pre-tool narration
+// must not leak into the outbound final reply or the saved history.
+func TestProcessInteractiveEvents_NoPhaseMetadataExcludesNarration(t *testing.T) {
+	for _, mode := range []string{"full", "quiet"} {
+		for _, narrationBeforeTool := range []bool{true, false} {
+			name := mode + "/before-tool"
+			if !narrationBeforeTool {
+				name = mode + "/after-tool"
+			}
+			t.Run(name, func(t *testing.T) {
+				p := &stubPlatformEngine{n: "telegram"}
+				e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+				e.SetDisplayConfig(DisplayCfg{Mode: mode, ThinkingMessages: false, ToolMessages: false})
+				sessionKey := "telegram:user1"
+				session := e.sessions.GetOrCreateActive(sessionKey)
+				agentSession := newControllableSession("s1")
+				state := &interactiveState{
+					agentSession: agentSession,
+					platform:     p,
+					replyCtx:     "ctx-1",
+				}
+				e.interactiveStates[sessionKey] = state
+
+				const narration = "I will check the config first."
+				const answer = "The answer is 42."
+				inferred := map[string]any{TextPhaseInferredMetadataKey: true}
+				if narrationBeforeTool {
+					agentSession.events <- Event{Type: EventText, Content: narration, Metadata: inferred}
+				}
+				agentSession.events <- Event{Type: EventToolUse, ToolName: "Bash", ToolInput: "echo hi"}
+				agentSession.events <- Event{Type: EventToolResult, ToolName: "Bash", ToolResult: "hi"}
+				if !narrationBeforeTool {
+					agentSession.events <- Event{Type: EventText, Content: narration, Metadata: inferred}
+				}
+				agentSession.events <- Event{Type: EventText, Content: answer, Metadata: inferred}
+				agentSession.events <- Event{Type: EventResult, Content: answer, Done: true}
+
+				e.processInteractiveEvents(state, session, e.sessions, sessionKey, "m1", time.Now(), nil, nil, nil, 0)
+
+				history := session.GetHistory(0)
+				if len(history) == 0 {
+					t.Fatal("no assistant history recorded")
+				}
+				final := history[len(history)-1].Content
+				if strings.Contains(final, narration) {
+					t.Fatalf("saved history leaked narration: %q", final)
+				}
+				if !strings.Contains(final, answer) {
+					t.Fatalf("saved history = %q, want answer %q", final, answer)
+				}
+				sent := p.getSent()
+				if len(sent) == 0 {
+					t.Fatal("no outbound messages sent")
+				}
+				last := sent[len(sent)-1]
+				if strings.Contains(last, narration) {
+					t.Fatalf("outbound final reply leaked narration: %q", last)
+				}
+				if !strings.Contains(last, answer) {
+					t.Fatalf("outbound final reply = %q, want answer %q", last, answer)
+				}
+			})
+		}
+	}
+}
+
 func TestProcessInteractiveEvents_CompactProgressCoalescesThinkingAndToolUse(t *testing.T) {
 	p := &stubCompactProgressPlatform{stubPlatformEngine: stubPlatformEngine{n: "feishu"}}
 	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)

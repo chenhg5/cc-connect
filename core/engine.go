@@ -7704,6 +7704,7 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 	answerBoundaryActive := false   // true once commentary or final_answer established an answer boundary
 	answerPhaseSeen := false        // true once final_answer phase text followed the boundary
 	answerAfterCommentary := false  // true while the latest text phase was commentary
+	phaseInferredStream := false    // true once a phase-less agent text event was tagged as inferred
 	var pendingSilentSegment string // hold a possible final marker until the next event
 	silentHold := false             // true while accumulated segment text could still resolve to a bare NO_REPLY marker
 	toolCount := 0
@@ -8245,6 +8246,13 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 
 		case EventToolUse:
 			toolCount++
+			if phaseInferredStream && !answerPhaseSeen {
+				// Streams without phase metadata (e.g. older OpenCode servers)
+				// cannot mark commentary explicitly; text accumulated before a
+				// tool call is narration, so start the answer boundary here.
+				answerBoundary = len(textParts)
+				answerBoundaryActive = true
+			}
 			if state.backgroundState() {
 				break
 			}
@@ -8468,6 +8476,15 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 			}
 
 		case EventText:
+			if event.Metadata != nil {
+				if inferred, _ := event.Metadata[TextPhaseInferredMetadataKey].(bool); inferred {
+					phaseInferredStream = true
+					if toolCount > 0 && !answerPhaseSeen && !answerBoundaryActive {
+						answerBoundary = len(textParts)
+						answerBoundaryActive = true
+					}
+				}
+			}
 			switch event.TextPhase {
 			case TextPhaseCommentary:
 				answerAfterCommentary = true
