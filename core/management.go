@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,13 +64,14 @@ type ManagementServer struct {
 	getProjectConfig     func(projectName string) map[string]any
 	saveProviderRefs     func(projectName string, refs []string) error
 	configFilePath       string
+	configView           func(string) (string, error)
 	getGlobalSettings    func() map[string]any
 	saveGlobalSettings   func(map[string]any) error
 
 	// Global provider callbacks (set by cmd/cc-connect)
 	listGlobalProviders  func() ([]GlobalProviderInfo, error)
 	addGlobalProvider    func(GlobalProviderInfo) error
-	updateGlobalProvider func(name string, info GlobalProviderInfo) error
+	updateGlobalProvider func(name string, info GlobalProviderInfo, presence ProviderUpdatePresence) error
 	removeGlobalProvider func(name string) error
 	fetchPresets         func() (*ProviderPresetsResponse, error)
 	fetchSkillPresets    func() (*SkillPresetsResponse, error)
@@ -118,6 +120,10 @@ func (m *ManagementServer) SetConfigFilePath(path string) {
 	m.configFilePath = path
 }
 
+func (m *ManagementServer) SetRedactedConfigView(fn func(string) (string, error)) {
+	m.configView = fn
+}
+
 func (m *ManagementServer) SetSaveProjectSettings(fn func(string, ProjectSettingsUpdate) error) {
 	m.saveProjectSettings = fn
 }
@@ -142,10 +148,12 @@ func (m *ManagementServer) SetSaveGlobalSettings(fn func(map[string]any) error) 
 type GlobalProviderInfo struct {
 	Name       string            `json:"name"`
 	APIKey     string            `json:"api_key,omitempty"`
+	APIKeySet  bool              `json:"api_key_set"`
 	BaseURL    string            `json:"base_url,omitempty"`
 	Model      string            `json:"model,omitempty"`
 	Thinking   string            `json:"thinking,omitempty"`
 	Env        map[string]string `json:"env,omitempty"`
+	EnvKeys    []string          `json:"env_keys,omitempty"`
 	AgentTypes []string          `json:"agent_types,omitempty"`
 	Models     []struct {
 		Model string `json:"model"`
@@ -165,8 +173,10 @@ type GlobalModelEntry struct {
 
 // GlobalCodexConfig holds Codex-specific provider settings for the management API.
 type GlobalCodexConfig struct {
-	WireAPI     string            `json:"wire_api,omitempty"`
-	HTTPHeaders map[string]string `json:"http_headers,omitempty"`
+	EnvKey         string            `json:"env_key,omitempty"`
+	WireAPI        string            `json:"wire_api,omitempty"`
+	HTTPHeaders    map[string]string `json:"http_headers,omitempty"`
+	HTTPHeaderKeys []string          `json:"http_header_keys,omitempty"`
 }
 
 func (m *ManagementServer) SetListGlobalProviders(fn func() ([]GlobalProviderInfo, error)) {
@@ -175,7 +185,15 @@ func (m *ManagementServer) SetListGlobalProviders(fn func() ([]GlobalProviderInf
 func (m *ManagementServer) SetAddGlobalProvider(fn func(GlobalProviderInfo) error) {
 	m.addGlobalProvider = fn
 }
-func (m *ManagementServer) SetUpdateGlobalProvider(fn func(string, GlobalProviderInfo) error) {
+
+// ProviderUpdatePresence distinguishes an omitted write-only field from an
+// explicit replacement or clear. The storage callback merges under its lock.
+type ProviderUpdatePresence struct {
+	APIKey, Env, BaseURL, Endpoints      bool
+	Codex, CodexHTTPHeaders, CodexEnvKey bool
+}
+
+func (m *ManagementServer) SetUpdateGlobalProvider(fn func(string, GlobalProviderInfo, ProviderUpdatePresence) error) {
 	m.updateGlobalProvider = fn
 }
 func (m *ManagementServer) SetRemoveGlobalProvider(fn func(string) error) {
@@ -198,6 +216,7 @@ type CCSwitchProviderInfo struct {
 	ImportName string `json:"import_name,omitempty"`
 	AppType    string `json:"app_type"`
 	APIKey     string `json:"api_key,omitempty"`
+	APIKeySet  bool   `json:"api_key_set"`
 	BaseURL    string `json:"base_url,omitempty"`
 	Model      string `json:"model,omitempty"`
 	IsCurrent  bool   `json:"is_current"`
@@ -286,6 +305,7 @@ func (m *ManagementServer) buildHandler(mux *http.ServeMux) http.Handler {
 
 	// Bridge
 	mux.HandleFunc(prefix+"/bridge/adapters", m.wrap(m.handleBridgeAdapters))
+	mux.HandleFunc(prefix+"/bridge-ticket", m.wrap(m.handleBridgeTicket))
 
 	// Static file serving for cc-connect-web (SPA)
 	return m.withStaticFallback(mux)
@@ -482,7 +502,6 @@ func (m *ManagementServer) handleStatus(w http.ResponseWriter, r *http.Request) 
 		bridgeStatus["last_error"] = m.bridgeServer.LastError()
 		bridgeStatus["port"] = m.bridgeServer.port
 		bridgeStatus["path"] = m.bridgeServer.path
-		bridgeStatus["token"] = m.bridgeServer.token
 		bridgeStatus["token_set"] = m.bridgeServer.token != ""
 	}
 	resp["bridge"] = bridgeStatus
@@ -553,9 +572,25 @@ func (m *ManagementServer) handleConfig(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
+	view := redactedConfigView(data)
+	if m.configView != nil {
+		view, err = m.configView(m.configFilePath)
+		if err != nil {
+			mgmtError(w, http.StatusInternalServerError, "parse config view failed")
+			return
+		}
+	}
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(data)
+	_, _ = w.Write([]byte(view))
+}
+
+// The fallback never reflects source bytes: even comments, table names, and
+// multi-line string contents may contain secrets. Production supplies a parsed
+// view with non-secret counts via SetRedactedConfigView.
+func redactedConfigView(data []byte) string {
+	_ = data
+	return "# Configuration is loaded. Values are hidden; edit the local file to change them.\n"
 }
 
 func (m *ManagementServer) handleGlobalSettings(w http.ResponseWriter, r *http.Request) {
@@ -1604,11 +1639,15 @@ func (m *ManagementServer) handleProjectProviders(w http.ResponseWriter, r *http
 			activeName = current.Name
 		}
 		for i, p := range providers {
+			baseURL := ""
+			if p.BaseURL != "" {
+				baseURL = RedactURL(p.BaseURL)
+			}
 			provList[i] = map[string]any{
 				"name":     p.Name,
 				"active":   p.Name == activeName,
 				"model":    p.Model,
-				"base_url": p.BaseURL,
+				"base_url": baseURL,
 			}
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{
@@ -2056,6 +2095,56 @@ func (m *ManagementServer) handleBridgeAdapters(w http.ResponseWriter, r *http.R
 	mgmtJSON(w, http.StatusOK, map[string]any{"adapters": adapters})
 }
 
+func (m *ManagementServer) handleBridgeTicket(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		mgmtError(w, http.StatusMethodNotAllowed, "POST only")
+		return
+	}
+	if m.bridgeServer == nil {
+		mgmtError(w, http.StatusServiceUnavailable, "bridge unavailable")
+		return
+	}
+	ticket, err := m.bridgeServer.issueWebTicket()
+	if err != nil {
+		mgmtError(w, http.StatusServiceUnavailable, "bridge unavailable")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	mgmtJSON(w, http.StatusOK, map[string]string{"ticket": ticket})
+}
+
+func redactedGlobalProvider(p GlobalProviderInfo) GlobalProviderInfo {
+	p.APIKeySet = p.APIKey != ""
+	p.APIKey = ""
+	p.EnvKeys = make([]string, 0, len(p.Env))
+	for key := range p.Env {
+		p.EnvKeys = append(p.EnvKeys, key)
+	}
+	sort.Strings(p.EnvKeys)
+	p.Env = nil
+	if p.Codex != nil {
+		codex := *p.Codex
+		codex.HTTPHeaderKeys = make([]string, 0, len(codex.HTTPHeaders))
+		for key := range codex.HTTPHeaders {
+			codex.HTTPHeaderKeys = append(codex.HTTPHeaderKeys, key)
+		}
+		sort.Strings(codex.HTTPHeaderKeys)
+		codex.HTTPHeaders = nil
+		p.Codex = &codex
+	}
+	if p.BaseURL != "" {
+		p.BaseURL = RedactURL(p.BaseURL)
+	}
+	if p.Endpoints != nil {
+		endpoints := make(map[string]string, len(p.Endpoints))
+		for key, value := range p.Endpoints {
+			endpoints[key] = RedactURL(value)
+		}
+		p.Endpoints = endpoints
+	}
+	return p
+}
+
 func (m *ManagementServer) listBridgeAdapters() []map[string]any {
 	if m.bridgeServer == nil {
 		return nil
@@ -2102,6 +2191,9 @@ func (m *ManagementServer) handleGlobalProviders(w http.ResponseWriter, r *http.
 		if err != nil {
 			mgmtError(w, http.StatusInternalServerError, err.Error())
 			return
+		}
+		for i := range providers {
+			providers[i] = redactedGlobalProvider(providers[i])
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{"providers": providers})
 
@@ -2163,12 +2255,32 @@ func (m *ManagementServer) handleGlobalProviderRoutes(w http.ResponseWriter, r *
 			mgmtError(w, http.StatusNotImplemented, "not configured")
 			return
 		}
+		var fields map[string]json.RawMessage
+		if err := json.NewDecoder(r.Body).Decode(&fields); err != nil || fields == nil {
+			mgmtError(w, http.StatusBadRequest, "invalid JSON")
+			return
+		}
+		encoded, _ := json.Marshal(fields)
 		var body GlobalProviderInfo
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		if err := json.Unmarshal(encoded, &body); err != nil {
 			mgmtError(w, http.StatusBadRequest, "invalid JSON: "+err.Error())
 			return
 		}
-		if err := m.updateGlobalProvider(name, body); err != nil {
+		// Storage must merge these fields against the latest provider while
+		// holding its configuration lock; reading here would race key rotation.
+		_, apiKey := fields["api_key"]
+		_, env := fields["env"]
+		_, baseURL := fields["base_url"]
+		_, endpoints := fields["endpoints"]
+		rawCodex, codex := fields["codex"]
+		var codexFields map[string]json.RawMessage
+		if codex && body.Codex != nil {
+			_ = json.Unmarshal(rawCodex, &codexFields)
+		}
+		_, headers := codexFields["http_headers"]
+		_, envKey := codexFields["env_key"]
+		presence := ProviderUpdatePresence{APIKey: apiKey, Env: env, BaseURL: baseURL, Endpoints: endpoints, Codex: codex, CodexHTTPHeaders: headers, CodexEnvKey: envKey}
+		if err := m.updateGlobalProvider(name, body, presence); err != nil {
 			if strings.Contains(err.Error(), "not found") {
 				mgmtError(w, http.StatusNotFound, err.Error())
 			} else {
@@ -2237,6 +2349,13 @@ func (m *ManagementServer) handleCCSwitchProviders(w http.ResponseWriter, r *htt
 		if err != nil {
 			mgmtJSON(w, http.StatusOK, map[string]any{"providers": []any{}, "available": false, "error": err.Error()})
 			return
+		}
+		for i := range providers {
+			providers[i].APIKeySet = providers[i].APIKey != ""
+			providers[i].APIKey = ""
+			if providers[i].BaseURL != "" {
+				providers[i].BaseURL = RedactURL(providers[i].BaseURL)
+			}
 		}
 		mgmtJSON(w, http.StatusOK, map[string]any{"providers": nameCCSwitchImports(providers), "available": true})
 
