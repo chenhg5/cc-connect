@@ -2202,3 +2202,91 @@ func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.
 		}
 	})
 }
+
+func TestAgyACPUpdateIsolatesForwardedChildToolCalls(t *testing.T) {
+	parentID := "10000000-0000-0000-0000-000000000001"
+	childID := "20000000-0000-0000-0000-000000000002"
+
+	s := newUnitAgyACPSession()
+	s.chatID.Store(parentID)
+	s.ready = true
+	s.prompts["1"] = &agyACPPrompt{}
+
+	// Child-prefixed tool_call and tool_call_update must be dropped.
+	s.dispatchACP(mustMarshalACP(t, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": parentID,
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    childID + ":tool-99",
+				"name":          "run_command",
+				"status":        "in_progress",
+			},
+		},
+	}))
+	s.dispatchACP(mustMarshalACP(t, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": parentID,
+			"update": map[string]any{
+				"sessionUpdate": "tool_call_update",
+				"toolCallId":    childID + ":tool-99",
+				"name":          "run_command",
+				"status":        "completed",
+				"content":       "child output",
+			},
+		},
+	}))
+
+	// Same-parent prefix and ordinary tool call IDs must still be emitted.
+	for _, tcID := range []string{parentID + ":self-1", "parent-call-1", "non-uuid:call-2", childID + ":"} {
+		s.dispatchACP(mustMarshalACP(t, map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params": map[string]any{
+				"sessionId": parentID,
+				"update": map[string]any{
+					"sessionUpdate": "tool_call",
+					"toolCallId":    tcID,
+					"name":          "run_command",
+					"status":        "in_progress",
+				},
+			},
+		}))
+	}
+
+	var toolUseCount, toolResultCount int
+	for _, ev := range drainACPEvents(s.Events()) {
+		switch ev.Type {
+		case core.EventToolUse:
+			toolUseCount++
+		case core.EventToolResult:
+			toolResultCount++
+		}
+	}
+	if toolUseCount != 4 || toolResultCount != 0 {
+		t.Fatalf("got toolUse=%d toolResult=%d, want toolUse=4 toolResult=0", toolUseCount, toolResultCount)
+	}
+
+	// Idle stream must not register a forwarded child tool call in idleTools.
+	delete(s.prompts, "1")
+	s.dispatchACP(mustMarshalACP(t, map[string]any{
+		"jsonrpc": "2.0",
+		"method":  "session/update",
+		"params": map[string]any{
+			"sessionId": parentID,
+			"update": map[string]any{
+				"sessionUpdate": "tool_call",
+				"toolCallId":    childID + ":idle-1",
+				"name":          "run_command",
+				"status":        "in_progress",
+			},
+		},
+	}))
+	if len(s.idleTools) != 0 || s.idleActive {
+		t.Fatalf("forwarded idle child call polluted idle state: idleTools=%v idleActive=%t", s.idleTools, s.idleActive)
+	}
+}
