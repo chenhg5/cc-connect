@@ -14404,6 +14404,23 @@ func TestTruncateToolInput_OversizedStructureFallsBackToValidJSON(t *testing.T) 
 	}
 }
 
+func TestTruncateToolInput_NearLimitKeepsTruncationIndication(t *testing.T) {
+	raw := `{"patchText":"` + strings.Repeat("x", 200) + `"}`
+	maxLen := utf8.RuneCountInString(`{"patchText":""}`) + 5
+
+	got := truncateToolInput(raw, maxLen)
+	if runes := utf8.RuneCountInString(got); runes > maxLen {
+		t.Fatalf("result is %d runes, want <= %d (%q)", runes, maxLen, got)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(got), &payload); err != nil {
+		t.Fatalf("near-limit result is not valid JSON: %v (got %q)", err, got)
+	}
+	if !strings.Contains(got, truncatedJSONMarker) && !strings.Contains(got, "_truncated") {
+		t.Fatalf("near-limit result has no truncation indication: %q", got)
+	}
+}
+
 func TestTruncateToolInput_ShortInputUnchanged(t *testing.T) {
 	raw := `{"filePath":"/tmp/a.go","offset":10}`
 	if got := truncateToolInput(raw, 500); got != raw {

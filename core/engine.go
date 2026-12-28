@@ -22200,18 +22200,24 @@ func truncateToolInput(s string, maxLen int) string {
 		return marshalNoEscapeHTML(payload)
 	}
 	var best []byte
+	bestCap := -1
 	lo, hi := 0, maxCap
 	for lo <= hi {
 		mid := (lo + hi) / 2
 		b, err := applyCap(mid)
 		if err == nil && utf8.RuneCount(b) <= maxLen {
 			best = b
+			bestCap = mid
 			lo = mid + 1
 		} else {
 			hi = mid - 1
 		}
 	}
-	if best != nil {
+	// A positive cap keeps at least the truncation marker on shortened fields.
+	// If only the blanked (cap 0) form fits, the marker itself does not fit;
+	// use the fallback instead of silently dropping every value without any
+	// truncation indication.
+	if best != nil && bestCap > 0 {
 		return string(best)
 	}
 	return truncateToolJSONFallback(s, maxLen)
