@@ -889,6 +889,11 @@ func (s *iflowSession) Alive() bool {
 	return s.alive.Load()
 }
 
+// SupportsNativeResume reports true because iFlow supports `--resume`.
+func (s *iflowSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*iflowSession)(nil)
+
 func (s *iflowSession) Close() error {
 	s.alive.Store(false)
 	s.cancel()

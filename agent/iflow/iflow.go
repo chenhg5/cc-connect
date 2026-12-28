@@ -95,6 +95,11 @@ func normalizeMode(raw string) string {
 
 func (a *Agent) Name() string { return "iflow" }
 
+// SupportsNativeResume reports true because iFlow supports `--resume`.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()

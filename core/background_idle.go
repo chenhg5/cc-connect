@@ -19,7 +19,13 @@ func (e *Engine) ResetAgentSessionIdleTimeout() {
 }
 
 func (e *Engine) setAgentSessionIdlePolicy(timeout time.Duration) {
-	if e.agentSessionIdleTimeoutNanos.Swap(int64(timeout)) == int64(timeout) {
+	e.setResumeAwareIdlePolicy(timeout, 0)
+}
+
+func (e *Engine) setResumeAwareIdlePolicy(resumeTimeout, noResumeTimeout time.Duration) {
+	prevResume := e.agentSessionIdleTimeoutNanos.Swap(int64(resumeTimeout))
+	prevNoResume := e.agentSessionNoResumeIdleTimeoutNanos.Swap(int64(noResumeTimeout))
+	if prevResume == int64(resumeTimeout) && prevNoResume == int64(noResumeTimeout) {
 		return
 	}
 	e.interactiveMu.Lock()
@@ -48,20 +54,29 @@ func (e *Engine) refreshLaneIdleClose(key string, state *interactiveState) {
 	e.scheduleAgentSessionIdleClose(key, state)
 }
 
-// idleTimeoutLocked is checked both when arming and when firing. The caller
-// holds state.mu. The foreground drain still holds the session's busy lock
-// while arming the timer, so we check that lock separately at expiry.
-func (e *Engine) idleTimeoutLocked(state *interactiveState) time.Duration {
-	timeout := time.Duration(e.agentSessionIdleTimeoutNanos.Load())
-	if timeout == unsetAgentSessionIdleTimeout {
+func (e *Engine) idleTimeoutForStateLocked(state *interactiveState) time.Duration {
+	resumeTimeout := time.Duration(e.agentSessionIdleTimeoutNanos.Load())
+	if resumeTimeout == unsetAgentSessionIdleTimeout {
 		if !state.backgroundState() || state.busySession == nil {
 			return 0
 		}
 		if id := state.busySession.GetAgentSessionID(); id == "" || id == ContinueSession {
 			return 0
 		}
-		timeout = defaultBackgroundIdleTimeout
+		return defaultBackgroundIdleTimeout
 	}
+	noResumeTimeout := time.Duration(e.agentSessionNoResumeIdleTimeoutNanos.Load())
+	if noResumeTimeout > 0 && !sessionSupportsNativeResume(e.agent, state.agentSession) {
+		return noResumeTimeout
+	}
+	return resumeTimeout
+}
+
+// idleTimeoutLocked is checked both when arming and when firing. The caller
+// holds state.mu. The foreground drain still holds the session's busy lock
+// while arming the timer, so we check that lock separately at expiry.
+func (e *Engine) idleTimeoutLocked(state *interactiveState) time.Duration {
+	timeout := e.idleTimeoutForStateLocked(state)
 	if timeout <= 0 || state.stopped || state.agentSession == nil || !state.agentSession.Alive() ||
 		state.pending != nil || state.pendingUserInput != nil || state.unsolicitedTurnActive ||
 		len(state.pendingMessages) != 0 || state.queuedDispatch != nil {

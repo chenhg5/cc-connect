@@ -1425,6 +1425,11 @@ func (s *piSession) Alive() bool {
 	return s.alive.Load()
 }
 
+// SupportsNativeResume reports true because Pi persists session files for resume.
+func (s *piSession) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*piSession)(nil)
+
 func (s *piSession) Close() error {
 	s.alive.Store(false)
 

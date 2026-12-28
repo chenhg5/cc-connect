@@ -100,6 +100,11 @@ func (a *Agent) Name() string           { return "pi" }
 func (a *Agent) CLIBinaryName() string  { return a.cmd }
 func (a *Agent) CLIDisplayName() string { return "Pi" }
 
+// SupportsNativeResume reports true because Pi persists session files for resume.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 // WorkspaceAgentOptions implements core.WorkspaceAgentOptionSnapshotter.
 // It returns the user-configured options that must propagate to per-workspace
 // agents reconstructed by the engine in multi-workspace mode. work_dir is

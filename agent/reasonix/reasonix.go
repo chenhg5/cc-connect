@@ -79,6 +79,11 @@ func (a *Agent) Name() string { return "reasonix" }
 // from under the running background task.
 func (a *Agent) SupportsConcurrentSessions() bool { return false }
 
+// SupportsNativeResume reports true because reasonix serve persists sessions by ID.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 // StartSession creates a session connected to reasonix serve.
 // It establishes an SSE connection to /events and waits for it to be ready.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {

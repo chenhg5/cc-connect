@@ -474,14 +474,17 @@ type Engine struct {
 	maxTurnTime         time.Duration // absolute wall-clock cap per turn (0 = disabled)
 	// agentSessionIdleTimeoutNanos 在单轮正常结束后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下次继续恢复。
-	agentSessionIdleTimeoutNanos atomic.Int64
-	agentSessionIdleSeq          atomic.Uint64
-	maxQueuedMessages            int
-	backgroundLimit              atomic.Int64
-	backgroundRejections         atomic.Uint64
-	dirHistory                   *DirHistory
-	baseWorkDir                  string
-	projectState                 *ProjectStateStore
+	agentSessionIdleTimeoutNanos         atomic.Int64
+	agentSessionNoResumeIdleTimeoutNanos atomic.Int64
+	agentSessionIdleSeq                  atomic.Uint64
+	maxViewerPinDurationNanos            atomic.Int64
+	nowFunc                              func() time.Time // optional clock override for tests; nil uses time.Now
+	maxQueuedMessages                    int
+	backgroundLimit                      atomic.Int64
+	backgroundRejections                 atomic.Uint64
+	dirHistory                           *DirHistory
+	baseWorkDir                          string
+	projectState                         *ProjectStateStore
 
 	// Cross-crash ownership ledger & transient scope coordinator (opt-in).
 	coordMu                 sync.Mutex
@@ -786,6 +789,11 @@ type interactiveState struct {
 	// agentSessionIdleCancel 取消当前会话的 idle 关闭计时器。
 	agentSessionIdleCancel context.CancelFunc
 	agentSessionIdleToken  uint64
+
+	// Viewer keepalive lease state (protected by state.mu; acquire Engine.interactiveMu before state.mu).
+	viewerPinFirstAt    time.Time
+	viewerPinUntil      time.Time
+	viewerPinCapReached bool
 
 	// eventsNeedResync is true when buffered events should be drained before
 	// the next turn (e.g. after an abnormal exit). Defaults to true (safe);
@@ -1136,6 +1144,7 @@ func NewEngine(name string, ag Agent, platforms []Platform, sessionStorePath str
 		historyBootstrapMaxTokens:  4000,
 		autoCompressOverheadTokens: DefaultAutoCompressOverheadTokens,
 	}
+	e.maxViewerPinDurationNanos.Store(int64(DefaultMaxViewerPinDuration))
 
 	e.agentSessionIdleTimeoutNanos.Store(unsetAgentSessionIdleTimeout)
 	e.SetBackgroundConfig(false, defaultMaxBackgroundTasks)
@@ -1360,10 +1369,210 @@ func (e *Engine) SetResetOnIdle(d time.Duration) {
 	e.resetOnIdle = d
 }
 
+const (
+	// DefaultResumeIdleTimeout is the suggested idle close timeout when the
+	// underlying backend supports native session resume.
+	DefaultResumeIdleTimeout = 5 * time.Minute
+	// DefaultNoResumeIdleTimeout is the longer idle close timeout used when a
+	// backend cannot natively resume a closed process.
+	DefaultNoResumeIdleTimeout = 30 * time.Minute
+	// DefaultViewerPinTTL is the lease duration granted per viewer pin keepalive.
+	DefaultViewerPinTTL = 2 * time.Minute
+	// MaxViewerPinTTL caps the TTL accepted for a single viewer pin renewal.
+	MaxViewerPinTTL = 10 * time.Minute
+	// DefaultMaxViewerPinDuration caps continuous viewer pinning without a new turn.
+	DefaultMaxViewerPinDuration = 4 * time.Hour
+)
+
+// ViewerPinStatus reports the current viewer keepalive lease state for a session.
+type ViewerPinStatus struct {
+	Pinned     bool       `json:"pinned"`
+	CapReached bool       `json:"cap_reached"`
+	ExpiresAt  *time.Time `json:"expires_at,omitempty"`
+	CapAt      *time.Time `json:"cap_at,omitempty"`
+}
+
+func sessionSupportsNativeResume(ag Agent, sess AgentSession) bool {
+	if sess != nil {
+		if nrc, ok := sess.(NativeResumeCapable); ok {
+			return nrc.SupportsNativeResume()
+		}
+	}
+	if ag != nil {
+		if nrc, ok := ag.(NativeResumeCapable); ok {
+			return nrc.SupportsNativeResume()
+		}
+	}
+	return false
+}
+
+func (e *Engine) now() time.Time {
+	if e != nil && e.nowFunc != nil {
+		return e.nowFunc()
+	}
+	return time.Now()
+}
+
+func (e *Engine) maxViewerPinDuration() time.Duration {
+	if e == nil {
+		return DefaultMaxViewerPinDuration
+	}
+	if d := time.Duration(e.maxViewerPinDurationNanos.Load()); d > 0 {
+		return d
+	}
+	return DefaultMaxViewerPinDuration
+}
+
+// SetMaxViewerPinDuration overrides the continuous viewer-pinning cap (defaults to 4h).
+func (e *Engine) SetMaxViewerPinDuration(d time.Duration) {
+	if e == nil {
+		return
+	}
+	if d <= 0 {
+		e.maxViewerPinDurationNanos.Store(int64(DefaultMaxViewerPinDuration))
+		return
+	}
+	e.maxViewerPinDurationNanos.Store(int64(d))
+}
+
+func (s *interactiveState) viewerPinCapAtLocked(maxDur time.Duration) time.Time {
+	if s.viewerPinFirstAt.IsZero() || maxDur <= 0 {
+		return time.Time{}
+	}
+	return s.viewerPinFirstAt.Add(maxDur)
+}
+
+func (s *interactiveState) viewerPinRemainingLocked(now time.Time, maxDur time.Duration) (bool, time.Duration) {
+	if s.viewerPinCapReached || s.viewerPinUntil.IsZero() {
+		return false, 0
+	}
+	capAt := s.viewerPinCapAtLocked(maxDur)
+	if !capAt.IsZero() && !now.Before(capAt) {
+		return false, 0
+	}
+	effectiveUntil := s.viewerPinUntil
+	if !capAt.IsZero() && effectiveUntil.After(capAt) {
+		effectiveUntil = capAt
+	}
+	if !now.Before(effectiveUntil) {
+		return false, 0
+	}
+	return true, effectiveUntil.Sub(now)
+}
+
+func (s *interactiveState) clearViewerPinLocked() {
+	s.viewerPinFirstAt = time.Time{}
+	s.viewerPinUntil = time.Time{}
+	s.viewerPinCapReached = false
+}
+
+// PinSession grants or extends an active-viewer keepalive lease on sessionKey,
+// preventing idle close until ttl elapses or the cumulative un-interrupted pin
+// cap (DefaultMaxViewerPinDuration, reset when a new turn starts) is reached.
+func (e *Engine) PinSession(sessionKey string, ttl time.Duration) (ViewerPinStatus, bool) {
+	if e == nil || strings.TrimSpace(sessionKey) == "" {
+		return ViewerPinStatus{}, false
+	}
+	if ttl <= 0 {
+		ttl = DefaultViewerPinTTL
+	} else if ttl > MaxViewerPinTTL {
+		ttl = MaxViewerPinTTL
+	}
+
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[sessionKey]
+	if state == nil {
+		e.interactiveMu.Unlock()
+		return ViewerPinStatus{}, false
+	}
+	now := e.now()
+	maxDur := e.maxViewerPinDuration()
+
+	state.mu.Lock()
+	if state.viewerPinFirstAt.IsZero() {
+		state.viewerPinFirstAt = now
+	}
+	capAt := state.viewerPinCapAtLocked(maxDur)
+	if state.viewerPinCapReached || (!capAt.IsZero() && !now.Before(capAt)) {
+		state.viewerPinCapReached = true
+		state.viewerPinUntil = time.Time{}
+		capCopy := capAt
+		shouldSchedule := state.agentSessionIdleCancel == nil &&
+			state.agentSession != nil &&
+			state.agentSession.Alive() &&
+			!state.stopped &&
+			state.pending == nil &&
+			state.pendingUserInput == nil &&
+			len(state.pendingMessages) == 0 &&
+			(state.busySession == nil || !state.busySession.Busy())
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
+		if shouldSchedule {
+			e.scheduleAgentSessionIdleClose(sessionKey, state)
+		}
+		return ViewerPinStatus{Pinned: false, CapReached: true, CapAt: &capCopy}, true
+	}
+
+	expires := now.Add(ttl)
+	if !capAt.IsZero() && expires.After(capAt) {
+		expires = capAt
+	}
+	if expires.After(state.viewerPinUntil) {
+		state.viewerPinUntil = expires
+	}
+	expCopy := state.viewerPinUntil
+	capCopy := capAt
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+
+	return ViewerPinStatus{
+		Pinned:     true,
+		CapReached: false,
+		ExpiresAt:  &expCopy,
+		CapAt:      &capCopy,
+	}, true
+}
+
+// UnpinSession clears any active viewer keepalive lease on sessionKey and
+// immediately arms the idle close timer if the live session is currently idle.
+func (e *Engine) UnpinSession(sessionKey string) bool {
+	if e == nil || strings.TrimSpace(sessionKey) == "" {
+		return false
+	}
+	e.interactiveMu.Lock()
+	state := e.interactiveStates[sessionKey]
+	if state == nil {
+		e.interactiveMu.Unlock()
+		return false
+	}
+	state.mu.Lock()
+	state.clearViewerPinLocked()
+	shouldSchedule := state.agentSession != nil &&
+		state.agentSession.Alive() &&
+		!state.stopped &&
+		state.pending == nil &&
+		state.pendingUserInput == nil &&
+		len(state.pendingMessages) == 0 &&
+		(state.busySession == nil || !state.busySession.Busy())
+	state.mu.Unlock()
+	e.interactiveMu.Unlock()
+
+	if shouldSchedule {
+		e.scheduleAgentSessionIdleClose(sessionKey, state)
+	}
+	return true
+}
+
 // SetAgentSessionIdleTimeout 配置单轮正常结束后的 live agent 空闲关闭时间。
 // 小于等于 0 表示禁用。
 func (e *Engine) SetAgentSessionIdleTimeout(d time.Duration) {
 	e.setAgentSessionIdlePolicy(max(d, 0))
+}
+
+// SetResumeAwareIdleTimeouts configures distinct idle timeouts for backends
+// with native session resume vs backends that lose conversation state when closed.
+func (e *Engine) SetResumeAwareIdleTimeouts(resumeTimeout, noResumeTimeout time.Duration) {
+	e.setResumeAwareIdlePolicy(max(resumeTimeout, 0), max(noResumeTimeout, 0))
 }
 
 // SetShowContextIndicator controls whether the reply footer's first line
@@ -5703,6 +5912,9 @@ func (e *Engine) processInteractiveMessageWith(p Platform, msg *Message, session
 		e.notifyDroppedQueuedMessages(state, fmt.Errorf("failed to start agent session"))
 		return
 	}
+	state.mu.Lock()
+	state.clearViewerPinLocked()
+	state.mu.Unlock()
 	e.cancelAgentSessionIdleClose(state)
 	e.taskStatuses.Transition(msg.SessionKey, msg.MessageID, TaskRunning)
 
@@ -6644,13 +6856,17 @@ func (e *Engine) cancelAgentSessionIdleClose(state *interactiveState) {
 }
 
 func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interactiveState) {
+	e.scheduleAgentSessionIdleCloseWithDelay(sessionKey, state, 0)
+}
+
+func (e *Engine) scheduleAgentSessionIdleCloseWithDelay(sessionKey string, state *interactiveState, minDelay time.Duration) {
 	if state == nil {
 		return
 	}
 	state.mu.Lock()
 	cancelIdle := state.detachIdleCloseLocked()
 	timeout := e.idleTimeoutLocked(state)
-	if timeout <= 0 {
+	if timeout <= 0 || state.steerUncertain || activeSessionGoal(state.agentSession) {
 		state.mu.Unlock()
 		if cancelIdle != nil {
 			cancelIdle()
@@ -6659,19 +6875,11 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 	}
 	ctx, cancel := context.WithCancel(e.ctx)
 	token := e.agentSessionIdleSeq.Add(1)
-	if state.stopped || state.steerUncertain ||
-		state.agentSession == nil ||
-		!state.agentSession.Alive() ||
-		activeSessionGoal(state.agentSession) ||
-		state.pending != nil ||
-		state.pendingUserInput != nil ||
-		len(state.pendingMessages) > 0 {
-		state.mu.Unlock()
-		if cancelIdle != nil {
-			cancelIdle()
-		}
-		cancel()
-		return
+	delay := timeout
+	if minDelay > 0 {
+		delay = minDelay
+	} else if pinned, rem := state.viewerPinRemainingLocked(e.now(), e.maxViewerPinDuration()); pinned && rem > delay {
+		delay = rem
 	}
 	state.agentSessionIdleCancel = cancel
 	state.agentSessionIdleToken = token
@@ -6681,7 +6889,7 @@ func (e *Engine) scheduleAgentSessionIdleClose(sessionKey string, state *interac
 	}
 
 	go func() {
-		timer := time.NewTimer(timeout)
+		timer := time.NewTimer(delay)
 		defer timer.Stop()
 		select {
 		case <-ctx.Done():
@@ -6718,9 +6926,23 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		e.interactiveMu.Unlock()
 		return
 	}
+	if pinned, rem := state.viewerPinRemainingLocked(e.now(), e.maxViewerPinDuration()); pinned {
+		if rem < 10*time.Millisecond {
+			rem = 10 * time.Millisecond
+		}
+		cancelIdle := state.detachIdleCloseLocked()
+		state.mu.Unlock()
+		e.interactiveMu.Unlock()
+		if cancelIdle != nil {
+			cancelIdle()
+		}
+		e.scheduleAgentSessionIdleCloseWithDelay(sessionKey, expected, rem)
+		return
+	}
 	agentSession = state.agentSession
 	state.agentSession = nil
 	cancelIdle := state.detachIdleCloseLocked()
+	state.clearViewerPinLocked()
 	// Register the close before publishing the detached agent. A message
 	// arriving while its reader drains must wait before resuming this ID.
 	finish := e.beginSessionClose(sessionKey)

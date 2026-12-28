@@ -387,6 +387,11 @@ func (a *Agent) SessionResumeCommand(sessionID string) string {
 	return "claude --resume " + sessionID
 }
 
+// SupportsNativeResume reports true because Claude Code supports `--resume <id>`.
+func (a *Agent) SupportsNativeResume() bool { return true }
+
+var _ core.NativeResumeCapable = (*Agent)(nil)
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
