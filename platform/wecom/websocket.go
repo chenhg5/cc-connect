@@ -50,6 +50,8 @@ type WSPlatform struct {
 	stopOnce        sync.Once
 	stopErr         error
 
+	groupNativeReply bool
+
 	// This lock only guards admission/lifecycle state, never quota or network I/O.
 	unauthorizedMu      sync.Mutex
 	unauthorizedCancel  context.CancelFunc // non-nil until the single task exits
@@ -70,6 +72,13 @@ type wsReplyContext struct {
 	chatID   string // chatid for aibot_send_msg
 	chatType string // chattype: "single" or "group"
 	userID   string // from.userid
+	callback *wsCallbackState
+}
+
+// All copies of one group callback share its ACK key, including card replies.
+type wsCallbackState struct {
+	mu      sync.Mutex
+	retired bool
 }
 
 // --- WebSocket protocol frame types (matching official SDK) ---
@@ -90,8 +99,9 @@ type wsFrameHeaders struct {
 }
 
 type wsAckResult struct {
-	frame wsFrame
-	err   error
+	frame     wsFrame
+	err       error
+	uncertain bool
 }
 
 // wsMsgCallbackBody is the body of an aibot_msg_callback frame.
@@ -143,6 +153,7 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 	}
 	allowFrom, _ := opts["allow_from"].(string)
 	strictInbound, _ := opts["strict_inbound_admission"].(bool)
+	groupNativeReply, _ := opts["group_native_reply"].(bool)
 	wsURL, _ := opts["ws_url"].(string)
 	wsURL = strings.TrimSpace(wsURL)
 	if wsURL == "" {
@@ -160,14 +171,15 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 	return &WSPlatform{
 		requireQuotedAnswers: requireQuotedAnswers,
 
-		welcomeDisabled: hasWelcomeSetting && !welcomeEnabled,
-		welcomeMessage:  welcomeMessage,
-		botID:           botID,
-		secret:          secret,
-		allowFrom:       allowFrom,
-		strictInbound:   strictInbound,
-		wsURL:           wsURL,
-		quota:           quota,
+		welcomeDisabled:  hasWelcomeSetting && !welcomeEnabled,
+		welcomeMessage:   welcomeMessage,
+		botID:            botID,
+		secret:           secret,
+		allowFrom:        allowFrom,
+		strictInbound:    strictInbound,
+		wsURL:            wsURL,
+		quota:            quota,
+		groupNativeReply: groupNativeReply,
 	}, nil
 }
 
@@ -258,7 +270,7 @@ func (p *WSPlatform) runConnection() error {
 		p.pendingAcks.Range(func(key, value any) bool {
 			if ch, ok := value.(chan wsAckResult); ok {
 				select {
-				case ch <- wsAckResult{err: fmt.Errorf("wecom-ws: connection closed")}:
+				case ch <- wsAckResult{err: fmt.Errorf("wecom-ws: connection closed"), uncertain: true}:
 				default:
 				}
 			}
@@ -442,6 +454,9 @@ func (p *WSPlatform) handleMsgCallback(frame wsFrame) {
 		return
 	}
 
+	if p.groupNativeReply && body.ChatType == "group" && reqID != "" {
+		rctx.callback = &wsCallbackState{}
+	}
 	sessionKey := fmt.Sprintf("wecom:%s:%s", chatID, body.From.UserID)
 	var admission *core.InboundAdmission
 	transferred := false
@@ -541,6 +556,17 @@ func (p *WSPlatform) Reply(ctx context.Context, rctx any, content string) error 
 		return nil
 	}
 
+	if rc.callback != nil {
+		if len(repairBoldFlanking(content)) > 20480 {
+			return p.Send(ctx, rc, content)
+		}
+		rc.callback.mu.Lock()
+		if rc.callback.retired {
+			rc.callback.mu.Unlock()
+			return p.Send(ctx, rc, content)
+		}
+		defer rc.callback.mu.Unlock()
+	}
 	if err := p.replyStream(ctx, rc, content); err != nil {
 		slog.Error("wecom-ws: reply failed", "user", rc.userID, "error", err)
 		return err
@@ -601,12 +627,27 @@ func (p *WSPlatform) replyStream(ctx context.Context, rc wsReplyContext, content
 			},
 		},
 	}
+	if rc.callback != nil {
+		return p.writeCallback(ctx, rc, frame)
+	}
 	return p.writeWithQuota(ctx, frame, quotaTarget{recipient: chatID})
 }
 
-// Send sends a proactive message via aibot_send_msg (markdown format).
-// Used for follow-up messages and cron-triggered messages where no req_id is available.
-// Markdown is natively supported.
+// writeCallback runs with callback.mu held. After an uncertain write or ACK
+// wait, a delayed ACK must never confirm another message with this req_id.
+func (p *WSPlatform) writeCallback(ctx context.Context, rc wsReplyContext, frame map[string]any) error {
+	result, err := p.writeAndWaitResult(ctx, frame, rc.reqID, wsAckTimeout, quotaTarget{recipient: rc.chatID})
+	if err != nil {
+		rc.callback.retired = true
+		return fmt.Errorf("wecom-ws: callback reply: %w", groupAckError(result, err))
+	}
+	if result.uncertain {
+		rc.callback.retired = true
+	}
+	return groupAckError(result, nil)
+}
+
+// Send uses proactive Markdown unless the originating group callback is available.
 func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 	rc, ok := rctx.(wsReplyContext)
 	if !ok {
@@ -621,22 +662,44 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 
 	ctx, cancel := p.quota.context(ctx)
 	defer cancel()
+	if rc.callback != nil {
+		rc.callback.mu.Lock()
+		defer rc.callback.mu.Unlock()
+	}
 	chunks := splitProactiveMarkdown(repairBoldFlanking(content), 2000)
 	for i, chunk := range chunks {
-		reqID := p.generateReqID("aibot_send_msg")
-		frame := map[string]any{
-			"cmd":     "aibot_send_msg",
-			"headers": map[string]string{"req_id": reqID},
-			"body": map[string]any{
-				"chatid":  rc.chatID,
-				"msgtype": "markdown",
-				"markdown": map[string]string{
-					"content": chunk,
-				},
-			},
+		body := map[string]any{
+			"msgtype":  "markdown",
+			"markdown": map[string]string{"content": chunk},
 		}
-		if err := p.writeAndWaitAck(ctx, frame, reqID, quotaTarget{recipient: rc.chatID}); err != nil {
+		var err error
+		if rc.callback != nil && !rc.callback.retired {
+			err = p.writeCallback(ctx, rc, map[string]any{
+				"cmd":     "aibot_respond_msg",
+				"headers": map[string]string{"req_id": rc.reqID},
+				"body":    body,
+			})
+		} else {
+			reqID := p.generateReqID("aibot_send_msg")
+			body["chatid"] = rc.chatID
+			frame := map[string]any{
+				"cmd":     "aibot_send_msg",
+				"headers": map[string]string{"req_id": reqID},
+				"body":    body,
+			}
+			target := quotaTarget{recipient: rc.chatID}
+			if rc.callback != nil {
+				result, waitErr := p.writeAndWaitResult(ctx, frame, reqID, wsAckTimeout, target)
+				err = groupAckError(result, waitErr)
+			} else {
+				err = p.writeAndWaitAck(ctx, frame, reqID, target)
+			}
+		}
+		if err != nil {
 			slog.Error("wecom-ws: send failed", "user", rc.userID, "chunk", i, "error", err)
+			if rc.callback != nil && i > 0 {
+				return fmt.Errorf("wecom-ws: reply partially delivered: %w; send error: %w", core.ErrMaybeDelivered, err)
+			}
 			return err
 		}
 	}
@@ -701,6 +764,14 @@ func (p *WSPlatform) ReplyCard(ctx context.Context, rctx any, card *core.Card) e
 			"msgtype":       "template_card",
 			"template_card": cardPayload,
 		},
+	}
+	if rc.callback != nil {
+		rc.callback.mu.Lock()
+		defer rc.callback.mu.Unlock()
+		if rc.callback.retired {
+			return p.SendCard(ctx, rc, card)
+		}
+		return p.writeCallback(ctx, rc, frame)
 	}
 	if err := p.writeWithQuota(ctx, frame, quotaTarget{recipient: rc.chatID}); err != nil {
 		slog.Error("wecom-ws: reply card failed", "user", rc.userID, "error", err)
@@ -928,7 +999,7 @@ func (p *WSPlatform) writeAndWaitResult(ctx context.Context, frame map[string]an
 	permit.finish(attempted)
 	if err != nil {
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, err
+		return wsAckResult{uncertain: attempted}, err
 	}
 
 	select {
@@ -936,9 +1007,22 @@ func (p *WSPlatform) writeAndWaitResult(ctx context.Context, frame map[string]an
 		return result, nil
 	case <-ctx.Done():
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, ctx.Err()
+		return wsAckResult{uncertain: true}, ctx.Err()
 	case <-time.After(timeout):
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, errWSAckTimeout
+		return wsAckResult{uncertain: true}, errWSAckTimeout
 	}
+}
+
+// groupAckError distinguishes known rejection or pre-write failure from an
+// attempted write whose delivery cannot be established. Legacy callers retain
+// their previous ACK behavior.
+func groupAckError(result wsAckResult, err error) error {
+	if err == nil {
+		err = result.err
+	}
+	if result.uncertain && err != nil {
+		return fmt.Errorf("wecom-ws: uncertain delivery: %w: %w", core.ErrMaybeDelivered, err)
+	}
+	return err
 }
