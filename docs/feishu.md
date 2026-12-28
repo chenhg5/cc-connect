@@ -115,6 +115,11 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 # [projects.platforms.options.group_allow_from] # 可选：按群覆盖 allow_from（未列出的群沿用全局 allow_from）
 # oc_group_a = "ou_admin_open_id"
 # oc_group_b = ["ou_user_1", "ou_user_2"]
+# allow_bots = "none"        # 可选：全局机器人发送者白名单，"none" | "*" | "ou_bot1,ou_bot2"（未配置沿用 allow_from）
+# bot_loop_max_turns = 3     # 可选：同一话题连续机器人轮次上限（默认 3，同群窗口上限为 2 倍）
+# bot_loop_window_secs = 60  # 可选：同群机器人消息限流时间窗（秒，默认 60）
+# [projects.platforms.options.group_allow_bots] # 可选：按群覆盖 allow_bots（群内机器人仍必须显式 @本机器人且受循环防护限制）
+# oc_group_b = "*"
 # group_chat_history_share = false  # 可选：共享未 @ 机器人的群消息作为下一次触发的上下文；消息本身不会触发回复
 # solo_chat_reply_all = false  # 可选：群里只有一个人和这个机器人时无需 @；@ 了别人的消息仍不触发
 # progress_style = "legacy"  # 可选：legacy | compact | card
@@ -129,6 +134,7 @@ app_secret = "QhkMpxxxxxxxxxxxxxxxxxxxx"
 > 如果应用没有交互卡片权限，或后台未配置卡片回调，可将 `enable_feishu_card = false`，让所有命令统一走纯文本回复，避免卡片发送失败后用户看不到内容。
 > `group_reply_all_chats` 可使用逗号分隔字符串（如 `"oc_group_a,oc_group_b"`）或字符串数组。非空列表仅让指定群绕过 @ 过滤，并优先于全局 `group_reply_all` 和 `require_mention`；其他群保留原有提及、@all 和已参与话题的附件规则。未配置或为空时沿用原有默认行为。此设置不放宽 `allow_from`、`allow_chat` 或 `group_only`，私聊行为不变。
 > `group_allow_from` 可按群聊 `chat_id` 单独覆盖全局 `allow_from`（值为逗号分隔字符串或字符串数组，支持 `"*"`），同时作用于群消息、交互卡片回调和单人群免 @；未列出的群与私聊仍沿用全局 `allow_from`。
+> `allow_bots` / `group_allow_bots` 控制机器人发送者（`sender_type` 为 `bot`/`app`）是否允许触发：支持 `"none"`、`"*"` 或逗号分隔 ID 列表/数组（未配置时沿用 `allow_from` / `group_allow_from`）。自身发送的消息始终忽略；自身 `open_id` 未知时拒绝机器人消息；群内机器人必须显式 `@` 本机器人且未授权时静默丢弃；同话题连续机器人轮次超过 `bot_loop_max_turns`（默认 3）或同群 `bot_loop_window_secs`（默认 60s）内超过 2 倍上限时拦截，真人发言后重置连续计数。
 > 如果开启 `thread_isolation = true`，群聊里每个根消息 / reply thread 会对应一个独立 agent session；私聊行为保持原样。
 > `group_chat_history_share = true` 时，cc-connect 只在内存中保留当前进程观察到的、允许访问的群聊 text/post 消息，并在下一次明确 @ 机器人且真正进入 agent turn 时注入；未 @ 的消息不会触发回复。`/status` 等由 cc-connect 处理的命令不会消费这段待处理上下文，`/new` 会清空对应主频道或话题的上下文。
 > `solo_chat_reply_all = true` 时，群成员恰好是一个人和这个机器人的群里，没有 @ 任何人的消息也会交给 agent；@ 了别人却没 @ 机器人的消息仍不触发。详见 [飞书单人群免 @](feishu-solo-chat.md)（[English](feishu-solo-chat.en.md) · [Русский](feishu-solo-chat.ru.md)）。

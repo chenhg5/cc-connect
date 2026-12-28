@@ -1235,6 +1235,13 @@ app_secret = "your-feishu-app-secret"
 #                                                # 可选：按群覆盖 allow_from（未列出的群和私聊回退到全局 allow_from）；值支持逗号字符串或字符串数组
 # oc_group_a = "ou_admin_open_id"
 # oc_group_b = ["ou_user_1", "ou_user_2"]
+# allow_bots = "none"       # Optional global bot sender allowlist: "none", "*", or comma-separated IDs (unset falls back to allow_from)
+#                           # 可选：全局机器人发送者白名单，"none"、"*" 或逗号分隔 ID（未配置时回退 allow_from）
+# bot_loop_max_turns = 3    # Max consecutive bot turns per session/thread (chat window limit is 2x; default 3)
+# bot_loop_window_secs = 60 # Sliding window in seconds for per-chat bot turn rate limiting (default 60)
+# [projects.platforms.options.group_allow_bots]  # Optional per-group bot sender allowlist overrides (bots must still @mention the bot in groups)
+#                                                # 可选：按群覆盖机器人白名单（群内机器人仍须显式 @本机器人并受循环防护限制）
+# oc_group_b = "*"
 # group_only = false        # If true, only respond to group chat messages; ignore private (P2P) messages (default: false)
 #                           # 设为 true 时，仅响应群聊消息，忽略私聊（P2P）消息（默认 false）
 # ack_emoji = "Get"        # Immediate persistent receipt when accepted for processing/queueing (default: "Get"); "none" or "" disables
