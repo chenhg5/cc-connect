@@ -99,7 +99,7 @@ func (srv *opencodeServer) raw(ctx context.Context, method, path string, body an
 		}
 		return 0, nil, fmt.Errorf("opencode server: %s %s: %w", method, path, err)
 	}
-	defer resp.Body.Close()
+	defer func() { _ = resp.Body.Close() }()
 	data, err := io.ReadAll(resp.Body)
 	if err != nil {
 		return resp.StatusCode, nil, fmt.Errorf("opencode server: read %s %s: %w", method, path, err)
@@ -837,11 +837,6 @@ func (s *serverSession) reportV2Error(sid string, data map[string]any) {
 		"sessionID": sid,
 		"error":     v2ErrorMap(data["error"]),
 	})
-}
-
-func trueBool(raw any) bool {
-	b, _ := raw.(bool)
-	return b
 }
 
 // v2ErrorMap converts a StructuredError to the map shape extractErrorMessage

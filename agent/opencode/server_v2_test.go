@@ -128,9 +128,8 @@ func (f *fakeV2Server) handleSession(w http.ResponseWriter, r *http.Request) {
 	case "permission":
 		writeJSONResponse(w, map[string]any{"data": map[string]any{}})
 	case "form":
-		status := f.formStatus
 		f.mu.Lock()
-		status = f.formStatus
+		status := f.formStatus
 		f.mu.Unlock()
 		if status == 0 {
 			status = http.StatusOK
