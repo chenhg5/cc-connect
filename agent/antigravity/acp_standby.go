@@ -27,7 +27,6 @@ const (
 	maxAgyWarmStandbyTTL       = 10 * time.Minute
 	agyWarmStandbyInitTimeout  = 15 * time.Second
 	agyWarmStandbyCloseTimeout = 5 * time.Second
-	agyACPReadEOFWaitGrace     = 200 * time.Millisecond
 )
 
 type agyACPStandbyState int

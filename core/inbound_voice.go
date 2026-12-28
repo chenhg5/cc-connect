@@ -1,11 +1,18 @@
 package core
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 // sendInteractiveAgent is the sole AgentSession.Send handoff for an accepted
 // interactive message. A committed voice retains its generation while it is
 // queued; every send path must consume or abandon that receipt here.
 func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, voiceReceipt, inboundReceipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
+	return e.sendInteractiveAgentWithContext(context.Background(), as, prompt, messageID, images, files, voiceReceipt, inboundReceipt, p, sessionKey, actorID)
+}
+
+func (e *Engine) sendInteractiveAgentWithContext(ctx context.Context, as AgentSession, prompt, messageID string, images []ImageAttachment, files []FileAttachment, voiceReceipt, inboundReceipt *InboundCommittedReceipt, p Platform, sessionKey, actorID string) error {
 	if voiceReceipt != nil {
 		defer e.admissions.abandonVoice(voiceReceipt)
 	}
@@ -14,6 +21,9 @@ func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string,
 	}
 	if as == nil {
 		return errors.New("agent session became nil")
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if voiceReceipt != nil {
 		if err := e.admissions.handoffVoice(voiceReceipt, p, sessionKey, actorID); err != nil {
@@ -24,6 +34,9 @@ func (e *Engine) sendInteractiveAgent(as AgentSession, prompt, messageID string,
 		if err := e.admissions.handoffInbound(inboundReceipt, p, sessionKey, actorID); err != nil {
 			return err
 		}
+	}
+	if ctxSender, ok := as.(contextTurnSender); ok {
+		return ctxSender.SendWithContext(ctx, prompt, messageID, images, files)
 	}
 	return as.Send(prompt, messageID, images, files)
 }
