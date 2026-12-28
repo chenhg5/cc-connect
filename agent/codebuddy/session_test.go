@@ -816,3 +816,34 @@ func TestNewSession_DeclaresAskUserQuestionCapability(t *testing.T) {
 		t.Fatalf("missing askUserQuestion capability in stdin: %s", got)
 	}
 }
+
+// On --resume, CodeBuddy replays the whole transcript and emits a synthetic
+// aggregate result (num_turns = historical count, duration_api_ms = 0).
+// Treating it as the current turn's result ends the active turn prematurely,
+// so a following AskUserQuestion control request is denied as unsolicited.
+func TestHandleResult_DropsResumeTranscriptReplayResult(t *testing.T) {
+	s := testSessionWithEventsAndID(t, "sid-resume")
+	s.resumeSession = true
+	s.handleLine(`{"type":"result","subtype":"success","is_error":false,"result":"","session_id":"sid-resume","duration_ms":757151996,"duration_api_ms":0,"num_turns":292,"total_cost_usd":0,"usage":{"input_tokens":8434863,"output_tokens":40802},"permission_denials":[]}`)
+	select {
+	case ev := <-s.events:
+		t.Fatalf("resume replay result leaked as event: %+v", ev)
+	default:
+	}
+
+	s.handleLine(`{"type":"result","subtype":"success","is_error":false,"result":"OK","session_id":"sid-resume","duration_ms":3200,"duration_api_ms":3100,"num_turns":1,"total_cost_usd":0.01,"usage":{"input_tokens":10,"output_tokens":2},"permission_denials":[]}`)
+	gotResult := false
+	for {
+		select {
+		case ev := <-s.events:
+			if ev.Type == core.EventResult && ev.Done {
+				gotResult = true
+			}
+		default:
+			if !gotResult {
+				t.Fatal("real result after resume replay was dropped")
+			}
+			return
+		}
+	}
+}

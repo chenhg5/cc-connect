@@ -98,6 +98,7 @@ type session struct {
 
 	gracefulStopTimeout time.Duration
 	startupWarning      string
+	resumeSession       bool
 
 	// debugStderrFn lazily snapshots the child stderr buffer (test seam).
 	debugStderrFn func() string
@@ -237,6 +238,7 @@ func newSession(ctx context.Context, opts sessionOpts) (*session, error) {
 		gracefulStopTimeout: defaultGracefulStopTimeout,
 		startupWarning:      rootDowngradeWarning,
 		ctxWindowOverride:   opts.ctxWindowTokens,
+		resumeSession:       opts.sessionID != "" && opts.sessionID != core.ContinueSession,
 	}
 	s.setPermissionMode(opts.mode)
 	s.sessionID.Store(opts.sessionID)
@@ -813,6 +815,19 @@ func (s *session) handleUser(raw map[string]any) {
 }
 
 func (s *session) handleResult(raw map[string]any) {
+	// A --resume session replays its whole transcript on startup and emits one
+	// synthetic aggregate result (num_turns = historical turn count,
+	// duration_api_ms = 0, empty result). It is NOT the end of the current
+	// user turn: treating it as one ends the active turn prematurely, so
+	// subsequent AskUserQuestion control requests land on the unsolicited
+	// reader and get denied with "no active user turn".
+	if s.resumeSession && isResumeReplayResult(raw) {
+		slog.Info("codebuddy: dropping resume transcript replay result",
+			"session_id", s.CurrentSessionID(),
+			"num_turns", raw["num_turns"])
+		return
+	}
+
 	var content string
 	if result, ok := raw["result"].(string); ok {
 		content = result
@@ -1354,6 +1369,22 @@ func isEmptyTaskNotificationResult(raw map[string]any, content string) bool {
 	}
 	turns, ok := raw["num_turns"].(float64)
 	return ok && turns == 0
+}
+
+// isResumeReplayResult detects CodeBuddy's synthetic aggregate result emitted
+// while replaying a resumed session's transcript. It has no API time and
+// reports the historical turn count rather than the current turn.
+func isResumeReplayResult(raw map[string]any) bool {
+	apiMs, _ := raw["duration_api_ms"].(float64)
+	if apiMs > 0 {
+		return false
+	}
+	turns, ok := raw["num_turns"].(float64)
+	if !ok || turns <= 1 {
+		return false
+	}
+	content, _ := raw["result"].(string)
+	return content == ""
 }
 
 func isCompactionResult(raw map[string]any) bool {
