@@ -497,6 +497,7 @@ type EventType string
 
 const (
 	EventCardPreview       EventType = "card_preview"       // transient answer snapshot, never part of history
+	EventCommentary        EventType = "commentary"         // complete user-facing update, delivered apart from progress cards
 	EventText              EventType = "text"               // intermediate or final text
 	EventHookRejected      EventType = "hook_rejected"      // Stop hook rejected prior assistant text
 	EventToolUse           EventType = "tool_use"           // tool invocation info
@@ -567,6 +568,7 @@ type Event struct {
 	PermissionRequiresReview bool
 	Goal                     *Goal // EventGoal; nil means cleared
 	Type                     EventType
+	FallbackType             EventType // used when Type is EventCommentary and commentary_messages is disabled; empty defaults to EventThinking.
 	Content                  string
 	PartID                   string         // stable agent text-part ID, used to suppress replayed completed parts
 	TextPhase                string         // optional text boundary, e.g. "commentary" or "final_answer"

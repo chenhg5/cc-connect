@@ -60,6 +60,33 @@ test('Settings are saved, and a failure keeps what was entered', async () => {
   await page.context().close();
 });
 
+for (const initial of [undefined, false, true]) {
+  test(`Commentary messages loads ${initial}, saves both values and refreshes`, async () => {
+    let saved = { language: 'en', thinking_messages: false, ...(initial === undefined ? {} : { commentary_messages: initial }) };
+    const prepare = (page) => page.route('**/api/v1/settings', (route) => {
+      if (route.request().method() === 'PATCH') saved = { ...saved, ...route.request().postDataJSON() };
+      return route.fulfill({ json: { ok: true, data: saved } });
+    });
+    const { page, sent, main } = await open('/settings', {}, { prepare });
+    const toggle = main.getByRole('switch', { name: /Commentary messages/ });
+    const expected = initial ?? false;
+    assert.equal(await toggle.getAttribute('aria-checked'), String(expected));
+    await toggle.click();
+    await bar(page).getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('status').getByText('Saved').waitFor();
+    assert.equal(sent.at(-1)[2].commentary_messages, !expected);
+    assert.equal(sent.at(-1)[2].thinking_messages, false);
+    assert.equal(await toggle.getAttribute('aria-checked'), String(!expected));
+    await page.reload();
+    assert.equal(await main.getByRole('switch', { name: /Commentary messages/ }).getAttribute('aria-checked'), String(!expected));
+    await main.getByRole('switch', { name: /Commentary messages/ }).click();
+    await bar(page).getByRole('button', { name: 'Save' }).click();
+    await page.getByRole('status').getByText('Saved').waitFor();
+    assert.equal(sent.at(-1)[2].commentary_messages, expected);
+    await page.context().close();
+  });
+}
+
 /** Holds the PATCH requests of a page back until `release` is called. */
 function holdSaves() {
   let release;
