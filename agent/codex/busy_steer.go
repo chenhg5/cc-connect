@@ -34,7 +34,7 @@ func (s *appServerSession) SendBusySteer(ctx context.Context, text, messageID st
 
 	prompt := text
 	if len(files) > 0 {
-		filePaths := core.SaveFilesToDisk(s.workDir, messageID, files)
+		filePaths := core.SaveFilesToDiskIn(core.ResolveAttachmentDir(s.workDir, s.attachmentDir), messageID, files)
 		prompt = core.AppendFileRefs(prompt, filePaths)
 	}
 	prompt, imagePaths, err := s.stageImages(prompt, images)
