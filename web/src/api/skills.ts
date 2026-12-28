@@ -47,8 +47,8 @@ export interface SkillPresetsResponse {
   skills: SkillPreset[];
 }
 
-export const listSkills = () =>
-  api.get<{ projects: ProjectSkills[] }>('/skills');
+export const listSkills = (signal?: AbortSignal) =>
+  api.get<{ projects: ProjectSkills[] }>('/skills', undefined, signal);
 
-export const fetchSkillPresets = () =>
-  api.get<SkillPresetsResponse>('/skills/presets');
+export const fetchSkillPresets = (signal?: AbortSignal) =>
+  api.get<SkillPresetsResponse>('/skills/presets', undefined, signal);

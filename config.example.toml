@@ -531,7 +531,7 @@ level = "info" # debug, info, warn, error
 # [management]
 # enabled = true
 # port = 9820                           # HTTP listen port (default: 9820) / 监听端口
-# token = "your-mgmt-secret"            # Auth token (required) / 认证密钥（必填）
+# token = "your-mgmt-secret"            # Strongly recommended: empty token permits unauthenticated management API access
 # cors_origins = ["http://localhost:3000"]  # Allowed CORS origins / 允许的 CORS 来源
 
 # =============================================================================

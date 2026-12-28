@@ -1,170 +1,132 @@
-import { NavLink, useLocation } from 'react-router-dom';
+import type { ReactNode } from 'react';
+import { Link, NavLink, useMatch } from 'react-router-dom';
 import { useTranslation } from 'react-i18next';
-import {
-  LayoutDashboard,
-  FolderKanban,
-  MessageSquare,
-  Clock,
-  Settings,
-  ChevronLeft,
-  ChevronRight,
-  Plug,
-  Puzzle,
-  X,
-} from 'lucide-react';
+import { FolderIcon, FolderOpenIcon, type Icon } from '@phosphor-icons/react';
+import { Marker } from '@/components/ui';
+import type { NavProject, NavStatus } from '@/hooks/useNavStatus';
 import { cn } from '@/lib/utils';
-import { useEffect, useRef, useState, type KeyboardEvent } from 'react';
+import { chatTitle } from '@/lib/chatText';
+import { chatPath, projectPath } from '@/lib/paths';
+import { shortTime } from '@/lib/shortTime';
+import Logo from './Logo';
+import { places, type Place } from './places';
+import StatusCard from './StatusCard';
 
-const navItems = [
-  { key: 'dashboard', path: '/', icon: LayoutDashboard },
-  { key: 'projects', path: '/projects', icon: FolderKanban },
-  { key: 'providers', path: '/providers', icon: Plug },
-  { key: 'skills', path: '/skills', icon: Puzzle },
-  { key: 'chat', path: '/chat', icon: MessageSquare },
-  { key: 'cron', path: '/cron', icon: Clock },
-  { key: 'system', path: '/system', icon: Settings },
-];
-
-interface SidebarProps {
-  id: string;
-  /** Off-canvas drawer state on mobile (< md). Ignored on desktop. */
-  mobileOpen: boolean;
-  onClose: () => void;
-  /** `isActiveRoute` is true when the clicked link already points at the current route. */
-  onNavigate: (isActiveRoute: boolean) => void;
+interface ItemProps {
+  to: string;
+  icon: Icon;
+  children: ReactNode;
+  end?: boolean;
+  /** Shown at the right edge. */
+  aside?: ReactNode;
 }
 
-export default function Sidebar({ id, mobileOpen, onClose, onNavigate }: SidebarProps) {
-  const { t } = useTranslation();
-  const [collapsed, setCollapsed] = useState(false);
-  const { pathname } = useLocation();
-  const closeButtonRef = useRef<HTMLButtonElement>(null);
-  const asideRef = useRef<HTMLElement>(null);
-
-  // Move focus into the drawer when it opens on mobile.
-  useEffect(() => {
-    if (mobileOpen) closeButtonRef.current?.focus();
-  }, [mobileOpen]);
-
-  // Keep Tab / Shift+Tab inside the drawer while it is open as a modal dialog.
-  const handleKeyDown = (e: KeyboardEvent<HTMLElement>) => {
-    if (!mobileOpen || e.key !== 'Tab' || !asideRef.current) return;
-    const focusables = Array.from(
-      asideRef.current.querySelectorAll<HTMLElement>(
-        'a[href], button:not([disabled]), [tabindex]:not([tabindex="-1"])',
-      ),
-    ).filter((el) => el.getClientRects().length > 0 && getComputedStyle(el).visibility !== 'hidden');
-    if (focusables.length === 0) return;
-    const first = focusables[0];
-    const last = focusables[focusables.length - 1];
-    const active = document.activeElement;
-    if (e.shiftKey && (active === first || !asideRef.current.contains(active))) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && (active === last || !asideRef.current.contains(active))) {
-      e.preventDefault();
-      first.focus();
-    }
-  };
-
+function Item({ to, icon: ItemIcon, children, end, aside }: ItemProps) {
   return (
-    <aside
-      ref={asideRef}
-      id={id}
-      role={mobileOpen ? 'dialog' : undefined}
-      aria-modal={mobileOpen || undefined}
-      aria-label={mobileOpen ? t('nav.navigation') : undefined}
-      onKeyDown={handleKeyDown}
-      className={cn(
-        // Mobile: fixed off-canvas drawer above the backdrop (z-[60]) and page-level overlays.
-        'fixed inset-y-0 left-0 z-[70] w-64 max-w-[85vw] flex flex-col border-r',
-        'duration-300 ease-out',
-        // Visibility is transitioned only while closing so `visible` applies at t=0 on open
-        // (focus can move in immediately) and the closed drawer is not keyboard-focusable.
-        mobileOpen
-          ? 'translate-x-0 visible transition-transform shadow-2xl shadow-black/30'
-          : '-translate-x-full invisible pointer-events-none transition-[transform,visibility]',
-        // Desktop: permanent in-flow sidebar with the collapse toggle.
-        'md:static md:z-auto md:h-full md:max-w-none md:translate-x-0 md:visible md:pointer-events-auto md:shadow-none',
-        'md:transition-all md:duration-300 md:ease-out',
-        collapsed ? 'md:w-16' : 'md:w-56',
-        'bg-white/90 backdrop-blur-xl border-gray-200/80 md:bg-white/75',
-        'dark:bg-[rgba(0,0,0,0.92)] dark:backdrop-blur-xl dark:border-white/[0.08] md:dark:bg-[rgba(0,0,0,0.85)]',
+    <NavLink
+      to={to}
+      end={end}
+      className={({ isActive }) => cn(
+        'group relative isolate flex h-8 items-center gap-2.5 rounded-md px-2.5 text-sm transition-colors duration-100',
+        isActive ? 'font-medium text-ink' : 'text-ink-2 hover:bg-hover hover:text-ink active:bg-press',
       )}
     >
-      {/* Brand */}
-      <div
-        className={cn(
-          'flex items-center px-4 h-14 border-b transition-colors shrink-0',
-          'border-gray-200/80 dark:border-white/[0.08]',
-          'justify-between',
-          collapsed ? 'md:justify-center' : 'md:justify-start',
-        )}
+      {({ isActive }) => (
+        <>
+          {isActive && <Marker group="sidebar" className="bg-card shadow-sm dark:bg-selected dark:shadow-none" />}
+          <ItemIcon size={18} className="shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{children}</span>
+          {aside}
+        </>
+      )}
+    </NavLink>
+  );
+}
+
+/** A project, and its latest chats when the project or one of its chats is open. */
+function Project({ project: { name, lastActive, chats = [] }, open, openChat }: { project: NavProject; open: boolean; openChat?: string }) {
+  const { t, i18n } = useTranslation();
+  return (
+    <li>
+      <Item
+        to={projectPath(name)}
+        icon={open ? FolderOpenIcon : FolderIcon}
+        aside={<time dateTime={lastActive} className="shrink-0 text-xs font-normal text-ink-3">{shortTime(lastActive, i18n.language)}</time>}
       >
-        {collapsed && (
-          <span className="hidden md:inline text-base font-bold tracking-tighter text-gray-900 dark:text-white">
-            CC
-          </span>
-        )}
-        <span
-          className={cn(
-            'text-base font-bold tracking-tight text-gray-900 dark:text-white',
-            collapsed && 'md:hidden',
-          )}
-        >
-          CC<span className="text-accent">-</span>Connect
-        </span>
-        <button
-          ref={closeButtonRef}
-          type="button"
-          onClick={onClose}
-          aria-label={t('nav.closeMenu')}
-          className={cn(
-            'md:hidden -mr-2 p-2.5 rounded-lg transition-colors duration-200',
-            'text-gray-500 dark:text-gray-400',
-            'hover:bg-gray-100/90 dark:hover:bg-white/[0.08] hover:text-gray-800 dark:hover:text-white',
-          )}
-        >
-          <X size={18} />
-        </button>
-      </div>
+        {name}
+      </Item>
+      {open && chats.length > 0 && (
+        <ul className="enter">
+          {chats.map((chat) => (
+            // The line from the folder runs down and bends to each chat.
+            <li key={chat.id} className={cn(
+              'relative pl-9',
+              'before:absolute before:left-[18px] before:top-0 before:h-4 before:w-3 before:rounded-bl-md before:border-b before:border-l before:border-control-line',
+              'after:absolute after:bottom-0 after:left-[18px] after:top-0 after:border-l after:border-control-line last:after:hidden',
+            )}>
+              <Link
+                to={chatPath(name, chat.id)}
+                aria-current={chat.id === openChat ? 'true' : undefined}
+                className="flex h-8 items-center rounded-md px-2 text-ui text-ink-2 transition-colors duration-100 hover:bg-hover hover:text-ink active:bg-press aria-[current]:font-medium aria-[current]:text-ink"
+              >
+                <span className="truncate">{chatTitle(chat, t('chat.untitled'))}</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </li>
+  );
+}
 
-      {/* Navigation */}
-      <nav className="flex-1 py-4 space-y-1 px-2 overflow-y-auto overscroll-contain">
-        {navItems.map(({ key, path, icon: Icon }) => (
+/** The navigation from tablet width up. Phones have the TabBar. */
+export default function Sidebar({ projects, failedJobs, server }: NavStatus) {
+  const { t } = useTranslation();
+  const chat = useMatch('/chats/:name/:session?')?.params;
+  const openProject = useMatch('/projects/:name')?.params.name ?? chat?.name;
+  const place = (key: Place, aside?: ReactNode) => (
+    <Item to={places[key].path} icon={places[key].icon} end={key === 'home'} aside={aside}>{t(`nav.${key}`)}</Item>
+  );
+
+  return (
+    <aside className="hidden w-60 shrink-0 select-none flex-col bg-side md:flex">
+      <div className="flex h-16 shrink-0 items-center gap-2.5 px-5 text-base font-semibold tracking-tight">
+        <Logo className="h-7 w-7" /> CC-Connect
+      </div>
+      <nav aria-label={t('nav.navigation')} className="flex min-h-0 flex-1 flex-col px-3">
+        <div className="space-y-0.5 pb-4">
+          {place('home')}
+          {place('chats')}
+          {place('schedule', failedJobs > 0 && (
+            <span className="shrink-0 rounded bg-bad/10 px-1.5 text-xs text-bad">{t('nav.failed', { count: failedJobs })}</span>
+          ))}
+        </div>
+        <div>
           <NavLink
-            key={key}
-            to={path}
-            end={path === '/'}
-            onClick={() => onNavigate(path === pathname)}
-            className={({ isActive }) =>
-              cn(
-                'flex items-center gap-3 px-3 py-3 md:py-2.5 rounded-xl text-sm font-medium transition-all duration-200',
-                isActive
-                  ? 'bg-accent/12 text-accent ring-1 ring-accent/25'
-                  : 'text-gray-600 dark:text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06] hover:text-gray-900 dark:hover:text-white',
-              )
-            }
+            to={places.projects.path}
+            end
+            className={({ isActive }) => cn(
+              'relative isolate flex h-8 items-center justify-between rounded-md px-2.5 text-xs transition-colors duration-100',
+              isActive ? 'text-ink' : 'text-ink-3 hover:bg-hover hover:text-ink active:bg-press',
+            )}
           >
-            <Icon size={18} className="shrink-0" />
-            <span className={cn(collapsed && 'md:hidden')}>{t(`nav.${key}`)}</span>
+            {({ isActive }) => (
+              <>
+                {isActive && <Marker group="sidebar" className="bg-card shadow-sm dark:bg-selected dark:shadow-none" />}
+                {t('nav.projects')}
+                {projects.length > 0 && <span aria-hidden="true">{projects.length}</span>}
+              </>
+            )}
           </NavLink>
-        ))}
+        </div>
+        <ul className="-mx-3 min-h-0 flex-1 space-y-0.5 overflow-y-auto overscroll-contain px-3 py-1 [scrollbar-width:thin]">
+          {projects.map((project) => (
+            <Project key={project.name} project={project} open={project.name === openProject} openChat={chat?.session} />
+          ))}
+        </ul>
+        <div className="shrink-0 pt-2">{place('settings')}</div>
       </nav>
-
-      {/* Collapse toggle (desktop only) */}
-      <div className={cn('hidden md:block border-t p-2', 'border-gray-200/80 dark:border-white/[0.08]')}>
-        <button
-          type="button"
-          onClick={() => setCollapsed(!collapsed)}
-          className={cn(
-            'flex items-center justify-center w-full px-3 py-2 rounded-xl transition-colors duration-200',
-            'text-gray-400 hover:bg-gray-100/80 dark:hover:bg-white/[0.06]',
-          )}
-        >
-          {collapsed ? <ChevronRight size={18} /> : <ChevronLeft size={18} />}
-        </button>
-      </div>
+      <StatusCard server={server} />
     </aside>
   );
 }

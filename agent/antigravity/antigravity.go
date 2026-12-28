@@ -47,6 +47,16 @@ type Agent struct {
 	warmStandbyTTL time.Duration
 	standby        *agyACPStandbyPool
 	mu             sync.RWMutex
+
+	// modelCache keeps the list returned by "agy models" so the /model card
+	// does not pay the CLI's multi-second account lookup on every open.
+	modelCacheMu sync.Mutex
+	modelCache   map[string]modelCacheEntry
+}
+
+type modelCacheEntry struct {
+	models []core.ModelOption
+	at     time.Time
 }
 
 func New(opts map[string]any) (core.Agent, error) {
@@ -286,15 +296,75 @@ func (a *Agent) configuredModels() []core.ModelOption {
 	return core.GetProviderModels(a.providers, a.activeIdx)
 }
 
+// modelCacheTTL is how long a successful "agy models" result is reused before
+// asking the CLI again. The list changes rarely; a stale copy is still served
+// when the refresh fails.
+const modelCacheTTL = 10 * time.Minute
+
+// antigravityModelListTimeout gives "agy models" enough time to query the
+// signed-in account. Other agents keep the engine's shorter default.
+const antigravityModelListTimeout = 20 * time.Second
+
+func (a *Agent) ModelListTimeout() time.Duration { return antigravityModelListTimeout }
+
+func (a *Agent) modelCacheKeyLocked() string {
+	if a.activeIdx < 0 || a.activeIdx >= len(a.providers) {
+		return ""
+	}
+	p := a.providers[a.activeIdx]
+	return p.Name + "\x00" + p.BaseURL + "\x00" + p.Model
+}
+
+func (a *Agent) modelCacheKey() string {
+	a.mu.RLock()
+	defer a.mu.RUnlock()
+	return a.modelCacheKeyLocked()
+}
+
+func (a *Agent) cachedModels(key string) (fresh, stale []core.ModelOption) {
+	a.modelCacheMu.Lock()
+	defer a.modelCacheMu.Unlock()
+	entry, ok := a.modelCache[key]
+	if !ok || len(entry.models) == 0 {
+		return nil, nil
+	}
+	if time.Since(entry.at) < modelCacheTTL {
+		return entry.models, nil
+	}
+	return nil, entry.models
+}
+
+func (a *Agent) storeModels(key string, models []core.ModelOption) {
+	if len(models) == 0 {
+		return
+	}
+	a.modelCacheMu.Lock()
+	if a.modelCache == nil {
+		a.modelCache = make(map[string]modelCacheEntry)
+	}
+	a.modelCache[key] = modelCacheEntry{models: models, at: time.Now()}
+	a.modelCacheMu.Unlock()
+}
+
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	if models := a.configuredModels(); len(models) > 0 {
 		return models
 	}
-	if models := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+	key := a.modelCacheKey()
+	fresh, stale := a.cachedModels(key)
+	if len(fresh) > 0 {
+		return fresh
+	}
+	if models, fetchKey := a.fetchModelsFromCLI(ctx); len(models) > 0 {
+		a.storeModels(fetchKey, models)
 		return models
 	}
 	if models := a.fetchModelsFromAPI(ctx); len(models) > 0 {
+		a.storeModels(a.modelCacheKey(), models)
 		return models
+	}
+	if len(stale) > 0 {
+		return stale
 	}
 	return []core.ModelOption{
 		{Name: "gemini-3.1-pro-preview", Desc: "Gemini 3.1 Pro Preview"},
@@ -306,9 +376,10 @@ func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 
 // fetchModelsFromCLI asks agy for the models available to the signed-in
 // account ("agy models" prints "<id>\t<display name>" per line).
-func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
+func (a *Agent) fetchModelsFromCLI(ctx context.Context) ([]core.ModelOption, string) {
 	a.mu.RLock()
 	cmdName := a.cmd
+	key := a.modelCacheKeyLocked()
 	// Same command line as the capability probe and the turns, so wrappers
 	// such as "timeout 3600 agy" list models through the wrapper.
 	extraArgs := append([]string(nil), a.cliExtraArgs...)
@@ -316,21 +387,21 @@ func (a *Agent) fetchModelsFromCLI(ctx context.Context) []core.ModelOption {
 	env := core.MergeEnv(os.Environ(), append(append([]string(nil), a.configEnv...), a.providerEnvLocked()...))
 	a.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, antigravityModelListTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, cmdName, append(extraArgs, "models")...)
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		slog.Debug("antigravity: agy models failed", "error", err)
-		return nil
+		return nil, key
 	}
 	models := parseAgyModels(string(out))
 	if len(models) == 0 {
-		return models
+		return models, key
 	}
 	caps := agyCapabilitiesFor(ctx, cmdName, extraArgs, env)
-	return collapseAgyModelVariants(models, caps.supportedEfforts(), current)
+	return collapseAgyModelVariants(models, caps.supportedEfforts(), current), key
 }
 
 func parseAgyModels(out string) []core.ModelOption {
