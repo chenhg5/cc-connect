@@ -5,13 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -2201,4 +2205,263 @@ func TestAgyACPSoleMidTurnHandoverIgnoresNonTurnUpdatesAndCancelTurn(t *testing.
 			t.Fatalf("got errCount=%d resultCount=%d, want 1 and 1", errCount, resultCount)
 		}
 	})
+}
+
+func TestAgyACPObservabilityHelperProcess(t *testing.T) {
+	mode := os.Getenv("CC_AGY_OBS_MODE")
+	if mode == "" {
+		return
+	}
+	for _, arg := range os.Args {
+		if arg == "--version" {
+			fmt.Println("1.5.30")
+			os.Exit(0)
+		}
+	}
+	countFile := os.Getenv("CC_AGY_OBS_COUNT_FILE")
+	bump := func() int {
+		if countFile == "" {
+			return 1
+		}
+		f, err := os.OpenFile(countFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err == nil {
+			_, _ = f.WriteString("x")
+			_ = f.Close()
+		}
+		b, err := os.ReadFile(countFile)
+		if err != nil {
+			return 1
+		}
+		return len(strings.TrimSpace(string(b)))
+	}
+	enc := json.NewEncoder(os.Stdout)
+	scanner := bufio.NewScanner(os.Stdin)
+	for scanner.Scan() {
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &req) != nil {
+			os.Exit(3)
+		}
+		switch req.Method {
+		case "initialize":
+			_ = enc.Encode(map[string]any{
+				"jsonrpc": "2.0", "id": req.ID,
+				"result": map[string]any{
+					"protocolVersion": 1,
+					"agentCapabilities": map[string]any{
+						"sessionCapabilities": map[string]any{"close": map[string]any{}},
+					},
+					"agentInfo": map[string]any{"name": "Obs Fixture", "version": "1.5.30"},
+				},
+			})
+		case "session/new":
+			switch mode {
+			case "hang_with_stderr":
+				fmt.Fprintln(os.Stderr, "fetchAvailableModels stalled Authorization: Bearer secret-stderr-tok")
+				fmt.Fprintln(os.Stderr, "upstream hint api_key=sk-api-secret-42")
+				time.Sleep(2 * time.Second)
+			case "hang_no_stderr":
+				time.Sleep(2 * time.Second)
+			case "standby_fail_then_ok":
+				n := bump()
+				if n == 2 {
+					fmt.Fprintln(os.Stderr, "claimed standby crashed token=sk-standby-secret")
+					os.Exit(2)
+				}
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0", "id": req.ID,
+					"result": map[string]any{"sessionId": fmt.Sprintf("obs-sess-%d-%d", os.Getpid(), n)},
+				})
+			}
+		case "session/close":
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"closed": true}})
+		case "session/set_mode", "session/set_model", "session/set_config_option":
+			_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+		}
+	}
+}
+
+func TestAgyACPCallTimeoutIncludesDiagnosticsAndRedactsStderr(t *testing.T) {
+	origTimeout := agyACPCallTimeout
+	agyACPCallTimeout = 150 * time.Millisecond
+	t.Cleanup(func() { agyACPCallTimeout = origTimeout })
+
+	startHanging := func(t *testing.T, mode string) (string, error) {
+		t.Helper()
+		var logBuf bytes.Buffer
+		origLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+		t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+		ag := &Agent{
+			cmd:          os.Args[0],
+			cliExtraArgs: []string{"-test.run=^TestAgyACPObservabilityHelperProcess$", "--"},
+			workDir:      t.TempDir(),
+			mode:         "default",
+			activeIdx:    -1,
+			configEnv:    []string{"CC_AGY_OBS_MODE=" + mode},
+		}
+		s, callErr := ag.StartSession(context.Background(), "")
+		if callErr == nil && s != nil {
+			_ = s.Close()
+		}
+		return logBuf.String(), callErr
+	}
+
+	t.Run("with redacted stderr", func(t *testing.T) {
+		logged, callErr := startHanging(t, "hang_with_stderr")
+		if callErr == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !errors.Is(callErr, errAgyACPTimeout) {
+			t.Fatalf("expected errors.Is(err, errAgyACPTimeout), got %v", callErr)
+		}
+		msg := callErr.Error()
+		for _, want := range []string{
+			"timed out",
+			"session/new",
+			"pid=",
+			"standby=false",
+			"ms",
+			"stderr_tail=",
+			"fetchAvailableModels stalled",
+			"Authorization: [redacted] [redacted]",
+			"upstream hint api_key=[redacted]",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("timeout error missing %q: %s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("timeout error should be single-line: %q", msg)
+		}
+		for _, forbidden := range []string{"secret-stderr-tok", "sk-api-secret-42"} {
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("timeout error leaked secret %q: %s", forbidden, msg)
+			}
+			if strings.Contains(logged, forbidden) {
+				t.Fatalf("timeout log leaked secret %q: %s", forbidden, logged)
+			}
+		}
+		for _, want := range []string{"stderr_tail=", "fetchAvailableModels stalled", "api_key=[redacted]"} {
+			if !strings.Contains(logged, want) {
+				t.Fatalf("timeout log missing %q: %s", want, logged)
+			}
+		}
+	})
+
+	t.Run("without stderr", func(t *testing.T) {
+		logged, callErr := startHanging(t, "hang_no_stderr")
+		if callErr == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !errors.Is(callErr, errAgyACPTimeout) {
+			t.Fatalf("expected errors.Is(err, errAgyACPTimeout), got %v", callErr)
+		}
+		msg := callErr.Error()
+		for _, want := range []string{"timed out", "session/new", "pid=", "standby=false", "ms"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("timeout error missing %q: %s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "stderr_tail") {
+			t.Fatalf("empty-stderr timeout error should omit stderr_tail: %s", msg)
+		}
+		if strings.Contains(logged, "stderr_tail") {
+			t.Fatalf("empty-stderr timeout log should omit stderr_tail: %s", logged)
+		}
+	})
+}
+
+func TestFormatACPSterrSnippetBoundsUTF8Tail(t *testing.T) {
+	if got := formatACPSterrSnippet("  line1\n\tline2\r\n  "); got != "line1 line2" {
+		t.Fatalf("compact snippet = %q, want %q", got, "line1 line2")
+	}
+	oversized := strings.Repeat("é", agyACPStderrTailBytes) + " tail-end"
+	got := formatACPSterrSnippet(oversized)
+	if !strings.HasPrefix(got, "...") {
+		t.Fatalf("expected truncated prefix, got len=%d start=%q", len(got), got[:10])
+	}
+	if !strings.HasSuffix(got, "tail-end") {
+		t.Fatalf("expected latest tail preserved, got suffix %q", got[len(got)-16:])
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated snippet must remain valid UTF-8")
+	}
+	if len(got) > agyACPStderrTailBytes+3 {
+		t.Fatalf("truncated snippet len=%d exceeds bound %d", len(got), agyACPStderrTailBytes+3)
+	}
+}
+
+func TestACPStderrTailRedactsCompleteLinesBeforeTruncation(t *testing.T) {
+	tail := newACPSterrTail(2048)
+	_, _ = tail.Write([]byte("Authorization: Bearer secret-early-123456\n"))
+	for i := 0; i < 60; i++ {
+		_, _ = tail.Write([]byte("diagnostic filler line with benign context padding abcdefghij\n"))
+	}
+	_, _ = tail.Write([]byte("final status token=sk-later-999999\n"))
+	got := tail.String()
+	for _, forbidden := range []string{"secret-early-123456", "sk-later-999999", "999999", "123456"} {
+		if strings.Contains(got, forbidden) {
+			t.Fatalf("stderr tail leaked secret fragment %q: %s", forbidden, got)
+		}
+	}
+	if !strings.Contains(got, "final status") {
+		t.Fatalf("expected latest line retained, got %q", got)
+	}
+
+	over := newACPSterrTail(2048)
+	_, _ = over.Write([]byte(strings.Repeat("x", agyACPStderrMaxLineBytes+64) + " Authorization: Bearer secret-oversized-8888\n"))
+	gotOver := over.String()
+	if strings.Contains(gotOver, "secret-oversized-8888") || strings.Contains(gotOver, "8888") {
+		t.Fatalf("oversized stderr line leaked secret: %q", gotOver)
+	}
+	if !strings.Contains(gotOver, "[oversized stderr line omitted]") {
+		t.Fatalf("expected oversized placeholder, got %q", gotOver)
+	}
+}
+
+func TestAgyACPStandbyFallbackOnFastCrash(t *testing.T) {
+	dir := t.TempDir()
+	countFile := filepath.Join(dir, "count")
+	extraEnv := []string{
+		"CC_AGY_OBS_MODE=standby_fail_then_ok",
+		"CC_AGY_OBS_COUNT_FILE=" + countFile,
+	}
+	ag := &Agent{
+		cmd:          os.Args[0],
+		cliExtraArgs: []string{"-test.run=^TestAgyACPObservabilityHelperProcess$", "--"},
+		workDir:      dir,
+		mode:         "default",
+		activeIdx:    -1,
+		configEnv:    extraEnv,
+		standby:      newAgyACPStandbyPool(30 * time.Second),
+	}
+	defer ag.standby.close()
+
+	spec := buildAgyACPStandbySpec(ag.cmd, buildAgyACPArgs(ag.cliExtraArgs, ag.mode), dir, extraEnv)
+	slot, err := newAgyACPStandbySlot(spec, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := slot.warm(context.Background()); err != nil {
+		slot.stop()
+		t.Fatal(err)
+	}
+	ag.standby.mu.Lock()
+	ag.standby.slot = slot
+	ag.standby.mu.Unlock()
+
+	standbyPID := slot.pid()
+	s, err := ag.StartSession(context.Background(), "")
+	if err != nil {
+		t.Fatalf("expected fallback to fresh process after standby crash, got err: %v", err)
+	}
+	defer func() { _ = s.Close() }()
+	fallbackPID := s.(*agyACPSession).acpPID()
+	if fallbackPID == 0 || fallbackPID == standbyPID {
+		t.Fatalf("expected fresh fallback PID != standby PID %d, got %d", standbyPID, fallbackPID)
+	}
 }
