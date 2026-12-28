@@ -1,22 +1,21 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useTranslation } from 'react-i18next';
 import { QRCodeSVG } from 'qrcode.react';
-import { Loader2, CheckCircle2, XCircle, RefreshCw, Smartphone, RotateCcw } from 'lucide-react';
-import { Button } from '@/components/ui';
+import { Button, ErrorNotice, ModalFooter, Spinner } from '@/components/ui';
 import {
   setupFeishuBegin, setupFeishuPoll, setupFeishuSave,
   setupWeixinBegin, setupWeixinPoll, setupWeixinSave,
 } from '@/api/setup';
-import { restartSystem } from '@/api/status';
 
 type PlatformKind = 'feishu' | 'lark' | 'weixin';
-type Phase = 'idle' | 'loading' | 'scanning' | 'scanned' | 'completed' | 'expired' | 'denied' | 'error' | 'saving';
+type Phase = 'idle' | 'loading' | 'scanning' | 'scanned' | 'expired' | 'denied' | 'error' | 'saving';
 
 interface Props {
   platformType: PlatformKind;
   projectName: string;
   workDir?: string;
   agentType?: string;
+  /** The platform has been saved. It works after a restart. */
   onComplete: () => void;
   onCancel: () => void;
 }
@@ -25,7 +24,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
   const { t } = useTranslation();
   const [phase, setPhase] = useState<Phase>('idle');
   const [qrUrl, setQrUrl] = useState('');
-  const [error, setError] = useState('');
+  const [error, setError] = useState<unknown>(null);
   const cancelledRef = useRef(false);
   const pollingRef = useRef(false);
 
@@ -42,7 +41,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
   const startFeishuFlow = useCallback(async () => {
     setPhase('loading');
-    setError('');
+    setError(null);
     cancelledRef.current = false;
     pollingRef.current = false;
     try {
@@ -55,8 +54,8 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
       setQrUrl(res.qr_url);
       setPhase('scanning');
       pollFeishu();
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e) {
+      setError(e);
       setPhase('error');
     }
   }, []);
@@ -85,8 +84,8 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
                 work_dir: workDir,
                 agent_type: agentType,
               });
-              setPhase('completed');
               pollingRef.current = false;
+              onComplete();
               return;
             case 'denied':
               setPhase('denied');
@@ -97,14 +96,14 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
               pollingRef.current = false;
               return;
             case 'error':
-              setError(res.error || 'Unknown error');
+              setError(res.error || '');
               setPhase('error');
               pollingRef.current = false;
               return;
           }
-        } catch (e: any) {
+        } catch (e) {
           if (cancelledRef.current) break;
-          setError(e?.message || String(e));
+          setError(e);
           setPhase('error');
           pollingRef.current = false;
           return;
@@ -118,7 +117,7 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
 
   const startWeixinFlow = useCallback(async () => {
     setPhase('loading');
-    setError('');
+    setError(null);
     cancelledRef.current = false;
     pollingRef.current = false;
     try {
@@ -150,25 +149,25 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
                 work_dir: workDir,
                 agent_type: agentType,
               });
-              setPhase('completed');
+              onComplete();
               return;
             case 'expired':
               setPhase('expired');
               return;
           }
-        } catch (e: any) {
+        } catch (e) {
           if (cancelledRef.current) break;
           consecutiveErrors++;
           if (consecutiveErrors >= 5) {
-            setError(e?.message || String(e));
+            setError(e);
             setPhase('error');
             return;
           }
         }
         await sleep(500);
       }
-    } catch (e: any) {
-      setError(e?.message || String(e));
+    } catch (e) {
+      setError(e);
       setPhase('error');
     }
   }, [projectName]);
@@ -181,148 +180,37 @@ export default function PlatformSetupQR({ platformType, projectName, workDir, ag
     startFlow();
   };
 
-  const platformLabel = isFeishu
-    ? t('setup.feishuLabel', 'Feishu / Lark')
-    : t('setup.weixinLabel', 'WeChat (ilink)');
-
-  const scanHint = isFeishu
-    ? t('setup.scanFeishu', 'Open the Feishu / Lark app and scan the QR code')
-    : t('setup.scanWeixin', 'Open WeChat and scan the QR code');
+  const waiting = { scanning: 'setup.waitingScan', scanned: 'setup.waitingConfirm', saving: 'setup.savingConfig' }[phase as string];
+  const ended = phase === 'expired' || phase === 'denied' || phase === 'error';
 
   return (
-    <div className="flex flex-col items-center gap-4 py-4">
-      {phase === 'idle' && (
-        <>
-          <Smartphone size={48} className="text-gray-400" />
-          <p className="text-sm text-gray-600 dark:text-gray-400 text-center">
-            {t('setup.qrDescription', 'Scan a QR code with your phone to quickly connect {{platform}}.', { platform: platformLabel })}
+    <div>
+      <div role="status" className="flex min-h-[320px] flex-col items-center justify-center gap-4 text-center">
+        {phase === 'idle' && (
+          <p className="max-w-xs text-ink-2">
+            {t('setup.qrDescription', { platform: t(isFeishu ? 'setup.feishuLabel' : 'setup.weixinLabel') })}
           </p>
-          <Button onClick={startFlow}>
-            {t('setup.startQR', 'Start QR Setup')}
-          </Button>
-        </>
-      )}
-
-      {phase === 'loading' && (
-        <div className="flex flex-col items-center gap-3 py-8">
-          <Loader2 size={32} className="animate-spin text-accent" />
-          <p className="text-sm text-gray-500">{t('setup.generating', 'Generating QR code...')}</p>
-        </div>
-      )}
-
-      {(phase === 'scanning' || phase === 'scanned' || phase === 'saving') && (
-        <>
-          <div className="p-4 bg-white rounded-xl shadow-sm border border-gray-200">
-            <QRCodeSVG value={qrUrl} size={200} level="M" />
-          </div>
-          <p className="text-sm text-gray-600 dark:text-gray-400 text-center max-w-xs">
-            {phase === 'scanned'
-              ? t('setup.scannedConfirm', 'Scanned! Please confirm on your phone...')
-              : phase === 'saving'
-                ? t('setup.savingConfig', 'Saving configuration...')
-                : scanHint}
-          </p>
-          {phase === 'scanning' && (
-            <div className="flex items-center gap-2 text-xs text-gray-400">
-              <Loader2 size={12} className="animate-spin" />
-              {t('setup.waitingScan', 'Waiting for scan...')}
+        )}
+        {(phase === 'loading' || waiting) && (
+          <>
+            {/* The code needs a white ground in both themes. Its place is kept while it is made. */}
+            <div className="h-[234px] w-[234px] rounded-lg border border-line bg-white p-4">
+              {waiting && <QRCodeSVG value={qrUrl} size={200} level="M" />}
             </div>
-          )}
-          {phase === 'scanned' && (
-            <div className="flex items-center gap-2 text-xs text-accent">
-              <Loader2 size={12} className="animate-spin" />
-              {t('setup.waitingConfirm', 'Waiting for confirmation...')}
-            </div>
-          )}
-          {phase === 'saving' && (
-            <div className="flex items-center gap-2 text-xs text-accent">
-              <Loader2 size={12} className="animate-spin" />
-              {t('setup.savingConfig', 'Saving configuration...')}
-            </div>
-          )}
-        </>
-      )}
-
-      {phase === 'completed' && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <CheckCircle2 size={48} className="text-green-500" />
-          <p className="text-sm font-medium text-green-700 dark:text-green-400">
-            {t('setup.completed', 'Platform connected successfully!')}
-          </p>
-          <p className="text-xs text-gray-500 text-center">
-            {t('setup.restartHint', 'Restart the service for the new platform to take effect.')}
-          </p>
-          <div className="flex gap-2">
-            <Button
-              variant="secondary"
-              onClick={async () => {
-                try {
-                  await restartSystem();
-                  setPhase('restarting' as Phase);
-                  setTimeout(() => onComplete(), 3000);
-                } catch (e: any) {
-                  setError(e?.message || String(e));
-                }
-              }}
-            >
-              <RotateCcw size={14} /> {t('setup.restartNow', 'Restart Now')}
-            </Button>
-            <Button onClick={onComplete}>{t('setup.later', 'Later')}</Button>
-          </div>
-        </div>
-      )}
-
-      {phase === ('restarting' as Phase) && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <Loader2 size={32} className="animate-spin text-accent" />
-          <p className="text-sm text-gray-600 dark:text-gray-400">
-            {t('setup.restarting', 'Restarting service...')}
-          </p>
-        </div>
-      )}
-
-      {phase === 'expired' && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <XCircle size={48} className="text-amber-500" />
-          <p className="text-sm text-amber-700 dark:text-amber-400">
-            {t('setup.expired', 'QR code expired.')}
-          </p>
-          <Button onClick={handleRetry}>
-            <RefreshCw size={14} /> {t('setup.retry', 'Retry')}
-          </Button>
-        </div>
-      )}
-
-      {phase === 'denied' && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <XCircle size={48} className="text-red-500" />
-          <p className="text-sm text-red-700 dark:text-red-400">
-            {t('setup.denied', 'Authorization was denied.')}
-          </p>
-          <Button onClick={handleRetry}>
-            <RefreshCw size={14} /> {t('setup.retry', 'Retry')}
-          </Button>
-        </div>
-      )}
-
-      {phase === 'error' && (
-        <div className="flex flex-col items-center gap-3 py-4">
-          <XCircle size={48} className="text-red-500" />
-          <p className="text-sm text-red-700 dark:text-red-400">{error}</p>
-          <Button onClick={handleRetry}>
-            <RefreshCw size={14} /> {t('setup.retry', 'Retry')}
-          </Button>
-        </div>
-      )}
-
-      {phase !== 'completed' && (
-        <button
-          onClick={onCancel}
-          className="text-xs text-gray-400 hover:text-gray-600 dark:hover:text-gray-300 mt-2"
-        >
-          {t('common.cancel')}
-        </button>
-      )}
+            <p className="max-w-xs text-ink">
+              {t(phase === 'loading' ? 'setup.generating' : phase === 'scanned' ? 'setup.scannedConfirm' : isFeishu ? 'setup.scanFeishu' : 'setup.scanWeixin')}
+            </p>
+            {waiting && <p className="flex items-center gap-2 text-ui text-ink-2"><Spinner /> {t(waiting)}</p>}
+          </>
+        )}
+        {(phase === 'expired' || phase === 'denied') && <p>{t(`setup.${phase}`)}</p>}
+        {phase === 'error' && <ErrorNotice title={t('errors.action')} error={error} className="max-w-sm text-left" />}
+      </div>
+      <ModalFooter>
+        <Button variant="secondary" onClick={onCancel}>{t('common.back')}</Button>
+        {phase === 'idle' && <Button onClick={startFlow}>{t('setup.startQR')}</Button>}
+        {ended && <Button onClick={handleRetry}>{t('setup.retry')}</Button>}
+      </ModalFooter>
     </div>
   );
 }

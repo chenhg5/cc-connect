@@ -70,6 +70,10 @@ token = "mgmt-secret"
 
 When `enabled` is `false`, the Management API is not started. The token should be a strong, random string (e.g. 32+ characters).
 
+**Current runtime behavior:** If management is enabled with an empty token, its HTTP endpoints accept requests without authentication. This hardening change does not alter that default; set a strong management token before exposing the port. Browser chat obtains a short-lived, single-use bearer ticket from authenticated `POST /api/v1/bridge-ticket`. The ticket is not bound to a management session; possession permits one WebSocket connection. The long-lived bridge token is no longer returned by `/status`. Older Web UI builds that read `status.bridge.token` must reload the new UI; there is no secret-bearing fallback.
+
+`GET /api/v1/config` shows configuration keys with values hidden. Provider list endpoints report whether keys are set without returning their values. On provider update, omit a secret field to keep it, send a new value to replace it, or send an empty value (empty map for `env` and `codex.http_headers`) to clear it.
+
 ### 2.2 Base URL
 
 All endpoints are relative to:
