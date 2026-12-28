@@ -30,6 +30,13 @@
     }
   },
   "home": {
+    "liveUsage": "Активность",
+    "usageRefresh": "Обновление каждые 5 секунд",
+    "usageUnavailable": "Данные недоступны",
+    "activeUsers": "Активные пользователи",
+    "runningUsers": "Пользователи с активными запросами",
+    "queuedUsers": "Пользователи в очереди",
+    "requestCount": "Запросов · {{value}}",
     "running": "Работает {{time}}: {{projects}}, {{apps}}.",
     "attention": "Требует внимания",
     "jobFailed": "Ошибка: «{{name}}»",

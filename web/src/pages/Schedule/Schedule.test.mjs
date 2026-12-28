@@ -228,11 +228,14 @@ test('a second run that is refused doesn\'t hide that the first may still be goi
 test('a run is still known after a visit to another page', async () => {
   const { page, calls, pass } = await openWithClock(() => ({ jobs: [job] }));
   await runNow(page).click();
-  await visible(page, 'Running').waitFor();
+  const running = page.locator('main').getByRole('listitem')
+    .filter({ has: runNow(page) }).getByText('Running', { exact: true }).locator('visible=true');
+  await running.waitFor();
   const places = page.getByRole('navigation');
   await places.getByRole('link', { name: 'Home' }).click();
+  await page.getByRole('heading', { name: 'Home', exact: true }).waitFor();
   await places.getByRole('link', { name: 'Schedule' }).click();
-  await visible(page, 'Running').waitFor();
+  await running.waitFor();
   assert.equal(await runNow(page).isDisabled(), true);
   const { reads } = calls;
   await pass(7);

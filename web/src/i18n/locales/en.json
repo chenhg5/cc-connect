@@ -28,6 +28,13 @@
     }
   },
   "home": {
+    "liveUsage": "Live usage",
+    "usageRefresh": "Updates every 5 seconds",
+    "usageUnavailable": "Usage unavailable",
+    "activeUsers": "Active users",
+    "runningUsers": "Users with running requests",
+    "queuedUsers": "Users in queue",
+    "requestCount": "Requests · {{value}}",
     "running": "Running for {{time}} with {{projects}} and {{apps}}.",
     "attention": "Needs attention",
     "jobFailed": "{{name}} failed",

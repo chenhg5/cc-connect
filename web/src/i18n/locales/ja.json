@@ -27,6 +27,13 @@
     }
   },
   "home": {
+    "liveUsage": "現在の利用状況",
+    "usageRefresh": "5 秒ごとに更新",
+    "usageUnavailable": "利用状況を取得できません",
+    "activeUsers": "利用中のユーザー",
+    "runningUsers": "実行中のユーザー",
+    "queuedUsers": "待機中のユーザー",
+    "requestCount": "リクエスト {{value}} 件",
     "running": "稼働時間：{{time}}。{{projects}}、{{apps}}。",
     "attention": "確認が必要",
     "jobFailed": "「{{name}}」が失敗しました",

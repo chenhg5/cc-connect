@@ -593,6 +593,7 @@ type Engine struct {
 	turnMu      sync.Mutex
 	turnWG      sync.WaitGroup
 	turnClosing bool
+	liveStates  sync.Map // session key -> *interactiveState for non-blocking dashboard reads during agent startup
 
 	// Teardown tracking. A session's state is removed from interactiveStates
 	// as soon as /stop is issued, but its OS process can live on for up to
@@ -707,6 +708,7 @@ type interactiveState struct {
 	harnessIDs   harnessIDs
 	startErr     error
 	resumeChoice *resumeChoice
+	liveTurn     liveTurn // protected by mu
 	// busySession is the core.Session whose busy lock guards the in-flight
 	// turn. Set by getOrCreateInteractiveStateWith so /stop can release the
 	// lock after tearing the turn down (#1830).
@@ -3175,6 +3177,7 @@ func (e *Engine) Stop() error {
 	for k, v := range e.interactiveStates {
 		states[k] = v
 		delete(e.interactiveStates, k)
+		e.liveStates.Delete(k)
 	}
 	e.interactiveMu.Unlock()
 
@@ -4345,7 +4348,10 @@ sessionLocked:
 	// processor so messages arriving during session startup can be queued
 	// instead of dropped (issue #565). This is still needed after idle auto-
 	// reset because cleanupInteractiveState may remove the early placeholder.
-	e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
+	acceptedState := e.ensureInteractiveStateForQueueing(interactiveKey, p, msg.ReplyCtx)
+	acceptedState.mu.Lock()
+	acceptedState.liveTurn = liveTurn{session, lockGen, usageSender{msg.Platform, msg.UserID}}
+	acceptedState.mu.Unlock()
 	e.noteUserMessageAccepted(interactiveKey, msg.UserMessageTimeMs)
 	runMessageAccepted(msg)
 	slog.Debug("user message accepted for processing",
@@ -4616,7 +4622,7 @@ func (e *Engine) queueMessageForBusySessionWithNotice(p Platform, msg *Message, 
 // is still starting up to be queued instead of dropped (issue #565).
 // The placeholder has agentSession==nil; getOrCreateInteractiveStateWith will
 // replace it with a fully initialized state once the agent process is spawned.
-func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, replyCtx any) {
+func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, replyCtx any) *interactiveState {
 	e.interactiveMu.Lock()
 	defer e.interactiveMu.Unlock()
 	if state := e.interactiveStates[key]; state != nil {
@@ -4626,7 +4632,8 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 		acceptsQueued := !state.stopped || state.restartQueuedOnExit
 		state.mu.Unlock()
 		if acceptsQueued {
-			return
+			e.liveStates.Store(key, state)
+			return state
 		}
 	}
 	e.interactiveStates[key] = &interactiveState{
@@ -4634,6 +4641,8 @@ func (e *Engine) ensureInteractiveStateForQueueing(key string, p Platform, reply
 		replyCtx:         replyCtx,
 		eventsNeedResync: true,
 	}
+	e.liveStates.Store(key, e.interactiveStates[key])
+	return e.interactiveStates[key]
 }
 
 // drainOrphanedQueue is called when a message was queued but the drain loop
@@ -4704,6 +4713,7 @@ func (e *Engine) drainOrphanedQueue(session *Session, sessions *SessionManager, 
 			return
 		}
 		first := state.pendingMessages[0]
+		state.liveTurn = liveTurn{session, lockGen, usageSender{first.msgPlatform, first.userID}}
 		state.pendingMessages = state.pendingMessages[1:]
 		state.mu.Unlock()
 		if !session.ownsBusyLock(lockGen) {
@@ -6026,6 +6036,7 @@ func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 		newState.pendingMessages = append(newState.pendingMessages, *existing.queuedDispatch)
 		existing.queuedDispatch = nil
 	}
+	newState.liveTurn = existing.liveTurn
 	if len(existing.pendingMessages) > 0 {
 		newState.pendingMessages = append(newState.pendingMessages, existing.pendingMessages...)
 		existing.pendingMessages = nil
@@ -6154,6 +6165,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		// continues outputting while new agent starts (issue #327).
 		_ = e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, &state.harnessIDs, state.platform, state.replyCtx)
 		delete(e.interactiveStates, sessionKey)
+		e.liveStates.Delete(sessionKey)
 	}
 
 	// Select the agent to use for this session
@@ -6207,6 +6219,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		adoptPendingFromPlaceholder(adoptionSource, newState)
 		state = newState
 		e.interactiveStates[sessionKey] = state
+		e.liveStates.Store(sessionKey, state)
 		return state
 	}
 
@@ -6318,6 +6331,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 			adoptPendingFromPlaceholder(adoptionSource, newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
+			e.liveStates.Store(sessionKey, state)
 			return state
 		}
 	}
@@ -6374,6 +6388,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	adoptPendingFromPlaceholder(adoptionSource, newState)
 	state = newState
 	e.interactiveStates[sessionKey] = state
+	e.liveStates.Store(sessionKey, state)
 
 	slog.Info("session spawned", "session_key", sessionKey, "agent_session", session.GetAgentSessionID(), "is_resume", isResume, "elapsed", startElapsed)
 
@@ -6604,6 +6619,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 				state.committedVoiceSlots = nil
 				state.mu.Unlock()
 				e.interactiveStates[sessionKey] = placeholder
+				e.liveStates.Store(sessionKey, placeholder)
 				e.interactiveMu.Unlock()
 				for _, q := range dropped {
 					e.abandonQueuedReceipt(&q)
@@ -6617,6 +6633,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 			}
 			state.mu.Unlock()
 			delete(e.interactiveStates, sessionKey)
+			e.liveStates.Delete(sessionKey)
 			e.interactiveMu.Unlock()
 			for _, q := range dropped {
 				e.abandonQueuedReceipt(&q)
@@ -6627,6 +6644,7 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 		state.mu.Unlock()
 	}
 	delete(e.interactiveStates, sessionKey)
+	e.liveStates.Delete(sessionKey)
 	e.interactiveMu.Unlock()
 	return closeErr
 }
@@ -6762,8 +6780,10 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 		adoptPendingFromPlaceholder(state, placeholder)
 		if latestUserMessageWatermarkLocked(placeholder) > 0 || len(placeholder.committedVoiceSlots) > 0 {
 			e.interactiveStates[sessionKey] = placeholder
+			e.liveStates.Store(sessionKey, placeholder)
 		} else {
 			delete(e.interactiveStates, sessionKey)
+			e.liveStates.Delete(sessionKey)
 		}
 	}
 	e.interactiveMu.Unlock()
@@ -9568,6 +9588,11 @@ func (e *Engine) processInteractiveEvents(state *interactiveState, session *Sess
 					state.setTurnActorLocked(queued.userID)
 				}
 				state.currentTaskSessionKey = queued.msgSessionKey
+				if !synthetic {
+					state.liveTurn = liveTurn{session, lockGen, usageSender{queued.msgPlatform, queued.userID}}
+				} else {
+					state.liveTurn = liveTurn{}
+				}
 				state.fromVoice = queued.fromVoice
 				state.silentEmpty = queued.silentEmpty
 				state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
@@ -10109,6 +10134,7 @@ func (e *Engine) drainPendingMessages(state *interactiveState, session *Session,
 		state.currentMessageID = queued.messageID
 		state.setTurnActorLocked(queued.userID)
 		state.currentTaskSessionKey = queued.msgSessionKey
+		state.liveTurn = liveTurn{session, lockGen, usageSender{queued.msgPlatform, queued.userID}}
 		state.fromVoice = queued.fromVoice
 		state.silentEmpty = queued.silentEmpty
 		state.currentTurnUserMessageTimeMs = queued.userMessageTimeMs
@@ -15810,15 +15836,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
@@ -16092,6 +16118,7 @@ normalCleanup:
 	// duplicate CLI process.
 	if current, ok := e.interactiveStates[sessionKey]; ok && current == state {
 		delete(e.interactiveStates, sessionKey)
+		e.liveStates.Delete(sessionKey)
 	}
 	e.interactiveMu.Unlock()
 
@@ -17129,6 +17156,7 @@ func (e *Engine) setPendingProviderAdd(sessionKey string, pa *pendingProviderAdd
 	if !ok {
 		state = &interactiveState{}
 		e.interactiveStates[interactiveKey] = state
+		e.liveStates.Store(interactiveKey, state)
 	}
 	e.interactiveMu.Unlock()
 	state.mu.Lock()
@@ -18637,6 +18665,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if state == nil {
 			state = &interactiveState{}
 			e.interactiveStates[interactiveKey] = state
+			e.liveStates.Store(interactiveKey, state)
 		}
 		e.interactiveMu.Unlock()
 		state.mu.Lock()
@@ -18911,6 +18940,7 @@ func (e *Engine) getOrCreateDeleteModeState(sessionKey string, p Platform, reply
 	if !ok || state == nil {
 		state = &interactiveState{platform: p, replyCtx: replyCtx, eventsNeedResync: true}
 		e.interactiveStates[interactiveKey] = state
+		e.liveStates.Store(interactiveKey, state)
 	} else {
 		state.platform = p
 		state.replyCtx = replyCtx
