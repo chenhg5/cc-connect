@@ -99,8 +99,9 @@ type wsFrameHeaders struct {
 }
 
 type wsAckResult struct {
-	frame wsFrame
-	err   error
+	frame     wsFrame
+	err       error
+	uncertain bool
 }
 
 // wsMsgCallbackBody is the body of an aibot_msg_callback frame.
@@ -170,14 +171,14 @@ func newWebSocket(opts map[string]any) (core.Platform, error) {
 	return &WSPlatform{
 		requireQuotedAnswers: requireQuotedAnswers,
 
-		welcomeDisabled: hasWelcomeSetting && !welcomeEnabled,
-		welcomeMessage:  welcomeMessage,
-		botID:           botID,
-		secret:          secret,
-		allowFrom:       allowFrom,
-		strictInbound:   strictInbound,
-		wsURL:           wsURL,
-		quota:           quota,
+		welcomeDisabled:  hasWelcomeSetting && !welcomeEnabled,
+		welcomeMessage:   welcomeMessage,
+		botID:            botID,
+		secret:           secret,
+		allowFrom:        allowFrom,
+		strictInbound:    strictInbound,
+		wsURL:            wsURL,
+		quota:            quota,
 		groupNativeReply: groupNativeReply,
 	}, nil
 }
@@ -269,7 +270,7 @@ func (p *WSPlatform) runConnection() error {
 		p.pendingAcks.Range(func(key, value any) bool {
 			if ch, ok := value.(chan wsAckResult); ok {
 				select {
-				case ch <- wsAckResult{err: fmt.Errorf("wecom-ws: connection closed")}:
+				case ch <- wsAckResult{err: fmt.Errorf("wecom-ws: connection closed"), uncertain: true}:
 				default:
 				}
 			}
@@ -638,9 +639,12 @@ func (p *WSPlatform) writeCallback(ctx context.Context, rc wsReplyContext, frame
 	result, err := p.writeAndWaitResult(ctx, frame, rc.reqID, wsAckTimeout, quotaTarget{recipient: rc.chatID})
 	if err != nil {
 		rc.callback.retired = true
-		return fmt.Errorf("wecom-ws: callback reply: %w", err)
+		return fmt.Errorf("wecom-ws: callback reply: %w", groupAckError(result, err))
 	}
-	return result.err
+	if result.uncertain {
+		rc.callback.retired = true
+	}
+	return groupAckError(result, nil)
 }
 
 // Send uses proactive Markdown unless the originating group callback is available.
@@ -685,13 +689,17 @@ func (p *WSPlatform) Send(ctx context.Context, rctx any, content string) error {
 			}
 			target := quotaTarget{recipient: rc.chatID}
 			if rc.callback != nil {
-				err = p.writeAndWaitAckStrict(ctx, frame, reqID, wsAckTimeout, target)
+				result, waitErr := p.writeAndWaitResult(ctx, frame, reqID, wsAckTimeout, target)
+				err = groupAckError(result, waitErr)
 			} else {
 				err = p.writeAndWaitAck(ctx, frame, reqID, target)
 			}
 		}
 		if err != nil {
 			slog.Error("wecom-ws: send failed", "user", rc.userID, "chunk", i, "error", err)
+			if rc.callback != nil && i > 0 {
+				return fmt.Errorf("wecom-ws: reply partially delivered: %w; send error: %w", core.ErrMaybeDelivered, err)
+			}
 			return err
 		}
 	}
@@ -991,7 +999,7 @@ func (p *WSPlatform) writeAndWaitResult(ctx context.Context, frame map[string]an
 	permit.finish(attempted)
 	if err != nil {
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, err
+		return wsAckResult{uncertain: attempted}, err
 	}
 
 	select {
@@ -999,9 +1007,22 @@ func (p *WSPlatform) writeAndWaitResult(ctx context.Context, frame map[string]an
 		return result, nil
 	case <-ctx.Done():
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, ctx.Err()
+		return wsAckResult{uncertain: true}, ctx.Err()
 	case <-time.After(timeout):
 		p.pendingAcks.Delete(reqID)
-		return wsAckResult{}, errWSAckTimeout
+		return wsAckResult{uncertain: true}, errWSAckTimeout
 	}
+}
+
+// groupAckError distinguishes known rejection or pre-write failure from an
+// attempted write whose delivery cannot be established. Legacy callers retain
+// their previous ACK behavior.
+func groupAckError(result wsAckResult, err error) error {
+	if err == nil {
+		err = result.err
+	}
+	if result.uncertain && err != nil {
+		return fmt.Errorf("wecom-ws: uncertain delivery: %w: %w", core.ErrMaybeDelivered, err)
+	}
+	return err
 }

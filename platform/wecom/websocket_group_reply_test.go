@@ -3,12 +3,14 @@ package wecom
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/chenhg5/cc-connect/core"
 	"github.com/gorilla/websocket"
 )
 
@@ -184,12 +186,12 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 			if mode == "cancel" {
 				first, next = p.Send, p.Reply
 			}
-			if err := first(firstCtx, replyCtx, "first answer"); err == nil {
-				t.Fatal("missing ACK must return an error")
+			if err := first(firstCtx, replyCtx, "first answer"); !errors.Is(err, core.ErrMaybeDelivered) {
+				t.Fatalf("missing ACK must report uncertain delivery: %v", err)
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if err := next(ctx, replyCtx, "next answer"); err == nil || !strings.Contains(err.Error(), "40001") {
+			if err := next(ctx, replyCtx, "next answer"); err == nil || errors.Is(err, core.ErrMaybeDelivered) || !strings.Contains(err.Error(), "40001") {
 				t.Fatalf("late ACK hid the next message's rejection: %v", err)
 			}
 			select {
@@ -199,6 +201,70 @@ func TestWSGroupReply_LateACKCannotConfirmNextSend(t *testing.T) {
 				}
 			case <-ctx.Done():
 				t.Fatal("fallback message missing")
+			}
+		})
+	}
+}
+
+func TestWSGroupReply_PartialDelivery(t *testing.T) {
+	for _, mode := range []string{"notConnected", "rejectedFirst", "rejectedSecond", "timeoutSecond"} {
+		t.Run(mode, func(t *testing.T) {
+			p, _ := newCapturedWSPlatform()
+			rc := wsReplyContext{reqID: "partial", chatID: "group", callback: &wsCallbackState{}}
+			// Exercise the normal Send entry point; an isolated peer returns only
+			// the ACKs needed by each scenario.
+			if mode != "notConnected" {
+				upgrader := websocket.Upgrader{}
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					conn, err := upgrader.Upgrade(w, r, nil)
+					if err != nil {
+						return
+					}
+					defer func() { _ = conn.Close() }()
+					i := 0
+					for {
+						var frame wsFrame
+						if err := conn.ReadJSON(&frame); err != nil {
+							return
+						}
+						i++
+						if mode == "timeoutSecond" && i == 2 {
+							continue
+						}
+						code := 0
+						if mode == "rejectedFirst" || (mode == "rejectedSecond" && i == 2) {
+							code = 40001
+						}
+						if err := conn.WriteJSON(map[string]any{"headers": frame.Headers, "errcode": code}); err != nil {
+							return
+						}
+					}
+				}))
+				t.Cleanup(server.Close)
+				conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				p.conn = conn
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					for {
+						var ack wsFrame
+						if err := conn.ReadJSON(&ack); err != nil {
+							return
+						}
+						p.handleFrame(ack)
+					}
+				}()
+				t.Cleanup(func() { _ = conn.Close(); <-done })
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			err := p.Send(ctx, rc, strings.Repeat("x", 2200))
+			maybe := mode == "rejectedSecond" || mode == "timeoutSecond"
+			if err == nil || errors.Is(err, core.ErrMaybeDelivered) != maybe {
+				t.Fatalf("mode %s: want uncertain=%v, got %v", mode, maybe, err)
 			}
 		})
 	}
