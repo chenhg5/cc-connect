@@ -8,12 +8,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -2258,6 +2260,9 @@ func TestAgyACPObservabilityHelperProcess(t *testing.T) {
 			switch mode {
 			case "hang_with_stderr":
 				fmt.Fprintln(os.Stderr, "fetchAvailableModels stalled Authorization: Bearer secret-stderr-tok")
+				fmt.Fprintln(os.Stderr, "upstream hint api_key=sk-api-secret-42")
+				time.Sleep(2 * time.Second)
+			case "hang_no_stderr":
 				time.Sleep(2 * time.Second)
 			case "standby_fail_then_ok":
 				n := bump()
@@ -2283,34 +2288,110 @@ func TestAgyACPCallTimeoutIncludesDiagnosticsAndRedactsStderr(t *testing.T) {
 	agyACPCallTimeout = 150 * time.Millisecond
 	t.Cleanup(func() { agyACPCallTimeout = origTimeout })
 
-	ag := &Agent{
-		cmd:          os.Args[0],
-		cliExtraArgs: []string{"-test.run=^TestAgyACPObservabilityHelperProcess$", "--"},
-		workDir:      t.TempDir(),
-		mode:         "default",
-		activeIdx:    -1,
-		configEnv:    []string{"CC_AGY_OBS_MODE=hang_with_stderr"},
-	}
-	s, callErr := ag.StartSession(context.Background(), "")
-	if callErr == nil && s != nil {
-		_ = s.Close()
-	}
-	if callErr == nil {
-		t.Fatal("expected timeout error")
-	}
-	if !errors.Is(callErr, errAgyACPTimeout) {
-		t.Fatalf("expected errors.Is(err, errAgyACPTimeout), got %v", callErr)
-	}
-	msg := callErr.Error()
-	for _, want := range []string{"timed out", "session/new", "pid=", "standby=false", "ms"} {
-		if !strings.Contains(msg, want) {
-			t.Fatalf("timeout error missing %q: %s", want, msg)
+	startHanging := func(t *testing.T, mode string) (string, error) {
+		t.Helper()
+		var logBuf bytes.Buffer
+		origLogger := slog.Default()
+		slog.SetDefault(slog.New(slog.NewTextHandler(&logBuf, nil)))
+		t.Cleanup(func() { slog.SetDefault(origLogger) })
+
+		ag := &Agent{
+			cmd:          os.Args[0],
+			cliExtraArgs: []string{"-test.run=^TestAgyACPObservabilityHelperProcess$", "--"},
+			workDir:      t.TempDir(),
+			mode:         "default",
+			activeIdx:    -1,
+			configEnv:    []string{"CC_AGY_OBS_MODE=" + mode},
 		}
-	}
-	for _, forbidden := range []string{"fetchAvailableModels stalled", "secret-stderr-tok"} {
-		if strings.Contains(msg, forbidden) {
-			t.Fatalf("user-facing timeout error must not contain subprocess stderr %q: %s", forbidden, msg)
+		s, callErr := ag.StartSession(context.Background(), "")
+		if callErr == nil && s != nil {
+			_ = s.Close()
 		}
+		return logBuf.String(), callErr
+	}
+
+	t.Run("with redacted stderr", func(t *testing.T) {
+		logged, callErr := startHanging(t, "hang_with_stderr")
+		if callErr == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !errors.Is(callErr, errAgyACPTimeout) {
+			t.Fatalf("expected errors.Is(err, errAgyACPTimeout), got %v", callErr)
+		}
+		msg := callErr.Error()
+		for _, want := range []string{
+			"timed out",
+			"session/new",
+			"pid=",
+			"standby=false",
+			"ms",
+			"stderr_tail=",
+			"fetchAvailableModels stalled",
+			"Authorization: [redacted] [redacted]",
+			"upstream hint api_key=[redacted]",
+		} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("timeout error missing %q: %s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "\n") {
+			t.Fatalf("timeout error should be single-line: %q", msg)
+		}
+		for _, forbidden := range []string{"secret-stderr-tok", "sk-api-secret-42"} {
+			if strings.Contains(msg, forbidden) {
+				t.Fatalf("timeout error leaked secret %q: %s", forbidden, msg)
+			}
+			if strings.Contains(logged, forbidden) {
+				t.Fatalf("timeout log leaked secret %q: %s", forbidden, logged)
+			}
+		}
+		for _, want := range []string{"stderr_tail=", "fetchAvailableModels stalled", "api_key=[redacted]"} {
+			if !strings.Contains(logged, want) {
+				t.Fatalf("timeout log missing %q: %s", want, logged)
+			}
+		}
+	})
+
+	t.Run("without stderr", func(t *testing.T) {
+		logged, callErr := startHanging(t, "hang_no_stderr")
+		if callErr == nil {
+			t.Fatal("expected timeout error")
+		}
+		if !errors.Is(callErr, errAgyACPTimeout) {
+			t.Fatalf("expected errors.Is(err, errAgyACPTimeout), got %v", callErr)
+		}
+		msg := callErr.Error()
+		for _, want := range []string{"timed out", "session/new", "pid=", "standby=false", "ms"} {
+			if !strings.Contains(msg, want) {
+				t.Fatalf("timeout error missing %q: %s", want, msg)
+			}
+		}
+		if strings.Contains(msg, "stderr_tail") {
+			t.Fatalf("empty-stderr timeout error should omit stderr_tail: %s", msg)
+		}
+		if strings.Contains(logged, "stderr_tail") {
+			t.Fatalf("empty-stderr timeout log should omit stderr_tail: %s", logged)
+		}
+	})
+}
+
+func TestFormatACPSterrSnippetBoundsUTF8Tail(t *testing.T) {
+	if got := formatACPSterrSnippet("  line1\n\tline2\r\n  "); got != "line1 line2" {
+		t.Fatalf("compact snippet = %q, want %q", got, "line1 line2")
+	}
+	oversized := strings.Repeat("é", agyACPStderrTailBytes) + " tail-end"
+	got := formatACPSterrSnippet(oversized)
+	if !strings.HasPrefix(got, "...") {
+		t.Fatalf("expected truncated prefix, got len=%d start=%q", len(got), got[:10])
+	}
+	if !strings.HasSuffix(got, "tail-end") {
+		t.Fatalf("expected latest tail preserved, got suffix %q", got[len(got)-16:])
+	}
+	if !utf8.ValidString(got) {
+		t.Fatalf("truncated snippet must remain valid UTF-8")
+	}
+	if len(got) > agyACPStderrTailBytes+3 {
+		t.Fatalf("truncated snippet len=%d exceeds bound %d", len(got), agyACPStderrTailBytes+3)
 	}
 }
 

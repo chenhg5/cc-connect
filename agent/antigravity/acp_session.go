@@ -18,6 +18,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -98,6 +99,19 @@ func redactACPSterr(raw string) string {
 	s = acpBearerTokenRe.ReplaceAllString(s, "${1}[redacted]")
 	s = acpKVSecretRe.ReplaceAllString(s, "${1}${2}[redacted]")
 	return s
+}
+
+func formatACPSterrSnippet(stderr string) string {
+	snippet := strings.Join(strings.Fields(stderr), " ")
+	if len(snippet) <= agyACPStderrTailBytes {
+		return snippet
+	}
+	// Keep the newest tail bytes on a valid UTF-8 rune boundary.
+	start := len(snippet) - agyACPStderrTailBytes
+	for start < len(snippet) && !utf8.RuneStart(snippet[start]) {
+		start++
+	}
+	return "..." + snippet[start:]
 }
 
 type acpStderrTail struct {
@@ -495,6 +509,18 @@ func (s *agyACPSession) callACPWithTimeout(method string, params any, timeout ti
 		elapsedMs := time.Since(start).Milliseconds()
 		pid := s.acpPID()
 		stderr := s.stderrTail.String()
+		snippet := formatACPSterrSnippet(stderr)
+		if snippet != "" {
+			slog.Warn("antigravity ACP RPC timed out",
+				"method", method,
+				"elapsed_ms", elapsedMs,
+				"timeout_ms", timeout.Milliseconds(),
+				"pid", pid,
+				"standby", s.fromStandby,
+				"stderr_len", len(stderr),
+				"stderr_tail", snippet)
+			return nil, fmt.Errorf("antigravity ACP %s %w after %dms (pid=%d standby=%t stderr_tail=%q)", method, errAgyACPTimeout, elapsedMs, pid, s.fromStandby, snippet)
+		}
 		slog.Warn("antigravity ACP RPC timed out",
 			"method", method,
 			"elapsed_ms", elapsedMs,

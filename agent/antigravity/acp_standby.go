@@ -182,11 +182,11 @@ func newAgyACPStandbySlot(spec agyACPStandbySpec, onUnexpectedExit func(*agyACPS
 		stdin:      stdin,
 		stderrTail: stderrTail,
 		cancel:     procCancel,
-		exited:    make(chan struct{}),
-		stopCh:    make(chan struct{}),
-		state:     standbySlotWarming,
-		warmLines: make(chan []byte, 64),
-		warmDone:  make(chan struct{}),
+		exited:     make(chan struct{}),
+		stopCh:     make(chan struct{}),
+		state:      standbySlotWarming,
+		warmLines:  make(chan []byte, 64),
+		warmDone:   make(chan struct{}),
 	}
 	go slot.readLoop(stdout, onUnexpectedExit)
 	return slot, nil
