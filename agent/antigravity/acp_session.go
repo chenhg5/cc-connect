@@ -869,6 +869,12 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		return
 	}
 	u := notification.Update
+	// agy acp forwards child-conversation tool calls on the root session stream
+	// prefixed with "<childUuid>:". Drop them here so they neither pollute the
+	// parent tool stream nor open/pin idle turns.
+	if (u.Kind == "tool_call" || u.Kind == "tool_call_update") && isAgyForwardedChildToolCallID(s.CurrentSessionID(), u.ID) {
+		return
+	}
 	idle := len(s.prompts) == 0
 	idleActivity := false
 	if idle {
@@ -1059,6 +1065,36 @@ var acpToolInputKeys = []string{
 	"AbsolutePath",
 	"Url",
 	"url",
+}
+
+func isAgyUUID(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		default:
+			isHex := (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+			if !isHex {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func isAgyForwardedChildToolCallID(parentID, toolCallID string) bool {
+	colon := strings.IndexByte(toolCallID, ':')
+	if colon <= 0 || colon == len(toolCallID)-1 {
+		return false
+	}
+	candidate := toolCallID[:colon]
+	return isAgyUUID(candidate) && !strings.EqualFold(candidate, parentID)
 }
 
 func firstNonEmptyACP(vals ...string) string {
