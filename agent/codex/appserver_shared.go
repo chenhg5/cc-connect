@@ -539,8 +539,9 @@ type sharedAppServer struct {
 	recoveryGen uint64
 	crashes     []time.Time
 
-	scanMu sync.Mutex
-	scan   *sharedProcSnapshot
+	scanMu    sync.Mutex
+	scan      *sharedProcSnapshot
+	listProcs func() ([]sharedProcInfo, error) // nil uses listProcesses
 }
 
 type sharedServerReqKey struct {
@@ -1266,6 +1267,7 @@ func (p *sharedProc) stop() error {
 
 type sharedProcInfo struct {
 	pid, ppid    int
+	start        string // OS start-time identity from snapshot (e.g. /proc/<pid>/stat field 22)
 	comm, marker string
 	owner        string // own marker, else the nearest marked ancestor's
 	resolved     bool
@@ -1289,7 +1291,11 @@ func (srv *sharedAppServer) snapshot(maxAge time.Duration) *sharedProcSnapshot {
 		return s
 	}
 	snap := &sharedProcSnapshot{root: root, at: time.Now(), procs: make(map[int]*sharedProcInfo)}
-	procs, err := listProcesses()
+	list := srv.listProcs
+	if list == nil {
+		list = listProcesses
+	}
+	procs, err := list()
 	if err != nil {
 		snap.err = err
 	} else {
@@ -1865,7 +1871,7 @@ func (s *appServerSession) killSharedThreadProcesses() error {
 		if p.pid == self || p.pid == snap.root {
 			continue
 		}
-		if err := killProcess(p.pid); err != nil {
+		if err := killProcess(p.pid, p.start); err != nil {
 			slog.Debug("codex shared app-server: kill thread process failed", "pid", p.pid, "error", err)
 			killErr = errors.Join(killErr, err)
 		}

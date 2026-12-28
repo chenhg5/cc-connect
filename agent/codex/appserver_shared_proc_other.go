@@ -8,4 +8,4 @@ func listProcesses() ([]sharedProcInfo, error) { return nil, errProcessAttributi
 
 func processExe(int) string { return "" }
 
-func killProcess(int) error { return errProcessAttribution }
+func killProcess(int, string) error { return errProcessAttribution }

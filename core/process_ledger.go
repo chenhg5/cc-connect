@@ -891,6 +891,13 @@ func readOwnershipRecord(path string) (*OwnershipRecord, error) {
 	return &rec, nil
 }
 
+// KillVerifiedPID sends SIGKILL to pid only when its live process start time
+// matches expectedStart. On Linux 5.1+ it pins the process with pidfd_open and
+// signals it via pidfd_send_signal after verifying start time.
+func KillVerifiedPID(pid int, expectedStart string) error {
+	return killVerifiedLedgerPID(pid, expectedStart)
+}
+
 func cloneOwnershipRecord(rec *OwnershipRecord) *OwnershipRecord {
 	if rec == nil {
 		return nil

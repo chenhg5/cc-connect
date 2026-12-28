@@ -4,14 +4,14 @@ package codex
 
 import (
 	"bytes"
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 // A process's environ only changes on exec, so its marker is read once per
@@ -54,7 +54,7 @@ func listProcesses() ([]sharedProcInfo, error) {
 			cached = procMarker{start: start, comm: comm, marker: readProcMarker(pid)}
 		}
 		live[pid] = cached
-		procs = append(procs, sharedProcInfo{pid: pid, ppid: ppid, comm: comm, marker: cached.marker})
+		procs = append(procs, sharedProcInfo{pid: pid, ppid: ppid, start: start, comm: comm, marker: cached.marker})
 	}
 	procMarkerCache.m = live
 	return procs, nil
@@ -110,9 +110,6 @@ func processExe(pid int) string {
 	return filepath.Base(string(raw))
 }
 
-func killProcess(pid int) error {
-	if err := syscall.Kill(pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-		return err
-	}
-	return nil
+func killProcess(pid int, expectedStart string) error {
+	return core.KillVerifiedPID(pid, expectedStart)
 }
