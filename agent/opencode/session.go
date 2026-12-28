@@ -49,6 +49,8 @@ type opencodeSession struct {
 	closeOnce          sync.Once // concurrent Close calls share one shutdown
 	alive              atomic.Bool
 	expectingContinue  atomic.Bool // true when compaction_continue received, waiting for next step
+	resultSent         atomic.Bool // true when EventResult has been sent for this turn
+	errorSent          atomic.Bool // true when an explicit agent error has been sent for this turn
 	textSent           atomic.Bool // true when this turn streamed visible answer text
 	prepareMu          sync.Mutex
 	prepared           bool // true once the resumed session's question permission is settled (applied or given up)
@@ -57,23 +59,25 @@ type opencodeSession struct {
 	lastUsage          *core.ContextUsage // most recent step-finish usage, see GetContextUsage
 	textPartsMu        sync.Mutex
 	seenTextParts      map[string]struct{} // completed text part IDs already emitted, to suppress replays
+	dedupeTextParts    bool                // run transport dedupes part IDs; server transport tracks tails itself
 }
 
 func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, workDir, model, mode, agentName, resumeID string, extraEnv []string) (*opencodeSession, error) {
 	sessionCtx, cancel := context.WithCancel(ctx)
 
 	s := &opencodeSession{
-		cmd:           cmd,
-		extraArgs:     extraArgs,
-		workDir:       workDir,
-		model:         model,
-		mode:          mode,
-		agentName:     agentName,
-		extraEnv:      extraEnv,
-		events:        make(chan core.Event, 64),
-		seenTextParts: make(map[string]struct{}),
-		ctx:           sessionCtx,
-		cancel:        cancel,
+		cmd:             cmd,
+		extraArgs:       extraArgs,
+		workDir:         workDir,
+		model:           model,
+		mode:            mode,
+		agentName:       agentName,
+		extraEnv:        extraEnv,
+		events:          make(chan core.Event, 64),
+		seenTextParts:   make(map[string]struct{}),
+		dedupeTextParts: true,
+		ctx:             sessionCtx,
+		cancel:          cancel,
 	}
 	s.alive.Store(true)
 
@@ -82,6 +86,17 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 	}
 
 	return s, nil
+}
+
+func (s *opencodeSession) resetTurnState() {
+	s.textSent.Store(false)
+	s.errorSent.Store(false)
+	s.textPartsMu.Lock()
+	s.seenTextParts = make(map[string]struct{})
+	s.textPartsMu.Unlock()
+	s.usageMu.Lock()
+	s.lastUsage = nil
+	s.usageMu.Unlock()
 }
 
 func (s *opencodeSession) Send(prompt string, messageID string, images []core.ImageAttachment, files []core.FileAttachment) error {
@@ -112,6 +127,8 @@ func (s *opencodeSession) Send(prompt string, messageID string, images []core.Im
 		return fmt.Errorf("session is closed")
 	}
 
+	s.resultSent.Store(false)
+	s.errorSent.Store(false)
 	s.textSent.Store(false)
 	// Each Send launches a fresh run whose stream only replays its own parts,
 	// so drop the previous turn's IDs instead of growing the set forever.
@@ -943,7 +960,7 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 	}
 
 	if text != "" {
-		if partID != "" {
+		if partID != "" && s.dedupeTextParts {
 			s.textPartsMu.Lock()
 			if s.seenTextParts == nil {
 				s.seenTextParts = make(map[string]struct{})
@@ -963,6 +980,7 @@ func (s *opencodeSession) handleText(raw map[string]any) {
 			TextPhase: opencodeTextPhase(metadata),
 			Metadata:  metadata,
 			Synthetic: synthetic,
+			SessionID: s.CurrentSessionID(),
 		}
 		select {
 		case s.events <- evt:
@@ -1008,7 +1026,7 @@ func (s *opencodeSession) handleToolUse(raw map[string]any) {
 
 	if status == "completed" {
 		// OpenCode bundles call + result in one event; emit both for UI.
-		useEvt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}
+		useEvt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input, SessionID: s.CurrentSessionID()}
 		select {
 		case s.events <- useEvt:
 		case <-s.ctx.Done():
@@ -1016,14 +1034,14 @@ func (s *opencodeSession) handleToolUse(raw map[string]any) {
 		}
 
 		output, _ := state["output"].(string)
-		resultEvt := core.Event{Type: core.EventToolResult, ToolName: toolName, Content: truncate(output, 500)}
+		resultEvt := core.Event{Type: core.EventToolResult, ToolName: toolName, Content: truncate(output, 500), SessionID: s.CurrentSessionID()}
 		select {
 		case s.events <- resultEvt:
 		case <-s.ctx.Done():
 			return
 		}
 	} else {
-		evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input}
+		evt := core.Event{Type: core.EventToolUse, ToolName: toolName, ToolInput: input, SessionID: s.CurrentSessionID()}
 		select {
 		case s.events <- evt:
 		case <-s.ctx.Done():
@@ -1039,7 +1057,7 @@ func (s *opencodeSession) handleToolUse(raw map[string]any) {
 			errMsg, _ := state["error"].(string)
 			if errMsg != "" {
 				slog.Info("opencodeSession: tool rejected, surfacing error as text", "tool", toolName, "error", errMsg)
-				errEvt := core.Event{Type: core.EventText, Content: errMsg}
+				errEvt := core.Event{Type: core.EventText, Content: toolRejectionNotice(toolName, errMsg), SessionID: s.CurrentSessionID()}
 				select {
 				case s.events <- errEvt:
 				case <-s.ctx.Done():
@@ -1080,12 +1098,25 @@ func (s *opencodeSession) handleReasoning(raw map[string]any) {
 	}
 	text, _ := part["text"].(string)
 	if text != "" {
-		evt := core.Event{Type: core.EventThinking, Content: text}
+		evt := core.Event{Type: core.EventThinking, Content: text, SessionID: s.CurrentSessionID()}
 		select {
 		case s.events <- evt:
 		case <-s.ctx.Done():
 			return
 		}
+	}
+}
+
+func (s *opencodeSession) handleError(raw map[string]any) {
+	errMsg := extractErrorMessage(raw)
+	slog.Error("opencodeSession: agent error", "error", errMsg)
+	s.errorSent.Store(true)
+	s.resultSent.Store(true)
+	evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg), SessionID: s.CurrentSessionID()}
+	select {
+	case s.events <- evt:
+	case <-s.ctx.Done():
+		return
 	}
 }
 
@@ -1152,6 +1183,19 @@ func (s *opencodeSession) handleStepFinish(raw map[string]any) {
 	}
 	s.recordStepUsage(part)
 	slog.Debug("opencodeSession: step finished", "reason", reason, "session_id", s.CurrentSessionID())
+
+	if reason != "" && reason != "stop" && reason != "tool-calls" && !s.textSent.Load() {
+		s.alive.Store(false)
+		s.errorSent.Store(true)
+		s.resultSent.Store(true)
+		err := fmt.Errorf("opencode exited without a result (finish reason: %s)", reason)
+		evt := core.Event{Type: core.EventError, Error: err, SessionID: s.CurrentSessionID()}
+		select {
+		case s.events <- evt:
+		case <-s.ctx.Done():
+		}
+		return
+	}
 
 	// A step is not a process boundary. The read loop emits the result
 	// after Wait so a queued turn cannot overlap this CLI process.
@@ -1234,6 +1278,11 @@ func intFromAny(v any) int {
 }
 
 func (s *opencodeSession) sendEventResult() {
+	if s.resultSent.Load() {
+		slog.Debug("opencodeSession: EventResult already sent, skipping", "session_id", s.CurrentSessionID())
+		return
+	}
+	s.resultSent.Store(true)
 	sid := s.CurrentSessionID()
 	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
 	select {
@@ -1306,4 +1355,25 @@ func truncate(s string, maxRunes int) string {
 		return s
 	}
 	return string([]rune(s)[:maxRunes]) + "..."
+}
+
+// toolRejectionNotice renders a bounded, user-facing notice for a rejected
+// tool call. opencode embeds its entire permission ruleset in the error
+// message (tens of KB); forwarding that verbatim flooded the chat with huge
+// split messages and polluted the model's context, so keep only the leading
+// explanation and cap the length. The full error is still logged by the
+// callers.
+func toolRejectionNotice(toolName, errMsg string) string {
+	const rulesMarker = " Here are"
+	if i := strings.Index(errMsg, rulesMarker); i > 0 {
+		errMsg = errMsg[:i]
+	}
+	errMsg = strings.TrimSpace(errMsg)
+	if errMsg == "" {
+		errMsg = "tool call rejected by the permission policy"
+	}
+	if toolName != "" {
+		errMsg = "tool " + toolName + ": " + errMsg
+	}
+	return truncate(errMsg, 300)
 }
