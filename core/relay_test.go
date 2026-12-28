@@ -58,6 +58,45 @@ func TestPrepareRelaySessionPolicy(t *testing.T) {
 	}
 }
 
+// TestPrepareRelaySessionPolicyConcurrentReload pins the race fix: a config
+// reload (SetRelaySessionPolicy) running while relay turns call
+// prepareRelaySession must not race on the policy fields.
+func TestPrepareRelaySessionPolicyConcurrentReload(t *testing.T) {
+	agent := &stubAgent{}
+	e := NewEngine("target", agent, nil, "", LangEnglish)
+	e.SetRelaySessionPolicy("reuse", time.Hour)
+
+	done := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; ; i++ {
+			select {
+			case <-done:
+				return
+			default:
+			}
+			if i%2 == 0 {
+				e.SetRelaySessionPolicy("fresh", 0)
+			} else {
+				e.SetRelaySessionPolicy("reuse", time.Minute)
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 200; i++ {
+			sessions := NewSessionManager("")
+			session := sessions.GetOrCreateActive("relay:test")
+			session.SetAgentSessionID("existing", "stub")
+			e.prepareRelaySession(session, sessions, agent, "relay:key")
+		}
+		close(done)
+	}()
+	wg.Wait()
+}
+
 func TestRelayManager_RelayContextHonorsConfiguredTimeout(t *testing.T) {
 	rm := NewRelayManager("")
 	rm.SetTimeout(3 * time.Second)

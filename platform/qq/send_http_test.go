@@ -3,11 +3,14 @@ package qq
 import (
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 	"github.com/gorilla/websocket"
@@ -99,6 +102,148 @@ func TestNew_SendViaHTTPDefaultsFalse(t *testing.T) {
 	p, _ := New(map[string]any{"http_url": "http://127.0.0.1:3000"})
 	if p.(*Platform).sendViaHTTP {
 		t.Error("sendViaHTTP should default to false")
+	}
+}
+
+func TestSendWhileDisconnectedReturnsError(t *testing.T) {
+	p := &Platform{}
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name string
+		send func() error
+	}{
+		{"private text", func() error { return p.Send(ctx, &replyContext{messageType: "private", userID: 7}, "hello") }},
+		{"group text", func() error { return p.Send(ctx, &replyContext{messageType: "group", groupID: 42}, "hello") }},
+		{"image", func() error {
+			return p.SendImage(ctx, &replyContext{messageType: "private", userID: 7}, core.ImageAttachment{})
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := tc.send(); err == nil || !strings.Contains(err.Error(), "not connected") {
+				t.Fatalf("send error = %v, want qq not connected", err)
+			}
+		})
+	}
+}
+
+func TestSendAfterFailedStartReturnsNotConnected(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "not a websocket endpoint", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	created, err := New(map[string]any{"ws_url": "ws" + strings.TrimPrefix(server.URL, "http")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := created.(*Platform)
+	if err := p.Start(func(core.Platform, *core.Message) {}); err == nil {
+		t.Fatal("Start unexpectedly connected")
+	}
+	if err := p.Send(context.Background(), &replyContext{messageType: "private", userID: 7}, "hello"); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("Send after failed Start = %v, want not connected", err)
+	}
+}
+
+func TestSendAfterStopReturnsNotConnected(t *testing.T) {
+	f := newFakeOneBot(t)
+	p := startFakePlatform(t, f, map[string]any{})
+	if err := p.Stop(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Send(context.Background(), &replyContext{messageType: "private", userID: 7}, "hello"); err == nil || !strings.Contains(err.Error(), "not connected") {
+		t.Fatalf("Send after Stop = %v, want not connected", err)
+	}
+}
+
+type panicOnceWriteConn struct {
+	net.Conn
+	panicNext atomic.Bool
+}
+
+func (c *panicOnceWriteConn) Write(data []byte) (int, error) {
+	if c.panicNext.Swap(false) {
+		panic("injected websocket transport panic")
+	}
+	return c.Conn.Write(data)
+}
+
+func TestTransportWritePanicDoesNotLockLaterSends(t *testing.T) {
+	f := newFakeOneBot(t)
+	wsURL := "ws" + strings.TrimPrefix(f.ts.URL, "http")
+	var transport *panicOnceWriteConn
+	dialer := websocket.Dialer{NetDialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		transport = &panicOnceWriteConn{Conn: conn}
+		return transport, nil
+	}}
+	firstConn, _, err := dialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = firstConn.Close() }()
+	p := &Platform{conn: firstConn}
+	transport.panicNext.Store(true)
+	func() {
+		defer func() {
+			if recovered := recover(); recovered == nil {
+				t.Fatal("transport write did not panic")
+			}
+		}()
+		_ = p.Send(context.Background(), &replyContext{messageType: "private", userID: 7}, "first")
+	}()
+
+	// A transport that panicked during Write may be unusable; replace it with
+	// the next connection and verify the platform writer mutex was released.
+	secondConn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	readerDone := make(chan struct{})
+	p.connMu.Lock()
+	p.conn = secondConn
+	p.connMu.Unlock()
+	go func() {
+		defer close(readerDone)
+		p.readLoop(ctx)
+	}()
+	t.Cleanup(func() {
+		cancel()
+		_ = secondConn.Close()
+		<-readerDone
+	})
+	result := make(chan error, 1)
+	go func() {
+		result <- p.Send(context.Background(), &replyContext{messageType: "private", userID: 7}, "second")
+	}()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("send after transport panic: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("later send blocked after transport panic")
+	}
+}
+
+func TestStopDoesNotWaitForWebSocketWriter(t *testing.T) {
+	f := newFakeOneBot(t)
+	p := startFakePlatform(t, f, map[string]any{})
+	p.mu.Lock() // stand in for a writer stalled in WriteMessage
+	done := make(chan error, 1)
+	go func() { done <- p.Stop() }()
+	select {
+	case err := <-done:
+		p.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		p.mu.Unlock()
+		t.Fatal("Stop waited for the WebSocket writer instead of closing the connection")
 	}
 }
 

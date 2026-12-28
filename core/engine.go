@@ -94,6 +94,19 @@ var platformSendTimeout = 15 * time.Second
 // exits sooner — this is the ceiling, not the typical duration.
 var closeTimeout = 150 * time.Second
 
+// defaultModelListFetchTimeout bounds model list retrieval from agents that
+// do not declare a longer timeout through ModelListTimeoutProvider.
+const defaultModelListFetchTimeout = 3 * time.Second
+
+func modelListTimeoutFor(agent Agent, fallback time.Duration) time.Duration {
+	if p, ok := agent.(ModelListTimeoutProvider); ok {
+		if d := p.ModelListTimeout(); d > 0 {
+			return d
+		}
+	}
+	return fallback
+}
+
 // turnDrainTimeout bounds Engine.Stop's wait for in-flight turn goroutines.
 // A turn observes context cancellation in milliseconds; the bound exists only
 // so a wedged platform or agent call cannot hang daemon shutdown forever.
@@ -500,8 +513,10 @@ type Engine struct {
 	// processInteractiveEvents.
 	autoCompressAllowHeuristic bool
 	resetOnIdle                time.Duration
-	relaySessionMode           string
-	relaySessionReset          time.Duration
+	// relaySessionPolicy is read by relay turns and replaced on config reload.
+	// Stored as one atomic snapshot so a reload never races with a turn and a
+	// turn never sees a mode paired with a reset from a different reload.
+	relaySessionPolicy atomic.Pointer[relaySessionPolicy]
 	// autoNameSessions names new sessions after the chat/sender identity of
 	// their first message (config: auto_name_sessions). It is atomic because a
 	// config reload sets it while sessions read it in processMessage.
@@ -1353,17 +1368,20 @@ func (e *Engine) SetResetOnIdle(d time.Duration) {
 // Empty mode is treated as reuse; a non-positive reset duration disables the
 // age-based rotation.
 func (e *Engine) SetRelaySessionPolicy(mode string, resetAfter time.Duration) {
-	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "fresh":
-		e.relaySessionMode = "fresh"
-	default:
-		e.relaySessionMode = "reuse"
+	policy := &relaySessionPolicy{mode: "reuse"}
+	if strings.EqualFold(strings.TrimSpace(mode), "fresh") {
+		policy.mode = "fresh"
 	}
 	if resetAfter > 0 {
-		e.relaySessionReset = resetAfter
-	} else {
-		e.relaySessionReset = 0
+		policy.reset = resetAfter
 	}
+	e.relaySessionPolicy.Store(policy)
+}
+
+// relaySessionPolicy is one immutable snapshot of the relay session settings.
+type relaySessionPolicy struct {
+	mode  string
+	reset time.Duration
 }
 
 // prepareRelaySession applies the relay-only session policy while the relay
@@ -1373,7 +1391,11 @@ func (e *Engine) prepareRelaySession(session *Session, sessions *SessionManager,
 	if session == nil || sessions == nil || agent == nil {
 		return
 	}
-	mode := e.relaySessionMode
+	policy := e.relaySessionPolicy.Load()
+	if policy == nil {
+		policy = &relaySessionPolicy{}
+	}
+	mode := policy.mode
 	if mode == "" {
 		mode = "reuse"
 	}
@@ -1381,9 +1403,9 @@ func (e *Engine) prepareRelaySession(session *Session, sessions *SessionManager,
 	switch {
 	case mode == "fresh":
 		reason = "mode"
-	case e.relaySessionReset > 0 && session.GetAgentSessionID() != "":
+	case policy.reset > 0 && session.GetAgentSessionID() != "":
 		updated := session.GetUpdatedAt()
-		if !updated.IsZero() && time.Since(updated) >= e.relaySessionReset {
+		if !updated.IsZero() && time.Since(updated) >= policy.reset {
 			reason = "idle"
 		}
 	}
@@ -2160,7 +2182,9 @@ func (e *Engine) ExecuteCronJob(job *CronJob) error {
 					desc = truncateStr(job.Prompt, 40)
 				}
 			}
-			e.send(targetPlatform, replyCtx, fmt.Sprintf("⏰ %s", desc))
+			if err := e.sendWithError(targetPlatform, replyCtx, fmt.Sprintf("⏰ %s", desc)); err != nil {
+				return fmt.Errorf("cron start notification: %w", err)
+			}
 		}
 	}
 
@@ -6037,14 +6061,30 @@ func (e *Engine) workspaceContext(workspace, sessionKey string) (Agent, *Session
 }
 
 // getOrCreateInteractiveStateWith accepts an optional agent override for multi-workspace mode.
-// adoptPendingFromPlaceholder copies pendingMessages from an existing placeholder
-// state to newState so queued messages are not lost when the map entry is replaced.
+// adoptPendingFromPlaceholder carries admission state from a startup or restart
+// placeholder (or a live process being recycled for the same conversation) to
+// newState. Losing the time watermark lets an older voice with a fresh message
+// ID reach transcription before the new turn starts.
 // Must be called under interactiveMu.
 func adoptPendingFromPlaceholder(existing, newState *interactiveState) {
 	if existing == nil || existing == newState {
 		return
 	}
 	existing.mu.Lock()
+	if existing.currentTurnUserMessageTimeMs > newState.currentTurnUserMessageTimeMs {
+		newState.currentTurnUserMessageTimeMs = existing.currentTurnUserMessageTimeMs
+	}
+	if existing.lastCompletedUserMessageTimeMs > newState.lastCompletedUserMessageTimeMs {
+		newState.lastCompletedUserMessageTimeMs = existing.lastCompletedUserMessageTimeMs
+	}
+	if existing.steerInputTimeMs > newState.steerInputTimeMs {
+		newState.steerInputTimeMs = existing.steerInputTimeMs
+	}
+	// A dead process can leave uncertain input on its restart placeholder.
+	// Replacing that placeholder must not reopen admission for the new process.
+	newState.steerUncertain = newState.steerUncertain || existing.steerUncertain
+	newState.steerAdmissionClosed = newState.steerAdmissionClosed || existing.steerAdmissionClosed
+	newState.steerHandoff = newState.steerHandoff || existing.steerHandoff
 	if existing.queuedDispatch != nil {
 		newState.pendingMessages = append(newState.pendingMessages, *existing.queuedDispatch)
 		existing.queuedDispatch = nil
@@ -6113,13 +6153,25 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	}
 
 	state, ok := e.interactiveStates[sessionKey]
+	adoptionSource := state
+	wantID := session.GetAgentSessionID()
+	currentID := ""
+	if state != nil && state.agentSession != nil {
+		currentID = state.agentSession.CurrentSessionID()
+		state.mu.Lock()
+		sameSession := state.busySession == session
+		state.mu.Unlock()
+		// A process recycle preserves admission only for this conversation.
+		// /new and /switch must not inherit the old conversation's watermark.
+		if (wantID == "" || currentID != wantID) && (currentID != "" || !sameSession) {
+			adoptionSource = nil
+		}
+	}
 	if ok && state.agentSession != nil && state.agentSession.Alive() {
 		// Verify the running agent session matches the current active session.
 		// After /new or /switch the active session changes, but the old agent
 		// process may still be alive. Reusing it would send messages to the
 		// wrong conversation context.
-		wantID := session.GetAgentSessionID()
-		currentID := state.agentSession.CurrentSessionID()
 		liveAgent := state.agent
 		if liveAgent == nil {
 			liveAgent = e.agent
@@ -6165,7 +6217,6 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		// continues outputting while new agent starts (issue #327).
 		_ = e.closeAgentSessionWithTimeout(sessionKey, state.agentSession, &state.harnessIDs, state.platform, state.replyCtx)
 		delete(e.interactiveStates, sessionKey)
-		ok = false // prevent reading stale settings below
 	}
 
 	// Select the agent to use for this session
@@ -6216,7 +6267,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 	if e.ctx.Err() != nil {
 		slog.Debug("skipping session start: context canceled", "session_key", sessionKey)
 		newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, eventsNeedResync: true, busySession: session}
-		adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
+		adoptPendingFromPlaceholder(adoptionSource, newState)
 		state = newState
 		e.interactiveStates[sessionKey] = state
 		return state
@@ -6327,7 +6378,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 				Error:      fmt.Sprintf("failed to start session: %v", err),
 			})
 			newState := &interactiveState{platform: p, replyCtx: replyCtx, agent: agent, startErr: err, eventsNeedResync: true, busySession: session}
-			adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
+			adoptPendingFromPlaceholder(adoptionSource, newState)
 			state = newState
 			e.interactiveStates[sessionKey] = state
 			return state
@@ -6383,7 +6434,7 @@ func (e *Engine) getOrCreateInteractiveStateWithResumePolicy(sessionKey string, 
 		sessionEffort:        sessionEffort,
 	}
 	e.noteAgentSessionID(newState, knownID)
-	adoptPendingFromPlaceholder(e.interactiveStates[sessionKey], newState)
+	adoptPendingFromPlaceholder(adoptionSource, newState)
 	state = newState
 	e.interactiveStates[sessionKey] = state
 
@@ -6585,7 +6636,8 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 	}
 	if ok && state != nil {
 		state.mu.Lock()
-		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil || state.steerUncertain) {
+		hasWatermark := state.currentTurnUserMessageTimeMs > 0 || state.lastCompletedUserMessageTimeMs > 0 || state.steerInputTimeMs > 0
+		if preserveQueued && e.ctx.Err() == nil && (len(state.pendingMessages) > 0 || state.queuedDispatch != nil || state.steerUncertain || len(state.committedVoiceSlots) > 0 || hasWatermark) {
 			if state.queuedDispatch != nil {
 				state.pendingMessages = append([]queuedMessage{*state.queuedDispatch}, state.pendingMessages...)
 				state.queuedDispatch = nil
@@ -6604,10 +6656,15 @@ func (e *Engine) cleanupInteractiveStateWithPolicy(sessionKey string, preserveQu
 			}
 			state.pendingMessages = nil
 			uncertain := state.steerUncertain
-			if uncertain || len(recoverable) > 0 {
+			if uncertain || len(recoverable) > 0 || len(state.committedVoiceSlots) > 0 || hasWatermark {
 				placeholder := &interactiveState{platform: state.platform, replyCtx: state.replyCtx,
 					pendingMessages: recoverable, eventsNeedResync: true, busySession: state.busySession,
-					steerUncertain: uncertain, steerAdmissionClosed: true, steerHandoff: true}
+					steerUncertain: uncertain, steerAdmissionClosed: true, steerHandoff: true,
+					steerInputTimeMs:               state.steerInputTimeMs,
+					currentTurnUserMessageTimeMs:   state.currentTurnUserMessageTimeMs,
+					lastCompletedUserMessageTimeMs: state.lastCompletedUserMessageTimeMs,
+					committedVoiceSlots:            state.committedVoiceSlots}
+				state.committedVoiceSlots = nil
 				state.mu.Unlock()
 				e.interactiveStates[sessionKey] = placeholder
 				e.interactiveMu.Unlock()
@@ -6757,7 +6814,20 @@ func (e *Engine) cleanupInteractiveStateForIdleToken(sessionKey string, expected
 
 	e.interactiveMu.Lock()
 	if currentState, currentOk := e.interactiveStates[sessionKey]; currentOk && currentState == expected {
-		delete(e.interactiveStates, sessionKey)
+		// Closing an idle process does not reset the conversation. Keep its
+		// admission evidence, including an STT reservation that may still be
+		// released by the original callback after this close completes.
+		state.mu.Lock()
+		busySession := state.busySession
+		state.mu.Unlock()
+		placeholder := &interactiveState{platform: closePlatform, replyCtx: closeReplyCtx,
+			busySession: busySession, eventsNeedResync: true}
+		adoptPendingFromPlaceholder(state, placeholder)
+		if latestUserMessageWatermarkLocked(placeholder) > 0 || len(placeholder.committedVoiceSlots) > 0 {
+			e.interactiveStates[sessionKey] = placeholder
+		} else {
+			delete(e.interactiveStates, sessionKey)
+		}
 	}
 	e.interactiveMu.Unlock()
 }
@@ -14668,7 +14738,7 @@ func (e *Engine) cmdModel(p Platform, msg *Message, args []string) {
 	listOnly := len(args) == 1 && strings.EqualFold(args[0], "list")
 	if len(args) == 0 || showAll || listOnly {
 		if listOnly || showAll || !supportsCards(p) {
-			fetchCtx, cancel := context.WithTimeout(e.ctx, 10*time.Second)
+			fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, 10*time.Second))
 			defer cancel()
 			models := switcher.AvailableModels(fetchCtx)
 			active, known := currentProviderModelOptions(switcher, models)
@@ -15803,15 +15873,15 @@ func (e *Engine) cmdStop(p Platform, msg *Message) {
 				return
 			}
 		}
-			if sideStopped {
-				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+		if sideStopped {
+			e.reply(p, msg.ReplyCtx, e.i18n.T(MsgExecutionStopped))
+			return
+		}
+		if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
+			if n := e.stopRelayTurns(platform, chatID); n > 0 {
+				e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
 				return
 			}
-			if platform, chatID, err := parseSessionKeyParts(msg.SessionKey); err == nil {
-				if n := e.stopRelayTurns(platform, chatID); n > 0 {
-					e.reply(p, msg.ReplyCtx, e.i18n.T(MsgRelayExecutionStopped))
-					return
-				}
 		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgNoExecution))
 		return
@@ -18487,7 +18557,7 @@ func (e *Engine) handleModelCardAction(args, sessionKey string) *Card {
 	}
 	target = strings.TrimSpace(target)
 	if modelSwitchNeedsLookup(target) {
-		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 		models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 		target = resolveModelSwitchTarget(target, models)
 		cancel()
@@ -18593,7 +18663,7 @@ func (e *Engine) executeCardAction(cmd, args, sessionKey string) {
 		if !ok {
 			return
 		}
-		fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+		fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 		target, ok := parseModelSwitchArgs(strings.Fields(args))
 		if !ok {
 			cancel()
@@ -19431,7 +19501,7 @@ func (e *Engine) renderModelCard(sessionKey string) *Card {
 		return e.simpleCard(e.i18n.T(MsgCardTitleModel), "indigo", e.i18n.T(MsgModelNotSupported))
 	}
 
-	fetchCtx, cancel := context.WithTimeout(e.ctx, 3*time.Second)
+	fetchCtx, cancel := context.WithTimeout(e.ctx, modelListTimeoutFor(agent, defaultModelListFetchTimeout))
 	defer cancel()
 	models := modelOptionsForCurrentProvider(switcher, switcher.AvailableModels(fetchCtx))
 	currentModel := e.effectiveSessionModel(agent, sessions, sessionKey)
