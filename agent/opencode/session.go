@@ -85,7 +85,7 @@ func newOpencodeSession(ctx context.Context, cmd string, extraArgs []string, wor
 
 	if resumeID != "" && resumeID != core.ContinueSession {
 		s.chatID.Store(resumeID)
-		s.sidechain.begin(opencodeDataDir(extraEnv), resumeID, true)
+		s.sidechain.begin(opencodeUsageDataDir(extraEnv), resumeID, true)
 	}
 
 	return s, nil
@@ -1159,7 +1159,7 @@ func (s *opencodeSession) handleStepStart(raw map[string]any) {
 	if sessionID != "" {
 		s.chatID.Store(sessionID)
 		s.meterMu.Lock()
-		s.sidechain.begin(opencodeDataDir(s.extraEnv), sessionID, false)
+		s.sidechain.begin(opencodeUsageDataDir(s.extraEnv), sessionID, false)
 		s.meterMu.Unlock()
 		slog.Debug("opencodeSession: session started", "session_id", sessionID)
 	}

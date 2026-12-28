@@ -24,7 +24,7 @@ type opencodeSidechainMeter struct {
 	baselinePending bool
 }
 
-func opencodeDataDir(extraEnv []string) string {
+func opencodeUsageDataDir(extraEnv []string) string {
 	for _, entry := range core.MergeEnv(os.Environ(), extraEnv) {
 		if value, ok := strings.CutPrefix(entry, "XDG_DATA_HOME="); ok && value != "" {
 			return filepath.Join(value, "opencode")
