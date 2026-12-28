@@ -814,6 +814,7 @@ func main() {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
 		applySentAtConfig(engine, &proj)
+		engine.SetQueueNotice(proj.QueueNotice == nil || *proj.QueueNotice)
 
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
@@ -2032,6 +2033,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
 	applySentAtConfig(engine, proj)
+	engine.SetQueueNotice(proj.QueueNotice == nil || *proj.QueueNotice)
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")

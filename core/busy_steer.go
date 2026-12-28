@@ -146,18 +146,19 @@ func (e *Engine) enqueueBusyInput(p Platform, msg *Message, key string, preferSt
 		"user", msg.UserName,
 		"queue_depth", queueDepth,
 	)
+	sendNotice := !msg.QuietQueueNotice && (notice != MsgMessageQueued || !e.queueNoticeDisabled.Load())
 	if q.steerWhenReady {
 		close(accepted)
 		// Receipt IO is independent of native dispatch. Final feedback waits for
 		// this receipt, but the next file/text need not wait for platform latency.
 		go func() {
-			if !msg.QuietQueueNotice {
+			if sendNotice {
 				e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
 			}
 			close(receipt)
 		}()
 	} else {
-		if !msg.QuietQueueNotice {
+		if sendNotice {
 			e.reply(p, msg.ReplyCtx, e.i18n.T(notice))
 		}
 		close(receipt)

@@ -414,6 +414,7 @@ type Engine struct {
 	display               DisplayCfg
 	injectSender          bool
 	sentAtCfg             atomic.Pointer[sentAtConfig]
+	queueNoticeDisabled   atomic.Bool // suppress MsgMessageQueued; zero keeps the default enabled
 	attachmentSendEnabled bool
 	startedAt             time.Time
 
@@ -1432,6 +1433,14 @@ func (e *Engine) SetInjectSentAt(v bool, loc *time.Location) {
 type sentAtConfig struct {
 	enabled bool
 	loc     *time.Location
+}
+
+// SetQueueNotice controls whether a message queued behind the running turn
+// gets the "will process after the current task" reply (default true). Off,
+// the message waits silently and is answered in order; a full queue is still
+// reported, since that message is not kept.
+func (e *Engine) SetQueueNotice(enabled bool) {
+	e.queueNoticeDisabled.Store(!enabled)
 }
 
 // SetAttachmentSendEnabled controls whether side-channel image/file delivery is allowed.

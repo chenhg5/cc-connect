@@ -260,6 +260,15 @@ level = "info" # debug, info, warn, error
 # [[projects]]
 # model_scope = "global"   # "global" (default) or "session" / 默认 "global"，可选 "session"
 
+# queue_notice: whether a message that waits for the running turn gets the
+# "will process after the current task finishes" reply (default true). false
+# queues it silently; it is still answered in order, and a full queue is still
+# reported.
+# queue_notice：消息需要等当前任务结束时，是否回复「将在当前任务完成后处理」（默认 true）。
+# false 时静默排队，仍按顺序处理；队列已满照常提示。
+# [[projects]]
+# queue_notice = false
+
 # Background tasks (/bg, /fg) are disabled by default. Set enabled = true to
 # opt in; changes apply on restart or /config reload. The global limit applies
 # to each chat separately. Running tasks and turns blocked on approval count
