@@ -416,6 +416,21 @@ func TestProcessInteractiveEvents_NarrationQuietKeepsQuietPath(t *testing.T) {
 	}
 }
 
+type narrationRichPlatform struct {
+	stubCompactProgressPlatform
+}
+
+// BuildRichCard clears wall-clock step timestamps so two independent runs can
+// be compared verbatim; timestamp behavior is covered in progress_timestamp_test.go.
+func (p *narrationRichPlatform) BuildRichCard(status CardStatus, title string, steps []ToolStep, markdown string, streaming bool, statusFooter string) string {
+	normalized := make([]ToolStep, len(steps))
+	copy(normalized, steps)
+	for i := range normalized {
+		normalized[i].Timestamp = time.Time{}
+	}
+	return p.stubCompactProgressPlatform.BuildRichCard(status, title, normalized, markdown, streaming, statusFooter)
+}
+
 // card_mode = "rich" keeps its own path under narration "progress": the
 // narration stays in the rich card and no progress card is drawn.
 func TestProcessInteractiveEvents_NarrationRichKeepsRichPath(t *testing.T) {
@@ -427,10 +442,10 @@ func TestProcessInteractiveEvents_NarrationRichKeepsRichPath(t *testing.T) {
 		{Type: EventResult, Content: "Answer.", Done: true},
 	}
 	run := func(narration string) []string {
-		p := newProgressCardPlatform()
+		p := &narrationRichPlatform{stubCompactProgressPlatform: *newProgressCardPlatform()}
 		e := newNarrationEngineWith(t, p, DisplayCfg{Mode: "full", CardMode: "rich", ThinkingMessages: true, ToolMessages: true, Narration: narration})
 		runNarrationTurn(t, e, p, "test:narration-rich-"+narration, events...)
-		return visibleOutput(p)
+		return visibleOutput(&p.stubCompactProgressPlatform)
 	}
 	progress := run(narrationProgress)
 	if !strings.Contains(strings.Join(progress, "\n"), "Let me check.") {
