@@ -3111,7 +3111,7 @@ func TestProcessInteractiveEvents_HookRejectedResetsRichCardSegmentStart(t *test
 		pending := state.pending
 		state.mu.Unlock()
 		if pending != nil {
-			close(pending.Resolved)
+			pending.resolve()
 			break
 		}
 		select {
