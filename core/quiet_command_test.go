@@ -161,3 +161,46 @@ func TestEngine_QuietExecCommand_ConcurrentReloadAndExecute(t *testing.T) {
 		}
 	}
 }
+
+// The quiet execution path must inject the same session environment as the
+// normal path, through exec.Cmd.Env rather than shell interpolation.
+func TestExecuteShellCommand_QuietInjectsSessionEnv(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell command test")
+	}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "feishu:oc_test:ou_test"}
+	cmd := &CustomCommand{
+		Name:  "quiet-env",
+		Exec:  `printf '%s|%s' "$CC_SESSION_KEY" "$CC_PROJECT"`,
+		Quiet: true,
+	}
+	e.executeShellCommand(p, msg, cmd, nil)
+	sent := waitSent(p, 1, 3*time.Second)
+	if len(sent) != 1 || sent[0] != "feishu:oc_test:ou_test|test" {
+		t.Fatalf("quiet command env = %q, want session key and project", sent)
+	}
+}
+
+// The quiet execution path must honor the per-command timeout and kill the
+// shell's descendants, just like the progress path.
+func TestExecuteShellCommand_QuietTimeoutKillsDescendants(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("unix shell command test")
+	}
+	p := &stubPlatformEngine{n: "test"}
+	e := NewEngine("test", &stubAgent{}, []Platform{p}, "", LangEnglish)
+	msg := &Message{SessionKey: "feishu:oc_test:ou_test"}
+	cmd := &CustomCommand{Name: "quiet-slow", Exec: "sleep 5; true", Timeout: 1, Quiet: true}
+
+	start := time.Now()
+	e.executeShellCommand(p, msg, cmd, nil)
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("quiet timeout did not reach the shell's descendants; command took %s", elapsed)
+	}
+	sent := p.getSent()
+	if len(sent) == 0 || !strings.Contains(sent[len(sent)-1], "(timeout)") {
+		t.Fatalf("expected a timeout notice from quiet command, got %q", sent)
+	}
+}

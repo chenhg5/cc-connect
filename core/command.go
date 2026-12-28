@@ -17,11 +17,23 @@ type CustomCommand struct {
 	Prompt      string // template with {{1}}, {{2}}, {{2*}}, {{args}} placeholders
 	Exec        string // shell command to execute (mutually exclusive with Prompt)
 	WorkDir     string // optional: working directory for exec command
+	Timeout     int    // optional: shell exec timeout in seconds; 0 = default (60s)
 	Source      string // "config" or "agent" (for display)
 	// Quiet runs an Exec command without a progress message and sends its
 	// stdout as plain text -- nothing at all when stdout is empty (the
 	// command answered on its own, e.g. through `cc-connect send`). A
 	// failure or a timeout is still reported.
+	Quiet bool
+}
+
+// CommandOptions carries optional attributes for a custom command. The zero
+// value preserves the historical defaults, so existing callers of Add /
+// AddCommand keep their behavior unchanged.
+type CommandOptions struct {
+	// Timeout is the shell exec timeout in seconds. 0 uses the built-in
+	// default (60s). Added for slow commands such as /review and /reviewer.
+	Timeout int
+	// Quiet marks an exec command quiet atomically on registration.
 	Quiet bool
 }
 
@@ -39,9 +51,15 @@ func NewCommandRegistry() *CommandRegistry {
 }
 
 // Add registers a custom command. An optional quiet flag marks an exec command
-// quiet before the command pointer is published in the registry.
+// quiet before the command pointer is published in the registry. The variadic
+// signature keeps existing callers source-compatible; use AddWithOptions for
+// additional attributes such as the exec timeout.
 func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source string, quiet ...bool) {
-	isQuiet := len(quiet) > 0 && quiet[0]
+	r.AddWithOptions(name, description, prompt, exec, workDir, source, CommandOptions{Quiet: len(quiet) > 0 && quiet[0]})
+}
+
+// AddWithOptions registers a custom command with optional attributes.
+func (r *CommandRegistry) AddWithOptions(name, description, prompt, exec, workDir, source string, opts CommandOptions) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.commands[strings.ToLower(name)] = &CustomCommand{
@@ -50,8 +68,9 @@ func (r *CommandRegistry) Add(name, description, prompt, exec, workDir, source s
 		Prompt:      prompt,
 		Exec:        exec,
 		WorkDir:     workDir,
+		Timeout:     opts.Timeout,
 		Source:      source,
-		Quiet:       isQuiet,
+		Quiet:       opts.Quiet,
 	}
 }
 
