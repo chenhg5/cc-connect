@@ -18,6 +18,7 @@ async function loadSettings(signal: AbortSignal): Promise<Settings> {
     log_level: s.log_level || 'info',
     idle_timeout_mins: s.idle_timeout_mins ?? 120,
     thinking_messages: s.thinking_messages ?? true,
+    commentary_messages: s.commentary_messages ?? false,
     thinking_max_len: s.thinking_max_len ?? 300,
     tool_messages: s.tool_messages ?? true,
     tool_max_len: s.tool_max_len ?? 500,
@@ -43,7 +44,7 @@ export default function GlobalSettings() {
 }
 
 type Numbers = 'idle_timeout_mins' | 'thinking_max_len' | 'tool_max_len' | 'stream_preview_interval_ms' | 'rate_limit_max_messages' | 'rate_limit_window_secs';
-type Switches = 'thinking_messages' | 'tool_messages' | 'stream_preview_enabled';
+type Switches = 'thinking_messages' | 'commentary_messages' | 'tool_messages' | 'stream_preview_enabled';
 
 function Form({ saved, reload }: { saved: Settings; reload: () => Promise<boolean> }) {
   const { t } = useTranslation();
@@ -92,6 +93,7 @@ function Form({ saved, reload }: { saved: Settings; reload: () => Promise<boolea
       <Section title={t('settings.display')}>
         <Fields>
           {toggle('thinking_messages', 'thinkingMessages')}
+          {toggle('commentary_messages', 'commentaryMessages')}
           {number('thinking_max_len', 'thinkingMaxLen')}
           {toggle('tool_messages', 'toolMessages')}
           {number('tool_max_len', 'toolMaxLen')}
