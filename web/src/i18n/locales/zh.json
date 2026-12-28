@@ -27,6 +27,13 @@
     }
   },
   "home": {
+    "liveUsage": "实时使用情况",
+    "usageRefresh": "每 5 秒刷新",
+    "usageUnavailable": "暂时无法获取使用情况",
+    "activeUsers": "当前使用人数",
+    "runningUsers": "执行中人数",
+    "queuedUsers": "排队人数",
+    "requestCount": "{{value}} 个请求",
     "running": "已运行 {{time}}，共有 {{projects}}和 {{apps}}。",
     "attention": "需要处理",
     "jobFailed": "“{{name}}”运行失败",

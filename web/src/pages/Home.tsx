@@ -2,6 +2,7 @@ import { useTranslation } from 'react-i18next';
 import { Link } from 'react-router-dom';
 import { jobName } from '@/lib/jobName';
 import Page from '@/components/Layout/Page';
+import LiveUsagePanel from '@/components/LiveUsage';
 import ChatRow, { newestFirst } from '@/components/ChatRow';
 import Problem from '@/components/Problem';
 import ProjectRow from '@/components/ProjectRow';
@@ -87,6 +88,7 @@ export default function Home() {
         apps: t('home.apps', { count: apps.length }),
       })}
     >
+      <LiveUsagePanel />
       {stale && <StaleNotice onRetry={reload} />}
 
       {(jobs.failed.length > 0 || jobs.error !== undefined || degraded.length > 0 || unreadable.length > 0) && (

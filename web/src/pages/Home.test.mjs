@@ -126,3 +126,31 @@ test('the small links are easy to tap on a phone', async () => {
   assert.deepEqual([await hits(-21.5), await hits(21.5)], [true, true]);
   await page.context().close();
 });
+
+
+test('live usage shows counts and clears them when access is unavailable', async () => {
+  let available = true;
+  const page = await app.open('/', { api: {
+    ...api,
+    '/usage/live': () => available
+      ? { active_users: 12, running_users: 8, queued_users: 5, running_requests: 19, queued_requests: 10 }
+      : refusal(403, 'live usage requires a management token'),
+  } });
+  const usage = section(page, 'Live usage');
+  await usage.getByText('12', { exact: true }).waitFor();
+  assert.equal(await usage.getByText('8', { exact: true }).isVisible(), true);
+  assert.equal(await usage.getByText('5', { exact: true }).isVisible(), true);
+  assert.equal(await usage.getByText('Requests · 19').isVisible(), true);
+  assert.equal(await usage.getByText('Requests · 10').isVisible(), true);
+
+  available = false;
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await usage.getByText('Usage unavailable').waitFor();
+  assert.equal(await usage.getByText('12', { exact: true }).count(), 0);
+  assert.equal(await usage.getByText('—', { exact: true }).count(), 3);
+
+  available = true;
+  await page.getByRole('button', { name: 'Refresh' }).click();
+  await usage.getByText('12', { exact: true }).waitFor();
+  await page.context().close();
+});

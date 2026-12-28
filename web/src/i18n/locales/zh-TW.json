@@ -27,6 +27,13 @@
     }
   },
   "home": {
+    "liveUsage": "即時使用情況",
+    "usageRefresh": "每 5 秒重新整理",
+    "usageUnavailable": "暫時無法取得使用情況",
+    "activeUsers": "目前使用人數",
+    "runningUsers": "執行中人數",
+    "queuedUsers": "排隊人數",
+    "requestCount": "{{value}} 個請求",
     "running": "已執行 {{time}}，共有 {{projects}}和 {{apps}}。",
     "attention": "需要處理",
     "jobFailed": "「{{name}}」執行失敗",
