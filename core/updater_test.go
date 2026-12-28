@@ -73,6 +73,59 @@ func TestParseSemver_Invalid(t *testing.T) {
 	}
 }
 
+// A source build injected with `git describe --tags --dirty` carries a
+// "-N-gHASH[-dirty]" suffix after the tag's pre-release. Comparing the raw
+// string treated "beta.5" < "beta.5-3-g..." lexicographically, so /upgrade
+// reported "already up to date" even when a newer release existed and never
+// recognised the build as at-or-after the tag it was cut from.
+func TestSemverCompare_GitDescribeSuffix(t *testing.T) {
+	tests := []struct {
+		a, b string
+		want int
+	}{
+		// A build 3 commits past the tag equals the tag for update purposes.
+		{"v1.5.7-beta.5-3-g165fa630-dirty", "v1.5.7-beta.5", 0},
+		{"v1.5.7-beta.5", "v1.5.7-beta.5-3-g165fa630-dirty", 0},
+		// A dirty checkout of the tag itself.
+		{"v1.5.7-beta.5-dirty", "v1.5.7-beta.5", 0},
+		// A newer release must still be recognised as newer.
+		{"v1.5.7-beta.6", "v1.5.7-beta.5-3-g165fa630-dirty", 1},
+		{"v1.5.7-beta.5-3-g165fa630-dirty", "v1.5.7-beta.6", -1},
+		// Numeric pre-release segments, not lexicographic ("beta.10" > "beta.2").
+		{"v1.5.7-beta.10", "v1.5.7-beta.2-3-g165fa630-dirty", 1},
+	}
+	for _, tt := range tests {
+		got := semverCompare(tt.a, tt.b)
+		if (tt.want > 0 && got <= 0) || (tt.want < 0 && got >= 0) || (tt.want == 0 && got != 0) {
+			t.Errorf("semverCompare(%q, %q) = %d, want sign %d", tt.a, tt.b, got, tt.want)
+		}
+	}
+}
+
+func TestParseSemver_GitDescribeSuffix(t *testing.T) {
+	s := parseSemver("v1.5.7-beta.5-3-g165fa630-dirty")
+	if s.major != 1 || s.minor != 5 || s.patch != 7 {
+		t.Errorf("parsed %+v, want 1.5.7", s)
+	}
+	if s.pre != "beta.5" {
+		t.Errorf("pre = %q, want beta.5", s.pre)
+	}
+	if s.preNum != 5 {
+		t.Errorf("preNum = %d, want 5", s.preNum)
+	}
+
+	dirty := parseSemver("v1.5.7-beta.5-dirty")
+	if dirty.pre != "beta.5" {
+		t.Errorf("dirty: pre = %q, want beta.5", dirty.pre)
+	}
+
+	// A plain describe hash with no tag (no pre-release) is still parseable.
+	hash := parseSemver("v1.5.7-3-g165fa630")
+	if hash.major != 1 || hash.minor != 5 || hash.patch != 7 || hash.pre != "" {
+		t.Errorf("hash build parsed %+v, want 1.5.7 with empty pre", hash)
+	}
+}
+
 func TestNormalizeVersion(t *testing.T) {
 	tests := []struct {
 		in, want string

@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -494,6 +495,18 @@ func checkUpdate() {
 	}
 }
 
+// gitDescribeSuffixRe matches the "-<N>-g<hash>[-dirty]" suffix produced by
+// `git describe --tags --always --dirty` for source builds ahead of the tag.
+var gitDescribeSuffixRe = regexp.MustCompile(`-\d+-g[0-9a-fA-F]+(-dirty)?$`)
+
+// stripGitDescribeSuffix removes the git-describe suffix and a trailing
+// -dirty marker so the remainder parses as a plain semver tag.
+func stripGitDescribeSuffix(v string) string {
+	v = strings.TrimSpace(v)
+	v = gitDescribeSuffixRe.ReplaceAllString(v, "")
+	return strings.TrimSuffix(v, "-dirty")
+}
+
 // isNewer returns true if latest represents a newer release than current.
 // Handles semver tags (v1.2.3), pre-release tags (v1.2.3-beta.1, v1.2.3-rc.1),
 // and dev builds (v1.2.3-10-gHASH).
@@ -505,8 +518,8 @@ func isNewer(latest, current string) bool {
 		return true
 	}
 
-	l := strings.TrimPrefix(latest, "v")
-	c := strings.TrimPrefix(current, "v")
+	l := strings.TrimPrefix(stripGitDescribeSuffix(latest), "v")
+	c := strings.TrimPrefix(stripGitDescribeSuffix(current), "v")
 
 	lBase, lPre, _ := strings.Cut(l, "-")
 	cBase, cPre, _ := strings.Cut(c, "-")
