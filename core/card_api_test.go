@@ -222,9 +222,9 @@ func jsonEqual(a, b any) bool {
 	return bytes.Equal(x, y)
 }
 
-// platformForSessionKey resolves a plain key by its first segment and a
+// cardPlatformForSessionKey resolves a plain key by its first segment and a
 // workspace-prefixed key (multi-workspace mode) by the ":name:" it contains.
-func TestPlatformForSessionKey(t *testing.T) {
+func TestCardPlatformForSessionKey(t *testing.T) {
 	feishu := &stubPlatformEngine{n: "feishu"}
 	slack := &stubPlatformEngine{n: "slack"}
 	e := NewEngine("test", &stubAgent{}, []Platform{feishu, slack}, "", LangEnglish)
@@ -239,13 +239,13 @@ func TestPlatformForSessionKey(t *testing.T) {
 		{"telegram:1:2", "", "telegram:1:2"},
 		{"", "", ""},
 	} {
-		p, stripped := e.platformForSessionKey(tc.key)
+		p, stripped := e.cardPlatformForSessionKey(tc.key)
 		got := ""
 		if p != nil {
 			got = p.Name()
 		}
 		if got != tc.platform || stripped != tc.stripped {
-			t.Errorf("platformForSessionKey(%q) = (%q, %q), want (%q, %q)", tc.key, got, stripped, tc.platform, tc.stripped)
+			t.Errorf("cardPlatformForSessionKey(%q) = (%q, %q), want (%q, %q)", tc.key, got, stripped, tc.platform, tc.stripped)
 		}
 	}
 }
@@ -607,7 +607,7 @@ func TestCards_IdleSendAndUpdatePlatformSelectionParity(t *testing.T) {
 	defer e.cancel()
 	for _, key := range []string{"feishu:oc_1:ou_1", "/work/tree:feishu:oc_1:ou_1", `C:\work:other:c1:u1`, "/work/tree:unknown:c1:u1"} {
 		t.Run(key, func(t *testing.T) {
-			updatePlatform, stripped := e.platformForSessionKey(key)
+			updatePlatform, stripped := e.cardPlatformForSessionKey(key)
 			_, sendPlatform, context, err := e.resolveOutboundSessionTarget(key, false)
 			if updatePlatform == nil {
 				if err == nil || sendPlatform != nil {

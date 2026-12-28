@@ -247,8 +247,8 @@ func validCardUUID(uuid string) bool {
 	return utf8.RuneCountInString(uuid) <= MaxCardUUIDLen
 }
 
-// platformForSessionKey finds the platform a session key belongs to: the one
-// named by the key's first segment, else -- for a key that multi-workspace
+// cardPlatformForSessionKey finds the platform a session key belongs to: the
+// one named by the key's first segment, else -- for a key that multi-workspace
 // mode prefixed with the workspace path, such as
 // "/root/work:feishu:oc_1:u_1" -- the first platform whose ":name:" the key
 // contains (same heuristic as ExecuteCronJob / ExecuteHeartbeat). It also
@@ -256,7 +256,7 @@ func validCardUUID(uuid string) bool {
 // none matches. This mirrors the configured-platform selection in
 // resolveOutboundSessionTarget without reconstructing a reply context,
 // which is not required for updating an existing card.
-func (e *Engine) platformForSessionKey(sessionKey string) (Platform, string) {
+func (e *Engine) cardPlatformForSessionKey(sessionKey string) (Platform, string) {
 	if sessionKey == "" {
 		return nil, sessionKey
 	}
@@ -277,12 +277,12 @@ func (e *Engine) platformForSessionKey(sessionKey string) (Platform, string) {
 
 // UpdateCard replaces the card message messageID in place. sessionKey, when
 // set, picks the platform the way a send to that session does (see
-// platformForSessionKey, so a workspace-prefixed key works too); otherwise
+// cardPlatformForSessionKey, so a workspace-prefixed key works too); otherwise
 // the project must have exactly one platform that can update cards.
 func (e *Engine) UpdateCard(sessionKey, messageID string, card json.RawMessage) error {
 	platformName := ""
 	if sessionKey != "" {
-		p, _ := e.platformForSessionKey(sessionKey)
+		p, _ := e.cardPlatformForSessionKey(sessionKey)
 		if p == nil {
 			return fmt.Errorf("%w: no platform found for session key %q", errCardTarget, sessionKey)
 		}
