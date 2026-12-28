@@ -148,6 +148,10 @@ type Platform struct {
 	sendQuotaLimit  int
 	sendQuotaWindow time.Duration
 
+	// Inbound voice handling options (optional; default "wechat_asr" / "wav").
+	voiceMode         string
+	voiceAttachFormat string
+
 	// attachment_wait = "next" and inbound_coalesce_window_ms state (optional; default "off" / 0).
 	attachmentWait         string
 	attachmentWaitTTL      time.Duration
@@ -294,6 +298,22 @@ func New(opts map[string]any) (core.Platform, error) {
 	if err != nil {
 		return nil, err
 	}
+	voiceMode, _ := opts["voice_mode"].(string)
+	voiceMode = strings.ToLower(strings.TrimSpace(voiceMode))
+	switch voiceMode {
+	case "", "wechat_asr", "stt", "attachment":
+	default:
+		slog.Warn("weixin: unknown voice_mode, defaulting to wechat_asr", "voice_mode", voiceMode)
+		voiceMode = "wechat_asr"
+	}
+	voiceAttachFmt, _ := opts["voice_attachment_format"].(string)
+	voiceAttachFmt = strings.ToLower(strings.TrimSpace(voiceAttachFmt))
+	switch voiceAttachFmt {
+	case "", "wav", "mp3":
+	default:
+		slog.Warn("weixin: unknown voice_attachment_format, defaulting to wav", "voice_attachment_format", voiceAttachFmt)
+		voiceAttachFmt = "wav"
+	}
 	attachmentStopCtx, attachmentStopCancel := context.WithCancel(context.Background())
 
 	p := &Platform{
@@ -313,6 +333,8 @@ func New(opts map[string]any) (core.Platform, error) {
 		typingTickets:         make(map[string]typingTicketEntry),
 		sendQuotaLimit:        burstLimit,
 		sendQuotaWindow:       time.Duration(burstWindow) * time.Second,
+		voiceMode:             voiceMode,
+		voiceAttachFormat:     voiceAttachFmt,
 		attachmentWait:        attachmentWait,
 		attachmentWaitTTL:     attachmentWaitTTL,
 		inboundCoalesceWindow: coalesceWindow,
@@ -600,6 +622,28 @@ func (p *Platform) dispatchInbound(ctx context.Context, m *weixinMessage, h core
 	}
 }
 
+func (p *Platform) effectiveVoiceMode() string {
+	if p == nil {
+		return "wechat_asr"
+	}
+	switch strings.ToLower(strings.TrimSpace(p.voiceMode)) {
+	case "stt", "attachment":
+		return strings.ToLower(strings.TrimSpace(p.voiceMode))
+	default:
+		return "wechat_asr"
+	}
+}
+
+func (p *Platform) effectiveVoiceAttachFormat() string {
+	if p == nil {
+		return "wav"
+	}
+	if strings.ToLower(strings.TrimSpace(p.voiceAttachFormat)) == "mp3" {
+		return "mp3"
+	}
+	return "wav"
+}
+
 func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage, h core.MessageHandler) func() {
 	if m == nil {
 		return nil
@@ -641,7 +685,9 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 
 	sessionKey := sessionKeyPrefix + from
 	items := append([]messageItem(nil), m.ItemList...)
-	body := bodyFromItemList(items)
+	voiceMode := p.effectiveVoiceMode()
+	includeVoiceText := voiceMode == "wechat_asr"
+	body := bodyFromItemListWithVoice(items, includeVoiceText)
 	msgID := fmt.Sprintf("%d", m.MessageID)
 	if m.MessageID == 0 {
 		msgID = randomHex(8)
@@ -782,11 +828,12 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 		var files []core.FileAttachment
 		var audio *core.AudioAttachment
 		var notes []string
+		var hasVoiceAttachment bool
 		if !orderingEnabled {
-			images, files, audio = p.collectInboundMedia(dlCtx, items)
+			images, files, audio, _, hasVoiceAttachment = p.collectInboundMediaWithVoice(dlCtx, items)
 		} else {
 			var ownNotes []string
-			images, files, audio, ownNotes = p.collectInboundMediaDetailed(dlCtx, items)
+			images, files, audio, ownNotes, hasVoiceAttachment = p.collectInboundMediaWithVoice(dlCtx, items)
 			if len(staged) > 0 {
 				stagedImages, stagedFiles, stagedNotes, cancelled := p.waitStagedAttachments(dlCtx, staged)
 				if cancelled || p.isAttachmentStopped() {
@@ -808,7 +855,16 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 			return
 		}
 
-		if strings.TrimSpace(body) == "" && len(images) == 0 && len(files) == 0 && audio == nil && mediaOnlyItems(items) {
+		if voiceMode == "attachment" && hasVoiceAttachment && strings.TrimSpace(body) == "" {
+			body = "[WeChat voice message: decoded audio is attached; please listen to the attached audio file and reply.]"
+		}
+		if voiceMode != "wechat_asr" && audio == nil && !hasVoiceAttachment && strings.TrimSpace(body) == "" {
+			if fallbackASR := voiceTextFromItems(items); fallbackASR != "" {
+				body = fallbackASR
+			}
+		}
+
+		if strings.TrimSpace(body) == "" && len(images) == 0 && len(files) == 0 && audio == nil && mediaOnlyItemsForMode(items, includeVoiceText) {
 			if ctx.Err() != nil || p.isAttachmentStopped() {
 				return
 			}
@@ -848,6 +904,7 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 			Images:            images,
 			Files:             files,
 			Audio:             audio,
+			FromVoice:         hasVoiceAttachment,
 			ReplyCtx:          rc,
 			UserMessageTimeMs: userMsgTimeMs,
 		})
@@ -855,12 +912,16 @@ func (p *Platform) admitAndPrepareInbound(ctx context.Context, m *weixinMessage,
 }
 
 func mediaOnlyItems(items []messageItem) bool {
+	return mediaOnlyItemsForMode(items, true)
+}
+
+func mediaOnlyItemsForMode(items []messageItem, includeVoiceText bool) bool {
 	for _, it := range items {
 		switch it.Type {
 		case messageItemImage, messageItemVideo, messageItemFile:
 			return true
 		case messageItemVoice:
-			if it.VoiceItem == nil || strings.TrimSpace(it.VoiceItem.Text) == "" {
+			if !includeVoiceText || it.VoiceItem == nil || strings.TrimSpace(it.VoiceItem.Text) == "" {
 				return true
 			}
 		}

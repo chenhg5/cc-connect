@@ -16,6 +16,10 @@ func isMediaItemType(t int) bool {
 
 // bodyFromItemList extracts user-visible text from Weixin item_list (text, quotes, voice ASR).
 func bodyFromItemList(items []messageItem) string {
+	return bodyFromItemListWithVoice(items, true)
+}
+
+func bodyFromItemListWithVoice(items []messageItem, includeVoiceText bool) string {
 	if len(items) == 0 {
 		return ""
 	}
@@ -46,7 +50,7 @@ func bodyFromItemList(items []messageItem) string {
 				parts = append(parts, ref.Title)
 			}
 			if ref.MessageItem != nil {
-				refBody := bodyFromItemList([]messageItem{*ref.MessageItem})
+				refBody := bodyFromItemListWithVoice([]messageItem{*ref.MessageItem}, includeVoiceText)
 				if refBody != "" {
 					parts = append(parts, refBody)
 				}
@@ -59,8 +63,19 @@ func bodyFromItemList(items []messageItem) string {
 			}
 			return fmt.Sprintf("[引用: %s]\n%s", strings.Join(parts, " | "), text)
 		case messageItemVoice:
-			if item.VoiceItem != nil && strings.TrimSpace(item.VoiceItem.Text) != "" {
+			if includeVoiceText && item.VoiceItem != nil && strings.TrimSpace(item.VoiceItem.Text) != "" {
 				return strings.TrimSpace(item.VoiceItem.Text)
+			}
+		}
+	}
+	return ""
+}
+
+func voiceTextFromItems(items []messageItem) string {
+	for _, item := range items {
+		if item.Type == messageItemVoice && item.VoiceItem != nil {
+			if txt := strings.TrimSpace(item.VoiceItem.Text); txt != "" {
+				return txt
 			}
 		}
 	}
