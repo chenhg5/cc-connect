@@ -32,6 +32,7 @@ func init() {
 //   - "plan":      read-only plan mode with terminal sandbox constraints (--sandbox)
 type Agent struct {
 	workDir        string
+	attachmentDir  string
 	model          string
 	effort         string // passed as agy --effort
 	mode           string
@@ -64,6 +65,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	if workDir == "" {
 		workDir = "."
 	}
+	attachmentDir, _ := opts["attachment_dir"].(string)
+	attachmentDir = strings.TrimSpace(attachmentDir)
 	model, _ := opts["model"].(string)
 	effort, _ := opts["reasoning_effort"].(string)
 	mode, _ := opts["mode"].(string)
@@ -105,6 +108,7 @@ func New(opts map[string]any) (core.Agent, error) {
 
 	return &Agent{
 		workDir:        workDir,
+		attachmentDir:  attachmentDir,
 		model:          model,
 		effort:         normalizeEffort(effort),
 		mode:           mode,
@@ -482,6 +486,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
 	workDir := a.workDir
+	attachmentDir := a.attachmentDir
 	timeout := a.timeout
 	extraEnv := append([]string(nil), a.configEnv...)
 	extraEnv = append(extraEnv, a.providerEnvLocked()...)
@@ -492,13 +497,19 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	a.mu.Unlock()
 
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
+		s, err := newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
+		if err != nil {
+			return nil, err
+		}
+		s.attachmentDir = attachmentDir
+		return s, nil
 	}
 	as, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
 	if err != nil {
 		return nil, err
 	}
 	as.stepProgress = stepProgress
+	as.attachmentDir = attachmentDir
 	return as, nil
 }
 
@@ -598,6 +609,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.cmd != "" {
 		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
+	}
+	if a.attachmentDir != "" {
+		opts["attachment_dir"] = a.attachmentDir
 	}
 	return opts
 }

@@ -43,7 +43,7 @@ func TestWorkspaceAgentOptions_PreservesProjectEnv(t *testing.T) {
 		t.Fatalf("env type = %T, want map[string]string", opts["env"])
 	}
 	wantEnv := map[string]string{
-		"HOME":                   "/Users/ids/.opencode/aiapi-home",
+		"HOME":                    "/Users/ids/.opencode/aiapi-home",
 		"OPENCODE_CONFIG_CONTENT": `{"provider":{}}`,
 		"DEEPSEEK_API_KEY":        "sk-test",
 	}
@@ -96,5 +96,12 @@ func TestWorkspaceAgentOptions_RoundTripThroughParseConfigEnv(t *testing.T) {
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("round-trip env = %v, want %v", got, want)
+	}
+}
+
+func TestWorkspaceAgentOptions_PreservesAttachmentDir(t *testing.T) {
+	a := &Agent{mode: "yolo", attachmentDir: "/tmp/oc-attachments"}
+	if got := a.WorkspaceAgentOptions()["attachment_dir"]; got != "/tmp/oc-attachments" {
+		t.Fatalf("WorkspaceAgentOptions()[attachment_dir] = %v, want /tmp/oc-attachments", got)
 	}
 }

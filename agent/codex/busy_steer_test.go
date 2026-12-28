@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -90,6 +92,28 @@ func TestAppServerSession_SendBusySteerSavesAttachments(t *testing.T) {
 	text, _ := input["text"].(string)
 	if !strings.Contains(text, "notes.txt") {
 		t.Fatalf("steered text = %q, want the saved attachment path referenced", text)
+	}
+}
+
+func TestAppServerSession_SendBusySteerUsesCustomAttachmentDir(t *testing.T) {
+	s := newBusySteerSession("active")
+	s.workDir = t.TempDir()
+	s.attachmentDir = filepath.Join(t.TempDir(), "steer-attachments")
+	w := &steerWriter{s: s, replyTurn: "active"}
+	s.stdin = w
+
+	files := []core.FileAttachment{{MimeType: "text/plain", FileName: "notes.txt", Data: []byte("hello")}}
+	if _, err := s.SendBusySteer(context.Background(), "read this", "msg-files", nil, files); err != nil {
+		t.Fatalf("SendBusySteer() error = %v", err)
+	}
+	wantPath := filepath.Join(s.attachmentDir, "msg-files", "notes.txt")
+	input := w.request.Params["input"].([]any)[0].(map[string]any)
+	text, _ := input["text"].(string)
+	if !strings.Contains(text, wantPath) {
+		t.Fatalf("steered text = %q, want attachment path %q", text, wantPath)
+	}
+	if _, err := os.Stat(filepath.Join(s.workDir, ".cc-connect")); !os.IsNotExist(err) {
+		t.Fatalf("workDir/.cc-connect must not be created when attachment_dir is configured, err=%v", err)
 	}
 }
 
