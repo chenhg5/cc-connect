@@ -8,4 +8,14 @@ func listProcesses() ([]sharedProcInfo, error) { return nil, errProcessAttributi
 
 func processExe(int) string { return "" }
 
+func verifyProcessStart(int, string) bool { return false }
+
+func termProcess(int, string) error { return errProcessAttribution }
+
 func killProcess(int, string) error { return errProcessAttribution }
+
+func termProcessGroup(int) error { return errProcessAttribution }
+
+func killProcessGroup(int) error { return errProcessAttribution }
+
+func ownProcessGroup() int { return 0 }

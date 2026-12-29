@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -45,7 +46,7 @@ func listProcesses() ([]sharedProcInfo, error) {
 		if err != nil || pid <= 0 {
 			continue
 		}
-		ppid, comm, state, start, ok := readProcStat(pid)
+		ppid, pgid, comm, state, start, ok := readProcStat(pid)
 		if !ok || state == 'Z' || state == 'X' {
 			continue
 		}
@@ -54,34 +55,38 @@ func listProcesses() ([]sharedProcInfo, error) {
 			cached = procMarker{start: start, comm: comm, marker: readProcMarker(pid)}
 		}
 		live[pid] = cached
-		procs = append(procs, sharedProcInfo{pid: pid, ppid: ppid, start: start, comm: comm, marker: cached.marker})
+		procs = append(procs, sharedProcInfo{pid: pid, ppid: ppid, pgid: pgid, start: start, comm: comm, marker: cached.marker})
 	}
 	procMarkerCache.m = live
 	return procs, nil
 }
 
-// readProcStat parses ppid, comm, state and start time; comm may hold spaces
-// and parens.
-func readProcStat(pid int) (ppid int, comm string, state byte, start string, ok bool) {
+// readProcStat parses ppid, pgid, comm, state and start time; comm may hold
+// spaces and parens.
+func readProcStat(pid int) (ppid, pgid int, comm string, state byte, start string, ok bool) {
 	raw, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
 	if err != nil {
-		return 0, "", 0, "", false
+		return 0, 0, "", 0, "", false
 	}
 	open := bytes.IndexByte(raw, '(')
 	closeIdx := bytes.LastIndexByte(raw, ')')
 	if open < 0 || closeIdx < open {
-		return 0, "", 0, "", false
+		return 0, 0, "", 0, "", false
 	}
-	// After comm: state(3) ppid(4) ... starttime(22), counted from field 3.
+	// After comm: state(3) ppid(4) pgrp(5) ... starttime(22), counted from field 3.
 	fields := strings.Fields(string(raw[closeIdx+1:]))
 	if len(fields) < 20 || len(fields[0]) == 0 {
-		return 0, "", 0, "", false
+		return 0, 0, "", 0, "", false
 	}
 	ppid, err = strconv.Atoi(fields[1])
 	if err != nil {
-		return 0, "", 0, "", false
+		return 0, 0, "", 0, "", false
 	}
-	return ppid, string(raw[open+1 : closeIdx]), fields[0][0], fields[19], true
+	pgid, err = strconv.Atoi(fields[2])
+	if err != nil {
+		pgid = 0
+	}
+	return ppid, pgid, string(raw[open+1 : closeIdx]), fields[0][0], fields[19], true
 }
 
 func readProcMarker(pid int) string {
@@ -110,6 +115,61 @@ func processExe(pid int) string {
 	return filepath.Base(string(raw))
 }
 
+func verifyProcessStart(pid int, expectedStart string) bool {
+	if pid <= 0 || expectedStart == "" {
+		return false
+	}
+	_, _, state, start, ok := func() (int, string, byte, string, bool) {
+		ppid, _, comm, st, s, ok := readProcStat(pid)
+		return ppid, comm, st, s, ok
+	}()
+	if !ok || state == 'Z' || state == 'X' {
+		return false
+	}
+	return start == expectedStart
+}
+
+func termProcess(pid int, expectedStart string) error {
+	if expectedStart == "" {
+		return fmt.Errorf("refusing to signal pid %d without start-time identity", pid)
+	}
+	if !verifyProcessStart(pid, expectedStart) {
+		return nil
+	}
+	if err := syscall.Kill(pid, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	return nil
+}
+
 func killProcess(pid int, expectedStart string) error {
 	return core.KillVerifiedPID(pid, expectedStart)
+}
+
+func termProcessGroup(pgid int) error {
+	if pgid <= 1 {
+		return nil
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	return nil
+}
+
+func killProcessGroup(pgid int) error {
+	if pgid <= 1 {
+		return nil
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && err != syscall.ESRCH {
+		return err
+	}
+	return nil
+}
+
+func ownProcessGroup() int {
+	pgid, err := syscall.Getpgid(0)
+	if err != nil {
+		return 0
+	}
+	return pgid
 }

@@ -1266,11 +1266,11 @@ func (p *sharedProc) stop() error {
 // --- process attribution ---------------------------------------------------
 
 type sharedProcInfo struct {
-	pid, ppid    int
-	start        string // OS start-time identity from snapshot (e.g. /proc/<pid>/stat field 22)
-	comm, marker string
-	owner        string // own marker, else the nearest marked ancestor's
-	resolved     bool
+	pid, ppid, pgid int
+	start           string // OS start-time identity from snapshot (e.g. /proc/<pid>/stat field 22)
+	comm, marker    string
+	owner           string // own marker, else the nearest marked ancestor's
+	resolved        bool
 }
 
 type sharedProcSnapshot struct {
@@ -1312,23 +1312,41 @@ func buildSharedSnapshot(snap *sharedProcSnapshot, procs []sharedProcInfo) {
 		snap.procs[p.pid] = &p
 		children[p.ppid] = append(children[p.ppid], p.pid)
 	}
-	var owner func(pid int, depth int) string
-	owner = func(pid int, depth int) string {
-		p := snap.procs[pid]
-		if p == nil || pid == snap.root || depth > 64 {
-			return ""
-		}
-		if !p.resolved {
-			p.resolved = true
-			p.owner = p.marker
-			if p.owner == "" {
-				p.owner = owner(p.ppid, depth+1)
-			}
-		}
-		return p.owner
-	}
+	// Iterative, cycle-safe owner resolution so arbitrarily deep process trees
+	// still attribute to their marked ancestor.
+	visiting := make(map[int]bool)
+	chain := make([]*sharedProcInfo, 0, 16)
 	for pid := range snap.procs {
-		owner(pid, 0)
+		start := snap.procs[pid]
+		if start == nil || start.resolved {
+			continue
+		}
+		chain = chain[:0]
+		cur := start
+		owner := ""
+		for cur != nil && cur.pid != snap.root {
+			if cur.resolved {
+				owner = cur.owner
+				break
+			}
+			if visiting[cur.pid] {
+				break
+			}
+			if cur.marker != "" {
+				owner = cur.marker
+				cur.owner = owner
+				cur.resolved = true
+				break
+			}
+			visiting[cur.pid] = true
+			chain = append(chain, cur)
+			cur = snap.procs[cur.ppid]
+		}
+		for _, node := range chain {
+			delete(visiting, node.pid)
+			node.owner = owner
+			node.resolved = true
+		}
 	}
 	if snap.root <= 0 {
 		return
@@ -1857,24 +1875,163 @@ func (s *appServerSession) detachSharedThread() (rpcErr, killErr error) {
 	return rpcErr, killErr
 }
 
-func (s *appServerSession) killSharedThreadProcesses() error {
-	snap := s.shared.snapshot(0)
-	if snap.err != nil {
-		if errors.Is(snap.err, errProcessAttribution) {
-			return nil
-		}
-		return snap.err
+var (
+	// sharedKillGrace waits briefly after SIGTERM before escalating to SIGKILL passes.
+	sharedKillGrace         = 300 * time.Millisecond
+	sharedKillRetryInterval = 100 * time.Millisecond
+	sharedKillMaxPasses     = 5
+)
+
+// threadOwnedPGIDs returns PGIDs that belong exclusively to marker, exclude
+// the cc-connect process, the shared app-server root, and PID 1, and whose
+// members all pass live start-time identity verification.
+func threadOwnedPGIDs(snap *sharedProcSnapshot, marker string, selfPID, selfPGID, rootPGID int) []int {
+	if marker == "" || snap == nil {
+		return nil
 	}
-	self := os.Getpid()
-	var killErr error
-	for _, p := range snap.threadProcesses(s.threadMarker) {
-		if p.pid == self || p.pid == snap.root {
+	owned := make(map[int]bool)
+	tainted := make(map[int]bool)
+	for _, p := range snap.procs {
+		if p == nil || p.pgid <= 1 {
 			continue
 		}
+		if p.pgid == selfPGID || p.pgid == rootPGID || p.pgid == selfPID || p.pgid == snap.root {
+			tainted[p.pgid] = true
+			continue
+		}
+		if p.pid == selfPID || p.pid == snap.root || p.owner != marker || !verifyProcessStart(p.pid, p.start) {
+			tainted[p.pgid] = true
+			continue
+		}
+		owned[p.pgid] = true
+	}
+	var pgids []int
+	for pgid := range owned {
+		if !tainted[pgid] {
+			pgids = append(pgids, pgid)
+		}
+	}
+	sort.Ints(pgids)
+	return pgids
+}
+
+func (s *appServerSession) killSharedThreadProcesses() error {
+	self := os.Getpid()
+	selfPGID := ownProcessGroup()
+	collect := func() (*sharedProcSnapshot, []*sharedProcInfo, []*sharedProcInfo, []int, error) {
+		snap := s.shared.snapshot(0)
+		if snap.err != nil {
+			if errors.Is(snap.err, errProcessAttribution) {
+				return snap, nil, nil, nil, nil
+			}
+			return snap, nil, nil, nil, snap.err
+		}
+		rootPGID := 0
+		if rp := snap.procs[snap.root]; rp != nil {
+			rootPGID = rp.pgid
+		}
+		var missingIdentity []*sharedProcInfo
+		var liveTargets []*sharedProcInfo
+		for _, p := range snap.threadProcesses(s.threadMarker) {
+			if p.pid == self || p.pid == snap.root {
+				continue
+			}
+			if p.start == "" {
+				missingIdentity = append(missingIdentity, p)
+				continue
+			}
+			if !verifyProcessStart(p.pid, p.start) {
+				continue
+			}
+			liveTargets = append(liveTargets, p)
+		}
+		pgids := threadOwnedPGIDs(snap, s.threadMarker, self, selfPGID, rootPGID)
+		return snap, liveTargets, missingIdentity, pgids, nil
+	}
+
+	_, targets, missingIdentity, pgids, err := collect()
+	if err != nil {
+		return err
+	}
+	var killErr error
+	for _, p := range missingIdentity {
 		if err := killProcess(p.pid, p.start); err != nil {
 			slog.Debug("codex shared app-server: kill thread process failed", "pid", p.pid, "error", err)
 			killErr = errors.Join(killErr, err)
 		}
+	}
+	if len(targets) == 0 {
+		return killErr
+	}
+
+	pgidSet := make(map[int]bool, len(pgids))
+	for _, pgid := range pgids {
+		pgidSet[pgid] = true
+		if err := termProcessGroup(pgid); err != nil {
+			slog.Debug("codex shared app-server: term thread process group failed", "pgid", pgid, "error", err)
+			killErr = errors.Join(killErr, err)
+		}
+	}
+	for _, p := range targets {
+		if pgidSet[p.pgid] {
+			continue
+		}
+		if err := termProcess(p.pid, p.start); err != nil {
+			slog.Debug("codex shared app-server: term thread process failed", "pid", p.pid, "error", err)
+			killErr = errors.Join(killErr, err)
+		}
+	}
+
+	deadline := time.Now().Add(sharedKillGrace)
+	for {
+		_, targets, _, _, err = collect()
+		if err != nil {
+			return errors.Join(killErr, err)
+		}
+		if len(targets) == 0 {
+			return killErr
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+
+	for pass := 0; pass < sharedKillMaxPasses; pass++ {
+		_, targets, _, pgids, err = collect()
+		if err != nil {
+			return errors.Join(killErr, err)
+		}
+		if len(targets) == 0 {
+			return killErr
+		}
+		pgidSet = make(map[int]bool, len(pgids))
+		for _, pgid := range pgids {
+			pgidSet[pgid] = true
+			if err := killProcessGroup(pgid); err != nil {
+				slog.Debug("codex shared app-server: kill thread process group failed", "pgid", pgid, "error", err)
+				killErr = errors.Join(killErr, err)
+			}
+		}
+		for _, p := range targets {
+			if err := killProcess(p.pid, p.start); err != nil {
+				slog.Debug("codex shared app-server: kill thread process failed", "pid", p.pid, "error", err)
+				killErr = errors.Join(killErr, err)
+			}
+		}
+		time.Sleep(sharedKillRetryInterval)
+	}
+
+	_, survivors, _, _, err := collect()
+	if err != nil {
+		return errors.Join(killErr, err)
+	}
+	if len(survivors) > 0 {
+		pids := make([]string, 0, len(survivors))
+		for _, p := range survivors {
+			pids = append(pids, strconv.Itoa(p.pid))
+		}
+		return errors.Join(killErr, fmt.Errorf("codex shared app-server: thread processes survived kill: %s", strings.Join(pids, ",")))
 	}
 	return killErr
 }
