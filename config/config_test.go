@@ -1,6 +1,7 @@
 package config
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -9,6 +10,97 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
+
+func TestRedactedConfigViewNeverEchoesValues(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	content := "# comment-secret\n[management]\nenabled = true\ntoken = \"management-secret\"\n[bridge]\nenabled = true\ntoken = \"bridge-secret\"\n[[providers]]\nname = \"provider\"\napi_key = \"provider-secret\"\n[[projects]]\nname = \"project\"\n[projects.agent]\ntype = \"codex\"\n[projects.agent.options]\nprompt = '''\nkey-looking-secret = visible-in-multiline\n'''\n"
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	view, err := RedactedConfigView(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, secret := range []string{"comment-secret", "management-secret", "bridge-secret", "provider-secret", "key-looking-secret", "visible-in-multiline"} {
+		if strings.Contains(view, secret) {
+			t.Fatalf("config view exposed %q: %s", secret, view)
+		}
+	}
+	if !strings.Contains(view, "projects = 1") || !strings.Contains(view, "providers = 1") || !strings.Contains(view, "provider_keys_set = 1") || !strings.Contains(view, "bridge_token_set = true") || !strings.Contains(view, "management_token_set = true") {
+		t.Fatalf("missing safe counts: %s", view)
+	}
+}
+
+func TestUpdateGlobalProviderWithPresence_PreservesConcurrentRotationAndClear(t *testing.T) {
+	path := writeConfigFixture(t, feishuConfigFixture)
+	patchConfigPath(t, path)
+	if err := AddGlobalProvider(ProviderConfig{Name: "relay", APIKey: "original-secret", Model: "old"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ name, before, after string }{
+		{"rotation", "original-secret", "rotated-secret"},
+		{"clear", "rotated-secret", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Hold the same lock used by the update while another writer changes
+			// the file. The omitted-secret update must read only after release.
+			configMu.Lock()
+			started := make(chan struct{})
+			done := make(chan error, 1)
+			go func() {
+				close(started)
+				done <- UpdateGlobalProviderWithPresence("relay", ProviderConfig{Model: "new"}, ProviderUpdatePresence{})
+			}()
+			<-started
+			data, err := os.ReadFile(path)
+			if err == nil {
+				updated := strings.Replace(string(data), `api_key = "`+tc.before+`"`, `api_key = "`+tc.after+`"`, 1)
+				if updated == string(data) {
+					err = fmt.Errorf("secret %q not found in fixture", tc.before)
+				} else {
+					err = os.WriteFile(path, []byte(updated), 0o600)
+				}
+			}
+			configMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			got := readConfigFixture(t, path).Providers[0]
+			if got.APIKey != tc.after || got.Model != "new" {
+				t.Fatalf("secret = %q, model = %q; want %q and new", got.APIKey, got.Model, tc.after)
+			}
+		})
+	}
+}
+
+func TestUpdateGlobalProviderWithPresence_RedactedURLAndExplicitSecretWrites(t *testing.T) {
+	path := writeConfigFixture(t, feishuConfigFixture)
+	patchConfigPath(t, path)
+	baseURL := "https://user:pass@example.com/private?token=hidden"
+	endpoint := "https://user:pass@codex.example/private?token=hidden"
+	if err := AddGlobalProvider(ProviderConfig{Name: "relay", APIKey: "old", BaseURL: baseURL, Endpoints: map[string]string{"codex": endpoint}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateGlobalProviderWithPresence("relay", ProviderConfig{
+		APIKey: "new", BaseURL: "https://example.com", Endpoints: map[string]string{"codex": "https://codex.example"},
+	}, ProviderUpdatePresence{APIKey: true, BaseURL: true, Endpoints: true}); err != nil {
+		t.Fatal(err)
+	}
+	got := readConfigFixture(t, path).Providers[0]
+	if got.APIKey != "new" || got.BaseURL != baseURL || got.Endpoints["codex"] != endpoint {
+		t.Fatalf("redacted URL echo or key replacement failed: %+v", got)
+	}
+	if err := UpdateGlobalProviderWithPresence("relay", ProviderConfig{APIKey: "", BaseURL: "", Endpoints: map[string]string{}}, ProviderUpdatePresence{APIKey: true, BaseURL: true, Endpoints: true}); err != nil {
+		t.Fatal(err)
+	}
+	got = readConfigFixture(t, path).Providers[0]
+	if got.APIKey != "" || got.BaseURL != "" || len(got.Endpoints) != 0 {
+		t.Fatalf("explicit clear failed: %+v", got)
+	}
+}
 
 func TestConfigValidate(t *testing.T) {
 	tests := []struct {
@@ -111,7 +203,7 @@ func TestConfigValidate(t *testing.T) {
 						p := validProject("demo")
 						p.References = ReferenceConfig{
 							NormalizeAgents: []string{"codex", "claudecode"},
-							RenderPlatforms: []string{"feishu", "weixin"},
+							RenderPlatforms: []string{"feishu", "weixin", "cloud_web"},
 							DisplayPath:     "dirname_basename",
 							MarkerStyle:     "emoji",
 							EnclosureStyle:  "code",
@@ -2077,6 +2169,73 @@ func TestLoadRejectsNegativeRelayTimeout(t *testing.T) {
 	}
 }
 
+func TestBackgroundConfigResolve(t *testing.T) {
+	enabled, disabled := true, false
+	customLimit, unlimited := 2, -1
+	tests := []struct {
+		name        string
+		cfg         BackgroundConfig
+		wantEnabled bool
+		wantLimit   int
+	}{
+		{"unset defaults off with cap 3", BackgroundConfig{}, false, 3},
+		{"enabled uses default cap", BackgroundConfig{Enabled: &enabled}, true, 3},
+		{"enabled preserves custom cap", BackgroundConfig{Enabled: &enabled, MaxTasks: &customLimit}, true, 2},
+		{"disabled keeps default cap", BackgroundConfig{Enabled: &disabled}, false, 3},
+		{"disabled preserves unlimited", BackgroundConfig{Enabled: &disabled, MaxTasks: &unlimited}, false, -1},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			gotEnabled, gotLimit := tc.cfg.Resolve()
+			if gotEnabled != tc.wantEnabled || gotLimit != tc.wantLimit {
+				t.Fatalf("Resolve() = (%v, %d), want (%v, %d)", gotEnabled, gotLimit, tc.wantEnabled, tc.wantLimit)
+			}
+		})
+	}
+}
+
+func TestLoadBackgroundMaxTasks(t *testing.T) {
+	fixture := func(maxTasks int) string {
+		return fmt.Sprintf(`
+[background]
+max_tasks = %d
+
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/alpha"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`, maxTasks)
+	}
+
+	for _, maxTasks := range []int{-1, 0, 3} {
+		cfg, err := Load(writeConfigFixture(t, fixture(maxTasks)))
+		if err != nil {
+			t.Fatalf("max_tasks=%d: Load returned error: %v", maxTasks, err)
+		}
+		if cfg.Background.MaxTasks == nil || *cfg.Background.MaxTasks != maxTasks {
+			t.Fatalf("max_tasks=%d: parsed %+v", maxTasks, cfg.Background.MaxTasks)
+		}
+	}
+
+	_, err := Load(writeConfigFixture(t, fixture(-2)))
+	if err == nil {
+		t.Fatal("max_tasks=-2 should be rejected")
+	}
+	if !strings.Contains(err.Error(), "background.max_tasks must be >= -1") {
+		t.Fatalf("error = %q, want background.max_tasks validation", err.Error())
+	}
+}
+
 func TestLoadRejectsInvalidRelayVisibility(t *testing.T) {
 	configPath := writeConfigFixture(t, relayConfigInvalidVisibilityFixture)
 
@@ -2086,6 +2245,84 @@ func TestLoadRejectsInvalidRelayVisibility(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), `relay.visibility must be "full", "summary", or "none"`) {
 		t.Fatalf("error = %q, want relay.visibility validation error", err.Error())
+	}
+}
+
+const stopHookEventConfigFixture = `
+stop_hook_event = "%s"
+
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/alpha"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`
+
+// TestLoadStopHookEvent verifies both accepted values are parsed through.
+func TestLoadStopHookEvent(t *testing.T) {
+	for _, want := range []string{"session.ended", "turn.cancelled"} {
+		configPath := writeConfigFixture(t, fmt.Sprintf(stopHookEventConfigFixture, want))
+
+		cfg, err := Load(configPath)
+		if err != nil {
+			t.Fatalf("Load(%q) returned error: %v", want, err)
+		}
+		if cfg.StopHookEvent != want {
+			t.Fatalf("cfg.StopHookEvent = %q, want %q", cfg.StopHookEvent, want)
+		}
+	}
+}
+
+// TestLoadStopHookEventDefaultsToEmpty verifies that omitting the key leaves
+// it empty, which the engine treats as "session.ended" (the historical
+// behavior).
+func TestLoadStopHookEventDefaultsToEmpty(t *testing.T) {
+	configPath := writeConfigFixture(t, `
+[[projects]]
+name = "alpha"
+
+[projects.agent]
+type = "codex"
+
+[projects.agent.options]
+work_dir = "/tmp/alpha"
+
+[[projects.platforms]]
+type = "telegram"
+
+[projects.platforms.options]
+bot_token = "token_xxx"
+`)
+
+	cfg, err := Load(configPath)
+	if err != nil {
+		t.Fatalf("Load returned error: %v", err)
+	}
+	if cfg.StopHookEvent != "" {
+		t.Fatalf("cfg.StopHookEvent = %q, want empty (engine default)", cfg.StopHookEvent)
+	}
+}
+
+// TestLoadRejectsInvalidStopHookEvent verifies that a typo is caught at
+// config load time instead of silently falling back to a default.
+func TestLoadRejectsInvalidStopHookEvent(t *testing.T) {
+	configPath := writeConfigFixture(t, fmt.Sprintf(stopHookEventConfigFixture, "turn.cancelledd"))
+
+	_, err := Load(configPath)
+	if err == nil {
+		t.Fatal("expected error for invalid stop_hook_event, got nil")
+	}
+	if !strings.Contains(err.Error(), `stop_hook_event must be "session.ended" or "turn.cancelled"`) {
+		t.Fatalf("error = %q, want stop_hook_event validation error", err.Error())
 	}
 }
 func writeConfigFixture(t *testing.T, content string) string {
@@ -2902,6 +3139,15 @@ func TestSaveProjectSettings_WorkspaceModeAndBaseDir(t *testing.T) {
 		t.Fatalf("BaseDir = %q, want %q", proj.BaseDir, wsBaseDir)
 	}
 
+	// The saved file must still load: multi-workspace mode and an agent
+	// work_dir are mutually exclusive, so enabling the mode drops work_dir.
+	if _, ok := proj.Agent.Options["work_dir"]; ok {
+		t.Fatalf("work_dir still set after enabling multi-workspace mode: %v", proj.Agent.Options["work_dir"])
+	}
+	if _, err := Load(configPath); err != nil {
+		t.Fatalf("config saved by SaveProjectSettings no longer loads: %v", err)
+	}
+
 	details := GetProjectConfigDetails("alpha")
 	if details["workspace_mode"] != wsMode {
 		t.Fatalf("workspace_mode = %v, want %q", details["workspace_mode"], wsMode)
@@ -3603,5 +3849,123 @@ func TestRemoveGlobalProvider_CleansUpProviderRefs(t *testing.T) {
 	refs2 := cfg.Projects[1].Agent.ProviderRefs
 	if len(refs2) != 0 {
 		t.Errorf("proj2 provider_refs: want [], got %v", refs2)
+	}
+}
+
+// A [[commands]] entry may set quiet; it defaults to false.
+func TestCommandConfig_Quiet(t *testing.T) {
+	raw := `
+[[commands]]
+name = "deploy"
+exec = "./deploy.sh {{args}}"
+quiet = true
+
+[[commands]]
+name = "status"
+exec = "git status"
+`
+	var cfg Config
+	if _, err := toml.Decode(raw, &cfg); err != nil {
+		t.Fatalf("decode config: %v", err)
+	}
+	if len(cfg.Commands) != 2 || !cfg.Commands[0].Quiet || cfg.Commands[1].Quiet {
+		t.Fatalf("commands = %+v", cfg.Commands)
+	}
+}
+
+func TestLoad_BusyMessageMode(t *testing.T) {
+	loaders := []struct {
+		name string
+		load func(string) (*Config, error)
+	}{{"strict", Load}, {"permissive", LoadPermissive}}
+	for _, loader := range loaders {
+		t.Run(loader.name, func(t *testing.T) {
+			for _, tc := range []struct {
+				name, option, want string
+				invalid            bool
+			}{
+				{name: "omitted"},
+				{name: "empty", option: `busy_message_mode = ""`},
+				{name: "queue", option: `busy_message_mode = "queue"`, want: "queue"},
+				{name: "steer", option: `busy_message_mode = "steer"`, want: "steer"},
+				{name: "case and whitespace", option: `busy_message_mode = "  StEeR  "`, want: "  StEeR  "},
+				{name: "queue case and whitespace", option: `busy_message_mode = "  QuEuE  "`, want: "  QuEuE  "},
+				{name: "invalid", option: `busy_message_mode = "interrupt"`, invalid: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					platforms := "\n[[projects.platforms]]\ntype = \"telegram\"\n"
+					if loader.name == "permissive" {
+						platforms = ""
+					}
+					content := "[[projects]]\nname = \"demo\"\n" + tc.option + "\n[projects.agent]\ntype = \"pi\"\n" + platforms
+					path := filepath.Join(t.TempDir(), "config.toml")
+					if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+						t.Fatal(err)
+					}
+					cfg, err := loader.load(path)
+					if tc.invalid {
+						if err == nil || !strings.Contains(err.Error(), "projects[0].busy_message_mode") {
+							t.Fatalf("expected project-scoped busy_message_mode error, got %v", err)
+						}
+						return
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					if got := cfg.Projects[0].BusyMessageMode; got != tc.want {
+						t.Fatalf("busy_message_mode = %q, want %q", got, tc.want)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestSaveConfig_PreservesBusyMessageMode(t *testing.T) {
+	writeTestConfig(t, strings.Replace(providerConfigTOML, `name = "demo"`, `name = "demo"`+"\nbusy_message_mode = \"steer\"", 1))
+	cfg, err := Load(ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Language = "zh"
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	reloaded, err := Load(ConfigPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := reloaded.Projects[0].BusyMessageMode; got != "steer" {
+		t.Fatalf("busy_message_mode after save = %q, want steer", got)
+	}
+	if reloaded.Language != "zh" {
+		t.Fatalf("language = %q, want zh", reloaded.Language)
+	}
+}
+
+func TestLoad_ProjectPermissionReview(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy string
+		valid  bool
+	}{
+		{"explicit reviewer", "approvers = [\"feishu:reviewer_id\"]\ntimeout_secs = 120", true},
+		{"wildcard reviewer", "approvers = [\"feishu:*\"]\ntimeout_secs = 120", false},
+		{"missing deadline", "approvers = [\"feishu:reviewer_id\"]", false},
+		{"missing reviewer", "timeout_secs = 120", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := writeConfigFixture(t, projectWithoutFeishuFixture+"\n[projects.permission_review]\n"+tc.policy+"\n")
+			cfg, err := Load(path)
+			if (err == nil) != tc.valid {
+				t.Fatalf("Load error = %v, want valid = %v", err, tc.valid)
+			}
+			if tc.valid {
+				policy := cfg.Projects[0].PermissionReview
+				if policy == nil || policy.TimeoutSecs != 120 || len(policy.Approvers) != 1 || policy.Approvers[0] != "feishu:reviewer_id" {
+					t.Fatalf("policy = %#v", policy)
+				}
+			}
+		})
 	}
 }

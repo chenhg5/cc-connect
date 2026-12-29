@@ -74,6 +74,10 @@ type piSession struct {
 	modelsCW    map[string]int // cached from ~/.pi/agent/models.json
 	usageMu     sync.Mutex
 	lastUsage   *core.ContextUsage
+	// turnUsage sums the token usage of every model call Pi made in the
+	// current turn (one per assistant message, retried attempts included);
+	// the turn's EventResult carries it. Guarded by usageMu.
+	turnUsage piTokenUsage
 
 	// pendingErr buffers the most recent assistant errorMessage. Pi
 	// auto-retries transient provider failures (e.g. HTTP 429 rate limits)
@@ -85,17 +89,81 @@ type piSession struct {
 	pendingErr string
 
 	// RPC-only fields (nil/zero when rpc=false)
-	rpcCmd     *exec.Cmd
-	rpcStdin   io.WriteCloser
-	rpcStdinMu sync.Mutex
-	stderrBuf  cappedStderrWriter
-	rpcReady   chan struct{} // closed once after handleEvent stores sessionId from the get_state probe written by startRPC
+	rpcCmd            *exec.Cmd
+	rpcStdin          io.WriteCloser
+	rpcStdinMu        sync.Mutex
+	rpcWaitOnce       sync.Once
+	stderrBuf         cappedStderrWriter
+	rpcReady          chan struct{} // closed once after handleEvent stores sessionId from the get_state probe written by startRPC
+	rpcExited         chan struct{} // closed by killRPC after the child has been reaped; lets Close() observe a natural exit during the grace window
+	rpcLifecycleMu    sync.Mutex    // Send and the stdout reader share request ownership
+	rpcSendMu         sync.Mutex    // preserve request registration order on the wire
+	rpcDone           chan struct{} // closed only by readLoopRPC
+	rpcRequests       map[string]*rpcRequest
+	rpcNextRequest    uint64
+	rpcGeneration     uint64
+	rpcTurnPending    bool
+	rpcRunStarted     bool
+	rpcCompactID      string      // in-flight native compact; its turn ends on the correlated response
+	rpcSettlingGen    uint64      // generation the preceding agent_end belongs to
+	rpcUnsolicitedRun bool        // extension-initiated run tracked outside prompted-turn ownership
+	rpcStaleTimer     *time.Timer // log-only watch for a turn with no settled event
+	rpcRetryPending   bool        // a retry start belongs to the existing token-usage turn
 
 	// Extension UI: maps Pi's extension_ui_request id -> cc-connect RequestID
 	extPendingMu  sync.Mutex
 	extPending    map[string]string // Pi ext_ui_id -> cc-conn RequestID
 	extPendingRev map[string]string // cc-conn RequestID -> Pi ext_ui_id
 	extMethod     map[string]string // cc-conn RequestID -> method ("confirm"|"input"|"select")
+}
+
+// piTokenUsage is the token usage Pi reports on an assistant message. Pi
+// reports input net of cache reads and writes, and output with any
+// reasoning already in it.
+type piTokenUsage struct {
+	input, output, cacheRead, cacheWrite int
+}
+
+func (u piTokenUsage) apply(evt *core.Event) {
+	evt.InputTokens = u.input
+	evt.OutputTokens = u.output
+	evt.CacheReadInputTokens = u.cacheRead
+	evt.CacheCreationInputTokens = u.cacheWrite
+}
+
+// addTurnUsage adds one assistant message's usage to the turn's.
+func (s *piSession) addTurnUsage(msg map[string]any) {
+	usage, _ := msg["usage"].(map[string]any)
+	if usage == nil {
+		return
+	}
+	n := func(key string) int {
+		v, _ := usage[key].(float64)
+		return int(v)
+	}
+	s.usageMu.Lock()
+	s.turnUsage.input += n("input")
+	s.turnUsage.output += n("output")
+	s.turnUsage.cacheRead += n("cacheRead")
+	s.turnUsage.cacheWrite += n("cacheWrite")
+	s.usageMu.Unlock()
+}
+
+func (s *piSession) resetTurnUsage() {
+	s.usageMu.Lock()
+	s.turnUsage = piTokenUsage{}
+	s.usageMu.Unlock()
+}
+
+// resultEvent closes the turn: an EventResult carrying the turn's token
+// usage, which then starts over for the next turn.
+func (s *piSession) resultEvent() core.Event {
+	evt := core.Event{Type: core.EventResult, SessionID: s.CurrentSessionID(), Done: true}
+	s.usageMu.Lock()
+	s.turnUsage.apply(&evt)
+	s.turnUsage = piTokenUsage{}
+	s.usageMu.Unlock()
+	return evt
 }
 
 // stateProbeID is the request id used for the get_state probe that startRPC
@@ -114,6 +182,22 @@ func (s *piSession) sessionIDReady() bool {
 	v, _ := s.sessionID.Load().(string)
 	return v != ""
 }
+
+const (
+	// rpcGracePeriod is how long Close() waits for pi to exit on its own
+	// after stdin EOF before cancelling the session context and falling
+	// back to the hard kill. pi's graceful shutdown is fast (~100ms);
+	// the window only costs time when the child ignores EOF entirely
+	// (previously it burned the engine's 130s close ceiling instead).
+	rpcGracePeriod = 1 * time.Second
+
+	// rpcWaitDelay bounds cmd.Wait() against grandchildren that inherited
+	// the stdout write handle and outlive pi: after the process exits or
+	// Cancel runs, os/exec force-closes the I/O pipes once this delay
+	// elapses, releasing readLoopRPC. Generous, because it only runs
+	// during teardown of an already-wedged process.
+	rpcWaitDelay = 5 * time.Second
+)
 
 // ── Constructor ──────────────────────────────────────────────
 
@@ -138,6 +222,8 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 
 	if rpc {
 		s.rpcReady = make(chan struct{})
+		s.rpcExited = make(chan struct{})
+		s.rpcDone = make(chan struct{})
 		s.extPending = make(map[string]string)
 		s.extPendingRev = make(map[string]string)
 		s.extMethod = make(map[string]string)
@@ -150,6 +236,20 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 		// Wait for first JSON line (indicates RPC loop is live)
 		select {
 		case <-s.rpcReady:
+		case <-s.rpcExited:
+			// Check rpcReady in case both channels closed concurrently before
+			// the select ran (e.g. process emitted state and exited immediately).
+			select {
+			case <-s.rpcReady:
+			default:
+				cancel()
+				s.wg.Wait()
+				stderrMsg := strings.TrimSpace(s.stderrBuf.String())
+				if stderrMsg != "" {
+					return nil, fmt.Errorf("pi: rpc process exited before becoming ready: %s", stderrMsg)
+				}
+				return nil, fmt.Errorf("pi: rpc process exited before becoming ready")
+			}
 		case <-time.After(30 * time.Second):
 			s.killRPC()
 			cancel()
@@ -169,17 +269,26 @@ func newPiSession(ctx context.Context, cmd string, extraArgs []string, workDir, 
 
 // ── RPC process helpers (rpc=true) ──────────────────────────
 
-func (s *piSession) startRPC(resumeID string) error {
-	args := append(append([]string{}, s.extraArgs...), "--mode", "rpc")
+func buildRPCArgs(extraArgs []string, resumeID, model, thinking string) []string {
+	args := append(append([]string{}, extraArgs...), "--mode", "rpc")
 	if resumeID != "" {
-		args = append(args, "--session-id", resumeID)
+		if resumeID == core.ContinueSession {
+			args = append(args, "--continue")
+		} else {
+			args = append(args, "--session", resumeID)
+		}
 	}
-	if s.model != "" {
-		args = append(args, "--model", s.model)
+	if model != "" {
+		args = append(args, "--model", model)
 	}
-	if s.thinking != "" {
-		args = append(args, "--thinking", s.thinking)
+	if thinking != "" {
+		args = append(args, "--thinking", thinking)
 	}
+	return args
+}
+
+func (s *piSession) startRPC(resumeID string) error {
+	args := buildRPCArgs(s.extraArgs, resumeID, s.model, s.thinking)
 
 	slog.Debug("piSession: starting RPC", "cmd", s.cmd, "args", args)
 
@@ -203,6 +312,15 @@ func (s *piSession) startRPC(resumeID string) error {
 		return fmt.Errorf("stdout pipe: %w", err)
 	}
 	cmd.Stderr = &s.stderrBuf
+
+	// Bound Wait() against inherited stdout handles: a grandchild (e.g. a
+	// shell subprocess pi spawned) may keep the write end of the stdout
+	// pipe open even after pi itself is dead, which would otherwise block
+	// cmd.Wait() — and readLoopRPC — forever. After the process exits or
+	// Cancel runs, os/exec force-closes the I/O pipes once this delay
+	// elapses, releasing the scanner. Only affects teardown; it does not
+	// delay anything while the session is alive.
+	cmd.WaitDelay = rpcWaitDelay
 
 	prepareCmdForKill(cmd)
 
@@ -230,7 +348,15 @@ func (s *piSession) startRPC(resumeID string) error {
 		"id":   stateProbeID,
 	}); err != nil {
 		slog.Warn("piSession: failed to write get_state probe; aborting RPC start", "error", err)
+		// A child that exited while we wrote the probe may still be flushing
+		// stderr. Let the read loop reap it before taking the hard-kill path.
+		if isBrokenPipe(err) {
+			s.waitRPCExit(rpcGracePeriod)
+		}
 		s.killRPC()
+		if stderrMsg := strings.TrimSpace(s.stderrBuf.String()); stderrMsg != "" {
+			return fmt.Errorf("piSession: write get_state probe: %w; stderr: %s", err, stderrMsg)
+		}
 		return fmt.Errorf("piSession: write get_state probe: %w", err)
 	}
 
@@ -238,11 +364,36 @@ func (s *piSession) startRPC(resumeID string) error {
 }
 
 func (s *piSession) killRPC() {
-	if s.rpcCmd != nil && s.rpcCmd.Process != nil {
-		if err := forceKillCmd(s.rpcCmd); err != nil {
-			slog.Warn("piSession: kill rpc process", "error", err)
+	s.rpcWaitOnce.Do(func() {
+		if s.rpcCmd != nil && s.rpcCmd.Process != nil {
+			if err := forceKillCmd(s.rpcCmd); err != nil {
+				slog.Warn("piSession: kill rpc process", "error", err)
+			}
+			_ = s.rpcCmd.Wait() // Join os/exec stderr copying before readLoopRPC reads stderrBuf.
 		}
-		_, _ = s.rpcCmd.Process.Wait()
+		if s.rpcExited != nil {
+			close(s.rpcExited)
+		}
+	})
+}
+
+// waitRPCExit waits up to d for the RPC child to exit on its own and be
+// reaped (killRPC closes rpcExited once Wait() has returned — readLoopRPC
+// calls it as soon as stdout EOF arrives, so a child that exits after
+// observing stdin EOF unblocks this quickly). Returns false when the child
+// is still alive after the grace window, telling Close() to force-kill.
+func (s *piSession) waitRPCExit(d time.Duration) bool {
+	if s.rpcCmd == nil || s.rpcCmd.Process == nil {
+		return true // nothing to wait for
+	}
+	if s.rpcExited == nil {
+		return false // exit not observable (bare test session); fall back at once
+	}
+	select {
+	case <-s.rpcExited:
+		return true
+	case <-time.After(d):
+		return false
 	}
 }
 
@@ -251,6 +402,11 @@ func (s *piSession) killRPC() {
 func (s *piSession) readLoopRPC(stdout io.ReadCloser) {
 	defer s.wg.Done()
 	defer func() { _ = stdout.Close() }()
+	defer func() {
+		if s.rpcDone != nil {
+			close(s.rpcDone)
+		}
+	}()
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
@@ -288,30 +444,17 @@ func (s *piSession) readLoopRPC(stdout io.ReadCloser) {
 	// Process exited — reap the child and signal the engine.
 	// killRPC (now with Wait()) ensures the zombie is collected.
 	s.killRPC()
-
-	if err := scanner.Err(); err != nil {
-		slog.Error("piSession: scanner error", "error", err)
-		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("read stdout: %w", err)}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-		}
-	}
-
-	// Signal process death to the engine (unless Close() already did).
-	// Following the claudecode finishReadLoop pattern: always set alive=false,
-	// and emit EventError with the captured stderr when present.
-	// All writes to s.events happen before the deferred wg.Done(), so
-	// Close()'s wg.Wait() → close(s.events) is correctly ordered.
-	stderrMsg := strings.TrimSpace(s.stderrBuf.String())
-	if stderrMsg != "" {
-		evt := core.Event{Type: core.EventError, Error: fmt.Errorf("pi: %s", stderrMsg)}
-		select {
-		case s.events <- evt:
-		case <-s.ctx.Done():
-		}
-	}
 	s.alive.Store(false)
+	err := fmt.Errorf("pi: RPC process exited before completion")
+	if scanErr := scanner.Err(); scanErr != nil {
+		err = fmt.Errorf("pi: read stdout: %w", scanErr)
+	} else if stderr := strings.TrimSpace(s.stderrBuf.String()); stderr != "" {
+		err = fmt.Errorf("pi: %s", stderr)
+	}
+	if s.ctx.Err() == nil {
+		slog.Error("piSession: RPC process exited", "error", err)
+	}
+	s.failSettledRPCRequests(err)
 }
 
 // ── Send ─────────────────────────────────────────────────────
@@ -325,6 +468,17 @@ func (s *piSession) Send(msg string, messageID string, images []core.ImageAttach
 
 	if !s.alive.Load() {
 		return fmt.Errorf("session is closed")
+	}
+
+	if s.rpc {
+		cmd, err := s.prepareModernRPCPrompt(msg, images, files, false)
+		if err != nil {
+			return err
+		}
+		if compact := compactRPCCommand(msg, len(images), len(files)); compact != nil {
+			cmd = compact
+		}
+		return s.sendSettledRPC(cmd)
 	}
 
 	attachDir := s.attachDir
@@ -358,9 +512,6 @@ func (s *piSession) Send(msg string, messageID string, images []core.ImageAttach
 		filePaths = append(filePaths, saveFilesToDisk(attachDir, files)...)
 	}
 
-	if s.rpc {
-		return s.sendRPC(msg, imageAtFiles, filePaths)
-	}
 	return s.sendJSON(msg, imageAtFiles, filePaths)
 }
 
@@ -438,8 +589,7 @@ func (s *piSession) sendJSON(prompt string, imageAtFiles []string, filePaths []s
 		case <-s.ctx.Done():
 		}
 	}
-	sid := s.CurrentSessionID()
-	evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
+	evt := s.resultEvent()
 	select {
 	case s.events <- evt:
 	case <-s.ctx.Done():
@@ -448,32 +598,73 @@ func (s *piSession) sendJSON(prompt string, imageAtFiles []string, filePaths []s
 	return nil
 }
 
+// errRPCStdinClosed is returned when a write is attempted after Close() has
+// already nilled out the RPC stdin pipe. Close() sets rpcStdin = nil under
+// rpcStdinMu, so every write path must go through writeRPCStdin, which turns
+// that state into an ordinary error. Dereferencing s.rpcStdin directly would
+// instead panic and — since this package has no recover() — take the whole
+// daemon down whenever a stale Send or a late permission answer races Close().
+var errRPCStdinClosed = fmt.Errorf("piSession: rpc stdin closed")
+
+// writeRPCStdin writes b to the RPC child's stdin under rpcStdinMu. It is the
+// single place that touches s.rpcStdin so that the closed state is handled
+// uniformly: callers get errRPCStdinClosed instead of a nil-pointer panic.
+func (s *piSession) writeRPCStdin(b []byte) error {
+	_, err := s.writeRPCStdinCount(b)
+	return err
+}
+
+// writeRPCStdinCount is writeRPCStdin that also reports how many bytes reached
+// the peer, so writeRPCCommand can tell a rejected input (nothing written) from
+// a short write (bytes did arrive and must not be replayed).
+func (s *piSession) writeRPCStdinCount(b []byte) (int, error) {
+	s.rpcStdinMu.Lock()
+	defer s.rpcStdinMu.Unlock()
+	if s.rpcStdin == nil {
+		return 0, errRPCStdinClosed
+	}
+	return s.rpcStdin.Write(b)
+}
+
 // writeRPCCommand marshals cmd as a single JSONL line and writes it to the
 // RPC process's stdin under rpcStdinMu. Used by both sendRPC (for "prompt"
 // commands during a turn) and startRPC (for the startup "get_state" probe
 // that fetches the session id before callers are released).
+//
+// A write that transfers no bytes at all reports SteerNotAcceptedError so the
+// steering dispatcher can fall back to the ordinary queue exactly once: the
+// peer cannot have accepted an input it never saw. A short write is wrapped as
+// an ordinary error instead — bytes did reach the peer, so replaying the input
+// could duplicate it.
 func (s *piSession) writeRPCCommand(cmd map[string]any) error {
 	b, err := json.Marshal(cmd)
 	if err != nil {
-		return fmt.Errorf("piSession: marshal command: %w", err)
+		return &core.SteerNotAcceptedError{Err: fmt.Errorf("piSession: marshal command: %w", err)}
 	}
 	b = append(b, '\n')
 
-	s.rpcStdinMu.Lock()
-	_, err = s.rpcStdin.Write(b)
-	s.rpcStdinMu.Unlock()
+	n, err := s.writeRPCStdinCount(b)
+	if err == nil && n != len(b) {
+		err = io.ErrShortWrite
+	}
 	if err != nil {
-		return fmt.Errorf("piSession: write stdin: %w", err)
+		wrapped := fmt.Errorf("piSession: write stdin: %w", err)
+		if n == 0 {
+			return &core.SteerNotAcceptedError{Err: wrapped}
+		}
+		return wrapped
 	}
 	return nil
 }
 
 // sendRPC writes a JSON "prompt" command to the persistent RPC process stdin.
-// Events are read asynchronously by readLoopRPC, including agent_end which
-// triggers EventResult.
+// Events are read asynchronously by readLoopRPC; agent_settled owns the
+// ordinary-run terminal while agent_end only updates run metadata.
 // streamingBehavior lets Pi steer an active run or start a prompt if it has
 // already finished, even while the engine is still delivering the last reply.
 //
+// This helper accepts already-saved image paths for existing callers/tests;
+// public Send and SendBusySteer use prepareModernRPCPrompt's native images.
 // Issue #1723: image paths are embedded into the message text as
 // @<path> references (pi's standard mechanism, parsed the same way as in
 // json mode). The rpc stdin pipe doesn't crash on NUL bytes, but the
@@ -493,7 +684,43 @@ func (s *piSession) sendRPC(prompt string, imageAtFiles []string, filePaths []st
 		"streamingBehavior": "steer",
 	}
 	slog.Debug("piSession: sending RPC prompt", "bytes", len(prompt))
-	return s.writeRPCCommand(cmd)
+	if compact := compactRPCCommand(prompt, len(imageAtFiles), len(filePaths)); compact != nil {
+		cmd = compact
+	}
+	return s.sendSettledRPC(cmd)
+}
+
+// compactRPCCommand returns pi's native {"type":"compact"} command when the
+// input is the engine's compress string, and nil otherwise. pi's RPC prompt
+// channel only resolves "/"-prefixed text for *extension* commands, so a
+// built-in slash command like /compact would otherwise reach the model as
+// literal text ("focus on X" maps to customInstructions).
+//
+// Attachments make the input an ordinary prompt: only a bare /compact (with
+// its optional instructions) compacts, and the caller must pass the attachment
+// counts so that rule is enforced in one place.
+func compactRPCCommand(prompt string, imageCount, fileCount int) map[string]any {
+	if imageCount > 0 || fileCount > 0 {
+		return nil
+	}
+	cmd, ok := compactCommand(strings.TrimSpace(prompt))
+	if !ok {
+		return nil
+	}
+	return cmd
+}
+
+// compactCommand converts "/compact [instructions]" into pi's native RPC
+// compact command. Returns ok=false when prompt is not a compact request.
+func compactCommand(prompt string) (map[string]any, bool) {
+	if prompt != "/compact" && !strings.HasPrefix(prompt, "/compact ") {
+		return nil, false
+	}
+	cmd := map[string]any{"type": "compact"}
+	if rest := strings.TrimSpace(strings.TrimPrefix(prompt, "/compact")); rest != "" {
+		cmd["customInstructions"] = rest
+	}
+	return cmd, true
 }
 
 // promptWithFileRefs appends a plain-text trailer that tells the model
@@ -550,6 +777,9 @@ func composeRPCPrompt(prompt string, atFiles []string) string {
 // ── Event Handling (shared by both modes) ───────────────────
 
 func (s *piSession) handleEvent(raw map[string]any) {
+	if s.rpc && s.handleSettledRPCEvent(raw) {
+		return
+	}
 	eventType, _ := raw["type"].(string)
 
 	switch eventType {
@@ -570,23 +800,24 @@ func (s *piSession) handleEvent(raw map[string]any) {
 		if id, _ := raw["id"].(string); id == stateProbeID {
 			success, _ := raw["success"].(bool)
 			if !success {
-				errMsg, _ := raw["error"].(string)
+				_, hasError := raw["error"]
 				slog.Warn("piSession: get_state probe returned failure; session id will be empty",
-					"error", errMsg, "raw", raw)
+					"error_present", hasError, "raw_fields", len(raw))
 				break
 			}
 			data, ok := raw["data"].(map[string]any)
 			if !ok {
-				slog.Warn("piSession: get_state probe response missing data field; session id will be empty", "raw", raw)
+				slog.Warn("piSession: get_state probe response missing data field; session id will be empty", "raw_fields", len(raw))
 				break
 			}
 			sid, _ := data["sessionId"].(string)
 			if sid == "" {
-				slog.Warn("piSession: get_state probe data.sessionId is empty", "raw", raw)
+				slog.Warn("piSession: get_state probe data.sessionId is empty", "data_fields", len(data))
 				break
 			}
 			s.sessionID.Store(sid)
 			slog.Debug("piSession: state probe stored sessionId", "sessionId", sid)
+			break
 		}
 
 	case "message_update":
@@ -604,6 +835,7 @@ func (s *piSession) handleEvent(raw map[string]any) {
 			// agent_end cycle. Keep the turn open and wait for the
 			// retry outcome instead of closing the turn on a failure
 			// Pi is about to recover from.
+			s.rpcRetryPending = s.rpc
 			break
 		}
 		if s.pendingErr != "" {
@@ -616,71 +848,18 @@ func (s *piSession) handleEvent(raw map[string]any) {
 			case <-s.ctx.Done():
 			}
 		}
-		if s.rpc {
-			// RPC mode: agent_end marks turn completion; json mode relies
-			// on process exit to emit EventResult.
-			sid := s.CurrentSessionID()
-			evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
-			select {
-			case s.events <- evt:
-			case <-s.ctx.Done():
-			}
-		}
 
 	case "compaction_start":
-		// Pi fires this when ctx.compact() begins (slash command or
-		// turn_end threshold). The active extension typically notifies the
-		// user directly, so we don't surface a platform-visible event here
-		// — just stop logging it as "unrecognized event type" in DEBUG.
 		slog.Debug("piSession: compaction started")
 
 	case "compaction_end":
-		// Pi fires this when ctx.compact() finishes. ctx.compact() is
-		// fire-and-forget: it never sends agent_end, because compaction
-		// runs out-of-band with the agent loop. Extensions that drive
-		// ctx.compact() (e.g. cc-connect-compact.ts, trigger-compact.ts)
-		// handle their own user feedback via stdout synth events and the
-		// normal slash-command path returns immediately.
-		//
-		// Two things happen here:
-		//
-		// 1. If pi reports an errorMessage, emit EventError. This covers
-		//    compaction paths that have no extension to surface the error
-		//    to the user (e.g. trigger-compact.ts only calls ctx.ui.notify,
-		//    which cc-connect drops in RPC mode). pi's errorMessage is
-		//    usually self-describing ("Compaction failed: Nothing to compact
-		//    (session too small)"), so we pass it through verbatim — no
-		//    additional prefix — to avoid "Error: compaction failed:
-		//    Compaction failed: ..." in the platform message.
-		//
-		// 2. Always emit EventResult. Without it, two scenarios hang
-		//    forever in processInteractiveEvents:
-		//      (a) trigger-compact: handler returns without await, so no
-		//          synthetic agent_end ever lands on stdout.
-		//      (b) cc-connect-compact: an extension that crashes, races a
-		//          kill, or simply omits the finally-synthesized agent_end
-		//          leaves the turn open.
-		//    JSON mode (json one-shot) is unaffected — process exit is the
-		//    turn-end marker there, and compaction_end has no special meaning.
-		//
-		// Duplicate EventResult (when both agent_end and compaction_end
-		// close the same turn) is safe: processInteractiveEvents only
-		// sends a message to the platform when fullResponse has accumulated
-		// text in the second pass, which is empty for out-of-band
-		// compactions. The only side effect is a redundant
-		// ws.BeginTurn/EndTurn pair, accepted as belt-and-suspenders.
+		// JSON mode retains process-exit completion. RPC compactions are
+		// handled above: an automatic one never completes an ordinary prompt,
+		// while an explicit /compact (out-of-band, with no agent_settled) is
+		// settled there by the turn it opened.
 		if errMsg, _ := raw["errorMessage"].(string); errMsg != "" {
-			evt := core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}
 			select {
-			case s.events <- evt:
-			case <-s.ctx.Done():
-			}
-		}
-		if s.rpc {
-			sid := s.CurrentSessionID()
-			evt := core.Event{Type: core.EventResult, SessionID: sid, Done: true}
-			select {
-			case s.events <- evt:
+			case s.events <- core.Event{Type: core.EventError, Error: fmt.Errorf("%s", errMsg)}:
 			case <-s.ctx.Done():
 			}
 		}
@@ -693,7 +872,7 @@ func (s *piSession) handleEvent(raw map[string]any) {
 	// Informational — no events produced
 	case "agent_start", "turn_start", "turn_end", "message_start", "extension_error":
 	default:
-		slog.Debug("piSession: unrecognized event type", "type", eventType, "raw", raw)
+		slog.Debug("piSession: unrecognized event type", "type", eventType, "raw_fields", len(raw))
 	}
 }
 
@@ -706,6 +885,19 @@ func (s *piSession) handleExtensionUIRequest(raw map[string]any) {
 	}
 
 	switch method {
+	case "notify":
+		// Extension slash commands often report their result via ctx.ui.notify
+		// without starting an agent turn. Forward that text before the
+		// handled prompt response closes the turn.
+		s.rpcLifecycleMu.Lock()
+		pending := s.rpcTurnPending
+		s.rpcLifecycleMu.Unlock()
+		if message, _ := raw["message"].(string); message != "" && pending {
+			select {
+			case s.events <- core.Event{Type: core.EventText, Content: message}:
+			case <-s.ctx.Done():
+			}
+		}
 	case "confirm":
 		s.forwardConfirm(id, raw)
 	case "input":
@@ -1012,6 +1204,7 @@ func (s *piSession) handleMessageEnd(raw map[string]any) {
 		}
 
 	case "assistant":
+		s.addTurnUsage(msg)
 		if errMsg, ok := msg["errorMessage"].(string); ok && errMsg != "" {
 			// Defer surfacing: Pi may auto-retry this turn (announced
 			// via agent_end.willRetry). The buffered error is flushed
@@ -1201,10 +1394,7 @@ func (s *piSession) RespondPermission(requestID string, result core.PermissionRe
 	b = append(b, '\n')
 
 	slog.Debug("piSession: sending extension_ui_response", "id", extID, "behavior", result.Behavior)
-	s.rpcStdinMu.Lock()
-	_, err = s.rpcStdin.Write(b)
-	s.rpcStdinMu.Unlock()
-	if err != nil {
+	if err := s.writeRPCStdin(b); err != nil {
 		return fmt.Errorf("piSession: write extension_ui_response: %w", err)
 	}
 
@@ -1222,6 +1412,15 @@ func (s *piSession) CurrentSessionID() string {
 	return v
 }
 
+// SpawnsProcessPerTurn reports whether each Send runs its own one-shot
+// `pi --mode json`. RPC mode keeps one process and steers the running turn
+// (streamingBehavior "steer"), so /ps reaches that turn directly.
+func (s *piSession) SpawnsProcessPerTurn() bool {
+	return !s.rpc
+}
+
+var _ core.PerTurnProcessSession = (*piSession)(nil)
+
 func (s *piSession) Alive() bool {
 	return s.alive.Load()
 }
@@ -1229,11 +1428,46 @@ func (s *piSession) Alive() bool {
 func (s *piSession) Close() error {
 	s.alive.Store(false)
 
-	// Cancel context to interrupt any in-flight Send() or readLoopRPC.
-	s.cancel()
-
 	if s.rpc {
-		s.killRPC()
+		// Close pi's stdin FIRST, while the child is still alive, so its
+		// RPC loop observes EOF and runs its graceful shutdown
+		// (process.stdin "end" -> shutdown() -> runtimeHost.dispose() ->
+		// process.exit()); pi typically exits within ~100ms. Then give it a
+		// bounded grace window to exit on its own, and only after that
+		// cancel the session context (which kills the child through
+		// exec.CommandContext) and fall back to the hard kill.
+		//
+		// Ordering is what makes this work: cancelling the context kills
+		// the child outright, so closing stdin after cancel() is inert and
+		// killRPC() immediately afterwards leaves pi's own shutdown no
+		// chance to run. Without a working graceful path, readLoopRPC
+		// blocks indefinitely on stdout — killRPC's hard TerminateProcess
+		// does not reliably terminate the node process on Windows, and any
+		// grandchild holding the inherited stdout write handle keeps the
+		// pipe open even after the parent dies — so the wg.Wait() below is
+		// stuck until the engine's 130s close ceiling, making every session
+		// teardown (e.g. /new) take ~2 minutes and leaking zombie pi
+		// processes.
+		s.rpcStdinMu.Lock()
+		if s.rpcStdin != nil {
+			_ = s.rpcStdin.Close()
+			s.rpcStdin = nil
+		}
+		s.rpcStdinMu.Unlock()
+
+		graceful := s.waitRPCExit(rpcGracePeriod)
+		// Cancel interrupts any in-flight Send() or readLoopRPC still
+		// blocked after the grace window (both modes).
+		s.cancel()
+		if !graceful {
+			// Wedged child (or a grandchild holding the inherited stdout
+			// handle): force-kill as the last resort. killRPC reaps the
+			// child; cmd.WaitDelay bounds the wait against grandchildren.
+			s.killRPC()
+		}
+	} else {
+		// Cancel context to interrupt any in-flight Send() or readLoopRPC.
+		s.cancel()
 	}
 
 	// Wait for all in-flight Send() calls to finish (json mode) or be
@@ -1267,7 +1501,11 @@ func (s *piSession) GetContextUsage() *core.ContextUsage {
 func buildJSONArgs(extraArgs []string, prompt, sessionID, model, thinking string, atFiles []string) []string {
 	args := append(append([]string{}, extraArgs...), "--mode", "json", "-p", prompt)
 	if sessionID != "" {
-		args = append(args, "--session-id", sessionID)
+		if sessionID == core.ContinueSession {
+			args = append(args, "--continue")
+		} else {
+			args = append(args, "--session", sessionID)
+		}
 	}
 	if model != "" {
 		args = append(args, "--model", model)

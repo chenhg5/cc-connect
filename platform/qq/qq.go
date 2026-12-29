@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -23,6 +24,8 @@ func init() {
 	core.RegisterPlatform("qq", New)
 }
 
+var errNotConnected = errors.New("qq: not connected")
+
 // Platform connects to a OneBot v11 implementation (NapCat, LLOneBot, etc.)
 // via forward WebSocket. It receives message events and sends messages back
 // through the same WS connection.
@@ -34,7 +37,8 @@ type Platform struct {
 	shareSessionInChannel bool
 	handler               core.MessageHandler
 	conn                  *websocket.Conn
-	mu                    sync.Mutex
+	connMu                sync.RWMutex // protects conn across Start, reconnect, Send, and Stop
+	mu                    sync.Mutex   // serializes WebSocket writes without blocking Stop's Close
 	echoSeq               atomic.Int64
 	echoCh                sync.Map // echo -> chan json.RawMessage
 	cancel                context.CancelFunc
@@ -42,6 +46,7 @@ type Platform struct {
 	dedup                 core.MessageDedup
 	groupNameCache        sync.Map // groupID -> group name
 	httpURL               string   // OneBot HTTP API URL, e.g. "http://127.0.0.1:3000"
+	sendViaHTTP           bool     // route text Send() through httpURL instead of WS (opt-in, default false)
 }
 
 func New(opts map[string]any) (core.Platform, error) {
@@ -66,6 +71,15 @@ func New(opts map[string]any) (core.Platform, error) {
 	httpURL, _ := opts["http_url"].(string)
 	httpURL = strings.TrimRight(httpURL, "/")
 
+	// send_via_http: send text replies through the OneBot HTTP API instead of
+	// the WebSocket. WS calls share the event readLoop and have a fixed 15s
+	// timeout, which long group replies can exceed (#1474). Opt-in; requires
+	// http_url, otherwise text sends keep using the WebSocket.
+	sendViaHTTP, _ := opts["send_via_http"].(bool)
+	if sendViaHTTP && httpURL == "" {
+		slog.Warn("qq: send_via_http is enabled but http_url is not configured; text messages will be sent over WebSocket")
+	}
+
 	return &Platform{
 		wsURL:                 wsURL,
 		token:                 token,
@@ -73,6 +87,7 @@ func New(opts map[string]any) (core.Platform, error) {
 		requireMention:        requireMention,
 		shareSessionInChannel: shareSessionInChannel,
 		httpURL:               httpURL,
+		sendViaHTTP:           sendViaHTTP,
 	}, nil
 }
 
@@ -88,11 +103,13 @@ func (p *Platform) Start(handler core.MessageHandler) error {
 
 	conn, _, err := websocket.DefaultDialer.Dial(p.wsURL, header)
 	if err != nil {
-		return fmt.Errorf("qq: ws connect failed (%s): %w", p.wsURL, err)
+		return fmt.Errorf("qq: ws connect failed (%s): %s", core.RedactURL(p.wsURL), core.SafeError(err, p.token))
 	}
+	p.connMu.Lock()
 	p.conn = conn
+	p.connMu.Unlock()
 
-	slog.Info("qq: connected to OneBot", "url", p.wsURL)
+	slog.Info("qq: connected to OneBot", "url", core.RedactURL(p.wsURL))
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p.cancel = cancel
@@ -125,13 +142,29 @@ func (p *Platform) readLoop(ctx context.Context) {
 		default:
 		}
 
-		_, raw, err := p.conn.ReadMessage()
+		p.connMu.RLock()
+		conn := p.conn
+		p.connMu.RUnlock()
+		if conn == nil {
+			if ctx.Err() != nil {
+				return
+			}
+			p.reconnect(ctx)
+			continue
+		}
+		_, raw, err := conn.ReadMessage()
 		if err != nil {
 			if ctx.Err() != nil {
 				return
 			}
 			slog.Error("qq: ws read error, reconnecting...", "error", err)
-			p.reconnect()
+			p.connMu.Lock()
+			if p.conn == conn {
+				p.conn = nil
+			}
+			p.connMu.Unlock()
+			_ = conn.Close()
+			p.reconnect(ctx)
 			continue
 		}
 
@@ -158,21 +191,30 @@ func (p *Platform) readLoop(ctx context.Context) {
 	}
 }
 
-func (p *Platform) reconnect() {
+func (p *Platform) reconnect(ctx context.Context) {
 	for i := 1; i <= 30; i++ {
-		time.Sleep(time.Duration(i) * 2 * time.Second)
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(time.Duration(i) * 2 * time.Second):
+		}
 		header := http.Header{}
 		if p.token != "" {
 			header.Set("Authorization", "Bearer "+p.token)
 		}
 		conn, _, err := websocket.DefaultDialer.Dial(p.wsURL, header)
 		if err != nil {
-			slog.Warn("qq: reconnect attempt failed", "attempt", i, "error", err)
+			slog.Warn("qq: reconnect attempt failed", "attempt", i, "error", core.SafeError(err, p.token))
 			continue
 		}
-		p.mu.Lock()
+		p.connMu.Lock()
+		if ctx.Err() != nil {
+			p.connMu.Unlock()
+			_ = conn.Close()
+			return
+		}
 		p.conn = conn
-		p.mu.Unlock()
+		p.connMu.Unlock()
 		slog.Info("qq: reconnected")
 		return
 	}
@@ -458,6 +500,8 @@ func (p *Platform) Reply(ctx context.Context, replyCtx any, content string) erro
 }
 
 // Send sends a message to the conversation identified by replyCtx.
+// Uses the WebSocket by default; when send_via_http is enabled and http_url
+// is configured, it uses the OneBot HTTP API (see textSendCaller).
 func (p *Platform) Send(ctx context.Context, replyCtx any, content string) error {
 	rctx, ok := replyCtx.(*replyContext)
 	if !ok {
@@ -467,16 +511,29 @@ func (p *Platform) Send(ctx context.Context, replyCtx any, content string) error
 	params := map[string]any{
 		"message": content,
 	}
+	call := p.textSendCaller()
 
 	if rctx.messageType == "group" {
 		params["group_id"] = rctx.groupID
-		_, err := p.callAPI("send_group_msg", params)
+		_, err := call("send_group_msg", params)
 		return err
 	}
 
 	params["user_id"] = rctx.userID
-	_, err := p.callAPI("send_private_msg", params)
+	_, err := call("send_private_msg", params)
 	return err
+}
+
+// textSendCaller picks the transport for text messages. The WebSocket path
+// has a fixed 15s response timeout shared with inbound event traffic, which
+// long replies can exceed (#1474); the HTTP path has its own connection and a
+// 120s timeout. HTTP is used only when explicitly enabled, so the default
+// behavior is unchanged.
+func (p *Platform) textSendCaller() func(string, map[string]any) (map[string]any, error) {
+	if p.sendViaHTTP && p.httpURL != "" {
+		return p.callHTTPAPI
+	}
+	return p.callAPI
 }
 
 // SendImage sends an image to the conversation.
@@ -519,8 +576,12 @@ func (p *Platform) Stop() error {
 	if p.cancel != nil {
 		p.cancel()
 	}
-	if p.conn != nil {
-		return p.conn.Close()
+	p.connMu.Lock()
+	conn := p.conn
+	p.conn = nil
+	p.connMu.Unlock()
+	if conn != nil {
+		return conn.Close()
 	}
 	return nil
 }
@@ -569,10 +630,23 @@ func (p *Platform) callAPI(action string, params map[string]any) (map[string]any
 		return nil, err
 	}
 
-	p.mu.Lock()
-	err = p.conn.WriteMessage(websocket.TextMessage, data)
-	p.mu.Unlock()
+	// Keep the write lock scoped to this call. The echo wait below must not
+	// hold it, and a transport panic must not leave all later sends blocked.
+	err = func() error {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.connMu.RLock()
+		conn := p.conn
+		p.connMu.RUnlock()
+		if conn == nil {
+			return errNotConnected
+		}
+		return conn.WriteMessage(websocket.TextMessage, data)
+	}()
 	if err != nil {
+		if errors.Is(err, errNotConnected) {
+			return nil, err
+		}
 		return nil, fmt.Errorf("qq: ws write: %w", err)
 	}
 

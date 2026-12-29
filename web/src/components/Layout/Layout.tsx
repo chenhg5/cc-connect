@@ -1,28 +1,31 @@
-import { Outlet } from 'react-router-dom';
+import { Outlet, useMatch } from 'react-router-dom';
+import { useTranslation } from 'react-i18next';
+import { useNavStatus } from '@/hooks/useNavStatus';
+import { usePageFocus } from '@/hooks/usePageFocus';
 import Sidebar from './Sidebar';
-import Header from './Header';
-import Footer from './Footer';
-import { cn } from '@/lib/utils';
+import TabBar from './TabBar';
 
+/** The frame around every page: the navigation and the page itself, which is built from `Page`. */
 export default function Layout() {
+  const { t } = useTranslation();
+  usePageFocus();
+  const status = useNavStatus();
+  // An open chat needs the height, above all with the keyboard on screen. Its back button leads out.
+  const inChat = useMatch('/chats/:name/*');
+
   return (
-    <div
-      className={cn(
-        'flex h-screen overflow-hidden',
-        'bg-gradient-to-br from-gray-100 via-white to-gray-100',
-        'dark:from-gray-950 dark:via-[#0a0a0c] dark:to-gray-950',
-      )}
-    >
-      <Sidebar />
-      <div className="flex-1 flex flex-col overflow-hidden min-w-0">
-        <Header />
-        <main className="flex-1 overflow-y-auto p-6 flex flex-col min-h-0">
-          <div className="flex-1 flex flex-col">
-            <Outlet />
-          </div>
-          <Footer />
-        </main>
-      </div>
+    <div className="flex h-screen flex-col overflow-hidden bg-canvas md:bg-side pl-[env(safe-area-inset-left)] pr-[env(safe-area-inset-right)] supports-[height:100dvh]:h-dvh md:flex-row">
+      <a
+        href="#content"
+        className="fixed left-2 top-2 z-50 -translate-y-24 rounded-md bg-menu px-3 py-2 text-sm font-medium shadow-pop focus:translate-y-0"
+      >
+        {t('nav.skip')}
+      </a>
+      <Sidebar {...status} />
+      <main id="content" tabIndex={-1} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden bg-canvas outline-none md:my-2 md:mr-2 md:rounded-lg md:border md:border-line">
+        <Outlet />
+      </main>
+      {!inChat && <TabBar failedJobs={status.failedJobs} />}
     </div>
   );
 }

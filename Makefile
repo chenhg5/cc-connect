@@ -3,8 +3,10 @@ MODULE     := github.com/chenhg5/cc-connect
 CMD        := ./cmd/cc-connect
 DIST       := dist
 
-VERSION := v1.5.1-beta.1
-COMMIT     := $(shell git rev-parse --short HEAD 2>/dev/null || echo "none")
+# Derive the build version from the checked-out Git state.
+GIT_VERSION := $(if $(wildcard .git),$(shell git describe --tags --always --dirty))
+VERSION     := $(if $(strip $(GIT_VERSION)),$(GIT_VERSION),dev)
+COMMIT      := $(if $(wildcard .git),$(shell git rev-parse --short HEAD),none)
 BUILD_TIME := $(shell date -u '+%Y-%m-%dT%H:%M:%SZ')
 
 LDFLAGS := -s -w \
@@ -163,7 +165,7 @@ test-blackbox-smoke:
 # artifact itself instead of building the current tree.
 RELEASE_SMOKE_AGENTS ?= claudecode,codex
 test-release-smoke:
-	CC_BLACKBOX_REQUIRE_AGENTS=$(RELEASE_SMOKE_AGENTS) go test -tags blackbox,no_web -count=1 -race -timeout=30m ./tests/blackbox/fakemodel/ ./tests/blackbox/smoke/
+	CC_BLACKBOX_REQUIRE_AGENTS=$(RELEASE_SMOKE_AGENTS) go test -tags blackbox,no_web -count=1 -race -timeout=30m ./tests/blackbox/fakemodel/ ./tests/blackbox/helper/ ./tests/blackbox/smoke/
 
 # Legacy: runs unit tests only
 test:

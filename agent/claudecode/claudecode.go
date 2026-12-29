@@ -19,6 +19,8 @@ import (
 
 	"github.com/chenhg5/cc-connect/agent/internal/skillroots"
 	"github.com/chenhg5/cc-connect/core"
+	"github.com/google/uuid"
+	"golang.org/x/text/unicode/norm"
 )
 
 func init() {
@@ -34,26 +36,29 @@ func init() {
 //   - "plan":              plan only, no execution until approved
 //   - "auto":              Claude's automatic permission classifier
 //   - "bypassPermissions": auto-approve everything (alias: yolo)
+var _ core.SessionModelStarter = (*Agent)(nil)
+
 type Agent struct {
-	workDir          string
-	cmd              string   // CLI binary name (default: "claude")
-	cliExtraArgs     []string // extra args parsed from cmd (e.g. ["code", "-t", "foo"])
-	configEnv        []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
-	cmdArgsFlag      string   // if set, claude args are passed as a single string via this flag (e.g. "-a")
-	model            string
-	reasoningEffort  string // "low" | "medium" | "high" | "max"
-	mode             string // "default" | "acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk"
-	allowedTools     []string
-	disallowedTools  []string
+	workDir             string
+	cmd                 string   // CLI binary name (default: "claude")
+	cliExtraArgs        []string // extra args parsed from cmd (e.g. ["code", "-t", "foo"])
+	configEnv           []string // env vars from [projects.agent.options.env] — persists across SetSessionEnv calls
+	cmdArgsFlag         string   // if set, claude args are passed as a single string via this flag (e.g. "-a")
+	model               string
+	reasoningEffort     string // "low" | "medium" | "high" | "max"
+	mode                string // "default" | "acceptEdits" | "plan" | "auto" | "bypassPermissions" | "dontAsk"
+	allowedTools        []string
+	disallowedTools     []string
 	maxContextTokens    int // optional: passed as --max-context-tokens when > 0
 	contextWindowTokens int // optional: override the context-window-size heuristic used by the ctx% indicator. When <= 0, fall back to model-name heuristics.
+	toolResultMaxLen    int // maximum bytes sent for a tool result, including the truncation notice
 	providers           []core.ProviderConfig
-	activeIdx        int // -1 = no provider set
-	sessionEnv       []string
-	routerURL        string   // Claude Code Router URL (e.g., "http://127.0.0.1:3456")
-	routerAPIKey     string   // Claude Code Router API key (optional)
-	systemPrompt     string   // Custom system prompt to pass to Claude CLI
-	pluginDirs       []string // Plugin directories to load via --plugin-dir (repeatable)
+	activeIdx           int // -1 = no provider set
+	sessionEnv          []string
+	routerURL           string   // Claude Code Router URL (e.g., "http://127.0.0.1:3456")
+	routerAPIKey        string   // Claude Code Router API key (optional)
+	systemPrompt        string   // Custom system prompt to pass to Claude CLI
+	pluginDirs          []string // Plugin directories to load via --plugin-dir (repeatable)
 
 	appendSystemPrompt string // Custom text appended to the system prompt (keeps Claude's default)
 
@@ -232,6 +237,21 @@ func New(opts map[string]any) (core.Agent, error) {
 			contextWindowTokens = int(v)
 		}
 	}
+	toolResultMaxLen := defaultToolResultMaxLen
+	switch v := opts["tool_result_max_len"].(type) {
+	case int:
+		if v > 0 {
+			toolResultMaxLen = v
+		}
+	case int64:
+		if v > 0 {
+			toolResultMaxLen = int(v)
+		}
+	case float64:
+		if v > 0 {
+			toolResultMaxLen = int(v)
+		}
+	}
 
 	// Claude Code Router support
 	routerURL, _ := opts["router_url"].(string)
@@ -304,6 +324,7 @@ func New(opts map[string]any) (core.Agent, error) {
 		disallowedTools:     disallowedTools,
 		maxContextTokens:    maxContextTokens,
 		contextWindowTokens: contextWindowTokens,
+		toolResultMaxLen:    toolResultMaxLen,
 		configEnv:           configEnv,
 		activeIdx:           -1,
 		routerURL:           routerURL,
@@ -327,6 +348,8 @@ func normalizeEffort(raw string) string {
 		return "medium"
 	case "high":
 		return "high"
+	case "xhigh", "x-high", "extra-high", "extra_high":
+		return "xhigh"
 	case "max":
 		return "max"
 	default:
@@ -357,6 +380,13 @@ func (a *Agent) Name() string           { return "claudecode" }
 func (a *Agent) CLIBinaryName() string  { return a.cmd }
 func (a *Agent) CLIDisplayName() string { return "Claude" }
 
+func (a *Agent) SessionResumeCommand(sessionID string) string {
+	if len(sessionID) != 36 || uuid.Validate(sessionID) != nil {
+		return ""
+	}
+	return "claude --resume " + sessionID
+}
+
 func (a *Agent) SetWorkDir(dir string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -380,7 +410,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) SetReasoningEffort(effort string) {
@@ -393,11 +424,12 @@ func (a *Agent) SetReasoningEffort(effort string) {
 func (a *Agent) GetReasoningEffort() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return a.reasoningEffort
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return core.EffectiveMiniMaxEffort(a.providers, a.activeIdx, model, a.reasoningEffort)
 }
 
 func (a *Agent) AvailableReasoningEfforts() []string {
-	return []string{"low", "medium", "high", "max"}
+	return []string{"low", "medium", "high", "xhigh", "max"}
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -408,7 +440,7 @@ func (a *Agent) configuredModels() []core.ModelOption {
 
 func (a *Agent) AvailableModels(ctx context.Context) []core.ModelOption {
 	a.mu.RLock()
-	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx)
+	minimaxModels := core.GetMiniMaxProviderModels(a.providers, a.activeIdx, core.MiniMaxM4)
 	a.mu.RUnlock()
 	if len(minimaxModels) > 0 {
 		return minimaxModels
@@ -505,7 +537,7 @@ func (a *Agent) SetPlatformPrompt(prompt string) {
 // resume a session whose stored ID was inherited from another project, the
 // engine calls this and — on a false return — clears the ID and starts a
 // fresh session instead of reloading the wrong conversation.
-func (a *Agent) ValidateSessionID(_ context.Context, sessionID string) bool {
+func (a *Agent) ValidateSessionID(_ context.Context, sessionID, cwd string) bool {
 	if sessionID == "" {
 		return false
 	}
@@ -516,7 +548,86 @@ func (a *Agent) ValidateSessionID(_ context.Context, sessionID string) bool {
 	a.mu.RLock()
 	workDir := a.workDir
 	a.mu.RUnlock()
-	return validateSessionIDInProject(homeDir, workDir, sessionID)
+	// Claude Code names the transcript directory after the process cwd at launch
+	// and reports that cwd in its system/init event. The engine persists it as
+	// Session.agent_cwd and we look the transcript up under it on resume. But the
+	// reported cwd is not fixed for the lifetime of the session: the agent can cd
+	// into a subdirectory mid-conversation, after which the CLI reports the deeper
+	// directory while the transcript keeps living where the process started. Only
+	// checking that exact directory therefore made a healthy session look like a
+	// cross-project leak and cleared it (regression on #1581's #599 guard).
+	//
+	// We also cannot simply hardcode work_dir: a custom agent command may launch
+	// the CLI inside a subdirectory of work_dir, in which case the transcript
+	// really is under the subdirectory. So walk the reported cwd upward to
+	// work_dir and accept the transcript at any level — this covers both the
+	// subdirectory-launch case and the mid-conversation cd case, and still never
+	// leaves work_dir, preserving cross-project isolation (#599). A cwd outside
+	// work_dir, or an empty cwd (records predating cwd capture), falls back to
+	// work_dir alone — the original behavior.
+	for _, dir := range transcriptSearchDirs(workDir, cwd) {
+		if validateSessionIDInProject(homeDir, dir, sessionID) {
+			return true
+		}
+	}
+	return false
+}
+
+// transcriptSearchDirs returns the directories to look for a session transcript
+// in, innermost first: the reported cwd (only when it is within work_dir) and
+// each of its ancestors up to and including work_dir. A cwd outside work_dir is
+// ignored, leaving just work_dir — a foreign cwd cannot be told apart from
+// another project's cwd leaked onto a shared Session row (issue #599). See
+// ValidateSessionID for why the ancestor walk is needed.
+func transcriptSearchDirs(workDir, cwd string) []string {
+	if workDir == "" {
+		return nil
+	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return []string{workDir}
+	}
+	if cwd == "" || !dirWithin(absWork, cwd) {
+		return []string{absWork}
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return []string{absWork}
+	}
+	dirs := []string{absCwd}
+	for dir := absCwd; dir != absWork; {
+		parent := filepath.Dir(dir)
+		if parent == dir { // hit the filesystem root without reaching work_dir
+			break
+		}
+		dir = parent
+		if !dirWithin(absWork, dir) {
+			break
+		}
+		dirs = append(dirs, dir)
+	}
+	return dirs
+}
+
+// dirWithin reports whether target is base or a descendant of base, comparing
+// real path components (not encoded-key prefixes, which would conflate siblings
+// like /workspace and /workspace-other). Used to decide whether a session's
+// reported cwd is trustworthy for locating its transcript (issue #599).
+func dirWithin(base, target string) bool {
+	absBase, err := filepath.Abs(base)
+	if err != nil {
+		return false
+	}
+	absTarget, err := filepath.Abs(target)
+	if err != nil {
+		return false
+	}
+	rel, err := filepath.Rel(absBase, absTarget)
+	if err != nil {
+		return false
+	}
+	// Within base iff rel does not escape upward.
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 // validateSessionIDInProject checks whether sessionID has a .jsonl file
@@ -546,6 +657,17 @@ func validateSessionIDInProject(configHome, workDir, sessionID string) bool {
 
 // StartSession creates a persistent interactive Claude Code session.
 func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, "")
+}
+
+// StartSessionWithModel starts or resumes a session with a per-session model
+// override (model_scope = "session") without changing the agent default or
+// the active provider.
+func (a *Agent) StartSessionWithModel(ctx context.Context, sessionID, model string) (core.AgentSession, error) {
+	return a.startSession(ctx, sessionID, strings.TrimSpace(model))
+}
+
+func (a *Agent) startSession(ctx context.Context, sessionID, modelOverride string) (core.AgentSession, error) {
 	a.mu.Lock()
 	tools := make([]string, len(a.allowedTools))
 	copy(tools, a.allowedTools)
@@ -553,21 +675,22 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	copy(disTools, a.disallowedTools)
 	maxTok := a.maxContextTokens
 	ctxWin := a.contextWindowTokens
-	model := a.model
-	effort := a.reasoningEffort
+	toolResultMaxLen := a.toolResultMaxLen
+	activeIdx := a.activeIdx
+	model, _ := core.ResolveModelForProvider(a.providers, activeIdx, a.model)
+	effort := core.EffectiveMiniMaxEffort(a.providers, activeIdx, model, a.reasoningEffort)
 	workDir := a.workDir
 	mode := a.mode
 	pluginDirs := make([]string, len(a.pluginDirs))
 	copy(pluginDirs, a.pluginDirs)
 	extraEnv := a.runtimeEnvLocked()
 
-	activeIdx := a.activeIdx
 	var activeProviderName string
 	if activeIdx >= 0 && activeIdx < len(a.providers) {
 		activeProviderName = a.providers[activeIdx].Name
-		if m := a.providers[activeIdx].Model; m != "" {
-			model = m
-		}
+	}
+	if modelOverride != "" {
+		model = modelOverride
 	}
 	slog.Debug("claudecode: StartSession provider state",
 		"activeIdx", activeIdx,
@@ -582,12 +705,9 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	// prompt. Read under the mutex and pass through to newClaudeSession so the
 	// session picks up the right tool-prompt bundle at spawn time.
 	lang := a.lang
-	// When router_url is set, --verbose conflicts with --output-format stream-json
-	// (verbose emits non-JSON text to stdout that corrupts the JSON stream).
-	disableVerbose := a.routerURL != ""
 	a.mu.Unlock()
 
-	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, disableVerbose, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang)
+	return newClaudeSession(ctx, workDir, a.cmd, a.cliExtraArgs, a.cmdArgsFlag, model, effort, sessionID, mode, systemPrompt, appendSystemPrompt, tools, disTools, pluginDirs, extraEnv, platformPrompt, a.spawnOpts, maxTok, ctxWin, a.ccDataDir, lang, toolResultMaxLen)
 }
 
 func (a *Agent) ListSessions(ctx context.Context) ([]core.AgentSessionInfo, error) {
@@ -944,6 +1064,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	opts := map[string]any{
 		"mode": a.mode,
 	}
+	if a.systemPrompt != "" {
+		opts["system_prompt"] = a.systemPrompt
+	}
+	if a.appendSystemPrompt != "" {
+		opts["append_system_prompt"] = a.appendSystemPrompt
+	}
 	if len(a.configEnv) > 0 {
 		envMap := make(map[string]string, len(a.configEnv))
 		for _, kv := range a.configEnv {
@@ -975,6 +1101,9 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.contextWindowTokens > 0 {
 		opts["context_window_tokens"] = a.contextWindowTokens
+	}
+	if a.toolResultMaxLen > 0 && a.toolResultMaxLen != defaultToolResultMaxLen {
+		opts["tool_result_max_len"] = a.toolResultMaxLen
 	}
 	if a.routerURL != "" {
 		opts["router_url"] = a.routerURL
@@ -1485,33 +1614,14 @@ func getBaseURLEnvVarForProviderType(providerType string) string {
 	}
 }
 
-// summarizeInput produces a short human-readable description of tool input.
+// summarizeInput preserves structured tool input for downstream renderers.
+// Card renderers apply their own allowlist and redaction; reducing common tools
+// to one field here would discard parameters such as grep include/path and bash
+// descriptions before the renderer can inspect them.
 func summarizeInput(tool string, input any) string {
 	m, ok := input.(map[string]any)
 	if !ok {
 		return ""
-	}
-
-	switch tool {
-	case "Read", "Edit", "Write":
-		if fp, ok := m["file_path"].(string); ok {
-			return fp
-		}
-	case "Bash":
-		if cmd, ok := m["command"].(string); ok {
-			return cmd
-		}
-	case "Grep":
-		if p, ok := m["pattern"].(string); ok {
-			return p
-		}
-	case "Glob":
-		if p, ok := m["pattern"].(string); ok {
-			return p
-		}
-		if p, ok := m["glob_pattern"].(string); ok {
-			return p
-		}
 	}
 
 	b, err := json.Marshal(m)
@@ -1576,8 +1686,15 @@ func boolVal(m map[string]any, key string) bool {
 //     "/Users/x/Library/Mobile Documents/com~apple~CloudDocs/...")
 //  5. Replacing all non-ASCII characters with "-"
 func encodeClaudeProjectKey(absPath string) string {
-	// First, normalize to forward slashes for consistent processing
-	normalized := strings.ReplaceAll(absPath, "\\", "/")
+	// Normalize only the key input; keep the original path when launching Claude.
+	if absPath == "" {
+		return ""
+	}
+	normalized := filepath.Clean(strings.ReplaceAll(absPath, "\\", "/"))
+	if len(normalized) >= 2 && normalized[1] == ':' && normalized[0] >= 'a' && normalized[0] <= 'z' {
+		normalized = strings.ToUpper(normalized[:1]) + normalized[1:]
+	}
+	normalized = norm.NFC.String(normalized)
 
 	// Build the encoded key character by character.
 	// Claude Code replaces path separators, special punctuation, and non-ASCII

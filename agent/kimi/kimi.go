@@ -36,8 +36,8 @@ func init() {
 //   - "default": standard mode (non-interactive `--prompt` auto-approves tools)
 //   - "yolo":    auto-approve all tool calls
 //   - "plan":    read-only plan mode
-//   - "quiet":   final-message-only; uses --quiet on legacy kimi-cli, local
-//     event suppression on the Kimi Code CLI (which dropped --quiet, #1561)
+//   - "quiet":   final-message-only; emulated by local event suppression on
+//     both CLI flavors (--quiet conflicts with stream-json output, #806/#1561)
 type Agent struct {
 	workDir      string
 	model        string
@@ -152,7 +152,8 @@ func (a *Agent) SetModel(model string) {
 func (a *Agent) GetModel() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	return core.GetProviderModel(a.providers, a.activeIdx, a.model)
+	model, _ := core.ResolveModelForProvider(a.providers, a.activeIdx, a.model)
+	return model
 }
 
 func (a *Agent) configuredModels() []core.ModelOption {
@@ -274,9 +275,7 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	extraEnv = append(extraEnv, a.sessionEnv...)
 	flagSupport := a.flagSupport
 	if a.activeIdx >= 0 && a.activeIdx < len(a.providers) {
-		if m := a.providers[a.activeIdx].Model; m != "" {
-			model = m
-		}
+		model, _ = core.ResolveModelForProvider(a.providers, a.activeIdx, model)
 	}
 	a.mu.Unlock()
 

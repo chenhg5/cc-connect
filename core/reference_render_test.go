@@ -363,3 +363,22 @@ func TestTransformLocalReferences_PreservesExplicitNumericFileReferences(t *test
 		t.Fatalf("explicit user reference = %#v, %v", ref, err)
 	}
 }
+
+func TestTransformLocalReferences_SupportsCloudWebPlatform(t *testing.T) {
+	cfg := ReferenceRenderCfg{
+		NormalizeAgents: []string{"codex", "claudecode"},
+		RenderPlatforms: []string{"cloud_web"},
+		DisplayPath:     "basename",
+		MarkerStyle:     "emoji",
+		EnclosureStyle:  "code",
+	}
+	want := "Inspect 📄 `main.go`"
+	if got := TransformLocalReferences("Inspect `main.go`", cfg, "codex", "cloud_web", t.TempDir()); got != want {
+		t.Fatalf("explicit cloud_web rendered = %q, want %q", got, want)
+	}
+	cfgAll := cfg
+	cfgAll.RenderPlatforms = []string{"all"}
+	if got := TransformLocalReferences("Inspect `main.go`", cfgAll, "claudecode", "cloud_web", t.TempDir()); got != want {
+		t.Fatalf("all platforms cloud_web rendered = %q, want %q", got, want)
+	}
+}

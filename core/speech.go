@@ -93,7 +93,7 @@ func (w *OpenAIWhisper) Transcribe(ctx context.Context, audio []byte, format str
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("whisper API %d: %s", resp.StatusCode, string(body))
+		return "", HTTPError("whisper API", resp.StatusCode, body, w.APIKey)
 	}
 
 	// response_format=text returns plain text; try to handle JSON fallback
@@ -180,7 +180,7 @@ func (q *QwenASR) Transcribe(ctx context.Context, audio []byte, format string, l
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("qwen asr API %d: %s", resp.StatusCode, string(body))
+		return "", HTTPError("qwen asr API", resp.StatusCode, body, q.APIKey)
 	}
 
 	var result struct {
@@ -274,7 +274,7 @@ func (g *GeminiSTT) Transcribe(ctx context.Context, audio []byte, format string,
 	}
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("gemini stt API %d: %s", resp.StatusCode, string(body))
+		return "", HTTPError("gemini stt API", resp.StatusCode, body, g.APIKey)
 	}
 
 	var result struct {
@@ -363,6 +363,29 @@ func ConvertAudioToOpus(ctx context.Context, audio []byte, srcFormat string) ([]
 	return stdout.Bytes(), nil
 }
 
+// OpusDurationMs returns the total duration of Ogg/Opus audio in milliseconds
+// by reading the granule position of the last Ogg page. For Opus the granule
+// position counts samples at the 48 kHz decode rate, so ms = granule / 48.
+// Returns 0 if data is not a recognizable Ogg/Opus stream.
+func OpusDurationMs(data []byte) int {
+	idx := bytes.LastIndex(data, []byte("OggS"))
+	if idx < 0 || idx+14 > len(data) {
+		return 0
+	}
+	// Ogg page header: "OggS"(4) version(1) headerType(1) granulePos(8, LE) ...
+	if data[idx+4] != 0 {
+		return 0
+	}
+	var granule int64
+	for i := 0; i < 8; i++ {
+		granule |= int64(data[idx+6+i]) << (8 * i)
+	}
+	if granule <= 0 {
+		return 0
+	}
+	return int(granule / 48)
+}
+
 // ConvertAudioToAMR uses ffmpeg to convert audio to AMR-NB format.
 // AMR is a common voice codec for mobile messaging platforms.
 // Returns the AMR bytes. If ffmpeg is not installed, returns an error.
@@ -375,8 +398,8 @@ func ConvertAudioToAMR(ctx context.Context, audio []byte, srcFormat string) ([]b
 	args := []string{
 		"-i", "pipe:0",
 		"-c:a", "amr_nb",
-		"-ar", "8000",   // 8kHz sample rate (AMR-NB standard)
-		"-ac", "1",      // mono
+		"-ar", "8000", // 8kHz sample rate (AMR-NB standard)
+		"-ac", "1", // mono
 		"-b:a", "12.2k", // 12.2 kbps bitrate (AMR-NB max)
 		"-f", "amr",
 		"-y",
@@ -408,9 +431,9 @@ func ConvertMP3ToOGG(ctx context.Context, mp3Data []byte) ([]byte, error) {
 	args := []string{
 		"-i", "pipe:0",
 		"-c:a", "libopus",
-		"-ar", "16000",       // 16kHz sample rate for voice
-		"-ac", "1",           // mono
-		"-b:a", "32k",        // 32 kbps bitrate (voice quality)
+		"-ar", "16000", // 16kHz sample rate for voice
+		"-ac", "1", // mono
+		"-b:a", "32k", // 32 kbps bitrate (voice quality)
 		"-application", "voip", // optimize for voice
 		"-f", "ogg",
 		"-y",
@@ -439,9 +462,9 @@ func ConvertMP3ToAMR(ctx context.Context, mp3Data []byte) ([]byte, error) {
 	args := []string{
 		"-i", "pipe:0",
 		"-c:a", "amr_nb",
-		"-ar", "8000",     // 8kHz sample rate (AMR-NB standard)
-		"-ac", "1",        // mono
-		"-b:a", "12.2k",   // 12.2 kbps bitrate (AMR-NB max)
+		"-ar", "8000", // 8kHz sample rate (AMR-NB standard)
+		"-ac", "1", // mono
+		"-b:a", "12.2k", // 12.2 kbps bitrate (AMR-NB max)
 		"-f", "amr",
 		"-y",
 		"pipe:1",

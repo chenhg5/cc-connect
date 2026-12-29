@@ -2,8 +2,10 @@ package config
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,6 +17,27 @@ import (
 
 	"github.com/BurntSushi/toml"
 )
+
+// RedactedConfigView returns only safe aggregate metadata for the web config
+// page. It parses the file rather than copying lines, because TOML comments,
+// table names, and multi-line strings can contain credentials.
+func RedactedConfigView(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	var cfg Config
+	if err := toml.Unmarshal(data, &cfg); err != nil {
+		return "", err
+	}
+	providerKeysSet := 0
+	for _, provider := range cfg.Providers {
+		if provider.APIKey != "" {
+			providerKeysSet++
+		}
+	}
+	return fmt.Sprintf("# Configuration values are hidden. Edit the local file to change them.\n[summary]\nprojects = %d\nproviders = %d\nprovider_keys_set = %d\nbridge_enabled = %t\nbridge_token_set = %t\nmanagement_enabled = %t\nmanagement_token_set = %t\n", len(cfg.Projects), len(cfg.Providers), providerKeysSet, cfg.Bridge.IsEnabled(), cfg.Bridge.Token != "", cfg.Management.Enabled != nil && *cfg.Management.Enabled, cfg.Management.Token != ""), nil
+}
 
 // validRunAsUserName is the portable-username character set plus digits.
 // POSIX does not require a specific pattern, but every mainstream Linux and
@@ -104,9 +127,11 @@ type Config struct {
 	InstantReply       InstantReplyConfig      `toml:"instant_reply"`       // immediate confirmation reply
 	RateLimit          RateLimitConfig         `toml:"rate_limit"`          // per-session rate limiting
 	OutgoingRateLimit  OutgoingRateLimitConfig `toml:"outgoing_rate_limit"` // outgoing message throttling
+	Dedup              DedupConfig             `toml:"dedup"`               // engine-level message ID deduplication
 	Relay              RelayConfig             `toml:"relay"`               // bot-to-bot relay behavior
 	Cron               CronConfig              `toml:"cron"`
 	Queue              QueueConfig             `toml:"queue"`
+	Background         BackgroundConfig        `toml:"background"`
 	Webhook            WebhookConfig           `toml:"webhook"`
 	Bridge             BridgeConfig            `toml:"bridge"`
 	Management         ManagementConfig        `toml:"management"`
@@ -114,6 +139,18 @@ type Config struct {
 	IdleTimeoutMins    *int                    `toml:"idle_timeout_mins,omitempty"`  // max minutes between consecutive agent events; 0 = no timeout; default 120
 	BusyTimeoutMins    *int                    `toml:"busy_timeout_mins,omitempty"`  // minutes a dead agent's session busy lock may be held before the next message breaks it; 0 = disable; default 2
 	MaxTurnTimeMins    *int                    `toml:"max_turn_time_mins,omitempty"` // absolute wall-clock cap per turn in minutes; 0 = disabled (default)
+	// StopHookEvent selects the hook event emitted when /stop ends an agent
+	// turn. Accepted values:
+	//
+	//	"session.ended"  (default) — the historical event name. /stop used to
+	//	                    tear the agent session down, so it always fired
+	//	                    "session.ended"; keeping the default means existing
+	//	                    hook rules keep working unchanged.
+	//	"turn.cancelled"  — the precise event for a gracefully cancelled turn
+	//	                    (the session stays alive for the next message).
+	//
+	// Empty means the default.
+	StopHookEvent string `toml:"stop_hook_event,omitempty"`
 	// WorkspaceIdleTimeoutMins controls the workspace idle reaper timeout
 	// (multi-workspace mode) for every engine in the process. 0 disables
 	// reaping. Default: 15 minutes. Defined as a top-level (process-global)
@@ -148,6 +185,22 @@ type QueueConfig struct {
 	MaxDepth *int `toml:"max_depth"` // max queued messages per session; default 5
 }
 
+// BackgroundConfig controls the /bg and /fg background conversation lanes.
+type BackgroundConfig struct {
+	Enabled  *bool `toml:"enabled"`   // default false
+	MaxTasks *int  `toml:"max_tasks"` // max concurrently running background tasks per chat; default 3, 0 disables, -1 = unlimited
+}
+
+// Resolve keeps startup, live reload and the management API on the same defaults.
+func (c BackgroundConfig) Resolve() (enabled bool, maxTasks int) {
+	enabled = c.Enabled != nil && *c.Enabled
+	maxTasks = 3
+	if c.MaxTasks != nil {
+		maxTasks = *c.MaxTasks
+	}
+	return enabled, maxTasks
+}
+
 // WebhookConfig controls the external HTTP webhook endpoint.
 type WebhookConfig struct {
 	Enabled *bool  `toml:"enabled"`         // default false
@@ -164,6 +217,11 @@ type BridgeConfig struct {
 	Path        string   `toml:"path,omitempty"`         // URL path; default "/bridge/ws"
 	CORSOrigins []string `toml:"cors_origins,omitempty"` // allowed CORS origins; empty = no CORS
 	Insecure    *bool    `toml:"insecure,omitempty"`     // allow running without token (local dev only); default false
+}
+
+// IsEnabled reports whether the global Bridge transport is explicitly enabled.
+func (c BridgeConfig) IsEnabled() bool {
+	return c.Enabled != nil && *c.Enabled
 }
 
 // HookConfig is a single event hook rule.
@@ -191,6 +249,13 @@ const (
 	DisplayModeQuiet   = "quiet"   // hide thinking/tool, all text appends to one card
 )
 
+// Narration values: where text an agent writes before a tool call or a
+// thinking block goes.
+const (
+	NarrationMessage  = "message"  // messages of their own (default)
+	NarrationProgress = "progress" // the turn's progress card; only the answer is a message
+)
+
 // DisplayConfig controls how intermediate messages (thinking, tool output) are shown.
 type DisplayConfig struct {
 	Mode                 *string `toml:"mode"`                   // "full" (default), "compact", or "quiet"
@@ -199,6 +264,7 @@ type DisplayConfig struct {
 	ThinkingMaxLen       *int    `toml:"thinking_max_len"`       // max chars for thinking messages; 0 = no truncation; default 300
 	ToolMaxLen           *int    `toml:"tool_max_len"`           // max chars for tool use messages; 0 = no truncation; default 500
 	ToolMessages         *bool   `toml:"tool_messages"`          // whether tool progress messages are shown; default true
+	Narration            *string `toml:"narration"`              // "message" (default) or "progress"
 	HistoryMaxLen        *int    `toml:"history_max_len"`        // max chars per /history entry; 0 = no truncation; default 1000
 	ShowContextIndicator *bool   `toml:"show_context_indicator"` // whether [ctx: ~N%] suffix is shown; default true
 	ReplyFooter          *bool   `toml:"reply_footer"`           // whether Codex-like footer is shown; default true
@@ -212,6 +278,7 @@ type StreamPreviewConfig struct {
 	IntervalMs        *int     `toml:"interval_ms"`                  // min ms between updates; default 1500
 	MinDeltaChars     *int     `toml:"min_delta_chars"`              // min new chars before update; default 30
 	MaxChars          *int     `toml:"max_chars"`                    // max preview length; default 2000
+	StopBehavior      *string  `toml:"stop_behavior,omitempty"`      // "discard" (default) or "freeze" on /stop
 }
 
 // InstantReplyConfig controls the immediate confirmation reply sent when a message
@@ -234,6 +301,12 @@ type OutgoingRateLimitConfig struct {
 	MaxPerSecond *float64                               `toml:"max_per_second"` // messages per second; 0 = unlimited (default)
 	Burst        *int                                   `toml:"burst"`          // max burst size; default = ceil(max_per_second)
 	Platforms    map[string]OutgoingRateLimitPlatConfig `toml:"platforms"`      // per-platform overrides keyed by platform type name
+}
+
+// DedupConfig controls the engine-level duplicate delivery window.
+type DedupConfig struct {
+	Enabled    *bool `toml:"enabled"`     // default true
+	WindowSecs *int  `toml:"window_secs"` // default 30
 }
 
 // OutgoingRateLimitPlatConfig is a per-platform override for outgoing rate limiting.
@@ -456,20 +529,28 @@ type HeartbeatConfig struct {
 // for agents that have no such mechanism, or for users who want compaction at a
 // visible, predictable turn boundary.
 type AutoCompressConfig struct {
-	Enabled    *bool `toml:"enabled,omitempty"`      // default false
-	MaxTokens  *int  `toml:"max_tokens,omitempty"`   // estimated token threshold to trigger /compress
-	MinGapMins *int  `toml:"min_gap_mins,omitempty"` // minimum minutes between auto-compress runs (default 30)
+	Enabled        *bool `toml:"enabled,omitempty"`         // default false
+	MaxTokens      *int  `toml:"max_tokens,omitempty"`      // estimated token threshold to trigger /compress
+	MinGapMins     *int  `toml:"min_gap_mins,omitempty"`    // minimum minutes between auto-compress runs (default 30)
+	OverheadTokens *int  `toml:"overhead_tokens,omitempty"` // fixed prompt/tool allowance for heuristic estimates (default 0)
 	// AllowHeuristic restores deciding from the text-length heuristic when an
 	// agent that CAN report exact usage has not reported it yet. Default false:
 	// such turns make no decision and wait for the next turn, which carries the
-	// exact number. The heuristic ignores tool results and the fixed
-	// system-prompt+tools overhead, so it was measured 2.5x off (574,797
+	// exact number. The heuristic ignores tool results and can only approximate
+	// system-prompt+tools overhead via OverheadTokens, so it was measured 2.5x off (574,797
 	// estimated vs 229,783 real).
 	//
 	// This does not apply to agents with no usage reporting at all: for them the
 	// heuristic is the only mechanism that has ever existed, and removing it
 	// would silently disable auto-compress for most of cc-connect's agents.
 	AllowHeuristic bool `toml:"allow_heuristic,omitempty"`
+}
+
+// HistoryBootstrapConfig bounds the prior conversation sent after an agent switch.
+type HistoryBootstrapConfig struct {
+	Enabled    *bool `toml:"enabled,omitempty"`
+	MaxEntries *int  `toml:"max_entries,omitempty"`
+	MaxTokens  *int  `toml:"max_tokens,omitempty"`
 }
 
 // ObserveConfig controls forwarding of native terminal Claude Code sessions to a messaging platform.
@@ -488,24 +569,44 @@ type ReferenceConfig struct {
 }
 
 // ProjectConfig binds one agent (with a specific work_dir) to one or more platforms.
+type PermissionReviewConfig struct {
+	Approvers   []string `toml:"approvers"`
+	TimeoutSecs int      `toml:"timeout_secs"`
+}
+
 type ProjectConfig struct {
-	Name    string `toml:"name"`
-	Mode    string `toml:"mode,omitempty"`     // "" or "multi-workspace"
-	BaseDir string `toml:"base_dir,omitempty"` // parent dir for workspaces
-	SkipGit *bool  `toml:"skip_git,omitempty"`
+	PermissionReview *PermissionReviewConfig `toml:"permission_review,omitempty"`
+	Name             string                  `toml:"name"`
+	Mode             string                  `toml:"mode,omitempty"`     // "" or "multi-workspace"
+	BaseDir          string                  `toml:"base_dir,omitempty"` // parent dir for workspaces
+	SkipGit          *bool                   `toml:"skip_git,omitempty"`
 	// WorkspaceInitAllowLocalPaths allows /workspace init and the conversational
 	// init flow to bind existing local directories. Default false keeps init
 	// limited to git URLs; use /workspace bind or /workspace route for explicit
 	// local bindings.
-	WorkspaceInitAllowLocalPaths *bool              `toml:"workspace_init_allow_local_paths,omitempty"`
-	Agent                        AgentConfig        `toml:"agent"`
-	Platforms                    []PlatformConfig   `toml:"platforms"`
-	Heartbeat                    HeartbeatConfig    `toml:"heartbeat"`
-	AutoCompress                 AutoCompressConfig `toml:"auto_compress"`
+	WorkspaceInitAllowLocalPaths *bool                  `toml:"workspace_init_allow_local_paths,omitempty"`
+	Agent                        AgentConfig            `toml:"agent"`
+	Platforms                    []PlatformConfig       `toml:"platforms"`
+	Heartbeat                    HeartbeatConfig        `toml:"heartbeat"`
+	AutoCompress                 AutoCompressConfig     `toml:"auto_compress"`
+	HistoryBootstrap             HistoryBootstrapConfig `toml:"history_bootstrap"`
 	// ResetOnIdleMins automatically rotates to a new cc-connect session after
 	// the current session has been inactive for the specified number of minutes.
 	// 0 or nil disables the behavior.
 	ResetOnIdleMins *int `toml:"reset_on_idle_mins,omitempty"`
+	// ModelScope controls what `/model switch` changes. "global" (default,
+	// also used when empty) switches the agent's model for the current and
+	// all future sessions. "session" pins the model to the current session
+	// only; other sessions keep their model and new sessions start with the
+	// configured default model. "session" requires an agent that supports
+	// per-session model overrides (claudecode, codex, opencode).
+	ModelScope string `toml:"model_scope,omitempty"`
+
+	// AutoNameSessions names new sessions after the chat and sender of their
+	// first message (e.g. "Team chat · Alice" in a group, "Alice" in a direct
+	// chat) instead of leaving them unnamed. Explicit /new, /name and /switch
+	// names always win. Default false.
+	AutoNameSessions bool `toml:"auto_name_sessions,omitempty"`
 	// AgentSessionIdleTimeoutMins 在指定分钟数后关闭空闲的 live agent 进程，
 	// 同时保留已保存的 session ID，便于下一条消息继续恢复。0 或 nil 表示禁用。
 	AgentSessionIdleTimeoutMins *int `toml:"agent_session_idle_timeout_mins,omitempty"`
@@ -534,6 +635,8 @@ type ProjectConfig struct {
 	// entirely (the per-line indicator flags above become no-ops).
 	ReplyFooter      *bool        `toml:"reply_footer,omitempty"`
 	InjectSender     *bool        `toml:"inject_sender,omitempty"`     // prepend sender identity (platform + user ID) to each message sent to the agent
+	InjectSentAt     *bool        `toml:"inject_sent_at,omitempty"`    // with inject_sender, also add the platform send time (sent_at) to the sender header
+	SentAtTimezone   string       `toml:"sent_at_timezone,omitempty"`  // IANA zone for sent_at, e.g. "Asia/Shanghai"; empty = host local time
 	DisabledCommands []string     `toml:"disabled_commands,omitempty"` // commands to disable for this project (e.g. ["restart", "upgrade"])
 	AdminFrom        string       `toml:"admin_from,omitempty"`        // comma-separated user IDs allowed to run privileged commands; "*" = all allowed users
 	Users            *UsersConfig `toml:"users,omitempty"`             // per-user role config; nil = legacy behavior
@@ -564,14 +667,18 @@ type ProjectConfig struct {
 	Display    *DisplayConfig  `toml:"display,omitempty"`
 	Observe    *ObserveConfig  `toml:"observe,omitempty"`
 	References ReferenceConfig `toml:"references,omitempty"`
-	// FilterExternalSessions: when true, /list only shows sessions created by
-	// cc-connect, hiding sessions created by direct CLI usage in the same work_dir.
-	// Default is false (show all sessions).
+	// FilterExternalSessions is retained for config compatibility. Session commands
+	// always require uniquely tracked conversation ownership, independent of this
+	// legacy setting. Unknown CLI sessions are never implicitly claimed.
 	FilterExternalSessions *bool `toml:"filter_external_sessions,omitempty"`
 	// Shell overrides the global shell for this project. See Config.Shell.
 	Shell string `toml:"shell,omitempty"`
 	// ShellProfile overrides the global shell_profile for this project.
 	ShellProfile string `toml:"shell_profile,omitempty"`
+	// BusyMessageMode controls plain-text messages received during a running task.
+	// Empty or "queue" preserves FIFO queuing; "steer" uses native steering
+	// when the agent supports it, falling back to the queue otherwise.
+	BusyMessageMode string `toml:"busy_message_mode,omitempty"`
 }
 
 type AgentConfig struct {
@@ -629,6 +736,9 @@ type CommandConfig struct {
 	Prompt      string `toml:"prompt"`   // prompt template (mutually exclusive with Exec)
 	Exec        string `toml:"exec"`     // shell command to execute (mutually exclusive with Prompt)
 	WorkDir     string `toml:"work_dir"` // optional: working directory for exec command
+	// Quiet (exec commands only) sends no progress message and stdout as
+	// plain text, nothing when stdout is empty; failures are still reported.
+	Quiet bool `toml:"quiet,omitempty"`
 }
 
 type LogConfig struct {
@@ -679,7 +789,7 @@ func load(path string) (*Config, error) {
 }
 
 // LoadPermissive loads the config file and performs all validation except the
-// "at least one platform per project" check. Use this for commands (like
+// messaging transport requirement. Use this for commands (like
 // `cc-connect web`) that should work even before platforms are configured.
 func LoadPermissive(path string) (*Config, error) {
 	cfg, err := load(path)
@@ -874,6 +984,22 @@ func projectQuietEffective(cfg *Config, proj *ProjectConfig) bool {
 	return false
 }
 
+// EffectiveNarration resolves [display] narration: project, then global,
+// then "message". Values are matched case-insensitively, like card_mode.
+func EffectiveNarration(cfg *Config, proj *ProjectConfig) string {
+	if proj != nil && proj.Display != nil && proj.Display.Narration != nil {
+		return normalizeNarration(*proj.Display.Narration)
+	}
+	if cfg.Display.Narration != nil {
+		return normalizeNarration(*cfg.Display.Narration)
+	}
+	return NarrationMessage
+}
+
+func normalizeNarration(v string) string {
+	return strings.ToLower(strings.TrimSpace(v))
+}
+
 // EffectiveDisplay resolves the per-project [projects.display] override on top
 // of the global [display] block, falling back to built-in defaults.
 //
@@ -1060,7 +1186,7 @@ func EffectiveCardMode(cfg *Config, proj *ProjectConfig) string {
 	return "legacy"
 }
 
-// validatePermissive is like validate but skips the "at least one platform"
+// validatePermissive is like validate but skips the messaging transport
 // requirement so that commands like `cc-connect web` can operate on agent-only
 // configs before platforms have been set up.
 func (c *Config) validatePermissive() error {
@@ -1083,10 +1209,18 @@ func (c *Config) validateInternal(permissive bool) error {
 	if c.Relay.TimeoutSecs != nil && *c.Relay.TimeoutSecs < 0 {
 		return fmt.Errorf("config: relay.timeout_secs must be >= 0")
 	}
+	if c.Background.MaxTasks != nil && *c.Background.MaxTasks < -1 {
+		return fmt.Errorf("config: background.max_tasks must be >= -1 (-1 = unlimited, 0 = disabled)")
+	}
 	switch strings.ToLower(strings.TrimSpace(c.Relay.Visibility)) {
 	case "", "full", "summary", "none":
 	default:
 		return fmt.Errorf("config: relay.visibility must be \"full\", \"summary\", or \"none\"")
+	}
+	switch strings.ToLower(strings.TrimSpace(c.StopHookEvent)) {
+	case "", "session.ended", "turn.cancelled":
+	default:
+		return fmt.Errorf("config: stop_hook_event must be \"session.ended\" or \"turn.cancelled\"")
 	}
 	if len(c.Projects) == 0 {
 		return fmt.Errorf("config: at least one [[projects]] entry is required")
@@ -1099,8 +1233,8 @@ func (c *Config) validateInternal(permissive bool) error {
 		if proj.Agent.Type == "" {
 			return fmt.Errorf("config: %s.agent.type is required", prefix)
 		}
-		if len(proj.Platforms) == 0 && !permissive {
-			return fmt.Errorf("config: %s needs at least one [[projects.platforms]]", prefix)
+		if len(proj.Platforms) == 0 && !c.Bridge.IsEnabled() && !permissive {
+			return fmt.Errorf("config: %s needs at least one [[projects.platforms]] or [bridge] enabled", prefix)
 		}
 		for j, p := range proj.Platforms {
 			if p.Type == "" {
@@ -1120,6 +1254,27 @@ func (c *Config) validateInternal(permissive bool) error {
 		}
 		if proj.AgentSessionIdleTimeoutMins != nil && *proj.AgentSessionIdleTimeoutMins < 0 {
 			return fmt.Errorf("config: %s.agent_session_idle_timeout_mins must be >= 0", prefix)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.ModelScope)) {
+		case "", "global", "session":
+		default:
+			return fmt.Errorf("config: %s.model_scope must be \"global\" or \"session\", got %q", prefix, proj.ModelScope)
+		}
+		switch strings.ToLower(strings.TrimSpace(proj.BusyMessageMode)) {
+		case "", "queue", "steer":
+		default:
+			return fmt.Errorf("config: %s.busy_message_mode must be \"queue\" or \"steer\" (got %q)", prefix, proj.BusyMessageMode)
+		}
+		if policy := proj.PermissionReview; policy != nil {
+			if policy.TimeoutSecs < 1 || policy.TimeoutSecs > 86400 || len(policy.Approvers) == 0 {
+				return fmt.Errorf("config: %s.permission_review requires approvers and timeout_secs between 1 and 86400", prefix)
+			}
+			for _, approver := range policy.Approvers {
+				platform, actor, ok := strings.Cut(approver, ":")
+				if !ok || platform == "" || actor == "" || strings.ContainsAny(approver, "* \t\n\r") {
+					return fmt.Errorf("config: %s.permission_review.approvers must contain explicit platform:user_id entries", prefix)
+				}
+			}
 		}
 		if err := validateRunAsUser(prefix, proj.RunAsUser); err != nil {
 			return err
@@ -1161,6 +1316,13 @@ func validateDisplayConfig(prefix string, display *DisplayConfig) error {
 	if display.HistoryMaxLen != nil && *display.HistoryMaxLen < 0 {
 		return fmt.Errorf("config: %s.history_max_len must be >= 0", prefix)
 	}
+	if display.Narration != nil {
+		switch normalizeNarration(*display.Narration) {
+		case NarrationMessage, NarrationProgress:
+		default:
+			return fmt.Errorf("config: %s.narration must be \"message\" or \"progress\"", prefix)
+		}
+	}
 	return nil
 }
 
@@ -1171,9 +1333,10 @@ var supportedReferenceAgents = map[string]struct{}{
 }
 
 var supportedReferencePlatforms = map[string]struct{}{
-	"all":    {},
-	"feishu": {},
-	"weixin": {},
+	"all":       {},
+	"feishu":    {},
+	"weixin":    {},
+	"cloud_web": {},
 }
 
 var supportedReferenceDisplayPaths = map[string]struct{}{
@@ -1368,19 +1531,11 @@ func SaveAgentModel(projectName, model string) error {
 func AddProviderToConfig(projectName string, provider ProviderConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
-	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
+		return err
 	}
 
-	found := false
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
 			for _, existing := range cfg.Projects[i].Agent.Providers {
@@ -1389,14 +1544,16 @@ func AddProviderToConfig(projectName string, provider ProviderConfig) error {
 				}
 			}
 			cfg.Projects[i].Agent.Providers = append(cfg.Projects[i].Agent.Providers, provider)
-			found = true
-			break
+			block, err := serializeProviderBlock(provider, "projects.agent.providers")
+			if err != nil {
+				return err
+			}
+			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+				return insertProviderBlock(raw, i, block)
+			})
 		}
 	}
-	if !found {
-		return fmt.Errorf("project %q not found in config", projectName)
-	}
-	return saveConfig(cfg)
+	return fmt.Errorf("project %q not found in config", projectName)
 }
 
 // RemoveProviderFromConfig removes a provider from a project's agent config and saves.
@@ -1405,47 +1562,56 @@ func AddProviderToConfig(projectName string, provider ProviderConfig) error {
 func RemoveProviderFromConfig(projectName, providerName string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
-	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
+		return err
 	}
 
-	found := false
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name != projectName {
 			continue
 		}
 		// Check inline providers
 		providers := cfg.Projects[i].Agent.Providers
+		inlineIndex := -1
 		for j := range providers {
 			if providers[j].Name == providerName {
 				cfg.Projects[i].Agent.Providers = append(providers[:j], providers[j+1:]...)
-				found = true
+				if len(cfg.Projects[i].Agent.Providers) == 0 {
+					cfg.Projects[i].Agent.Providers = nil
+				}
+				inlineIndex = j
 				break
 			}
 		}
 		// Also remove from provider_refs if present
 		refs := cfg.Projects[i].Agent.ProviderRefs
+		refsChanged := false
 		for j := range refs {
 			if refs[j] == providerName {
 				cfg.Projects[i].Agent.ProviderRefs = append(refs[:j], refs[j+1:]...)
-				found = true
+				refsChanged = true
 				break
 			}
 		}
-		break
+		if inlineIndex < 0 && !refsChanged {
+			return fmt.Errorf("provider %q not found in project %q", providerName, projectName)
+		}
+		return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+			var err error
+			if inlineIndex >= 0 {
+				raw, err = removeProviderBlock(raw, i, inlineIndex)
+				if err != nil {
+					return "", err
+				}
+			}
+			if refsChanged {
+				raw, err = patchDocument(raw, settingEdit("projects.agent", i, -1, "provider_refs", cfg.Projects[i].Agent.ProviderRefs))
+			}
+			return raw, err
+		})
 	}
-	if !found {
-		return fmt.Errorf("provider %q not found in project %q", providerName, projectName)
-	}
-	return saveConfig(cfg)
+	return fmt.Errorf("provider %q not found in project %q", providerName, projectName)
 }
 
 // ResolveProviderRefs merges global [[providers]] into each project that uses
@@ -1532,7 +1698,7 @@ func ListGlobalProviders() ([]ProviderConfig, error) {
 func AddGlobalProvider(provider ProviderConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	cfg, err := loadLocked()
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
 		return err
 	}
@@ -1542,23 +1708,99 @@ func AddGlobalProvider(provider ProviderConfig) error {
 		}
 	}
 	cfg.Providers = append(cfg.Providers, provider)
-	return saveConfig(cfg)
+	block, err := serializeProviderBlock(provider, "providers")
+	if err != nil {
+		return err
+	}
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+		return insertProviderBlock(raw, -1, block)
+	})
 }
 
 // UpdateGlobalProvider replaces an existing global provider by name.
 func UpdateGlobalProvider(name string, provider ProviderConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	cfg, err := loadLocked()
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
 		return err
 	}
 	for i := range cfg.Providers {
 		if cfg.Providers[i].Name == name {
+			old := cfg.Providers[i]
 			provider.Name = name // name is immutable in update
 			cfg.Providers[i] = provider
-			return saveConfig(cfg)
+			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+				return patchProviderUpdate(raw, -1, i, old, provider)
+			})
 		}
+	}
+	return fmt.Errorf("global provider %q not found", name)
+}
+
+// ProviderUpdatePresence marks write-only fields supplied by an update. A
+// missing field keeps the value currently on disk, including a concurrent
+// rotation or clear that finished before this update acquired configMu.
+type ProviderUpdatePresence struct {
+	APIKey, Env, BaseURL, Endpoints      bool
+	Codex, CodexHTTPHeaders, CodexEnvKey bool
+}
+
+func redactProviderURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u == nil || u.Scheme == "" || u.Host == "" {
+		return "[invalid URL]"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host}).String()
+}
+
+// UpdateGlobalProviderWithPresence atomically merges write-only fields with
+// the latest stored provider before saving the full update.
+func UpdateGlobalProviderWithPresence(name string, provider ProviderConfig, presence ProviderUpdatePresence) error {
+	configMu.Lock()
+	defer configMu.Unlock()
+	data, cfg, err := loadDocumentConfigLocked()
+	if err != nil {
+		return err
+	}
+	for i := range cfg.Providers {
+		if cfg.Providers[i].Name != name {
+			continue
+		}
+		old := cfg.Providers[i]
+		provider.Name = name
+		if !presence.APIKey {
+			provider.APIKey = old.APIKey
+		}
+		if !presence.Env {
+			provider.Env = old.Env
+		}
+		if !presence.BaseURL || (provider.BaseURL != "" && provider.BaseURL == redactProviderURL(old.BaseURL)) {
+			provider.BaseURL = old.BaseURL
+		}
+		if !presence.Endpoints {
+			provider.Endpoints = old.Endpoints
+		} else {
+			for key, value := range provider.Endpoints {
+				if previous := old.Endpoints[key]; previous != "" && value == redactProviderURL(previous) {
+					provider.Endpoints[key] = previous
+				}
+			}
+		}
+		if !presence.Codex {
+			provider.Codex = old.Codex
+		} else if provider.Codex != nil && old.Codex != nil {
+			if !presence.CodexHTTPHeaders {
+				provider.Codex.HTTPHeaders = old.Codex.HTTPHeaders
+			}
+			if !presence.CodexEnvKey {
+				provider.Codex.EnvKey = old.Codex.EnvKey
+			}
+		}
+		cfg.Providers[i] = provider
+		return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+			return patchProviderUpdate(raw, -1, i, old, provider)
+		})
 	}
 	return fmt.Errorf("global provider %q not found", name)
 }
@@ -1568,31 +1810,49 @@ func UpdateGlobalProvider(name string, provider ProviderConfig) error {
 func RemoveGlobalProvider(name string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	cfg, err := loadLocked()
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
 		return err
 	}
-	found := false
+	index := -1
 	for i := range cfg.Providers {
 		if cfg.Providers[i].Name == name {
 			cfg.Providers = append(cfg.Providers[:i], cfg.Providers[i+1:]...)
-			found = true
+			if len(cfg.Providers) == 0 {
+				cfg.Providers = nil
+			}
+			index = i
 			break
 		}
 	}
-	if !found {
+	if index < 0 {
 		return fmt.Errorf("global provider %q not found", name)
 	}
+	var refEdits []documentEdit
 	for i := range cfg.Projects {
 		refs := cfg.Projects[i].Agent.ProviderRefs
 		for j := 0; j < len(refs); j++ {
 			if refs[j] == name {
 				cfg.Projects[i].Agent.ProviderRefs = append(refs[:j], refs[j+1:]...)
+				refEdits = append(refEdits, settingEdit("projects.agent", i, -1, "provider_refs", cfg.Projects[i].Agent.ProviderRefs))
 				break
 			}
 		}
 	}
-	return saveConfig(cfg)
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+		var err error
+		raw, err = removeProviderBlock(raw, -1, index)
+		if err != nil {
+			return "", err
+		}
+		for _, edit := range refEdits {
+			raw, err = patchDocument(raw, edit)
+			if err != nil {
+				return "", err
+			}
+		}
+		return raw, nil
+	})
 }
 
 func loadLocked() (*Config, error) {
@@ -1749,16 +2009,9 @@ func ListProjects() ([]string, error) {
 func AddCommand(cmd CommandConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
-	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
+		return err
 	}
 	for _, c := range cfg.Commands {
 		if c.Name == cmd.Name {
@@ -1766,94 +2019,99 @@ func AddCommand(cmd CommandConfig) error {
 		}
 	}
 	cfg.Commands = append(cfg.Commands, cmd)
-	return saveConfig(cfg)
+	block, err := serializeCommandBlock(cmd)
+	if err != nil {
+		return err
+	}
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) { return appendCommandAliasBlock(raw, block), nil })
 }
 
 // RemoveCommand removes a global custom command and persists to config.
 func RemoveCommand(name string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
+		return err
 	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
-	}
-	found := false
+	var indexes []int
 	var remaining []CommandConfig
-	for _, c := range cfg.Commands {
+	for i, c := range cfg.Commands {
 		if c.Name == name {
-			found = true
+			indexes = append(indexes, i)
 		} else {
 			remaining = append(remaining, c)
 		}
 	}
-	if !found {
+	if len(indexes) == 0 {
 		return fmt.Errorf("command %q not found", name)
 	}
 	cfg.Commands = remaining
-	return saveConfig(cfg)
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+		for i := len(indexes) - 1; i >= 0; i-- {
+			var err error
+			raw, err = removeCommandAliasBlock(raw, "commands", indexes[i])
+			if err != nil {
+				return "", err
+			}
+		}
+		return raw, nil
+	})
 }
 
 // AddAlias adds a global alias and persists to config.
 func AddAlias(alias AliasConfig) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
-	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
+		return err
 	}
 	for i, a := range cfg.Aliases {
 		if a.Name == alias.Name {
 			cfg.Aliases[i] = alias
-			return saveConfig(cfg)
+			return saveDocumentPatch(data, cfg, func(raw string) (string, error) { return patchAliasCommand(raw, i, alias.Command) })
 		}
 	}
 	cfg.Aliases = append(cfg.Aliases, alias)
-	return saveConfig(cfg)
+	block, err := serializeAliasBlock(alias)
+	if err != nil {
+		return err
+	}
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) { return appendCommandAliasBlock(raw, block), nil })
 }
 
 // RemoveAlias removes a global alias and persists to config.
 func RemoveAlias(name string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
+		return err
 	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
-	}
-	found := false
+	var indexes []int
 	var remaining []AliasConfig
-	for _, a := range cfg.Aliases {
+	for i, a := range cfg.Aliases {
 		if a.Name == name {
-			found = true
+			indexes = append(indexes, i)
 		} else {
 			remaining = append(remaining, a)
 		}
 	}
-	if !found {
+	if len(indexes) == 0 {
 		return fmt.Errorf("alias %q not found", name)
 	}
 	cfg.Aliases = remaining
-	return saveConfig(cfg)
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+		for i := len(indexes) - 1; i >= 0; i-- {
+			var err error
+			raw, err = removeCommandAliasBlock(raw, "aliases", indexes[i])
+			if err != nil {
+				return "", err
+			}
+		}
+		return raw, nil
+	})
 }
 
 // SaveDisplayConfig persists the display settings to the config file.
@@ -3572,6 +3830,14 @@ func SaveProjectSettings(projectName string, update ProjectSettingsUpdate) error
 				return fmt.Errorf("workspace_base_dir is required to enable multi-workspace mode")
 			}
 			proj.Mode = mode
+			// Multi-workspace mode routes each channel to a directory under
+			// base_dir, and validation rejects an agent work_dir alongside it.
+			// Leaving work_dir in place wrote a config the next start refused
+			// ("conflicts with agent work_dir"), so the restart the dashboard
+			// asks for took the whole service down.
+			if mode == "multi-workspace" && proj.Agent.Options != nil {
+				delete(proj.Agent.Options, "work_dir")
+			}
 		}
 		if update.PlatformAllowFrom != nil {
 			for j := range proj.Platforms {
@@ -3596,7 +3862,11 @@ func SaveProjectSettings(projectName string, update ProjectSettingsUpdate) error
 				proj.Platforms[j].Options["allow_from"] = strings.TrimSpace(af)
 			}
 		}
-		return saveConfig(cfg)
+		edits, err := projectSettingsEdits(data, cfg, i, update)
+		if err != nil {
+			return err
+		}
+		return saveSettingsDocument(data, cfg, edits)
 	}
 	return fmt.Errorf("project %q not found", projectName)
 }
@@ -3668,6 +3938,9 @@ func GetProjectConfigDetails(projectName string) map[string]any {
 func SaveProviderRefs(projectName string, refs []string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
+	if refs == nil {
+		refs = []string{}
+	}
 	if ConfigPath == "" {
 		return fmt.Errorf("config path not set")
 	}
@@ -3682,39 +3955,35 @@ func SaveProviderRefs(projectName string, refs []string) error {
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
 			cfg.Projects[i].Agent.ProviderRefs = refs
-			return saveConfig(cfg)
+			return saveSettingsDocument(data, cfg, []documentEdit{settingEdit("projects.agent", i, -1, "provider_refs", refs)})
 		}
 	}
 	return fmt.Errorf("project %q not found", projectName)
 }
 
+// ErrLastProject is returned when attempting to remove the only remaining project.
+var ErrLastProject = errors.New("cannot delete the last project; add another project first")
+
 // RemoveProject removes a project from the config file.
 func RemoveProject(projectName string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
+		return err
 	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
-	}
-	found := false
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
+			if len(cfg.Projects) <= 1 {
+				return ErrLastProject
+			}
 			cfg.Projects = append(cfg.Projects[:i], cfg.Projects[i+1:]...)
-			found = true
-			break
+			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+				return removeProjectBlock(raw, i)
+			})
 		}
 	}
-	if !found {
-		return fmt.Errorf("project %q not found", projectName)
-	}
-	return saveConfig(cfg)
+	return fmt.Errorf("project %q not found", projectName)
 }
 
 // AddPlatformToProject appends a platform config to a project.
@@ -3723,24 +3992,23 @@ func RemoveProject(projectName string) error {
 func AddPlatformToProject(projectName string, platform PlatformConfig, workDir, agentType string) error {
 	configMu.Lock()
 	defer configMu.Unlock()
-	if ConfigPath == "" {
-		return fmt.Errorf("config path not set")
-	}
-	data, err := os.ReadFile(ConfigPath)
+	data, cfg, err := loadDocumentConfigLocked()
 	if err != nil {
-		return fmt.Errorf("read config: %w", err)
+		return err
 	}
-	cfg := &Config{}
-	if err := toml.Unmarshal(data, cfg); err != nil {
-		return fmt.Errorf("parse config: %w", err)
-	}
-	if platform.Options == nil {
-		platform.Options = map[string]any{}
+	if len(platform.Options) == 0 {
+		platform.Options = nil
 	}
 	for i := range cfg.Projects {
 		if cfg.Projects[i].Name == projectName {
 			cfg.Projects[i].Platforms = append(cfg.Projects[i].Platforms, platform)
-			return saveConfig(cfg)
+			block, err := serializePlatformBlock(platform)
+			if err != nil {
+				return err
+			}
+			return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+				return insertPlatformBlock(raw, i, block)
+			})
 		}
 	}
 	agentCfg := AgentConfig{Type: "codex", Options: map[string]any{}}
@@ -3758,12 +4026,22 @@ func AddPlatformToProject(projectName string, platform PlatformConfig, workDir, 
 		}
 		agentCfg.Options["work_dir"] = wd
 	}
-	cfg.Projects = append(cfg.Projects, ProjectConfig{
+	if len(agentCfg.Options) == 0 {
+		agentCfg.Options = nil
+	}
+	project := ProjectConfig{
 		Name:      projectName,
 		Agent:     agentCfg,
 		Platforms: []PlatformConfig{platform},
+	}
+	cfg.Projects = append(cfg.Projects, project)
+	block, err := serializeProjectBlock(project)
+	if err != nil {
+		return err
+	}
+	return saveDocumentPatch(data, cfg, func(raw string) (string, error) {
+		return insertDocument(raw, len(raw), documentNewline(raw)+projectBlockNewlines(raw, block)), nil
 	})
-	return saveConfig(cfg)
 }
 
 func writeRawConfig(content string) error {
@@ -3911,6 +4189,7 @@ func GetGlobalSettings() map[string]any {
 		queueMax = *cfg.Queue.MaxDepth
 	}
 	result["queue_max_depth"] = queueMax
+	result["background_enabled"], result["background_max_tasks"] = cfg.Background.Resolve()
 	return result
 }
 
@@ -3929,6 +4208,8 @@ type GlobalSettingsUpdate struct {
 	RateLimitMax       *int    `json:"rate_limit_max_messages"`
 	RateLimitWindow    *int    `json:"rate_limit_window_secs"`
 	QueueMaxDepth      *int    `json:"queue_max_depth"`
+	BackgroundEnabled  *bool   `json:"background_enabled"`
+	BackgroundMaxTasks *int    `json:"background_max_tasks"`
 }
 
 // SaveGlobalSettings persists global settings to config.toml.
@@ -3985,7 +4266,13 @@ func SaveGlobalSettings(u GlobalSettingsUpdate) error {
 	if u.QueueMaxDepth != nil {
 		cfg.Queue.MaxDepth = u.QueueMaxDepth
 	}
-	return saveConfig(cfg)
+	if u.BackgroundEnabled != nil {
+		cfg.Background.Enabled = u.BackgroundEnabled
+	}
+	if u.BackgroundMaxTasks != nil {
+		cfg.Background.MaxTasks = u.BackgroundMaxTasks
+	}
+	return saveSettingsDocument(data, cfg, globalSettingsEdits(u))
 }
 
 // WebSetupResult holds the config values after enabling web admin.
@@ -4015,7 +4302,7 @@ func EnableWebAdmin(mgmtToken, bridgeToken string) (*WebSetupResult, error) {
 	}
 
 	mgmtEnabled := cfg.Management.Enabled != nil && *cfg.Management.Enabled
-	bridgeEnabled := cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled
+	bridgeEnabled := cfg.Bridge.IsEnabled()
 
 	if mgmtEnabled && bridgeEnabled {
 		return &WebSetupResult{
@@ -4028,36 +4315,42 @@ func EnableWebAdmin(mgmtToken, bridgeToken string) (*WebSetupResult, error) {
 	}
 
 	t := true
-	changed := false
+	var edits []documentEdit
 	if !mgmtEnabled {
 		cfg.Management.Enabled = &t
+		edits = append(edits, settingEdit("management", -1, -1, "enabled", true))
 		if cfg.Management.Port == 0 {
 			cfg.Management.Port = 9820
+			edits = append(edits, settingEdit("management", -1, -1, "port", cfg.Management.Port))
 		}
 		if cfg.Management.Token == "" {
 			cfg.Management.Token = mgmtToken
+			edits = append(edits, settingEdit("management", -1, -1, "token", cfg.Management.Token))
 		}
 		if len(cfg.Management.CORSOrigins) == 0 {
 			cfg.Management.CORSOrigins = []string{"*"}
+			edits = append(edits, settingEdit("management", -1, -1, "cors_origins", cfg.Management.CORSOrigins))
 		}
-		changed = true
 	}
 	if !bridgeEnabled {
 		cfg.Bridge.Enabled = &t
+		edits = append(edits, settingEdit("bridge", -1, -1, "enabled", true))
 		if cfg.Bridge.Port == 0 {
 			cfg.Bridge.Port = 9810
+			edits = append(edits, settingEdit("bridge", -1, -1, "port", cfg.Bridge.Port))
 		}
 		if cfg.Bridge.Token == "" {
 			cfg.Bridge.Token = bridgeToken
+			edits = append(edits, settingEdit("bridge", -1, -1, "token", cfg.Bridge.Token))
 		}
 		if len(cfg.Bridge.CORSOrigins) == 0 {
 			cfg.Bridge.CORSOrigins = []string{"*"}
+			edits = append(edits, settingEdit("bridge", -1, -1, "cors_origins", cfg.Bridge.CORSOrigins))
 		}
-		changed = true
 	}
 
-	if changed {
-		if err := saveConfig(cfg); err != nil {
+	if len(edits) > 0 {
+		if err := saveSettingsDocument(data, cfg, edits); err != nil {
 			return nil, fmt.Errorf("save config: %w", err)
 		}
 	}

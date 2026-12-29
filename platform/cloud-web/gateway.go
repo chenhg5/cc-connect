@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 type gatewayTransport struct {
@@ -26,9 +28,10 @@ type gatewayTransport struct {
 	publicURL   string
 	sendPath    string
 
-	mu        sync.RWMutex
-	caps      map[string]bool
-	client    *http.Client
+	mu                sync.RWMutex
+	caps              map[string]bool
+	attachmentHandles bool
+	client            *http.Client
 	server    *http.Server
 	listener  net.Listener
 	cancel    context.CancelFunc
@@ -75,6 +78,12 @@ func (t *gatewayTransport) Capabilities() map[string]bool {
 func (t *gatewayTransport) setCaps(caps map[string]bool) {
 	t.mu.Lock()
 	t.caps = caps
+	t.mu.Unlock()
+}
+
+func (t *gatewayTransport) setAttachmentHandles(enabled bool) {
+	t.mu.Lock()
+	t.attachmentHandles = enabled
 	t.mu.Unlock()
 }
 
@@ -127,7 +136,10 @@ func (t *gatewayTransport) Stop() error {
 }
 
 func (t *gatewayTransport) register(ctx context.Context) (map[string]bool, error) {
-	payload := buildRegisterPayload(t.name, t.project, "gateway")
+	t.mu.RLock()
+	attachmentHandles := t.attachmentHandles
+	t.mu.RUnlock()
+	payload := buildRegisterPayloadWithOptions(t.name, t.project, "gateway", attachmentHandles)
 	body, err := json.Marshal(map[string]any{
 		"register":   payload,
 		"public_url": t.publicURL,
@@ -151,7 +163,7 @@ func (t *gatewayTransport) register(ctx context.Context) (map[string]bool, error
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cloud_web: register HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, core.HTTPError("cloud_web: register", resp.StatusCode, raw, t.token)
 	}
 	return parseRegisterAck(raw)
 }
@@ -282,7 +294,7 @@ func (t *gatewayTransport) Send(ctx context.Context, msg map[string]any) error {
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("cloud_web: send HTTP %d: %s", resp.StatusCode, string(raw))
+		return core.HTTPError("cloud_web: send", resp.StatusCode, raw, t.token)
 	}
 	var ack wirePreviewAck
 	if json.Unmarshal(raw, &ack) == nil && ack.Type == "preview_ack" && ack.RefID != "" {

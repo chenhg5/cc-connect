@@ -32,6 +32,7 @@ const (
 	capPreview          = "preview"
 	capDeleteMessage    = "delete_message"
 	capReconstructReply = "reconstruct_reply"
+	capVideo            = "video"
 )
 
 var allCapabilities = []string{
@@ -125,9 +126,10 @@ type wireInboundMessage struct {
 	ReplyCtx   string      `json:"reply_ctx"`
 	ChatType   string      `json:"chat_type,omitempty"`
 	Mentioned  *bool       `json:"mentioned,omitempty"`
-	Images     []wireImage `json:"images,omitempty"`
-	Files      []wireFile  `json:"files,omitempty"`
-	Audio      *wireAudio  `json:"audio,omitempty"`
+	Images            []wireImage            `json:"images,omitempty"`
+	Files             []wireFile             `json:"files,omitempty"`
+	AttachmentHandles []wireAttachmentHandle `json:"attachment_handles,omitempty"`
+	Audio             *wireAudio             `json:"audio,omitempty"`
 }
 
 type wireCardAction struct {
@@ -135,6 +137,8 @@ type wireCardAction struct {
 	SessionKey string `json:"session_key"`
 	Action     string `json:"action"`
 	ReplyCtx   string `json:"reply_ctx"`
+	UserID     string `json:"user_id,omitempty"`
+	UserName   string `json:"user_name,omitempty"`
 }
 
 type wireMessageRecall struct {
@@ -179,15 +183,23 @@ func joinURL(base, path string) string {
 }
 
 func buildRegisterPayload(name, project, transport string) wireRegister {
+	return buildRegisterPayloadWithOptions(name, project, transport, false)
+}
+
+func buildRegisterPayloadWithOptions(name, project, transport string, attachmentHandles bool) wireRegister {
+	metadata := map[string]any{
+		"protocol_version": protocolVersion,
+	}
+	if attachmentHandles {
+		metadata[capAttachmentHandles] = true
+	}
 	return wireRegister{
 		Type:      "register",
 		Platform:  name,
 		Client:    "cc-connect",
 		Project:   project,
 		Transport: transport,
-		Metadata: map[string]any{
-			"protocol_version": protocolVersion,
-		},
+		Metadata:  metadata,
 	}
 }
 

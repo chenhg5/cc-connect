@@ -19,7 +19,12 @@ export type BridgeIncoming =
 export interface BridgeConfig {
   port: number;
   path: string;
-  token: string;
+}
+
+export interface BridgeConfigResult {
+  config: BridgeConfig | null;
+  unavailable?: 'disabled' | 'start-failed' | 'management-error';
+  detail?: string;
 }
 
 export type BridgeStatus = 'connecting' | 'registering' | 'connected' | 'disconnected' | 'error';
@@ -28,11 +33,13 @@ export interface UseBridgeSocketOptions {
   bridgeCfg: BridgeConfig | null;
   platformName?: string;
   sessionKey: string;
+  /** Session of sessionKey to run messages in; empty means the active one. */
+  sessionId?: string;
   projectName?: string;
   onMessage: (msg: BridgeIncoming) => void;
 }
 
-export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, projectName, onMessage }: UseBridgeSocketOptions) {
+export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, sessionId, projectName, onMessage }: UseBridgeSocketOptions) {
   const wsRef = useRef<WebSocket | null>(null);
   const onMessageRef = useRef(onMessage);
   onMessageRef.current = onMessage;
@@ -50,23 +57,25 @@ export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, p
       type: 'message',
       msg_id: `web-${Date.now()}`,
       session_key: sessionKey,
+      session_id: sessionId || undefined,
       user_id: 'web-admin',
       user_name: 'Web Admin',
       content,
       reply_ctx: sessionKey,
       project: projectName || '',
     });
-  }, [send, sessionKey, projectName]);
+  }, [send, sessionKey, sessionId, projectName]);
 
   const sendCardAction = useCallback((action: string) => {
     send({
       type: 'card_action',
       session_key: sessionKey,
+      session_id: sessionId || undefined,
       action,
       reply_ctx: sessionKey,
       project: projectName || '',
     });
-  }, [send, sessionKey, projectName]);
+  }, [send, sessionKey, sessionId, projectName]);
 
   const sendPreviewAck = useCallback((refId: string, handle: string) => {
     send({ type: 'preview_ack', ref_id: refId, preview_handle: handle });
@@ -78,15 +87,25 @@ export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, p
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     // Use current page host:port so the request goes through the Vite/nginx proxy
     // instead of directly hitting the bridge port (which may not be reachable).
-    const wsUrl = `${proto}//${window.location.host}${bridgeCfg.path}?token=${encodeURIComponent(bridgeCfg.token)}`;
-
     let ws: WebSocket;
     let reconnectTimer: ReturnType<typeof setTimeout>;
     let alive = true;
 
-    const connect = () => {
+    const connect = async () => {
       if (!alive) return;
       setStatus('connecting');
+      let ticket: string;
+      try {
+        ({ ticket } = await api.post<{ ticket: string }>('/bridge-ticket'));
+      } catch {
+        if (alive) {
+          setStatus('error');
+          reconnectTimer = setTimeout(connect, 3000);
+        }
+        return;
+      }
+      if (!alive) return;
+      const wsUrl = `${proto}//${window.location.host}${bridgeCfg.path}?ticket=${encodeURIComponent(ticket)}`;
       ws = new WebSocket(wsUrl);
       wsRef.current = ws;
 
@@ -148,16 +167,20 @@ export function useBridgeSocket({ bridgeCfg, platformName = 'web', sessionKey, p
 }
 
 // Fetch bridge config from the management API status endpoint.
-export async function fetchBridgeConfig(): Promise<BridgeConfig | null> {
+export async function fetchBridgeConfig(): Promise<BridgeConfigResult> {
   try {
     const status = await api.get<any>('/status');
-    if (status.bridge?.enabled) {
-      return {
+    if (!status.bridge?.enabled) return { config: null, unavailable: 'disabled' };
+    if (!status.bridge.listening) {
+      return { config: null, unavailable: 'start-failed', detail: status.bridge.last_error || '' };
+    }
+    return {
+      config: {
         port: status.bridge.port,
         path: status.bridge.path,
-        token: status.bridge.token,
-      };
-    }
-  } catch { /* bridge not available */ }
-  return null;
+      },
+    };
+  } catch {
+    return { config: null, unavailable: 'management-error' };
+  }
 }

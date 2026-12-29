@@ -18,8 +18,12 @@ export interface Session {
   updated_at: string;
   history_count: number;
   last_message: LastMessage | null;
+	user_id?: string;
   user_name?: string;
+	chat_id?: string;
   chat_name?: string;
+	chat_type?: string;
+  agent_session_id?: string;
 }
 
 export interface SessionDetail extends Session {
@@ -27,10 +31,10 @@ export interface SessionDetail extends Session {
   history: { role: string; content: string; timestamp: string }[];
 }
 
-export const listSessions = (project: string) =>
-  api.get<{ sessions: Session[]; active_keys: Record<string, string> }>(`/projects/${project}/sessions`);
-export const getSession = (project: string, id: string, historyLimit?: number) =>
-  api.get<SessionDetail>(`/projects/${project}/sessions/${id}`, historyLimit ? { history_limit: String(historyLimit) } : undefined);
+export const listSessions = (project: string, signal?: AbortSignal) =>
+  api.get<{ sessions: Session[]; active_keys: Record<string, string> }>(`/projects/${project}/sessions`, undefined, signal);
+export const getSession = (project: string, id: string, historyLimit?: number, signal?: AbortSignal) =>
+  api.get<SessionDetail>(`/projects/${project}/sessions/${id}`, historyLimit ? { history_limit: String(historyLimit) } : undefined, signal);
 export const createSession = (project: string, body: { session_key: string; name?: string }) =>
   api.post(`/projects/${project}/sessions`, body);
 export const deleteSession = (project: string, id: string) => api.delete(`/projects/${project}/sessions/${id}`);

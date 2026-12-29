@@ -1,9 +1,11 @@
 package codex
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/chenhg5/cc-connect/core"
 )
@@ -43,29 +45,61 @@ func (s *appServerSession) handleAsyncUserInput(item map[string]any) bool {
 }
 
 func (s *appServerSession) SteerUserInput(prompt string) (bool, error) {
-	s.stateMu.Lock()
-	turnID := s.currentTurn
-	s.stateMu.Unlock()
-	if turnID == "" {
+	reported, expected, err := s.steerCurrentTurn(s.ctx, codexTurnInput(prompt, nil))
+	if expected == "" && err == nil {
 		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("codex app-server answer async question: %w", err)
+	}
+	if reported != expected {
+		return false, fmt.Errorf("codex app-server answer returned turn %q, want %q", reported, expected)
+	}
+	return true, nil
+}
+
+// steerCurrentTurn posts input into the turn that is currently in flight.
+//
+// It returns the turn id the harness reported together with the turn id that was
+// asked for, so callers can check the input reached the turn the user was
+// watching. When no turn is in flight both ids are empty and the error is nil.
+//
+// ctx only bounds how long acceptance is awaited, not the model run. The error
+// is returned unwrapped so callers can classify it and add their own context.
+func (s *appServerSession) steerCurrentTurn(ctx context.Context, input []map[string]any) (string, string, error) {
+	s.stateMu.Lock()
+	expected := s.currentTurn
+	s.stateMu.Unlock()
+	if expected == "" {
+		return "", "", nil
 	}
 	params := map[string]any{
 		"threadId":       s.CurrentSessionID(),
-		"expectedTurnId": turnID,
-		"input": []map[string]any{{
-			"type": "text", "text": prompt, "text_elements": []any{},
-		}},
+		"expectedTurnId": expected,
+		"input":          input,
 	}
-	var response struct {
-		TurnID string `json:"turnId"`
+	timeout := appServerRequestTimeout
+	if deadline, ok := ctx.Deadline(); ok {
+		if remaining := time.Until(deadline); remaining < timeout {
+			timeout = remaining
+		}
 	}
-	if err := s.request("turn/steer", params, &response); err != nil {
-		return false, fmt.Errorf("codex app-server answer async question: %w", err)
+	var response turnSteerResponse
+	if err := s.requestWithTimeout("turn/steer", params, &response, timeout); err != nil {
+		if isStaleSteerTurnError(err) {
+			s.stateMu.Lock()
+			if s.currentTurn == expected {
+				// A turn can finish before its delayed turn/start response is
+				// installed. Do not strand every later message on a stale ID;
+				// the next user message gets a normal turn/start instead.
+				s.currentTurn = ""
+				s.turnRevision++
+			}
+			s.stateMu.Unlock()
+		}
+		return "", expected, err
 	}
-	if response.TurnID != turnID {
-		return false, fmt.Errorf("codex app-server answer returned turn %q, want %q", response.TurnID, turnID)
-	}
-	return true, nil
+	return response.TurnID, expected, nil
 }
 
 var _ core.UserInputSteerer = (*appServerSession)(nil)

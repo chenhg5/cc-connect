@@ -11,6 +11,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/chenhg5/cc-connect/core"
 )
 
 type pollTransport struct {
@@ -22,9 +24,10 @@ type pollTransport struct {
 	sendPath   string
 	timeout    time.Duration
 
-	mu        sync.RWMutex
-	caps      map[string]bool
-	client    *http.Client
+	mu                sync.RWMutex
+	caps              map[string]bool
+	attachmentHandles bool
+	client            *http.Client
 	cancel    context.CancelFunc
 	onInbound inboundHandler
 
@@ -69,6 +72,12 @@ func (t *pollTransport) setCaps(caps map[string]bool) {
 	t.mu.Unlock()
 }
 
+func (t *pollTransport) setAttachmentHandles(enabled bool) {
+	t.mu.Lock()
+	t.attachmentHandles = enabled
+	t.mu.Unlock()
+}
+
 func (t *pollTransport) Start(ctx context.Context, onInbound inboundHandler) error {
 	t.onInbound = onInbound
 	caps, err := t.register(ctx)
@@ -90,7 +99,10 @@ func (t *pollTransport) Stop() error {
 }
 
 func (t *pollTransport) register(ctx context.Context) (map[string]bool, error) {
-	body, err := json.Marshal(buildRegisterPayload(t.name, t.project, "long_poll"))
+	t.mu.RLock()
+	attachmentHandles := t.attachmentHandles
+	t.mu.RUnlock()
+	body, err := json.Marshal(buildRegisterPayloadWithOptions(t.name, t.project, "long_poll", attachmentHandles))
 	if err != nil {
 		return nil, err
 	}
@@ -111,7 +123,7 @@ func (t *pollTransport) register(ctx context.Context) (map[string]bool, error) {
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("cloud_web: register HTTP %d: %s", resp.StatusCode, string(raw))
+		return nil, core.HTTPError("cloud_web: register", resp.StatusCode, raw, t.token)
 	}
 	return parseRegisterAck(raw)
 }
@@ -159,7 +171,7 @@ func (t *pollTransport) pollOnce(ctx context.Context) error {
 		return err
 	}
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("cloud_web: events HTTP %d: %s", resp.StatusCode, string(raw))
+		return core.HTTPError("cloud_web: events", resp.StatusCode, raw, t.token)
 	}
 	return t.dispatchBatch(raw)
 }
@@ -251,7 +263,7 @@ func (t *pollTransport) Send(ctx context.Context, msg map[string]any) error {
 	defer func() { _ = resp.Body.Close() }()
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode >= 300 {
-		return fmt.Errorf("cloud_web: send HTTP %d: %s", resp.StatusCode, string(raw))
+		return core.HTTPError("cloud_web: send", resp.StatusCode, raw, t.token)
 	}
 	// Handle inline preview_ack in send response.
 	var ack wirePreviewAck

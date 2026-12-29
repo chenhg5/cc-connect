@@ -3,10 +3,26 @@ package core
 import (
 	"context"
 	"fmt"
+	"log/slog"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
+
+func TestStaleAskQuestionLogOmitsCallbackContent(t *testing.T) {
+	const sentinel = "SENTINEL_ASK_CALLBACK_CONTENT"
+	logs := &synchronizedLogBuffer{}
+	previous := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(previous) })
+	e := newTestEngine()
+	p := &stubPlatformEngine{n: "test"}
+	e.dropStaleAskQuestionCallback(p, &Message{SessionKey: "test:user", ReplyCtx: "ctx"}, sentinel)
+	if strings.Contains(logs.String(), sentinel) {
+		t.Fatal("stale callback log exposed content")
+	}
+}
 
 // askqJourneySession is a busy agent session the test drives event by event,
 // recording both prompts and AskUserQuestion answers sent to the agent.
@@ -88,6 +104,10 @@ func TestCUJ_C7_StaleAskQuestionClickNotSentToAgent(t *testing.T) {
 	// tap would be drained first and sent to the agent before this one.
 	session.events <- Event{Type: EventResult, Content: "task done", Done: true}
 	env.waitFor("turn result", 3*time.Second, func() bool { return env.sentContains("task done") })
+	// The result reply is sent before the worker releases the session lock.
+	// Wait for that worker to finish before starting the next user turn.
+	active := e.sessions.GetOrCreateActive("test:asker")
+	env.waitFor("completed turn idle", 3*time.Second, func() bool { return !active.Busy() })
 	send("next task")
 	env.waitFor("next task sent", 3*time.Second, func() bool { return len(session.prompts()) >= 2 })
 	if got, want := fmt.Sprint(session.prompts()), fmt.Sprint([]string{"do the task", "next task"}); got != want {

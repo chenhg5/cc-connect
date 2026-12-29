@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -9,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,10 +19,12 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	ccconnect "github.com/chenhg5/cc-connect"
 	"github.com/chenhg5/cc-connect/config"
 	"github.com/chenhg5/cc-connect/core"
 	"github.com/chenhg5/cc-connect/daemon"
+	"golang.org/x/term"
 	// Agent and platform imports are in separate plugin_*.go files
 	// controlled by build tags. See Makefile for selective compilation.
 )
@@ -59,6 +63,16 @@ func resolveResetOnIdle(configured *int) (time.Duration, bool) {
 	return time.Duration(defaultResetOnIdleMins) * time.Minute, true
 }
 
+// applyAgentSessionIdleTimeout distinguishes an omitted setting from zero
+// both at startup and after a live reload.
+func applyAgentSessionIdleTimeout(engine *core.Engine, configured *int) {
+	if configured == nil {
+		engine.ResetAgentSessionIdleTimeout()
+		return
+	}
+	engine.SetAgentSessionIdleTimeout(time.Duration(*configured) * time.Minute)
+}
+
 // logSizeSource describes where the resolved log size came from, so the
 // caller can log it and operators can audit the active setting without
 // grepping systemd/launchd definitions.
@@ -80,7 +94,7 @@ func resolveLogMaxSize(flagValue string) (int64, logSizeSource) {
 	if strings.TrimSpace(flagValue) != "" {
 		n, err := daemon.ParseLogSize(flagValue)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring --log-max-size=%q: %v\n", flagValue, err)
+			slog.Warn("ignoring invalid log size", "value", flagValue, "error", err)
 		} else {
 			return n, logSizeSourceFlag
 		}
@@ -88,7 +102,7 @@ func resolveLogMaxSize(flagValue string) (int64, logSizeSource) {
 	if v := os.Getenv("CC_LOG_MAX_SIZE"); v != "" {
 		n, err := daemon.ParseLogSize(v)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring CC_LOG_MAX_SIZE=%q: %v\n", v, err)
+			slog.Warn("ignoring invalid log size environment", "value", v, "error", err)
 		} else {
 			return n, logSizeSourceEnv
 		}
@@ -136,7 +150,7 @@ func resolveLogMaxBackups(flagValue string) (int, logBackupsSource) {
 	if strings.TrimSpace(flagValue) != "" {
 		n, err := daemon.ParseLogBackups(flagValue)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring --log-max-backups=%q: %v\n", flagValue, err)
+			slog.Warn("ignoring invalid log backup count", "value", flagValue, "error", err)
 		} else {
 			return n, logBackupsSourceFlag
 		}
@@ -144,7 +158,7 @@ func resolveLogMaxBackups(flagValue string) (int, logBackupsSource) {
 	if v := os.Getenv("CC_LOG_MAX_BACKUPS"); v != "" {
 		n, err := daemon.ParseLogBackups(v)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "warning: ignoring CC_LOG_MAX_BACKUPS=%q: %v\n", v, err)
+			slog.Warn("ignoring invalid log backup environment", "value", v, "error", err)
 		} else {
 			return n, logBackupsSourceEnv
 		}
@@ -184,7 +198,7 @@ func resolveMaxAttachmentSize(cfg *config.Config) int64 {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
 			return n << 20
 		}
-		fmt.Fprintf(os.Stderr, "warning: ignoring CC_MAX_ATTACHMENT_SIZE_MB=%q: must be a positive integer (MiB)\n", v)
+		slog.Warn("ignoring invalid attachment size environment", "value", v)
 	}
 	if cfg != nil && cfg.MaxAttachmentSizeMB > 0 {
 		return int64(cfg.MaxAttachmentSizeMB) << 20
@@ -238,34 +252,61 @@ func main() {
 		return
 	}
 
+	rootOpts, flagDiag, err := parseRootCLIOptionsWithDiagnostics(os.Args[1:])
+	logFile := os.Getenv("CC_LOG_FILE")
+	// A console is eligible for detailed diagnostics only when it is the
+	// actual terminal sink and no managed log file was requested.
+	consoleDetails := logFile == "" && term.IsTerminal(int(os.Stderr.Fd()))
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			printUsage()
+			return
+		}
+		if consoleDetails {
+			if flagDiag != "" {
+				fmt.Fprint(os.Stderr, flagDiag)
+				if !strings.HasSuffix(flagDiag, "\n") {
+					fmt.Fprintln(os.Stderr)
+				}
+			}
+			printUsage()
+		} else {
+			setupLogger("info", os.Stderr, false)
+			slog.Error("invalid command line flags", "startup_cause", "invalid_cli_flags")
+		}
+		os.Exit(2)
+	}
+	if rootOpts.showVersion {
+		fmt.Printf("cc-connect %s\ncommit:  %s\nbuilt:   %s\n", version, commit, buildTime)
+		return
+	}
+
+	// Offline diagnostics must not inherit network or log-file side effects
+	// from normal startup, including in release builds and daemon environments.
+	if isOfflineDoctorCommand(rootOpts.args) && runTopLevelCommand(rootOpts.args) {
+		return
+	}
+
+	var logWriter io.Writer = os.Stderr
+	setupLogger("info", logWriter, consoleDetails)
 	checkUpdateAsync()
 	// When started as a daemon (CC_LOG_FILE set), redirect logs to a rotating file.
-	// Log file setup happens before flag.Parse() so the rotating writer is in
-	// place before any slog output. To still honour --log-max-size, we
-	// pre-scan os.Args here for the flag value; this is a small, deliberate
-	// duplication of flag parsing for one well-known key.
-	var logWriter io.Writer
+	// Pure CLI queries exit above before opening files or checking updates.
+	// Set up the writer before runtime slog output; retain the existing
+	// flag/environment precedence for log limits.
 	var logCloser io.Closer
-	if logFile := os.Getenv("CC_LOG_FILE"); logFile != "" {
+	if logFile != "" {
 		maxSize, maxSizeSrc := resolveLogMaxSize(preScanLogMaxSizeFlag(os.Args[1:]))
 		maxBackups, maxBackupsSrc := resolveLogMaxBackups(preScanLogMaxBackupsFlag(os.Args[1:]))
-		fmt.Fprintf(os.Stderr, "log: redirecting to %s with max_size=%d bytes (source: %s), max_backups=%d (source: %s)\n", logFile, maxSize, maxSizeSrc, maxBackups, maxBackupsSrc)
+		fmt.Fprintf(os.Stderr, "log: redirecting output with max_size=%d bytes (source: %s), max_backups=%d (source: %s)\n", maxSize, maxSizeSrc, maxBackups, maxBackupsSrc)
 		w, err := daemon.NewRotatingWriter(logFile, maxSize, maxBackups)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "failed to open log file %s: %v\n", logFile, err)
+			fmt.Fprintln(os.Stderr, "failed to open log file")
 			os.Exit(1)
 		}
 		logWriter = w
 		logCloser = w
-		slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: slog.LevelInfo})))
-	}
-
-	rootOpts, err := parseRootCLIOptions(os.Args[1:])
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return
-		}
-		os.Exit(2)
+		setupLogger("info", logWriter, false)
 	}
 
 	// Cross-check: the rotating-writer setup above consumed a pre-scanned
@@ -273,16 +314,11 @@ func main() {
 	// values surface a clear warning.
 	if strings.TrimSpace(rootOpts.logMaxSize) != "" {
 		if _, err := daemon.ParseLogSize(rootOpts.logMaxSize); err != nil {
-			fmt.Fprintf(os.Stderr, "warning: --log-max-size=%q: %v\n", rootOpts.logMaxSize, err)
+			slog.Warn("ignoring invalid parsed log size", "value", rootOpts.logMaxSize, "error", err)
 		}
 	}
 	if rootOpts.logMaxBackups < 0 {
 		fmt.Fprintf(os.Stderr, "warning: --log-max-backups=%d must be >= 0 (0 means use env/default)\n", rootOpts.logMaxBackups)
-	}
-
-	if rootOpts.showVersion {
-		fmt.Printf("cc-connect %s\ncommit:  %s\nbuilt:   %s\n", version, commit, buildTime)
-		return
 	}
 
 	if runTopLevelCommand(rootOpts.args) {
@@ -290,7 +326,7 @@ func main() {
 	}
 
 	if err := validateNoExtraTopLevelArgs(rootOpts.args); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n\n", err)
+		slog.Error("invalid command arguments", "error", err)
 		printUsage()
 		os.Exit(1)
 	}
@@ -312,25 +348,27 @@ func main() {
 	// Acquire instance lock to prevent duplicate processes
 	instanceLock, err := AcquireInstanceLock(configPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		fmt.Fprintf(os.Stderr, "Use --force to kill the existing instance.\n")
+		slog.Error("cannot acquire instance lock", "startup_cause", instanceLockCause(err), "error", err)
+		if errors.Is(err, errInstanceLockHeld) {
+			fmt.Fprintln(os.Stderr, "Use --force to kill the existing instance.")
+		}
 		os.Exit(1)
 	}
 	slog.Info("acquired instance lock", "path", instanceLock.Path())
 
 	if _, err := os.Stat(configPath); os.IsNotExist(err) {
 		if err := bootstrapConfig(configPath); err != nil {
-			fmt.Fprintf(os.Stderr, "Error creating config: %v\n", err)
+			slog.Error("cannot create configuration", "error", err)
 			os.Exit(1)
 		}
-		fmt.Printf("Created default config at %s\n", configPath)
+		slog.Info("created default configuration")
 		fmt.Println("Please edit this file to add your agent and platform credentials, then run cc-connect again.")
 		os.Exit(0)
 	}
 
 	cfg, err := config.Load(configPath)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error loading config (%s): %v\n", configPath, err)
+		slog.Error("cannot load configuration", "startup_cause", configLoadCause(err), "path", configPath, "error", err)
 		os.Exit(1)
 	}
 
@@ -338,13 +376,13 @@ func main() {
 	slog.Info("config loaded", "path", configPath)
 
 	if len(cfg.Projects) == 0 {
-		fmt.Fprintf(os.Stderr, "Error: no projects configured in %s\n", configPath)
+		slog.Error("no projects configured")
 		fmt.Fprintln(os.Stderr, "Add at least one [[project]] section to your config.toml, or run:")
 		fmt.Fprintln(os.Stderr, "  cc-connect init")
 		os.Exit(1)
 	}
 
-	setupLogger(cfg.Log.Level, logWriter)
+	setupLogger(cfg.Log.Level, logWriter, consoleDetails)
 
 	// run_as_user preflight + isolation audit. MUST run before any engine
 	// or agent is constructed. If any project fails, abort startup
@@ -357,6 +395,13 @@ func main() {
 
 	engines := make([]*core.Engine, 0, len(cfg.Projects))
 	effectiveWorkDirs := make([]string, 0, len(cfg.Projects))
+	cleanupStartup := func() {
+		stopEngines(engines)
+		instanceLock.Release()
+		if logCloser != nil {
+			_ = logCloser.Close()
+		}
+	}
 
 	for _, proj := range cfg.Projects {
 		// Inject project-level run_as_user / run_as_env into the agent's
@@ -371,7 +416,7 @@ func main() {
 				proj.Agent.Options["run_as_env"] = proj.RunAsEnv
 			}
 		}
-		agent, err := core.CreateAgent(proj.Agent.Type, buildAgentOptions(cfg.DataDir, proj))
+		agent, err := core.CreateAgent(proj.Agent.Type, buildAgentOptions(cfg.DataDir, cfg.Language, proj))
 		if err != nil {
 			slog.Error("failed to create agent", "project", proj.Name, "error", err)
 			os.Exit(1)
@@ -421,7 +466,7 @@ func main() {
 		engine := core.NewEngine(proj.Name, agent, platforms, sessionFile, lang)
 		// Wire display settings including show_context_indicator and reply_footer
 		// Global [display] config can be overridden by project-level settings
-		_, _, _, _, _, showCtx, showFooter, _ := config.EffectiveDisplay(cfg, &proj)
+		mode, thinkingMessages, toolMessages, _, _, showCtx, showFooter, _ := config.EffectiveDisplay(cfg, &proj)
 		engine.SetShowContextIndicator(showCtx)
 		showWorkdir := true
 		if proj.ShowWorkdirIndicator != nil {
@@ -429,6 +474,18 @@ func main() {
 		}
 		engine.SetShowWorkdirIndicator(showWorkdir)
 		engine.SetReplyFooterEnabled(showFooter)
+		var statusFooterPlatforms []string
+		for _, p := range platforms {
+			if _, ok := p.(core.StatusFooterSender); ok {
+				statusFooterPlatforms = append(statusFooterPlatforms, p.Name())
+			}
+		}
+		slog.Info("effective display settings",
+			"project", proj.Name, "mode", mode,
+			"thinking_messages", thinkingMessages, "tool_messages", toolMessages,
+			"reply_footer", showFooter, "show_context_indicator", showCtx,
+			"show_workdir_indicator", showWorkdir,
+			"status_footer_platforms", statusFooterPlatforms)
 		engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
 		engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 		engine.SetBaseWorkDir(workDir)
@@ -444,6 +501,11 @@ func main() {
 			}
 			if err := os.MkdirAll(baseDir, 0o755); err != nil {
 				slog.Error("failed to create base_dir", "path", baseDir, "err", err)
+				if len(proj.Platforms) == 0 {
+					stopEngines([]*core.Engine{engine})
+					cleanupStartup()
+					os.Exit(1)
+				}
 				continue
 			}
 			bindingStore := filepath.Join(cfg.DataDir, "workspace_bindings.json")
@@ -509,7 +571,7 @@ func main() {
 
 		// Wire global custom commands
 		for _, c := range cfg.Commands {
-			engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config")
+			engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config", c.Quiet)
 		}
 
 		// Wire command persistence callbacks
@@ -543,6 +605,7 @@ func main() {
 
 		// Wire admin allowlist for privileged commands
 		engine.SetAdminFrom(proj.AdminFrom)
+		applyPermissionReview(engine, proj.PermissionReview)
 
 		// Wire per-user role-based policies
 		if proj.Users != nil {
@@ -562,6 +625,7 @@ func main() {
 				ToolMessages:     tool,
 				HistoryMaxLen:    &historyMaxLen,
 				HideAgentFooter:  hideAgentFooter,
+				Narration:        config.EffectiveNarration(cfg, &proj),
 			})
 		}
 
@@ -612,6 +676,13 @@ func main() {
 			if cfg.StreamPreview.DisabledPlatforms != nil {
 				spcfg.DisabledPlatforms = cfg.StreamPreview.DisabledPlatforms
 			}
+			if cfg.StreamPreview.StopBehavior != nil {
+				if !core.StopBehaviorIsValid(*cfg.StreamPreview.StopBehavior) {
+					slog.Error("invalid [stream_preview] stop_behavior: expected discard or freeze", "value", *cfg.StreamPreview.StopBehavior)
+					os.Exit(1)
+				}
+				spcfg.StopBehavior = *cfg.StreamPreview.StopBehavior
+			}
 			engine.SetStreamPreviewCfg(spcfg)
 		}
 
@@ -640,6 +711,7 @@ func main() {
 				})
 			}
 		}
+		applyDedupConfig(cfg, engine)
 		// Wire outgoing rate limiting
 		{
 			var maxPS float64
@@ -697,10 +769,19 @@ func main() {
 			engine.SetMaxTurnTime(time.Duration(*cfg.MaxTurnTimeMins) * time.Minute)
 		}
 
+		// Wire the /stop hook event. Unset keeps the historical default
+		// ("session.ended"); "turn.cancelled" opts in to the precise event.
+		if v := strings.TrimSpace(cfg.StopHookEvent); v != "" {
+			engine.SetStopHookEvent(core.HookEventType(strings.ToLower(v)))
+		}
+
 		// Wire queue depth
 		if cfg.Queue.MaxDepth != nil && *cfg.Queue.MaxDepth > 0 {
 			engine.SetMaxQueuedMessages(*cfg.Queue.MaxDepth)
 		}
+
+		// Wire background conversation lanes (/bg, /fg).
+		engine.SetBackgroundConfig(cfg.Background.Resolve())
 
 		// Wire auto-compress settings
 		if proj.AutoCompress.Enabled != nil && *proj.AutoCompress.Enabled {
@@ -713,26 +794,26 @@ func main() {
 				maxTokens = 12000
 			}
 			engine.SetAutoCompressConfigWithSource(true, maxTokens, minGap, proj.AutoCompress.AllowHeuristic)
+			engine.SetAutoCompressOverheadTokens(resolveAutoCompressOverheadTokens(proj.AutoCompress.OverheadTokens))
 		}
+		applyHistoryBootstrapConfig(&proj, engine)
 		resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 		engine.SetResetOnIdle(resetIdle)
+		engine.SetModelScope(proj.ModelScope)
+		engine.SetAutoNameSessions(proj.AutoNameSessions)
 		if defaulted {
 			slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 				"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 		}
-		if proj.AgentSessionIdleTimeoutMins != nil {
-			mins := *proj.AgentSessionIdleTimeoutMins
-			if mins <= 0 {
-				engine.SetAgentSessionIdleTimeout(0)
-			} else {
-				engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
-			}
-		}
+		applyAgentSessionIdleTimeout(engine, proj.AgentSessionIdleTimeoutMins)
+
+		engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 		// Wire sender injection
 		if proj.InjectSender != nil {
 			engine.SetInjectSender(*proj.InjectSender)
 		}
+		applySentAtConfig(engine, &proj)
 
 		// Wire speech-to-text if enabled
 		if cfg.Speech.Enabled {
@@ -1034,7 +1115,7 @@ func main() {
 	}
 	// Only exit if ALL engines failed to start
 	if len(startErrors) > 0 && len(startErrors) == len(engines) {
-		slog.Error("all engines failed to start, exiting")
+		slog.Error("all engines failed to start, exiting", "startup_cause", "all_engines_failed")
 		os.Exit(1)
 	}
 
@@ -1052,34 +1133,22 @@ func main() {
 
 	heartbeatSched.Start()
 
-	// Start bridge server if enabled
-	var bridgeSrv *core.BridgeServer
-	if cfg.Bridge.Enabled != nil && *cfg.Bridge.Enabled {
-		port := cfg.Bridge.Port
-		if port <= 0 {
-			port = 9810
+	stopSchedulers := func() {
+		heartbeatSched.Stop()
+		if timerSched != nil {
+			timerSched.Stop()
 		}
-		path := cfg.Bridge.Path
-		if path == "" {
-			path = "/bridge/ws"
+		if cronSched != nil {
+			cronSched.Stop()
 		}
-		// Check insecure flag for local development mode
-		insecure := cfg.Bridge.Insecure != nil && *cfg.Bridge.Insecure
-		if insecure {
-			bridgeSrv = core.NewBridgeServerInsecure(port, cfg.Bridge.Token, path, cfg.Bridge.CORSOrigins)
-		} else {
-			bridgeSrv = core.NewBridgeServer(port, cfg.Bridge.Token, path, cfg.Bridge.CORSOrigins)
-		}
-		if bridgeSrv == nil {
-			slog.Error("bridge: failed to create server - token is required (or set insecure=true for local dev)")
-			os.Exit(1)
-		}
-		for i, e := range engines {
-			bp := bridgeSrv.NewPlatform(cfg.Projects[i].Name)
-			bridgeSrv.RegisterEngine(cfg.Projects[i].Name, e, bp)
-			e.AddPlatform(bp)
-		}
-		bridgeSrv.Start()
+	}
+
+	bridgeSrv, err := startBridge(cfg, engines)
+	if err != nil {
+		logBridgeStartError(err)
+		stopSchedulers()
+		cleanupStartup()
+		os.Exit(1)
 	}
 
 	// Start webhook server if enabled
@@ -1170,7 +1239,15 @@ func main() {
 			}
 			return config.AddPlatformToProject(projectName, config.PlatformConfig{Type: platType, Options: opts}, workDir, agentType)
 		})
-		mgmtSrv.SetRemoveProject(config.RemoveProject)
+		mgmtSrv.SetRemoveProject(func(projectName string) error {
+			if err := config.RemoveProject(projectName); err != nil {
+				if errors.Is(err, config.ErrLastProject) {
+					return core.ErrLastProject
+				}
+				return err
+			}
+			return nil
+		})
 		mgmtSrv.SetSaveProjectSettings(func(name string, u core.ProjectSettingsUpdate) error {
 			return config.SaveProjectSettings(name, config.ProjectSettingsUpdate{
 				Language:             u.Language,
@@ -1191,6 +1268,7 @@ func main() {
 		mgmtSrv.SetGetProjectConfig(config.GetProjectConfigDetails)
 		mgmtSrv.SetSaveProviderRefs(config.SaveProviderRefs)
 		mgmtSrv.SetConfigFilePath(configPath)
+		mgmtSrv.SetRedactedConfigView(config.RedactedConfigView)
 		mgmtSrv.SetGetGlobalSettings(config.GetGlobalSettings)
 		mgmtSrv.SetSaveGlobalSettings(func(updates map[string]any) error {
 			u := config.GlobalSettingsUpdate{}
@@ -1236,6 +1314,13 @@ func main() {
 				iv := int(v)
 				u.RateLimitWindow = &iv
 			}
+			if v, ok := updates["background_enabled"].(bool); ok {
+				u.BackgroundEnabled = &v
+			}
+			if v, ok := updates["background_max_tasks"].(float64); ok {
+				iv := int(v)
+				u.BackgroundMaxTasks = &iv
+			}
 			return config.SaveGlobalSettings(u)
 		})
 		mgmtSrv.SetListGlobalProviders(func() ([]core.GlobalProviderInfo, error) {
@@ -1252,8 +1337,11 @@ func main() {
 		mgmtSrv.SetAddGlobalProvider(func(info core.GlobalProviderInfo) error {
 			return config.AddGlobalProvider(globalProviderToConfig(info))
 		})
-		mgmtSrv.SetUpdateGlobalProvider(func(name string, info core.GlobalProviderInfo) error {
-			return config.UpdateGlobalProvider(name, globalProviderToConfig(info))
+		mgmtSrv.SetUpdateGlobalProvider(func(name string, info core.GlobalProviderInfo, p core.ProviderUpdatePresence) error {
+			return config.UpdateGlobalProviderWithPresence(name, globalProviderToConfig(info), config.ProviderUpdatePresence{
+				APIKey: p.APIKey, Env: p.Env, BaseURL: p.BaseURL, Endpoints: p.Endpoints,
+				Codex: p.Codex, CodexHTTPHeaders: p.CodexHTTPHeaders, CodexEnvKey: p.CodexEnvKey,
+			})
 		})
 		mgmtSrv.SetRemoveGlobalProvider(func(name string) error {
 			return config.RemoveGlobalProvider(name)
@@ -1346,21 +1434,11 @@ func main() {
 	if webhookSrv != nil {
 		webhookSrv.Stop()
 	}
-	heartbeatSched.Stop()
-	if timerSched != nil {
-		timerSched.Stop()
-	}
-	if cronSched != nil {
-		cronSched.Stop()
-	}
+	stopSchedulers()
 	if apiSrv != nil {
 		apiSrv.Stop()
 	}
-	for _, e := range engines {
-		if err := e.Stop(); err != nil {
-			slog.Error("shutdown error", "error", err)
-		}
-	}
+	stopEngines(engines)
 	if logCloser != nil {
 		logCloser.Close()
 	}
@@ -1393,6 +1471,14 @@ func main() {
 	slog.Info("bye")
 }
 
+func stopEngines(engines []*core.Engine) {
+	for _, e := range engines {
+		if err := e.Stop(); err != nil {
+			slog.Error("shutdown error", "error", err)
+		}
+	}
+}
+
 func runTopLevelCommand(args []string) bool {
 	if len(args) == 0 {
 		return false
@@ -1417,9 +1503,15 @@ type rootCLIOptions struct {
 }
 
 func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
+	opts, _, err := parseRootCLIOptionsWithDiagnostics(args)
+	return opts, err
+}
+
+func parseRootCLIOptionsWithDiagnostics(args []string) (rootCLIOptions, string, error) {
 	fs := flag.NewFlagSet(os.Args[0], flag.ContinueOnError)
-	fs.SetOutput(os.Stderr)
-	fs.Usage = printUsage
+	var diagBuf bytes.Buffer
+	fs.SetOutput(&diagBuf)
+	fs.Usage = func() {}
 
 	configPath := fs.String("config", "", "path to config file (default: ./config.toml or ~/.cc-connect/config.toml)")
 	force := fs.Bool("force", false, "kill any existing instance with the same config before starting")
@@ -1430,7 +1522,7 @@ func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
 	showVersion := fs.Bool("version", false, "print version and exit")
 
 	if err := fs.Parse(args); err != nil {
-		return rootCLIOptions{}, err
+		return rootCLIOptions{}, diagBuf.String(), err
 	}
 
 	return rootCLIOptions{
@@ -1442,7 +1534,7 @@ func parseRootCLIOptions(args []string) (rootCLIOptions, error) {
 		logMaxBackups:  *logMaxBackups,
 		showVersion:    *showVersion,
 		args:           fs.Args(),
-	}, nil
+	}, diagBuf.String(), nil
 }
 
 func validateNoExtraTopLevelArgs(args []string) error {
@@ -1640,7 +1732,7 @@ work_dir = "/path/to/your/project"
 mode = "default"
 # model = "claude-sonnet-4-20250514"
 
-# --- Choose at least one platform below ---
+# --- Choose a messaging platform below, or enable [bridge] ---
 
 # Feishu / Lark (WebSocket, no public IP needed)
 [[projects.platforms]]
@@ -1648,7 +1740,7 @@ type = "feishu"
 
 [projects.platforms.options]
 app_id = "your-feishu-app-id"
-app_secret = "your-feishu-app-secret"
+app_secret = "" # set your Feishu app secret before starting
 
 # For more platforms (DingTalk, Telegram, Slack, Discord, LINE, WeChat Work)
 # see: https://github.com/chenhg5/cc-connect/blob/main/config.example.toml
@@ -1690,6 +1782,8 @@ Flags:
   --help             Show this help message
 
 Commands:
+  doctor             Offline five-stage preflight (--config, --project, --format json)
+
   daemon             Manage cc-connect as a background service (systemd/launchd/schtasks)
     install          Install and start the daemon service
     uninstall        Remove the daemon service
@@ -1765,7 +1859,41 @@ Examples:
 `, v, updateHint)
 }
 
-func setupLogger(level string, w io.Writer) {
+var errInstanceLockHeld = errors.New("another cc-connect instance is already running")
+
+func instanceLockCause(err error) string {
+	switch {
+	case errors.Is(err, errInstanceLockHeld):
+		return "lock_held"
+	case errors.Is(err, os.ErrPermission):
+		return "lock_permission_denied"
+	default:
+		return "lock_unavailable"
+	}
+}
+
+func configLoadCause(err error) string {
+	var parseErr toml.ParseError
+	var pathErr *os.PathError
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		return "config_not_found"
+	case errors.Is(err, os.ErrPermission):
+		return "config_permission_denied"
+	case errors.As(err, &parseErr):
+		return "config_parse_error"
+	case errors.As(err, &pathErr):
+		return "config_read_error"
+	default:
+		return "config_invalid"
+	}
+}
+
+func setupLogger(level string, w io.Writer, consoleDetails bool) {
+	slog.SetDefault(newOperationalLogger(level, w, consoleDetails))
+}
+
+func newOperationalLogger(level string, w io.Writer, consoleDetails bool) *slog.Logger {
 	var logLevel slog.Level
 	switch level {
 	case "debug":
@@ -1777,12 +1905,25 @@ func setupLogger(level string, w io.Writer) {
 	default:
 		logLevel = slog.LevelInfo
 	}
-	if w == nil {
-		w = os.Stdout
+	options := &slog.HandlerOptions{Level: logLevel, AddSource: true}
+	if !consoleDetails {
+		options.ReplaceAttr = core.OperationalLogAttr
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{
-		Level: logLevel,
-	})))
+	return slog.New(slog.NewTextHandler(w, options))
+}
+
+func applyDedupConfig(cfg *config.Config, engine *core.Engine) {
+	enabled := cfg.Dedup.Enabled == nil || *cfg.Dedup.Enabled
+	windowSecs := 30
+	if cfg.Dedup.WindowSecs != nil && *cfg.Dedup.WindowSecs > 0 {
+		windowSecs = *cfg.Dedup.WindowSecs
+	}
+	engine.SetDedupConfig(enabled, time.Duration(windowSecs)*time.Second)
+}
+
+func applyHistoryBootstrapConfig(proj *config.ProjectConfig, engine *core.Engine) {
+	enabled := proj.HistoryBootstrap.Enabled == nil || *proj.HistoryBootstrap.Enabled
+	engine.SetHistoryBootstrap(enabled, derefInt(proj.HistoryBootstrap.MaxEntries), derefInt(proj.HistoryBootstrap.MaxTokens))
 }
 
 // reloadConfig re-reads config.toml and applies hot-reloadable settings
@@ -1824,6 +1965,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		ToolMessages:     tool,
 		HistoryMaxLen:    &historyMaxLen,
 		HideAgentFooter:  hideAgentFooter,
+		Narration:        config.EffectiveNarration(cfg, proj),
 	})
 	result.DisplayUpdated = true
 
@@ -1847,27 +1989,22 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 			maxTokens = 12000
 		}
 		engine.SetAutoCompressConfigWithSource(true, maxTokens, minGap, proj.AutoCompress.AllowHeuristic)
+		engine.SetAutoCompressOverheadTokens(resolveAutoCompressOverheadTokens(proj.AutoCompress.OverheadTokens))
 	} else {
 		engine.SetAutoCompressConfig(false, 0, 0)
 	}
+	applyHistoryBootstrapConfig(proj, engine)
 	resetIdle, defaulted := resolveResetOnIdle(proj.ResetOnIdleMins)
 	engine.SetResetOnIdle(resetIdle)
+	engine.SetModelScope(proj.ModelScope)
+	engine.SetAutoNameSessions(proj.AutoNameSessions)
 	if defaulted {
 		slog.Info("project: reset_on_idle_mins not set, applying default — set reset_on_idle_mins = 0 to opt out, see docs/usage.md",
 			"project", proj.Name, "default_minutes", defaultResetOnIdleMins)
 	}
-	if proj.AgentSessionIdleTimeoutMins != nil {
-		mins := *proj.AgentSessionIdleTimeoutMins
-		if mins <= 0 {
-			engine.SetAgentSessionIdleTimeout(0)
-		} else {
-			engine.SetAgentSessionIdleTimeout(time.Duration(mins) * time.Minute)
-		}
-	} else {
-		// A reload may remove this option after timers were scheduled; reset
-		// explicitly so those stale idle-close timers cannot fire later.
-		engine.SetAgentSessionIdleTimeout(0)
-	}
+	applyAgentSessionIdleTimeout(engine, proj.AgentSessionIdleTimeoutMins)
+
+	engine.SetBusyMessageMode(proj.BusyMessageMode)
 
 	// Reload instant reply
 	if cfg.InstantReply.Enabled != nil && *cfg.InstantReply.Enabled {
@@ -1879,33 +2016,44 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 		engine.SetInstantReply(core.InstantReplyCfg{})
 	}
 
+	// Reload the /stop hook event. An empty value restores the default
+	// ("session.ended"), so removing the key from config.toml reverts the
+	// behavior just like a fresh start.
+	if v := strings.TrimSpace(cfg.StopHookEvent); v != "" {
+		engine.SetStopHookEvent(core.HookEventType(strings.ToLower(v)))
+	} else {
+		engine.SetStopHookEvent(core.HookEventSessionEnded)
+	}
+
+	// Background lanes (/bg, /fg): reload enabled/max_tasks without a daemon
+	// restart, which would mark every running lane interrupted.
+	engine.SetBackgroundConfig(cfg.Background.Resolve())
+
 	// Reload sender injection
 	engine.SetInjectSender(proj.InjectSender != nil && *proj.InjectSender)
+	applySentAtConfig(engine, proj)
 
 	// Reload attachment send-back switch
 	engine.SetAttachmentSendEnabled(cfg.AttachmentSend != "off")
 
+	applyDedupConfig(cfg, engine)
 	// Reload filter_external_sessions
 	engine.SetFilterExternalSessions(proj.FilterExternalSessions != nil && *proj.FilterExternalSessions)
 
 	// Reload providers
-	if ps, ok := engine.GetAgent().(core.ProviderSwitcher); ok {
+	if _, ok := engine.GetAgent().(core.ProviderSwitcher); ok {
 		providers := make([]core.ProviderConfig, len(proj.Agent.Providers))
 		for i, p := range proj.Agent.Providers {
 			providers[i] = configProviderToCore(p)
 		}
-		ps.SetProviders(providers)
-		result.ProvidersUpdated = len(providers)
-
-		if active, _ := proj.Agent.Options["provider"].(string); active != "" {
-			ps.SetActiveProvider(active)
-		}
+		active, _ := proj.Agent.Options["provider"].(string)
+		result.ProvidersUpdated = engine.ReloadProviders(providers, active)
 	}
 
 	// Reload custom commands
 	engine.ClearCommands("config")
 	for _, c := range cfg.Commands {
-		engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config")
+		engine.AddCommand(c.Name, c.Description, c.Prompt, c.Exec, c.WorkDir, "config", c.Quiet)
 	}
 	result.CommandsUpdated = len(cfg.Commands)
 
@@ -1923,6 +2071,7 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	// Reload admin allowlist
 	engine.SetAdminFrom(proj.AdminFrom)
+	applyPermissionReview(engine, proj.PermissionReview)
 
 	// Reload per-user role-based policies
 	if proj.Users != nil {
@@ -1933,6 +2082,14 @@ func reloadConfig(configPath, projName string, engine *core.Engine) (*core.Confi
 
 	slog.Info("config reloaded", "project", projName)
 	return result, nil
+}
+
+func applyPermissionReview(engine *core.Engine, policy *config.PermissionReviewConfig) {
+	if policy == nil {
+		engine.SetPermissionReview(nil, 0)
+		return
+	}
+	engine.SetPermissionReview(policy.Approvers, time.Duration(policy.TimeoutSecs)*time.Second)
 }
 
 func buildUserRoleManager(uc *config.UsersConfig) *core.UserRoleManager {
@@ -1992,13 +2149,20 @@ func convertProviderModels(ms []config.ProviderModelConfig) []core.ModelOption {
 	return opts
 }
 
-func buildAgentOptions(dataDir string, proj config.ProjectConfig) map[string]any {
-	opts := make(map[string]any, len(proj.Agent.Options)+2)
+func buildAgentOptions(dataDir, language string, proj config.ProjectConfig) map[string]any {
+	opts := make(map[string]any, len(proj.Agent.Options)+3)
 	for k, v := range proj.Agent.Options {
 		opts[k] = v
 	}
 	opts["cc_data_dir"] = dataDir
 	opts["cc_project"] = proj.Name
+	// Only Pi's version guidance needs this default. Do not change the
+	// language of other agents' system prompts as a side effect.
+	if proj.Agent.Type == "pi" {
+		if configuredLanguage, _ := opts["language"].(string); configuredLanguage == "" {
+			opts["language"] = language
+		}
+	}
 	return opts
 }
 
@@ -2020,8 +2184,48 @@ func wireAgentProviders(agent core.Agent, agentCfg config.AgentConfig) providerW
 	if result.explicitProviderRequested {
 		result.activeProviderApplied = ps.SetActiveProvider(active)
 		result.canStartInitialRefresh = result.activeProviderApplied
+	} else {
+		var applicable []core.ProviderConfig
+		for i, p := range agentCfg.Providers {
+			if len(p.AgentTypes) == 0 || containsString(p.AgentTypes, agentCfg.Type) {
+				applicable = append(applicable, providers[i])
+			}
+		}
+		switch len(applicable) {
+		case 1:
+			result.activeProviderApplied = ps.SetActiveProvider(applicable[0].Name)
+			result.canStartInitialRefresh = result.activeProviderApplied
+			if result.activeProviderApplied {
+				logActiveProviderRoute(applicable[0])
+			}
+		case 0:
+			// No configured provider applies to this agent type.
+		default:
+			names := make([]string, len(applicable))
+			for i, p := range applicable {
+				names[i] = p.Name
+			}
+			slog.Warn("multiple providers available; set options.provider to select one", "providers", names)
+		}
+	}
+	if result.explicitProviderRequested && result.activeProviderApplied {
+		if p := ps.GetActiveProvider(); p != nil {
+			logActiveProviderRoute(*p)
+		}
 	}
 	return result
+}
+
+func logActiveProviderRoute(p core.ProviderConfig) {
+	host := ""
+	if u, err := url.Parse(p.BaseURL); err == nil {
+		host = u.Hostname()
+	}
+	model := p.Model
+	if model == "" {
+		model = p.Env["ANTHROPIC_MODEL"]
+	}
+	slog.Info("agent provider route selected", "provider", p.Name, "base_url_host", host, "model", model)
 }
 
 func startInitialRefreshIfReady(agent core.Agent, result providerWiringResult) {
@@ -2063,6 +2267,7 @@ func configProviderToGlobal(p config.ProviderConfig) core.GlobalProviderInfo {
 	}
 	if p.Codex != nil {
 		info.Codex = &core.GlobalCodexConfig{
+			EnvKey:      p.Codex.EnvKey,
 			WireAPI:     p.Codex.WireAPI,
 			HTTPHeaders: p.Codex.HTTPHeaders,
 		}
@@ -2097,6 +2302,7 @@ func globalProviderToConfig(info core.GlobalProviderInfo) config.ProviderConfig 
 	}
 	if info.Codex != nil {
 		p.Codex = &config.CodexProviderConfig{
+			EnvKey:      info.Codex.EnvKey,
 			WireAPI:     info.Codex.WireAPI,
 			HTTPHeaders: info.Codex.HTTPHeaders,
 		}
@@ -2147,4 +2353,26 @@ func derefInt(v *int) int {
 		return 0
 	}
 	return *v
+}
+
+func resolveAutoCompressOverheadTokens(configured *int) int {
+	if configured != nil {
+		return *configured
+	}
+	return core.DefaultAutoCompressOverheadTokens
+}
+
+// applySentAtConfig wires inject_sent_at / sent_at_timezone. An unknown zone
+// name is logged and falls back to the host's local time zone.
+func applySentAtConfig(engine *core.Engine, proj *config.ProjectConfig) {
+	var loc *time.Location
+	if name := strings.TrimSpace(proj.SentAtTimezone); name != "" {
+		l, err := time.LoadLocation(name)
+		if err != nil {
+			slog.Warn("invalid sent_at_timezone, using host local time", "project", proj.Name, "sent_at_timezone", name, "error", err)
+		} else {
+			loc = l
+		}
+	}
+	engine.SetInjectSentAt(proj.InjectSentAt != nil && *proj.InjectSentAt, loc)
 }

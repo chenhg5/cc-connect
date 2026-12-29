@@ -1,6 +1,8 @@
 package claudecode
 
 import (
+	"bufio"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -256,6 +258,19 @@ func TestSummarizeInput_AskUserQuestion(t *testing.T) {
 	}
 }
 
+func TestSummarizeInput_PreservesStructuredToolParameters(t *testing.T) {
+	result := summarizeInput("Grep", map[string]any{
+		"pattern": "foo",
+		"include": "*.go",
+		"path":    "platform/feishu",
+	})
+	for _, want := range []string{"\"pattern\":\"foo\"", "\"include\":\"*.go\"", "\"path\":\"platform/feishu\""} {
+		if !strings.Contains(result, want) {
+			t.Errorf("summary %q does not contain %q", result, want)
+		}
+	}
+}
+
 func TestAgent_Name(t *testing.T) {
 	a := &Agent{}
 	if got := a.Name(); got != "claudecode" {
@@ -441,6 +456,34 @@ func TestEncodeClaudeProjectKey(t *testing.T) {
 	}
 }
 
+func TestEncodeClaudeProjectKey_NormalizesWorkDirVariants(t *testing.T) {
+	for _, tc := range []struct {
+		name, canonical, variant string
+	}{
+		{"Windows drive and trailing separator", `D:\Foo\bar`, `d:\Foo\bar\`},
+		{"macOS decomposed Unicode", "/Users/me/ünicode", "/Users/me/ünicode"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := encodeClaudeProjectKey(tc.canonical)
+			if got := encodeClaudeProjectKey(tc.variant); got != want {
+				t.Fatalf("project key for %q = %q, want %q", tc.variant, got, want)
+			}
+		})
+	}
+}
+
+func TestFindProjectDir_DecomposedMacOSPath(t *testing.T) {
+	home := t.TempDir()
+	canonical := "/Users/me/ünicode"
+	projectDir := filepath.Join(home, "projects", encodeClaudeProjectKey(canonical))
+	if err := os.MkdirAll(projectDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if got := findProjectDir(home, "/Users/me/ünicode"); got != projectDir {
+		t.Fatalf("findProjectDir() = %q, want %q", got, projectDir)
+	}
+}
+
 func TestFindProjectDir_NonASCIIPath(t *testing.T) {
 	// This test verifies that findProjectDir can handle non-ASCII paths
 	// by creating a mock projects directory structure
@@ -586,6 +629,26 @@ func TestWorkspaceAgentOptions_FullSnapshot(t *testing.T) {
 	}
 }
 
+// TestWorkspaceAgentOptions_PreservesSystemPrompts verifies that project-level
+// system_prompt / append_system_prompt survive the multi-workspace agent
+// rebuild. Before the fix WorkspaceAgentOptions() omitted both fields, so
+// every per-workspace agent silently lost its role instructions.
+func TestWorkspaceAgentOptions_PreservesSystemPrompts(t *testing.T) {
+	a := &Agent{
+		mode:               "default",
+		systemPrompt:       "You are the product role.",
+		appendSystemPrompt: "Always answer in Chinese.",
+	}
+	got := a.WorkspaceAgentOptions()
+
+	if got["system_prompt"] != a.systemPrompt {
+		t.Errorf("snapshot[system_prompt] = %v, want %q", got["system_prompt"], a.systemPrompt)
+	}
+	if got["append_system_prompt"] != a.appendSystemPrompt {
+		t.Errorf("snapshot[append_system_prompt] = %v, want %q", got["append_system_prompt"], a.appendSystemPrompt)
+	}
+}
+
 func TestWorkspaceAgentOptions_OmitsZeroValues(t *testing.T) {
 	// Default agent (only mode is always emitted, plus default cmd
 	// "claude" should be skipped by snapshotCmdPath).
@@ -601,7 +664,7 @@ func TestWorkspaceAgentOptions_OmitsZeroValues(t *testing.T) {
 	for _, k := range []string{
 		"cmd", "cmd_args_flag", "model", "reasoning_effort",
 		"allowed_tools", "disallowed_tools", "max_context_tokens",
-		"router_url", "router_api_key",
+		"router_url", "router_api_key", "system_prompt", "append_system_prompt",
 	} {
 		if _, ok := got[k]; ok {
 			t.Errorf("snapshot unexpectedly includes %q = %v", k, got[k])
@@ -1302,6 +1365,9 @@ func TestGetSessionHistory_LineOverCeilingReturnsError(t *testing.T) {
 	if err == nil {
 		t.Fatalf("want error for line over the ceiling, got %d entries", len(entries))
 	}
+	if !errors.Is(err, bufio.ErrTooLong) {
+		t.Fatalf("want line over the ceiling, got %v", err)
+	}
 }
 
 // setupSessionForHistory copies src into the temp HOME project dir for a new
@@ -1310,6 +1376,7 @@ func setupSessionForHistory(t *testing.T, sessionID, src string) string {
 	t.Helper()
 	home := t.TempDir()
 	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
 	workDir := t.TempDir()
 	dir := filepath.Join(home, ".claude", "projects", encodeClaudeProjectKey(workDir))
 	if err := os.MkdirAll(dir, 0o755); err != nil {
@@ -1323,4 +1390,22 @@ func setupSessionForHistory(t *testing.T, sessionID, src string) string {
 		t.Fatal(err)
 	}
 	return workDir
+}
+func TestToolResultMaxLenOption(t *testing.T) {
+	for _, tc := range []struct {
+		value any
+		want  int
+	}{
+		{nil, 4000}, {int64(0), 4000}, {int64(800), 800}, {float64(900), 900},
+	} {
+		// Constructing the agent checks the configured CLI path; the option
+		// parser does not need a real Claude installation.
+		agent, err := New(map[string]any{"work_dir": t.TempDir(), "cmd": os.Args[0], "tool_result_max_len": tc.value})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := agent.(*Agent).toolResultMaxLen; got != tc.want {
+			t.Fatalf("tool_result_max_len %v: got %d, want %d", tc.value, got, tc.want)
+		}
+	}
 }

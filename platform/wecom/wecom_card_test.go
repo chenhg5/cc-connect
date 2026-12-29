@@ -2,6 +2,7 @@ package wecom
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -68,7 +69,7 @@ func TestBuildWeComTemplateCard_TextNotice(t *testing.T) {
 	}
 }
 
-func TestParseWeComPermissionResponse(t *testing.T) {
+func TestParseWeComCardAction(t *testing.T) {
 	tests := []struct {
 		key      string
 		wantText string
@@ -78,16 +79,39 @@ func TestParseWeComPermissionResponse(t *testing.T) {
 		{"perm:deny", "deny", true},
 		{"perm:allow_all", "allow all", true},
 		{"perm:deny_all", "deny all", true},
+		{"cmd:/foreground 3", "/foreground 3", false},
+		{"cmd:/background show 3", "/background show 3", false},
+		{"cmd:/background history 2", "/background history 2", false},
+		{"cmd:allow", "cmd:allow", false},
+		{"askq:s.id:0:1", "askq:s.id:0:1", false},
 		{"act:/stop", "act:/stop", false},
 		{"custom_key", "custom_key", false},
 	}
 
 	for _, tt := range tests {
-		gotText, gotPerm := parseWeComPermissionResponse(tt.key)
+		gotText, gotPerm := parseWeComCardAction(tt.key)
 		if gotText != tt.wantText || gotPerm != tt.wantPerm {
-			t.Errorf("parseWeComPermissionResponse(%q) = (%q, %v), want (%q, %v)",
+			t.Errorf("parseWeComCardAction(%q) = (%q, %v), want (%q, %v)",
 				tt.key, gotText, gotPerm, tt.wantText, tt.wantPerm)
 		}
+	}
+}
+
+func TestWSEventCallback_BackgroundCardRoutesAsClickerCommand(t *testing.T) {
+	p, captured := newCapturedWSPlatform()
+	p.allowFrom = "alice"
+	p.handleEventCallback(wsFrame{Body: json.RawMessage(`{
+		"msgid":"action-3", "chatid":"room", "from":{"userid":"alice"},
+		"event":{"eventtype":"template_card_event","event_key":"cmd:/background show 3"}
+	}`)})
+	select {
+	case msg := <-captured:
+		if msg.Content != "/background show 3" || msg.IsPermissionResponse ||
+			msg.SessionKey != "wecom:room:alice" || msg.UserID != "alice" || msg.MessageID != "action-3" {
+			t.Fatalf("unexpected background card command: %+v", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no card action dispatched")
 	}
 }
 
@@ -156,5 +180,78 @@ func waitTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 		return false // completed
 	case <-time.After(timeout):
 		return true // timed out
+	}
+}
+
+// Regression test for #2277: WeCom requires template_card.task_id on
+// card_type=button_interaction and rejects the message without it. On the
+// WebSocket ReplyCard path the frame is fire-and-forget, so the missing field
+// made permission prompts disappear without an error.
+func TestBuildWeComTemplateCard_ButtonCardHasTaskID(t *testing.T) {
+	card := core.NewCard().
+		Title("Permission Request", "red").
+		Markdown("Agent requests to run a command").
+		Buttons(
+			core.PrimaryBtn("Allow", "perm:allow"),
+			core.DangerBtn("Deny", "perm:deny"),
+		).
+		Build()
+
+	validID := regexp.MustCompile(`^[A-Za-z0-9_@-]+$`)
+	seen := make(map[string]bool)
+	for i := 0; i < 2; i++ {
+		payload, err := buildWeComTemplateCard(card)
+		if err != nil {
+			t.Fatalf("buildWeComTemplateCard error: %v", err)
+		}
+		if payload["card_type"] != "button_interaction" {
+			t.Fatalf("expected button_interaction, got %v", payload["card_type"])
+		}
+		taskID, _ := payload["task_id"].(string)
+		if taskID == "" {
+			t.Fatal("button_interaction card has no task_id")
+		}
+		if len(taskID) > 128 {
+			t.Errorf("task_id %q exceeds 128 bytes", taskID)
+		}
+		if !validID.MatchString(taskID) {
+			t.Errorf("task_id %q contains characters WeCom rejects", taskID)
+		}
+		if seen[taskID] {
+			t.Errorf("task_id %q reused across cards", taskID)
+		}
+		seen[taskID] = true
+	}
+
+	// task_id is only mandatory for button cards; text_notice keeps the payload
+	// minimal.
+	textCard := core.NewCard().Title("Notice", "blue").Markdown("hello").Build()
+	textPayload, err := buildWeComTemplateCard(textCard)
+	if err != nil {
+		t.Fatalf("buildWeComTemplateCard error: %v", err)
+	}
+	if _, ok := textPayload["task_id"]; ok {
+		t.Errorf("text_notice card should not carry task_id, got %v", textPayload["task_id"])
+	}
+}
+
+// WeCom also requires main_title for button_interaction; a header-less card must
+// still be deliverable rather than silently rejected.
+func TestBuildWeComTemplateCard_ButtonCardWithoutHeaderGetsTitle(t *testing.T) {
+	card := core.NewCard().
+		Markdown("Agent requests to run a command").
+		Buttons(core.PrimaryBtn("Allow", "perm:allow")).
+		Build()
+
+	payload, err := buildWeComTemplateCard(card)
+	if err != nil {
+		t.Fatalf("buildWeComTemplateCard error: %v", err)
+	}
+	if payload["card_type"] != "button_interaction" {
+		t.Fatalf("expected button_interaction, got %v", payload["card_type"])
+	}
+	mainTitle, ok := payload["main_title"].(map[string]string)
+	if !ok || strings.TrimSpace(mainTitle["title"]) == "" {
+		t.Fatalf("button card without header must still carry main_title, got %v", payload["main_title"])
 	}
 }

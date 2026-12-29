@@ -1,13 +1,17 @@
 package slack
 
 import (
-	"bytes"
 	"context"
+	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/chenhg5/cc-connect/internal/testutil/logbuf"
 )
 
 func TestNormalizeAPIURL(t *testing.T) {
@@ -27,6 +31,9 @@ func TestNormalizeAPIURL(t *testing.T) {
 		{in: "https://relay.example.com/slack/", wantErr: true},
 		{in: "https://slack-gov.com/apis/", wantErr: true},
 		{in: "https://slack-gov.com/api/v2/", wantErr: true},
+		// A bare trailing "?" would turn every SDK method into a query string.
+		{in: "https://relay.example.com/api/?", wantErr: true},
+		{in: "https://relay.example.com/api?", wantErr: true},
 		{in: "ftp://slack.com/api/", wantErr: true},
 		{in: "slack-gov.com/api/", wantErr: true},
 		{in: "https:///api/", wantErr: true},
@@ -82,14 +89,20 @@ func TestNormalizeAPIURL_MalformedCredentialsNotEchoed(t *testing.T) {
 // never reaches the error.
 func TestNormalizeAPIURL_NoErrorPathEchoesSecrets(t *testing.T) {
 	for _, in := range []string{
-		"token:sup3rsecret@relay.example.com",              // opaque, fails the scheme check
-		"token:sup3r?secret@relay.example.com",             // "?" inside the secret
-		"ftp://relay.example.com/api/?token=sup3rsecret",   // scheme check, secret in query
-		"https:///api/?token=sup3rsecret",                  // no host, secret in query
-		"https://relay.example.com/api/?token=sup3rsecret", // query check
-		"https://relay.example.com/api/#sup3rsecret",       // fragment check
-		"https://user:sup3rsecret@relay.example.com/api/",  // user info check
-		"https://user:sup3rsecret",                         // parse error, no "@"
+		"token:sup3rsecret@relay.example.com",               // opaque, fails the scheme check
+		"token:sup3r?secret@relay.example.com",              // "?" inside the secret
+		"ftp://relay.example.com/api/?token=sup3rsecret",    // scheme check, secret in query
+		"https:///api/?token=sup3rsecret",                   // no host, secret in query
+		"https://relay.example.com/api/?token=sup3rsecret",  // query check
+		"https://relay.example.com/api/#sup3rsecret",        // fragment check
+		"https://user:sup3rsecret@relay.example.com/api/",   // user info check
+		"https://user:sup3rsecret",                          // parse error, no "@"
+		"https://relay.example.com/sup3rsecret",             // path check, secret in path
+		"ftp://relay.example.com/sup3rsecret/api/",          // scheme check, secret before /api/
+		"https://host:badport/sup3rsecret",                  // parse error, secret in path
+		"https://relay.example.com/sup3rsecret/api/?x=1",    // query check, secret before /api/
+		"https://relay.example.com/api/@sup3rsecret%zz",     // parse error, "@" in the path (#2247 review)
+		"https://u:p@relay.example.com/api/@sup3rsecret%zz", // parse error, "@" in both
 	} {
 		_, err := normalizeAPIURL(in)
 		if err == nil {
@@ -106,9 +119,9 @@ func TestLogSafe(t *testing.T) {
 	for in, want := range map[string]string{
 		"https://relay.example.com/api/?token=x": "https://REDACTED/api/?<omitted>",
 		"https://relay.example.com/api/#frag":    "https://REDACTED/api/?<omitted>",
-		"token:secret@relay.example.com":         "REDACTED@relay.example.com",
+		"token:secret@relay.example.com":         "REDACTED",
 		"token:sec?ret@relay.example.com":        "REDACTED?<omitted>",
-		"https://u:p@h/api/":                     "https://REDACTED@h/api/",
+		"https://u:p@h/api/":                     "https://REDACTED/api/",
 		"ftp://slack-gov.com/api/":               "ftp://REDACTED/api/",
 	} {
 		if got := logSafe(in); got != want {
@@ -117,13 +130,64 @@ func TestLogSafe(t *testing.T) {
 	}
 }
 
-func TestRedactAuthority(t *testing.T) {
+// TestNormalizeAPIURL_ErrorsShowHost checks the other half of the rule: for a
+// value that parsed, the host stays visible so the operator can see a typo.
+func TestNormalizeAPIURL_ErrorsShowHost(t *testing.T) {
+	for _, in := range []string{
+		"ftp://relay.example.com/api/",
+		"https://relay.example.com/api/?x=1",
+		"https://relay.example.com/wrong/",
+	} {
+		_, err := normalizeAPIURL(in)
+		if err == nil || !strings.Contains(err.Error(), "relay.example.com") {
+			t.Errorf("normalizeAPIURL(%q): err = %v, want it to show the host", in, err)
+		}
+	}
+}
+
+func TestSafePath(t *testing.T) {
 	for in, want := range map[string]string{
-		// With an "@": greedy up to the last one.
-		"https://u:p@[":     "https://REDACTED@[",
-		"https://u:p@h/a@b": "https://REDACTED@b",
-		"u:p@h":             "REDACTED@h",
-		// Without an "@": the whole authority, path kept for diagnosis.
+		"":             "",
+		"/":            "/",
+		"/api":         "/api",
+		"/api/":        "/api/",
+		"/slack/api/":  "/<omitted>/api/",
+		"/sup3r/api":   "/<omitted>/api/",
+		"/sup3rsecret": "/<path omitted>",
+		"/api/v2/":     "/<path omitted>",
+	} {
+		if got := safePath(in); got != want {
+			t.Errorf("safePath(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNew_StartupLogHidesPath(t *testing.T) {
+	var buf logbuf.Buffer
+	prev := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})))
+	defer slog.SetDefault(prev)
+	_, err := New(map[string]any{"bot_token": "xoxb-test", "app_token": "xapp-test",
+		"base_url": "https://relay.example.com/sup3rsecret/api/"})
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	logged := buf.String()
+	if strings.Contains(logged, "sup3r") {
+		t.Errorf("startup log echoes the path secret: %q", logged)
+	}
+	if !strings.Contains(logged, "relay.example.com") {
+		t.Errorf("startup log should still show the host: %q", logged)
+	}
+}
+
+func TestRedactAuthority(t *testing.T) {
+	// Only the authority (scheme to the next "/") is masked; the path is left
+	// for safePath, so an "@" never decides where the mask ends.
+	for in, want := range map[string]string{
+		"https://u:p@[":                     "https://REDACTED",
+		"https://u:p@h/a@b":                 "https://REDACTED/a@b",
+		"u:p@h":                             "REDACTED",
 		"https://user:sup3rsecret":          "https://REDACTED",
 		"https://host:notaport/api/":        "https://REDACTED/api/",
 		"https://relay.example.com/api/%zz": "https://REDACTED/api/%zz",
@@ -158,7 +222,7 @@ func TestIsKnownSlackHost(t *testing.T) {
 // and returns what was logged at WARN or above.
 func captureWarnings(t *testing.T, fn func()) string {
 	t.Helper()
-	var buf bytes.Buffer
+	var buf logbuf.Buffer
 	prev := slog.Default()
 	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelWarn})))
 	defer slog.SetDefault(prev)
@@ -312,5 +376,54 @@ func TestNewClient_UsesBaseURL(t *testing.T) {
 	}
 	if wsURL != "wss://relay.example.com/link" {
 		t.Errorf("websocket URL = %q, want the one returned by base_url", wsURL)
+	}
+}
+
+// TestNewClient_TransportErrorHidesPath exercises the SDK end to end against a
+// closed port: the connection error must not echo a secret in the path prefix,
+// but should keep the host and the method name, and stay a *url.Error.
+func TestNewClient_TransportErrorHidesPath(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	// Nothing listens here once it's closed, so the request fails in transport.
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close listener: %v", err)
+	}
+
+	apiURL, err := normalizeAPIURL("http://" + addr + "/sup3rsecret/api/")
+	if err != nil {
+		t.Fatalf("normalizeAPIURL: %v", err)
+	}
+	p := &Platform{botToken: "xoxb-test", appToken: "xapp-test", apiURL: apiURL}
+	_, err = p.newClient().AuthTestContext(context.Background())
+	if err == nil {
+		t.Fatal("AuthTest against a closed port: want error")
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "sup3r") {
+		t.Errorf("transport error echoes the path secret: %v", err)
+	}
+	if !strings.Contains(msg, addr) || !strings.Contains(msg, "auth.test") {
+		t.Errorf("transport error should keep host and method for diagnosis: %v", err)
+	}
+	var ue *url.Error
+	if !errors.As(err, &ue) {
+		t.Errorf("error should still unwrap to *url.Error: %T %v", err, err)
+	}
+}
+
+func TestDescribeRequestURL(t *testing.T) {
+	c := &redactingHTTPClient{root: "https://relay.example.com/sup3rsecret/api/"}
+	for in, want := range map[string]string{
+		"https://relay.example.com/sup3rsecret/api/chat.postMessage":  "https://relay.example.com/<omitted>/api/chat.postMessage",
+		"https://relay.example.com/sup3rsecret/api/auth.test?x=sup3r": "https://relay.example.com/<omitted>/api/auth.test",
+		"https://other.example.com/sup3rsecret/files/x":               "https://other.example.com/<path omitted>",
+	} {
+		if got := c.describeRequestURL(in); got != want {
+			t.Errorf("describeRequestURL(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
