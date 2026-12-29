@@ -8,7 +8,7 @@ import { agentName } from '@/lib/names';
 import { cn } from '@/lib/utils';
 import { buildPerAgentConfigs, mergePerAgentToForm, type AgentConfigEntry } from './providerConfig';
 
-const AGENTS = ['claudecode', 'codex', 'gemini', 'opencode', 'cursor', 'kimi', 'qoder', 'acp'];
+const AGENTS = ['claudecode', 'codex', 'droid', 'gemini', 'opencode', 'cursor', 'kimi', 'qoder', 'acp'];
 
 interface Props {
   /** The provider to change, or what a new one starts with. */

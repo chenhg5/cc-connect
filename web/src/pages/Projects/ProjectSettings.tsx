@@ -13,6 +13,7 @@ import type { Restart } from './ProjectDetail';
 // The values must match what each agent's `normalizeMode` / `PermissionModes` knows:
 //   claudecode: agent/claudecode/claudecode.go (PermissionModes)
 //   codex:      agent/codex/codex.go           (normalizeMode)
+//   droid:      agent/droid/droid.go           (PermissionModes)
 const CLAUDECODE_MODES = [
   { value: 'default', label: 'default' },
   { value: 'acceptEdits', label: 'acceptEdits (edit)' },
@@ -26,8 +27,15 @@ const CODEX_MODES = [
   { value: 'full-auto', label: 'full-auto' },
   { value: 'yolo', label: 'yolo (bypass)' },
 ];
+const DROID_MODES = [
+  { value: 'default', label: 'default' },
+  { value: 'low', label: 'low' },
+  { value: 'medium', label: 'medium' },
+  { value: 'high', label: 'high' },
+  { value: 'yolo', label: 'yolo (bypass)' },
+];
 // Other agents get the modes of Claude Code.
-const modesOf = (agent: string) => (agent === 'codex' ? CODEX_MODES : CLAUDECODE_MODES);
+const modesOf = (agent: string) => (agent === 'codex' ? CODEX_MODES : agent === 'droid' ? DROID_MODES : CLAUDECODE_MODES);
 
 /** The form's values. A setting that isn't in the config has the server's default. */
 export const settingsOf = (project: ProjectDetail) => ({

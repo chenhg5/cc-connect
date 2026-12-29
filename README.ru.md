@@ -241,7 +241,7 @@
 ## ✨ Почему cc-connect?
 
 ### 🤖 Широкая поддержка ИИ-агентов
-**Более 10 ИИ-агентов** — Claude Code, Codex, Cursor Agent, Kimi CLI, Qoder CLI, Gemini CLI, OpenCode, iFlow CLI, Pi, Devin, Copilot, а также любые агенты с поддержкой [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents). Выберите подходящий для вашей работы или используйте все одновременно.
+**Более 10 ИИ-агентов** — Claude Code, Codex, Cursor Agent, Droid, Kimi CLI, Qoder CLI, Gemini CLI, OpenCode, iFlow CLI, Pi, Devin, Copilot, а также любые агенты с поддержкой [Agent Client Protocol (ACP)](https://agentclientprotocol.com/get-started/agents). Выберите подходящий для вашей работы или используйте все одновременно.
 
 ### 📱 Выбор платформы
 **13 платформ для общения** — Feishu, WPS Xiezuo, DingTalk, Slack, Telegram, Discord, WeChat Work, Weibo, LINE, QQ, QQ Bot (официальный), Matrix, а также **Weixin (личный аккаунт через ilink)** для **личного WeChat**. Большинству платформ **не нужен публичный IP-адрес**.
@@ -455,6 +455,7 @@ cc-connect update --pre     # включая предварительные вы
 | Агент | Claude Code | ✅ Поддерживается |
 | Агент | Codex (OpenAI) | ✅ Поддерживается |
 | Агент | Cursor Agent | ✅ Поддерживается |
+| Агент | Droid | ✅ Поддерживается |
 | Агент | Gemini CLI (Google) | ✅ Поддерживается |
 | Агент | Qoder CLI | ✅ Поддерживается |
 | Агент | OpenCode (Crush) | ✅ Поддерживается |

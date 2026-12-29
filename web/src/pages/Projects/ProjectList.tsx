@@ -14,6 +14,7 @@ const AGENT_OPTIONS = [
   { value: 'gemini', label: 'Gemini CLI' },
   { value: 'antigravity', label: 'Antigravity CLI' },
   { value: 'cursor', label: 'Cursor' },
+  { value: 'droid', label: 'Droid' },
   { value: 'devin', label: 'Devin' },
   { value: 'copilot', label: 'Copilot (GitHub)' },
   { value: 'acp', label: 'ACP (Generic)' },

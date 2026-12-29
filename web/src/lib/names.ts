@@ -6,6 +6,7 @@ const agents: Record<string, string> = {
   copilot: 'GitHub Copilot',
   cursor: 'Cursor',
   devin: 'Devin',
+  droid: 'Droid',
   gemini: 'Gemini CLI',
   iflow: 'iFlow',
   kimi: 'Kimi',
