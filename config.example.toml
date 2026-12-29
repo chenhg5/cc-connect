@@ -2728,6 +2728,12 @@ app_secret = "your-feishu-app-secret"
 # Optional: specify a model / 可选：指定模型
 # model = "gemini-3.1-pro-preview"
 #
+# Optional: append project instructions via agy ACP _meta.antigravity.systemPrompt.append
+# (requires agy >= 1.5.13 advertising systemPrompt.append; both fields are joined into append)
+# 可选：通过 agy ACP _meta.antigravity.systemPrompt.append 追加项目提示词（要求 agy >= 1.5.13 且支持该能力；两个字段会拼接后传入 append）
+# system_prompt = "You are a helpful coding assistant."
+# append_system_prompt = "Always respond concisely in Chinese."
+#
 # # Provider with API key / 使用 API Key 的 Provider
 # [[projects.agent.providers]]
 # name = "google"
