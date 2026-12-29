@@ -461,6 +461,11 @@ type Message struct {
 	// "allow"/"deny" typed by a real user must NOT set this flag — they
 	// continue to flow through the regular message handler.
 	IsPermissionResponse bool
+	// FromCallback is set when this message was synthesized from an inline
+	// button / card action callback rather than typed by the user. Actions
+	// initiated from a button can re-render the originating panel in place
+	// and ask for confirmation before destructive changes.
+	FromCallback bool
 	// UserMessageTimeMs is the platform message creation time in Unix milliseconds
 	// when known (e.g. Feishu im.message.message_received create_time). Used to
 	// drop late redeliveries that reuse a new message_id but an older create_time

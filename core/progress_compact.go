@@ -236,6 +236,13 @@ type compactProgressWriter struct {
 	lastSent   string
 	maxEntries int
 
+	// buttonRows attaches inline buttons (e.g. a stop button) to the progress
+	// message. buttoned records that the platform accepted them, so later
+	// updates keep them and Finalize/DetachButtons can remove them.
+	buttonRows [][]ButtonOption
+	buttoned   bool
+	stopCheck  func() bool
+
 	// Throttle message edits to avoid platform rate limits (e.g. Discord ~5 edits/5s).
 	minUpdateInterval time.Duration
 	lastUpdateAt      time.Time
@@ -406,6 +413,11 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 		// Claim the event so callers do not fall back to a legacy chat send.
 		return true
 	}
+	if w.stopped() {
+		// The turn is being cancelled/stopped: never overwrite the "stopped"
+		// state or keep editing a progress message the user just stopped.
+		return true
+	}
 	if !w.enabled || w.failed {
 		return false
 	}
@@ -477,6 +489,21 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 	}
 
 	if w.handle == nil {
+		if len(w.buttonRows) > 0 {
+			if buttonStarter, ok := w.platform.(ButtonPreviewStarter); ok {
+				callCtx, cancel := w.withAPITimeout()
+				handle, err := buttonStarter.SendPreviewStartWithButtons(callCtx, w.replyCtx, w.content, w.buttonRows)
+				cancel()
+				if err == nil && handle != nil {
+					w.handle = handle
+					w.buttoned = true
+					w.lastSent = w.content
+					w.lastUpdateAt = time.Now()
+					return true
+				}
+				slog.Warn("progress writer: SendPreviewStartWithButtons failed, falling back", "platform", w.platform.Name(), "style", w.style, "error", err, "handle_nil", handle == nil)
+			}
+		}
 		if w.starter != nil {
 			callCtx, cancel := w.withAPITimeout()
 			handle, err := w.starter.SendPreviewStart(callCtx, w.replyCtx, w.content)
@@ -518,8 +545,20 @@ func (w *compactProgressWriter) AppendStructured(item ProgressCardEntry, fallbac
 
 // updatePending writes the buffered content to the established message.
 func (w *compactProgressWriter) updatePending() {
+	if w.stopped() {
+		return
+	}
 	callCtx, cancel := w.withAPITimeout()
-	err := w.updater.UpdateMessage(callCtx, w.handle, w.content)
+	var err error
+	if w.buttoned {
+		if bmu, ok := w.platform.(ButtonMessageUpdater); ok {
+			err = bmu.UpdateMessageWithButtons(callCtx, w.handle, w.content, w.buttonRows)
+		} else {
+			err = w.updater.UpdateMessage(callCtx, w.handle, w.content)
+		}
+	} else {
+		err = w.updater.UpdateMessage(callCtx, w.handle, w.content)
+	}
 	cancel()
 	if err != nil {
 		slog.Warn("progress writer: UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
@@ -537,10 +576,10 @@ func (w *compactProgressWriter) updatePending() {
 // the next event. Content held after a failed edit waits for the next event,
 // as before, instead of retrying on a timer.
 func (w *compactProgressWriter) heldEditDelay() (time.Duration, bool) {
-	if w.isSuppressed() {
+	if w == nil || w.isSuppressed() || w.stopped() {
 		return 0, false
 	}
-	if w == nil || !w.enabled || w.failed || w.handle == nil || w.content == "" || w.content == w.lastSent {
+	if !w.enabled || w.failed || w.handle == nil || w.content == "" || w.content == w.lastSent {
 		return 0, false
 	}
 	if w.ctx.Err() != nil || time.Now().Before(w.retryAfter) || w.minUpdateInterval <= 0 {
@@ -556,32 +595,89 @@ func (w *compactProgressWriter) flushHeldEdit() {
 	}
 }
 
+// setButtons configures inline buttons attached to the progress message.
+// Only platforms implementing ButtonPreviewStarter can show them.
+func (w *compactProgressWriter) setButtons(rows [][]ButtonOption) {
+	w.buttonRows = rows
+}
+
+// setStopCheck installs a predicate that reports whether the turn has been
+// stopped/cancelled. While true the writer refuses to edit the message so a
+// "stopped" confirmation is never overwritten.
+func (w *compactProgressWriter) setStopCheck(fn func() bool) {
+	w.stopCheck = fn
+}
+
+func (w *compactProgressWriter) stopped() bool {
+	return w.stopCheck != nil && w.stopCheck()
+}
+
+// DetachButtons removes the inline keyboard from the progress message without
+// touching its text (idempotent; safe to defer on every turn exit).
+func (w *compactProgressWriter) DetachButtons() {
+	if !w.buttoned || w.handle == nil {
+		return
+	}
+	if bmu, ok := w.platform.(ButtonMessageUpdater); ok {
+		callCtx, cancel := w.withAPITimeout()
+		if err := bmu.ClearMessageButtons(callCtx, w.handle); err != nil {
+			slog.Warn("progress writer: ClearMessageButtons failed", "platform", w.platform.Name(), "error", err)
+		}
+		cancel()
+	}
+	w.buttoned = false
+}
+
 // Finalize updates card progress state (running/completed/failed) without
-// appending a new progress entry.
+// appending a new progress entry, and removes any stop button.
 func (w *compactProgressWriter) Finalize(state ProgressCardState) bool {
 	if w.isSuppressed() {
 		return true
 	}
-	if !w.enabled || w.failed || w.style != progressStyleCard || !w.usePayload || w.handle == nil {
+	if w.stopped() {
+		// The stop callback already turned this message into the "stopped"
+		// confirmation; only drop the keyboard and never overwrite its text.
+		w.DetachButtons()
+		return true
+	}
+	if !w.enabled || w.failed {
 		return false
 	}
-	if state == "" {
-		state = ProgressCardStateCompleted
+	updated := false
+	if w.style == progressStyleCard && w.usePayload && w.handle != nil {
+		if state == "" {
+			state = ProgressCardStateCompleted
+		}
+		w.state = state
+		w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
+		if w.content != "" && w.content != w.lastSent {
+			callCtx, cancel := w.withAPITimeout()
+			var err error
+			if w.buttoned {
+				if bmu, ok := w.platform.(ButtonMessageUpdater); ok {
+					err = bmu.UpdateMessageWithButtons(callCtx, w.handle, w.content, nil)
+					if err == nil {
+						w.buttoned = false
+					}
+				} else {
+					err = w.updater.UpdateMessage(callCtx, w.handle, w.content)
+				}
+			} else {
+				err = w.updater.UpdateMessage(callCtx, w.handle, w.content)
+			}
+			cancel()
+			if err != nil {
+				slog.Warn("progress writer: Finalize UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
+			} else {
+				w.lastSent = w.content
+				updated = true
+			}
+		} else {
+			updated = w.content != ""
+		}
 	}
-	w.state = state
-	w.content = BuildProgressCardPayloadV2(w.items, w.truncated, w.agentName, w.lang, w.state)
-	if w.content == "" || w.content == w.lastSent {
-		return w.content != ""
-	}
-	callCtx, cancel := w.withAPITimeout()
-	err := w.updater.UpdateMessage(callCtx, w.handle, w.content)
-	cancel()
-	if err != nil {
-		slog.Warn("progress writer: Finalize UpdateMessage failed", "platform", w.platform.Name(), "style", w.style, "error", err)
-		return false
-	}
-	w.lastSent = w.content
-	return true
+	w.DetachButtons()
+	return updated
 }
 
 func (w *compactProgressWriter) withAPITimeout() (context.Context, context.CancelFunc) {

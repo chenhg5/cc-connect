@@ -83,6 +83,11 @@ type stubTelegramBot struct {
 	getFileCalls         int
 	setReactionCalls     int
 	lastReactionEmoji    string
+	lastEditText         string
+
+	editReplyMarkupCalls int
+	lastReplyMarkup      models.ReplyMarkup
+	lastSendParams       *tgbot.SendMessageParams
 
 	sendErr    error
 	getFileErr error
@@ -95,9 +100,10 @@ func newStubTelegramBot() *stubTelegramBot {
 	}
 }
 
-func (b *stubTelegramBot) SendMessage(_ context.Context, _ *tgbot.SendMessageParams) (*models.Message, error) {
+func (b *stubTelegramBot) SendMessage(_ context.Context, params *tgbot.SendMessageParams) (*models.Message, error) {
 	b.mu.Lock()
 	b.sendMessageCalls++
+	b.lastSendParams = params
 	b.mu.Unlock()
 	if b.sendErr != nil {
 		return nil, b.sendErr
@@ -155,9 +161,22 @@ func (b *stubTelegramBot) SendChatAction(_ context.Context, _ *tgbot.SendChatAct
 	return true, nil
 }
 
-func (b *stubTelegramBot) EditMessageText(_ context.Context, _ *tgbot.EditMessageTextParams) (*models.Message, error) {
+func (b *stubTelegramBot) EditMessageText(_ context.Context, params *tgbot.EditMessageTextParams) (*models.Message, error) {
 	b.mu.Lock()
 	b.editMessageTextCalls++
+	b.lastEditText = params.Text
+	b.lastReplyMarkup = params.ReplyMarkup
+	b.mu.Unlock()
+	if b.sendErr != nil {
+		return nil, b.sendErr
+	}
+	return &models.Message{ID: 99}, nil
+}
+
+func (b *stubTelegramBot) EditMessageReplyMarkup(_ context.Context, params *tgbot.EditMessageReplyMarkupParams) (*models.Message, error) {
+	b.mu.Lock()
+	b.editReplyMarkupCalls++
+	b.lastReplyMarkup = params.ReplyMarkup
 	b.mu.Unlock()
 	if b.sendErr != nil {
 		return nil, b.sendErr

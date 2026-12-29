@@ -384,6 +384,40 @@ type InlineButtonSender interface {
 	SendWithButtons(ctx context.Context, replyCtx any, content string, buttons [][]ButtonOption) error
 }
 
+// InlineUXPlatform opts a platform into the button-driven, in-place edit UX
+// (compact session lists, multi-select delete, text-input prompts, action
+// panels). It is opt-in so adapters whose callback path has not been verified
+// for in-place edits keep the legacy text replies.
+type InlineUXPlatform interface {
+	SupportsInlineUX() bool
+}
+
+// ButtonMessageUpdater is an optional extension for platforms that can attach
+// inline buttons to an already-sent preview/progress message and later clear
+// them. UpdateMessageWithButtons replaces both the text and the inline keyboard
+// (an empty buttons slice removes the keyboard). ClearMessageButtons removes
+// only the inline keyboard and must leave the message text untouched, so a
+// concurrent edit of the text is never clobbered.
+type ButtonMessageUpdater interface {
+	UpdateMessageWithButtons(ctx context.Context, previewHandle any, content string, buttons [][]ButtonOption) error
+	ClearMessageButtons(ctx context.Context, previewHandle any) error
+}
+
+// ButtonPreviewStarter is an optional extension of PreviewStarter that sends
+// the first preview/progress message with inline buttons attached (e.g. a stop
+// button on a running task).
+type ButtonPreviewStarter interface {
+	SendPreviewStartWithButtons(ctx context.Context, replyCtx any, content string, buttons [][]ButtonOption) (previewHandle any, err error)
+}
+
+// TextInputPrompter is an optional capability for platforms that can ask the
+// user for a one-line text reply (e.g. Telegram ForceReply). The prompt is a
+// new message; the user's next plain-text reply is delivered to the engine,
+// which resolves any pending prompt before treating it as agent input.
+type TextInputPrompter interface {
+	PromptTextInput(ctx context.Context, replyCtx any, prompt, placeholder string) error
+}
+
 // ScopedPermissionButtons identifies adapters that return the request ID in
 // inline permission callbacks. Older adapters only recognize perm:<action>.
 type ScopedPermissionButtons interface {

@@ -73,6 +73,9 @@ func searchCommandSessions(candidates []AgentSessionInfo, manager *SessionManage
 func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 	keyword := strings.TrimSpace(strings.Join(args, " "))
 	if keyword == "" {
+		if supportsInlineUX(p) && e.promptForSearch(p, msg) {
+			return
+		}
 		e.reply(p, msg.ReplyCtx, e.i18n.T(MsgSearchUsage))
 		return
 	}
@@ -97,21 +100,30 @@ func (e *Engine) cmdSearch(p Platform, msg *Message, args []string) {
 	var text strings.Builder
 	text.WriteString(title)
 	var buttons [][]ButtonOption
+	inlineUX := supportsInlineUX(p)
 	for i, r := range results[:min(len(results), maxSessionSearchResults)] {
 		name := r.name
 		if name == "" {
 			name = e.i18n.T(MsgListEmptySummary)
 		}
 		command := "/switch " + sessionPickerQuery(sessions, r.id)
-		row := fmt.Sprintf("%d. %s\n%s", i+1, name, command)
+		row := fmt.Sprintf("%d. %s", i+1, name)
+		if !inlineUX {
+			row += "\n" + command
+		}
 		if r.snippet != "" {
 			row += "\n“" + r.snippet + "”"
 		}
 		text.WriteString("\n\n" + row)
 		cb.ListItem(row, fmt.Sprintf("#%d", i+1), "act:"+command)
-		buttons = append(buttons, []ButtonOption{{Text: fmt.Sprintf("#%d %s", i+1, truncateRunes(name, 30)), Data: "cmd:" + command}})
+		if b, ok := btnIfFits(fmt.Sprintf("#%d %s", i+1, truncateRunes(name, 30)), "cmd:"+command); ok {
+			buttons = append(buttons, []ButtonOption{b})
+		}
 	}
 	hint := e.i18n.T(MsgSearchScope) + "\n" + e.i18n.T(MsgSearchHint)
+	if inlineUX {
+		hint = e.i18n.T(MsgSearchScope) + "\n" + e.i18n.T(MsgListButtonHint)
+	}
 	if len(results) > maxSessionSearchResults {
 		hint += "\n" + e.i18n.Tf(MsgSearchMore, maxSessionSearchResults, len(results))
 	}
