@@ -1034,6 +1034,54 @@
           "models": ["deepseek/deepseek-v4.1-flash", "z-ai/glm-5.3-uncensored", "z-ai/glm-5.3", "moonshotai/kimi-k2.6", "qwen/qwen3-coder"]
         }
       }
+    },
+    {
+      "name": "hopbase",
+      "display_name": "HopBase",
+      "description": "Enterprise multi-model AI API gateway supporting Claude, US-region DeepSeek & GLM, GPT, Gemini, and video models via Anthropic Messages, OpenAI Responses, and Chat Completions APIs.",
+      "description_zh": "企业级多模型 AI API 网关，支持 Claude、美区 DeepSeek 与 GLM、GPT、Gemini 及视频模型，兼容 Anthropic Messages、OpenAI Responses 与 Chat Completions 接口。",
+      "features": [
+        "OpenAI Compatible",
+        "Anthropic Compatible",
+        "Responses API"
+      ],
+      "tier": 3,
+      "website": "https://hop-base.com",
+      "agents": {
+        "claudecode": {
+          "base_url": "https://api.hop-base.com",
+          "model": "claude-sonnet-5-6",
+          "models": [
+            "claude-sonnet-5-6",
+            "claude-opus-5-6",
+            "deepseek-v4.1-flash-us",
+            "glm-5.3-us"
+          ]
+        },
+        "codex": {
+          "base_url": "https://api.hop-base.com/v1",
+          "model": "deepseek-v4.1-flash-us",
+          "models": [
+            "deepseek-v4.1-flash-us",
+            "deepseek-v4-pro-us",
+            "glm-5.3-us",
+            "claude-sonnet-5-6"
+          ],
+          "codex_config": {
+            "wire_api": "responses"
+          }
+        },
+        "opencode": {
+          "base_url": "https://api.hop-base.com/v1",
+          "model": "deepseek-v4.1-flash-us",
+          "models": [
+            "deepseek-v4.1-flash-us",
+            "glm-5.3-us",
+            "claude-sonnet-5-6",
+            "claude-opus-5-6"
+          ]
+        }
+      }
     }
   ]
 }
