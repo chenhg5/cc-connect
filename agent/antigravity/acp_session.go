@@ -89,42 +89,44 @@ type agyACPPermission struct {
 
 type agyACPSession struct {
 	*antigravitySession
-	effort                string
-	ctxWindowOverride     int
-	usageMu               sync.Mutex
-	lastUsage             *core.ContextUsage
-	stdin                 io.WriteCloser
-	writeMu               sync.Mutex
-	stateMu               sync.Mutex
-	nextID                int64
-	waiters               map[string]chan agyACPReply
-	prompts               map[string]*agyACPPrompt
-	permissions           map[string]agyACPPermission
-	ready                 bool
-	thought               strings.Builder
-	text                  strings.Builder
-	usage                 agyACPTokenUsage
-	turnError             error
-	turnTimer             *time.Timer
-	turnSequence          uint64
-	turnCancelledSeq      uint64
-	turnDeadline          time.Time
-	turnTerminalPending   bool
-	usageIncomplete       bool
-	contextPrompt         int64
-	reportedContextWindow int
-	idleFlushDelay        time.Duration
-	idleTimer             *time.Timer
-	idleTimerGen          uint64
-	idleActive            bool
-	idleTools             map[string]struct{}
-	idleAnonymousTools    int
-	idleContextStop       func() bool
-	cmd                   *exec.Cmd
-	standby               *agyACPStandbyPool
-	standbySpec           agyACPStandbySpec
-	procCancel            context.CancelFunc
-	supportsClose         bool
+	effort                     string
+	systemPrompt               string
+	ctxWindowOverride          int
+	usageMu                    sync.Mutex
+	lastUsage                  *core.ContextUsage
+	stdin                      io.WriteCloser
+	writeMu                    sync.Mutex
+	stateMu                    sync.Mutex
+	nextID                     int64
+	waiters                    map[string]chan agyACPReply
+	prompts                    map[string]*agyACPPrompt
+	permissions                map[string]agyACPPermission
+	ready                      bool
+	thought                    strings.Builder
+	text                       strings.Builder
+	usage                      agyACPTokenUsage
+	turnError                  error
+	turnTimer                  *time.Timer
+	turnSequence               uint64
+	turnCancelledSeq           uint64
+	turnDeadline               time.Time
+	turnTerminalPending        bool
+	usageIncomplete            bool
+	contextPrompt              int64
+	reportedContextWindow      int
+	idleFlushDelay             time.Duration
+	idleTimer                  *time.Timer
+	idleTimerGen               uint64
+	idleActive                 bool
+	idleTools                  map[string]struct{}
+	idleAnonymousTools         int
+	idleContextStop            func() bool
+	cmd                        *exec.Cmd
+	standby                    *agyACPStandbyPool
+	standbySpec                agyACPStandbySpec
+	procCancel                 context.CancelFunc
+	supportsClose              bool
+	supportsSystemPromptAppend bool
 }
 
 func buildAgyACPArgs(extraArgs []string, mode string) []string {
@@ -139,10 +141,10 @@ func buildAgyACPArgs(extraArgs []string, mode string) []string {
 }
 
 func newAgyACPSession(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int) (*agyACPSession, error) {
-	return newAgyACPSessionWithStandby(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, nil)
+	return newAgyACPSessionWithStandby(ctx, command, extraArgs, workDir, model, effort, mode, resumeID, env, timeout, window, "", nil)
 }
 
-func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, standby *agyACPStandbyPool) (*agyACPSession, error) {
+func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs []string, workDir, model, effort, mode, resumeID string, env []string, timeout time.Duration, window int, systemPrompt string, standby *agyACPStandbyPool) (*agyACPSession, error) {
 	absDir, err := filepath.Abs(workDir)
 	if err != nil {
 		return nil, err
@@ -150,7 +152,7 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 	args := buildAgyACPArgs(extraArgs, mode)
 	s := &agyACPSession{
 		antigravitySession: newAntigravitySessionState(ctx, command, extraArgs, absDir, model, mode, resumeID, env, timeout),
-		effort:             effort, ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
+		effort:             effort, systemPrompt: strings.TrimSpace(systemPrompt), ctxWindowOverride: window, waiters: make(map[string]chan agyACPReply), prompts: make(map[string]*agyACPPrompt), permissions: make(map[string]agyACPPermission),
 		idleTools: make(map[string]struct{}),
 		standby:   standby,
 	}
@@ -167,6 +169,7 @@ func newAgyACPSessionWithStandby(ctx context.Context, command string, extraArgs 
 					slot.terminate()
 				}
 				s.supportsClose = slot.supportsClose
+				s.supportsSystemPromptAppend = slot.supportsSystemPromptAppend
 				s.wg.Add(1)
 				go s.readACPClaimed(slot, lines)
 				if err := s.initializeACPSession(resumeID, true); err != nil {
@@ -232,9 +235,24 @@ func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize boo
 			return err
 		}
 		s.supportsClose = parseInitSupportsSessionClose(initResult)
+		s.supportsSystemPromptAppend = parseInitSupportsSystemPromptAppend(initResult)
 	}
 	method := "session/new"
 	params := map[string]any{"cwd": s.workDir, "mcpServers": []any{}}
+	if s.systemPrompt != "" {
+		if !s.supportsSystemPromptAppend {
+			return fmt.Errorf("antigravity ACP server does not advertise systemPrompt.append support")
+		}
+		// Send _meta on both session/new and session/resume so updated config
+		// prompts take effect immediately when resuming an existing session.
+		params["_meta"] = map[string]any{
+			"antigravity": map[string]any{
+				"systemPrompt": map[string]any{
+					"append": s.systemPrompt,
+				},
+			},
+		}
+	}
 	if resumeID != "" && resumeID != core.ContinueSession {
 		method = "session/resume"
 		params["sessionId"] = resumeID
@@ -266,6 +284,19 @@ func (s *agyACPSession) initializeACPSession(resumeID string, skipInitialize boo
 		}
 	}
 	return nil
+}
+
+// Antigravity ACP only exposes systemPrompt.append rather than replacing its
+// built-in prompt, so both config fields are joined into append.
+func buildAgySystemPromptAppend(systemPrompt, appendPrompt string) string {
+	var sections []string
+	if s := strings.TrimSpace(systemPrompt); s != "" {
+		sections = append(sections, s)
+	}
+	if s := strings.TrimSpace(appendPrompt); s != "" {
+		sections = append(sections, s)
+	}
+	return strings.Join(sections, "\n\n")
 }
 
 func (s *agyACPSession) setACPOption(method string, params map[string]any, optional bool) error {

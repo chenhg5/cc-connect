@@ -35,6 +35,8 @@ type Agent struct {
 	model          string
 	effort         string // passed as agy --effort
 	mode           string
+	systemPrompt   string
+	appendPrompt   string
 	stepProgress   bool     // opt-in: surface update_steps checklist progress as text
 	cmd            string   // CLI binary name, default "agy"
 	cliExtraArgs   []string // extra args from cmd after the binary name
@@ -68,6 +70,8 @@ func New(opts map[string]any) (core.Agent, error) {
 	effort, _ := opts["reasoning_effort"].(string)
 	mode, _ := opts["mode"].(string)
 	mode = normalizeMode(mode)
+	systemPrompt, _ := opts["system_prompt"].(string)
+	appendPrompt, _ := opts["append_system_prompt"].(string)
 	stepProgress, _ := opts["step_progress"].(bool)
 	cmd, extraArgs := core.ParseCmdOpts(opts, "agy")
 
@@ -108,6 +112,8 @@ func New(opts map[string]any) (core.Agent, error) {
 		model:          model,
 		effort:         normalizeEffort(effort),
 		mode:           mode,
+		systemPrompt:   strings.TrimSpace(systemPrompt),
+		appendPrompt:   strings.TrimSpace(appendPrompt),
 		stepProgress:   stepProgress,
 		cmd:            cmd,
 		cliExtraArgs:   extraArgs,
@@ -478,6 +484,8 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	model := a.model
 	effort := a.effort
 	mode := a.mode
+	systemPrompt := a.systemPrompt
+	appendPrompt := a.appendPrompt
 	stepProgress := a.stepProgress
 	cmd := a.cmd
 	extraArgs := append([]string{}, a.cliExtraArgs...)
@@ -491,8 +499,12 @@ func (a *Agent) StartSession(ctx context.Context, sessionID string) (core.AgentS
 	}
 	a.mu.Unlock()
 
+	combinedSystemPrompt := buildAgySystemPromptAppend(systemPrompt, appendPrompt)
 	if supportsAgyACP(ctx, cmd, extraArgs, workDir, extraEnv) {
-		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, standby)
+		return newAgyACPSessionWithStandby(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout, 0, combinedSystemPrompt, standby)
+	}
+	if combinedSystemPrompt != "" {
+		return nil, fmt.Errorf("antigravity: system_prompt/append_system_prompt requires agy ACP (>= 1.5.13) with systemPrompt.append support")
 	}
 	as, err := newAntigravitySession(ctx, cmd, extraArgs, workDir, model, effort, mode, sessionID, extraEnv, timeout)
 	if err != nil {
@@ -598,6 +610,12 @@ func (a *Agent) WorkspaceAgentOptions() map[string]any {
 	}
 	if a.cmd != "" {
 		opts["cmd"] = append([]string{a.cmd}, a.cliExtraArgs...)
+	}
+	if a.systemPrompt != "" {
+		opts["system_prompt"] = a.systemPrompt
+	}
+	if a.appendPrompt != "" {
+		opts["append_system_prompt"] = a.appendPrompt
 	}
 	return opts
 }

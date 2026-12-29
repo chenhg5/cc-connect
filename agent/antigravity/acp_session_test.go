@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -439,6 +440,134 @@ func TestAgyACPStalledSupplementHasBoundedResult(t *testing.T) {
 	}
 }
 
+func TestAgySystemPromptAppendCapabilityAndForwarding(t *testing.T) {
+	t.Run("capability parser", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			raw  string
+			want bool
+		}{
+			{"empty", "", false},
+			{"missing meta", `{"agentCapabilities":{}}`, false},
+			{"append false", `{"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":false}}}}}`, false},
+			{"camelCase true", `{"agentCapabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}`, true},
+			{"snake_case true", `{"agent_capabilities":{"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}`, true},
+		} {
+			if got := parseInitSupportsSystemPromptAppend(json.RawMessage(tc.raw)); got != tc.want {
+				t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("helper joins system and append prompts", func(t *testing.T) {
+		if got := buildAgySystemPromptAppend(" sys ", " app "); got != "sys\n\napp" {
+			t.Fatalf("got %q, want %q", got, "sys\n\napp")
+		}
+		if got := buildAgySystemPromptAppend("", " only "); got != "only" {
+			t.Fatalf("got %q, want %q", got, "only")
+		}
+		if got := buildAgySystemPromptAppend("  ", ""); got != "" {
+			t.Fatalf("got %q, want empty", got)
+		}
+	})
+
+	t.Run("fails closed when server omits capability", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		s, err := newAgyACPSessionWithStandby(ctx, os.Args[0], []string{"-test.run=^TestAgyACPHelperProcess$", "--"}, t.TempDir(), "fixture-model", "xhigh", "yolo", "", []string{"CC_AGY_ACP_FIXTURE=1"}, 0, 0, "must not be dropped", nil)
+		if s != nil {
+			_ = s.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "systemPrompt.append") {
+			t.Fatalf("expected systemPrompt.append error, got %v", err)
+		}
+	})
+
+	t.Run("fails closed on non-ACP CLI when prompt is configured", func(t *testing.T) {
+		a := &Agent{
+			cmd:          os.Args[0],
+			cliExtraArgs: []string{"-test.run=^TestAgyACPHelperProcess$", "--"},
+			workDir:      t.TempDir(),
+			appendPrompt: "must not be dropped",
+			activeIdx:    -1,
+			configEnv:    []string{"CC_AGY_ACP_FIXTURE=1", "CC_AGY_ACP_VERSION=1.5.12"},
+		}
+		s, err := a.StartSession(context.Background(), "")
+		if s != nil {
+			_ = s.Close()
+		}
+		if err == nil || !strings.Contains(err.Error(), "systemPrompt.append") {
+			t.Fatalf("expected non-ACP systemPrompt.append error, got %v", err)
+		}
+	})
+
+	t.Run("WorkspaceAgentOptions preserves prompts", func(t *testing.T) {
+		a := &Agent{
+			cmd:          "agy",
+			systemPrompt: "sys prompt",
+			appendPrompt: "append prompt",
+		}
+		opts := a.WorkspaceAgentOptions()
+		if opts["system_prompt"] != "sys prompt" || opts["append_system_prompt"] != "append prompt" {
+			t.Fatalf("unexpected workspace options: %#v", opts)
+		}
+	})
+
+	for _, resumeID := range []string{"", "existing-session"} {
+		name := "session/new forwards _meta"
+		wantMethod := "session/new"
+		if resumeID != "" {
+			name = "session/resume forwards _meta"
+			wantMethod = "session/resume"
+		}
+		t.Run(name, func(t *testing.T) {
+			recordPath := filepath.Join(t.TempDir(), "session-params.json")
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			env := []string{
+				"CC_AGY_ACP_FIXTURE=1",
+				"CC_AGY_SUPPORTS_SYSTEM_PROMPT=1",
+				"CC_AGY_RECORD_SESSION_PARAMS=" + recordPath,
+			}
+			s, err := newAgyACPSessionWithStandby(ctx, os.Args[0], []string{"-test.run=^TestAgyACPHelperProcess$", "--"}, t.TempDir(), "gemini-helium-xhigh", "xhigh", "yolo", resumeID, env, 0, 0, "policy A\n\npolicy B", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = s.Close() }()
+
+			raw, err := os.ReadFile(recordPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got struct {
+				Method string `json:"method"`
+				Params struct {
+					SessionID string `json:"sessionId"`
+					Meta      struct {
+						Antigravity struct {
+							SystemPrompt struct {
+								Append string `json:"append"`
+							} `json:"systemPrompt"`
+						} `json:"antigravity"`
+					} `json:"_meta"`
+				} `json:"params"`
+			}
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatal(err)
+			}
+			if got.Method != wantMethod {
+				t.Fatalf("method = %q, want %q", got.Method, wantMethod)
+			}
+			if got.Params.SessionID != resumeID {
+				t.Fatalf("sessionId = %q, want %q", got.Params.SessionID, resumeID)
+			}
+			if got.Params.Meta.Antigravity.SystemPrompt.Append != "policy A\n\npolicy B" {
+				t.Fatalf("append = %q, want %q", got.Params.Meta.Antigravity.SystemPrompt.Append, "policy A\n\npolicy B")
+			}
+		})
+	}
+}
+
 // The helper models agy's measured prompt handover, including an old
 // end_turn response followed by continued output on the new prompt.
 func TestAgyACPHelperProcess(t *testing.T) {
@@ -474,6 +603,7 @@ func TestAgyACPHelperProcess(t *testing.T) {
 	many, reverse := false, false
 	scanner := bufio.NewScanner(os.Stdin)
 	for scanner.Scan() {
+		rawLine := append([]byte(nil), scanner.Bytes()...)
 		var request struct {
 			ID     json.RawMessage `json:"id"`
 			Method string          `json:"method"`
@@ -483,13 +613,26 @@ func TestAgyACPHelperProcess(t *testing.T) {
 				} `json:"prompt"`
 			} `json:"params"`
 		}
-		if json.Unmarshal(scanner.Bytes(), &request) != nil {
+		if json.Unmarshal(rawLine, &request) != nil {
 			os.Exit(3)
 		}
 		switch request.Method {
 		case "initialize":
-			respond(request.ID, map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity ACP Server", "version": "1.5.13"}})
+			result := map[string]any{"protocolVersion": 1, "agentInfo": map[string]any{"name": "Antigravity ACP Server", "version": "1.5.13"}}
+			if os.Getenv("CC_AGY_SUPPORTS_SYSTEM_PROMPT") == "1" {
+				result["agentCapabilities"] = map[string]any{
+					"_meta": map[string]any{
+						"antigravity": map[string]any{
+							"systemPrompt": map[string]any{"append": true},
+						},
+					},
+				}
+			}
+			respond(request.ID, result)
 		case "session/new", "session/resume":
+			if recordPath := os.Getenv("CC_AGY_RECORD_SESSION_PARAMS"); recordPath != "" {
+				_ = os.WriteFile(recordPath, rawLine, 0o600)
+			}
 			respond(request.ID, map[string]any{"sessionId": "fixture-session"})
 		case "session/set_model", "session/set_config_option", "session/set_mode":
 			switch os.Getenv("CC_AGY_OPTION_REPLY") {
