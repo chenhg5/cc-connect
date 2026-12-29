@@ -669,6 +669,144 @@ func TestAgyACPThoughtChunksCoalesceAndFlushAtBoundaries(t *testing.T) {
 	}
 }
 
+func TestAgyACPUsageUpdateFlushesOpenPromptStepText(t *testing.T) {
+	s := newUnitAgyACPSession()
+	defer s.cancel()
+
+	sendUpdate := func(upd map[string]any) {
+		raw, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  "session/update",
+			"params":  map[string]any{"sessionId": "unit-session", "update": upd},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		s.dispatchACP(raw)
+	}
+
+	s.stateMu.Lock()
+	s.prompts["1"] = &agyACPPrompt{}
+	s.stateMu.Unlock()
+
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "sub-01",
+		"name":          "invoke_subagent",
+		"status":        "in_progress",
+		"rawInput":      map[string]any{"TypeName": "research", "Role": "01-code Subreviewer", "Prompt": "review code"},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "sub-01",
+		"name":          "invoke_subagent",
+		"status":        "completed",
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "sub-02",
+		"name":          "invoke_subagent",
+		"status":        "in_progress",
+		"rawInput":      map[string]any{"TypeName": "research", "Role": "02-desc Subreviewer", "Prompt": "check desc"},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "sub-02",
+		"name":          "invoke_subagent",
+		"status":        "completed",
+	})
+	_ = drainACPEvents(s.events)
+
+	// Open-prompt step text must flush immediately at usage_update instead of waiting for the next tool_call or end_turn.
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     "m1",
+		"content":       map[string]any{"type": "text", "text": "Started subagents 01 and 02, waiting for results."},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "usage_update",
+		"used":          10000,
+		"size":          1000000,
+	})
+	afterStep1 := drainACPEvents(s.events)
+	if len(afterStep1) != 1 || afterStep1[0].Type != core.EventText {
+		t.Fatalf("after step 1 usage_update: got %+v, want single EventText", afterStep1)
+	}
+	if afterStep1[0].Content != "Started subagents 01 and 02, waiting for results." {
+		t.Fatalf("step 1 text = %q", afterStep1[0].Content)
+	}
+
+	// Reactive wakeup step emits thought + text + usage_update.
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_thought_chunk",
+		"content":       map[string]any{"type": "text", "text": "02 passed, waiting for 01"},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     "m2",
+		"content":       map[string]any{"type": "text", "text": "02 finished; still waiting for 01."},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "usage_update",
+		"used":          12000,
+		"size":          1000000,
+	})
+	afterStep2 := drainACPEvents(s.events)
+	if len(afterStep2) != 2 || afterStep2[0].Type != core.EventThinking || afterStep2[1].Type != core.EventText {
+		t.Fatalf("after step 2 usage_update: got %+v, want [EventThinking EventText]", afterStep2)
+	}
+	if afterStep2[0].Content != "02 passed, waiting for 01" || afterStep2[1].Content != "02 finished; still waiting for 01." {
+		t.Fatalf("step 2 events = %+v", afterStep2)
+	}
+
+	// Final tool_call + final answer + usage_update + end_turn emit cleanly without duplicating earlier text.
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call",
+		"toolCallId":    "todo-1",
+		"name":          "update_steps",
+		"status":        "in_progress",
+		"rawInput":      map[string]any{"steps": []any{map[string]any{"title": "Done", "status": "done"}}},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "tool_call_update",
+		"toolCallId":    "todo-1",
+		"name":          "update_steps",
+		"status":        "completed",
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "agent_message_chunk",
+		"messageId":     "m3",
+		"content":       map[string]any{"type": "text", "text": "Final summary."},
+	})
+	sendUpdate(map[string]any{
+		"sessionUpdate": "usage_update",
+		"used":          14000,
+		"size":          1000000,
+	})
+	resp, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"result": map[string]any{
+			"stopReason": "end_turn",
+			"usage":      map[string]any{"inputTokens": 100, "outputTokens": 50},
+		},
+	})
+	s.dispatchACP(resp)
+	afterStep3 := drainACPEvents(s.events)
+	wantTypes := []core.EventType{core.EventToolUse, core.EventToolResult, core.EventText, core.EventResult}
+	if len(afterStep3) != len(wantTypes) {
+		t.Fatalf("after step 3: got %d (%+v), want %v", len(afterStep3), afterStep3, wantTypes)
+	}
+	for i, want := range wantTypes {
+		if afterStep3[i].Type != want {
+			t.Fatalf("afterStep3[%d].Type = %s, want %s", i, afterStep3[i].Type, want)
+		}
+	}
+	if afterStep3[2].Content != "Final summary." || !afterStep3[3].Done {
+		t.Fatalf("unexpected final events: %+v", afterStep3[2:])
+	}
+}
+
 func TestAgyACPToolCallAndResultExtraction(t *testing.T) {
 	s := newUnitAgyACPSession()
 	defer s.cancel()

@@ -905,8 +905,8 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 		}
 	case "tool_call":
 		s.confirmSoleMidTurnHandoverLocked()
-		s.flushACPThought()
 		s.flushACPText(core.EventText)
+		s.flushACPThought()
 		toolName := firstNonEmptyACP(u.Name, u.Title)
 		if toolName == "invoke_subagent" || toolName == "manage_subagents" || toolName == "swarm" {
 			s.usageIncomplete = true
@@ -1002,6 +1002,9 @@ func (s *agyACPSession) updateACP(params json.RawMessage) {
 			s.lastUsage = &updated
 		}
 		s.usageMu.Unlock()
+		if !idle && s.text.Len() > 0 {
+			s.flushACPText(core.EventText)
+		}
 	}
 	if idleActivity {
 		s.noteIdleActivityLocked()
