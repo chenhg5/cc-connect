@@ -181,7 +181,7 @@ func TestProcessCardStreamer_CompletedWithEntriesKeepsTypingAndAppendsDone(t *te
 	if typing < 0 || step1 < 0 || step2 < 0 || done < 0 {
 		t.Fatalf("completed multi-entry card missing Typing/entries/DONE: %s", final)
 	}
-	if !(typing < step1 && step1 < step2 && step2 < done) {
+	if typing >= step1 || step1 >= step2 || step2 >= done {
 		t.Fatalf("completed card row order must be Typing, entries, DONE: %s", final)
 	}
 	if !strings.Contains(final, `"content":"Codebuddy · Completed"`) {
